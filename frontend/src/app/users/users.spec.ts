@@ -867,6 +867,81 @@ describe('the in-grid attribute draft (design K26)', () => {
     ).toContain('The request exceeds the size limit.');
   });
 
+  it('names the Google values when the preview finds nothing to update (W1)', async () => {
+    const request = routes({
+      '/api/users/attribute-previews': () =>
+        Response.json({ reason: 'nothing-to-update' }, { status: 422 }),
+    });
+    const { draft } = page({ sync: ready(), request });
+    draft.stageText(userRow(), attributeColumn(), '11');
+    const fixture = render();
+    button(fixture, 'Save changes')!.click();
+    await settle(fixture);
+    expect(draft.counts().changes).toBe(1);
+    expect(
+      fixture.nativeElement.querySelector('.draft-line')?.textContent,
+    ).toContain('No change needed. Google already holds these values.');
+  });
+
+  it('names the users when a Google read fails without a cause (W2)', async () => {
+    const request = routes({
+      '/api/users/attribute-previews': () =>
+        Response.json({ reason: 'user-read-failed' }, { status: 503 }),
+    });
+    const { draft } = page({ sync: ready(), request });
+    draft.stageText(userRow(), attributeColumn(), '11');
+    const fixture = render();
+    button(fixture, 'Save changes')!.click();
+    await settle(fixture);
+    expect(draft.counts().changes).toBe(1);
+    expect(
+      fixture.nativeElement.querySelector('.draft-line')?.textContent,
+    ).toContain(
+      'Campus Commander could not read the users from Google. Your changes are still here.',
+    );
+  });
+
+  it('asks for Retry when the preview is unreadable (W3)', async () => {
+    const request = routes({
+      '/api/users/attribute-previews': () =>
+        Response.json(
+          previewAnswer({
+            attributeChanges: 2,
+            selected: 2,
+            eligible: 2,
+          }),
+        ),
+      [`/api/users/attribute-previews/${previewId}/targets`]: () =>
+        Response.json({ reason: 'unavailable' }, { status: 404 }),
+    });
+    const { draft } = page({ sync: ready(), request });
+    stageTwo(draft);
+    const fixture = render();
+    button(fixture, 'Save changes')!.click();
+    await settle(fixture);
+    expect(draft.counts().changes).toBe(2);
+    expect(
+      fixture.nativeElement.querySelector('.draft-line')?.textContent,
+    ).toContain('Campus Commander could not read the preview. Select Retry.');
+  });
+
+  it('shows the offline sentence when the save never reaches the server (W4)', async () => {
+    const request = vi.fn((path: string) =>
+      path === '/api/users/attribute-previews'
+        ? Promise.reject(new Error('offline'))
+        : Promise.resolve(Response.json({}, { status: 404 })),
+    );
+    const { draft } = page({ sync: ready(), request });
+    draft.stageText(userRow(), attributeColumn(), '11');
+    const fixture = render();
+    button(fixture, 'Save changes')!.click();
+    await settle(fixture);
+    expect(draft.counts().changes).toBe(1);
+    expect(
+      fixture.nativeElement.querySelector('.draft-line')?.textContent,
+    ).toContain('Cannot reach Campus Commander. Your changes are still here.');
+  });
+
   it('keeps the draft when the confirmation answers 503', async () => {
     const request = routes({
       '/api/users/attribute-previews': () => Response.json(previewAnswer()),

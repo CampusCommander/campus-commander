@@ -7,28 +7,6 @@ import {
   attributeCountText,
 } from './user-attribute-value-rules';
 
-/** The bar of UM state 06 and ruling 14. */
-export const ATTRIBUTE_DRAFT_PANEL_LABEL = 'Pending attribute changes';
-export const ATTRIBUTE_DRAFT_PENDING_VIEW_LABEL = 'Show pending changes';
-export const ATTRIBUTE_DRAFT_ALL_VIEW_LABEL = 'Show all users';
-export const ATTRIBUTE_DRAFT_REVERT_ALL_LABEL = 'Revert all changes';
-export const ATTRIBUTE_DRAFT_SAVE_LABEL = 'Save changes';
-export const ATTRIBUTE_DRAFT_SAVE_NOTE =
-  'Save changes prepares a preview of the changed cells.';
-
-/** The pending view (DRAFT-02: the draft keeps rows outside the current filter). */
-export const ATTRIBUTE_DRAFT_VIEW_NOTE =
-  'Showing only users with pending changes. Show all users returns to your filters.';
-export const ATTRIBUTE_DRAFT_PENDING_FAILED_TITLE =
-  'The pending users did not load';
-export const ATTRIBUTE_DRAFT_PENDING_FAILED_TEXT =
-  'Campus Commander could not read the changed users. Show all users returns to your filters.';
-export const ATTRIBUTE_DRAFT_PENDING_EMPTY_TITLE =
-  'No pending users were found';
-export const ATTRIBUTE_DRAFT_PENDING_EMPTY_TEXT =
-  'The changed users are no longer in the directory. Show all users returns to your filters.';
-export const ATTRIBUTE_DRAFT_RETRY_LABEL = 'Try again';
-
 /** The cell dialog of a date attribute and of a list attribute (B section 12). */
 export const ATTRIBUTE_CELL_STAGE_LABEL = 'Stage change';
 export const ATTRIBUTE_CELL_CANCEL_LABEL = 'Cancel';

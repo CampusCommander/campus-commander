@@ -49,7 +49,7 @@ This layout last passed a hosted installation test on 2026-09-09, with an early 
 That test used shared host storage and a port forward, and its network plugin did not enforce network policy.
 The current review builds pass only the one-server tests. Expect to report defects in this layout.
 
-**Known issues in release `phase-3-lab-87410bf7d21b`:**
+**Known issues in release `phase-3-lab-6bba604e740d`:**
 
 1. The release has no procedure to replace a certificate of an installation.
    Use certificates that stay valid for the whole review period.
@@ -204,7 +204,7 @@ Run the remaining steps in one shell on the operator workstation. Stop when a co
    ```sh
    cd ~
    curl -fsSL https://raw.githubusercontent.com/CampusCommander/campus-commander/main/install.sh -o campus-commander-install.sh
-   export CC_RELEASE_TAG=phase-3-lab-87410bf7d21b
+   export CC_RELEASE_TAG=phase-3-lab-6bba604e740d
    sh campus-commander-install.sh --release "$CC_RELEASE_TAG" --verify-only
    ```
 

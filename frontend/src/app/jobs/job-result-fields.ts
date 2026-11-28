@@ -212,8 +212,8 @@ export interface ResultPage {
 const changeNoun = (total: number) => (total === 1 ? 'change' : 'changes');
 
 /**
- * The footer of the category table. The built page names the row range first, so a
- * page beyond a single page keeps its position.
+ * The footer of the category table, in the line of UM state 10: "1–10 of 18 changes".
+ * A page beyond a single page keeps its position through the row range.
  */
 export function categoryRowsFooter(page: ResultPage): string {
   const total = count(page.total);
@@ -223,7 +223,7 @@ export function categoryRowsFooter(page: ResultPage): string {
       : `0 of ${total} ${changeNoun(page.total)}`;
   const start = page.pageIndex * page.pageSize + 1;
   const end = start + page.shown - 1;
-  return `Rows ${count(start)}–${count(end)} of ${total} ${changeNoun(page.total)}`;
+  return `${count(start)}–${count(end)} of ${total} ${changeNoun(page.total)}`;
 }
 
 /** The footer of the value table, in the line of UM state 10: "1–10 of 18 changes". */

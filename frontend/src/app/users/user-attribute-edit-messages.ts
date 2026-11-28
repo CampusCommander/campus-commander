@@ -54,6 +54,19 @@ export const ATTRIBUTE_OFFLINE_TEXT =
 export const ATTRIBUTE_PERMISSION_CHANGED_TEXT =
   'Your access changed. Your changes are still here.';
 
+/**
+ * The grid save and Set attributes name Google and the users, not the card. The details
+ * card keeps the sentences above (owner sign-off of S3, item 8).
+ */
+export const ATTRIBUTE_GRID_NO_CHANGE_TEXT =
+  'No change needed. Google already holds these values.';
+export const ATTRIBUTE_GRID_READ_FAILED_TEXT =
+  'Campus Commander could not read the users from Google. Your changes are still here.';
+export const ATTRIBUTE_GRID_PREVIEW_UNAVAILABLE_TEXT =
+  'Campus Commander could not read the preview. Select Retry.';
+export const ATTRIBUTE_GRID_JOB_UNREADABLE_TEXT =
+  'Campus Commander could not read the job. Open the job to see the result.';
+
 /** The line after a value job settles (composition 13). */
 export const ATTRIBUTE_SAVED_SUFFIX = ' saved to Google';
 export const ATTRIBUTE_JOB_SEPARATOR = ' · Job ';

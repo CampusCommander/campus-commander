@@ -17,8 +17,8 @@ import {
   type AttributeFlowAnswer,
 } from './user-attribute-edit-flow';
 import {
-  ATTRIBUTE_PREVIEW_UNAVAILABLE_TEXT,
-  ATTRIBUTE_REFUSED_TEXT,
+  ATTRIBUTE_GRID_PREVIEW_UNAVAILABLE_TEXT,
+  ATTRIBUTE_OFFLINE_TEXT,
 } from './user-attribute-edit-messages';
 import { BULK_ROWS_UNAVAILABLE_TEXT } from './user-attribute-bulk-messages';
 
@@ -69,7 +69,7 @@ export class UserAttributeBulkFlow {
     return this.read(
       `/api/users/attribute-previews/${encodeURIComponent(previewId)}/targets?${query}`,
       (body) => userAttributeTargetsPageSchema.safeParse(body),
-      ATTRIBUTE_PREVIEW_UNAVAILABLE_TEXT,
+      ATTRIBUTE_GRID_PREVIEW_UNAVAILABLE_TEXT,
     );
   }
 
@@ -96,20 +96,19 @@ export class UserAttributeBulkFlow {
     try {
       const response = await this.auth.request(path, request);
       const body: unknown = await response.json().catch(() => null);
-      if (!response.ok)
+      if (!response.ok) {
         return {
           ok: false,
-          message: attributeAnswerMessage(response.status, body),
+          message: attributeAnswerMessage(response.status, body, 'grid'),
         };
+      }
       const parsed = parse(body);
       return parsed.success
         ? { ok: true, value: parsed.data }
-        : { ok: false, message: ATTRIBUTE_REFUSED_TEXT };
+        : { ok: false, message: ATTRIBUTE_GRID_PREVIEW_UNAVAILABLE_TEXT };
     } catch {
-      return {
-        ok: false,
-        message: attributeAnswerMessage(0, null),
-      };
+      // A request that never reached the server is not a refusal (item 8, W4).
+      return { ok: false, message: ATTRIBUTE_OFFLINE_TEXT };
     }
   }
 
@@ -124,17 +123,14 @@ export class UserAttributeBulkFlow {
       if (!response.ok)
         return {
           ok: false,
-          message: attributeAnswerMessage(response.status, body),
+          message: attributeAnswerMessage(response.status, body, 'grid'),
         };
       const parsed = parse(body);
       return parsed.success
         ? { ok: true, value: parsed.data }
         : { ok: false, message: invalidText };
     } catch {
-      return {
-        ok: false,
-        message: attributeAnswerMessage(0, null),
-      };
+      return { ok: false, message: ATTRIBUTE_OFFLINE_TEXT };
     }
   }
 }

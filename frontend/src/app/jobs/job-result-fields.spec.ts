@@ -289,7 +289,7 @@ describe('result footers', () => {
         shown: 6,
         total: 9,
       }),
-    ).toBe('Rows 1–6 of 9 changes');
+    ).toBe('1–6 of 9 changes');
     expect(
       categoryRowsFooter({
         pageIndex: 1,
@@ -297,7 +297,7 @@ describe('result footers', () => {
         shown: 3,
         total: 9,
       }),
-    ).toBe('Rows 7–9 of 9 changes');
+    ).toBe('7–9 of 9 changes');
     expect(
       categoryRowsFooter({
         pageIndex: 0,
@@ -305,7 +305,16 @@ describe('result footers', () => {
         shown: 1,
         total: 1,
       }),
-    ).toBe('Rows 1–1 of 1 change');
+    ).toBe('1–1 of 1 change');
+    // The shared form of approved state 10: "1–10 of 18 changes".
+    expect(
+      categoryRowsFooter({
+        pageIndex: 0,
+        pageSize: VALUE_PAGE_SIZE,
+        shown: 10,
+        total: 18,
+      }),
+    ).toBe('1–10 of 18 changes');
   });
 
   it('names the value row range of UM state 10', () => {
