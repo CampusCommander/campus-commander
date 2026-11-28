@@ -50,7 +50,7 @@ This layout last passed a hosted installation test on 2026-09-09.
 That test used an early review build, a controller, and two worker hosts.
 The current review builds pass only the one-server tests. Expect to report defects in this layout.
 
-**Known issue in release `phase-3-lab-fe553abc220a`:**
+**Known issue in release `phase-3-lab-6bba604e740d`:**
 The release has no procedure to replace a certificate of an installation.
 Use certificates that stay valid for the whole review period.
 
@@ -266,7 +266,7 @@ Your database team does this step on PostgreSQL 18.6.
 3. Download the provisioning script of the release:
 
    ```sh
-   curl -fsSLO https://raw.githubusercontent.com/CampusCommander/campus-commander/fe553abc220a2c51b290e53e20b9e6cc8e608aeb/deployment/postgres/external-provision.sql
+   curl -fsSLO https://raw.githubusercontent.com/CampusCommander/campus-commander/6bba604e740d09e1b5edefeaf7c42eac201823e4/deployment/postgres/external-provision.sql
    ```
 
 4. Connect as a PostgreSQL administrator with `psql`, and run the script. The `\prompt` lines ask for the passwords, so no password reaches the shell history:
