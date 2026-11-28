@@ -131,6 +131,99 @@ describe('the Users bulk value flow', () => {
     });
   });
 
+  it('names the grid copy of an unchanged preview (W1)', async () => {
+    const { request, flow } = requests();
+    request.mockResolvedValue(
+      Response.json({ reason: 'nothing-to-update' }, { status: 422 }),
+    );
+    const answer = await flow.prepare({ gridId: 'users', tabId }, [
+      {
+        schemaName: 'Student',
+        fieldName: 'programs',
+        mode: 'add',
+        values: ['ESL'],
+      },
+    ]);
+    expect(answer).toEqual({
+      ok: false,
+      message: 'No change needed. Google already holds these values.',
+    });
+  });
+
+  it('names the users when a Google read fails without a cause (W2)', async () => {
+    const { request, flow } = requests();
+    request.mockResolvedValue(
+      Response.json({ reason: 'user-read-failed' }, { status: 503 }),
+    );
+    const answer = await flow.prepare({ gridId: 'users', tabId }, [
+      {
+        schemaName: 'Student',
+        fieldName: 'programs',
+        mode: 'add',
+        values: ['ESL'],
+      },
+    ]);
+    expect(answer).toEqual({
+      ok: false,
+      message:
+        'Campus Commander could not read the users from Google. Your changes are still here.',
+    });
+  });
+
+  it('asks for Retry when the preview is unreadable (W3)', async () => {
+    const { request, flow } = requests();
+    request.mockResolvedValue(
+      Response.json({ reason: 'unavailable' }, { status: 404 }),
+    );
+    const answer = await flow.prepare({ gridId: 'users', tabId }, [
+      {
+        schemaName: 'Student',
+        fieldName: 'programs',
+        mode: 'add',
+        values: ['ESL'],
+      },
+    ]);
+    expect(answer).toEqual({
+      ok: false,
+      message: 'Campus Commander could not read the preview. Select Retry.',
+    });
+  });
+
+  it('shows the offline sentence when a request never reaches the server (W4)', async () => {
+    const { request, flow } = requests();
+    request.mockRejectedValue(new Error('offline'));
+    const answer = await flow.prepare({ gridId: 'users', tabId }, [
+      {
+        schemaName: 'Student',
+        fieldName: 'programs',
+        mode: 'add',
+        values: ['ESL'],
+      },
+    ]);
+    expect(answer).toEqual({
+      ok: false,
+      message: 'Cannot reach Campus Commander. Your changes are still here.',
+    });
+  });
+
+  it('keeps the refusal sentence for a server answer without a message', async () => {
+    const { request, flow } = requests();
+    request.mockResolvedValue(Response.json({}, { status: 500 }));
+    const answer = await flow.prepare({ gridId: 'users', tabId }, [
+      {
+        schemaName: 'Student',
+        fieldName: 'programs',
+        mode: 'add',
+        values: ['ESL'],
+      },
+    ]);
+    expect(answer).toEqual({
+      ok: false,
+      message:
+        'Campus Commander refused the save. Your changes are still here.',
+    });
+  });
+
   it('reads one review page at the asked disposition and cursor', async () => {
     const { request, flow } = requests();
     request.mockResolvedValue(

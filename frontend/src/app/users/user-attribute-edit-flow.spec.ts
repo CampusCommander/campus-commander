@@ -57,9 +57,65 @@ describe('the card form refusals', () => {
       'Campus Commander could not read the preview. Retry the save.',
     );
   });
+
+  it('gives the grid save and Set attributes their own sentences (W1 to W4)', () => {
+    expect(attributeAnswerMessage(422, { reason: 'nothing-to-update' })).toBe(
+      'No change needed. The card already holds these values.',
+    );
+    expect(
+      attributeAnswerMessage(422, { reason: 'nothing-to-update' }, 'grid'),
+    ).toBe('No change needed. Google already holds these values.');
+    expect(attributeAnswerMessage(503, { reason: 'user-read-failed' })).toBe(
+      'Campus Commander could not read this user from Google. Your changes are still here.',
+    );
+    expect(
+      attributeAnswerMessage(503, { reason: 'user-read-failed' }, 'grid'),
+    ).toBe(
+      'Campus Commander could not read the users from Google. Your changes are still here.',
+    );
+    expect(attributeAnswerMessage(404, {}, 'grid')).toBe(
+      'Campus Commander could not read the preview. Select Retry.',
+    );
+    // A refusal that the server sent keeps its words on every surface.
+    expect(attributeAnswerMessage(503, { reason: 'unavailable' }, 'grid')).toBe(
+      'Campus Commander refused the save. Your changes are still here.',
+    );
+    expect(attributeAnswerMessage(500, {}, 'grid')).toBe(
+      'Campus Commander refused the save. Your changes are still here.',
+    );
+  });
 });
 
-/** One read of a value job. Only the status matters to the poller. */
+describe('the job read of a surface', () => {
+  function jobFlow(body: unknown): UserAttributeEditFlow {
+    TestBed.configureTestingModule({
+      providers: [
+        {
+          provide: AuthStore,
+          useValue: { request: vi.fn().mockResolvedValue(Response.json(body)) },
+        },
+      ],
+    });
+    return TestBed.inject(UserAttributeEditFlow);
+  }
+
+  it('names an unreadable job answer on the grid and keeps the card sentence (W5)', async () => {
+    const flow = jobFlow({ displayId: 'UAT-015' });
+    expect(await flow.readJob('UAT-015', 'grid')).toEqual({
+      ok: false,
+      message:
+        'Campus Commander could not read the job. Open the job to see the result.',
+    });
+    expect(await flow.readJob('UAT-015')).toEqual({
+      ok: false,
+      message: 'The values did not save.',
+    });
+  });
+});
+
+/**
+ * One read of a value job. Only the status matters to the poller.
+ */
 function jobAnswer(status: string): { ok: true; value: JobDetail } {
   return {
     ok: true,
@@ -73,6 +129,36 @@ function flowService(): UserAttributeEditFlow {
   });
   return TestBed.inject(UserAttributeEditFlow);
 }
+
+describe('the confirmation of a surface', () => {
+  function confirmFlow(body: unknown): UserAttributeEditFlow {
+    TestBed.configureTestingModule({
+      providers: [
+        {
+          provide: AuthStore,
+          useValue: { request: vi.fn().mockResolvedValue(Response.json(body)) },
+        },
+      ],
+    });
+    return TestBed.inject(UserAttributeEditFlow);
+  }
+
+  it('names an unreadable confirmation answer on the grid and keeps the card sentence (W3)', async () => {
+    const flow = confirmFlow({});
+    expect(
+      await flow.confirm('example-preview', 'a'.repeat(64), 'grid'),
+    ).toEqual({
+      ok: false,
+      message: 'Campus Commander could not read the preview. Select Retry.',
+      uncertain: true,
+    });
+    expect(await flow.confirm('example-preview', 'a'.repeat(64))).toEqual({
+      ok: false,
+      message: 'Campus Commander could not read the preview. Retry the save.',
+      uncertain: true,
+    });
+  });
+});
 
 describe('the value job observation', () => {
   it('keeps reading after a transient failure (R1-E)', async () => {

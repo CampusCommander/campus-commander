@@ -376,7 +376,7 @@ export class UsersPage implements OnInit, OnDestroy {
     this.releasePrepared();
     this.saving.set(true);
     this.draft.clearRefusal();
-    const answer = await this.editFlow.prepare(edits);
+    const answer = await this.editFlow.prepare(edits, 'grid');
     this.saving.set(false);
     if (this.destroyed) return;
     if (!answer.ok) {
@@ -398,7 +398,7 @@ export class UsersPage implements OnInit, OnDestroy {
     // A failed target read keeps the draft and names the answer (R1-J). The grid never
     // claims a conflict that it did not read. The busy flag blocks a second Save.
     this.saving.set(true);
-    const targets = await this.editFlow.readTargets(preview.previewId);
+    const targets = await this.editFlow.readTargets(preview.previewId, 'grid');
     this.saving.set(false);
     if (this.destroyed) return;
     if (!targets.ok) {
@@ -450,6 +450,7 @@ export class UsersPage implements OnInit, OnDestroy {
     const answer = await this.editFlow.confirm(
       preview.previewId,
       preview.manifestDigest,
+      'grid',
     );
     this.saving.set(false);
     if (!answer.ok) {
@@ -605,6 +606,7 @@ export class UsersPage implements OnInit, OnDestroy {
       120,
       1000,
       () => this.destroyed,
+      'grid',
     );
     this.observing.delete(displayId);
     if (this.destroyed) return;
