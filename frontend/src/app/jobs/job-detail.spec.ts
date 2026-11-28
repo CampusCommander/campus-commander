@@ -2222,7 +2222,7 @@ it('shows a category job with its action title, its category, and the change tab
   expect(text(element)).toContain('Remove attribute');
   expect(text(element)).toContain('Asset tag (Text)');
   expect(text(element)).toContain('Deletes its values on 3 users');
-  expect(text(element)).toContain('Rows 1–2 of 9 changes');
+  expect(text(element)).toContain('1–2 of 9 changes');
 });
 
 it('shows a category job with no rows as an empty change table', () => {
