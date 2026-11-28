@@ -19,6 +19,10 @@ import {
   ATTRIBUTE_CONNECTION_TEXT,
   ATTRIBUTE_FAILED_TEXT,
   ATTRIBUTE_FORBIDDEN_TEXT,
+  ATTRIBUTE_GRID_JOB_UNREADABLE_TEXT,
+  ATTRIBUTE_GRID_NO_CHANGE_TEXT,
+  ATTRIBUTE_GRID_PREVIEW_UNAVAILABLE_TEXT,
+  ATTRIBUTE_GRID_READ_FAILED_TEXT,
   ATTRIBUTE_NO_CHANGE_TEXT,
   ATTRIBUTE_OFFLINE_TEXT,
   ATTRIBUTE_PERMISSION_CHANGED_TEXT,
@@ -31,6 +35,12 @@ import {
   ATTRIBUTE_SIZE_LIMIT_TEXT,
   ATTRIBUTE_UNSETTLED_TEXT,
 } from './user-attribute-edit-messages';
+
+/**
+ * The surface that reads an answer. The details card keeps its sentences, and the grid
+ * save and Set attributes name Google and the users (owner sign-off of S3, item 8).
+ */
+export type AttributeTextSurface = 'card' | 'grid';
 
 /** One flow answer: the value, or the sentence that the form shows. */
 export type AttributeFlowAnswer<T> =
@@ -85,7 +95,11 @@ function readFailureText(raw: unknown): string | null {
 }
 
 /** The sentence of one refused answer. The API message wins when it holds one. */
-export function attributeAnswerMessage(status: number, body: unknown): string {
+export function attributeAnswerMessage(
+  status: number,
+  body: unknown,
+  surface: AttributeTextSurface = 'card',
+): string {
   const answer =
     body !== null && typeof body === 'object'
       ? (body as Record<string, unknown>)
@@ -113,7 +127,10 @@ export function attributeAnswerMessage(status: number, body: unknown): string {
       return ATTRIBUTE_PERMISSION_CHANGED_TEXT;
   }
   if (status === 422) {
-    if (reason === 'nothing-to-update') return ATTRIBUTE_NO_CHANGE_TEXT;
+    if (reason === 'nothing-to-update')
+      return surface === 'grid'
+        ? ATTRIBUTE_GRID_NO_CHANGE_TEXT
+        : ATTRIBUTE_NO_CHANGE_TEXT;
     return message ?? ATTRIBUTE_REFUSED_TEXT;
   }
   // The preview route names an expired preview with 410 Gone (B section 13).
@@ -121,17 +138,32 @@ export function attributeAnswerMessage(status: number, body: unknown): string {
   if (status === 409 && reason === 'preview-changed')
     return ATTRIBUTE_PREVIEW_CHANGED_TEXT;
   if (status === 503 && reason === 'user-read-failed')
-    return readFailureText(answer['failure']) ?? ATTRIBUTE_READ_FAILED_TEXT;
+    return (
+      readFailureText(answer['failure']) ??
+      (surface === 'grid'
+        ? ATTRIBUTE_GRID_READ_FAILED_TEXT
+        : ATTRIBUTE_READ_FAILED_TEXT)
+    );
   if (status === 403) return ATTRIBUTE_FORBIDDEN_TEXT;
   if (status === 401) return ATTRIBUTE_PERMISSION_CHANGED_TEXT;
-  if (status === 404) return ATTRIBUTE_PREVIEW_UNAVAILABLE_TEXT;
+  if (status === 404)
+    return surface === 'grid'
+      ? ATTRIBUTE_GRID_PREVIEW_UNAVAILABLE_TEXT
+      : ATTRIBUTE_PREVIEW_UNAVAILABLE_TEXT;
   return message ?? ATTRIBUTE_REFUSED_TEXT;
+}
+
+/** The invalid preview sentence of one surface. */
+function previewUnavailableText(surface: AttributeTextSurface): string {
+  return surface === 'grid'
+    ? ATTRIBUTE_GRID_PREVIEW_UNAVAILABLE_TEXT
+    : ATTRIBUTE_PREVIEW_UNAVAILABLE_TEXT;
 }
 
 /**
  * The preview, confirm, and job reads of the details card form (B section 10, design K25).
  * The browser sends the edits of the open save and reads one preview. It never loads
- * another user.
+ * another user. The grid save and Set attributes read through the grid surface.
  */
 @Injectable({ providedIn: 'root' })
 export class UserAttributeEditFlow {
@@ -140,11 +172,13 @@ export class UserAttributeEditFlow {
   /** `POST /api/users/attribute-previews` with one edit list. */
   async prepare(
     edits: readonly UserAttributeEdit[],
+    surface: AttributeTextSurface = 'card',
   ): Promise<AttributeFlowAnswer<UserAttributePreview>> {
     return this.send(
       '/api/users/attribute-previews',
       { edits: [...edits] },
       (body) => userAttributePreviewSchema.safeParse(body),
+      surface,
     );
   }
 
@@ -152,6 +186,7 @@ export class UserAttributeEditFlow {
   async readTargetsPage(
     previewId: string,
     cursor: string | null,
+    surface: AttributeTextSurface = 'card',
   ): Promise<AttributeFlowAnswer<UserAttributeTargetsPage>> {
     const query = new URLSearchParams({ limit: '1000' });
     if (cursor) query.set('cursor', cursor);
@@ -163,12 +198,12 @@ export class UserAttributeEditFlow {
       if (!response.ok)
         return {
           ok: false,
-          message: attributeAnswerMessage(response.status, body),
+          message: attributeAnswerMessage(response.status, body, surface),
         };
       const page = userAttributeTargetsPageSchema.safeParse(body);
       return page.success
         ? { ok: true, value: page.data }
-        : { ok: false, message: ATTRIBUTE_PREVIEW_UNAVAILABLE_TEXT };
+        : { ok: false, message: previewUnavailableText(surface) };
     } catch {
       return { ok: false, message: ATTRIBUTE_OFFLINE_TEXT };
     }
@@ -177,11 +212,12 @@ export class UserAttributeEditFlow {
   /** Every frozen row of one preview through the route cursor. */
   async readTargets(
     previewId: string,
+    surface: AttributeTextSurface = 'card',
   ): Promise<AttributeFlowAnswer<UserAttributeTarget[]>> {
     const targets: UserAttributeTarget[] = [];
     let cursor: string | null = null;
     for (let page = 0; page < 10; page++) {
-      const answer = await this.readTargetsPage(previewId, cursor);
+      const answer = await this.readTargetsPage(previewId, cursor, surface);
       if (!answer.ok) return answer;
       targets.push(...answer.value.targets);
       cursor = answer.value.nextCursor;
@@ -194,6 +230,7 @@ export class UserAttributeEditFlow {
   async confirm(
     previewId: string,
     manifestDigest: string,
+    surface: AttributeTextSurface = 'card',
   ): Promise<AttributeConfirmAnswer> {
     try {
       const response = await this.auth.request(
@@ -204,7 +241,7 @@ export class UserAttributeEditFlow {
       if (!response.ok)
         return {
           ok: false,
-          message: attributeAnswerMessage(response.status, body),
+          message: attributeAnswerMessage(response.status, body, surface),
           // A server failure may have committed the job. Only a client refusal is final.
           uncertain: response.status >= 500,
         };
@@ -222,7 +259,10 @@ export class UserAttributeEditFlow {
   }
 
   /** `GET /api/jobs/{displayId}` for the value job of one receipt. */
-  async readJob(displayId: string): Promise<AttributeFlowAnswer<JobDetail>> {
+  async readJob(
+    displayId: string,
+    surface: AttributeTextSurface = 'card',
+  ): Promise<AttributeFlowAnswer<JobDetail>> {
     try {
       const response = await this.auth.request(
         `/api/jobs/${encodeURIComponent(displayId)}`,
@@ -231,12 +271,18 @@ export class UserAttributeEditFlow {
       if (!response.ok)
         return {
           ok: false,
-          message: attributeAnswerMessage(response.status, body),
+          message: attributeAnswerMessage(response.status, body, surface),
         };
       const job = jobDetailSchema.safeParse(body);
       return job.success
         ? { ok: true, value: job.data }
-        : { ok: false, message: ATTRIBUTE_FAILED_TEXT };
+        : {
+            ok: false,
+            message:
+              surface === 'grid'
+                ? ATTRIBUTE_GRID_JOB_UNREADABLE_TEXT
+                : ATTRIBUTE_FAILED_TEXT,
+          };
     } catch {
       return { ok: false, message: ATTRIBUTE_OFFLINE_TEXT };
     }
@@ -252,8 +298,9 @@ export class UserAttributeEditFlow {
     attempts = 120,
     delayMs = 1000,
     isCancelled?: () => boolean,
+    surface: AttributeTextSurface = 'card',
   ): Promise<AttributeFlowAnswer<JobDetail>> {
-    let answer = await this.readJob(displayId);
+    let answer = await this.readJob(displayId, surface);
     for (let attempt = 1; attempt < attempts; attempt++) {
       if (answer.ok && isTerminalJobStatus(answer.value.status)) return answer;
       if (isCancelled?.())
@@ -261,7 +308,7 @@ export class UserAttributeEditFlow {
       await new Promise((resolve) => setTimeout(resolve, delayMs));
       if (isCancelled?.())
         return { ok: false, message: ATTRIBUTE_UNSETTLED_TEXT };
-      answer = await this.readJob(displayId);
+      answer = await this.readJob(displayId, surface);
     }
     // A terminal final answer settles; an open or unreadable one leaves the receipt in place.
     if (answer.ok && isTerminalJobStatus(answer.value.status)) return answer;
@@ -274,6 +321,7 @@ export class UserAttributeEditFlow {
     path: string,
     request: unknown,
     parse: (body: unknown) => { success: true; data: T } | { success: false },
+    surface: AttributeTextSurface,
   ): Promise<AttributeFlowAnswer<T>> {
     try {
       const response = await this.auth.request(path, request);
@@ -281,12 +329,12 @@ export class UserAttributeEditFlow {
       if (!response.ok)
         return {
           ok: false,
-          message: attributeAnswerMessage(response.status, body),
+          message: attributeAnswerMessage(response.status, body, surface),
         };
       const parsed = parse(body);
       return parsed.success
         ? { ok: true, value: parsed.data }
-        : { ok: false, message: ATTRIBUTE_PREVIEW_UNAVAILABLE_TEXT };
+        : { ok: false, message: previewUnavailableText(surface) };
     } catch {
       return { ok: false, message: ATTRIBUTE_OFFLINE_TEXT };
     }
