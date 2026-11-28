@@ -551,12 +551,17 @@ describe('the Set attributes dialog', () => {
     (button('Set attributes on 18 users') as HTMLButtonElement).click();
     await settle();
 
-    expect(edit.confirm).toHaveBeenCalledWith(previewId, 'a'.repeat(64));
+    expect(edit.confirm).toHaveBeenCalledWith(
+      previewId,
+      'a'.repeat(64),
+      'grid',
+    );
     expect(edit.waitForJob).toHaveBeenCalledWith(
       'UAT-014',
       120,
       1000,
       expect.any(Function),
+      'grid',
     );
     expect(text()).toContain('UAT-014');
     expect(text()).toContain('Completed with errors');
@@ -579,6 +584,31 @@ describe('the Set attributes dialog', () => {
       'failed',
       null,
     );
+  });
+
+  it('names an unreadable job answer and keeps its job link (W5)', async () => {
+    edit.waitForJob.mockResolvedValue({
+      ok: false,
+      message:
+        'Campus Commander could not read the job. Open the job to see the result.',
+    });
+    build();
+    await openProgramsReview();
+    (button('Set attributes on 18 users') as HTMLButtonElement).click();
+    await settle();
+
+    expect(text()).toContain(
+      'Campus Commander could not read the job. Open the job to see the result.',
+    );
+    expect(edit.waitForJob).toHaveBeenCalledWith(
+      'UAT-014',
+      120,
+      1000,
+      expect.any(Function),
+      'grid',
+    );
+    expect(element.querySelector('a[href="/jobs/UAT-014"]')).not.toBeNull();
+    expect(text()).not.toContain('The values did not save.');
   });
 
   it('names a failed category read and asks the page to retry (UI-08)', () => {
@@ -857,7 +887,12 @@ describe('the Set attributes dialog', () => {
     edit.confirm.mockResolvedValueOnce(receipt);
     confirm.click();
     await settle();
-    expect(edit.confirm).toHaveBeenNthCalledWith(2, previewId, 'a'.repeat(64));
+    expect(edit.confirm).toHaveBeenNthCalledWith(
+      2,
+      previewId,
+      'a'.repeat(64),
+      'grid',
+    );
     expect(bulk.prepare).toHaveBeenCalledTimes(1);
     expect(edit.waitForJob).toHaveBeenCalled();
   });
@@ -886,6 +921,7 @@ describe('the Set attributes dialog', () => {
     expect(edit.confirm).toHaveBeenCalledWith(
       stored.previewId,
       stored.manifestDigest,
+      'grid',
     );
     expect(bulk.prepare).not.toHaveBeenCalled();
     expect(edit.waitForJob).toHaveBeenCalled();
@@ -1093,7 +1129,12 @@ describe('the Set attributes dialog', () => {
     });
     expect(text()).toContain('The category changed.');
     expect((button('Back') as HTMLButtonElement).disabled).toBe(true);
-    expect(edit.confirm).toHaveBeenNthCalledWith(2, previewId, 'a'.repeat(64));
+    expect(edit.confirm).toHaveBeenNthCalledWith(
+      2,
+      previewId,
+      'a'.repeat(64),
+      'grid',
+    );
     expect(bulk.prepare).toHaveBeenCalledTimes(1);
   });
 

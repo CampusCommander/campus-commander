@@ -8,6 +8,7 @@ import type {
 import { AuthStore } from '../auth.store';
 import {
   UserAttributeGridDraft,
+  attributeDraftChangeLimitText,
   attributeKeyParts,
   draftKey,
   rowCellText,
@@ -106,6 +107,12 @@ function configure(id: string | null = principal) {
 beforeEach(() => sessionStorage.clear());
 
 describe('the user attribute grid draft', () => {
+  it('writes the 2,500-change limit with a comma (W7)', () => {
+    expect(attributeDraftChangeLimitText()).toBe(
+      'The draft holds at most 2,500 changes. Revert a change before you stage another.',
+    );
+  });
+
   it('keys an entry by the user and the C1 attribute ID', () => {
     const draft = configure();
     const column: UserAttributeColumn = attributeColumn();

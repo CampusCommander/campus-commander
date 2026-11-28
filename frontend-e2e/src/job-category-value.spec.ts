@@ -389,7 +389,7 @@ test('shows a category job with its title, its category, and the state 07 table'
   await expect(removal).toContainText('Remove attribute');
   await expect(removal).toContainText('Asset tag (Text)');
   await expect(removal).toContainText('Deletes its values on 3 users');
-  await expect(page.getByText('Rows 1–2 of 2 changes')).toBeVisible();
+  await expect(page.locator('.footer-count')).toHaveText('1–2 of 2 changes');
 
   await page.evaluate(() => document.fonts.ready);
   await page.screenshot({

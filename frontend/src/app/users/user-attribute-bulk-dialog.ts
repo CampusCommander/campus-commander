@@ -739,6 +739,7 @@ export class UserAttributeBulkDialog implements OnInit, OnDestroy {
       120,
       1000,
       () => this.done,
+      'grid',
     );
     if (this.done) return;
     if (!settled.ok) {
@@ -1015,6 +1016,7 @@ export class UserAttributeBulkDialog implements OnInit, OnDestroy {
     const answer = await this.editFlow.confirm(
       preview.previewId,
       preview.manifestDigest,
+      'grid',
     );
     if (!answer.ok && (answer.uncertain || unresolved)) {
       // The answer may have created the job. Keep the preview, its digest, and the
@@ -1074,6 +1076,7 @@ export class UserAttributeBulkDialog implements OnInit, OnDestroy {
       120,
       1000,
       () => this.done,
+      'grid',
     );
     if (this.done) return;
     if (!settled.ok) {

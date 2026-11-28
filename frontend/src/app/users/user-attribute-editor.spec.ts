@@ -443,6 +443,28 @@ describe('the Custom attributes card form', () => {
     expect(button('Save changes')?.disabled).toBe(true);
   });
 
+  it('keeps the card wording that the grid save names differently (item 8)', async () => {
+    const refused = flow({
+      prepare: vi.fn().mockResolvedValue({
+        ok: false,
+        message: 'No change needed. The card already holds these values.',
+      }),
+    });
+    const { element, type, button, mocked } = await setup({ flow: refused });
+    type('attr:Student.grade_level', '11');
+    button('Save changes')?.click();
+    await vi.waitFor(() =>
+      expect(element.textContent).toContain(
+        'No change needed. The card already holds these values.',
+      ),
+    );
+    expect(element.textContent).not.toContain(
+      'No change needed. Google already holds these values.',
+    );
+    // The card reads the default surface, so its answer keeps the card sentence.
+    expect(mocked.prepare.mock.calls[0]).toHaveLength(1);
+  });
+
   it('confirms one change in one step', async () => {
     const { type, button, finished, mocked } = await setup();
     type('attr:Student.grade_level', '11');
