@@ -44,13 +44,9 @@ The installer installs the newest signed review build in candidate mode.
 Candidate mode requires a project name that starts with `cc-`.
 Treat the data in a review build as disposable. Install each new review build on a fresh server.
 
-**Known issues in release `phase-3-lab-87410bf7d21b`:**
-
-1. The release has no procedure to replace the HTTPS certificate of an installation.
-   Use a certificate that stays valid for the whole review period.
-2. The installer checks the HTTPS port as the account that runs it.
-   A normal account cannot open a port below 1024, so the check fails for port 443.
-   Run the installer as root for an address on port 443. [Step 5](#step-5-run-the-installer) gives the commands.
+**Known issue in release `phase-3-lab-fe553abc220a`:**
+The release has no procedure to replace the HTTPS certificate of an installation.
+Use a certificate that stays valid for the whole review period.
 
 **Some actions change Google Workspace.**
 Device commands, custom attribute categories, and custom attribute values write to your organization.
@@ -338,7 +334,7 @@ Keep the service account key file on your workstation. You upload it through the
 
 ## Step 5. Run the installer
 
-Run the installer as root. Root can open port 443 for the port check, and it installs packages without a password prompt.
+Run the installer as root. Root installs packages without a password prompt.
 
 1. Open a root shell and download the installer:
 
@@ -435,8 +431,7 @@ To end the installation and remove Google access, follow [Check, restart, and re
 
 ### The `https-port` check fails
 
-- Run the installer as root for port 443. [Step 5](#step-5-run-the-installer) gives the commands.
-- Another program uses the port. Find it with `sudo ss -ltnp 'sport = :443'`, and stop it.
+Another program uses the port. Find it with `sudo ss -ltnp 'sport = :443'`, and stop it.
 
 ### The `district-dns` check fails
 
