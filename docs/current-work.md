@@ -112,6 +112,18 @@ He named no change. Each item stays as the package recommended:
 The sign-off accepts the drafted wording in the package's `owner-review-wording.md` as built: 138 strings and 31 defaults. The changes of items 7 to 9 apply on top.
 Two examples follow. "Select one or more users to set attributes." shows under the toolbar. "The request exceeds the size limit." shows on a refused preview.
 
+On 2026-11-28 the owner approved the drafted strings W1 to W7 of the wording card for items 7 to 9.
+The ask: "(new S3 wording) Approve W1 to W7, or edit any row. Reply `5 approve` or give the row and your text." Owner, in the main chat: "5 approve".
+PR #276 merged the wording card as `6bba604`. These are the approved strings:
+
+- W1: "No change needed. Google already holds these values."
+- W2: "Campus Commander could not read the users from Google. Your changes are still here."
+- W3: "Campus Commander could not read the preview. Select Retry."
+- W4: "Cannot reach Campus Commander. Your changes are still here."
+- W5: "Campus Commander could not read the job. Open the job to see the result."
+- W6: the footer of the category job page reads `1–1 of 1 change`, without `Rows`.
+- W7: the draft limit sentence writes `2,500`.
+
 Rehearsal K28 (`t_d3a38306`) ran completion step 3 at `193e5a9` on admin-sdk-mock 0.4.0. All 16 steps passed.
 
 This is the surface that stays unverified:

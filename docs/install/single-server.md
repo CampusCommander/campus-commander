@@ -44,7 +44,7 @@ The installer installs the newest signed review build in candidate mode.
 Candidate mode requires a project name that starts with `cc-`.
 Treat the data in a review build as disposable. Install each new review build on a fresh server.
 
-**Known issue in release `phase-3-lab-fe553abc220a`:**
+**Known issue in release `phase-3-lab-6bba604e740d`:**
 The release has no procedure to replace the HTTPS certificate of an installation.
 Use a certificate that stays valid for the whole review period.
 

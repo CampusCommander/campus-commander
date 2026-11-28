@@ -30,6 +30,7 @@ On 2026-11-18 the owner signed off slice S1, Browse users. The sign-off package 
 On 2026-11-24 the owner signed off slice S2, Custom attributes. The sign-off package README asked: "Reply `sign off` to accept slice S2 as built." Owner, in the main chat: "S2 Sign off". In the same message he started slice S3: "S3 go".
 
 On 2026-11-28 the owner signed off slice S3, Attribute values. The sign-off package README asked: "Reply `sign off` to accept slice S3 as built, or name the item numbers to change." Owner, in the main chat: "1) sign off".
+On the same day he approved the drafted strings W1 to W7 of S3 items 7 to 9: "5 approve". PR #276 merged them.
 
 Source: owner direction of 2026-11-01 and 2026-11-16, quoted above.
 
