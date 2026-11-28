@@ -130,6 +130,36 @@ function flowService(): UserAttributeEditFlow {
   return TestBed.inject(UserAttributeEditFlow);
 }
 
+describe('the confirmation of a surface', () => {
+  function confirmFlow(body: unknown): UserAttributeEditFlow {
+    TestBed.configureTestingModule({
+      providers: [
+        {
+          provide: AuthStore,
+          useValue: { request: vi.fn().mockResolvedValue(Response.json(body)) },
+        },
+      ],
+    });
+    return TestBed.inject(UserAttributeEditFlow);
+  }
+
+  it('names an unreadable confirmation answer on the grid and keeps the card sentence (W3)', async () => {
+    const flow = confirmFlow({});
+    expect(
+      await flow.confirm('example-preview', 'a'.repeat(64), 'grid'),
+    ).toEqual({
+      ok: false,
+      message: 'Campus Commander could not read the preview. Select Retry.',
+      uncertain: true,
+    });
+    expect(await flow.confirm('example-preview', 'a'.repeat(64))).toEqual({
+      ok: false,
+      message: 'Campus Commander could not read the preview. Retry the save.',
+      uncertain: true,
+    });
+  });
+});
+
 describe('the value job observation', () => {
   it('keeps reading after a transient failure (R1-E)', async () => {
     const flow = flowService();

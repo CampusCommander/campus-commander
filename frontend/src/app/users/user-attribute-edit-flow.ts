@@ -250,7 +250,7 @@ export class UserAttributeEditFlow {
         ? { ok: true, value: parsed.data }
         : {
             ok: false,
-            message: ATTRIBUTE_PREVIEW_UNAVAILABLE_TEXT,
+            message: previewUnavailableText(surface),
             uncertain: true,
           };
     } catch {
