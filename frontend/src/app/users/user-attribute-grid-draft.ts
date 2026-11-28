@@ -894,7 +894,7 @@ export class UserAttributeGridDraft {
 
 /** The draft limit message of one save above 2,500 edits. */
 export function attributeDraftChangeLimitText(): string {
-  return `The draft holds at most ${USER_ATTRIBUTE_EDITS_LIMIT} changes. Revert a change before you stage another.`;
+  return `The draft holds at most ${USER_ATTRIBUTE_EDITS_LIMIT.toLocaleString('en-US')} changes. Revert a change before you stage another.`;
 }
 
 /** One restored entry, with its state read again from its value rules. */
