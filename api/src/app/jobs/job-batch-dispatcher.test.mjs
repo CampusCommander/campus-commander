@@ -347,9 +347,37 @@ test('the closing write keeps resolved items and settles every other item', asyn
   const database = databaseOf([
     ['SELECT cc.close_job_batch', () => [{ result: { outcome: 'closed' } }]],
   ]);
+  // A second issued item polls later, so the earliest schedule wins.
+  const laterPollAfter = new Date(Date.now() + 60_000).toISOString();
+  const wideInput = {
+    ...inputFile(),
+    items: [
+      ...inputFile().items,
+      {
+        operationNumber: 5,
+        entityId: 'device-5',
+        serialNumber: 'SERIAL-5',
+        orgUnitPath: '/Schools/A',
+        fields: [],
+      },
+    ],
+  };
+  const wideResult = resultFile({
+    sending: ['3'],
+    items: [
+      ...resultFile().items,
+      resultItem(5, 'issued', {
+        commandId: '124',
+        commandState: 'pending-delivery',
+        commandExpiresAt: pollDeadlineAt,
+        pollAfter: laterPollAfter,
+        pollDeadlineAt,
+      }),
+    ],
+  });
   const storage = storageOf({
-    [INPUT]: inputFile(),
-    [RESULT]: resultFile({ sending: ['3'] }),
+    [INPUT]: wideInput,
+    [RESULT]: wideResult,
   });
   const client = { query: database.connection.query };
   const transaction = transactionOf(client);
@@ -359,7 +387,7 @@ test('the closing write keeps resolved items and settles every other item', asyn
     orchestration: orchestrationOf(),
     transaction,
   });
-  assert.equal(await dispatcher.close(closingOf()), true);
+  assert.equal(await dispatcher.close(closingOf({ itemCount: 5 })), true);
   assert.deepEqual(storage.reads, [INPUT, RESULT]);
   assert.deepEqual(transaction.calls, ['begin', 'commit']);
   assert.equal(storage.discarded.length, 0);
@@ -374,9 +402,11 @@ test('the closing write keeps resolved items and settles every other item', asyn
   // A terminal outcome stays.
   assert.equal(staged.items[0].outcome, 'succeeded');
   assert.equal(staged.items[0].googleStatus, 200);
-  // An issued item stays with its poll schedule.
+  // An issued item stays with its poll schedule, and the later poll waits.
   assert.equal(staged.items[1].outcome, 'issued');
   assert.equal(staged.items[1].pollAfter, pollAfter);
+  assert.equal(staged.items[4].outcome, 'issued');
+  assert.equal(staged.items[4].pollAfter, laterPollAfter);
   // An item in sending becomes unknown with reason interrupted.
   assert.equal(staged.items[2].outcome, 'unknown');
   assert.equal(staged.items[2].reason, 'interrupted');
@@ -399,8 +429,9 @@ test('the closing write keeps resolved items and settles every other item', asyn
       skipped: 1,
       cancelled: 0,
       expired: 0,
-      issued: 1,
+      issued: 2,
     }),
+    // The earliest poll schedule of the two issued items.
     pollAfter,
   ]);
   assert.equal(storage.staged[0].descriptor.sizeBytes > 0, true);
