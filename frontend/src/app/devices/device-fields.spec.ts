@@ -395,7 +395,10 @@ it('labels every Fleet Status link after the landing expansion', () => {
     ],
     [
       { section: 'orgUnits', path: '/Students/High School' },
-      ['Status · Active, Disabled', 'Organization unit · /Students/High School'],
+      [
+        'Status · Active, Disabled',
+        'Organization unit · /Students/High School',
+      ],
     ],
     [
       { section: 'contact', key: 'days0to7' },
@@ -425,7 +428,10 @@ it('labels every Fleet Status link after the landing expansion', () => {
     ],
     [
       { section: 'contact', key: 'noRecentContact' },
-      ['Status · Active, Disabled', 'Device contact before or empty: Nov 2, 2026'],
+      [
+        'Status · Active, Disabled',
+        'Device contact before or empty: Nov 2, 2026',
+      ],
     ],
     [
       { section: 'battery', key: 'normal' },
