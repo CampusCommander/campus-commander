@@ -156,7 +156,7 @@ flowchart LR
 
 ## Next steps
 
-1. A design addendum defines the planner, the file layout, the batch runner, consolidation, the Kestra flow template, and the settings.
+1. The [design addendum](../superpowers/specs/2026-11-29-job-fan-out-fan-in-design.md) defines the planner, the files, the dispatcher, the batch runner, and the fan-in. It also defines the Kestra flow and the settings. The owner reviews it.
 2. The first slice moves device updates to the pipeline. Commands, status changes, refresh, user jobs, export, and import follow it.
 3. Development databases are disposable. The rebuild needs no migration of existing jobs (AGENTS.md, 2026-09-17).
 
