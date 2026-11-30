@@ -91,6 +91,10 @@ let checks;
 let allowed;
 /** The database answers of the current test. */
 let respond;
+/** The connection that the sync double answers. Null means no connection. */
+let syncAnswer;
+/** The number of database calls, so a refused read shows that it called no service method. */
+let serviceCalls;
 let storeJsonCalls;
 
 before(async () => {
@@ -125,6 +129,8 @@ before(async () => {
 
   checks = [];
   allowed = new Set();
+  syncAnswer = connected;
+  serviceCalls = 0;
   storeJsonCalls = 0;
   respond = async () => ({ rows: [] });
   const database = {
@@ -175,7 +181,7 @@ before(async () => {
   Module({
     controllers: [DeviceCommandsController, DeviceStatusChangesController],
     providers: [
-      { provide: DevicesService, useValue: { sync: async () => connected } },
+      { provide: DevicesService, useValue: { sync: async () => syncAnswer } },
       { provide: DeviceActionsService, useValue: actions },
       { provide: AuthService, useValue: auth },
       { provide: JobService, useValue: { admit: async () => undefined } },
@@ -539,4 +545,45 @@ test('a Reboot confirm refuses a typed phrase', async () => {
     'devices:bulk-actions',
     'devices:commands',
   ]);
+});
+
+/**
+ * The four preview reads of the two families refuse a request without a connection. The database
+ * double counts every call, so the test shows that a refused read calls no service method.
+ */
+test('each preview read refuses a request without a connection', async (t) => {
+  const reads = [
+    ['command preview', `/api/devices/commands/previews/${previewId}`],
+    ['command targets', `/api/devices/commands/previews/${previewId}/targets`],
+    ['status preview', `/api/devices/status-changes/previews/${previewId}`],
+    [
+      'status targets',
+      `/api/devices/status-changes/previews/${previewId}/targets`,
+    ],
+  ];
+  for (const [name, path] of reads) {
+    await t.test(name, async () => {
+      checks = [];
+      allowed = new Set([
+        'devices:read',
+        'devices:bulk-actions',
+        'devices:commands',
+        'devices:status',
+      ]);
+      syncAnswer = null;
+      serviceCalls = 0;
+      respond = async () => {
+        serviceCalls += 1;
+        return { rows: [] };
+      };
+      const answer = await get(path);
+      assert.deepEqual(answer, {
+        status: 409,
+        body: { reason: 'connection-required' },
+      });
+      assert.equal(serviceCalls, 0, 'A refused read calls no service method.');
+      assert.deepEqual(checks, [], 'A refused read runs no person check.');
+    });
+  }
+  syncAnswer = connected;
 });
