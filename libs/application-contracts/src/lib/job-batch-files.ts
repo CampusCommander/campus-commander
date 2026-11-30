@@ -1,0 +1,213 @@
+import * as z from 'zod';
+import {
+  DEVICE_UPDATE_FIELD_ORDER,
+  deviceUpdateChangeSchema,
+  deviceUpdateFieldSchema,
+} from './devices';
+
+/**
+ * The three file shapes of the fan-out addendum section 2.5. Every file is one JSON document in
+ * the artifact store: the job manifest, the batch input file, and one batch result version. The
+ * files carry the item payloads and the per-item results, and PostgreSQL holds the job summary and
+ * the audit index (rules J7 and J16).
+ */
+
+const timestamp = z.iso.datetime({ offset: true });
+const schemaVersion = z.literal(1);
+const jobId = z.uuid();
+const artifactId = z.string().min(1).max(256);
+const entityId = z.string().min(1).max(128);
+const serialNumber = z.string().max(256);
+const orgUnitPath = z.string().min(1).max(4096).startsWith('/');
+const value = z.string().max(4096);
+
+/** The seven preview actions (addendum section 1). The manifest names its action. */
+export const jobBatchActionSchema = z.enum([
+  'annotated-location',
+  'reboot',
+  'wipe-users',
+  'powerwash',
+  'disable',
+  'reenable',
+  'deprovision',
+]);
+export type JobBatchAction = z.infer<typeof jobBatchActionSchema>;
+
+/**
+ * The outcome set of an operation (addendum section 2.5, `017-jobs.sql:268`). `pending` is an item
+ * that no round sent yet.
+ */
+export const jobBatchOutcomeSchema = z.enum([
+  'pending',
+  'issued',
+  'succeeded',
+  'failed',
+  'unknown',
+  'skipped',
+  'expired',
+  'cancelled',
+]);
+export type JobBatchOutcome = z.infer<typeof jobBatchOutcomeSchema>;
+
+/** The Google command states of an issued command item (addendum section 2.5). */
+export const jobBatchCommandStateSchema = z.enum([
+  'pending-delivery',
+  'sent',
+  'acknowledged',
+]);
+export type JobBatchCommandState = z.infer<typeof jobBatchCommandStateSchema>;
+
+/** Refuse a field list that does not follow the contract order or repeats a field. */
+function refuseFieldOrder(
+  fields: readonly { field: (typeof DEVICE_UPDATE_FIELD_ORDER)[number] }[],
+  context: z.RefinementCtx,
+): void {
+  let position = -1;
+  for (const [index, entry] of fields.entries()) {
+    const next = DEVICE_UPDATE_FIELD_ORDER.indexOf(entry.field);
+    if (next <= position)
+      context.addIssue({
+        code: 'custom',
+        message: 'The field list follows the contract order.',
+        path: [index, 'field'],
+      });
+    position = Math.max(position, next);
+  }
+}
+
+/** One changed field of one update item (addendum section 2.5). */
+export const jobBatchFieldSchema = z.strictObject({
+  field: deviceUpdateFieldSchema,
+  baselineValue: value.nullable(),
+  requestedValue: value.nullable(),
+});
+export type JobBatchField = z.infer<typeof jobBatchFieldSchema>;
+
+/**
+ * One item of a batch input file: the operation number, the entity, its OrgUnit path, and the
+ * changed fields. An update item holds one entry per eligible field row in contract order. A
+ * command or a status item holds an empty `fields` list. A status item also holds the baseline and
+ * the request of today's operation columns at the item level, as the addendum names.
+ */
+export const jobBatchInputItemSchema = z
+  .strictObject({
+    operationNumber: z.number().int().min(1),
+    entityId,
+    serialNumber,
+    orgUnitPath,
+    fields: z.array(jobBatchFieldSchema).max(DEVICE_UPDATE_FIELD_ORDER.length),
+    /**
+     * The status baseline and request of one operation. Today's columns write the observed status
+     * for a command too, so a command item carries them and leaves the request null.
+     */
+    baselineValue: value.nullable().optional(),
+    requestedValue: value.nullable().optional(),
+  })
+  .superRefine((item, context) => {
+    refuseFieldOrder(item.fields, context);
+    if (item.fields.length > 0 && 'baselineValue' in item)
+      context.addIssue({
+        code: 'custom',
+        message: 'An update item carries no item-level value.',
+        path: ['baselineValue'],
+      });
+    if (item.fields.length > 0 && 'requestedValue' in item)
+      context.addIssue({
+        code: 'custom',
+        message: 'An update item carries no item-level value.',
+        path: ['requestedValue'],
+      });
+  });
+export type JobBatchInputItem = z.infer<typeof jobBatchInputItemSchema>;
+
+/** The batch input file (addendum section 2.5). One immutable file per job batch. */
+export const jobBatchInputFileSchema = z.strictObject({
+  schemaVersion,
+  jobId,
+  batch: z.number().int().min(0),
+  items: z.array(jobBatchInputItemSchema).min(1).max(1000),
+});
+export type JobBatchInputFile = z.infer<typeof jobBatchInputFileSchema>;
+
+/**
+ * The job manifest (addendum section 2.5): the action, its version, the changes in contract order,
+ * the requester, the confirmer, the preview digest, the job batch size, and the input artifacts in
+ * batch order.
+ */
+export const jobBatchManifestSchema = z
+  .strictObject({
+    schemaVersion,
+    jobId,
+    action: jobBatchActionSchema,
+    actionVersion: z.number().int().min(1),
+    changes: z
+      .array(deviceUpdateChangeSchema)
+      .max(DEVICE_UPDATE_FIELD_ORDER.length),
+    requester: z.uuid(),
+    confirmer: z.uuid(),
+    digest: z.string().regex(/^[a-f0-9]{64}$/),
+    batchSize: z.number().int().min(1).max(1000),
+    inputArtifactIds: z.array(artifactId).min(1).max(100_000),
+  })
+  .superRefine((manifest, context) => {
+    refuseFieldOrder(manifest.changes, context);
+  });
+export type JobBatchManifest = z.infer<typeof jobBatchManifestSchema>;
+
+/** The observed value of one field in a batch result version (addendum section 2.5). */
+export const jobBatchResultFieldSchema = z.strictObject({
+  field: deviceUpdateFieldSchema,
+  observedValue: value.nullable(),
+});
+export type JobBatchResultField = z.infer<typeof jobBatchResultFieldSchema>;
+
+/**
+ * One settled item of a batch result version. The outcome, the reason, the Google answer, the retry
+ * counts, the observation time, and the evidence belong to the operation. A command item adds its
+ * command state and poll schedule.
+ */
+export const jobBatchResultItemSchema = z
+  .strictObject({
+    operationNumber: z.number().int().min(1),
+    outcome: jobBatchOutcomeSchema,
+    reason: z.string().max(1024).nullish(),
+    googleStatus: z.number().int().min(100).max(599).nullish(),
+    googleReason: z.string().max(1024).nullish(),
+    quotaRetries: z.number().int().min(0),
+    transientRetries: z.number().int().min(0),
+    observedAt: timestamp.nullish(),
+    verifiedBy: z.enum(['write-response', 'read-back']).nullish(),
+    fields: z
+      .array(jobBatchResultFieldSchema)
+      .max(DEVICE_UPDATE_FIELD_ORDER.length),
+    commandId: z
+      .string()
+      .regex(/^[0-9]{1,20}$/)
+      .nullish(),
+    commandState: jobBatchCommandStateSchema.nullish(),
+    commandExpiresAt: timestamp.nullish(),
+    commandExecutedAt: timestamp.nullish(),
+    pollAfter: timestamp.nullish(),
+    pollDeadlineAt: timestamp.nullish(),
+  })
+  .superRefine((item, context) => {
+    refuseFieldOrder(item.fields, context);
+  });
+export type JobBatchResultItem = z.infer<typeof jobBatchResultItemSchema>;
+
+/**
+ * One batch result version (addendum sections 6.3 and 6.6). Every version is a new artifact. A
+ * version before the final one lists the request IDs of its next round in `sending`, so a lost
+ * worker leaves at most one round in doubt.
+ */
+export const jobBatchResultFileSchema = z.strictObject({
+  schemaVersion,
+  jobId,
+  batch: z.number().int().min(0),
+  attemptId: z.uuid(),
+  version: z.number().int().min(1),
+  /** The request IDs that left the worker in the round before this version. */
+  sending: z.array(z.string().min(1).max(256)).max(1000),
+  items: z.array(jobBatchResultItemSchema).max(1000),
+});
+export type JobBatchResultFile = z.infer<typeof jobBatchResultFileSchema>;
