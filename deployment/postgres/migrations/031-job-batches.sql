@@ -414,11 +414,7 @@ BEGIN
   IF (p_final OR batch.status='awaiting-devices') AND issue_count>0 AND p_next_poll_at IS NULL THEN
     RAISE EXCEPTION 'The command poll schedule is required.' USING ERRCODE='22023';
   END IF;
-  -- A terminal job, or a batch that no runner owns, changes nothing.
-  IF job.finished_at IS NOT NULL OR job.status IN ('completed','completed-with-errors','failed',
-      'needs-review','cancelled') THEN
-    RETURN jsonb_build_object('outcome','rejected','reason','superseded');
-  END IF;
+  -- A batch that no runner owns changes nothing.
   poll:=batch.status='awaiting-devices';
   IF NOT poll AND batch.status NOT IN ('starting','running') THEN
     RETURN jsonb_build_object('outcome','rejected','reason','superseded');

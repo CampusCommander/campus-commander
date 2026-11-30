@@ -865,7 +865,7 @@ export async function qualifyJobBatches({
         assert.equal(second.outcome, 'published');
         assert.equal(second.batchStatus, 'settled');
         assert.equal((await jobRow(jobId)).succeeded, 2);
-        // A version whose counters exceed the batch rejects before any lock or write.
+        // A version whose counters exceed the batch, or whose object misses a key, rejects with 22023.
         const extra = await started({
           kind: 'device-update',
           batches: 1,
@@ -893,6 +893,22 @@ export async function qualifyJobBatches({
           ),
           (error) => error.code === '22023',
         );
+        // A running batch of a cancelled job publishes its final version (section 6.3).
+        await admin(
+          'UPDATE cc.jobs SET cancel_requested_at=clock_timestamp(),cancel_requested_by=$2 WHERE job_id=$1',
+          [extra.jobId, actor],
+        );
+        const cancelled = await publish(
+          extra.jobId,
+          extra.batch,
+          extra.attempt,
+          1,
+          counts({ succeeded: 2 }),
+          true,
+        );
+        assert.equal(cancelled.outcome, 'published');
+        assert.equal(cancelled.cancelRequested, true);
+        assert.equal(cancelled.batchStatus, 'settled');
       },
     );
 
@@ -906,6 +922,12 @@ export async function qualifyJobBatches({
             WHERE n.nspname='cc' AND p.proname='apply_job_batch_version'`,
         );
         assert.ok(definition.body.includes('p_customer'));
+        const publishBody = await adminRow(
+          `SELECT pg_get_functiondef(p.oid) AS body FROM pg_proc p
+            JOIN pg_namespace n ON n.oid=p.pronamespace
+            WHERE n.nspname='cc' AND p.proname='publish_job_batch_version'`,
+        );
+        assert.ok(publishBody.body.includes('cc.apply_job_batch_version('));
         const { jobId, batch, attempt } = await started({
           kind: 'device-update',
           batches: 1,
