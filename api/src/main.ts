@@ -6,6 +6,7 @@ import { pathToFileURL } from 'node:url';
 import 'pg';
 import 'zod';
 import { AppModule } from './app/app.module';
+import { startupFailure } from './app/error-log';
 import { previewBodyError, previewBodyParser } from './app/request-body';
 import { ApplicationExceptionFilter, securityHeaders } from './app/security';
 import type {
@@ -57,7 +58,7 @@ async function createRuntime(): Promise<StartupRuntime | undefined> {
   return runtimeModule.createStartupRuntime(configPath);
 }
 
-void bootstrap().catch(() => {
-  Logger.error('API startup failed');
+void bootstrap().catch((error: unknown) => {
+  Logger.error(startupFailure(error));
   process.exitCode = 1;
 });
