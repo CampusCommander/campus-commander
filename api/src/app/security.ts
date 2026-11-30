@@ -33,7 +33,7 @@ export function securityHeaders(
 export class ApplicationExceptionFilter implements ExceptionFilter {
   constructor(
     private readonly logger: Pick<Logger, 'error' | 'warn'> = new Logger(
-      ApplicationExceptionFilter.name,
+      'ApplicationExceptionFilter',
     ),
   ) {}
 
