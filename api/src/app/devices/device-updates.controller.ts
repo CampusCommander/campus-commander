@@ -151,7 +151,9 @@ export class DeviceUpdatesController {
     @Param('previewId') previewId: string,
   ) {
     const id = previewIdSchema.parse(previewId);
-    await this.current(request);
+    const current = await this.current(request);
+    if (!current)
+      throw new ConflictException({ reason: 'connection-required' });
     return this.updates.previewById(request.session, id);
   }
 
@@ -163,7 +165,9 @@ export class DeviceUpdatesController {
   ) {
     const id = previewIdSchema.parse(previewId);
     const page = targetsQuerySchema.parse(query);
-    await this.current(request);
+    const current = await this.current(request);
+    if (!current)
+      throw new ConflictException({ reason: 'connection-required' });
     return this.updates.targets(
       request.session,
       id,

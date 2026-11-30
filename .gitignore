@@ -51,6 +51,8 @@ Thumbs.db
 .angular
 
 __screenshots__/
+test-results/
+frontend-e2e/test-results/
 
 vitest.config.*.timestamp*
 
