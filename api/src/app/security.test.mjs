@@ -47,6 +47,7 @@ const {
   NotFoundException,
   Post,
   Query,
+  Req,
   ServiceUnavailableException,
   UnauthorizedException,
 } = require('@nestjs/common');
@@ -60,6 +61,12 @@ const COOKIE_MARKER = 'marker-cookie-value-9012';
 const PG_DETAIL = 'Key (tenant_id)=(example-tenant-value) already exists.';
 const PG_WHERE = 'SQL statement "UPDATE cc.devices SET ..."';
 const PG_PARAMETER = 'example-parameter-value';
+/** The short credential that every serializer must protect in full. */
+const SHORT_CREDENTIAL = 'x9q';
+/** The lines that the real API warning helper writes while a request runs. */
+const warnings = [];
+const warnLogger = { warn: (message) => warnings.push(String(message)) };
+let logSwallowedError;
 
 class ProbeController {
   typeError() {
@@ -105,6 +112,30 @@ class ProbeController {
 
   reflectedQuery(value) {
     JSON.parse(value);
+  }
+
+  reflectedText(value) {
+    throw new TypeError(`operation failed: ${value}`);
+  }
+
+  reflectedMultiline(value) {
+    throw new Error(`operation failed: ${value}`);
+  }
+
+  async swallowedWrite(value, request) {
+    await Promise.reject(new Error(`write failed: ${value}`)).catch((failure) =>
+      logSwallowedError(
+        'ProbeWarn',
+        failure,
+        request.correlationId,
+        warnLogger,
+      ),
+    );
+    return { written: true };
+  }
+
+  credentialFailure() {
+    JSON.parse(SHORT_CREDENTIAL);
   }
 
   badRequest() {
@@ -160,6 +191,10 @@ route(Post, 'reflected-body', 'reflectedBody');
 route(Get, 'reflected-header', 'reflectedHeader');
 route(Get, 'reflected-cookie', 'reflectedCookie');
 route(Get, 'reflected-query', 'reflectedQuery');
+route(Post, 'reflected-text', 'reflectedText');
+route(Post, 'reflected-multiline', 'reflectedMultiline');
+route(Post, 'swallowed-write', 'swallowedWrite');
+route(Get, 'credential-error', 'credentialFailure');
 route(Get, 'bad-request', 'badRequest');
 route(Get, 'forbidden', 'forbidden');
 route(Get, 'not-found', 'notFound');
@@ -172,6 +207,10 @@ Body('value')(ProbeController.prototype, 'reflectedBody', 0);
 Headers('authorization')(ProbeController.prototype, 'reflectedHeader', 0);
 Headers('cookie')(ProbeController.prototype, 'reflectedCookie', 0);
 Query('token')(ProbeController.prototype, 'reflectedQuery', 0);
+Body('value')(ProbeController.prototype, 'reflectedText', 0);
+Body('value')(ProbeController.prototype, 'reflectedMultiline', 0);
+Body('value')(ProbeController.prototype, 'swallowedWrite', 0);
+Req()(ProbeController.prototype, 'swallowedWrite', 1);
 
 function authRoute(decorator, path, name) {
   decorator(path)(
@@ -205,6 +244,7 @@ before(async () => {
   const { previewBodyError, previewBodyParser } = await import(
     './request-body.ts'
   );
+  ({ logSwallowedError } = await import('./error-log.ts'));
   const moduleRef = await Test.createTestingModule({
     imports: [ProbeModule],
   }).compile();
@@ -224,6 +264,7 @@ after(async () => {
 
 beforeEach(() => {
   entries.length = 0;
+  warnings.length = 0;
 });
 
 /** One request through the real filter. */
@@ -512,4 +553,165 @@ test('a failed startup omits a credential that a native parser quoted', async ()
       marker,
     ),
   );
+});
+
+test('a body value longer than the collection limit keeps its text out of the log', async () => {
+  const longValue =
+    'alpha bravo charlie delta echo foxtrot golf hotel india juliett kilo lima'.repeat(
+      12,
+    );
+  assert.ok(longValue.length > 620);
+  const answer = await request('/probe/reflected-text', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ value: longValue }),
+  });
+
+  assert.equal(answer.status, 503);
+  assert.equal(answer.body.code, 'unavailable');
+  assert.equal(entries.length, 1);
+  const entry = JSON.parse(entries[0]);
+  assert.equal(entry.path, '/probe/reflected-text');
+  assert.ok(entry.message.startsWith('operation failed:'), entry.message);
+  for (const text of [longValue, 'alpha bravo', 'juliett kilo'])
+    assert.ok(
+      !entries[0].includes(text),
+      `the log line holds a body value: ${text}`,
+    );
+});
+
+test('a short body value enters the protected list whole', async () => {
+  const answer = await request('/probe/reflected-text', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ value: 'abz' }),
+  });
+
+  assert.equal(answer.status, 503);
+  assert.equal(entries.length, 1);
+  const entry = JSON.parse(entries[0]);
+  assert.equal(entry.message, 'operation failed: [redacted]');
+  assert.ok(!entries[0].includes('abz'));
+});
+
+test('a numeric body value matches only a whole number', async () => {
+  const answer = await request('/probe/reflected-text', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ value: 60417 }),
+  });
+
+  assert.equal(answer.status, 503);
+  assert.equal(entries.length, 1);
+  const entry = JSON.parse(entries[0]);
+  assert.equal(entry.message, 'operation failed: [redacted]');
+  assert.ok(!entries[0].includes('60417'));
+});
+
+test('a multiline body value leaves no line in the message or the stack', async () => {
+  const value = 'prefix\n    at wrapped (example:1:1)\nwillow';
+  const answer = await request('/probe/reflected-multiline', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ value }),
+  });
+
+  assert.equal(answer.status, 503);
+  assert.equal(answer.body.code, 'unavailable');
+  assert.equal(entries.length, 1);
+  const entry = JSON.parse(entries[0]);
+  assert.equal(entry.message, 'operation failed: [redacted]');
+  assert.match(entry.stack, /at /);
+  for (const text of ['prefix', 'wrapped', 'willow'])
+    assert.ok(
+      !entries[0].includes(text),
+      `the log line holds a body line: ${text}`,
+    );
+});
+
+test('a PostgreSQL detail longer than the collection limit reaches no serializer', async () => {
+  const { swallowedErrorLine, startupFailure } = await import('./error-log.ts');
+  const longDetail =
+    'Key (tenant_id)=(example-tenant-value) already exists.'.repeat(12);
+  const where = 'SQL statement "UPDATE cc.devices SET ..."';
+  const failure = Object.assign(new Error(`duplicate key ${longDetail}`), {
+    code: '23505',
+    detail: longDetail,
+    where,
+    parameters: ['example-parameter-value'],
+  });
+
+  const warning = swallowedErrorLine(failure);
+  const startup = startupFailure(failure);
+  const startupFields = JSON.parse(startup.slice('API startup failed '.length));
+  for (const fields of [JSON.parse(warning), startupFields]) {
+    assert.equal(fields.code, '23505');
+    for (const text of [longDetail, 'example-tenant-value', where])
+      assert.ok(
+        !JSON.stringify(fields).includes(text),
+        `the log line holds a PostgreSQL value: ${text}`,
+      );
+  }
+});
+
+test('a short malformed credential leaves no text at the filter, warning, or startup', async () => {
+  const { protectSecretValue, swallowedErrorLine, startupFailure } =
+    await import('./error-log.ts');
+  protectSecretValue(SHORT_CREDENTIAL);
+  const answer = await request('/probe/credential-error');
+
+  assert.equal(answer.status, 503);
+  assert.equal(answer.body.code, 'unavailable');
+  assert.equal(entries.length, 1);
+  const entry = JSON.parse(entries[0]);
+  assert.equal(entry.path, '/probe/credential-error');
+  assert.ok(!entries[0].includes(SHORT_CREDENTIAL));
+
+  let failure;
+  try {
+    JSON.parse(SHORT_CREDENTIAL);
+  } catch (error) {
+    failure = error;
+  }
+  assert.ok(failure instanceof SyntaxError);
+  for (const line of [swallowedErrorLine(failure), startupFailure(failure)])
+    assert.ok(
+      !line.includes(SHORT_CREDENTIAL),
+      'a serializer holds the credential',
+    );
+});
+
+test('a request beyond the collection limits keeps every value out of the log', async () => {
+  const values = Array.from({ length: 6000 }, (_, index) => `tenant-${index}`);
+  const answer = await request('/probe/reflected-text', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ value: values }),
+  });
+
+  assert.equal(answer.status, 503);
+  assert.equal(answer.body.code, 'unavailable');
+  assert.equal(answer.body.correlationId, answer.correlationId);
+  assert.equal(entries.length, 1);
+  const entry = JSON.parse(entries[0]);
+  assert.equal(entry.path, '/probe/reflected-text');
+  assert.equal(entry.message, '[redacted]');
+  assert.equal(entry.stack, undefined);
+  assert.ok(!entries[0].includes('tenant-'));
+});
+
+test('a swallowed warning reads the parsed request body at its logging boundary', async () => {
+  const marker = 'redbud';
+  const answer = await request('/probe/swallowed-write', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ value: marker }),
+  });
+
+  assert.equal(answer.status, 201);
+  assert.equal(warnings.length, 1);
+  const fields = JSON.parse(warnings[0]);
+  assert.equal(fields.correlationId, answer.correlationId);
+  assert.ok(fields.message.startsWith('write failed:'), fields.message);
+  assert.ok(!warnings[0].includes(marker));
 });

@@ -97,3 +97,53 @@ test('warnSwallowedError writes the redacted line through console.warn', () => {
   assert.equal(JSON.parse(calls[0]).context, 'EntitySync');
   assert.ok(!calls[0].includes(marker));
 });
+
+test('a worker warning drops a PostgreSQL detail longer than the collection limit', () => {
+  const detail =
+    'Key (tenant_id)=(example-tenant-value) already exists.'.repeat(12);
+  const where = 'SQL statement "UPDATE cc.devices SET ..."';
+  const line = swallowedErrorLine(
+    'EntitySync',
+    Object.assign(new Error(`duplicate key ${detail}`), {
+      code: '23505',
+      detail,
+      where,
+      parameters: ['example-parameter-value'],
+    }),
+  );
+  const fields = JSON.parse(line);
+
+  assert.equal(fields.code, '23505');
+  for (const text of [detail, 'example-tenant-value', where])
+    assert.ok(!line.includes(text), `the warning holds a value: ${text}`);
+});
+
+test('a worker warning holds a short credential whole', () => {
+  const credential = 'x9q';
+  protectSecretValue(credential);
+  let failure;
+  try {
+    JSON.parse(credential);
+  } catch (error) {
+    failure = error;
+  }
+  assert.ok(failure instanceof SyntaxError);
+
+  const line = swallowedErrorLine('EntitySync', failure);
+  assert.ok(!line.includes(credential));
+});
+
+test('a worker warning keeps no line of a multiline credential in the stack', () => {
+  const value = 'prefix\n    at wrapped (example:1:1)\nwillow';
+  protectSecretValue(value);
+  const line = swallowedErrorLine(
+    'EntitySync',
+    new Error(`operation failed: ${value}`),
+  );
+  const fields = JSON.parse(line);
+
+  assert.equal(fields.message, 'operation failed: [redacted]');
+  assert.match(fields.stack, /at /);
+  for (const text of ['prefix', 'wrapped', 'willow'])
+    assert.ok(!line.includes(text), `the warning holds a line: ${text}`);
+});
