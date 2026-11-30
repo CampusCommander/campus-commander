@@ -133,6 +133,26 @@ test('a worker warning holds a short credential whole', () => {
   assert.ok(!line.includes(credential));
 });
 
+test('a worker warning protects a decoded value of structured credential bytes', () => {
+  const password = 'plover';
+  protectSecretValue(
+    Buffer.from(
+      JSON.stringify({ username: 'example-user', password }),
+      'utf8',
+    ),
+  );
+
+  const line = swallowedErrorLine(
+    'EntitySync',
+    new TypeError(`credential rejected: ${password}`),
+  );
+
+  assert.ok(
+    !line.includes(password),
+    'the warning holds a decoded credential value',
+  );
+});
+
 test('a worker warning keeps no line of a multiline credential in the stack', () => {
   const value = 'prefix\n    at wrapped (example:1:1)\nwillow';
   protectSecretValue(value);

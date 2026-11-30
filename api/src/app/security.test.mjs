@@ -63,6 +63,12 @@ const PG_WHERE = 'SQL statement "UPDATE cc.devices SET ..."';
 const PG_PARAMETER = 'example-parameter-value';
 /** The short credential that every serializer must protect in full. */
 const SHORT_CREDENTIAL = 'x9q';
+/** The decoded password inside the structured credential, which no log entry may hold. */
+const STRUCTURED_PASSWORD = 'plover';
+const STRUCTURED_CREDENTIAL = JSON.stringify({
+  username: 'example-user',
+  password: STRUCTURED_PASSWORD,
+});
 /** The lines that the real API warning helper writes while a request runs. */
 const warnings = [];
 const warnLogger = { warn: (message) => warnings.push(String(message)) };
@@ -138,6 +144,10 @@ class ProbeController {
     JSON.parse(SHORT_CREDENTIAL);
   }
 
+  structuredCredential() {
+    throw new TypeError(`credential rejected: ${STRUCTURED_PASSWORD}`);
+  }
+
   badRequest() {
     throw new BadRequestException();
   }
@@ -195,6 +205,7 @@ route(Post, 'reflected-text', 'reflectedText');
 route(Post, 'reflected-multiline', 'reflectedMultiline');
 route(Post, 'swallowed-write', 'swallowedWrite');
 route(Get, 'credential-error', 'credentialFailure');
+route(Get, 'structured-credential', 'structuredCredential');
 route(Get, 'bad-request', 'badRequest');
 route(Get, 'forbidden', 'forbidden');
 route(Get, 'not-found', 'notFound');
@@ -275,6 +286,15 @@ async function request(path, options) {
     body: await response.json(),
     correlationId: response.headers.get('x-correlation-id'),
   };
+}
+
+/**
+ * Register the structured credential bytes that `ConfigurationService.secret` passes to the
+ * protection boundary. The boundary must hold each decoded value as well as the document.
+ */
+async function registerStructuredCredential() {
+  const { protectSecretValue } = await import('./error-log.ts');
+  protectSecretValue(Buffer.from(STRUCTURED_CREDENTIAL, 'utf8'));
 }
 
 test('an unexpected TypeError answers 503 and logs its correlation ID, route path, and stack', async () => {
@@ -678,6 +698,43 @@ test('a short malformed credential leaves no text at the filter, warning, or sta
     assert.ok(
       !line.includes(SHORT_CREDENTIAL),
       'a serializer holds the credential',
+    );
+});
+
+test('structured credential bytes protect a decoded value at the filter', async () => {
+  await registerStructuredCredential();
+  const answer = await request('/probe/structured-credential');
+
+  assert.equal(answer.status, 503);
+  assert.equal(answer.body.code, 'unavailable');
+  assert.equal(
+    answer.body.message,
+    'The service is unavailable. Retry or contact the installation operator.',
+  );
+  assert.equal(answer.body.correlationId, answer.correlationId);
+  assert.equal(entries.length, 1);
+  const entry = JSON.parse(entries[0]);
+  assert.equal(entry.path, '/probe/structured-credential');
+  assert.equal(entry.status, 503);
+  assert.ok(
+    !entries[0].includes(STRUCTURED_PASSWORD),
+    'the log line holds a decoded credential value',
+  );
+});
+
+test('structured credential bytes protect a decoded value at the warning and startup', async () => {
+  await registerStructuredCredential();
+  const { startupFailure, swallowedErrorLine } = await import('./error-log.ts');
+  const failure = new TypeError(
+    `credential rejected: ${STRUCTURED_PASSWORD}`,
+  );
+
+  const warning = swallowedErrorLine(failure, 'correlation-example');
+  assert.equal(JSON.parse(warning).correlationId, 'correlation-example');
+  for (const line of [warning, startupFailure(failure)])
+    assert.ok(
+      !line.includes(STRUCTURED_PASSWORD),
+      'a serializer holds a decoded credential value',
     );
 });
 
