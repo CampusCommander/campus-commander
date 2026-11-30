@@ -436,3 +436,47 @@ test('the limit stops a due request while the token mint still waits', async () 
   assert.equal(s.reason, QUOTA_TIME_LIMIT_REASON);
   assert.deepEqual(s.attempts, { quota: 1, transient: 0 });
 });
+
+test('without quotaTimeLimitMs a held send hook keeps the legacy round and Content-ID order', async () => {
+  const google = fakeGoogle(perKey({ a: [ok('a')], b: [ok('b')] }));
+  let releaseA;
+  const aGate = new Promise((resolve) => {
+    releaseA = resolve;
+  });
+  let held = false;
+  const { batch } = setup(() => 0);
+  const rounds = [];
+  const completed = [];
+  const result = await batch.execute({
+    ...call(google, things('a', 'b'), { batchSize: 1, maxInFlight: 2 }),
+    // The first send still waits in its caller hook while the second one answers.
+    onSend: async (ids) => {
+      if (!held && ids.includes('a')) {
+        held = true;
+        await aGate;
+      }
+    },
+    onResponse: (event) => {
+      if (event.outcome.kind === 'success') completed.push(event.id);
+    },
+    onBatch: (event) => {
+      rounds.push(event.round);
+      if (rounds.length === 1) releaseA();
+    },
+  });
+  assert.deepEqual(completed, ['b', 'a'], 'The held send answers last.');
+  assert.deepEqual(
+    rounds,
+    [2, 1],
+    'The held send keeps the round number it allocated first.',
+  );
+  assert.deepEqual(
+    google.sent.map((round) => round.map((part) => [part.key, part.contentId])),
+    [[['b', 'cc-2']], [['a', 'cc-1']]],
+    'The held send keeps the Content-ID it allocated first.',
+  );
+  assert.deepEqual(result.succeeded.get('a'), [{ name: 'a' }]);
+  assert.deepEqual(result.succeeded.get('b'), [{ name: 'b' }]);
+  assert.equal(sends(google, 'a'), 1);
+  assert.equal(sends(google, 'b'), 1);
+});
