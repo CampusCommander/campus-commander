@@ -8,7 +8,6 @@ import { ATTRIBUTE_TYPE_LABELS } from './user-attribute-messages';
 /** The Bulk Actions entry of the Users toolbar (UM notes ruling 9, state 07). */
 export const BULK_ACTIONS_LABEL = 'Bulk Actions';
 export const BULK_SET_ATTRIBUTES_LABEL = 'Set attributes';
-export const BULK_SELECT_NOTE = 'Select one or more users to set attributes.';
 
 /** The setup step (states 08 and 11). */
 export const BULK_CATEGORY_LABEL = 'Category';

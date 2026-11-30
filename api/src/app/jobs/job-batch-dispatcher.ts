@@ -100,6 +100,8 @@ export interface JobBatchDispatcherOptions {
   transaction: JobBatchTransaction;
   storage: JobBatchStorage;
   orchestration: JobBatchOrchestration;
+  /** The installer batch concurrency (addendum section 12.1). A development unit holds none. */
+  installerBatchConcurrency?: number | null;
 }
 
 /** The set of outcomes that no later version changes (addendum sections 6.3 and 6.5 step 1). */
@@ -209,12 +211,14 @@ export class JobBatchDispatcher {
   private readonly transaction: JobBatchTransaction;
   private readonly storage: JobBatchStorage;
   private readonly orchestration: JobBatchOrchestration;
+  private readonly installerBatchConcurrency: number | null;
 
   constructor(options: JobBatchDispatcherOptions) {
     this.database = options.database;
     this.transaction = options.transaction;
     this.storage = options.storage;
     this.orchestration = options.orchestration;
+    this.installerBatchConcurrency = options.installerBatchConcurrency ?? null;
   }
 
   private async result<T>(text: string, values: unknown[] = []): Promise<T> {
@@ -223,13 +227,13 @@ export class JobBatchDispatcher {
   }
 
   /**
-   * The reserved batches of one pass. The pass passes no installer value: card B7 adds the value
-   * to the environment and this call.
+   * The reserved batches of one pass. The call passes the installer value of the environment.
+   * A unit that holds none passes null, so the SQL uses a saved revision or 4 (migration 031).
    */
   async reserve(customerId: string): Promise<ReservedJobBatch[]> {
     const reserved = await this.result<ReservedJobBatch[] | null>(
       'SELECT cc.reserve_job_batches($1,$2::integer) AS result',
-      [customerId, null],
+      [customerId, this.installerBatchConcurrency],
     );
     return Array.isArray(reserved) ? reserved : [];
   }

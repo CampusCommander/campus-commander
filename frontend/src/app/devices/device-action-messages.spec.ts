@@ -291,16 +291,16 @@ it('names the family action in the menu note of each entry', () => {
       family: 'status',
       canAction: true,
       selectionCount: 0,
-    })?.text,
-  ).toBe('Select one or more devices to update.');
+    }),
+  ).toEqual({ text: '', actions: [], error: false });
   expect(
     deviceActionNote({
       ...shared,
       family: 'command',
       canAction: true,
       selectionCount: 0,
-    })?.text,
-  ).toBe('Select one or more devices to update.');
+    }),
+  ).toEqual({ text: '', actions: [], error: false });
   expect(
     deviceActionNote({
       ...shared,

@@ -2,7 +2,11 @@
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { basename, dirname, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { parseDeploymentConfig } from '../../../dist/deployment/lib/deployment.js';
+import {
+  jobBatchConcurrency,
+  kestraWorkerThreads,
+  parseDeploymentConfig,
+} from '../../../dist/deployment/lib/deployment.js';
 import { redisImage } from '../../redis/runtime.mjs';
 
 export const postgresImage =
@@ -108,6 +112,10 @@ export function renderAllDocker(
   }
   const images = releaseImages(release);
   const services = config.services;
+  const batchConcurrency = jobBatchConcurrency(
+    services.workers.placement.resources,
+  );
+  const workerThreads = kestraWorkerThreads(batchConcurrency);
   const refs = {
     bootstrap: services.edge.bootstrapSecretRef,
     dispatch: services.workers.dispatchSecretRef,
@@ -397,7 +405,7 @@ export function renderAllDocker(
         ...resourceLimits(services.kestra),
         entrypoint: ['/bin/sh', '-c'],
         command: [
-          'set -a; . /run/kestra-runtime/flow-secrets.env; set +a; exec docker-entrypoint.sh server standalone --config /run/kestra-runtime/application.yaml',
+          `set -a; . /run/kestra-runtime/flow-secrets.env; set +a; exec docker-entrypoint.sh server standalone --config /run/kestra-runtime/application.yaml --worker-thread ${workerThreads}`,
         ],
         depends_on: {
           'kestra-config': { condition: 'service_completed_successfully' },
@@ -481,6 +489,7 @@ export function renderAllDocker(
         environment: {
           PORT: '3000',
           CC_CONFIG_FILE: '/run/config/profile.json',
+          CC_JOB_BATCH_CONCURRENCY: String(batchConcurrency),
         },
         secrets: apiSecrets,
         volumes: [

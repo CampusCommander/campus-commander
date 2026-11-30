@@ -22,6 +22,10 @@ import {
   qualificationLinkSignIn,
 } from './qualification-sign-in.mjs';
 import { loadQualificationBundle } from '../deployment/release/qualification.mjs';
+import {
+  jobBatchConcurrency,
+  kestraWorkerThreads,
+} from '../dist/deployment/lib/deployment.js';
 import { qualifyInstalledPhase3 } from './phase3-installed-workflows.mjs';
 import {
   loadPhase2UpgradeBaseline,
@@ -452,6 +456,25 @@ process.exit(result.status??1);
       );
       assert.equal((await cli('prepare')).status, 'prepared');
       rendered = JSON.parse(await readFile(composePath, 'utf8'));
+      const batchConcurrency = jobBatchConcurrency(
+        config.services.workers.placement.resources,
+      );
+      assert.equal(
+        rendered.services.api.environment.CC_JOB_BATCH_CONCURRENCY,
+        String(batchConcurrency),
+      );
+      for (const [name, service] of Object.entries(rendered.services))
+        if (name !== 'api')
+          assert.equal(
+            service.environment?.CC_JOB_BATCH_CONCURRENCY,
+            undefined,
+            `${name} must not hold the installer batch value`,
+          );
+      assert.ok(
+        rendered.services.kestra.command[0].endsWith(
+          `--worker-thread ${kestraWorkerThreads(batchConcurrency)}`,
+        ),
+      );
       assert.equal((await cli('resume')).status, 'ready');
       assert.equal((await cli('resume')).status, 'ready');
       let originalRender = await readFile(composePath, 'utf8');

@@ -353,16 +353,29 @@ export class DevicesPage implements OnInit, OnDestroy {
       }),
     };
   });
+  /** One disabled state per Bulk Actions entry, with or without a note (N2 A). */
+  protected readonly disabled = computed<Record<BulkActionKey, boolean>>(() => {
+    const entries = this.actionNotes();
+    return {
+      update: !!entries.update,
+      command: !!entries.command,
+      status: !!entries.status,
+      export: !!entries.export,
+      report: !!entries.report,
+      import: !!entries.import,
+    };
+  });
   /**
    * The notes of the disabled entries. Entries that share one reason share one
-   * note, so a reader meets each reason once.
+   * note, so a reader meets each reason once. An entry with no text is disabled
+   * without a note (owner, 2026-11-30).
    */
   protected readonly notes = computed<BulkActionNoteGroup[]>(() => {
     const groups: BulkActionNoteGroup[] = [];
     const entries = this.actionNotes();
     for (const key of BULK_ACTION_KEYS) {
       const note = entries[key];
-      if (!note) continue;
+      if (!note?.text) continue;
       const found = groups.find((group) => group.text === note.text);
       if (found) {
         found.keys.push(key);

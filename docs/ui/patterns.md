@@ -17,7 +17,7 @@ Examples describe display requirements. They do not define new API payloads or b
 - Keep selection information, counts, pagination, and freshness in the AG Grid footer.
 - Include stable row identity, readable identifying attributes, selection, and relevant school or OU context.
 - Put Import, Export, Update, Send command, Change status, and other entity actions inside Bulk Actions.
-- Keep supported menu items visible. Disable unavailable actions and explain their selection, permission, or connectivity requirement.
+- Keep supported menu items visible. Disable unavailable actions and explain their permission or connectivity requirement. An empty selection disables its entries without text (owner, 2026-11-30).
 - Refresh contains Refresh Selected, Refresh Devices, and Refresh Domain. Disable Refresh Selected when selection is empty.
 - Refresh Devices targets the authorized entity dataset in the current district. Preserve filters, selection, drafts, and focus.
 - Show Refresh and Bulk Actions as Material 3 outlined dropdown buttons. The `arrow_drop_down` icon follows the label and rotates 180° while the menu is open. The menu opens 4 px below the button, aligned to its end edge.
