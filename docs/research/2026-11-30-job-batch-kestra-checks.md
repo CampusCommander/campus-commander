@@ -384,7 +384,7 @@ The command was not retried, because the card forbids a second route to a blocke
 
 The containers `p1kestra-kestra`, `p1kestra-stub`, and `p1kestra-postgres` remain up after this run.
 The stopped containers `p1kestra-proxy` and `p1kestra-help` also remain.
-`docker ps` shows the three running containers. `docker ps -a` adds the two stopped ones.
+`docker ps` shows the three running p1kestra containers. `docker ps -a` adds the two stopped ones.
 The reviewer or the owner runs this command once to remove them:
 
 ```bash
