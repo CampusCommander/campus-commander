@@ -4,6 +4,7 @@
   "projectType": "application",
   "sourceRoot": "frontend-e2e/src",
   "implicitDependencies": ["frontend", "api"],
+  "tags": ["type:e2e"],
   "targets": {
     "test": {
       "executor": "nx:run-commands",

@@ -33,8 +33,49 @@ export default [
               ],
             },
             {
-              sourceTag: '*',
-              onlyDependOnLibsWithTags: ['*'],
+              sourceTag: 'type:server',
+              onlyDependOnLibsWithTags: ['type:contracts'],
+            },
+            {
+              sourceTag: 'scope:frontend',
+              onlyDependOnLibsWithTags: ['type:contracts'],
+            },
+            {
+              sourceTag: 'scope:api',
+              onlyDependOnLibsWithTags: [
+                'type:contracts',
+                'type:server',
+                'scope:deployment',
+              ],
+            },
+            {
+              sourceTag: 'scope:worker',
+              onlyDependOnLibsWithTags: [
+                'type:contracts',
+                'type:server',
+                'scope:deployment',
+              ],
+            },
+            {
+              // Test-only: the PostgreSQL integration harness imports API modules.
+              // See ignoredCircularDependencies above.
+              sourceTag: 'scope:deployment',
+              onlyDependOnLibsWithTags: [
+                'type:contracts',
+                'type:server',
+                'scope:api',
+              ],
+            },
+            {
+              // Test-only: browser specs and API probes import production API rules.
+              // The checks then cannot drift from the shipped rules.
+              sourceTag: 'type:e2e',
+              onlyDependOnLibsWithTags: [
+                'type:contracts',
+                'type:server',
+                'scope:api',
+                'scope:deployment',
+              ],
             },
           ],
         },

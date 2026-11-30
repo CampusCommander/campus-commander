@@ -3,6 +3,7 @@
   "$schema": "../node_modules/nx/schemas/project-schema.json",
   "implicitDependencies": ["api"],
   "projectType": "application",
+  "tags": ["type:e2e"],
   "targets": {
     "client-review": {
       "executor": "nx:run-commands",
