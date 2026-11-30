@@ -496,6 +496,9 @@ Implementation of platform access is not authorized.
 On 2026-11-30 the owner approved the screens of [OrgUnit-scoped resource access](workflows/ou-scoped-access.md) (gap G03) and answered its questions. Owner, in the main chat: "approve, all A for everything".
 The build waits for the shared entity kit (OU6). No build card is authorized.
 
+On 2026-11-30 the owner approved the screens of [Fleet Status](workflows/fleet-status.md) (gap G22) and answered its questions. Owner, in the main chat: "I like the fleet status screens."
+No build card is authorized. The removal of the selection notes from Devices and Users (N1, N2) is a separate frontend card.
+
 On 2026-10-05, the owner warned against designing "curtains for a dog house."
 Ask the owner only about decisions that are expensive to change or that block the next buildable step.
 Choose sensible defaults for other details during implementation and record them in the workflow.
