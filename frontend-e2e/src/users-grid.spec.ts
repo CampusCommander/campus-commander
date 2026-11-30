@@ -873,6 +873,19 @@ test('reproduces UM state 01: the users grid', async ({ page }) => {
   });
 });
 
+test('disables Bulk Actions without a note when no user is selected (N1)', async ({
+  page,
+}) => {
+  await openUsers(page);
+  const bulk = page.getByRole('button', { name: 'Bulk Actions', exact: true });
+  await expect(bulk).toBeVisible();
+  await expect(bulk).toBeDisabled();
+  expect(await bulk.getAttribute('aria-describedby')).toBeNull();
+  // N1 A: the Users page shows no selection note, and no box above the grid.
+  await expect(page.locator('.action-note')).toHaveCount(0);
+  await expect(page.locator('#bulk-note')).toHaveCount(0);
+});
+
 test('reproduces UM state 02: the Columns panel and focus return (UI-09)', async ({
   page,
 }) => {

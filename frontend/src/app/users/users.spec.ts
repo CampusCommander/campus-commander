@@ -504,7 +504,7 @@ describe('the Users page', () => {
     expect(text(fixture)).toContain('User directory status is unavailable.');
   });
 
-  it('shows Bulk Actions and its hint for an operator with both grants (K27)', () => {
+  it('shows Bulk Actions disabled without a hint for an operator with both grants (K27, N1)', () => {
     setup({
       sync: ready(),
       page: { matching: 25, total: 25, observedAt: null },
@@ -514,11 +514,13 @@ describe('the Users page', () => {
     const bulk = button(fixture, 'Bulk Actions') as HTMLButtonElement;
     expect(bulk).toBeTruthy();
     expect(bulk.disabled).toBe(true);
-    expect(bulk.getAttribute('aria-describedby')).toBe('bulk-note');
+    expect(bulk.getAttribute('aria-describedby')).toBeNull();
     expect(
-      (fixture.nativeElement as HTMLElement).querySelector('#bulk-note')
-        ?.textContent,
-    ).toContain('Select one or more users to set attributes.');
+      (fixture.nativeElement as HTMLElement).querySelector('#bulk-note'),
+    ).toBeNull();
+    expect(
+      (fixture.nativeElement as HTMLElement).querySelector('.action-note'),
+    ).toBeNull();
   });
 
   it('enables Bulk Actions with a selection and drops the hint (K27)', () => {

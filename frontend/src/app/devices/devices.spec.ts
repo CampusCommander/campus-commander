@@ -762,31 +762,31 @@ describe('Bulk Actions', () => {
     expect(document.activeElement).toBe(button('Bulk Actions'));
   });
 
-  it('disables Update device when the selection is empty', async () => {
+  it('disables Update device without a note when the selection is empty', async () => {
     const { element, openBulk, menuItem } = setup({
       sync: ready(),
       page: counted,
       selectionCount: 0,
     });
-    expect(element.textContent).toContain(
-      'Select one or more devices to update.',
-    );
+    expect(element.querySelector('.action-note')).toBeNull();
     await openBulk();
     expect(menuItem('Update device')?.disabled).toBe(true);
+    expect(
+      menuItem('Update device')?.getAttribute('aria-describedby'),
+    ).toBeNull();
   });
 
-  it('shows one note per reason and enables only Import when no device is selected', async () => {
-    const { element, openBulk, menuItem } = setup({
+  it('disables the five selection entries without a note and keeps Import enabled', async () => {
+    const { element, button, openBulk, menuItem } = setup({
       sync: ready(),
       page: counted,
       selectionCount: 0,
     });
-    const notes = [...element.querySelectorAll('.action-note-group p')].map(
-      (note) => note.textContent?.trim(),
-    );
-    expect(notes[0]).toBe('Select one or more devices to update.');
-    expect(notes).toContain('Select one or more devices to export.');
-    expect(notes).toContain('Select one or more devices to create a report.');
+    expect(element.querySelector('.action-note')).toBeNull();
+    expect(element.querySelector('.action-note-group p')).toBeNull();
+    const trigger = button('Bulk Actions') as HTMLButtonElement;
+    expect(trigger.disabled).toBe(false);
+    expect(trigger.getAttribute('aria-describedby')).toBeNull();
     await openBulk();
     for (const label of [
       'Update device',
@@ -796,9 +796,8 @@ describe('Bulk Actions', () => {
       'Reports',
     ]) {
       expect(menuItem(label)?.disabled).toBe(true);
-      expect(menuItem(label)?.getAttribute('aria-describedby')).toMatch(
-        /^bulk-note/,
-      );
+      expect(menuItem(label)?.getAttribute('aria-describedby')).toBeNull();
+      expect(menuItem(label)?.getAttribute('title')).toBeNull();
     }
     // Import needs no selection (notes eng-lead answer 1).
     expect(menuItem('Import')?.disabled).toBe(false);

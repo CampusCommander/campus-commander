@@ -370,6 +370,51 @@ for (const theme of ['light', 'dark'] as const) {
   });
 }
 
+/** Every device action grant, so only the empty selection disables an entry. */
+const allDeviceGrants = [
+  ...grants,
+  { action: 'devices:commands', scope: { kind: 'district', customerId } },
+  { action: 'devices:status', scope: { kind: 'district', customerId } },
+  { action: 'devices:export', scope: { kind: 'district', customerId } },
+];
+
+test('disables the selection entries without a note when nothing is selected', async ({
+  page,
+}, testInfo) => {
+  const { bulk } = await openDevices(page, {
+    selectedCount: 0,
+    grants: allDeviceGrants,
+  });
+  // N1 A: an empty selection explains nothing above the grid.
+  await expect(page.locator('.action-note')).toHaveCount(0);
+  await expect(bulk).toBeEnabled();
+  expect(await bulk.getAttribute('aria-describedby')).toBeNull();
+  const menu = await openMenu(page, bulk);
+  for (const label of [
+    'Update device',
+    'Send command',
+    'Change status',
+    'Export',
+    'Reports',
+  ]) {
+    const item = menu.getByRole('menuitem', { name: label, exact: true });
+    await expect(item).toBeDisabled();
+    expect(await item.getAttribute('aria-describedby')).toBeNull();
+    expect(await item.getAttribute('title')).toBeNull();
+  }
+  // Import needs no selection.
+  await expect(
+    menu.getByRole('menuitem', { name: 'Import', exact: true }),
+  ).toBeEnabled();
+  await expectNoAxeViolations(page);
+  await screenshotTarget(
+    page,
+    testInfo,
+    'devices-bulk-unavailable-no-selection.png',
+    menu,
+  );
+});
+
 test('reaches each enabled Refresh item by keyboard', async ({ page }) => {
   const { refresh } = await openDevices(page);
   await tabTo(page, refresh);
