@@ -691,20 +691,32 @@ class BatchRun<T> {
   ): Promise<void> {
     // The quota time limit can fail an entry during an awaited preparation step.
     // A failed entry must never reach the transport, so recheck after every await.
-    let live = entries.filter((entry) => this.pending.has(entry.request.id));
+    const live = entries.filter((entry) => this.pending.has(entry.request.id));
     if (live.length === 0) return;
+    // Allocate the round and the Content-IDs before the caller hook, as always:
+    // a hook that resumes late must not renumber a concurrent send.
+    const round = ++this.round;
+    const allocated = live.map((entry) => ({
+      entry,
+      contentId: `cc-${++this.sequence}`,
+      request: sentRequest(entry),
+    }));
     const started = this.clock.now();
     // The caller learns which requests left the worker before any part of them can answer.
     await this.call.onSend?.(live.map((entry) => entry.request.id));
-    live = live.filter((entry) => this.pending.has(entry.request.id));
-    if (live.length === 0) return;
-    const round = ++this.round;
-    const byContentId = new Map<string, Entry<T>>();
-    const parts = live.map((entry) => {
-      const contentId = `cc-${++this.sequence}`;
-      byContentId.set(contentId, entry);
-      return { contentId, request: sentRequest(entry) };
-    });
+    // The limit can fail an entry inside the hook. Drop it before the transport,
+    // and build the body only from the entries that still own their result.
+    const sent = allocated.filter((part) =>
+      this.pending.has(part.entry.request.id),
+    );
+    if (sent.length === 0) return;
+    const byContentId = new Map<string, Entry<T>>(
+      sent.map((part) => [part.contentId, part.entry]),
+    );
+    const parts = sent.map(({ contentId, request }) => ({
+      contentId,
+      request,
+    }));
     const boundary = `batch_${randomUUID()}`;
     let response: BatchHttpResponse | undefined;
     let failure: unknown;
@@ -736,9 +748,14 @@ class BatchRun<T> {
     else {
       // An aborted send leaves its requests pending. The run loop fails them as aborted.
       if (failure !== undefined && this.call.signal.aborted) return;
-      await this.outerFailure(live, status, response, failure);
+      await this.outerFailure(
+        sent.map((part) => part.entry),
+        status,
+        response,
+        failure,
+      );
     }
-    await this.reportRound(round, live.length, status, started);
+    await this.reportRound(round, sent.length, status, started);
   }
 
   /** B7: classify an outer answer that carries no parts. */
