@@ -191,6 +191,7 @@ node "$P1/driver.mjs" --origin "$ORIGIN" --scenario q3-200-executions --count 20
 ```
 
 The driver sends 200 start calls with 32 calls in flight, samples `GET /api/v1/main/executions?size=1` every 250 ms, and samples `docker stats --no-stream` every 500 ms plus the command time.
+The state-history rows use the `fetch-histories.mjs` and `analyze-histories.mjs` commands that Q2 lists.
 
 ### Numbers
 
