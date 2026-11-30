@@ -71,7 +71,10 @@ function addText(state: Collector, value: string, numeric = false): void {
   // `content-length: 0` cannot remove the digit from an unrelated number.
   const isNumber = numeric || /^\d+$/.test(value);
   addExact(state, value, isNumber);
-  if (!isNumber && value.includes('\n'))
+  if (isNumber) return;
+  const trimmed = value.trim();
+  if (trimmed !== value) addExact(state, trimmed);
+  if (value.includes('\n'))
     for (const line of value.split('\n')) {
       addExact(state, line);
       addExact(state, line.trim());
@@ -198,7 +201,9 @@ function prepare(
 ): Prepared {
   const unique = [...new Set(values)];
   unique.sort((left, right) => right.length - left.length);
-  return { values: unique, numbers: [...new Set(numbers)], complete };
+  const uniqueNumbers = [...new Set(numbers)];
+  uniqueNumbers.sort((left, right) => right.length - left.length);
+  return { values: unique, numbers: uniqueNumbers, complete };
 }
 
 function secretProtection(): Prepared {
