@@ -128,6 +128,7 @@ export async function loadMigrations() {
       '029-user-attribute-jobs',
       '030-user-category-job-rows',
       '031-job-batches',
+      '032-job-planner',
     ].map(async (id) => {
       const sql = await readFile(
         new URL(`./migrations/${id}.sql`, import.meta.url),
@@ -462,6 +463,11 @@ export async function migrate(client, { runtimeRole, migrations } = {}) {
         cc.claim_job_batch(text,uuid,integer,uuid,text),
         cc.renew_job_batch_lease(text,uuid,integer,uuid),
         cc.publish_job_batch_version(text,uuid,integer,uuid,integer,text,jsonb,boolean,timestamptz) TO ${role}`);
+    }
+    if (migrations.some(({ id }) => id === '032-job-planner')) {
+      await client.query(`GRANT EXECUTE ON FUNCTION
+        cc.create_job_plan(text,uuid,uuid,uuid,integer,uuid,text,integer,jsonb),
+        cc.drop_confirmed_preview_targets(jsonb) TO ${role}`);
     }
   } finally {
     await client.query('SELECT pg_advisory_unlock($1::bigint)', [LOCK]);
