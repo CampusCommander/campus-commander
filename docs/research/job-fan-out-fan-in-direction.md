@@ -1,7 +1,7 @@
 # Job fan-out and fan-in
 
-Status: owner direction, 2026-11-29. This record holds the direction and a gap analysis.
-It authorizes no implementation. Open decisions O1 to O5 come before the design addendum.
+Status: owner direction, 2026-11-29. This record holds the direction, the owner's decisions, and a gap analysis.
+The owner answered decisions O1 to O5 the same day. It authorizes no implementation. The design addendum comes next.
 
 Source: the owner, main chat, 2026-11-29. The [owner direction](#owner-direction--2026-11-29) section quotes him.
 Original source: the [2026-07-22 architecture](../archive/architecture/2026-07-22-campus-commander-architecture.md#3-jobs-pipeline-architecture-file-driven-pattern), sections 2 to 4.
@@ -42,6 +42,23 @@ Answer 3, verbatim:
 
 Answers 1, 2, 4, and 5, verbatim: "1)B", "2)A", "4)A", "5)A".
 
+## Owner decisions O1 to O5 — 2026-11-29
+
+The owner answered the open decisions of the first version of this record. He chose A for O1 to O3, verbatim: "1) A 2) A 3) A".
+Answers O4 and O5, verbatim:
+
+<!-- prettier-ignore -->
+> 4) B but we will expand the 25.  We will have a max wait time + jitter so we can track it possible by a max time vs max tries. We can say a batch that is still stalled will stop after X minutes (15 maybe?) and when that passes we record the successess and failures. We add the items unprocessed for quota as failures with a error like "unable to update, try again later" kind of error.
+> 5) So the job status and jobs high level results (like start, finished, hasError, x succeeded, x failed -- just as example ) gets recorded to postgress. If a user clicks to view the details we pull the data from the file. We do NOT store per item changes in postgress.
+
+| ID  | Question                                                                   | Decision                                                                                 | Rule     |
+| --- | -------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------- | -------- |
+| O1  | Does batch concurrency apply to each job, or to all running jobs together? | A: one pool for the install. Free slots rotate across running jobs.                      | J10      |
+| O2  | Does the next job batch start when the wave ends, or when any slot frees?  | A: when any slot frees.                                                                  | J11      |
+| O3  | Does the 2026-09-04 admission hold stay?                                   | A: retire it.                                                                            | J12      |
+| O4  | Does GoogleBatchRequest keep a ceiling on quota retries?                   | B, changed: a time limit replaces the retry count. Each wait has a maximum and a jitter. | J13, J14 |
+| O5  | Where do the per-item results of the job detail page live?                 | Files. PostgreSQL holds the job status and the job summary only.                         | J15, J16 |
+
 ## Names
 
 | Name               | Meaning                                                                                                                   |
@@ -56,6 +73,8 @@ Answers 1, 2, 4, and 5, verbatim: "1)B", "2)A", "4)A", "5)A".
 | Batch result file  | The immutable file that holds the successes and failures of one job batch attempt.                                        |
 | Consolidation      | The step that reads every batch result file and applies the results to the EntityCache.                                   |
 | EntityCache        | The PostgreSQL entity rows and the Redis cache that the grids read.                                                       |
+| Job summary        | The job-level results in PostgreSQL: start, finish, has-error, success count, and failure count.                          |
+| Quota time limit   | The time after which a job batch stops its quota retries. A setting. The owner proposed 15 minutes.                       |
 
 ## Rules
 
@@ -67,9 +86,16 @@ Answers 1, 2, 4, and 5, verbatim: "1)B", "2)A", "4)A", "5)A".
 | J4  | Batch concurrency limits the running job batches. The installer sets it from CPU and memory. An admin changes it in settings.                                                                           | Answer 2            |
 | J5  | Each job batch sends its items through GoogleBatchRequest. Each entity type sets its own Google batch limit.                                                                                            | Direction           |
 | J6  | GoogleBatchRequest iterates, accumulates, backs off, and retries. It retries while Google answers with a quota backoff. It returns the successes and failures. No component estimates or budgets quota. | Answer 3            |
-| J7  | Item payloads and per-item results pass in files. Job status, progress counters, and the audit record stay in PostgreSQL.                                                                               | Answer 4            |
+| J7  | Item payloads and per-item results pass in files. Job status, progress counters, and the job audit record stay in PostgreSQL.                                                                           | Answer 4            |
 | J8  | Kestra passes only job identity and file references to the worker. No callback and no HTTP body carries item data.                                                                                      | Direction, answer 4 |
 | J9  | Jobs run asynchronously. A job can take a long time. The person follows its progress and keeps the universal cancel.                                                                                    | Answer 3            |
+| J10 | One batch concurrency pool serves the whole install. Free slots rotate across running jobs, so a small job starts at the next free slot.                                                                | O1                  |
+| J11 | The next job batch starts when any running job batch ends. No wave waits for its slowest batch.                                                                                                         | O2                  |
+| J12 | No admission hold. A Google backoff answer slows only the GoogleBatchRequest that received it.                                                                                                          | O3                  |
+| J13 | Each quota wait follows Google's answer, with a maximum wait and a jitter. A job batch stops its quota retries after the quota time limit. The owner proposed 15 minutes.                               | O4                  |
+| J14 | At the quota time limit, the job batch records its successes and failures. Each item that quota left unprocessed becomes a failure with a try-again-later error.                                        | O4                  |
+| J15 | PostgreSQL holds the job status and the job summary: start, finish, has-error, success count, and failure count. These fields are the owner's example.                                                  | O5                  |
+| J16 | The job detail view reads per-item results from the batch result files. PostgreSQL stores no per-item changes.                                                                                          | O5                  |
 
 J6 matches `docs/portfolio/03-architecture.md:297`: "Do not introduce estimated Google quota balances, fixed budget shares, or a separate quota-management service."
 J7 and J8 match the original design at `docs/archive/architecture/2026-07-22-campus-commander-architecture.md:34` and `:102`.
@@ -81,66 +107,66 @@ The original design also started each worker task with a file path (`:62-75`).
 flowchart LR
   A[Person confirms a job] --> B[API writes the job header in PostgreSQL]
   B --> C[Planner writes batch input files]
-  C --> D[Kestra ForEach, limit = batch concurrency]
+  C --> D[Install-wide pool of x batch slots]
   D --> E[Worker reads one batch input file]
   E --> F[GoogleBatchRequest: Google batch requests, backoff, retry]
   F --> G[Worker writes one batch result file]
   G --> H[Worker updates progress counters in PostgreSQL]
   D --> I[Consolidation reads every batch result file]
   I --> J[EntityCache: PostgreSQL rows and Redis]
-  I --> K[Job status and audit record in PostgreSQL]
+  I --> K[Job status and job summary in PostgreSQL]
+  G --> L[Job detail view reads batch result files]
 ```
 
 ## Current behavior and the gap
 
-| No. | Area               | Current behavior                                                                                                                                                                                                   | Change for the direction                                                                   |
-| --- | ------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------ |
-| 1   | Write slot         | A unique index allows one running write job per customer: `017-jobs.sql:78-80`, recreated at `024-user-attribute-categories.sql:22-24` and `027-user-attribute-values.sql:25-28`.                                  | Remove the index (J1).                                                                     |
-| 2   | Admission          | `cc.admit_device_update_job` queues write jobs smallest first and admits one: `029-user-attribute-jobs.sql:1420-1490`.                                                                                             | Start each job on confirm (J1).                                                            |
-| 3   | Admission hold     | A backoff report writes a 300-second Redis hold that blocks new Update Device jobs: `api/src/app/jobs/job-service.ts:11-23`.                                                                                       | Open decision O3.                                                                          |
-| 4   | Write fan-out      | `deployment/kestra/device-update.yaml:23` sets `concurrencyLimit: 1`.                                                                                                                                              | Use batch concurrency (J4).                                                                |
-| 5   | Refresh fan-out    | `deployment/kestra/entity-sync.yaml:4-6` queues all but 2 executions. Line 20 runs 4 batches at once.                                                                                                              | Remove the flow queue. Use batch concurrency (J1, J4).                                     |
-| 6   | Export and import  | `device-export.yaml:4-6` and `device-import.yaml:4-6` queue all but 2 executions. Each flow is one task.                                                                                                           | Remove the queues. Split large work into job batches (J1, J3).                             |
-| 7   | User value jobs    | One Kestra task sends every envelope in sequence: `deployment/kestra/user-attribute-update.yaml:1-12`.                                                                                                             | Plan job batches and fan them out (J3, J4).                                                |
-| 8   | Batch sizes        | Writes use 250, fixed in SQL: `017-jobs.sql:4575-4576`. Refresh uses 100: `libs/application-contracts/src/lib/entity-cache.ts:29`. User reads use 100: `libs/google-connection/src/lib/users.ts:40`.               | Make job batch size a setting per entity type and job kind (J3).                           |
-| 9   | Google batch limit | GoogleBatchRequest caps a request at 250 items: `batch.ts:87`. The device reader allows 1,000: `libs/google-connection/src/lib/devices.ts:97`.                                                                     | Make the Google batch limit a setting per entity type (J5).                                |
-| 10  | Item data          | Operation rows in PostgreSQL hold item payloads and results: `017-jobs.sql:259`, `027-user-attribute-values.sql:112`. The worker settles each round in SQL: `worker/src/device-update.ts:1275`.                    | Move item payloads and per-item results to batch files. Keep counters in PostgreSQL (J7).  |
-| 11  | Kestra inputs      | The API passes the batch index list: `api/src/app/orchestration/orchestration.service.ts:151-152`, `:181-182`. No item data passes.                                                                                | Keep. Add file references (J8).                                                            |
-| 12  | Quota retries      | GoogleBatchRequest stops after 25 quota retries: `batch.ts:93`. Commands use 0: `devices.ts:891`.                                                                                                                  | Retry while Google answers with a quota backoff (J6). Open decision O4.                    |
-| 13  | File storage       | `cc.artifacts` exists: `001-foundation.sql:1`. The storage adapter exists: `deployment/storage/index.mjs`, `api/src/app/storage/storage.service.ts`. Exports write artifacts: `worker/src/device-export-store.ts`. | Reuse it for batch files. The interface is at `docs/portfolio/03-architecture.md:301-339`. |
-| 14  | Worker capacity    | The all-Docker default is 0.5 CPU and 512 MB: `deployment/profiles/all-docker/render.mjs:50-58`.                                                                                                                   | The installer derives batch concurrency from the resources (J4).                           |
-| 15  | Entity ordering    | `docs/portfolio/03-architecture.md:256` serializes conflicting operations on an entity.                                                                                                                            | For different jobs, J2 replaces it.                                                        |
+| No. | Area               | Current behavior                                                                                                                                                                                                   | Change for the direction                                                                                   |
+| --- | ------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------- |
+| 1   | Write slot         | A unique index allows one running write job per customer: `017-jobs.sql:78-80`, recreated at `024-user-attribute-categories.sql:22-24` and `027-user-attribute-values.sql:25-28`.                                  | Remove the index (J1).                                                                                     |
+| 2   | Admission          | `cc.admit_device_update_job` queues write jobs smallest first and admits one: `029-user-attribute-jobs.sql:1420-1490`.                                                                                             | Start each job on confirm (J1).                                                                            |
+| 3   | Admission hold     | A backoff report writes a 300-second Redis hold that blocks new Update Device jobs: `api/src/app/jobs/job-service.ts:11-23`.                                                                                       | Remove the hold and its Redis key (J12).                                                                   |
+| 4   | Write fan-out      | `deployment/kestra/device-update.yaml:23` sets `concurrencyLimit: 1`.                                                                                                                                              | Use batch concurrency (J4).                                                                                |
+| 5   | Refresh fan-out    | `deployment/kestra/entity-sync.yaml:4-6` queues all but 2 executions. Line 20 runs 4 batches at once.                                                                                                              | Remove the flow queue. Use batch concurrency (J1, J4).                                                     |
+| 6   | Export and import  | `device-export.yaml:4-6` and `device-import.yaml:4-6` queue all but 2 executions. Each flow is one task.                                                                                                           | Remove the queues. Split large work into job batches (J1, J3).                                             |
+| 7   | User value jobs    | One Kestra task sends every envelope in sequence: `deployment/kestra/user-attribute-update.yaml:1-12`.                                                                                                             | Plan job batches and fan them out (J3, J4).                                                                |
+| 8   | Batch sizes        | Writes use 250, fixed in SQL: `017-jobs.sql:4575-4576`. Refresh uses 100: `libs/application-contracts/src/lib/entity-cache.ts:29`. User reads use 100: `libs/google-connection/src/lib/users.ts:40`.               | Make job batch size a setting per entity type and job kind (J3).                                           |
+| 9   | Google batch limit | GoogleBatchRequest caps a request at 250 items: `batch.ts:87`. The device reader allows 1,000: `libs/google-connection/src/lib/devices.ts:97`.                                                                     | Make the Google batch limit a setting per entity type (J5).                                                |
+| 10  | Item data          | Operation rows in PostgreSQL hold item payloads and results: `017-jobs.sql:259`, `027-user-attribute-values.sql:112`. The worker settles each round in SQL: `worker/src/device-update.ts:1275`.                    | Move item payloads and per-item results to batch files. Keep the job summary in PostgreSQL (J7, J15, J16). |
+| 11  | Kestra inputs      | The API passes the batch index list: `api/src/app/orchestration/orchestration.service.ts:151-152`, `:181-182`. No item data passes.                                                                                | Keep. Add file references (J8).                                                                            |
+| 12  | Quota retries      | GoogleBatchRequest stops after 25 quota retries: `batch.ts:93`. Commands use 0: `devices.ts:891`.                                                                                                                  | Replace the retry count with the quota time limit, the maximum wait, and the jitter (J13, J14).            |
+| 13  | File storage       | `cc.artifacts` exists: `001-foundation.sql:1`. The storage adapter exists: `deployment/storage/index.mjs`, `api/src/app/storage/storage.service.ts`. Exports write artifacts: `worker/src/device-export-store.ts`. | Reuse it for batch files. The interface is at `docs/portfolio/03-architecture.md:301-339`.                 |
+| 14  | Worker capacity    | The all-Docker default is 0.5 CPU and 512 MB: `deployment/profiles/all-docker/render.mjs:50-58`.                                                                                                                   | The installer derives batch concurrency from the resources (J4).                                           |
+| 15  | Entity ordering    | `docs/portfolio/03-architecture.md:256` serializes conflicting operations on an entity.                                                                                                                            | For different jobs, J2 replaces it.                                                                        |
+| 16  | Job detail         | `GET :displayId/operations` pages per-item rows from PostgreSQL: `api/src/app/jobs/jobs.controller.ts:168`.                                                                                                        | Read the batch result files (J16).                                                                         |
+| 17  | Audit scope        | `docs/portfolio/03-architecture.md:456-460` records targets and changed fields. It treats transport files as temporary.                                                                                            | The batch result files carry the per-item record (J16).                                                    |
 
 ## Consequences of the answers
 
 - J2: two jobs that change one field of one device can both report success. The device keeps the value that Google applied last.
 - J2: a read-back compares a device with its own job's requested value. A later job's write produces a mismatch. The design addendum defines that outcome.
-- J6: a job under sustained quota backoff runs for a long time. The universal cancel stays its stop control.
+- J13: a job batch under sustained quota backoff runs up to the quota time limit. The universal cancel stops it sooner.
+- J14: the exact error text needs owner wording approval. The owner example is "unable to update, try again later".
 - J6: a quota answer means that Google did not accept the call. A command therefore retries on quota answers like every other call.
 - J6: a transient answer to a command POST still leaves the outcome unknown. `docs/portfolio/03-architecture.md:254` keeps that operation for reconciliation or review.
-
-## Open decisions
-
-| ID  | Question                                                                                                                                                   | Recommendation                                                                                                                                                                         | Alternative and its cost                                                                            |
-| --- | ---------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------- |
-| O1  | Does batch concurrency apply to each job, or to all running jobs together?                                                                                 | One install-wide pool. Free slots rotate across running jobs, so a small job starts at the next free slot.                                                                             | Per job: each job gets x slots. Ten large jobs then run 10x batches and exceed the server capacity. |
-| O2  | Does the next job batch start when the whole wave ends, or when any slot frees?                                                                            | When any slot frees. Batch 11 then starts when the first of batches 1 to 10 ends. The addendum confirms that Kestra `ForEach` with `concurrencyLimit` starts iterations in this order. | Waves: batches 11 to 20 wait for the slowest batch of 1 to 10.                                      |
-| O3  | The 2026-09-04 [admission policy](../reviews/2026-09-04-job-admission-policy.md) holds new Update Device jobs after a Google backoff. Does that hold stay? | Retire it. J1 says that no job blocks, and answer 3 leaves backoff to Google's answers.                                                                                                | Keep it: new jobs of the held type still wait up to 300 seconds after each backoff report.          |
-| O4  | Does GoogleBatchRequest keep a ceiling on quota retries?                                                                                                   | No retry count. Each wait follows Google's `Retry-After`, or a capped exponential delay. Cancel stops the job.                                                                         | A count, today 25: a long backoff ends the job with failed items.                                   |
-| O5  | After consolidation, where do the per-item results of the job detail page live?                                                                            | Consolidation writes each item's outcome to the PostgreSQL audit record. The batch files stay as artifacts.                                                                            | Files only: the job detail page reads result files, and each page view opens files.                 |
+- J10: the rotation across jobs needs a dispatcher or a Kestra feature. The addendum confirms the Kestra queue order and defines the rotation.
+- J16: the job detail view sorts, filters, and pages from files. The file format must support that without a full read for each page.
+- J16: the batch result files become the only per-item record. They must stay as long as the job detail view shows the job.
+- J16: the retention period of the batch result files is data-safety work. AGENTS.md defers it until a usable product exists.
+- J16: the reconciliation of unknown command outcomes reads and updates per-item state. Today it uses PostgreSQL rows. The addendum moves it to files.
 
 ## Next steps
 
-1. The owner answers O1 to O5.
-2. A design addendum defines the planner, the file layout, the batch runner, consolidation, the Kestra flow template, and the settings.
-3. The first slice moves device updates to the pipeline. Commands, status changes, refresh, user jobs, export, and import follow it.
-4. Development databases are disposable. The rebuild needs no migration of existing jobs (AGENTS.md, 2026-09-17).
+1. A design addendum defines the planner, the file layout, the batch runner, consolidation, the Kestra flow template, and the settings.
+2. The first slice moves device updates to the pipeline. Commands, status changes, refresh, user jobs, export, and import follow it.
+3. Development databases are disposable. The rebuild needs no migration of existing jobs (AGENTS.md, 2026-09-17).
 
-After the answers, update these records:
+This version updates these records:
 
-| Record                                            | Change                                                                       |
-| ------------------------------------------------- | ---------------------------------------------------------------------------- |
-| `docs/workflow-gaps.md` row G17                   | Replace the open items that O1 to O5 settle.                                 |
-| `docs/portfolio/03-architecture.md`               | Replace the admission hold section (O3) and line 256 with the settled rules. |
-| `docs/reviews/2026-09-04-job-admission-policy.md` | Mark it superseded if O3 retires the hold.                                   |
-| `docs/current-work.md`                            | Record the answers and the authorized first slice.                           |
+| Record                                            | Change                                                       |
+| ------------------------------------------------- | ------------------------------------------------------------ |
+| `docs/workflow-gaps.md` row G17                   | The open item names the design addendum.                     |
+| `docs/portfolio/03-architecture.md`               | The admission hold section states that J12 retires the hold. |
+| `docs/reviews/2026-09-04-job-admission-policy.md` | The status marks the admission hold superseded.              |
+| `docs/current-work.md`                            | The entry records the answers.                               |
+
+The design addendum replaces the admission hold section of `docs/portfolio/03-architecture.md` and its audit scope text.

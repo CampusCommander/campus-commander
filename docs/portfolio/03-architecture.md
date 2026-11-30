@@ -261,7 +261,7 @@ After database restore, quarantine uncertain work before enabling mutations.
 
 ## Redis job admission after backoff
 
-This section implements the [owner decision](../reviews/2026-09-04-job-admission-policy.md).
+This section implements the [owner decision](../reviews/2026-09-04-job-admission-policy.md). The [fan-out direction](../research/job-fan-out-fan-in-direction.md) retired the hold on 2026-11-29.
 Workers execute greedily and report applicable Google backoff to the job service.
 Workers do not modify hold keys directly.
 

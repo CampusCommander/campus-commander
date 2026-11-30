@@ -3,7 +3,7 @@
 > Integration update, 2026-09-05: the [design portfolio](../portfolio/README.md) incorporates this review and subsequent owner decisions.
 > Use the portfolio for current planning and package status. This document preserves review evidence and rationale.
 
-Status: owner-accepted behavior from the review conversation. Implementation safeguards below remain contractor proposals. No application code exists for this policy.
+Status: the admission hold is superseded. The [fan-out direction](../research/job-fan-out-fan-in-direction.md) retired it on 2026-11-29. Original status: owner-accepted behavior from the review conversation. Implementation safeguards below remain contractor proposals. No application code exists for this policy.
 
 This decision supersedes the review's proposed quota governor and fixed quota allocations. LibreGrid and Redis remain required technologies. Kestra remains the orchestration baseline after the workflow discussion. The owner authors LibreGrid and requires its MIT distribution model.
 
