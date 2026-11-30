@@ -197,7 +197,7 @@ RETURNS jsonb
 LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,cc AS $$
 DECLARE settings jsonb; free integer; now_at timestamptz; picked record; attempt uuid;
   reserved jsonb:='[]'::jsonb; step integer; claimed_batch integer; attempt_number integer;
-  artifact text;
+  artifact text; locked cc.jobs;
 BEGIN
   IF p_customer IS NULL THEN
     RAISE EXCEPTION 'The job batch customer is invalid.' USING ERRCODE='22023';
@@ -210,12 +210,13 @@ BEGIN
       WHERE j.customer_id=p_customer AND b.status IN ('starting','running')),64);
   FOR step IN 1..GREATEST(free,0) LOOP
     -- The order of section 4.2 step 2: fewest active batches, then the oldest dispatch (null first),
-    -- then the oldest job, then the display ID.
+    -- then the oldest job, then the display ID. A batch that a stop closed is never reserved again.
     SELECT j.job_id,j.display_id,j.kind,j.correlation_id INTO picked
       FROM cc.jobs j
       WHERE j.customer_id=p_customer AND j.status='running' AND j.batch_count IS NOT NULL AND
         j.cancel_requested_at IS NULL AND
-        EXISTS(SELECT 1 FROM cc.job_batches b WHERE b.job_id=j.job_id AND b.status='pending')
+        EXISTS(SELECT 1 FROM cc.job_batches b WHERE b.job_id=j.job_id AND b.status='pending' AND
+          b.close_reason IS NULL)
       ORDER BY (SELECT count(*) FROM cc.job_batches b WHERE b.job_id=j.job_id AND
           b.status IN ('starting','running')),
         j.last_dispatched_at ASC NULLS FIRST,j.created_at,j.display_id
@@ -223,17 +224,24 @@ BEGIN
     EXIT WHEN picked.job_id IS NULL;
     -- The lowest pending batch of that job.
     SELECT b.batch,b.input_artifact_id INTO claimed_batch,artifact FROM cc.job_batches b
-      WHERE b.job_id=picked.job_id AND b.status='pending' ORDER BY b.batch LIMIT 1;
+      WHERE b.job_id=picked.job_id AND b.status='pending' AND b.close_reason IS NULL
+      ORDER BY b.batch LIMIT 1;
     EXIT WHEN claimed_batch IS NULL;
+    -- The header lock waits for a cancellation that commits during this pass. The eligibility repeats
+    -- under the lock, so a cancelled job takes no reservation and no bookkeeping change (review R3).
+    SELECT * INTO locked FROM cc.jobs j WHERE j.job_id=picked.job_id FOR UPDATE;
+    CONTINUE WHEN locked.job_id IS NULL OR locked.status<>'running' OR locked.batch_count IS NULL OR
+      locked.cancel_requested_at IS NOT NULL;
     attempt:=gen_random_uuid();
     -- The job row locks first, then the batch row, so a claim and a reservation never wait in a cycle.
-    UPDATE cc.jobs SET last_dispatched_at=now_at WHERE job_id=picked.job_id;
     UPDATE cc.job_batches b SET status='starting',attempt_id=attempt,
       attempt_count=b.attempt_count+1,start_deadline_at=now_at+interval '120 seconds',
       lease_expires_at=NULL,claimed_at=NULL,heartbeat_at=NULL,changed_at=now_at
-      WHERE b.job_id=picked.job_id AND b.batch=claimed_batch AND b.status='pending'
+      WHERE b.job_id=picked.job_id AND b.batch=claimed_batch AND b.status='pending' AND
+        b.close_reason IS NULL
       RETURNING b.attempt_count INTO attempt_number;
     CONTINUE WHEN attempt_number IS NULL;
+    UPDATE cc.jobs SET last_dispatched_at=now_at WHERE job_id=picked.job_id;
     reserved:=reserved||jsonb_build_object('customerId',p_customer,'jobId',picked.job_id,
       'displayId',picked.display_id,'kind',picked.kind,'batch',claimed_batch,
       'attemptId',attempt,'attemptCount',attempt_number,'inputArtifactId',artifact,
@@ -248,8 +256,9 @@ $$;
 CREATE FUNCTION cc.claim_job_batch(p_customer text,p_job uuid,p_batch integer,p_attempt uuid,
   p_execution text) RETURNS jsonb
 LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,cc AS $$
-DECLARE job cc.jobs; batch cc.job_batches; now_at timestamptz; requested boolean; failure text;
-  close_outcome text; settings jsonb; element jsonb;
+DECLARE job cc.jobs; batch cc.job_batches; now_at timestamptz; requested boolean; stop_value text;
+  close_outcome text; settings jsonb; element jsonb; detail cc.device_update_jobs; authority text;
+  open_batch cc.job_batches;
 BEGIN
   IF p_customer IS NULL OR p_job IS NULL OR p_batch IS NULL OR p_attempt IS NULL OR p_execution IS NULL THEN
     RAISE EXCEPTION 'The job batch claim is invalid.' USING ERRCODE='22023';
@@ -287,27 +296,52 @@ BEGIN
     RETURN jsonb_build_object('outcome','superseded');
   END IF;
   requested:=job.cancel_requested_at IS NOT NULL;
-  failure:=COALESCE(batch.stop_reason,job.failure);
-  IF requested OR failure IS NOT NULL THEN
+  stop_value:=COALESCE(batch.stop_reason,job.failure);
+  -- Revalidation before dispatch (write-job design section 5.6). A device write job holds the frozen
+  -- confirmer, its permission version, and the action in its detail row. A missing detail row cannot
+  -- prove authority, so it stops the job like a changed grant (review R1).
+  IF stop_value IS NULL AND NOT requested AND
+    job.kind IN ('device-update','device-command','device-status') THEN
+    SELECT * INTO detail FROM cc.device_update_jobs u WHERE u.job_id=p_job;
+    authority:=CASE WHEN detail.job_id IS NULL THEN 'permission-changed' ELSE
+      cc.device_update_stop_reason(p_customer,detail.confirmed_by,detail.confirmer_permission_version,
+        job.generation,detail.action) END;
+    stop_value:=authority;
+  END IF;
+  IF requested OR stop_value IS NOT NULL THEN
     -- Section 4.3. A batch without a version ends as cancelled or skipped. A batch with a version keeps
     -- its status, gets close_reason, and the closing write of section 6.5 ends it later.
-    close_outcome:=CASE WHEN requested THEN 'cancelled' ELSE failure END;
-    IF batch.result_version=0 THEN
-      UPDATE cc.job_batches b SET
-        status=CASE WHEN requested THEN 'cancelled' ELSE 'skipped' END,
-        succeeded=0,failed=0,unknown=0,expired=0,issued=0,
-        cancelled=CASE WHEN requested THEN b.item_count ELSE 0 END,
-        skipped=CASE WHEN requested THEN 0 ELSE b.item_count END,
-        attempt_id=NULL,execution_id=NULL,lease_expires_at=NULL,start_deadline_at=NULL,
-        close_reason=close_outcome,settled_at=now_at,changed_at=now_at
-        WHERE b.job_id=p_job AND b.batch=p_batch;
-      PERFORM 1 FROM cc.google_connection c WHERE c.customer_id=p_customer FOR KEY SHARE;
-      PERFORM cc.fan_in_job_batches(p_job);
-    ELSE
-      UPDATE cc.job_batches b SET attempt_id=NULL,execution_id=NULL,lease_expires_at=NULL,
-        close_reason=close_outcome,changed_at=now_at
-        WHERE b.job_id=p_job AND b.batch=p_batch;
+    close_outcome:=CASE WHEN requested THEN 'cancelled' ELSE stop_value END;
+    -- A failed revalidation also sets the job failure. Every open batch of the job then ends by the
+    -- same rows, so no sibling dispatch survives the stop (review R2).
+    IF NOT requested THEN
+      UPDATE cc.jobs j SET failure=COALESCE(j.failure,stop_value) WHERE j.job_id=p_job;
     END IF;
+    FOR open_batch IN SELECT b.* FROM cc.job_batches b WHERE b.job_id=p_job AND
+        b.status IN ('pending','starting','running') ORDER BY b.batch FOR UPDATE LOOP
+      -- A live runner of another batch finalizes that batch. It reads the stop at its next renewal or
+      -- publish, and a versioned batch stays with the job service for a closing write.
+      CONTINUE WHEN open_batch.batch<>p_batch AND open_batch.status='running' AND
+        open_batch.lease_expires_at IS NOT NULL AND open_batch.lease_expires_at>now_at;
+      IF open_batch.result_version=0 THEN
+        UPDATE cc.job_batches b SET
+          status=CASE WHEN requested THEN 'cancelled' ELSE 'skipped' END,
+          succeeded=0,failed=0,unknown=0,expired=0,issued=0,
+          cancelled=CASE WHEN requested THEN b.item_count ELSE 0 END,
+          skipped=CASE WHEN requested THEN 0 ELSE b.item_count END,
+          attempt_id=NULL,execution_id=NULL,lease_expires_at=NULL,start_deadline_at=NULL,
+          close_reason=close_outcome,settled_at=now_at,changed_at=now_at
+          WHERE b.job_id=p_job AND b.batch=open_batch.batch;
+      ELSE
+        -- The file holds the outcomes. The transaction only records the close reason and fences the
+        -- attempt, so the closing write of section 6.5 can publish the final version.
+        UPDATE cc.job_batches b SET attempt_id=NULL,execution_id=NULL,lease_expires_at=NULL,
+          start_deadline_at=NULL,close_reason=close_outcome,changed_at=now_at
+          WHERE b.job_id=p_job AND b.batch=open_batch.batch;
+      END IF;
+    END LOOP;
+    PERFORM 1 FROM cc.google_connection c WHERE c.customer_id=p_customer FOR KEY SHARE;
+    PERFORM cc.fan_in_job_batches(p_job);
     RETURN jsonb_build_object('outcome','stopped','cancelRequested',requested,
       'closeReason',close_outcome);
   END IF;
@@ -408,6 +442,10 @@ BEGIN
   IF batch.job_id IS NULL THEN
     RAISE EXCEPTION 'The job batch does not exist.' USING ERRCODE='22023';
   END IF;
+  -- The publication takes the result artifact and the connection. Both locks come before the live
+  -- fence, so a wait cannot let the runner or poll lease expire after the check (review R4).
+  PERFORM 1 FROM cc.google_connection c WHERE c.customer_id=p_customer FOR KEY SHARE;
+  PERFORM 1 FROM cc.artifacts a WHERE a.id=p_result_artifact_id FOR KEY SHARE;
   now_at:=clock_timestamp();
   issue_count:=(p_counts->>'issued')::integer;
   total:=(p_counts->>'succeeded')::integer+(p_counts->>'failed')::integer+
@@ -466,11 +504,9 @@ BEGIN
     -- The final publish adds the batch-result audit row (section 2.6).
     INSERT INTO cc.job_audit_files(job_id,role,batch,result_version,artifact_id)
       VALUES(p_job,'batch-result',p_batch,p_version,p_result_artifact_id);
-    PERFORM 1 FROM cc.google_connection c WHERE c.customer_id=p_customer FOR KEY SHARE;
     fan:=cc.fan_in_job_batches(p_job);
   ELSE
     PERFORM cc.refresh_job_batch_counters(p_job);
-    PERFORM 1 FROM cc.google_connection c WHERE c.customer_id=p_customer FOR KEY SHARE;
     element:=cc.record_job_change(p_job,false);
     fan:=jsonb_build_object('jobId',p_job,'status',job.status,'finishedAt',job.finished_at,
       'publication',element);
