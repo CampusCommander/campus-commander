@@ -180,6 +180,12 @@ test('external dependencies omit local workloads and receive explicit network pa
   ])
     assert.equal(workload(list, key), undefined);
   assert.equal(
+    workload(list, 'api').spec.template.spec.containers[0].env.find(
+      (entry) => entry.name === 'CC_JOB_BATCH_CONCURRENCY',
+    ).value,
+    '4',
+  );
+  assert.equal(
     list.items.filter((item) => item.kind === 'PersistentVolumeClaim').length,
     1,
   );
@@ -282,4 +288,27 @@ test('database wait containers receive only configuration and their database cre
       .sort();
     assert.deepEqual(projected, expected);
   }
+});
+
+test('sets the installer batch value on the API and the Kestra thread count', () => {
+  const list = render();
+  const api = workload(list, 'api').spec.template.spec.containers[0];
+  assert.equal(
+    api.env.find((entry) => entry.name === 'CC_JOB_BATCH_CONCURRENCY').value,
+    '4',
+  );
+  for (const item of list.items)
+    if (item.kind === 'Deployment') {
+      const name = item.spec.template.metadata.labels['app.kubernetes.io/name'];
+      const container = item.spec.template.spec.containers[0];
+      assert.equal(
+        container.env?.some(
+          (entry) => entry.name === 'CC_JOB_BATCH_CONCURRENCY',
+        ) ?? false,
+        name === 'api',
+        `${name} must hold the installer batch value only on the API`,
+      );
+    }
+  const kestra = workload(list, 'kestra').spec.template.spec.containers[0];
+  assert.deepEqual(kestra.args.slice(-2), ['--worker-thread', '8']);
 });

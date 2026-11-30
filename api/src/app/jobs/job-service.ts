@@ -106,6 +106,8 @@ export interface JobServiceOptions {
   storage?: JobBatchStorage;
   /** One database transaction of the closing write. The module passes DatabaseService.transaction. */
   transaction?: JobBatchTransaction;
+  /** The installer batch concurrency. The module passes the value of the configuration. */
+  installerBatchConcurrency?: number | null;
   /** Monotonic milliseconds. The hold write measures its own stall on it, never on the wall clock. */
   clock?: () => number;
 }
@@ -170,6 +172,7 @@ export class JobService {
             transaction: options.transaction,
             storage: options.storage,
             orchestration: options.orchestration,
+            installerBatchConcurrency: options.installerBatchConcurrency,
           })
         : undefined;
     this.clock = options.clock ?? (() => performance.now());

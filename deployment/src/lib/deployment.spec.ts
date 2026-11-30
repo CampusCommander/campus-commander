@@ -12,6 +12,8 @@ import { spawnSync } from 'node:child_process';
 import { describe, expect, it } from 'vitest';
 import {
   DeploymentConfigurationError,
+  jobBatchConcurrency,
+  kestraWorkerThreads,
   parseDeploymentConfig,
   validateProfileSet,
   type DeploymentProfile,
@@ -458,6 +460,34 @@ describe('Phase 1 deployment contract', () => {
         );
       }
     }
+  });
+});
+
+describe('Installer batch concurrency', () => {
+  const rows: {
+    memoryLimitMiB: number;
+    cpuLimitMillis: number;
+    value: number;
+  }[] = [
+    { memoryLimitMiB: 512, cpuLimitMillis: 500, value: 4 },
+    { memoryLimitMiB: 512, cpuLimitMillis: 2000, value: 8 },
+    { memoryLimitMiB: 1024, cpuLimitMillis: 2000, value: 16 },
+    { memoryLimitMiB: 4096, cpuLimitMillis: 8000, value: 32 },
+    { memoryLimitMiB: 300, cpuLimitMillis: 125, value: 2 },
+    { memoryLimitMiB: 200, cpuLimitMillis: 500, value: 2 },
+  ];
+  it.each(rows)(
+    'answers $value for $memoryLimitMiB MiB and $cpuLimitMillis millicores',
+    ({ memoryLimitMiB, cpuLimitMillis, value }) => {
+      expect(jobBatchConcurrency({ memoryLimitMiB, cpuLimitMillis })).toBe(
+        value,
+      );
+    },
+  );
+
+  it('answers the batch concurrency plus four Kestra worker threads', () => {
+    expect(kestraWorkerThreads(4)).toBe(8);
+    expect(kestraWorkerThreads(32)).toBe(36);
   });
 });
 

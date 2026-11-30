@@ -182,3 +182,25 @@ test('applies API replica counts without duplicating migration jobs', () => {
   ])
     assert.equal(compose.services[name].deploy.replicas, undefined);
 });
+
+test('sets the installer batch value on the API and the Kestra thread count', () => {
+  const compose = renderAllDocker(config, release);
+  assert.equal(compose.services.api.environment.CC_JOB_BATCH_CONCURRENCY, '4');
+  for (const [name, service] of Object.entries(compose.services))
+    if (name !== 'api')
+      assert.equal(
+        service.environment?.CC_JOB_BATCH_CONCURRENCY,
+        undefined,
+        `${name} must not hold the installer batch value`,
+      );
+  assert.ok(compose.services.kestra.command[0].endsWith('--worker-thread 8'));
+});
+
+test('renders a larger worker limit as a larger batch value and thread count', () => {
+  const changed = structuredClone(config);
+  changed.services.workers.placement.resources.cpuLimitMillis = 2000;
+  changed.services.workers.placement.resources.memoryLimitMiB = 1024;
+  const compose = renderAllDocker(changed, release);
+  assert.equal(compose.services.api.environment.CC_JOB_BATCH_CONCURRENCY, '16');
+  assert.ok(compose.services.kestra.command[0].endsWith('--worker-thread 20'));
+});

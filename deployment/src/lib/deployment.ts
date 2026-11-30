@@ -563,6 +563,29 @@ export function parseDeploymentConfig(input: unknown): DeploymentConfig {
   return result.data;
 }
 
+/**
+ * The installer batch concurrency of one worker replica (addendum section 12.1).
+ * The memory term, the CPU term, and the cap bound the value. The floor of 2 applies last.
+ */
+export function jobBatchConcurrency(resources: {
+  cpuLimitMillis: number;
+  memoryLimitMiB: number;
+}): number {
+  return Math.max(
+    2,
+    Math.min(
+      Math.floor((resources.memoryLimitMiB - 256) / 32),
+      Math.floor((resources.cpuLimitMillis * 8) / 1000),
+      32,
+    ),
+  );
+}
+
+/** The Kestra worker thread count that the installer sets (addendum section 5). */
+export function kestraWorkerThreads(batchConcurrency: number): number {
+  return batchConcurrency + 4;
+}
+
 /** Validate the release profile set before packaging examples. */
 export function validateProfileSet(configs: readonly DeploymentConfig[]): void {
   const profiles = new Set(configs.map((config) => config.profile));
