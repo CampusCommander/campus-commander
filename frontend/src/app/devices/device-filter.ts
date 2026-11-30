@@ -72,6 +72,8 @@ export class DeviceFilter {
   protected readonly field = signal<DeviceField | null>(null);
   protected readonly operator = signal('contains');
   protected readonly value = signal('');
+  /** The end of a Between date range. */
+  protected readonly beforeValue = signal('');
   protected readonly battery = signal<readonly BatteryFilterValue[]>([]);
   protected readonly status = signal<readonly DeviceStatusFilterValue[]>([]);
   protected readonly unitValues = signal<readonly string[]>([]);
@@ -134,11 +136,7 @@ export class DeviceFilter {
           : field.kind === 'orgUnit'
             ? { field: field.id, operator: 'in', values: this.unitValues() }
             : field.kind === 'date'
-              ? {
-                  field: field.id,
-                  operator: this.operator(),
-                  value: dateInputToIso(this.value()),
-                }
+              ? this.datePredicate(field)
               : this.operator() === 'isEmpty'
                 ? { field: field.id, operator: 'isEmpty' }
                 : {
@@ -153,6 +151,29 @@ export class DeviceFilter {
       ? null
       : parsed.data;
   });
+
+  private datePredicate(field: DeviceField): unknown {
+    if (this.operator() === 'between')
+      return {
+        field: field.id,
+        operator: 'between',
+        after: dateInputToIso(this.value()),
+        before: dateInputToIso(this.beforeValue()),
+      };
+    if (this.operator() === 'isEmpty')
+      return { field: field.id, operator: 'isEmpty' };
+    if (this.operator() === 'beforeOrEmpty')
+      return {
+        field: field.id,
+        operator: 'beforeOrEmpty',
+        value: dateInputToIso(this.value()),
+      };
+    return {
+      field: field.id,
+      operator: this.operator(),
+      value: dateInputToIso(this.value()),
+    };
+  }
 
   constructor() {
     effect(() => {
@@ -218,6 +239,7 @@ export class DeviceFilter {
           : 'contains',
     );
     this.value.set('');
+    this.beforeValue.set('');
     this.battery.set([]);
     this.status.set([]);
     this.unitValues.set([]);
@@ -239,9 +261,13 @@ export class DeviceFilter {
     else if (predicate.field === 'status') this.status.set(predicate.values);
     else if (predicate.field === 'orgUnitPath')
       this.unitValues.set(predicate.values);
-    else if (predicate.field === 'lastContact')
-      this.value.set(dateInputValue(predicate.value));
-    else if ('value' in predicate) this.value.set(predicate.value);
+    else if (predicate.field === 'lastContact') {
+      if (predicate.operator === 'between') {
+        this.value.set(dateInputValue(predicate.after));
+        this.beforeValue.set(dateInputValue(predicate.before));
+      } else if (predicate.operator !== 'isEmpty')
+        this.value.set(dateInputValue(predicate.value));
+    } else if ('value' in predicate) this.value.set(predicate.value);
   }
 
   protected toggleBattery(value: BatteryFilterValue, checked: boolean): void {

@@ -65,10 +65,28 @@
       (change)="operator.set($any($event.target).value)"
     >
       @for (item of dateOperators; track item.id) {
-      <option [value]="item.id">{{ item.label }}</option>
+      <option [value]="item.id" [selected]="item.id === operator()">
+        {{ item.label }}
+      </option>
       }
     </select></label
   >
+  @if (operator() === 'between') {
+  <label class="field"
+    >On or after
+    <input
+      type="date"
+      [value]="value()"
+      (input)="value.set($any($event.target).value)"
+  /></label>
+  <label class="field"
+    >Before
+    <input
+      type="date"
+      [value]="beforeValue()"
+      (input)="beforeValue.set($any($event.target).value)"
+  /></label>
+  } @else if (operator() !== 'isEmpty') {
   <label class="field"
     >Date
     <input
@@ -76,7 +94,7 @@
       [value]="value()"
       (input)="value.set($any($event.target).value)"
   /></label>
-  } @default {
+  } } @default {
   <label class="field"
     >Operator
     <select

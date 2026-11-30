@@ -18,8 +18,9 @@ const textModel = z.object({
 });
 const dateModel = z.object({
   filterType: z.literal('date'),
-  type: z.enum(['before', 'after']),
-  dateFrom: z.string(),
+  type: z.enum(['before', 'after', 'inRange', 'blank', 'beforeOrEmpty']),
+  dateFrom: z.string().nullish(),
+  dateTo: z.string().nullish(),
 });
 const setModel = z.object({
   filterType: z.literal('set'),
@@ -35,10 +36,21 @@ function predicateFor(field: DeviceField, model: unknown): unknown {
   }
   if (field.kind === 'date') {
     const date = dateModel.parse(model);
+    const from = dateInputToIso((date.dateFrom ?? '').slice(0, 10));
+    if (date.type === 'blank') return { field: field.id, operator: 'isEmpty' };
+    if (date.type === 'inRange')
+      return {
+        field: field.id,
+        operator: 'between',
+        after: from,
+        before: dateInputToIso((date.dateTo ?? '').slice(0, 10)),
+      };
+    if (date.type === 'beforeOrEmpty')
+      return { field: field.id, operator: 'beforeOrEmpty', value: from };
     return {
       field: field.id,
       operator: date.type,
-      value: dateInputToIso(date.dateFrom.slice(0, 10)),
+      value: from,
     };
   }
   const set = setModel.parse(model);
@@ -79,14 +91,24 @@ export function filterModelFromPredicates(
         filterType: 'set',
         values: [...predicate.values],
       };
-    else if (predicate.field === 'lastContact')
-      model[predicate.field] = {
-        filterType: 'date',
-        type: predicate.operator,
-        dateFrom: `${dateInputValue(predicate.value)} 00:00:00`,
-        dateTo: null,
-      };
-    else if (predicate.operator === 'isEmpty')
+    else if (predicate.field === 'lastContact') {
+      if (predicate.operator === 'between')
+        model[predicate.field] = {
+          filterType: 'date',
+          type: 'inRange',
+          dateFrom: `${dateInputValue(predicate.after)} 00:00:00`,
+          dateTo: `${dateInputValue(predicate.before)} 00:00:00`,
+        };
+      else if (predicate.operator === 'isEmpty')
+        model[predicate.field] = { filterType: 'date', type: 'blank' };
+      else
+        model[predicate.field] = {
+          filterType: 'date',
+          type: predicate.operator,
+          dateFrom: `${dateInputValue(predicate.value)} 00:00:00`,
+          dateTo: null,
+        };
+    } else if (predicate.operator === 'isEmpty')
       model[predicate.field] = { filterType: 'text', type: 'blank' };
     else
       model[predicate.field] = {

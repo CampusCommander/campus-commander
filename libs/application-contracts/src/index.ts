@@ -20,6 +20,7 @@ export {
 
 export * from './lib/school-scopes';
 export * from './lib/devices';
+export * from './lib/fleet-status';
 export * from './lib/entity-cache';
 export * from './lib/jobs';
 export * from './lib/job-batch-files';

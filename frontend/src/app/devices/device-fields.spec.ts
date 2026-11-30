@@ -1,6 +1,12 @@
 import type {
+  DeviceFleetCountKey,
   DevicePredicate,
   DeviceSyncFailure,
+} from '@campus/application-contracts';
+import {
+  deviceDrillThroughSchema,
+  deviceFleetStatusLink,
+  expandDeviceDrillThrough,
 } from '@campus/application-contracts';
 import {
   batteryText,
@@ -67,6 +73,27 @@ describe('device fields', () => {
       [
         { field: 'lastContact', operator: 'before', value: day },
         'Device contact before: Oct 1, 2026',
+      ],
+      [
+        {
+          field: 'lastContact',
+          operator: 'between',
+          after: new Date(2026, 8, 1).toISOString(),
+          before: new Date(2026, 10, 2).toISOString(),
+        },
+        'Device contact between: Sep 1, 2026 and Nov 2, 2026',
+      ],
+      [
+        { field: 'lastContact', operator: 'isEmpty' },
+        'Device contact is empty',
+      ],
+      [
+        {
+          field: 'lastContact',
+          operator: 'beforeOrEmpty',
+          value: new Date(2026, 10, 2).toISOString(),
+        },
+        'Device contact before or empty: Nov 2, 2026',
       ],
     ];
     for (const [predicate, label] of cases)
@@ -259,4 +286,201 @@ it('offers Status as a filter field', () => {
   expect(suggestions('status').fields.map((field) => field.label)).toEqual([
     'Status',
   ]);
+});
+
+it('labels every Fleet Status link after the landing expansion', () => {
+  const contact28 = new Date(2026, 10, 2).toISOString();
+  const answer = {
+    sync: {
+      customerId: 'C0123456',
+      generation: 7,
+      status: 'ready' as const,
+      observedAt: '2026-11-30T12:12:00.000Z',
+      deviceCount: 4849,
+      failure: null,
+      telemetryFailure: null,
+      startedAt: '2026-11-30T12:10:00.000Z',
+      checkedAt: '2026-11-30T12:12:00.000Z',
+      stale: false,
+    },
+    readAt: '2026-11-30T14:15:00.000Z',
+    timeZone: 'America/New_York',
+    cutoffs: {
+      contact7: new Date(2026, 10, 23).toISOString(),
+      contact28,
+      contact90: new Date(2026, 8, 1).toISOString(),
+      today: '2026-11-30',
+      expirationLater: '2027-11-30',
+    },
+    devices: { population: 4812, deprovisioned: 37, otherStatus: 0 },
+    orgUnits: {
+      rows: [
+        { path: '/', own: 0, total: 4849 },
+        { path: '/Students', own: 0, total: 3415 },
+        { path: '/Students/High School', own: 1904, total: 1904 },
+      ],
+      truncated: false,
+    },
+    contact: {
+      days0to7: 3960,
+      days8to28: 488,
+      days29to90: 241,
+      over90: 96,
+      never: 27,
+      noRecentContact: 364,
+    },
+    battery: {
+      normal: 3702,
+      replaceSoon: 418,
+      replaceNow: 205,
+      noReport: 451,
+      unavailable: 36,
+    },
+    autoUpdate: null,
+  };
+  const paths = ['/Students', '/Students/High School'];
+  const labels = (link: string | null): string[] => {
+    expect(link).not.toBeNull();
+    const filters = new URL(link!, 'https://example.org').searchParams.get(
+      'filters',
+    )!;
+    const expanded = expandDeviceDrillThrough(
+      deviceDrillThroughSchema.parse(JSON.parse(filters)),
+      paths,
+    );
+    expect(expanded).not.toBeNull();
+    return expanded!.map(chipLabel);
+  };
+  expect(
+    labels(
+      deviceFleetStatusLink(answer, { section: 'devices', key: 'population' }),
+    ),
+  ).toEqual(['Status · Active, Disabled']);
+  const rootLink = deviceFleetStatusLink(answer, {
+    section: 'orgUnits',
+    path: '/',
+  });
+  expect(rootLink).toBe(
+    deviceFleetStatusLink(answer, { section: 'devices', key: 'population' }),
+  );
+  expect(
+    deviceDrillThroughSchema.parse(
+      JSON.parse(
+        new URL(rootLink!, 'https://example.org').searchParams.get('filters')!,
+      ),
+    ),
+  ).toEqual([
+    { field: 'status', operator: 'is', values: ['ACTIVE', 'DISABLED'] },
+  ]);
+  expect(labels(rootLink)).toEqual(['Status · Active, Disabled']);
+  expect(
+    labels(
+      deviceFleetStatusLink(answer, { section: 'orgUnits', path: '/Students' }),
+    ),
+  ).toEqual([
+    'Status · Active, Disabled',
+    'Organization unit · /Students, /Students/High School',
+  ]);
+  expect(
+    labels(
+      deviceFleetStatusLink(answer, { section: 'battery', key: 'replaceNow' }),
+    ),
+  ).toEqual(['Status · Active, Disabled', 'Battery · Replace now']);
+  expect(
+    labels(
+      deviceFleetStatusLink(answer, {
+        section: 'contact',
+        key: 'noRecentContact',
+      }),
+    ),
+  ).toEqual([
+    'Status · Active, Disabled',
+    'Device contact before or empty: Nov 2, 2026',
+  ]);
+  // Every link of the seeded answer, in the order of the Scope item 5 table.
+  const counts: [DeviceFleetCountKey, string[] | null][] = [
+    [{ section: 'devices', key: 'population' }, ['Status · Active, Disabled']],
+    [{ section: 'devices', key: 'deprovisioned' }, ['Status · Deprovisioned']],
+    [{ section: 'devices', key: 'otherStatus' }, null],
+    [{ section: 'orgUnits', path: '/' }, ['Status · Active, Disabled']],
+    [
+      { section: 'orgUnits', path: '/Students' },
+      [
+        'Status · Active, Disabled',
+        'Organization unit · /Students, /Students/High School',
+      ],
+    ],
+    [
+      { section: 'orgUnits', path: '/Students/High School' },
+      [
+        'Status · Active, Disabled',
+        'Organization unit · /Students/High School',
+      ],
+    ],
+    [
+      { section: 'contact', key: 'days0to7' },
+      ['Status · Active, Disabled', 'Device contact on or after: Nov 23, 2026'],
+    ],
+    [
+      { section: 'contact', key: 'days8to28' },
+      [
+        'Status · Active, Disabled',
+        'Device contact between: Nov 2, 2026 and Nov 23, 2026',
+      ],
+    ],
+    [
+      { section: 'contact', key: 'days29to90' },
+      [
+        'Status · Active, Disabled',
+        'Device contact between: Sep 1, 2026 and Nov 2, 2026',
+      ],
+    ],
+    [
+      { section: 'contact', key: 'over90' },
+      ['Status · Active, Disabled', 'Device contact before: Sep 1, 2026'],
+    ],
+    [
+      { section: 'contact', key: 'never' },
+      ['Status · Active, Disabled', 'Device contact is empty'],
+    ],
+    [
+      { section: 'contact', key: 'noRecentContact' },
+      [
+        'Status · Active, Disabled',
+        'Device contact before or empty: Nov 2, 2026',
+      ],
+    ],
+    [
+      { section: 'battery', key: 'normal' },
+      ['Status · Active, Disabled', 'Battery · Normal'],
+    ],
+    [
+      { section: 'battery', key: 'replaceSoon' },
+      ['Status · Active, Disabled', 'Battery · Replace soon'],
+    ],
+    [
+      { section: 'battery', key: 'replaceNow' },
+      ['Status · Active, Disabled', 'Battery · Replace now'],
+    ],
+    [
+      { section: 'battery', key: 'noReport' },
+      ['Status · Active, Disabled', 'Battery · No battery report'],
+    ],
+    [
+      { section: 'battery', key: 'unavailable' },
+      ['Status · Active, Disabled', 'Battery · Unavailable'],
+    ],
+    [{ section: 'autoUpdate', key: 'expired' }, null],
+    [{ section: 'autoUpdate', key: 'within12Months' }, null],
+    [{ section: 'autoUpdate', key: 'later' }, null],
+    [{ section: 'autoUpdate', key: 'noData' }, null],
+  ];
+  for (const [key, expected] of counts) {
+    const link = deviceFleetStatusLink(answer, key);
+    if (!expected) {
+      expect(link).toBeNull();
+      continue;
+    }
+    expect(labels(link)).toEqual(expected);
+  }
 });

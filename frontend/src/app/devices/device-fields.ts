@@ -82,6 +82,9 @@ export const TEXT_OPERATORS = [
 export const DATE_OPERATORS = [
   { id: 'before', label: 'Before' },
   { id: 'after', label: 'On or after' },
+  { id: 'between', label: 'Between' },
+  { id: 'isEmpty', label: 'Is empty' },
+  { id: 'beforeOrEmpty', label: 'Before or empty' },
 ] as const;
 export function fieldFor(id: DeviceSortField): DeviceField {
   const field = DEVICE_FIELDS.find((candidate) => candidate.id === id);
@@ -121,8 +124,14 @@ export function chipLabel(predicate: DevicePredicate): string {
           ? predicate.values.join(', ')
           : `${predicate.values.length} units`
     }`;
-  if (predicate.field === 'lastContact')
+  if (predicate.field === 'lastContact') {
+    if (predicate.operator === 'between')
+      return `${label} between: ${day(predicate.after)} and ${day(predicate.before)}`;
+    if (predicate.operator === 'isEmpty') return `${label} is empty`;
+    if (predicate.operator === 'beforeOrEmpty')
+      return `${label} before or empty: ${day(predicate.value)}`;
     return `${label} ${predicate.operator === 'before' ? 'before' : 'on or after'}: ${day(predicate.value)}`;
+  }
   if (predicate.operator === 'isEmpty') return `${label} is empty`;
   const operator = TEXT_OPERATORS.find(
     (candidate) => candidate.id === predicate.operator,

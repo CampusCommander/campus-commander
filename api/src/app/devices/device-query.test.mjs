@@ -135,6 +135,48 @@ test('empty, date, and battery sorts use fixed expressions', () => {
   );
 });
 
+test('the new contact operators keep their SQL text and parameters', () => {
+  const between = query({
+    predicates: [
+      {
+        field: 'lastContact',
+        operator: 'between',
+        after: '2026-11-02T05:00:00.000Z',
+        before: '2026-11-09T05:00:00.000Z',
+      },
+    ],
+  });
+  assert.ok(
+    between.rows.text.includes(
+      '(d.last_contact >= $2::timestamptz AND d.last_contact < $3::timestamptz)',
+    ),
+  );
+  assert.deepEqual(between.rows.values.slice(1, 3), [
+    '2026-11-02T05:00:00.000Z',
+    '2026-11-09T05:00:00.000Z',
+  ]);
+  const empty = query({
+    predicates: [{ field: 'lastContact', operator: 'isEmpty' }],
+  });
+  assert.ok(empty.rows.text.includes('d.last_contact IS NULL'));
+  const beforeOrEmpty = query({
+    predicates: [
+      {
+        field: 'lastContact',
+        operator: 'beforeOrEmpty',
+        value: '2026-11-02T05:00:00.000Z',
+      },
+    ],
+  });
+  assert.ok(
+    beforeOrEmpty.rows.text.includes(
+      '(d.last_contact < $2::timestamptz OR d.last_contact IS NULL)',
+    ),
+  );
+  assert.equal(beforeOrEmpty.rows.text.includes('<= $2'), false);
+  assert.deepEqual(beforeOrEmpty.rows.values[1], '2026-11-02T05:00:00.000Z');
+});
+
 test('the annotated user filters, sorts, and reads from its own column', () => {
   const { rows } = query({
     predicates: [

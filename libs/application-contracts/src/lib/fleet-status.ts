@@ -1,0 +1,293 @@
+import * as z from 'zod';
+import {
+  batteryFilterValueSchema,
+  devicePredicateSchema,
+  deviceSyncStateSchema,
+  type DevicePredicate,
+} from './devices';
+
+/** The local date of the expiration bands. */
+const calendarDate = z
+  .string()
+  .regex(/^\d{4}-\d{2}-\d{2}$/, 'Expected YYYY-MM-DD.')
+  .refine((value) => z.regexes.date.test(value), {
+    message: 'Expected a calendar date.',
+  });
+
+const count = z.number().int().min(0);
+
+const deviceCountsSchema = z.strictObject({
+  population: count,
+  deprovisioned: count,
+  otherStatus: count,
+});
+
+const cutoffsSchema = z.strictObject({
+  contact7: z.iso.datetime({ offset: true }),
+  contact28: z.iso.datetime({ offset: true }),
+  contact90: z.iso.datetime({ offset: true }),
+  today: calendarDate,
+  expirationLater: calendarDate,
+});
+
+const orgUnitRowSchema = z.strictObject({
+  path: z.string().min(1).max(4096).startsWith('/'),
+  /** The devices whose own path equals this path. */
+  own: count,
+  /** The devices at this path and under it. */
+  total: count,
+});
+
+const orgUnitsSchema = z.strictObject({
+  rows: z.array(orgUnitRowSchema).max(10_000),
+  truncated: z.boolean(),
+});
+
+const contactSchema = z.strictObject({
+  days0to7: count,
+  days8to28: count,
+  days29to90: count,
+  over90: count,
+  never: count,
+  /** Includes the never band (FS10 B). */
+  noRecentContact: count,
+});
+
+const batterySchema = z.strictObject({
+  normal: count,
+  replaceSoon: count,
+  replaceNow: count,
+  noReport: count,
+  unavailable: count,
+});
+
+const autoUpdateSchema = z.strictObject({
+  expired: count,
+  within12Months: count,
+  later: count,
+  noData: count,
+});
+
+/** The device answer of design section 8.2. Slice FS2 fills `autoUpdate`. */
+export const deviceFleetStatusSchema = z.strictObject({
+  /** Null means no Google connection, and every count is then absent. */
+  sync: deviceSyncStateSchema.nullable(),
+  /** The server time of the statement. */
+  readAt: z.iso.datetime({ offset: true }),
+  timeZone: z.string().min(1).max(64),
+  cutoffs: cutoffsSchema.nullable(),
+  devices: deviceCountsSchema.nullable(),
+  orgUnits: orgUnitsSchema.nullable(),
+  contact: contactSchema.nullable(),
+  battery: batterySchema.nullable(),
+  autoUpdate: autoUpdateSchema.nullable(),
+});
+export type DeviceFleetStatus = z.infer<typeof deviceFleetStatusSchema>;
+export type DeviceFleetDevices = z.infer<typeof deviceCountsSchema>;
+export type DeviceFleetCutoffs = z.infer<typeof cutoffsSchema>;
+export type DeviceFleetOrgUnitRow = z.infer<typeof orgUnitRowSchema>;
+export type DeviceFleetContact = z.infer<typeof contactSchema>;
+export type DeviceFleetBattery = z.infer<typeof batterySchema>;
+export type DeviceFleetAutoUpdate = z.infer<typeof autoUpdateSchema>;
+
+/** The URL-only entry of a drill-through link. The page expands it on arrival. */
+export const deviceDrillThroughEntrySchema = z.union([
+  devicePredicateSchema,
+  z.strictObject({
+    field: z.literal('orgUnitPath'),
+    operator: z.literal('within'),
+    path: z.string().min(1).max(4096).startsWith('/'),
+  }),
+]);
+export type DeviceDrillThroughEntry = z.infer<
+  typeof deviceDrillThroughEntrySchema
+>;
+
+/** The `?filters=` JSON of a drill-through link. One chip per field. */
+export const deviceDrillThroughSchema = z
+  .array(deviceDrillThroughEntrySchema)
+  .min(1)
+  .max(20)
+  .refine(
+    (entries) =>
+      new Set(entries.map((entry) => entry.field)).size === entries.length,
+    { message: 'Each field occurs once.' },
+  );
+export type DeviceDrillThrough = z.infer<typeof deviceDrillThroughSchema>;
+
+/** The count that a link opens. `autoUpdate` counts get their link in slice FS2. */
+export type DeviceFleetCountKey =
+  | { section: 'devices'; key: keyof DeviceFleetDevices }
+  | { section: 'orgUnits'; path: string }
+  | { section: 'contact'; key: keyof DeviceFleetContact }
+  | { section: 'battery'; key: keyof DeviceFleetBattery }
+  | { section: 'autoUpdate'; key: keyof DeviceFleetAutoUpdate };
+
+type BatteryFilterValue = z.infer<typeof batteryFilterValueSchema>;
+
+/** The battery predicate value of each answer key. */
+const batteryFilterValues: Record<
+  keyof DeviceFleetBattery,
+  BatteryFilterValue
+> = {
+  normal: 'normal',
+  replaceSoon: 'replace-soon',
+  replaceNow: 'replace-now',
+  noReport: 'no-report',
+  unavailable: 'unavailable',
+};
+
+/** E14: every device link carries the population status chip. */
+function activeDevices(): DevicePredicate {
+  return { field: 'status', operator: 'is', values: ['ACTIVE', 'DISABLED'] };
+}
+
+function contactEntries(
+  key: keyof DeviceFleetContact,
+  cutoffs: DeviceFleetCutoffs,
+): DevicePredicate[] {
+  switch (key) {
+    case 'days0to7':
+      return [
+        { field: 'lastContact', operator: 'after', value: cutoffs.contact7 },
+      ];
+    case 'days8to28':
+      return [
+        {
+          field: 'lastContact',
+          operator: 'between',
+          after: cutoffs.contact28,
+          before: cutoffs.contact7,
+        },
+      ];
+    case 'days29to90':
+      return [
+        {
+          field: 'lastContact',
+          operator: 'between',
+          after: cutoffs.contact90,
+          before: cutoffs.contact28,
+        },
+      ];
+    case 'over90':
+      return [
+        { field: 'lastContact', operator: 'before', value: cutoffs.contact90 },
+      ];
+    case 'never':
+      return [{ field: 'lastContact', operator: 'isEmpty' }];
+    case 'noRecentContact':
+      return [
+        {
+          field: 'lastContact',
+          operator: 'beforeOrEmpty',
+          value: cutoffs.contact28,
+        },
+      ];
+  }
+}
+
+/** A path lies under P when it equals P or starts with P plus `/` (section 7.3). */
+function liesUnder(path: string, parent: string): boolean {
+  return path === parent || path.startsWith(`${parent}/`);
+}
+
+function deviceLink(entries: DeviceDrillThroughEntry[]): string | null {
+  const parsed = deviceDrillThroughSchema.safeParse(entries);
+  if (!parsed.success) return null;
+  return `/devices?filters=${encodeURIComponent(JSON.stringify(parsed.data))}`;
+}
+
+/**
+ * The drill-through link of one count of the device answer, or null for a count without a link.
+ * Design section 8.4. A zero count, a null section, and a null sync have no link.
+ */
+export function deviceFleetStatusLink(
+  answer: DeviceFleetStatus,
+  countKey: DeviceFleetCountKey,
+): string | null {
+  if (!answer.sync) return null;
+  if (countKey.section === 'devices') {
+    const devices = answer.devices;
+    if (!devices || devices[countKey.key] <= 0) return null;
+    // Other status has no link (E3).
+    if (countKey.key === 'otherStatus') return null;
+    return deviceLink(
+      countKey.key === 'deprovisioned'
+        ? [{ field: 'status', operator: 'is', values: ['DEPROVISIONED'] }]
+        : [activeDevices()],
+    );
+  }
+  if (countKey.section === 'orgUnits') {
+    const orgUnits = answer.orgUnits;
+    if (!orgUnits) return null;
+    const row = orgUnits.rows.find(
+      (candidate) => candidate.path === countKey.path,
+    );
+    if (!row || row.total <= 0) return null;
+    // The root row equals the population link: the status entry alone.
+    if (countKey.path === '/') return deviceLink([activeDevices()]);
+    // E8: the OU chip holds at most 1,000 paths.
+    const subtreeRows = orgUnits.rows.filter((candidate) =>
+      liesUnder(candidate.path, countKey.path),
+    ).length;
+    if (subtreeRows > 1000) return null;
+    return deviceLink([
+      activeDevices(),
+      { field: 'orgUnitPath', operator: 'within', path: countKey.path },
+    ]);
+  }
+  if (countKey.section === 'contact') {
+    const contact = answer.contact;
+    const cutoffs = answer.cutoffs;
+    if (!contact || !cutoffs || contact[countKey.key] <= 0) return null;
+    return deviceLink([
+      activeDevices(),
+      ...contactEntries(countKey.key, cutoffs),
+    ]);
+  }
+  if (countKey.section === 'battery') {
+    const battery = answer.battery;
+    if (!battery || battery[countKey.key] <= 0) return null;
+    return deviceLink([
+      activeDevices(),
+      {
+        field: 'battery',
+        operator: 'is',
+        values: [batteryFilterValues[countKey.key]],
+      },
+    ]);
+  }
+  // Slice FS2 adds the auto-update links.
+  return null;
+}
+
+/**
+ * The landing of a drill-through URL: `within` P becomes the `orgUnitPath` `in` predicate of P and
+ * each listed path under P, sorted. Returns null when a result fails the device predicate schema,
+ * for example more than 1,000 paths.
+ */
+export function expandDeviceDrillThrough(
+  entries: readonly DeviceDrillThroughEntry[],
+  orgUnitPaths: readonly string[],
+): DevicePredicate[] | null {
+  const expanded = entries.map((entry): unknown => {
+    if (entry.field === 'orgUnitPath' && entry.operator === 'within') {
+      const values = [
+        entry.path,
+        ...orgUnitPaths.filter((path) => liesUnder(path, entry.path)),
+      ];
+      return {
+        field: 'orgUnitPath',
+        operator: 'in',
+        values: [...new Set(values)].sort(),
+      };
+    }
+    return entry;
+  });
+  const parsed = z
+    .array(devicePredicateSchema)
+    .min(1)
+    .max(20)
+    .safeParse(expanded);
+  return parsed.success ? parsed.data : null;
+}
