@@ -1,0 +1,53 @@
+id: job_batch
+namespace: campus.application
+# One batch of one job (job fan-out addendum section 5). The job service dispatcher counts the
+# batch slots, so this flow sets no flow-level concurrency and no ForEach. It carries identities
+# and file references only (rule J8). It has no finish task and no errors task: a failed execution
+# leaves the batch to the start deadline or the lease, and the job service recovery ends it.
+inputs:
+  - id: customerId
+    type: STRING
+  - id: jobId
+    type: STRING
+  - id: kind
+    type: STRING
+  # The batch number, from 0. Kestra reads the INT input as a JSON number in the body.
+  - id: batch
+    type: INT
+  - id: attemptId
+    type: STRING
+  - id: inputArtifactId
+    type: STRING
+  - id: correlationId
+    type: STRING
+tasks:
+  - id: dispatch
+    type: io.kestra.plugin.core.http.Request
+    uri: '{{ envs.cc_worker_base_url }}/dispatch/job-batch'
+    method: POST
+    contentType: application/json
+    headers:
+      Authorization: "Bearer {{ secret('CC_WORKER_DISPATCH_TOKEN') }}"
+    body: |
+      {{ {
+        "executionId": execution.id,
+        "customerId": inputs.customerId,
+        "jobId": inputs.jobId,
+        "kind": inputs.kind,
+        "batch": inputs.batch,
+        "attemptId": inputs.attemptId,
+        "inputArtifactId": inputs.inputArtifactId,
+        "correlationId": inputs.correlationId
+      } | json }}
+    timeout: PT1H
+    options:
+      timeout:
+        connectTimeout: PT3S
+        readIdleTimeout: PT1H
+    # Only a failed worker request retries here. Every fenced answer and every settled item
+    # returns 200, so a retry never sends a batch twice (section 6.1).
+    retry:
+      type: constant
+      interval: PT5S
+      maxAttempts: 3
+      warningOnRetry: false

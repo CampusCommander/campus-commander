@@ -19,7 +19,11 @@ import { kestraImage, postgresImage } from '../profiles/all-docker/render.mjs';
  * dispatch endpoint. The design section 8.3 P1 test. The run against the real
  * worker belongs to card P2.
  */
-const flows = ['device-update.yaml', 'device-update-reconcile.yaml'];
+const flows = [
+  'device-update.yaml',
+  'device-update-reconcile.yaml',
+  'job-batch.yaml',
+];
 const runtime = JSON.parse(
   await readFile('deployment/kestra/runtime.json', 'utf8'),
 );
@@ -443,6 +447,59 @@ test('the errors tasks post the finish after a batch fails its retries', async (
       executionId,
       batchAttempts: batches.length,
       finishRequests: finishes.length,
+    })}\n`,
+  );
+});
+
+test('Kestra runs job_batch with the seven inputs and no item data', async () => {
+  assert.ok(fixture, 'The Kestra fixture did not start.');
+  const jobId = randomUUID();
+  const attemptId = randomUUID();
+  const correlationId = randomUUID();
+  const recordsBefore = (await fixture.records()).length;
+  const executionId = await fixture.start('job_batch', {
+    customerId: 'C0123456',
+    jobId,
+    kind: 'device-update',
+    batch: 4,
+    attemptId,
+    inputArtifactId: 'batch-input-4',
+    correlationId,
+  });
+  await fixture.waitForState(executionId, 'SUCCESS');
+  const records = (await fixture.records()).slice(recordsBefore);
+  const dispatches = records.filter(
+    (record) => record.path === '/dispatch/job-batch',
+  );
+  assert.equal(dispatches.length, 1, 'One execution posts one batch request.');
+  const [dispatch] = dispatches;
+  assert.equal(dispatch.method, 'POST');
+  assert.equal(dispatch.status, 200);
+  assert.equal(dispatch.body.executionId, executionId);
+  assert.equal(dispatch.body.customerId, 'C0123456');
+  assert.equal(dispatch.body.jobId, jobId);
+  assert.equal(dispatch.body.kind, 'device-update');
+  // The INT input reaches the worker as a JSON number.
+  assert.equal(dispatch.body.batch, 4);
+  assert.equal(dispatch.body.attemptId, attemptId);
+  assert.equal(dispatch.body.inputArtifactId, 'batch-input-4');
+  assert.equal(dispatch.body.correlationId, correlationId);
+  // The flow carries identities and file references only (rule J8).
+  assert.deepEqual(Object.keys(dispatch.body).sort(), [
+    'attemptId',
+    'batch',
+    'correlationId',
+    'customerId',
+    'executionId',
+    'inputArtifactId',
+    'jobId',
+    'kind',
+  ]);
+  process.stdout.write(
+    `${JSON.stringify({
+      scenario: 'job_batch',
+      executionId,
+      dispatchRequests: dispatches.length,
     })}\n`,
   );
 });
