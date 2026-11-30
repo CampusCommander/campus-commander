@@ -58,13 +58,20 @@ const session = {
   csrfToken: 'a'.repeat(64),
 };
 const connected = { customerId: 'C0123456', generation: 1 };
+const previewId = '33333333-3333-4333-8333-333333333333';
 
 let app;
 let origin;
+/** The connection that the sync double answers. Null means no connection. */
+let syncAnswer;
 /** The preview inputs that reached the service double. A refusal must leave this empty. */
 let previews;
 /** The edit previews that reached the service double. A refused read must leave this empty. */
 let editPreviews;
+/** The preview reads that reached the service double. A refusal must leave this empty. */
+let previewReads;
+/** The target pages that reached the service double. A refusal must leave this empty. */
+let targetReads;
 /** The read that the route asks for before it builds an edit preview. */
 let freshRead;
 /** The answers of the fresh-read double, in call order. */
@@ -118,13 +125,16 @@ before(async () => {
 
   previews = [];
   editPreviews = [];
+  previewReads = 0;
+  targetReads = 0;
+  syncAnswer = connected;
   freshRead = [];
   reads = [];
   class PreviewRouteModule {}
   Module({
     controllers: [DeviceUpdatesController],
     providers: [
-      { provide: DevicesService, useValue: { sync: async () => connected } },
+      { provide: DevicesService, useValue: { sync: async () => syncAnswer } },
       {
         provide: DeviceUpdatesService,
         useValue: {
@@ -139,6 +149,14 @@ before(async () => {
               changes: null,
               rows: rows.length,
             };
+          },
+          previewById: async () => {
+            previewReads += 1;
+            return { previewId };
+          },
+          targets: async () => {
+            targetReads += 1;
+            return { targets: [], nextCursor: null };
           },
         },
       },
@@ -547,4 +565,39 @@ test('a credential refusal after the route check answers 403 and reads nothing',
     before,
     'A permission refusal creates no preview.',
   );
+});
+
+async function get(path) {
+  const response = await fetch(`${origin}${path}`);
+  return { status: response.status, body: await response.json() };
+}
+
+/**
+ * The two update preview reads refuse a request without a connection. The service doubles count
+ * every call, so a refused read calls no service method.
+ */
+test('the update preview read refuses a request without a connection', async () => {
+  syncAnswer = null;
+  const before = previewReads;
+  const answer = await get(`/api/devices/updates/previews/${previewId}`);
+  assert.deepEqual(answer, {
+    status: 409,
+    body: { reason: 'connection-required' },
+  });
+  assert.equal(previewReads, before, 'A refused read calls no service method.');
+  syncAnswer = connected;
+});
+
+test('the update preview targets read refuses a request without a connection', async () => {
+  syncAnswer = null;
+  const before = targetReads;
+  const answer = await get(
+    `/api/devices/updates/previews/${previewId}/targets`,
+  );
+  assert.deepEqual(answer, {
+    status: 409,
+    body: { reason: 'connection-required' },
+  });
+  assert.equal(targetReads, before, 'A refused read calls no service method.');
+  syncAnswer = connected;
 });
