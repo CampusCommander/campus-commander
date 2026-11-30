@@ -3,7 +3,7 @@
   "$schema": "../node_modules/nx/schemas/project-schema.json",
   "sourceRoot": "deployment/src",
   "projectType": "library",
-  "tags": [],
+  "tags": ["scope:deployment"],
   "implicitDependencies": ["google-connection", "application-contracts"],
   "targets": {
     "installer-test": {
