@@ -25,14 +25,14 @@ This addendum replaces these parts of earlier designs:
 ## Decision summary
 
 1. Every job kind uses one pipeline: plan, batch input files, dispatcher, batch runner, result files, and fan-in.
-2. PostgreSQL holds the job header, the job summary, and one row per job batch. It holds no row per item (J15, J16).
+2. PostgreSQL holds the job header, the job summary, and one row per job batch. It holds no per-item record. The job detail table of section 10 is a read cache (J16, J17).
 3. The job service dispatcher owns one pool of x batch slots for the install. Free slots rotate across jobs (J10, J11).
 4. One Kestra execution runs one job batch. The generic flow `job_batch` passes only identities and file references (J8).
 5. The batch runner publishes a new result file version before each Google round and at the end of the batch.
 6. Each version publish applies its new outcomes to the EntityCache in the same transaction.
 7. A quota time limit replaces the quota retry count of GoogleBatchRequest (J13, J14).
 8. The last batch settlement derives the job status in its transaction. No Kestra finish task exists.
-9. The job detail view reads per-item results from the batch files (J16).
+9. The job detail view loads the batch files into a temporary PostgreSQL table, and reads that table (J16, J17).
 10. The admission order, the admission hold, and the single write slot leave the code (J1, J12).
 11. The installer sets the batch concurrency. A settings page needs a design before an admin changes it (J4).
 12. The first slice moves the three device write kinds: update, command, and status change.
@@ -101,7 +101,7 @@ One row per job batch. Primary key `(job_id, batch)`. `job_id` references `cc.jo
 | `result_artifact_id`, `result_version`                                | The current result version. Null and 0 before the first publish.                           |
 | `succeeded`, `failed`, `unknown`, `skipped`, `cancelled`              | `integer` counts from the current result version. Pending is `item_count` minus their sum. |
 | `stop_reason`                                                         | Null, or the job failure that stopped the batch.                                           |
-| `verify_attempt`, `verify_lease_expires_at`                           | The read-back lease of a reconcile (section 10.3).                                         |
+| `verify_attempt`, `verify_lease_expires_at`                           | The read-back lease of a reconcile (section 10.4).                                         |
 | `settled_at`, `changed_at`                                            | The settlement time and the time of the last publish.                                      |
 
 A partial index on `(status) WHERE status IN ('pending','starting','running')` serves the dispatcher.
@@ -240,7 +240,7 @@ It answers one result, as wj §5.4 defines for the batch level:
 
 A `claimed` answer returns the input artifact ID and the current result version.
 It also returns the credential envelope and the settings of section 2.4.
-A `stopped` answer settles the batch: unsent items become `skipped` or `cancelled`. No file write is needed (section 10.1).
+A `stopped` answer settles the batch: unsent items become `skipped` or `cancelled`. No file write is needed (section 10.2).
 A failed revalidation also sets the job failure. Every `pending` batch of the job becomes `skipped` with that reason.
 
 ### 6.2 Lease
@@ -335,23 +335,52 @@ When no batch of the job is `pending`, `starting`, or `running`:
 
 ## 10. Job reads
 
-### 10.1 Job detail
+### 10.1 The job detail table
+
+Owner direction, 2026-11-29, verbatim: "When job details are loaded we can put them in a temporary postgress table."
+The direction record names it J17. The batch files stay the record. The table is a read cache that the files rebuild.
+
+`cc.job_detail_items` is an `UNLOGGED` table. Primary key `(job_id, operation_number)`.
+
+| Column                                                | Source                                                   |
+| ----------------------------------------------------- | -------------------------------------------------------- |
+| `job_id`, `operation_number`, `batch`                 | The batch input file.                                    |
+| `entity_id`, `serial_number`, `org_unit_path`         | The batch input file.                                    |
+| `baseline_value`, `requested_value`                   | The batch input file.                                    |
+| `outcome`, `reason`, `google_status`, `google_reason` | The current result version, or the batch status (below). |
+| `observed_value`, `observed_at`, `updated_at`         | The current result version.                              |
+
+- An index on `(job_id, outcome, updated_at DESC, operation_number)` serves the attention filter and the samples.
+- `cc.job_detail_loads(job_id, batch)` holds the loaded `result_version` and batch `status`, and `loaded_at`.
+- `cc.job_detail_reads(job_id)` holds `last_read_at`.
+- A PostgreSQL `TEMPORARY` table lives in one session. The API pool gives each request any session, so a session table fails.
+  An `UNLOGGED` table is shared, skips the write-ahead log, and empties after a crash. A crash therefore costs one reload.
+
+### 10.2 Load and refresh
+
+Every job detail read runs the loader first: the detail, the operations page, and the latest activity.
+
+1. The loader takes a transaction advisory lock for the job. Two readers of one job therefore load it once.
+2. It compares `result_version` and `status` of each `cc.job_batches` row with `cc.job_detail_loads`.
+3. For each changed batch, it reads the current result version, or the input file without a version.
+   It deletes the rows of that batch and inserts the new rows. It updates the load row.
+4. It sets `last_read_at` and commits.
+
+- An item without an outcome reads `pending`. A `cancelled` or `skipped` batch gives its items that outcome.
+- A running job reloads only the batches that published since the last read.
+- A reconcile publishes a new version. The next read reloads that batch.
+- The job service tick deletes the rows of each job with a `last_read_at` older than 30 minutes.
+- Only the loader writes this table. No outcome enters PostgreSQL in another way (O5).
+
+### 10.3 Job reads from the table
 
 - `GET /api/jobs/:displayId` reads the header and the batch counters. Pending is `target_count` minus the counted outcomes.
-- `GET /api/jobs/:displayId/operations` keeps its query and its page limit of 1,000 (wj §2.5).
-  The cursor becomes `<batch>:<position>`. The existing cursor shape is `<number>:<position>` (`api/src/app/jobs/jobs.ts:591`).
-- For each batch in order, the route reads the current result version. Without a version, it reads the input file.
-  An item without an outcome then reads `pending`, or `cancelled` or `skipped` from the batch status.
-- With `attention=true`, the route skips each batch whose `failed` plus `unknown` is 0.
-- One page reads at most `1000 / batch_size + 1` files. The API caches parsed files by artifact ID, up to 64 MB.
-  An artifact never changes, so the cache needs no invalidation.
+- `GET /api/jobs/:displayId/operations` keeps its query, its page limit of 1,000, and its cursor (wj §2.5, `api/src/app/jobs/jobs.ts:591`).
+  It pages the table in operation-number order. `attention=true` selects `failed` and `unknown`.
+- The latest activity samples of wj §2.5 come from the table with the same order and limits.
+- Card P2 measures the first load of a 100,000-item job. The budget is 3 seconds at p95.
 
-### 10.2 Latest activity
-
-The samples of wj §2.5 come from the files. The route reads the current versions of the batches with `failed` or `unknown` above 0.
-It reads them newest `changed_at` first and stops at 3 samples of each kind, or after 5 files.
-
-### 10.3 Reconcile
+### 10.4 Reconcile
 
 - `POST /api/jobs/:displayId/operations/:operationNumber/reconcile` keeps its contract (wj §2.6).
 - The API finds the batch from the operation number. The batch must be `settled`, and the item must be `unknown` in its version.
@@ -402,7 +431,9 @@ Until the page exists, the installer value applies. A fresh install changes it.
 | The 55-minute graceful stop.                                          | The flow request timeout is one hour.                                 |
 | The 10 percent jitter on hinted waits.                                | Parallel batches with one `Retry-After` resume at different times.    |
 | The `jobBatchSize` bound of 1,000.                                    | One page of the job detail is 1,000 items. One file stays below 1 MB. |
-| The 64 MB file cache of the API.                                      | Paging through one job reads each file once.                          |
+| An `UNLOGGED` table for J17.                                          | A session table fails with a connection pool (section 10.1).          |
+| The 30-minute expiry of the detail table.                             | It bounds the table to the jobs that people read.                     |
+| The 3-second budget for a first load of 100,000 items.                | The job detail stays interactive.                                     |
 | The installer formula.                                                | It reproduces today's refresh concurrency. Card P1 measures it.       |
 | The 5-second confirm budget for 100,000 targets.                      | The confirm request stays interactive.                                |
 
@@ -446,18 +477,19 @@ Each later slice adds its own design section before its build.
 | B3   | Planner and files: sections 2.5 and 3.                                                                                                               |
 | B4   | Dispatcher in the job service, the `job_batch` flow, and the recovery of section 4.3.                                                                |
 | B5   | Batch runner for the update, command, and status kinds: section 6.                                                                                   |
-| B6   | Job reads and reconcile: section 10. Cancel: section 11.                                                                                             |
+| B6   | The job detail table, the loader, the job reads, and reconcile: section 10. Cancel: section 11.                                                      |
 | B7   | Installer value and Kestra threads: section 12.1.                                                                                                    |
 | F1   | Client: the `quota-time-limit` reason, the Waiting rule, and the removed `queued` and `held` statuses.                                               |
 | Q1   | Mock stack run: two overlapping 10,000-item jobs, x = 4, a cancel during the run, a worker kill, and a refused Kestra start.                         |
 
 ## 17. Risks
 
-| Risk                                                                            | Control                                                            |
-| ------------------------------------------------------------------------------- | ------------------------------------------------------------------ |
-| Kestra worker threads below `batchConcurrency` queue batches inside Kestra.     | P1 verifies the thread use. The installer sets the thread count.   |
-| A job of 100,000 items starts 200 Kestra executions.                            | P1 measures 200 executions on the mock stack.                      |
-| The batch files become the only per-item record.                                | Retention stays null until the data-safety work (record, J16).     |
-| Parallel batches raise quota answers.                                           | Google decides (J6). The stall clock bounds each batch (J13, J14). |
-| A later job overwrites an earlier job's value, and the earlier read-back fails. | J2 accepts it. The reason `value-differs` names it (section 9).    |
-| One dispatcher transaction serializes all reservations.                         | A pass reserves at most 64 batches. It runs in milliseconds.       |
+| Risk                                                                                         | Control                                                            |
+| -------------------------------------------------------------------------------------------- | ------------------------------------------------------------------ |
+| Kestra worker threads below `batchConcurrency` queue batches inside Kestra.                  | P1 verifies the thread use. The installer sets the thread count.   |
+| A job of 100,000 items starts 200 Kestra executions.                                         | P1 measures 200 executions on the mock stack.                      |
+| The batch files become the only per-item record.                                             | Retention stays null until the data-safety work (record, J16).     |
+| Parallel batches raise quota answers.                                                        | Google decides (J6). The stall clock bounds each batch (J13, J14). |
+| A later job overwrites an earlier job's value, and the earlier read-back fails.              | J2 accepts it. The reason `value-differs` names it (section 9).    |
+| Several large jobs open at once fill the detail table. A 100,000-item job takes about 30 MB. | The 30-minute expiry. One load per job.                            |
+| One dispatcher transaction serializes all reservations.                                      | A pass reserves at most 64 batches. It runs in milliseconds.       |

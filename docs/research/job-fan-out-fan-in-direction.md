@@ -59,6 +59,13 @@ Answers O4 and O5, verbatim:
 | O4  | Does GoogleBatchRequest keep a ceiling on quota retries?                   | B, changed: a time limit replaces the retry count. Each wait has a maximum and a jitter. | J13, J14 |
 | O5  | Where do the per-item results of the job detail page live?                 | Files. PostgreSQL holds the job status and the job summary only.                         | J15, J16 |
 
+Owner direction on the job detail view, 2026-11-29, verbatim:
+
+<!-- prettier-ignore -->
+> #2 When job  details are loaded we can put them in a temporary postgress table.
+
+The design addendum section 10 applies it as rule J17.
+
 ## Names
 
 | Name               | Meaning                                                                                                                   |
@@ -96,6 +103,7 @@ Answers O4 and O5, verbatim:
 | J14 | At the quota time limit, the job batch records its successes and failures. Each item that quota left unprocessed becomes a failure with a try-again-later error.                                        | O4                  |
 | J15 | PostgreSQL holds the job status and the job summary: start, finish, has-error, success count, and failure count. These fields are the owner's example.                                                  | O5                  |
 | J16 | The job detail view reads per-item results from the batch result files. PostgreSQL stores no per-item changes.                                                                                          | O5                  |
+| J17 | When a person opens job details, the API loads the batch files into a temporary PostgreSQL table. The files stay the record.                                                                            | Owner, 2026-11-29   |
 
 J6 matches `docs/portfolio/03-architecture.md:297`: "Do not introduce estimated Google quota balances, fixed budget shares, or a separate quota-management service."
 J7 and J8 match the original design at `docs/archive/architecture/2026-07-22-campus-commander-architecture.md:34` and `:102`.
@@ -137,7 +145,7 @@ flowchart LR
 | 13  | File storage       | `cc.artifacts` exists: `001-foundation.sql:1`. The storage adapter exists: `deployment/storage/index.mjs`, `api/src/app/storage/storage.service.ts`. Exports write artifacts: `worker/src/device-export-store.ts`. | Reuse it for batch files. The interface is at `docs/portfolio/03-architecture.md:301-339`.                 |
 | 14  | Worker capacity    | The all-Docker default is 0.5 CPU and 512 MB: `deployment/profiles/all-docker/render.mjs:50-58`.                                                                                                                   | The installer derives batch concurrency from the resources (J4).                                           |
 | 15  | Entity ordering    | `docs/portfolio/03-architecture.md:256` serializes conflicting operations on an entity.                                                                                                                            | For different jobs, J2 replaces it.                                                                        |
-| 16  | Job detail         | `GET :displayId/operations` pages per-item rows from PostgreSQL: `api/src/app/jobs/jobs.controller.ts:168`.                                                                                                        | Read the batch result files (J16).                                                                         |
+| 16  | Job detail         | `GET :displayId/operations` pages per-item rows from PostgreSQL: `api/src/app/jobs/jobs.controller.ts:168`.                                                                                                        | Load the batch result files into the job detail table (J16, J17).                                          |
 | 17  | Audit scope        | `docs/portfolio/03-architecture.md:456-460` records targets and changed fields. It treats transport files as temporary.                                                                                            | The batch result files carry the per-item record (J16).                                                    |
 
 ## Consequences of the answers
