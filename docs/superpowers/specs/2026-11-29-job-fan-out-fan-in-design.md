@@ -85,7 +85,8 @@ sequenceDiagram
 | `cc.device_update_batches`, `cc.device_update_operations`, `cc.device_update_operation_fields`                                                | J7, J16                              |
 | `cc.job_targets` rows of write jobs                                                                                                           | J16                                  |
 
-AGENTS.md defers data migration. Card B1 edits the migrations in place, and development databases rebuild.
+AGENTS.md defers data migration. Card B9 removes these objects by editing the migrations in place, and development databases rebuild.
+Cards B1 to B8 add the new objects beside them, so `main` keeps working until the switch (section 16).
 
 ### 2.2 `cc.job_batches`
 
@@ -183,7 +184,7 @@ The confirm route of wj §2.4 keeps its checks. Then it plans the job.
 
 - A rolled-back transaction leaves staged files. `discardStaged` removes them, as the import path does.
 - The preview target rows exist only before confirmation (owner decision 2, section 14).
-- Card P2 measures the confirm time for 100,000 targets, the cap of wj §1.2. The budget is 5 seconds at p95.
+- Card B3 measures the planning time for 100,000 targets, the cap of wj §1.2. The budget is 5 seconds at p95.
 
 ## 4. The dispatcher
 
@@ -402,7 +403,7 @@ Every job detail read runs the loader first: the detail, the operations page, an
 - The latest activity samples of wj §2.5 come from the table with the same order and limits.
 - The `waiting` section of the activity read (wj §2.5) lists running jobs with a null `started_at` (owner decision 1).
   `started_at` is the first batch claim (section 2.3). The order is `created_at`, then `display_id`.
-- Card P2 measures the first load of a 100,000-item job. The budget is 3 seconds at p95.
+- Card B6 measures the first load of a 100,000-item job. The budget is 3 seconds at p95.
 
 ### 10.4 Reconcile
 
@@ -496,20 +497,25 @@ Each later slice adds its own design section before its build.
 
 ## 16. Card plan
 
-| Card | Content                                                                                                                                                                           |
-| ---- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| P1   | Kestra checks: one execution per batch, the worker thread use of `Request`, and 200 executions for one job. The batch runner measurement of 12.1.                                 |
-| P2   | The confirm time for 100,000 targets. The `onSend` publish cost per round on the mock stack.                                                                                      |
-| B1   | Schema: section 2, with the audit index of 2.6. Removal of the admission objects. `cc.reserve_job_batches`, `cc.claim_job_batch`, `cc.publish_job_batch_version`, and the fan-in. |
-| B2   | GoogleBatchRequest: section 7, with fake-clock tests of the stall clock and the jitter.                                                                                           |
-| B3   | Planner and files: sections 2.5 and 3.                                                                                                                                            |
-| B4   | Dispatcher in the job service, the `job_batch` flow, and the recovery of section 4.3.                                                                                             |
-| B5   | Batch runner for the update, command, and status kinds: section 6.                                                                                                                |
-| B6   | The job detail table, the loader, the job reads, and reconcile: section 10. Cancel: section 11.                                                                                   |
-| B7   | Installer value and Kestra threads: section 12.1.                                                                                                                                 |
-| F1   | Client: the `quota-time-limit` reason, the Waiting rule, and the removed `queued` and `held` statuses.                                                                            |
-| M1   | Mockup of the "Job settings" page in the settings area (UI-11). The owner approves it before a build card.                                                                        |
-| Q1   | Mock stack run: two overlapping 10,000-item jobs, x = 4, a cancel during the run, a worker kill, and a refused Kestra start.                                                      |
+Cards B1 to B8 add the pipeline beside the current write path. The current path keeps running and its tests stay green.
+Card B9 switches the confirm routes to the planner and removes the old objects of section 2.1. This follows the add and switch rule for a shared mechanism that `main` still uses.
+
+| Card | Profile  | Content                                                                                                                                                      | After           |
+| ---- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------ | --------------- |
+| P1   | platform | Kestra checks: one execution per batch, the worker thread use of `Request`, and 200 executions for one job. The batch runner measurement of 12.1.            | Docs merge      |
+| B1   | backend  | Schema of sections 2.2 to 2.6, added beside the old objects. `cc.reserve_job_batches`, `cc.claim_job_batch`, `cc.publish_job_batch_version`, and the fan-in. | Docs merge      |
+| B2   | backend  | GoogleBatchRequest: section 7, with fake-clock tests of the stall clock and the jitter.                                                                      | Docs merge      |
+| B3   | backend  | Planner and files: sections 2.5 and 3, as a service that tests call. The confirm routes keep the old path. The planning time of section 3.                   | B1              |
+| B4   | backend  | Dispatcher in the job service, the `job_batch` flow, and the recovery of section 4.3. It reserves only jobs that the planner created.                        | B3              |
+| B5   | backend  | Batch runner for the update, command, and status kinds: section 6. The publish cost per round on the mock stack.                                             | B2, B4          |
+| B6   | backend  | The job detail table, the loader, the job reads, and reconcile: section 10. Cancel: section 11. The first-load time of section 10.3.                         | B5              |
+| B7   | platform | Installer value and Kestra threads: section 12.1.                                                                                                            | P1, B4          |
+| M1   | mockup   | Mockup of the "Job settings" page in the settings area (UI-11). The owner approves it before a build card.                                                   | Docs merge      |
+| B8   | backend  | The settings read and save routes of section 2.4, with their edge patterns. The field list follows the approved mockup.                                      | M1 approval, B1 |
+| B9   | backend  | The switch: the confirm routes call the planner. Removal of the section 2.1 objects, the `device-update.yaml` flow, and their tests.                         | B6, B7          |
+| F1   | frontend | Client: the `quota-time-limit` reason, the Waiting rule, and the removed `queued` and `held` statuses.                                                       | B9              |
+| F2   | frontend | The Job settings page from the approved mockup.                                                                                                              | M1 approval, B8 |
+| Q1   | qa       | Mock stack run: two overlapping 10,000-item jobs, x = 4, a cancel during the run, a worker kill, and a refused Kestra start.                                 | F1              |
 
 ## 17. Risks
 
