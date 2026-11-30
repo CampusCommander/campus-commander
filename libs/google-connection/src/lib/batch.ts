@@ -82,10 +82,20 @@ export interface BatchOptions {
   maxInFlight: number;
   maxPages: number;
   retryUnsafeWrites: boolean;
+  /**
+   * End the call when one quota stall runs longer than this many milliseconds.
+   * A quota answer starts the stall clock. A resolved request stops it.
+   * Unset keeps `maxQuotaRetries` and the waits of today.
+   */
+  quotaTimeLimitMs?: number;
 }
 
 export const BATCH_SIZE_LIMIT = 250;
 export const TOKEN_RENEWAL_MS = 45 * 60_000;
+/** Failure reason of a request that the quota time limit stopped (J14). */
+export const QUOTA_TIME_LIMIT_REASON = 'quota-time-limit';
+/** J13: a hinted quota wait spreads by up to 10 percent of its capped value. */
+const QUOTA_HINT_JITTER = 0.1;
 export const BATCH_DEFAULTS: Readonly<BatchOptions> = Object.freeze({
   initialDelayMs: 1_000,
   multiplier: 2,
@@ -252,6 +262,7 @@ export function resolveOptions(
   whole('maxTransientRetries', 0);
   whole('initialDelayMs', 0);
   whole('maxDelayMs', 0);
+  if (options.quotaTimeLimitMs !== undefined) whole('quotaTimeLimitMs', 1);
   if (!Number.isFinite(options.multiplier) || options.multiplier < 1)
     throw new BatchServiceError(
       'invalid-option',
@@ -562,6 +573,8 @@ class BatchRun<T> {
   private round = 0;
   private sequence = 0;
   private fatal: { error: unknown } | null = null;
+  /** Start of the running quota stall, or null while no stall runs (J13). */
+  private quotaStalledAt: number | null = null;
 
   constructor(call: BatchCall<T>, options: BatchOptions, clock: Clock) {
     this.call = call;
@@ -800,6 +813,8 @@ class BatchRun<T> {
     entry: Entry<T>,
     part: BatchPartResponse,
   ): Promise<void> {
+    // The quota time limit may have failed this entry while its batch was in flight.
+    if (!this.pending.has(entry.request.id)) return;
     const { kind, reason } = classifyStatus(part.status, part.body);
     if (kind === 'success') {
       await this.acceptPage(entry, part);
@@ -864,6 +879,8 @@ class BatchRun<T> {
     if (token === null) {
       this.pending.delete(entry.request.id);
       this.result.succeeded.set(entry.request.id, entry.pages);
+      // J13: a success resolves the request, so it stops the stall clock.
+      this.quotaStalledAt = null;
     } else {
       entry.pageToken = token;
       entry.attempts = { quota: 0, transient: 0 };
@@ -891,6 +908,10 @@ class BatchRun<T> {
     body: unknown,
     retryAfter: string | undefined,
   ): Promise<void> {
+    // The quota time limit may have failed this entry while its batch was in flight.
+    if (!this.pending.has(entry.request.id)) return;
+    const timeLimit =
+      kind === 'quota' ? this.options.quotaTimeLimitMs : undefined;
     const limit =
       kind === 'quota'
         ? this.options.maxQuotaRetries
@@ -899,18 +920,31 @@ class BatchRun<T> {
       kind === 'transient' &&
       entry.request.method === 'POST' &&
       !this.options.retryUnsafeWrites;
-    if (unsafe || entry.attempts[kind] >= limit) {
+    if (unsafe || (timeLimit === undefined && entry.attempts[kind] >= limit)) {
       await this.resolveFailure(entry, { kind, status, reason, body }, true);
       return;
     }
-    entry.attempts[kind] += 1;
+    const retry = entry.attempts[kind] + 1;
     const hinted = this.options.honorRetryAfter
       ? retryAfterMs(retryAfter, this.clock.now())
       : null;
     const retryInMs =
       hinted === null
-        ? backoffDelay(entry.attempts[kind], this.options, this.clock.random)
-        : Math.min(hinted, this.options.maxDelayMs);
+        ? backoffDelay(retry, this.options, this.clock.random)
+        : timeLimit === undefined
+          ? Math.min(hinted, this.options.maxDelayMs)
+          : this.hintedQuotaDelay(hinted);
+    if (timeLimit !== undefined) {
+      // J13, J14: the stall clock covers the whole call. The retry must fall inside it.
+      const now = this.clock.now();
+      this.quotaStalledAt ??= now;
+      if (now + retryInMs > this.quotaStalledAt + timeLimit) {
+        // The refused retry never happens, so it does not count as an attempt.
+        await this.failQuotaStall();
+        return;
+      }
+    }
+    entry.attempts[kind] += 1;
     entry.dueAt = this.clock.now() + retryInMs;
     const attempts = { ...entry.attempts };
     await this.call.onResponse?.({
@@ -926,13 +960,40 @@ class BatchRun<T> {
     });
   }
 
+  /** J13: cap a hinted quota wait, then spread it by up to 10 percent. */
+  private hintedQuotaDelay(hintedMs: number): number {
+    const capped = Math.min(hintedMs, this.options.maxDelayMs);
+    return (
+      capped + Math.floor(this.clock.random() * capped * QUOTA_HINT_JITTER)
+    );
+  }
+
+  /** J14: a stall that reaches the limit fails every unresolved request of the call. */
+  private async failQuotaStall(): Promise<void> {
+    for (const entry of [...this.pending.values()])
+      await this.resolveFailure(
+        entry,
+        {
+          kind: 'quota',
+          status: 0,
+          reason: QUOTA_TIME_LIMIT_REASON,
+          body: null,
+        },
+        true,
+      );
+  }
+
   private async resolveFailure(
     entry: Entry<T>,
     failure: Omit<BatchFailure, 'attempts'>,
     notify: boolean,
   ): Promise<void> {
+    // The quota time limit may have failed this entry already.
+    if (!this.pending.has(entry.request.id)) return;
     const final: BatchFailure = { ...failure, attempts: { ...entry.attempts } };
     this.pending.delete(entry.request.id);
+    // J13: a final failure resolves the request, so it stops the stall clock.
+    this.quotaStalledAt = null;
     this.result.failed.set(entry.request.id, final);
     if (notify)
       await this.call.onResponse?.({
