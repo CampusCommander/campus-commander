@@ -1,4 +1,5 @@
 import type {
+  DeviceFleetCountKey,
   DevicePredicate,
   DeviceSyncFailure,
 } from '@campus/application-contracts';
@@ -379,4 +380,84 @@ it('labels every Fleet Status link after the landing expansion', () => {
     'Status · Active, Disabled',
     'Device contact before or empty: Nov 2, 2026',
   ]);
+  // Every link of the seeded answer, in the order of the Scope item 5 table.
+  const counts: [DeviceFleetCountKey, string[] | null][] = [
+    [{ section: 'devices', key: 'population' }, ['Status · Active, Disabled']],
+    [{ section: 'devices', key: 'deprovisioned' }, ['Status · Deprovisioned']],
+    [{ section: 'devices', key: 'otherStatus' }, null],
+    [{ section: 'orgUnits', path: '/' }, null],
+    [
+      { section: 'orgUnits', path: '/Students' },
+      [
+        'Status · Active, Disabled',
+        'Organization unit · /Students, /Students/High School',
+      ],
+    ],
+    [
+      { section: 'orgUnits', path: '/Students/High School' },
+      ['Status · Active, Disabled', 'Organization unit · /Students/High School'],
+    ],
+    [
+      { section: 'contact', key: 'days0to7' },
+      ['Status · Active, Disabled', 'Device contact on or after: Nov 23, 2026'],
+    ],
+    [
+      { section: 'contact', key: 'days8to28' },
+      [
+        'Status · Active, Disabled',
+        'Device contact between: Nov 2, 2026 and Nov 23, 2026',
+      ],
+    ],
+    [
+      { section: 'contact', key: 'days29to90' },
+      [
+        'Status · Active, Disabled',
+        'Device contact between: Sep 1, 2026 and Nov 2, 2026',
+      ],
+    ],
+    [
+      { section: 'contact', key: 'over90' },
+      ['Status · Active, Disabled', 'Device contact before: Sep 1, 2026'],
+    ],
+    [
+      { section: 'contact', key: 'never' },
+      ['Status · Active, Disabled', 'Device contact is empty'],
+    ],
+    [
+      { section: 'contact', key: 'noRecentContact' },
+      ['Status · Active, Disabled', 'Device contact before or empty: Nov 2, 2026'],
+    ],
+    [
+      { section: 'battery', key: 'normal' },
+      ['Status · Active, Disabled', 'Battery · Normal'],
+    ],
+    [
+      { section: 'battery', key: 'replaceSoon' },
+      ['Status · Active, Disabled', 'Battery · Replace soon'],
+    ],
+    [
+      { section: 'battery', key: 'replaceNow' },
+      ['Status · Active, Disabled', 'Battery · Replace now'],
+    ],
+    [
+      { section: 'battery', key: 'noReport' },
+      ['Status · Active, Disabled', 'Battery · No battery report'],
+    ],
+    [
+      { section: 'battery', key: 'unavailable' },
+      ['Status · Active, Disabled', 'Battery · Unavailable'],
+    ],
+    [{ section: 'autoUpdate', key: 'expired' }, null],
+    [{ section: 'autoUpdate', key: 'within12Months' }, null],
+    [{ section: 'autoUpdate', key: 'later' }, null],
+    [{ section: 'autoUpdate', key: 'noData' }, null],
+  ];
+  for (const [key, expected] of counts) {
+    const link = deviceFleetStatusLink(answer, key);
+    if (!expected) {
+      expect(link).toBeNull();
+      continue;
+    }
+    expect(labels(link)).toEqual(expected);
+  }
 });
