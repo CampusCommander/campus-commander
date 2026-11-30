@@ -148,7 +148,10 @@ export interface BatchCall<T> {
   /** The success `page` is shared with the result. Every other event field is a copy. */
   onResponse?(event: BatchResponseEvent<T>): void | Promise<void>;
   onBatch?(event: BatchRoundEvent): void | Promise<void>;
-  /** Called with the request IDs right before the multipart request leaves the worker. */
+  /**
+   * Called with the request IDs right before the multipart request leaves the worker.
+   * A request that resolves while this hook runs does not leave.
+   */
   onSend?(requestIds: readonly string[]): void | Promise<void>;
 }
 
@@ -607,7 +610,14 @@ class BatchRun<T> {
           continue;
         }
         const client = await this.ensureClient();
-        if (client !== null) this.launch(due, client);
+        if (client !== null) {
+          // The quota time limit can fail a due entry while the token mints.
+          // A failed entry must never reach the transport.
+          const live = due.filter((entry) =>
+            this.pending.has(entry.request.id),
+          );
+          if (live.length > 0) this.launch(live, client);
+        }
       }
     } finally {
       await this.settle();
@@ -679,19 +689,25 @@ class BatchRun<T> {
     entries: Entry<T>[],
     client: BatchHttpClient,
   ): Promise<void> {
+    // The quota time limit can fail an entry during an awaited preparation step.
+    // A failed entry must never reach the transport, so recheck after every await.
+    let live = entries.filter((entry) => this.pending.has(entry.request.id));
+    if (live.length === 0) return;
+    const started = this.clock.now();
+    // The caller learns which requests left the worker before any part of them can answer.
+    await this.call.onSend?.(live.map((entry) => entry.request.id));
+    live = live.filter((entry) => this.pending.has(entry.request.id));
+    if (live.length === 0) return;
     const round = ++this.round;
     const byContentId = new Map<string, Entry<T>>();
-    const parts = entries.map((entry) => {
+    const parts = live.map((entry) => {
       const contentId = `cc-${++this.sequence}`;
       byContentId.set(contentId, entry);
       return { contentId, request: sentRequest(entry) };
     });
     const boundary = `batch_${randomUUID()}`;
-    const started = this.clock.now();
     let response: BatchHttpResponse | undefined;
     let failure: unknown;
-    // The caller learns which requests left the worker before any part of them can answer.
-    await this.call.onSend?.(entries.map((entry) => entry.request.id));
     try {
       response = await client.request({
         url: this.call.batchUrl,
@@ -720,9 +736,9 @@ class BatchRun<T> {
     else {
       // An aborted send leaves its requests pending. The run loop fails them as aborted.
       if (failure !== undefined && this.call.signal.aborted) return;
-      await this.outerFailure(entries, status, response, failure);
+      await this.outerFailure(live, status, response, failure);
     }
-    await this.reportRound(round, entries.length, status, started);
+    await this.reportRound(round, live.length, status, started);
   }
 
   /** B7: classify an outer answer that carries no parts. */
@@ -968,19 +984,29 @@ class BatchRun<T> {
     );
   }
 
-  /** J14: a stall that reaches the limit fails every unresolved request of the call. */
+  /**
+   * J14: a stall that reaches the limit fails every unresolved request of the call.
+   * The transition is irrevocable: every entry leaves `pending` and gets its failure
+   * before any observer runs, so a late answer cannot land or schedule a retry.
+   */
   private async failQuotaStall(): Promise<void> {
-    for (const entry of [...this.pending.values()])
-      await this.resolveFailure(
-        entry,
-        {
-          kind: 'quota',
-          status: 0,
-          reason: QUOTA_TIME_LIMIT_REASON,
-          body: null,
-        },
-        true,
-      );
+    const failures: { entry: Entry<T>; failure: BatchFailure }[] = [];
+    for (const entry of [...this.pending.values()]) {
+      const failure: BatchFailure = {
+        kind: 'quota',
+        status: 0,
+        reason: QUOTA_TIME_LIMIT_REASON,
+        attempts: { ...entry.attempts },
+        body: null,
+      };
+      this.pending.delete(entry.request.id);
+      this.result.failed.set(entry.request.id, failure);
+      failures.push({ entry, failure });
+    }
+    // A resolved request stops the stall clock, and the limit resolves every one.
+    this.quotaStalledAt = null;
+    for (const { entry, failure } of failures)
+      await this.notifyFailure(entry, failure);
   }
 
   private async resolveFailure(
@@ -995,17 +1021,23 @@ class BatchRun<T> {
     // J13: a final failure resolves the request, so it stops the stall clock.
     this.quotaStalledAt = null;
     this.result.failed.set(entry.request.id, final);
-    if (notify)
-      await this.call.onResponse?.({
-        id: entry.request.id,
-        request: eventRequest(sentRequest(entry)),
-        attempts: { ...final.attempts },
-        status: final.status,
-        outcome: {
-          kind: 'failed',
-          failure: { ...final, attempts: { ...final.attempts } },
-        },
-      });
+    if (notify) await this.notifyFailure(entry, final);
+  }
+
+  private async notifyFailure(
+    entry: Entry<T>,
+    failure: BatchFailure,
+  ): Promise<void> {
+    await this.call.onResponse?.({
+      id: entry.request.id,
+      request: eventRequest(sentRequest(entry)),
+      attempts: { ...failure.attempts },
+      status: failure.status,
+      outcome: {
+        kind: 'failed',
+        failure: { ...failure, attempts: { ...failure.attempts } },
+      },
+    });
   }
 
   private async reportRound(
