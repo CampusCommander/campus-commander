@@ -483,6 +483,12 @@ Do not require resolution of all 27 gaps before progress.
 Exclude feature removal, broad qualification suites, branch merges, Jira synchronization, and deferred infrastructure work.
 Existing code remains available for inspection. Its existence does not settle product choices.
 
+On 2026-11-29 the owner directed parallel fan-out and fan-in for every job. Owner: "NO job should be blocking. All jobs can run side by side."
+The [fan-out direction record](research/job-fan-out-fan-in-direction.md) quotes him in full and holds the gap analysis.
+
+It replaces the single write slot. Open decisions O1 to O5 of that record come before the design addendum.
+Implementation of the fan-out pipeline is not authorized.
+
 ## Standing constraints
 
 - This is greenfield development. Nothing is live. Development data is disposable.
