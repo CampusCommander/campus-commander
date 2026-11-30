@@ -23,6 +23,8 @@ export async function qualifyJobBatches({
   const jobs = [];
   const artifacts = [];
   const settings = [];
+  const previews = [];
+  const principals = [];
   let actor;
   const result = (text, values = []) =>
     runtime.query(text, values).then((r) => r.rows[0].result);
@@ -34,6 +36,8 @@ export async function qualifyJobBatches({
     const jobMark = jobs.length;
     const artifactMark = artifacts.length;
     const settingsMark = settings.length;
+    const previewMark = previews.length;
+    const principalMark = principals.length;
     try {
       await body();
       results.push(`${name}: pass`);
@@ -46,6 +50,20 @@ export async function qualifyJobBatches({
       await migrator
         .query('DELETE FROM cc.jobs WHERE job_id=$1', [jobId])
         .catch(() => undefined);
+    for (const id of previews.splice(previewMark))
+      await migrator
+        .query('DELETE FROM cc.device_update_previews WHERE preview_id=$1', [
+          id,
+        ])
+        .catch(() => undefined);
+    for (const id of principals.splice(principalMark)) {
+      await migrator
+        .query('DELETE FROM cc.application_grants WHERE principal_id=$1', [id])
+        .catch(() => undefined);
+      await migrator
+        .query('DELETE FROM cc.application_principals WHERE id=$1', [id])
+        .catch(() => undefined);
+    }
     for (const id of settings.splice(settingsMark))
       await migrator
         .query('DELETE FROM cc.job_settings_revisions WHERE request_id=$1', [
@@ -75,9 +93,46 @@ export async function qualifyJobBatches({
     'device-command': ['CMD', 'cc.job_number_cmd'],
     'device-status': ['STS', 'cc.job_number_sts'],
   };
+  const actionOf = {
+    'device-update': 'annotated-location',
+    'device-command': 'reboot',
+    'device-status': 'disable',
+  };
+  const actionGrant = {
+    'annotated-location': 'devices:write',
+    reboot: 'devices:commands',
+    disable: 'devices:status',
+  };
+  /** A confirmer with the two write action grants of its device write action. */
+  const makeConfirmer = async (
+    action = 'annotated-location',
+    { enabled = true } = {},
+  ) => {
+    const id = randomUUID();
+    await admin(
+      `INSERT INTO cc.application_principals(id,issuer,subject,display_name,enabled)
+        VALUES($1,'job-batches',$2,$2,$3)`,
+      [id, `${randomUUID()}@example.org`, enabled],
+    );
+    principals.push(id);
+    for (const granted of ['devices:bulk-actions', actionGrant[action]])
+      await admin(
+        'INSERT INTO cc.application_grants(principal_id,action,scope) VALUES($1,$2,$3)',
+        [
+          id,
+          granted,
+          JSON.stringify({ kind: 'district', customerId: customer }),
+        ],
+      );
+    const row = await adminRow(
+      'SELECT permission_version FROM cc.application_principals WHERE id=$1',
+      [id],
+    );
+    return { id, version: row.permission_version, action };
+  };
   /**
-   * A pipeline job with its pending batches. Tests insert pipeline jobs directly: no preview and no
-   * detail row, because the batch functions read only the header and the batch rows.
+   * A pipeline job with its pending batches. Tests insert pipeline jobs directly. A device write job
+   * also gets the frozen preview and detail row that the claim revalidation reads (section 6.1).
    */
   const makeJob = async ({
     kind = 'inventory-refresh',
@@ -89,6 +144,7 @@ export async function qualifyJobBatches({
     failure = null,
     targetCount,
     pipeline = true,
+    confirmer,
   } = {}) => {
     const jobId = randomUUID();
     const [label, sequence] = prefix[kind];
@@ -117,6 +173,40 @@ export async function qualifyJobBatches({
         cancel,
       ],
     );
+    if (pipeline && actionOf[kind] && batches > 0) {
+      const authority = confirmer ?? (await makeConfirmer(actionOf[kind]));
+      const previewId = randomUUID();
+      await admin(
+        `INSERT INTO cc.device_update_previews(preview_id,display_id,customer_id,created_by,
+          permission_version,generation,action,action_version,selected,eligible,unchanged,excluded,
+          manifest_digest,expires_at)
+        VALUES($1,cc.job_display_id('PV',nextval('cc.preview_number_pv')),$2,$3,$4,$5,$6,1,0,0,0,0,
+          'manifest-digest',clock_timestamp()+interval '1 hour')`,
+        [
+          previewId,
+          customer,
+          actor,
+          authority.version,
+          generation,
+          authority.action,
+        ],
+      );
+      previews.push(previewId);
+      await admin(
+        `INSERT INTO cc.device_update_jobs(job_id,preview_id,action,confirmed_by,
+          confirmer_permission_version,delegated_subject,batch_size,batch_count)
+        VALUES($1,$2,$3,$4,$5,'admin@example.org',$6,$7)`,
+        [
+          jobId,
+          previewId,
+          authority.action,
+          authority.id,
+          authority.version,
+          batchSize ?? itemCount,
+          batches,
+        ],
+      );
+    }
     for (let index = 0; index < batches; index += 1) {
       const input = await makeArtifact();
       await admin(
@@ -131,7 +221,7 @@ export async function qualifyJobBatches({
   const jobRow = (jobId) =>
     adminRow(
       `SELECT status,finished_at,started_at,succeeded,failed,unknown,skipped,cancelled,expired,
-        revision,batch_size,batch_count,last_dispatched_at
+        failure,revision,batch_size,batch_count,last_dispatched_at
         FROM cc.jobs WHERE job_id=$1`,
       [jobId],
     );
@@ -177,7 +267,8 @@ export async function qualifyJobBatches({
     issued: 0,
     ...overrides,
   });
-  const publish = async (
+  const publishOn = async (
+    client,
     jobId,
     batch,
     attempt,
@@ -188,7 +279,7 @@ export async function qualifyJobBatches({
     artifactId,
   ) => {
     const resultArtifact = artifactId ?? (await makeArtifact());
-    return result(
+    const rows = await client.query(
       `SELECT cc.publish_job_batch_version($1,$2,$3,$4,$5,$6,$7,$8,$9::timestamptz) AS result`,
       [
         customer,
@@ -202,6 +293,47 @@ export async function qualifyJobBatches({
         nextPollAt,
       ],
     );
+    return rows.rows[0].result;
+  };
+  const publish = (
+    jobId,
+    batch,
+    attempt,
+    version,
+    value,
+    final,
+    nextPollAt = null,
+    artifactId,
+  ) =>
+    publishOn(
+      runtime,
+      jobId,
+      batch,
+      attempt,
+      version,
+      value,
+      final,
+      nextPollAt,
+      artifactId,
+    );
+  const backendPid = async (client) =>
+    (await client.query('SELECT pg_backend_pid() AS pid')).rows[0].pid;
+  /** Wait until a statement of `pid` blocks, and prove the holder owns a lock it waits on. */
+  const waitBlocked = async (pid, holderPid, label = 'the call') => {
+    let last = null;
+    for (let attempt = 0; attempt < 200; attempt += 1) {
+      const row = (
+        await migrator.query(
+          `SELECT wait_event_type,wait_event,pg_blocking_pids($1::int) AS blockers
+            FROM pg_stat_activity WHERE pid=$1::int`,
+          [pid],
+        )
+      ).rows[0];
+      last = row ?? null;
+      if (row && holderPid !== null && row.blockers.includes(holderPid)) return;
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    throw new Error(`${label} never blocked: ${JSON.stringify(last)}`);
   };
   /** Reserve one batch and claim it, so the check holds a live attempt. */
   const started = async (options = {}) => {
@@ -617,6 +749,46 @@ export async function qualifyJobBatches({
     );
 
     await check(
+      'a cancellation committed during the header wait prevents a reservation',
+      async () => {
+        const jobId = await makeJob({ batches: 1, itemCount: 1 });
+        const holder = await connect('postgres', 'cc-app');
+        const waiter = await connect('cc-app', 'cc-app');
+        let pending;
+        try {
+          await holder.query('BEGIN');
+          await holder.query(
+            `UPDATE cc.jobs SET cancel_requested_at=clock_timestamp(),cancel_requested_by=$2
+              WHERE job_id=$1`,
+            [jobId, actor],
+          );
+          const holderPid = await backendPid(holder);
+          const waiterPid = await backendPid(waiter);
+          pending = waiter
+            .query('SELECT cc.reserve_job_batches($1,$2) AS result', [
+              customer,
+              1,
+            ])
+            .then((rows) => rows.rows[0].result);
+          await waitBlocked(waiterPid, holderPid, 'the reservation');
+          await holder.query('COMMIT');
+          assert.deepEqual(await pending, []);
+        } finally {
+          await holder.query('ROLLBACK').catch(() => undefined);
+          await pending?.catch(() => undefined);
+          await close(holder);
+          await close(waiter);
+        }
+        const batch = await batchRow(jobId, 0);
+        assert.equal(batch.status, 'pending');
+        assert.equal(batch.attempt_id, null);
+        assert.equal(batch.attempt_count, 0);
+        assert.equal(batch.start_deadline_at, null);
+        assert.equal((await jobRow(jobId)).last_dispatched_at, null);
+      },
+    );
+
+    await check(
       'the claim answers superseded, busy, done, and stopped (section 6.1)',
       async () => {
         const jobId = await makeJob({
@@ -754,6 +926,222 @@ export async function qualifyJobBatches({
         const endedJob = await jobRow(stoppedJob);
         assert.equal(endedJob.status, 'failed');
         assert.notEqual(endedJob.finished_at, null);
+      },
+    );
+
+    await check(
+      'the claim revalidates the confirmer, its grants, and the connection before it claims',
+      async () => {
+        const cases = [
+          [
+            'a disabled confirmer',
+            async (authority) =>
+              admin(
+                'UPDATE cc.application_principals SET enabled=false WHERE id=$1',
+                [authority.id],
+              ),
+            'permission-changed',
+          ],
+          [
+            'a removed devices:write grant',
+            async (authority) =>
+              admin(
+                "DELETE FROM cc.application_grants WHERE principal_id=$1 AND action='devices:write'",
+                [authority.id],
+              ),
+            'permission-changed',
+          ],
+          [
+            'a stale job generation',
+            async (authority, jobId) =>
+              admin(
+                'UPDATE cc.jobs SET generation=generation+1 WHERE job_id=$1',
+                [jobId],
+              ),
+            'connection-changed',
+          ],
+          [
+            'a disconnected connection',
+            async () => admin('UPDATE cc.google_connection SET active=false'),
+            'connection-changed',
+          ],
+        ];
+        for (const [name, breakAuthority, expected] of cases) {
+          const authority = await makeConfirmer('annotated-location');
+          const jobId = await makeJob({
+            kind: 'device-update',
+            batches: 1,
+            itemCount: 2,
+            batchSize: 2,
+            confirmer: authority,
+          });
+          const reserved = (await reserve(4)).find(
+            (entry) => entry.jobId === jobId,
+          );
+          assert.ok(reserved, `${name}: the job is reserved.`);
+          await breakAuthority(authority, jobId);
+          let answer;
+          try {
+            answer = await claim(jobId, 0, reserved.attemptId);
+          } finally {
+            await admin('UPDATE cc.google_connection SET active=true');
+          }
+          assert.deepEqual(
+            answer,
+            {
+              outcome: 'stopped',
+              cancelRequested: false,
+              closeReason: expected,
+            },
+            `${name} stops the claim.`,
+          );
+          const batch = await batchRow(jobId, 0);
+          assert.equal(batch.status, 'skipped');
+          assert.equal(batch.skipped, 2);
+          assert.equal(batch.close_reason, expected);
+          assert.equal(batch.attempt_id, null);
+          assert.notEqual(batch.settled_at, null);
+          const job = await jobRow(jobId);
+          assert.equal(job.failure, expected);
+          assert.equal(job.status, 'failed');
+          assert.notEqual(job.finished_at, null);
+        }
+        // The valid control keeps its authority and claims.
+        const authority = await makeConfirmer('annotated-location');
+        const jobId = await makeJob({
+          kind: 'device-update',
+          batches: 1,
+          itemCount: 2,
+          batchSize: 2,
+          confirmer: authority,
+        });
+        const reserved = (await reserve(4)).find(
+          (entry) => entry.jobId === jobId,
+        );
+        assert.ok(reserved);
+        const claimed = await claim(jobId, 0, reserved.attemptId);
+        assert.equal(claimed.outcome, 'claimed');
+        assert.equal(claimed.resultVersion, 0);
+        assert.equal((await jobRow(jobId)).failure, null);
+      },
+    );
+
+    await check(
+      'a stop records the job failure and ends every open batch of the job',
+      async () => {
+        const authority = await makeConfirmer('annotated-location');
+        const jobId = await makeJob({
+          kind: 'device-update',
+          batches: 3,
+          itemCount: 2,
+          batchSize: 2,
+          confirmer: authority,
+        });
+        const reserved = (await reserve(4)).filter(
+          (entry) => entry.jobId === jobId,
+        );
+        assert.equal(reserved.length, 3);
+        const byBatch = new Map(reserved.map((entry) => [entry.batch, entry]));
+        // Batch 1 is a live runner with a result version.
+        assert.equal(
+          (await claim(jobId, 1, byBatch.get(1).attemptId)).outcome,
+          'claimed',
+        );
+        assert.equal(
+          (
+            await publish(
+              jobId,
+              1,
+              byBatch.get(1).attemptId,
+              1,
+              counts({ succeeded: 1 }),
+              false,
+            )
+          ).outcome,
+          'published',
+        );
+        const liveBefore = await batchRow(jobId, 1);
+        // Batch 2 is a versioned batch that returned to pending (section 6.4).
+        assert.equal(
+          (await claim(jobId, 2, byBatch.get(2).attemptId)).outcome,
+          'claimed',
+        );
+        assert.equal(
+          (
+            await publish(
+              jobId,
+              2,
+              byBatch.get(2).attemptId,
+              1,
+              counts({ succeeded: 1 }),
+              false,
+            )
+          ).outcome,
+          'published',
+        );
+        await admin(
+          `UPDATE cc.job_batches SET status='pending',attempt_id=NULL,lease_expires_at=NULL,
+            claimed_at=NULL WHERE job_id=$1 AND batch=2`,
+          [jobId],
+        );
+        // Batch 0 discovers that the confirmer lost its write grant.
+        assert.equal(
+          (await claim(jobId, 0, byBatch.get(0).attemptId)).outcome,
+          'claimed',
+        );
+        await admin(
+          "DELETE FROM cc.application_grants WHERE principal_id=$1 AND action='devices:write'",
+          [authority.id],
+        );
+        const stopped = await claim(jobId, 0, byBatch.get(0).attemptId);
+        assert.deepEqual(stopped, {
+          outcome: 'stopped',
+          cancelRequested: false,
+          closeReason: 'permission-changed',
+        });
+        const ended = await batchRow(jobId, 0);
+        assert.equal(ended.status, 'skipped');
+        assert.equal(ended.skipped, 2);
+        assert.equal(ended.close_reason, 'permission-changed');
+        assert.equal(ended.attempt_id, null);
+        assert.notEqual(ended.settled_at, null);
+        // The live runner of batch 1 finalizes itself, so the stop leaves it untouched.
+        assert.deepEqual(await batchRow(jobId, 1), liveBefore);
+        // The versioned pending batch keeps its file for the closing write.
+        const closing = await batchRow(jobId, 2);
+        assert.equal(closing.status, 'pending');
+        assert.equal(closing.result_version, 1);
+        assert.equal(closing.close_reason, 'permission-changed');
+        assert.equal(closing.attempt_id, null);
+        const job = await jobRow(jobId);
+        assert.equal(job.failure, 'permission-changed');
+        assert.equal(job.status, 'running');
+        assert.equal(job.finished_at, null);
+        // A closing batch is never reserved again.
+        const dispatches = (await reserve(4)).filter(
+          (entry) => entry.jobId === jobId,
+        );
+        assert.equal(dispatches.length, 0);
+        const stillClosing = await batchRow(jobId, 2);
+        assert.equal(stillClosing.status, 'pending');
+        assert.equal(stillClosing.attempt_count, 1);
+        assert.notEqual((await jobRow(jobId)).last_dispatched_at, null);
+        // Once the live runner loses its lease, the stop fences it for the closing write.
+        await admin(
+          `UPDATE cc.job_batches SET lease_expires_at=clock_timestamp()-interval '1 second'
+            WHERE job_id=$1 AND batch=1`,
+          [jobId],
+        );
+        const fenced = await claim(jobId, 1, byBatch.get(1).attemptId);
+        assert.equal(fenced.outcome, 'stopped');
+        const dead = await batchRow(jobId, 1);
+        assert.equal(dead.status, 'running');
+        assert.equal(dead.result_version, 1);
+        assert.equal(dead.close_reason, 'permission-changed');
+        assert.equal(dead.attempt_id, null);
+        const after = await jobRow(jobId);
+        assert.equal(after.status, 'running');
+        assert.equal(after.finished_at, null);
       },
     );
 
@@ -924,6 +1312,167 @@ export async function qualifyJobBatches({
         assert.equal(cancelled.outcome, 'published');
         assert.equal(cancelled.cancelRequested, true);
         assert.equal(cancelled.batchStatus, 'settled');
+      },
+    );
+
+    await check(
+      'a publish rechecks the live lease after the artifact and connection waits',
+      async () => {
+        const snapshot = async (jobId, batch) => ({
+          batch: await batchRow(jobId, batch),
+          job: await jobRow(jobId),
+          publications: await publicationCount(jobId),
+          audits: (
+            await adminRow(
+              'SELECT count(*)::integer AS n FROM cc.job_audit_files WHERE job_id=$1',
+              [jobId],
+            )
+          ).n,
+        });
+        // Case 1 holds the result artifact row. Case 2 holds the connection row.
+        for (const held of ['artifact', 'connection']) {
+          const { jobId, batch, attempt } = await started({
+            kind: 'inventory-refresh',
+            batches: 1,
+            itemCount: 2,
+          });
+          await admin(
+            `UPDATE cc.job_batches SET lease_expires_at=clock_timestamp()+interval '2 seconds'
+              WHERE job_id=$1 AND batch=$2`,
+            [jobId, batch],
+          );
+          const resultArtifact = await makeArtifact();
+          const before = await snapshot(jobId, batch);
+          const holder = await connect('postgres', 'cc-app');
+          const waiter = await connect('cc-app', 'cc-app');
+          let pending;
+          try {
+            await holder.query('BEGIN');
+            if (held === 'artifact')
+              await holder.query(
+                'SELECT 1 FROM cc.artifacts WHERE id=$1 FOR UPDATE',
+                [resultArtifact],
+              );
+            else
+              await holder.query(
+                'SELECT 1 FROM cc.google_connection WHERE customer_id=$1 FOR UPDATE',
+                [customer],
+              );
+            const holderPid = await backendPid(holder);
+            const waiterPid = await backendPid(waiter);
+            pending = publishOn(
+              waiter,
+              jobId,
+              batch,
+              attempt,
+              1,
+              counts({ succeeded: 2 }),
+              false,
+              null,
+              resultArtifact,
+            );
+            await waitBlocked(waiterPid, holderPid, `the ${held} wait`);
+            await holder.query('SELECT pg_sleep(2.5)');
+            const expired = await adminRow(
+              `SELECT (lease_expires_at<=clock_timestamp()) AS expired
+                FROM cc.job_batches WHERE job_id=$1 AND batch=$2`,
+              [jobId, batch],
+            );
+            assert.equal(expired.expired, true, `${held}: the lease expired.`);
+            await holder.query('COMMIT');
+            assert.deepEqual(
+              await pending,
+              { outcome: 'rejected', reason: 'lease-expired' },
+              `${held}: the publish rejects.`,
+            );
+          } finally {
+            await holder.query('ROLLBACK').catch(() => undefined);
+            await pending?.catch(() => undefined);
+            await close(holder);
+            await close(waiter);
+          }
+          assert.deepEqual(await snapshot(jobId, batch), before);
+        }
+        // Case 3 is the poll path with its poll lease and the artifact wait.
+        const jobId = await makeJob({
+          kind: 'device-command',
+          batches: 1,
+          itemCount: 2,
+          batchSize: 2,
+        });
+        const reserved = (await reserve(4)).find(
+          (entry) => entry.jobId === jobId,
+        );
+        assert.ok(reserved);
+        assert.equal(
+          (await claim(jobId, 0, reserved.attemptId)).outcome,
+          'claimed',
+        );
+        assert.equal(
+          (
+            await publish(
+              jobId,
+              0,
+              reserved.attemptId,
+              1,
+              counts({ issued: 2 }),
+              true,
+              new Date(Date.now() + 15_000).toISOString(),
+            )
+          ).outcome,
+          'published',
+        );
+        const pollAttempt = randomUUID();
+        await admin(
+          `UPDATE cc.job_batches SET poll_attempt=$3,
+            poll_lease_expires_at=clock_timestamp()+interval '2 seconds'
+            WHERE job_id=$1 AND batch=$2`,
+          [jobId, 0, pollAttempt],
+        );
+        const resultArtifact = await makeArtifact();
+        const before = await snapshot(jobId, 0);
+        const holder = await connect('postgres', 'cc-app');
+        const waiter = await connect('cc-app', 'cc-app');
+        let pending;
+        try {
+          await holder.query('BEGIN');
+          await holder.query(
+            'SELECT 1 FROM cc.artifacts WHERE id=$1 FOR UPDATE',
+            [resultArtifact],
+          );
+          const holderPid = await backendPid(holder);
+          const waiterPid = await backendPid(waiter);
+          pending = publishOn(
+            waiter,
+            jobId,
+            0,
+            pollAttempt,
+            2,
+            counts({ issued: 2 }),
+            false,
+            new Date(Date.now() + 30_000).toISOString(),
+            resultArtifact,
+          );
+          await waitBlocked(waiterPid, holderPid, 'the poll artifact wait');
+          await holder.query('SELECT pg_sleep(2.5)');
+          const expired = await adminRow(
+            `SELECT (poll_lease_expires_at<=clock_timestamp()) AS expired
+              FROM cc.job_batches WHERE job_id=$1 AND batch=0`,
+            [jobId],
+          );
+          assert.equal(expired.expired, true);
+          await holder.query('COMMIT');
+          assert.deepEqual(await pending, {
+            outcome: 'rejected',
+            reason: 'lease-expired',
+          });
+        } finally {
+          await holder.query('ROLLBACK').catch(() => undefined);
+          await pending?.catch(() => undefined);
+          await close(holder);
+          await close(waiter);
+        }
+        assert.deepEqual(await snapshot(jobId, 0), before);
       },
     );
 
@@ -1287,6 +1836,20 @@ export async function qualifyJobBatches({
       await migrator
         .query('DELETE FROM cc.jobs WHERE job_id=$1', [jobId])
         .catch(() => undefined);
+    for (const id of previews)
+      await migrator
+        .query('DELETE FROM cc.device_update_previews WHERE preview_id=$1', [
+          id,
+        ])
+        .catch(() => undefined);
+    for (const id of principals) {
+      await migrator
+        .query('DELETE FROM cc.application_grants WHERE principal_id=$1', [id])
+        .catch(() => undefined);
+      await migrator
+        .query('DELETE FROM cc.application_principals WHERE id=$1', [id])
+        .catch(() => undefined);
+    }
     for (const id of settings)
       await migrator
         .query('DELETE FROM cc.job_settings_revisions WHERE request_id=$1', [
