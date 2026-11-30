@@ -153,13 +153,13 @@ export function perKey(table) {
 }
 
 /**
- * A clock that advances only when the service sleeps. Jitter is fixed at 0.5.
+ * A clock that advances only when the service sleeps. Jitter is fixed at 0.5 unless `random` is given.
  * Each sleep yields one event-loop turn, so a loop defect cannot starve test timeouts.
  */
-export function testClock() {
+export function testClock(random = () => 0.5) {
   const clock = { time: 0, waits: [] };
   clock.now = () => clock.time;
-  clock.random = () => 0.5;
+  clock.random = random;
   clock.sleep = async (milliseconds, signal) => {
     clock.waits.push(milliseconds);
     await new Promise((resolve) => setImmediate(resolve));

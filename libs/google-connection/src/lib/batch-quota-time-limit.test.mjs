@@ -1,0 +1,191 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { GoogleBatchService, QUOTA_TIME_LIMIT_REASON } from './batch.ts';
+import {
+  fakeGoogle,
+  perKey,
+  testClock,
+  thing,
+  command,
+} from './batch-fake.mjs';
+
+const batchUrl = 'https://www.googleapis.com/batch/admin/directory_v1';
+const ok = (key) => ({ status: 200, body: { name: key } });
+const notFound = {
+  status: 404,
+  body: { error: { errors: [{ reason: 'notFound' }] } },
+};
+const serverError = { status: 503, body: null };
+const quota = (retryAfterSeconds) => ({
+  status: 429,
+  body: { error: { code: 429, errors: [{ reason: 'rateLimitExceeded' }] } },
+  ...(retryAfterSeconds === undefined
+    ? {}
+    : { headers: { 'Retry-After': String(retryAfterSeconds) } }),
+});
+
+/** A service on the fake clock. `random` drives every jitter draw. */
+function setup(random) {
+  const clock = testClock(random);
+  return {
+    clock,
+    batch: new GoogleBatchService({
+      now: clock.now,
+      sleep: clock.sleep,
+      random: clock.random,
+    }),
+  };
+}
+
+function call(google, requests, options) {
+  return {
+    batchUrl,
+    requests,
+    parse: (body) => body,
+    getClient: google.getClient,
+    signal: AbortSignal.timeout(5_000),
+    ...(options === undefined ? {} : { options }),
+  };
+}
+
+const things = (...ids) => ids.map((id) => thing(id));
+const sends = (google, key) =>
+  google
+    .keys()
+    .flat()
+    .filter((sent) => sent === key).length;
+
+test('without quotaTimeLimitMs the 26th quota answer still fails the request', async () => {
+  const google = fakeGoogle(() => quota());
+  const result = await setup().batch.execute(call(google, things('q')));
+  const failure = result.failed.get('q');
+  assert.equal(sends(google, 'q'), 26, 'The 26th answer is the final one.');
+  assert.equal(failure.kind, 'quota');
+  assert.equal(failure.reason, 'rateLimitExceeded');
+  assert.notEqual(failure.reason, QUOTA_TIME_LIMIT_REASON);
+  assert.deepEqual(failure.attempts, { quota: 25, transient: 0 });
+});
+
+test('a 900 second limit ends the call at the limit and keeps resolved results', async () => {
+  const google = fakeGoogle(
+    perKey({
+      s: [ok('s')],
+      q1: [quota(30)],
+      q2: [quota(30)],
+    }),
+  );
+  const { batch, clock } = setup(() => 0);
+  const result = await batch.execute(
+    call(google, things('s', 'q1', 'q2'), {
+      batchSize: 1,
+      quotaTimeLimitMs: 900_000,
+    }),
+  );
+  assert.equal(
+    clock.time,
+    900_000,
+    'The call ends at the limit, not before it.',
+  );
+  assert.deepEqual(clock.waits, Array(30).fill(30_000));
+  // q1 answers at 0 and every 30 seconds to 900, q2 at 0 and every 30 seconds to 870.
+  // The answer at 900 seconds would retry at 930, so the call fails there.
+  assert.equal(sends(google, 'q1'), 31, 'No request is sent after the limit.');
+  assert.equal(sends(google, 'q2'), 30, 'No request is sent after the limit.');
+  assert.equal(google.sent.length, 62);
+  assert.deepEqual(result.succeeded.get('s'), [{ name: 's' }]);
+  for (const id of ['q1', 'q2']) {
+    const failure = result.failed.get(id);
+    assert.equal(failure.kind, 'quota', id);
+    assert.equal(failure.reason, QUOTA_TIME_LIMIT_REASON, id);
+    assert.deepEqual(failure.attempts, { quota: 30, transient: 0 }, id);
+  }
+});
+
+test('a resolved request stops the stall clock, so a long quota run does not reach the limit', async () => {
+  // q answers with quota at 0, 5, ..., 125 minutes and succeeds at 130.
+  // s1 to s25 succeed at 5, 10, ..., 125 minutes, and f fails at 10.
+  // Each of those resolutions stops the stall clock, so no stall passes 15 minutes.
+  const replies = { q: [...Array(26).fill(quota(300)), ok('q')] };
+  const ids = ['q', 'f'];
+  for (let minute = 1; minute <= 25; minute += 1) {
+    replies[`s${minute}`] = [
+      ...Array(minute).fill(quota(300)),
+      ok(`s${minute}`),
+    ];
+    ids.push(`s${minute}`);
+  }
+  replies.f = [quota(300), quota(300), notFound];
+  const google = fakeGoogle(perKey(replies));
+  const { batch, clock } = setup(() => 0);
+  const result = await batch.execute(
+    call(google, things(...ids), {
+      quotaTimeLimitMs: 900_000,
+      maxDelayMs: 300_000,
+    }),
+  );
+  assert.equal(clock.time, 7_800_000);
+  assert.equal(result.succeeded.size, 26);
+  assert.deepEqual(result.succeeded.get('q'), [{ name: 'q' }]);
+  assert.deepEqual([...result.failed.keys()], ['f']);
+  assert.equal(result.failed.get('f').kind, 'not-found');
+});
+
+test('a hinted quota wait caps at maxDelayMs and spreads by up to 10 percent', async () => {
+  const waits = [];
+  for (const random of [0, 0.5, 0.999]) {
+    const google = fakeGoogle(perKey({ a: [quota(120), ok('a')] }));
+    const { batch, clock } = setup(() => random);
+    const result = await batch.execute(
+      call(google, things('a'), { quotaTimeLimitMs: 900_000 }),
+    );
+    assert.deepEqual(result.succeeded.get('a'), [{ name: 'a' }]);
+    assert.equal(clock.waits.length, 1);
+    waits.push(clock.waits[0]);
+  }
+  assert.equal(waits[0], 60_000, 'A random source of 0 adds no jitter.');
+  assert.equal(waits[1], 63_000);
+  for (const wait of waits) {
+    assert.ok(wait >= 60_000 && wait <= 66_000, String(wait));
+  }
+  assert.ok(waits[2] <= 65_994, String(waits[2]));
+});
+
+test('an unhinted quota wait keeps the full jitter backoff under the limit', async () => {
+  const google = fakeGoogle(
+    perKey({ a: [quota(), quota(), quota(), ok('a')] }),
+  );
+  const { batch, clock } = setup();
+  await batch.execute(call(google, things('a'), { quotaTimeLimitMs: 900_000 }));
+  assert.deepEqual(clock.waits, [500, 1_000, 2_000]);
+});
+
+test('the limit leaves the transient count and the unsafe POST rule alone', async () => {
+  const google = fakeGoogle(
+    perKey({
+      t: [serverError],
+      p: [serverError],
+    }),
+  );
+  const { batch, clock } = setup(() => 0);
+  const result = await batch.execute(
+    call(google, [thing('t'), command('p')], { quotaTimeLimitMs: 900_000 }),
+  );
+  const transient = result.failed.get('t');
+  assert.equal(sends(google, 't'), 11);
+  assert.equal(transient.kind, 'transient');
+  assert.deepEqual(transient.attempts, { quota: 0, transient: 10 });
+  const unsafe = result.failed.get('p');
+  assert.equal(sends(google, 'p'), 1);
+  assert.equal(unsafe.kind, 'transient');
+  assert.deepEqual(unsafe.attempts, { quota: 0, transient: 0 });
+  assert.equal(
+    clock.time,
+    0,
+    'The stall clock never starts for a transient answer.',
+  );
+});
+
+test('the package entry exports the quota time limit reason', async () => {
+  const entry = await import('@campus/google-connection');
+  assert.equal(entry.QUOTA_TIME_LIMIT_REASON, 'quota-time-limit');
+});
