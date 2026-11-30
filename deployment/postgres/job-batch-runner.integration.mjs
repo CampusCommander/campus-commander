@@ -20,12 +20,39 @@ export async function qualifyJobBatchRunner({
   const wasActive = connection.active;
   if (wasActive !== true)
     await migrator.query('UPDATE cc.google_connection SET active=true');
-  const credential = (
+  // A preceding suite can leave the active credential in the key-unavailable state of the
+  // credential lifecycle, with a null envelope. The read answers the envelope of a live credential,
+  // so this suite lends the active row the envelope of its customer's oldest usable credential and
+  // restores the null at the end. The envelope check of 007 is structural, so the loan is valid.
+  let lentEnvelope = false;
+  let credential = (
     await migrator.query(
       'SELECT envelope,delegated_subject FROM cc.google_credentials WHERE id=$1',
       [connection.credential_id],
     )
   ).rows[0];
+  if (credential?.envelope == null) {
+    const donor = (
+      await migrator.query(
+        `SELECT envelope FROM cc.google_credentials WHERE customer_id=$1 AND envelope IS NOT NULL
+          ORDER BY generation LIMIT 1`,
+        [customer],
+      )
+    ).rows[0];
+    assert.ok(
+      donor,
+      'The shared fixture holds one usable credential envelope.',
+    );
+    await migrator.query(
+      'UPDATE cc.google_credentials SET envelope=$2 WHERE id=$1',
+      [connection.credential_id, donor.envelope],
+    );
+    credential = {
+      envelope: donor.envelope,
+      delegated_subject: credential?.delegated_subject ?? null,
+    };
+    lentEnvelope = true;
+  }
   const results = [];
   const failures = [];
   const jobs = [];
@@ -39,6 +66,26 @@ export async function qualifyJobBatchRunner({
     migrator.query(text, values).then((answer) => answer.rows[0]);
   const result = (text, values = []) =>
     runtime.query(text, values).then((answer) => answer.rows[0].result);
+  const callOn = (client, text, values = []) =>
+    client.query(text, values).then((answer) => answer.rows[0].result);
+  const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+  const backendPid = async (client) =>
+    (await client.query('SELECT pg_backend_pid() AS pid')).rows[0].pid;
+  /**
+   * Wait until a session of another connection blocks on a row lock. A blocked statement reports
+   * its blockers through pg_blocking_pids, so a check never races a fixed sleep.
+   */
+  const waitBlocked = async (pid, rounds = 250) => {
+    for (let round = 0; round < rounds; round += 1) {
+      const state = await adminRow(
+        'SELECT cardinality(pg_blocking_pids($1))>0 AS blocked',
+        [pid],
+      );
+      if (state?.blocked === true) return true;
+      await sleep(20);
+    }
+    return false;
+  };
   const check = async (name, body) => {
     const jobMark = jobs.length;
     const previewMark = previews.length;
@@ -115,17 +162,29 @@ export async function qualifyJobBatchRunner({
       orgUnitPath = '/B5A School',
       status = 'ACTIVE',
       stamp = null,
+      presenceSeconds = null,
       removed = false,
+      removedSeconds = null,
     } = {},
   ) => {
     const observed = stamp ?? (await testTime(-3600));
+    // The presence observation is `last_entity_sync`: the newest list answer for the row. The
+    // removal fence compares a 404 against it.
+    const presence =
+      presenceSeconds === null ? null : await testTime(presenceSeconds);
+    const removedAt =
+      removed && removedSeconds !== null
+        ? await testTime(removedSeconds)
+        : removed
+          ? await testTime(0)
+          : null;
     await admin(
       `INSERT INTO cc.devices(customer_id,device_id,serial_number,model,asset_tag,org_unit_path,
         annotated_location,annotated_user,notes,status,last_entity_sync,removed_at,
         annotated_location_observed_at,asset_tag_observed_at,annotated_user_observed_at,
         notes_observed_at,org_unit_path_observed_at,status_observed_at)
-      VALUES($1,$2,$3,'B5A model',$4,$5,$6,$7,$8,$9,clock_timestamp(),
-        CASE WHEN $11::boolean THEN clock_timestamp() END,$10::timestamptz,$10::timestamptz,
+      VALUES($1,$2,$3,'B5A model',$4,$5,$6,$7,$8,$9,COALESCE($11::timestamptz,clock_timestamp()),
+        $12::timestamptz,$10::timestamptz,$10::timestamptz,
         $10::timestamptz,$10::timestamptz,$10::timestamptz,$10::timestamptz)`,
       [
         customer,
@@ -138,7 +197,8 @@ export async function qualifyJobBatchRunner({
         notes,
         status,
         observed,
-        removed,
+        presence,
+        removedAt,
       ],
     );
     devices.push(id);
@@ -309,6 +369,30 @@ export async function qualifyJobBatchRunner({
       batch,
       attempt,
     ]);
+  const publishValues = (
+    jobId,
+    batch,
+    attempt,
+    version,
+    artifactId,
+    counts,
+    final,
+    entities,
+    nextPollAt = null,
+  ) => [
+    customer,
+    jobId,
+    batch,
+    attempt,
+    version,
+    artifactId,
+    JSON.stringify(counts),
+    final,
+    nextPollAt,
+    JSON.stringify(entities),
+  ];
+  const publishSql =
+    'SELECT cc.publish_job_batch_result($1,$2,$3,$4,$5,$6,$7,$8,$9::timestamptz,$10) AS result';
   const publishResult = (
     jobId,
     batch,
@@ -321,19 +405,46 @@ export async function qualifyJobBatchRunner({
     nextPollAt = null,
   ) =>
     result(
-      `SELECT cc.publish_job_batch_result($1,$2,$3,$4,$5,$6,$7,$8,$9::timestamptz,$10) AS result`,
-      [
-        customer,
+      publishSql,
+      publishValues(
         jobId,
         batch,
         attempt,
         version,
         artifactId,
-        JSON.stringify(counts),
+        counts,
         final,
+        entities,
         nextPollAt,
-        JSON.stringify(entities),
-      ],
+      ),
+    );
+  const publishOn = (client, ...args) =>
+    callOn(client, publishSql, publishValues(...args));
+  const publishVersionValues = (
+    jobId,
+    batch,
+    attempt,
+    version,
+    artifactId,
+    counts,
+    final,
+    nextPollAt = null,
+  ) => [
+    customer,
+    jobId,
+    batch,
+    attempt,
+    version,
+    artifactId,
+    JSON.stringify(counts),
+    final,
+    nextPollAt,
+  ];
+  const publishVersionOn = (client, ...args) =>
+    callOn(
+      client,
+      'SELECT cc.publish_job_batch_version($1,$2,$3,$4,$5,$6,$7,$8,$9::timestamptz) AS result',
+      publishVersionValues(...args),
     );
   const release = (jobId, batch, attempt) =>
     result('SELECT cc.release_job_batch($1,$2,$3,$4) AS result', [
@@ -342,15 +453,15 @@ export async function qualifyJobBatchRunner({
       batch,
       attempt,
     ]);
+  const recordFailureSql =
+    'SELECT cc.record_job_batch_failure($1,$2,$3,$4,$5,$6) AS result';
   const recordFailure = (jobId, batch, attempt, failure, scope = null) =>
-    result('SELECT cc.record_job_batch_failure($1,$2,$3,$4,$5,$6) AS result', [
-      customer,
-      jobId,
-      batch,
-      attempt,
-      failure,
-      scope,
-    ]);
+    result(recordFailureSql, [customer, jobId, batch, attempt, failure, scope]);
+  const recordFailureOn = (client, ...args) =>
+    callOn(client, recordFailureSql, [customer, ...args]);
+  const readRunSql = 'SELECT cc.read_job_batch_run($1,$2,$3,$4) AS result';
+  const readRunOn = (client, jobId, batch, attempt) =>
+    callOn(client, readRunSql, [customer, jobId, batch, attempt]);
   const startPolls = () =>
     result('SELECT cc.start_job_batch_polls($1) AS result', [customer]);
   const counts = (overrides = {}) => ({
@@ -403,6 +514,13 @@ export async function qualifyJobBatchRunner({
         [jobId],
       )
     ).n;
+  const publicationRows = (jobId) =>
+    admin(
+      `SELECT publication_id::text AS publication_id,revision::integer AS revision,
+        status_changed,device_ids,removed_ids,batch
+        FROM cc.job_publications WHERE job_id=$1 ORDER BY publication_id`,
+      [jobId],
+    );
   const artifactRow = (id) =>
     adminRow(
       'SELECT id,retention_until,retention_until::text AS retention_text FROM cc.artifacts WHERE id=$1',
@@ -591,6 +709,9 @@ export async function qualifyJobBatchRunner({
         const jobId = await makeJob({ batches: 1, itemCount: 3 });
         const [reserved] = await reserve(1);
         await claim(jobId, 0, reserved.attemptId);
+        const revisionStart = (await jobSnapshot(jobId)).revision;
+        // The first claim records the start publication, so each publish adds one row above this.
+        const claimCount = await publicationCount(jobId);
         const older = await testTime(-3600);
         const deviceId = await makeDevice('b5a-round-device', { stamp: older });
         const first = await testTime(-1800);
@@ -656,6 +777,13 @@ export async function qualifyJobBatchRunner({
         );
         assert.deepEqual(publication.device_ids, [deviceId]);
         assert.equal(publication.batch, 0);
+        // One publication row per publish, one revision advance, and the answer names that row.
+        assert.equal(await publicationCount(jobId), claimCount + 1);
+        assert.equal((await jobSnapshot(jobId)).revision, revisionStart + 1);
+        assert.equal(
+          String(published.publication.publicationId),
+          (await publicationRows(jobId))[claimCount].publication_id,
+        );
         // An older observation changes no field, no stamp, and no overlay.
         const version2 = await makeArtifact();
         const stale = await publishResult(
@@ -694,6 +822,14 @@ export async function qualifyJobBatchRunner({
           afterOverlays,
           overlays,
           'The overlays keep the first round.',
+        );
+        // The stale round still records its own publication row and advances the revision once.
+        assert.equal(await publicationCount(jobId), claimCount + 2);
+        assert.equal((await jobSnapshot(jobId)).revision, revisionStart + 2);
+        assert.deepEqual(
+          (await publicationRows(jobId))[claimCount + 1].device_ids,
+          [],
+          'The stale round publishes no device.',
         );
         // A newer observation replaces the field and its overlay.
         const version3 = await makeArtifact();
@@ -735,6 +871,12 @@ export async function qualifyJobBatchRunner({
         assert.equal(replacedOverlay.value, 'B5A newer');
         assert.equal(replacedOverlay.source, 'read-back');
         assert.equal(replacedOverlay.operation_number, 1);
+        assert.equal(await publicationCount(jobId), claimCount + 3);
+        assert.equal((await jobSnapshot(jobId)).revision, revisionStart + 3);
+        assert.deepEqual(
+          (await publicationRows(jobId))[claimCount + 2].device_ids,
+          [deviceId],
+        );
       },
     );
 
@@ -746,8 +888,12 @@ export async function qualifyJobBatchRunner({
         await claim(jobId, 0, reserved.attemptId);
         const kept = await makeDevice('b5a-404-kept');
         const gone = await makeDevice('b5a-404-gone');
-        const observed = await testTime(-600);
+        // The read-back answer lands after the device existed, so its absence is newer than the
+        // presence observation of the row.
+        const observed = await testTime(5);
         const artifact = await makeArtifact();
+        const revisionBefore = (await jobSnapshot(jobId)).revision;
+        const claimCount = await publicationCount(jobId);
         const answer = await publishResult(
           jobId,
           0,
@@ -795,13 +941,21 @@ export async function qualifyJobBatchRunner({
         assert.equal(keptOverlays[0].field, 'status');
         assert.equal(keptOverlays[0].value, 'DISABLED');
         const publication = await adminRow(
-          `SELECT device_ids,removed_ids,batch FROM cc.job_publications
+          `SELECT publication_id::text AS publication_id,device_ids,removed_ids,batch
+            FROM cc.job_publications
             WHERE job_id=$1 ORDER BY publication_id DESC LIMIT 1`,
           [jobId],
         );
         assert.deepEqual(publication.device_ids, [kept]);
         assert.deepEqual(publication.removed_ids, [gone]);
         assert.equal(publication.batch, 0);
+        // One publication row carries this final version, and the revision advances once.
+        assert.equal(
+          String(answer.publication.publicationId),
+          publication.publication_id,
+        );
+        assert.equal(await publicationCount(jobId), claimCount + 1);
+        assert.equal((await jobSnapshot(jobId)).revision, revisionBefore + 1);
         assert.equal(await auditRows(jobId, 'batch-result'), 1);
       },
     );
@@ -1455,6 +1609,912 @@ export async function qualifyJobBatchRunner({
     );
 
     await check(
+      'one publication row and one revision advance serve a round, a final, and a poll publish',
+      async () => {
+        const jobId = await makeJob({ batches: 1, itemCount: 3 });
+        const [reserved] = await reserve(1);
+        await claim(jobId, 0, reserved.attemptId);
+        const deviceId = await makeDevice('b5a-publication');
+        const observed = await testTime(-60);
+        const revisionStart = (await jobSnapshot(jobId)).revision;
+        const claimCount = await publicationCount(jobId);
+        const round = await publishResult(
+          jobId,
+          0,
+          reserved.attemptId,
+          1,
+          await makeArtifact(),
+          counts({ succeeded: 1, unknown: 2 }),
+          false,
+          [
+            {
+              operationNumber: 1,
+              deviceId,
+              source: 'write-response',
+              observedAt: observed,
+              values: { annotatedLocation: 'B5A one row' },
+            },
+          ],
+        );
+        assert.equal(round.outcome, 'published');
+        let rows = await publicationRows(jobId);
+        assert.equal(rows.length, claimCount + 1);
+        const roundRow = rows[claimCount];
+        assert.equal(roundRow.revision, revisionStart + 1);
+        assert.equal(roundRow.status_changed, false);
+        assert.deepEqual(roundRow.device_ids, [deviceId]);
+        assert.deepEqual(roundRow.removed_ids, []);
+        assert.equal(roundRow.batch, 0);
+        assert.equal(
+          String(round.publication.publicationId),
+          roundRow.publication_id,
+        );
+        assert.equal(
+          String(round.job.publication.publicationId),
+          roundRow.publication_id,
+        );
+        const final = await publishResult(
+          jobId,
+          0,
+          reserved.attemptId,
+          2,
+          await makeArtifact(),
+          counts({ succeeded: 3 }),
+          true,
+          [
+            {
+              operationNumber: 1,
+              deviceId,
+              source: 'read-back',
+              observedAt: await testTime(-30),
+              values: { notes: 'B5A final note' },
+            },
+          ],
+        );
+        assert.equal(final.outcome, 'published');
+        rows = await publicationRows(jobId);
+        assert.equal(rows.length, claimCount + 2);
+        const finalRow = rows[claimCount + 1];
+        assert.equal(finalRow.revision, revisionStart + 2);
+        assert.deepEqual(finalRow.device_ids, [deviceId]);
+        assert.equal(finalRow.batch, 0);
+        assert.equal(
+          String(final.publication.publicationId),
+          finalRow.publication_id,
+        );
+        assert.equal(
+          String(final.job.publication.publicationId),
+          finalRow.publication_id,
+        );
+        // The poll publish of an awaiting-devices batch records one row too.
+        const pollJob = await makeJob({
+          kind: 'device-command',
+          status: 'awaiting-devices',
+          batches: 1,
+          itemCount: 3,
+        });
+        const pollAttempt = randomUUID();
+        await schedulePoll(pollJob, 0, {
+          dueSeconds: -1,
+          leaseSeconds: 300,
+          attempt: pollAttempt,
+        });
+        const pollRevision = (await jobSnapshot(pollJob)).revision;
+        const poll = await publishResult(
+          pollJob,
+          0,
+          pollAttempt,
+          1,
+          await makeArtifact(),
+          counts({ issued: 1, unknown: 2 }),
+          false,
+          [],
+          await testTime(15),
+        );
+        assert.equal(poll.outcome, 'published');
+        const pollRows = await publicationRows(pollJob);
+        assert.equal(pollRows.length, 1);
+        assert.equal(pollRows[0].revision, pollRevision + 1);
+        assert.equal(pollRows[0].batch, 0);
+        assert.equal(
+          pollRows[0].publication_id,
+          String(poll.publication.publicationId),
+        );
+      },
+    );
+
+    await check(
+      'a runner publication whose lease lapses in the device wait changes nothing',
+      async () => {
+        const jobId = await makeJob({ batches: 1, itemCount: 3 });
+        const [reserved] = await reserve(1);
+        await claim(jobId, 0, reserved.attemptId);
+        const deviceId = await makeDevice('b5a-r1-runner');
+        const observed = await testTime(-60);
+        const artifact = await makeArtifact();
+        await admin(
+          `UPDATE cc.job_batches SET lease_expires_at=clock_timestamp()+interval '1 second'
+            WHERE job_id=$1 AND batch=0`,
+          [jobId],
+        );
+        const before = {
+          device: await deviceSnapshot(deviceId),
+          batch: await batchSnapshot(jobId, 0),
+          job: await jobSnapshot(jobId),
+          publications: await publicationCount(jobId),
+        };
+        const holder = await connect('cc-migrator', 'cc-app');
+        const publisher = await connect('cc-app', 'cc-app');
+        // The pid reads before the blocking call, because this client queues a later statement
+        // behind an in-flight one.
+        const publisherPid = await backendPid(publisher);
+        let publish = null;
+        try {
+          await holder.query('BEGIN');
+          await holder.query(
+            'SELECT 1 FROM cc.devices WHERE customer_id=$1 AND device_id=$2 FOR UPDATE',
+            [customer, deviceId],
+          );
+          publish = publishOn(
+            publisher,
+            jobId,
+            0,
+            reserved.attemptId,
+            1,
+            artifact,
+            counts({ succeeded: 1, unknown: 2 }),
+            false,
+            [
+              {
+                operationNumber: 1,
+                deviceId,
+                source: 'write-response',
+                observedAt: observed,
+                values: { annotatedLocation: 'B5A lapsed runner' },
+              },
+            ],
+          );
+          publish.catch(() => undefined);
+          assert.equal(
+            await waitBlocked(publisherPid),
+            true,
+            'The publish waits for the device row.',
+          );
+          // The lease lapses in the wait, and the row releases after it.
+          await sleep(1300);
+          await holder.query('ROLLBACK');
+          assert.deepEqual(await publish, {
+            outcome: 'rejected',
+            reason: 'lease-expired',
+          });
+          assert.deepEqual(await deviceSnapshot(deviceId), before.device);
+          assert.deepEqual(await batchSnapshot(jobId, 0), before.batch);
+          assert.deepEqual(await jobSnapshot(jobId), before.job);
+          assert.equal(await publicationCount(jobId), before.publications);
+          assert.equal((await artifactRow(artifact)).retention_until, null);
+        } finally {
+          await holder.query('ROLLBACK').catch(() => undefined);
+          await publish?.catch(() => undefined);
+          await Promise.allSettled([holder.end(), publisher.end()]);
+        }
+      },
+    );
+
+    await check(
+      'a poll publication whose lease lapses in the device wait changes nothing',
+      async () => {
+        const jobId = await makeJob({
+          kind: 'device-command',
+          status: 'awaiting-devices',
+          batches: 1,
+          itemCount: 3,
+        });
+        const pollAttempt = randomUUID();
+        await schedulePoll(jobId, 0, {
+          dueSeconds: -1,
+          leaseSeconds: 1,
+          attempt: pollAttempt,
+        });
+        const deviceId = await makeDevice('b5a-r1-poll');
+        const observed = await testTime(-60);
+        const artifact = await makeArtifact();
+        const scheduled = await testTime(15);
+        const before = {
+          device: await deviceSnapshot(deviceId),
+          batch: await batchSnapshot(jobId, 0),
+          job: await jobSnapshot(jobId),
+          publications: await publicationCount(jobId),
+        };
+        const holder = await connect('cc-migrator', 'cc-app');
+        const publisher = await connect('cc-app', 'cc-app');
+        const publisherPid = await backendPid(publisher);
+        let publish = null;
+        try {
+          await holder.query('BEGIN');
+          await holder.query(
+            'SELECT 1 FROM cc.devices WHERE customer_id=$1 AND device_id=$2 FOR UPDATE',
+            [customer, deviceId],
+          );
+          publish = publishOn(
+            publisher,
+            jobId,
+            0,
+            pollAttempt,
+            1,
+            artifact,
+            counts({ issued: 1, unknown: 2 }),
+            false,
+            [
+              {
+                operationNumber: 1,
+                deviceId,
+                source: 'read-back',
+                observedAt: observed,
+                values: { status: 'DISABLED' },
+              },
+            ],
+            scheduled,
+          );
+          publish.catch(() => undefined);
+          assert.equal(
+            await waitBlocked(publisherPid),
+            true,
+            'The poll publish waits for the device row.',
+          );
+          await sleep(1300);
+          await holder.query('ROLLBACK');
+          assert.deepEqual(await publish, {
+            outcome: 'rejected',
+            reason: 'lease-expired',
+          });
+          assert.deepEqual(await deviceSnapshot(deviceId), before.device);
+          assert.deepEqual(await batchSnapshot(jobId, 0), before.batch);
+          assert.deepEqual(await jobSnapshot(jobId), before.job);
+          assert.equal(await publicationCount(jobId), before.publications);
+        } finally {
+          await holder.query('ROLLBACK').catch(() => undefined);
+          await publish?.catch(() => undefined);
+          await Promise.allSettled([holder.end(), publisher.end()]);
+        }
+      },
+    );
+
+    await check(
+      'a failure report whose lease lapses in the detail wait records nothing',
+      async () => {
+        const jobId = await makeJob({
+          kind: 'device-update',
+          batches: 1,
+          itemCount: 3,
+        });
+        const [reserved] = await reserve(1);
+        await claim(jobId, 0, reserved.attemptId);
+        await admin(
+          `UPDATE cc.job_batches SET lease_expires_at=clock_timestamp()+interval '1 second'
+            WHERE job_id=$1 AND batch=0`,
+          [jobId],
+        );
+        const before = {
+          batch: await batchSnapshot(jobId, 0),
+          job: await jobSnapshot(jobId),
+          detail: await detailSnapshot(jobId),
+        };
+        const holder = await connect('cc-migrator', 'cc-app');
+        const recorder = await connect('cc-app', 'cc-app');
+        const recorderPid = await backendPid(recorder);
+        let report = null;
+        try {
+          await holder.query('BEGIN');
+          await holder.query(
+            'SELECT 1 FROM cc.device_update_jobs WHERE job_id=$1 FOR UPDATE',
+            [jobId],
+          );
+          report = recordFailureOn(
+            recorder,
+            jobId,
+            0,
+            reserved.attemptId,
+            'api-not-enabled',
+            'delegation-not-authorized',
+          );
+          report.catch(() => undefined);
+          assert.equal(
+            await waitBlocked(recorderPid),
+            true,
+            'The failure report waits for the detail row.',
+          );
+          await sleep(1300);
+          await holder.query('ROLLBACK');
+          assert.deepEqual(await report, {
+            outcome: 'rejected',
+            reason: 'lease-expired',
+          });
+          assert.deepEqual(await batchSnapshot(jobId, 0), before.batch);
+          assert.deepEqual(await jobSnapshot(jobId), before.job);
+          assert.deepEqual(await detailSnapshot(jobId), before.detail);
+        } finally {
+          await holder.query('ROLLBACK').catch(() => undefined);
+          await report?.catch(() => undefined);
+          await Promise.allSettled([holder.end(), recorder.end()]);
+        }
+      },
+    );
+
+    await check(
+      'a replacement whose artifact write waits past the lease refuses the version',
+      async () => {
+        const jobId = await makeJob({ batches: 1, itemCount: 3 });
+        const [reserved] = await reserve(1);
+        await claim(jobId, 0, reserved.attemptId);
+        const round1 = await makeArtifact();
+        const round2 = await makeArtifact();
+        const first = await publishResult(
+          jobId,
+          0,
+          reserved.attemptId,
+          1,
+          round1,
+          counts({ succeeded: 1, unknown: 2 }),
+          false,
+          [],
+        );
+        assert.equal(first.outcome, 'published');
+        await admin(
+          `UPDATE cc.job_batches SET lease_expires_at=clock_timestamp()+interval '1 second'
+            WHERE job_id=$1 AND batch=0`,
+          [jobId],
+        );
+        const before = {
+          batch: await batchSnapshot(jobId, 0),
+          job: await jobSnapshot(jobId),
+          publications: await publicationCount(jobId),
+        };
+        const holder = await connect('cc-migrator', 'cc-app');
+        const publisher = await connect('cc-app', 'cc-app');
+        const publisherPid = await backendPid(publisher);
+        let replacement = null;
+        try {
+          await holder.query('BEGIN');
+          await holder.query(
+            'SELECT 1 FROM cc.artifacts WHERE id=$1 FOR UPDATE',
+            [round1],
+          );
+          replacement = publishVersionOn(
+            publisher,
+            jobId,
+            0,
+            reserved.attemptId,
+            2,
+            round2,
+            counts({ succeeded: 2, unknown: 1 }),
+            false,
+          );
+          replacement.catch(() => undefined);
+          assert.equal(
+            await waitBlocked(publisherPid),
+            true,
+            'The replacement waits for the replaced artifact.',
+          );
+          await sleep(1300);
+          await holder.query('ROLLBACK');
+          await assert.rejects(
+            replacement,
+            (error) => error.code === 'P0007',
+            'The lapsed attempt refuses the replacement.',
+          );
+          assert.deepEqual(await batchSnapshot(jobId, 0), before.batch);
+          assert.deepEqual(await jobSnapshot(jobId), before.job);
+          assert.equal(await publicationCount(jobId), before.publications);
+          assert.equal((await artifactRow(round1)).retention_until, null);
+          assert.equal((await artifactRow(round2)).retention_until, null);
+        } finally {
+          await holder.query('ROLLBACK').catch(() => undefined);
+          await replacement?.catch(() => undefined);
+          await Promise.allSettled([holder.end(), publisher.end()]);
+        }
+        // The same version publishes once the attempt holds a live lease again.
+        await admin(
+          `UPDATE cc.job_batches SET lease_expires_at=clock_timestamp()+interval '180 seconds'
+            WHERE job_id=$1 AND batch=0`,
+          [jobId],
+        );
+        const control = await publishResult(
+          jobId,
+          0,
+          reserved.attemptId,
+          2,
+          round2,
+          counts({ succeeded: 2, unknown: 1 }),
+          false,
+          [],
+        );
+        assert.equal(control.outcome, 'published');
+        assert.notEqual((await artifactRow(round1)).retention_until, null);
+      },
+    );
+
+    await check(
+      'a replaced or disconnected connection refuses the runner and the poll read',
+      async () => {
+        const jobId = await makeJob({
+          kind: 'device-update',
+          batches: 1,
+          itemCount: 3,
+        });
+        const [reserved] = await reserve(1);
+        await claim(jobId, 0, reserved.attemptId);
+        assert.equal(
+          (await readRun(jobId, 0, reserved.attemptId)).outcome,
+          'ready',
+          'The control reads the live connection.',
+        );
+        const replaced = await adminRow(
+          `INSERT INTO cc.google_credentials(id,generation,customer_id,envelope,client_id,delegated_subject)
+            SELECT gen_random_uuid(),(SELECT max(generation)+1 FROM cc.google_credentials),customer_id,
+              envelope,client_id,delegated_subject FROM cc.google_credentials WHERE id=$1
+            RETURNING id,generation`,
+          [connection.credential_id],
+        );
+        await admin(
+          'UPDATE cc.google_connection SET credential_id=$2,generation=$3 WHERE customer_id=$1',
+          [customer, replaced.id, replaced.generation],
+        );
+        try {
+          const stale = await readRun(jobId, 0, reserved.attemptId);
+          assert.equal(stale.outcome, 'superseded');
+          assert.equal(stale.envelope, undefined);
+          assert.equal(stale.credentialId, undefined);
+        } finally {
+          await admin(
+            'UPDATE cc.google_connection SET credential_id=$2,generation=$3 WHERE customer_id=$1',
+            [customer, connection.credential_id, generation],
+          );
+          await admin('DELETE FROM cc.google_credentials WHERE id=$1', [
+            replaced.id,
+          ]);
+        }
+        await admin(
+          'UPDATE cc.google_connection SET active=false WHERE customer_id=$1',
+          [customer],
+        );
+        try {
+          const disconnected = await readRun(jobId, 0, reserved.attemptId);
+          assert.equal(disconnected.outcome, 'superseded');
+          assert.equal(disconnected.envelope, undefined);
+        } finally {
+          await admin(
+            'UPDATE cc.google_connection SET active=true WHERE customer_id=$1',
+            [customer],
+          );
+        }
+        assert.equal(
+          (await readRun(jobId, 0, reserved.attemptId)).outcome,
+          'ready',
+        );
+        // The poll branch shares the same projection.
+        const pollJob = await makeJob({
+          kind: 'device-command',
+          status: 'awaiting-devices',
+          batches: 1,
+          itemCount: 3,
+        });
+        const pollAttempt = randomUUID();
+        await schedulePoll(pollJob, 0, {
+          dueSeconds: -1,
+          leaseSeconds: 300,
+          attempt: pollAttempt,
+        });
+        assert.equal((await readRun(pollJob, 0, pollAttempt)).outcome, 'ready');
+        const pollReplaced = await adminRow(
+          `INSERT INTO cc.google_credentials(id,generation,customer_id,envelope,client_id,delegated_subject)
+            SELECT gen_random_uuid(),(SELECT max(generation)+1 FROM cc.google_credentials),customer_id,
+              envelope,client_id,delegated_subject FROM cc.google_credentials WHERE id=$1
+            RETURNING id,generation`,
+          [connection.credential_id],
+        );
+        await admin(
+          'UPDATE cc.google_connection SET credential_id=$2,generation=$3 WHERE customer_id=$1',
+          [customer, pollReplaced.id, pollReplaced.generation],
+        );
+        try {
+          assert.equal(
+            (await readRun(pollJob, 0, pollAttempt)).outcome,
+            'superseded',
+          );
+        } finally {
+          await admin(
+            'UPDATE cc.google_connection SET credential_id=$2,generation=$3 WHERE customer_id=$1',
+            [customer, connection.credential_id, generation],
+          );
+          await admin('DELETE FROM cc.google_credentials WHERE id=$1', [
+            pollReplaced.id,
+          ]);
+        }
+        await admin(
+          'UPDATE cc.google_connection SET active=false WHERE customer_id=$1',
+          [customer],
+        );
+        try {
+          assert.equal(
+            (await readRun(pollJob, 0, pollAttempt)).outcome,
+            'superseded',
+          );
+        } finally {
+          await admin(
+            'UPDATE cc.google_connection SET active=true WHERE customer_id=$1',
+            [customer],
+          );
+        }
+        assert.equal((await readRun(pollJob, 0, pollAttempt)).outcome, 'ready');
+      },
+    );
+
+    await check(
+      'a credential replacement committed in the connection wait refuses the read',
+      async () => {
+        const jobId = await makeJob({
+          kind: 'device-update',
+          batches: 1,
+          itemCount: 3,
+        });
+        const [reserved] = await reserve(1);
+        await claim(jobId, 0, reserved.attemptId);
+        const pollJob = await makeJob({
+          kind: 'device-command',
+          status: 'awaiting-devices',
+          batches: 1,
+          itemCount: 3,
+        });
+        const pollAttempt = randomUUID();
+        await schedulePoll(pollJob, 0, {
+          dueSeconds: -1,
+          leaseSeconds: 300,
+          attempt: pollAttempt,
+        });
+        const holder = await connect('cc-migrator', 'cc-app');
+        const runnerReader = await connect('cc-app', 'cc-app');
+        const pollReader = await connect('cc-app', 'cc-app');
+        const runnerReaderPid = await backendPid(runnerReader);
+        const pollReaderPid = await backendPid(pollReader);
+        let runnerRead = null;
+        let pollRead = null;
+        let replaced = null;
+        try {
+          await holder.query('BEGIN');
+          await holder.query(
+            'SELECT 1 FROM cc.google_connection WHERE customer_id=$1 FOR UPDATE',
+            [customer],
+          );
+          runnerRead = readRunOn(runnerReader, jobId, 0, reserved.attemptId);
+          pollRead = readRunOn(pollReader, pollJob, 0, pollAttempt);
+          runnerRead.catch(() => undefined);
+          pollRead.catch(() => undefined);
+          assert.equal(
+            await waitBlocked(runnerReaderPid),
+            true,
+            'The runner read waits for the connection row.',
+          );
+          assert.equal(
+            await waitBlocked(pollReaderPid),
+            true,
+            'The poll read waits for the connection row.',
+          );
+          replaced = (
+            await holder.query(
+              `INSERT INTO cc.google_credentials(id,generation,customer_id,envelope,client_id,delegated_subject)
+                SELECT gen_random_uuid(),(SELECT max(generation)+1 FROM cc.google_credentials),
+                  customer_id,envelope,client_id,delegated_subject FROM cc.google_credentials WHERE id=$1
+                RETURNING id,generation`,
+              [connection.credential_id],
+            )
+          ).rows[0];
+          await holder.query(
+            'UPDATE cc.google_connection SET credential_id=$2,generation=$3 WHERE customer_id=$1',
+            [customer, replaced.id, replaced.generation],
+          );
+          await holder.query('COMMIT');
+          assert.equal((await runnerRead).outcome, 'superseded');
+          assert.equal((await pollRead).outcome, 'superseded');
+        } finally {
+          await holder.query('ROLLBACK').catch(() => undefined);
+          await runnerRead?.catch(() => undefined);
+          await pollRead?.catch(() => undefined);
+          if (replaced) {
+            await admin(
+              'UPDATE cc.google_connection SET credential_id=$2,generation=$3 WHERE customer_id=$1',
+              [customer, connection.credential_id, generation],
+            );
+            await admin('DELETE FROM cc.google_credentials WHERE id=$1', [
+              replaced.id,
+            ]);
+          }
+          await Promise.allSettled([
+            holder.end(),
+            runnerReader.end(),
+            pollReader.end(),
+          ]);
+        }
+      },
+    );
+
+    await check(
+      'the removal fence refuses a stale 404 and advances a newer repeated absence',
+      async () => {
+        const jobId = await makeJob({ batches: 1, itemCount: 3 });
+        const [reserved] = await reserve(1);
+        await claim(jobId, 0, reserved.attemptId);
+        // The presence answer of the stale device is newer than its 404.
+        const staleDevice = await makeDevice('b5a-fence-stale');
+        const genuineDevice = await makeDevice('b5a-fence-genuine', {
+          presenceSeconds: -1200,
+        });
+        const repeatedDevice = await makeDevice('b5a-fence-repeated', {
+          presenceSeconds: -1800,
+          removed: true,
+          removedSeconds: -1200,
+        });
+        const observed = await testTime(-600);
+        const answer = await publishResult(
+          jobId,
+          0,
+          reserved.attemptId,
+          1,
+          await makeArtifact(),
+          counts({ failed: 3 }),
+          false,
+          [
+            {
+              operationNumber: 1,
+              deviceId: staleDevice,
+              source: 'read-back',
+              observedAt: observed,
+              removed: true,
+            },
+            {
+              operationNumber: 2,
+              deviceId: genuineDevice,
+              source: 'read-back',
+              observedAt: observed,
+              removed: true,
+            },
+            {
+              operationNumber: 3,
+              deviceId: repeatedDevice,
+              source: 'read-back',
+              observedAt: observed,
+              removed: true,
+            },
+          ],
+        );
+        assert.equal(answer.outcome, 'published');
+        assert.deepEqual(answer.removed, [genuineDevice, repeatedDevice]);
+        assert.equal((await deviceSnapshot(staleDevice)).removed_at, null);
+        const accepted = await admin(
+          `SELECT device_id,removed_at=$3::timestamptz AS stamped FROM cc.devices
+            WHERE customer_id=$1 AND device_id=ANY($2::text[]) ORDER BY device_id`,
+          [customer, [genuineDevice, repeatedDevice], observed],
+        );
+        assert.deepEqual(accepted, [
+          { device_id: genuineDevice, stamped: true },
+          { device_id: repeatedDevice, stamped: true },
+        ]);
+        assert.deepEqual((await publicationRows(jobId)).at(-1).removed_ids, [
+          genuineDevice,
+          repeatedDevice,
+        ]);
+        // An absence older than the tombstone changes nothing.
+        const older = await testTime(-900);
+        const repeat = await publishResult(
+          jobId,
+          0,
+          reserved.attemptId,
+          2,
+          await makeArtifact(),
+          counts({ failed: 1, unknown: 2 }),
+          false,
+          [
+            {
+              operationNumber: 2,
+              deviceId: genuineDevice,
+              source: 'read-back',
+              observedAt: older,
+              removed: true,
+            },
+          ],
+        );
+        assert.deepEqual(repeat.removed, []);
+        const kept = await adminRow(
+          `SELECT removed_at=$2::timestamptz AS stamped FROM cc.devices
+            WHERE customer_id=$1 AND device_id=$3`,
+          [customer, observed, genuineDevice],
+        );
+        assert.equal(kept.stamped, true);
+      },
+    );
+
+    await check(
+      'a value that its destination refuses rejects before the job lock',
+      async () => {
+        const jobId = await makeJob({ batches: 1, itemCount: 3 });
+        const [reserved] = await reserve(1);
+        await claim(jobId, 0, reserved.attemptId);
+        const deviceId = await makeDevice('b5a-domain');
+        const observed = await testTime(-60);
+        const element = (values, at = observed) => [
+          {
+            operationNumber: 1,
+            deviceId,
+            source: 'write-response',
+            observedAt: at,
+            values,
+          },
+        ];
+        const holder = await connect('cc-migrator', 'cc-app');
+        try {
+          await holder.query('BEGIN');
+          await holder.query(
+            'SELECT 1 FROM cc.jobs WHERE job_id=$1 FOR UPDATE',
+            [jobId],
+          );
+          const invalid = [
+            ['an over-long status', { status: 'S'.repeat(65) }],
+            ['a null OrgUnit path', { orgUnitPath: null }],
+            ['an unrooted OrgUnit path', { orgUnitPath: 'B5A School' }],
+            [
+              'an over-long OrgUnit path',
+              { orgUnitPath: `/${'x'.repeat(4096)}` },
+            ],
+          ];
+          for (const [label, values] of invalid) {
+            const settled = await Promise.race([
+              publishResult(
+                jobId,
+                0,
+                reserved.attemptId,
+                1,
+                await makeArtifact(),
+                counts({ succeeded: 1, unknown: 2 }),
+                false,
+                element(values),
+              ).then(
+                () => 'resolved',
+                (error) => error.code ?? 'error',
+              ),
+              sleep(3000).then(() => 'timeout'),
+            ]);
+            assert.equal(settled, '22023', label);
+          }
+        } finally {
+          await holder.query('ROLLBACK').catch(() => undefined);
+          await holder.end().catch(() => undefined);
+        }
+        // The exact boundaries of each destination publish.
+        const status64 = 'S'.repeat(64);
+        const path4096 = `/${'x'.repeat(4095)}`;
+        const first = await publishResult(
+          jobId,
+          0,
+          reserved.attemptId,
+          1,
+          await makeArtifact(),
+          counts({ succeeded: 1, unknown: 2 }),
+          false,
+          element({ status: status64 }),
+        );
+        assert.equal(first.outcome, 'published');
+        assert.equal((await deviceSnapshot(deviceId)).status, status64);
+        const second = await publishResult(
+          jobId,
+          0,
+          reserved.attemptId,
+          2,
+          await makeArtifact(),
+          counts({ succeeded: 2, unknown: 1 }),
+          false,
+          element({ orgUnitPath: path4096 }, await testTime(-50)),
+        );
+        assert.equal(second.outcome, 'published');
+        assert.equal((await deviceSnapshot(deviceId)).org_unit_path, path4096);
+        // A null status clears the field.
+        const third = await publishResult(
+          jobId,
+          0,
+          reserved.attemptId,
+          3,
+          await makeArtifact(),
+          counts({ succeeded: 3 }),
+          false,
+          element({ status: null }, await testTime(-40)),
+        );
+        assert.equal(third.outcome, 'published');
+        assert.equal((await deviceSnapshot(deviceId)).status, null);
+      },
+    );
+
+    await check(
+      'the poll start takes the customer batch lock, so the reservation cannot deadlock it',
+      async () => {
+        // The older job holds a pending sibling and a due poll batch. The newer job holds a pending
+        // sibling and an earlier due poll batch. The reservation reaches the newer pending batch
+        // only after the older one.
+        const older = await makeJob({
+          kind: 'inventory-refresh',
+          batches: 2,
+          itemCount: 3,
+        });
+        await schedulePoll(older, 1, { dueSeconds: -10 });
+        const newer = await makeJob({
+          kind: 'inventory-refresh',
+          batches: 2,
+          itemCount: 3,
+        });
+        await schedulePoll(newer, 1, { dueSeconds: -20 });
+        const holder = await connect('cc-migrator', 'cc-app');
+        const reserving = await connect('cc-app', 'cc-app');
+        const polling = await connect('cc-app', 'cc-app');
+        const reservingPid = await backendPid(reserving);
+        let reservation = null;
+        let polls = null;
+        try {
+          await holder.query('BEGIN');
+          await holder.query(
+            'SELECT 1 FROM cc.job_batches WHERE job_id=$1 AND batch=0 FOR UPDATE',
+            [older],
+          );
+          reservation = callOn(
+            reserving,
+            'SELECT cc.reserve_job_batches($1,$2) AS result',
+            [customer, 2],
+          );
+          reservation.catch(() => undefined);
+          assert.equal(
+            await waitBlocked(reservingPid),
+            true,
+            'The reservation waits for the pending batch.',
+          );
+          polls = callOn(
+            polling,
+            'SELECT cc.start_job_batch_polls($1) AS result',
+            [customer],
+          );
+          polls.catch(() => undefined);
+          await sleep(400);
+          await holder.query('ROLLBACK');
+          const reservedRows = await reservation;
+          const polledRows = await polls;
+          assert.deepEqual(
+            reservedRows.map((one) => ({ jobId: one.jobId, batch: one.batch })),
+            [
+              { jobId: older, batch: 0 },
+              { jobId: newer, batch: 0 },
+            ],
+          );
+          assert.deepEqual(
+            polledRows.map((one) => ({ jobId: one.jobId, batch: one.batch })),
+            [
+              { jobId: newer, batch: 1 },
+              { jobId: older, batch: 1 },
+            ],
+          );
+          assert.match(polledRows[0].pollAttempt, /^[0-9a-f-]{36}$/);
+          assert.equal(
+            (await batchRow(newer, 1)).poll_attempt,
+            polledRows[0].pollAttempt,
+          );
+        } finally {
+          await holder.query('ROLLBACK').catch(() => undefined);
+          await reservation?.catch(() => undefined);
+          await polls?.catch(() => undefined);
+          await Promise.allSettled([
+            holder.end(),
+            reserving.end(),
+            polling.end(),
+          ]);
+        }
+      },
+    );
+
+    await check(
       'the application role executes the new functions and another role is refused',
       async () => {
         const signatures = [
@@ -1589,6 +2649,11 @@ export async function qualifyJobBatchRunner({
           deviceId,
         ])
         .catch(() => undefined);
+    if (lentEnvelope)
+      await migrator.query(
+        'UPDATE cc.google_credentials SET envelope=NULL WHERE id=$1',
+        [connection.credential_id],
+      );
     await migrator.query('UPDATE cc.google_connection SET active=$1', [
       wasActive,
     ]);
