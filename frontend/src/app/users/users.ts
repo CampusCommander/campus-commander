@@ -29,7 +29,6 @@ import type { GridState } from 'ag-grid-community';
 import { AuthStore } from '../auth.store';
 import {
   BULK_ACTIONS_LABEL,
-  BULK_SELECT_NOTE,
   BULK_SET_ATTRIBUTES_LABEL,
 } from './user-attribute-bulk-messages';
 import { UserAttributeBulkDialog } from './user-attribute-bulk-dialog';
@@ -172,7 +171,6 @@ export class UsersPage implements OnInit, OnDestroy {
     tabId: this.store.selectionTab,
   }));
   protected readonly BULK_ACTIONS_LABEL = BULK_ACTIONS_LABEL;
-  protected readonly BULK_SELECT_NOTE = BULK_SELECT_NOTE;
   protected readonly BULK_SET_ATTRIBUTES_LABEL = BULK_SET_ATTRIBUTES_LABEL;
   private readonly bulkButton =
     viewChild<ElementRef<HTMLButtonElement>>('bulkButton');

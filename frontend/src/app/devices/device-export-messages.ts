@@ -254,8 +254,8 @@ export const EXPORT_HELP_TOPIC_LABELS: Readonly<
 interface EntryCopy {
   offline: string;
   permission: string;
-  /** The note when the person has no selection. Import needs no selection. */
-  selection: string | null;
+  /** True when the entry needs a selection. Import needs none. */
+  needsSelection: boolean;
 }
 
 const ENTRY_COPY: Readonly<Record<DeviceExportEntry, EntryCopy>> =
@@ -263,17 +263,17 @@ const ENTRY_COPY: Readonly<Record<DeviceExportEntry, EntryCopy>> =
     export: {
       offline: 'Export is unavailable while you are offline.',
       permission: EXPORT_PERMISSION_MESSAGE,
-      selection: 'Select one or more devices to export.',
+      needsSelection: true,
     },
     report: {
       offline: 'Reports are unavailable while you are offline.',
       permission: REPORT_PERMISSION_MESSAGE,
-      selection: 'Select one or more devices to create a report.',
+      needsSelection: true,
     },
     import: {
       offline: 'Import is unavailable while you are offline.',
       permission: IMPORT_PERMISSION_MESSAGE,
-      selection: null,
+      needsSelection: false,
     },
   });
 
@@ -290,6 +290,7 @@ export interface ExportEntryAvailability {
 /**
  * The reason that a Bulk Actions entry of the divider group is disabled, in the order of the
  * built notes: connectivity, permissions, then the selection. Null means the entry is enabled.
+ * An empty selection disables an entry that needs one without a note (owner, 2026-11-30).
  */
 export function exportEntryNote(
   availability: ExportEntryAvailability,
@@ -299,7 +300,8 @@ export function exportEntryNote(
     return { text: copy.offline, actions: [], error: false };
   if (!availability.canRead || !availability.canBulk || !availability.canEntry)
     return { text: copy.permission, actions: [], error: false };
-  if (copy.selection && availability.selectionCount === 0)
-    return { text: copy.selection, actions: [], error: false };
+  // An empty selection disables the entry without a note (owner, 2026-11-30).
+  if (copy.needsSelection && availability.selectionCount === 0)
+    return { text: '', actions: [], error: false };
   return null;
 }
