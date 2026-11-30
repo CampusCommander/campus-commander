@@ -3,7 +3,7 @@
 > Integration update, 2026-09-05: the [design portfolio](../portfolio/README.md) incorporates this review and subsequent owner decisions.
 > Use the portfolio for current planning and package status. This document preserves review evidence and rationale.
 
-Status: owner-accepted behavior from the review conversation. Implementation safeguards below remain contractor proposals. No application code exists for this policy.
+Status: the admission hold is superseded. The [fan-out direction](../research/job-fan-out-fan-in-direction.md) retired it on 2026-11-29. Original status: owner-accepted behavior from the review conversation. Implementation safeguards below remain contractor proposals. No application code exists for this policy.
 
 This decision supersedes the review's proposed quota governor and fixed quota allocations. LibreGrid and Redis remain required technologies. Kestra remains the orchestration baseline after the workflow discussion. The owner authors LibreGrid and requires its MIT distribution model.
 
@@ -25,12 +25,12 @@ The owner also permits release after a sequence of successful calls without back
 
 ## Ownership example
 
-| Event | Flag owner | Admission |
-|---|---|---|
-| Job A encounters backoff | A | New Update Device jobs wait. |
-| Active job B encounters backoff | B | New Update Device jobs still wait. |
-| Job A finishes | B | A cannot clear B's hold. |
-| Job B finishes or satisfies the recovery rule | None | Pending jobs become eligible in size order. |
+| Event                                         | Flag owner | Admission                                   |
+| --------------------------------------------- | ---------- | ------------------------------------------- |
+| Job A encounters backoff                      | A          | New Update Device jobs wait.                |
+| Active job B encounters backoff               | B          | New Update Device jobs still wait.          |
+| Job A finishes                                | B          | A cannot clear B's hold.                    |
+| Job B finishes or satisfies the recovery rule | None       | Pending jobs become eligible in size order. |
 
 Remaining workers in backoff continue reporting and reestablish their job's ownership. When the final job finishes while owning the hold, its cleanup deletes the hold. If updates stop after a crash, the hold expires five minutes after the last accepted update. Early release remains permitted through the recovery rule.
 
