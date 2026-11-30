@@ -17,6 +17,7 @@ import {
 } from '@campus/google-connection';
 import type { EntitySyncBatchRequest } from '@campus/application-contracts';
 import { DeviceSync, type DeviceSyncRequest } from './device-sync';
+import { protectSecretValue } from './error-log';
 import { UserSync, type UserSyncRequest } from './user-sync';
 import { createEntityReader } from './entity-reader';
 import {
@@ -70,6 +71,7 @@ function secret(reference: SecretReference): Buffer {
   const value = readFileSync(path);
   if (!value.length || value.length > 65536)
     throw new Error('connection-key-unavailable');
+  protectSecretValue(value);
   return value;
 }
 

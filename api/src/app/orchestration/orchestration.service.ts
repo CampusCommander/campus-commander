@@ -10,6 +10,7 @@ import {
   ServiceResponseError,
   ServiceTimeoutError,
 } from '../configuration/service-http';
+import { protectSecretValue } from '../error-log';
 
 @Injectable()
 export class OrchestrationService {
@@ -23,17 +24,18 @@ export class OrchestrationService {
   ) {
     const service = this.configuration.deployment?.services.kestra;
     if (!service) throw new Error('Orchestration is not configured.');
+    const raw = this.configuration
+      .secret(service.authSecretRef)
+      .toString('utf8');
+    protectSecretValue(raw);
     const credentials = z
       .strictObject({
         username: z.string().min(1),
         password: z.string().min(1),
       })
-      .parse(
-        JSON.parse(
-          this.configuration.secret(service.authSecretRef).toString('utf8'),
-        ),
-      );
+      .parse(JSON.parse(raw));
     const authorization = `Basic ${Buffer.from(`${credentials.username}:${credentials.password}`).toString('base64')}`;
+    protectSecretValue(authorization);
     return serviceRequest(
       this.configuration,
       service,

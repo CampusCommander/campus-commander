@@ -10,7 +10,11 @@ import type { NextFunction, Request, Response } from 'express';
 import { ZodError } from 'zod';
 import { AccessChangedException } from './auth/access-changed.errors';
 import { EnrollmentBrowserBoundException } from './auth/enrollment.errors';
-import { loggedError } from './error-log';
+import {
+  loggedError,
+  rememberRequestValues,
+  requestLogValues,
+} from './error-log';
 
 export function securityHeaders(
   request: Request & { correlationId?: string },
@@ -26,6 +30,7 @@ export function securityHeaders(
     'content-security-policy',
     "default-src 'none'; frame-ancestors 'none'; base-uri 'none'",
   );
+  rememberRequestValues(request);
   next();
 }
 
@@ -119,7 +124,7 @@ export class ApplicationExceptionFilter implements ExceptionFilter {
         method: request.method,
         path: request.path,
         status,
-        ...loggedError(exception),
+        ...loggedError(exception, requestLogValues(request)),
       }),
     );
   }

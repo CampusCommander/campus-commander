@@ -1,4 +1,5 @@
 import type { NextFunction, Request, Response } from 'express';
+import { rememberRequestValues } from './error-log';
 import { USER_ATTRIBUTE_PREVIEW_BODY_LIMIT } from './users/user-attribute-previews';
 
 /** The one route above the 100 KB JSON default. */
@@ -53,9 +54,12 @@ async function readPreviewBody(
       refuseLarge(request, response);
       return;
     }
+    // The native parser message quotes the body, and this middleware path maps a SyntaxError to
+    // the 400 answer before the filter. The filter writes no entry for a 4xx answer.
     next(error);
     return;
   }
+  rememberRequestValues(request);
   next();
 }
 
