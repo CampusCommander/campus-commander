@@ -725,9 +725,7 @@ test('structured credential bytes protect a decoded value at the filter', async 
 test('structured credential bytes protect a decoded value at the warning and startup', async () => {
   await registerStructuredCredential();
   const { startupFailure, swallowedErrorLine } = await import('./error-log.ts');
-  const failure = new TypeError(
-    `credential rejected: ${STRUCTURED_PASSWORD}`,
-  );
+  const failure = new TypeError(`credential rejected: ${STRUCTURED_PASSWORD}`);
 
   const warning = swallowedErrorLine(failure, 'correlation-example');
   assert.equal(JSON.parse(warning).correlationId, 'correlation-example');
