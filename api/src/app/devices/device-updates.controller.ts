@@ -16,6 +16,7 @@ import { deviceUpdateConfirmRequestSchema } from '@campus/application-contracts'
 import { GoogleDeviceReader } from '@campus/google-connection';
 import { AuthGuard, type AuthenticatedRequest } from '../auth/auth.guard';
 import { AuthService } from '../auth/auth.service';
+import { logSwallowedError } from '../error-log';
 import { JobService } from '../jobs/job-service';
 import { requireDeviceUpdateActions } from './device-updates-actions';
 import { DeviceFreshReadService } from './device-fresh-read.service';
@@ -193,7 +194,15 @@ export class DeviceUpdatesController {
     if (result.existing) response.status(200);
     // After the commit, run admission (design section 2.4). A missed run repeats on the next tick.
     if (!result.existing)
-      await this.jobs.admit(current.customerId).catch(() => undefined);
+      await this.jobs
+        .admit(current.customerId)
+        .catch((failure: unknown) =>
+          logSwallowedError(
+            'DeviceUpdatesController',
+            failure,
+            request.correlationId,
+          ),
+        );
     return result.receipt;
   }
 }

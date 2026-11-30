@@ -18,6 +18,7 @@ import {
 } from './auth.service';
 import { EnrollmentService, enrollmentCookie } from './enrollment.service';
 import { ConfigurationService } from '../configuration/configuration.service';
+import { logSwallowedError } from '../error-log';
 import { z } from 'zod';
 import { invitationCookie } from './invitation.service';
 import { AuthGuard, type AuthenticatedRequest } from './auth.guard';
@@ -53,7 +54,11 @@ export class AuthController {
     const result = await this.auth
       .start(request.correlationId, paired.id)
       .catch(async (error: unknown) => {
-        await this.enrollment.failed(paired.id).catch(() => undefined);
+        await this.enrollment
+          .failed(paired.id)
+          .catch((failure: unknown) =>
+            logSwallowedError('AuthController', failure, request.correlationId),
+          );
         throw error;
       });
     response.cookie(loginCookie, result.token, {
@@ -115,7 +120,9 @@ export class AuthController {
     } catch {
       await this.auth
         .recordDeniedLogin(request.correlationId)
-        .catch(() => undefined);
+        .catch((failure: unknown) =>
+          logSwallowedError('AuthController', failure, request.correlationId),
+        );
       response.redirect(
         303,
         readCookie(request.headers.cookie, invitationCookie)

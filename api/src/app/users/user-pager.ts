@@ -13,6 +13,7 @@ import {
   type UserRow,
 } from '@campus/application-contracts';
 import type { CacheService } from '../cache/cache.service';
+import { logSwallowedError } from '../error-log';
 import type { UserSelectionState } from './user-selection';
 import {
   userIdsSql,
@@ -203,7 +204,7 @@ export class UserPager {
     if (ids.length)
       await cache
         .replaceList(key, ids, QUERY_CACHE_SECONDS)
-        .catch(() => undefined);
+        .catch((failure: unknown) => logSwallowedError('UserPager', failure));
     const read = await this.hydrateWith(
       cache,
       customerId,

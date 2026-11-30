@@ -52,6 +52,7 @@ import {
   type SessionResponse,
 } from '@campus/application-contracts';
 import type { StagedUpload } from '../storage/storage.service';
+import { logSwallowedError } from '../error-log';
 import { measuredAt } from './device-updates';
 
 /**
@@ -658,7 +659,9 @@ export class DeviceImports {
         leaseId: randomUUID(),
         correlationId,
       })
-      .catch(() => undefined);
+      .catch((failure: unknown) =>
+        logSwallowedError('DeviceImports', failure, correlationId),
+      );
     return receipt;
   }
 
