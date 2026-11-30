@@ -126,11 +126,13 @@ export class DeviceCommandsController {
   ) {
     const id = previewIdSchema.parse(previewId);
     const current = await this.current(request);
+    if (!current)
+      throw new ConflictException({ reason: 'connection-required' });
     return this.actions.previewById(
       request.session,
       id,
       COMMAND_PREVIEW_FAMILY,
-      current ? actionAuthorizer(this.auth, request, current) : undefined,
+      actionAuthorizer(this.auth, request, current),
     );
   }
 
@@ -143,6 +145,8 @@ export class DeviceCommandsController {
     const id = previewIdSchema.parse(previewId);
     const page = targetsQuerySchema.parse(query);
     const current = await this.current(request);
+    if (!current)
+      throw new ConflictException({ reason: 'connection-required' });
     return this.actions.targets(
       request.session,
       id,
@@ -150,7 +154,7 @@ export class DeviceCommandsController {
       page.disposition,
       page.cursor,
       page.limit,
-      current ? actionAuthorizer(this.auth, request, current) : undefined,
+      actionAuthorizer(this.auth, request, current),
     );
   }
 
@@ -225,11 +229,13 @@ export class DeviceStatusChangesController {
   ) {
     const id = previewIdSchema.parse(previewId);
     const current = await this.current(request);
+    if (!current)
+      throw new ConflictException({ reason: 'connection-required' });
     return this.actions.previewById(
       request.session,
       id,
       STATUS_PREVIEW_FAMILY,
-      current ? actionAuthorizer(this.auth, request, current) : undefined,
+      actionAuthorizer(this.auth, request, current),
     );
   }
 
@@ -242,6 +248,8 @@ export class DeviceStatusChangesController {
     const id = previewIdSchema.parse(previewId);
     const page = targetsQuerySchema.parse(query);
     const current = await this.current(request);
+    if (!current)
+      throw new ConflictException({ reason: 'connection-required' });
     return this.actions.targets(
       request.session,
       id,
@@ -249,7 +257,7 @@ export class DeviceStatusChangesController {
       page.disposition,
       page.cursor,
       page.limit,
-      current ? actionAuthorizer(this.auth, request, current) : undefined,
+      actionAuthorizer(this.auth, request, current),
     );
   }
 
