@@ -1,6 +1,6 @@
 # Job settings: proposal mockup notes (card M1)
 
-Status: stored 2026-11-30 under the owner's pre-approval. The owner reviews this first version later.
+Status: stored 2026-11-30 under the owner's pre-approval. The owner answered its three product questions on 2026-11-30.
 
 ## Approval and build rulings
 
@@ -17,7 +17,18 @@ Cards B8 (settings routes) and F2 (the page) build from these states without an 
 | `job-settings-mockup.html` | `docs/ui/designs/2026-11-30-job-settings.html` |
 | `png/01-defaults.png` to `png/05-read-only.png` | `docs/ui/designs/2026-11-30-job-settings-01-defaults.png` to `-05-read-only.png` |
 
-The three product questions of the section "Questions that the screens expose" stay open. The owner answers them before card B8 starts.
+The owner answered the three product questions of the section "Questions that the screens expose" on 2026-11-30. His reply covered the open questions of several workflows, verbatim:
+
+<!-- prettier-ignore -->
+> approve, all A for everything
+
+He chose the recommended option of each question:
+
+1. `Job settings` stays a flat navigation entry after `Customer settings`. No Settings area starts now.
+2. Job settings gets its own read and manage permissions. The platform administrator preset holds both.
+3. A `Use installer value` action saves an empty Parallel batches value. The installer value then applies again.
+
+No state draws the `Use installer value` action. The build adds it beside the Parallel batches field. This is a named deviation from the PNGs.
 The build harness (`build.py`, `render.cjs`, `check-strings.py`, calibration, and snapshots) stays outside the repository.
 
 ## Owner direction
@@ -164,9 +175,9 @@ Checks:
 
 Product questions for the owner:
 
-1. UI-11 nests every platform setting under a Settings area, but the built navigation is a flat list. Keep `Job settings` as a flat entry after `Customer settings`, as drawn (recommended)? Or start a Settings area now and move the settings pages into it? (owner)
-2. No permission exists for job settings (`libs/application-contracts/src/lib/authorization.ts`). Add a read and a manage permission for job settings and give both to the platform administrator preset (recommended)? Or reuse `jobs:manage`? State 05 needs the answer for the person who reads only. (owner)
-3. A saved Parallel batches value overrides the installer value for good. A later install with more memory does not raise it. Add a `Use installer value` action that saves an empty value (recommended)? Or keep a typed value as drawn? (owner)
+1. UI-11 nests every platform setting under a Settings area, but the built navigation is a flat list. Keep `Job settings` as a flat entry after `Customer settings`, as drawn (recommended)? Or start a Settings area now and move the settings pages into it? (owner: recommended option chosen, 2026-11-30)
+2. No permission exists for job settings (`libs/application-contracts/src/lib/authorization.ts`). Add a read and a manage permission for job settings and give both to the platform administrator preset (recommended)? Or reuse `jobs:manage`? State 05 needs the answer for the person who reads only. (owner: recommended option chosen, 2026-11-30)
+3. A saved Parallel batches value overrides the installer value for good. A later install with more memory does not raise it. Add a `Use installer value` action that saves an empty value (recommended)? Or keep a typed value as drawn? (owner: recommended option chosen, 2026-11-30)
 
 Design gaps that the build closes with these choices (no owner question):
 
