@@ -3,6 +3,7 @@ import test from 'node:test';
 import { GoogleBatchService, QUOTA_TIME_LIMIT_REASON } from './batch.ts';
 import {
   fakeGoogle,
+  parseBatchRequest,
   perKey,
   testClock,
   thing,
@@ -183,6 +184,48 @@ test('the limit leaves the transient count and the unsafe POST rule alone', asyn
     0,
     'The stall clock never starts for a transient answer.',
   );
+});
+
+test('the limit fails a request that is still in flight, and its late success does not land', async () => {
+  const google = fakeGoogle(perKey({ q: [quota(30)], s: [ok('s')] }));
+  const inner = google.client;
+  let release;
+  const held = new Promise((resolve) => {
+    release = resolve;
+  });
+  let hold = true;
+  // Hold the success request until the limit sweep fails it, then let its answer arrive.
+  const client = {
+    async request(options) {
+      if (hold && parseBatchRequest(options).some((part) => part.key === 's')) {
+        hold = false;
+        await held;
+      }
+      return inner.request(options);
+    },
+  };
+  const { batch, clock } = setup(() => 0);
+  const result = await batch.execute({
+    ...call({ getClient: async () => client }, things('q', 's'), {
+      batchSize: 1,
+      maxInFlight: 2,
+      quotaTimeLimitMs: 900_000,
+    }),
+    onResponse: (event) => {
+      if (
+        event.outcome.kind === 'failed' &&
+        event.outcome.failure.reason === QUOTA_TIME_LIMIT_REASON
+      )
+        release();
+    },
+  });
+  assert.equal(clock.time, 900_000);
+  assert.equal(result.succeeded.size, 0);
+  assert.deepEqual([...result.failed.keys()].sort(), ['q', 's']);
+  const inFlight = result.failed.get('s');
+  assert.equal(inFlight.kind, 'quota');
+  assert.equal(inFlight.reason, QUOTA_TIME_LIMIT_REASON);
+  assert.deepEqual(inFlight.attempts, { quota: 0, transient: 0 });
 });
 
 test('the package entry exports the quota time limit reason', async () => {
