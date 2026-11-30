@@ -1142,6 +1142,32 @@ export async function qualifyJobBatches({
         const after = await jobRow(jobId);
         assert.equal(after.status, 'running');
         assert.equal(after.finished_at, null);
+        // A pre-recorded job failure ends an untouched pending sibling too.
+        const failedJob = await makeJob({
+          kind: 'inventory-refresh',
+          batches: 2,
+          itemCount: 2,
+          failure: 'quota',
+        });
+        const firstPass = (await reserve(2)).find(
+          (entry) => entry.jobId === failedJob,
+        );
+        assert.ok(firstPass);
+        assert.equal(firstPass.batch, 0);
+        assert.deepEqual(await claim(failedJob, 0, firstPass.attemptId), {
+          outcome: 'stopped',
+          cancelRequested: false,
+          closeReason: 'quota',
+        });
+        const sibling = await batchRow(failedJob, 1);
+        assert.equal(sibling.status, 'skipped');
+        assert.equal(sibling.skipped, 2);
+        assert.equal(sibling.close_reason, 'quota');
+        assert.equal(sibling.attempt_id, null);
+        const failedRow = await jobRow(failedJob);
+        assert.equal(failedRow.status, 'failed');
+        assert.equal(failedRow.failure, 'quota');
+        assert.notEqual(failedRow.finished_at, null);
       },
     );
 
