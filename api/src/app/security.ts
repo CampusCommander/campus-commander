@@ -10,11 +10,7 @@ import type { NextFunction, Request, Response } from 'express';
 import { ZodError } from 'zod';
 import { AccessChangedException } from './auth/access-changed.errors';
 import { EnrollmentBrowserBoundException } from './auth/enrollment.errors';
-import {
-  loggedError,
-  rememberRequestValues,
-  requestLogValues,
-} from './error-log';
+import { loggedError, requestProtection, runWithRequest } from './error-log';
 
 export function securityHeaders(
   request: Request & { correlationId?: string },
@@ -30,8 +26,9 @@ export function securityHeaders(
     'content-security-policy',
     "default-src 'none'; frame-ancestors 'none'; base-uri 'none'",
   );
-  rememberRequestValues(request);
-  next();
+  // The scope reads the parsed body at the moment a warning writes, not the body of this
+  // first middleware, which runs before the parser.
+  runWithRequest(request, next);
 }
 
 @Catch()
@@ -124,7 +121,7 @@ export class ApplicationExceptionFilter implements ExceptionFilter {
         method: request.method,
         path: request.path,
         status,
-        ...loggedError(exception, requestLogValues(request)),
+        ...loggedError(exception, requestProtection(request)),
       }),
     );
   }

@@ -1,5 +1,4 @@
 import type { NextFunction, Request, Response } from 'express';
-import { rememberRequestValues } from './error-log';
 import { USER_ATTRIBUTE_PREVIEW_BODY_LIMIT } from './users/user-attribute-previews';
 
 /** The one route above the 100 KB JSON default. */
@@ -59,7 +58,6 @@ async function readPreviewBody(
     next(error);
     return;
   }
-  rememberRequestValues(request);
   next();
 }
 

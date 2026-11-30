@@ -1,4 +1,5 @@
 import { Logger } from '@nestjs/common';
+import { AsyncLocalStorage } from 'node:async_hooks';
 
 /**
  * The fields of one error log entry. A PostgreSQL `detail`, `where`, or `parameters` field never
@@ -21,193 +22,355 @@ export interface LogRequest {
   url?: string;
 }
 
+/**
+ * The protected values of one scope and whether the list holds every one of them. `complete`
+ * is false when a limit stopped the walk. A field that cannot be proven free of a protected
+ * value becomes empty, so an incomplete list never authorizes disclosure.
+ */
+export interface Protection {
+  values: readonly string[];
+  numbers?: readonly string[];
+  complete: boolean;
+}
+
 const REDACTED = '[redacted]';
-/** A shorter value is a word, not a token, a body value, or a credential. */
-const MIN_PROTECTED_LENGTH = 4;
-/** A longer value is truncated into tokens instead of held whole in the registry. */
-const MAX_PROTECTED_LENGTH = 512;
-const MAX_SECRET_VALUES = 64;
-const MAX_REQUEST_VALUES = 512;
+const NO_PROTECTION: Protection = { values: [], complete: true };
+
+/** One held value. A longer value fails the walk rather than dropping out of the list. */
+const MAX_VALUE_CHARS = 65_536;
+const MAX_PROTECTED_VALUES = 4096;
+const MAX_PROTECTED_CHARS = 1_048_576;
+const MAX_SECRET_VALUES = 512;
 const MAX_MESSAGE_LENGTH = 1024;
 const MAX_STACK_LENGTH = 4096;
-const MAX_VALUE_NODES = 200;
-const MAX_VALUE_DEPTH = 5;
-const MAX_VALUE_KEYS = 50;
+const MAX_VALUE_NODES = 4096;
+const MAX_VALUE_DEPTH = 16;
+const MAX_VALUE_KEYS = 1024;
+/** A parser quotes a prefix of the value it rejected, so a residual prefix also fails a field. */
+const PREFIX_CHECK_LENGTH = 10;
 const SAFE_NAME = /^[A-Za-z][A-Za-z0-9._-]*$/;
 const SAFE_CODE = /^[A-Za-z0-9_]+$/;
 
-/**
- * Values that must never reach a log line, with the credential registry first and the recent
- * request registry second. Both lists are bounded and drop their oldest value first (LRU).
- */
-const secretValues: string[] = [];
-const requestValues: string[] = [];
+/** Credential values stay protected for the life of the process. */
+const secretValues = new Set<string>();
+const secretNumbers = new Set<string>();
+let secretsComplete = true;
 
-function remember(
-  values: string[],
-  value: string,
-  limit: number,
-  minimum = MIN_PROTECTED_LENGTH,
-): void {
-  if (value.length < minimum || value.length > MAX_PROTECTED_LENGTH) return;
-  const index = values.indexOf(value);
-  if (index >= 0) values.splice(index, 1);
-  values.push(value);
-  while (values.length > limit) values.shift();
+/**
+ * The request of the current async call chain. A warning runs after the body parser, so it reads
+ * the parsed request body at the moment it writes, not the empty body of the first middleware.
+ */
+const requestScope = new AsyncLocalStorage<{ request: LogRequest }>();
+
+/** Run the rest of one request inside its log scope. */
+export function runWithRequest<T>(request: LogRequest, run: () => T): T {
+  return requestScope.run({ request }, run);
 }
 
-/** Collect the string leaves of a value with bounded depth, breadth, and length. */
-function collectStrings(
-  value: unknown,
-  into: string[],
-  state: { nodes: number; seen: WeakSet<object> },
-  depth = 0,
-): void {
-  if (state.nodes <= 0 || depth > MAX_VALUE_DEPTH) return;
+interface Collector {
+  values: Set<string>;
+  numbers: Set<string>;
+  chars: number;
+  nodes: number;
+  seen: WeakSet<object>;
+  complete: boolean;
+}
+
+function collector(nodes = MAX_VALUE_NODES): Collector {
+  return {
+    values: new Set<string>(),
+    numbers: new Set<string>(),
+    chars: 0,
+    nodes,
+    seen: new WeakSet<object>(),
+    complete: true,
+  };
+}
+
+function addExact(state: Collector, value: string, numeric = false): void {
+  const target = numeric ? state.numbers : state.values;
+  if (!state.complete || value.length === 0 || target.has(value)) return;
+  target.add(value);
+  state.chars += value.length;
+  if (
+    state.values.size + state.numbers.size > MAX_PROTECTED_VALUES ||
+    state.chars > MAX_PROTECTED_CHARS
+  )
+    state.complete = false;
+}
+
+/** Hold a text value whole, and hold each line of a multiline value on its own. */
+function addText(state: Collector, value: string, numeric = false): void {
+  if (!state.complete || value.length === 0) return;
+  if (value.length > MAX_VALUE_CHARS) {
+    state.complete = false;
+    return;
+  }
+  // A value that is only digits is matched as a whole number, so a framing header such as
+  // `content-length: 0` cannot remove the digit from an unrelated number.
+  const isNumber = numeric || /^\d+$/.test(value);
+  addExact(state, value, isNumber);
+  if (!isNumber && value.includes('\n'))
+    for (const line of value.split('\n')) {
+      addExact(state, line);
+      addExact(state, line.trim());
+    }
+}
+
+/**
+ * Hold every value of one request or error field. A string leaf enters whole, so a short value
+ * and a value longer than a token both match. A number enters as a number, so it matches only a
+ * whole number and never the digits inside another number. A limit that stops the walk marks
+ * the list incomplete; it never drops a value silently.
+ */
+function collectValue(state: Collector, value: unknown, depth: number): void {
+  if (!state.complete) return;
+  if (depth > MAX_VALUE_DEPTH) {
+    state.complete = false;
+    return;
+  }
   if (typeof value === 'string') {
-    if (
-      value.length >= MIN_PROTECTED_LENGTH &&
-      value.length <= MAX_PROTECTED_LENGTH
-    )
-      into.push(value);
-    state.nodes -= 1;
+    addText(state, value);
+    return;
+  }
+  if (typeof value === 'number' || typeof value === 'bigint') {
+    addText(state, String(value), true);
+    return;
+  }
+  if (typeof value === 'boolean') {
+    addText(state, String(value));
     return;
   }
   if (typeof value !== 'object' || value === null) return;
-  if (state.seen.has(value) || ArrayBuffer.isView(value)) return;
-  state.seen.add(value);
+  if (state.nodes <= 0) {
+    state.complete = false;
+    return;
+  }
+  if (state.seen.has(value)) return;
   state.nodes -= 1;
-  if (Array.isArray(value)) {
-    for (const item of value) {
-      if (state.nodes <= 0) return;
-      collectStrings(item, into, state, depth + 1);
+  state.seen.add(value);
+  if (Buffer.isBuffer(value)) {
+    addText(state, value.toString('utf8'));
+    return;
+  }
+  if (ArrayBuffer.isView(value)) {
+    state.complete = false;
+    return;
+  }
+  if (value instanceof Date) {
+    addText(state, value.toISOString());
+    addText(state, value.toString());
+    return;
+  }
+  if (value instanceof Error) {
+    addText(state, value.name);
+    addText(state, value.message);
+    addText(state, value.stack ?? '');
+    return;
+  }
+  // Only a parsed JSON object can be read key by key. Any other object may hide a value in
+  // a prototype or an accessor, so the walk fails closed instead of claiming completeness.
+  if (!Array.isArray(value)) {
+    let prototype: unknown;
+    try {
+      prototype = Object.getPrototypeOf(value);
+    } catch {
+      state.complete = false;
+      return;
     }
+    if (prototype !== Object.prototype && prototype !== null) {
+      state.complete = false;
+      return;
+    }
+  }
+  let keys: string[];
+  try {
+    keys = Object.keys(value);
+  } catch {
+    state.complete = false;
+    return;
+  }
+  if (keys.length > MAX_VALUE_KEYS) {
+    state.complete = false;
+    return;
+  }
+  if (Array.isArray(value)) {
+    for (const item of value) collectValue(state, item, depth + 1);
     return;
   }
   const record = value as Record<string, unknown>;
-  let keys = 0;
-  for (const key of Object.keys(record)) {
-    if (state.nodes <= 0 || keys >= MAX_VALUE_KEYS) return;
-    keys += 1;
-    collectStrings(record[key], into, state, depth + 1);
+  for (const key of keys) {
+    let leaf: unknown;
+    try {
+      leaf = record[key];
+    } catch {
+      state.complete = false;
+      return;
+    }
+    collectValue(state, leaf, depth + 1);
   }
 }
 
-function freshState(): { nodes: number; seen: WeakSet<object> } {
-  return { nodes: MAX_VALUE_NODES, seen: new WeakSet<object>() };
-}
-
-function headerTexts(value: unknown): string[] {
-  if (typeof value === 'string') return [value];
-  if (Array.isArray(value))
-    return value.filter((item): item is string => typeof item === 'string');
+function headerTexts(raw: unknown): string[] {
+  if (typeof raw === 'string') return [raw];
+  if (Array.isArray(raw))
+    return raw.filter((item): item is string => typeof item === 'string');
   return [];
 }
 
-function pushValue(
-  values: string[],
-  value: string,
-  minimum = MIN_PROTECTED_LENGTH,
-) {
-  if (value.length < minimum || value.length > MAX_PROTECTED_LENGTH) return;
-  if (!values.includes(value)) values.push(value);
-}
-
-/**
- * Protect one credential value, such as a secret file's contents. The value and its string
- * leaves enter the bounded durable registry, so every later serializer redacts them even when
- * the scope holds no request.
- */
-export function protectSecretValue(value: unknown): void {
-  const texts: string[] =
-    typeof value === 'string'
-      ? [value]
-      : Buffer.isBuffer(value)
-        ? [value.toString('utf8')]
-        : (() => {
-            const leaves: string[] = [];
-            collectStrings(value, leaves, freshState());
-            return leaves;
-          })();
-  for (const text of texts) {
-    remember(secretValues, text, MAX_SECRET_VALUES);
-    let parsed: unknown;
+/** The values of one URL query string, raw and decoded. */
+function collectUrlQuery(state: Collector, url: string): void {
+  const start = url.indexOf('?');
+  if (start < 0) return;
+  for (const pair of url.slice(start + 1).split('&')) {
+    if (!pair) continue;
+    addText(state, pair);
+    const index = pair.indexOf('=');
+    if (index < 0) continue;
+    const raw = pair.slice(index + 1);
+    addText(state, raw);
     try {
-      parsed = JSON.parse(text);
+      addText(state, decodeURIComponent(raw));
     } catch {
-      parsed = undefined;
+      // A malformed escape keeps the raw value registered.
     }
-    if (parsed !== undefined) {
-      const leaves: string[] = [];
-      collectStrings(parsed, leaves, freshState());
-      for (const leaf of leaves)
-        remember(secretValues, leaf, MAX_SECRET_VALUES);
-      continue;
-    }
-    // A credential file that does not parse as JSON is tokenized, not held whole.
-    for (const token of text.split(/[^A-Za-z0-9._~+/=:@-]+/))
-      remember(secretValues, token, MAX_SECRET_VALUES, 16);
   }
 }
 
+function protectionOf(state: Collector): Protection {
+  return {
+    values: [...state.values],
+    numbers: [...state.numbers],
+    complete: state.complete,
+  };
+}
+
 /**
- * The request values that must never reach a log line: the body leaves, each header value, each
- * cookie part, each query and path value, and each query-string part.
+ * The values that must never reach a log line: the body leaves, each header value, each cookie
+ * value, each query and path value, and each query-string part.
  */
-export function requestLogValues(request: LogRequest): string[] {
-  const values: string[] = [];
+export function requestProtection(request: LogRequest | undefined): Protection {
+  if (!request) return NO_PROTECTION;
+  const state = collector();
   for (const source of [
     request.body,
     request.cookies,
     request.params,
     request.query,
   ])
-    collectStrings(source, values, freshState());
+    collectValue(state, source, 0);
   for (const [name, raw] of Object.entries(request.headers ?? {})) {
+    const lower = name.toLowerCase();
     for (const text of headerTexts(raw)) {
-      pushValue(values, text);
-      const lower = name.toLowerCase();
-      if (lower === 'authorization' || lower === 'cookie')
-        for (const part of text.split(/[\s;=]+/)) pushValue(values, part, 8);
+      addText(state, text);
+      if (lower === 'cookie')
+        for (const part of text.split(';')) {
+          const index = part.indexOf('=');
+          addText(state, index >= 0 ? part.slice(index + 1) : part);
+        }
+      if (lower === 'authorization') {
+        const space = text.indexOf(' ');
+        if (space >= 0) addText(state, text.slice(space + 1));
+      }
     }
   }
-  const url = request.url ?? '';
-  const queryStart = url.indexOf('?');
-  if (queryStart >= 0)
-    for (const pair of url.slice(queryStart + 1).split('&'))
-      for (const part of pair.split('=')) pushValue(values, part, 8);
-  return values;
+  collectUrlQuery(state, request.url ?? '');
+  return protectionOf(state);
 }
 
-/** Hold the request values for the warnings that the request handlers swallow. */
-export function rememberRequestValues(request: LogRequest): void {
-  for (const value of requestLogValues(request))
-    remember(requestValues, value, MAX_REQUEST_VALUES);
-}
-
-/** Redact the registered values and the caller's own protected values, and nothing else. */
-export function redactKnownValues(
-  text: string,
-  extra: readonly string[] = [],
-): string {
-  let result = text;
-  for (const value of [...secretValues, ...requestValues, ...extra]) {
-    if (value.length < MIN_PROTECTED_LENGTH) continue;
-    if (result.includes(value)) result = result.split(value).join(REDACTED);
+/** Hold one credential value. A credential value of any length is held whole. */
+export function protectSecretValue(value: unknown): void {
+  if (!secretsComplete) return;
+  const state = collector(MAX_SECRET_VALUES * 8);
+  collectValue(state, value, 0);
+  if (
+    !state.complete ||
+    secretValues.size + secretNumbers.size + state.values.size >
+      MAX_SECRET_VALUES
+  ) {
+    secretsComplete = false;
+    secretValues.clear();
+    secretNumbers.clear();
+    return;
   }
+  for (const text of state.values) secretValues.add(text);
+  for (const text of state.numbers) secretNumbers.add(text);
+}
+
+function secretProtection(): Protection {
+  return secretsComplete
+    ? {
+        values: [...secretValues],
+        numbers: [...secretNumbers],
+        complete: true,
+      }
+    : { values: [], complete: false };
+}
+
+function mergeProtection(left: Protection, right: Protection): Protection {
+  return {
+    values: [...left.values, ...right.values],
+    numbers: [...(left.numbers ?? []), ...(right.numbers ?? [])],
+    complete: left.complete && right.complete,
+  };
+}
+
+interface Prepared {
+  values: string[];
+  numbers: string[];
+  complete: boolean;
+}
+
+/** Deduplicate and order the values longest first, so a nested value cannot split another. */
+function prepare(protection: Protection): Prepared {
+  const values = [...new Set(protection.values)];
+  values.sort((left, right) => right.length - left.length);
+  return {
+    values,
+    numbers: [...new Set(protection.numbers ?? [])],
+    complete: protection.complete,
+  };
+}
+
+function escapePattern(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+/** A number matches only a whole number, never the digits inside another number. */
+function numberPattern(value: string): RegExp {
+  return new RegExp(`(?<!\\d)${escapePattern(value)}(?!\\d)`, 'g');
+}
+
+function removeValues(text: string, prepared: Prepared): string {
+  let result = text;
+  for (const value of prepared.values)
+    if (result.includes(value)) result = result.split(value).join(REDACTED);
+  for (const value of prepared.numbers)
+    result = result.replace(numberPattern(value), REDACTED);
   return result;
 }
 
-/**
- * Redact untrusted text. A known protected value is removed whole. Text that a native parser,
- * a tokenizer, or a database built around a value is removed by shape: a quoted span, a long
- * opaque token, an address, a URL, a query string, or an authorization value.
- */
-export function redactLogText(
-  text: string,
-  extra: readonly string[] = [],
-): string {
-  const result = redactKnownValues(text, extra)
+/** True when a protected value, or the parser-quoted prefix of one, still sits in the text. */
+function leaks(text: string, prepared: Prepared): boolean {
+  const prefix = PREFIX_CHECK_LENGTH;
+  for (const value of prepared.values) {
+    if (text.includes(value)) return true;
+    if (value.length > prefix && text.includes(value.slice(0, prefix)))
+      return true;
+  }
+  for (const value of prepared.numbers)
+    if (numberPattern(value).test(text)) return true;
+  return false;
+}
+
+/** The fail-closed field value: a marker that holds no protected value, else empty. */
+function failClosed(prepared: Prepared): string {
+  return leaks(REDACTED, prepared) ? '' : REDACTED;
+}
+
+/** Remove text by shape: a quoted span, an opaque token, an address, or a credential. */
+function redactShapes(text: string): string {
+  return text
     .replace(
       /\b(Bearer|Basic)\s+[A-Za-z0-9+/=._~-]+/gi,
       (_match, scheme: string) => `${scheme} ${REDACTED}`,
@@ -223,26 +386,61 @@ export function redactLogText(
     .replace(/"[^"\n]{4,}"/g, `"${REDACTED}"`)
     .replace(/'[^'\n]{4,}'/g, `'${REDACTED}'`)
     .replace(/`[^`\n]{4,}`/g, `\`${REDACTED}\``);
-  return result.length > MAX_MESSAGE_LENGTH
-    ? `${result.slice(0, MAX_MESSAGE_LENGTH)}…`
-    : result;
+}
+
+function sealMessage(text: string, prepared: Prepared): string {
+  if (!prepared.complete) return failClosed(prepared);
+  const redacted = redactShapes(removeValues(text, prepared));
+  if (leaks(redacted, prepared)) return failClosed(prepared);
+  return redacted.length > MAX_MESSAGE_LENGTH
+    ? `${redacted.slice(0, MAX_MESSAGE_LENGTH)}…`
+    : redacted;
+}
+
+function sealName(text: string, prepared: Prepared): string {
+  const cleaned = prepared.complete ? removeValues(text, prepared) : '';
+  if (!cleaned || leaks(cleaned, prepared) || !SAFE_NAME.test(cleaned))
+    return 'Error';
+  return cleaned.slice(0, 64);
+}
+
+function sealCode(text: string, prepared: Prepared): string | undefined {
+  const cleaned = prepared.complete ? removeValues(text, prepared) : '';
+  if (!cleaned || leaks(cleaned, prepared) || !SAFE_CODE.test(cleaned))
+    return undefined;
+  return cleaned.slice(0, 32);
 }
 
 /**
- * The stack frames without the error-message block. The message block repeats text that a
- * parser built around an untrusted value, so only the frames leave the process.
+ * The last contiguous run of stack frames. The error-message block sits before the frames, and
+ * a message may hold a line that looks like a frame, so the block is never trusted. A stack
+ * without a frame suffix keeps no stack field.
  */
-function stackFrames(
-  stack: string,
-  extra: readonly string[],
-): string | undefined {
+function stackFrames(stack: string): string | undefined {
   const lines = stack.split('\n');
-  const firstFrame = lines.findIndex((line) => /^\s+at\s/.test(line));
-  if (firstFrame < 0) return undefined;
-  return redactKnownValues(lines.slice(firstFrame).join('\n'), extra).slice(
-    0,
-    MAX_STACK_LENGTH,
-  );
+  let end = lines.length;
+  while (end > 0 && lines[end - 1].trim().length === 0) end -= 1;
+  let start = end;
+  while (start > 0 && /^\s+at\s/.test(lines[start - 1])) start -= 1;
+  if (start >= end) return undefined;
+  return lines.slice(start, end).join('\n');
+}
+
+function sealStack(stack: string, prepared: Prepared): string | undefined {
+  if (!prepared.complete) return undefined;
+  const frames = stackFrames(stack);
+  if (!frames) return undefined;
+  const cleaned = removeValues(frames, prepared);
+  if (leaks(cleaned, prepared)) return undefined;
+  return cleaned.slice(0, MAX_STACK_LENGTH);
+}
+
+/** The PostgreSQL fields of one error, whose values must not reach a line. */
+function errorFieldProtection(value: Record<string, unknown>): Protection {
+  const state = collector();
+  for (const field of ['detail', 'where', 'parameters'])
+    collectValue(state, value[field], 0);
+  return protectionOf(state);
 }
 
 /**
@@ -252,47 +450,52 @@ function stackFrames(
  */
 export function loggedError(
   error: unknown,
-  protectedValues: readonly string[] = [],
+  protection: Protection = NO_PROTECTION,
 ): LoggedError {
   const value =
     typeof error === 'object' && error !== null
       ? (error as Record<string, unknown>)
       : {};
-  const extra = [...protectedValues];
-  for (const field of ['detail', 'where', 'parameters'])
-    collectStrings(value[field], extra, freshState());
-  const name = redactKnownValues(
+  const prepared = prepare(
+    mergeProtection(
+      mergeProtection(secretProtection(), protection),
+      errorFieldProtection(value),
+    ),
+  );
+  const name = sealName(
     typeof value.name === 'string'
       ? value.name
       : error instanceof Error
         ? error.name
         : 'Error',
-    extra,
+    prepared,
   );
-  const message = redactLogText(
+  const message = sealMessage(
     typeof value.message === 'string'
       ? value.message
       : typeof error === 'string'
         ? error
         : 'Non-error value thrown.',
-    extra,
+    prepared,
   );
   const code =
-    typeof value.code === 'string'
-      ? redactKnownValues(value.code, extra)
-      : undefined;
+    typeof value.code === 'string' ? sealCode(value.code, prepared) : undefined;
   const stack =
     typeof value.stack === 'string'
-      ? stackFrames(value.stack, extra)
+      ? sealStack(value.stack, prepared)
       : undefined;
   return {
-    name: SAFE_NAME.test(name) ? name.slice(0, 64) : 'Error',
-    message: message.slice(0, MAX_MESSAGE_LENGTH),
-    ...(code !== undefined && SAFE_CODE.test(code)
-      ? { code: code.slice(0, 32) }
-      : {}),
+    name,
+    message,
+    ...(code !== undefined ? { code } : {}),
     ...(stack ? { stack } : {}),
   };
+}
+
+/** The protection of the request in this async call chain, if the chain runs inside one. */
+function currentProtection(): Protection {
+  const store = requestScope.getStore();
+  return store ? requestProtection(store.request) : NO_PROTECTION;
 }
 
 /** The JSON line that one swallowed-promise warning writes, without the logger prefix. */
@@ -302,7 +505,7 @@ export function swallowedErrorLine(
 ): string {
   return JSON.stringify({
     ...(correlationId ? { correlationId } : {}),
-    ...loggedError(error),
+    ...loggedError(error, currentProtection()),
   });
 }
 
@@ -311,8 +514,9 @@ export function logSwallowedError(
   context: string,
   error: unknown,
   correlationId?: string,
+  logger: Pick<Logger, 'warn'> = new Logger(context),
 ): void {
-  new Logger(context).warn(swallowedErrorLine(error, correlationId));
+  logger.warn(swallowedErrorLine(error, correlationId));
 }
 
 /** The line that a failed API startup writes. The operator phrase stays first. */
