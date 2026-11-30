@@ -104,6 +104,7 @@ The design addendum section 10 applies it as rule J17.
 | J15 | PostgreSQL holds the job status and the job summary: start, finish, has-error, success count, and failure count. These fields are the owner's example.                                                  | O5                  |
 | J16 | The job detail view reads per-item results from the batch result files. PostgreSQL stores no per-item changes.                                                                                          | O5                  |
 | J17 | When a person opens job details, the API loads the batch files into a temporary PostgreSQL table. The files stay the record.                                                                            | Owner, 2026-11-29   |
+| J18 | Entity records live in PostgreSQL. Job and audit details live in files. An audit table indexes the file locations.                                                                                      | Owner, 2026-11-29   |
 
 J6 matches `docs/portfolio/03-architecture.md:297`: "Do not introduce estimated Google quota balances, fixed budget shares, or a separate quota-management service."
 J7 and J8 match the original design at `docs/archive/architecture/2026-07-22-campus-commander-architecture.md:34` and `:102`.

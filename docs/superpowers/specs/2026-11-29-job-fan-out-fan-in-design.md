@@ -1,7 +1,8 @@
 # Technical design addendum: job fan-out and fan-in
 
-Status: proposed, 2026-11-29. The owner reviews it. It authorizes no implementation before his approval.
-Direction: [job fan-out and fan-in](../../research/job-fan-out-fan-in-direction.md), rules J1 to J16.
+Status: proposed, 2026-11-29. The owner answered the seven questions of section 14 the same day.
+The addendum authorizes no implementation before his approval.
+Direction: [job fan-out and fan-in](../../research/job-fan-out-fan-in-direction.md), rules J1 to J18.
 Repository base: `origin/main` at `a3038d3`.
 
 This addendum replaces these parts of earlier designs:
@@ -20,7 +21,7 @@ This addendum replaces these parts of earlier designs:
 - `batch:N` cites `libs/google-connection/src/lib/batch.ts`. `devices:N` cites `libs/google-connection/src/lib/devices.ts`.
 - J1 to J16 name the rules of the direction record.
 - Each choice names its source: a rule, an earlier owner-approved record, or "engineering choice".
-- Section 13 lists every engineering choice. Section 14 lists the questions for the owner.
+- Section 13 lists every engineering choice. Section 14 records the owner decisions on the addendum.
 
 ## Decision summary
 
@@ -146,8 +147,29 @@ The common interface has no append and no rename (`docs/portfolio/03-architectur
 
 - Each file is one JSON document. A batch of 1,000 items stays below about 1 MB.
 - The job manifest keeps the evidence role of wj §5.9.
-- A superseded result version gets `retention_until` 24 hours after its replacement. The purge removes it.
-- The current version and the input files keep a null `retention_until`. The data-safety work defines their retention later.
+- A round version is transport. It gets `retention_until` 24 hours after its replacement, and the purge removes it.
+- A final version and a reconcile version are audit details (J18). They keep a null `retention_until`.
+- The job manifest and the input files also keep a null `retention_until`. The data-safety work defines retention later.
+
+### 2.6 The audit index
+
+J18: entity records live in PostgreSQL. Job and audit details live in files. An audit table indexes the file locations.
+No audit table exists today. `cc.security_events` (`002-application-auth.sql:15`) covers authentication only.
+
+`cc.job_audit_files` is append-only. One row per audit file. Primary key `(job_id, artifact_id)`.
+
+| Column                    | Rule                                                                   |
+| ------------------------- | ---------------------------------------------------------------------- |
+| `job_id`                  | References `cc.jobs(job_id)`.                                          |
+| `role`                    | `manifest`, `batch-input`, `batch-result`, or `reconcile-result`.      |
+| `batch`, `result_version` | The batch and the version. Null for the manifest.                      |
+| `artifact_id`             | References `cc.artifacts(id)`. The artifact row resolves the location. |
+| `recorded_at`             | `clock_timestamp()` of the transaction that published the file.        |
+
+- The confirm transaction adds the manifest and input rows. The final publish adds the `batch-result` row.
+- A reconcile publish adds a `reconcile-result` row. The earlier row stays.
+- Round versions get no row. A row never holds item data. A job of 200 batches therefore adds about 400 rows.
+- The application role inserts rows and never updates or deletes them (`docs/portfolio/03-architecture.md:471`).
 
 ## 3. The planner
 
@@ -160,7 +182,7 @@ The confirm route of wj §2.4 keeps its checks. Then it plans the job.
 4. After the commit, the API sends `job-changed` to the job service. The dispatcher runs at once (section 4).
 
 - A rolled-back transaction leaves staged files. `discardStaged` removes them, as the import path does.
-- The preview target rows exist only before confirmation. Question 2 of section 14 asks the owner to confirm this scope.
+- The preview target rows exist only before confirmation (owner decision 2, section 14).
 - Card P2 measures the confirm time for 100,000 targets, the cap of wj §1.2. The budget is 5 seconds at p95.
 
 ## 4. The dispatcher
@@ -330,7 +352,7 @@ When no batch of the job is `pending`, `starting`, or `running`:
   The device row, the overlay, and the soft delete keep the rules of wj §5.8 and §5.11.
 - The live grid path stays: the publication row, the Redis relay, and the server-sent events (wj §3).
   That path carries entity IDs, not job item data.
-- The EntityCache holds entity state. The job record lives in the files. Question 3 of section 14 asks the owner to confirm this boundary.
+- The EntityCache holds entity state in PostgreSQL. The job and audit details live in the files (owner decision 3, J18).
 - J2: a read-back compares the device with the requested value of its own job. A later job's value gives `failed` with `value-differs` (wj §5.7).
 
 ## 10. Job reads
@@ -378,6 +400,8 @@ Every job detail read runs the loader first: the detail, the operations page, an
 - `GET /api/jobs/:displayId/operations` keeps its query, its page limit of 1,000, and its cursor (wj §2.5, `api/src/app/jobs/jobs.ts:591`).
   It pages the table in operation-number order. `attention=true` selects `failed` and `unknown`.
 - The latest activity samples of wj §2.5 come from the table with the same order and limits.
+- The `waiting` section of the activity read (wj §2.5) lists running jobs with a null `started_at` (owner decision 1).
+  `started_at` is the first batch claim (section 2.3). The order is `created_at`, then `display_id`.
 - Card P2 measures the first load of a 100,000-item job. The budget is 3 seconds at p95.
 
 ### 10.4 Reconcile
@@ -417,8 +441,8 @@ J4 requires that an admin changes the value in settings.
 The design map lists no job settings frame (`docs/portfolio/prototype-map.md:29-30`).
 UI-11 places platform settings in the settings area, with one page for each concern (`docs/ui/rules.md:154-166`).
 
-AGENTS.md forbids new navigation without a design. Question 5 of section 14 asks for the page decision.
-Until the page exists, the installer value applies. A fresh install changes it.
+Owner decision 5: a "Job settings" page in the settings area. A mockup comes before the build (AGENTS.md).
+Card M1 designs the page with the settings of section 2.4. Until the page exists, the installer value applies.
 
 ## 13. Engineering choices
 
@@ -437,21 +461,25 @@ Until the page exists, the installer value applies. A fresh install changes it.
 | The installer formula.                                                | It reproduces today's refresh concurrency. Card P1 measures it.       |
 | The 5-second confirm budget for 100,000 targets.                      | The confirm request stays interactive.                                |
 
-## 14. Questions for the owner
+## 14. Owner decisions on the addendum
 
-1. **The Waiting section.** No job waits for admission after J1. The Jobs activity area keeps a Waiting section (wj §2.5).
-   Recommendation: a job shows in Waiting while no batch of it has started. Alternative: remove the section.
-2. **The preview targets.** The preview screen pages its targets from PostgreSQL before confirmation.
-   Recommendation: keep them until confirmation, then delete them. Alternative: move the preview targets to a file too.
-3. **The EntityCache boundary.** Device rows and overlays hold entity state. The publication rows hold entity IDs for the live grid.
-   Recommendation: these stay in PostgreSQL. They are not job records under O5.
-4. **The quota time limit clock.** Recommendation: the clock measures a stall. Any resolved request stops it.
-   Alternative: the clock measures the time since the batch attempt started.
-5. **The settings page.** Recommendation: a "Job settings" page in the settings area, with a mockup before the build.
-   Alternative: keep the installer value only, until a later slice.
-6. **The first slice.** Update, command, and status jobs share one runner and one table set (`017:20`).
-   Recommendation: move all three in the first slice. Alternative: keep commands and status changes on the old tables for one slice.
-7. **The defaults.** Recommendation: job batch size 500 and Google batch limit 250 for device writes.
+The owner answered on 2026-11-29. He chose the recommendation for each question: "1) A 2) A 3) A" through "7) A".
+His answer to question 3 adds rule J18, verbatim:
+
+<!-- prettier-ignore -->
+> 3) A. I just dont want per row job details in postgress that will blow up fast. We just have an index in the audit table to the file location. All entity records live in postgress. Its just audit details that stay if files.
+
+His earlier message on the job detail table stands (J17, section 10.1).
+
+| No. | Question                   | Decision                                                                                             | Where  |
+| --- | -------------------------- | ---------------------------------------------------------------------------------------------------- | ------ |
+| 1   | The Waiting section        | A job shows in Waiting while no batch of it has started.                                             | 10.3   |
+| 2   | The preview targets        | They stay in PostgreSQL until confirmation. The confirm transaction deletes them.                    | 3      |
+| 3   | The EntityCache boundary   | Entity records live in PostgreSQL. Job and audit details live in files. An audit table indexes them. | 2.6, 9 |
+| 4   | The quota time limit clock | The clock measures a stall. Any resolved request stops it.                                           | 7      |
+| 5   | The settings page          | A "Job settings" page in the settings area, with a mockup before the build.                          | 12.2   |
+| 6   | The first slice            | Update, command, and status jobs move together.                                                      | 16     |
+| 7   | The defaults               | Job batch size 500 and Google batch limit 250 for device writes.                                     | 2.4    |
 
 ## 15. Later slices
 
@@ -468,19 +496,20 @@ Each later slice adds its own design section before its build.
 
 ## 16. Card plan
 
-| Card | Content                                                                                                                                              |
-| ---- | ---------------------------------------------------------------------------------------------------------------------------------------------------- |
-| P1   | Kestra checks: one execution per batch, the worker thread use of `Request`, and 200 executions for one job. The batch runner measurement of 12.1.    |
-| P2   | The confirm time for 100,000 targets. The `onSend` publish cost per round on the mock stack.                                                         |
-| B1   | Schema: section 2. Removal of the admission objects. `cc.reserve_job_batches`, `cc.claim_job_batch`, `cc.publish_job_batch_version`, and the fan-in. |
-| B2   | GoogleBatchRequest: section 7, with fake-clock tests of the stall clock and the jitter.                                                              |
-| B3   | Planner and files: sections 2.5 and 3.                                                                                                               |
-| B4   | Dispatcher in the job service, the `job_batch` flow, and the recovery of section 4.3.                                                                |
-| B5   | Batch runner for the update, command, and status kinds: section 6.                                                                                   |
-| B6   | The job detail table, the loader, the job reads, and reconcile: section 10. Cancel: section 11.                                                      |
-| B7   | Installer value and Kestra threads: section 12.1.                                                                                                    |
-| F1   | Client: the `quota-time-limit` reason, the Waiting rule, and the removed `queued` and `held` statuses.                                               |
-| Q1   | Mock stack run: two overlapping 10,000-item jobs, x = 4, a cancel during the run, a worker kill, and a refused Kestra start.                         |
+| Card | Content                                                                                                                                                                           |
+| ---- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| P1   | Kestra checks: one execution per batch, the worker thread use of `Request`, and 200 executions for one job. The batch runner measurement of 12.1.                                 |
+| P2   | The confirm time for 100,000 targets. The `onSend` publish cost per round on the mock stack.                                                                                      |
+| B1   | Schema: section 2, with the audit index of 2.6. Removal of the admission objects. `cc.reserve_job_batches`, `cc.claim_job_batch`, `cc.publish_job_batch_version`, and the fan-in. |
+| B2   | GoogleBatchRequest: section 7, with fake-clock tests of the stall clock and the jitter.                                                                                           |
+| B3   | Planner and files: sections 2.5 and 3.                                                                                                                                            |
+| B4   | Dispatcher in the job service, the `job_batch` flow, and the recovery of section 4.3.                                                                                             |
+| B5   | Batch runner for the update, command, and status kinds: section 6.                                                                                                                |
+| B6   | The job detail table, the loader, the job reads, and reconcile: section 10. Cancel: section 11.                                                                                   |
+| B7   | Installer value and Kestra threads: section 12.1.                                                                                                                                 |
+| F1   | Client: the `quota-time-limit` reason, the Waiting rule, and the removed `queued` and `held` statuses.                                                                            |
+| M1   | Mockup of the "Job settings" page in the settings area (UI-11). The owner approves it before a build card.                                                                        |
+| Q1   | Mock stack run: two overlapping 10,000-item jobs, x = 4, a cancel during the run, a worker kill, and a refused Kestra start.                                                      |
 
 ## 17. Risks
 

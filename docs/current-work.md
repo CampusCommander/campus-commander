@@ -486,7 +486,7 @@ Existing code remains available for inspection. Its existence does not settle pr
 On 2026-11-29 the owner directed parallel fan-out and fan-in for every job. Owner: "NO job should be blocking. All jobs can run side by side."
 The [fan-out direction record](research/job-fan-out-fan-in-direction.md) quotes him in full and holds the gap analysis.
 
-It replaces the single write slot. The owner answered its decisions O1 to O5 the same day. The [design addendum](superpowers/specs/2026-11-29-job-fan-out-fan-in-design.md) awaits his review.
+It replaces the single write slot. The owner answered its decisions O1 to O5 the same day. He answered the seven questions of the [design addendum](superpowers/specs/2026-11-29-job-fan-out-fan-in-design.md). It awaits his approval.
 Implementation of the fan-out pipeline is not authorized.
 
 ## Standing constraints
