@@ -1,6 +1,6 @@
 # Current work
 
-Updated: 2026-11-28.
+Updated: 2026-11-30.
 
 ## Authorized now
 
@@ -492,6 +492,9 @@ The application data layer stays in the `deployment` project for now (owner answ
 The workflow file is the only description of those decisions. Do not restate them here.
 The remaining items are screen compositions and control details. Settle them against Figma when that workflow is built.
 Implementation of platform access is not authorized.
+
+On 2026-11-30 the owner approved the screens of [OrgUnit-scoped resource access](workflows/ou-scoped-access.md) (gap G03) and answered its questions. Owner, in the main chat: "approve, all A for everything".
+The build waits for the shared entity kit (OU6). No build card is authorized.
 
 On 2026-10-05, the owner warned against designing "curtains for a dog house."
 Ask the owner only about decisions that are expensive to change or that block the next buildable step.
