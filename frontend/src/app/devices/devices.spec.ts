@@ -24,6 +24,10 @@ import {
   CHANGE_STATUS_PERMISSION_MESSAGE,
   SEND_COMMAND_PERMISSION_MESSAGE,
 } from './device-action-messages';
+import {
+  EXPORT_PERMISSION_MESSAGE,
+  REPORT_PERMISSION_MESSAGE,
+} from './device-export-messages';
 import { DeviceFilter } from './device-filter';
 import { DeviceGrid } from './device-grid';
 import { DeviceGridDraftStore } from './device-grid-draft.store';
@@ -802,6 +806,20 @@ describe('Bulk Actions', () => {
     // Import needs no selection (notes eng-lead answer 1).
     expect(menuItem('Import')?.disabled).toBe(false);
     expect(menuItem('Import')?.getAttribute('aria-describedby')).toBeNull();
+  });
+
+  it('keeps the Export and Reports permission notes at an empty selection', async () => {
+    const { element, openBulk, menuItem } = setup({
+      sync: ready(),
+      page: counted,
+      selectionCount: 0,
+      actions: allActions.filter((action) => action !== 'devices:export'),
+    });
+    expect(element.textContent).toContain(EXPORT_PERMISSION_MESSAGE);
+    expect(element.textContent).toContain(REPORT_PERMISSION_MESSAGE);
+    await openBulk();
+    expect(menuItem('Export')?.disabled).toBe(true);
+    expect(menuItem('Reports')?.disabled).toBe(true);
   });
 
   it('opens the command sheet from Send command', async () => {
