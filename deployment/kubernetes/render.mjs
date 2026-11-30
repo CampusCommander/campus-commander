@@ -1,7 +1,11 @@
 import { isIP } from 'node:net';
 import { createHash } from 'node:crypto';
 import { z } from 'zod';
-import { parseDeploymentConfig } from '../../dist/deployment/lib/deployment.js';
+import {
+  jobBatchConcurrency,
+  kestraWorkerThreads,
+  parseDeploymentConfig,
+} from '../../dist/deployment/lib/deployment.js';
 import { redisImage } from '../redis/runtime.mjs';
 import {
   httpProbe,
@@ -134,6 +138,10 @@ export function renderKubernetes(input, operatorInput) {
     operator = operatorSchema.parse(operatorInput);
   if (config.profile !== 'kubernetes')
     throw new Error('Use the Kubernetes deployment profile.');
+  const batchConcurrency = jobBatchConcurrency(
+    config.services.workers.placement.resources,
+  );
+  const workerThreads = kestraWorkerThreads(batchConcurrency);
   if (
     config.services.api.placement.replicas < 2 ||
     config.services.workers.placement.replicas < 2 ||
@@ -528,6 +536,8 @@ export function renderKubernetes(input, operatorInput) {
         values.WORKER_DISPATCH_SECRET_FILE = secretPath(
           service.dispatchSecretRef,
         );
+      if (key === 'api')
+        values.CC_JOB_BATCH_CONCURRENCY = String(batchConcurrency);
       container.env = env(values);
       if (key === 'edge')
         container.command = ['node', '/app/deployment/bootstrap/main.mjs'];
@@ -714,6 +724,8 @@ export function renderKubernetes(input, operatorInput) {
         'standalone',
         '--config',
         '/run/kestra-runtime/application.yaml',
+        '--worker-thread',
+        String(workerThreads),
       ];
       container.env = [
         {

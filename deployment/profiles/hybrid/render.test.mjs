@@ -142,6 +142,12 @@ test('renders one district-bound worker fragment for each host', () => {
   );
 });
 
+test('inherits the installer batch value and the Kestra thread count', () => {
+  const compose = renderHybrid(config, release);
+  assert.equal(compose.services.api.environment.CC_JOB_BATCH_CONCURRENCY, '4');
+  assert.ok(compose.services.kestra.command[0].endsWith('--worker-thread 8'));
+});
+
 test('each worker host fragment mounts the Redis password and CA', () => {
   for (const hostIndex of [0, 1]) {
     const worker = renderWorkerHost(config, release, {
@@ -151,6 +157,10 @@ test('each worker host fragment mounts the Redis password and CA', () => {
     const files = mounted(worker, 'workers');
     assert.ok(files.has('redis-password'));
     assert.ok(files.has('district-ca'));
+    assert.equal(
+      worker.services.workers.environment?.CC_JOB_BATCH_CONCURRENCY,
+      undefined,
+    );
   }
 });
 
@@ -171,6 +181,7 @@ test('removes an externally owned Kestra workload', () => {
   assert.equal('kestra' in compose.services, false);
   assert.equal('kestra-config' in compose.services, false);
   assert.equal('kestra' in compose.services.api.depends_on, false);
+  assert.equal(compose.services.api.environment.CC_JOB_BATCH_CONCURRENCY, '4');
 });
 
 test('keeps a selected local Redis service and TLS material', () => {
