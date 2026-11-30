@@ -536,6 +536,7 @@ UI-11 places platform settings in the settings area, with one page for each conc
 
 Owner decision 5: a "Job settings" page in the settings area. A mockup comes before the build (AGENTS.md).
 Card M1 designs the page with the settings of section 2.4. Until the page exists, the installer value applies.
+The [Job settings mockup](../../ui/designs/2026-11-30-job-settings.html) holds the five states of card M1. Its [notes](../../ui/designs/2026-11-30-job-settings-notes.md) record the pre-approval and three open questions.
 
 ## 13. Engineering choices
 
