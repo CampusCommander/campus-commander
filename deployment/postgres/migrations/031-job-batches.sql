@@ -297,6 +297,11 @@ BEGIN
   END IF;
   requested:=job.cancel_requested_at IS NOT NULL;
   stop_value:=COALESCE(batch.stop_reason,job.failure);
+  -- Every blocking lock comes before the authority revalidation. The connection row locks here: a
+  -- credential read holds that row FOR UPDATE, and a disconnect committed while this claim waits must
+  -- reach the check below. The old cc.claim_device_update_batch repeats its revalidation after the same
+  -- wait (017-jobs.sql, review R1 round 3).
+  PERFORM 1 FROM cc.google_connection c WHERE c.customer_id=p_customer FOR KEY SHARE;
   -- Revalidation before dispatch (write-job design section 5.6). A device write job holds the frozen
   -- confirmer, its permission version, and the action in its detail row. A missing detail row cannot
   -- prove authority, so it stops the job like a changed grant (review R1).
@@ -340,7 +345,6 @@ BEGIN
           WHERE b.job_id=p_job AND b.batch=open_batch.batch;
       END IF;
     END LOOP;
-    PERFORM 1 FROM cc.google_connection c WHERE c.customer_id=p_customer FOR KEY SHARE;
     PERFORM cc.fan_in_job_batches(p_job);
     RETURN jsonb_build_object('outcome','stopped','cancelRequested',requested,
       'closeReason',close_outcome);
@@ -350,8 +354,9 @@ BEGIN
     lease_expires_at=now_at+interval '180 seconds',execution_id=p_execution,changed_at=now_at
     WHERE b.job_id=p_job AND b.batch=p_batch;
   IF job.started_at IS NULL THEN
+    -- The authority fence above holds the connection row, so the publication insert never waits after
+    -- the claimed-state writes.
     UPDATE cc.jobs SET started_at=now_at WHERE job_id=p_job;
-    PERFORM 1 FROM cc.google_connection c WHERE c.customer_id=p_customer FOR KEY SHARE;
     element:=cc.record_job_change(p_job,false);
   END IF;
   -- A claim carries no installer value, so a fresh install reports the all-Docker default of section
