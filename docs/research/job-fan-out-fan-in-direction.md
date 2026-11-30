@@ -1,7 +1,7 @@
 # Job fan-out and fan-in
 
 Status: owner direction, 2026-11-29. This record holds the direction, the owner's decisions, and a gap analysis.
-The owner answered decisions O1 to O5 the same day. It authorizes no implementation. The design addendum comes next.
+The owner answered decisions O1 to O5 and the seven addendum questions the same day. He then authorized the build (section "Build authorization").
 
 Source: the owner, main chat, 2026-11-29. The [owner direction](#owner-direction--2026-11-29) section quotes him.
 Original source: the [2026-07-22 architecture](../archive/architecture/2026-07-22-campus-commander-architecture.md#3-jobs-pipeline-architecture-file-driven-pattern), sections 2 to 4.
@@ -40,14 +40,22 @@ Answer 3, verbatim:
 <!-- prettier-ignore -->
 > 3)B. Google's apis report when the request needs  to use handle a quota overage. We dont try to be smart with quota. Google Tells us retry we rety,  GoogleBatchRequest keeps retrying when it is getting valid quota backoff responses. some jobs may take a while. That is why we use async jobs so the user doesnt have the expectation of immediate resonses.
 
-Answers 1, 2, 4, and 5, verbatim: "1)B", "2)A", "4)A", "5)A".
+Answers 1, 2, 4, and 5, verbatim:
+
+<!-- prettier-ignore -->
+> 1)B
+> 2)A
+> 4)A
+> 5)A
 
 ## Owner decisions O1 to O5 — 2026-11-29
 
-The owner answered the open decisions of the first version of this record. He chose A for O1 to O3, verbatim: "1) A 2) A 3) A".
-Answers O4 and O5, verbatim:
+The owner answered the open decisions of the first version of this record. His full answer, verbatim:
 
 <!-- prettier-ignore -->
+> 1) A
+> 2) A
+> 3) A
 > 4) B but we will expand the 25.  We will have a max wait time + jitter so we can track it possible by a max time vs max tries. We can say a batch that is still stalled will stop after X minutes (15 maybe?) and when that passes we record the successess and failures. We add the items unprocessed for quota as failures with a error like "unable to update, try again later" kind of error.
 > 5) So the job status and jobs high level results (like start, finished, hasError, x succeeded, x failed -- just as example ) gets recorded to postgress. If a user clicks to view the details we pull the data from the file. We do NOT store per item changes in postgress.
 
@@ -65,6 +73,60 @@ Owner direction on the job detail view, 2026-11-29, verbatim:
 > #2 When job  details are loaded we can put them in a temporary postgress table.
 
 The design addendum section 10 applies it as rule J17.
+
+## Owner decisions on the addendum — 2026-11-29
+
+The main chat asked seven questions about the first draft of the addendum. Each listed the recommendation as A.
+
+| No. | Question, condensed from the chat                                                                                                | A (recommended)                                                                                     | B                                                                                        |
+| --- | -------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------- |
+| 1   | Since no job waits for admission any more, what does the Jobs activity panel's Waiting section show?                             | A job shows there until any of its batches starts.                                                  | Remove the section.                                                                      |
+| 2   | The preview screen pages its target list from Postgres before you confirm.                                                       | Keep them in Postgres until confirm, then delete them.                                              | Move preview targets to files as well.                                                   |
+| 3   | The device rows and write overlays that the grid reads, and the live-update notices that carry device IDs, all live in Postgres. | These stay in Postgres. They are device data, not job records.                                      | The rule covers them too.                                                                |
+| 4   | The quota clock.                                                                                                                 | The 15 minutes count from when the batch stops making progress. Any finished item resets the clock. | The 15 minutes count from when the batch attempt starts.                                 |
+| 5   | The settings page.                                                                                                               | A "Job settings" page in the settings area, mocked up before it is built.                           | Use only the installer's value for now.                                                  |
+| 6   | Device updates, commands, and status changes share one runner and one set of tables.                                             | Move all three together.                                                                            | Move updates first, and leave commands and status changes on the old path for one slice. |
+| 7   | Default sizes for device writes.                                                                                                 | 500 items per job batch and 250 per Google batch request.                                           | Other numbers.                                                                           |
+
+His answer, verbatim:
+
+<!-- prettier-ignore -->
+> 1) A
+> 2) A
+> 3) A. I just dont want per row job details in postgress that will blow up fast. We just have an index in the audit table to the file location. All entity records live in postgress. Its just audit details that stay if files.
+> 4) A
+> 5) A
+> 6) A
+> 7) A
+>
+> My last message stands on how to deal with job/audit details, but I was looking at the wrong spot hence the bad numbers. I answered the last 7 questions.
+
+| No. | Decision                                                                                                           | Rule or addendum section |
+| --- | ------------------------------------------------------------------------------------------------------------------ | ------------------------ |
+| 1   | A job shows in Waiting while no batch of it has started.                                                           | Addendum 10.3            |
+| 2   | Preview targets stay in PostgreSQL until confirmation, then the confirm transaction deletes them.                  | Addendum 3               |
+| 3   | Entity records live in PostgreSQL. Job and audit details live in files. An audit table indexes the file locations. | J18, addendum 2.6 and 9  |
+| 4   | The quota stall clock. Any resolved request stops it.                                                              | J13, addendum 7          |
+| 5   | A "Job settings" page in the settings area, with a mockup before the build.                                        | Addendum 12.2            |
+| 6   | Update, command, and status jobs move together in the first slice.                                                 | Addendum 16              |
+| 7   | Job batch size 500 and Google batch limit 250 for device writes.                                                   | Addendum 2.4             |
+
+## Build authorization — 2026-11-29
+
+After these answers, the main chat told the owner that it read his next message as approval of the addendum. His message, verbatim:
+
+<!-- prettier-ignore -->
+> Allright lets turn this entire session into a batch of work -  From the initial assessment to the updates to the job service.
+
+The main chat then asked nine batch questions. Two of them concern this record. Question 7, condensed: SQL cleanup in the switch card: while B9 edits the migrations anyway, merge the four copies of the job-cancel function and split the 4,800-line jobs migration by job family?
+Question 9, condensed: you approve the "Job settings" mockup when it is ready, and the settings route and page cards wait on that approval. His answers, verbatim:
+
+<!-- prettier-ignore -->
+> 7) yes
+> 9) Ill preapprove you initial plan and we can update later.
+
+- Revision 2 of the addendum moves the migration edits to card B10. The answer to question 7 applies to the card that edits the migrations.
+- The first M1 mockup needs no approval round before B8 and F2. The owner reviews it later.
 
 ## Names
 
@@ -129,25 +191,25 @@ flowchart LR
 
 ## Current behavior and the gap
 
-| No. | Area               | Current behavior                                                                                                                                                                                                   | Change for the direction                                                                                   |
-| --- | ------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------- |
-| 1   | Write slot         | A unique index allows one running write job per customer: `017-jobs.sql:78-80`, recreated at `024-user-attribute-categories.sql:22-24` and `027-user-attribute-values.sql:25-28`.                                  | Remove the index (J1).                                                                                     |
-| 2   | Admission          | `cc.admit_device_update_job` queues write jobs smallest first and admits one: `029-user-attribute-jobs.sql:1420-1490`.                                                                                             | Start each job on confirm (J1).                                                                            |
-| 3   | Admission hold     | A backoff report writes a 300-second Redis hold that blocks new Update Device jobs: `api/src/app/jobs/job-service.ts:11-23`.                                                                                       | Remove the hold and its Redis key (J12).                                                                   |
-| 4   | Write fan-out      | `deployment/kestra/device-update.yaml:23` sets `concurrencyLimit: 1`.                                                                                                                                              | Use batch concurrency (J4).                                                                                |
-| 5   | Refresh fan-out    | `deployment/kestra/entity-sync.yaml:4-6` queues all but 2 executions. Line 20 runs 4 batches at once.                                                                                                              | Remove the flow queue. Use batch concurrency (J1, J4).                                                     |
-| 6   | Export and import  | `device-export.yaml:4-6` and `device-import.yaml:4-6` queue all but 2 executions. Each flow is one task.                                                                                                           | Remove the queues. Split large work into job batches (J1, J3).                                             |
-| 7   | User value jobs    | One Kestra task sends every envelope in sequence: `deployment/kestra/user-attribute-update.yaml:1-12`.                                                                                                             | Plan job batches and fan them out (J3, J4).                                                                |
-| 8   | Batch sizes        | Writes use 250, fixed in SQL: `017-jobs.sql:4575-4576`. Refresh uses 100: `libs/application-contracts/src/lib/entity-cache.ts:29`. User reads use 100: `libs/google-connection/src/lib/users.ts:40`.               | Make job batch size a setting per entity type and job kind (J3).                                           |
-| 9   | Google batch limit | GoogleBatchRequest caps a request at 250 items: `batch.ts:87`. The device reader allows 1,000: `libs/google-connection/src/lib/devices.ts:97`.                                                                     | Make the Google batch limit a setting per entity type (J5).                                                |
-| 10  | Item data          | Operation rows in PostgreSQL hold item payloads and results: `017-jobs.sql:259`, `027-user-attribute-values.sql:112`. The worker settles each round in SQL: `worker/src/device-update.ts:1275`.                    | Move item payloads and per-item results to batch files. Keep the job summary in PostgreSQL (J7, J15, J16). |
-| 11  | Kestra inputs      | The API passes the batch index list: `api/src/app/orchestration/orchestration.service.ts:151-152`, `:181-182`. No item data passes.                                                                                | Keep. Add file references (J8).                                                                            |
-| 12  | Quota retries      | GoogleBatchRequest stops after 25 quota retries: `batch.ts:93`. Commands use 0: `devices.ts:891`.                                                                                                                  | Replace the retry count with the quota time limit, the maximum wait, and the jitter (J13, J14).            |
-| 13  | File storage       | `cc.artifacts` exists: `001-foundation.sql:1`. The storage adapter exists: `deployment/storage/index.mjs`, `api/src/app/storage/storage.service.ts`. Exports write artifacts: `worker/src/device-export-store.ts`. | Reuse it for batch files. The interface is at `docs/portfolio/03-architecture.md:301-339`.                 |
-| 14  | Worker capacity    | The all-Docker default is 0.5 CPU and 512 MB: `deployment/profiles/all-docker/render.mjs:50-58`.                                                                                                                   | The installer derives batch concurrency from the resources (J4).                                           |
-| 15  | Entity ordering    | `docs/portfolio/03-architecture.md:256` serializes conflicting operations on an entity.                                                                                                                            | For different jobs, J2 replaces it.                                                                        |
-| 16  | Job detail         | `GET :displayId/operations` pages per-item rows from PostgreSQL: `api/src/app/jobs/jobs.controller.ts:168`.                                                                                                        | Load the batch result files into the job detail table (J16, J17).                                          |
-| 17  | Audit scope        | `docs/portfolio/03-architecture.md:456-460` records targets and changed fields. It treats transport files as temporary.                                                                                            | The batch result files carry the per-item record (J16).                                                    |
+| No. | Area               | Current behavior                                                                                                                                                                                                                                                                | Change for the direction                                                                                   |
+| --- | ------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------- |
+| 1   | Write slot         | A unique index allows one running write job per customer: `017-jobs.sql:78-80`, recreated at `024-user-attribute-categories.sql:22-24` and `027-user-attribute-values.sql:25-28`.                                                                                               | Remove the index (J1).                                                                                     |
+| 2   | Admission          | `cc.admit_device_update_job` queues write jobs smallest first and admits one: `029-user-attribute-jobs.sql:1420-1490`.                                                                                                                                                          | Start each job on confirm (J1).                                                                            |
+| 3   | Admission hold     | A backoff report writes a 300-second Redis hold that blocks new Update Device jobs: `api/src/app/jobs/job-service.ts:11-23`.                                                                                                                                                    | Remove the hold and its Redis key (J12).                                                                   |
+| 4   | Write fan-out      | `deployment/kestra/device-update.yaml:23` sets `concurrencyLimit: 1`.                                                                                                                                                                                                           | Use batch concurrency (J4).                                                                                |
+| 5   | Refresh fan-out    | `deployment/kestra/entity-sync.yaml:4-6` queues all but 2 executions. Line 20 runs 4 batches at once.                                                                                                                                                                           | Remove the flow queue. Use batch concurrency (J1, J4).                                                     |
+| 6   | Export and import  | `device-export.yaml:4-6` and `device-import.yaml:4-6` queue all but 2 executions. Each flow is one task.                                                                                                                                                                        | Remove the queues. Split large work into job batches (J1, J3).                                             |
+| 7   | User value jobs    | One Kestra task sends every envelope in sequence: `deployment/kestra/user-attribute-update.yaml:17-20`.                                                                                                                                                                         | Plan job batches and fan them out (J3, J4).                                                                |
+| 8   | Batch sizes        | Writes use 250, fixed in SQL: `017-jobs.sql:4575-4576`. Refresh uses 100: `libs/application-contracts/src/lib/entity-cache.ts:29`. User reads use 100: `libs/google-connection/src/lib/users.ts:40`.                                                                            | Make job batch size a setting per entity type and job kind (J3).                                           |
+| 9   | Google batch limit | GoogleBatchRequest caps a request at 250 items: `batch.ts:87`. The device reader allows 1,000: `libs/google-connection/src/lib/devices.ts:97`.                                                                                                                                  | Make the Google batch limit a setting per entity type (J5).                                                |
+| 10  | Item data          | Operation rows in PostgreSQL hold item payloads and results: `017-jobs.sql:259`. User values sit in `027-user-attribute-values.sql:92-104`, and user outcomes in `029-user-attribute-jobs.sql:29-57`. The worker settles each round in SQL: `worker/src/device-update.ts:1275`. | Move item payloads and per-item results to batch files. Keep the job summary in PostgreSQL (J7, J15, J16). |
+| 11  | Kestra inputs      | The API passes the batch index list: `api/src/app/orchestration/orchestration.service.ts:151-152`, `:181-182`. No item data passes.                                                                                                                                             | Keep. Add file references (J8).                                                                            |
+| 12  | Quota retries      | GoogleBatchRequest stops after 25 quota retries: `batch.ts:93`. Commands use 0: `devices.ts:891`.                                                                                                                                                                               | Replace the retry count with the quota time limit, the maximum wait, and the jitter (J13, J14).            |
+| 13  | File storage       | `cc.artifacts` exists: `001-foundation.sql:1`. The storage adapter exists: `deployment/storage/index.mjs`, `api/src/app/storage/storage.service.ts`. Exports write artifacts: `worker/src/device-export-store.ts`.                                                              | Reuse it for batch files. The interface is at `docs/portfolio/03-architecture.md:301-339`.                 |
+| 14  | Worker capacity    | The all-Docker default is 0.5 CPU and 512 MB: `deployment/profiles/all-docker/render.mjs:50-58`.                                                                                                                                                                                | The installer derives batch concurrency from the resources (J4).                                           |
+| 15  | Entity ordering    | `docs/portfolio/03-architecture.md:256` serializes conflicting operations on an entity.                                                                                                                                                                                         | For different jobs, J2 replaces it.                                                                        |
+| 16  | Job detail         | `GET :displayId/operations` pages per-item rows from PostgreSQL: `api/src/app/jobs/jobs.controller.ts:168`.                                                                                                                                                                     | Load the batch result files into the job detail table (J16, J17).                                          |
+| 17  | Audit scope        | `docs/portfolio/03-architecture.md:456-460` records targets and changed fields. It treats transport files as temporary.                                                                                                                                                         | The batch result files carry the per-item record (J16).                                                    |
 
 ## Consequences of the answers
 
@@ -165,8 +227,8 @@ flowchart LR
 
 ## Next steps
 
-1. The [design addendum](../superpowers/specs/2026-11-29-job-fan-out-fan-in-design.md) defines the planner, the files, the dispatcher, the batch runner, and the fan-in. It also defines the Kestra flow and the settings. The owner reviews it.
-2. The first slice moves device updates to the pipeline. Commands, status changes, refresh, user jobs, export, and import follow it.
+1. The [design addendum](../superpowers/specs/2026-11-29-job-fan-out-fan-in-design.md) defines the planner, the files, the dispatcher, the batch runner, and the fan-in. It also defines the Kestra flow and the settings. Its card plan carries the build.
+2. The first slice moves device updates, commands, and status changes to the pipeline (addendum decision 6), with the import execution link and report. Refresh, user jobs, export, and import validation follow it.
 3. Development databases are disposable. The rebuild needs no migration of existing jobs (AGENTS.md, 2026-09-17).
 
 This version updates these records:
