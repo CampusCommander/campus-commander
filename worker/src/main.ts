@@ -1,6 +1,7 @@
 import { readFileSync } from 'node:fs';
 import {
   createServer,
+  type IncomingMessage,
   type RequestListener,
   type ServerResponse,
 } from 'node:http';
@@ -42,7 +43,10 @@ if (process.env['REQUIRE_TLS'] === 'true' && !certificatePath) {
   throw new Error('REQUIRE_TLS requires TLS certificate and key files.');
 }
 
-const handleRequest: RequestListener = async (request, response) => {
+async function routeRequest(
+  request: IncomingMessage,
+  response: ServerResponse,
+): Promise<void> {
   if (request.method === 'GET' && request.url === '/health/live') {
     respond(response, 200, { service: 'worker', status: 'live' });
     return;
@@ -187,6 +191,11 @@ const handleRequest: RequestListener = async (request, response) => {
   )
     return;
   respond(response, 404, { error: 'not-found' });
+}
+
+const handleRequest: RequestListener = (request, response) => {
+  // Node ignores a request listener's result. A rejection stays unhandled, as before.
+  void routeRequest(request, response);
 };
 
 const server =
