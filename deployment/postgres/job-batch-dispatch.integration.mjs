@@ -597,6 +597,11 @@ export async function qualifyJobBatchDispatch({
           'The fan-in refreshed the job counters.',
         );
         assert.equal(job.finished_at === null, false);
+        assert.equal(
+          (await claim(jobId, 0, reserved.attemptId)).outcome,
+          'superseded',
+          'The cleared attempt is fenced.',
+        );
       },
     );
 
@@ -631,6 +636,11 @@ export async function qualifyJobBatchDispatch({
         assert.equal(job.failure, 'permission-changed');
         assert.equal(job.skipped, 4, 'The fan-in refreshed the job counters.');
         assert.equal(job.finished_at === null, false);
+        assert.equal(
+          (await claim(jobId, 0, reserved.attemptId)).outcome,
+          'superseded',
+          'The cleared attempt is fenced.',
+        );
       },
     );
 
@@ -679,6 +689,11 @@ export async function qualifyJobBatchDispatch({
           'The fan-in refreshed the job counters.',
         );
         assert.equal(job.skipped, 1);
+        assert.equal(
+          (await claim(jobId, 0, reserved.attemptId)).outcome,
+          'superseded',
+          'The cleared attempt is fenced.',
+        );
       },
     );
 
