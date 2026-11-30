@@ -217,6 +217,11 @@ test('resolveOptions applies the agreed defaults and rejects values out of range
   });
   assert.deepEqual(resolveOptions(), BATCH_DEFAULTS);
   assert.equal(resolveOptions({ batchSize: 100 }).batchSize, 100);
+  assert.equal('quotaTimeLimitMs' in BATCH_DEFAULTS, false);
+  assert.equal(
+    resolveOptions({ quotaTimeLimitMs: 900_000 }).quotaTimeLimitMs,
+    900_000,
+  );
   for (const bad of [
     { batchSize: 251 },
     { batchSize: 0 },
@@ -225,6 +230,8 @@ test('resolveOptions applies the agreed defaults and rejects values out of range
     { maxPages: 0 },
     { maxQuotaRetries: -1 },
     { maxDelayMs: -1 },
+    { quotaTimeLimitMs: 0 },
+    { quotaTimeLimitMs: 1.5 },
     { multiplier: 0.5 },
   ])
     assert.throws(
