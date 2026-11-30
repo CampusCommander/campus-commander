@@ -356,6 +356,23 @@ it('labels every Fleet Status link after the landing expansion', () => {
       deviceFleetStatusLink(answer, { section: 'devices', key: 'population' }),
     ),
   ).toEqual(['Status · Active, Disabled']);
+  const rootLink = deviceFleetStatusLink(answer, {
+    section: 'orgUnits',
+    path: '/',
+  });
+  expect(rootLink).toBe(
+    deviceFleetStatusLink(answer, { section: 'devices', key: 'population' }),
+  );
+  expect(
+    deviceDrillThroughSchema.parse(
+      JSON.parse(
+        new URL(rootLink!, 'https://example.org').searchParams.get('filters')!,
+      ),
+    ),
+  ).toEqual([
+    { field: 'status', operator: 'is', values: ['ACTIVE', 'DISABLED'] },
+  ]);
+  expect(labels(rootLink)).toEqual(['Status · Active, Disabled']);
   expect(
     labels(
       deviceFleetStatusLink(answer, { section: 'orgUnits', path: '/Students' }),
@@ -385,7 +402,7 @@ it('labels every Fleet Status link after the landing expansion', () => {
     [{ section: 'devices', key: 'population' }, ['Status · Active, Disabled']],
     [{ section: 'devices', key: 'deprovisioned' }, ['Status · Deprovisioned']],
     [{ section: 'devices', key: 'otherStatus' }, null],
-    [{ section: 'orgUnits', path: '/' }, null],
+    [{ section: 'orgUnits', path: '/' }, ['Status · Active, Disabled']],
     [
       { section: 'orgUnits', path: '/Students' },
       [

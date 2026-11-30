@@ -224,8 +224,8 @@ export function deviceFleetStatusLink(
       (candidate) => candidate.path === countKey.path,
     );
     if (!row || row.total <= 0) return null;
-    // The root row equals the population link.
-    if (countKey.path === '/') return null;
+    // The root row equals the population link: the status entry alone.
+    if (countKey.path === '/') return deviceLink([activeDevices()]);
     // E8: the OU chip holds at most 1,000 paths.
     const subtreeRows = orgUnits.rows.filter((candidate) =>
       liesUnder(candidate.path, countKey.path),

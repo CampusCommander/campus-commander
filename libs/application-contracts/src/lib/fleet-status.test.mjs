@@ -248,10 +248,24 @@ test('an OU row gives the status entry and its subtree', () => {
     ),
     [statusEntry, { field: 'orgUnitPath', operator: 'within', path: '/Staff' }],
   );
+  const rootLink = deviceFleetStatusLink(answer, {
+    section: 'orgUnits',
+    path: '/',
+  });
+  assert.deepEqual(entriesOf(rootLink), [statusEntry]);
   assert.equal(
-    deviceFleetStatusLink(answer, { section: 'orgUnits', path: '/' }),
-    null,
+    rootLink,
+    deviceFleetStatusLink(answer, { section: 'devices', key: 'population' }),
     'The root row equals the population link.',
+  );
+  const zeroRoot = {
+    ...answer,
+    orgUnits: { rows: [{ path: '/', own: 0, total: 0 }], truncated: false },
+  };
+  assert.equal(
+    deviceFleetStatusLink(zeroRoot, { section: 'orgUnits', path: '/' }),
+    null,
+    'A zero root row has no link.',
   );
   assert.equal(
     deviceFleetStatusLink(answer, { section: 'orgUnits', path: '/Missing' }),
