@@ -7,6 +7,13 @@ import {
 } from '@campus/application-contracts';
 import { randomUUID } from 'node:crypto';
 import { ServiceResponseError } from '../configuration/service-http';
+import {
+  JobBatchDispatcher,
+  type ClosingJobBatch,
+  type JobBatchOrchestration,
+  type JobBatchStorage,
+  type JobBatchTransaction,
+} from './job-batch-dispatcher';
 
 /** The hold lives five minutes (design section 6.2). */
 export const JOB_HOLD_SECONDS = 300;
@@ -41,7 +48,7 @@ export interface JobServiceCache {
   increment(key: string): Promise<unknown>;
 }
 
-export interface JobServiceOrchestration {
+export interface JobServiceOrchestration extends JobBatchOrchestration {
   startDeviceUpdate(input: {
     customerId: string;
     jobId: string;
@@ -92,6 +99,13 @@ export interface JobServiceOptions {
   database: JobServiceDatabase;
   cache: JobServiceCache;
   orchestration: JobServiceOrchestration;
+  /**
+   * The artifact store of the closing write of section 6.5. The production module always passes
+   * it. A unit that holds no artifact store runs no batch step.
+   */
+  storage?: JobBatchStorage;
+  /** One database transaction of the closing write. The module passes DatabaseService.transaction. */
+  transaction?: JobBatchTransaction;
   /** Monotonic milliseconds. The hold write measures its own stall on it, never on the wall clock. */
   clock?: () => number;
 }
@@ -140,6 +154,7 @@ export class JobService {
   private readonly database: JobServiceDatabase;
   private readonly cache: JobServiceCache;
   private readonly orchestration: JobServiceOrchestration;
+  private readonly batch?: JobBatchDispatcher;
   private readonly clock: () => number;
   private lock: Promise<void> = Promise.resolve();
   private relaying = false;
@@ -148,6 +163,15 @@ export class JobService {
     this.database = options.database;
     this.cache = options.cache;
     this.orchestration = options.orchestration;
+    this.batch =
+      options.storage !== undefined && options.transaction !== undefined
+        ? new JobBatchDispatcher({
+            database: options.database,
+            transaction: options.transaction,
+            storage: options.storage,
+            orchestration: options.orchestration,
+          })
+        : undefined;
     this.clock = options.clock ?? (() => performance.now());
   }
 
@@ -210,8 +234,65 @@ export class JobService {
         const refused = await this.step(() => this.admitLocked(customer));
         if (refused === true) await this.retryAfterRefusal(customer);
         await this.step(() => this.pollLocked(customer));
+        // Section 4.1: the batch recovery, the closing writes, and one dispatch pass. Each step
+        // repairs its own state, so a failed step never stops the next one.
+        const closing = await this.step(() =>
+          this.recoverBatchesLocked(customer),
+        );
+        await this.step(() => this.closeBatchesLocked(customer, closing ?? []));
+        await this.step(() => this.dispatchBatchesLocked(customer));
       }
     });
+  }
+
+  /**
+   * One dispatcher pass of one customer (section 4.1). A settings save and a confirmation call it
+   * after their commit. Card B8 calls it from the settings routes and card B9 from confirmation.
+   */
+  async dispatchBatches(customerId: string): Promise<number> {
+    return this.exclusive(() => this.dispatchBatchesLocked(customerId));
+  }
+
+  private batchLocked(): JobBatchDispatcher {
+    if (this.batch === undefined)
+      throw new Error('The job batch dispatcher is not configured.');
+    return this.batch;
+  }
+
+  private async dispatchBatchesLocked(customerId: string): Promise<number> {
+    return this.batchLocked().dispatch(customerId);
+  }
+
+  /**
+   * The recovery of section 4.3. Its committed rows publish as the recovery of the old write path
+   * does: the largest publication before the call, then the rows that the call committed.
+   */
+  private async recoverBatchesLocked(
+    customerId: string,
+  ): Promise<ClosingJobBatch[]> {
+    const after = await this.maxPublication(customerId);
+    const closing = await this.batchLocked().recover(customerId);
+    await this.publishCommittedRows(customerId, after);
+    return closing;
+  }
+
+  /**
+   * The closing writes of section 6.5, one batch at a time. A failed batch stays for the next
+   * tick, and its failure stops no sibling batch.
+   */
+  private async closeBatchesLocked(
+    customerId: string,
+    closing: readonly ClosingJobBatch[],
+  ): Promise<number> {
+    if (closing.length === 0) return 0;
+    const dispatcher = this.batchLocked();
+    let closed = 0;
+    for (const batch of closing) {
+      const after = await this.maxPublication(customerId);
+      if (await dispatcher.close(batch)) closed += 1;
+      await this.publishCommittedRows(customerId, after);
+    }
+    return closed;
   }
 
   /**
@@ -253,6 +334,9 @@ export class JobService {
    */
   async changed(customerId: string, jobId: string): Promise<void> {
     await this.exclusive(async () => {
+      // Section 4.1: every job-changed event runs one dispatch pass, so a freed slot starts the
+      // next batch at once. A failed pass waits for the next tick and stops no terminal work.
+      await this.step(() => this.dispatchBatchesLocked(customerId));
       const rows = await this.rows(
         `SELECT 1 FROM cc.jobs j WHERE j.customer_id=$1 AND j.job_id=$2
           AND j.kind IN ('device-update','device-command','device-status','user-schema-change','user-attribute-update') AND j.status IN ${holdReleased}`,
