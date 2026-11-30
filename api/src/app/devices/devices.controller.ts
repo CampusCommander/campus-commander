@@ -1,4 +1,5 @@
 import {
+  BadRequestException,
   Body,
   ConflictException,
   Controller,
@@ -6,6 +7,7 @@ import {
   HttpCode,
   Param,
   Post,
+  Query,
   Req,
   Res,
   UseGuards,
@@ -29,6 +31,7 @@ import {
 import { AuthGuard, type AuthenticatedRequest } from '../auth/auth.guard';
 import { AuthService } from '../auth/auth.service';
 import { GoogleConnectionService } from '../auth/google-connection.service';
+import { deviceFleetTimeZoneSchema } from './device-fleet-status';
 import { DeviceDomainRefresh } from './device-domain-refresh';
 import { selectionRefreshStatus } from './device-selection-refresh';
 import { DevicesService } from './devices.service';
@@ -252,6 +255,27 @@ export class DevicesController {
   async orgUnits(@Req() request: AuthenticatedRequest) {
     await this.current(request);
     return { orgUnits: await this.devices.orgUnits(request.session) };
+  }
+
+  /**
+   * The Fleet Status device counts (design section 8.1). The zone is parsed before the gate, so a
+   * bad zone runs no statement. The body is the DeviceFleetStatus object itself.
+   */
+  @Get('fleet-status')
+  async fleetStatus(
+    @Req() request: AuthenticatedRequest,
+    @Query('timeZone') timeZone: unknown,
+  ) {
+    const zone = deviceFleetTimeZoneSchema.safeParse(timeZone);
+    if (!zone.success)
+      throw new BadRequestException({ reason: 'invalid-time-zone' });
+    const sync = await this.current(request);
+    return this.devices.fleetStatus(
+      request.session,
+      sync,
+      zone.data,
+      new Date(),
+    );
   }
 
   @Get(':deviceId')

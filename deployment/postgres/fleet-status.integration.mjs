@@ -1,0 +1,662 @@
+import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
+import { resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { ForbiddenException } from '@nestjs/common';
+import {
+  deviceDrillThroughSchema,
+  deviceFleetStatusLink,
+  expandDeviceDrillThrough,
+} from '../../libs/application-contracts/src/lib/fleet-status.ts';
+import { deviceFleetCutoffs } from '../../api/src/app/devices/device-fleet-status.ts';
+import {
+  deviceFleetStatusSql,
+  deviceOrgUnitsSql,
+  devicePageSql,
+} from '../../api/src/app/devices/device-query.ts';
+
+/**
+ * T1, T3, T4, T5, and T10 of design section 12.1 against seeded cc.devices rows.
+ * The suite counts a unique `/FS1b` subtree and measures section totals as a delta, so another
+ * suite that leaves a device behind cannot move an expected count.
+ */
+export async function qualifyFleetStatus({ runtime, migrator, issuer }) {
+  const connection = (
+    await migrator.query('SELECT * FROM cc.google_connection')
+  ).rows[0];
+  const customer = connection.customer_id;
+
+  const results = [];
+  const failures = [];
+  const check = async (name, body) => {
+    try {
+      await body();
+      results.push(`${name}: pass`);
+    } catch (error) {
+      failures.push(name);
+      results.push(`${name}: FAIL ${error.message}`);
+    }
+    process.stderr.write(`check ${results.at(-1)}\n`);
+  };
+
+  const { DevicesService } = await import(
+    pathToFileURL(
+      resolve(process.cwd(), 'api/src/app/devices/devices.service.ts'),
+    ).href
+  );
+
+  const reader = randomUUID();
+  const outsider = randomUUID();
+  const principals = [reader, outsider];
+  const timeZone = 'America/New_York';
+  // One injected instant supplies readAt and every cutoff. The fixture has a fixed date because
+  // no production clock reaches the statement: both take these cutoffs as parameters.
+  const readAt = new Date('2026-06-15T12:00:00.000Z');
+  const cutoffs = deviceFleetCutoffs(readAt, timeZone);
+
+  const devices = [
+    // The population of /FS1b/Students: one row at c7 and one microsecond before it.
+    ...[
+      {
+        id: 'fs1b-01',
+        path: '/FS1b/Students',
+        status: 'ACTIVE',
+        contact: cutoffs.contact7,
+        battery: { status: 'reported', health: 'normal' },
+      },
+      {
+        id: 'fs1b-02',
+        path: '/FS1b/Students',
+        status: 'DISABLED',
+        contact: cutoffs.contact7,
+        microsecond: true,
+        battery: { status: 'reported', health: 'replace-soon' },
+      },
+      // The same pair at c28 and at c90.
+      {
+        id: 'fs1b-03',
+        path: '/FS1b/Students/Grade 1',
+        status: 'ACTIVE',
+        contact: cutoffs.contact28,
+        battery: { status: 'reported', health: 'replace-now' },
+      },
+      {
+        id: 'fs1b-04',
+        path: '/FS1b/Students/Grade 1',
+        status: 'DISABLED',
+        contact: cutoffs.contact28,
+        microsecond: true,
+        battery: { status: 'no-report' },
+      },
+      {
+        id: 'fs1b-05',
+        path: '/FS1b/Staff',
+        status: 'ACTIVE',
+        contact: cutoffs.contact90,
+        battery: { status: 'unavailable' },
+      },
+      {
+        id: 'fs1b-06',
+        path: '/FS1b/Staff',
+        status: 'DISABLED',
+        contact: cutoffs.contact90,
+        microsecond: true,
+        battery: { status: 'reported', health: 'normal' },
+      },
+      // Null contact counts in Never and in the headline.
+      {
+        id: 'fs1b-07',
+        path: '/FS1b/Staff Room',
+        status: 'ACTIVE',
+        contact: null,
+        battery: { status: 'reported', health: 'normal' },
+      },
+      {
+        id: 'fs1b-08',
+        path: '/FS1b/Students/Grade 1',
+        status: 'ACTIVE',
+        contact: null,
+        battery: { status: 'reported', health: 'replace-soon' },
+      },
+    ],
+    // Rows outside the population. The status line counts them; no section does.
+    {
+      id: 'fs1b-09',
+      path: '/FS1b/Other',
+      status: 'PROVISIONING',
+      contact: cutoffs.contact7,
+      battery: { status: 'reported', health: 'normal' },
+    },
+    {
+      id: 'fs1b-10',
+      path: '/FS1b/Other',
+      status: null,
+      contact: null,
+      battery: { status: 'no-report' },
+    },
+    {
+      id: 'fs1b-11',
+      path: '/FS1b/Deprovisioned',
+      status: 'DEPROVISIONED',
+      contact: cutoffs.contact7,
+      battery: { status: 'reported', health: 'normal' },
+    },
+    {
+      id: 'fs1b-12',
+      path: '/FS1b/Removed',
+      status: 'ACTIVE',
+      contact: cutoffs.contact7,
+      battery: { status: 'reported', health: 'normal' },
+      removed: true,
+    },
+  ];
+  const deviceIds = devices.map((device) => device.id);
+
+  const seedDevice = (device) =>
+    migrator.query(
+      `INSERT INTO cc.devices(customer_id,device_id,serial_number,org_unit_path,status,
+         last_contact,battery_status,battery_health,battery_reported_at,last_entity_sync,removed_at)
+       VALUES($1,$2,$3,$4,$5,
+         ${device.microsecond ? "$6::timestamptz - interval '1 microsecond'" : '$6::timestamptz'},
+         $7,$8,$9,clock_timestamp(),$10)`,
+      [
+        customer,
+        device.id,
+        `SN-${device.id}`,
+        device.path,
+        device.status,
+        device.contact,
+        device.battery.status,
+        device.battery.health ?? null,
+        device.battery.health ? new Date() : null,
+        device.removed ? new Date() : null,
+      ],
+    );
+
+  const statement = deviceFleetStatusSql(customer, cutoffs);
+  const readGroups = async (query) =>
+    (await query(statement.text, statement.values)).rows;
+  const sum = (rows, column) =>
+    rows.reduce((total, row) => total + Number(row[column] ?? 0), 0);
+
+  const statements = [];
+  const recordingClient = {
+    query: (text, values) => {
+      statements.push(text);
+      return runtime.query(text, values);
+    },
+  };
+  const database = {
+    connection: { query: (text, values) => runtime.query(text, values) },
+    async transaction(run) {
+      await runtime.query('BEGIN');
+      try {
+        const result = await run(recordingClient);
+        await runtime.query('COMMIT');
+        return result;
+      } catch (error) {
+        await runtime.query('ROLLBACK');
+        throw error;
+      }
+    },
+  };
+  const service = new DevicesService(database, {}, {});
+  const sessionFor = (id) => ({
+    identity: {
+      id,
+      displayName: 'FS1b reader',
+      permissions: [],
+      permissionVersion: 1,
+      grants: [],
+      preferences: {},
+    },
+    expiresAt: new Date(Date.now() + 60 * 60 * 1000).toISOString(),
+    csrfToken: 'a'.repeat(64),
+  });
+  const syncAs = async (actor) =>
+    (
+      await runtime.query('SELECT cc.read_device_sync($1,$2) AS result', [
+        actor,
+        1,
+      ])
+    ).rows[0].result;
+  const answer = async () =>
+    service.fleetStatus(
+      sessionFor(reader),
+      await syncAs(reader),
+      timeZone,
+      readAt,
+    );
+
+  const linkPredicates = [];
+  let answerAtHand;
+  let orgUnitPaths = [];
+  const addLink = (label, countKey, count, expected = true) => {
+    const link = deviceFleetStatusLink(answerAtHand, countKey);
+    if (!expected) {
+      assert.equal(link, null, `${label} holds no link.`);
+      return;
+    }
+    if (count === 0) {
+      assert.equal(link, null, `${label} holds no link at zero.`);
+      return;
+    }
+    assert.ok(link, `${label} holds a link.`);
+    const url = new URL(link, 'http://localhost');
+    const entries = deviceDrillThroughSchema.parse(
+      JSON.parse(url.searchParams.get('filters')),
+    );
+    const predicates = expandDeviceDrillThrough(entries, orgUnitPaths);
+    assert.ok(predicates, `${label} expands over the OU list.`);
+    linkPredicates.push({ label, count, predicates });
+  };
+  const matching = async (predicates) => {
+    const sql = devicePageSql(customer, {
+      predicates,
+      sort: { field: 'serialNumber', direction: 'asc' },
+      offset: 0,
+      limit: 1,
+    });
+    return (await runtime.query(sql.count.text, sql.count.values)).rows[0]
+      .matching;
+  };
+  const beforeOrEmpty = [
+    {
+      field: 'lastContact',
+      operator: 'beforeOrEmpty',
+      value: cutoffs.contact28,
+    },
+  ];
+
+  const original = (
+    await migrator.query(
+      'SELECT telemetry_failure,telemetry_failure_requested_by FROM cc.device_sync_state WHERE customer_id=$1',
+      [customer],
+    )
+  ).rows[0];
+  const stateExisted = original !== undefined;
+  let baseline = [];
+  let baselineBeforeOrEmpty = 0;
+
+  const cleanup = async () => {
+    await migrator.query(
+      'DELETE FROM cc.devices WHERE customer_id=$1 AND device_id=ANY($2::text[])',
+      [customer, deviceIds],
+    );
+    if (stateExisted)
+      await migrator.query(
+        'UPDATE cc.device_sync_state SET telemetry_failure=$2,telemetry_failure_requested_by=$3 WHERE customer_id=$1',
+        [
+          customer,
+          original.telemetry_failure,
+          original.telemetry_failure_requested_by,
+        ],
+      );
+    else
+      await migrator.query(
+        'DELETE FROM cc.device_sync_state WHERE customer_id=$1',
+        [customer],
+      );
+    await migrator.query(
+      'DELETE FROM cc.application_grants WHERE principal_id=ANY($1::uuid[])',
+      [principals],
+    );
+    await migrator.query(
+      'DELETE FROM cc.application_principals WHERE id=ANY($1::uuid[])',
+      [principals],
+    );
+  };
+
+  try {
+    await migrator.query(
+      'INSERT INTO cc.device_sync_state(customer_id) VALUES($1) ON CONFLICT(customer_id) DO NOTHING',
+      [customer],
+    );
+    if (!stateExisted || original.telemetry_failure !== null)
+      await migrator.query(
+        'UPDATE cc.device_sync_state SET telemetry_failure=NULL,telemetry_failure_requested_by=NULL WHERE customer_id=$1',
+        [customer],
+      );
+    for (const id of principals)
+      await migrator.query(
+        'INSERT INTO cc.application_principals(id,issuer,subject,display_name) VALUES($1,$2,$3,$4)',
+        [id, issuer, `fs1b-${id}`, `FS1b ${id}`],
+      );
+    await migrator.query(
+      'INSERT INTO cc.application_grants(principal_id,action,scope) VALUES($1,$2,$3)',
+      [
+        reader,
+        'devices:read',
+        JSON.stringify({ kind: 'district', customerId: customer }),
+      ],
+    );
+    // A leftover of a failed earlier run is not part of this fixture.
+    await migrator.query(
+      'DELETE FROM cc.devices WHERE customer_id=$1 AND device_id=ANY($2::text[])',
+      [customer, deviceIds],
+    );
+
+    baseline = await readGroups((text, values) => migrator.query(text, values));
+    baselineBeforeOrEmpty = await matching(beforeOrEmpty);
+
+    for (const device of devices) await seedDevice(device);
+
+    await check(
+      'T1: the population, each contact band at its cutoff, and null contact',
+      async () => {
+        answerAtHand = await answer();
+        assert.equal(statements.length, 2, 'The gate and one statement ran.');
+        assert.match(statements[0], /cc\.device_reader/);
+        assert.match(statements[1], /AS no_recent_contact/);
+        const population =
+          answerAtHand.devices.population - sum(baseline, 'population');
+        assert.equal(population, 8, 'The seeded population.');
+        assert.equal(
+          answerAtHand.devices.deprovisioned - sum(baseline, 'deprovisioned'),
+          1,
+        );
+        assert.equal(
+          answerAtHand.devices.otherStatus - sum(baseline, 'other_status'),
+          2,
+        );
+        const contact = (column, key) =>
+          answerAtHand.contact[key] - sum(baseline, column);
+        assert.equal(
+          contact('days_0_7', 'days0to7'),
+          1,
+          'A row at c7 counts 0 to 7.',
+        );
+        assert.equal(
+          contact('days_8_28', 'days8to28'),
+          2,
+          'Rows from c28 to c7.',
+        );
+        assert.equal(
+          contact('days_29_90', 'days29to90'),
+          2,
+          'Rows from c90 to c28.',
+        );
+        assert.equal(contact('over_90', 'over90'), 1, 'A row before c90.');
+        assert.equal(
+          contact('never', 'never'),
+          2,
+          'Two rows hold null contact.',
+        );
+        assert.equal(
+          ['days0to7', 'days8to28', 'days29to90', 'over90', 'never'].reduce(
+            (total, key) => total + answerAtHand.contact[key],
+            0,
+          ) -
+            ['days_0_7', 'days_8_28', 'days_29_90', 'over_90', 'never'].reduce(
+              (total, column) => total + sum(baseline, column),
+              0,
+            ),
+          population,
+          'The five contact bands add up to the population.',
+        );
+        assert.equal(
+          contact('no_recent_contact', 'noRecentContact'),
+          contact('days_29_90', 'days29to90') +
+            contact('over_90', 'over90') +
+            contact('never', 'never'),
+          'The headline adds 29 to 90 days, over 90 days, and never.',
+        );
+        assert.equal(contact('no_recent_contact', 'noRecentContact'), 5);
+        // The removed row, the other statuses, and the deprovisioned row add nothing to a band.
+        const battery = (column, key) =>
+          answerAtHand.battery[key] - sum(baseline, column);
+        assert.equal(battery('battery_normal', 'normal'), 3);
+        assert.equal(battery('battery_replace_soon', 'replaceSoon'), 2);
+        assert.equal(battery('battery_replace_now', 'replaceNow'), 1);
+        assert.equal(battery('battery_no_report', 'noReport'), 1);
+        assert.equal(battery('battery_unavailable', 'unavailable'), 1);
+        assert.equal(
+          [
+            'normal',
+            'replaceSoon',
+            'replaceNow',
+            'noReport',
+            'unavailable',
+          ].reduce((total, key) => total + answerAtHand.battery[key], 0) -
+            [
+              'battery_normal',
+              'battery_replace_soon',
+              'battery_replace_now',
+              'battery_no_report',
+              'battery_unavailable',
+            ].reduce((total, column) => total + sum(baseline, column), 0),
+          population,
+          'The five battery classes add up to the population.',
+        );
+        assert.equal(answerAtHand.autoUpdate, null);
+        assert.equal(answerAtHand.timeZone, timeZone);
+        assert.equal(answerAtHand.readAt, readAt.toISOString());
+        assert.deepEqual(answerAtHand.cutoffs, cutoffs);
+      },
+    );
+
+    await check(
+      'T1: a telemetry failure answers every population device Unavailable',
+      async () => {
+        await migrator.query(
+          "UPDATE cc.device_sync_state SET telemetry_failure='quota',telemetry_failure_requested_by=$2 WHERE customer_id=$1",
+          [customer, reader],
+        );
+        const failed = await answer();
+        // A telemetry failure makes every population device Unavailable, including a row that
+        // another suite left behind.
+        assert.equal(failed.battery.unavailable, failed.devices.population);
+        for (const key of ['normal', 'replaceSoon', 'replaceNow', 'noReport'])
+          assert.equal(
+            failed.battery[key],
+            0,
+            `${key} counts no device after the failure.`,
+          );
+        assert.equal(
+          failed.devices.population,
+          answerAtHand.devices.population,
+          'The failure moves no device out of the population.',
+        );
+        await migrator.query(
+          'UPDATE cc.device_sync_state SET telemetry_failure=NULL,telemetry_failure_requested_by=NULL WHERE customer_id=$1',
+          [customer],
+        );
+      },
+    );
+
+    await check(
+      'T3: the OU tree holds own and total counts, the root, and the Staff Room boundary',
+      async () => {
+        const row = (path) =>
+          answerAtHand.orgUnits.rows.find(
+            (candidate) => candidate.path === path,
+          );
+        assert.deepEqual(row('/'), {
+          path: '/',
+          own: 0,
+          total: answerAtHand.devices.population,
+        });
+        assert.deepEqual(row('/FS1b'), { path: '/FS1b', own: 0, total: 8 });
+        assert.deepEqual(row('/FS1b/Students'), {
+          path: '/FS1b/Students',
+          own: 2,
+          total: 5,
+        });
+        assert.deepEqual(row('/FS1b/Students/Grade 1'), {
+          path: '/FS1b/Students/Grade 1',
+          own: 3,
+          total: 3,
+        });
+        assert.deepEqual(row('/FS1b/Staff'), {
+          path: '/FS1b/Staff',
+          own: 2,
+          total: 2,
+        });
+        assert.deepEqual(row('/FS1b/Staff Room'), {
+          path: '/FS1b/Staff Room',
+          own: 1,
+          total: 1,
+        });
+        assert.equal(
+          row('/FS1b/Other'),
+          undefined,
+          'Other status holds no tree row.',
+        );
+        assert.equal(
+          row('/FS1b/Deprovisioned'),
+          undefined,
+          'Deprovisioned holds no tree row.',
+        );
+        assert.equal(
+          row('/FS1b/Removed'),
+          undefined,
+          'A removed row holds no tree row.',
+        );
+        assert.equal(answerAtHand.orgUnits.truncated, false);
+        const paths = answerAtHand.orgUnits.rows.map((entry) => entry.path);
+        assert.deepEqual(
+          paths,
+          [...paths].sort((left, right) =>
+            left < right ? -1 : left > right ? 1 : 0,
+          ),
+        );
+      },
+    );
+
+    await check(
+      'T10: beforeOrEmpty matches null contact and rows before the cutoff',
+      async () => {
+        const before = await matching(beforeOrEmpty);
+        assert.equal(
+          before - baselineBeforeOrEmpty,
+          6,
+          'Six seeded rows hold null contact or a contact before c28.',
+        );
+        const atCutoff = (
+          await runtime.query(
+            `SELECT count(*)::integer AS matching FROM cc.devices d
+             JOIN cc.device_sync_state s ON s.customer_id=d.customer_id
+           WHERE s.customer_id=$1 AND d.device_id=$2
+             AND (d.last_contact<$3::timestamptz OR d.last_contact IS NULL)`,
+            [customer, 'fs1b-03', cutoffs.contact28],
+          )
+        ).rows[0].matching;
+        assert.equal(atCutoff, 0, 'A row at the cutoff is not counted.');
+      },
+    );
+
+    await check(
+      'T4: every count with a link matches the grid count',
+      async () => {
+        orgUnitPaths = (
+          await runtime.query(
+            deviceOrgUnitsSql(customer).text,
+            deviceOrgUnitsSql(customer).values,
+          )
+        ).rows.map((row) => row.org_unit_path);
+        assert.ok(orgUnitPaths.includes('/FS1b/Staff Room'));
+        addLink(
+          'devices.population',
+          { section: 'devices', key: 'population' },
+          answerAtHand.devices.population,
+        );
+        addLink(
+          'devices.deprovisioned',
+          { section: 'devices', key: 'deprovisioned' },
+          answerAtHand.devices.deprovisioned,
+        );
+        addLink(
+          'devices.otherStatus',
+          { section: 'devices', key: 'otherStatus' },
+          answerAtHand.devices.otherStatus,
+          false,
+        );
+        for (const key of [
+          'days0to7',
+          'days8to28',
+          'days29to90',
+          'over90',
+          'never',
+          'noRecentContact',
+        ])
+          addLink(
+            `contact.${key}`,
+            { section: 'contact', key },
+            answerAtHand.contact[key],
+          );
+        for (const key of [
+          'normal',
+          'replaceSoon',
+          'replaceNow',
+          'noReport',
+          'unavailable',
+        ])
+          addLink(
+            `battery.${key}`,
+            { section: 'battery', key },
+            answerAtHand.battery[key],
+          );
+        for (const entry of answerAtHand.orgUnits.rows)
+          addLink(
+            `orgUnits ${entry.path}`,
+            { section: 'orgUnits', path: entry.path },
+            entry.total,
+          );
+        const staff = linkPredicates.find(
+          (entry) => entry.label === 'orgUnits /FS1b/Staff',
+        );
+        assert.ok(staff, 'The Staff row holds a link.');
+        const within = staff.predicates.find(
+          (predicate) => predicate.field === 'orgUnitPath',
+        );
+        assert.ok(within && within.operator === 'in');
+        assert.ok(within.values.includes('/FS1b/Staff'));
+        assert.equal(within.values.includes('/FS1b/Staff Room'), false);
+        // The grid count of each link equals its answer count at the same snapshot.
+        for (const entry of linkPredicates)
+          assert.equal(
+            await matching(entry.predicates),
+            entry.count,
+            `${entry.label} counts ${entry.count}.`,
+          );
+      },
+    );
+
+    await check(
+      'T5: a person without devices:read answers 403 and reads no count',
+      async () => {
+        statements.length = 0;
+        const refused = await service
+          .fleetStatus(
+            sessionFor(outsider),
+            await syncAs(reader),
+            timeZone,
+            readAt,
+          )
+          .then(
+            () => null,
+            (error) => error,
+          );
+        assert.ok(refused instanceof ForbiddenException, String(refused));
+        assert.equal(refused.getStatus(), 403);
+        assert.deepEqual(refused.getResponse(), { reason: 'forbidden' });
+        assert.equal(statements.length, 1, 'Only the gate ran.');
+        assert.match(statements[0], /cc\.device_reader/);
+        assert.equal(
+          statements.some((text) => text.includes('AS no_recent_contact')),
+          false,
+          'A refused caller reads no device row.',
+        );
+      },
+    );
+
+    if (failures.length)
+      throw new Error(`Fleet Status checks failed: ${failures.join(' | ')}`);
+    return [
+      ...results,
+      'Fleet Status device counts read the seeded inventory under devices:read: pass',
+    ];
+  } finally {
+    await cleanup();
+  }
+}
