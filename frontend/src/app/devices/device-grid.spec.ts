@@ -226,7 +226,18 @@ it('gives each data column the filter of its field type', () => {
     column('lastContact').filterParams.filterOptions.map(
       (option: { displayKey: string }) => option.displayKey,
     ),
-  ).toEqual(['before', 'after']);
+  ).toEqual(['before', 'after', 'inRange', 'blank', 'beforeOrEmpty']);
+  expect(
+    column('lastContact').filterParams.filterOptions.map(
+      (option: { displayName: string }) => option.displayName,
+    ),
+  ).toEqual([
+    'Before',
+    'On or after',
+    'Between',
+    'Is empty',
+    'Before or empty',
+  ]);
   expect(column('battery').filter).toBe('agSetColumnFilter');
   expect(column('battery').filterParams.values).toEqual([
     'normal',

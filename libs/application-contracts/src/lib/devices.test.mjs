@@ -99,6 +99,65 @@ test('predicates accept only the operators of their field type', () => {
   assert.equal(ok({ field: 'school', operator: 'equals', value: 'x' }), false);
 });
 
+test('last contact takes the three new date operators', () => {
+  const ok = (value) => devicePredicateSchema.safeParse(value).success;
+  assert.equal(
+    ok({
+      field: 'lastContact',
+      operator: 'beforeOrEmpty',
+      value: '2026-11-02T00:00:00Z',
+    }),
+    true,
+  );
+  assert.equal(ok({ field: 'lastContact', operator: 'beforeOrEmpty' }), false);
+  assert.equal(ok({ field: 'lastContact', operator: 'isEmpty' }), true);
+  assert.equal(
+    ok({
+      field: 'lastContact',
+      operator: 'isEmpty',
+      value: '2026-11-02T00:00:00Z',
+    }),
+    false,
+  );
+  assert.equal(
+    ok({
+      field: 'lastContact',
+      operator: 'between',
+      after: '2026-11-02T00:00:00Z',
+      before: '2026-11-09T00:00:00Z',
+    }),
+    true,
+  );
+  assert.equal(
+    ok({
+      field: 'lastContact',
+      operator: 'between',
+      after: '2026-11-09T00:00:00Z',
+      before: '2026-11-09T00:00:00Z',
+    }),
+    false,
+    'An empty range is refused.',
+  );
+  assert.equal(
+    ok({
+      field: 'lastContact',
+      operator: 'between',
+      after: '2026-11-09T00:00:00Z',
+      before: '2026-11-02T00:00:00Z',
+    }),
+    false,
+    'A reversed range is refused.',
+  );
+  assert.equal(
+    ok({
+      field: 'lastContact',
+      operator: 'between',
+      after: '2026-11-02T00:00:00Z',
+    }),
+    false,
+  );
+});
+
 test('queries bound page size, predicate count, and unknown keys', () => {
   assert.equal(deviceQuerySchema.safeParse({ limit: 1001 }).success, false);
   assert.equal(

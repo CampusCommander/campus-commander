@@ -56,6 +56,41 @@ it('orders predicates by column and keeps one filter per field', () => {
   ]);
 });
 
+it('round-trips the new contact date types through the grid filter model', () => {
+  const day = (month: number, dayOfMonth: number) =>
+    new Date(2026, month - 1, dayOfMonth).toISOString();
+  const cases: DevicePredicate[] = [
+    {
+      field: 'lastContact',
+      operator: 'between',
+      after: day(11, 2),
+      before: day(11, 9),
+    },
+    { field: 'lastContact', operator: 'isEmpty' },
+    { field: 'lastContact', operator: 'beforeOrEmpty', value: day(11, 2) },
+  ];
+  for (const predicate of cases)
+    expect(
+      predicatesFromFilterModel(filterModelFromPredicates([predicate])),
+    ).toEqual([predicate]);
+  expect(filterModelFromPredicates([cases[0]])['lastContact']).toEqual({
+    filterType: 'date',
+    type: 'inRange',
+    dateFrom: '2026-11-02 00:00:00',
+    dateTo: '2026-11-09 00:00:00',
+  });
+  expect(filterModelFromPredicates([cases[1]])['lastContact']).toEqual({
+    filterType: 'date',
+    type: 'blank',
+  });
+  expect(filterModelFromPredicates([cases[2]])['lastContact']).toEqual({
+    filterType: 'date',
+    type: 'beforeOrEmpty',
+    dateFrom: '2026-11-02 00:00:00',
+    dateTo: null,
+  });
+});
+
 it('treats an empty model as no filters and an empty set as no matches', () => {
   expect(predicatesFromFilterModel(null)).toEqual([]);
   expect(predicatesFromFilterModel({})).toEqual([]);
