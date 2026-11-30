@@ -37,13 +37,16 @@ registerHooks({
 const require = createRequire(import.meta.url);
 const {
   BadRequestException,
+  Body,
   ConflictException,
   Controller,
   ForbiddenException,
   Get,
+  Headers,
   Module,
   NotFoundException,
   Post,
+  Query,
   ServiceUnavailableException,
   UnauthorizedException,
 } = require('@nestjs/common');
@@ -79,6 +82,29 @@ class ProbeController {
         parameters: [PG_PARAMETER],
       },
     );
+  }
+
+  postgresMessage() {
+    throw Object.assign(
+      new Error(`duplicate key ${PG_DETAIL} in ${PG_WHERE}`),
+      { code: '23505', detail: PG_DETAIL, where: PG_WHERE },
+    );
+  }
+
+  reflectedBody(value) {
+    JSON.parse(value);
+  }
+
+  reflectedHeader(value) {
+    throw new Error(`authorization failed: ${value}`);
+  }
+
+  reflectedCookie(value) {
+    throw new Error(`cookie failed: ${value}`);
+  }
+
+  reflectedQuery(value) {
+    JSON.parse(value);
   }
 
   badRequest() {
@@ -129,12 +155,23 @@ Controller('probe')(ProbeController);
 route(Get, 'type-error', 'typeError');
 route(Post, 'marker-request', 'markerRequest');
 route(Get, 'postgres-error', 'postgresError');
+route(Post, 'postgres-message', 'postgresMessage');
+route(Post, 'reflected-body', 'reflectedBody');
+route(Get, 'reflected-header', 'reflectedHeader');
+route(Get, 'reflected-cookie', 'reflectedCookie');
+route(Get, 'reflected-query', 'reflectedQuery');
 route(Get, 'bad-request', 'badRequest');
 route(Get, 'forbidden', 'forbidden');
 route(Get, 'not-found', 'notFound');
 route(Get, 'conflict', 'conflict');
 route(Get, 'unavailable', 'unavailable');
 route(Get, 'invalid-input', 'invalidInput');
+
+/** Apply a Nest parameter decorator in a JavaScript test file. */
+Body('value')(ProbeController.prototype, 'reflectedBody', 0);
+Headers('authorization')(ProbeController.prototype, 'reflectedHeader', 0);
+Headers('cookie')(ProbeController.prototype, 'reflectedCookie', 0);
+Query('token')(ProbeController.prototype, 'reflectedQuery', 0);
 
 function authRoute(decorator, path, name) {
   decorator(path)(
@@ -165,11 +202,16 @@ before(async () => {
   const { ApplicationExceptionFilter, securityHeaders } = await import(
     './security.ts'
   );
+  const { previewBodyError, previewBodyParser } = await import(
+    './request-body.ts'
+  );
   const moduleRef = await Test.createTestingModule({
     imports: [ProbeModule],
   }).compile();
   app = moduleRef.createNestApplication({ logger: false });
   app.use(securityHeaders);
+  app.use(previewBodyParser);
+  app.use(previewBodyError);
   app.useGlobalFilters(new ApplicationExceptionFilter(testLogger));
   await app.listen(0, '127.0.0.1');
   const address = app.getHttpServer().address();
@@ -212,7 +254,8 @@ test('an unexpected TypeError answers 503 and logs its correlation ID, route pat
   assert.equal(entry.status, 503);
   assert.equal(entry.name, 'TypeError');
   assert.equal(entry.message, 'the device projection assembly failed');
-  assert.match(entry.stack, /TypeError: the device projection assembly failed/);
+  assert.match(entry.stack, /at /);
+  assert.ok(!entry.stack.includes('the device projection assembly failed'));
 });
 
 test('a PostgreSQL error logs its code and never its detail, where, or parameters values', async () => {
@@ -322,5 +365,151 @@ test('a failed startup keeps the operator phrase and adds the error name, messag
   const fields = JSON.parse(line.slice('API startup failed '.length));
   assert.equal(fields.name, 'TypeError');
   assert.equal(fields.message, 'the configuration file is missing');
-  assert.match(fields.stack, /TypeError: the configuration file is missing/);
+  assert.match(fields.stack, /at /);
+  assert.ok(!fields.stack.includes('the configuration file is missing'));
+});
+
+test('a body value that a native parser quoted leaves no text in the log', async () => {
+  const answer = await request('/probe/reflected-body', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ value: BODY_MARKER }),
+  });
+
+  assert.equal(answer.status, 503);
+  assert.equal(answer.body.code, 'unavailable');
+  assert.equal(entries.length, 1);
+  assert.equal(JSON.parse(entries[0]).path, '/probe/reflected-body');
+  for (const text of [BODY_MARKER, BODY_MARKER.slice(0, 10)])
+    assert.ok(
+      !entries[0].includes(text),
+      `the log line holds a body value: ${text}`,
+    );
+});
+
+test('an Authorization value that an error repeats leaves no text in the log', async () => {
+  const answer = await request('/probe/reflected-header', {
+    headers: { authorization: ['Bearer', HEADER_MARKER].join(' ') },
+  });
+
+  assert.equal(answer.status, 503);
+  assert.equal(entries.length, 1);
+  for (const text of [HEADER_MARKER, HEADER_MARKER.slice(0, 10)])
+    assert.ok(
+      !entries[0].includes(text),
+      `the log line holds an Authorization value: ${text}`,
+    );
+});
+
+test('a cookie value that an error repeats leaves no text in the log', async () => {
+  const answer = await request('/probe/reflected-cookie', {
+    headers: { cookie: `session=${COOKIE_MARKER}` },
+  });
+
+  assert.equal(answer.status, 503);
+  assert.equal(entries.length, 1);
+  for (const text of [COOKIE_MARKER, COOKIE_MARKER.slice(0, 10)])
+    assert.ok(
+      !entries[0].includes(text),
+      `the log line holds a cookie value: ${text}`,
+    );
+});
+
+test('a query value that a native parser quoted leaves no text in the log', async () => {
+  const marker = 'marker-query-reflected-7788';
+  const answer = await request(`/probe/reflected-query?token=${marker}`);
+
+  assert.equal(answer.status, 503);
+  assert.equal(entries.length, 1);
+  assert.equal(JSON.parse(entries[0]).path, '/probe/reflected-query');
+  for (const text of [marker, marker.slice(0, 10)])
+    assert.ok(
+      !entries[0].includes(text),
+      `the log line holds a query value: ${text}`,
+    );
+});
+
+test('a PostgreSQL message that repeats detail and where holds neither value', async () => {
+  const answer = await request('/probe/postgres-message', { method: 'POST' });
+
+  assert.equal(answer.status, 503);
+  assert.equal(entries.length, 1);
+  const entry = JSON.parse(entries[0]);
+  assert.equal(entry.code, '23505');
+  for (const text of [PG_DETAIL, PG_WHERE, PG_PARAMETER])
+    assert.ok(
+      !entries[0].includes(text),
+      `the log line holds a PostgreSQL value: ${text}`,
+    );
+});
+
+test('a malformed preview body keeps its 400 answer and writes no log entry', async () => {
+  const marker = 'marker-preview-body-1357';
+  const answer = await request('/api/users/attribute-previews', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: marker,
+  });
+
+  assert.equal(answer.status, 400);
+  assert.equal(entries.length, 0);
+  for (const text of [marker, marker.slice(0, 10)])
+    assert.ok(
+      !entries.join('').includes(text),
+      `the log line holds a preview body value: ${text}`,
+    );
+});
+
+test('the API warning serializer omits a credential that a native parser quoted', async () => {
+  const { protectSecretValue, swallowedErrorLine } = await import(
+    './error-log.ts'
+  );
+  const marker = 'example-kestra-credential-9876';
+  protectSecretValue(marker);
+  let failure;
+  try {
+    JSON.parse(marker);
+  } catch (error) {
+    failure = error;
+  }
+  assert.ok(failure instanceof SyntaxError);
+
+  const line = swallowedErrorLine(failure, 'correlation-example');
+  assert.equal(JSON.parse(line).correlationId, 'correlation-example');
+  for (const text of [marker, marker.slice(0, 10)])
+    assert.ok(
+      !line.includes(text),
+      `the warning holds a credential value: ${text}`,
+    );
+
+  const repeated = swallowedErrorLine(
+    new Error(`credential ${marker} rejected`),
+  );
+  assert.ok(!repeated.includes(marker));
+});
+
+test('a failed startup omits a credential that a native parser quoted', async () => {
+  const { protectSecretValue, startupFailure } = await import('./error-log.ts');
+  const marker = 'example-startup-credential-2468';
+  protectSecretValue(marker);
+  let failure;
+  try {
+    JSON.parse(marker);
+  } catch (error) {
+    failure = error;
+  }
+  assert.ok(failure instanceof SyntaxError);
+
+  const line = startupFailure(failure);
+  assert.ok(line.startsWith('API startup failed '));
+  for (const text of [marker, marker.slice(0, 10)])
+    assert.ok(
+      !line.includes(text),
+      `the startup line holds a credential value: ${text}`,
+    );
+  assert.ok(
+    !startupFailure(new Error(`credential ${marker} rejected`)).includes(
+      marker,
+    ),
+  );
 });
