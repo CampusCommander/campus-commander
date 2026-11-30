@@ -23,6 +23,7 @@ import { qualifyJobsApi } from './jobs-api.integration.mjs';
 import { qualifyJobService } from './job-service.integration.mjs';
 import { qualifyDeviceExportImport } from './device-export-import.integration.mjs';
 import { qualifyJobBatches } from './job-batches.integration.mjs';
+import { qualifyJobPlanner } from './job-planner.integration.mjs';
 import { qualifyRestoredAccess } from './restore-access.integration.mjs';
 import { qualifyGoogleLifecycle } from './google-lifecycle.integration.mjs';
 import { qualifyGoogleHealth } from './google-health.integration.mjs';
@@ -780,6 +781,14 @@ try {
       connect,
       close,
       password,
+    })),
+  );
+  results.push(
+    ...(await qualifyJobPlanner({
+      runtime,
+      migrator: migrators[0],
+      connect,
+      close,
     })),
   );
   const broken = [
