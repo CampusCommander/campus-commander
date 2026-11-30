@@ -25,6 +25,7 @@ import { qualifyDeviceExportImport } from './device-export-import.integration.mj
 import { qualifyJobBatches } from './job-batches.integration.mjs';
 import { qualifyJobPlanner } from './job-planner.integration.mjs';
 import { qualifyJobBatchDispatch } from './job-batch-dispatch.integration.mjs';
+import { qualifyJobBatchRunner } from './job-batch-runner.integration.mjs';
 import { qualifyRestoredAccess } from './restore-access.integration.mjs';
 import { qualifyGoogleLifecycle } from './google-lifecycle.integration.mjs';
 import { qualifyGoogleHealth } from './google-health.integration.mjs';
@@ -794,6 +795,15 @@ try {
   );
   results.push(
     ...(await qualifyJobBatchDispatch({
+      runtime,
+      migrator: migrators[0],
+      connect,
+      close,
+      password,
+    })),
+  );
+  results.push(
+    ...(await qualifyJobBatchRunner({
       runtime,
       migrator: migrators[0],
       connect,

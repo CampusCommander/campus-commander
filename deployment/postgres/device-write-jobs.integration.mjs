@@ -12156,9 +12156,10 @@ export async function qualifyDeviceWriteJobs({
       },
     );
 
-    // Item 31: only the settlement function names the scope columns.
+    // Item 31: only the settlement functions name the scope columns. Card B5a adds the pipeline job
+    // failure recorder of addendum section 7.2, which records the same observation for a batch.
     await ruleCheck(
-      'B2c item 31 only the settlement function names the scope columns',
+      'B2c item 31 only the settlement functions name the scope columns',
       async () => {
         const names = await admin(
           `SELECT p.proname FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace
@@ -12167,7 +12168,7 @@ export async function qualifyDeviceWriteJobs({
         );
         assert.deepEqual(
           names.map((row) => row.proname),
-          ['settle_device_update_operations'],
+          ['record_job_batch_failure', 'settle_device_update_operations'],
         );
       },
     );
