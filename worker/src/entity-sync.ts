@@ -36,6 +36,7 @@ import {
   type DeviceSyncDatabase,
   type SyncTimers,
 } from './device-sync';
+import { warnSwallowedError } from './error-log';
 
 export interface EntityReader {
   deviceBatch(
@@ -170,7 +171,9 @@ export class EntitySyncBatch {
           throw error;
         await this.cache
           .extendMembers(claim.key, claim.ids, ENTITY_INFLIGHT_SECONDS)
-          .catch(() => undefined);
+          .catch((failure: unknown) =>
+            warnSwallowedError('EntitySync', failure),
+          );
         await sleep(backoff(attempt), signal);
       }
     }
@@ -382,7 +385,9 @@ export class EntitySyncBatch {
       const extendClaim = async () => {
         await this.cache
           .extendMembers(inflight, batch.ids, ENTITY_INFLIGHT_SECONDS)
-          .catch(() => undefined);
+          .catch((failure: unknown) =>
+            warnSwallowedError('EntitySync', failure),
+          );
       };
       const read =
         batch.entityType === 'device'

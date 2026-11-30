@@ -5,6 +5,7 @@ import {
   type SecretReference,
 } from 'deployment';
 import { readFileSync } from 'node:fs';
+import { protectSecretValue } from '../error-log';
 
 @Injectable()
 export class ConfigurationService {
@@ -34,6 +35,7 @@ export class ConfigurationService {
     const value = readFileSync(path);
     if (!value.length || value.length > 65536)
       throw new Error('Invalid secret file size.');
+    protectSecretValue(value);
     return value;
   }
 }

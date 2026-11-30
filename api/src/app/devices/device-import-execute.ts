@@ -40,6 +40,7 @@ import {
 } from './device-updates';
 import { importPlanAnswer } from './device-imports';
 import type { StagedArtifact } from '../storage/storage.service';
+import { logSwallowedError } from '../error-log';
 
 /**
  * Execute of one import plan
@@ -482,7 +483,11 @@ export class DeviceImportExecute {
     // After the commit, run admission (design section 7, step 13). A missed run repeats on the tick.
     // A plan that ran before created no job here, so it admits nothing (step 3).
     if (outcome.created)
-      await this.jobs.admit(current.customerId).catch(() => undefined);
+      await this.jobs
+        .admit(current.customerId)
+        .catch((failure: unknown) =>
+          logSwallowedError('DeviceImportExecute', failure, correlationId),
+        );
     return outcome.answer;
   }
 
