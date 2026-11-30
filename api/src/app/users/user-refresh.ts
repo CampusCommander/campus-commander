@@ -7,6 +7,7 @@ import {
   inflightKey,
 } from '@campus/application-contracts';
 import type { CacheService } from '../cache/cache.service';
+import { logSwallowedError } from '../error-log';
 import type { OrchestrationService } from '../orchestration/orchestration.service';
 
 /**
@@ -44,7 +45,9 @@ export class UserRefresh {
     await this.store('SELECT cc.purge_jobs($1,$2) AS result', [
       customerId,
       100,
-    ]).catch(() => undefined);
+    ]).catch((failure: unknown) =>
+      logSwallowedError('UserRefresh', failure, correlationId),
+    );
     const key = inflightKey('user', customerId);
     let fresh: string[];
     try {

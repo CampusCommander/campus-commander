@@ -53,6 +53,8 @@ async function readPreviewBody(
       refuseLarge(request, response);
       return;
     }
+    // The native parser message quotes the body, and this middleware path maps a SyntaxError to
+    // the 400 answer before the filter. The filter writes no entry for a 4xx answer.
     next(error);
     return;
   }

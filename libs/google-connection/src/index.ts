@@ -73,6 +73,7 @@ export {
   BATCH_SIZE_LIMIT,
   BatchServiceError,
   GoogleBatchService,
+  QUOTA_TIME_LIMIT_REASON,
 } from './lib/batch';
 export type {
   BatchAttempts,

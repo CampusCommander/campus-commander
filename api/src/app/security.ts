@@ -1,6 +1,7 @@
 import {
   Catch,
   HttpException,
+  Logger,
   type ArgumentsHost,
   type ExceptionFilter,
 } from '@nestjs/common';
@@ -9,6 +10,7 @@ import type { NextFunction, Request, Response } from 'express';
 import { ZodError } from 'zod';
 import { AccessChangedException } from './auth/access-changed.errors';
 import { EnrollmentBrowserBoundException } from './auth/enrollment.errors';
+import { loggedError, requestProtection, runWithRequest } from './error-log';
 
 export function securityHeaders(
   request: Request & { correlationId?: string },
@@ -24,11 +26,19 @@ export function securityHeaders(
     'content-security-policy',
     "default-src 'none'; frame-ancestors 'none'; base-uri 'none'",
   );
-  next();
+  // The scope reads the parsed body at the moment a warning writes, not the body of this
+  // first middleware, which runs before the parser.
+  runWithRequest(request, next);
 }
 
 @Catch()
 export class ApplicationExceptionFilter implements ExceptionFilter {
+  constructor(
+    private readonly logger: Pick<Logger, 'error' | 'warn'> = new Logger(
+      'ApplicationExceptionFilter',
+    ),
+  ) {}
+
   catch(exception: unknown, host: ArgumentsHost) {
     const request = host
       .switchToHttp()
@@ -46,7 +56,9 @@ export class ApplicationExceptionFilter implements ExceptionFilter {
       !/^\/api\/(?:auth|diagnostics|application)(?:\/|$)/.test(request.path) &&
       exception instanceof HttpException
     ) {
-      response.status(exception.getStatus()).json(exception.getResponse());
+      const status = exception.getStatus();
+      this.writeLog(exception, request, status);
+      response.status(status).json(exception.getResponse());
       return;
     }
     const status =
@@ -55,6 +67,7 @@ export class ApplicationExceptionFilter implements ExceptionFilter {
         : exception instanceof HttpException
           ? exception.getStatus()
           : 503;
+    this.writeLog(exception, request, status);
     const errors: Record<number, [string, string]> = {
       400: [
         'invalid-request',
@@ -85,5 +98,31 @@ export class ApplicationExceptionFilter implements ExceptionFilter {
     response
       .status(status)
       .json({ code, message, correlationId: request.correlationId });
+  }
+
+  /**
+   * One log entry for an unexpected failure. A 4xx answer that the filter maps on purpose writes
+   * none. The entry holds no request body, header, cookie, query string, or token, and no
+   * PostgreSQL detail, where, or parameters field.
+   */
+  private writeLog(
+    exception: unknown,
+    request: Request & { correlationId?: string },
+    status: number,
+  ) {
+    if (
+      status < 500 &&
+      (exception instanceof HttpException || exception instanceof ZodError)
+    )
+      return;
+    this.logger.error(
+      JSON.stringify({
+        correlationId: request.correlationId ?? null,
+        method: request.method,
+        path: request.path,
+        status,
+        ...loggedError(exception, requestProtection(request)),
+      }),
+    );
   }
 }

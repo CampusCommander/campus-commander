@@ -1,6 +1,6 @@
 # Current work
 
-Updated: 2026-11-28.
+Updated: 2026-11-30.
 
 ## Authorized now
 
@@ -479,12 +479,22 @@ The [fan-out direction record](research/job-fan-out-fan-in-direction.md) quotes 
 It replaces the single write slot. The owner answered its decisions O1 to O5 the same day. He answered the seven questions of the [design addendum](superpowers/specs/2026-11-29-job-fan-out-fan-in-design.md).
 He then authorized the build. The direction record quotes his words. The addendum card plan (section 16) carries the build.
 
+The shared entity kit starts after the first fan-out slice (owner answer "2) After", 2026-11-29).
+The application data layer stays in the `deployment` project for now (owner answer "8) later", 2026-11-29).
+
+<!-- prettier-ignore -->
+> 2) After
+> 8) later
+
 ## Recorded, not active
 
 [Add a platform user and assign access](workflows/platform-access.md) holds the owner's access decisions through 2026-10-05.
 The workflow file is the only description of those decisions. Do not restate them here.
 The remaining items are screen compositions and control details. Settle them against Figma when that workflow is built.
 Implementation of platform access is not authorized.
+
+On 2026-11-30 the owner approved the screens of [OrgUnit-scoped resource access](workflows/ou-scoped-access.md) (gap G03) and answered its questions. Owner, in the main chat: "approve, all A for everything".
+The build waits for the shared entity kit (OU6). No build card is authorized.
 
 On 2026-10-05, the owner warned against designing "curtains for a dog house."
 Ask the owner only about decisions that are expensive to change or that block the next buildable step.

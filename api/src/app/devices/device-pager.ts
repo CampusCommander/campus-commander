@@ -13,6 +13,7 @@ import {
   type DeviceRow,
 } from '@campus/application-contracts';
 import type { CacheService } from '../cache/cache.service';
+import { logSwallowedError } from '../error-log';
 import type { SelectionState } from './device-selection';
 import {
   deviceIdsSql,
@@ -211,7 +212,7 @@ export class DevicePager {
     if (ids.length)
       await cache
         .replaceList(key, ids, QUERY_CACHE_SECONDS)
-        .catch(() => undefined);
+        .catch((failure: unknown) => logSwallowedError('DevicePager', failure));
     const read = await this.hydrateWith(
       cache,
       customerId,

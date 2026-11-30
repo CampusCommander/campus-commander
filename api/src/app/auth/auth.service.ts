@@ -16,6 +16,7 @@ import { z } from 'zod';
 import * as oidc from 'openid-client';
 import { ConfigurationService } from '../configuration/configuration.service';
 import { DatabaseService } from '../database/database.service';
+import { logSwallowedError } from '../error-log';
 import { CacheService } from '../cache/cache.service';
 import { EnrollmentService } from './enrollment.service';
 import { InvitationService } from './invitation.service';
@@ -182,7 +183,9 @@ export class AuthService {
         if (login.enrollmentId)
           await this.enrollment
             .failed(login.enrollmentId)
-            .catch(() => undefined);
+            .catch((failure: unknown) =>
+              logSwallowedError('AuthService', failure, correlationId),
+            );
         throw error;
       });
     const claims = tokens.claims();

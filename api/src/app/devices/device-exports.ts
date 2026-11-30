@@ -28,6 +28,7 @@ import {
   selectionStorageKey,
 } from './device-selection';
 import { measuredAt } from './device-updates';
+import { logSwallowedError } from '../error-log';
 
 /**
  * The API side of one export job (`docs/superpowers/specs/2026-10-28-device-export-import-design.md`,
@@ -243,7 +244,9 @@ export class DeviceExports {
         leaseId: randomUUID(),
         correlationId,
       })
-      .catch(() => undefined);
+      .catch((failure: unknown) =>
+        logSwallowedError('DeviceExports', failure, correlationId),
+      );
     return receipt;
   }
 
