@@ -779,6 +779,7 @@ try {
       migrator: migrators[0],
       connect,
       close,
+      password,
     })),
   );
   const broken = [

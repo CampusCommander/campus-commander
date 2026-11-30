@@ -5,7 +5,13 @@ import { randomUUID } from 'node:crypto';
 // section 4.2, the batch states of section 4.3, the claim of section 6.1, the lease of section 6.2,
 // the publish of sections 6.3 and 6.6 step 6, and the fan-in of section 8. Every check reports its own
 // name, like the other integration files.
-export async function qualifyJobBatches({ runtime, migrator, connect, close }) {
+export async function qualifyJobBatches({
+  runtime,
+  migrator,
+  connect,
+  close,
+  password,
+}) {
   const connection = (
     await migrator.query('SELECT * FROM cc.google_connection')
   ).rows[0];
@@ -1158,25 +1164,60 @@ export async function qualifyJobBatches({ runtime, migrator, connect, close }) {
         let outsider;
         try {
           await adminSession.query(
-            `CREATE ROLE "${name}" LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS PASSWORD '${randomUUID()}'`,
+            `CREATE ROLE "${name}" LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS PASSWORD '${password}'`,
           );
           await adminSession.query(
             `GRANT CONNECT ON DATABASE "cc-app" TO "${name}"`,
           );
           await adminSession.query(`GRANT USAGE ON SCHEMA cc TO "${name}"`);
-          assert.ok(outsider === undefined);
-          const { rows } = await adminSession.query(
-            `SELECT has_function_privilege($1,
-              'cc.publish_job_batch_version(text,uuid,integer,uuid,integer,text,jsonb,boolean,timestamptz)',
-              'EXECUTE') AS granted`,
-            [name],
+          outsider = await connect(name, 'cc-app');
+          await assert.rejects(
+            outsider.query('SELECT cc.reserve_job_batches($1,$2)', [
+              customer,
+              4,
+            ]),
+            (error) => error.code === '42501',
+            'The reservation call needs EXECUTE.',
           );
-          assert.equal(rows[0].granted, false);
-          const claimGrant = await adminSession.query(
-            `SELECT has_function_privilege($1,'cc.claim_job_batch(text,uuid,integer,uuid,text)','EXECUTE') AS granted`,
-            [name],
+          await assert.rejects(
+            outsider.query('SELECT cc.claim_job_batch($1,$2,$3,$4,$5)', [
+              customer,
+              randomUUID(),
+              0,
+              randomUUID(),
+              'execution-probe',
+            ]),
+            (error) => error.code === '42501',
+            'The claim would return the batch input.',
           );
-          assert.equal(claimGrant.rows[0].granted, false);
+          await assert.rejects(
+            outsider.query('SELECT cc.renew_job_batch_lease($1,$2,$3,$4)', [
+              customer,
+              randomUUID(),
+              0,
+              randomUUID(),
+            ]),
+            (error) => error.code === '42501',
+            'The renewal call needs EXECUTE.',
+          );
+          await assert.rejects(
+            outsider.query(
+              'SELECT cc.publish_job_batch_version($1,$2,$3,$4,$5,$6,$7,$8,$9)',
+              [
+                customer,
+                randomUUID(),
+                0,
+                randomUUID(),
+                1,
+                'artifact-probe',
+                {},
+                true,
+                null,
+              ],
+            ),
+            (error) => error.code === '42501',
+            'The publish call needs EXECUTE.',
+          );
           for (const signature of [
             'job_settings(text,integer)',
             'reserve_job_batches(text,integer)',
