@@ -1027,6 +1027,156 @@ export async function qualifyJobBatches({
     );
 
     await check(
+      'the claim revalidates the confirmer and the connection after its connection wait',
+      async () => {
+        // The claim locks the connection row before it revalidates. A credential read holds that row
+        // FOR UPDATE, so each case starts the claim, waits on the held row, and commits its authority
+        // change before the claim reads it (review R1 round 3).
+        const stopCases = [
+          {
+            name: 'a disconnect',
+            expected: 'connection-changed',
+            breakAuthority: (holder) =>
+              holder.query('UPDATE cc.google_connection SET active=false'),
+          },
+          {
+            name: 'a disabled confirmer',
+            expected: 'permission-changed',
+            breakAuthority: (holder, authority) =>
+              admin(
+                'UPDATE cc.application_principals SET enabled=false WHERE id=$1',
+                [authority.id],
+              ),
+          },
+        ];
+        for (const { name, expected, breakAuthority } of stopCases) {
+          // The shared claim path serves all three device write kinds.
+          for (const kind of [
+            'device-update',
+            'device-command',
+            'device-status',
+          ]) {
+            const authority = await makeConfirmer(actionOf[kind]);
+            const jobId = await makeJob({
+              kind,
+              batches: 1,
+              itemCount: 2,
+              batchSize: 2,
+              confirmer: authority,
+            });
+            const reserved = (await reserve(4)).find(
+              (entry) => entry.jobId === jobId,
+            );
+            assert.ok(reserved, `${name}/${kind}: the job is reserved.`);
+            const holder = await connect('postgres', 'cc-app');
+            const waiter = await connect('cc-app', 'cc-app');
+            let pending;
+            try {
+              await holder.query('BEGIN');
+              await holder.query(
+                'SELECT 1 FROM cc.google_connection WHERE customer_id=$1 FOR UPDATE',
+                [customer],
+              );
+              const holderPid = await backendPid(holder);
+              const waiterPid = await backendPid(waiter);
+              pending = waiter
+                .query('SELECT cc.claim_job_batch($1,$2,$3,$4,$5) AS result', [
+                  customer,
+                  jobId,
+                  0,
+                  reserved.attemptId,
+                  `execution-${randomUUID()}`,
+                ])
+                .then((rows) => rows.rows[0].result);
+              await waitBlocked(
+                waiterPid,
+                holderPid,
+                `${name}/${kind}: the claim connection wait`,
+              );
+              await breakAuthority(holder, authority);
+              await holder.query('COMMIT');
+              assert.deepEqual(
+                await pending,
+                {
+                  outcome: 'stopped',
+                  cancelRequested: false,
+                  closeReason: expected,
+                },
+                `${name}/${kind}: the claim stops.`,
+              );
+            } finally {
+              await holder.query('ROLLBACK').catch(() => undefined);
+              await pending?.catch(() => undefined);
+              await close(holder);
+              await close(waiter);
+              await admin('UPDATE cc.google_connection SET active=true');
+              await admin(
+                'UPDATE cc.application_principals SET enabled=true WHERE id=$1',
+                [authority.id],
+              );
+            }
+            const batch = await batchRow(jobId, 0);
+            assert.equal(batch.status, 'skipped');
+            assert.equal(batch.skipped, 2);
+            assert.equal(batch.close_reason, expected);
+            assert.equal(batch.attempt_id, null);
+            assert.notEqual(batch.settled_at, null);
+            const job = await jobRow(jobId);
+            assert.equal(job.failure, expected);
+            assert.equal(job.status, 'failed');
+            assert.notEqual(job.finished_at, null);
+          }
+        }
+        // The unchanged-authority control claims after the same wait.
+        const authority = await makeConfirmer('annotated-location');
+        const jobId = await makeJob({
+          kind: 'device-update',
+          batches: 1,
+          itemCount: 2,
+          batchSize: 2,
+          confirmer: authority,
+        });
+        const reserved = (await reserve(4)).find(
+          (entry) => entry.jobId === jobId,
+        );
+        assert.ok(reserved);
+        const holder = await connect('postgres', 'cc-app');
+        const waiter = await connect('cc-app', 'cc-app');
+        let pending;
+        try {
+          await holder.query('BEGIN');
+          await holder.query(
+            'SELECT 1 FROM cc.google_connection WHERE customer_id=$1 FOR UPDATE',
+            [customer],
+          );
+          const holderPid = await backendPid(holder);
+          const waiterPid = await backendPid(waiter);
+          pending = waiter
+            .query('SELECT cc.claim_job_batch($1,$2,$3,$4,$5) AS result', [
+              customer,
+              jobId,
+              0,
+              reserved.attemptId,
+              `execution-${randomUUID()}`,
+            ])
+            .then((rows) => rows.rows[0].result);
+          await waitBlocked(waiterPid, holderPid, 'the control claim wait');
+          await holder.query('COMMIT');
+          const answer = await pending;
+          assert.equal(answer.outcome, 'claimed');
+          assert.equal(answer.batch, 0);
+        } finally {
+          await holder.query('ROLLBACK').catch(() => undefined);
+          await pending?.catch(() => undefined);
+          await close(holder);
+          await close(waiter);
+        }
+        assert.equal((await jobRow(jobId)).failure, null);
+        assert.equal((await batchRow(jobId, 0)).status, 'running');
+      },
+    );
+
+    await check(
       'a stop records the job failure and ends every open batch of the job',
       async () => {
         const authority = await makeConfirmer('annotated-location');
