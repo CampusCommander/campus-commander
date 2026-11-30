@@ -1,5 +1,21 @@
 import nx from '@nx/eslint-plugin';
 
+// Typed promise rules for the server projects. ESLint reads each `files`
+// pattern relative to the config file that it loads. The worker and
+// library configs therefore add this object with their own pattern.
+export const serverPromiseRules = {
+  languageOptions: {
+    parserOptions: {
+      projectService: true,
+      tsconfigRootDir: import.meta.dirname,
+    },
+  },
+  rules: {
+    '@typescript-eslint/no-floating-promises': 'error',
+    '@typescript-eslint/no-misused-promises': 'error',
+  },
+};
+
 export default [
   ...nx.configs['flat/base'],
   ...nx.configs['flat/typescript'],
@@ -95,5 +111,14 @@ export default [
     ],
     // Override or add rules here
     rules: {},
+  },
+  {
+    files: [
+      'api/**/*.ts',
+      'worker/**/*.ts',
+      'libs/application-contracts/**/*.ts',
+      'libs/google-connection/**/*.ts',
+    ],
+    ...serverPromiseRules,
   },
 ];
