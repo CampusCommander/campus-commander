@@ -118,7 +118,8 @@ Production profiles must use the renderer.
 The renderer disables server telemetry, UI telemetry, and tutorial flow loading.
 
 For Kubernetes, mount runtime files at `/run/kestra-runtime`.
-Use `server standalone --config /run/kestra-runtime/application.yaml` as image arguments.
+Use `server standalone --config /run/kestra-runtime/application.yaml --worker-thread <n>` as image arguments.
+An operator-owned Kestra needs at least the installer value plus 4 worker threads.
 Preserve the image entrypoint and UID/GID 1000.
 Map each runtime environment key through an explicit Secret reference.
 Do not use broad `envFrom` mappings.
