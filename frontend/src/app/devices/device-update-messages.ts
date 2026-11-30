@@ -117,6 +117,7 @@ export type UpdateDeviceNoteAction = 'copy-scope' | 'recheck';
 
 /** What the Devices page shows beside Bulk Actions while Update device is disabled. */
 export interface UpdateDeviceNote {
+  /** An empty text disables the entry without a note (owner, 2026-11-30). */
   text: string;
   /** The recovery controls, in display order. */
   actions: UpdateDeviceNoteAction[];
@@ -197,9 +198,10 @@ export function updateDeviceNote(
       actions: [],
       error: false,
     };
+  // An empty selection disables the entry without a note (owner, 2026-11-30).
   if (availability.selectionCount === 0)
     return {
-      text: 'Select one or more devices to update.',
+      text: '',
       actions: [],
       error: false,
     };
