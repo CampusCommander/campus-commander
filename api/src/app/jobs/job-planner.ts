@@ -1,4 +1,8 @@
 import {
+  DEVICE_UPDATE_FIELD_ORDER,
+  JOB_BATCH_FILE_LIMITS,
+  deviceUpdateModeSchema,
+  jobBatchActionSchema,
   type DeviceUpdateChange,
   type DeviceUpdateField,
   type JobBatchManifest,
@@ -82,12 +86,117 @@ export class JobPlannerError extends Error {
 }
 
 /**
- * The largest batch input file. One batch holds at most 1,000 items, and each item carries at most
- * five fields of 4,096 UTF-16 units, so the file stays below this cap.
+ * The largest UTF-8 encoding of one UTF-16 code unit inside a JSON string. JSON.stringify writes a
+ * control character or an unpaired surrogate as `\uXXXX`, six bytes. Every other unit takes one to
+ * three bytes, and a surrogate pair takes four bytes for its two units.
  */
-export const JOB_PLAN_INPUT_MAX_BYTES = 64 * 1024 * 1024;
-/** The largest job manifest. It holds the action and at most five changes. */
-export const JOB_PLAN_MANIFEST_MAX_BYTES = 1024 * 1024;
+const JSON_UNIT_MAX_BYTES = 6;
+/** The quotes of one encoded JSON string. */
+const JSON_STRING_QUOTES_BYTES = 2;
+/** The largest encoding of one JSON string of at most `maxUnits` UTF-16 units, with its quotes. */
+const encodedStringMaxBytes = (maxUnits: number): number =>
+  maxUnits * JSON_UNIT_MAX_BYTES + JSON_STRING_QUOTES_BYTES;
+
+/** The largest number of eligible targets that a preview selects. */
+const MAX_TARGETS = 100_000;
+/** The largest decimal encoding of a PostgreSQL `integer` column: 2,147,483,647. */
+const INTEGER_MAX_DIGITS = 10;
+const MAX_TARGET_DIGITS = String(MAX_TARGETS).length;
+/** The batch indices run from 0 to one less than the batch count, at one item per batch. */
+const MAX_BATCH_DIGITS = String(MAX_TARGETS - 1).length;
+const MAX_BATCH_SIZE_DIGITS = String(JOB_BATCH_FILE_LIMITS.batchSize).length;
+
+/** The fields of one update item: every contract field. */
+const FIELD_COUNT = DEVICE_UPDATE_FIELD_ORDER.length;
+/** The longest field name, mode, and action, for the widest encoded entry. */
+const LONGEST_FIELD_UNITS = Math.max(
+  ...DEVICE_UPDATE_FIELD_ORDER.map((field) => field.length),
+);
+const LONGEST_MODE_UNITS = Math.max(
+  ...deviceUpdateModeSchema.options.map((mode) => mode.length),
+);
+const LONGEST_ACTION_UNITS = Math.max(
+  ...jobBatchActionSchema.options.map((action) => action.length),
+);
+
+/** One field entry with both values at their largest. A null value encodes smaller. */
+const FIELD_ENTRY_MAX_BYTES =
+  '{"field":'.length +
+  encodedStringMaxBytes(LONGEST_FIELD_UNITS) +
+  ',"baselineValue":'.length +
+  encodedStringMaxBytes(JOB_BATCH_FILE_LIMITS.valueUnits) +
+  ',"requestedValue":'.length +
+  encodedStringMaxBytes(JOB_BATCH_FILE_LIMITS.valueUnits) +
+  '}'.length;
+/** The fields array of one update item at its largest. */
+const FIELDS_MAX_BYTES =
+  ',"fields":['.length +
+  FIELD_COUNT * FIELD_ENTRY_MAX_BYTES +
+  (FIELD_COUNT - 1) +
+  ']'.length;
+/** One input item at its largest: every field, every value, and the widest identifiers. */
+const INPUT_ITEM_MAX_BYTES =
+  '{"operationNumber":'.length +
+  MAX_TARGET_DIGITS +
+  ',"entityId":'.length +
+  encodedStringMaxBytes(JOB_BATCH_FILE_LIMITS.entityIdUnits) +
+  ',"serialNumber":'.length +
+  encodedStringMaxBytes(JOB_BATCH_FILE_LIMITS.serialNumberUnits) +
+  ',"orgUnitPath":'.length +
+  encodedStringMaxBytes(JOB_BATCH_FILE_LIMITS.pathUnits) +
+  FIELDS_MAX_BYTES +
+  '}'.length;
+/**
+ * The largest batch input file: the envelope, every item of the batch at its largest, and the
+ * commas between the items, all in UTF-8 after JSON escaping.
+ */
+export const JOB_PLAN_INPUT_MAX_BYTES =
+  '{"schemaVersion":1,"jobId":'.length +
+  encodedStringMaxBytes(36) +
+  ',"batch":'.length +
+  MAX_BATCH_DIGITS +
+  ',"items":['.length +
+  JOB_BATCH_FILE_LIMITS.itemsPerBatch * INPUT_ITEM_MAX_BYTES +
+  (JOB_BATCH_FILE_LIMITS.itemsPerBatch - 1) +
+  ']}\n'.length;
+
+/** One manifest change with a value at its largest. A clear change encodes smaller. */
+const CHANGE_MAX_BYTES =
+  '{"field":'.length +
+  encodedStringMaxBytes(LONGEST_FIELD_UNITS) +
+  ',"mode":'.length +
+  encodedStringMaxBytes(LONGEST_MODE_UNITS) +
+  ',"value":'.length +
+  encodedStringMaxBytes(JOB_BATCH_FILE_LIMITS.valueUnits) +
+  '}'.length;
+/**
+ * The largest job manifest: the envelope, every change at its largest, and one artifact ID per
+ * batch at the largest width the file schema permits, in UTF-8 after JSON escaping.
+ */
+export const JOB_PLAN_MANIFEST_MAX_BYTES =
+  '{"schemaVersion":1,"jobId":'.length +
+  encodedStringMaxBytes(36) +
+  ',"action":'.length +
+  encodedStringMaxBytes(LONGEST_ACTION_UNITS) +
+  ',"actionVersion":'.length +
+  INTEGER_MAX_DIGITS +
+  ',"changes":['.length +
+  FIELD_COUNT * CHANGE_MAX_BYTES +
+  (FIELD_COUNT - 1) +
+  ']'.length +
+  ',"requester":'.length +
+  encodedStringMaxBytes(36) +
+  ',"confirmer":'.length +
+  encodedStringMaxBytes(36) +
+  ',"digest":'.length +
+  encodedStringMaxBytes(64) +
+  ',"batchSize":'.length +
+  MAX_BATCH_SIZE_DIGITS +
+  ',"inputArtifactIds":['.length +
+  (JOB_BATCH_FILE_LIMITS.manifestArtifacts *
+    (encodedStringMaxBytes(JOB_BATCH_FILE_LIMITS.artifactIdUnits) + 1) -
+    1) +
+  ']}\n'.length;
 
 /** The contract order of the five writable fields (addendum section 2.5). */
 const FIELD_ORDER = [

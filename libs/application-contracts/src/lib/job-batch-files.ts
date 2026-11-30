@@ -12,14 +12,41 @@ import {
  * the audit index (rules J7 and J16).
  */
 
+/**
+ * The bounds of the three file shapes. The schemas read them, and the planner derives its file
+ * byte caps from them, so a raised bound moves both together.
+ */
+export const JOB_BATCH_FILE_LIMITS = Object.freeze({
+  /** The largest job batch size that `cc.job_settings` permits (031). */
+  batchSize: 1000,
+  /** The largest item count of one batch input file or one batch result version. */
+  itemsPerBatch: 1000,
+  /** The largest job manifest artifact list: one input file per batch. */
+  manifestArtifacts: 100_000,
+  /** The largest artifact ID, in UTF-16 units. */
+  artifactIdUnits: 256,
+  /** The largest device entity ID, in UTF-16 units. */
+  entityIdUnits: 128,
+  /** The largest serial number, in UTF-16 units. */
+  serialNumberUnits: 256,
+  /** The largest OrgUnit path, in UTF-16 units. */
+  pathUnits: 4096,
+  /** The largest baseline or request value, in UTF-16 units. */
+  valueUnits: 4096,
+});
+
 const timestamp = z.iso.datetime({ offset: true });
 const schemaVersion = z.literal(1);
 const jobId = z.uuid();
-const artifactId = z.string().min(1).max(256);
-const entityId = z.string().min(1).max(128);
-const serialNumber = z.string().max(256);
-const orgUnitPath = z.string().min(1).max(4096).startsWith('/');
-const value = z.string().max(4096);
+const artifactId = z.string().min(1).max(JOB_BATCH_FILE_LIMITS.artifactIdUnits);
+const entityId = z.string().min(1).max(JOB_BATCH_FILE_LIMITS.entityIdUnits);
+const serialNumber = z.string().max(JOB_BATCH_FILE_LIMITS.serialNumberUnits);
+const orgUnitPath = z
+  .string()
+  .min(1)
+  .max(JOB_BATCH_FILE_LIMITS.pathUnits)
+  .startsWith('/');
+const value = z.string().max(JOB_BATCH_FILE_LIMITS.valueUnits);
 
 /** The seven preview actions (addendum section 1). The manifest names its action. */
 export const jobBatchActionSchema = z.enum([
@@ -125,7 +152,10 @@ export const jobBatchInputFileSchema = z.strictObject({
   schemaVersion,
   jobId,
   batch: z.number().int().min(0),
-  items: z.array(jobBatchInputItemSchema).min(1).max(1000),
+  items: z
+    .array(jobBatchInputItemSchema)
+    .min(1)
+    .max(JOB_BATCH_FILE_LIMITS.itemsPerBatch),
 });
 export type JobBatchInputFile = z.infer<typeof jobBatchInputFileSchema>;
 
@@ -146,8 +176,11 @@ export const jobBatchManifestSchema = z
     requester: z.uuid(),
     confirmer: z.uuid(),
     digest: z.string().regex(/^[a-f0-9]{64}$/),
-    batchSize: z.number().int().min(1).max(1000),
-    inputArtifactIds: z.array(artifactId).min(1).max(100_000),
+    batchSize: z.number().int().min(1).max(JOB_BATCH_FILE_LIMITS.batchSize),
+    inputArtifactIds: z
+      .array(artifactId)
+      .min(1)
+      .max(JOB_BATCH_FILE_LIMITS.manifestArtifacts),
   })
   .superRefine((manifest, context) => {
     refuseFieldOrder(manifest.changes, context);
@@ -208,6 +241,8 @@ export const jobBatchResultFileSchema = z.strictObject({
   version: z.number().int().min(1),
   /** The request IDs that left the worker in the round before this version. */
   sending: z.array(z.string().min(1).max(256)).max(1000),
-  items: z.array(jobBatchResultItemSchema).max(1000),
+  items: z
+    .array(jobBatchResultItemSchema)
+    .max(JOB_BATCH_FILE_LIMITS.itemsPerBatch),
 });
 export type JobBatchResultFile = z.infer<typeof jobBatchResultFileSchema>;

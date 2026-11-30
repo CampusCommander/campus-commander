@@ -814,6 +814,107 @@ export async function qualifyJobPlanner({ runtime, migrator, connect, close }) {
   );
 
   await check(
+    'a schema-valid wide update batch passes the input cap through the real store',
+    async () => {
+      // One batch of 1,000 wide items. The file is above the old 64 MiB cap, so the real store
+      // enforces the derived cap rather than a double that ignores maxBytes.
+      const requestId = randomUUID();
+      const base = (
+        await adminRow(
+          `SELECT COALESCE(max(revision),0)::integer AS revision
+            FROM cc.job_settings_revisions WHERE customer_id=$1`,
+          [customer],
+        )
+      ).revision;
+      await admin(
+        `INSERT INTO cc.job_settings_revisions(request_id,customer_id,revision,settings,actor_id,
+          actor_version,saved_at,correlation_id)
+        VALUES($1,$2,$3,$4,$5,$6,clock_timestamp(),$7)`,
+        [
+          requestId,
+          customer,
+          base + 1,
+          JSON.stringify({
+            batchConcurrency: 4,
+            jobBatchSize: 1000,
+            googleBatchLimit: 250,
+            quotaTimeLimitSeconds: 900,
+            quotaMaxWaitSeconds: 60,
+          }),
+          confirmer.id,
+          confirmer.version,
+          randomUUID(),
+        ],
+      );
+      revisions.push(requestId);
+      const previewId = randomUUID();
+      await admin(
+        `INSERT INTO cc.device_update_previews(preview_id,display_id,customer_id,created_by,
+          permission_version,generation,action,action_version,selected,eligible,unchanged,excluded,
+          conflicts,field_changes,manifest_digest,expires_at)
+        VALUES($1,cc.job_display_id('PV',nextval('cc.preview_number_pv')),$2,$3,$4,$5,
+          'annotated-location',3,1000,1000,0,0,0,5000,$6,clock_timestamp()+interval '1 hour')`,
+        [
+          previewId,
+          customer,
+          requester.id,
+          requester.version,
+          generation,
+          'a'.repeat(64),
+        ],
+      );
+      previews.push(previewId);
+      await admin(
+        `INSERT INTO cc.device_update_preview_targets(preview_id,ordinal,device_id,serial_number,
+          org_unit_path,observed_value,observed_at,disposition,exclusion_reason)
+        SELECT $1,g,'device-'||lpad(g::text,6,'0'),'SERIAL-'||g,'/Schools/A','ACTIVE',
+          clock_timestamp(),'eligible',NULL
+        FROM generate_series(0,999) g`,
+        [previewId],
+      );
+      await admin(
+        `INSERT INTO cc.device_update_target_fields(preview_id,ordinal,field,requested_value,
+          baseline_value,observed_value,disposition)
+        SELECT t.preview_id,t.ordinal,f.field,
+          CASE WHEN f.field='orgUnitPath' THEN '/'||repeat('€',4095)
+            ELSE repeat('€',f.bound) END,
+          CASE WHEN f.field='orgUnitPath' THEN '/'||repeat('€',4095)
+            ELSE repeat('€',4096) END,
+          NULL,'eligible'
+        FROM cc.device_update_preview_targets t
+        CROSS JOIN LATERAL (VALUES ('annotatedLocation',200),('annotatedAssetId',256),
+          ('annotatedUser',100),('notes',500),('orgUnitPath',4095)) f(field,bound)
+        WHERE t.preview_id=$1`,
+        [previewId],
+      );
+      await admin(
+        `INSERT INTO cc.device_update_changes(preview_id,field,mode,value) VALUES
+          ($1,'notes','replace','new note'),($1,'annotatedLocation','replace','new location')`,
+        [previewId],
+      );
+      const plan = await planAndCommit(inputOf(previewId, confirmer));
+      jobs.push(plan.jobId);
+      assert.equal(plan.batchSize, 1000);
+      assert.equal(plan.batchCount, 1);
+      assert.equal(plan.targetCount, 1000);
+      assert.equal(plan.batches[0].itemCount, 1000);
+      const descriptor = plan.files.find(
+        (file) => file.artifactId === plan.batches[0].inputArtifactId,
+      );
+      assert.ok(
+        descriptor.sizeBytes > 64 * 1024 * 1024,
+        `input file holds ${descriptor.sizeBytes} bytes`,
+      );
+      assert.equal((await jobRow(plan.jobId)).batch_size, 1000);
+      const file = jobBatchInputFileSchema.parse(
+        await document(plan.batches[0].inputArtifactId),
+      );
+      assert.equal(file.items.length, 1000);
+      assert.ok(file.items.every((entry) => entry.fields.length === 5));
+    },
+  );
+
+  await check(
     'a new jobBatchSize revision applies to the next job and the earlier job keeps its size',
     async () => {
       const saveRevision = async (revision, jobBatchSize) => {

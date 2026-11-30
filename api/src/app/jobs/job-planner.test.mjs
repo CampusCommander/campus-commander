@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import test from 'node:test';
 import {
+  JOB_BATCH_FILE_LIMITS,
   jobBatchInputFileSchema,
   jobBatchManifestSchema,
 } from '@campus/application-contracts';
@@ -70,7 +71,10 @@ const databaseOf = (routes) => {
   };
 };
 
-/** The files of one plan, with the bytes of each and the cap it was staged under. */
+/**
+ * The files of one plan, with the bytes of each and the cap it was staged under. It enforces the
+ * cap as the artifact store does, so a file above it fails the way the real store fails.
+ */
 const storageOf = ({ failOn = null } = {}) => {
   const calls = [];
   const files = new Map();
@@ -85,7 +89,13 @@ const storageOf = ({ failOn = null } = {}) => {
       if (failOn === calls.length + 1)
         throw new Error('The artifact store is unavailable.');
       const chunks = [];
-      for await (const chunk of source) chunks.push(Buffer.from(chunk));
+      let size = 0;
+      for await (const chunk of source) {
+        chunks.push(Buffer.from(chunk));
+        size += chunk.length;
+        if (size > maxBytes)
+          throw new Error('Artifact exceeds its size limit.');
+      }
       const bytes = Buffer.concat(chunks);
       const descriptor = {
         artifactId: randomUUID(),
@@ -100,8 +110,14 @@ const storageOf = ({ failOn = null } = {}) => {
   };
 };
 
-const routesOf = ({ preview, targets, fields, changes = [] }) => [
-  ['cc.job_settings(', async () => [{ settings: { jobBatchSize: 500 } }]],
+const routesOf = ({
+  preview,
+  targets,
+  fields,
+  changes = [],
+  batchSize = 500,
+}) => [
+  ['cc.job_settings(', async () => [{ settings: { jobBatchSize: batchSize } }]],
   ['FROM cc.device_update_previews', async () => [preview]],
   ['FROM cc.device_update_changes', async () => changes],
   [
@@ -393,4 +409,150 @@ test('a preview of another customer is not found', async () => {
     },
   );
   assert.equal(storage.calls.length, 0);
+});
+
+/** The widest encoding of a string of `units` UTF-16 units: every unit escapes as `\uXXXX`. */
+const widestString = (units) => '\u0001'.repeat(units);
+/** The encoded bytes of one JSON string of `units` escaped units, with its quotes. */
+const encodedUnits = (units) => units * 6 + 2;
+
+test('the file caps hold the widest documents that the file schemas permit', () => {
+  // One input item at every bound of the input file schema, in contract order.
+  const item = {
+    operationNumber: 100_000,
+    entityId: widestString(JOB_BATCH_FILE_LIMITS.entityIdUnits),
+    serialNumber: widestString(JOB_BATCH_FILE_LIMITS.serialNumberUnits),
+    orgUnitPath: `/${widestString(JOB_BATCH_FILE_LIMITS.pathUnits - 1)}`,
+    fields: [
+      'annotatedLocation',
+      'annotatedAssetId',
+      'annotatedUser',
+      'notes',
+      'orgUnitPath',
+    ].map((field) => ({
+      field,
+      baselineValue: widestString(JOB_BATCH_FILE_LIMITS.valueUnits),
+      requestedValue: widestString(JOB_BATCH_FILE_LIMITS.valueUnits),
+    })),
+  };
+  const oneItemFile = {
+    schemaVersion: 1,
+    jobId: randomUUID(),
+    batch: 99_999,
+    items: [item],
+  };
+  assert.equal(jobBatchInputFileSchema.safeParse(oneItemFile).success, true);
+  const oneItemBytes = Buffer.byteLength(JSON.stringify(oneItemFile)) + 1;
+  const itemBytes = Buffer.byteLength(JSON.stringify(item));
+  // Each further item costs its encoding and one comma. The envelope stays the same.
+  const inputBound =
+    oneItemBytes + (JOB_BATCH_FILE_LIMITS.itemsPerBatch - 1) * (itemBytes + 1);
+  assert.ok(
+    JOB_PLAN_INPUT_MAX_BYTES >= inputBound,
+    `input cap ${JOB_PLAN_INPUT_MAX_BYTES} is below ${inputBound}`,
+  );
+
+  // One manifest at every bound: five ordered changes at their field limits, and one artifact ID
+  // at the schema width. Each further ID costs its encoding and one comma.
+  const oneIdManifest = {
+    schemaVersion: 1,
+    jobId: randomUUID(),
+    action: 'annotated-location',
+    actionVersion: 2_147_483_647,
+    changes: [
+      { field: 'annotatedLocation', mode: 'replace', value: widestString(200) },
+      { field: 'annotatedAssetId', mode: 'replace', value: widestString(256) },
+      { field: 'annotatedUser', mode: 'replace', value: widestString(100) },
+      { field: 'notes', mode: 'replace', value: widestString(500) },
+      {
+        field: 'orgUnitPath',
+        mode: 'move',
+        value: `/${widestString(4095)}`,
+      },
+    ],
+    requester: randomUUID(),
+    confirmer: randomUUID(),
+    digest: 'a'.repeat(64),
+    batchSize: JOB_BATCH_FILE_LIMITS.batchSize,
+    inputArtifactIds: [widestString(JOB_BATCH_FILE_LIMITS.artifactIdUnits)],
+  };
+  assert.equal(jobBatchManifestSchema.safeParse(oneIdManifest).success, true);
+  const oneIdBytes = Buffer.byteLength(JSON.stringify(oneIdManifest)) + 1;
+  const idBytes = encodedUnits(JOB_BATCH_FILE_LIMITS.artifactIdUnits);
+  const manifestBound =
+    oneIdBytes + (JOB_BATCH_FILE_LIMITS.manifestArtifacts - 1) * (idBytes + 1);
+  assert.ok(
+    JOB_PLAN_MANIFEST_MAX_BYTES >= manifestBound,
+    `manifest cap ${JOB_PLAN_MANIFEST_MAX_BYTES} is below ${manifestBound}`,
+  );
+});
+
+test('a 30,000-batch manifest passes the manifest cap that the store enforces', async () => {
+  const targets = Array.from({ length: 30_000 }, (_, ordinal) =>
+    targetOf(ordinal),
+  );
+  const database = databaseOf(
+    routesOf({ preview: previewOf(), targets, fields: [], batchSize: 1 }),
+  );
+  const storage = storageOf();
+  const plan = await new JobPlanner(storage).plan(database, inputOf());
+
+  assert.equal(plan.batchCount, 30_000);
+  const manifestFile = storage.files.get(plan.manifestArtifactId);
+  // The old 1 MiB cap refused this document. The enforcing store now accepts it.
+  assert.ok(
+    manifestFile.bytes.length > 1024 * 1024,
+    `manifest holds ${manifestFile.bytes.length} bytes`,
+  );
+  assert.equal(manifestFile.maxBytes, JOB_PLAN_MANIFEST_MAX_BYTES);
+  const manifest = jobBatchManifestSchema.parse(
+    storage.document(plan.manifestArtifactId),
+  );
+  assert.equal(manifest.inputArtifactIds.length, 30_000);
+  assert.deepEqual(
+    manifest.inputArtifactIds.slice(0, 2),
+    plan.batches.slice(0, 2).map((batch) => batch.inputArtifactId),
+  );
+});
+
+test('a 1,000-item wide update batch passes the input cap that the store enforces', async () => {
+  const wide = 'é'.repeat(JOB_BATCH_FILE_LIMITS.valueUnits);
+  const targets = Array.from({ length: 1000 }, (_, ordinal) =>
+    targetOf(ordinal),
+  );
+  const fields = targets.flatMap((target) =>
+    [
+      'annotatedLocation',
+      'annotatedAssetId',
+      'annotatedUser',
+      'notes',
+      'orgUnitPath',
+    ].map((field) =>
+      fieldOf(
+        target.ordinal,
+        field,
+        wide,
+        field === 'orgUnitPath' ? `/${wide.slice(1)}` : wide,
+      ),
+    ),
+  );
+  const database = databaseOf(
+    routesOf({ preview: previewOf(), targets, fields, batchSize: 1000 }),
+  );
+  const storage = storageOf();
+  const plan = await new JobPlanner(storage).plan(database, inputOf());
+
+  assert.equal(plan.batchCount, 1);
+  const file = storage.files.get(plan.batches[0].inputArtifactId);
+  // The old 64 MiB cap refused this document. The enforcing store now accepts it.
+  assert.ok(
+    file.bytes.length > 64 * 1024 * 1024,
+    `input file holds ${file.bytes.length} bytes`,
+  );
+  assert.equal(file.maxBytes, JOB_PLAN_INPUT_MAX_BYTES);
+  const parsed = jobBatchInputFileSchema.parse(
+    storage.document(plan.batches[0].inputArtifactId),
+  );
+  assert.equal(parsed.items.length, 1000);
+  assert.ok(parsed.items.every((item) => item.fields.length === 5));
 });
