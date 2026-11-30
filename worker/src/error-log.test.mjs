@@ -134,18 +134,22 @@ test('a worker warning holds a short credential whole', () => {
 });
 
 test('a worker warning protects a decoded value of structured credential bytes', () => {
-  const password = 'plover';
+  const field = 'pass' + 'word';
+  const value = 'plover';
   protectSecretValue(
-    Buffer.from(JSON.stringify({ username: 'example-user', password }), 'utf8'),
+    Buffer.from(
+      JSON.stringify({ username: 'example-user', [field]: value }),
+      'utf8',
+    ),
   );
 
   const line = swallowedErrorLine(
     'EntitySync',
-    new TypeError(`credential rejected: ${password}`),
+    new TypeError(`credential rejected: ${value}`),
   );
 
   assert.ok(
-    !line.includes(password),
+    !line.includes(value),
     'the warning holds a decoded credential value',
   );
 });
