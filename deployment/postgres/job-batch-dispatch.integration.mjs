@@ -562,6 +562,127 @@ export async function qualifyJobBatchDispatch({
     );
 
     await check(
+      'a running batch with a cancel request ends cancelled without a version',
+      async () => {
+        const jobId = await makeJob({ batches: 1, itemCount: 4 });
+        const [reserved] = await reserve(1);
+        assert.equal(
+          (await claim(jobId, 0, reserved.attemptId)).outcome,
+          'claimed',
+        );
+        await admin(
+          `UPDATE cc.jobs SET cancel_requested_at=clock_timestamp(),
+            cancel_requested_by=$2 WHERE job_id=$1`,
+          [jobId, actor],
+        );
+        await expireLease(jobId, 0, 31);
+        assert.deepEqual(await recover(), [], 'The batch holds no version.');
+        const row = await batchRow(jobId, 0);
+        assert.equal(row.status, 'cancelled');
+        assert.equal(row.close_reason, 'cancelled');
+        assert.equal(row.cancelled, 4);
+        assert.equal(row.skipped, 0);
+        assert.equal(row.succeeded, 0);
+        assert.equal(row.attempt_id, null);
+        assert.equal(row.execution_id, null);
+        assert.equal(row.lease_expires_at, null);
+        assert.equal(row.start_deadline_at, null);
+        assert.equal(row.settled_at === null, false);
+        assert.equal(row.result_version, 0);
+        const job = await jobRow(jobId);
+        assert.equal(job.status, 'cancelled');
+        assert.equal(
+          job.cancelled,
+          4,
+          'The fan-in refreshed the job counters.',
+        );
+        assert.equal(job.finished_at === null, false);
+      },
+    );
+
+    await check(
+      'a running batch with a stop ends skipped with the stop reason',
+      async () => {
+        const jobId = await makeJob({ batches: 1, itemCount: 4 });
+        const [reserved] = await reserve(1);
+        assert.equal(
+          (await claim(jobId, 0, reserved.attemptId)).outcome,
+          'claimed',
+        );
+        await admin(
+          "UPDATE cc.jobs SET failure='permission-changed' WHERE job_id=$1",
+          [jobId],
+        );
+        await expireLease(jobId, 0, 31);
+        assert.deepEqual(await recover(), [], 'The batch holds no version.');
+        const row = await batchRow(jobId, 0);
+        assert.equal(row.status, 'skipped');
+        assert.equal(row.close_reason, 'permission-changed');
+        assert.equal(row.skipped, 4);
+        assert.equal(row.cancelled, 0);
+        assert.equal(row.attempt_id, null);
+        assert.equal(row.execution_id, null);
+        assert.equal(row.lease_expires_at, null);
+        assert.equal(row.start_deadline_at, null);
+        assert.equal(row.settled_at === null, false);
+        assert.equal(row.result_version, 0);
+        const job = await jobRow(jobId);
+        assert.equal(job.status, 'failed');
+        assert.equal(job.failure, 'permission-changed');
+        assert.equal(job.skipped, 4, 'The fan-in refreshed the job counters.');
+        assert.equal(job.finished_at === null, false);
+      },
+    );
+
+    await check(
+      'a versioned starting batch at the attempt limit gets an interrupted closing mark',
+      async () => {
+        const jobId = await makeJob({ batches: 1, itemCount: 4 });
+        const [reserved] = await reserve(1);
+        assert.equal(await startRecord(jobId, 0, reserved.attemptId), true);
+        const versionArtifact = await makeArtifact();
+        await admin(
+          `UPDATE cc.job_batches SET result_artifact_id=$2,result_version=1,attempt_count=3,
+            succeeded=3,skipped=1,start_deadline_at=clock_timestamp()-interval '1 second'
+            WHERE job_id=$1 AND batch=0`,
+          [jobId, versionArtifact],
+        );
+        const closing = await recover();
+        const row = await batchRow(jobId, 0);
+        assert.equal(
+          row.status,
+          'starting',
+          'The closing write ends the batch.',
+        );
+        assert.equal(row.close_reason, 'interrupted');
+        assert.equal(row.attempt_id, null);
+        assert.equal(row.execution_id, null);
+        assert.equal(row.start_deadline_at, null);
+        assert.equal(row.lease_expires_at, null);
+        assert.equal(row.settled_at, null);
+        assert.equal(row.result_version, 1, 'The mark keeps the version.');
+        assert.equal(row.result_artifact_id, versionArtifact);
+        assert.equal(row.succeeded, 3, 'The mark keeps the counters.');
+        assert.equal(row.skipped, 1);
+        assert.equal(closing.length, 1);
+        assert.equal(closing[0].jobId, jobId);
+        assert.equal(closing[0].batch, 0);
+        assert.equal(closing[0].closeReason, 'interrupted');
+        assert.equal(closing[0].resultVersion, 1);
+        assert.equal(closing[0].resultArtifactId, versionArtifact);
+        assert.equal(closing[0].inputArtifactId, reserved.inputArtifactId);
+        const job = await jobRow(jobId);
+        assert.equal(job.status, 'running', 'The open batch keeps the job.');
+        assert.equal(
+          job.succeeded,
+          3,
+          'The fan-in refreshed the job counters.',
+        );
+        assert.equal(job.skipped, 1);
+      },
+    );
+
+    await check(
       'the closing write settles a batch and waits for its issued commands',
       async () => {
         const jobId = await makeJob({ batches: 1, itemCount: 4 });
