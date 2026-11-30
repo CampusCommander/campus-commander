@@ -79,19 +79,20 @@ sequenceDiagram
 
 ### 2.1 Removed objects
 
-Card B10 removes these objects after card B9 moves every producer and consumer of device write jobs.
+Card B9 changes the first two rows in the same migration edit that switches the producers. A planner job inserts as `running`, so the old index would reject a second device job.
+Card B10 removes the other objects after B9 moves every producer and consumer of device write jobs.
 
-| Object                                                                                                 | Change in B10                                                                           | Reason    |
-| ------------------------------------------------------------------------------------------------------ | --------------------------------------------------------------------------------------- | --------- |
-| The unique running index: `017:78-80`, `024:22-24`, `027:25-28`                                        | Recreated for the user kinds only.                                                      | J1        |
-| `cc.admit_device_update_job` (`029:1410`) and the admission order index `jobs_admission` (`017:81-82`) | The device kinds leave both. The user kinds keep them (`029:1422-1423`).                | J1        |
-| The `queued` and `held` paths of device write jobs                                                     | Device write jobs never enter them after B9. The status values stay for the user kinds. | J1, J12   |
-| The hold key, `JOB_HOLD_SECONDS`, and the hold registry: `api/src/app/jobs/job-service.ts:11-23`       | Removed. The hold applies only to Update Device jobs.                                   | J12       |
-| The `backoff_*`, `hold_*`, and dispatch columns of `cc.device_update_jobs`                             | Removed. Section 2.2 holds the batch dispatch state.                                    | J12       |
-| `result_artifact_id` of `cc.device_update_jobs`                                                        | Removed. Section 10 reads the batch files.                                              | J16       |
-| `cc.device_update_batches`, `cc.device_update_operations`, `cc.device_update_operation_fields`         | Removed.                                                                                | J7, J16   |
-| `cc.job_targets` rows of write jobs                                                                    | Removed.                                                                                | J16       |
-| `deployment/kestra/device-update.yaml`, its finish route, and the old worker batch path                | Removed.                                                                                | Section 5 |
+| Object                                                                                                 | Change                                                                                                                     | Reason    |
+| ------------------------------------------------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------- | --------- |
+| The unique running index: `017:78-80`, `024:22-24`, `027:25-28`                                        | B9: recreated for the user kinds only.                                                                                     | J1        |
+| `cc.admit_device_update_job` (`029:1410`) and the admission order index `jobs_admission` (`017:81-82`) | B9: the device kinds leave both, and the running checks count user kinds only. The user kinds keep them (`029:1422-1423`). | J1        |
+| The `queued` and `held` paths of device write jobs                                                     | Device write jobs never enter them after B9. The status values stay for the user kinds.                                    | J1, J12   |
+| The hold key, `JOB_HOLD_SECONDS`, and the hold registry: `api/src/app/jobs/job-service.ts:11-23`       | Removed. The hold applies only to Update Device jobs.                                                                      | J12       |
+| The `backoff_*`, `hold_*`, and dispatch columns of `cc.device_update_jobs`                             | Removed. Section 2.2 holds the batch dispatch state.                                                                       | J12       |
+| `result_artifact_id` of `cc.device_update_jobs`                                                        | Removed. Section 10 reads the batch files.                                                                                 | J16       |
+| `cc.device_update_batches`, `cc.device_update_operations`, `cc.device_update_operation_fields`         | Removed.                                                                                                                   | J7, J16   |
+| `cc.job_targets` rows of write jobs                                                                    | Removed.                                                                                                                   | J16       |
+| `deployment/kestra/device-update.yaml`, its finish route, and the old worker batch path                | Removed.                                                                                                                   | Section 5 |
 
 AGENTS.md defers data migration. B10 edits the migrations in place, and development databases rebuild.
 Cards B1 to B8 add the new objects beside the old ones. Card B9 moves the device write producers and consumers. `main` works after each card.
@@ -102,21 +103,21 @@ The user kinds keep the single write slot among themselves until their slice. Th
 
 One row per job batch. Primary key `(job_id, batch)`. `job_id` references `cc.jobs(job_id) ON DELETE CASCADE`.
 
-| Column                                                                        | Rule                                                                                                            |
-| ----------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------- |
-| `batch`                                                                       | `integer`, from 0. Item `n` of the job belongs to batch `(n - 1) / batch_size`.                                 |
-| `first_item`, `item_count`                                                    | The operation number of the first item, and the item count.                                                     |
-| `input_artifact_id`                                                           | The batch input file. Not null. It never changes.                                                               |
-| `status`                                                                      | `pending`, `starting`, `running`, `awaiting-devices`, `settled`, `cancelled`, or `skipped`. Section 4.3.        |
-| `attempt_id`, `attempt_count`, `execution_id`                                 | The current attempt, the number of attempts started, and its Kestra execution.                                  |
-| `start_deadline_at`, `lease_expires_at`, `claimed_at`, `heartbeat_at`         | The start deadline and the lease of section 6.2. `claimed_at` resets with each new attempt.                     |
-| `result_artifact_id`, `result_version`                                        | The current result version. Null and 0 before the first publish.                                                |
-| `succeeded`, `failed`, `unknown`, `skipped`, `cancelled`, `expired`, `issued` | `integer` counts from the current result version. Pending is `item_count` minus their sum.                      |
-| `close_reason`                                                                | Null, `cancelled`, or the job failure. Set when a batch with a version must end without a runner (section 6.5). |
-| `next_poll_at`, `poll_attempt`, `poll_lease_expires_at`                       | The command poll schedule and lease of section 6.6. Null for other kinds.                                       |
-| `stop_reason`                                                                 | Null, or the job failure that stopped the batch.                                                                |
-| `verify_attempt`, `verify_lease_expires_at`                                   | The read-back lease of a reconcile (section 10.4).                                                              |
-| `settled_at`, `changed_at`                                                    | The settlement time and the time of the last publish.                                                           |
+| Column                                                                        | Rule                                                                                                                 |
+| ----------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------- |
+| `batch`                                                                       | `integer`, from 0. Item `n` of the job belongs to batch `(n - 1) / batch_size`.                                      |
+| `first_item`, `item_count`                                                    | The operation number of the first item, and the item count.                                                          |
+| `input_artifact_id`                                                           | The batch input file. Not null. It never changes.                                                                    |
+| `status`                                                                      | `pending`, `starting`, `running`, `awaiting-devices`, `settled`, `cancelled`, or `skipped`. Section 4.3.             |
+| `attempt_id`, `attempt_count`, `execution_id`                                 | The current attempt, the number of attempts started, and its Kestra execution.                                       |
+| `start_deadline_at`, `lease_expires_at`, `claimed_at`, `heartbeat_at`         | The start deadline and the lease of section 6.2. `claimed_at` resets with each new attempt.                          |
+| `result_artifact_id`, `result_version`                                        | The current result version. Null and 0 before the first publish.                                                     |
+| `succeeded`, `failed`, `unknown`, `skipped`, `cancelled`, `expired`, `issued` | `integer` counts from the current result version. Pending is `item_count` minus their sum.                           |
+| `close_reason`                                                                | Null, `cancelled`, `interrupted`, or the job failure. Set when a batch ends without a runner (sections 4.3 and 6.5). |
+| `next_poll_at`, `poll_attempt`, `poll_lease_expires_at`                       | The command poll schedule and lease of section 6.6. Null for other kinds.                                            |
+| `stop_reason`                                                                 | Null, or the job failure that stopped the batch.                                                                     |
+| `verify_attempt`, `verify_lease_expires_at`                                   | The read-back lease of a reconcile (section 10.4).                                                                   |
+| `settled_at`, `changed_at`                                                    | The settlement time and the time of the last publish.                                                                |
 
 A partial index on `(status) WHERE status IN ('pending','starting','running')` serves the dispatcher.
 A partial index on `(next_poll_at) WHERE status = 'awaiting-devices'` serves the poll start.
@@ -249,6 +250,8 @@ A stop is a failed revalidation (wj §5.6). The close outcome is `cancelled` for
 | `running`          | `settled`          | Final publish with no `issued` item (section 6.3)                                                             | Direction         |
 | `running`          | `awaiting-devices` | Final publish with an `issued` item (section 6.6)                                                             | Command design §4 |
 | `running`          | `pending`          | Lease plus 30 seconds of grace passed, fewer than 3 attempts, no cancel request, no stop. Or a graceful stop. | wj §5.3, §5.4     |
+| `running`          | `cancelled`        | Lease plus grace passed, without a version, cancel request. The attempt is fenced.                            | cancel D2         |
+| `running`          | `skipped`          | Lease plus grace passed, without a version, at 3 attempts or with a stop. The attempt is fenced.              | wj §5.3, §5.6     |
 | `pending`          | `cancelled`        | Cancel request, without a version                                                                             | cancel D2         |
 | `pending`          | `skipped`          | Stop, without a version                                                                                       | wj §5.6           |
 | `awaiting-devices` | `settled`          | A poll publish that leaves no `issued` item (section 6.6)                                                     | Command design §4 |
@@ -257,11 +260,15 @@ A stop is a failed revalidation (wj §5.6). The close outcome is `cancelled` for
 A closing write ends a batch that holds a version and has no runner (section 6.5). It runs in these cases:
 
 - A `pending` or `starting` batch with a version receives a cancel request or a stop. The transaction sets `close_reason`.
-- A `running` batch loses its lease at 3 attempts, or loses its lease while the job holds a cancel request or a stop.
+- A `running` batch with a version loses its lease at 3 attempts.
+- A `running` batch with a version loses its lease while the job holds a cancel request or a stop.
 - A `starting` batch with a version passes its start deadline at 3 attempts.
 
 A claim that answers `stopped` (section 6.1) applies the same rows: no version gives `cancelled` or `skipped`, and a version gives a closing write.
 A `pending` batch that returns from `running` keeps its result version. The next attempt resumes from it.
+
+A batch without a version sent nothing, because the `onSend` publish precedes each round (section 6.3). Its direct end therefore needs no file.
+Each direct end clears `attempt_id`, so a late claim or publish of the old attempt answers `superseded`. It sets `close_reason` and runs the fan-in of section 8.
 
 ## 5. The Kestra flow
 
@@ -313,9 +320,10 @@ A renewal also returns the cancel request. A running batch therefore stops withi
 
 The runner reads the input file and the current result version. Then it builds the item states.
 
-- An item with a terminal outcome in the version stays as it is.
+- An item with a terminal outcome or an `issued` outcome in the version stays as it is. The runner never sends an `issued` command again.
 - An item in the `sending` list of the version was in flight when an earlier attempt ended. It is `unknown` with reason `interrupted`.
-  The runner reads it back first, with the read-back of wj §5.7.
+  The runner reads back an update or status item first, with the read-back of wj §5.7.
+  A command item stays `unknown` and is never sent again (`2026-10-21-device-command-jobs-design.md:205-206`).
 - Every other item goes to GoogleBatchRequest.
 
 The runner calls GoogleBatchRequest with `batchSize` set to `googleBatchLimit`. The call keeps one request in flight (B5).
@@ -328,7 +336,8 @@ The `onSend` hook receives the request IDs before each multipart request (`batch
 3. A rejected publish aborts the call through its signal. The round then sends nothing (`docs/portfolio/03-architecture.md:225-226`).
 4. A publish that finds a cancel request also aborts the call. The unsent items become `cancelled`.
 
-At the end, the runner reads back the new `unknown` items (wj §5.7).
+At the end, the runner reads back the new `unknown` update and status items (wj §5.7). Command items get no read-back.
+The `issued` items wait for their polls, which start after the final publish (section 6.6).
 Then it publishes the final version with an empty `sending` list.
 That publish sets the batch to `settled`, or to `awaiting-devices` with an `issued` item (section 6.6). Then it runs the fan-in of section 8.
 
@@ -462,7 +471,7 @@ Every job detail read runs the loader first: the detail, the operations page, an
    It deletes the rows of that batch and inserts the new rows. It updates the load row.
 4. It sets `last_read_at` and commits.
 
-- An item without an outcome reads `pending`. In a `cancelled` or `skipped` batch without a version, every item reads that outcome.
+- An item without an outcome reads `pending`. In a `cancelled` or `skipped` batch without a version, every item reads that outcome, with `close_reason` as its reason.
   A batch with a version always ends with a final publish or a closing write. Its file then holds every outcome.
 - A running job reloads only the batches that published since the last read.
 - A reconcile publishes a new version. The next read reloads that batch.
@@ -499,7 +508,7 @@ The cancel request columns of `cc.jobs` and the route of cancel D2 stay. Only ne
 - It ends each `starting` batch without a version as `cancelled`, and clears its `attempt_id`. A later claim of that attempt answers `superseded`.
 - It sets `close_reason` on each `pending` or `starting` batch with a version. The job service then runs the closing write (section 6.5).
 - A `running` batch reads the request at its next publish or renewal (section 6.2). Its final version gives the unsent items `cancelled`.
-- A lost runner of a job with a cancel request gets the closing write, never a return to `pending` (section 4.3).
+- A lost runner of a job with a cancel request never returns to `pending`. With a version it gets the closing write. Without one it ends `cancelled` (section 4.3).
 - An `awaiting-devices` batch keeps its polls (cancel D5).
 - The dispatcher reserves no batch of a job with a cancel request.
 - A job that sent nothing ends in the cancel transaction, because every batch ends there and the fan-in runs (cancel D2).
@@ -587,23 +596,23 @@ Cards B1 to B8 add the pipeline beside the current write path. The current path 
 Card B9 switches every producer and consumer of device write jobs. Card B10 removes the old device write objects.
 This follows the add and switch rule for a shared mechanism that `main` still uses.
 
-| Card | Profile  | Content                                                                                                                                                                                                                                                 | After      |
-| ---- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------- |
-| P1   | platform | Kestra checks: one execution per batch, the worker thread use of `Request`, and 200 executions for one job. The batch runner measurement of 12.1.                                                                                                       | Docs merge |
-| B1   | backend  | Schema of sections 2.2 to 2.6 beside the old objects, with `awaiting-devices`, the poll columns, and `close_reason`. `cc.reserve_job_batches`, `cc.claim_job_batch`, `cc.publish_job_batch_version`, and the fan-in of section 8.                       | Docs merge |
-| B2   | backend  | GoogleBatchRequest: the additive option of section 7, with fake-clock tests of the stall clock and the jitter. Today's callers stay unchanged.                                                                                                          | Docs merge |
-| B3   | backend  | Planner and files: sections 2.5 and 3, as a service that tests call, with field collections and `cc.drop_confirmed_preview_targets`. The planning time of section 3.                                                                                    | B1         |
-| B4   | backend  | Dispatcher in the job service, the `job_batch` flow, the recovery of section 4.3, and the closing write of section 6.5. It reserves only jobs that the planner created.                                                                                 | B3         |
-| B5   | backend  | Batch runner for the update, command, and status kinds: sections 6.1 to 6.4. The command poll of section 6.6. The publish cost per round on the mock stack.                                                                                             | B2, B4     |
-| B6   | backend  | The job detail table, the loader, and the reads of section 10 as services. Reconcile and cancel of sections 10.4 and 11. No route switch. The first-load time of section 10.3.                                                                          | B5         |
-| B7   | platform | Installer value and Kestra threads: section 12.1.                                                                                                                                                                                                       | P1, B4     |
-| M1   | mockup   | Mockup of the "Job settings" page in the settings area (UI-11). The owner pre-approved the first version (direction record, batch decision 9).                                                                                                          | Docs merge |
-| B8   | backend  | The settings read and save routes of section 2.4, with their edge patterns. The field list follows the M1 mockup.                                                                                                                                       | M1, B1     |
-| B9   | backend  | The switch for device write jobs: the confirm routes and the import execution call the planner. The import link, the import report, and the job routes (detail, operations, activity, reconcile, cancel) read the new model. User kinds stay unchanged. | B6, B7     |
-| B10  | backend  | Removal of the section 2.1 objects, with the user-kind index and admission kept. Merge the four `cc.request_job_cancel` copies and split `017-jobs.sql` by job family (direction record, batch decision 7).                                             | B9         |
-| F1   | frontend | Client: the `quota-time-limit` reason, the Waiting rule, and no `queued` or `held` status for device write jobs.                                                                                                                                        | B9         |
-| F2   | frontend | The Job settings page from the M1 mockup.                                                                                                                                                                                                               | M1, B8     |
-| Q1   | qa       | Mock stack run: two overlapping 10,000-item jobs, x = 4, a cancel during the run, a worker kill, a refused Kestra start, a command job through its polls, a four-field update, and an import execution.                                                 | B10, F1    |
+| Card | Profile  | Content                                                                                                                                                                                                                                                                                               | After      |
+| ---- | -------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------- |
+| P1   | platform | Kestra checks: one execution per batch, the worker thread use of `Request`, and 200 executions for one job. The batch runner measurement of 12.1.                                                                                                                                                     | Docs merge |
+| B1   | backend  | Schema of sections 2.2 to 2.6 beside the old objects, with `awaiting-devices`, the poll columns, and `close_reason`. `cc.reserve_job_batches`, `cc.claim_job_batch`, `cc.publish_job_batch_version`, and the fan-in of section 8.                                                                     | Docs merge |
+| B2   | backend  | GoogleBatchRequest: the additive option of section 7, with fake-clock tests of the stall clock and the jitter. Today's callers stay unchanged.                                                                                                                                                        | Docs merge |
+| B3   | backend  | Planner and files: sections 2.5 and 3, as a service that tests call, with field collections and `cc.drop_confirmed_preview_targets`. The planning time of section 3.                                                                                                                                  | B1         |
+| B4   | backend  | Dispatcher in the job service, the `job_batch` flow, the recovery of section 4.3, and the closing write of section 6.5. It reserves only jobs that the planner created.                                                                                                                               | B3         |
+| B5   | backend  | Batch runner for the update, command, and status kinds: sections 6.1 to 6.4. The command poll of section 6.6. The publish cost per round on the mock stack.                                                                                                                                           | B2, B4     |
+| B6   | backend  | The job detail table, the loader, and the reads of section 10 as services. Reconcile and cancel of sections 10.4 and 11. No route switch. The first-load time of section 10.3.                                                                                                                        | B5         |
+| B7   | platform | Installer value and Kestra threads: section 12.1.                                                                                                                                                                                                                                                     | P1, B4     |
+| M1   | mockup   | Mockup of the "Job settings" page in the settings area (UI-11). The owner pre-approved the first version (direction record, batch decision 9).                                                                                                                                                        | Docs merge |
+| B8   | backend  | The settings read and save routes of section 2.4, with their edge patterns. The field list follows the M1 mockup.                                                                                                                                                                                     | M1, B1     |
+| B9   | backend  | The switch for device write jobs: the first two rows of section 2.1, then the confirm routes and the import execution call the planner. The import link, the import report, and the job routes (detail, operations, activity, reconcile, cancel) read the new model. User kinds keep their scheduler. | B6, B7     |
+| B10  | backend  | Removal of the other section 2.1 objects, with the user-kind index and admission kept. Merge the four `cc.request_job_cancel` copies and split `017-jobs.sql` by job family (direction record, batch decision 7).                                                                                     | B9         |
+| F1   | frontend | Client: the `quota-time-limit` reason, the Waiting rule, and no `queued` or `held` status for device write jobs.                                                                                                                                                                                      | B9         |
+| F2   | frontend | The Job settings page from the M1 mockup.                                                                                                                                                                                                                                                             | M1, B8     |
+| Q1   | qa       | Mock stack run: two overlapping 10,000-item jobs, x = 4, a cancel during the run, a worker kill, a refused Kestra start, a command job through its polls, a four-field update, and an import execution.                                                                                               | B10, F1    |
 
 ## 17. Risks
 

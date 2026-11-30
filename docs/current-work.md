@@ -467,6 +467,18 @@ The School column, Bulk Actions, and every device change are excluded.
 Inspect the [linked Figma frames](workflows/device-browsing.md#design) before implementing each screen.
 Use focused `codex/` branches. Do not merge without owner authorization.
 
+## Authorized build: job fan-out and fan-in
+
+On 2026-11-29 the owner directed parallel fan-out and fan-in for every job. Owner:
+
+<!-- prettier-ignore -->
+> NO job should be blocking. All jobs can run side by side.
+
+The [fan-out direction record](research/job-fan-out-fan-in-direction.md) quotes him in full and holds the gap analysis.
+
+It replaces the single write slot. The owner answered its decisions O1 to O5 the same day. He answered the seven questions of the [design addendum](superpowers/specs/2026-11-29-job-fan-out-fan-in-design.md).
+He then authorized the build. The direction record quotes his words. The addendum card plan (section 16) carries the build.
+
 ## Recorded, not active
 
 [Add a platform user and assign access](workflows/platform-access.md) holds the owner's access decisions through 2026-10-05.
@@ -482,16 +494,6 @@ The documentation reset was committed and pushed as `a19acd0`. Do not repeat the
 Do not require resolution of all 27 gaps before progress.
 Exclude feature removal, broad qualification suites, branch merges, Jira synchronization, and deferred infrastructure work.
 Existing code remains available for inspection. Its existence does not settle product choices.
-
-On 2026-11-29 the owner directed parallel fan-out and fan-in for every job. Owner:
-
-<!-- prettier-ignore -->
-> NO job should be blocking. All jobs can run side by side.
-
-The [fan-out direction record](research/job-fan-out-fan-in-direction.md) quotes him in full and holds the gap analysis.
-
-It replaces the single write slot. The owner answered its decisions O1 to O5 the same day. He answered the seven questions of the [design addendum](superpowers/specs/2026-11-29-job-fan-out-fan-in-design.md).
-He then authorized the build. The direction record quotes his words. The addendum card plan (section 16) carries the build.
 
 ## Standing constraints
 
