@@ -3,6 +3,7 @@ import type {
   DeviceOrgUnit,
   DevicePredicate,
 } from '@campus/application-contracts';
+import { dateInputToIso } from './device-fields';
 import { DeviceFilter } from './device-filter';
 
 function setup(orgUnits: DeviceOrgUnit[] = []) {
@@ -39,6 +40,19 @@ function setup(orgUnits: DeviceOrgUnit[] = []) {
     click(element.querySelector('.add-filter'));
     type('[role="combobox"]', text);
   };
+  const select = (value: string) => {
+    const control = element.querySelector<HTMLSelectElement>('select')!;
+    control.value = value;
+    control.dispatchEvent(new Event('change'));
+    render();
+  };
+  const setDate = (index: number, value: string) => {
+    const input =
+      element.querySelectorAll<HTMLInputElement>('input[type="date"]')[index];
+    input.value = value;
+    input.dispatchEvent(new Event('input'));
+    render();
+  };
   return {
     fixture,
     element,
@@ -49,6 +63,8 @@ function setup(orgUnits: DeviceOrgUnit[] = []) {
     button,
     options,
     start,
+    select,
+    setDate,
     render,
   };
 }
@@ -220,4 +236,129 @@ it('moves focus into the editor after choosing a field', async () => {
   click(element.querySelectorAll('[role="option"]')[0]);
   await fixture.whenStable();
   expect(document.activeElement).toBe(element.querySelector('.editor select'));
+});
+
+it('offers five contact date operators', () => {
+  const { element, click, start } = setup();
+  start('contact');
+  click(element.querySelectorAll('[role="option"]')[0]);
+  expect(element.querySelector('h2')?.textContent?.trim()).toBe(
+    'Device contact',
+  );
+  expect(
+    [...element.querySelectorAll('select option')].map((option) =>
+      option.textContent?.trim(),
+    ),
+  ).toEqual([
+    'Before',
+    'On or after',
+    'Between',
+    'Is empty',
+    'Before or empty',
+  ]);
+});
+
+it('applies a Between contact range from two labelled dates', () => {
+  const { element, applied, click, button, start, select, setDate } = setup();
+  start('contact');
+  click(element.querySelectorAll('[role="option"]')[0]);
+  select('between');
+  const dates = [
+    ...element.querySelectorAll<HTMLInputElement>('input[type="date"]'),
+  ];
+  expect(
+    dates.map((input) => input.closest('label')?.textContent?.trim()),
+  ).toEqual(['On or after', 'Before']);
+  expect(button('Apply').disabled).toBe(true);
+  setDate(0, '2026-11-02');
+  setDate(1, '2026-11-09');
+  click(button('Apply'));
+  expect(applied).toEqual([
+    {
+      field: 'lastContact',
+      operator: 'between',
+      after: dateInputToIso('2026-11-02'),
+      before: dateInputToIso('2026-11-09'),
+    },
+  ]);
+});
+
+it('applies an empty contact filter without a date', () => {
+  const { element, applied, click, button, start, select } = setup();
+  start('contact');
+  click(element.querySelectorAll('[role="option"]')[0]);
+  select('isEmpty');
+  expect(element.querySelectorAll('input[type="date"]')).toHaveLength(0);
+  expect(button('Apply').disabled).toBe(false);
+  click(button('Apply'));
+  expect(applied).toEqual([{ field: 'lastContact', operator: 'isEmpty' }]);
+});
+
+it('applies a before-or-empty contact filter with its date', () => {
+  const { element, applied, click, button, start, select, setDate } = setup();
+  start('contact');
+  click(element.querySelectorAll('[role="option"]')[0]);
+  select('beforeOrEmpty');
+  expect(
+    [...element.querySelectorAll<HTMLInputElement>('input[type="date"]')].map(
+      (input) => input.closest('label')?.textContent?.trim(),
+    ),
+  ).toEqual(['Date']);
+  setDate(0, '2026-11-02');
+  click(button('Apply'));
+  expect(applied).toEqual([
+    {
+      field: 'lastContact',
+      operator: 'beforeOrEmpty',
+      value: dateInputToIso('2026-11-02'),
+    },
+  ]);
+});
+
+it('reopens each new contact chip with its operator and dates', () => {
+  const cases: DevicePredicate[] = [
+    {
+      field: 'lastContact',
+      operator: 'between',
+      after: dateInputToIso('2026-11-02')!,
+      before: dateInputToIso('2026-11-09')!,
+    },
+    { field: 'lastContact', operator: 'isEmpty' },
+    {
+      field: 'lastContact',
+      operator: 'beforeOrEmpty',
+      value: dateInputToIso('2026-11-02')!,
+    },
+  ];
+  for (const predicate of cases) {
+    const fixture = TestBed.createComponent(DeviceFilter);
+    fixture.componentRef.setInput('editing', predicate);
+    fixture.detectChanges();
+    // The editing input opens the editor in an effect, so the bound controls settle one pass later.
+    fixture.detectChanges();
+    const element: HTMLElement = fixture.nativeElement;
+    const applied: DevicePredicate[] = [];
+    fixture.componentInstance.applied.subscribe((value) => applied.push(value));
+    expect(element.querySelector<HTMLSelectElement>('select')?.value).toBe(
+      predicate.operator,
+    );
+    const dates = [
+      ...element.querySelectorAll<HTMLInputElement>('input[type="date"]'),
+    ];
+    if (predicate.operator === 'between')
+      expect(dates.map((input) => input.value)).toEqual([
+        '2026-11-02',
+        '2026-11-09',
+      ]);
+    else if (predicate.operator === 'isEmpty') expect(dates).toHaveLength(0);
+    else expect(dates.map((input) => input.value)).toEqual(['2026-11-02']);
+    const apply = [...element.querySelectorAll('button')].find(
+      (candidate) => candidate.textContent?.trim() === 'Apply',
+    )!;
+    expect(apply.disabled).toBe(false);
+    apply.click();
+    fixture.detectChanges();
+    expect(applied).toEqual([predicate]);
+    fixture.destroy();
+  }
 });

@@ -187,6 +187,31 @@ export const devicePredicateSchema = z.union([
     operator: z.literal('is'),
     values: z.array(deviceStatusFilterValueSchema).max(3),
   }),
+  z
+    .strictObject({
+      field: z.literal('lastContact'),
+      operator: z.literal('between'),
+      /** The start of the range. It includes devices at this instant. */
+      after: timestamp,
+      /** The end of the range. It excludes devices at this instant. */
+      before: timestamp,
+    })
+    .refine(
+      (predicate) => Date.parse(predicate.after) < Date.parse(predicate.before),
+      {
+        message: 'The after time must be earlier than the before time.',
+        path: ['after'],
+      },
+    ),
+  z.strictObject({
+    field: z.literal('lastContact'),
+    operator: z.literal('isEmpty'),
+  }),
+  z.strictObject({
+    field: z.literal('lastContact'),
+    operator: z.literal('beforeOrEmpty'),
+    value: timestamp,
+  }),
   z.strictObject({
     field: z.literal('lastContact'),
     operator: z.enum(['before', 'after']),

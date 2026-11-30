@@ -124,6 +124,24 @@ const dateOptions: IFilterOptionDef[] = [
     predicate: serverSide,
     numberOfInputs: 1,
   },
+  {
+    displayKey: 'inRange',
+    displayName: 'Between',
+    predicate: serverSide,
+    numberOfInputs: 2,
+  },
+  {
+    displayKey: 'blank',
+    displayName: 'Is empty',
+    predicate: serverSide,
+    numberOfInputs: 0,
+  },
+  {
+    displayKey: 'beforeOrEmpty',
+    displayName: 'Before or empty',
+    predicate: serverSide,
+    numberOfInputs: 1,
+  },
 ];
 
 function columnFilter(

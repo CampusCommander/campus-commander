@@ -175,7 +175,7 @@
         type="button"
         [matMenuTriggerFor]="bulkMenu"
         [disabled]="!canBulk()"
-        [attr.aria-describedby]="note() ? 'bulk-note' : null"
+        [attr.aria-describedby]="note()?.text ? 'bulk-note' : null"
         (menuOpened)="bulkMenuOpen.set(true)"
         (menuClosed)="bulkMenuOpen.set(false)"
       >
@@ -196,7 +196,7 @@
         <button
           mat-menu-item
           type="button"
-          [disabled]="!!describedBy()['update']"
+          [disabled]="disabled()['update']"
           [attr.aria-describedby]="describedBy()['update'] ?? null"
           (click)="startUpdate()"
         >
@@ -205,7 +205,7 @@
         <button
           mat-menu-item
           type="button"
-          [disabled]="!!describedBy()['command']"
+          [disabled]="disabled()['command']"
           [attr.aria-describedby]="describedBy()['command'] ?? null"
           (click)="startCommand()"
         >
@@ -214,7 +214,7 @@
         <button
           mat-menu-item
           type="button"
-          [disabled]="!!describedBy()['status']"
+          [disabled]="disabled()['status']"
           [attr.aria-describedby]="describedBy()['status'] ?? null"
           (click)="startStatus()"
         >
@@ -224,7 +224,7 @@
         <button
           mat-menu-item
           type="button"
-          [disabled]="!!describedBy()['export']"
+          [disabled]="disabled()['export']"
           [attr.aria-describedby]="describedBy()['export'] ?? null"
           (click)="startExport()"
         >
@@ -233,7 +233,7 @@
         <button
           mat-menu-item
           type="button"
-          [disabled]="!!describedBy()['report']"
+          [disabled]="disabled()['report']"
           [attr.aria-describedby]="describedBy()['report'] ?? null"
           (click)="startReport()"
         >
@@ -242,7 +242,7 @@
         <button
           mat-menu-item
           type="button"
-          [disabled]="!!describedBy()['import']"
+          [disabled]="disabled()['import']"
           [attr.aria-describedby]="describedBy()['import'] ?? null"
           (click)="startImport()"
         >

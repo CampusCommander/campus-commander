@@ -223,7 +223,6 @@
           #bulkButton
           [matMenuTriggerFor]="bulkMenu"
           [disabled]="selectedCount() === 0"
-          [attr.aria-describedby]="selectedCount() === 0 ? 'bulk-note' : null"
           (menuOpened)="bulkMenuOpen.set(true)"
           (menuClosed)="bulkMenuOpen.set(false)"
         >
@@ -249,11 +248,7 @@
         }
       </div>
     </div>
-    @if (canSetAttributes() && selectedCount() === 0) {
-    <div class="action-note">
-      <p id="bulk-note">{{ BULK_SELECT_NOTE }}</p>
-    </div>
-    } @if (store.refreshing()) {
+    @if (store.refreshing()) {
     <p class="visually-hidden" role="status">Refreshing user directory.</p>
     } @if (draft.panelVisible()) {
     <section class="draft-bar" aria-labelledby="draft-count">

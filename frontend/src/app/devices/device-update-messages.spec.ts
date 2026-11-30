@@ -73,11 +73,22 @@ describe('updateDeviceNote', () => {
     }
   });
 
-  it('asks for a selection before anything else', () => {
+  it('disables the entry without a note at an empty selection', () => {
     expect(updateDeviceNote({ ...allowed, selectionCount: 0 })).toMatchObject({
-      text: 'Select one or more devices to update.',
+      text: '',
       actions: [],
+      error: false,
     });
+  });
+
+  it('hides the access note until a selection exists', () => {
+    const denied = { ...allowed, access: access('denied') };
+    expect(updateDeviceNote({ ...denied, selectionCount: 0 })).toMatchObject({
+      text: '',
+    });
+    expect(updateDeviceNote(denied)?.text).toBe(
+      DEVICE_WRITE_ACCESS_DENIED_MESSAGE,
+    );
   });
 
   it('reports a pending first check', () => {

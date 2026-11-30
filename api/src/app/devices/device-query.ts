@@ -90,9 +90,20 @@ function predicateClauses(
     } else if (predicate.field === 'status') {
       clauses.push(`d.status=ANY(${add(predicate.values)}::text[])`);
     } else if (predicate.field === 'lastContact') {
-      clauses.push(
-        `d.last_contact ${predicate.operator === 'before' ? '<' : '>='} ${add(predicate.value)}::timestamptz`,
-      );
+      if (predicate.operator === 'between')
+        clauses.push(
+          `(d.last_contact >= ${add(predicate.after)}::timestamptz AND d.last_contact < ${add(predicate.before)}::timestamptz)`,
+        );
+      else if (predicate.operator === 'isEmpty')
+        clauses.push('d.last_contact IS NULL');
+      else if (predicate.operator === 'beforeOrEmpty')
+        clauses.push(
+          `(d.last_contact < ${add(predicate.value)}::timestamptz OR d.last_contact IS NULL)`,
+        );
+      else
+        clauses.push(
+          `d.last_contact ${predicate.operator === 'before' ? '<' : '>='} ${add(predicate.value)}::timestamptz`,
+        );
     } else {
       const column = columns[predicate.field];
       if (predicate.operator === 'isEmpty')
