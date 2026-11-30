@@ -22,6 +22,7 @@ import { qualifyWorkerWrites } from './worker-write.integration.mjs';
 import { qualifyJobsApi } from './jobs-api.integration.mjs';
 import { qualifyJobService } from './job-service.integration.mjs';
 import { qualifyDeviceExportImport } from './device-export-import.integration.mjs';
+import { qualifyJobBatches } from './job-batches.integration.mjs';
 import { qualifyRestoredAccess } from './restore-access.integration.mjs';
 import { qualifyGoogleLifecycle } from './google-lifecycle.integration.mjs';
 import { qualifyGoogleHealth } from './google-health.integration.mjs';
@@ -769,6 +770,15 @@ try {
       connect,
       close,
       issuer,
+      password,
+    })),
+  );
+  results.push(
+    ...(await qualifyJobBatches({
+      runtime,
+      migrator: migrators[0],
+      connect,
+      close,
       password,
     })),
   );

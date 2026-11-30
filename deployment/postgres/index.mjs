@@ -127,6 +127,7 @@ export async function loadMigrations() {
       '028-user-attribute-preview-routes',
       '029-user-attribute-jobs',
       '030-user-category-job-rows',
+      '031-job-batches',
     ].map(async (id) => {
       const sql = await readFile(
         new URL(`./migrations/${id}.sql`, import.meta.url),
@@ -453,6 +454,14 @@ export async function migrate(client, { runtimeRole, migrations } = {}) {
         cc.read_user_attribute_verification(text,uuid,uuid,integer),
         cc.record_user_attribute_start(text,uuid,uuid,text),
         cc.abandon_user_attribute_start(text,uuid,uuid) TO ${role}`);
+    }
+    if (migrations.some(({ id }) => id === '031-job-batches')) {
+      await client.query(`GRANT INSERT, SELECT ON cc.job_audit_files TO ${role};
+        GRANT EXECUTE ON FUNCTION cc.job_settings(text,integer),
+        cc.reserve_job_batches(text,integer),
+        cc.claim_job_batch(text,uuid,integer,uuid,text),
+        cc.renew_job_batch_lease(text,uuid,integer,uuid),
+        cc.publish_job_batch_version(text,uuid,integer,uuid,integer,text,jsonb,boolean,timestamptz) TO ${role}`);
     }
   } finally {
     await client.query('SELECT pg_advisory_unlock($1::bigint)', [LOCK]);
