@@ -232,3 +232,207 @@ test('the package entry exports the quota time limit reason', async () => {
   const entry = await import('@campus/google-connection');
   assert.equal(entry.QUOTA_TIME_LIMIT_REASON, 'quota-time-limit');
 });
+
+/**
+ * One late answer to the request `s`, which the limit sweep must fail first.
+ * Each case exercises a different path of an answer that arrives during a hook.
+ */
+const lateAnswers = [
+  ['success', perKey({ q: [quota(1)], s: [ok('s')] }), undefined],
+  ['not-found', perKey({ q: [quota(1)], s: [notFound] }), undefined],
+  ['transient', perKey({ q: [quota(1)], s: [serverError] }), undefined],
+  ['quota', perKey({ q: [quota(1)], s: [quota(1)] }), undefined],
+  [
+    'outer auth',
+    perKey({ q: [quota(1)], s: [ok('s')] }),
+    (_round, options) =>
+      parseBatchRequest(options).some((part) => part.key === 's')
+        ? {
+            status: 401,
+            data: { error: { errors: [{ reason: 'unauthorized' }] } },
+          }
+        : undefined,
+  ],
+];
+
+for (const [name, answer, outer] of lateAnswers) {
+  test(`an unresolved request keeps the limit failure through a late ${name} answer`, async () => {
+    const google = fakeGoogle(answer, outer === undefined ? {} : { outer });
+    const inner = google.client;
+    let release;
+    const held = new Promise((resolve) => {
+      release = resolve;
+    });
+    let hold = true;
+    const client = {
+      async request(options) {
+        if (
+          hold &&
+          parseBatchRequest(options).some((part) => part.key === 's')
+        ) {
+          hold = false;
+          await held;
+        }
+        return inner.request(options);
+      },
+    };
+    const { batch, clock } = setup(() => 0);
+    const result = await batch.execute({
+      ...call({ getClient: async () => client }, things('q', 's'), {
+        batchSize: 1,
+        maxInFlight: 2,
+        quotaTimeLimitMs: 1_000,
+      }),
+      // The sweep notifies before this hook resumes, so the held answer lands mid-sweep.
+      onResponse: async (event) => {
+        if (
+          event.outcome.kind === 'failed' &&
+          event.outcome.failure.reason === QUOTA_TIME_LIMIT_REASON
+        ) {
+          release();
+          await new Promise((resolve) => setImmediate(resolve));
+        }
+      },
+    });
+    assert.equal(clock.time, 1_000);
+    assert.equal(sends(google, 's'), 1, 'The held request is sent once.');
+    assert.equal(result.succeeded.size, 0, 'No late answer lands.');
+    assert.deepEqual([...result.failed.keys()].sort(), ['q', 's']);
+    const q = result.failed.get('q');
+    assert.equal(q.kind, 'quota');
+    assert.equal(q.reason, QUOTA_TIME_LIMIT_REASON);
+    assert.deepEqual(q.attempts, { quota: 1, transient: 0 });
+    const s = result.failed.get('s');
+    assert.equal(
+      s.kind,
+      'quota',
+      'The sweep owns the request before its answer.',
+    );
+    assert.equal(s.reason, QUOTA_TIME_LIMIT_REASON);
+    assert.deepEqual(
+      s.attempts,
+      { quota: 0, transient: 0 },
+      'A late answer schedules no retry.',
+    );
+  });
+}
+
+test('the limit stops a retry that an awaited send hook still holds', async () => {
+  const google = fakeGoogle(perKey({ q: [quota(1)], p: [quota(1)] }));
+  const inner = google.client;
+  let qRequests = 0;
+  let releaseQ;
+  const qGate = new Promise((resolve) => {
+    releaseQ = resolve;
+  });
+  let releaseP;
+  const pGate = new Promise((resolve) => {
+    releaseP = resolve;
+  });
+  const client = {
+    async request(options) {
+      if (parseBatchRequest(options).some((part) => part.key === 'q')) {
+        qRequests += 1;
+        if (qRequests === 2) await qGate;
+      }
+      return inner.request(options);
+    },
+  };
+  let pSends = 0;
+  const { batch, clock } = setup(() => 0);
+  const result = await batch.execute({
+    ...call({ getClient: async () => client }, [thing('q'), command('p')], {
+      batchSize: 1,
+      maxInFlight: 2,
+      quotaTimeLimitMs: 1_000,
+    }),
+    // The second POST send waits here while the limit sweep fails its request.
+    onSend: async (ids) => {
+      if (ids.includes('p') && (pSends += 1) === 2) {
+        releaseQ();
+        await pGate;
+      }
+    },
+    onResponse: (event) => {
+      if (event.id === 'p' && event.outcome.kind === 'failed') releaseP();
+    },
+  });
+  const posts = google.sent
+    .flat()
+    .filter((part) => part.method === 'POST' && part.key === 'p');
+  assert.equal(
+    posts.length,
+    1,
+    'The failed POST retry never reaches the transport.',
+  );
+  assert.equal(clock.time, 1_000);
+  assert.deepEqual([...result.failed.keys()].sort(), ['p', 'q']);
+  for (const id of ['p', 'q']) {
+    const failure = result.failed.get(id);
+    assert.equal(failure.kind, 'quota', id);
+    assert.equal(failure.reason, QUOTA_TIME_LIMIT_REASON, id);
+    assert.deepEqual(failure.attempts, { quota: 1, transient: 0 }, id);
+  }
+});
+
+test('the limit stops a due request while the token mint still waits', async () => {
+  const google = fakeGoogle(perKey({ q: [quota(1_800)], s: [quota(2_700)] }));
+  const inner = google.client;
+  let releaseQuota;
+  const quotaGate = new Promise((resolve) => {
+    releaseQuota = resolve;
+  });
+  const client = {
+    async request(options) {
+      if (parseBatchRequest(options).some((part) => part.key === 'q'))
+        await quotaGate;
+      return inner.request(options);
+    },
+  };
+  let mints = 0;
+  let releaseMint;
+  const mintGate = new Promise((resolve) => {
+    releaseMint = resolve;
+  });
+  const { batch, clock } = setup(() => 0);
+  const result = await batch.execute({
+    ...call(
+      {
+        // The second mint, 45 minutes in, waits while the limit sweep fails the due request.
+        getClient: async () => {
+          mints += 1;
+          if (mints === 2) {
+            releaseQuota();
+            await mintGate;
+          }
+          return client;
+        },
+      },
+      things('q', 's'),
+      {
+        batchSize: 1,
+        maxInFlight: 2,
+        quotaTimeLimitMs: 3_600_000,
+        maxDelayMs: 3_600_000,
+      },
+    ),
+    onResponse: (event) => {
+      if (event.outcome.kind === 'failed') releaseMint();
+    },
+  });
+  assert.equal(clock.time, 2_700_000);
+  assert.equal(
+    sends(google, 's'),
+    1,
+    'The due request never reaches the transport.',
+  );
+  assert.deepEqual([...result.failed.keys()].sort(), ['q', 's']);
+  const q = result.failed.get('q');
+  assert.equal(q.kind, 'quota');
+  assert.equal(q.reason, QUOTA_TIME_LIMIT_REASON);
+  assert.deepEqual(q.attempts, { quota: 0, transient: 0 });
+  const s = result.failed.get('s');
+  assert.equal(s.kind, 'quota');
+  assert.equal(s.reason, QUOTA_TIME_LIMIT_REASON);
+  assert.deepEqual(s.attempts, { quota: 1, transient: 0 });
+});
