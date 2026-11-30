@@ -463,6 +463,21 @@ export async function qualifyJobBatches({
             quotaTimeLimitSeconds: 900,
             quotaMaxWaitSeconds: 301,
           },
+          {
+            batchConcurrency: 4,
+            jobBatchSize: 500,
+            googleBatchLimit: 250,
+            quotaTimeLimitSeconds: 900,
+            quotaMaxWaitSeconds: 60,
+            extra: 1,
+          },
+          {
+            batchConcurrency: 'abc',
+            jobBatchSize: 500,
+            googleBatchLimit: 250,
+            quotaTimeLimitSeconds: 900,
+            quotaMaxWaitSeconds: 60,
+          },
           { batchConcurrency: 4, jobBatchSize: 500 },
         ])
           await assert.rejects(

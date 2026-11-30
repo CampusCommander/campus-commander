@@ -68,11 +68,16 @@ LANGUAGE sql IMMUTABLE SET search_path=pg_catalog,cc AS $$
         (p_value->>k) ~ '^[0-9]{1,5}$',false)),false)
       FROM unnest(ARRAY['batchConcurrency','jobBatchSize','googleBatchLimit','quotaTimeLimitSeconds',
         'quotaMaxWaitSeconds']) k) AND
-    (p_value->>'batchConcurrency')::integer BETWEEN 1 AND 64 AND
-    (p_value->>'jobBatchSize')::integer BETWEEN 1 AND 1000 AND
-    (p_value->>'googleBatchLimit')::integer BETWEEN 1 AND 250 AND
-    (p_value->>'quotaTimeLimitSeconds')::integer BETWEEN 60 AND 3600 AND
-    (p_value->>'quotaMaxWaitSeconds')::integer BETWEEN 1 AND 300,false);
+    (CASE WHEN (p_value->>'batchConcurrency') ~ '^[0-9]{1,5}$'
+      THEN (p_value->>'batchConcurrency')::integer BETWEEN 1 AND 64 ELSE false END) AND
+    (CASE WHEN (p_value->>'jobBatchSize') ~ '^[0-9]{1,5}$'
+      THEN (p_value->>'jobBatchSize')::integer BETWEEN 1 AND 1000 ELSE false END) AND
+    (CASE WHEN (p_value->>'googleBatchLimit') ~ '^[0-9]{1,5}$'
+      THEN (p_value->>'googleBatchLimit')::integer BETWEEN 1 AND 250 ELSE false END) AND
+    (CASE WHEN (p_value->>'quotaTimeLimitSeconds') ~ '^[0-9]{1,5}$'
+      THEN (p_value->>'quotaTimeLimitSeconds')::integer BETWEEN 60 AND 3600 ELSE false END) AND
+    (CASE WHEN (p_value->>'quotaMaxWaitSeconds') ~ '^[0-9]{1,5}$'
+      THEN (p_value->>'quotaMaxWaitSeconds')::integer BETWEEN 1 AND 300 ELSE false END),false);
 $$;
 
 -- Each save adds one revision with its actor and time, as cc.customer_settings_revisions does.
