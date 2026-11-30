@@ -511,7 +511,8 @@ The cancel request columns of `cc.jobs` and the route of cancel D2 stay. Only ne
 - A lost runner of a job with a cancel request never returns to `pending`. With a version it gets the closing write. Without one it ends `cancelled` (section 4.3).
 - An `awaiting-devices` batch keeps its polls (cancel D5).
 - The dispatcher reserves no batch of a job with a cancel request.
-- A job that sent nothing ends in the cancel transaction, because every batch ends there and the fan-in runs (cancel D2).
+- A job whose batches are all `pending` or `starting` without a version sent nothing. It ends in the cancel transaction, because every batch ends there and the fan-in runs (cancel D2).
+- A claimed `running` batch can also have sent nothing. It ends at its next publish or renewal, or after the lease plus grace (section 4.3).
 
 A stop follows the same rules, with `skipped` and the job failure in place of `cancelled`.
 
@@ -536,6 +537,7 @@ UI-11 places platform settings in the settings area, with one page for each conc
 
 Owner decision 5: a "Job settings" page in the settings area. A mockup comes before the build (AGENTS.md).
 Card M1 designs the page with the settings of section 2.4. Until the page exists, the installer value applies.
+The [Job settings mockup](../../ui/designs/2026-11-30-job-settings.html) holds the five states of card M1. Its [notes](../../ui/designs/2026-11-30-job-settings-notes.md) record the pre-approval and three open questions.
 
 ## 13. Engineering choices
 
