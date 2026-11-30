@@ -807,7 +807,6 @@ try {
       runtime,
       migrator: migrators[0],
       connect,
-      close,
       password,
     })),
   );

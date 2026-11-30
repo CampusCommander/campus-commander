@@ -10,7 +10,6 @@ export async function qualifyJobBatchRunner({
   runtime,
   migrator,
   connect,
-  close,
   password,
 }) {
   const connection = (
@@ -396,14 +395,6 @@ export async function qualifyJobBatchRunner({
         ORDER BY o.field),'[]'::jsonb) AS rows
         FROM cc.device_write_overlays o WHERE o.customer_id=$1 AND o.device_id=$2`,
       [customer, deviceId],
-    ).then((row) => row.rows);
-  const publicationRows = (jobId) =>
-    adminRow(
-      `SELECT COALESCE(jsonb_agg(jsonb_build_object('deviceIds',p.device_ids,
-          'removedIds',p.removed_ids,'batch',p.batch,'statusChanged',p.status_changed)
-        ORDER BY p.publication_id),'[]'::jsonb) AS rows
-        FROM cc.job_publications p WHERE p.job_id=$1`,
-      [jobId],
     ).then((row) => row.rows);
   const publicationCount = async (jobId) =>
     (
@@ -1281,7 +1272,7 @@ export async function qualifyJobBatchRunner({
         );
         assert.equal(job.failure, 'api-not-enabled');
         assert.equal(job.status, 'running');
-        let detail = await adminRow(
+        const detail = await adminRow(
           'SELECT scope_observations,scope_failure,heartbeat_at FROM cc.device_update_jobs WHERE job_id=$1',
           [jobId],
         );
