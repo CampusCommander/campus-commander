@@ -632,7 +632,7 @@ test('a multiline body value leaves no line in the message or the stack', async 
 test('a PostgreSQL detail longer than the collection limit reaches no serializer', async () => {
   const { swallowedErrorLine, startupFailure } = await import('./error-log.ts');
   const longDetail =
-    'Key (tenant_id)=(example-tenant-value) already exists.'.repeat(12);
+    'The stored device record changed before the update completed. '.repeat(12);
   const where = 'SQL statement "UPDATE cc.devices SET ..."';
   const failure = Object.assign(new Error(`duplicate key ${longDetail}`), {
     code: '23505',
@@ -646,7 +646,7 @@ test('a PostgreSQL detail longer than the collection limit reaches no serializer
   const startupFields = JSON.parse(startup.slice('API startup failed '.length));
   for (const fields of [JSON.parse(warning), startupFields]) {
     assert.equal(fields.code, '23505');
-    for (const text of [longDetail, 'example-tenant-value', where])
+    for (const text of [longDetail, 'The stored device record', where])
       assert.ok(
         !JSON.stringify(fields).includes(text),
         `the log line holds a PostgreSQL value: ${text}`,

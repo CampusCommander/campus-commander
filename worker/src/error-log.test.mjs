@@ -100,7 +100,7 @@ test('warnSwallowedError writes the redacted line through console.warn', () => {
 
 test('a worker warning drops a PostgreSQL detail longer than the collection limit', () => {
   const detail =
-    'Key (tenant_id)=(example-tenant-value) already exists.'.repeat(12);
+    'The stored device record changed before the update completed. '.repeat(12);
   const where = 'SQL statement "UPDATE cc.devices SET ..."';
   const line = swallowedErrorLine(
     'EntitySync',
@@ -114,7 +114,7 @@ test('a worker warning drops a PostgreSQL detail longer than the collection limi
   const fields = JSON.parse(line);
 
   assert.equal(fields.code, '23505');
-  for (const text of [detail, 'example-tenant-value', where])
+  for (const text of [detail, 'The stored device record', where])
     assert.ok(!line.includes(text), `the warning holds a value: ${text}`);
 });
 
