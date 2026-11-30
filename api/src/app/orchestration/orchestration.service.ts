@@ -188,6 +188,43 @@ export class OrchestrationService {
   }
 
   /**
+   * Start one job batch. The flow carries identities and file references only (addendum section 5,
+   * rule J8). The dispatcher counts the batch slots, so the flow sets no concurrency limit.
+   */
+  async startJobBatch(input: {
+    customerId: string;
+    jobId: string;
+    kind: string;
+    batch: number;
+    attemptId: string;
+    inputArtifactId: string;
+    correlationId: string;
+  }): Promise<string> {
+    const values = z
+      .strictObject({
+        customerId: z.string().regex(/^[A-Za-z0-9_-]{1,128}$/),
+        jobId: z.uuid(),
+        kind: z.string().regex(/^[a-z][a-z-]{0,63}$/),
+        // The batch number runs from 0. The batch count is bounded by the planner.
+        batch: z.number().int().min(0).max(99_999),
+        attemptId: z.uuid(),
+        inputArtifactId: z.string().min(1).max(256),
+        correlationId: z.uuid(),
+      })
+      .parse(input);
+    await this.deployFlow('job-batch.yaml', 'job_batch');
+    return this.execute('job_batch', {
+      customerId: values.customerId,
+      jobId: values.jobId,
+      kind: values.kind,
+      batch: String(values.batch),
+      attemptId: values.attemptId,
+      inputArtifactId: values.inputArtifactId,
+      correlationId: values.correlationId,
+    });
+  }
+
+  /**
    * Start one export job. The flow claims the job with this lease and ends it with `interrupted`
    * from its `errors` block when the run is lost (design section 5).
    */
