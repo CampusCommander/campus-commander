@@ -81,15 +81,45 @@ function addText(state: Collector, value: string, numeric = false): void {
     }
 }
 
+/**
+ * Hold one text, and for a credential document each value that its bytes decode to. A parser
+ * error can quote a decoded value instead of the document, so the raw text alone is not
+ * complete protection. A document that looks structured and does not parse marks the walk
+ * incomplete.
+ */
+function collectText(
+  state: Collector,
+  text: string,
+  depth: number,
+  parseJson: boolean,
+): void {
+  addText(state, text);
+  if (!parseJson || !state.complete || text.length === 0) return;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    const first = text.trimStart().charAt(0);
+    if (first === '{' || first === '[') state.complete = false;
+    return;
+  }
+  collectValue(state, parsed, depth + 1, true);
+}
+
 /** Hold every leaf value of one credential. A limit marks the list incomplete. */
-function collectValue(state: Collector, value: unknown, depth: number): void {
+function collectValue(
+  state: Collector,
+  value: unknown,
+  depth: number,
+  parseJson = false,
+): void {
   if (!state.complete) return;
   if (depth > MAX_VALUE_DEPTH) {
     state.complete = false;
     return;
   }
   if (typeof value === 'string') {
-    addText(state, value);
+    collectText(state, value, depth, parseJson);
     return;
   }
   if (typeof value === 'number' || typeof value === 'bigint') {
@@ -109,7 +139,7 @@ function collectValue(state: Collector, value: unknown, depth: number): void {
   state.nodes -= 1;
   state.seen.add(value);
   if (Buffer.isBuffer(value)) {
-    addText(state, value.toString('utf8'));
+    collectText(state, value.toString('utf8'), depth, parseJson);
     return;
   }
   if (ArrayBuffer.isView(value)) {
@@ -154,7 +184,7 @@ function collectValue(state: Collector, value: unknown, depth: number): void {
     return;
   }
   if (Array.isArray(value)) {
-    for (const item of value) collectValue(state, item, depth + 1);
+    for (const item of value) collectValue(state, item, depth + 1, parseJson);
     return;
   }
   const record = value as Record<string, unknown>;
@@ -166,14 +196,18 @@ function collectValue(state: Collector, value: unknown, depth: number): void {
       state.complete = false;
       return;
     }
-    collectValue(state, leaf, depth + 1);
+    collectValue(state, leaf, depth + 1, parseJson);
   }
 }
 
+/**
+ * Hold one credential value. The raw bytes are held whole, and each value that a JSON document
+ * decodes to is held too, so an error that reflects a parsed leaf is redacted.
+ */
 export function protectSecretValue(value: unknown): void {
   if (!secretsComplete) return;
   const state = collector(MAX_SECRET_VALUES * 8);
-  collectValue(state, value, 0);
+  collectValue(state, value, 0, true);
   if (
     !state.complete ||
     secretValues.size + secretNumbers.size + state.values.size >

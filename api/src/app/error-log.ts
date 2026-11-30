@@ -121,19 +121,50 @@ function addText(state: Collector, value: string, numeric = false): void {
 }
 
 /**
+ * Hold one text, and for a credential document each value that its bytes decode to. A parser
+ * error can quote a decoded value instead of the document, so the raw text alone is not
+ * complete protection. A document that looks structured and does not parse marks the walk
+ * incomplete, so the registry never claims a leaf it did not collect.
+ */
+function collectText(
+  state: Collector,
+  text: string,
+  depth: number,
+  parseJson: boolean,
+): void {
+  addText(state, text);
+  if (!parseJson || !state.complete || text.length === 0) return;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    const first = text.trimStart().charAt(0);
+    if (first === '{' || first === '[') state.complete = false;
+    return;
+  }
+  collectValue(state, parsed, depth + 1, true);
+}
+
+/**
  * Hold every value of one request or error field. A string leaf enters whole, so a short value
  * and a value longer than a token both match. A number enters as a number, so it matches only a
  * whole number and never the digits inside another number. A limit that stops the walk marks
- * the list incomplete; it never drops a value silently.
+ * the list incomplete; it never drops a value silently. A credential value also holds each
+ * decoded leaf of its JSON text.
  */
-function collectValue(state: Collector, value: unknown, depth: number): void {
+function collectValue(
+  state: Collector,
+  value: unknown,
+  depth: number,
+  parseJson = false,
+): void {
   if (!state.complete) return;
   if (depth > MAX_VALUE_DEPTH) {
     state.complete = false;
     return;
   }
   if (typeof value === 'string') {
-    addText(state, value);
+    collectText(state, value, depth, parseJson);
     return;
   }
   if (typeof value === 'number' || typeof value === 'bigint') {
@@ -153,7 +184,7 @@ function collectValue(state: Collector, value: unknown, depth: number): void {
   state.nodes -= 1;
   state.seen.add(value);
   if (Buffer.isBuffer(value)) {
-    addText(state, value.toString('utf8'));
+    collectText(state, value.toString('utf8'), depth, parseJson);
     return;
   }
   if (ArrayBuffer.isView(value)) {
@@ -198,7 +229,7 @@ function collectValue(state: Collector, value: unknown, depth: number): void {
     return;
   }
   if (Array.isArray(value)) {
-    for (const item of value) collectValue(state, item, depth + 1);
+    for (const item of value) collectValue(state, item, depth + 1, parseJson);
     return;
   }
   const record = value as Record<string, unknown>;
@@ -210,7 +241,7 @@ function collectValue(state: Collector, value: unknown, depth: number): void {
       state.complete = false;
       return;
     }
-    collectValue(state, leaf, depth + 1);
+    collectValue(state, leaf, depth + 1, parseJson);
   }
 }
 
@@ -281,11 +312,14 @@ export function requestProtection(request: LogRequest | undefined): Protection {
   return protectionOf(state);
 }
 
-/** Hold one credential value. A credential value of any length is held whole. */
+/**
+ * Hold one credential value. A credential value of any length is held whole, and each value that
+ * its JSON bytes decode to is held too.
+ */
 export function protectSecretValue(value: unknown): void {
   if (!secretsComplete) return;
   const state = collector(MAX_SECRET_VALUES * 8);
-  collectValue(state, value, 0);
+  collectValue(state, value, 0, true);
   if (
     !state.complete ||
     secretValues.size + secretNumbers.size + state.values.size >
