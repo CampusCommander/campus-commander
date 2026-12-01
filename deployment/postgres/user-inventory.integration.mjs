@@ -1165,6 +1165,12 @@ export async function qualifyUserInventory({
         assert.equal(header.status, 'failed');
         assert.equal(header.failure, 'quota');
         assert.ok(header.finished_at instanceof Date);
+        // The module cleanup deletes its principals before the state row, so the state names nobody.
+        await migrator.query(
+          `UPDATE cc.user_sync_state SET sync_id=NULL,sync_actor=NULL,sync_generation=NULL,sync_attempt=NULL,
+             sync_expires_at=NULL,failure=NULL,failure_requested_by=NULL WHERE customer_id=$1`,
+          [customer],
+        );
       },
     );
 
