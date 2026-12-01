@@ -230,7 +230,6 @@ export async function qualifyFleetStatus({ runtime, migrator, issuer }) {
 
   const linkPredicates = [];
   let answerAtHand;
-  let orgUnitPaths = [];
   const addLink = (label, countKey, count, expected = true) => {
     const link = deviceFleetStatusLink(answerAtHand, countKey);
     if (!expected) {
@@ -246,8 +245,8 @@ export async function qualifyFleetStatus({ runtime, migrator, issuer }) {
     const entries = deviceDrillThroughSchema.parse(
       JSON.parse(url.searchParams.get('filters')),
     );
-    const predicates = expandDeviceDrillThrough(entries, orgUnitPaths);
-    assert.ok(predicates, `${label} expands over the OU list.`);
+    const predicates = expandDeviceDrillThrough(entries, answerAtHand.orgUnits);
+    assert.ok(predicates, `${label} expands over the answer.`);
     linkPredicates.push({ label, count, predicates });
   };
   const matching = async (predicates) => {
@@ -282,6 +281,11 @@ export async function qualifyFleetStatus({ runtime, migrator, issuer }) {
     await migrator.query(
       'DELETE FROM cc.devices WHERE customer_id=$1 AND device_id=ANY($2::text[])',
       [customer, deviceIds],
+    );
+    // The FS1d fixtures seed many rows after the T1 to T5 checks. Remove every one.
+    await migrator.query(
+      "DELETE FROM cc.devices WHERE customer_id=$1 AND device_id LIKE 'fs1d-%'",
+      [customer],
     );
     if (stateExisted)
       await migrator.query(
@@ -548,13 +552,6 @@ export async function qualifyFleetStatus({ runtime, migrator, issuer }) {
     await check(
       'T4: every count with a link matches the grid count',
       async () => {
-        orgUnitPaths = (
-          await runtime.query(
-            deviceOrgUnitsSql(customer).text,
-            deviceOrgUnitsSql(customer).values,
-          )
-        ).rows.map((row) => row.org_unit_path);
-        assert.ok(orgUnitPaths.includes('/FS1b/Staff Room'));
         addLink(
           'devices.population',
           { section: 'devices', key: 'population' },
@@ -647,6 +644,190 @@ export async function qualifyFleetStatus({ runtime, migrator, issuer }) {
           false,
           'A refused caller reads no device row.',
         );
+      },
+    );
+
+    await check(
+      'T4: every OU link lands with the count of its answer row',
+      async () => {
+        const seedFleetRows = async (rows) => {
+          for (let start = 0; start < rows.length; start += 500) {
+            const chunk = rows.slice(start, start + 500);
+            const values = [];
+            const tuples = chunk.map((row, index) => {
+              const base = index * 5;
+              values.push(
+                customer,
+                row.id,
+                `SN-${row.id}`,
+                row.path,
+                row.status,
+              );
+              return `($${base + 1},$${base + 2},$${base + 3},$${base + 4},$${base + 5},'no-report',clock_timestamp())`;
+            });
+            await migrator.query(
+              `INSERT INTO cc.devices(customer_id,device_id,serial_number,org_unit_path,
+                 status,battery_status,last_entity_sync)
+               VALUES ${tuples.join(',')}`,
+              values,
+            );
+          }
+        };
+        const population = (id, path) => ({ id, path, status: 'ACTIVE' });
+        const deprovisioned = (id, path) => ({
+          id,
+          path,
+          status: 'DEPROVISIONED',
+        });
+        // The two failures of finding R4: a path list omits the population path, or exceeds the
+        // chip cap of 1,000 paths.
+        const fixtureOne = [
+          ...Array.from({ length: 10_001 }, (_, index) =>
+            deprovisioned(
+              `fs1d-1-${String(index + 1).padStart(5, '0')}`,
+              `/A/P${String(index + 1).padStart(5, '0')}`,
+            ),
+          ),
+          population('fs1d-1-z', '/Z/Leaf'),
+        ];
+        const fixtureTwo = [
+          population('fs1d-2-scope', '/ReviewScope'),
+          ...Array.from({ length: 1_001 }, (_, index) =>
+            deprovisioned(
+              `fs1d-2-${String(index + 1).padStart(4, '0')}`,
+              `/ReviewScope/Dep${String(index + 1).padStart(4, '0')}`,
+            ),
+          ),
+        ];
+        // The 10,000-row cut: `/B` is the last row, and its children lie past the cut.
+        const fixtureThree = [
+          ...Array.from({ length: 9_997 }, (_, index) =>
+            population(
+              `fs1d-3-${String(index + 1).padStart(5, '0')}`,
+              `/A/P${String(index + 1).padStart(5, '0')}`,
+            ),
+          ),
+          population('fs1d-3-b1', '/B/1'),
+          population('fs1d-3-b2', '/B/2'),
+          population('fs1d-3-b3', '/B/3'),
+        ];
+        const currentAnswer = async () =>
+          service.fleetStatus(
+            sessionFor(reader),
+            await syncAs(reader),
+            timeZone,
+            readAt,
+          );
+        const linksOf = (fixtureAnswer, path) => {
+          const key = { section: 'orgUnits', path };
+          const link = deviceFleetStatusLink(fixtureAnswer, key);
+          if (!link) return null;
+          const url = new URL(link, 'http://localhost');
+          const entries = deviceDrillThroughSchema.parse(
+            JSON.parse(url.searchParams.get('filters')),
+          );
+          return expandDeviceDrillThrough(entries, fixtureAnswer.orgUnits);
+        };
+        const checkRow = async (label, fixtureAnswer, row) => {
+          const predicates = linksOf(fixtureAnswer, row.path);
+          if (!predicates) {
+            // No link means the landing cannot honor the count. The expansion agrees.
+            const entries = [
+              {
+                field: 'status',
+                operator: 'is',
+                values: ['ACTIVE', 'DISABLED'],
+              },
+              {
+                field: 'orgUnitPath',
+                operator: 'within',
+                path: row.path,
+              },
+            ];
+            assert.equal(
+              expandDeviceDrillThrough(entries, fixtureAnswer.orgUnits),
+              null,
+              `${label} ${row.path} holds no link and no expansion.`,
+            );
+            return;
+          }
+          assert.equal(
+            await matching(predicates),
+            row.total,
+            `${label} ${row.path} counts ${row.total}.`,
+          );
+        };
+
+        await seedFleetRows(fixtureOne);
+        const one = await currentAnswer();
+        assert.deepEqual(
+          one.orgUnits.rows.find((row) => row.path === '/Z'),
+          { path: '/Z', own: 0, total: 1 },
+        );
+        const z = linksOf(one, '/Z');
+        assert.ok(z, 'The /Z row holds a link.');
+        assert.deepEqual(
+          z.find((predicate) => predicate.field === 'orgUnitPath').values,
+          ['/Z', '/Z/Leaf'],
+        );
+        assert.equal(await matching(z), 1);
+        const builtPaths = (
+          await runtime.query(
+            deviceOrgUnitsSql(customer).text,
+            deviceOrgUnitsSql(customer).values,
+          )
+        ).rows.map((row) => row.org_unit_path);
+        assert.equal(
+          builtPaths.includes('/Z/Leaf'),
+          false,
+          'The built OU list leaves out the Active path.',
+        );
+        for (const row of one.orgUnits.rows)
+          await checkRow('fixture 1', one, row);
+
+        await seedFleetRows(fixtureTwo);
+        const two = await currentAnswer();
+        assert.deepEqual(
+          two.orgUnits.rows.find((row) => row.path === '/ReviewScope'),
+          { path: '/ReviewScope', own: 1, total: 1 },
+        );
+        const review = linksOf(two, '/ReviewScope');
+        assert.ok(review, 'The /ReviewScope row holds a link.');
+        assert.deepEqual(
+          review.find((predicate) => predicate.field === 'orgUnitPath').values,
+          ['/ReviewScope'],
+        );
+        assert.equal(await matching(review), 1);
+        for (const row of two.orgUnits.rows)
+          await checkRow('fixture 2', two, row);
+
+        await seedFleetRows(fixtureThree);
+        const three = await currentAnswer();
+        assert.equal(three.orgUnits.rows.length, 10_000);
+        assert.equal(three.orgUnits.truncated, true);
+        assert.deepEqual(
+          three.orgUnits.rows.find((row) => row.path === '/B'),
+          { path: '/B', own: 0, total: 3 },
+        );
+        assert.equal(
+          three.orgUnits.rows.some((row) => row.path.startsWith('/B/')),
+          false,
+          'The three child rows lie past the cut.',
+        );
+        for (const path of ['/', '/A', '/A/P00001', '/A/P09997', '/B']) {
+          const row = three.orgUnits.rows.find(
+            (candidate) => candidate.path === path,
+          );
+          assert.ok(row, `${path} holds a row.`);
+          await checkRow('fixture 3', three, row);
+        }
+        assert.equal(linksOf(three, '/B'), null, '/B holds no link.');
+        assert.equal(linksOf(three, '/A'), null, '/A holds no link (E8).');
+        assert.ok(linksOf(three, '/A/P00001'), '/A/P00001 holds a link.');
+        assert.ok(linksOf(three, '/A/P09997'), '/A/P09997 holds a link.');
+        const root = three.orgUnits.rows.find((row) => row.path === '/');
+        const rootPredicates = linksOf(three, '/');
+        assert.equal(await matching(rootPredicates), root.total);
       },
     );
 

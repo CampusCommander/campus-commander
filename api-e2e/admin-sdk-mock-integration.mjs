@@ -473,11 +473,6 @@ async function runAdminSdkMockIntegration({
     fleet.devices.population,
     'The battery classes add up to the population.',
   );
-  const orgUnitsResponse = await call('/api/devices/org-units');
-  assert.equal(orgUnitsResponse.status, 200, orgUnitsResponse.text);
-  const fleetOrgUnitPaths = JSON.parse(orgUnitsResponse.text).orgUnits.map(
-    (entry) => entry.path,
-  );
   const fleetCounts = [
     [
       'devices.population',
@@ -519,9 +514,9 @@ async function runAdminSdkMockIntegration({
     );
     const predicates = expandDeviceDrillThrough(
       deviceDrillThroughSchema.parse(JSON.parse(filters)),
-      fleetOrgUnitPaths,
+      fleet.orgUnits,
     );
-    assert.ok(predicates, `${label} expands over the OU list.`);
+    assert.ok(predicates, `${label} expands over the answer.`);
     const linked = JSON.parse(
       (
         await call('/api/devices/query', {

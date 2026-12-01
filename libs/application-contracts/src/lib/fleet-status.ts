@@ -226,15 +226,14 @@ export function deviceFleetStatusLink(
     if (!row || row.total <= 0) return null;
     // The root row equals the population link: the status entry alone.
     if (countKey.path === '/') return deviceLink([activeDevices()]);
-    // E8: the OU chip holds at most 1,000 paths.
-    const subtreeRows = orgUnits.rows.filter((candidate) =>
-      liesUnder(candidate.path, countKey.path),
-    ).length;
-    if (subtreeRows > 1000) return null;
-    return deviceLink([
+    // E8: the landing must honor this link. The expansion refuses more than 1,000 paths and a
+    // subtree that the answer truncates, so the link and the landing hold one path set.
+    const entries: DeviceDrillThroughEntry[] = [
       activeDevices(),
       { field: 'orgUnitPath', operator: 'within', path: countKey.path },
-    ]);
+    ];
+    if (!expandDeviceDrillThrough(entries, orgUnits)) return null;
+    return deviceLink(entries);
   }
   if (countKey.section === 'contact') {
     const contact = answer.contact;
@@ -263,26 +262,33 @@ export function deviceFleetStatusLink(
 
 /**
  * The landing of a drill-through URL: `within` P becomes the `orgUnitPath` `in` predicate of P and
- * each listed path under P, sorted. Returns null when a result fails the device predicate schema,
- * for example more than 1,000 paths.
+ * each answer row under P, sorted. Returns null when the answer holds no row for P, when the
+ * subtree is incomplete because a truncated answer omitted rows, or when a result fails the device
+ * predicate schema, for example more than 1,000 paths.
  */
 export function expandDeviceDrillThrough(
   entries: readonly DeviceDrillThroughEntry[],
-  orgUnitPaths: readonly string[],
+  orgUnits: DeviceFleetStatus['orgUnits'],
 ): DevicePredicate[] | null {
   const expanded = entries.map((entry): unknown => {
-    if (entry.field === 'orgUnitPath' && entry.operator === 'within') {
-      const values = [
-        entry.path,
-        ...orgUnitPaths.filter((path) => liesUnder(path, entry.path)),
-      ];
-      return {
-        field: 'orgUnitPath',
-        operator: 'in',
-        values: [...new Set(values)].sort(),
-      };
-    }
-    return entry;
+    if (entry.field !== 'orgUnitPath' || entry.operator !== 'within')
+      return entry;
+    if (!orgUnits) return null;
+    const parent = orgUnits.rows.find((row) => row.path === entry.path);
+    // A path without a row holds no population device.
+    if (!parent) return null;
+    const subtree = orgUnits.rows.filter((row) =>
+      liesUnder(row.path, entry.path),
+    );
+    // A truncated answer omits rows past the cut, so the own counts of the subtree add up to
+    // less than the row's total. Only a complete subtree expands to the whole count.
+    const own = subtree.reduce((total, row) => total + row.own, 0);
+    if (own < parent.total) return null;
+    return {
+      field: 'orgUnitPath',
+      operator: 'in',
+      values: subtree.map((row) => row.path).sort(),
+    };
   });
   const parsed = z
     .array(devicePredicateSchema)
