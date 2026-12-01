@@ -12,6 +12,7 @@ import type {
 import { ColumnsToolPanel } from '@libregrid/columns-tool-panel';
 import { getSsrmRoute } from '@libregrid/server-side-row-model';
 import type { DeviceRow } from '@campus/application-contracts';
+import { columnMenuItems } from '../grid-column-menu';
 import { deviceGroupColumn } from './device-columns';
 import { DEVICE_GRID_ID } from './device-selection';
 
@@ -110,11 +111,14 @@ export function deviceGridFeatures(
     },
     autoGroupColumnDef: deviceGroupColumn,
     // LibreGrid offers grouping items only to menus that ask for them. The pending
-    // view is flat, so its column menu leaves grouping out.
-    getColumnMenuItems: (params) =>
-      features.pending?.()
-        ? [...params.defaultItems]
-        : [...params.defaultItems, 'separator', 'rowGroup', 'rowUnGroup'],
+    // view is flat, so its column menu leaves grouping out. The Filter item opens the
+    // AG Grid filter popup, so its Apply and Reset reach the filter model (FSX1).
+    getColumnMenuItems: (params) => {
+      const items = columnMenuItems(params);
+      return features.pending?.()
+        ? items
+        : [...items, 'separator', 'rowGroup', 'rowUnGroup'];
+    },
     ssrmSelection: {
       provider: features.provider,
       gridId: DEVICE_GRID_ID,
