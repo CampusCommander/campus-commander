@@ -83,46 +83,62 @@ export async function qualifyJobDetail({
   };
 
   // The real artifact store writes the files and the `cc.artifacts` rows of the batch input and
-  // result versions. Its pool holds four connections, as the API pool does (database.service.ts),
-  // so a load of many batches meets the same connection budget as the application.
+  // result versions. One pool of four connections carries the load transactions, the job reads,
+  // and the artifact reads, exactly as `DatabaseService` and `StorageService` share one pool in
+  // the API. A read that borrows a second connection from this pool starves the other readers.
   const root = await mkdtemp(join(tmpdir(), 'cc-b6a-detail-artifacts-'));
   await chmod(root, 0o700);
   const { createArtifactStore } = await import(
     pathToFileURL(resolve(process.cwd(), 'deployment/storage/index.mjs')).href
   );
+  const POOL_SIZE = 4;
+  const POOL_WAIT_MS = 5_000;
   const poolClients = await Promise.all(
-    Array.from({ length: 4 }, () => connect('cc-app', 'cc-app')),
+    Array.from({ length: POOL_SIZE }, () => connect('cc-app', 'cc-app')),
   );
   const freeClients = [...poolClients];
   const waitingClients = [];
-  const acquireStoreClient = () =>
-    freeClients.length > 0
-      ? Promise.resolve(freeClients.pop())
-      : new Promise((resolve) => waitingClients.push(resolve));
-  const releaseStoreClient = (client) => {
-    const next = waitingClients.shift();
-    if (next) next(client);
-    else freeClients.push(client);
+  /** Take one pool connection. A caller that waits past the budget fails, as `pg` fails one. */
+  const acquirePoolClient = () => {
+    if (freeClients.length > 0) return Promise.resolve(freeClients.pop());
+    return new Promise((resolve, reject) => {
+      const waiter = {
+        resolve,
+        timer: setTimeout(() => {
+          const index = waitingClients.indexOf(waiter);
+          if (index >= 0) waitingClients.splice(index, 1);
+          reject(new Error('The test pool exhausted its four connections.'));
+        }, POOL_WAIT_MS),
+      };
+      waitingClients.push(waiter);
+    });
   };
-  const storePool = {
+  const releasePoolClient = (client) => {
+    const next = waitingClients.shift();
+    if (next) {
+      clearTimeout(next.timer);
+      next.resolve(client);
+    } else freeClients.push(client);
+  };
+  const pool = {
     async connect() {
-      const client = await acquireStoreClient();
+      const client = await acquirePoolClient();
       return {
         query: (text, values) => client.query(text, values),
-        release: async () => releaseStoreClient(client),
+        release: async () => releasePoolClient(client),
       };
     },
     async query(text, values) {
-      const client = await acquireStoreClient();
+      const client = await acquirePoolClient();
       try {
         return await client.query(text, values);
       } finally {
-        releaseStoreClient(client);
+        releasePoolClient(client);
       }
     },
   };
   const artifactStore = await createArtifactStore({
-    pool: storePool,
+    pool,
     root,
     backend: 'local',
   });
@@ -145,14 +161,15 @@ export async function qualifyJobDetail({
       await close(client);
     }
   };
-  /** A storage that counts the artifact reads of one check. */
-  const countingStorage = () => {
+  /** A storage that counts the artifact reads of one check and can act before the first read. */
+  const countingStorage = (options = {}) => {
     const reads = [];
     return {
       reads,
-      openRead: (artifactId) => {
+      openReadWithin: async (client, artifactId) => {
         reads.push(artifactId);
-        return artifactStore.openRead(artifactId);
+        await options.beforeRead?.(artifactId);
+        return artifactStore.openReadWithin(client, artifactId);
       },
     };
   };
@@ -173,7 +190,7 @@ export async function qualifyJobDetail({
   );
   const jobsApi = new Jobs({ connection: runtime });
   const transaction = async (run) => {
-    const client = await connect('cc-app', 'cc-app');
+    const client = await pool.connect();
     try {
       await client.query('BEGIN');
       // The application pool of the API sets the same budget (database.service.ts).
@@ -185,14 +202,14 @@ export async function qualifyJobDetail({
       await client.query('ROLLBACK').catch(() => undefined);
       throw error;
     } finally {
-      await close(client);
+      await client.release();
     }
   };
   const readsWith = (storage) =>
     new JobDetailReads({
-      database: { connection: runtime },
+      database: { connection: pool },
       loader: new JobDetailLoader({
-        database: { connection: runtime },
+        database: { connection: pool },
         transaction,
         storage,
       }),
@@ -375,6 +392,29 @@ export async function qualifyJobDetail({
       'SELECT count(*)::int AS count FROM cc.job_detail_loads WHERE job_id=$1',
       [jobId],
     );
+  /** One device-import header row, for the report checks. */
+  const makeImport = async () => {
+    const jobId = randomUUID();
+    jobs.push(jobId);
+    await admin(
+      `INSERT INTO cc.jobs(job_id,display_id,customer_id,kind,scope_kind,status,requested_by,
+        generation,target_count,correlation_id,changed_at)
+        VALUES($1,cc.job_display_id('IMP',nextval('cc.job_number_imp')),$2,'device-import','rows',
+          'running',$3,$4,2,$5,$6)`,
+      [
+        jobId,
+        customer,
+        requester,
+        connection.generation,
+        randomUUID(),
+        new Date('2026-12-01T12:00:00.000Z'),
+      ],
+    );
+    const display = (
+      await adminRow('SELECT display_id FROM cc.jobs WHERE job_id=$1', [jobId])
+    ).display_id;
+    return { jobId, display };
+  };
 
   const requester = await makePrincipal([['jobs:read', district]]);
 
@@ -954,6 +994,359 @@ export async function qualifyJobDetail({
   );
 
   await check(
+    'the import report reads each linked change and never counts a not-run change as pending',
+    async () => {
+      const pipeline = await makeJob({
+        targetCount: 1,
+        batchCount: 1,
+        succeeded: 0,
+        failed: 1,
+      });
+      await makeBatch(pipeline.jobId, 0, {
+        items: [
+          updateItem(1, [
+            { field: 'notes', baselineValue: 'old', requestedValue: 'new' },
+          ]),
+        ],
+        results: [
+          resultOf(1, 'failed', [{ field: 'notes', observedValue: null }], {
+            googleStatus: 503,
+            googleReason: 'Backend error',
+            reason: 'provider-unavailable',
+          }),
+        ],
+      });
+      const imported = await makeImport();
+      await admin(
+        `INSERT INTO cc.device_import_changes(job_id,ordinal,source_row,device_id,change_type,
+          field,mode,current_value,new_value,linked_job_id,operation_number)
+          VALUES($1,0,1,'device-1','field','notes','replace','old','new',$2,1)`,
+        [imported.jobId, pipeline.jobId],
+      );
+      await admin(
+        `INSERT INTO cc.device_import_changes(job_id,ordinal,source_row,device_id,change_type,
+          status_action,current_value,new_value,not_run_reason)
+          VALUES($1,1,2,'device-2','status','disable','ENABLED','DISABLED','removed')`,
+        [imported.jobId],
+      );
+      const reader = session(requester, [['jobs:read', district]]);
+      const report = await readsWith(countingStorage()).importReport(
+        reader,
+        customer,
+        imported.display,
+        0,
+      );
+      // The linked change reads its failed outcome from the table of the pipeline job.
+      assert.deepEqual(
+        report.changes.lines.map((line) => [
+          line.row,
+          line.outcome,
+          line.jobDisplayId,
+          line.operationNumber,
+        ]),
+        [
+          [1, 'failed', pipeline.display, 1],
+          [2, null, null, null],
+        ],
+      );
+      assert.equal(report.changes.lines[1].notRun.reason, 'removed');
+      assert.deepEqual(
+        report.failed.lines.map((line) => line.row),
+        [1],
+      );
+      assert.equal(report.changes.total, 2);
+      assert.equal(report.failed.total, 1);
+      // The unlinked change counts as not run alone. Pending counts only linked changes.
+      assert.deepEqual(report.executionCounts, {
+        succeeded: 0,
+        failed: 1,
+        unknown: 0,
+        skipped: 0,
+        expired: 0,
+        cancelled: 0,
+        pending: 0,
+        notRun: 1,
+      });
+    },
+  );
+
+  await check(
+    'detail answers one header snapshot when the header moves during the load',
+    async () => {
+      const job = await makeJob({
+        status: 'running',
+        finishedAt: null,
+        targetCount: 1,
+        batchCount: 1,
+        succeeded: 0,
+        failed: 0,
+        unknown: 0,
+      });
+      await makeBatch(job.jobId, 0, {
+        items: [
+          updateItem(1, [
+            { field: 'notes', baselineValue: 'a', requestedValue: 'b' },
+          ]),
+        ],
+        results: [
+          resultOf(1, 'failed', [{ field: 'notes', observedValue: null }], {
+            googleStatus: 503,
+            googleReason: 'Backend error',
+            reason: 'provider-unavailable',
+          }),
+        ],
+      });
+      await admin('TRUNCATE cc.job_detail_items, cc.job_detail_loads');
+      // The header moves after the visibility read and before the loader finishes. The response
+      // must carry the header that `Jobs.detail` reads after the load, with matching samples.
+      const movedAt = new Date('2026-12-01T12:20:00.000Z');
+      let moved = false;
+      const storage = countingStorage({
+        beforeRead: async () => {
+          if (moved) return;
+          moved = true;
+          await admin(
+            'UPDATE cc.jobs SET failed=1,unknown=0,changed_at=$2 WHERE job_id=$1',
+            [job.jobId, movedAt],
+          );
+        },
+      });
+      const reader = session(requester, [['jobs:read', district]]);
+      const answer = await readsWith(storage).detail(
+        reader,
+        customer,
+        job.display,
+      );
+      assert.equal(answer.progress.failed, 1);
+      assert.equal(answer.latestActivity.failed.count, 1);
+      assert.equal(answer.latestActivity.unknown.count, 0);
+      assert.equal(answer.latestActivity.at, movedAt.toISOString());
+      assert.deepEqual(
+        answer.latestActivity.failed.operations.map(
+          (operation) => operation.operationId,
+        ),
+        [`${job.display}-1`],
+      );
+    },
+  );
+
+  await check(
+    'four cold detail reads share one production pool without starving it',
+    async () => {
+      const BATCHES = 4;
+      const PER_BATCH = 200;
+      const job = await makeJob({
+        targetCount: BATCHES * PER_BATCH,
+        batchCount: BATCHES,
+        succeeded: BATCHES * PER_BATCH,
+      });
+      for (let batch = 0; batch < BATCHES; batch += 1) {
+        const first = batch * PER_BATCH + 1;
+        const items = [];
+        const results = [];
+        for (let offset = 0; offset < PER_BATCH; offset += 1) {
+          const number = first + offset;
+          items.push(
+            updateItem(number, [
+              { field: 'notes', baselineValue: 'a', requestedValue: 'b' },
+            ]),
+          );
+          results.push(
+            resultOf(number, 'succeeded', [
+              { field: 'notes', observedValue: 'b' },
+            ]),
+          );
+        }
+        await makeBatch(job.jobId, batch, { items, results });
+      }
+      await admin('TRUNCATE cc.job_detail_items, cc.job_detail_loads');
+      const storage = countingStorage();
+      const reads = readsWith(storage);
+      const reader = session(requester, [['jobs:read', district]]);
+      // Four cold reads hold the four connections of the pool at the same time. A loader that
+      // borrowed a second connection would wait on that pool and exhaust the budget.
+      const answers = await Promise.all(
+        Array.from({ length: POOL_SIZE }, () =>
+          reads.detail(reader, customer, job.display),
+        ),
+      );
+      for (const answer of answers) {
+        assert.equal(answer.progress.total, BATCHES * PER_BATCH);
+        assert.equal(answer.progress.succeeded, BATCHES * PER_BATCH);
+      }
+      assert.equal(
+        await count(
+          'SELECT count(*)::int AS count FROM cc.job_detail_items WHERE job_id=$1',
+          [job.jobId],
+        ),
+        BATCHES * PER_BATCH,
+      );
+      assert.equal((await loadCount(job.jobId)).count, BATCHES);
+      // One load read each input and result file. The other three waited on the job lock and
+      // found no changed batch, so they read no file and borrowed no connection.
+      assert.equal(storage.reads.length, BATCHES * 2);
+    },
+  );
+
+  await check(
+    'expiry rechecks a refreshed job after it takes the job lock',
+    async () => {
+      const seed = async () => {
+        const job = await makeJob({
+          targetCount: 1,
+          batchCount: 1,
+          succeeded: 1,
+        });
+        await makeBatch(job.jobId, 0, {
+          items: [
+            updateItem(1, [
+              { field: 'notes', baselineValue: 'a', requestedValue: 'b' },
+            ]),
+          ],
+          results: [
+            resultOf(1, 'succeeded', [{ field: 'notes', observedValue: 'b' }]),
+          ],
+        });
+        return job;
+      };
+      const one = await seed();
+      const two = await seed();
+      const reader = session(requester, [['jobs:read', district]]);
+      const reads = readsWith(countingStorage());
+      for (const job of [one, two])
+        await reads.detail(reader, customer, job.display);
+      for (const job of [one, two])
+        await admin(
+          "UPDATE cc.job_detail_reads SET last_read_at=clock_timestamp()-interval '31 minutes' WHERE job_id=$1",
+          [job.jobId],
+        );
+      // The pass visits the rows in job_id order. Hold the first job's item row so the pass
+      // stops there, refresh the other job, then release the pass.
+      const order = await admin(
+        'SELECT job_id FROM cc.job_detail_reads WHERE job_id=ANY($1::uuid[]) ORDER BY job_id',
+        [[one.jobId, two.jobId]],
+      );
+      assert.equal(order.length, 2);
+      const firstId = order[0].job_id;
+      const second = firstId === one.jobId ? two : one;
+      const blocker = await connect('cc-migrator', 'cc-app');
+      const blockerPid = (await blocker.query('SELECT pg_backend_pid() AS pid'))
+        .rows[0].pid;
+      let expiry;
+      try {
+        await blocker.query('BEGIN');
+        await blocker.query(
+          'SELECT 1 FROM cc.job_detail_items WHERE job_id=$1 FOR UPDATE',
+          [firstId],
+        );
+        expiry = result('SELECT cc.expire_job_details() AS result');
+        let blocked = false;
+        for (let attempt = 0; attempt < 200; attempt += 1) {
+          // The expiry session waits on the blocker's transaction. pg_blocking_pids names it,
+          // because another role cannot read the query text of the expiry session.
+          const waiting = await count(
+            'SELECT count(*)::int AS count FROM pg_stat_activity WHERE $1=ANY(pg_blocking_pids(pid))',
+            [blockerPid],
+          );
+          if (waiting > 0) {
+            blocked = true;
+            break;
+          }
+          await new Promise((resolve) => setTimeout(resolve, 20));
+        }
+        assert.ok(blocked, 'The expiry pass reached the held job row.');
+        // A warm read of the other job moves its read time while the pass is blocked.
+        await readsWith(countingStorage()).detail(
+          reader,
+          customer,
+          second.display,
+        );
+        assert.equal(
+          await count(
+            "SELECT count(*)::int AS count FROM cc.job_detail_reads WHERE job_id=$1 AND last_read_at>clock_timestamp()-interval '30 minutes'",
+            [second.jobId],
+          ),
+          1,
+        );
+        await blocker.query('COMMIT');
+        assert.equal(await expiry, 1);
+      } finally {
+        await blocker.query('ROLLBACK').catch(() => undefined);
+        await expiry?.catch(() => undefined);
+        await close(blocker);
+      }
+      // The refreshed job keeps every row. The other job expires.
+      assert.equal(
+        await count(
+          'SELECT count(*)::int AS count FROM cc.job_detail_items WHERE job_id=$1',
+          [second.jobId],
+        ),
+        1,
+      );
+      assert.equal((await loadCount(second.jobId)).count, 1);
+      assert.equal(
+        await count(
+          'SELECT count(*)::int AS count FROM cc.job_detail_items WHERE job_id=$1',
+          [firstId],
+        ),
+        0,
+      );
+      assert.equal((await loadCount(firstId)).count, 0);
+    },
+  );
+
+  await check(
+    'expiry skips a job whose advisory lock another transaction holds',
+    async () => {
+      const job = await makeJob({
+        targetCount: 1,
+        batchCount: 1,
+        succeeded: 1,
+      });
+      await makeBatch(job.jobId, 0, {
+        items: [
+          updateItem(1, [
+            { field: 'notes', baselineValue: 'a', requestedValue: 'b' },
+          ]),
+        ],
+        results: [
+          resultOf(1, 'succeeded', [{ field: 'notes', observedValue: 'b' }]),
+        ],
+      });
+      const reader = session(requester, [['jobs:read', district]]);
+      await readsWith(countingStorage()).detail(reader, customer, job.display);
+      await admin(
+        "UPDATE cc.job_detail_reads SET last_read_at=clock_timestamp()-interval '31 minutes' WHERE job_id=$1",
+        [job.jobId],
+      );
+      const holder = await connect('cc-migrator', 'cc-app');
+      try {
+        await holder.query('BEGIN');
+        await holder.query(
+          "SELECT pg_advisory_xact_lock(hashtextextended('cc.job-detail:'||$1::text,0))",
+          [job.jobId],
+        );
+        assert.equal(
+          await result('SELECT cc.expire_job_details() AS result'),
+          0,
+        );
+        assert.equal(
+          await count(
+            'SELECT count(*)::int AS count FROM cc.job_detail_items WHERE job_id=$1',
+            [job.jobId],
+          ),
+          1,
+        );
+        assert.equal((await loadCount(job.jobId)).count, 1);
+        await holder.query('COMMIT');
+      } finally {
+        await holder.query('ROLLBACK').catch(() => undefined);
+        await close(holder);
+      }
+    },
+  );
+
+  await check(
     'a caller outside the job visibility reads 404 and loads nothing',
     async () => {
       const job = await makeJob({
@@ -1242,7 +1635,7 @@ export async function qualifyJobDetail({
       // One run prints the time of each load stage.
       await clear();
       const staged = await new JobDetailLoader({
-        database: { connection: runtime },
+        database: { connection: pool },
         transaction,
         storage: artifactStore,
       }).load(customer, job.jobId);
