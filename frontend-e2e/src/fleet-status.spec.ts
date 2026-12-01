@@ -143,6 +143,8 @@ interface Options {
   matching?: number;
   /** The display name of the signed-in person. */
   displayName?: string;
+  /** The paths that `GET /api/devices/org-units` answers. */
+  orgUnitList?: { path: string; devices: number }[];
   /** The device-only persona of frame 09, without the Platform Admin shell data. */
   scoped?: boolean;
 }
@@ -213,10 +215,12 @@ async function signIn(page: Page, options: Options = {}) {
     if (path === '/api/devices/org-units')
       return route.fulfill({
         json: {
-          orgUnits: orgUnits.map((unit) => ({
-            path: unit.path,
-            devices: unit.own,
-          })),
+          orgUnits:
+            options.orgUnitList ??
+            orgUnits.map((unit) => ({
+              path: unit.path,
+              devices: unit.own,
+            })),
         },
       });
     if (path === '/api/devices/selection')
@@ -525,6 +529,120 @@ test('lands the Devices page with the count filters and drops the parameter', as
     page.getByRole('link', { name: 'Fleet Status', exact: true }),
   ).toBeVisible();
   await shot(page, testInfo, '03-drill-organization-unit');
+});
+
+test('lands /Students from the answer when the OU list omits a unit', async ({
+  page,
+}, testInfo) => {
+  await signIn(page, {
+    // The built list drops the path that the Active devices hold.
+    orgUnitList: orgUnits
+      .filter((unit) => unit.path !== '/Students/High School')
+      .map((unit) => ({ path: unit.path, devices: unit.own })),
+  });
+  const fleetReads: string[] = [];
+  page.on('request', (request) => {
+    if (new URL(request.url()).pathname === '/api/devices/fleet-status')
+      fleetReads.push(request.url());
+  });
+  const queries: string[] = [];
+  page.on('request', (request) => {
+    if (new URL(request.url()).pathname === '/api/devices/query')
+      queries.push(request.postData() ?? '');
+  });
+  await openFleetStatus(page);
+  expect(fleetReads).toHaveLength(1);
+  await page.getByRole('link', { name: '3,415 devices in /Students' }).click();
+  await expect(page).toHaveURL(/\/devices$/);
+  await expect(
+    page.getByRole('heading', { name: 'Devices', exact: true }),
+  ).toBeVisible();
+  const chips = page.locator('.chip-body');
+  await expect(chips).toHaveCount(2);
+  await expect(chips.nth(1)).toContainText(
+    '/Students, /Students/High School, /Students/Middle School',
+  );
+  // The landing expanded from the count answer, so it reads no second answer.
+  expect(fleetReads).toHaveLength(1);
+  await expect
+    .poll(() =>
+      queries.some(
+        (body) =>
+          body.includes('"/Students"') &&
+          body.includes('"/Students/High School"') &&
+          body.includes('"/Students/Middle School"'),
+      ),
+    )
+    .toBe(true);
+  await page.evaluate(() => window.scrollTo(0, 0));
+  await page.screenshot({
+    path: shotPath(testInfo, '11-devices-students-landing'),
+  });
+});
+
+test('lands the /Students link URL directly on Devices', async ({
+  page,
+}, testInfo) => {
+  await signIn(page);
+  const fleetReads: string[] = [];
+  page.on('request', (request) => {
+    if (new URL(request.url()).pathname === '/api/devices/fleet-status')
+      fleetReads.push(request.url());
+  });
+  const queries: string[] = [];
+  page.on('request', (request) => {
+    if (new URL(request.url()).pathname === '/api/devices/query')
+      queries.push(request.postData() ?? '');
+  });
+  const filters = encodeURIComponent(
+    JSON.stringify([
+      { field: 'status', operator: 'is', values: ['ACTIVE', 'DISABLED'] },
+      { field: 'orgUnitPath', operator: 'within', path: '/Students' },
+    ]),
+  );
+  await page.goto(`/devices?filters=${filters}`);
+  await expect(
+    page.getByRole('heading', { name: 'Devices', exact: true }),
+  ).toBeVisible();
+  const chips = page.locator('.chip-body');
+  await expect(chips).toHaveCount(2);
+  await expect(chips.nth(1)).toContainText(
+    '/Students, /Students/High School, /Students/Middle School',
+  );
+  await expect(page).toHaveURL(/\/devices$/);
+  // One answer read fills the empty store, and the landing spends the parameter.
+  expect(fleetReads).toHaveLength(1);
+  await expect
+    .poll(() =>
+      queries.some(
+        (body) =>
+          body.includes('"/Students"') &&
+          body.includes('"/Students/High School"') &&
+          body.includes('"/Students/Middle School"'),
+      ),
+    )
+    .toBe(true);
+  await shot(page, testInfo, '11-direct-drill-answer-paths');
+});
+
+test('keeps the direct link filters when the count route fails', async ({
+  page,
+}) => {
+  await signIn(page, { fleetStatus: 503 });
+  const filters = encodeURIComponent(
+    JSON.stringify([
+      { field: 'status', operator: 'is', values: ['ACTIVE', 'DISABLED'] },
+      { field: 'orgUnitPath', operator: 'within', path: '/Students' },
+    ]),
+  );
+  await page.goto(`/devices?filters=${filters}`);
+  await expect(
+    page.getByText(
+      'This Fleet Status link is not valid. The filters did not change.',
+    ),
+  ).toBeVisible();
+  await expect(page).toHaveURL(/filters=/);
+  await expect(page.locator('.chip-body')).toHaveCount(0);
 });
 
 test('shows the failed sync with the stale banner and Stale sections', async ({
