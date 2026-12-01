@@ -542,6 +542,103 @@ test('startJobBatch deploys and starts the packaged job_batch flow', async () =>
   }
 });
 
+test('startJobBatchPoll starts the packaged poll flow with the batch and its attempt', async () => {
+  const layout = await packagedLayout();
+  const stub = await kestraStub();
+  try {
+    const orchestration = await starter(stub);
+    const attemptId = randomUUID();
+    process.chdir(layout);
+    let executionId;
+    try {
+      executionId = await orchestration.startJobBatchPoll({
+        customerId: identity.customerId,
+        jobId: identity.jobId,
+        batch: 3,
+        leaseId: attemptId,
+        correlationId: identity.correlationId,
+      });
+    } catch (error) {
+      assert.fail(`startJobBatchPoll failed: ${error.message}`);
+    }
+    const flow = stub.requests.find(
+      (request) =>
+        request.method === 'POST' && request.url === '/api/v1/main/flows',
+    );
+    assert.ok(flow, 'The starter deployed the flow.');
+    assert.match(flow.body, /^id: device_command_poll$/m);
+    const [execution] = executionRequests(stub.requests);
+    assert.ok(execution, 'The starter started an execution.');
+    assert.equal(
+      execution.url,
+      '/api/v1/main/executions/campus.application/device_command_poll',
+    );
+    assert.equal(field(execution.body, 'customerId'), identity.customerId);
+    assert.equal(field(execution.body, 'jobId'), identity.jobId);
+    assert.equal(field(execution.body, 'batch'), '3');
+    assert.equal(field(execution.body, 'leaseId'), attemptId);
+    assert.equal(
+      field(execution.body, 'correlationId'),
+      identity.correlationId,
+    );
+    assert.equal(executionId, execution.executionId);
+  } finally {
+    process.chdir(repo);
+    await stub.close();
+  }
+});
+
+test('startJobBatchPoll refuses a bad batch or attempt before it starts a flow', async () => {
+  const layout = await packagedLayout();
+  const stub = await kestraStub();
+  try {
+    const orchestration = await starter(stub);
+    process.chdir(layout);
+    for (const input of [
+      {
+        customerId: identity.customerId,
+        jobId: identity.jobId,
+        batch: -1,
+        leaseId: randomUUID(),
+        correlationId: identity.correlationId,
+      },
+      {
+        customerId: identity.customerId,
+        jobId: identity.jobId,
+        batch: 1.5,
+        leaseId: randomUUID(),
+        correlationId: identity.correlationId,
+      },
+      {
+        customerId: identity.customerId,
+        jobId: identity.jobId,
+        batch: 0,
+        leaseId: 'not-a-uuid',
+        correlationId: identity.correlationId,
+      },
+      {
+        customerId: identity.customerId,
+        jobId: identity.jobId,
+        batch: 0,
+        leaseId: randomUUID(),
+        correlationId: identity.correlationId,
+        extra: 'refused',
+      },
+    ]) {
+      await assert.rejects(() => orchestration.startJobBatchPoll(input));
+    }
+    assert.deepEqual(
+      stub.requests.filter((request) => request.url === '/api/v1/main/flows'),
+      [],
+      'No flow deploys for a refused input.',
+    );
+    assert.deepEqual(executionRequests(stub.requests), []);
+  } finally {
+    process.chdir(repo);
+    await stub.close();
+  }
+});
+
 test('startUserSchemaChange deploys and starts the packaged user_schema_change flow', async () => {
   const layout = await packagedLayout();
   const stub = await kestraStub();

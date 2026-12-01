@@ -631,10 +631,17 @@ export async function qualifyJobBatchRunner({
           leaseSeconds: 300,
           attempt: pollAttempt,
         });
+        const pollArtifact = await makeArtifact();
+        await admin(
+          'UPDATE cc.job_batches SET result_artifact_id=$3,result_version=7 WHERE job_id=$1 AND batch=$2',
+          [pollJob, 0, pollArtifact],
+        );
         const polled = await readRun(pollJob, 0, pollAttempt);
         assert.equal(polled.outcome, 'ready');
         assert.equal(polled.poll, true);
         assert.equal(polled.attemptId, pollAttempt);
+        assert.equal(polled.resultArtifactId, pollArtifact);
+        assert.equal(polled.resultVersion, 7);
         assert.deepEqual(polled.envelope, credential.envelope);
         assert.equal(polled.delegatedSubject, 'runner@example.org');
         assert.equal(polled.action, 'reboot');

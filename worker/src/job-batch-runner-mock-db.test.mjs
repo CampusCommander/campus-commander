@@ -29,6 +29,7 @@ import {
   provision,
 } from '../../deployment/postgres/index.mjs';
 import { createDeviceExportStore } from './device-export-store.ts';
+import { JobBatchPoll } from './job-batch-poll.ts';
 import { JobBatchRunner } from './job-batch-runner.ts';
 
 const qualification = JSON.parse(
@@ -206,7 +207,7 @@ async function seedConnection() {
   return confirmer;
 }
 
-/** Stage one input file through the store, as the planner does. */
+/** Stage one input file through the store, as the planner does, and record its audit row. */
 async function inputArtifact(jobId, items, batch = 0) {
   const staged = await store.stageStream(
     { schemaVersion: 1, maxBytes: 1_000_000 },
@@ -215,6 +216,12 @@ async function inputArtifact(jobId, items, batch = 0) {
     ]),
   );
   await store.publish(staged);
+  // Section 2.6: the planner records the batch input in the audit index (migration 032).
+  await migrator.query(
+    `INSERT INTO cc.job_audit_files(job_id,role,batch,artifact_id)
+     VALUES($1,'batch-input',$2,$3)`,
+    [jobId, batch, staged.artifactId],
+  );
   return staged.artifactId;
 }
 
@@ -1201,6 +1208,142 @@ test(
       `MEASURE four_batch pool_wait_max_ms=${Math.max(...waits).toFixed(4)} ` +
         `pool_wait_p50_ms=${percentile(waits, 0.5).toFixed(4)} ` +
         `samples=${waits.length}`,
+    );
+  },
+);
+
+test(
+  'a batch poll settles every issued command through the mock and the SQL publication',
+  { timeout: 300_000 },
+  async () => {
+    // The command effects land within one scaled second, so the first due poll reads a terminal
+    // answer. The poll schedule of the issue version stays on the database clock.
+    await mock.control('PUT', '/clock', { scale: 60 });
+    const active = seeded.filter((device) => device.status === 'ACTIVE');
+    // A device online within the mock's 24-hour window takes the command at once. The last two
+    // online devices took part in no earlier case.
+    const online = active.filter(
+      (device) =>
+        device.lastContact !== null &&
+        Date.now() - Date.parse(device.lastContact) < 86_400_000,
+    );
+    const devices = online.slice(-2).map(deviceOf);
+    assert.equal(devices.length, 2);
+    const job = await makeStatusJob(devices, domain.confirmer, 'reboot');
+    const reservation = await reserve(job.jobId);
+    const issued = await runner().run(
+      request(job, reservation),
+      AbortSignal.timeout(120_000),
+    );
+    assert.equal(
+      issued.outcome,
+      'awaiting-devices',
+      'the issue pass leaves the batch for its polls',
+    );
+    const before = await one(
+      `SELECT status,issued,result_version,result_artifact_id
+       FROM cc.job_batches WHERE job_id=$1 AND batch=0`,
+      [job.jobId],
+    );
+    assert.equal(before.status, 'awaiting-devices');
+    assert.equal(before.issued, 2);
+    const issuedVersion = await readVersion(before.result_artifact_id);
+    assert.equal(issuedVersion.items.length, 2);
+    for (const item of issuedVersion.items) {
+      assert.equal(item.outcome, 'issued');
+      assert.match(String(item.commandId), /^\d+$/);
+    }
+    // The due call picks the batch and sets the poll attempt. Section 6.6 step 4.
+    const dueAt = Math.min(
+      ...issuedVersion.items.map((item) => Date.parse(item.pollAfter)),
+    );
+    await new Promise((resolve) =>
+      setTimeout(resolve, Math.max(0, dueAt - Date.now()) + 1_500),
+    );
+    const started = await one('SELECT cc.start_job_batch_polls($1) AS result', [
+      domain.customerId,
+    ]);
+    const picked = started.result.filter((entry) => entry.jobId === job.jobId);
+    assert.equal(picked.length, 1, 'the due batch takes one poll lease');
+    assert.equal(picked[0].batch, 0);
+    const poll = new JobBatchPoll(database, cipher, store, reader);
+    const answer = await poll.run(
+      {
+        executionId: `b5c-${randomUUID().slice(0, 8)}`,
+        customerId: domain.customerId,
+        jobId: job.jobId,
+        batch: 0,
+        leaseId: picked[0].pollAttempt,
+        correlationId: picked[0].correlationId,
+      },
+      AbortSignal.timeout(120_000),
+    );
+    assert.deepEqual(answer, {
+      outcome: 'settled',
+      polled: 2,
+      settled: 2,
+    });
+    const after = await one(
+      `SELECT status,succeeded,failed,issued,result_version,result_artifact_id
+       FROM cc.job_batches WHERE job_id=$1 AND batch=0`,
+      [job.jobId],
+    );
+    assert.equal(after.status, 'settled');
+    assert.equal(after.issued, 0);
+    assert.equal(after.succeeded + after.failed, 2);
+    assert.equal(after.result_version, before.result_version + 1);
+    const polledVersion = await readVersion(after.result_artifact_id);
+    assert.equal(polledVersion.version, after.result_version);
+    assert.equal(polledVersion.attemptId, picked[0].pollAttempt);
+    assert.deepEqual(polledVersion.sending, []);
+    for (const item of polledVersion.items) {
+      assert.ok(
+        ['succeeded', 'failed'].includes(item.outcome),
+        `the poll settled the item as ${item.outcome}`,
+      );
+      assert.equal(item.pollCount, 1);
+      assert.equal(item.pollAfter, null);
+      assert.notEqual(item.commandExecutedAt, null);
+    }
+    // The final version enters the audit index, and the fan-in completes the job.
+    const audit = await one(
+      `SELECT result_version,artifact_id FROM cc.job_audit_files
+       WHERE job_id=$1 AND role='batch-result' AND batch=0
+       ORDER BY result_version DESC LIMIT 1`,
+      [job.jobId],
+    );
+    assert.equal(audit.result_version, after.result_version);
+    assert.equal(audit.artifact_id, after.result_artifact_id);
+    assert.equal(
+      (await one('SELECT status FROM cc.jobs WHERE job_id=$1', [job.jobId]))
+        .status,
+      'completed',
+    );
+    // A poll with a replaced attempt answers superseded and publishes nothing.
+    const superseded = await poll.run(
+      {
+        executionId: `b5c-${randomUUID().slice(0, 8)}`,
+        customerId: domain.customerId,
+        jobId: job.jobId,
+        batch: 0,
+        leaseId: randomUUID(),
+        correlationId: picked[0].correlationId,
+      },
+      AbortSignal.timeout(30_000),
+    );
+    assert.deepEqual(superseded, { outcome: 'superseded' });
+    assert.equal(
+      (
+        await one(
+          'SELECT result_version FROM cc.job_batches WHERE job_id=$1 AND batch=0',
+          [job.jobId],
+        )
+      ).result_version,
+      after.result_version,
+    );
+    console.log(
+      `MEASURE batch_poll polled=${answer.polled} settled=${answer.settled} ` +
+        `version=${after.result_version} succeeded=${after.succeeded} failed=${after.failed}`,
     );
   },
 );

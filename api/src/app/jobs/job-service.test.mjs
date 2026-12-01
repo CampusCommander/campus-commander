@@ -77,6 +77,12 @@ const orchestrationOf = (overrides = {}) => {
         return overrides.startDeviceCommandPoll(input);
       return 'poll-execution-1';
     },
+    startJobBatchPoll: async (input) => {
+      calls.push({ name: 'startJobBatchPoll', input });
+      if (overrides.startJobBatchPoll)
+        return overrides.startJobBatchPoll(input);
+      return 'batch-poll-execution-1';
+    },
   };
 };
 
@@ -89,13 +95,38 @@ const admitted = (overrides = {}) => ({
   ...overrides,
 });
 
-const serviceOf = ({ database, cache, orchestration, clock }) =>
+const serviceOf = ({
+  database,
+  cache,
+  orchestration,
+  clock,
+  storage,
+  transaction,
+}) =>
   new JobService({
     database,
     cache,
     orchestration,
+    storage,
+    transaction,
     clock: clock ?? (() => 0),
   });
+
+/** An artifact store and transaction that no empty tick reaches. */
+const batchDependencies = () => ({
+  storage: {
+    openRead: async () => {
+      throw new Error('No artifact is read by an empty tick.');
+    },
+    stageStreamWithin: async () => {
+      throw new Error('No artifact is staged by an empty tick.');
+    },
+    discardStaged: async () => true,
+  },
+  transaction: async (run) => {
+    throw new Error('No transaction opens in an empty tick.');
+  },
+});
 
 const admissionDatabase = ({ heldAnswer = null, publications = [] } = {}) =>
   databaseOf([
@@ -970,8 +1001,11 @@ test('a slow tick never delays the relay', async () => {
   await tick;
 });
 
-/** The statements of one tick with no work, plus a due poll job. */
-const pollTickDatabase = (due = [{ jobId: OTHER_JOB, leaseId: LEASE }]) =>
+/** The statements of one tick with no work, plus a due poll job and due batch polls. */
+const pollTickDatabase = (
+  due = [{ jobId: OTHER_JOB, leaseId: LEASE }],
+  batchPolls = [],
+) =>
   databaseOf([
     [
       'SELECT DISTINCT j.customer_id FROM cc.jobs j',
@@ -989,6 +1023,9 @@ const pollTickDatabase = (due = [{ jobId: OTHER_JOB, leaseId: LEASE }]) =>
     ['SELECT j.job_id FROM cc.jobs j JOIN', () => []],
     ['SELECT cc.due_device_command_polls', () => [{ result: due }]],
     ['SELECT cc.record_device_command_poll_start', () => [{ result: true }]],
+    ['SELECT cc.recover_job_batches', () => [{ result: [] }]],
+    ['SELECT cc.reserve_job_batches', () => [{ result: [] }]],
+    ['SELECT cc.start_job_batch_polls', () => [{ result: batchPolls }]],
   ]);
 
 test('the tick starts one poll flow for each due command job and records it', async () => {
@@ -1049,6 +1086,108 @@ test('a poll start that fails leaves the lease to lapse and runs the rest of the
     LEASE,
     'poll-execution-2',
   ]);
+});
+
+test('the tick starts one batch poll flow for each due batch after the dispatch pass', async () => {
+  const attempt = '77777777-7777-4777-8777-777777777777';
+  const correlation = '88888888-8888-4888-8888-888888888888';
+  const database = pollTickDatabase(
+    [],
+    [
+      {
+        customerId: CUSTOMER,
+        jobId: JOB,
+        batch: 3,
+        pollAttempt: attempt,
+        correlationId: correlation,
+      },
+    ],
+  );
+  const orchestration = orchestrationOf();
+  const service = serviceOf({
+    database,
+    cache: cacheOf(),
+    orchestration,
+    ...batchDependencies(),
+  });
+  await service.tick();
+  const started = orchestration.calls.filter(
+    (call) => call.name === 'startJobBatchPoll',
+  );
+  assert.deepEqual(
+    started.map((call) => call.input),
+    [
+      {
+        customerId: CUSTOMER,
+        jobId: JOB,
+        batch: 3,
+        leaseId: attempt,
+        correlationId: correlation,
+      },
+    ],
+  );
+  const dispatchAt = database.calls.findIndex((call) =>
+    call.text.includes('cc.reserve_job_batches'),
+  );
+  const pollAt = database.calls.findIndex((call) =>
+    call.text.includes('cc.start_job_batch_polls'),
+  );
+  assert.ok(dispatchAt >= 0, 'The tick ran the dispatch pass.');
+  assert.ok(
+    pollAt > dispatchAt,
+    'The batch poll starts after the dispatcher pass.',
+  );
+});
+
+test('a failed batch poll start leaves the lease to lapse and starts the rest', async () => {
+  const database = pollTickDatabase(
+    [],
+    [
+      {
+        customerId: CUSTOMER,
+        jobId: JOB,
+        batch: 0,
+        pollAttempt: LEASE,
+        correlationId: CORRELATION,
+      },
+      {
+        customerId: CUSTOMER,
+        jobId: OTHER_JOB,
+        batch: 1,
+        pollAttempt: LEASE,
+        correlationId: CORRELATION,
+      },
+      // A row without an attempt names no lease, so it starts no flow.
+      {
+        customerId: CUSTOMER,
+        jobId: JOB,
+        batch: 2,
+        pollAttempt: '',
+        correlationId: CORRELATION,
+      },
+    ],
+  );
+  const orchestration = orchestrationOf({
+    startJobBatchPoll: async (input) => {
+      if (input.jobId === JOB) throw new Error('kestra unavailable');
+      return 'batch-poll-execution-2';
+    },
+  });
+  const service = serviceOf({
+    database,
+    cache: cacheOf(),
+    orchestration,
+    ...batchDependencies(),
+  });
+  await service.tick();
+  const started = orchestration.calls.filter(
+    (call) => call.name === 'startJobBatchPoll',
+  );
+  assert.deepEqual(
+    started.map((call) => call.input.batch),
+    [0, 1],
+    'The failed start stops no sibling row, and the row without an attempt starts no flow.',
+  );
 });
 
 test('the tick reads a customer with an awaiting-devices command job', async () => {

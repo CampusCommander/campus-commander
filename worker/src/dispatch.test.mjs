@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import test from 'node:test';
 import {
+  handleDeviceCommandPollDispatch,
   handleDeviceSyncDispatch,
   handleEntitySyncDispatch,
   handleJobBatchDispatch,
@@ -267,4 +268,138 @@ test('the job batch dispatch refuses another route and another method', async ()
     false,
   );
   assert.equal(second.status, 0);
+});
+
+/** The four keys of the old command poll body. */
+const commandPollBody = () => ({
+  executionId: 'execution-1',
+  customerId,
+  jobId: randomUUID(),
+  leaseId: randomUUID(),
+  correlationId: randomUUID(),
+});
+
+test('a numeric batch runs the job batch poll and answers its outcome', async () => {
+  for (const outcome of [
+    'superseded',
+    'attempt-fenced',
+    'settled',
+    'awaiting-devices',
+  ]) {
+    const answer = response();
+    const body = { ...commandPollBody(), batch: 4 };
+    const handled = await handleDeviceCommandPollDispatch(
+      request('/dispatch/device-command-poll', body),
+      answer,
+      { secret, signal: AbortSignal.timeout(5000) },
+      {
+        async runJobBatchPoll(received) {
+          assert.deepEqual(received, body);
+          return { outcome, polled: 2, settled: 1 };
+        },
+        async pollDeviceCommands() {
+          assert.fail('A batch body must not run the old poll.');
+        },
+      },
+    );
+    assert.equal(handled, true);
+    assert.equal(answer.status, 200);
+    assert.deepEqual(JSON.parse(answer.body), {
+      executionId: body.executionId,
+      correlationId: body.correlationId,
+      status: outcome,
+      outcome,
+      polled: 2,
+      settled: 1,
+    });
+  }
+});
+
+test('a body without a batch keeps the old schema and runs the old poll', async () => {
+  for (const body of [
+    commandPollBody(),
+    // The poll flow sends the optional input as null when it is absent.
+    { ...commandPollBody(), batch: null },
+  ]) {
+    const answer = response();
+    const handled = await handleDeviceCommandPollDispatch(
+      request('/dispatch/device-command-poll', body),
+      answer,
+      { secret, signal: AbortSignal.timeout(5000) },
+      {
+        async pollDeviceCommands(received) {
+          assert.deepEqual(received, {
+            customerId: body.customerId,
+            jobId: body.jobId,
+            leaseId: body.leaseId,
+            correlationId: body.correlationId,
+          });
+          return { outcome: 'settled', claimed: 1, settled: 1 };
+        },
+        async runJobBatchPoll() {
+          assert.fail(
+            'A body without a numeric batch must not run the batch poll.',
+          );
+        },
+      },
+    );
+    assert.equal(handled, true);
+    assert.equal(answer.status, 200);
+    assert.deepEqual(JSON.parse(answer.body), {
+      executionId: body.executionId,
+      correlationId: body.correlationId,
+      status: 'settled',
+      outcome: 'settled',
+      claimed: 1,
+      settled: 1,
+    });
+  }
+});
+
+test('a bad batch poll body answers 400 and never reaches a poll', async () => {
+  for (const body of [
+    { ...commandPollBody(), batch: 4, extra: true },
+    { ...commandPollBody(), batch: -1 },
+    { ...commandPollBody(), batch: 4, leaseId: 'not-a-uuid' },
+  ]) {
+    const answer = response();
+    let called = false;
+    const handled = await handleDeviceCommandPollDispatch(
+      request('/dispatch/device-command-poll', body),
+      answer,
+      { secret, signal: AbortSignal.timeout(5000) },
+      {
+        async runJobBatchPoll() {
+          called = true;
+          return { outcome: 'settled' };
+        },
+        async pollDeviceCommands() {
+          called = true;
+          return { outcome: 'settled' };
+        },
+      },
+    );
+    assert.equal(handled, true);
+    assert.equal(answer.status, 400);
+    assert.deepEqual(JSON.parse(answer.body), { error: 'invalid-payload' });
+    assert.equal(called, false);
+  }
+});
+
+test('a store failure of the batch poll answers 503', async () => {
+  const answer = response();
+  const body = { ...commandPollBody(), batch: 0 };
+  const handled = await handleDeviceCommandPollDispatch(
+    request('/dispatch/device-command-poll', body),
+    answer,
+    { secret, signal: AbortSignal.timeout(5000) },
+    {
+      async runJobBatchPoll() {
+        throw new DeviceSyncError('store-unavailable');
+      },
+    },
+  );
+  assert.equal(handled, true);
+  assert.equal(answer.status, 503);
+  assert.deepEqual(JSON.parse(answer.body), { error: 'store-unavailable' });
 });

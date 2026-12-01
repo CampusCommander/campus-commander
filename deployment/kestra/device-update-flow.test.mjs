@@ -105,14 +105,17 @@ test('device_update finishes once after the batches and on flow failure', async 
   );
 });
 
-test('device_command_poll posts one worker request with the four inputs', async () => {
+test('device_command_poll posts one worker request with the four inputs and the optional batch', async () => {
   const flowDefinition = await flow('device-command-poll.yaml');
   assert.equal(flowDefinition.id, 'device_command_poll');
   assert.equal(flowDefinition.namespace, 'campus.application');
   assert.deepEqual(
     flowDefinition.inputs.map((input) => input.id),
-    ['customerId', 'jobId', 'leaseId', 'correlationId'],
+    ['customerId', 'jobId', 'leaseId', 'correlationId', 'batch'],
   );
+  // The batch belongs to a fan-out poll run. The old command poll sends no value (section 6.6).
+  assert.equal(flowDefinition.inputs[4].type, 'INT');
+  assert.equal(flowDefinition.inputs[4].required, false);
   assert.equal(flowDefinition.concurrency, undefined);
   assert.equal(flowDefinition.tasks.length, 1);
   const [poll] = flowDefinition.tasks;
@@ -127,6 +130,7 @@ test('device_command_poll posts one worker request with the four inputs', async 
     'jobId',
     'leaseId',
     'correlationId',
+    'batch',
   ])
     assert.match(poll.body, new RegExp(`"${field}"`), field);
   assert.equal(flowDefinition.errors, undefined);
