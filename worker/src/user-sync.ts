@@ -15,6 +15,7 @@ import {
   GoogleConnectionError,
   type CredentialCipher,
   type DelegatedCredential,
+  type QuotaWaitOptions,
 } from '@campus/google-connection';
 import { recordSeconds, type EntityCache } from './entity-cache';
 import {
@@ -22,6 +23,7 @@ import {
   DeviceSyncError,
   LeaseWatch,
   callStore,
+  readQuotaWait,
   type DeviceSyncDatabase,
   type SyncTimers,
 } from './device-sync';
@@ -31,6 +33,7 @@ export interface UserReader {
     credential: DelegatedCredential,
     customerId: string,
     signal: AbortSignal,
+    quota?: QuotaWaitOptions,
   ): AsyncIterable<UserObservation[]>;
 }
 
@@ -114,6 +117,8 @@ export class UserSync {
     let failure: string | null = null;
     try {
       try {
+        // FSQA: one settings read after the claim, before the first page of the run.
+        const quota = await readQuotaWait(this.database, input.customerId);
         const credential = this.cipher.open(claim.envelope, {
           recordId: claim.credentialId,
           customerId: input.customerId,
@@ -123,6 +128,7 @@ export class UserSync {
           credential,
           input.customerId,
           renewal.signal,
+          quota,
         )) {
           renewal.throwIfRefused();
           await this.call('SELECT cc.stage_users($1,$2,$3,$4) AS result', [
