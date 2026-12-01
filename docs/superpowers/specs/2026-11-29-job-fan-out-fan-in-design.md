@@ -371,7 +371,7 @@ The job service runs a closing write on its tick for each batch that section 4.3
 The command lifecycle of the command design §4 stays. Its per-operation state moves into the result file, and its schedule moves to the batch row.
 
 1. **Issue settlement.** In the final publish, an accepted command becomes `issued` with `commandId` and `commandState` `pending-delivery`.
-   `pollAfter` is the settlement time plus 15 seconds. `pollDeadlineAt` is the issue time plus 7 days (command design §4, step 3).
+   `pollAfter` is the settlement time plus 15 seconds. `pollDeadlineAt` is the issue time plus 30 days for Wipe user data and Powerwash (ruling 2, `docs/workflows/wipe-powerwash-deprovision.md:88`). It is the issue time plus 7 days for Reboot (command design §4, step 3).
 2. **Batch.** A batch with an `issued` item becomes `awaiting-devices`. It frees its slot. `next_poll_at` is the earliest `pollAfter` of its `issued` items.
 3. **Job.** With no batch `pending`, `starting`, or `running`, and one batch `awaiting-devices`, the job takes `awaiting-devices`. `finished_at` stays null (`017-jobs.sql:3404-3411`).
 4. **Poll start.** Each job service tick selects at most 10 `awaiting-devices` batches with a due `next_poll_at` and no live poll lease.

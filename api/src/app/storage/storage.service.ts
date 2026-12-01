@@ -59,6 +59,11 @@ interface ArtifactStore {
   }): Promise<boolean>;
   publish(manifest: ArtifactDescriptor): Promise<unknown>;
   openRead(artifactId: string): Promise<AsyncIterable<Buffer>>;
+  /** Read one artifact on the caller's transaction client, so a long load borrows no client. */
+  openReadWithin(
+    client: QueryClient,
+    artifactId: string,
+  ): Promise<AsyncIterable<Buffer>>;
   remove(manifest: { artifactId: string; attemptId: string }): Promise<boolean>;
   /** Remove each artifact whose retention passed. Returns the number removed. */
   purgeExpired(): Promise<number>;
@@ -181,6 +186,18 @@ export class StorageService
    */
   async openRead(artifactId: string): Promise<AsyncIterable<Buffer>> {
     return (await this.connection()).openRead(artifactId);
+  }
+
+  /**
+   * Stream one published artifact on the caller's transaction client. A loader that holds a
+   * transaction borrows no second pool connection, so concurrent cold reads cannot starve the
+   * application pool while they wait for one job.
+   */
+  async openReadWithin(
+    client: QueryClient,
+    artifactId: string,
+  ): Promise<AsyncIterable<Buffer>> {
+    return (await this.connection()).openReadWithin(client, artifactId);
   }
 
   /**

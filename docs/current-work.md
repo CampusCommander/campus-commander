@@ -1,6 +1,6 @@
 # Current work
 
-Updated: 2026-11-30.
+Updated: 2026-12-01.
 
 ## Authorized now
 
@@ -76,6 +76,30 @@ On 2026-11-28 the owner signed off slice S3, Attribute values. The sign-off pack
 
 On 2026-11-28 the owner approved an installer fix for a normal account on port 443. The question was: "Should I fix the installer so a normal account can install on port 443?" Owner, in the main chat: "2) 2 yes". Card `t_8aef320c` builds the fix.
 
+On 2026-11-30 the owner started the Fleet Status build.
+The main chat asked "FB1, when the Fleet Status build starts."
+Option A read "now, as the one active user workflow beside the backend pipeline work."
+Owner, in the main chat: "A".
+
+On 2026-12-01 the owner signed off slice FS1, Devices now, of Fleet Status.
+The main chat asked FS-A (package item 1), FS-B (package item 3), and FS-C, "Everything else in the package".
+FS-C option A read "sign off on the rest as recommended:".
+It kept items 2, 4, 5, 6, and 7, and it gave item 8 a small fix.
+It also listed "the 29 new strings and 26 defaults in the wording file".
+Owner, in the main chat: "fs-a) A", "fs-b) A", and "fs-c) A".
+
+On 2026-12-01 the owner chose the quota rule of the device and user refreshes (FS-A, package item 1).
+The question was "Quota retry limit for device and user refreshes".
+Option A read "the refreshes follow Retry-After and stop at the Job settings quota wait limit, the same as job batches."
+Owner, in the main chat: "fs-a) A".
+A change card builds it. It replaces the fixed limit of 25 retries for each page.
+
+On 2026-12-01 the owner chose to remove the permission note box above the Devices grid (FS-B, package item 3).
+The question was "Permission note box on Devices for a Device-Read-only person".
+Option A read "remove the box when the person has none of those permissions. Buttons stay disabled."
+Owner, in the main chat: "fs-b) A".
+A change card builds it.
+
 On 2026-10-21 the owner authorized development order step 5 with device commands first.
 The owner chose the answer "Device commands (Reboot, Disable, Wipe, and others)" to "What should step 5 build first?".
 The owner chose the answer "Reboot, Disable, Re-enable first; Wipe, Powerwash, Deprovision next" to "If device commands come first: which commands go in the first build?".
@@ -86,6 +110,67 @@ On 2026-10-19 the owner queued two items after the bulk-actions stage. PRs #70 a
 2. Then add pre-filled delegation links to Diagnostics and to the denied prompt on the Devices page.
 
 Device write tests use admin-sdk-mock. The existing test authorization does not include device writes.
+
+### Fleet Status (slice FS1 signed off 2026-12-01)
+
+The [record](workflows/fleet-status.md) defines the workflow. The [technical design](research/fleet-status-technical-design.md) holds the slices, the contracts, and the defaults.
+The approved [Fleet Status mockup](ui/designs/2026-11-30-fleet-status.html) sets states 01 to 09.
+
+PRs #297, #299, #300, #302, #304, and #306 hold the slice FS1 build.
+PR #297 stored the approved mockup, and PR #299 removed the selection notes (N1).
+
+Three fixes merged before the sign-off. PR #309 gives a count of 1 the singular noun. PR #310 makes Filter in the column menu apply the filter. PR #311 keeps the lease of a refresh through a long quota wait.
+`main` was `56c53df` at the sign-off.
+
+On 2026-12-01 the owner signed off the build. Owner, in the main chat:
+
+<!-- prettier-ignore -->
+> fs-a) A
+> fs-b) A
+> fs-c) A
+
+FS-A and FS-B each chose a change. FS-C kept every other item as the package recommended:
+
+- Item 1: the device and user refreshes follow Retry-After and stop at the Job settings `Quota wait limit`. A change card builds it.
+- Item 2: the quota reason shows only to the person who pressed Refresh and to a person who reads jobs. It stays as built.
+- Item 3: the Devices page shows no permission note box to a person who holds none of its six permissions. Bulk Actions stays disabled. A change card builds it.
+- Item 4: the first-run sentence names devices and users, and FS1 offers Refresh Devices only. It stays as built. Slice FS3 adds Refresh Users.
+- Item 5: the stale Users page shows a second `Refresh users` button in its banner. It stays as built.
+- Item 6: a Between filter with one empty date or a reversed range disables Apply with no message. It stays as built.
+- Item 7: the help buttons of Fleet Status open the general help section of Your account. They stay as built.
+- Item 8: the popup of the header filter button takes no focus when it opens. A small fix card follows.
+
+The sign-off accepts the drafted wording in the package's `owner-review-wording.md` as built: 29 strings and 26 defaults. The changes of items 1, 3, and 8 apply on top.
+D1 to D10 are defaults E1, E2, E5 to E9, E12, E13, and E15 of design section 14.3.
+The nine singular labels of PR #309 also stay as built.
+
+Two examples follow. "The device counts did not load." shows on a failed count read. "Before or empty" names the new Device contact operator.
+
+These design gaps stay recorded:
+
+- Frame 06 draws the time of the failed run beside `Failed`. The build shows the time of the last successful sync (stated default 4 of the record).
+- Frame 07 draws Refresh Users. Slice FS1 offers Refresh Devices only (item 4).
+- No approved frame draws the Devices page for a person with Device Read alone (item 3).
+- No Fleet Status help section exists (item 7).
+
+Three runs support the sign-off. Each ran on admin-sdk-mock 0.4.0, tier `medium`, with 7,000 devices and 6,703 users:
+
+- Rehearsal FS1q (`t_d11c6772`) ran Completion item 1 of the record at `febcaa0`. It passed 13 steps and failed steps 4, 11, and 14.
+- Diagnosis fs1diag (`t_ff640a5b`) signed in the Device Read person of step 16 at `0b2a887`. Its walk of frame 09 passed.
+- Re-run fs1r (`t_fdcc023c`) passed steps 4, 11, and 14 at `56c53df`, after PRs #310 and #311.
+
+This is the surface that stays unverified:
+
+- Live Google reads. Live check L2 of the record stays open.
+- A stale state by age after a ready sync. The mock has no lever for it.
+- The failed count read with `Try again`, and the loading line.
+- The `Other status` row. The mock gives every device a known status.
+- `Never` above 0. Postgres tests T1, T4, and T10 cover it.
+- The 409 answer to a second Refresh from another tab. Re-run fs1r proved it through the API only.
+- The quota reason for a second person, and the column filter with one empty Between date.
+- A screen reader, Firefox, and WebKit.
+
+The reviewer follow-ups of the slice FS1 cards wait in the `swe` board triage. The owner handles triage in his own session.
 
 ### Google users slice S3 Attribute values (signed off 2026-11-28)
 
@@ -497,7 +582,7 @@ On 2026-11-30 the owner approved the screens of [OrgUnit-scoped resource access]
 The build waits for the shared entity kit (OU6). No build card is authorized.
 
 On 2026-11-30 the owner approved the screens of [Fleet Status](workflows/fleet-status.md) (gap G22) and answered its questions. Owner, in the main chat: "I like the fleet status screens."
-No build card is authorized. The removal of the selection notes from Devices and Users (N1, N2) is a separate frontend card.
+On 2026-11-30 the owner started the build ("A", FB1). The [Fleet Status section](#fleet-status-slice-fs1-signed-off-2026-12-01) records slice FS1. PR #299 removed the selection notes (N1).
 
 On 2026-10-05, the owner warned against designing "curtains for a dog house."
 Ask the owner only about decisions that are expensive to change or that block the next buildable step.
