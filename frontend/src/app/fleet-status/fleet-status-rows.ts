@@ -1,0 +1,242 @@
+import {
+  BATTERY_LABELS,
+  deviceFleetStatusLink,
+  type DeviceFleetBattery,
+  type DeviceFleetStatus,
+} from '@campus/application-contracts';
+
+/** How a count row sits in its section: plain, secondary, warning edged, or the section total. */
+export type FleetRowKind = 'row' | 'aside' | 'attention' | 'total';
+
+/** One row of a section count table: a label and one count in tabular numerals. */
+export interface FleetCountRow {
+  /** A stable identity for the row. */
+  key: string;
+  label: string;
+  /** The tree depth of an organization unit row. The root is 0. */
+  depth: number;
+  /** The row holds units inside it, so it carries a toggle. */
+  toggle: boolean;
+  /** The toggle of this row is open. */
+  open: boolean;
+  count: number;
+  /** The drill-through link of the count, or null for a count without a link. */
+  link: string | null;
+  /** The accessible name of the count link. Empty for a plain count. */
+  aria: string;
+  kind: FleetRowKind;
+  /** The row starts a later group, so it draws the group border above it. */
+  groupStart: boolean;
+}
+
+const NOUN = { devices: 'devices' } as const;
+
+export function fleetCount(count: number): string {
+  return count.toLocaleString('en-US');
+}
+
+/** The label of an organization unit row: the last part of its path (composition choice 7). */
+export function orgUnitLabel(path: string): string {
+  return path === '/'
+    ? 'All organization units'
+    : (path.split('/').pop() ?? path);
+}
+
+/** The path of the unit that holds `path`, or null for the root. */
+function parentOf(path: string): string | null {
+  if (path === '/') return null;
+  const cut = path.lastIndexOf('/');
+  return cut <= 0 ? '/' : path.slice(0, cut);
+}
+
+/** The number of path segments, so the root is 0 and a top-level unit is 1. */
+function depthOf(path: string): number {
+  return path === '/' ? 0 : path.split('/').length - 1;
+}
+
+interface OrgUnitNode {
+  path: string;
+  total: number;
+  children: string[];
+}
+
+/**
+ * The tree nodes of the answer, in path order. An ancestor without its own counted row keeps its
+ * aggregated `total`, so `/Carts` holds the count of `/Carts/Library` (section 7.3).
+ */
+function orgUnitNodes(answer: DeviceFleetStatus): Map<string, OrgUnitNode> {
+  const nodes = new Map<string, OrgUnitNode>();
+  for (const row of answer.orgUnits?.rows ?? []) {
+    if (row.total <= 0) continue;
+    nodes.set(row.path, { path: row.path, total: row.total, children: [] });
+  }
+  // The root always shows. An answer without it still roots the tree at the population.
+  if (!nodes.has('/'))
+    nodes.set('/', {
+      path: '/',
+      total: answer.devices?.population ?? 0,
+      children: [],
+    });
+  for (const path of [...nodes.keys()]) {
+    if (path === '/') continue;
+    let parent = parentOf(path);
+    // An ancestor that holds no counted row is absent from the answer (E5).
+    while (parent !== null && !nodes.has(parent)) parent = parentOf(parent);
+    nodes.get(parent ?? '/')?.children.push(path);
+  }
+  return nodes;
+}
+
+/**
+ * The visible organization unit rows (composition choice 7): the root, one level of its units,
+ * and the units inside every open row. The root counts the population.
+ */
+export function orgUnitRows(
+  answer: DeviceFleetStatus,
+  open: ReadonlySet<string>,
+): FleetCountRow[] {
+  const nodes = orgUnitNodes(answer);
+  const rows: FleetCountRow[] = [];
+  for (const node of nodes.values()) {
+    const depth = depthOf(node.path);
+    const parent = parentOf(node.path);
+    const visible =
+      node.path === '/' ||
+      depth === 1 ||
+      (parent !== null && (parent === '/' || open.has(parent)));
+    if (!visible) continue;
+    rows.push({
+      key: node.path,
+      label: orgUnitLabel(node.path),
+      depth,
+      toggle: node.children.length > 0,
+      open: node.path === '/' || open.has(node.path),
+      count: node.total,
+      link: deviceFleetStatusLink(answer, {
+        section: 'orgUnits',
+        path: node.path,
+      }),
+      aria: `${fleetCount(node.total)} ${NOUN.devices} in ${
+        node.path === '/' ? 'all organization units' : node.path
+      }`,
+      kind: 'row',
+      groupStart: false,
+    });
+  }
+  const devices = answer.devices;
+  if (devices) {
+    const aside: FleetCountRow[] = [
+      {
+        key: 'deprovisioned',
+        label: 'Deprovisioned',
+        depth: 0,
+        toggle: false,
+        open: false,
+        count: devices.deprovisioned,
+        link: deviceFleetStatusLink(answer, {
+          section: 'devices',
+          key: 'deprovisioned',
+        }),
+        aria: `${fleetCount(devices.deprovisioned)} deprovisioned devices`,
+        kind: 'aside',
+        groupStart: true,
+      },
+    ];
+    // E3: another status has one count and no link. It shows only when it holds a device.
+    if (devices.otherStatus > 0)
+      aside.push({
+        key: 'otherStatus',
+        label: 'Other status',
+        depth: 0,
+        toggle: false,
+        open: false,
+        count: devices.otherStatus,
+        link: null,
+        aria: '',
+        kind: 'aside',
+        groupStart: false,
+      });
+    rows.push(...aside);
+  }
+  return rows;
+}
+
+/** The five contact bands and the headline row (composition choice 8). */
+export function contactRows(answer: DeviceFleetStatus): FleetCountRow[] {
+  const contact = answer.contact;
+  if (!contact) return [];
+  const bands: { key: keyof typeof contact; label: string }[] = [
+    { key: 'days0to7', label: '0 to 7 days' },
+    { key: 'days8to28', label: '8 to 28 days' },
+    { key: 'days29to90', label: '29 to 90 days' },
+    { key: 'over90', label: 'Over 90 days' },
+    { key: 'never', label: 'Never' },
+  ];
+  const rows = bands.map((band, index): FleetCountRow => {
+    const count = contact[band.key];
+    return {
+      key: band.key,
+      label: band.label,
+      depth: 0,
+      toggle: false,
+      open: false,
+      count,
+      link: deviceFleetStatusLink(answer, {
+        section: 'contact',
+        key: band.key,
+      }),
+      aria: `${fleetCount(count)} ${NOUN.devices}, last contact ${band.label}`,
+      // The three bands past 28 days carry a warning edge (FS4 A).
+      kind: index >= 2 ? 'attention' : 'row',
+      groupStart: index === 2,
+    };
+  });
+  rows.push({
+    key: 'noRecentContact',
+    label: 'No recent contact',
+    depth: 0,
+    toggle: false,
+    open: false,
+    count: contact.noRecentContact,
+    link: deviceFleetStatusLink(answer, {
+      section: 'contact',
+      key: 'noRecentContact',
+    }),
+    aria: `${fleetCount(contact.noRecentContact)} ${NOUN.devices} with no recent contact`,
+    kind: 'total',
+    groupStart: true,
+  });
+  return rows;
+}
+
+/** The five battery classes with the labels of `BATTERY_LABELS` (composition choice 11). */
+export function batteryRows(answer: DeviceFleetStatus): FleetCountRow[] {
+  const battery = answer.battery;
+  if (!battery) return [];
+  const classes: { key: keyof DeviceFleetBattery; value: string }[] = [
+    { key: 'normal', value: 'normal' },
+    { key: 'replaceSoon', value: 'replace-soon' },
+    { key: 'replaceNow', value: 'replace-now' },
+    { key: 'noReport', value: 'no-report' },
+    { key: 'unavailable', value: 'unavailable' },
+  ];
+  return classes.map((item): FleetCountRow => {
+    const count = battery[item.key];
+    const label = BATTERY_LABELS[item.value as keyof typeof BATTERY_LABELS];
+    return {
+      key: item.key,
+      label,
+      depth: 0,
+      toggle: false,
+      open: false,
+      count,
+      link: deviceFleetStatusLink(answer, {
+        section: 'battery',
+        key: item.key,
+      }),
+      aria: `${fleetCount(count)} ${NOUN.devices}, battery ${label}`,
+      kind: 'row',
+      groupStart: false,
+    };
+  });
+}

@@ -24,6 +24,10 @@ import type {
   DevicePredicate,
   DeviceRow,
 } from '@campus/application-contracts';
+import {
+  deviceDrillThroughSchema,
+  expandDeviceDrillThrough,
+} from '@campus/application-contracts';
 import { AuthStore } from '../auth.store';
 import { DevicesStore } from './devices.store';
 import { DeviceGrid } from './device-grid';
@@ -71,6 +75,10 @@ import { GoogleHealthStore } from '../google-connection/health.store';
 /** The panel's second line while the pending view is on (mockup state 04). */
 export const PENDING_VIEW_LINE =
   'Showing only devices with pending changes. Show all devices returns to your filters.';
+
+/** The line that a Fleet Status link shows when its filters did not parse (design section 8.4). */
+export const DRILL_THROUGH_INVALID_TEXT =
+  'This Fleet Status link is not valid. The filters did not change.';
 
 /** The three Bulk Actions entries of the owner mockup of 2026-10-21, and the three of
  * 2026-10-28 below their divider (states 01). */
@@ -139,6 +147,12 @@ export class DevicesPage implements OnInit, OnDestroy {
   protected readonly gridId = DEVICE_GRID_ID;
   /** The ?job= value that opened the dialog, so a repeat does not reopen it. */
   private openedJob: string | null = null;
+  /** The ?filters= value that this page expanded, so a repeat does not replace the chips again. */
+  private landedFilters: string | null = null;
+  /** A Fleet Status link that did not parse kept the chips (design section 8.4). */
+  protected readonly landingError = signal(false);
+  /** The line that a failed Fleet Status landing shows. */
+  protected readonly invalidLinkText = DRILL_THROUGH_INVALID_TEXT;
   private querySub: Subscription | undefined;
   private readonly injector = inject(Injector);
   private readonly chips = viewChildren<ElementRef<HTMLButtonElement>>('chip');
@@ -475,7 +489,9 @@ export class DevicesPage implements OnInit, OnDestroy {
     void this.store.init();
     // The Activity row of an own export links here with ?job= (behavior 5). Closing the
     // dialog drops the parameter, so the same row must open it again (R3).
+    // A Fleet Status count links here with ?filters= (design section 8.4).
     this.querySub = this.route.queryParamMap.subscribe((params) => {
+      this.landDrillThrough(params.get('filters'));
       const job = params.get('job');
       if (!job) {
         this.openedJob = null;
@@ -490,6 +506,62 @@ export class DevicesPage implements OnInit, OnDestroy {
   ngOnDestroy(): void {
     this.querySub?.unsubscribe();
     this.store.leave();
+  }
+
+  /**
+   * A count link of Fleet Status lands here (design section 8.4). The filters parse, a subtree
+   * expands through the OU list, and the chips become the result. The parameter then leaves the
+   * URL, and `job` stays. A link that does not parse keeps the chips and shows its line.
+   */
+  private landDrillThrough(value: string | null): void {
+    if (!value) {
+      this.landedFilters = null;
+      this.landingError.set(false);
+      return;
+    }
+    // The subscription repeats for the same parameter. One landing owns it.
+    if (value === this.landedFilters) return;
+    this.landedFilters = value;
+    this.landingError.set(false);
+    void this.applyDrillThrough(value);
+  }
+
+  private async applyDrillThrough(value: string): Promise<void> {
+    let body: unknown;
+    try {
+      body = JSON.parse(value);
+    } catch {
+      this.landingError.set(true);
+      return;
+    }
+    const entries = deviceDrillThroughSchema.safeParse(body);
+    if (!entries.success) {
+      this.landingError.set(true);
+      return;
+    }
+    // The subtree expands through the built OU list, so the chip stays short in the URL.
+    let paths: string[];
+    try {
+      await this.store.loadOrgUnits();
+      paths = this.store.orgUnits().map((unit) => unit.path);
+    } catch {
+      // A failed OU read keeps the parameter and reports the link, so a reload can land it.
+      this.landingError.set(true);
+      return;
+    }
+    const predicates = expandDeviceDrillThrough(entries.data, paths);
+    if (!predicates) {
+      this.landingError.set(true);
+      return;
+    }
+    this.store.setPredicates(predicates);
+    // The landing parameter is spent. A later chip edit stays.
+    void this.router.navigate([], {
+      relativeTo: this.route,
+      queryParams: { filters: null },
+      queryParamsHandling: 'merge',
+      replaceUrl: true,
+    });
   }
 
   protected refresh(): void {

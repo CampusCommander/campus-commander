@@ -74,6 +74,17 @@ export const routes: Routes = [
           import('./devices/devices').then((m) => m.DevicesPage),
       },
       {
+        path: 'fleet-status',
+        title: 'Fleet Status · Campus Commander',
+        canActivate: [
+          () =>
+            devicesReadable(inject(AuthStore)) ||
+            inject(Router).parseUrl('/account'),
+        ],
+        loadComponent: () =>
+          import('./fleet-status/fleet-status').then((m) => m.FleetStatusPage),
+      },
+      {
         path: 'users',
         title: 'Users · Campus Commander',
         canActivate: [

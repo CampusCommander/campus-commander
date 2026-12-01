@@ -1,0 +1,333 @@
+:host {
+  display: block;
+  min-width: 0;
+}
+.fleet {
+  display: flex;
+  flex-direction: column;
+  gap: var(--cc-space-md);
+  min-width: 0;
+}
+.page-header h1 {
+  margin-block-end: 0;
+}
+.subtitle {
+  margin-block-start: var(--cc-space-xs);
+  color: var(--cc-text-secondary);
+}
+.error {
+  color: var(--cc-status-error-text);
+}
+/* Composition choice 3: the freshness header takes the filter/action row of the entity pages. */
+.filter-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--cc-space-sm);
+}
+.freshness,
+.actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--cc-space-sm) var(--cc-space-xl);
+  min-height: 40px;
+}
+.actions {
+  gap: var(--cc-space-sm);
+}
+.fresh {
+  display: flex;
+  align-items: center;
+  gap: var(--cc-space-sm);
+  margin: 0;
+}
+.fresh > mat-icon {
+  flex: none;
+  color: var(--cc-text-secondary);
+}
+.fresh .what {
+  font-weight: 500;
+}
+.fresh .age {
+  color: var(--cc-text-secondary);
+}
+.fresh .failed {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--cc-space-xs);
+  color: var(--cc-status-error-text);
+  font-weight: 500;
+}
+.fresh .failed mat-icon {
+  font-size: 18px;
+  width: 18px;
+  height: 18px;
+}
+/* B23: the exact time shows on pointer hover and on keyboard focus. */
+.time {
+  display: inline-flex;
+  align-items: baseline;
+  gap: var(--cc-space-xs);
+  border-radius: 2px;
+}
+.time:focus {
+  outline: 2px solid var(--cc-text-link);
+  outline-offset: 2px;
+}
+.time .exact {
+  display: none;
+}
+.time:hover .exact,
+.time:focus .exact {
+  display: inline;
+}
+/* The built stale banner of devices.html (composition choice 6). */
+.banner {
+  padding: var(--cc-card-padding);
+  border-radius: var(--cc-radius-control);
+  background: var(--cc-surface-hover);
+}
+.banner h2 {
+  margin-block-start: 0;
+  font-size: 16px;
+}
+.banner p {
+  margin-block-end: 0;
+}
+/* Composition choice 2: three columns, devices first. */
+.sections {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: var(--cc-space-lg);
+  align-items: start;
+}
+.sec {
+  min-width: 0;
+  overflow: hidden;
+  border: 1px solid var(--cc-border);
+  border-radius: var(--cc-radius-control);
+  background: var(--cc-surface-card);
+}
+/* UI-06: a stale section keeps its counts and carries the warning edge. */
+.sec.is-stale {
+  border-inline-start: 4px solid var(--cc-status-warning);
+}
+.sec-head {
+  display: flex;
+  align-items: center;
+  gap: var(--cc-space-xs);
+  min-height: 48px;
+  padding: var(--cc-space-xs) var(--cc-space-xs) 0 var(--cc-space-lg);
+}
+.sec-head h2 {
+  flex: 1;
+  min-width: 0;
+  margin: 0;
+  font-size: 16px;
+  line-height: 24px;
+  font-weight: 500;
+}
+.sec-head > a {
+  flex: none;
+  color: var(--cc-text-secondary);
+}
+.sec-head .stale {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: var(--cc-space-xs);
+  color: var(--cc-status-warning-text);
+  font-weight: 500;
+}
+.sec-head .stale mat-icon {
+  font-size: 18px;
+  width: 18px;
+  height: 18px;
+}
+.sec-def {
+  margin: 0 var(--cc-space-lg);
+  color: var(--cc-text-secondary);
+}
+.sec-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--cc-space-xs) var(--cc-space-sm);
+  margin: var(--cc-space-xs) var(--cc-space-lg) var(--cc-space-md);
+  color: var(--cc-text-secondary);
+  font-size: 12px;
+  line-height: 16px;
+  font-variant-numeric: tabular-nums;
+}
+.sec-meta .total {
+  color: var(--cc-text-primary);
+  font-weight: 500;
+}
+/* A section state message (UI-08): the info banner of devices.html inside the section. */
+.sec-note {
+  margin: 0 var(--cc-space-lg) var(--cc-space-md);
+  padding: var(--cc-space-md);
+  border-inline-start: 4px solid var(--cc-status-info);
+  border-radius: var(--cc-radius-control);
+  background: var(--cc-surface-hover);
+}
+.sec-note h3 {
+  margin: 0;
+  font-size: 14px;
+  line-height: 20px;
+  font-weight: 500;
+}
+.sec-note p {
+  margin: var(--cc-space-xs) 0 0;
+}
+/* Composition choice 4: a Material table per section, with a label and a count column. */
+.count-table {
+  width: 100%;
+  border-block-start: 1px solid var(--cc-border);
+  --mat-table-row-item-container-height: 36px;
+  --mat-table-header-container-height: 40px;
+  --mat-table-row-item-outline-color: var(--cc-border);
+  --mat-table-row-item-label-text-size: 14px;
+  --mat-table-row-item-label-text-line-height: 20px;
+  --mat-table-row-item-label-text-tracking: normal;
+  --mat-table-header-headline-tracking: normal;
+  --mat-table-header-headline-size: 12px;
+  --mat-table-header-headline-line-height: 16px;
+  --mat-table-header-headline-color: var(--cc-text-secondary);
+}
+.count-table .mat-column-count {
+  width: 104px;
+}
+.count-table .mat-mdc-cell,
+.count-table .mat-mdc-header-cell {
+  white-space: nowrap;
+}
+.count-table .num {
+  text-align: end;
+  font-variant-numeric: tabular-nums;
+}
+.count-table .count-link {
+  color: var(--cc-text-link);
+  font-weight: 500;
+  text-decoration: none;
+}
+.count-table .count-link:hover {
+  text-decoration: underline;
+}
+.count-table .zero {
+  color: var(--cc-text-secondary);
+}
+.count-table .tree-cell {
+  display: flex;
+  align-items: center;
+  gap: var(--cc-space-xs);
+  min-width: 0;
+}
+.count-table .twist {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+  color: var(--cc-text-secondary);
+}
+button.twist {
+  cursor: pointer;
+}
+button.twist:hover {
+  background: var(--cc-surface-hover);
+}
+button.twist:focus-visible {
+  outline-offset: -2px;
+}
+.count-table .twist mat-icon {
+  font-size: 20px;
+  width: 20px;
+  height: 20px;
+}
+.count-table .tree-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.count-table tr.aside td {
+  color: var(--cc-text-secondary);
+}
+.count-table tr.aside .count-link {
+  font-weight: 400;
+}
+/* The rows past the 28-day rule of No recent contact (FS4 A) carry a warning edge. */
+.count-table tr.attention td:first-child {
+  box-shadow: inset 3px 0 0 var(--cc-status-warning);
+}
+.count-table tr.group-start td {
+  border-block-start: 1px solid var(--cc-border);
+}
+.count-table tr.total td {
+  background: var(--cc-surface-app);
+  font-weight: 500;
+}
+/* A narrow window keeps every row label: the count column narrows and a long label wraps. */
+@media (max-width: 600px) {
+  .count-table .mat-column-count {
+    width: 72px;
+  }
+  .count-table .mat-mdc-cell,
+  .count-table .mat-mdc-header-cell {
+    padding-inline: var(--cc-space-sm);
+    white-space: normal;
+  }
+  .count-table .tree-cell {
+    align-items: flex-start;
+  }
+  .count-table .tree-label {
+    overflow: visible;
+    text-overflow: clip;
+  }
+}
+/* First run (UI-08 empty state, the first-run card of devices.html). */
+.empty-card {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: var(--cc-space-md);
+  padding: var(--cc-card-padding);
+}
+.empty-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--cc-space-sm);
+  align-self: stretch;
+}
+.empty-card h2 {
+  margin: 0;
+}
+.empty-card p {
+  margin: 0;
+}
+.empty-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--cc-space-sm);
+}
+.empty-head a {
+  color: var(--cc-text-secondary);
+}
+@media (max-width: 1100px) {
+  .sections {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+@media (max-width: 720px) {
+  .sections {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}

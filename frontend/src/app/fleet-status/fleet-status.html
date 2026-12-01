@@ -1,0 +1,391 @@
+<div class="fleet">
+  <header class="page-header">
+    <h1>Fleet Status</h1>
+    <p class="subtitle">Inventory counts</p>
+  </header>
+
+  @if (!store.loaded() && !store.error() && !store.denied()) {
+  <p role="status">Loading device inventory…</p>
+  } @if (store.error(); as error) {
+  <p class="error" role="alert">{{ error }}</p>
+  @if (!store.answer()) {
+  <div>
+    <button mat-stroked-button type="button" (click)="retry()">
+      Try again
+    </button>
+  </div>
+  } } @if (store.loaded() && !store.denied()) { @if (!sync()) {
+  <section class="card" aria-labelledby="fleet-connect-title">
+    <h2 id="fleet-connect-title">Connect Google Workspace</h2>
+    <p>Devices come from the connected Google Workspace customer.</p>
+    <a mat-flat-button routerLink="/google-connection"
+      >Open Google connection</a
+    >
+  </section>
+  } @else if (!published()) {
+  <section
+    class="card empty-card"
+    aria-labelledby="fleet-first-title"
+    aria-live="polite"
+  >
+    <div class="empty-head">
+      <h2 id="fleet-first-title">No inventory yet</h2>
+      <a
+        mat-icon-button
+        routerLink="/account"
+        fragment="application-help"
+        aria-label="Fleet Status help"
+        ><mat-icon fontSet="material-symbols-outlined">info</mat-icon></a
+      >
+    </div>
+    @if (running()) {
+    <p>Reading devices from Google Workspace</p>
+    <p>The inventory appears here when the refresh finishes.</p>
+    } @else if (failed()) {
+    <p>{{ failureText() }}</p>
+    } @else {
+    <p>Campus Commander has not read devices or users from Google Workspace.</p>
+    }
+    <div class="empty-actions">
+      <button
+        mat-flat-button
+        type="button"
+        [disabled]="store.refreshPending()"
+        [disabledInteractive]="store.refreshPending()"
+        (click)="refresh()"
+      >
+        {{ store.refreshing() ? 'Refreshing…' : 'Refresh Devices' }}
+      </button>
+    </div>
+  </section>
+  } @else {
+  <div class="filter-row">
+    <div class="freshness">
+      <p class="fresh">
+        <mat-icon fontSet="material-symbols-outlined"
+          >laptop_chromebook</mat-icon
+        >
+        <span class="what">Devices</span>
+        <span
+          class="time"
+          tabindex="0"
+          [attr.title]="exact()"
+          [attr.aria-label]="'Last full sync ' + age() + '. ' + exact()"
+        >
+          <span class="age">Last full sync {{ age() }}</span>
+          <span class="exact" aria-hidden="true">{{ exact() }}</span>
+        </span>
+        @if (failed()) {
+        <span class="failed"
+          ><mat-icon fontSet="material-symbols-outlined">error</mat-icon
+          ><span>Failed</span></span
+        >
+        }
+      </p>
+    </div>
+    <div class="actions">
+      <button
+        mat-stroked-button
+        type="button"
+        [disabled]="store.refreshPending()"
+        [disabledInteractive]="store.refreshPending()"
+        (click)="refresh()"
+      >
+        {{ store.refreshing() ? 'Refreshing…' : 'Refresh Devices' }}
+      </button>
+      <a
+        mat-icon-button
+        routerLink="/account"
+        fragment="application-help"
+        aria-label="Fleet Status help"
+        ><mat-icon fontSet="material-symbols-outlined">info</mat-icon></a
+      >
+    </div>
+  </div>
+
+  @if (banner(); as banner) {
+  <section class="banner" aria-labelledby="fleet-stale-title">
+    <h2 id="fleet-stale-title">{{ banner.title }}</h2>
+    <p>{{ banner.body }}</p>
+  </section>
+  }
+
+  <div class="sections">
+    <section class="sec" [class.is-stale]="stale()" aria-labelledby="sec-ou">
+      <div class="sec-head">
+        <h2 id="sec-ou">Devices by organization unit</h2>
+        @if (stale()) {
+        <span class="stale"
+          ><mat-icon fontSet="material-symbols-outlined"
+            >history_toggle_off</mat-icon
+          ><span>Stale</span></span
+        >
+        }
+        <a
+          mat-icon-button
+          routerLink="/account"
+          fragment="application-help"
+          aria-label="Devices by organization unit help"
+          ><mat-icon fontSet="material-symbols-outlined">info</mat-icon></a
+        >
+      </div>
+      <p class="sec-def">Devices in each unit and the units inside it.</p>
+      <p class="sec-meta">
+        <span class="total">{{ ouMeta().total }}</span
+        ><span aria-hidden="true">·</span><span>{{ ouMeta().noData }}</span
+        ><span aria-hidden="true">·</span
+        ><span
+          class="time"
+          tabindex="0"
+          [attr.title]="ouMeta().exact"
+          [attr.aria-label]="ouMeta().label"
+          ><span>{{ ouMeta().observed }}</span
+          ><span class="exact" aria-hidden="true"
+            >{{ ouMeta().exact }}</span
+          ></span
+        >
+      </p>
+      <table
+        mat-table
+        class="count-table"
+        [dataSource]="ouRows()"
+        [trackBy]="trackRow"
+        [fixedLayout]="true"
+        aria-label="Devices by organization unit"
+      >
+        <ng-container matColumnDef="label">
+          <th mat-header-cell *matHeaderCellDef scope="col">
+            Organization unit
+          </th>
+          <td mat-cell *matCellDef="let row">
+            <span
+              class="tree-cell"
+              [style.padding-inline-start.px]="row.depth * 20"
+            >
+              @if (row.toggle) {
+              <button
+                type="button"
+                class="twist"
+                [attr.aria-label]="(row.open ? 'Collapse ' : 'Expand ') + row.key"
+                [attr.aria-expanded]="row.open"
+                (click)="toggle(row.key)"
+              >
+                <mat-icon fontSet="material-symbols-outlined"
+                  >{{ row.open ? 'expand_more' : 'chevron_right' }}</mat-icon
+                >
+              </button>
+              } @else {
+              <span class="twist" aria-hidden="true"></span>
+              }
+              <span class="tree-label">{{ row.label }}</span>
+            </span>
+          </td>
+        </ng-container>
+        <ng-container matColumnDef="count">
+          <th mat-header-cell *matHeaderCellDef scope="col" class="num">
+            Devices
+          </th>
+          <td mat-cell *matCellDef="let row" class="num">
+            @if (row.link) {
+            <a
+              class="count-link"
+              [routerLink]="linkPath(row.link)"
+              [queryParams]="linkQuery(row.link)"
+              [attr.aria-label]="row.aria"
+              >{{ count(row.count) }}</a
+            >
+            } @else {
+            <span class="zero">{{ count(row.count) }}</span>
+            }
+          </td>
+        </ng-container>
+        <tr mat-header-row *matHeaderRowDef="columns"></tr>
+        <tr
+          mat-row
+          *matRowDef="let row; columns: columns"
+          [class.aside]="row.kind === 'aside'"
+          [class.attention]="row.kind === 'attention'"
+          [class.total]="row.kind === 'total'"
+          [class.group-start]="row.groupStart"
+        ></tr>
+      </table>
+    </section>
+
+    <section
+      class="sec"
+      [class.is-stale]="stale()"
+      aria-labelledby="sec-contact"
+    >
+      <div class="sec-head">
+        <h2 id="sec-contact">No recent contact</h2>
+        @if (stale()) {
+        <span class="stale"
+          ><mat-icon fontSet="material-symbols-outlined"
+            >history_toggle_off</mat-icon
+          ><span>Stale</span></span
+        >
+        }
+        <a
+          mat-icon-button
+          routerLink="/account"
+          fragment="application-help"
+          aria-label="No recent contact help"
+          ><mat-icon fontSet="material-symbols-outlined">info</mat-icon></a
+        >
+      </div>
+      <p class="sec-def">No policy sync with Google for 28 days.</p>
+      <p class="sec-meta">
+        <span class="total">{{ contactMeta().total }}</span
+        ><span aria-hidden="true">·</span><span>{{ contactMeta().noData }}</span
+        ><span aria-hidden="true">·</span
+        ><span
+          class="time"
+          tabindex="0"
+          [attr.title]="contactMeta().exact"
+          [attr.aria-label]="contactMeta().label"
+          ><span>{{ contactMeta().observed }}</span
+          ><span class="exact" aria-hidden="true"
+            >{{ contactMeta().exact }}</span
+          ></span
+        >
+      </p>
+      <table
+        mat-table
+        class="count-table"
+        [dataSource]="contactRows()"
+        [trackBy]="trackRow"
+        [fixedLayout]="true"
+        aria-label="No recent contact"
+      >
+        <ng-container matColumnDef="label">
+          <th mat-header-cell *matHeaderCellDef scope="col">Device contact</th>
+          <td mat-cell *matCellDef="let row">
+            <span class="tree-cell">
+              <span class="twist" aria-hidden="true"></span>
+              <span class="tree-label">{{ row.label }}</span>
+            </span>
+          </td>
+        </ng-container>
+        <ng-container matColumnDef="count">
+          <th mat-header-cell *matHeaderCellDef scope="col" class="num">
+            Devices
+          </th>
+          <td mat-cell *matCellDef="let row" class="num">
+            @if (row.link) {
+            <a
+              class="count-link"
+              [routerLink]="linkPath(row.link)"
+              [queryParams]="linkQuery(row.link)"
+              [attr.aria-label]="row.aria"
+              >{{ count(row.count) }}</a
+            >
+            } @else {
+            <span class="zero">{{ count(row.count) }}</span>
+            }
+          </td>
+        </ng-container>
+        <tr mat-header-row *matHeaderRowDef="columns"></tr>
+        <tr
+          mat-row
+          *matRowDef="let row; columns: columns"
+          [class.aside]="row.kind === 'aside'"
+          [class.attention]="row.kind === 'attention'"
+          [class.total]="row.kind === 'total'"
+          [class.group-start]="row.groupStart"
+        ></tr>
+      </table>
+    </section>
+
+    <section
+      class="sec"
+      [class.is-stale]="stale()"
+      aria-labelledby="sec-battery"
+    >
+      <div class="sec-head">
+        <h2 id="sec-battery">Battery</h2>
+        @if (stale()) {
+        <span class="stale"
+          ><mat-icon fontSet="material-symbols-outlined"
+            >history_toggle_off</mat-icon
+          ><span>Stale</span></span
+        >
+        }
+        <a
+          mat-icon-button
+          routerLink="/account"
+          fragment="application-help"
+          aria-label="Battery help"
+          ><mat-icon fontSet="material-symbols-outlined">info</mat-icon></a
+        >
+      </div>
+      <p class="sec-def">Google battery health class of each device.</p>
+      <p class="sec-meta">
+        <span class="total">{{ batteryMeta().total }}</span
+        ><span aria-hidden="true">·</span><span>{{ batteryMeta().noData }}</span
+        ><span aria-hidden="true">·</span
+        ><span
+          class="time"
+          tabindex="0"
+          [attr.title]="batteryMeta().exact"
+          [attr.aria-label]="batteryMeta().label"
+          ><span>{{ batteryMeta().observed }}</span
+          ><span class="exact" aria-hidden="true"
+            >{{ batteryMeta().exact }}</span
+          ></span
+        >
+      </p>
+      @if (telemetryText(); as text) {
+      <div class="sec-note" role="status">
+        <h3>Battery data is unavailable</h3>
+        <p>{{ text }}</p>
+      </div>
+      }
+      <table
+        mat-table
+        class="count-table"
+        [dataSource]="batteryRows()"
+        [trackBy]="trackRow"
+        [fixedLayout]="true"
+        aria-label="Battery"
+      >
+        <ng-container matColumnDef="label">
+          <th mat-header-cell *matHeaderCellDef scope="col">Battery</th>
+          <td mat-cell *matCellDef="let row">
+            <span class="tree-cell">
+              <span class="twist" aria-hidden="true"></span>
+              <span class="tree-label">{{ row.label }}</span>
+            </span>
+          </td>
+        </ng-container>
+        <ng-container matColumnDef="count">
+          <th mat-header-cell *matHeaderCellDef scope="col" class="num">
+            Devices
+          </th>
+          <td mat-cell *matCellDef="let row" class="num">
+            @if (row.link) {
+            <a
+              class="count-link"
+              [routerLink]="linkPath(row.link)"
+              [queryParams]="linkQuery(row.link)"
+              [attr.aria-label]="row.aria"
+              >{{ count(row.count) }}</a
+            >
+            } @else {
+            <span class="zero">{{ count(row.count) }}</span>
+            }
+          </td>
+        </ng-container>
+        <tr mat-header-row *matHeaderRowDef="columns"></tr>
+        <tr
+          mat-row
+          *matRowDef="let row; columns: columns"
+          [class.aside]="row.kind === 'aside'"
+          [class.attention]="row.kind === 'attention'"
+          [class.total]="row.kind === 'total'"
+          [class.group-start]="row.groupStart"
+        ></tr>
+      </table>
+    </section>
+  </div>
+  } }
+</div>
