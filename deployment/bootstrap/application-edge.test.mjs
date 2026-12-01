@@ -201,6 +201,7 @@ test('application routes require Phase 3 and exact methods and paths', async () 
       ['GET', '/devices/synthetic-device-1', 'frontend'],
       ['GET', '/users', 'frontend'],
       ['GET', '/fleet-status', 'frontend'],
+      ['GET', '/job-settings', 'frontend'],
       ['GET', '/users/synthetic-user-1', 'frontend'],
       ['GET', '/api/jobs', 'api'],
       ['GET', '/api/jobs/UPD-001', 'api'],

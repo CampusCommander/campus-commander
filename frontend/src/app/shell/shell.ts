@@ -26,6 +26,7 @@ import { DiagnosticsStore } from '../diagnostics/diagnostics.store';
 import { schoolsReadable } from '../schools/schools.store';
 import { JobActivity } from '../jobs/job-activity';
 import { jobsReadable } from '../jobs/jobs.store';
+import { jobSettingsReadable } from '../job-settings/job-settings.store';
 
 @Component({
   selector: 'app-shell',
@@ -45,6 +46,7 @@ export class Shell implements OnInit, OnDestroy {
   protected readonly auth = inject(AuthStore);
   protected readonly schoolsReadable = () => schoolsReadable(this.auth);
   protected readonly jobsReadable = () => jobsReadable(this.auth);
+  protected readonly jobSettingsReadable = () => jobSettingsReadable(this.auth);
   protected readonly customer = inject(CustomerStore);
   protected readonly connection = inject(ConnectionStore);
   protected readonly devices = inject(DevicesStore);

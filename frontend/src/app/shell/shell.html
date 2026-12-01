@@ -86,6 +86,15 @@
       ><mat-icon fontSet="material-symbols-outlined">settings</mat-icon
       ><span class="nav-label">Customer settings</span></a
     >
+    } @if (jobSettingsReadable()) {
+    <a
+      routerLink="/job-settings"
+      routerLinkActive="active"
+      ariaCurrentWhenActive="page"
+      aria-label="Job settings"
+      ><mat-icon fontSet="material-symbols-outlined">tune</mat-icon
+      ><span class="nav-label">Job settings</span></a
+    >
     }
     <a
       routerLink="/account"
@@ -145,6 +154,7 @@
       router.url.startsWith('/users') ? 'Users' : router.url.startsWith('/jobs')
       ? 'Jobs' : router.url.startsWith('/schools') ? 'Schools' :
       router.url.startsWith('/customer-settings') ? 'Customer settings' :
+      router.url.startsWith('/job-settings') ? 'Job settings' :
       router.url.startsWith('/google-connection') ? 'Google customer connection'
       : router.url.startsWith('/platform-users') ? 'Platform access' :
       router.url.startsWith('/invitations') ? 'Platform invitations' :
