@@ -589,13 +589,7 @@ test('Kestra runs device_command_poll with the four inputs and a null batch', as
     Object.keys(dispatch.body)
       .filter((key) => key !== 'batch')
       .sort(),
-    [
-      'correlationId',
-      'customerId',
-      'executionId',
-      'jobId',
-      'leaseId',
-    ],
+    ['correlationId', 'customerId', 'executionId', 'jobId', 'leaseId'],
   );
   process.stdout.write(
     `${JSON.stringify({
