@@ -817,6 +817,7 @@ try {
       migrator: migrators[0],
       connect,
       issuer,
+      password,
     })),
   );
   const broken = [

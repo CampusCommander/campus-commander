@@ -1,6 +1,10 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { actionScopeKinds } from '@campus/application-contracts';
+import {
+  actionScopeKinds,
+  jobSettingsReceiptSchema,
+  jobSettingsStateSchema,
+} from '@campus/application-contracts';
 
 /**
  * Card B8. The job settings read, save, and receipt functions of migration 035, their bounds, the
@@ -12,15 +16,18 @@ export async function qualifyJobSettings({
   migrator,
   connect,
   issuer,
+  password,
 }) {
   const customerId = (
     await migrator.query('SELECT customer_id FROM cc.google_connection')
   ).rows[0].customer_id;
   const actor = randomUUID(),
     reader = randomUUID(),
-    outsider = randomUUID();
+    outsider = randomUUID(),
+    disablee = randomUUID(),
+    revokee = randomUUID();
   const saved = [];
-  const principalIds = [actor, reader, outsider];
+  const principalIds = [actor, reader, outsider, disablee, revokee];
   try {
     for (const id of principalIds) {
       await migrator.query(
@@ -129,6 +136,98 @@ export async function qualifyJobSettings({
       await assert.rejects(runtime.query(sql), denied);
     }
 
+    // A database role with schema visibility and no function grant executes none of the new
+    // SECURITY DEFINER entrypoints, including the receipt helper. The actor arguments are valid,
+    // so only a missing EXECUTE grant can refuse the calls.
+    const lowest = {
+      batchConcurrency: 1,
+      jobBatchSize: 1,
+      googleBatchLimit: 1,
+      quotaTimeLimitSeconds: 60,
+      quotaMaxWaitSeconds: 1,
+    };
+    const signatures = [
+      'cc.read_job_settings(uuid,integer,integer)',
+      'cc.save_job_settings(uuid,integer,text,integer,uuid,jsonb,uuid)',
+      'cc.read_job_settings_receipt(uuid,integer,uuid)',
+    ];
+    for (const signature of signatures)
+      assert.equal(
+        (
+          await migrator.query(
+            "SELECT has_function_privilege('cc-app',$1,'EXECUTE') AS ok",
+            [signature],
+          )
+        ).rows[0].ok,
+        true,
+        signature,
+      );
+    const roleName = `cc-job-settings-${randomUUID().slice(0, 8)}`;
+    const adminSession = await connect('postgres', 'cc-app');
+    let outsiderRole;
+    try {
+      await adminSession.query(
+        `CREATE ROLE "${roleName}" LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS PASSWORD '${password}'`,
+      );
+      await adminSession.query(
+        `GRANT CONNECT ON DATABASE "cc-app" TO "${roleName}"`,
+      );
+      await adminSession.query(`GRANT USAGE ON SCHEMA cc TO "${roleName}"`);
+      outsiderRole = await connect(roleName, 'cc-app');
+      await assert.rejects(
+        outsiderRole.query(
+          'SELECT cc.read_job_settings($1,$2,$3) AS result',
+          [actor, 1, null],
+        ),
+        denied,
+      );
+      await assert.rejects(
+        outsiderRole.query(
+          'SELECT cc.save_job_settings($1,$2,$3,$4,$5,$6,$7) AS result',
+          [
+            actor,
+            1,
+            customerId,
+            0,
+            randomUUID(),
+            JSON.stringify(lowest),
+            randomUUID(),
+          ],
+        ),
+        denied,
+      );
+      await assert.rejects(
+        outsiderRole.query(
+          'SELECT cc.read_job_settings_receipt($1,$2,$3) AS result',
+          [actor, 1, randomUUID()],
+        ),
+        denied,
+      );
+      await assert.rejects(
+        outsiderRole.query('SELECT cc.job_settings_receipt($1) AS result', [
+          randomUUID(),
+        ]),
+        denied,
+      );
+      for (const signature of [...signatures, 'cc.job_settings_receipt(uuid)'])
+        assert.equal(
+          (
+            await migrator.query(
+              "SELECT has_function_privilege($1,$2,'EXECUTE') AS ok",
+              [roleName, signature],
+            )
+          ).rows[0].ok,
+          false,
+          signature,
+        );
+    } finally {
+      await outsiderRole?.end().catch(() => undefined);
+      await adminSession
+        .query(`DROP ROLE IF EXISTS "${roleName}"`)
+        .catch(() => undefined);
+      await adminSession.end().catch(() => undefined);
+    }
+
     // A fresh install reads revision 0, no saved settings, and the section 2.4 defaults.
     const initial = await read();
     assert.equal(initial.customerId, customerId);
@@ -153,13 +252,6 @@ export async function qualifyJobSettings({
     // The read and the receipt need job-settings:read. The save needs job-settings:manage.
     await assert.rejects(read(outsider), denied);
     await assert.rejects(receipts(outsider, 1, randomUUID()), denied);
-    const lowest = {
-      batchConcurrency: 1,
-      jobBatchSize: 1,
-      googleBatchLimit: 1,
-      quotaTimeLimitSeconds: 60,
-      quotaMaxWaitSeconds: 1,
-    };
     await assert.rejects(save(lowest, 0, randomUUID(), reader), denied);
     assert.equal(await revisionCount(), 0);
 
@@ -182,10 +274,12 @@ export async function qualifyJobSettings({
     for (const settings of [
       {},
       { ...lowest, extra: 1 },
+      { ...lowest, batchConcurrency: '8' },
+      { ...lowest, batchConcurrency: '008' },
       { ...lowest, jobBatchSize: '500' },
       { ...lowest, googleBatchLimit: null },
     ]) {
-      await assert.rejects(save(settings, 0), invalid);
+      await assert.rejects(save(settings, 0), invalid, JSON.stringify(settings));
     }
     assert.equal(await revisionCount(), 0);
 
@@ -263,6 +357,15 @@ export async function qualifyJobSettings({
     assert.equal(installerState.settings.batchConcurrency, null);
     assert.equal(installerState.installerBatchConcurrency, 10);
     assert.equal(installerState.effective.batchConcurrency, 10);
+    // The receipt and the state of the null revision parse against the wire contracts.
+    assert.equal(
+      jobSettingsReceiptSchema.parse(installerSaved).settings.batchConcurrency,
+      null,
+    );
+    const installerParsed = jobSettingsStateSchema.parse(installerState);
+    assert.equal(installerParsed.settings.batchConcurrency, null);
+    assert.equal(installerParsed.installerBatchConcurrency, 10);
+    assert.equal(installerParsed.effective.batchConcurrency, 10);
     const numericRequest = randomUUID();
     const numericSaved = await save(
       { ...lowest, batchConcurrency: 9 },
@@ -275,9 +378,24 @@ export async function qualifyJobSettings({
     assert.equal((await read(actor, 1, 10)).effective.batchConcurrency, 9);
     assert.equal((await read()).effective.batchConcurrency, 9);
     assert.equal(await revisionCount(), 4);
+    // The receipt and the state of the numeric revision parse against the wire contracts.
+    assert.equal(
+      jobSettingsReceiptSchema.parse(numericSaved).settings.batchConcurrency,
+      9,
+    );
+    const numericState = jobSettingsStateSchema.parse(
+      await read(actor, 1, 10),
+    );
+    assert.equal(numericState.settings.batchConcurrency, 9);
+    assert.equal(numericState.effective.batchConcurrency, 9);
+    assert.equal(
+      jobSettingsStateSchema.parse(await read()).installerBatchConcurrency,
+      4,
+    );
 
-    // The save takes the global access lock first. A permission change committed during that wait
-    // refuses the save and adds no revision. The control run without the change saves.
+    // The save takes the global access lock first. A permission change, a disabled person, or a
+    // revoked manage grant committed during that wait refuses the save and adds no revision. The
+    // control run without a change saves.
     const locker = await connect('cc-migrator', 'cc-app');
     const replica = await connect('cc-app', 'cc-app');
     const lockerPid = (await locker.query('SELECT pg_backend_pid() AS pid'))
@@ -298,32 +416,61 @@ export async function qualifyJobSettings({
       }
       throw new Error('The save never waited on the global access lock.');
     };
-    try {
+    /** Hold the access lock while `submission` waits, then run `mutation` and release it. */
+    const refusedAcrossLock = async (submission, mutation) => {
       await locker.query('BEGIN');
       await locker.query('SELECT pg_advisory_xact_lock(7240173008)');
-      const refused = save(
-        { ...lowest, jobBatchSize: 3 },
-        4,
-        randomUUID(),
-        actor,
-        1,
-        replica,
-      );
-      const settled = assert.rejects(refused, denied);
+      const settled = assert.rejects(submission(), denied);
       await waitForLockWait();
-      await locker.query(
-        'UPDATE cc.application_principals SET permission_version=2 WHERE id=$1',
-        [actor],
-      );
+      await mutation();
       await locker.query('COMMIT');
       await settled;
+    };
+    try {
+      // A permission-version change refuses the save.
+      await refusedAcrossLock(
+        () => save({ ...lowest, jobBatchSize: 3 }, 4, randomUUID(), actor, 1, replica),
+        () =>
+          locker.query(
+            'UPDATE cc.application_principals SET permission_version=2 WHERE id=$1',
+            [actor],
+          ),
+      );
       assert.equal(await revisionCount(), 4);
       await assert.rejects(read(actor, 1), denied);
 
+      // A person disabled during the wait is refused.
+      await refusedAcrossLock(
+        () =>
+          save({ ...lowest, jobBatchSize: 5 }, 4, randomUUID(), disablee, 1, replica),
+        () =>
+          locker.query(
+            'UPDATE cc.application_principals SET enabled=false WHERE id=$1',
+            [disablee],
+          ),
+      );
+      assert.equal(await revisionCount(), 4);
+      await assert.rejects(read(disablee, 1), denied);
+
+      // A manage grant revoked during the wait is refused.
+      await refusedAcrossLock(
+        () =>
+          save({ ...lowest, jobBatchSize: 6 }, 4, randomUUID(), revokee, 1, replica),
+        () =>
+          locker.query(
+            "DELETE FROM cc.application_grants WHERE principal_id=$1 AND action='job-settings:manage'",
+            [revokee],
+          ),
+      );
+      assert.equal(await revisionCount(), 4);
+      // Only the manage grant is gone, so the read still answers the newest revision.
+      assert.equal((await read(revokee, 1)).revision, 4);
+
+      // The unchanged-authority control saves.
       await locker.query('BEGIN');
       await locker.query('SELECT pg_advisory_xact_lock(7240173008)');
       const control = save(
-        { ...lowest, jobBatchSize: 4 },
+        { ...lowest, jobBatchSize: 7 },
         4,
         randomUUID(),
         actor,
@@ -344,9 +491,11 @@ export async function qualifyJobSettings({
     return [
       'job settings hold their two actions, their five bounds, and the installer value of a null batchConcurrency: pass',
       'job settings saves keep the request replay, the expected revision, and the two conflict details: pass',
+      'job settings refuse a numeric-string batchConcurrency, and the receipt and state of a numeric or null revision parse: pass',
       'job settings reads and saves refuse a caller without the action and a caller of another district: pass',
+      'another database role executes no job settings entrypoint, and the runtime role holds all three: pass',
       'job settings reads name the actor and the time of the newest revision: pass',
-      'a permission change during the global access lock refuses the save and adds no revision: pass',
+      'a permission change, a disabled person, or a revoked manage grant during the global access lock refuses the save and adds no revision: pass',
     ];
   } finally {
     for (const id of saved)
