@@ -7,6 +7,8 @@ import { DevicesModule } from '../devices/devices.module';
 import { OrchestrationModule } from '../orchestration/orchestration.module';
 import { JobServiceModule } from './job-service.module';
 import { JobServiceProcess } from './job-service.process';
+import { JobSettingsController } from './job-settings.controller';
+import { JobSettingsService } from './job-settings.service';
 import { JobsController } from './jobs.controller';
 import { JobsService } from './jobs.service';
 
@@ -22,8 +24,8 @@ import { JobsService } from './jobs.service';
     JobServiceModule,
     OrchestrationModule,
   ],
-  controllers: [JobsController],
-  providers: [JobsService, JobServiceProcess],
+  controllers: [JobsController, JobSettingsController],
+  providers: [JobsService, JobServiceProcess, JobSettingsService],
   exports: [JobsService],
 })
 export class JobsModule {}
