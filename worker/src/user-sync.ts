@@ -20,6 +20,7 @@ import { recordSeconds, type EntityCache } from './entity-cache';
 import {
   CancelWatch,
   DeviceSyncError,
+  LeaseWatch,
   callStore,
   type DeviceSyncDatabase,
   type SyncTimers,
@@ -50,6 +51,8 @@ export interface UserSyncOptions {
   timers?: SyncTimers;
   /** The cancel tick of section 3. Defaults to 30 seconds. */
   cancelPollMilliseconds?: number;
+  /** The lease tick of a full sync. Defaults to 60 seconds. */
+  leaseRenewalMilliseconds?: number;
 }
 
 /** Run one claimed full user sync. Publication soft-deletes untouched users, fills Redis, and signals. */
@@ -97,6 +100,17 @@ export class UserSync {
         milliseconds: this.options.cancelPollMilliseconds,
       },
     );
+    // A quota wait stages no page, so the lease renews on its own tick.
+    const renewal = new LeaseWatch(
+      this.database,
+      'SELECT cc.user_sync_lease($1,$2,$3) AS result',
+      lease,
+      watch.signal,
+      {
+        timers: this.options.timers,
+        milliseconds: this.options.leaseRenewalMilliseconds,
+      },
+    );
     let failure: string | null = null;
     try {
       try {
@@ -108,14 +122,17 @@ export class UserSync {
         for await (const page of this.reader.userPages(
           credential,
           input.customerId,
-          watch.signal,
-        ))
+          renewal.signal,
+        )) {
+          renewal.throwIfRefused();
           await this.call('SELECT cc.stage_users($1,$2,$3,$4) AS result', [
             ...lease,
             JSON.stringify(page),
           ]);
+        }
       } catch (error) {
         if (error instanceof DeviceSyncError) throw error;
+        renewal.throwIfRefused();
         failure =
           error instanceof GoogleConnectionError
             ? error.code
@@ -123,6 +140,9 @@ export class UserSync {
               ? 'key-unavailable'
               : 'request-failed';
       }
+      // The tick stops before the finish. A refused renewal stages nothing and finishes nothing.
+      renewal.close();
+      renewal.throwIfRefused();
       // A cancelled job closes its header, so the finish raises user-sync-changed.
       const state = userSyncStateSchema.parse(
         await this.call('SELECT cc.finish_user_sync($1,$2,$3,$4) AS result', [
@@ -185,6 +205,7 @@ export class UserSync {
       }
       return state;
     } finally {
+      renewal.close();
       watch.close();
     }
   }
