@@ -206,8 +206,17 @@ test('the zone schema takes a known zone and refuses a missing or unknown one', 
 });
 
 test('the zone schema refuses a numeric offset', () => {
-  // The pinned runtime accepts these strings as time zones. The route takes an IANA name only.
-  for (const zone of ['+05:30', '-04:00', '+0530', '+05', '-04', '+14:00'])
+  // The pinned runtime accepts these strings as time zones, including the Unicode minus.
+  // The route takes an IANA name only.
+  for (const zone of [
+    '+05:30',
+    '-04:00',
+    '\u221204:00',
+    '+0530',
+    '+05',
+    '-04',
+    '+14:00',
+  ])
     assert.equal(
       deviceFleetTimeZoneSchema.safeParse(zone).success,
       false,

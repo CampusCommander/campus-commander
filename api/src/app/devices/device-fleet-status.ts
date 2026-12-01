@@ -22,9 +22,10 @@ function formatter(timeZone: string): Intl.DateTimeFormat {
 
 /** A request zone is valid when the platform's time zone data knows its IANA name (E4). */
 export function isDeviceFleetTimeZone(value: string): boolean {
-  // The platform accepts a numeric offset such as `+05:30` as a time zone. The route takes an
-  // IANA identifier only, and no IANA name starts with a sign.
-  if (value.startsWith('+') || value.startsWith('-')) return false;
+  // The platform accepts a numeric offset such as `+05:30` as a time zone, and an offset can
+  // start with a Unicode minus. The route takes an IANA identifier, and every IANA name starts
+  // with an ASCII letter.
+  if (!/^[A-Za-z]/.test(value)) return false;
   try {
     formatter(value);
     return true;

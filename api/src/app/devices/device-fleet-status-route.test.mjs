@@ -472,6 +472,7 @@ test('a numeric offset zone answers 400 invalid-time-zone and runs no statement'
   for (const query of [
     'timeZone=%2B05%3A30',
     'timeZone=-04%3A00',
+    'timeZone=%E2%88%9204%3A00',
     'timeZone=%2B0530',
     'timeZone=-04',
   ]) {
