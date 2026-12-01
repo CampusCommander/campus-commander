@@ -197,6 +197,18 @@ function stallingReader() {
   };
 }
 
+/** An async iterable that runs one read and yields no page. */
+function emptyRead(read) {
+  return {
+    [Symbol.asyncIterator]: () => ({
+      next: async () => {
+        await read();
+        return { done: true, value: undefined };
+      },
+    }),
+  };
+}
+
 /** A read that stages no page. It waits until the test releases it, then raises quota. */
 function quotaReader() {
   let started;
@@ -206,11 +218,12 @@ function quotaReader() {
   return {
     started: begun,
     release,
-    async *userPages() {
-      started();
-      await gate;
-      throw new GoogleConnectionError('quota');
-    },
+    userPages: () =>
+      emptyRead(async () => {
+        started();
+        await gate;
+        throw new GoogleConnectionError('quota');
+      }),
   };
 }
 
@@ -223,10 +236,11 @@ function holdingReader() {
   return {
     started: begun,
     release,
-    async *userPages() {
-      started();
-      await gate;
-    },
+    userPages: () =>
+      emptyRead(async () => {
+        started();
+        await gate;
+      }),
   };
 }
 
