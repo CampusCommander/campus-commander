@@ -139,6 +139,9 @@ export class DevicesPage implements OnInit, OnDestroy {
   private readonly fleetStatus = inject(FleetStatusStore);
   /** The one count read of the pending landings. */
   private fleetStatusRead: Promise<void> | null = null;
+  /** The temporary count lifetime that this page opened, and its generation. */
+  private landingStoreToken = 0;
+  private landingStoreOwned = false;
   private readonly auth = inject(AuthStore);
   private readonly router = inject(Router);
   private readonly route = inject(ActivatedRoute);
@@ -517,6 +520,9 @@ export class DevicesPage implements OnInit, OnDestroy {
     this.destroyed = true;
     this.landingToken += 1;
     this.querySub?.unsubscribe();
+    // A pending landing opened a temporary count lifetime. End it with this page, so a late
+    // answer cannot release a newer Fleet Status page that entered the store meanwhile.
+    this.endLandingStore(this.landingStoreToken);
     this.store.leave();
   }
 
@@ -561,22 +567,37 @@ export class DevicesPage implements OnInit, OnDestroy {
 
   /**
    * The answer of the pending subtree links. The root store holds the answer of a Fleet Status
-   * visit. When it holds none, one read fills it, and this page follows no Fleet Status events.
+   * visit. When it holds none, this page opens one temporary lifetime and reads once. This page
+   * owns that lifetime, so it ends with this page and never with a late answer of an older one.
    */
   private async loadFleetStatusAnswer(): Promise<void> {
     if (this.fleetStatus.answer()) return;
-    // Concurrent landings share one read. The store does not read while no page wants it, so its
-    // page entry point is the only public read that fills the answer.
-    this.fleetStatusRead ??= this.fleetStatus.init().then(
-      () => undefined,
-      () => undefined,
-    );
+    if (!this.landingStoreOwned) {
+      this.landingStoreOwned = true;
+      this.landingStoreToken += 1;
+      // Concurrent landings share one read. The store does not read while no page wants it, so
+      // its page entry point is the only public read that fills the answer.
+      this.fleetStatusRead = this.fleetStatus.init().then(
+        () => undefined,
+        () => undefined,
+      );
+    }
+    const token = this.landingStoreToken;
     try {
       await this.fleetStatusRead;
     } finally {
-      this.fleetStatus.leave();
-      this.fleetStatusRead = null;
+      this.endLandingStore(token);
     }
+  }
+
+  /** Ends the temporary count lifetime only while this page still owns it. */
+  private endLandingStore(token: number): void {
+    if (!this.landingStoreOwned || token !== this.landingStoreToken) return;
+    this.landingStoreOwned = false;
+    // The next landing opens a new lifetime, so its completion cannot answer for this one.
+    this.landingStoreToken += 1;
+    this.fleetStatus.leave();
+    this.fleetStatusRead = null;
   }
 
   private async applyDrillThrough(

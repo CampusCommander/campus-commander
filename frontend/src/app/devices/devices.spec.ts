@@ -1512,7 +1512,7 @@ it('treats an empty filters value as invalid and keeps the parameter', async () 
   expect(navigate).not.toHaveBeenCalled();
 });
 
-it('drops a landing answer after the page is destroyed', async () => {
+it('ends the temporary count lifetime when the page leaves', async () => {
   const { store, router, fixture, fleet } = setup({ sync: ready() });
   const gate = deferred<void>();
   fleet.init = vi.fn(async () => {
@@ -1522,8 +1522,11 @@ it('drops a landing answer after the page is destroyed', async () => {
   await router.navigateByUrl(filtersUrl(subtreeLink));
   const navigate = vi.spyOn(router, 'navigate');
   fixture.destroy();
+  // The page owns the temporary store lifetime, so it ends with the page, not with the answer.
+  expect(fleet.leave).toHaveBeenCalledTimes(1);
   gate.resolve();
-  await vi.waitFor(() => expect(fleet.leave).toHaveBeenCalledTimes(1));
+  await vi.waitFor(() => expect(fleet.answer()).not.toBeNull());
+  expect(fleet.leave).toHaveBeenCalledTimes(1);
   expect(store.setPredicates).not.toHaveBeenCalled();
   expect(navigate).not.toHaveBeenCalled();
 });
