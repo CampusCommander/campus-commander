@@ -70,8 +70,8 @@ $$;
 -- One save adds one revision with its actor and time. It keeps the expected revision and the
 -- request ID replay of cc.save_customer_settings, and it writes no security event (section 2.4).
 -- The actor check comes first. It takes the global access lock and the principal row lock
--- (007-google-connection.sql:127-128), and it repeats the enabled-state, permission-version, and
--- grant checks of the save. No other blocking lock precedes the insert.
+-- (007-google-connection.sql:127-128) and then checks the enabled state, the permission version,
+-- and the grant. The save takes no other blocking lock before its insert.
 CREATE FUNCTION cc.save_job_settings(p_actor uuid,p_version integer,p_customer text,
   p_expected integer,p_request uuid,p_settings jsonb,p_correlation uuid) RETURNS jsonb
 LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,cc AS $$
