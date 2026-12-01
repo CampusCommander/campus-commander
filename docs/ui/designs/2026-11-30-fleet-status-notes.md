@@ -56,7 +56,7 @@ The owner accepted six stated defaults without objection:
 Frames 03, 04, and 05 were revised on 2026-11-30 to remove the selection notes (N1 A). The grey box is absent in the three frames, and the grid moves up by the height of the box.
 The other six frames are byte-equal to the frames of the hand-off.
 
-The build of Fleet Status starts with slice FS1 of the technical design. This approval authorizes no build card.
+The build of Fleet Status starts with slice FS1 of the technical design. On 2026-11-30 the owner started the build ("A", FB1).
 The build harness (`build.py`, `render.cjs`, `check-strings.py`, the calibration, and the snapshots) stays outside the repository.
 
 ## Mockup
