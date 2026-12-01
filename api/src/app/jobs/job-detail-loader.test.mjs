@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { PassThrough } from 'node:stream';
 import test from 'node:test';
 import { JobDetailLoader } from './job-detail-loader.ts';
 
@@ -146,7 +147,7 @@ function storage(files) {
 }
 
 /** One loader over a database, a fake storage, and one transaction. */
-function loaderOf({ routes, files, onReplace }) {
+function loaderOf({ routes, files, onReplace, storage: override, onExit }) {
   const db = database([
     ['cc.begin_job_detail_load', routes.begin],
     [
@@ -159,12 +160,18 @@ function loaderOf({ routes, files, onReplace }) {
     ['cc.finish_job_detail_load', [{ result: '2026-12-01T12:00:02.000Z' }]],
     ...(routes.extra ?? []),
   ]);
-  const store = storage(files);
+  const store = override ?? storage(files);
   const transaction = {
     calls: 0,
+    exited: false,
     async run(run) {
       this.calls += 1;
-      return run(db.connection);
+      try {
+        return await run(db.connection);
+      } finally {
+        this.exited = true;
+        onExit?.(db.calls.length);
+      }
     },
   };
   const loader = new JobDetailLoader({
@@ -383,4 +390,74 @@ test('an input file of another job fails the load', async () => {
     () => loader.load(CUSTOMER, JOB),
     /does not match the batch/,
   );
+});
+
+test('a failed batch ends a paused sibling read before the transaction returns', async () => {
+  // Batch 1 holds its input file open, as a slow artifact read does. The loader must end that
+  // read before the transaction callback returns, because the callback releases the client.
+  const paused = new PassThrough();
+  paused.on('error', () => undefined);
+  paused.write(
+    Buffer.from(
+      JSON.stringify(inputFile([updateItem()], { batch: 1 })),
+      'utf8',
+    ),
+  );
+  const base = storage({
+    'input-0': inputFile([updateItem()], {
+      batch: 0,
+      jobId: '99999999-9999-4999-8999-999999999999',
+    }),
+  });
+  const reads = [];
+  const store = {
+    reads,
+    async openReadWithin(client, artifactId) {
+      reads.push(artifactId);
+      if (artifactId === 'input-1') return paused;
+      return base.openReadWithin(client, artifactId);
+    },
+  };
+  let callsAtExit = 0;
+  const {
+    loader,
+    db,
+    store: used,
+  } = loaderOf({
+    routes: {
+      begin: [
+        batchRow({
+          batch: 0,
+          input_artifact_id: 'input-0',
+          result_version: 0,
+          result_artifact_id: null,
+        }),
+        batchRow({
+          batch: 1,
+          input_artifact_id: 'input-1',
+          result_artifact_id: 'result-1',
+        }),
+      ],
+    },
+    files: {},
+    storage: store,
+    onExit: (calls) => {
+      callsAtExit = calls;
+    },
+  });
+  assert.equal(used, store);
+  await assert.rejects(
+    () => loader.load(CUSTOMER, JOB),
+    /does not match the batch/,
+  );
+  // The sibling read settled before the transaction returned, so the client left the callback
+  // with no read still able to query it.
+  assert.equal(paused.destroyed, true);
+  assert.deepEqual(reads.slice().sort(), ['input-0', 'input-1']);
+  // Resume the paused file, as a read that never saw the stop would. No artifact query may run
+  // after the transaction returned the client.
+  paused.end();
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.equal(db.calls.length, callsAtExit);
+  assert.deepEqual(reads.slice().sort(), ['input-0', 'input-1']);
 });

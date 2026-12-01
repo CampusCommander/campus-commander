@@ -4,6 +4,7 @@ import { chmod, mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { performance } from 'node:perf_hooks';
+import { PassThrough } from 'node:stream';
 import { pathToFileURL } from 'node:url';
 import { NotFoundException } from '@nestjs/common';
 
@@ -1443,6 +1444,150 @@ export async function qualifyJobDetail({
         1,
       );
       assert.equal((await loadCount(job.jobId)).count, 1);
+    },
+  );
+
+  await check(
+    'a failed load ends a paused sibling read before the client returns to the pool',
+    async () => {
+      const job = await makeJob({
+        status: 'running',
+        finishedAt: null,
+        targetCount: 2,
+        batchCount: 2,
+        succeeded: 0,
+      });
+      const batch0 = await makeBatch(job.jobId, 0, {
+        items: [
+          updateItem(1, [
+            { field: 'notes', baselineValue: 'a', requestedValue: 'b' },
+          ]),
+        ],
+        results: [
+          resultOf(1, 'succeeded', [{ field: 'notes', observedValue: 'b' }]),
+        ],
+      });
+      const batch1 = await makeBatch(job.jobId, 1, {
+        items: [
+          updateItem(2, [
+            { field: 'notes', baselineValue: 'a', requestedValue: 'b' },
+          ]),
+        ],
+        results: [
+          resultOf(2, 'succeeded', [{ field: 'notes', observedValue: 'b' }]),
+        ],
+      });
+      // The first load commits the rows and the load rows of both batches.
+      await new JobDetailLoader({
+        database: { connection: pool },
+        transaction,
+        storage: countingStorage(),
+      }).load(customer, job.jobId);
+      assert.equal((await detailRows(job.jobId)).length, 2);
+      assert.equal((await loadCount(job.jobId)).count, 2);
+
+      // Batch 0 keeps its version but takes another job's input file. Both batches move their
+      // status, so `cc.begin_job_detail_load` answers both: batch 0 fails and batch 1 stalls.
+      const foreign = await stage({
+        schemaVersion: 1,
+        jobId: randomUUID(),
+        batch: 0,
+        items: [
+          updateItem(1, [
+            { field: 'notes', baselineValue: 'a', requestedValue: 'b' },
+          ]),
+        ],
+      });
+      await admin(
+        `UPDATE cc.job_batches SET input_artifact_id=$3,status='running',
+          changed_at=clock_timestamp() WHERE job_id=$1 AND batch=$2`,
+        [job.jobId, 0, foreign],
+      );
+      assert.notEqual(foreign, batch0.input);
+      await admin(
+        `UPDATE cc.job_batches SET status='running',changed_at=clock_timestamp()
+          WHERE job_id=$1 AND batch=$2`,
+        [job.jobId, 1],
+      );
+      // Batch 1 holds its input file open, as a slow artifact read does.
+      const paused = new PassThrough();
+      paused.on('error', () => undefined);
+      paused.write(
+        Buffer.from(
+          JSON.stringify({
+            schemaVersion: 1,
+            jobId: job.jobId,
+            batch: 1,
+            items: [
+              updateItem(2, [
+                { field: 'notes', baselineValue: 'a', requestedValue: 'b' },
+              ]),
+            ],
+          }),
+          'utf8',
+        ),
+      );
+      const reads = [];
+      let pausedPid = null;
+      const storage = {
+        reads,
+        async openReadWithin(client, artifactId) {
+          reads.push(artifactId);
+          if (artifactId === batch1.input) {
+            pausedPid = (await client.query('SELECT pg_backend_pid() AS pid'))
+              .rows[0].pid;
+            return paused;
+          }
+          return artifactStore.openReadWithin(client, artifactId);
+        },
+      };
+      const loader = new JobDetailLoader({
+        database: { connection: pool },
+        transaction,
+        storage,
+      });
+      await assert.rejects(
+        () => loader.load(customer, job.jobId),
+        /does not match the batch/,
+      );
+      // The loader ended the paused read before its transaction returned, so the client left the
+      // load with no read still able to query it.
+      assert.equal(paused.destroyed, true);
+      const readsAtFailure = reads.length;
+      assert.ok(readsAtFailure >= 3);
+
+      // Take the released client, as the next request would. Resume the paused file and check that
+      // no artifact query runs through the client that the reborrowed transaction now owns.
+      const reborrow = await pool.connect();
+      try {
+        assert.equal(
+          (await reborrow.query('SELECT pg_backend_pid() AS pid')).rows[0].pid,
+          pausedPid,
+        );
+        await reborrow.query('BEGIN');
+        paused.end();
+        await new Promise((done) => setTimeout(done, 100));
+        assert.equal(reads.length, readsAtFailure);
+        assert.equal((await reborrow.query('SELECT 1 AS one')).rows[0].one, 1);
+        await reborrow.query('COMMIT');
+      } catch (error) {
+        // A late query would hold the artifact row, so the cleanup must not wait on it.
+        await reborrow.query('ROLLBACK').catch(() => undefined);
+        throw error;
+      } finally {
+        await reborrow.release();
+      }
+      // The failed load rolled back: the rows and the load rows of the first load stay.
+      assert.equal((await detailRows(job.jobId)).length, 2);
+      assert.equal((await loadCount(job.jobId)).count, 2);
+      const statuses = await admin(
+        'SELECT status FROM cc.job_detail_loads WHERE job_id=$1 ORDER BY batch',
+        [job.jobId],
+      );
+      assert.deepEqual(
+        statuses.map((row) => row.status),
+        ['settled', 'settled'],
+      );
     },
   );
 

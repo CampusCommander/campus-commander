@@ -127,6 +127,65 @@ type LoadedBatch =
   | { batch: ChangedJobDetailBatch; rows: JobDetailItemRow[] }
   | { batch: ChangedJobDetailBatch; error: unknown };
 
+/**
+ * Release one artifact stream at once. A load that stops must end a paused read before the
+ * transaction callback returns: the callback releases the client, and a read that kept going would
+ * run its next query inside whichever transaction borrows that client next.
+ */
+function closeStream(stream: AsyncIterable<Buffer>): void {
+  const close = (stream as { destroy?: () => void }).destroy;
+  if (typeof close !== 'function') return;
+  try {
+    close.call(stream);
+  } catch {
+    // A stream that already closed holds nothing to release.
+  }
+}
+
+/**
+ * The stop of one load (card B6a, section 10.2). A failed batch stops every other read of the same
+ * load: no read starts a new artifact query, and a read that already holds a stream ends it. The
+ * loader then settles every started read before it leaves the transaction, so no read outlives the
+ * client that the transaction releases.
+ */
+class JobDetailReadStop {
+  private readonly stopped = new Error(
+    'The job detail load stopped after a failed batch.',
+  );
+  private readonly streams = new Set<AsyncIterable<Buffer>>();
+  private active = false;
+
+  /** True after the first failure of this load. A new read does not start. */
+  get isStopped(): boolean {
+    return this.active;
+  }
+
+  /** End every open stream and refuse every later read of this load. */
+  stop(): void {
+    this.active = true;
+    for (const stream of this.streams) closeStream(stream);
+    this.streams.clear();
+  }
+
+  /** Refuse one read whose batch starts after the stop. */
+  check(): void {
+    if (this.active) throw this.stopped;
+  }
+
+  /** Register one open stream, or close it when the stop came first. */
+  track(stream: AsyncIterable<Buffer>): void {
+    if (this.active) {
+      closeStream(stream);
+      throw this.stopped;
+    }
+    this.streams.add(stream);
+  }
+
+  untrack(stream: AsyncIterable<Buffer>): void {
+    this.streams.delete(stream);
+  }
+}
+
 /** The field schema answers a string union, so one lookup names its position. */
 function fieldPosition(field: string): number {
   const position = operationFieldOrder.indexOf(
@@ -166,60 +225,69 @@ export class JobDetailLoader {
       // The store reads run ahead of the writes on this transaction client. The reads of the next
       // LOAD_READS batches run while the transaction writes the current batch, and no read borrows
       // a second pool connection, so a cold read cannot starve the pool while it holds one.
+      const stop = new JobDetailReadStop();
       const ahead = new Map<number, Promise<LoadedBatch>>();
       const read = (index: number): void => {
         const batch = changed[index];
-        if (batch === undefined) return;
+        if (batch === undefined || stop.isStopped) return;
         ahead.set(
           index,
-          this.readBatch(client, jobId, batch).then(
+          this.readBatch(client, jobId, batch, stop).then(
             (batchRows) => ({ batch, rows: batchRows }),
             (error: unknown) => ({ batch, error }),
           ),
         );
       };
       for (let index = 0; index < LOAD_READS; index += 1) read(index);
-      for (let index = 0; index < changed.length; index += 1) {
-        const readStart = performance.now();
-        const loaded = await ahead.get(index);
-        readMs += performance.now() - readStart;
-        ahead.delete(index);
-        read(index + LOAD_READS);
-        if (loaded === undefined) continue;
-        if ('error' in loaded) throw loaded.error;
-        const writeStart = performance.now();
-        const answer = (
-          await client.query(
-            'SELECT cc.replace_job_detail_batch($1,$2,$3,$4,$5::jsonb) AS result',
-            [
-              jobId,
-              loaded.batch.batch,
-              loaded.batch.resultVersion,
-              loaded.batch.status,
-              JSON.stringify(loaded.rows),
-            ],
-          )
-        ).rows[0]?.['result'];
-        writeMs += performance.now() - writeStart;
-        rows += Number(answer ?? 0);
+      try {
+        for (let index = 0; index < changed.length; index += 1) {
+          const readStart = performance.now();
+          const loaded = await ahead.get(index);
+          readMs += performance.now() - readStart;
+          ahead.delete(index);
+          if (loaded === undefined) continue;
+          if ('error' in loaded) throw loaded.error;
+          read(index + LOAD_READS);
+          const writeStart = performance.now();
+          const answer = (
+            await client.query(
+              'SELECT cc.replace_job_detail_batch($1,$2,$3,$4,$5::jsonb) AS result',
+              [
+                jobId,
+                loaded.batch.batch,
+                loaded.batch.resultVersion,
+                loaded.batch.status,
+                JSON.stringify(loaded.rows),
+              ],
+            )
+          ).rows[0]?.['result'];
+          writeMs += performance.now() - writeStart;
+          rows += Number(answer ?? 0);
+        }
+        const finishStart = performance.now();
+        await client.query('SELECT cc.finish_job_detail_load($1) AS result', [
+          jobId,
+        ]);
+        const finishMs = performance.now() - finishStart;
+        return {
+          jobId,
+          batches: changed.length,
+          rows,
+          timings: {
+            beginMs,
+            readMs,
+            writeMs,
+            finishMs,
+            totalMs: performance.now() - started,
+          },
+        };
+      } catch (error) {
+        // A read that outlives this callback would run its next artifact query on the released
+        // client, inside the next borrower's transaction. Stop every read, then settle them all.
+        stop.stop();
+        await Promise.allSettled([...ahead.values()]);
+        throw error;
       }
-      const finishStart = performance.now();
-      await client.query('SELECT cc.finish_job_detail_load($1) AS result', [
-        jobId,
-      ]);
-      const finishMs = performance.now() - finishStart;
-      return {
-        jobId,
-        batches: changed.length,
-        rows,
-        timings: {
-          beginMs,
-          readMs,
-          writeMs,
-          finishMs,
-          totalMs: performance.now() - started,
-        },
-      };
     });
   }
 
@@ -228,12 +296,14 @@ export class JobDetailLoader {
     client: JobDetailQueryClient,
     jobId: string,
     batch: ChangedJobDetailBatch,
+    stop: JobDetailReadStop,
   ): Promise<JobDetailItemRow[]> {
     const input = await this.readArtifact(
       client,
       batch.inputArtifactId,
       jobBatchInputFileSchema,
       JOB_PLAN_INPUT_MAX_BYTES,
+      stop,
     );
     const current =
       batch.resultArtifactId === null || batch.resultVersion === 0
@@ -243,6 +313,7 @@ export class JobDetailLoader {
             batch.resultArtifactId,
             jobBatchResultFileSchema,
             JOB_BATCH_RESULT_MAX_BYTES,
+            stop,
           );
     return this.batchRows(jobId, batch, input, current);
   }
@@ -358,20 +429,31 @@ export class JobDetailLoader {
     artifactId: string,
     schema: { parse(value: unknown): T },
     maxBytes: number,
+    stop: JobDetailReadStop,
   ): Promise<T> {
-    const chunks: Buffer[] = [];
-    let size = 0;
-    for await (const chunk of await this.storage.openReadWithin(
-      client,
-      artifactId,
-    )) {
-      const bytes = Buffer.from(chunk);
-      chunks.push(bytes);
-      size += bytes.length;
-      if (size > maxBytes)
-        throw new Error('The job batch file exceeds its size limit.');
+    // A stopped load starts no artifact query: the query would run after the client is released.
+    stop.check();
+    const stream = await this.storage.openReadWithin(client, artifactId);
+    stop.track(stream);
+    let ended = false;
+    try {
+      const chunks: Buffer[] = [];
+      let size = 0;
+      for await (const chunk of stream) {
+        // A stopped load ends a paused stream: it holds the client until the read settles.
+        stop.check();
+        const bytes = Buffer.from(chunk);
+        chunks.push(bytes);
+        size += bytes.length;
+        if (size > maxBytes)
+          throw new Error('The job batch file exceeds its size limit.');
+      }
+      ended = true;
+      return schema.parse(JSON.parse(Buffer.concat(chunks).toString('utf8')));
+    } finally {
+      stop.untrack(stream);
+      if (!ended) closeStream(stream);
     }
-    return schema.parse(JSON.parse(Buffer.concat(chunks).toString('utf8')));
   }
 }
 
