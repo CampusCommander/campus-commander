@@ -341,6 +341,35 @@ export class OrchestrationService {
     });
   }
 
+  /** Start the poll run of one awaiting-devices job batch (addendum section 6.6 step 4). */
+  async startJobBatchPoll(input: {
+    customerId: string;
+    jobId: string;
+    batch: number;
+    leaseId: string;
+    correlationId: string;
+  }): Promise<string> {
+    const values = z
+      .strictObject({
+        customerId: z.string().regex(/^[A-Za-z0-9_-]{1,128}$/),
+        jobId: z.uuid(),
+        /** The batch number runs from 0. The batch count is bounded by the planner. */
+        batch: z.number().int().min(0).max(99_999),
+        /** The poll attempt that the due call set. */
+        leaseId: z.uuid(),
+        correlationId: z.uuid(),
+      })
+      .parse(input);
+    await this.deployFlow('device-command-poll.yaml', 'device_command_poll');
+    return this.execute('device_command_poll', {
+      customerId: values.customerId,
+      jobId: values.jobId,
+      batch: String(values.batch),
+      leaseId: values.leaseId,
+      correlationId: values.correlationId,
+    });
+  }
+
   /** Start the one call of an admitted category job (design card K16, B section 7.1). */
   async startUserSchemaChange(input: {
     customerId: string;

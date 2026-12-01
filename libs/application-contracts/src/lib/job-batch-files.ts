@@ -208,6 +208,8 @@ export const jobBatchResultItemSchema = z
     googleReason: z.string().max(1024).nullish(),
     quotaRetries: z.number().int().min(0),
     transientRetries: z.number().int().min(0),
+    /** The polls that this item has sent (command design §4 step 7). Absent before its first poll. */
+    pollCount: z.number().int().min(0).optional(),
     observedAt: timestamp.nullish(),
     verifiedBy: z.enum(['write-response', 'read-back']).nullish(),
     fields: z
@@ -285,6 +287,8 @@ const RESULT_ITEM_MAX_BYTES =
   ',"quotaRetries":'.length +
   INTEGER_MAX_DIGITS +
   ',"transientRetries":'.length +
+  INTEGER_MAX_DIGITS +
+  ',"pollCount":'.length +
   INTEGER_MAX_DIGITS +
   ',"observedAt":'.length +
   encodedStringMaxBytes(TIMESTAMP_MAX_UNITS) +

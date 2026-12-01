@@ -22,6 +22,7 @@ import { DeviceExportError, deviceExportRequestSchema } from './device-export';
 import { DeviceImportError, deviceImportRequestSchema } from './device-import';
 import { userSchemaChangeRequestSchema } from './user-schema-change';
 import { jobBatchRequestSchema } from './job-batch-runner';
+import { jobBatchPollRequestSchema } from './job-batch-poll';
 import {
   userAttributeUpdateRequestSchema,
   userAttributeReconcileRequestSchema,
@@ -599,7 +600,8 @@ export async function handleDeviceUpdateReconcileDispatch(
   return true;
 }
 
-/** One poll run. Every GET answer and every fenced result answers 200. */
+/** One poll run. A numeric `batch` polls a job batch (addendum section 6.6). Every fenced result and
+ * every GET answer answers 200. */
 export async function handleDeviceCommandPollDispatch(
   request: IncomingMessage,
   response: ServerResponse,
@@ -613,8 +615,22 @@ export async function handleDeviceCommandPollDispatch(
     return false;
   if (rejected(request, response, context)) return true;
   try {
+    const body = await readJson(request);
+    // The poll flow adds an INT `batch` for a fan-out poll run. The old command poll sends the
+    // field as null, so a null value keeps today's schema and `runPoll`.
+    if (numericBatch(body)) {
+      const input = jobBatchPollRequestSchema.parse(body);
+      const answer = await google.runJobBatchPoll(input, context.signal);
+      respond(response, 200, {
+        executionId: input.executionId,
+        correlationId: input.correlationId,
+        status: answer.outcome,
+        ...answer,
+      });
+      return true;
+    }
     const { executionId, ...input } = deviceCommandPollDispatchSchema.parse(
-      await readJson(request),
+      withoutNullBatch(body),
     );
     const answer = await google.pollDeviceCommands(input, context.signal);
     respond(response, 200, {
@@ -627,6 +643,25 @@ export async function handleDeviceCommandPollDispatch(
     respondUpdateError(response, error, 'device-command-poll-unavailable');
   }
   return true;
+}
+
+/** True when the body carries a numeric `batch`, the fan-out poll run of section 6.6. */
+function numericBatch(body: unknown): boolean {
+  return (
+    body !== null &&
+    typeof body === 'object' &&
+    !Array.isArray(body) &&
+    typeof (body as { batch?: unknown }).batch === 'number'
+  );
+}
+
+/** Drop a null or absent `batch` of the poll flow, so the old schema keeps its strict shape. */
+function withoutNullBatch(body: unknown): unknown {
+  if (body === null || typeof body !== 'object' || Array.isArray(body))
+    return body;
+  const copy = { ...(body as Record<string, unknown>) };
+  if (copy['batch'] == null) delete copy['batch'];
+  return copy;
 }
 
 /** One job batch of the fan-out pipeline. Every runner outcome answers 200 with its `outcome`. */

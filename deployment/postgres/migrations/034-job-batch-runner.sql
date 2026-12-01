@@ -68,7 +68,8 @@ BEGIN
     'displayId',job.display_id,'kind',job.kind,'batch',p_batch,'attemptId',p_attempt,'poll',poll,
     'generation',job.generation,'credentialId',connection.credential_id,
     'envelope',credential.envelope,'delegatedSubject',subject,'action',action_value,
-    'deprovisionReason',reason);
+    'deprovisionReason',reason,'resultArtifactId',batch.result_artifact_id,
+    'resultVersion',batch.result_version);
 END;
 $$;
 

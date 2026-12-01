@@ -71,6 +71,15 @@ export interface JobServiceOrchestration extends JobBatchOrchestration {
     leaseId: string;
     correlationId: string;
   }): Promise<string>;
+  /** Start the poll run of one awaiting-devices job batch (addendum section 6.6 step 4). */
+  startJobBatchPoll(input: {
+    customerId: string;
+    jobId: string;
+    batch: number;
+    /** The poll attempt that the due call set. The flow must present it again. */
+    leaseId: string;
+    correlationId: string;
+  }): Promise<string>;
   /** Start the one call of an admitted category job (design card K16, B section 7.1). */
   startUserSchemaChange(input: {
     customerId: string;
@@ -244,6 +253,8 @@ export class JobService {
         );
         await this.step(() => this.closeBatchesLocked(customer, closing ?? []));
         await this.step(() => this.dispatchBatchesLocked(customer));
+        // Section 6.6 step 4: one poll flow per due batch, after the dispatcher pass.
+        await this.step(() => this.pollBatchesLocked(customer));
       }
     });
   }
@@ -327,6 +338,42 @@ export class JobService {
         ).catch(() => undefined);
       } catch {
         // The ten-minute lease lapses, and the next tick retries.
+      }
+    }
+  }
+
+  /**
+   * Start one poll flow for each due batch (addendum section 6.6 step 4). The call sets the poll
+   * attempt and a ten-minute poll lease. A failed start waits for that lease to lapse, as the old
+   * poll start does.
+   */
+  private async pollBatchesLocked(customerId: string): Promise<void> {
+    const picked =
+      (await this.result<
+        {
+          jobId?: unknown;
+          batch?: unknown;
+          pollAttempt?: unknown;
+          correlationId?: unknown;
+        }[]
+      >('SELECT cc.start_job_batch_polls($1) AS result', [customerId])) ?? [];
+    for (const one of Array.isArray(picked) ? picked : []) {
+      const jobId = String(one.jobId ?? '');
+      const batch = Number(one.batch);
+      const leaseId = String(one.pollAttempt ?? '');
+      const correlationId = String(one.correlationId ?? '');
+      if (jobId === '' || leaseId === '' || correlationId === '') continue;
+      if (!Number.isInteger(batch) || batch < 0) continue;
+      try {
+        await this.orchestration.startJobBatchPoll({
+          customerId,
+          jobId,
+          batch,
+          leaseId,
+          correlationId,
+        });
+      } catch {
+        // The ten-minute poll lease lapses, and the next tick retries.
       }
     }
   }
