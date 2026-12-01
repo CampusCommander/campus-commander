@@ -66,19 +66,6 @@ function updateItem(operationNumber, entityId, requestedValue = '/School B') {
   };
 }
 
-/** One status item of a fixture input file. */
-function statusItem(operationNumber, entityId, requestedValue = 'DISABLED') {
-  return {
-    operationNumber,
-    entityId,
-    serialNumber: `S-${entityId}`,
-    orgUnitPath: '/School A',
-    fields: [],
-    baselineValue: 'ACTIVE',
-    requestedValue,
-  };
-}
-
 /** One command item of a fixture input file. */
 function commandItem(operationNumber, entityId) {
   return {
@@ -161,16 +148,7 @@ function makeDatabase(state, events) {
           sqls.push(sql);
           if (!sql.includes('cc.publish_job_batch_result'))
             return { rows: [{ result: handle(sql) }] };
-          const [
-            customer,
-            job,
-            batch,
-            attempt,
-            version,
-            artifactId,
-            counts,
-            final,
-          ] = values;
+          const [, job, batch, , version, artifactId, counts, final] = values;
           state.publishCalls.push({ version, artifactId, counts, final });
           events.push(['publish', version]);
           if (state.publishRejection !== null)
@@ -261,7 +239,9 @@ function makeStore(events) {
     async remove() {
       return true;
     },
-    async close() {},
+    async close() {
+      return undefined;
+    },
   };
 }
 
@@ -476,8 +456,12 @@ function fixture(overrides = {}) {
     async remove(keys) {
       state.cacheRemoved = keys;
     },
-    async increment() {},
-    async publish() {},
+    async increment() {
+      return undefined;
+    },
+    async publish() {
+      return undefined;
+    },
   };
   return { state, events, database, store, reader, cipher, cache };
 }
@@ -800,7 +784,9 @@ test('the 55-minute timer publishes an empty sending list and releases the batch
     setInterval() {
       return { interval: true };
     },
-    clearInterval() {},
+    clearInterval() {
+      return undefined;
+    },
   };
   const fire = (milliseconds) => {
     for (const handle of timeouts)
@@ -815,13 +801,7 @@ test('the 55-minute timer publishes an empty sending list and releases the batch
     inputFile([updateItem(1, 'd1'), updateItem(2, 'd2')]),
   );
   const reader = fixtureValue.reader;
-  reader.patchDevices = async (
-    _credential,
-    _customer,
-    _writes,
-    _signal,
-    _options,
-  ) => {
+  reader.patchDevices = async () => {
     fire(55 * 60_000);
   };
   const releases = [];
