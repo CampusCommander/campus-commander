@@ -20,8 +20,11 @@ function formatter(timeZone: string): Intl.DateTimeFormat {
   });
 }
 
-/** A request zone is valid when the platform's time zone data knows it (E4). */
+/** A request zone is valid when the platform's time zone data knows its IANA name (E4). */
 export function isDeviceFleetTimeZone(value: string): boolean {
+  // The platform accepts a numeric offset such as `+05:30` as a time zone. The route takes an
+  // IANA identifier only, and no IANA name starts with a sign.
+  if (value.startsWith('+') || value.startsWith('-')) return false;
   try {
     formatter(value);
     return true;
@@ -68,31 +71,75 @@ function wallClock(
   return value;
 }
 
-/** The instant whose wall clock in the zone is local midnight of the date. */
+const HOUR = 3_600_000;
+
+/** The zone offset at a whole-second instant: its wall clock read as UTC minus the instant. */
+function zoneOffset(
+  instant: number,
+  timeZone: string,
+  format: Intl.DateTimeFormat,
+): number {
+  const wall = wallClock(new Date(instant), timeZone, format);
+  return (
+    Date.UTC(
+      wall.year,
+      wall.month - 1,
+      wall.day,
+      wall.hour,
+      wall.minute,
+      wall.second,
+    ) - instant
+  );
+}
+
+/**
+ * The first instant of a local date. Midnight usually exists once. A zone can skip midnight at a
+ * forward change, and its day then starts at the change. A backward change can repeat midnight,
+ * and its day starts at the first occurrence. Both resolve from the offsets in the neighborhood.
+ */
 function localMidnight(
   date: LocalDate,
   timeZone: string,
   format: Intl.DateTimeFormat,
 ): Date {
   const desired = Date.UTC(date.year, date.month - 1, date.day);
-  let instant = desired;
-  // Two passes settle a date across a daylight saving change. The bound stops a zone whose
-  // local midnight does not exist, such as a change at 00:00.
-  for (let attempt = 0; attempt < 4; attempt++) {
-    const current = wallClock(new Date(instant), timeZone, format);
-    const actual = Date.UTC(
-      current.year,
-      current.month - 1,
-      current.day,
-      current.hour,
-      current.minute,
-      current.second,
+  const offsets = new Set<number>();
+  for (const hours of [-36, -12, 0, 12, 36])
+    offsets.add(
+      zoneOffset(
+        Math.floor((desired + hours * HOUR) / 1000) * 1000,
+        timeZone,
+        format,
+      ),
     );
-    const adjustment = desired - actual;
-    if (adjustment === 0) break;
-    instant += adjustment;
+  let first: number | undefined;
+  for (const offset of offsets) {
+    const instant = desired - offset;
+    const wall = wallClock(new Date(instant), timeZone, format);
+    if (
+      wall.year === date.year &&
+      wall.month === date.month &&
+      wall.day === date.day &&
+      wall.hour === 0 &&
+      wall.minute === 0 &&
+      wall.second === 0
+    )
+      first = first === undefined ? instant : Math.min(first, instant);
   }
-  return new Date(instant);
+  if (first !== undefined) return new Date(first);
+  // Midnight does not exist: a forward change skipped it, and the date starts at that change.
+  // No backward change crosses midnight here, because it leaves a midnight found above.
+  const target = date.year * 10_000 + date.month * 100 + date.day;
+  let low = desired - 36 * HOUR;
+  let high = desired + 36 * HOUR;
+  while (high - low > 1) {
+    const middle = low + Math.floor((high - low) / 2);
+    const wall = wallClock(new Date(middle), timeZone, format);
+    if (wall.year * 10_000 + wall.month * 100 + wall.day >= target)
+      high = middle;
+    else low = middle;
+  }
+  return new Date(high);
 }
 
 /** The calendar date that many days before the given date. */
@@ -105,6 +152,15 @@ function shiftDays(date: LocalDate, days: number): LocalDate {
     month: shifted.getUTCMonth() + 1,
     day: shifted.getUTCDate(),
   };
+}
+
+/** The calendar date that many months after the given date, clamped to the month's last day. */
+function shiftMonths(date: LocalDate, months: number): LocalDate {
+  const index = date.year * 12 + (date.month - 1) + months;
+  const year = Math.floor(index / 12);
+  const month = index - year * 12 + 1;
+  const lastDay = new Date(Date.UTC(year, month, 0)).getUTCDate();
+  return { year, month, day: Math.min(date.day, lastDay) };
 }
 
 function pad(value: number): string {
@@ -128,18 +184,13 @@ export function deviceFleetCutoffs(
   const today = { year: current.year, month: current.month, day: current.day };
   const cutoff = (days: number) =>
     localMidnight(shiftDays(today, -days), timeZone, format).toISOString();
-  // Today plus 12 months keeps the calendar day, as a date without a time (default 15).
-  const later = new Date(Date.UTC(today.year, today.month - 1 + 12, today.day));
+  // Today plus 12 months keeps the calendar day, clamped to the last valid day of that month.
   return {
     contact7: cutoff(7),
     contact28: cutoff(28),
     contact90: cutoff(90),
     today: calendarDate(today),
-    expirationLater: calendarDate({
-      year: later.getUTCFullYear(),
-      month: later.getUTCMonth() + 1,
-      day: later.getUTCDate(),
-    }),
+    expirationLater: calendarDate(shiftMonths(today, 12)),
   };
 }
 

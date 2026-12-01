@@ -467,6 +467,25 @@ test('an unknown or empty zone answers 400 invalid-time-zone and runs no stateme
   }
 });
 
+test('a numeric offset zone answers 400 invalid-time-zone and runs no statement', async () => {
+  // The runtime accepts these as time zones, so the route must refuse them itself.
+  for (const query of [
+    'timeZone=%2B05%3A30',
+    'timeZone=-04%3A00',
+    'timeZone=%2B0530',
+    'timeZone=-04',
+  ]) {
+    const answer = await get(`/api/devices/fleet-status?${query}`);
+    assert.equal(
+      answer.status,
+      400,
+      `${query}: ${JSON.stringify(answer.body)}`,
+    );
+    assert.deepEqual(answer.body, { reason: 'invalid-time-zone' });
+    assert.deepEqual(statements, [], `${query} ran no statement.`);
+  }
+});
+
 test('the route sits before the device route', async () => {
   // A missing zone reaches the Fleet Status parse, not the :deviceId route.
   const missing = await get('/api/devices/fleet-status');

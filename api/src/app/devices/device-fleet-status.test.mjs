@@ -74,6 +74,76 @@ test('the cutoffs keep local midnight across the fall daylight saving change', (
   assertLocalMidnight(cutoffs.contact90, { year: 2026, month: 8, day: 6 });
 });
 
+test('a skipped midnight resolves to the first instant of the local day', () => {
+  // America/Havana moves 00:00 to 01:00 on 2026-03-08, so that day has no local midnight. The
+  // day starts at the change: local 01:00, which is 05:00Z. Each request below puts its named
+  // cutoff on that date.
+  const cases = [
+    ['2026-03-15T12:00:00.000Z', 'contact7'],
+    ['2026-04-05T12:00:00.000Z', 'contact28'],
+    ['2026-06-06T12:00:00.000Z', 'contact90'],
+  ];
+  for (const [readAt, field] of cases) {
+    const cutoffs = deviceFleetCutoffs(new Date(readAt), 'America/Havana');
+    assert.equal(
+      cutoffs[field],
+      '2026-03-08T05:00:00.000Z',
+      `${field} of ${readAt}`,
+    );
+    const wall = wallClock(cutoffs[field], 'America/Havana');
+    assert.deepEqual(
+      { year: wall.year, month: wall.month, day: wall.day },
+      { year: 2026, month: 3, day: 8 },
+      `${field} is on March 8.`,
+    );
+    assert.equal(
+      wall.hour,
+      1,
+      `${field} is the first local instant of the day.`,
+    );
+  }
+});
+
+test('a repeated midnight resolves to its first occurrence', () => {
+  // America/Havana returns 01:00 to 00:00 on 2026-11-01, so that day starts at the first 00:00.
+  const cutoffs = deviceFleetCutoffs(
+    new Date('2026-11-08T12:00:00.000Z'),
+    'America/Havana',
+  );
+  assert.equal(cutoffs.contact7, '2026-11-01T04:00:00.000Z');
+  assertLocalMidnight(
+    cutoffs.contact7,
+    { year: 2026, month: 11, day: 1 },
+    'America/Havana',
+  );
+});
+
+test('a backward change at midnight starts the day at the next local midnight', () => {
+  // America/Santiago returns 00:00 to 23:00 on 2026-04-05, so local midnight of that date does
+  // not exist until an hour later. The forward change on 2026-09-06 skips midnight too.
+  const autumn = deviceFleetCutoffs(
+    new Date('2026-04-12T12:00:00.000Z'),
+    'America/Santiago',
+  );
+  assert.equal(autumn.contact7, '2026-04-05T04:00:00.000Z');
+  assertLocalMidnight(
+    autumn.contact7,
+    { year: 2026, month: 4, day: 5 },
+    'America/Santiago',
+  );
+  const spring = deviceFleetCutoffs(
+    new Date('2026-09-13T12:00:00.000Z'),
+    'America/Santiago',
+  );
+  assert.equal(spring.contact7, '2026-09-06T04:00:00.000Z');
+  const wall = wallClock(spring.contact7, 'America/Santiago');
+  assert.deepEqual(
+    { year: wall.year, month: wall.month, day: wall.day },
+    { year: 2026, month: 9, day: 6 },
+  );
+  assert.equal(wall.hour, 1);
+});
+
 test('a cutoff date after the spring change uses the daylight offset', () => {
   // 2026-03-20 is after the change, so c7 uses EDT and the older cutoffs keep EST.
   const cutoffs = deviceFleetCutoffs(
@@ -103,23 +173,45 @@ test('today is the local date, not the UTC date', () => {
   assertLocalMidnight(cutoffs.contact7, { year: 2026, month: 10, day: 27 });
 });
 
-test('expirationLater is today plus twelve months', () => {
-  const cutoffs = deviceFleetCutoffs(
+test('expirationLater is today plus twelve months, clamped to the last day', () => {
+  const leap = deviceFleetCutoffs(
     new Date('2028-02-29T15:00:00.000Z'),
     'America/New_York',
   );
-  assert.equal(cutoffs.today, '2028-02-29');
-  assert.equal(cutoffs.expirationLater, '2029-03-01');
+  assert.equal(leap.today, '2028-02-29');
+  assert.equal(leap.expirationLater, '2029-02-28');
+  const ordinary = deviceFleetCutoffs(
+    new Date('2026-08-31T15:00:00.000Z'),
+    'America/New_York',
+  );
+  assert.equal(ordinary.today, '2026-08-31');
+  assert.equal(ordinary.expirationLater, '2027-08-31');
 });
 
 test('the zone schema takes a known zone and refuses a missing or unknown one', () => {
-  for (const zone of ['America/New_York', 'UTC', 'Europe/Paris'])
+  for (const zone of [
+    'America/New_York',
+    'UTC',
+    'Europe/Paris',
+    'Etc/GMT+5',
+    'America/Havana',
+  ])
     assert.equal(deviceFleetTimeZoneSchema.safeParse(zone).success, true, zone);
   for (const zone of [undefined, null, '', 'Not/AZone', 'x'.repeat(65), 7])
     assert.equal(
       deviceFleetTimeZoneSchema.safeParse(zone).success,
       false,
       String(zone),
+    );
+});
+
+test('the zone schema refuses a numeric offset', () => {
+  // The pinned runtime accepts these strings as time zones. The route takes an IANA name only.
+  for (const zone of ['+05:30', '-04:00', '+0530', '+05', '-04', '+14:00'])
+    assert.equal(
+      deviceFleetTimeZoneSchema.safeParse(zone).success,
+      false,
+      zone,
     );
 });
 
