@@ -196,6 +196,8 @@ async function signIn(page: Page, options: Options = {}) {
           },
         },
       });
+    if (path === '/api/devices/selection/resolve')
+      return route.fulfill({ json: { selected: {} } });
     if (path === '/api/devices/updates/access')
       return route.fulfill({
         json: {
