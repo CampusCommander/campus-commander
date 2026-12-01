@@ -4,6 +4,7 @@ import {
   type DeviceFleetBattery,
   type DeviceFleetStatus,
 } from '@campus/application-contracts';
+import { countLabel } from '../count-label';
 
 /** How a count row sits in its section: plain, secondary, warning edged, or the section total. */
 export type FleetRowKind = 'row' | 'aside' | 'attention' | 'total';
@@ -28,8 +29,6 @@ export interface FleetCountRow {
   /** The row starts a later group, so it draws the group border above it. */
   groupStart: boolean;
 }
-
-const NOUN = { devices: 'devices' } as const;
 
 export function fleetCount(count: number): string {
   return count.toLocaleString('en-US');
@@ -140,7 +139,7 @@ export function orgUnitRows(
         section: 'orgUnits',
         path: node.path,
       }),
-      aria: `${fleetCount(node.total)} ${NOUN.devices} in ${
+      aria: `${countLabel(node.total, 'device', 'devices')} in ${
         node.path === '/' ? 'all organization units' : node.path
       }`,
       kind: 'row',
@@ -161,7 +160,11 @@ export function orgUnitRows(
           section: 'devices',
           key: 'deprovisioned',
         }),
-        aria: `${fleetCount(devices.deprovisioned)} deprovisioned devices`,
+        aria: countLabel(
+          devices.deprovisioned,
+          'deprovisioned device',
+          'deprovisioned devices',
+        ),
         kind: 'aside',
         groupStart: true,
       },
@@ -209,7 +212,7 @@ export function contactRows(answer: DeviceFleetStatus): FleetCountRow[] {
         section: 'contact',
         key: band.key,
       }),
-      aria: `${fleetCount(count)} ${NOUN.devices}, last contact ${band.label}`,
+      aria: `${countLabel(count, 'device', 'devices')}, last contact ${band.label}`,
       // The three bands past 28 days carry a warning edge (FS4 A).
       kind: index >= 2 ? 'attention' : 'row',
       groupStart: index === 2,
@@ -226,7 +229,7 @@ export function contactRows(answer: DeviceFleetStatus): FleetCountRow[] {
       section: 'contact',
       key: 'noRecentContact',
     }),
-    aria: `${fleetCount(contact.noRecentContact)} ${NOUN.devices} with no recent contact`,
+    aria: `${countLabel(contact.noRecentContact, 'device', 'devices')} with no recent contact`,
     kind: 'total',
     groupStart: true,
   });
@@ -258,7 +261,7 @@ export function batteryRows(answer: DeviceFleetStatus): FleetCountRow[] {
         section: 'battery',
         key: item.key,
       }),
-      aria: `${fleetCount(count)} ${NOUN.devices}, battery ${label}`,
+      aria: `${countLabel(count, 'device', 'devices')}, battery ${label}`,
       kind: 'row',
       groupStart: false,
     };

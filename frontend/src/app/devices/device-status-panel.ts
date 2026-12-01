@@ -1,5 +1,6 @@
 import { Component, computed, inject } from '@angular/core';
 import { DatePipe } from '@angular/common';
+import { countLabel } from '../count-label';
 import { DevicesStore } from './devices.store';
 import { selectionScope } from './device-selection';
 
@@ -11,7 +12,13 @@ import { selectionScope } from './device-selection';
     <div class="status" aria-live="polite">
       @if (store.page(); as page) {
         <p>
-          {{ count(store.pendingMatching() ?? page.matching) }} matching devices
+          {{
+            countLabel(
+              store.pendingMatching() ?? page.matching,
+              'matching device',
+              'matching devices'
+            )
+          }}
           · {{ count(page.total) }} in district
         </p>
         <p>
@@ -62,6 +69,8 @@ export class DeviceStatusPanel {
   protected readonly scope = computed(() =>
     selectionScope(this.store.selection.spec()),
   );
+
+  protected readonly countLabel = countLabel;
 
   protected count(value: number): string {
     return value.toLocaleString('en-US');

@@ -255,7 +255,7 @@ async function filterSerial(page: Page, serial: string): Promise<void> {
     }),
   ).toBeVisible();
   await expect(
-    page.getByText(/1 matching devices? · 600 in district/),
+    page.getByText(/1 matching device · 600 in district/),
   ).toBeVisible();
 }
 
