@@ -10,13 +10,27 @@ import { installLiveStreams, liveStreams } from './live-streams';
 
 const customerId = 'C0123456';
 const observedAt = '2026-11-30T12:12:00.000Z';
+/** The scenario instant of the stored design: Monday, November 30, 2026, 9:15 AM Eastern. */
+const frozenNow = '2026-11-30T14:15:00.000Z';
 const readAt = '2026-11-30T14:15:00.000Z';
 const grants = [
   { action: 'devices:read', scope: { kind: 'district', customerId } },
   { action: 'devices:write', scope: { kind: 'district', customerId } },
+  { action: 'devices:commands', scope: { kind: 'district', customerId } },
+  { action: 'devices:status', scope: { kind: 'district', customerId } },
+  { action: 'devices:export', scope: { kind: 'district', customerId } },
+  {
+    action: 'devices:bulk-actions',
+    scope: { kind: 'district', customerId },
+  },
   { action: 'users:read', scope: { kind: 'district', customerId } },
   { action: 'jobs:read', scope: { kind: 'district', customerId } },
   { action: 'connection:diagnose', scope: { kind: 'district', customerId } },
+];
+/** The device-only person of frame 09: Device Read and Job Read, without User Read. */
+const devicesOnlyGrants = [
+  { action: 'devices:read', scope: { kind: 'district', customerId } },
+  { action: 'jobs:read', scope: { kind: 'district', customerId } },
 ];
 
 const sync = (overrides: Record<string, unknown> = {}) => ({
@@ -35,7 +49,8 @@ const sync = (overrides: Record<string, unknown> = {}) => ({
 
 const cutoffs = {
   contact7: '2026-11-23T05:00:00.000Z',
-  contact28: '2026-11-02T04:00:00.000Z',
+  // Local midnight after the daylight-saving change in America/New_York.
+  contact28: '2026-11-02T05:00:00.000Z',
   contact90: '2026-09-01T04:00:00.000Z',
   today: '2026-11-30',
   expirationLater: '2027-11-30',
@@ -112,10 +127,15 @@ interface Options {
   theme?: 'light' | 'dark';
   /** The matching count of the row query. */
   matching?: number;
+  /** The display name of the signed-in person. */
+  displayName?: string;
 }
 
 /** The session, the count route, and every route that the Devices page needs. */
 async function signIn(page: Page, options: Options = {}) {
+  // The stored design is a fixed scenario. Freezing the page clock keeps every age in it
+  // relative to that scenario, as the approved frames draw them.
+  await page.clock.setFixedTime(new Date(frozenNow));
   await installLiveStreams(page);
   await page.route('**/api/**', async (route) => {
     const request = route.request();
@@ -134,7 +154,7 @@ async function signIn(page: Page, options: Options = {}) {
         json: {
           identity: {
             id: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
-            displayName: 'District operator',
+            displayName: options.displayName ?? 'Review administrator',
             permissionVersion: 1,
             permissions: [],
             grants: options.grants ?? grants,
@@ -164,7 +184,7 @@ async function signIn(page: Page, options: Options = {}) {
           page: {
             rows,
             matching: options.matching ?? rows.length,
-            total: rows.length,
+            total: 4849,
             observedAt,
             refreshJobId: null,
           },
@@ -450,7 +470,7 @@ test('shows the battery telemetry state inside the battery section', async ({
 }, testInfo) => {
   await signIn(page, {
     fleet: answer({
-      sync: sync({ telemetryFailure: 'permission-denied' }),
+      sync: sync({ telemetryFailure: 'network-failure' }),
       battery: {
         normal: 0,
         replaceSoon: 0,
@@ -466,7 +486,9 @@ test('shows the battery telemetry state inside the battery section', async ({
     battery.getByRole('heading', { name: 'Battery data is unavailable' }),
   ).toBeVisible();
   await expect(
-    battery.getByText('Google denied battery telemetry access.'),
+    battery.getByText(
+      'Campus Commander could not read battery telemetry during the last refresh.',
+    ),
   ).toBeVisible();
   await expect(
     page.getByRole('heading', { name: 'No recent contact' }),
@@ -590,14 +612,19 @@ test('drills Replace now to the grid with both chips and no note box', async ({
   await expect(chips.nth(0)).toContainText('Disabled');
   await expect(chips.nth(1)).toContainText('Battery');
   await expect(chips.nth(1)).toContainText('Replace now');
+  await expect
+    .poll(() => queries.some((value) => value.includes('"battery"')))
+    .toBe(true);
   const body = queries.find((value) => value.includes('"battery"')) ?? '';
   expect(body).toContain('"replace-now"');
   expect(body).toContain('"ACTIVE"');
   expect(body).toContain('"DISABLED"');
-  // N1 A leaves the selection note out. The only note lines are the built permission lines.
+  // N1 A leaves the selection note out. With every device action granted, no note line shows.
   const notes = await page.locator('.action-note p').allTextContents();
-  expect(notes.length).toBeGreaterThan(0);
-  for (const line of notes) expect(line).toMatch(/^You need the /);
+  expect(notes).toEqual([]);
+  await expect(
+    page.getByText('205 matching devices · 4,849 in district'),
+  ).toBeVisible();
   await expect(page.getByText('1 to 100 of 205. Page 1 of 3')).toBeVisible();
   await shot(page, testInfo, '03-drill-battery');
 });
@@ -614,6 +641,117 @@ test('shows the state line for an invalid filters value and keeps the URL', asyn
   ).toBeVisible();
   await expect(page).toHaveURL(/filters=not-json/);
   await expect(page.locator('.chip-body')).toHaveCount(0);
+});
+
+test('keeps the chips when an invalid filters value lands in place', async ({
+  page,
+}) => {
+  await signIn(page);
+  // The valid landing applies one chip and drops the parameter.
+  await page.goto(
+    '/devices?filters=' +
+      encodeURIComponent(
+        JSON.stringify([
+          {
+            field: 'status',
+            operator: 'is',
+            values: ['ACTIVE', 'DISABLED'],
+          },
+        ]),
+      ),
+  );
+  const chips = page.locator('.chip-body');
+  await expect(chips).toHaveCount(1);
+  await expect(chips.nth(0)).toContainText('Status');
+  // A later link changes only the parameter, as the router reads it.
+  await page.evaluate(() => {
+    history.pushState({}, '', '/devices?filters=not-json');
+    window.dispatchEvent(new PopStateEvent('popstate'));
+  });
+  await expect(
+    page.getByText(
+      'This Fleet Status link is not valid. The filters did not change.',
+    ),
+  ).toBeVisible();
+  await expect(page).toHaveURL(/filters=not-json/);
+  await expect(chips).toHaveCount(1);
+  await expect(chips.nth(0)).toContainText('Status');
+});
+
+test('opens the headline link with the before-or-empty contact chip', async ({
+  page,
+}) => {
+  await signIn(page, { matching: 364 });
+  await openFleetStatus(page);
+  // The headline works from the keyboard, as every count link does.
+  await page
+    .getByRole('link', { name: '364 devices with no recent contact' })
+    .focus();
+  await page.keyboard.press('Enter');
+  await expect(page).toHaveURL(/\/devices$/);
+  const chips = page.locator('.chip-body');
+  await expect(chips).toHaveCount(2);
+  await expect(chips.nth(0)).toContainText('Status');
+  await expect(chips.nth(0)).toContainText('Active');
+  await expect(chips.nth(0)).toContainText('Disabled');
+  await expect(chips.nth(1)).toContainText(
+    'Device contact before or empty: Nov 2, 2026',
+  );
+  await expect(page.getByText(/364 matching devices/)).toBeVisible();
+});
+
+test('reloads the counts when the stream connection is replaced', async ({
+  page,
+}) => {
+  let reads = 0;
+  await signIn(page, {
+    fleet: () => {
+      reads += 1;
+      return answer();
+    },
+  });
+  await openFleetStatus(page);
+  await liveStreams(page).waitForOpen('/api/events');
+  expect(reads).toBe(1);
+  // A hidden tab closes the stream, and a visible tab opens a replacement.
+  await page.evaluate(() => {
+    Object.defineProperty(document, 'visibilityState', {
+      configurable: true,
+      get: () => 'hidden',
+    });
+    document.dispatchEvent(new Event('visibilitychange'));
+  });
+  await expect.poll(() => liveStreams(page).openCount('/api/events')).toBe(0);
+  await page.evaluate(() => {
+    Object.defineProperty(document, 'visibilityState', {
+      configurable: true,
+      get: () => 'visible',
+    });
+    document.dispatchEvent(new Event('visibilitychange'));
+  });
+  await expect.poll(() => reads).toBe(2);
+  expect(await liveStreams(page).constructedCount('/api/events')).toBe(2);
+});
+
+test('sends no count read on an entity-batch event', async ({ page }) => {
+  let reads = 0;
+  await signIn(page, {
+    fleet: () => {
+      reads += 1;
+      return answer();
+    },
+  });
+  await openFleetStatus(page);
+  await liveStreams(page).waitForOpen('/api/events');
+  expect(reads).toBe(1);
+  await liveStreams(page).send('/api/events', 'entity-batch', {
+    type: 'entity-batch',
+    entityType: 'device',
+    deviceIds: ['synthetic-device-1'],
+    removedIds: [],
+  });
+  await page.waitForTimeout(750);
+  expect(reads).toBe(1);
 });
 
 test('reloads the counts on a full-sync event', async ({ page }) => {
@@ -670,7 +808,8 @@ test('shows Fleet Status to a person without User Read', async ({
   page,
 }, testInfo) => {
   await signIn(page, {
-    grants: grants.filter((grant) => grant.action !== 'users:read'),
+    grants: devicesOnlyGrants,
+    displayName: 'Sam Ruiz',
   });
   await page.goto('/fleet-status');
   await expect(
