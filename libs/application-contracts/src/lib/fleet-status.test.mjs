@@ -77,6 +77,16 @@ const statusEntry = {
   values: ['ACTIVE', 'DISABLED'],
 };
 
+/** An answer whose OU tree holds these rows. */
+function orgAnswer(rows, truncated = false) {
+  return { ...answer, orgUnits: { rows, truncated } };
+}
+
+/** The URL-only subtree entry of a link. */
+function withinEntry(path) {
+  return { field: 'orgUnitPath', operator: 'within', path };
+}
+
 /** The entries of a link URL. */
 function entriesOf(link) {
   assert.equal(typeof link, 'string');
@@ -281,65 +291,54 @@ test('an OU row gives the status entry and its subtree', () => {
 });
 
 test('an OU row with more than 1,000 subtree rows has no link', () => {
-  const rows = [
-    { path: '/Big', own: 0, total: 2000 },
-    ...Array.from({ length: 999 }, (_, index) => ({
+  const children = (count, own) =>
+    Array.from({ length: count }, (_, index) => ({
       path: `/Big/Unit ${String(index).padStart(4, '0')}`,
-      own: 2,
-      total: 2,
-    })),
-  ];
-  const atLimit = {
-    ...answer,
-    orgUnits: { rows, truncated: false },
-  };
+      own,
+      total: own,
+    }));
+  const atLimit = orgAnswer([
+    { path: '/', own: 0, total: 1998 },
+    { path: '/Big', own: 0, total: 1998 },
+    ...children(999, 2),
+  ]);
   const link = deviceFleetStatusLink(atLimit, {
     section: 'orgUnits',
     path: '/Big',
   });
-  const entries = entriesOf(link);
-  assert.equal(entries[1].operator, 'within');
-  const expanded = expandDeviceDrillThrough(
-    entries,
-    rows.map((row) => row.path),
-  );
+  assert.ok(link, '1,000 subtree rows stay inside the chip cap.');
+  const expanded = expandDeviceDrillThrough(entriesOf(link), atLimit.orgUnits);
   assert.equal(expanded[1].values.length, 1000);
 
-  const over = {
-    ...answer,
-    orgUnits: {
-      rows: [...rows, { path: '/Big/Unit 1000', own: 1, total: 1 }],
-      truncated: false,
-    },
-  };
+  const over = orgAnswer([
+    { path: '/', own: 0, total: 1000 },
+    { path: '/Big', own: 0, total: 1000 },
+    ...children(1000, 1),
+  ]);
   assert.equal(
     deviceFleetStatusLink(over, { section: 'orgUnits', path: '/Big' }),
     null,
     '1,001 subtree rows exceed the OU chip cap (E8).',
   );
+  assert.equal(
+    expandDeviceDrillThrough([statusEntry, withinEntry('/Big')], over.orgUnits),
+    null,
+  );
 });
 
 test('/Staff Room lies outside the subtree of /Staff', () => {
-  const rows = [
+  const narrow = orgAnswer([
     { path: '/', own: 0, total: 1002 },
     { path: '/Staff', own: 1, total: 1 },
     { path: '/Staff Room', own: 1000, total: 1000 },
     { path: '/Staff/Office', own: 1, total: 1 },
-  ];
-  const narrow = { ...answer, orgUnits: { rows, truncated: false } };
-  // The subtree of /Staff holds two rows, so the link stays.
-  assert.deepEqual(
-    entriesOf(
-      deviceFleetStatusLink(narrow, { section: 'orgUnits', path: '/Staff' }),
-    )[1],
-    { field: 'orgUnitPath', operator: 'within', path: '/Staff' },
-  );
-  const expanded = expandDeviceDrillThrough(
-    entriesOf(
-      deviceFleetStatusLink(narrow, { section: 'orgUnits', path: '/Staff' }),
-    ),
-    rows.map((row) => row.path),
-  );
+  ]);
+  const link = deviceFleetStatusLink(narrow, {
+    section: 'orgUnits',
+    path: '/Staff',
+  });
+  assert.deepEqual(entriesOf(link)[1], withinEntry('/Staff'));
+  const expanded = expandDeviceDrillThrough(entriesOf(link), narrow.orgUnits);
   assert.deepEqual(expanded[1], {
     field: 'orgUnitPath',
     operator: 'in',
@@ -468,20 +467,10 @@ test('the auto-update counts have no link in FS1', () => {
     );
 });
 
-test('the landing expands within to the listed paths under the subtree', () => {
-  const paths = [
-    '/Staff',
-    '/Students',
-    '/Students/High School',
-    '/Students/Middle School',
-    '/Students Room',
-  ];
+test('the landing expands within over the answer rows', () => {
   const expanded = expandDeviceDrillThrough(
-    [
-      statusEntry,
-      { field: 'orgUnitPath', operator: 'within', path: '/Students' },
-    ],
-    paths,
+    [statusEntry, withinEntry('/Students')],
+    answer.orgUnits,
   );
   assert.deepEqual(expanded, [
     statusEntry,
@@ -491,39 +480,105 @@ test('the landing expands within to the listed paths under the subtree', () => {
       values: ['/Students', '/Students/High School', '/Students/Middle School'],
     },
   ]);
-  // P stays when the list holds no path of its own.
-  assert.deepEqual(
-    expandDeviceDrillThrough(
-      [{ field: 'orgUnitPath', operator: 'within', path: '/Empty' }],
-      paths,
-    ),
-    [{ field: 'orgUnitPath', operator: 'in', values: ['/Empty'] }],
-  );
   // Every expanded predicate passes the device predicate schema.
   for (const predicate of expanded)
     assert.ok(devicePredicateSchema.safeParse(predicate).success);
 });
 
-test('the landing refuses more than 1,000 expanded paths', () => {
-  const paths = [
-    '/Big',
-    ...Array.from({ length: 1000 }, (_, index) => `/Big/Unit ${index}`),
-  ];
+test('a within path without a row has no link and no expansion', () => {
   assert.equal(
-    expandDeviceDrillThrough(
-      [{ field: 'orgUnitPath', operator: 'within', path: '/Big' }],
-      paths,
-    ),
+    deviceFleetStatusLink(answer, { section: 'orgUnits', path: '/Missing' }),
     null,
   );
   assert.equal(
     expandDeviceDrillThrough(
-      [{ field: 'orgUnitPath', operator: 'within', path: '/Big' }],
-      paths.slice(0, 1000),
-    )?.length,
-    1,
-    '1,000 paths stay inside the chip cap.',
+      [statusEntry, withinEntry('/Missing')],
+      answer.orgUnits,
+    ),
+    null,
   );
+  assert.equal(
+    expandDeviceDrillThrough([statusEntry, withinEntry('/Students')], null),
+    null,
+    'No answer holds no path set.',
+  );
+  assert.deepEqual(
+    expandDeviceDrillThrough([statusEntry], null),
+    [statusEntry],
+    'A link without within lands without an answer.',
+  );
+});
+
+test('a truncated answer refuses an incomplete subtree', () => {
+  const truncated = orgAnswer(
+    [
+      { path: '/', own: 0, total: 5 },
+      { path: '/Kept', own: 2, total: 2 },
+      { path: '/Cut', own: 0, total: 3 },
+      { path: '/Cut/A', own: 1, total: 1 },
+    ],
+    true,
+  );
+  assert.equal(
+    expandDeviceDrillThrough(
+      [statusEntry, withinEntry('/Cut')],
+      truncated.orgUnits,
+    ),
+    null,
+    'The own counts of the subtree add up to less than its total.',
+  );
+  assert.equal(
+    deviceFleetStatusLink(truncated, { section: 'orgUnits', path: '/Cut' }),
+    null,
+    'An incomplete subtree holds no link.',
+  );
+  const kept = expandDeviceDrillThrough(
+    [statusEntry, withinEntry('/Kept')],
+    truncated.orgUnits,
+  );
+  assert.deepEqual(kept[1], {
+    field: 'orgUnitPath',
+    operator: 'in',
+    values: ['/Kept'],
+  });
+  assert.ok(
+    deviceFleetStatusLink(truncated, { section: 'orgUnits', path: '/Kept' }),
+    'A complete subtree of a truncated answer keeps its link.',
+  );
+});
+
+test('each OU row links exactly when its subtree expands', () => {
+  const big = orgAnswer([
+    { path: '/', own: 0, total: 1000 },
+    { path: '/Big', own: 0, total: 1000 },
+    ...Array.from({ length: 1000 }, (_, index) => ({
+      path: `/Big/Unit ${String(index).padStart(4, '0')}`,
+      own: 1,
+      total: 1,
+    })),
+  ]);
+  const truncated = orgAnswer(
+    [
+      { path: '/', own: 0, total: 5 },
+      { path: '/Kept', own: 2, total: 2 },
+      { path: '/Cut', own: 0, total: 3 },
+      { path: '/Cut/A', own: 1, total: 1 },
+    ],
+    true,
+  );
+  for (const candidate of [answer, big, truncated]) {
+    for (const row of candidate.orgUnits.rows) {
+      const link = deviceFleetStatusLink(candidate, {
+        section: 'orgUnits',
+        path: row.path,
+      });
+      const entries = link
+        ? entriesOf(link)
+        : [statusEntry, withinEntry(row.path)];
+      const expanded = expandDeviceDrillThrough(entries, candidate.orgUnits);
+      assert.equal(link === null, expanded === null, `${row.path} agrees.`);
+    }
+  }
 });
 
 test('the landing keeps predicates that need no expansion', () => {
@@ -535,5 +590,5 @@ test('the landing keeps predicates that need no expansion', () => {
       value: cutoffs.contact28,
     },
   ];
-  assert.deepEqual(expandDeviceDrillThrough(entries, ['/Staff']), entries);
+  assert.deepEqual(expandDeviceDrillThrough(entries, null), entries);
 });
