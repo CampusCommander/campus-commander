@@ -157,10 +157,12 @@ function ready(resultVersion, extra = {}) {
     generation: 1,
     credentialId: 'conn',
     envelope: { format: 1 },
+    hasCredential: true,
     delegatedSubject: 'admin@example.org',
     action: 'reboot',
     resultArtifactId: `batch-result-${resultVersion}`,
     resultVersion,
+    leaseExpiresAt: new Date(base + 600_000).toISOString(),
     ...extra,
   };
 }
@@ -204,15 +206,49 @@ function routesOf({ run, publishedVersion = 2, publish = null }) {
   ];
 }
 
-/** A poll over the doubles. */
-function pollOf({ run, store, reader, routes }) {
+/** A poll over the doubles. The local clock is the fixture clock, so a lease timer is exact. */
+function pollOf({ run, store, reader, routes, options }) {
   const database = databaseOf(routes ?? routesOf({ run }));
   return {
     database,
     store,
     reader,
-    poll: new JobBatchPoll(database, cipher, store, reader),
+    poll: new JobBatchPoll(database, cipher, store, reader, {
+      now: () => base,
+      ...options,
+    }),
   };
+}
+
+/** The request event of one resolved part, as GoogleBatchService reports it. */
+function responseOf(id, outcome) {
+  return {
+    id,
+    request: { id, method: 'GET', path: '/' },
+    attempts: { quota: 0, transient: 0 },
+    status: outcome.kind === 'success' ? 200 : 503,
+    outcome,
+  };
+}
+
+/**
+ * Answer one round through the same `onSend` and `onResponse` hooks that `GoogleDeviceReader`
+ * drives. A double that returns a result without these hooks does not model the reader.
+ */
+async function answered(options, polls, { succeeded = new Map(), failed = new Map() } = {}) {
+  await options?.onSend?.(polls.map((poll) => poll.deviceId));
+  for (const [id, pages] of succeeded)
+    await options?.onResponse?.(
+      responseOf(id, {
+        kind: 'success',
+        page: pages.at(-1),
+        pageIndex: 0,
+        hasNextPage: false,
+      }),
+    );
+  for (const [id, failure] of failed)
+    await options?.onResponse?.(responseOf(id, { kind: 'failed', failure }));
+  return { succeeded, failed };
 }
 
 test('one poll settles the due item and keeps the later item for its own wait', async () => {
@@ -239,7 +275,7 @@ test('one poll settles the due item and keeps the later item for its own wait', 
   const reader = {
     async deviceCommands(_credential, _customer, polls, _signal, options) {
       calls.push({ polls, options });
-      return {
+      return answered(options, polls, {
         succeeded: new Map([
           [
             'device-1',
@@ -251,8 +287,7 @@ test('one poll settles the due item and keeps the later item for its own wait', 
             ],
           ],
         ]),
-        failed: new Map(),
-      };
+      });
     },
   };
   const { poll, database } = pollOf({
@@ -294,11 +329,9 @@ test('one poll settles the due item and keeps the later item for its own wait', 
   assert.deepEqual(calls[0].polls, [
     { deviceId: 'device-1', commandId: '1000001' },
   ]);
-  assert.deepEqual(calls[0].options, {
-    batchSize: 250,
-    quotaTimeLimitMs: 900_000,
-    maxDelayMs: 60_000,
-  });
+  assert.equal(calls[0].options.batchSize, 250);
+  assert.equal(calls[0].options.quotaTimeLimitMs, 900_000);
+  assert.equal(calls[0].options.maxDelayMs, 60_000);
   const published = store.document();
   assert.equal(
     published.attemptId,
@@ -352,11 +385,10 @@ test('the last poll settles the batch and clears the next poll', async () => {
     'batch-result-1': current,
   });
   const reader = {
-    async deviceCommands() {
-      return {
+    async deviceCommands(_credential, _customer, polls, _signal, options) {
+      return answered(options, polls, {
         succeeded: new Map([['device-1', [observation('EXPIRED')]]]),
-        failed: new Map(),
-      };
+      });
     },
   };
   const { poll, database } = pollOf({
@@ -492,9 +524,8 @@ test('a quota answer keeps the item issued and applies the first wait', async ()
     'batch-result-1': current,
   });
   const reader = {
-    async deviceCommands() {
-      return {
-        succeeded: new Map(),
+    async deviceCommands(_credential, _customer, polls, _signal, options) {
+      return answered(options, polls, {
         failed: new Map([
           [
             'device-1',
@@ -507,7 +538,7 @@ test('a quota answer keeps the item issued and applies the first wait', async ()
             },
           ],
         ]),
-      };
+      });
     },
   };
   const { poll, database } = pollOf({ run: ready(1), store, reader });
@@ -556,13 +587,12 @@ test('the schedule counts the polls and stores the first Google expiry', async (
   });
   const expiresAt = at(7_200_000);
   const reader = {
-    async deviceCommands() {
-      return {
+    async deviceCommands(_credential, _customer, polls, _signal, options) {
+      return answered(options, polls, {
         succeeded: new Map([
           ['device-1', [observation('ACKED_BY_CLIENT', { expiresAt })]],
         ]),
-        failed: new Map(),
-      };
+      });
     },
   };
   const { poll } = pollOf({ run: ready(2), store, reader });
@@ -607,13 +637,12 @@ test('a Wipe user data expiry keeps the earlier deadline', async () => {
   });
   const expiresAt = at(40 * 86_400_000);
   const reader = {
-    async deviceCommands() {
-      return {
+    async deviceCommands(_credential, _customer, polls, _signal, options) {
+      return answered(options, polls, {
         succeeded: new Map([
           ['device-1', [observation('PENDING', { expiresAt })]],
         ]),
-        failed: new Map(),
-      };
+      });
     },
   };
   const { poll } = pollOf({
@@ -699,11 +728,10 @@ test('a replaced attempt changes nothing and discards the staged file', async ()
     'batch-result-1': current,
   });
   const reader = {
-    async deviceCommands() {
-      return {
+    async deviceCommands(_credential, _customer, polls, _signal, options) {
+      return answered(options, polls, {
         succeeded: new Map([['device-1', [observation('EXPIRED')]]]),
-        failed: new Map(),
-      };
+      });
     },
   };
   const { poll } = pollOf({
@@ -830,5 +858,377 @@ test('a store failure is a 503 condition, and the result bound counts pollCount'
     ),
     (error) =>
       error instanceof DeviceSyncError && error.code === 'store-unavailable',
+  );
+});
+
+/** Two due command items in one batch, with their input file and result version. */
+function twoItemPoll(overrides = {}) {
+  const current = resultFile(1, [
+    resultItem(1, 'issued', {
+      pollAfter: at(-1_000),
+      pollDeadlineAt: at(86_400_000),
+    }),
+    resultItem(2, 'issued', {
+      pollAfter: at(-1_000),
+      pollDeadlineAt: at(86_400_000),
+      commandId: '1000002',
+    }),
+  ]);
+  const store = storeOf({
+    [inputArtifactId]: {
+      schemaVersion: 1,
+      jobId,
+      batch,
+      items: [commandItem(1, 'device-1'), commandItem(2, 'device-2')],
+    },
+    'batch-result-1': current,
+    ...(overrides.documents ?? {}),
+  });
+  return { current, store };
+}
+
+const pollRequest = {
+  executionId: 'execution-1',
+  customerId,
+  jobId,
+  batch,
+  leaseId: attemptId,
+  correlationId,
+};
+
+test('a later reader failure keeps the answers that already arrived (R2)', async () => {
+  for (const later of ['thrown', 'final']) {
+    const { store } = twoItemPoll();
+    const reader = {
+      async deviceCommands(_credential, _customer, polls, _signal, options) {
+        await options.onSend?.(polls.map((poll) => poll.deviceId));
+        await options.onResponse?.(
+          responseOf('device-1', {
+            kind: 'success',
+            page: observation('EXECUTED_BY_CLIENT', {
+              result: 'SUCCESS',
+              executedAt: at(1_000),
+            }),
+            pageIndex: 0,
+            hasNextPage: false,
+          }),
+        );
+        if (later === 'thrown')
+          throw new BatchServiceError(
+            'malformed-response',
+            'The batch answer is malformed.',
+          );
+        await options.onResponse?.(
+          responseOf('device-2', {
+            kind: 'failed',
+            failure: {
+              kind: 'invalid-response',
+              status: 200,
+              reason: 'parse-failed',
+              attempts: { quota: 0, transient: 0 },
+              body: null,
+            },
+          }),
+        );
+        return { succeeded: new Map(), failed: new Map() };
+      },
+    };
+    const { poll } = pollOf({ run: ready(1), store, reader });
+    const answer = await poll.run(pollRequest, AbortSignal.timeout(10_000));
+    assert.deepEqual(
+      answer,
+      { outcome: 'awaiting-devices', polled: 2, settled: 1 },
+      `the ${later} sibling keeps the first success`,
+    );
+    const published = store.document();
+    assert.equal(published.version, 2);
+    assert.equal(published.items[0].outcome, 'succeeded');
+    assert.equal(published.items[0].pollCount, 1);
+    assert.equal(published.items[1].outcome, 'issued');
+    assert.equal(
+      published.items[1].pollCount,
+      1,
+      'the unanswered item counts its sent GET',
+    );
+    assert.equal(published.items[1].pollAfter, at(15_000));
+  }
+});
+
+test('a deadline that elapses during the GET settles in the same publication (R3)', async () => {
+  const current = resultFile(1, [
+    resultItem(1, 'issued', {
+      pollAfter: at(-1_000),
+      pollDeadlineAt: at(1_000),
+      // A later poll keeps the stored deadline; only the first Google expiry moves it.
+      commandExpiresAt: at(86_400_000),
+    }),
+  ]);
+  const store = storeOf({
+    [inputArtifactId]: {
+      schemaVersion: 1,
+      jobId,
+      batch,
+      items: [commandItem(1, 'device-1')],
+    },
+    'batch-result-1': current,
+  });
+  const reader = {
+    async deviceCommands(_credential, _customer, polls, _signal, options) {
+      return answered(options, polls, {
+        succeeded: new Map([
+          ['device-1', [observation('PENDING')]],
+        ]),
+      });
+    },
+  };
+  let clockReads = 0;
+  const { poll, database } = pollOf({
+    run: ready(1),
+    store,
+    reader,
+    routes: [
+      ['SELECT cc.read_job_batch_run', () => [{ result: ready(1) }]],
+      ['SELECT cc.job_settings', () => [{ result: settings }]],
+      [
+        'SELECT artifact_id FROM cc.job_audit_files',
+        () => [{ artifact_id: inputArtifactId }],
+      ],
+      [
+        'SELECT clock_timestamp',
+        () => {
+          clockReads += 1;
+          // The pre-GET sweep sees the deadline ahead. The call returns after it.
+          return [{ result: new Date(clockReads === 1 ? base : base + 2_000) }];
+        },
+      ],
+      [
+        'SELECT cc.publish_job_batch_result',
+        () => [
+          {
+            result: {
+              outcome: 'published',
+              version: 2,
+              batchStatus: 'settled',
+            },
+          },
+        ],
+      ],
+    ],
+  });
+  const answer = await poll.run(pollRequest, AbortSignal.timeout(10_000));
+  assert.deepEqual(answer, { outcome: 'settled', polled: 1, settled: 1 });
+  const [item] = store.document().items;
+  assert.equal(item.outcome, 'unknown');
+  assert.equal(item.reason, 'not-observed');
+  assert.equal(item.pollAfter, null);
+  const call = database.calls.find((entry) =>
+    entry.text.includes('cc.publish_job_batch_result'),
+  );
+  assert.equal(call.values[7], true);
+  assert.equal(JSON.parse(call.values[6]).unknown, 1);
+});
+
+test('a first expiry in the past settles the item in the same publication (R3)', async () => {
+  const current = resultFile(1, [
+    resultItem(1, 'issued', {
+      pollAfter: at(-1_000),
+      pollDeadlineAt: at(86_400_000),
+    }),
+  ]);
+  const store = storeOf({
+    [inputArtifactId]: {
+      schemaVersion: 1,
+      jobId,
+      batch,
+      items: [commandItem(1, 'device-1')],
+    },
+    'batch-result-1': current,
+  });
+  const reader = {
+    async deviceCommands(_credential, _customer, polls, _signal, options) {
+      return answered(options, polls, {
+        succeeded: new Map([
+          ['device-1', [observation('PENDING', { expiresAt: at(-172_800_000) })]],
+        ]),
+      });
+    },
+  };
+  const { poll } = pollOf({
+    run: ready(1),
+    store,
+    reader,
+    routes: routesOf({
+      run: ready(1),
+      publish: [
+        {
+          result: { outcome: 'published', version: 2, batchStatus: 'settled' },
+        },
+      ],
+    }),
+  });
+  const answer = await poll.run(pollRequest, AbortSignal.timeout(10_000));
+  assert.deepEqual(answer, { outcome: 'settled', polled: 1, settled: 1 });
+  const [item] = store.document().items;
+  assert.equal(item.outcome, 'unknown');
+  assert.equal(item.reason, 'not-observed');
+  assert.equal(
+    item.commandExpiresAt,
+    at(-172_800_000),
+    'the first expiry stays as evidence',
+  );
+});
+
+test('a poll lease deadline ends the GET round and publishes the captured answer (R1)', async () => {
+  const { store } = twoItemPoll();
+  let enteredResolve;
+  const entered = new Promise((resolve) => {
+    enteredResolve = resolve;
+  });
+  const reader = {
+    async deviceCommands(_credential, _customer, polls, signal, options) {
+      await options.onSend?.(polls.map((poll) => poll.deviceId));
+      await options.onResponse?.(
+        responseOf('device-1', {
+          kind: 'success',
+          page: observation('EXECUTED_BY_CLIENT', {
+            result: 'SUCCESS',
+            executedAt: at(1_000),
+          }),
+          pageIndex: 0,
+          hasNextPage: false,
+        }),
+      );
+      const aborted = new Promise((resolve) => {
+        if (signal.aborted) resolve(undefined);
+        else signal.addEventListener('abort', () => resolve(undefined), { once: true });
+      });
+      enteredResolve(undefined);
+      // The production service fails the waiting part as aborted once the signal fires.
+      await aborted;
+      return { succeeded: new Map(), failed: new Map() };
+    },
+  };
+  let timerHandler = null;
+  let timerDelay = null;
+  let cleared = 0;
+  const { poll } = pollOf({
+    run: ready(1, { leaseExpiresAt: at(10_000) }),
+    store,
+    reader,
+    options: {
+      setTimeout: (handler, milliseconds) => {
+        timerHandler = handler;
+        timerDelay = milliseconds;
+        return { timer: 1 };
+      },
+      clearTimeout: () => {
+        cleared += 1;
+      },
+    },
+  });
+  const running = poll.run(pollRequest, AbortSignal.timeout(10_000));
+  await entered;
+  assert.equal(timerDelay, 5_000, 'the call ends one publish margin before the lease');
+  timerHandler();
+  const answer = await running;
+  assert.deepEqual(answer, { outcome: 'awaiting-devices', polled: 2, settled: 1 });
+  assert.equal(cleared, 1);
+  const published = store.document();
+  assert.equal(published.items[0].outcome, 'succeeded');
+  assert.equal(published.items[1].outcome, 'issued');
+  assert.equal(
+    published.items[1].pollCount,
+    1,
+    'the stalled item counted its sent GET',
+  );
+});
+
+test('a credential-free read still settles an overdue item and sends no GET (R4)', async () => {
+  const current = resultFile(1, [
+    resultItem(1, 'issued', {
+      pollAfter: at(-5_000),
+      pollDeadlineAt: at(-1_000),
+      pollCount: 4,
+    }),
+  ]);
+  const store = storeOf({
+    [inputArtifactId]: {
+      schemaVersion: 1,
+      jobId,
+      batch,
+      items: [commandItem(1, 'device-1')],
+    },
+    'batch-result-1': current,
+  });
+  let sends = 0;
+  const reader = {
+    async deviceCommands() {
+      sends += 1;
+      return { succeeded: new Map(), failed: new Map() };
+    },
+  };
+  const { poll, database } = pollOf({
+    run: ready(1, {
+      hasCredential: false,
+      credentialId: undefined,
+      envelope: undefined,
+      generation: undefined,
+    }),
+    store,
+    reader,
+    routes: routesOf({
+      run: ready(1, {
+        hasCredential: false,
+        credentialId: undefined,
+        envelope: undefined,
+        generation: undefined,
+      }),
+      publish: [
+        {
+          result: { outcome: 'published', version: 2, batchStatus: 'settled' },
+        },
+      ],
+    }),
+  });
+  const answer = await poll.run(pollRequest, AbortSignal.timeout(10_000));
+  assert.deepEqual(answer, { outcome: 'settled', polled: 0, settled: 1 });
+  assert.equal(sends, 0, 'no credential means no Google request');
+  const [item] = store.document().items;
+  assert.equal(item.outcome, 'unknown');
+  assert.equal(item.reason, 'not-observed');
+  assert.equal(item.pollCount, 4, 'a settlement without a GET keeps the count');
+  const call = database.calls.find((entry) =>
+    entry.text.includes('cc.publish_job_batch_result'),
+  );
+  assert.equal(JSON.parse(call.values[6]).unknown, 1);
+});
+
+test('a lease with no time left sends no GET and publishes no version', async () => {
+  const { store } = twoItemPoll();
+  let sends = 0;
+  const reader = {
+    async deviceCommands() {
+      sends += 1;
+      return { succeeded: new Map(), failed: new Map() };
+    },
+  };
+  const { poll, database } = pollOf({
+    run: ready(1, { leaseExpiresAt: at(4_000) }),
+    store,
+    reader,
+  });
+  const answer = await poll.run(pollRequest, AbortSignal.timeout(10_000));
+  assert.deepEqual(answer, {
+    outcome: 'awaiting-devices',
+    polled: 0,
+    settled: 0,
+  });
+  assert.equal(sends, 0);
+  assert.equal(store.staged.length, 0);
+  assert.equal(
+    database.calls.some((call) =>
+      call.text.includes('cc.publish_job_batch_result'),
+    ),
+    false,
   );
 });

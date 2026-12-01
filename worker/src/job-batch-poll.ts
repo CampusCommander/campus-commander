@@ -13,6 +13,7 @@ import {
   BatchServiceError,
   GoogleConnectionError,
   type BatchFailure,
+  type BatchResponseEvent,
   type BatchResult,
   type CredentialCipher,
   type DelegatedCredential,
@@ -34,6 +35,13 @@ import type { JobBatchDatabase } from './job-batch-runner';
  * The result file holds one outcome per operation but no entity ID. The batch input file holds the
  * entity ID of each operation, and the audit index holds its artifact ID (section 2.6). The poll
  * therefore reads the input file as well as the current result version.
+ *
+ * Review R1: the Google call never outlives the poll lease. The read answers the lease deadline,
+ * and a timer ends the call before that deadline so the captured answers still publish under the
+ * live attempt. Review R2: each answer is captured as it arrives, so a later reader failure cannot
+ * erase an earlier success. Review R3: a final clock read settles every deadline that elapsed
+ * during the call. Review R4: a disconnected or replaced connection answers no credential, and the
+ * poll settles deadlines without sending a GET.
  */
 
 /** The six keys of the batch poll body. `leaseId` is the poll attempt of section 6.6 step 4. */
@@ -68,11 +76,22 @@ export interface JobBatchPollReader {
   ): Promise<BatchResult<DeviceCommandObservation>>;
 }
 
-/** The options of one GET round: its part count and the quota bounds of section 7. */
+/** The options of one GET round: its part count, the quota bounds of section 7, and its hooks. */
 export interface JobBatchPollCallOptions {
   batchSize?: number;
   quotaTimeLimitMs?: number;
   maxDelayMs?: number;
+  /** The request IDs of a multipart request that is about to leave the worker. */
+  onSend?(requestIds: readonly string[]): void | Promise<void>;
+  /** Every resolved part answer, as the batch service reports it. */
+  onResponse?(event: BatchResponseEvent<DeviceCommandObservation>): void | Promise<void>;
+}
+
+/** The timers and the local clock of one poll. A test supplies a fake. */
+export interface JobBatchPollOptions {
+  setTimeout?(handler: () => void, milliseconds: number): unknown;
+  clearTimeout?(handle: unknown): void;
+  now?(): number;
 }
 
 /** The fixed delays of the poll schedule, in milliseconds (command design section 4 step 7). */
@@ -87,6 +106,11 @@ const EXPIRY_WINDOW_MS = 86_400_000;
 const EXPIRY_POLL_MS = 60_000;
 /** The commands with the 30-day watch window of ruling 2. */
 const longCommands: ReadonlySet<string> = new Set(['wipe-users', 'powerwash']);
+/**
+ * The time kept free at the end of the poll lease for the settlement and the publish transaction.
+ * Review R1: the GET call ends at the lease deadline minus this margin.
+ */
+const PUBLISH_MARGIN_MS = 5_000;
 
 const runReadSchema = z
   .object({
@@ -96,10 +120,14 @@ const runReadSchema = z
     generation: z.number().int().positive().optional(),
     credentialId: z.string().optional(),
     envelope: z.unknown().optional(),
+    /** False when the connection is absent, disconnected, replaced, or holds no envelope. */
+    hasCredential: z.boolean().optional(),
     delegatedSubject: z.string().nullish(),
     action: z.string().nullish(),
     resultArtifactId: z.string().nullish(),
     resultVersion: z.number().int().min(0).optional(),
+    /** The poll lease deadline. A timer ends the GET call before it. */
+    leaseExpiresAt: z.string().nullish(),
   })
   .passthrough();
 
@@ -126,6 +154,12 @@ const publishAnswerSchema = z
 interface PollItem {
   result: JobBatchResultItem;
   entityId: string;
+}
+
+/** One resolved answer of this run. */
+interface ObservedAnswer {
+  observation: DeviceCommandObservation | null;
+  failure: BatchFailure | null;
 }
 
 /** A publish that the store rejected. It changes nothing. */
@@ -196,17 +230,26 @@ export class JobBatchPoll {
   private readonly cipher: Pick<CredentialCipher, 'open'>;
   private readonly store: DeviceArtifactStore;
   private readonly reader: JobBatchPollReader;
+  private readonly setTimeout: (handler: () => void, milliseconds: number) => unknown;
+  private readonly clearTimeout: (handle: unknown) => void;
+  private readonly now: () => number;
 
   constructor(
     database: JobBatchDatabase,
     cipher: Pick<CredentialCipher, 'open'>,
     store: DeviceArtifactStore,
     reader: JobBatchPollReader,
+    options: JobBatchPollOptions = {},
   ) {
     this.database = database;
     this.cipher = cipher;
     this.store = store;
     this.reader = reader;
+    this.setTimeout = options.setTimeout ?? ((handler, ms) => setTimeout(handler, ms));
+    this.clearTimeout =
+      options.clearTimeout ??
+      ((handle) => clearTimeout(handle as ReturnType<typeof setTimeout>));
+    this.now = options.now ?? (() => Date.now());
   }
 
   /** Poll one batch. Every rejected or fenced state is an answer, never a thrown stop. */
@@ -261,13 +304,8 @@ export class JobBatchPoll {
     const now = await this.clock();
     let settled = 0;
     // Section 4 step 9: an item past its deadline settles unknown before any GET. A poll that
-    // cannot use its credential still settles these items.
-    for (const item of items) {
-      if (item.result.outcome !== 'issued') continue;
-      if (!pastDeadline(item.result, now)) continue;
-      item.result = overdueResult(item.result);
-      settled += 1;
-    }
+    // cannot use its credential still settles these items (review R4).
+    for (const item of items) this.settleOverdue(item, now, () => (settled += 1));
     const limit = Math.min(POLL_LIMIT, settings.googleBatchLimit);
     const due = items
       .filter(
@@ -296,57 +334,44 @@ export class JobBatchPoll {
       };
       settled += 1;
     }
-    let credential: DelegatedCredential | null = null;
-    try {
-      credential = this.openCredential(ready, request.customerId);
-    } catch {
-      // A key that cannot open leaves the items to the next poll and the deadline.
-      credential = null;
-    }
     let polled = 0;
-    if (credential !== null && pollable.length > 0 && !signal.aborted) {
-      let answer: BatchResult<DeviceCommandObservation> | null = null;
-      try {
-        answer = await this.reader.deviceCommands(
-          credential,
-          request.customerId,
-          pollable.map((item) => ({
-            deviceId: item.entityId,
-            commandId: String(item.result.commandId),
-          })),
-          signal,
-          {
-            batchSize: limit,
-            quotaTimeLimitMs: settings.quotaTimeLimitSeconds * 1000,
-            maxDelayMs: settings.quotaMaxWaitSeconds * 1000,
-          },
+    if (
+      ready.hasCredential !== false &&
+      pollable.length > 0 &&
+      !signal.aborted
+    ) {
+      const round = await this.pollRound(
+        ready,
+        request,
+        pollable,
+        settings,
+        limit,
+        signal,
+      );
+      polled = round.polled;
+      const stamp = await this.clock();
+      for (const item of pollable) {
+        if (!round.sent.has(item.entityId)) continue;
+        // The count advances only for a round that left the worker.
+        item.result = {
+          ...item.result,
+          pollCount: (item.result.pollCount ?? 0) + 1,
+        };
+        const answer = round.observed.get(item.entityId) ?? null;
+        item.result = this.polledResult(
+          item.result,
+          answer?.observation ?? null,
+          answer?.failure ?? null,
+          ready.action ?? null,
+          stamp,
         );
-      } catch (error) {
-        // A quota, auth, or transport answer is not a settlement (section 4 step 9). The version
-        // stays as it is, and the next poll repeats the GET. A store or programming error throws.
-        if (!isGoogleCondition(error)) throw error;
-        answer = null;
-      }
-      if (answer !== null) {
-        polled = pollable.length;
-        const stamp = await this.clock();
-        for (const item of pollable) {
-          // The count advances only for a round that left the worker.
-          item.result = {
-            ...item.result,
-            pollCount: (item.result.pollCount ?? 0) + 1,
-          };
-          item.result = this.polledResult(
-            item.result,
-            answer.succeeded.get(item.entityId)?.at(-1) ?? null,
-            answer.failed.get(item.entityId) ?? null,
-            ready.action ?? null,
-            stamp,
-          );
-          if (item.result.outcome !== 'issued') settled += 1;
-        }
+        if (item.result.outcome !== 'issued') settled += 1;
       }
     }
+    // Review R3: a deadline can elapse during the GET, and Google's first expiry can move the
+    // deadline into the past. A final clock read settles every item that is still issued.
+    const sweep = await this.clock();
+    for (const item of items) this.settleOverdue(item, sweep, () => (settled += 1));
     const results = items.map((item) => item.result);
     const anyChange =
       polled > 0 ||
@@ -380,6 +405,111 @@ export class JobBatchPoll {
       polled,
       settled,
     };
+  }
+
+  /**
+   * One GET round under a lease deadline (reviews R1 and R2). The call ends at the poll lease
+   * deadline minus the publish margin. Every resolved part answer is captured as it arrives, so a
+   * later quota stall, abort, or malformed response keeps the answers that already arrived.
+   */
+  private async pollRound(
+    ready: z.infer<typeof runReadSchema>,
+    request: JobBatchPollRequest,
+    pollable: readonly PollItem[],
+    settings: z.infer<typeof settingsSchema>,
+    limit: number,
+    signal: AbortSignal,
+  ): Promise<{
+    polled: number;
+    sent: ReadonlySet<string>;
+    observed: ReadonlyMap<string, ObservedAnswer>;
+  }> {
+    let credential: DelegatedCredential | null = null;
+    try {
+      credential = this.openCredential(ready, request.customerId);
+    } catch {
+      // A key that cannot open leaves the items to the next poll and the deadline.
+      credential = null;
+    }
+    if (credential === null)
+      return { polled: 0, sent: new Set(), observed: new Map() };
+    // Review R1: the poll lease is the bound of the whole round. A round that would start after
+    // the margin leaves no time to publish, so it sends nothing.
+    let remaining: number | null = null;
+    if (typeof ready.leaseExpiresAt === 'string') {
+      const leaseAt = Date.parse(ready.leaseExpiresAt);
+      if (!Number.isNaN(leaseAt))
+        remaining = leaseAt - this.now() - PUBLISH_MARGIN_MS;
+    }
+    if (remaining !== null && remaining <= 0)
+      return { polled: 0, sent: new Set(), observed: new Map() };
+    const controller = new AbortController();
+    let timer: unknown = null;
+    if (remaining !== null)
+      timer = this.setTimeout(() => controller.abort(), remaining);
+    const callSignal = AbortSignal.any([signal, controller.signal]);
+    const sent = new Set<string>();
+    const observed = new Map<string, ObservedAnswer>();
+    let answer: BatchResult<DeviceCommandObservation> | null = null;
+    try {
+      answer = await this.reader.deviceCommands(
+        credential,
+        request.customerId,
+        pollable.map((item) => ({
+          deviceId: item.entityId,
+          commandId: String(item.result.commandId),
+        })),
+        callSignal,
+        {
+          batchSize: limit,
+          quotaTimeLimitMs: settings.quotaTimeLimitSeconds * 1000,
+          maxDelayMs: settings.quotaMaxWaitSeconds * 1000,
+          onSend: (ids) => {
+            for (const id of ids) sent.add(id);
+          },
+          onResponse: (event) => {
+            if (event.outcome.kind === 'success') {
+              observed.set(event.id, {
+                observation: event.outcome.page,
+                failure: null,
+              });
+              return;
+            }
+            if (event.outcome.kind === 'failed') {
+              // An aborted part is a stopped call, never a Google answer.
+              if (event.outcome.failure.kind === 'aborted') return;
+              observed.set(event.id, {
+                observation: null,
+                failure: event.outcome.failure,
+              });
+            }
+          },
+        },
+      );
+    } catch (error) {
+      // A quota, auth, transport, or malformed answer is not a settlement (section 4 step 9). The
+      // answers captured before it stay, and the unanswered items stay issued.
+      if (!isGoogleCondition(error)) throw error;
+    } finally {
+      if (timer !== null) this.clearTimeout(timer);
+    }
+    // A reader double that answers without the send hook reports a complete round. The production
+    // reader always fires `onSend` before a part leaves.
+    if (sent.size === 0 && answer !== null)
+      for (const item of pollable) sent.add(item.entityId);
+    return { polled: sent.size, sent, observed };
+  }
+
+  /** Settle one still-issued item whose deadline came at or before the clock read. */
+  private settleOverdue(
+    item: PollItem,
+    now: Date,
+    count: () => void,
+  ): void {
+    if (item.result.outcome !== 'issued') return;
+    if (!pastDeadline(item.result, now)) return;
+    item.result = overdueResult(item.result);
+    count();
   }
 
   /** The poll read of the live attempt. */
