@@ -67,6 +67,17 @@ export type {
   GoogleConnectionDatabase,
   GoogleReadRequest,
 } from './lib/coordinator';
+export {
+  hintedQuotaDelay,
+  quotaHintMs,
+  quotaWaitAfter,
+} from './lib/quota-wait';
+export type {
+  QuotaWait,
+  QuotaWaitClock,
+  QuotaWaitOptions,
+  QuotaWaitState,
+} from './lib/quota-wait';
 export type { GoogleAccessToken } from './lib/credential';
 export {
   BATCH_DEFAULTS,
