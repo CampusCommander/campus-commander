@@ -930,6 +930,244 @@ export async function qualifyUserInventory({
       },
     );
 
+    // FS1 fix SYNCL: a renewal keeps the lease of a running full user sync through a quota wait.
+    const renewUser = (id, attempt) =>
+      result('SELECT cc.user_sync_lease($1,$2,$3) AS result', [
+        customer,
+        id,
+        attempt,
+      ]);
+    const requestUser = async () => {
+      const id = randomUUID();
+      const state = await result(
+        'SELECT cc.request_user_sync($1,1,$2,$3,$4,$5) AS result',
+        [usersOnly, customer, generation, id, randomUUID()],
+      );
+      jobs.push(id);
+      return { id, state };
+    };
+    const claimUser = (id, attempt) =>
+      result('SELECT cc.claim_user_sync($1,$2,$3) AS result', [
+        customer,
+        id,
+        attempt,
+      ]);
+    const finishUser = (id, attempt, failure = null) =>
+      result('SELECT cc.finish_user_sync($1,$2,$3,$4) AS result', [
+        customer,
+        id,
+        attempt,
+        failure,
+      ]);
+    const userProjection = () =>
+      result('SELECT cc.user_sync_projection($1) AS result', [customer]);
+    const refusedRenewal = async (id, attempt) => {
+      const refused = await rejects(renewUser(id, attempt), 'P0001');
+      assert.equal(refused.detail, 'user-sync-changed');
+    };
+
+    await check(
+      'both lease functions answer the runtime and refuse an outsider',
+      async () => {
+        for (const signature of [
+          'cc.device_sync_lease(text,uuid,uuid)',
+          'cc.user_sync_lease(text,uuid,uuid)',
+        ])
+          assert.equal(
+            (
+              await adminRow(
+                'SELECT has_function_privilege($1,$2,$3) AS allowed',
+                [role, signature, 'EXECUTE'],
+              )
+            ).allowed,
+            true,
+            `The runtime executes ${signature}.`,
+          );
+        const name = `cc-syncl-outsider-${randomUUID().slice(0, 8)}`;
+        const adminSession = await connect('postgres', 'cc-app');
+        let outsider;
+        try {
+          await adminSession.query(
+            `CREATE ROLE "${name}" LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS PASSWORD '${password}'`,
+          );
+          await adminSession.query(
+            `GRANT CONNECT ON DATABASE "cc-app" TO "${name}"`,
+          );
+          await adminSession.query(`GRANT USAGE ON SCHEMA cc TO "${name}"`);
+          outsider = await connect(name, 'cc-app');
+          for (const [signature, call] of [
+            [
+              'device_sync_lease',
+              'SELECT cc.device_sync_lease($1,$2,$3) AS result',
+            ],
+            [
+              'user_sync_lease',
+              'SELECT cc.user_sync_lease($1,$2,$3) AS result',
+            ],
+          ]) {
+            const denied = await rejects(
+              outsider.query(call, [customer, randomUUID(), randomUUID()]),
+              '42501',
+            );
+            assert.match(
+              denied.message,
+              new RegExp(`permission denied for function ${signature}`),
+            );
+          }
+        } finally {
+          if (outsider !== undefined) await close(outsider);
+          await adminSession
+            .query(`DROP ROLE IF EXISTS "${name}"`)
+            .catch(() => undefined);
+          await close(adminSession);
+        }
+      },
+    );
+
+    await check(
+      'a user renewal extends the lease past one claim three times and keeps the sync running',
+      async () => {
+        const live = await requestUser();
+        const liveAttempt = randomUUID();
+        await claimUser(live.id, liveAttempt);
+        for (let round = 0; round < 3; round++) {
+          await migrator.query(
+            "UPDATE cc.user_sync_state SET sync_expires_at=clock_timestamp()+interval '2 seconds' WHERE customer_id=$1",
+            [customer],
+          );
+          await renewUser(live.id, liveAttempt);
+          const lease = (
+            await migrator.query(
+              "SELECT sync_expires_at>clock_timestamp()+interval '9 minutes' AS renewed FROM cc.user_sync_state WHERE customer_id=$1",
+              [customer],
+            )
+          ).rows[0];
+          assert.equal(
+            lease.renewed,
+            true,
+            `Round ${round} renews to more than nine minutes.`,
+          );
+          assert.equal(
+            (await userProjection()).status,
+            'running',
+            `Round ${round} keeps the state running.`,
+          );
+          const refused = await rejects(
+            result('SELECT cc.request_user_sync($1,1,$2,$3,$4,$5) AS result', [
+              usersOnly,
+              customer,
+              generation,
+              randomUUID(),
+              randomUUID(),
+            ]),
+          );
+          assert.equal(refused.detail, 'user-sync-running');
+          await result('SELECT cc.purge_jobs($1,$2) AS result', [
+            customer,
+            1000,
+          ]);
+          const header = await adminRow(
+            'SELECT status,failure,finished_at FROM cc.jobs WHERE job_id=$1',
+            [live.id],
+          );
+          assert.equal(
+            header.status,
+            'running',
+            `Round ${round} keeps the job running.`,
+          );
+          assert.equal(header.failure, null);
+          assert.equal(header.finished_at, null);
+        }
+        await finishUser(live.id, liveAttempt, 'provider-unavailable');
+      },
+    );
+
+    await check(
+      'a lapsed user lease refuses its renewal and the next request replaces it',
+      async () => {
+        const lapsed = await requestUser();
+        const lapsedAttempt = randomUUID();
+        await claimUser(lapsed.id, lapsedAttempt);
+        await migrator.query(
+          "UPDATE cc.user_sync_state SET sync_expires_at=clock_timestamp()-interval '1 second' WHERE customer_id=$1",
+          [customer],
+        );
+        const projected = await userProjection();
+        assert.equal(projected.status, 'failed');
+        assert.equal(projected.failure, 'interrupted');
+        await refusedRenewal(lapsed.id, lapsedAttempt);
+        const replacement = await requestUser();
+        const old = await adminRow(
+          'SELECT status,failure FROM cc.jobs WHERE job_id=$1',
+          [lapsed.id],
+        );
+        assert.equal(old.status, 'failed');
+        assert.equal(old.failure, 'interrupted');
+        await result('SELECT cc.abandon_user_sync($1,1,$2,$3,$4) AS result', [
+          usersOnly,
+          customer,
+          replacement.id,
+          'orchestration-unavailable',
+        ]);
+      },
+    );
+
+    await check(
+      'a user renewal is refused for a replaced sync, another attempt, a finished sync, and a closed job',
+      async () => {
+        const replaced = await requestUser();
+        const replacedAttempt = randomUUID();
+        await claimUser(replaced.id, replacedAttempt);
+        await migrator.query(
+          "UPDATE cc.user_sync_state SET sync_expires_at=clock_timestamp()-interval '1 second' WHERE customer_id=$1",
+          [customer],
+        );
+        const successor = await requestUser();
+        await refusedRenewal(replaced.id, replacedAttempt);
+        const attempt = randomUUID();
+        await claimUser(successor.id, attempt);
+        await refusedRenewal(successor.id, randomUUID());
+        await finishUser(successor.id, attempt);
+        await refusedRenewal(successor.id, attempt);
+        const closed = await requestUser();
+        const closedAttempt = randomUUID();
+        await claimUser(closed.id, closedAttempt);
+        await migrator.query(
+          "UPDATE cc.jobs SET status='failed',failure='interrupted',finished_at=clock_timestamp() WHERE job_id=$1",
+          [closed.id],
+        );
+        await refusedRenewal(closed.id, closedAttempt);
+        await migrator.query(
+          'UPDATE cc.user_sync_state SET sync_id=NULL,sync_actor=NULL,sync_generation=NULL,sync_attempt=NULL,sync_expires_at=NULL WHERE customer_id=$1',
+          [customer],
+        );
+      },
+    );
+
+    await check(
+      'a user finish with quota after a renewal stores quota',
+      async () => {
+        const quota = await requestUser();
+        const quotaAttempt = randomUUID();
+        await claimUser(quota.id, quotaAttempt);
+        await migrator.query(
+          "UPDATE cc.user_sync_state SET sync_expires_at=clock_timestamp()+interval '2 seconds' WHERE customer_id=$1",
+          [customer],
+        );
+        await renewUser(quota.id, quotaAttempt);
+        const finished = await finishUser(quota.id, quotaAttempt, 'quota');
+        assert.equal(finished.status, 'failed');
+        assert.equal(finished.failure, 'quota');
+        const header = await adminRow(
+          'SELECT status,failure,finished_at FROM cc.jobs WHERE job_id=$1',
+          [quota.id],
+        );
+        assert.equal(header.status, 'failed');
+        assert.equal(header.failure, 'quota');
+        assert.ok(header.finished_at instanceof Date);
+      },
+    );
+
     await check(
       '020 grants EXECUTE to the runtime and keeps PUBLIC and an outsider out',
       async () => {
