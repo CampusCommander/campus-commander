@@ -143,7 +143,10 @@ const statements = (db) => db.calls.map(([text]) => text);
 /** The loader over the same database. Its begin answers no changed batch, so the table is warm. */
 function loaderOf(
   db,
-  store = { reads: [], openRead: () => assert.fail('no file read') },
+  store = {
+    reads: [],
+    openReadWithin: () => assert.fail('no file read'),
+  },
 ) {
   return new JobDetailLoader({
     database: db,
@@ -233,6 +236,57 @@ test('detail loads first, then answers the header with the samples of the table'
   // The counters come from the header, never from the samples.
   assert.equal(detail.latestActivity.failed.count, 1);
   assert.equal(detail.latestActivity.unknown.count, 1);
+});
+
+test('detail answers one header snapshot when the header moves during the load', async () => {
+  // The visibility read sees a settled count of zero. The header moves while the load runs, and
+  // the header that `Jobs.detail` reads after the load is the one snapshot of the answer.
+  const before = pipelineRow({
+    failed: 0,
+    unknown: 0,
+    changed_at: new Date('2026-12-01T12:00:00.000Z'),
+  });
+  const after = jobRow({
+    failed: 1,
+    unknown: 0,
+    changed_at: new Date('2026-12-01T12:10:00.000Z'),
+  });
+  const failed = [
+    {
+      operation_number: 4,
+      device_id: 'device-4',
+      serial_number: 'SN-4',
+      outcome_reason: 'google-permission-denied',
+      google_status: 403,
+      google_reason: 'The caller lacks the permission.',
+      updated_at: new Date('2026-12-01T12:09:00.000Z'),
+    },
+  ];
+  const db = database([
+    ['j.batch_count,j.changed_at,j.failed,j.unknown', [before]],
+    ...warmLoaderRoutes(),
+    [
+      'LEFT JOIN cc.device_update_jobs u',
+      (values, text) => [headerRow(text, after)],
+    ],
+    [
+      'FROM cc.job_detail_items i',
+      (values) => (values[1] === 'failed' ? failed : []),
+    ],
+    ['FROM cc.device_update_operations', []],
+  ]);
+  const reads = new JobDetailReads({ database: db, loader: loaderOf(db) });
+  const detail = await reads.detail(session(), CUSTOMER, 'UPD-006');
+  // The counters and the time name the header that the response carries, not the earlier read.
+  assert.equal(detail.progress.failed, 1);
+  assert.equal(detail.latestActivity.failed.count, 1);
+  assert.equal(detail.latestActivity.unknown.count, 0);
+  assert.equal(detail.latestActivity.at, '2026-12-01T12:10:00.000Z');
+  assert.equal(detail.latestActivity.failed.operations.length, 1);
+  assert.equal(
+    detail.latestActivity.failed.operations[0].operationId,
+    'UPD-006-4',
+  );
 });
 
 test('detail answers 404 for a job without a batch count and loads nothing', async () => {
@@ -604,6 +658,14 @@ test('the import report reads each change outcome from the detail table', async 
   );
   assert.equal(report.changes.total, 2);
   assert.equal(report.failed.total, 1);
+  // An unlinked change counts as not run alone. It never counts as pending.
+  const counts = db.calls.find(([text]) =>
+    text.includes('count(*) FILTER (WHERE c.linked_job_id IS NULL)'),
+  );
+  assert.match(
+    counts[0],
+    /c\.linked_job_id IS NOT NULL\s+AND \(o\.outcome IS NULL OR o\.outcome IN \('pending','issued'\)\)/,
+  );
   assert.deepEqual(report.executionCounts, {
     succeeded: 0,
     failed: 1,

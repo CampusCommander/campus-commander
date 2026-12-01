@@ -101,7 +101,8 @@ const failedLineSql = `SELECT c.source_row,c.device_id,left(d.serial_number,256)
   WHERE c.job_id=$2 AND o.outcome=ANY($5::text[])
   ORDER BY c.source_row,c.ordinal LIMIT $3 OFFSET $4`;
 
-/** The execution counts of an import (design section 8), from the detail rows of its jobs. */
+/** The execution counts of an import (design section 8), from the detail rows of its jobs. A
+ * change that Execute never ran holds no link and counts as not run alone, never as pending. */
 const executionCountsSql = `SELECT
   count(*) FILTER (WHERE c.linked_job_id IS NULL)::int AS not_run,
   count(*) FILTER (WHERE o.outcome='succeeded')::int AS succeeded,
@@ -110,7 +111,8 @@ const executionCountsSql = `SELECT
   count(*) FILTER (WHERE o.outcome='skipped')::int AS skipped,
   count(*) FILTER (WHERE o.outcome='expired')::int AS expired,
   count(*) FILTER (WHERE o.outcome='cancelled')::int AS cancelled,
-  count(*) FILTER (WHERE o.outcome IS NULL OR o.outcome IN ('pending','issued'))::int AS pending
+  count(*) FILTER (WHERE c.linked_job_id IS NOT NULL
+    AND (o.outcome IS NULL OR o.outcome IN ('pending','issued')))::int AS pending
   FROM cc.device_import_changes c
   LEFT JOIN LATERAL (
     SELECT i.outcome FROM cc.job_detail_items i
@@ -200,9 +202,17 @@ export class JobDetailReads {
       this.samples(jobId, 'failed'),
       this.samples(jobId, 'unknown'),
     ]);
+    // `Jobs.detail` read the header after the load, so its counters and time are the one header
+    // snapshot of this answer. The samples come from the table for that same snapshot, and a
+    // header that moved during the load never answers with the values of an earlier read.
+    const header = {
+      changed_at: answer.latestActivity.at,
+      failed: answer.latestActivity.failed.count,
+      unknown: answer.latestActivity.unknown.count,
+    };
     return jobDetailSchema.parse({
       ...answer,
-      latestActivity: latestActivity(job, failed, unknown, displayId),
+      latestActivity: latestActivity(header, failed, unknown, displayId),
       // The counts of an executed plan read the table, as the import report does (item 5).
       executionCounts:
         answer.executionCounts === null
