@@ -1303,8 +1303,22 @@ test(
       );
       assert.equal(item.pollCount, 1);
       assert.equal(item.pollAfter, null);
-      assert.notEqual(item.commandExecutedAt, null);
+      // The provider decides each command outcome from the seed and the command ID, and earlier
+      // cases move the ID. A success carries its execution time; a failure keeps the reason.
+      if (item.outcome === 'succeeded') {
+        assert.notEqual(item.commandExecutedAt, null);
+      } else {
+        assert.equal(item.reason, 'command-failed');
+        assert.equal(item.commandExecutedAt, null);
+      }
     }
+    // The terminal status follows the actual outcomes (031:170-174).
+    const expectedStatus =
+      after.succeeded === 2
+        ? 'completed'
+        : after.succeeded > 0
+          ? 'completed-with-errors'
+          : 'failed';
     // The final version enters the audit index, and the fan-in completes the job.
     const audit = await one(
       `SELECT result_version,artifact_id FROM cc.job_audit_files
@@ -1317,7 +1331,7 @@ test(
     assert.equal(
       (await one('SELECT status FROM cc.jobs WHERE job_id=$1', [job.jobId]))
         .status,
-      'completed',
+      expectedStatus,
     );
     // A poll with a replaced attempt answers superseded and publishes nothing.
     const superseded = await poll.run(
@@ -1344,6 +1358,172 @@ test(
     console.log(
       `MEASURE batch_poll polled=${answer.polled} settled=${answer.settled} ` +
         `version=${after.result_version} succeeded=${after.succeeded} failed=${after.failed}`,
+    );
+  },
+);
+
+/**
+ * One command job with one issued device. The issue pass ends `awaiting-devices` with the first
+ * result version. An earlier awaiting-devices batch is closed, so the poll picker takes this one.
+ */
+async function issuedCommandJob() {
+  const active = seeded.filter((entry) => entry.status === 'ACTIVE');
+  // A fixed slice keeps the case deterministic, and its own command IDs keep it independent.
+  const device = active.at(-3);
+  assert.ok(device, 'the mock seeds an ACTIVE device for the command');
+  await migrator.query(
+    `UPDATE cc.job_batches SET status='skipped',close_reason='interrupted'
+     WHERE status='awaiting-devices'`,
+  );
+  const job = await makeStatusJob([device], domain.confirmer, 'reboot');
+  const reservation = await reserve(job.jobId);
+  const issued = await runner().run(
+    request(job, reservation),
+    AbortSignal.timeout(120_000),
+  );
+  assert.equal(issued.outcome, 'awaiting-devices');
+  // The issued batch is due at once, so the poll picker takes it under a live lease.
+  await migrator.query(
+    `UPDATE cc.job_batches SET next_poll_at=clock_timestamp()-interval '1 second'
+     WHERE job_id=$1 AND batch=0`,
+    [job.jobId],
+  );
+  const before = await one(
+    `SELECT status,issued,result_version,result_artifact_id
+     FROM cc.job_batches WHERE job_id=$1 AND batch=0`,
+    [job.jobId],
+  );
+  assert.equal(before.status, 'awaiting-devices');
+  assert.equal(before.issued, 1);
+  return { job, before };
+}
+
+/** Start one poll of a live attempt, through the runtime pool. */
+async function startPoll(jobId) {
+  const started = await one('SELECT cc.start_job_batch_polls($1) AS result', [
+    domain.customerId,
+  ]);
+  const picked = started.result.filter((entry) => entry.jobId === jobId);
+  assert.equal(picked.length, 1, 'the due batch takes one poll lease');
+  return picked[0];
+}
+
+test(
+  'a mock command poll settles an item past its deadline and sends no GET',
+  { timeout: 180_000 },
+  async () => {
+    const { job, before } = await issuedCommandJob();
+    const version = await readVersion(before.result_artifact_id);
+    const deadline = new Date(Date.now() - 3_600_000).toISOString();
+    const rewritten = {
+      ...version,
+      items: version.items.map((item) => ({
+        ...item,
+        pollAfter: deadline,
+        pollDeadlineAt: deadline,
+      })),
+    };
+    const staged = await store.stageStream(
+      { schemaVersion: 1, maxBytes: 1_000_000 },
+      Readable.from([Buffer.from(JSON.stringify(rewritten))]),
+    );
+    await store.publish(staged);
+    await migrator.query(
+      `UPDATE cc.job_batches
+       SET result_artifact_id=$2,next_poll_at=clock_timestamp()-interval '1 second'
+       WHERE job_id=$1 AND batch=0`,
+      [job.jobId, staged.artifactId],
+    );
+    const picked = await startPoll(job.jobId);
+    let sends = 0;
+    const spy = {
+      deviceCommands: (...args) => {
+        sends += 1;
+        return reader.deviceCommands(...args);
+      },
+    };
+    const poll = new JobBatchPoll(database, cipher, store, spy);
+    const answer = await poll.run(
+      {
+        executionId: `b5c-${randomUUID().slice(0, 8)}`,
+        customerId: domain.customerId,
+        jobId: job.jobId,
+        batch: 0,
+        leaseId: picked.pollAttempt,
+        correlationId: picked.correlationId,
+      },
+      AbortSignal.timeout(60_000),
+    );
+    assert.deepEqual(answer, { outcome: 'settled', polled: 0, settled: 1 });
+    assert.equal(sends, 0, 'a lapsed deadline needs no Google request');
+    const after = await one(
+      `SELECT status,unknown,issued,result_version,result_artifact_id
+       FROM cc.job_batches WHERE job_id=$1 AND batch=0`,
+      [job.jobId],
+    );
+    assert.equal(after.status, 'settled');
+    assert.equal(after.unknown, 1);
+    assert.equal(after.issued, 0);
+    assert.equal(after.result_version, before.result_version + 1);
+    const settledVersion = await readVersion(after.result_artifact_id);
+    assert.equal(settledVersion.attemptId, picked.pollAttempt);
+    assert.deepEqual(settledVersion.sending, []);
+    assert.equal(settledVersion.items[0].outcome, 'unknown');
+    assert.equal(settledVersion.items[0].reason, 'not-observed');
+    assert.equal(
+      (
+        await one('SELECT status FROM cc.jobs WHERE job_id=$1', [job.jobId])
+      ).status,
+      'needs-review',
+    );
+    console.log(
+      `MEASURE batch_poll_deadline settled=${answer.settled} version=${after.result_version} unknown=${after.unknown}`,
+    );
+  },
+);
+
+test(
+  'a replaced live poll attempt publishes nothing and keeps the version',
+  { timeout: 180_000 },
+  async () => {
+    const { job, before } = await issuedCommandJob();
+    const picked = await startPoll(job.jobId);
+    // A second pick replaces the attempt while the batch still waits and still holds an issued
+    // item. This is a replaced attempt, not an unpollable batch.
+    const replacement = randomUUID();
+    await migrator.query(
+      `UPDATE cc.job_batches
+       SET poll_attempt=$2,poll_lease_expires_at=clock_timestamp()+interval '10 minutes'
+       WHERE job_id=$1 AND batch=0`,
+      [job.jobId, replacement],
+    );
+    const poll = new JobBatchPoll(database, cipher, store, reader);
+    const answer = await poll.run(
+      {
+        executionId: `b5c-${randomUUID().slice(0, 8)}`,
+        customerId: domain.customerId,
+        jobId: job.jobId,
+        batch: 0,
+        leaseId: picked.pollAttempt,
+        correlationId: picked.correlationId,
+      },
+      AbortSignal.timeout(60_000),
+    );
+    assert.deepEqual(answer, { outcome: 'superseded' });
+    const after = await one(
+      `SELECT status,issued,result_version,result_artifact_id,poll_attempt
+       FROM cc.job_batches WHERE job_id=$1 AND batch=0`,
+      [job.jobId],
+    );
+    assert.equal(after.status, 'awaiting-devices');
+    assert.equal(after.issued, 1);
+    assert.equal(after.result_version, before.result_version);
+    assert.equal(after.result_artifact_id, before.result_artifact_id);
+    assert.equal(after.poll_attempt, replacement);
+    const version = await readVersion(after.result_artifact_id);
+    assert.equal(version.items[0].outcome, 'issued');
+    console.log(
+      `MEASURE batch_poll_fenced version=${after.result_version} issued=${after.issued}`,
     );
   },
 );
