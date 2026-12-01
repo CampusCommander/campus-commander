@@ -1,0 +1,371 @@
+import {
+  JOB_BATCH_RESULT_MAX_BYTES,
+  jobBatchInputFileSchema,
+  jobBatchResultFileSchema,
+  type JobBatchInputFile,
+  type JobBatchInputItem,
+  type JobBatchOutcome,
+  type JobBatchResultFile,
+  type JobBatchResultItem,
+} from '@campus/application-contracts';
+import { performance } from 'node:perf_hooks';
+import { JOB_PLAN_INPUT_MAX_BYTES } from './job-planner';
+import { operationFieldOrder } from './jobs';
+
+/**
+ * The loader of the job detail table (fan-out addendum section 10.2, card B6a). One load runs in
+ * one transaction: `cc.begin_job_detail_load` takes the job lock and answers each changed batch,
+ * `cc.replace_job_detail_batch` rewrites the rows of each batch, and `cc.finish_job_detail_load`
+ * sets the read time. The batch files stay the record, so a failed load rolls back and the rows
+ * that an earlier read committed stay.
+ *
+ * The loader reads a batch only when the batch row moved: a new result version, a new status, or
+ * no load row at all.
+ */
+
+export interface JobDetailQueryResult {
+  rows: Record<string, unknown>[];
+}
+export interface JobDetailQueryClient {
+  query(text: string, values?: unknown[]): Promise<JobDetailQueryResult>;
+}
+export interface JobDetailDatabase {
+  connection: JobDetailQueryClient;
+}
+/** The artifact store reads of section 2.5. The loader only reads; it stages no file. */
+export interface JobDetailStorage {
+  openRead(artifactId: string): Promise<AsyncIterable<Buffer>>;
+}
+export type JobDetailTransaction = <T>(
+  run: (client: JobDetailQueryClient) => Promise<T>,
+) => Promise<T>;
+
+export interface JobDetailLoaderOptions {
+  database: JobDetailDatabase;
+  transaction: JobDetailTransaction;
+  storage: JobDetailStorage;
+}
+
+/** One changed batch, as `cc.begin_job_detail_load` answers it (section 10.2 step 2). */
+export interface ChangedJobDetailBatch {
+  batch: number;
+  firstItem: number;
+  itemCount: number;
+  status: string;
+  resultVersion: number;
+  inputArtifactId: string;
+  resultArtifactId: string | null;
+  closeReason: string | null;
+  /** The batch change time in UTC text, with microseconds. */
+  changedAt: string;
+}
+
+/** The work of one load, with the time of each stage. */
+export interface JobDetailLoadResult {
+  jobId: string;
+  /** The batches whose rows this call rewrote. */
+  batches: number;
+  /** The item rows this call inserted. */
+  rows: number;
+  timings: {
+    beginMs: number;
+    readMs: number;
+    writeMs: number;
+    finishMs: number;
+    totalMs: number;
+  };
+}
+
+/** One row of `cc.job_detail_items`, as the loader passes it to `replace`. */
+export interface JobDetailItemRow {
+  operationNumber: number;
+  fieldPosition: number;
+  entityId: string;
+  serialNumber: string;
+  orgUnitPath: string;
+  field: string | null;
+  baselineValue: string | null;
+  requestedValue: string | null;
+  outcome: JobBatchOutcome;
+  reason: string | null;
+  googleStatus: number | null;
+  googleReason: string | null;
+  observedValue: string | null;
+  observedAt: string | null;
+  updatedAt: string;
+  commandId: string | null;
+  commandState: string | null;
+  commandExpiresAt: string | null;
+  verifiedBy: string | null;
+  commandExecutedAt: string | null;
+}
+
+/** The section 2.5 outcome set. The SQL function refuses any other value. */
+const outcomes: ReadonlySet<JobBatchOutcome> = new Set<JobBatchOutcome>([
+  'pending',
+  'issued',
+  'succeeded',
+  'failed',
+  'unknown',
+  'skipped',
+  'expired',
+  'cancelled',
+]);
+
+/** The batch files that one load reads at a time. Each open is its own store connection. */
+const LOAD_READS = 8;
+
+/** The field schema answers a string union, so one lookup names its position. */
+function fieldPosition(field: string): number {
+  const position = operationFieldOrder.indexOf(
+    field as (typeof operationFieldOrder)[number],
+  );
+  if (position < 0)
+    throw new Error(`The batch field ${field} is outside the contract order.`);
+  return position + 1;
+}
+
+export class JobDetailLoader {
+  private readonly transaction: JobDetailTransaction;
+  private readonly storage: JobDetailStorage;
+
+  constructor(options: JobDetailLoaderOptions) {
+    this.transaction = options.transaction;
+    this.storage = options.storage;
+  }
+
+  /**
+   * Load every changed batch of one visible job. The caller checks the job visibility first, so a
+   * refused caller never reaches the loader and writes no load row.
+   */
+  async load(customerId: string, jobId: string): Promise<JobDetailLoadResult> {
+    return this.transaction(async (client) => {
+      const started = performance.now();
+      const changed = (
+        await client.query('SELECT * FROM cc.begin_job_detail_load($1,$2)', [
+          customerId,
+          jobId,
+        ])
+      ).rows.map((row) => changedBatchOf(row));
+      const beginMs = performance.now() - started;
+      let rows = 0;
+      let readMs = 0;
+      let writeMs = 0;
+      // The store reads run in parallel, because each open is its own connection. The writes of
+      // one transaction run in order, because one connection carries them.
+      for (let index = 0; index < changed.length; index += LOAD_READS) {
+        const slice = changed.slice(index, index + LOAD_READS);
+        const readStart = performance.now();
+        const prepared = await Promise.all(
+          slice.map(async (batch) => ({
+            batch,
+            rows: await this.readBatch(jobId, batch),
+          })),
+        );
+        readMs += performance.now() - readStart;
+        for (const { batch, rows: batchRows } of prepared) {
+          const writeStart = performance.now();
+          const answer = (
+            await client.query(
+              'SELECT cc.replace_job_detail_batch($1,$2,$3,$4,$5::jsonb) AS result',
+              [
+                jobId,
+                batch.batch,
+                batch.resultVersion,
+                batch.status,
+                JSON.stringify(batchRows),
+              ],
+            )
+          ).rows[0]?.['result'];
+          writeMs += performance.now() - writeStart;
+          rows += Number(answer ?? 0);
+        }
+      }
+      const finishStart = performance.now();
+      await client.query('SELECT cc.finish_job_detail_load($1) AS result', [
+        jobId,
+      ]);
+      const finishMs = performance.now() - finishStart;
+      return {
+        jobId,
+        batches: changed.length,
+        rows,
+        timings: {
+          beginMs,
+          readMs,
+          writeMs,
+          finishMs,
+          totalMs: performance.now() - started,
+        },
+      };
+    });
+  }
+
+  /** The rows of one changed batch, from its input file and its current result version. */
+  private async readBatch(
+    jobId: string,
+    batch: ChangedJobDetailBatch,
+  ): Promise<JobDetailItemRow[]> {
+    const input = await this.readArtifact(
+      batch.inputArtifactId,
+      jobBatchInputFileSchema,
+      JOB_PLAN_INPUT_MAX_BYTES,
+    );
+    const current =
+      batch.resultArtifactId === null || batch.resultVersion === 0
+        ? null
+        : await this.readArtifact(
+            batch.resultArtifactId,
+            jobBatchResultFileSchema,
+            JOB_BATCH_RESULT_MAX_BYTES,
+          );
+    return this.batchRows(jobId, batch, input, current);
+  }
+
+  /**
+   * The rows of one batch. The input file holds every item, the result version holds the settled
+   * outcomes, and a cancelled or skipped batch without a version gives every item its close
+   * outcome (section 10.2 step 3).
+   */
+  private batchRows(
+    jobId: string,
+    batch: ChangedJobDetailBatch,
+    input: JobBatchInputFile,
+    current: JobBatchResultFile | null,
+  ): JobDetailItemRow[] {
+    if (input.jobId !== jobId || input.batch !== batch.batch)
+      throw new Error('The batch input file does not match the batch.');
+    if (
+      current !== null &&
+      (current.jobId !== jobId ||
+        current.batch !== batch.batch ||
+        current.version !== batch.resultVersion)
+    )
+      throw new Error('The batch result version does not match the batch.');
+    const results = new Map<number, JobBatchResultItem>(
+      (current?.items ?? []).map((item) => [item.operationNumber, item]),
+    );
+    const closed =
+      batch.resultArtifactId === null &&
+      (batch.status === 'cancelled' || batch.status === 'skipped');
+    const rows: JobDetailItemRow[] = [];
+    for (const item of input.items) {
+      const result = results.get(item.operationNumber);
+      const base = this.itemRow(batch, item, result, closed);
+      if (item.fields.length === 0) {
+        rows.push({
+          ...base,
+          fieldPosition: 0,
+          field: null,
+          baselineValue: item.baselineValue ?? null,
+          requestedValue: item.requestedValue ?? null,
+          observedValue: null,
+        });
+        continue;
+      }
+      for (const entry of item.fields)
+        rows.push({
+          ...base,
+          fieldPosition: fieldPosition(entry.field),
+          field: entry.field,
+          baselineValue: entry.baselineValue,
+          requestedValue: entry.requestedValue,
+          observedValue:
+            result?.fields.find((field) => field.field === entry.field)
+              ?.observedValue ?? null,
+        });
+    }
+    return rows;
+  }
+
+  /** The operation columns of one item, which every field row of that item shares. */
+  private itemRow(
+    batch: ChangedJobDetailBatch,
+    item: JobBatchInputItem,
+    result: JobBatchResultItem | undefined,
+    closed: boolean,
+  ): Omit<
+    JobDetailItemRow,
+    | 'fieldPosition'
+    | 'field'
+    | 'baselineValue'
+    | 'requestedValue'
+    | 'observedValue'
+  > {
+    const outcome = this.outcomeOf(batch, result, closed);
+    if (!outcomes.has(outcome))
+      throw new Error(`The batch outcome ${String(outcome)} is unknown.`);
+    return {
+      operationNumber: item.operationNumber,
+      entityId: item.entityId,
+      serialNumber: item.serialNumber,
+      orgUnitPath: item.orgUnitPath,
+      outcome,
+      // A closed batch without a version carries its close reason on every item.
+      reason: result?.reason ?? (closed ? batch.closeReason : null) ?? null,
+      googleStatus: result?.googleStatus ?? null,
+      googleReason: result?.googleReason ?? null,
+      observedAt: result?.observedAt ?? null,
+      // The result item holds no update time, so the observation time or the batch change stands.
+      updatedAt: result?.observedAt ?? batch.changedAt,
+      commandId: result?.commandId ?? null,
+      commandState: result?.commandState ?? null,
+      commandExpiresAt: result?.commandExpiresAt ?? null,
+      verifiedBy: result?.verifiedBy ?? null,
+      commandExecutedAt: result?.commandExecutedAt ?? null,
+    };
+  }
+
+  /** The outcome of one item: the result version, the close outcome, or pending. */
+  private outcomeOf(
+    batch: ChangedJobDetailBatch,
+    result: JobBatchResultItem | undefined,
+    closed: boolean,
+  ): JobBatchOutcome {
+    if (result !== undefined) return result.outcome;
+    if (closed) return batch.status === 'skipped' ? 'skipped' : 'cancelled';
+    return 'pending';
+  }
+
+  /** Read one published artifact within its cap and parse it with its schema. */
+  private async readArtifact<T>(
+    artifactId: string,
+    schema: { parse(value: unknown): T },
+    maxBytes: number,
+  ): Promise<T> {
+    const chunks: Buffer[] = [];
+    let size = 0;
+    for await (const chunk of await this.storage.openRead(artifactId)) {
+      const bytes = Buffer.from(chunk);
+      chunks.push(bytes);
+      size += bytes.length;
+      if (size > maxBytes)
+        throw new Error('The job batch file exceeds its size limit.');
+    }
+    return schema.parse(JSON.parse(Buffer.concat(chunks).toString('utf8')));
+  }
+}
+
+/** A timestamp column as ISO text. The driver answers a Date, and the text keeps its milliseconds. */
+function timestampOf(value: unknown): string {
+  return value instanceof Date ? value.toISOString() : String(value);
+}
+
+/** One answer row of `cc.begin_job_detail_load`. */
+function changedBatchOf(row: Record<string, unknown>): ChangedJobDetailBatch {
+  return {
+    batch: Number(row['batch']),
+    firstItem: Number(row['first_item']),
+    itemCount: Number(row['item_count']),
+    status: String(row['status']),
+    resultVersion: Number(row['result_version']),
+    inputArtifactId: String(row['input_artifact_id']),
+    resultArtifactId:
+      row['result_artifact_id'] == null
+        ? null
+        : String(row['result_artifact_id']),
+    closeReason:
+      row['close_reason'] == null ? null : String(row['close_reason']),
+    changedAt: timestampOf(row['changed_at']),
+  };
+}
