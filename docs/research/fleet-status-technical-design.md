@@ -3,7 +3,7 @@
 Technical design · Campus Commander · 2026-11-30
 
 Status: on 2026-11-30 the owner approved the 9 screens of the mockup. Owner, in the main chat: "I like the fleet status screens. I do not like the instructions added above the grids on the device and users pages. That is unnessicary."
-He then answered N1, N2, and FS9 to FS11 ([section 14.2](#142-new-questions-answered-2026-11-30)). This design authorizes no build card.
+He then answered N1, N2, and FS9 to FS11 ([section 14.2](#142-new-questions-answered-2026-11-30)). On 2026-11-30 he started the build ("A", FB1), and on 2026-12-01 he signed off slice FS1.
 
 On 2026-11-30 the owner also answered the eight baseline questions: FS1 B, and FS2 to FS8 A ([section 14.1](#141-baseline-questions-answered-2026-11-30)).
 
@@ -339,7 +339,7 @@ One function in the contracts library builds every link from a section, a count 
 On arrival, the Devices or Users page runs these steps:
 
 1. It parses the parameter with the new drill-through schema. A failed parse keeps the current chips and shows a state message.
-2. It expands `within` to P and each path under P from its built OU list (`GET /api/devices/org-units`).
+2. It expands `within` to P and each path under P from the unit paths of the count answer. Devices reuses the stored answer of a Fleet Status visit, or reads `GET /api/devices/fleet-status` once (FS1d, PR #306).
 3. It replaces every chip with the result through `setPredicates`, and the grid reads the cache.
 4. It drops `filters` from the URL with `replaceUrl`, as the `?job=` handling does. Later chip edits stay.
 
