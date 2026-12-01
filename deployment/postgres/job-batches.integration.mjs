@@ -496,7 +496,9 @@ export async function qualifyJobBatches({
         assert.equal(privileges.select_ok, true);
         assert.equal(privileges.update_ok, false);
         assert.equal(privileges.delete_ok, false);
-        assert.equal(privileges.batch_read, false);
+        // Card B6a grants the batch read to the application role, so the detail loader and the
+        // reads of section 10.3 see the batch rows. The write grants stay closed.
+        assert.equal(privileges.batch_read, true);
       },
     );
 

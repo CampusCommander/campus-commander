@@ -419,12 +419,14 @@ async function focusColumnFilterItem(page: Page, host: string, colId: string) {
   await item.focus();
 }
 
-/** Open the filter popup from the header filter button (the funnel icon). */
+/** Open the filter popup from the header filter button (the funnel icon). It takes focus. */
 async function openHeaderFilter(page: Page, host: string, colId: string) {
   await ensureColumnVisible(page, host, colId);
   const header = columnHeader(page, colId);
   await header.locator('.ag-header-cell-filter-button').dispatchEvent('click');
   await expect(filterPopup(page)).toBeVisible();
+  // The grid moves focus into the popup, so Escape reaches it (FSFOC).
+  await waitForPopupFocus(page);
 }
 
 /** The popup focuses its first control after it opens. A keyboard close needs that focus. */
@@ -630,6 +632,95 @@ test('applies the Device contact filter from the header filter button', async ({
   });
 });
 
+test('focuses the set filter popup of every device set-filter column from the header button', async ({
+  page,
+}) => {
+  await openDevices(page);
+  await showOptionalColumns(page, ['Status']);
+
+  for (const colId of ['battery', 'status', 'orgUnitPath']) {
+    await openHeaderFilter(page, DEVICE_GRID, colId);
+    // The set filter takes no focus on its own. The grid moves it into the search box.
+    await expect(
+      filterPopup(page).getByRole('searchbox', {
+        name: 'Search filter values',
+      }),
+    ).toBeFocused();
+    await closeFilterPopup(page);
+    // D24: Escape leaves focus on the header cell of the same column.
+    await expect(columnHeader(page, colId)).toBeFocused();
+  }
+});
+
+test('applies and resets the Battery set filter from the header filter button with the keyboard', async ({
+  page,
+}) => {
+  await openDevices(page);
+  await openHeaderFilter(page, DEVICE_GRID, 'battery');
+  // Select all is checked when no model exists. The keyboard clears it, then checks one value.
+  const selectAll = filterPopup(page).getByRole('checkbox', {
+    name: 'Select all filtered values',
+  });
+  await page.keyboard.press('Tab');
+  await expect(selectAll).toBeFocused();
+  await page.keyboard.press('Space');
+  const value = filterPopup(page).getByRole('checkbox', { name: 'Normal' });
+  await expect(value).not.toBeChecked();
+  // The set filter rebuilds its list after a change and drops focus. Focus the
+  // rebuilt control, choose the value, and press Apply, all through the keyboard.
+  await value.focus();
+  await page.keyboard.press('Space');
+  await expect(value).toBeChecked();
+  const apply = filterPopup(page).getByRole('button', {
+    name: 'Apply',
+    exact: true,
+  });
+  await apply.focus();
+  const beforeApply = deviceQueries.length;
+  await page.keyboard.press('Enter');
+  await expect(filterPopup(page)).toHaveCount(0);
+  await expect(
+    page.getByRole('button', {
+      name: 'Battery · Normal',
+      exact: true,
+    }),
+  ).toBeVisible();
+  // One model change sends one query.
+  expect(deviceQueries.length).toBe(beforeApply + 1);
+  await expect(
+    page.getByText('6 matching devices · 6 in district'),
+  ).toBeVisible();
+  expect(deviceQueries.at(-1)?.predicates).toContainEqual({
+    field: 'battery',
+    operator: 'is',
+    values: ['normal'],
+  });
+
+  // Reset removes the chip and the predicate.
+  await openHeaderFilter(page, DEVICE_GRID, 'battery');
+  await filterPopup(page)
+    .getByRole('button', { name: 'Reset', exact: true })
+    .click();
+  await expect(page.locator('.chip-body')).toHaveCount(0);
+  await expect(
+    page.getByText('6 matching devices · 6 in district'),
+  ).toBeVisible();
+  const predicates = deviceQueries.at(-1)?.predicates ?? [];
+  expect(predicates.some((predicate) => predicate.field === 'battery')).toBe(
+    false,
+  );
+});
+
+test('keeps the focus of the Device contact date input from the header filter button', async ({
+  page,
+}) => {
+  await openDevices(page);
+  await openHeaderFilter(page, DEVICE_GRID, 'lastContact');
+  await expect(
+    filterPopup(page).locator('input[type="date"]').first(),
+  ).toBeFocused();
+});
+
 test('closes the Device contact popup with Escape and returns focus to the header cell', async ({
   page,
 }) => {
@@ -719,6 +810,74 @@ test('opens the Two-step verification set filter from the keyboard and closes it
   await expect(columnHeader(page, 'twoStep')).toBeFocused();
 });
 
+test('focuses the set filter popup of every user set-filter column from the header button', async ({
+  page,
+}) => {
+  await openUsers(page);
+
+  for (const colId of ['status', 'orgUnitPath', 'twoStep']) {
+    await openHeaderFilter(page, USER_GRID, colId);
+    await expect(
+      filterPopup(page).getByRole('searchbox', {
+        name: 'Search filter values',
+      }),
+    ).toBeFocused();
+    await closeFilterPopup(page);
+    // D24: Escape leaves focus on the header cell of the same column.
+    await expect(columnHeader(page, colId)).toBeFocused();
+  }
+});
+
+test('applies and resets the Status set filter from the header filter button with the keyboard', async ({
+  page,
+}) => {
+  await openUsers(page);
+  await openHeaderFilter(page, USER_GRID, 'status');
+  // Select all is checked when no model exists. The keyboard clears it, then checks one value.
+  const selectAll = filterPopup(page).getByRole('checkbox', {
+    name: 'Select all filtered values',
+  });
+  await page.keyboard.press('Tab');
+  await expect(selectAll).toBeFocused();
+  await page.keyboard.press('Space');
+  const value = filterPopup(page).getByRole('checkbox', { name: 'Active' });
+  await expect(value).not.toBeChecked();
+  // The set filter rebuilds its list after a change and drops focus. Focus the
+  // rebuilt control, choose the value, and press Apply, all through the keyboard.
+  await value.focus();
+  await page.keyboard.press('Space');
+  await expect(value).toBeChecked();
+  const apply = filterPopup(page).getByRole('button', {
+    name: 'Apply',
+    exact: true,
+  });
+  await apply.focus();
+  const beforeApply = userQueries.length;
+  await page.keyboard.press('Enter');
+  await expect(filterPopup(page)).toHaveCount(0);
+  await expect(
+    page.getByRole('button', { name: 'Status · Active', exact: true }),
+  ).toBeVisible();
+  // One model change sends one query.
+  expect(userQueries.length).toBe(beforeApply + 1);
+  expect(userQueries.at(-1)?.predicates).toContainEqual({
+    field: 'status',
+    operator: 'is',
+    values: ['active'],
+  });
+
+  // Reset removes the chip and the predicate.
+  await openHeaderFilter(page, USER_GRID, 'status');
+  await filterPopup(page)
+    .getByRole('button', { name: 'Reset', exact: true })
+    .click();
+  await expect(page.locator('.chip-body')).toHaveCount(0);
+  const predicates = userQueries.at(-1)?.predicates ?? [];
+  expect(predicates.some((predicate) => predicate.field === 'status')).toBe(
+    false,
+  );
+});
+
 test('applies a text filter and a date filter from a user column menu', async ({
   page,
 }) => {
@@ -784,4 +943,26 @@ test('captures the Device contact filter popup in both themes', async ({
   });
   await page.evaluate(() => document.fonts.ready);
   await screenshot(page, 'device-contact-column-filter-dark.png');
+});
+
+test('captures the Battery header filter popup with focus in both themes', async ({
+  page,
+}) => {
+  await openDevices(page);
+  await openHeaderFilter(page, DEVICE_GRID, 'battery');
+  const search = filterPopup(page).getByRole('searchbox', {
+    name: 'Search filter values',
+  });
+  await page.evaluate(() => {
+    document.documentElement.dataset['theme'] = 'light';
+  });
+  await page.evaluate(() => document.fonts.ready);
+  await expect(search).toBeFocused();
+  await screenshot(page, 'battery-header-filter-light.png');
+  await page.evaluate(() => {
+    document.documentElement.dataset['theme'] = 'dark';
+  });
+  await page.evaluate(() => document.fonts.ready);
+  await expect(search).toBeFocused();
+  await screenshot(page, 'battery-header-filter-dark.png');
 });

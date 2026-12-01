@@ -53,6 +53,20 @@ function database() {
             },
           ],
         };
+      if (name === 'job_settings')
+        return {
+          rows: [
+            {
+              result: {
+                batchConcurrency: 4,
+                jobBatchSize: 500,
+                googleBatchLimit: 250,
+                quotaTimeLimitSeconds: 900,
+                quotaMaxWaitSeconds: 60,
+              },
+            },
+          ],
+        };
       if (name === 'stage_users') {
         staged.push(...JSON.parse(values[3]));
         return { rows: [{ result: 1 }] };

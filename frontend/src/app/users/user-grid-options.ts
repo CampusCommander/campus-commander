@@ -13,7 +13,7 @@ import type {
 } from '@libregrid/server-side-selection';
 import { ColumnsToolPanel } from '@libregrid/columns-tool-panel';
 import type { UserRow } from '@campus/application-contracts';
-import { columnMenuItems } from '../grid-column-menu';
+import { columnMenuItems, focusOpenedFilter } from '../grid-column-menu';
 import { USER_GRID_ID } from './user-selection';
 
 /**
@@ -120,6 +120,9 @@ export function userGridFeatures(
     // The Filter item opens the AG Grid filter popup, so Apply and Reset reach the
     // filter model (FSX1). Every other default item keeps its place.
     getColumnMenuItems: columnMenuItems,
+    // The header filter button and the column menu Filter item open a popup. The set
+    // filter takes no focus on its own, so the grid moves focus in (FSFOC).
+    onFilterOpened: focusOpenedFilter,
     ssrmSelection: {
       provider: features.provider,
       gridId: USER_GRID_ID,

@@ -30,22 +30,26 @@ function focusFilterPopup(filterGui: HTMLElement): void {
   });
 }
 
+/**
+ * The `filterOpened` handler of both grids. The header filter button and the column menu
+ * `Filter` item open a filter popup, and the set filter takes no focus on its own. The
+ * Filters tool panel keeps its behavior: it renders each filter in its card, outside a
+ * filter popup (gap 2). A popup whose text or date control already holds focus keeps it.
+ */
+export function focusOpenedFilter(event: FilterOpenedEvent): void {
+  if (!event.column.isColumn) return;
+  if (event.source === 'TOOLBAR') return;
+  if (!event.eGui.closest('.ag-menu')) return;
+  focusFilterPopup(event.eGui);
+}
+
 /** The `Filter` item that opens the AG Grid filter popup of the column. */
 function filterItem(columnId: string): MenuItemDef {
   return {
     name: 'Filter',
     icon: 'filter',
-    action: (params) => {
-      const api = params.api;
-      const onOpened = (event: FilterOpenedEvent) => {
-        if (!event.column.isColumn || event.column.getColId() !== columnId)
-          return;
-        api.removeEventListener('filterOpened', onOpened);
-        focusFilterPopup(event.eGui);
-      };
-      api.addEventListener('filterOpened', onOpened);
-      api.showColumnFilter(columnId);
-    },
+    // The grid's `onFilterOpened` handler moves focus into the popup.
+    action: (params) => params.api.showColumnFilter(columnId),
   };
 }
 
