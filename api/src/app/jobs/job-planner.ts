@@ -1,6 +1,7 @@
 import {
   DEVICE_UPDATE_FIELD_ORDER,
   JOB_BATCH_FILE_LIMITS,
+  JOB_BATCH_INPUT_MAX_BYTES,
   deviceUpdateModeSchema,
   jobBatchActionSchema,
   type DeviceUpdateChange,
@@ -97,13 +98,8 @@ const JSON_STRING_QUOTES_BYTES = 2;
 const encodedStringMaxBytes = (maxUnits: number): number =>
   maxUnits * JSON_UNIT_MAX_BYTES + JSON_STRING_QUOTES_BYTES;
 
-/** The largest number of eligible targets that a preview selects. */
-const MAX_TARGETS = 100_000;
 /** The largest decimal encoding of a PostgreSQL `integer` column: 2,147,483,647. */
 const INTEGER_MAX_DIGITS = 10;
-const MAX_TARGET_DIGITS = String(MAX_TARGETS).length;
-/** The batch indices run from 0 to one less than the batch count, at one item per batch. */
-const MAX_BATCH_DIGITS = String(MAX_TARGETS - 1).length;
 const MAX_BATCH_SIZE_DIGITS = String(JOB_BATCH_FILE_LIMITS.batchSize).length;
 
 /** The fields of one update item: every contract field. */
@@ -119,46 +115,12 @@ const LONGEST_ACTION_UNITS = Math.max(
   ...jobBatchActionSchema.options.map((action) => action.length),
 );
 
-/** One field entry with both values at their largest. A null value encodes smaller. */
-const FIELD_ENTRY_MAX_BYTES =
-  '{"field":'.length +
-  encodedStringMaxBytes(LONGEST_FIELD_UNITS) +
-  ',"baselineValue":'.length +
-  encodedStringMaxBytes(JOB_BATCH_FILE_LIMITS.valueUnits) +
-  ',"requestedValue":'.length +
-  encodedStringMaxBytes(JOB_BATCH_FILE_LIMITS.valueUnits) +
-  '}'.length;
-/** The fields array of one update item at its largest. */
-const FIELDS_MAX_BYTES =
-  ',"fields":['.length +
-  FIELD_COUNT * FIELD_ENTRY_MAX_BYTES +
-  (FIELD_COUNT - 1) +
-  ']'.length;
-/** One input item at its largest: every field, every value, and the widest identifiers. */
-const INPUT_ITEM_MAX_BYTES =
-  '{"operationNumber":'.length +
-  MAX_TARGET_DIGITS +
-  ',"entityId":'.length +
-  encodedStringMaxBytes(JOB_BATCH_FILE_LIMITS.entityIdUnits) +
-  ',"serialNumber":'.length +
-  encodedStringMaxBytes(JOB_BATCH_FILE_LIMITS.serialNumberUnits) +
-  ',"orgUnitPath":'.length +
-  encodedStringMaxBytes(JOB_BATCH_FILE_LIMITS.pathUnits) +
-  FIELDS_MAX_BYTES +
-  '}'.length;
 /**
  * The largest batch input file: the envelope, every item of the batch at its largest, and the
- * commas between the items, all in UTF-8 after JSON escaping.
+ * commas between the items, all in UTF-8 after JSON escaping. The contract derives it from the
+ * input schema, so the runner reads the same bound that the planner stages below.
  */
-export const JOB_PLAN_INPUT_MAX_BYTES =
-  '{"schemaVersion":1,"jobId":'.length +
-  encodedStringMaxBytes(36) +
-  ',"batch":'.length +
-  MAX_BATCH_DIGITS +
-  ',"items":['.length +
-  JOB_BATCH_FILE_LIMITS.itemsPerBatch * INPUT_ITEM_MAX_BYTES +
-  (JOB_BATCH_FILE_LIMITS.itemsPerBatch - 1) +
-  ']}\n'.length;
+export const JOB_PLAN_INPUT_MAX_BYTES = JOB_BATCH_INPUT_MAX_BYTES;
 
 /** One manifest change with a value at its largest. A clear change encodes smaller. */
 const CHANGE_MAX_BYTES =

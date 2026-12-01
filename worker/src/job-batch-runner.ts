@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import {
+  JOB_BATCH_INPUT_MAX_BYTES,
   JOB_BATCH_RESULT_MAX_BYTES,
   entityEventsChannel,
   entityKey,
@@ -11,7 +12,6 @@ import {
   type DeviceObservation,
   type JobBatchInputFile,
   type JobBatchInputItem,
-  type JobBatchOutcome,
   type JobBatchResultFile,
   type JobBatchResultItem,
 } from '@campus/application-contracts';
@@ -209,14 +209,7 @@ const DAY_MS = 86_400_000;
 const COMMAND_WINDOW_MS = 7 * DAY_MS;
 /** Wipe user data and Powerwash keep a 30-day watch window (ruling 2). */
 const LONG_COMMAND_WINDOW_MS = 30 * DAY_MS;
-/** The largest job batch input file. The planner's bound (addendum section 2.5). */
-const INPUT_FILE_MAX_BYTES = 2 * 1024 * 1024;
 
-const terminalOutcomes: ReadonlySet<JobBatchOutcome> = new Set<JobBatchOutcome>(
-  ['succeeded', 'failed', 'unknown', 'skipped', 'cancelled', 'expired'],
-);
-
-/** The status value that each status action requests (017-jobs.sql:4585-4587). */
 const statusValues: Readonly<Record<string, string>> = {
   disable: 'DISABLED',
   reenable: 'ACTIVE',
@@ -313,6 +306,12 @@ interface RunItem {
   answeredAt: Date | null;
   /** True when a read-back of this attempt already ran for the item. */
   readBack: boolean;
+  /**
+   * True when this attempt must verify the item with the read-back of section 5.7: an item that
+   * an earlier attempt left in `sending`, or an item that this attempt settled `unknown`. A
+   * terminal result that an earlier version holds is never a verification target (section 6.3).
+   */
+  verify: boolean;
 }
 
 interface RunContext {
@@ -592,10 +591,10 @@ export class JobBatchRunner {
     const startedAt = this.now();
     const claimed = await this.claim(request, signal);
     if (claimed.outcome !== 'claimed') return { outcome: claimed.outcome };
-    const answer = claimed.answer;
+    const claimAnswer = claimed.answer;
     if (
-      answer.kind !== request.kind ||
-      answer.inputArtifactId !== request.inputArtifactId
+      claimAnswer.kind !== request.kind ||
+      claimAnswer.inputArtifactId !== request.inputArtifactId
     )
       return { outcome: 'input-mismatch' };
     const ready = await this.readRun(request);
@@ -603,19 +602,19 @@ export class JobBatchRunner {
     const inputFile = await this.readArtifact(
       request.inputArtifactId,
       jobBatchInputFileSchema,
-      INPUT_FILE_MAX_BYTES,
+      JOB_BATCH_INPUT_MAX_BYTES,
     );
     if (inputFile.jobId !== request.jobId || inputFile.batch !== request.batch)
       return { outcome: 'attempt-fenced' };
     const current =
-      answer.resultArtifactId == null
+      claimAnswer.resultArtifactId == null
         ? null
         : await this.readArtifact(
-            answer.resultArtifactId,
+            claimAnswer.resultArtifactId,
             jobBatchResultFileSchema,
             JOB_BATCH_RESULT_MAX_BYTES,
           );
-    const version = answer.resultVersion ?? 0;
+    const version = claimAnswer.resultVersion ?? 0;
     if (
       current !== null &&
       (current.jobId !== request.jobId ||
@@ -623,7 +622,7 @@ export class JobBatchRunner {
         current.version !== version)
     )
       return { outcome: 'attempt-fenced' };
-    const settings = answer.settings ?? {
+    const settings = claimAnswer.settings ?? {
       batchConcurrency: 4,
       jobBatchSize: 500,
       googleBatchLimit: 250,
@@ -637,7 +636,7 @@ export class JobBatchRunner {
       // A credential that cannot open gives key-unavailable before any request.
       credential = null;
     }
-    const items = this.loadItems(inputFile, current);
+    const items = this.loadItems(inputFile, current, request.kind);
     const context: RunContext = {
       request,
       settings,
@@ -669,7 +668,7 @@ export class JobBatchRunner {
     };
     if (credential === null) {
       await this.recordFailure(context);
-      this.closeAll(context, 'skipped', 'key-unavailable');
+      if (context.fenced) return { outcome: 'attempt-fenced' };
       return this.finalPublish(context);
     }
     const stop = new AbortController();
@@ -692,29 +691,44 @@ export class JobBatchRunner {
         this.periodicRenewal(context, watchdog, stop),
       );
     }, RENEW_MS);
+    let answer: JobBatchAnswer | null = null;
     try {
       // An item that an earlier attempt left in `sending` gets the read-back of section 5.7
       // before any new round.
-      await this.readBack(context, callSignal, false);
-      if (!context.fenced && !context.publishFailure && !callSignal.aborted)
-        await this.send(context, callSignal, watchdog, stop);
-    } catch (error) {
-      if (error instanceof PublishRejected) {
-        context.fenced = true;
-      } else if (error instanceof PublishStopped) {
-        // The publish read a cancel request or a stop. The round sent nothing.
-      } else if (error instanceof DeviceSyncError) {
-        throw error;
-      } else {
-        const failure = callFailure(error);
-        if (failure === null) throw error;
-        if (context.failureCode === null) context.failureCode = failure;
-        if (
-          error instanceof GoogleConnectionError &&
-          isScopeFailure(error.code)
-        )
-          context.scopeFailure ??= error.code;
+      try {
+        await this.readBack(context, callSignal, false);
+      } catch (error) {
+        this.absorbCallError(context, error);
       }
+      if (!context.fenced && !context.publishFailure && !callSignal.aborted) {
+        try {
+          await this.send(context, callSignal, watchdog, stop);
+        } catch (error) {
+          this.absorbCallError(context, error);
+        }
+        // R3: a fatal answer ends the call without `onBatch`. Stamp every sent item that the
+        // round did not answer, so the read-back still waits 30 s after the request ended.
+        await this.stampSent(context);
+      }
+      if (!context.fenced && !context.publishFailure) {
+        // The database keeps the first job failure. Record it before the unsent items close, so
+        // their close outcome carries the accepted failure (R9).
+        if (context.failureCode !== null && context.stopReason === null)
+          await this.recordFailure(context);
+        if (!context.fenced) {
+          this.settleGraceful(context);
+          // Section 6.4: a shutdown releases the batch. It does not add the 30-second
+          // verification wait to the shutdown path (R2).
+          if (!this.releasing(context, signal))
+            await this.readBack(context, callSignal, true);
+        }
+      }
+      if (context.fenced) answer = { outcome: 'attempt-fenced' };
+      else if (context.publishFailure)
+        throw new DeviceSyncError('store-unavailable');
+      else if (this.releasing(context, signal))
+        answer = await this.gracefulStop(context);
+      else answer = await this.finalPublish(context);
     } finally {
       watchdog.clear();
       this.timers.clearTimeout(gracefulTimer);
@@ -729,18 +743,49 @@ export class JobBatchRunner {
       }
     }
     if (context.renewalError !== null) throw context.renewalError;
-    if (context.fenced) return { outcome: 'attempt-fenced' };
-    if (context.publishFailure) throw new DeviceSyncError('store-unavailable');
-    if (context.graceful || context.watchdogFired || signal.aborted)
-      return this.gracefulStop(context);
-    this.settle(context);
-    if (context.failureCode !== null && context.stopReason === null)
-      await this.recordFailure(context);
-    if (!context.fenced && !context.publishFailure)
-      await this.readBack(context, signal, true);
-    if (context.fenced) return { outcome: 'attempt-fenced' };
-    if (context.publishFailure) throw new DeviceSyncError('store-unavailable');
-    return this.finalPublish(context);
+    return answer as JobBatchAnswer;
+  }
+
+  /** True when the attempt must release: the 55-minute stop, the watchdog, or a worker stop. */
+  private releasing(ctx: RunContext, signal: AbortSignal): boolean {
+    return ctx.graceful || ctx.watchdogFired || signal.aborted;
+  }
+
+  /**
+   * Turn one thrown Google or publish answer into the state of the attempt. A store failure and a
+   * programming error keep propagating (section 9).
+   */
+  private absorbCallError(ctx: RunContext, error: unknown): void {
+    if (error instanceof PublishRejected) {
+      ctx.fenced = true;
+      return;
+    }
+    if (error instanceof PublishStopped) {
+      // The publish read a cancel request or a stop. The round sent nothing.
+      return;
+    }
+    if (error instanceof DeviceSyncError) throw error;
+    const failure = callFailure(error);
+    if (failure === null) throw error;
+    if (ctx.failureCode === null) ctx.failureCode = failure;
+    if (error instanceof GoogleConnectionError && isScopeFailure(error.code))
+      ctx.scopeFailure ??= error.code;
+  }
+
+  /**
+   * R3: the database time after a call whose round never reached `onBatch`. Every item that left
+   * the worker without an answer takes the stamp, so the read-back waits 30 s from the end of the
+   * call (write jobs design section 5.7).
+   */
+  private async stampSent(ctx: RunContext): Promise<void> {
+    if (
+      !ctx.items.some((item) => item.tracked.sent && item.answeredAt === null)
+    )
+      return;
+    const stamp = await this.clock();
+    for (const item of ctx.items)
+      if (item.tracked.sent && item.answeredAt === null)
+        item.answeredAt = stamp;
   }
 
   /** Poll a busy claim every 10 s for at most 45 minutes (section 5.4). */
@@ -839,11 +884,13 @@ export class JobBatchRunner {
 
   /**
    * Build the item states of section 6.3. A terminal or `issued` outcome stays. An item in
-   * `sending` becomes `unknown` with reason `interrupted`. Every other item stays pending.
+   * `sending` becomes `unknown` with reason `interrupted`, and an update or status item becomes a
+   * verification target of this attempt. Every other item stays pending.
    */
   private loadItems(
     input: JobBatchInputFile,
     current: JobBatchResultFile | null,
+    kind: JobBatchRequest['kind'],
   ): RunItem[] {
     const known = new Map<number, JobBatchResultItem>();
     for (const item of current?.items ?? [])
@@ -853,18 +900,14 @@ export class JobBatchRunner {
       const claimed = claimedOf(operation);
       const previous = known.get(operation.operationNumber);
       let result = previous ?? pendingResult(operation.operationNumber);
+      // Only an item of this attempt is a verification target. A terminal result that an earlier
+      // version holds, an `unknown` included, stays as it is (R4).
+      let verify = false;
       if (sending.has(operation.entityId)) {
         // An update or status item takes the read-back of section 5.7 before a new round. A
         // command item stays unknown and is never sent again.
         result = unknownResult(operation.operationNumber, 'interrupted');
-      } else if (
-        result.outcome !== 'pending' &&
-        result.outcome !== 'issued' &&
-        terminalOutcomes.has(result.outcome)
-      ) {
-        // A terminal item stays.
-      } else if (result.outcome === 'pending' || result.outcome === 'unknown') {
-        // A pending item continues, and an existing unknown item keeps its evidence.
+        verify = kind !== 'device-command';
       }
       return {
         operation,
@@ -873,6 +916,7 @@ export class JobBatchRunner {
         result,
         answeredAt: null,
         readBack: false,
+        verify,
       };
     });
   }
@@ -946,6 +990,9 @@ export class JobBatchRunner {
       start += ctx.settings.googleBatchLimit
     ) {
       const round = pending.slice(start, start + ctx.settings.googleBatchLimit);
+      // R6: one call retries its parts across several rounds. The part mapping covers the whole
+      // call, so a quota failure of a part that waits for a later retry still finds its devices.
+      ctx.roundParts.clear();
       await this.reader.changeDeviceStatus(
         ctx.credential,
         ctx.customer,
@@ -1013,7 +1060,6 @@ export class JobBatchRunner {
         : parts.flatMap((part) => part.deviceIds);
     if (ids.length === 0) throw new PublishStopped();
     ctx.roundIds = ids;
-    ctx.roundParts.clear();
     for (const part of parts ?? []) ctx.roundParts.set(part.id, part.deviceIds);
     const version = ctx.version + 1;
     const published = await this.publishVersion(ctx, version, ids, false, null);
@@ -1153,19 +1199,25 @@ export class JobBatchRunner {
     ctx: RunContext,
     item: RunItem,
   ): { outcome: WriteOutcome; observedFailure: string | null } {
-    const stopFailure = ctx.stopReason ?? ctx.failureCode;
+    // A cancel wins over a job failure: an unsent item becomes cancelled, so its classification
+    // must stay pending here (section 6.3).
+    const stopFailure = ctx.cancelRequested
+      ? null
+      : (ctx.stopReason ?? ctx.failureCode);
     const classified =
       ctx.kind === 'device-command'
         ? classifyWrite(item.tracked, stopFailure, true, false)
         : ctx.kind === 'device-status'
           ? classifyStatus(item.tracked, stopFailure)
           : classifyWrite(item.tracked, stopFailure, false, true);
-    // J14: a stall past the quota time limit names the limit, not the quota answer.
+    // J14: a stall past the quota time limit is a final failure with its own reason, whatever the
+    // transient history of the request says (R7).
     if (item.tracked.final?.reason === QUOTA_TIME_LIMIT_REASON)
       return {
         ...classified,
         outcome: {
           ...classified.outcome,
+          outcome: 'failed',
           outcomeReason: QUOTA_TIME_LIMIT_REASON,
         },
       };
@@ -1202,10 +1254,11 @@ export class JobBatchRunner {
       pollDeadlineAt: null,
     };
     if (outcome.outcome === 'issued') {
-      // Section 6.6 step 1: the poll starts 15 s after settlement. Ruling 2 gives the watch
-      // window: 7 days for Reboot, 30 days for Wipe user data and Powerwash.
+      // Section 6.6 step 1: the final publish schedules the poll 15 s after its settlement. The
+      // watch window starts at the issue time: 7 days for Reboot, 30 days for Wipe user data and
+      // Powerwash (ruling 2). R10 moves the poll schedule to `finalPublish`.
       result.commandState = 'pending-delivery';
-      result.pollAfter = new Date(at.getTime() + POLL_AFTER_MS).toISOString();
+      result.pollAfter = null;
       result.pollDeadlineAt = new Date(
         at.getTime() +
           (longCommands.has(ctx.action ?? '')
@@ -1219,6 +1272,10 @@ export class JobBatchRunner {
         observedValue: outcome.values?.[field.field] ?? null,
       }));
     item.result = result;
+    // An item that this attempt settles unknown is a verification target of this attempt (R8).
+    // A terminal unknown that an earlier version holds never reaches this method.
+    if (result.outcome === 'unknown' && ctx.kind !== 'device-command')
+      item.verify = true;
     if (outcome.verifiedBy !== 'write-response' || stamp === null) return;
     if (ctx.kind === 'device-status') {
       // A 2xx status answer that Google refused observed no new status (state the value only
@@ -1246,63 +1303,46 @@ export class JobBatchRunner {
   }
 
   /**
-   * Settle the pending items of the attempt. A resolved outcome keeps its answer. A cancel request
-   * turns an unsent item `cancelled`; a stop or a job failure turns it `skipped` with the failure.
-   * Nothing is left `pending` for the final version.
+   * Resolve the answered items of the attempt. An item with an answer takes its classified
+   * outcome. An unsent item stays pending for the close outcome of the final version.
    */
-  private settle(ctx: RunContext): void {
-    const close = ctx.cancelRequested
-      ? 'cancelled'
-      : ctx.stopReason !== null || ctx.failureCode !== null
-        ? 'skipped'
-        : null;
-    const reason = ctx.cancelRequested
-      ? 'cancelled'
-      : (ctx.stopReason ?? ctx.failureCode ?? 'interrupted');
+  private settleGraceful(ctx: RunContext): void {
     for (const item of ctx.items) {
       if (item.result.outcome !== 'pending') continue;
       const classified = this.classifyItem(ctx, item);
       if (classified.observedFailure !== null && ctx.failureCode === null)
         ctx.failureCode = classified.observedFailure;
-      if (classified.outcome.outcome !== 'pending') {
+      if (classified.outcome.outcome !== 'pending')
         this.applyOutcome(ctx, item, classified.outcome, item.answeredAt);
-        continue;
-      }
-      if (close === 'cancelled')
+    }
+  }
+
+  /**
+   * Section 6.3: every final version closes the remaining pending items by the close disposition
+   * the attempt observed. A cancel request gives `cancelled`; a stop or a job failure gives
+   * `skipped` with the accepted failure (R5, R9). An abort without a disposition leaves
+   * `unknown/interrupted`, because a final version holds no pending item.
+   */
+  private closePending(ctx: RunContext): void {
+    for (const item of ctx.items) {
+      if (item.result.outcome !== 'pending') continue;
+      if (ctx.cancelRequested)
         item.result = closeResult(
           item.operation.operationNumber,
           'cancelled',
           'cancelled',
         );
-      else if (close === 'skipped')
+      else if (ctx.stopReason !== null || ctx.failureCode !== null)
         item.result = closeResult(
           item.operation.operationNumber,
           'skipped',
-          reason,
+          ctx.stopReason ?? (ctx.failureCode as string),
         );
       else
-        // An abort without a stop flag leaves an unsent item unknown, never pending, because a
-        // final version holds no pending item.
         item.result = unknownResult(
           item.operation.operationNumber,
           'interrupted',
         );
-    }
-  }
-
-  /** Close every pending item with one outcome. The credential failure path uses it. */
-  private closeAll(
-    ctx: RunContext,
-    outcome: 'cancelled' | 'skipped',
-    reason: string,
-  ): void {
-    for (const item of ctx.items) {
-      if (item.result.outcome !== 'pending') continue;
-      item.result = closeResult(
-        item.operation.operationNumber,
-        outcome,
-        reason,
-      );
     }
   }
 
@@ -1331,8 +1371,11 @@ export class JobBatchRunner {
     wait: boolean,
   ): Promise<void> {
     if (ctx.kind === 'device-command') return;
+    // Only this attempt's verification targets: recovered `sending` items and items that this
+    // attempt settled unknown. A terminal result from an earlier version stays (R4).
     const targets = ctx.items.filter(
-      (item) => item.result.outcome === 'unknown' && !item.readBack,
+      (item) =>
+        item.verify && !item.readBack && item.result.outcome === 'unknown',
     );
     if (targets.length === 0) return;
     if (wait) {
@@ -1371,16 +1414,25 @@ export class JobBatchRunner {
           },
         );
       } catch (error) {
-        // A read-back that cannot run settles nothing. The items stay unknown.
+        // A read-back that cannot run settles its verification targets unknown with
+        // `verification-failed` (section 5.7, R8).
         if (callFailure(error) === null) throw error;
-        for (const item of chunk) item.readBack = true;
-        return;
+        for (const item of chunk) {
+          item.readBack = true;
+          this.failVerification(item);
+        }
+        if (signal.aborted) return;
+        continue;
       }
       const byId = new Map(states.map((state) => [state.deviceId, state]));
       for (const item of chunk) {
         item.readBack = true;
         const state = byId.get(item.operation.entityId);
-        if (state === undefined || state.status === 'failed') continue;
+        if (state === undefined || state.status === 'failed') {
+          // A missing or failed answer is not an observation of the device (section 5.7).
+          this.failVerification(item);
+          continue;
+        }
         if (state.status === 'missing') {
           item.result = {
             ...item.result,
@@ -1404,6 +1456,21 @@ export class JobBatchRunner {
         this.applyReadBack(ctx, item, state.device, checkedAt);
       }
     }
+  }
+
+  /**
+   * Section 5.7: any non-404 read-back failure leaves the operation `unknown` with
+   * `verification-failed`. The retry evidence of the write stays on the item (R8).
+   */
+  private failVerification(item: RunItem): void {
+    item.result = {
+      ...item.result,
+      outcome: 'unknown',
+      reason: 'verification-failed',
+      observedAt: null,
+      verifiedBy: null,
+      fields: [],
+    };
   }
 
   /** One read-back answer that found the device: compare the observation with the request. */
@@ -1688,6 +1755,8 @@ export class JobBatchRunner {
       .object({
         outcome: z.enum(['recorded', 'rejected']),
         reason: z.string().optional(),
+        /** The first job failure that the database accepted (034:382-393). */
+        failure: z.string().nullish(),
       })
       .passthrough()
       .parse(
@@ -1704,7 +1773,10 @@ export class JobBatchRunner {
         ),
       );
     if (answer.outcome === 'recorded') {
-      ctx.stopReason = ctx.failureCode;
+      // R9: the database keeps the first failure. The attempt answers and closes its unsent items
+      // with that accepted failure, not with its local code.
+      ctx.stopReason =
+        typeof answer.failure === 'string' ? answer.failure : ctx.failureCode;
       return;
     }
     if (answer.reason === 'cancel-requested') {
@@ -1718,8 +1790,8 @@ export class JobBatchRunner {
 
   /**
    * Section 6.4: at 55 minutes, or on a worker stop, publish a version with an empty `sending`
-   * list and release the batch. Unsent items stay pending for the next attempt. A release that
-   * reports a cancel request or a stop leads to the final version of section 6.3.
+   * list and release the batch. Unsent items stay pending for the next attempt. A publish or a
+   * release that reports a cancel request or a stop leads to the final version of section 6.3.
    */
   private async gracefulStop(ctx: RunContext): Promise<JobBatchAnswer> {
     if (
@@ -1727,10 +1799,10 @@ export class JobBatchRunner {
       ctx.stopReason !== null ||
       ctx.failureCode !== null
     ) {
-      this.settle(ctx);
       if (ctx.failureCode !== null && ctx.stopReason === null)
         await this.recordFailure(ctx);
       if (ctx.fenced) return { outcome: 'attempt-fenced' };
+      this.settleGraceful(ctx);
       return this.finalPublish(ctx);
     }
     this.settleGraceful(ctx);
@@ -1744,23 +1816,12 @@ export class JobBatchRunner {
     if (published.outcome === 'rejected') return { outcome: 'attempt-fenced' };
     ctx.version = published.version;
     if (published.cancelRequested || published.stopReason !== null) {
+      // R5: the final version applies the disposition that this publication observed.
       if (published.cancelRequested) this.convertToCancel(ctx);
       if (published.stopReason !== null) ctx.stopReason = published.stopReason;
       return this.finalPublish(ctx);
     }
     return this.release(ctx);
-  }
-
-  /** A graceful stop resolves the answered items and leaves the unsent ones pending. */
-  private settleGraceful(ctx: RunContext): void {
-    for (const item of ctx.items) {
-      if (item.result.outcome !== 'pending') continue;
-      const classified = this.classifyItem(ctx, item);
-      if (classified.observedFailure !== null && ctx.failureCode === null)
-        ctx.failureCode = classified.observedFailure;
-      if (classified.outcome.outcome !== 'pending')
-        this.applyOutcome(ctx, item, classified.outcome, item.answeredAt);
-    }
   }
 
   /** Section 6.4: the release that returns the batch to pending. */
@@ -1777,6 +1838,7 @@ export class JobBatchRunner {
       return { outcome: 'released', versions: ctx.version };
     const reason = answer.reason ?? 'superseded';
     if (reason === 'cancel-requested') {
+      // R5: the pending items close `cancelled`; a resolved or issued outcome stays.
       this.convertToCancel(ctx);
       ctx.failureCode = null;
       return this.finalPublish(ctx);
@@ -1789,7 +1851,7 @@ export class JobBatchRunner {
         typeof renewed.stopReason === 'string'
       )
         ctx.stopReason = renewed.stopReason;
-      this.settle(ctx);
+      this.settleGraceful(ctx);
       return this.finalPublish(ctx);
     }
     return { outcome: 'attempt-fenced' };
@@ -1797,12 +1859,22 @@ export class JobBatchRunner {
 
   /** Section 6.3: the final version, with an empty `sending` list and the poll schedule. */
   private async finalPublish(ctx: RunContext): Promise<JobBatchAnswer> {
-    for (const item of ctx.items) {
-      if (item.result.outcome !== 'pending') continue;
-      item.result = unknownResult(
-        item.operation.operationNumber,
-        'interrupted',
-      );
+    // R5: every final version applies the close disposition the attempt observed.
+    this.closePending(ctx);
+    // R10: the poll schedule of a command that this attempt issued starts at the final
+    // settlement. An item that an earlier version issued keeps its schedule.
+    if (ctx.items.some((item) => item.result.outcome === 'issued')) {
+      const settlement = await this.clock();
+      for (const item of ctx.items) {
+        if (item.result.outcome !== 'issued') continue;
+        if (item.result.pollAfter != null) continue;
+        item.result = {
+          ...item.result,
+          pollAfter: new Date(
+            settlement.getTime() + POLL_AFTER_MS,
+          ).toISOString(),
+        };
+      }
     }
     const issued = ctx.items.filter(
       (item) => item.result.outcome === 'issued',

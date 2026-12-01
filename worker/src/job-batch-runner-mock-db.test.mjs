@@ -53,6 +53,8 @@ let runtime;
 let store;
 let folder;
 const reader = new GoogleDeviceReader();
+/** The wait of every transaction for a pool client, in milliseconds. */
+const poolWaits = [];
 /** The mock device list, read once. The mock list does not reflect later batch writes. */
 const seeded = [];
 
@@ -115,7 +117,9 @@ const cache = () => ({
 const database = {
   query: (sql, values) => runtime.query(sql, values),
   async transaction(run) {
+    const waitStarted = performance.now();
     const client = await runtime.connect();
+    poolWaits.push(performance.now() - waitStarted);
     try {
       await client.query('BEGIN');
       const answer = await run({
@@ -202,28 +206,62 @@ async function seedConnection() {
 }
 
 /** Stage one input file through the store, as the planner does. */
-async function inputArtifact(jobId, items) {
+async function inputArtifact(jobId, items, batch = 0) {
   const staged = await store.stageStream(
     { schemaVersion: 1, maxBytes: 1_000_000 },
     Readable.from([
-      Buffer.from(JSON.stringify({ schemaVersion: 1, jobId, batch: 0, items })),
+      Buffer.from(JSON.stringify({ schemaVersion: 1, jobId, batch, items })),
     ]),
   );
   await store.publish(staged);
   return staged.artifactId;
 }
 
-/**
- * One running device status job with one pending batch and its two ACTIVE targets.
- * The detail row and the preview freeze the action and the confirmer of the job.
- */
-async function makeStatusJob(devices, confirmer, action = 'disable') {
-  const kind =
-    action === 'reboot' || action === 'wipe-users' || action === 'powerwash'
-      ? 'device-command'
-      : action === 'annotated-location'
-        ? 'device-update'
-        : 'device-status';
+/** The pipeline kind of one device action. */
+function kindOf(action) {
+  return action === 'reboot' ||
+    action === 'wipe-users' ||
+    action === 'powerwash'
+    ? 'device-command'
+    : action === 'annotated-location'
+      ? 'device-update'
+      : 'device-status';
+}
+
+/** The item record of one device in one batch input file. */
+function itemOf(device, index, action, firstItem = 1) {
+  return {
+    operationNumber: firstItem + index,
+    entityId: device.deviceId,
+    serialNumber: device.serialNumber,
+    orgUnitPath: device.orgUnitPath,
+    fields:
+      action === 'annotated-location'
+        ? [
+            {
+              field: 'annotatedLocation',
+              baselineValue: device.annotatedLocation ?? '',
+              requestedValue: '/B5b measured',
+            },
+          ]
+        : [],
+    ...(action === 'annotated-location'
+      ? {}
+      : {
+          baselineValue: device.status ?? 'ACTIVE',
+          requestedValue:
+            action === 'disable'
+              ? 'DISABLED'
+              : action === 'reenable'
+                ? 'ACTIVE'
+                : null,
+        }),
+  };
+}
+
+/** Insert the job, the preview, and the detail row that the batch runner reads. */
+async function createJob(confirmer, action, totalItems, batchCount) {
+  const kind = kindOf(action);
   const [label, sequence] = {
     'device-update': ['UPD', 'cc.job_number_upd'],
     'device-command': ['CMD', 'cc.job_number_cmd'],
@@ -244,12 +282,11 @@ async function makeStatusJob(devices, confirmer, action = 'disable') {
     [domain.customerId],
   );
   const jobId = randomUUID();
-  const itemCount = devices.length;
   await migrator.query(
     `INSERT INTO cc.jobs(job_id,display_id,customer_id,kind,scope_kind,status,requested_by,
       generation,target_count,correlation_id,batch_size,batch_count)
      VALUES($1,cc.job_display_id($2,nextval($3)),$4,$5,'devices',
-      'running',$6,1,$7,$8,$9,1)`,
+      'running',$6,1,$7,$8,$9,$10)`,
     [
       jobId,
       label,
@@ -257,9 +294,10 @@ async function makeStatusJob(devices, confirmer, action = 'disable') {
       domain.customerId,
       kind,
       confirmer.id,
-      itemCount,
+      totalItems,
       randomUUID(),
-      itemCount,
+      Math.min(totalItems, 250),
+      batchCount,
     ],
   );
   const previewId = randomUUID();
@@ -275,13 +313,13 @@ async function makeStatusJob(devices, confirmer, action = 'disable') {
       confirmer.id,
       confirmer.version,
       action,
-      itemCount,
+      totalItems,
     ],
   );
   await migrator.query(
     `INSERT INTO cc.device_update_jobs(job_id,preview_id,action,confirmed_by,
       confirmer_permission_version,delegated_subject,batch_size,batch_count)
-     VALUES($1,$2,$3,$4,$5,$6,$7,1)`,
+     VALUES($1,$2,$3,$4,$5,$6,$7,$8)`,
     [
       jobId,
       previewId,
@@ -289,28 +327,23 @@ async function makeStatusJob(devices, confirmer, action = 'disable') {
       confirmer.id,
       confirmer.version,
       domain.adminEmail,
-      itemCount,
+      Math.min(totalItems, 250),
+      batchCount,
     ],
   );
-  const items = devices.map((device, index) => ({
-    operationNumber: index + 1,
-    entityId: device.deviceId,
-    serialNumber: device.serialNumber,
-    orgUnitPath: device.orgUnitPath,
-    fields: [],
-    baselineValue: device.status ?? 'ACTIVE',
-    requestedValue:
-      action === 'disable'
-        ? 'DISABLED'
-        : action === 'reenable'
-          ? 'ACTIVE'
-          : null,
-  }));
-  const artifactId = await inputArtifact(jobId, items);
+  return { jobId, kind };
+}
+
+/** Stage one pending batch and its devices. */
+async function addBatch(jobId, batch, firstItem, devices, action) {
+  const items = devices.map((device, index) =>
+    itemOf(device, index, action, firstItem),
+  );
+  const artifactId = await inputArtifact(jobId, items, batch);
   await migrator.query(
     `INSERT INTO cc.job_batches(job_id,batch,first_item,item_count,input_artifact_id,status)
-     VALUES($1,0,1,$2,$3,'pending')`,
-    [jobId, itemCount, artifactId],
+     VALUES($1,$2,$3,$4,$5,'pending')`,
+    [jobId, batch, firstItem, devices.length, artifactId],
   );
   for (const device of devices)
     await migrator.query(
@@ -326,7 +359,29 @@ async function makeStatusJob(devices, confirmer, action = 'disable') {
         device.status ?? 'ACTIVE',
       ],
     );
-  return { jobId, artifactId, itemCount, kind };
+  return artifactId;
+}
+
+/**
+ * One running job with one pending batch. The detail row and the preview freeze the action and
+ * the confirmer of the job.
+ */
+async function makeStatusJob(devices, confirmer, action = 'disable') {
+  const job = await createJob(confirmer, action, devices.length, 1);
+  const artifactId = await addBatch(job.jobId, 0, 1, devices, action);
+  return { ...job, artifactId, itemCount: devices.length };
+}
+
+/** One running job with one pending batch per device set, for the concurrency measurement. */
+async function makeMultiBatchJob(deviceSets, confirmer, action) {
+  const total = deviceSets.reduce((sum, devices) => sum + devices.length, 0);
+  const job = await createJob(confirmer, action, total, deviceSets.length);
+  let firstItem = 1;
+  for (const [batch, devices] of deviceSets.entries()) {
+    await addBatch(job.jobId, batch, firstItem, devices, action);
+    firstItem += devices.length;
+  }
+  return job;
 }
 
 /** Reserve the pending batch, as the dispatcher does, and answer its attempt. */
@@ -343,9 +398,9 @@ const request = (job, reservation, kind = job.kind) => ({
   customerId: domain.customerId,
   jobId: job.jobId,
   kind,
-  batch: 0,
+  batch: reservation.batch ?? 0,
   attemptId: reservation.attemptId,
-  inputArtifactId: job.artifactId,
+  inputArtifactId: job.artifactId ?? reservation.inputArtifactId,
   correlationId: randomUUID(),
 });
 
@@ -422,7 +477,27 @@ before(async () => {
   });
   mock = await startMock();
   mock.useInProcess();
-  domain = await mock.createDomain({ tier: 'small', seed: 'b5b-runner' });
+  // Three thousand six hundred devices leave three disjoint 1,000-device ACTIVE pools. The
+  // measurement sends 3,000 writes per batch, so the domain lifts the minute quota; a quota mile
+  // would turn the retries into extra rounds.
+  domain = await mock.createDomain(
+    {
+      tier: 'small',
+      seed: 'b5b-runner',
+      counts: { devices: 3_600 },
+    },
+    {
+      settings: {
+        quota: { perMinute: 1_000_000, ceiling: 1_000_000, retryAfter: false },
+        chromeQuota: {
+          perMinute: 1_000_000,
+          ceiling: 1_000_000,
+          retryAfter: false,
+        },
+        concurrency: { perMethod: 64, perCustomer: 64 },
+      },
+    },
+  );
   const key = mock.credential(domain.customerId, scopes);
   credential = {
     serviceAccount: validateServiceAccount(key, key.client_id),
@@ -698,5 +773,254 @@ test(
     assert.equal(settled.status, 'awaiting-devices');
     assert.equal(settled.result_version, firstVersion);
     assert.equal(settled.issued, 1);
+  },
+);
+
+/** The fields of one seeded mock device that the fixture uses. */
+const deviceOf = (device) => ({
+  deviceId: device.deviceId,
+  serialNumber: device.serialNumber,
+  orgUnitPath: device.orgUnitPath,
+  status: device.status,
+  annotatedLocation: device.annotatedLocation,
+});
+
+/** The nearest-rank percentile of a sample. */
+function percentile(values, share) {
+  if (values.length === 0) return null;
+  const sorted = [...values].sort((left, right) => left - right);
+  const index = Math.min(
+    sorted.length - 1,
+    Math.max(0, Math.ceil(share * sorted.length) - 1),
+  );
+  return sorted[index];
+}
+
+/**
+ * The production runner over the fixture ports with one timing wrapper. `stageStreamWithin` records
+ * the bytes and the stage time of each result version. The transaction wrapper records its whole
+ * time. The two records of one publish belong to the same version, and the runner publishes one
+ * version per transaction, so the samples stay aligned.
+ */
+function measuredRunner() {
+  const samples = [];
+  const measuredStore = {
+    stageStreamWithin: async (client, manifest, source) => {
+      const started = performance.now();
+      const descriptor = await store.stageStreamWithin(
+        client,
+        manifest,
+        source,
+      );
+      samples.push({
+        bytes: descriptor.sizeBytes,
+        stageMs: performance.now() - started,
+        transactionMs: null,
+      });
+      return descriptor;
+    },
+    discardStaged: (descriptor) => store.discardStaged(descriptor),
+    openRead: (artifactId) => store.openRead(artifactId),
+  };
+  const measuredDatabase = {
+    query: (sql, values) => database.query(sql, values),
+    async transaction(run) {
+      const started = performance.now();
+      const answer = await database.transaction(run);
+      const transactionMs = performance.now() - started;
+      const sample = samples.at(-1);
+      if (sample !== undefined && sample.transactionMs === null)
+        sample.transactionMs = transactionMs;
+      return answer;
+    },
+  };
+  return {
+    runner: new JobBatchRunner(
+      measuredDatabase,
+      cipher,
+      measuredStore,
+      cache(),
+      reader,
+    ),
+    samples,
+  };
+}
+
+/**
+ * Run one 1,000-item batch of one kind. Every run publishes four round versions and one final
+ * version. The function asserts the committed result and prints the per-round p50/p95 and the file
+ * size. `B5B_MEASURE_RUNS` repeats the run for the handoff measurement.
+ */
+async function measureKind(action, devices) {
+  const runs = Number(process.env.B5B_MEASURE_RUNS ?? 1);
+  assert.ok(Number.isInteger(runs) && runs >= 1);
+  const kind = kindOf(action);
+  const rounds = Array.from({ length: 5 }, () => ({
+    stage: [],
+    transaction: [],
+    bytes: 0,
+  }));
+  for (let run = 0; run < runs; run += 1) {
+    // A status run toggles the same devices, so every repeated run has a defined transition.
+    const runAction =
+      kind === 'device-status' && run % 2 === 1 ? 'reenable' : action;
+    const job = await makeStatusJob(devices, domain.confirmer, runAction);
+    const reservation = await reserve(job.jobId);
+    const measured = measuredRunner();
+    const answer = await measured.runner.run(
+      request(job, reservation),
+      AbortSignal.timeout(900_000),
+    );
+    assert.equal(
+      answer.versions,
+      5,
+      `${kindOf(action)} published ${answer.versions} versions`,
+    );
+    assert.equal(
+      answer.outcome,
+      kindOf(action) === 'device-command' ? 'awaiting-devices' : 'settled',
+    );
+    assert.equal(
+      measured.samples.length,
+      5,
+      `${kindOf(action)} staged ${measured.samples.length} versions`,
+    );
+    measured.samples.forEach((sample, index) => {
+      assert.ok(
+        sample.transactionMs !== null,
+        'every stage has its transaction',
+      );
+      rounds[index].stage.push(sample.stageMs);
+      rounds[index].transaction.push(sample.transactionMs);
+      rounds[index].bytes = sample.bytes;
+    });
+    const batch = await one(
+      `SELECT status,result_version,succeeded,failed,unknown,skipped,cancelled,issued,
+        result_artifact_id
+       FROM cc.job_batches WHERE job_id=$1 AND batch=0`,
+      [job.jobId],
+    );
+    assert.equal(batch.result_version, 5);
+    assert.equal(batch.result_artifact_id === null, false);
+    const version = await readVersion(batch.result_artifact_id);
+    assert.equal(version.version, 5);
+    assert.deepEqual(version.sending, []);
+    assert.equal(version.items.length, 1_000);
+    if (batch.succeeded !== 1_000 && kind !== 'device-command')
+      console.log(
+        `MEASURE ${kind} failures ${JSON.stringify(
+          version.items
+            .filter((item) => item.outcome !== 'succeeded')
+            .slice(0, 5),
+        )}`,
+      );
+    if (kind === 'device-command') {
+      assert.equal(batch.issued, 1_000);
+      assert.equal(batch.status, 'awaiting-devices');
+    } else {
+      assert.equal(batch.succeeded, 1_000);
+      assert.equal(batch.status, 'settled');
+    }
+  }
+  for (const [index, round] of rounds.entries())
+    console.log(
+      `MEASURE ${kindOf(action)} round ${index + 1} ` +
+        `bytes=${round.bytes} ` +
+        `stage_p50_ms=${percentile(round.stage, 0.5).toFixed(3)} ` +
+        `stage_p95_ms=${percentile(round.stage, 0.95).toFixed(3)} ` +
+        `transaction_p50_ms=${percentile(round.transaction, 0.5).toFixed(3)} ` +
+        `transaction_p95_ms=${percentile(round.transaction, 0.95).toFixed(3)}`,
+    );
+  return rounds;
+}
+
+test(
+  'a 1,000-item update batch publishes four round versions and one final version',
+  { timeout: 900_000 },
+  async () => {
+    const devices = seeded
+      .filter((device) => device.status === 'ACTIVE')
+      .slice(0, 1_000)
+      .map(deviceOf);
+    const rounds = await measureKind('annotated-location', devices);
+    assert.deepEqual(
+      rounds.map((round) => round.bytes > 0),
+      [true, true, true, true, true],
+    );
+    assert.ok(
+      rounds[0].bytes < rounds[4].bytes,
+      'the final file holds the observations of every round',
+    );
+  },
+);
+
+test(
+  'a 1,000-item status batch publishes four round versions and one final version',
+  { timeout: 900_000 },
+  async () => {
+    const devices = seeded
+      .filter((device) => device.status === 'ACTIVE')
+      .slice(1_000, 2_000)
+      .map(deviceOf);
+    assert.equal(devices.length, 1_000);
+    await measureKind('disable', devices);
+  },
+);
+
+test(
+  'a 1,000-item command batch publishes four round versions and one final version',
+  { timeout: 900_000 },
+  async () => {
+    const devices = seeded
+      .filter((device) => device.status === 'ACTIVE')
+      .slice(2_000, 3_000)
+      .map(deviceOf);
+    assert.equal(devices.length, 1_000);
+    const rounds = await measureKind('reboot', devices);
+    assert.deepEqual(
+      rounds.map((round) => round.bytes > 0),
+      [true, true, true, true, true],
+    );
+  },
+);
+
+test(
+  'four 1,000-item batches in one job settle and the longest pool wait is printed',
+  { timeout: 900_000 },
+  async () => {
+    const active = seeded.filter((device) => device.status === 'ACTIVE');
+    const sets = [
+      active.slice(0, 1_000),
+      active.slice(1_000, 2_000),
+      active.slice(2_000, 3_000),
+      active.slice(0, 1_000),
+    ].map((devices) => devices.map(deviceOf));
+    const job = await makeMultiBatchJob(sets, domain.confirmer, 'disable');
+    const reservations = [];
+    const { rows } = await migrator.query(
+      'SELECT cc.reserve_job_batches($1,NULL) AS result',
+      [domain.customerId],
+    );
+    reservations.push(
+      ...rows[0].result.filter((entry) => entry.jobId === job.jobId),
+    );
+    assert.equal(reservations.length, 4);
+    const before = poolWaits.length;
+    const measured = sets.map(() => measuredRunner());
+    const answers = await Promise.all(
+      measured.map((entry, index) =>
+        entry.runner.run(
+          request(job, reservations[index], 'device-status'),
+          AbortSignal.timeout(600_000),
+        ),
+      ),
+    );
+    for (const answer of answers) assert.equal(answer.outcome, 'settled');
+    const waits = poolWaits.slice(before);
+    console.log(
+      `MEASURE four_batch pool_wait_max_ms=${Math.max(...waits).toFixed(4)} ` +
+        `pool_wait_p50_ms=${percentile(waits, 0.5).toFixed(4)} ` +
+        `samples=${waits.length}`,
+    );
   },
 );

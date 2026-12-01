@@ -1,6 +1,11 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import test from 'node:test';
+import {
+  BatchServiceError,
+  GoogleConnectionError,
+} from '@campus/google-connection';
+import { JOB_BATCH_INPUT_MAX_BYTES } from '@campus/application-contracts';
 import { JobBatchRunner, jobBatchRequestSchema } from './job-batch-runner.ts';
 import { DeviceSyncError } from './device-sync.ts';
 
@@ -139,7 +144,10 @@ function makeDatabase(state, events) {
       state.renewCalls += 1;
       return state.renew(state.renewCalls);
     },
-    'cc.release_job_batch': () => state.release,
+    'cc.release_job_batch': () => {
+      state.onRelease?.();
+      return state.release;
+    },
     'cc.record_job_batch_failure': () => state.failure,
     clock_timestamp: () => new Date((state.clockMs += 1000)),
     'cc.complete_job_publications': () => true,
@@ -1047,5 +1055,790 @@ test('a store failure during the publish answers a store error', async () => {
     runnerOf(fixtureValue).run(requestOf(), AbortSignal.timeout(5000)),
     (error) =>
       error instanceof DeviceSyncError && error.code === 'store-unavailable',
+  );
+});
+
+/** A timer double that a test fires by hand. */
+function timerHarness() {
+  const timeouts = [];
+  const intervals = [];
+  return {
+    timeouts,
+    intervals,
+    timers: {
+      setTimeout(handler, milliseconds) {
+        const handle = { handler, milliseconds, cleared: false };
+        timeouts.push(handle);
+        return handle;
+      },
+      clearTimeout(handle) {
+        if (handle) handle.cleared = true;
+      },
+      setInterval(handler, milliseconds) {
+        const handle = { handler, milliseconds, cleared: false };
+        intervals.push(handle);
+        return handle;
+      },
+      clearInterval(handle) {
+        if (handle) handle.cleared = true;
+      },
+    },
+    fireTimeout(milliseconds) {
+      for (const handle of timeouts)
+        if (handle.milliseconds === milliseconds && !handle.cleared) {
+          handle.cleared = true;
+          handle.handler();
+          return true;
+        }
+      return false;
+    },
+    fireInterval(milliseconds) {
+      let fired = 0;
+      for (const handle of intervals)
+        if (handle.milliseconds === milliseconds && !handle.cleared) {
+          handle.handler();
+          fired += 1;
+        }
+      return fired;
+    },
+  };
+}
+
+/** A transient retry answer of one request. */
+function retryEvent(id) {
+  const attempts = { quota: 0, transient: 1 };
+  return {
+    id,
+    request: { id },
+    attempts,
+    status: 503,
+    outcome: {
+      kind: 'retry',
+      failure: {
+        kind: 'transient',
+        status: 503,
+        reason: null,
+        attempts,
+        body: null,
+      },
+      retryInMs: 1_000,
+    },
+  };
+}
+
+/** The J14 failure of one request after the quota time limit. */
+function quotaLimitEvent(id, attempts = { quota: 2, transient: 0 }) {
+  return {
+    id,
+    request: { id },
+    attempts,
+    status: 0,
+    outcome: {
+      kind: 'failed',
+      failure: {
+        kind: 'quota',
+        status: 0,
+        reason: 'quota-time-limit',
+        attempts,
+        body: null,
+      },
+    },
+  };
+}
+
+test('a valid input file above the old 2 MiB guess is read and settled', async () => {
+  const fixtureValue = fixture();
+  const value = 'x'.repeat(1_024);
+  const items = Array.from({ length: 1_000 }, (_, index) => ({
+    operationNumber: index + 1,
+    entityId: `d${index + 1}`,
+    serialNumber: `S-${index + 1}`,
+    orgUnitPath: '/School A',
+    fields: [
+      {
+        field: 'annotatedLocation',
+        baselineValue: value,
+        requestedValue: value,
+      },
+    ],
+  }));
+  const text = JSON.stringify(inputFile(items));
+  assert.ok(
+    Buffer.byteLength(text, 'utf8') > 2 * 1024 * 1024,
+    'the fixture must exceed the previous 2 MiB cap',
+  );
+  assert.ok(Buffer.byteLength(text, 'utf8') < JOB_BATCH_INPUT_MAX_BYTES);
+  fixtureValue.store.files.set(inputArtifactId, text);
+  const answer = await runnerOf(fixtureValue).run(
+    requestOf(),
+    AbortSignal.timeout(30_000),
+  );
+  assert.equal(answer.outcome, 'settled');
+  const final = stagedVersions(fixtureValue.store).at(-1);
+  assert.equal(final.items.length, 1_000);
+  assert.deepEqual(final.items[999].fields, [
+    { field: 'annotatedLocation', observedValue: value },
+  ]);
+});
+
+test('a fatal batch response still waits 30 s before the read-back', async () => {
+  const fixtureValue = fixture();
+  seedInput(fixtureValue.store, inputFile([updateItem(1, 'd1')]));
+  fixtureValue.reader.patchDevices = async (
+    _credential,
+    _customer,
+    writes,
+    _signal,
+    options,
+  ) => {
+    await options.onSend(writes.map((write) => write.deviceId));
+    throw new BatchServiceError(
+      'malformed-response',
+      'The multipart answer is malformed.',
+    );
+  };
+  fixtureValue.state.readBackAt = null;
+  const reader = fixtureValue.reader;
+  const states = reader.deviceStates.bind(reader);
+  reader.deviceStates = async (...args) => {
+    fixtureValue.state.readBackAt = fixtureValue.state.clockMs;
+    return states(...args);
+  };
+  const sleeps = [];
+  const answer = await runnerOf(fixtureValue, {
+    sleep: async (milliseconds) => {
+      sleeps.push(milliseconds);
+      fixtureValue.state.clockMs += milliseconds;
+      return true;
+    },
+  }).run(requestOf(), AbortSignal.timeout(5_000));
+  assert.equal(answer.outcome, 'settled');
+  // The first sleep is 29 s because the database clock read after it advances one second; the
+  // read-back starts at least 30 s after the request-end stamp.
+  assert.ok(
+    sleeps.reduce((sum, value) => sum + value, 0) >= 29_000,
+    `the runner waited ${JSON.stringify(sleeps)}`,
+  );
+  assert.ok(
+    fixtureValue.state.readBackAt > 0,
+    'the read-back ran after the wait',
+  );
+  const final = stagedVersions(fixtureValue.store).at(-1);
+  assert.equal(final.items[0].outcome, 'succeeded');
+  assert.equal(final.items[0].verifiedBy, 'read-back');
+});
+
+test('a preserved unknown result stays while a recovered sending item is read back', async () => {
+  const fixtureValue = fixture();
+  seedInput(
+    fixtureValue.store,
+    inputFile([updateItem(1, 'd1'), updateItem(2, 'd2'), updateItem(3, 'd3')]),
+  );
+  seedCurrent(
+    fixtureValue.store,
+    fixtureValue.state,
+    resultFile(
+      1,
+      [
+        resultItem(1, 'unknown', { reason: 'verification-failed' }),
+        resultItem(2, 'pending'),
+        resultItem(3, 'pending'),
+      ],
+      ['d2'],
+    ),
+  );
+  const answer = await runnerOf(fixtureValue).run(
+    requestOf(),
+    AbortSignal.timeout(5_000),
+  );
+  assert.equal(answer.outcome, 'settled');
+  assert.deepEqual(fixtureValue.state.readBacks, [['d2']]);
+  assert.deepEqual(fixtureValue.reader.calls, [['d3']]);
+  const final = stagedVersions(fixtureValue.store).at(-1);
+  assert.deepEqual(
+    final.items.map((item) => [item.outcome, item.reason, item.verifiedBy]),
+    [
+      ['unknown', 'verification-failed', null],
+      ['succeeded', null, 'read-back'],
+      ['succeeded', null, 'write-response'],
+    ],
+  );
+});
+
+test('a graceful stop whose publication reads a cancel cancels the unsent items', async () => {
+  const harness = timerHarness();
+  const fixtureValue = fixture({
+    publishedIds: ['d1'],
+    onPublish: (version) => {
+      if (version === 2) fixtureValue.state.cancelRequested = true;
+    },
+  });
+  fixtureValue.state.settings = { ...settings, googleBatchLimit: 1 };
+  seedInput(
+    fixtureValue.store,
+    inputFile([updateItem(1, 'd1'), updateItem(2, 'd2')]),
+  );
+  fixtureValue.reader.patchDevices = async (
+    _credential,
+    _customer,
+    writes,
+    _signal,
+    options,
+  ) => {
+    const id = writes[0].deviceId;
+    await options.onSend([id]);
+    await options.onResponse({
+      id,
+      request: { id },
+      attempts: { quota: 0, transient: 0 },
+      status: 200,
+      outcome: {
+        kind: 'success',
+        page: {
+          deviceId: id,
+          serialNumber: `S-${id}`,
+          orgUnitPath: '/School A',
+          annotatedLocation: '/School B',
+          status: 'ACTIVE',
+        },
+        pageIndex: 0,
+        hasNextPage: false,
+      },
+    });
+    await options.onBatch({ round: 1, sentCount: 1 });
+    harness.fireTimeout(55 * 60_000);
+  };
+  const answer = await runnerOf(fixtureValue, {
+    timers: harness.timers,
+  }).run(requestOf(), AbortSignal.timeout(5_000));
+  assert.equal(answer.outcome, 'settled');
+  const versions = stagedVersions(fixtureValue.store);
+  const final = versions.at(-1);
+  assert.deepEqual(final.sending, []);
+  assert.deepEqual(
+    final.items.map((item) => [item.outcome, item.reason]),
+    [
+      ['succeeded', null],
+      ['cancelled', 'cancelled'],
+    ],
+  );
+  assert.equal(
+    versions.length,
+    3,
+    JSON.stringify(versions.map((v) => v.version)),
+  );
+});
+
+test('a release that reads a cancel cancels the unsent items', async () => {
+  const harness = timerHarness();
+  const fixtureValue = fixture({
+    publishedIds: ['d1'],
+    release: { outcome: 'rejected', reason: 'cancel-requested' },
+  });
+  fixtureValue.state.settings = { ...settings, googleBatchLimit: 1 };
+  seedInput(
+    fixtureValue.store,
+    inputFile([updateItem(1, 'd1'), updateItem(2, 'd2')]),
+  );
+  fixtureValue.reader.patchDevices = async () => {
+    harness.fireTimeout(55 * 60_000);
+  };
+  const answer = await runnerOf(fixtureValue, {
+    timers: harness.timers,
+  }).run(requestOf(), AbortSignal.timeout(5_000));
+  assert.equal(answer.outcome, 'settled');
+  assert.ok(
+    fixtureValue.database.sqls.some((sql) =>
+      sql.includes('cc.release_job_batch'),
+    ),
+  );
+  const final = stagedVersions(fixtureValue.store).at(-1);
+  assert.deepEqual(
+    final.items.map((item) => item.outcome),
+    ['cancelled', 'cancelled'],
+  );
+});
+
+test('a release that reads a stop skips the unsent items with the accepted failure', async () => {
+  const harness = timerHarness();
+  const fixtureValue = fixture({
+    release: { outcome: 'rejected', reason: 'stopped' },
+  });
+  fixtureValue.state.settings = { ...settings, googleBatchLimit: 1 };
+  fixtureValue.state.renew = () => ({
+    outcome: 'renewed',
+    cancelRequested: false,
+    stopReason: 'permission-changed',
+  });
+  seedInput(
+    fixtureValue.store,
+    inputFile([updateItem(1, 'd1'), updateItem(2, 'd2')]),
+  );
+  fixtureValue.reader.patchDevices = async () => {
+    harness.fireTimeout(55 * 60_000);
+  };
+  const answer = await runnerOf(fixtureValue, {
+    timers: harness.timers,
+  }).run(requestOf(), AbortSignal.timeout(5_000));
+  assert.equal(answer.outcome, 'settled');
+  assert.equal(answer.failure, 'permission-changed');
+  const final = stagedVersions(fixtureValue.store).at(-1);
+  assert.deepEqual(
+    final.items.map((item) => [item.outcome, item.reason]),
+    [
+      ['skipped', 'permission-changed'],
+      ['skipped', 'permission-changed'],
+    ],
+  );
+});
+
+test('the accepted first job failure is the failure of the attempt', async () => {
+  const fixtureValue = fixture({
+    failure: { outcome: 'recorded', failure: 'permission-changed' },
+  });
+  fixtureValue.cipher.open = () => {
+    throw new Error('cannot open');
+  };
+  seedInput(fixtureValue.store, inputFile([updateItem(1, 'd1')]));
+  const answer = await runnerOf(fixtureValue).run(
+    requestOf(),
+    AbortSignal.timeout(5_000),
+  );
+  assert.equal(answer.outcome, 'settled');
+  assert.equal(answer.failure, 'permission-changed');
+  const final = stagedVersions(fixtureValue.store).at(-1);
+  assert.deepEqual(
+    [final.items[0].outcome, final.items[0].reason],
+    ['skipped', 'permission-changed'],
+  );
+});
+
+test('a credential failure that meets a cancel request cancels every item', async () => {
+  const fixtureValue = fixture({
+    failure: { outcome: 'rejected', reason: 'cancel-requested' },
+  });
+  fixtureValue.cipher.open = () => {
+    throw new Error('cannot open');
+  };
+  seedInput(
+    fixtureValue.store,
+    inputFile([updateItem(1, 'd1'), updateItem(2, 'd2')]),
+  );
+  const answer = await runnerOf(fixtureValue).run(
+    requestOf(),
+    AbortSignal.timeout(5_000),
+  );
+  assert.equal(answer.outcome, 'settled');
+  assert.equal(answer.failure, null);
+  const final = stagedVersions(fixtureValue.store).at(-1);
+  assert.deepEqual(
+    final.items.map((item) => [item.outcome, item.reason]),
+    [
+      ['cancelled', 'cancelled'],
+      ['cancelled', 'cancelled'],
+    ],
+  );
+});
+
+test('a status quota stall maps the parts of the whole call', async () => {
+  const fixtureValue = fixture({ kind: 'device-status', action: 'disable' });
+  const items = Array.from({ length: 51 }, (_, index) =>
+    statusItem(index + 1, `d${index + 1}`),
+  );
+  seedInput(fixtureValue.store, inputFile(items));
+  fixtureValue.reader.changeDeviceStatus = async (
+    _credential,
+    _customer,
+    changes,
+    _signal,
+    options,
+  ) => {
+    const ids = changes.map((change) => change.deviceId);
+    const parts = [
+      { id: 'part-1', action: 'disable', deviceIds: ids.slice(0, 50) },
+      { id: 'part-2', action: 'disable', deviceIds: ids.slice(50) },
+    ];
+    await options.onSend(parts);
+    await options.onResponse(retryEvent('part-1'));
+    await options.onResponse(retryEvent('part-2'));
+    // Only the first part is due for the next round; the second waits for a later retry.
+    await options.onSend([parts[0]]);
+    const attempts = { quota: 2, transient: 0 };
+    await options.onResponse(quotaLimitEvent('part-1', attempts));
+    await options.onResponse(quotaLimitEvent('part-2', attempts));
+    await options.onBatch({ round: 2, sentCount: 50 });
+  };
+  const answer = await runnerOf(fixtureValue).run(
+    requestOf({ kind: 'device-status' }),
+    AbortSignal.timeout(5_000),
+  );
+  assert.equal(answer.outcome, 'settled');
+  const final = stagedVersions(fixtureValue.store).at(-1);
+  assert.equal(final.items.length, 51);
+  assert.deepEqual(
+    final.items.map((item) => [item.outcome, item.reason]),
+    Array(51).fill(['failed', 'quota-time-limit']),
+  );
+});
+
+test('a quota-limit failure after a transient retry is failed, not unknown', async () => {
+  const fixtureValue = fixture();
+  seedInput(fixtureValue.store, inputFile([updateItem(1, 'd1')]));
+  fixtureValue.reader.patchDevices = async (
+    _credential,
+    _customer,
+    writes,
+    _signal,
+    options,
+  ) => {
+    const id = writes[0].deviceId;
+    await options.onSend([id]);
+    await options.onResponse(quotaLimitEvent(id, { quota: 1, transient: 1 }));
+    await options.onBatch({ round: 1, sentCount: 1 });
+  };
+  const answer = await runnerOf(fixtureValue).run(
+    requestOf(),
+    AbortSignal.timeout(5_000),
+  );
+  assert.equal(answer.outcome, 'settled');
+  const final = stagedVersions(fixtureValue.store).at(-1);
+  assert.deepEqual(
+    [final.items[0].outcome, final.items[0].reason],
+    ['failed', 'quota-time-limit'],
+  );
+});
+
+test('a failed read-back settles its verification target verification-failed', async () => {
+  for (const mode of ['throw', 'failed-state', 'missing-answer']) {
+    const fixtureValue = fixture();
+    seedInput(fixtureValue.store, inputFile([updateItem(1, 'd1')]));
+    seedCurrent(
+      fixtureValue.store,
+      fixtureValue.state,
+      resultFile(1, [resultItem(1, 'pending')], ['d1']),
+    );
+    fixtureValue.reader.deviceStates = async () => {
+      if (mode === 'throw')
+        throw new GoogleConnectionError('permission-denied');
+      if (mode === 'failed-state')
+        return [{ deviceId: 'd1', status: 'failed' }];
+      return [];
+    };
+    const answer = await runnerOf(fixtureValue).run(
+      requestOf(),
+      AbortSignal.timeout(5_000),
+    );
+    assert.equal(answer.outcome, 'settled', mode);
+    const final = stagedVersions(fixtureValue.store).at(-1);
+    assert.deepEqual(
+      [final.items[0].outcome, final.items[0].reason],
+      ['unknown', 'verification-failed'],
+      mode,
+    );
+  }
+});
+
+/** One round that ends without a 2xx answer, so the item is settled unknown. */
+function ambiguousRound(options) {
+  return async (_credential, _customer, writes) => {
+    const ids = writes.map((write) => write.deviceId);
+    await options.onSend(ids);
+    await options.onResponse(retryEvent(ids[0]));
+    await options.onBatch({ round: 1, sentCount: ids.length });
+  };
+}
+
+test('a worker stop during the final read-back releases the batch', async () => {
+  const fixtureValue = fixture();
+  seedInput(fixtureValue.store, inputFile([updateItem(1, 'd1')]));
+  const controller = new AbortController();
+  fixtureValue.reader.patchDevices = async (
+    _credential,
+    _customer,
+    writes,
+    _signal,
+    options,
+  ) => {
+    await ambiguousRound(options)(_credential, _customer, writes);
+  };
+  fixtureValue.reader.deviceStates = async () => {
+    controller.abort();
+    throw new GoogleConnectionError('network-failure');
+  };
+  const answer = await runnerOf(fixtureValue, {
+    sleep: async (milliseconds) => {
+      fixtureValue.state.clockMs += milliseconds;
+      return true;
+    },
+  }).run(requestOf(), controller.signal);
+  assert.equal(answer.outcome, 'released');
+  assert.ok(
+    fixtureValue.database.sqls.some((sql) =>
+      sql.includes('cc.release_job_batch'),
+    ),
+  );
+  const published = stagedVersions(fixtureValue.store);
+  assert.deepEqual(published.at(-1).sending, []);
+});
+
+test('the 55-minute stop during the final read-back releases within 15 seconds', async () => {
+  const harness = timerHarness();
+  const fixtureValue = fixture();
+  fixtureValue.state.onRelease = () => {
+    fixtureValue.state.releaseAt = fixtureValue.state.clockMs;
+  };
+  seedInput(fixtureValue.store, inputFile([updateItem(1, 'd1')]));
+  fixtureValue.reader.patchDevices = async (
+    _credential,
+    _customer,
+    writes,
+    _signal,
+    options,
+  ) => {
+    await ambiguousRound(options)(_credential, _customer, writes);
+  };
+  fixtureValue.reader.deviceStates = async () => {
+    throw new Error('the shutdown path must not read back');
+  };
+  const answer = await runnerOf(fixtureValue, {
+    timers: harness.timers,
+    sleep: async (milliseconds) => {
+      fixtureValue.state.clockMs += milliseconds;
+      harness.fireTimeout(55 * 60_000);
+      fixtureValue.state.gracefulAt = fixtureValue.state.clockMs;
+      return false;
+    },
+  }).run(requestOf(), AbortSignal.timeout(5_000));
+  assert.equal(answer.outcome, 'released');
+  assert.ok(fixtureValue.state.releaseAt !== undefined);
+  assert.ok(
+    fixtureValue.state.releaseAt - fixtureValue.state.gracefulAt <= 15_000,
+    `the release took ${fixtureValue.state.releaseAt - fixtureValue.state.gracefulAt} ms`,
+  );
+});
+
+test('a watchdog during the final read-back releases the batch', async () => {
+  const harness = timerHarness();
+  const fixtureValue = fixture();
+  seedInput(fixtureValue.store, inputFile([updateItem(1, 'd1')]));
+  fixtureValue.reader.patchDevices = async (
+    _credential,
+    _customer,
+    writes,
+    _signal,
+    options,
+  ) => {
+    await ambiguousRound(options)(_credential, _customer, writes);
+  };
+  fixtureValue.reader.deviceStates = async () => {
+    harness.fireTimeout(150_000);
+    throw new GoogleConnectionError('network-failure');
+  };
+  const answer = await runnerOf(fixtureValue, {
+    timers: harness.timers,
+    sleep: async (milliseconds) => {
+      fixtureValue.state.clockMs += milliseconds;
+      return true;
+    },
+  }).run(requestOf(), AbortSignal.timeout(5_000));
+  assert.equal(answer.outcome, 'released');
+});
+
+test('the renewal keeps running during the final read-back', async () => {
+  const harness = timerHarness();
+  const fixtureValue = fixture();
+  seedInput(fixtureValue.store, inputFile([updateItem(1, 'd1')]));
+  fixtureValue.reader.patchDevices = async (
+    _credential,
+    _customer,
+    writes,
+    _signal,
+    options,
+  ) => {
+    await ambiguousRound(options)(_credential, _customer, writes);
+  };
+  const states = fixtureValue.reader.deviceStates.bind(fixtureValue.reader);
+  fixtureValue.reader.deviceStates = async (...args) => {
+    for (let tick = 0; tick < 3; tick += 1) {
+      harness.fireInterval(30_000);
+      await new Promise((resolve) => setImmediate(resolve));
+    }
+    return states(...args);
+  };
+  const before = fixtureValue.state.renewCalls;
+  const answer = await runnerOf(fixtureValue, {
+    timers: harness.timers,
+    sleep: async (milliseconds) => {
+      fixtureValue.state.clockMs += milliseconds;
+      return true;
+    },
+  }).run(requestOf(), AbortSignal.timeout(5_000));
+  assert.equal(answer.outcome, 'settled');
+  assert.ok(
+    fixtureValue.state.renewCalls >= before + 3,
+    `renewals during the read-back: ${fixtureValue.state.renewCalls - before}`,
+  );
+});
+
+test('a command poll is scheduled from the final settlement, not its round', async () => {
+  const fixtureValue = fixture({ kind: 'device-command', action: 'reboot' });
+  seedInput(
+    fixtureValue.store,
+    inputFile([commandItem(1, 'd1'), commandItem(2, 'd2')]),
+  );
+  fixtureValue.state.settings = { ...settings, googleBatchLimit: 1 };
+  const reader = fixtureValue.reader;
+  const issue = reader.issueDeviceCommands.bind(reader);
+  reader.issueDeviceCommands = async (...args) => {
+    const [credential, customer, commands, signal, options] = args;
+    let rounds = 0;
+    return issue(credential, customer, commands, signal, {
+      ...options,
+      onSend: async (ids) => {
+        rounds += 1;
+        if (rounds === 2) {
+          fixtureValue.state.clockMs += 60_000;
+          fixtureValue.state.secondRoundAt = fixtureValue.state.clockMs;
+        }
+        return options.onSend(ids);
+      },
+    });
+  };
+  const answer = await runnerOf(fixtureValue).run(
+    requestOf({ kind: 'device-command' }),
+    AbortSignal.timeout(5_000),
+  );
+  assert.equal(answer.outcome, 'awaiting-devices');
+  const final = stagedVersions(fixtureValue.store).at(-1);
+  assert.equal(final.items[0].outcome, 'issued');
+  assert.ok(
+    Date.parse(final.items[0].pollAfter) >=
+      fixtureValue.state.secondRoundAt + 15_000,
+    `pollAfter ${final.items[0].pollAfter}, second round at ${fixtureValue.state.secondRoundAt}`,
+  );
+  assert.equal(
+    fixtureValue.state.publishCalls.at(-1).nextPollAt,
+    final.items[0].pollAfter,
+  );
+});
+
+test('a preserved status unknown stays while a recovered status item is read back', async () => {
+  const fixtureValue = fixture({ kind: 'device-status', action: 'disable' });
+  fixtureValue.state.readBackStatus = 'DISABLED';
+  seedInput(
+    fixtureValue.store,
+    inputFile([statusItem(1, 'd1'), statusItem(2, 'd2')]),
+  );
+  seedCurrent(
+    fixtureValue.store,
+    fixtureValue.state,
+    resultFile(
+      1,
+      [
+        resultItem(1, 'unknown', { reason: 'verification-failed' }),
+        resultItem(2, 'pending'),
+      ],
+      ['d2'],
+    ),
+  );
+  const answer = await runnerOf(fixtureValue).run(
+    requestOf({ kind: 'device-status' }),
+    AbortSignal.timeout(5_000),
+  );
+  assert.equal(answer.outcome, 'settled');
+  assert.deepEqual(fixtureValue.state.readBacks, [['d2']]);
+  const final = stagedVersions(fixtureValue.store).at(-1);
+  assert.deepEqual(
+    final.items.map((item) => [item.outcome, item.reason, item.verifiedBy]),
+    [
+      ['unknown', 'verification-failed', null],
+      ['succeeded', null, 'read-back'],
+    ],
+  );
+});
+
+test('a shutdown publication that reads a stop skips the unsent items', async () => {
+  const harness = timerHarness();
+  const fixtureValue = fixture({
+    publishedIds: ['d1'],
+    onPublish: (version) => {
+      if (version === 1) fixtureValue.state.stopReason = 'permission-changed';
+    },
+  });
+  fixtureValue.state.settings = { ...settings, googleBatchLimit: 1 };
+  seedInput(
+    fixtureValue.store,
+    inputFile([updateItem(1, 'd1'), updateItem(2, 'd2')]),
+  );
+  fixtureValue.reader.patchDevices = async () => {
+    harness.fireTimeout(55 * 60_000);
+  };
+  const answer = await runnerOf(fixtureValue, {
+    timers: harness.timers,
+  }).run(requestOf(), AbortSignal.timeout(5_000));
+  assert.equal(answer.outcome, 'settled');
+  assert.equal(answer.failure, 'permission-changed');
+  const final = stagedVersions(fixtureValue.store).at(-1);
+  assert.deepEqual(
+    final.items.map((item) => [item.outcome, item.reason]),
+    [
+      ['skipped', 'permission-changed'],
+      ['skipped', 'permission-changed'],
+    ],
+  );
+});
+
+test('a competing failure uses the accepted first failure and keeps resolved items', async () => {
+  const fixtureValue = fixture({
+    failure: { outcome: 'recorded', failure: 'permission-changed' },
+  });
+  fixtureValue.state.settings = { ...settings, googleBatchLimit: 1 };
+  seedInput(
+    fixtureValue.store,
+    inputFile([updateItem(1, 'd1'), updateItem(2, 'd2')]),
+  );
+  fixtureValue.reader.patchDevices = async (
+    _credential,
+    _customer,
+    writes,
+    signal,
+    options,
+  ) => {
+    const id = writes[0].deviceId;
+    await options.onSend([id]);
+    await options.onResponse({
+      id,
+      request: { id },
+      attempts: { quota: 0, transient: 0 },
+      status: 200,
+      outcome: {
+        kind: 'success',
+        page: {
+          deviceId: id,
+          serialNumber: `S-${id}`,
+          orgUnitPath: '/School A',
+          annotatedLocation: '/School B',
+          status: 'ACTIVE',
+        },
+        pageIndex: 0,
+        hasNextPage: false,
+      },
+    });
+    await options.onBatch({ round: 1, sentCount: 1 });
+    throw new GoogleConnectionError('network-failure');
+  };
+  const answer = await runnerOf(fixtureValue).run(
+    requestOf(),
+    AbortSignal.timeout(5_000),
+  );
+  assert.equal(answer.outcome, 'settled');
+  assert.equal(answer.failure, 'permission-changed');
+  const final = stagedVersions(fixtureValue.store).at(-1);
+  assert.deepEqual(
+    final.items.map((item) => [item.outcome, item.reason]),
+    [
+      ['succeeded', null],
+      ['skipped', 'permission-changed'],
+    ],
   );
 });
