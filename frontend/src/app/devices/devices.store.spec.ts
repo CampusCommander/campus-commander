@@ -2874,3 +2874,27 @@ it('clears a pending failure at the view boundary', async () => {
   expect(store.pendingFailure()).toBe(false);
   expect(store.pendingMatching()).toBeNull();
 });
+
+it('answers false when the OU read fails so a caller keeps its state', async () => {
+  const request = routes({
+    '/api/devices/org-units': () => new Response('{}', { status: 503 }),
+  });
+  const store = setup(request);
+  expect(await store.loadOrgUnits()).toBe(false);
+  expect(store.orgUnits()).toEqual([]);
+});
+
+it('answers true and stores the OU list after a successful read', async () => {
+  const request = routes({
+    '/api/devices/org-units': () =>
+      Response.json({
+        orgUnits: [
+          { path: '/', devices: 0 },
+          { path: '/Students', devices: 3415 },
+        ],
+      }),
+  });
+  const store = setup(request);
+  expect(await store.loadOrgUnits()).toBe(true);
+  expect(store.orgUnits().map((unit) => unit.path)).toEqual(['/', '/Students']);
+});

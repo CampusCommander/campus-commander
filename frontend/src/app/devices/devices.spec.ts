@@ -158,7 +158,7 @@ function setup(options: {
     resumeRevision: signal(0),
     setView: vi.fn(),
     page: signal(options.page ?? null),
-    orgUnits: signal([]),
+    orgUnits: signal<{ path: string }[]>([]),
     offline: signal(options.offline ?? false),
     error: signal(''),
     revision: signal(0),
@@ -187,11 +187,11 @@ function setup(options: {
     pendingMatching: signal<number | null>(null),
     pendingFailure: signal(false),
     clearPending: vi.fn(),
-    loadOrgUnits: vi.fn().mockResolvedValue(undefined),
+    loadOrgUnits: vi.fn<() => Promise<boolean>>().mockResolvedValue(true),
   };
   TestBed.configureTestingModule({
     providers: [
-      provideRouter([]),
+      provideRouter([{ path: 'devices', children: [] }]),
       { provide: DevicesStore, useValue: store },
       {
         provide: AuthStore,
@@ -218,6 +218,7 @@ function setup(options: {
   const fixture = TestBed.createComponent(DevicesPage);
   fixture.detectChanges();
   const element: HTMLElement = fixture.nativeElement;
+  const router = TestBed.inject(Router);
   /** The expand icon is part of the button text, so the label excludes it. */
   const buttonLabel = (candidate: Element) =>
     candidate.textContent
@@ -262,6 +263,7 @@ function setup(options: {
   return {
     store,
     element,
+    router,
     button,
     dropdownIcon,
     menuItem,
@@ -1387,4 +1389,128 @@ describe('pending view', () => {
     expect(button('Show pending changes')).toBeDefined();
     expect(element.querySelector('.grid-message')).toBeNull();
   });
+});
+
+const INVALID_LINK_TEXT =
+  'This Fleet Status link is not valid. The filters did not change.';
+
+const filtersUrl = (entries: unknown[]) =>
+  '/devices?filters=' + encodeURIComponent(JSON.stringify(entries));
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((accept) => {
+    resolve = accept;
+  });
+  return { promise, resolve };
+}
+
+const subtreeLink = [
+  { field: 'orgUnitPath', operator: 'within', path: '/Students' },
+];
+const batteryLink = [
+  { field: 'battery', operator: 'is', values: ['replace-now'] },
+];
+const contactLink = [{ field: 'lastContact', operator: 'isEmpty' }];
+
+it('keeps the newest landing when an older OU read answers last', async () => {
+  const { store, router, fixture } = setup({ sync: ready() });
+  store.orgUnits.set([{ path: '/Students' }]);
+  const gate = deferred<boolean>();
+  const loads = vi.fn(() => gate.promise);
+  store.loadOrgUnits = loads;
+  await router.navigateByUrl(filtersUrl(subtreeLink));
+  expect(loads).toHaveBeenCalledTimes(1);
+  const navigate = vi.spyOn(router, 'navigate');
+  await router.navigateByUrl(filtersUrl(batteryLink));
+  expect(store.setPredicates).toHaveBeenCalledTimes(1);
+  gate.resolve(true);
+  await Promise.resolve();
+  await Promise.resolve();
+  fixture.detectChanges();
+  expect(store.setPredicates).toHaveBeenCalledTimes(1);
+  expect(store.setPredicates).toHaveBeenCalledWith(
+    expect.arrayContaining([
+      expect.objectContaining({ field: 'battery', operator: 'is' }),
+    ]),
+  );
+  expect(navigate).toHaveBeenCalledTimes(1);
+});
+
+it('keeps the newest invalid landing when the older read answers last', async () => {
+  const { store, router, element, fixture } = setup({ sync: ready() });
+  store.orgUnits.set([{ path: '/Students' }]);
+  const gate = deferred<boolean>();
+  store.loadOrgUnits = vi.fn(() => gate.promise);
+  await router.navigateByUrl(filtersUrl(subtreeLink));
+  const navigate = vi.spyOn(router, 'navigate');
+  await router.navigateByUrl('/devices?filters=not-json');
+  fixture.detectChanges();
+  expect(element.textContent).toContain(INVALID_LINK_TEXT);
+  gate.resolve(true);
+  await Promise.resolve();
+  await Promise.resolve();
+  fixture.detectChanges();
+  expect(store.setPredicates).not.toHaveBeenCalled();
+  expect(navigate).not.toHaveBeenCalled();
+});
+
+it('treats an empty filters value as invalid and keeps the parameter', async () => {
+  const { store, router, element, fixture } = setup({ sync: ready() });
+  const navigate = vi.spyOn(router, 'navigate');
+  await router.navigateByUrl('/devices?filters=');
+  fixture.detectChanges();
+  expect(router.url).toContain('filters=');
+  expect(element.textContent).toContain(INVALID_LINK_TEXT);
+  expect(store.setPredicates).not.toHaveBeenCalled();
+  expect(navigate).not.toHaveBeenCalled();
+});
+
+it('drops a landing answer after the page is destroyed', async () => {
+  const { store, router, fixture } = setup({ sync: ready() });
+  const gate = deferred<boolean>();
+  store.loadOrgUnits = vi.fn(() => gate.promise);
+  await router.navigateByUrl(filtersUrl(subtreeLink));
+  const navigate = vi.spyOn(router, 'navigate');
+  fixture.destroy();
+  gate.resolve(true);
+  await Promise.resolve();
+  await Promise.resolve();
+  expect(store.setPredicates).not.toHaveBeenCalled();
+  expect(navigate).not.toHaveBeenCalled();
+});
+
+it('keeps the chips and parameter when the OU read fails', async () => {
+  const { store, router, element, fixture } = setup({ sync: ready() });
+  store.loadOrgUnits = vi.fn().mockResolvedValue(false);
+  const navigate = vi.spyOn(router, 'navigate');
+  await router.navigateByUrl(filtersUrl(subtreeLink));
+  fixture.detectChanges();
+  expect(router.url).toContain('filters=');
+  expect(element.textContent).toContain(INVALID_LINK_TEXT);
+  expect(store.setPredicates).not.toHaveBeenCalled();
+  expect(navigate).not.toHaveBeenCalled();
+});
+
+it('lands a link without a subtree without reading the OU list', async () => {
+  const { store, router } = setup({ sync: ready() });
+  store.loadOrgUnits = vi.fn().mockResolvedValue(false);
+  await router.navigateByUrl(filtersUrl(batteryLink));
+  expect(store.loadOrgUnits).not.toHaveBeenCalled();
+  expect(store.setPredicates).toHaveBeenCalledTimes(1);
+});
+
+it('lands a second link after the first and drops each parameter', async () => {
+  const { store, router, fixture } = setup({ sync: ready() });
+  await router.navigateByUrl(filtersUrl(batteryLink));
+  await vi.waitFor(() => expect(router.url).not.toContain('filters='));
+  await router.navigateByUrl(filtersUrl(contactLink));
+  fixture.detectChanges();
+  expect(store.setPredicates).toHaveBeenCalledTimes(2);
+  expect(store.setPredicates).toHaveBeenLastCalledWith(
+    expect.arrayContaining([
+      expect.objectContaining({ field: 'lastContact', operator: 'isEmpty' }),
+    ]),
+  );
+  await vi.waitFor(() => expect(router.url).not.toContain('filters='));
 });

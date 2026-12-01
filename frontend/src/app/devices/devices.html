@@ -38,6 +38,8 @@
   </section>
   } @if (store.error()) {
   <p class="error" role="alert">{{ store.error() }}</p>
+  } @if (landingError()) {
+  <p class="error" role="alert">{{ invalidLinkText }}</p>
   } @if (!store.syncLoaded()) { @if (!store.offline()) {
   <p role="status">Loading device inventory…</p>
   } } @else if (!sync()) {
