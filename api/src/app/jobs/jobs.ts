@@ -116,7 +116,7 @@ const cancelRefusalStatuses: Readonly<Record<JobCancelRefusal, number>> = {
  * The cancel call raises one reason per refusal as DETAIL, as `cc.request_device_sync` raises its
  * conflicts (016). The route maps that reason to its status of design section 1.
  */
-function translateCancel(error: unknown): never {
+export function translateCancel(error: unknown): never {
   if (error instanceof HttpException) throw error;
   const parsed = z
     .object({ code: z.string(), detail: z.string().optional() })
@@ -976,7 +976,7 @@ export class Jobs {
   }
 
   /** The header of one visible job, with the write rows and the confirmer of a write job. */
-  private async header(
+  async header(
     session: SessionResponse,
     customerId: string,
     displayId: string,
