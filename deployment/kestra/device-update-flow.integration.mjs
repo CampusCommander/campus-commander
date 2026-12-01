@@ -579,16 +579,24 @@ test('Kestra runs device_command_poll with the four inputs and a null batch', as
   assert.equal(dispatch.body.jobId, jobId);
   assert.equal(dispatch.body.leaseId, leaseId);
   assert.equal(dispatch.body.correlationId, correlationId);
-  // The optional INT input is absent, so the body carries a null batch and the old route shape.
-  assert.equal(dispatch.body.batch, null);
-  assert.deepEqual(Object.keys(dispatch.body).sort(), [
-    'batch',
-    'correlationId',
-    'customerId',
-    'executionId',
-    'jobId',
-    'leaseId',
-  ]);
+  // The optional INT input is absent or null, so the route keeps the old poll shape. Kestra omits
+  // an absent optional input from the rendered body, and a null value is accepted the same way.
+  assert.ok(
+    dispatch.body.batch == null,
+    'the four-input body carries no numeric batch',
+  );
+  assert.deepEqual(
+    Object.keys(dispatch.body)
+      .filter((key) => key !== 'batch')
+      .sort(),
+    [
+      'correlationId',
+      'customerId',
+      'executionId',
+      'jobId',
+      'leaseId',
+    ],
+  );
   process.stdout.write(
     `${JSON.stringify({
       scenario: 'device_command_poll_legacy',
