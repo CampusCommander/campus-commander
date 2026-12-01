@@ -108,6 +108,41 @@ describe('orgUnitRows', () => {
     expect(rows.map((row) => row.key)).not.toContain('/Carts/Library');
   });
 
+  it('closes the root and hides the first level', () => {
+    const rows = orgUnitRows(answer(), new Set());
+    expect(rows.map((row) => row.key)).toEqual(['/', 'deprovisioned']);
+    expect(rows[0]).toMatchObject({ open: false, toggle: true, depth: 0 });
+  });
+
+  it('hides a deep unit when an ancestor between it and the root closes', () => {
+    const deep = answer({
+      orgUnits: {
+        rows: [
+          { path: '/', own: 0, total: 4812 },
+          { path: '/Students', own: 0, total: 3415 },
+          { path: '/Students/High School', own: 1904, total: 1904 },
+          {
+            path: '/Students/High School/Grade 9',
+            own: 640,
+            total: 640,
+          },
+        ],
+        truncated: false,
+      },
+    });
+    const closed = orgUnitRows(deep, new Set(['/', '/Students/High School']));
+    expect(closed.map((row) => row.key)).not.toContain(
+      '/Students/High School/Grade 9',
+    );
+    const open = orgUnitRows(
+      deep,
+      new Set(['/', '/Students', '/Students/High School']),
+    );
+    expect(open.map((row) => row.key)).toContain(
+      '/Students/High School/Grade 9',
+    );
+  });
+
   it('names a unit by the last part of its path', () => {
     expect(orgUnitLabel('/Students/High School')).toBe('High School');
     expect(orgUnitLabel('/')).toBe('All organization units');

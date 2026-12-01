@@ -49,6 +49,34 @@ function parentOf(path: string): string | null {
   return cut <= 0 ? '/' : path.slice(0, cut);
 }
 
+/** The nearest ancestor that has its own row, or null when the root is reached. */
+function rowParentOf(
+  path: string,
+  nodes: Map<string, OrgUnitNode>,
+): string | null {
+  let parent = parentOf(path);
+  while (parent !== null && !nodes.has(parent)) parent = parentOf(parent);
+  return parent;
+}
+
+/**
+ * A unit shows when its root and every ancestor row is open. An ancestor without a counted row
+ * is skipped, because the child attaches to the nearest counted row.
+ */
+function isRowVisible(
+  path: string,
+  nodes: Map<string, OrgUnitNode>,
+  open: ReadonlySet<string>,
+): boolean {
+  if (path === '/') return true;
+  let parent = rowParentOf(path, nodes);
+  while (parent !== null) {
+    if (!open.has(parent)) return false;
+    parent = rowParentOf(parent, nodes);
+  }
+  return true;
+}
+
 /** The number of path segments, so the root is 0 and a top-level unit is 1. */
 function depthOf(path: string): number {
   return path === '/' ? 0 : path.split('/').length - 1;
@@ -99,18 +127,14 @@ export function orgUnitRows(
   const rows: FleetCountRow[] = [];
   for (const node of nodes.values()) {
     const depth = depthOf(node.path);
-    const parent = parentOf(node.path);
-    const visible =
-      node.path === '/' ||
-      depth === 1 ||
-      (parent !== null && (parent === '/' || open.has(parent)));
+    const visible = isRowVisible(node.path, nodes, open);
     if (!visible) continue;
     rows.push({
       key: node.path,
       label: orgUnitLabel(node.path),
       depth,
       toggle: node.children.length > 0,
-      open: node.path === '/' || open.has(node.path),
+      open: open.has(node.path),
       count: node.total,
       link: deviceFleetStatusLink(answer, {
         section: 'orgUnits',
