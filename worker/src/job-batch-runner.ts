@@ -468,6 +468,13 @@ function closeResult(
 
 /** The seven counters of one version (addendum section 2.2). */
 function countsOf(items: readonly RunItem[]): JobBatchCounts {
+  return countsOfResults(items.map((item) => item.result));
+}
+
+/** The seven counters of one result list. */
+function countsOfResults(
+  results: readonly JobBatchResultItem[],
+): JobBatchCounts {
   const counts: JobBatchCounts = {
     succeeded: 0,
     failed: 0,
@@ -477,10 +484,9 @@ function countsOf(items: readonly RunItem[]): JobBatchCounts {
     expired: 0,
     issued: 0,
   };
-  for (const item of items) {
-    const outcome = item.result.outcome;
-    if (outcome === 'pending') continue;
-    counts[outcome] += 1;
+  for (const item of results) {
+    if (item.outcome === 'pending') continue;
+    counts[item.outcome] += 1;
   }
   return counts;
 }
@@ -1318,32 +1324,37 @@ export class JobBatchRunner {
   }
 
   /**
-   * Section 6.3: every final version closes the remaining pending items by the close disposition
-   * the attempt observed. A cancel request gives `cancelled`; a stop or a job failure gives
-   * `skipped` with the accepted failure (R5, R9). An abort without a disposition leaves
-   * `unknown/interrupted`, because a final version holds no pending item.
+   * Section 6.3: the close of the items that were still pending when the final version began. A
+   * cancel request gives `cancelled`; a stop or a job failure gives `skipped` with the accepted
+   * failure (R5, R9). An abort without a disposition leaves `unknown/interrupted`, because a
+   * final version holds no pending item. Every other result stays as it is.
    */
-  private closePending(ctx: RunContext): void {
-    for (const item of ctx.items) {
-      if (item.result.outcome !== 'pending') continue;
-      if (ctx.cancelRequested)
-        item.result = closeResult(
-          item.operation.operationNumber,
-          'cancelled',
-          'cancelled',
-        );
-      else if (ctx.stopReason !== null || ctx.failureCode !== null)
-        item.result = closeResult(
-          item.operation.operationNumber,
-          'skipped',
-          ctx.stopReason ?? (ctx.failureCode as string),
-        );
-      else
-        item.result = unknownResult(
-          item.operation.operationNumber,
-          'interrupted',
-        );
-    }
+  private finalResults(
+    base: readonly JobBatchResultItem[],
+    pending: ReadonlySet<number>,
+    cancelRequested: boolean,
+    stopReason: string | null,
+    previousReason: string | null,
+  ): JobBatchResultItem[] {
+    return base.map((result) => {
+      const close = pending.has(result.operationNumber);
+      if (cancelRequested) {
+        // R5: a cancel observed at the final publication closes the pending items and the
+        // skipped items that this attempt closed for the stop it had observed.
+        if (
+          close ||
+          (previousReason !== null &&
+            result.outcome === 'skipped' &&
+            result.reason === previousReason)
+        )
+          return closeResult(result.operationNumber, 'cancelled', 'cancelled');
+        return result;
+      }
+      if (!close) return result;
+      if (stopReason !== null)
+        return closeResult(result.operationNumber, 'skipped', stopReason);
+      return unknownResult(result.operationNumber, 'interrupted');
+    });
   }
 
   /** A stop that became a cancel request turns the skipped close outcomes into cancelled ones. */
@@ -1542,8 +1553,7 @@ export class JobBatchRunner {
     final: boolean,
     nextPollAt: string | null,
   ): Promise<PublishOutcome> {
-    if (final && ctx.items.some((item) => item.result.outcome === 'pending'))
-      throw new DeviceSyncError('store-unavailable');
+    if (final) return this.publishFinal(ctx, version, nextPollAt);
     const file: JobBatchResultFile = {
       schemaVersion: 1,
       jobId: ctx.jobId,
@@ -1629,6 +1639,157 @@ export class JobBatchRunner {
           : new DeviceSyncError('store-unavailable');
       }
     }
+  }
+
+  /**
+   * Section 6.3: the final version. R5: the publication transaction takes the job and batch locks
+   * and reads the cancel request and the stop before it stages the file or writes the counters. A
+   * cancellation that commits before that read closes the unsent items as cancelled. A
+   * cancellation that commits after it waits for this transaction, so the file, the counters, and
+   * the publication answer always report one disposition.
+   */
+  private async publishFinal(
+    ctx: RunContext,
+    version: number,
+    nextPollAt: string | null,
+  ): Promise<PublishOutcome> {
+    const base = ctx.items.map((item) => item.result);
+    const previousReason = ctx.stopReason ?? ctx.failureCode;
+    const pending = new Set(
+      base
+        .filter((result) => result.outcome === 'pending')
+        .map((result) => result.operationNumber),
+    );
+    for (let attemptNumber = 1; ; attemptNumber += 1) {
+      let staged: DeviceArtifactDescriptor | null = null;
+      try {
+        const answer = await this.database.transaction(async (client) => {
+          const disposition = await this.closeDisposition(client, ctx);
+          if (disposition === null) throw new PublishRejected('superseded');
+          const cancelRequested =
+            ctx.cancelRequested || disposition.cancelRequested;
+          const stopReason = disposition.stopReason ?? ctx.stopReason;
+          const results = this.finalResults(
+            base,
+            pending,
+            cancelRequested,
+            stopReason,
+            previousReason,
+          );
+          const file: JobBatchResultFile = {
+            schemaVersion: 1,
+            jobId: ctx.jobId,
+            batch: ctx.batch,
+            attemptId: ctx.attempt,
+            version,
+            sending: [],
+            items: results,
+          };
+          const text = `${JSON.stringify(jobBatchResultFileSchema.parse(file))}\n`;
+          if (Buffer.byteLength(text, 'utf8') > JOB_BATCH_RESULT_MAX_BYTES) {
+            ctx.publishFailure = true;
+            throw new DeviceSyncError('store-unavailable');
+          }
+          staged = await this.store.stageStreamWithin(
+            client,
+            { schemaVersion: 1, maxBytes: JOB_BATCH_RESULT_MAX_BYTES },
+            streamOf(text),
+          );
+          const rows = (
+            await client.query(
+              'SELECT cc.publish_job_batch_result($1,$2,$3,$4,$5,$6,$7,$8,$9::timestamptz,$10) AS result',
+              [
+                ctx.customer,
+                ctx.jobId,
+                ctx.batch,
+                ctx.attempt,
+                version,
+                (staged as DeviceArtifactDescriptor).artifactId,
+                JSON.stringify(countsOfResults(results)),
+                true,
+                nextPollAt,
+                JSON.stringify(ctx.entities),
+              ],
+            )
+          ).rows;
+          const parsed = publishAnswerSchema.parse(rows[0]?.['result']);
+          if (parsed.outcome === 'rejected')
+            throw new PublishRejected(parsed.reason ?? 'superseded');
+          return { parsed, results, cancelRequested, stopReason };
+        });
+        ctx.items.forEach((item, index) => {
+          item.result = answer.results[index];
+        });
+        ctx.cancelRequested = answer.cancelRequested;
+        if (answer.cancelRequested) ctx.failureCode = null;
+        ctx.stopReason = answer.stopReason;
+        const publication = publicationOf(answer.parsed.publication);
+        // Section 3.6: the element of a committed publication is applied after the commit.
+        await this.publishChange(ctx.customer, publication);
+        return {
+          outcome: 'published',
+          version: answer.parsed.version ?? version,
+          published: answer.parsed.published ?? [],
+          removed: answer.parsed.removed ?? [],
+          publication,
+          batchStatus: answer.parsed.batchStatus ?? null,
+          cancelRequested: answer.parsed.cancelRequested === true,
+          stopReason:
+            typeof answer.parsed.stopReason === 'string'
+              ? answer.parsed.stopReason
+              : null,
+        };
+      } catch (error) {
+        const discarded = staged as unknown as DeviceArtifactDescriptor | null;
+        if (discarded !== null) {
+          try {
+            await this.store.discardStaged({
+              artifactId: discarded.artifactId,
+              attemptId: discarded.attemptId,
+            });
+          } catch {
+            /* The purge removes an orphaned stage. */
+          }
+        }
+        if (error instanceof PublishRejected)
+          return { outcome: 'rejected', reason: error.reason };
+        const code =
+          error !== null && typeof error === 'object'
+            ? (error as { code?: unknown }).code
+            : undefined;
+        if (code === '40P01' && attemptNumber < 3) continue;
+        ctx.publishFailure = true;
+        throw error instanceof DeviceSyncError
+          ? error
+          : new DeviceSyncError('store-unavailable');
+      }
+    }
+  }
+
+  /**
+   * R5: read the live disposition of the final version under the job and batch row locks. The
+   * renewal takes both rows in the publish lock order, so a cancellation that commits while this
+   * waits is the one read. A fenced attempt answers null, and the publication rejects.
+   */
+  private async closeDisposition(
+    client: JobBatchQueryClient,
+    ctx: RunContext,
+  ): Promise<{ cancelRequested: boolean; stopReason: string | null } | null> {
+    const rows = (
+      await client.query(
+        'SELECT cc.renew_job_batch_lease($1,$2,$3,$4) AS result',
+        [ctx.customer, ctx.jobId, ctx.batch, ctx.attempt],
+      )
+    ).rows;
+    const answer = renewAnswerSchema.parse(rows[0]?.['result']);
+    if (answer.outcome !== 'renewed') return null;
+    return {
+      cancelRequested: answer.cancelRequested === true,
+      stopReason:
+        typeof answer.stopReason === 'string' && answer.stopReason !== ''
+          ? answer.stopReason
+          : null,
+    };
   }
 
   /**
@@ -1859,8 +2020,6 @@ export class JobBatchRunner {
 
   /** Section 6.3: the final version, with an empty `sending` list and the poll schedule. */
   private async finalPublish(ctx: RunContext): Promise<JobBatchAnswer> {
-    // R5: every final version applies the close disposition the attempt observed.
-    this.closePending(ctx);
     // R10: the poll schedule of a command that this attempt issued starts at the final
     // settlement. An item that an earlier version issued keeps its schedule.
     if (ctx.items.some((item) => item.result.outcome === 'issued')) {
