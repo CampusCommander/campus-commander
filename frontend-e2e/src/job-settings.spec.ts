@@ -761,3 +761,27 @@ test('keeps focus on Refresh and completes a keyboard-only save', async ({
   await page.keyboard.press('Enter');
   await expect(page.getByRole('heading', { name: 'Save confirmed' })).toBeFocused();
 });
+
+test('reflows at 320 pixels and at 200 percent zoom without a horizontal scroll', async ({
+  page,
+}) => {
+  await signIn(page);
+  await open(page);
+  for (const [width, zoom] of [
+    [1280, '2'],
+    [320, '1'],
+  ] as const) {
+    await page.setViewportSize({ width, height: 900 });
+    await page.evaluate((level) => {
+      document.body.style.zoom = level;
+    }, zoom);
+    await expect
+      .poll(() =>
+        page.evaluate(() => document.documentElement.scrollWidth <= innerWidth),
+      )
+      .toBe(true);
+  }
+  // The hint and the unit stay with their field at the narrow width.
+  await expect(field(page, 'jobBatchSize')).toBeVisible();
+  await expect(page.getByText('1 to 1,000 · Default 500')).toBeVisible();
+});
