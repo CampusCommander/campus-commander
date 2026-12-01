@@ -197,10 +197,100 @@ export class CancelWatch {
   }
 }
 
+/** The lease tick of a full sync. The claim sets a lease of 10 minutes. */
+export const LEASE_RENEWAL_MILLISECONDS = 60_000;
+
+/**
+ * The lease tick of a full sync. Each tick calls the lease function of the entity with the lease
+ * of the run: customer, sync ID, and attempt. The claim sets 10 minutes, so a run that waits on a
+ * quota answer keeps its lease. A refused renewal aborts the signal of the run, so the quota wait
+ * of the reader ends, and the run raises the code of the renewal. The timer stops before the
+ * finish call. An answer that arrives after the stop changes nothing.
+ */
+export class LeaseWatch {
+  /** The signal of the run. The provider calls take this signal. */
+  readonly signal: AbortSignal;
+  private readonly stop = new AbortController();
+  private readonly database: DeviceSyncDatabase;
+  private readonly sql: string;
+  private readonly lease: readonly unknown[];
+  private readonly outer: AbortSignal;
+  private readonly timers: SyncTimers;
+  private readonly handle: unknown;
+  private readonly forward: () => void;
+  private renewal: string | null = null;
+  private polling = false;
+  private closed = false;
+
+  constructor(
+    database: DeviceSyncDatabase,
+    sql: string,
+    lease: readonly unknown[],
+    signal: AbortSignal,
+    options: { timers?: SyncTimers; milliseconds?: number } = {},
+  ) {
+    this.database = database;
+    this.sql = sql;
+    this.lease = lease;
+    this.outer = signal;
+    this.signal = this.stop.signal;
+    this.timers = options.timers ?? realTimers;
+    this.forward = () => this.stop.abort();
+    if (signal.aborted) this.stop.abort();
+    else signal.addEventListener('abort', this.forward, { once: true });
+    this.handle = this.timers.setInterval(
+      () => this.tick(),
+      options.milliseconds ?? LEASE_RENEWAL_MILLISECONDS,
+    );
+  }
+
+  /** The code of a refused or failed renewal. Null while the lease holds. */
+  get failure(): string | null {
+    return this.renewal;
+  }
+
+  /** Raise the code of a refused or failed renewal. A held lease returns at once. */
+  throwIfRefused(): void {
+    if (this.renewal !== null) throw new DeviceSyncError(this.renewal);
+  }
+
+  private async tick(): Promise<void> {
+    if (
+      this.closed ||
+      this.renewal !== null ||
+      this.signal.aborted ||
+      this.polling
+    )
+      return;
+    this.polling = true;
+    try {
+      await callStore(this.database, this.sql, [...this.lease]);
+    } catch (error) {
+      // A renewal answer that arrives after the stop changes nothing.
+      if (this.closed) return;
+      this.renewal =
+        error instanceof DeviceSyncError ? error.code : 'store-unavailable';
+      this.stop.abort();
+    } finally {
+      this.polling = false;
+    }
+  }
+
+  /** Stop the tick and stop forwarding the outer signal. */
+  close(): void {
+    if (this.closed) return;
+    this.closed = true;
+    this.timers.clearInterval(this.handle);
+    this.outer.removeEventListener('abort', this.forward);
+  }
+}
+
 export interface DeviceSyncOptions {
   timers?: SyncTimers;
   /** The cancel tick of section 3. Defaults to 30 seconds. */
   cancelPollMilliseconds?: number;
+  /** The lease tick of a full sync. Defaults to 60 seconds. */
+  leaseRenewalMilliseconds?: number;
 }
 
 /** Run one claimed full sync. Publication soft-deletes untouched devices, fills Redis, and signals. */
@@ -248,6 +338,17 @@ export class DeviceSync {
         milliseconds: this.options.cancelPollMilliseconds,
       },
     );
+    // A quota wait stages no page, so the lease renews on its own tick.
+    const renewal = new LeaseWatch(
+      this.database,
+      'SELECT cc.device_sync_lease($1,$2,$3) AS result',
+      lease,
+      watch.signal,
+      {
+        timers: this.options.timers,
+        milliseconds: this.options.leaseRenewalMilliseconds,
+      },
+    );
     let failure: string | null = null;
     let telemetryFailure: string | null = null;
     try {
@@ -260,28 +361,33 @@ export class DeviceSync {
         for await (const page of this.reader.devicePages(
           credential,
           input.customerId,
-          watch.signal,
-        ))
+          renewal.signal,
+        )) {
+          renewal.throwIfRefused();
           await this.call('SELECT cc.stage_devices($1,$2,$3,$4) AS result', [
             ...lease,
             JSON.stringify(page),
           ]);
+        }
         try {
           for await (const page of this.reader.batteryPages(
             credential,
             input.customerId,
-            watch.signal,
-          ))
+            renewal.signal,
+          )) {
+            renewal.throwIfRefused();
             await this.call(
               'SELECT cc.stage_device_batteries($1,$2,$3,$4) AS result',
               [...lease, JSON.stringify(page)],
             );
+          }
         } catch (error) {
           if (!(error instanceof GoogleConnectionError)) throw error;
           telemetryFailure = error.code;
         }
       } catch (error) {
         if (error instanceof DeviceSyncError) throw error;
+        renewal.throwIfRefused();
         failure =
           error instanceof GoogleConnectionError
             ? error.code
@@ -289,6 +395,9 @@ export class DeviceSync {
               ? 'key-unavailable'
               : 'request-failed';
       }
+      // The tick stops before the finish. A refused renewal stages nothing and finishes nothing.
+      renewal.close();
+      renewal.throwIfRefused();
       // A cancelled job closes its header, so the finish raises device-sync-changed.
       const state = deviceSyncStateSchema.parse(
         await this.call(
@@ -355,6 +464,7 @@ export class DeviceSync {
       }
       return state;
     } finally {
+      renewal.close();
       watch.close();
     }
   }

@@ -29,6 +29,8 @@ export async function qualifyDeviceInventory({ runtime, migrator, issuer }) {
       );
     const result = (sql, values) =>
       runtime.query(sql, values).then((r) => r.rows[0].result);
+    const role = (await runtime.query('SELECT current_user AS name')).rows[0]
+      .name;
     const results = [];
     const failures = [];
     // Every rewritten check reports its own name, so a failing-first run names each one.
@@ -88,6 +90,12 @@ export async function qualifyDeviceInventory({ runtime, migrator, issuer }) {
     };
     const claim = (id, attempt) =>
       result('SELECT cc.claim_device_sync($1,$2,$3) AS result', [
+        customer,
+        id,
+        attempt,
+      ]);
+    const renew = (id, attempt) =>
+      result('SELECT cc.device_sync_lease($1,$2,$3) AS result', [
         customer,
         id,
         attempt,
@@ -578,6 +586,179 @@ export async function qualifyDeviceInventory({ runtime, migrator, issuer }) {
       [reader, customer, next.id, 'orchestration-unavailable'],
     );
     assert.equal(abandonedSync.failure, 'orchestration-unavailable');
+
+    // FS1 fix SYNCL: a renewal keeps the lease of a running full sync through a quota wait.
+    await check('the runtime executes the device lease function', async () => {
+      const granted = await migrator.query(
+        'SELECT has_function_privilege($1,$2,$3) AS allowed',
+        [role, 'cc.device_sync_lease(text,uuid,uuid)', 'EXECUTE'],
+      );
+      assert.equal(
+        granted.rows[0].allowed,
+        true,
+        'The runtime calls the device lease.',
+      );
+    });
+
+    await check(
+      'a device renewal extends the lease past one claim three times and keeps the sync running',
+      async () => {
+        const live = await request();
+        const liveAttempt = randomUUID();
+        await claim(live.id, liveAttempt);
+        for (let round = 0; round < 3; round++) {
+          await migrator.query(
+            "UPDATE cc.device_sync_state SET sync_expires_at=clock_timestamp()+interval '2 seconds' WHERE customer_id=$1",
+            [customer],
+          );
+          await renew(live.id, liveAttempt);
+          const lease = (
+            await migrator.query(
+              "SELECT sync_expires_at>clock_timestamp()+interval '9 minutes' AS renewed FROM cc.device_sync_state WHERE customer_id=$1",
+              [customer],
+            )
+          ).rows[0];
+          assert.equal(
+            lease.renewed,
+            true,
+            `Round ${round} renews to more than nine minutes.`,
+          );
+          assert.equal(
+            (await read()).status,
+            'running',
+            `Round ${round} keeps the state running.`,
+          );
+          await assert.rejects(request(), detail('device-sync-running'));
+          await result('SELECT cc.purge_jobs($1,$2) AS result', [
+            customer,
+            1000,
+          ]);
+          const header = (
+            await migrator.query(
+              'SELECT status,failure,finished_at FROM cc.jobs WHERE job_id=$1',
+              [live.id],
+            )
+          ).rows[0];
+          assert.equal(
+            header.status,
+            'running',
+            `Round ${round} keeps the job running.`,
+          );
+          assert.equal(header.failure, null);
+          assert.equal(header.finished_at, null);
+        }
+        await finish(live.id, liveAttempt, 'provider-unavailable');
+      },
+    );
+
+    await check(
+      'a lapsed device lease refuses its renewal and the next request replaces it',
+      async () => {
+        const lapsed = await request();
+        const lapsedAttempt = randomUUID();
+        await claim(lapsed.id, lapsedAttempt);
+        await migrator.query(
+          "UPDATE cc.device_sync_state SET sync_expires_at=clock_timestamp()-interval '1 second' WHERE customer_id=$1",
+          [customer],
+        );
+        const projected = await read();
+        assert.equal(projected.status, 'failed');
+        assert.equal(projected.failure, 'interrupted');
+        await assert.rejects(
+          renew(lapsed.id, lapsedAttempt),
+          detail('device-sync-changed'),
+        );
+        const replacement = await request();
+        const old = (
+          await migrator.query(
+            'SELECT status,failure FROM cc.jobs WHERE job_id=$1',
+            [lapsed.id],
+          )
+        ).rows[0];
+        assert.equal(old.status, 'failed');
+        assert.equal(old.failure, 'interrupted');
+        await result('SELECT cc.abandon_device_sync($1,1,$2,$3,$4) AS result', [
+          reader,
+          customer,
+          replacement.id,
+          'orchestration-unavailable',
+        ]);
+      },
+    );
+
+    await check(
+      'a device renewal is refused for a replaced sync, another attempt, a finished sync, and a closed job',
+      async () => {
+        // A replaced sync: the request that replaces a lapsed sync closes its header.
+        const replaced = await request();
+        const replacedAttempt = randomUUID();
+        await claim(replaced.id, replacedAttempt);
+        await migrator.query(
+          "UPDATE cc.device_sync_state SET sync_expires_at=clock_timestamp()-interval '1 second' WHERE customer_id=$1",
+          [customer],
+        );
+        const successor = await request();
+        await assert.rejects(
+          renew(replaced.id, replacedAttempt),
+          detail('device-sync-changed'),
+        );
+        // Another attempt of the same sync.
+        const attempt = randomUUID();
+        await claim(successor.id, attempt);
+        await assert.rejects(
+          renew(successor.id, randomUUID()),
+          detail('device-sync-changed'),
+        );
+        // A finished sync.
+        await finish(successor.id, attempt);
+        await assert.rejects(
+          renew(successor.id, attempt),
+          detail('device-sync-changed'),
+        );
+        // A closed job that the state still names.
+        const closed = await request();
+        const closedAttempt = randomUUID();
+        await claim(closed.id, closedAttempt);
+        await migrator.query(
+          "UPDATE cc.jobs SET status='failed',failure='interrupted',finished_at=clock_timestamp() WHERE job_id=$1",
+          [closed.id],
+        );
+        await assert.rejects(
+          renew(closed.id, closedAttempt),
+          detail('device-sync-changed'),
+        );
+        await migrator.query(
+          'UPDATE cc.device_sync_state SET sync_id=NULL,sync_actor=NULL,sync_generation=NULL,sync_attempt=NULL,sync_expires_at=NULL WHERE customer_id=$1',
+          [customer],
+        );
+      },
+    );
+
+    await check(
+      'a device finish with quota after a renewal stores quota',
+      async () => {
+        const quota = await request();
+        const quotaAttempt = randomUUID();
+        await claim(quota.id, quotaAttempt);
+        await migrator.query(
+          "UPDATE cc.device_sync_state SET sync_expires_at=clock_timestamp()+interval '2 seconds' WHERE customer_id=$1",
+          [customer],
+        );
+        await renew(quota.id, quotaAttempt);
+        const finished = await finish(quota.id, quotaAttempt, 'quota');
+        assert.equal(finished.status, 'failed');
+        assert.equal(finished.failure, 'quota');
+        const header = (
+          await migrator.query(
+            'SELECT status,failure,finished_at FROM cc.jobs WHERE job_id=$1',
+            [quota.id],
+          )
+        ).rows[0];
+        assert.equal(header.status, 'failed');
+        assert.equal(header.failure, 'quota');
+        assert.ok(header.finished_at instanceof Date);
+      },
+    );
 
     // P3: the entry versions of section 1.8 and the versioned elements of section 5.11.
     await check(

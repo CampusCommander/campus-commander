@@ -274,6 +274,7 @@ export async function migrate(client, { runtimeRole, migrations } = {}) {
         cc.request_device_sync(uuid,integer,text,integer,uuid,uuid),
         cc.abandon_device_sync(uuid,integer,text,uuid,text),
         cc.claim_device_sync(text,uuid,uuid),
+        cc.device_sync_lease(text,uuid,uuid),
         cc.device_record(cc.devices,text),
         cc.upsert_devices(text,jsonb,timestamptz,text),
         cc.upsert_device_batteries(text,jsonb),
