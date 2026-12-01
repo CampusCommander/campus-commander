@@ -231,15 +231,31 @@ export async function qualifyJobSettings({
       [{ actor_id: actor, revision: 1 }],
     );
 
+    // The largest bound of each setting is accepted too.
+    const highest = {
+      batchConcurrency: 64,
+      jobBatchSize: 1000,
+      googleBatchLimit: 250,
+      quotaTimeLimitSeconds: 3600,
+      quotaMaxWaitSeconds: 300,
+    };
+    const highestRequest = randomUUID();
+    const highestSaved = await save(highest, 1, highestRequest);
+    saved.push(highestRequest);
+    assert.equal(highestSaved.revision, 2);
+    assert.deepEqual(highestSaved.settings, highest);
+    assert.deepEqual((await read()).effective, highest);
+    assert.equal(await revisionCount(), 2);
+
     // A null batchConcurrency stores the installer value. A later number replaces it again.
     const installerRequest = randomUUID();
     const installerSaved = await save(
       { ...lowest, batchConcurrency: null },
-      1,
+      2,
       installerRequest,
     );
     saved.push(installerRequest);
-    assert.equal(installerSaved.revision, 2);
+    assert.equal(installerSaved.revision, 3);
     assert.equal(installerSaved.settings.batchConcurrency, null);
     assert.equal((await effective(10)).batchConcurrency, 10);
     assert.equal((await effective()).batchConcurrency, 4);
@@ -250,15 +266,15 @@ export async function qualifyJobSettings({
     const numericRequest = randomUUID();
     const numericSaved = await save(
       { ...lowest, batchConcurrency: 9 },
-      2,
+      3,
       numericRequest,
     );
     saved.push(numericRequest);
-    assert.equal(numericSaved.revision, 3);
+    assert.equal(numericSaved.revision, 4);
     assert.equal((await effective(10)).batchConcurrency, 9);
     assert.equal((await read(actor, 1, 10)).effective.batchConcurrency, 9);
     assert.equal((await read()).effective.batchConcurrency, 9);
-    assert.equal(await revisionCount(), 3);
+    assert.equal(await revisionCount(), 4);
 
     // The save takes the global access lock first. A permission change committed during that wait
     // refuses the save and adds no revision. The control run without the change saves.
@@ -287,7 +303,7 @@ export async function qualifyJobSettings({
       await locker.query('SELECT pg_advisory_xact_lock(7240173008)');
       const refused = save(
         { ...lowest, jobBatchSize: 3 },
-        3,
+        4,
         randomUUID(),
         actor,
         1,
@@ -301,14 +317,14 @@ export async function qualifyJobSettings({
       );
       await locker.query('COMMIT');
       await settled;
-      assert.equal(await revisionCount(), 3);
+      assert.equal(await revisionCount(), 4);
       await assert.rejects(read(actor, 1), denied);
 
       await locker.query('BEGIN');
       await locker.query('SELECT pg_advisory_xact_lock(7240173008)');
       const control = save(
         { ...lowest, jobBatchSize: 4 },
-        3,
+        4,
         randomUUID(),
         actor,
         2,
@@ -318,9 +334,9 @@ export async function qualifyJobSettings({
       await locker.query('COMMIT');
       const controlled = await control;
       saved.push(controlled.requestId);
-      assert.equal(controlled.revision, 4);
-      assert.equal(await revisionCount(), 4);
-      assert.equal((await read(actor, 2)).revision, 4);
+      assert.equal(controlled.revision, 5);
+      assert.equal(await revisionCount(), 5);
+      assert.equal((await read(actor, 2)).revision, 5);
     } finally {
       await locker.query('ROLLBACK').catch(() => undefined);
     }
