@@ -246,3 +246,127 @@ export const jobBatchResultFileSchema = z.strictObject({
     .max(JOB_BATCH_FILE_LIMITS.itemsPerBatch),
 });
 export type JobBatchResultFile = z.infer<typeof jobBatchResultFileSchema>;
+
+/** The largest UTF-8 encoding of one UTF-16 unit in a JSON string, as the planner documents. */
+const JSON_UNIT_MAX_BYTES = 6;
+/** The quotes of one encoded JSON string. */
+const JSON_STRING_QUOTES_BYTES = 2;
+const encodedStringMaxBytes = (units: number): number =>
+  units * JSON_UNIT_MAX_BYTES + JSON_STRING_QUOTES_BYTES;
+/** The largest decimal encoding of one PostgreSQL integer column. */
+const INTEGER_MAX_DIGITS = 10;
+/** A timestamp with an offset holds at most 35 characters; 40 bounds every encoding. */
+const TIMESTAMP_MAX_UNITS = 40;
+const LONGEST_FIELD_UNITS = Math.max(
+  ...DEVICE_UPDATE_FIELD_ORDER.map((field) => field.length),
+);
+const RESULT_FIELD_MAX_BYTES =
+  '{"field":'.length +
+  encodedStringMaxBytes(LONGEST_FIELD_UNITS) +
+  ',"observedValue":'.length +
+  encodedStringMaxBytes(JOB_BATCH_FILE_LIMITS.valueUnits) +
+  '}'.length;
+const RESULT_FIELDS_MAX_BYTES =
+  ',"fields":['.length +
+  DEVICE_UPDATE_FIELD_ORDER.length * RESULT_FIELD_MAX_BYTES +
+  (DEVICE_UPDATE_FIELD_ORDER.length - 1) +
+  ']'.length;
+const RESULT_ITEM_MAX_BYTES =
+  '{"operationNumber":'.length +
+  INTEGER_MAX_DIGITS +
+  ',"outcome":'.length +
+  encodedStringMaxBytes('cancelled'.length) +
+  ',"reason":'.length +
+  encodedStringMaxBytes(1024) +
+  ',"googleStatus":'.length +
+  3 +
+  ',"googleReason":'.length +
+  encodedStringMaxBytes(1024) +
+  ',"quotaRetries":'.length +
+  INTEGER_MAX_DIGITS +
+  ',"transientRetries":'.length +
+  INTEGER_MAX_DIGITS +
+  ',"observedAt":'.length +
+  encodedStringMaxBytes(TIMESTAMP_MAX_UNITS) +
+  ',"verifiedBy":'.length +
+  encodedStringMaxBytes('write-response'.length) +
+  RESULT_FIELDS_MAX_BYTES +
+  ',"commandId":'.length +
+  encodedStringMaxBytes(20) +
+  ',"commandState":'.length +
+  encodedStringMaxBytes('pending-delivery'.length) +
+  ',"commandExpiresAt":'.length +
+  encodedStringMaxBytes(TIMESTAMP_MAX_UNITS) +
+  ',"commandExecutedAt":'.length +
+  encodedStringMaxBytes(TIMESTAMP_MAX_UNITS) +
+  ',"pollAfter":'.length +
+  encodedStringMaxBytes(TIMESTAMP_MAX_UNITS) +
+  ',"pollDeadlineAt":'.length +
+  encodedStringMaxBytes(TIMESTAMP_MAX_UNITS) +
+  '}'.length;
+
+/** One field entry of an input item with both values at their largest (planner derivation). */
+const INPUT_FIELD_MAX_BYTES =
+  '{"field":'.length +
+  encodedStringMaxBytes(LONGEST_FIELD_UNITS) +
+  ',"baselineValue":'.length +
+  encodedStringMaxBytes(JOB_BATCH_FILE_LIMITS.valueUnits) +
+  ',"requestedValue":'.length +
+  encodedStringMaxBytes(JOB_BATCH_FILE_LIMITS.valueUnits) +
+  '}'.length;
+/** The fields array of one input item at its largest. */
+const INPUT_FIELDS_MAX_BYTES =
+  ',"fields":['.length +
+  DEVICE_UPDATE_FIELD_ORDER.length * INPUT_FIELD_MAX_BYTES +
+  (DEVICE_UPDATE_FIELD_ORDER.length - 1) +
+  ']'.length;
+/** One input item at its largest: every field, every value, and the widest identifiers. */
+const INPUT_ITEM_MAX_BYTES =
+  '{"operationNumber":'.length +
+  INTEGER_MAX_DIGITS +
+  ',"entityId":'.length +
+  encodedStringMaxBytes(JOB_BATCH_FILE_LIMITS.entityIdUnits) +
+  ',"serialNumber":'.length +
+  encodedStringMaxBytes(JOB_BATCH_FILE_LIMITS.serialNumberUnits) +
+  ',"orgUnitPath":'.length +
+  encodedStringMaxBytes(JOB_BATCH_FILE_LIMITS.pathUnits) +
+  INPUT_FIELDS_MAX_BYTES +
+  '}'.length;
+
+/**
+ * The largest batch input file that the input schema permits, in UTF-8 after JSON escaping. The
+ * planner stages below this bound and the runner reads below it (addendum section 2.5). Both
+ * derive it from the shared file limits, so a raised bound moves the writer and the reader
+ * together.
+ */
+export const JOB_BATCH_INPUT_MAX_BYTES =
+  '{"schemaVersion":1,"jobId":'.length +
+  encodedStringMaxBytes(36) +
+  ',"batch":'.length +
+  INTEGER_MAX_DIGITS +
+  ',"items":['.length +
+  JOB_BATCH_FILE_LIMITS.itemsPerBatch * INPUT_ITEM_MAX_BYTES +
+  (JOB_BATCH_FILE_LIMITS.itemsPerBatch - 1) +
+  ']}\n'.length;
+
+/**
+ * The largest batch result version that the file schema permits, in UTF-8 after JSON escaping.
+ * The runner and the closing write stage below this bound, and a read above it leaves the batch
+ * for the next attempt (addendum section 2.5).
+ */
+export const JOB_BATCH_RESULT_MAX_BYTES =
+  '{"schemaVersion":1,"jobId":'.length +
+  encodedStringMaxBytes(36) +
+  ',"batch":'.length +
+  INTEGER_MAX_DIGITS +
+  ',"attemptId":'.length +
+  encodedStringMaxBytes(36) +
+  ',"version":'.length +
+  INTEGER_MAX_DIGITS +
+  ',"sending":['.length +
+  (JOB_BATCH_FILE_LIMITS.itemsPerBatch *
+    (encodedStringMaxBytes(JOB_BATCH_FILE_LIMITS.artifactIdUnits) + 1) -
+    1) +
+  '],"items":['.length +
+  (JOB_BATCH_FILE_LIMITS.itemsPerBatch * (RESULT_ITEM_MAX_BYTES + 1) - 1) +
+  ']}\n'.length;

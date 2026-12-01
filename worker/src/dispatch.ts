@@ -21,6 +21,7 @@ import {
 import { DeviceExportError, deviceExportRequestSchema } from './device-export';
 import { DeviceImportError, deviceImportRequestSchema } from './device-import';
 import { userSchemaChangeRequestSchema } from './user-schema-change';
+import { jobBatchRequestSchema } from './job-batch-runner';
 import {
   userAttributeUpdateRequestSchema,
   userAttributeReconcileRequestSchema,
@@ -624,6 +625,31 @@ export async function handleDeviceCommandPollDispatch(
     });
   } catch (error) {
     respondUpdateError(response, error, 'device-command-poll-unavailable');
+  }
+  return true;
+}
+
+/** One job batch of the fan-out pipeline. Every runner outcome answers 200 with its `outcome`. */
+export async function handleJobBatchDispatch(
+  request: IncomingMessage,
+  response: ServerResponse,
+  context: DispatchContext,
+  google: GoogleWorker,
+): Promise<boolean> {
+  if (request.method !== 'POST' || request.url !== '/dispatch/job-batch')
+    return false;
+  if (rejected(request, response, context)) return true;
+  try {
+    const input = jobBatchRequestSchema.parse(await readJson(request));
+    const answer = await google.runJobBatch(input, context.signal);
+    respond(response, 200, {
+      executionId: input.executionId,
+      correlationId: input.correlationId,
+      status: answer.outcome,
+      ...answer,
+    });
+  } catch (error) {
+    respondUpdateError(response, error, 'job-batch-unavailable');
   }
   return true;
 }

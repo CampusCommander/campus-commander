@@ -16,6 +16,7 @@ import {
   handleDeviceUpdateFinishDispatch,
   handleDeviceUpdateReconcileDispatch,
   handleDeviceCommandPollDispatch,
+  handleJobBatchDispatch,
   handleDeviceExportDispatch,
   handleDeviceImportDispatch,
   handleUserSchemaChangeDispatch,
@@ -174,6 +175,15 @@ async function routeRequest(
     return;
   if (
     await handleDeviceExportDispatch(
+      request,
+      response,
+      { secret: dispatchSecret, signal: stopping.signal },
+      google,
+    )
+  )
+    return;
+  if (
+    await handleJobBatchDispatch(
       request,
       response,
       { secret: dispatchSecret, signal: stopping.signal },

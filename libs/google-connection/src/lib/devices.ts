@@ -16,6 +16,7 @@ import {
   BatchServiceError,
   GoogleBatchService,
   type BatchFailure,
+  type BatchOptions,
   type BatchResult,
   type BatchResponseEvent,
   type BatchRoundEvent,
@@ -128,11 +129,33 @@ export interface DeviceWrite {
 export interface DeviceWriteBatchOptions {
   /** Parts of one multipart request. The worker setting defaults to 250. */
   batchSize?: number;
+  /** End the call when one quota stall runs longer than this many milliseconds (J13). */
+  quotaTimeLimitMs?: number;
+  /** The largest quota wait of the call (J13). */
+  maxDelayMs?: number;
   onSend?(requestIds: readonly string[]): void | Promise<void>;
   onResponse?(
     event: BatchResponseEvent<DeviceObservation>,
   ): void | Promise<void>;
   onBatch?(event: BatchRoundEvent): void | Promise<void>;
+}
+
+/**
+ * The quota limits of a runner call (addendum section 7). A call without them keeps today's
+ * options: the retry count of `maxQuotaRetries` and the 60-second maximum delay.
+ */
+function quotaOptions(options: {
+  quotaTimeLimitMs?: number;
+  maxDelayMs?: number;
+}): Partial<Pick<BatchOptions, 'quotaTimeLimitMs' | 'maxDelayMs'>> {
+  return {
+    ...(options.quotaTimeLimitMs === undefined
+      ? {}
+      : { quotaTimeLimitMs: options.quotaTimeLimitMs }),
+    ...(options.maxDelayMs === undefined
+      ? {}
+      : { maxDelayMs: options.maxDelayMs }),
+  };
 }
 
 /**
@@ -218,6 +241,10 @@ export interface DeviceStatusBatch {
 export interface DeviceStatusBatchOptions {
   /** Parts of one multipart request. The worker setting defaults to 250. */
   batchSize?: number;
+  /** End the call when one quota stall runs longer than this many milliseconds (J13). */
+  quotaTimeLimitMs?: number;
+  /** The largest quota wait of the call (J13). */
+  maxDelayMs?: number;
   onSend?(parts: readonly DeviceStatusPart[]): void | Promise<void>;
   onResponse?(
     event: BatchResponseEvent<DeviceStatusResult[]>,
@@ -229,6 +256,10 @@ export interface DeviceStatusBatchOptions {
 export interface DeviceBatchOptions<T> {
   /** Parts of one multipart request. The worker setting defaults to 250. */
   batchSize?: number;
+  /** End the call when one quota stall runs longer than this many milliseconds (J13). */
+  quotaTimeLimitMs?: number;
+  /** The largest quota wait of the call (J13). */
+  maxDelayMs?: number;
   onSend?(requestIds: readonly string[]): void | Promise<void>;
   onResponse?(event: BatchResponseEvent<T>): void | Promise<void>;
   onBatch?(event: BatchRoundEvent): void | Promise<void>;
@@ -829,7 +860,10 @@ export class GoogleDeviceReader {
         }
       },
       signal,
-      options: { batchSize: options.batchSize ?? BATCH_DEFAULTS.batchSize },
+      options: {
+        batchSize: options.batchSize ?? BATCH_DEFAULTS.batchSize,
+        ...quotaOptions(options),
+      },
       ...(options.onSend ? { onSend: options.onSend } : {}),
       ...(options.onResponse ? { onResponse: options.onResponse } : {}),
       ...(options.onBatch ? { onBatch: options.onBatch } : {}),
@@ -887,8 +921,10 @@ export class GoogleDeviceReader {
       signal,
       options: {
         batchSize: options.batchSize ?? BATCH_DEFAULTS.batchSize,
-        // A repeat of an accepted POST sends a second command (design section 3).
+        // A repeat of an accepted POST sends a second command (design section 3). A runner
+        // that sets the quota time limit replaces this count with its stall clock (J13).
         maxQuotaRetries: 0,
+        ...quotaOptions(options),
       },
       ...(options.onSend ? { onSend: options.onSend } : {}),
       ...(options.onResponse ? { onResponse: options.onResponse } : {}),
@@ -956,7 +992,10 @@ export class GoogleDeviceReader {
         }
       },
       signal,
-      options: { batchSize: options.batchSize ?? BATCH_DEFAULTS.batchSize },
+      options: {
+        batchSize: options.batchSize ?? BATCH_DEFAULTS.batchSize,
+        ...quotaOptions(options),
+      },
       ...(options.onSend ? { onSend: options.onSend } : {}),
       ...(options.onResponse ? { onResponse: options.onResponse } : {}),
       ...(options.onBatch ? { onBatch: options.onBatch } : {}),
@@ -1013,7 +1052,10 @@ export class GoogleDeviceReader {
         }
       },
       signal,
-      options: { batchSize: options.batchSize ?? BATCH_DEFAULTS.batchSize },
+      options: {
+        batchSize: options.batchSize ?? BATCH_DEFAULTS.batchSize,
+        ...quotaOptions(options),
+      },
       ...(send
         ? {
             onSend: async (ids: readonly string[]) => {
@@ -1078,6 +1120,7 @@ export class GoogleDeviceReader {
     customerId: string,
     deviceIds: readonly string[],
     signal: AbortSignal,
+    options: DeviceBatchOptions<DeviceObservation> = {},
   ): Promise<DeviceState[]> {
     googleCustomerIdSchema.parse(customerId);
     const ids = [...new Set(deviceIds)];
@@ -1109,6 +1152,10 @@ export class GoogleDeviceReader {
         }
       },
       signal,
+      options: {
+        batchSize: options.batchSize ?? BATCH_DEFAULTS.batchSize,
+        ...quotaOptions(options),
+      },
     });
     // A mint failure fails every part without an event. The caller settles each
     // operation as unknown with verification-failed (ruling 1).
