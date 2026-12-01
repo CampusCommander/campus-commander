@@ -253,6 +253,7 @@ test('one load reads the changed batches and writes one row per field', async ()
     ],
   );
   // The command item gives one row at position 0 with no field, and reads pending without a result.
+  // The payload drops a null field, so the SQL recordset reads the absent key as NULL.
   assert.deepEqual(
     [
       rows[2].operationNumber,
@@ -260,8 +261,17 @@ test('one load reads the changed batches and writes one row per field', async ()
       rows[2].field,
       rows[2].outcome,
     ],
-    [2, 0, null, 'pending'],
+    [2, 0, undefined, 'pending'],
   );
+  assert.equal(rows[2].field, undefined);
+  assert.equal('reason' in rows[2], false);
+  for (const row of rows)
+    for (const [key, value] of Object.entries(row))
+      assert.notEqual(
+        value,
+        null,
+        `${key} keeps no null in the batch payload.`,
+      );
   // The status item carries its item-level baseline and request at position 0.
   assert.deepEqual(
     [rows[3].fieldPosition, rows[3].baselineValue, rows[3].requestedValue],
@@ -302,8 +312,9 @@ test('an item without a result item reads pending and keeps the batch change tim
   assert.equal(rows.length, 2);
   for (const row of rows) {
     assert.equal(row.outcome, 'pending');
-    assert.equal(row.observedValue, null);
-    assert.equal(row.verifiedBy, null);
+    // The payload omits a null field; the SQL recordset reads the missing key as NULL.
+    assert.equal(row.observedValue, undefined);
+    assert.equal(row.verifiedBy, undefined);
     assert.equal(row.updatedAt, '2026-12-01T12:00:00.500Z');
   }
 });

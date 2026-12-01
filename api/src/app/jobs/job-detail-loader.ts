@@ -196,6 +196,20 @@ function fieldPosition(field: string): number {
   return position + 1;
 }
 
+/**
+ * The payload of one batch: the rows with their null fields dropped. The SQL recordset reads a
+ * missing key as NULL, so the request carries no `null` tokens. Card B6a measured the smaller
+ * request at 0.7 ms less per batch, because PostgreSQL parses the request once per call.
+ */
+function payloadRows(rows: JobDetailItemRow[]): string {
+  for (const row of rows) {
+    const entry = row as unknown as Record<string, unknown>;
+    for (const key of Object.keys(entry))
+      if (entry[key] === null) delete entry[key];
+  }
+  return JSON.stringify(rows);
+}
+
 export class JobDetailLoader {
   private readonly transaction: JobDetailTransaction;
   private readonly storage: JobDetailStorage;
@@ -257,7 +271,7 @@ export class JobDetailLoader {
                 loaded.batch.batch,
                 loaded.batch.resultVersion,
                 loaded.batch.status,
-                JSON.stringify(loaded.rows),
+                payloadRows(loaded.rows),
               ],
             )
           ).rows[0]?.['result'];
