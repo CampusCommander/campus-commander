@@ -404,6 +404,19 @@ async function openColumnFilter(page: Page, host: string, colId: string) {
   await header.locator('.ag-header-cell-menu-button').dispatchEvent('click');
   await page.getByRole('menuitem', { name: 'Filter', exact: true }).click();
   await expect(filterPopup(page)).toBeVisible();
+  // Every filter popup takes focus, so Escape reaches it.
+  await waitForPopupFocus(page);
+}
+
+/** Open the column menu of one column and put focus on its Filter item. */
+async function focusColumnFilterItem(page: Page, host: string, colId: string) {
+  await ensureColumnVisible(page, host, colId);
+  await columnHeader(page, colId)
+    .locator('.ag-header-cell-menu-button')
+    .dispatchEvent('click');
+  const item = page.getByRole('menuitem', { name: 'Filter', exact: true });
+  await item.waitFor();
+  await item.focus();
 }
 
 /** Open the filter popup from the header filter button (the funnel icon). */
@@ -426,20 +439,11 @@ async function waitForPopupFocus(page: Page) {
 }
 
 /**
- * Close the popup. A text or date filter takes focus, so Escape reaches it. A set filter
- * leaves focus on the page, so its own header filter button dismisses it.
+ * Close the popup with Escape. The popup holds focus, so the grid closes it and returns
+ * focus to the same column's header cell.
  */
-async function closeFilterPopup(page: Page, colId: string) {
-  const focused = await page.evaluate(
-    () => !!document.activeElement?.closest('.ag-menu.ag-filter-menu'),
-  );
-  if (focused) await page.keyboard.press('Escape');
-  else
-    await page
-      .locator(
-        `.ag-header-cell[col-id="${colId}"] .ag-header-cell-filter-button`,
-      )
-      .click();
+async function closeFilterPopup(page: Page) {
+  await page.keyboard.press('Escape');
   await expect(filterPopup(page)).toHaveCount(0);
 }
 
@@ -531,7 +535,7 @@ test('opens Apply and Reset from the column menu of every filterable device colu
     await expect(
       filterPopup(page).getByRole('button', { name: 'Reset', exact: true }),
     ).toBeVisible();
-    await closeFilterPopup(page, colId);
+    await closeFilterPopup(page);
   }
 });
 
@@ -626,7 +630,7 @@ test('applies the Device contact filter from the header filter button', async ({
   });
 });
 
-test('closes the filter popup with Escape and returns focus to the column header', async ({
+test('closes the Device contact popup with Escape and returns focus to the header cell', async ({
   page,
 }) => {
   await openDevices(page);
@@ -638,6 +642,36 @@ test('closes the filter popup with Escape and returns focus to the column header
   const header = columnHeader(page, 'lastContact');
   await expect(header).toBeFocused();
   await expect(header.locator('.ag-header-cell-filter-button')).toHaveCount(1);
+});
+
+test('closes the Last sign-in popup with Escape and returns focus to the header cell', async ({
+  page,
+}) => {
+  await openUsers(page);
+  await openColumnFilter(page, USER_GRID, 'lastLoginTime');
+  await waitForPopupFocus(page);
+  await page.keyboard.press('Escape');
+  await expect(filterPopup(page)).toHaveCount(0);
+  const header = columnHeader(page, 'lastLoginTime');
+  await expect(header).toBeFocused();
+  await expect(header.locator('.ag-header-cell-filter-button')).toHaveCount(1);
+});
+
+test('opens the Battery set filter from the keyboard and closes it with Escape', async ({
+  page,
+}) => {
+  await openDevices(page);
+  await focusColumnFilterItem(page, DEVICE_GRID, 'battery');
+  await page.keyboard.press('Enter');
+  await expect(filterPopup(page)).toBeVisible();
+  // The set filter takes no focus on its own. The column menu item moves it in.
+  const search = filterPopup(page).getByRole('searchbox', {
+    name: 'Search filter values',
+  });
+  await expect(search).toBeFocused();
+  await page.keyboard.press('Escape');
+  await expect(filterPopup(page)).toHaveCount(0);
+  await expect(columnHeader(page, 'battery')).toBeFocused();
 });
 
 test('opens Apply and Reset from the column menu of every filterable user column', async ({
@@ -665,8 +699,24 @@ test('opens Apply and Reset from the column menu of every filterable user column
     await expect(
       filterPopup(page).getByRole('button', { name: 'Reset', exact: true }),
     ).toBeVisible();
-    await closeFilterPopup(page, colId);
+    await closeFilterPopup(page);
   }
+});
+
+test('opens the Two-step verification set filter from the keyboard and closes it with Escape', async ({
+  page,
+}) => {
+  await openUsers(page);
+  await focusColumnFilterItem(page, USER_GRID, 'twoStep');
+  await page.keyboard.press('Enter');
+  await expect(filterPopup(page)).toBeVisible();
+  const search = filterPopup(page).getByRole('searchbox', {
+    name: 'Search filter values',
+  });
+  await expect(search).toBeFocused();
+  await page.keyboard.press('Escape');
+  await expect(filterPopup(page)).toHaveCount(0);
+  await expect(columnHeader(page, 'twoStep')).toBeFocused();
 });
 
 test('applies a text filter and a date filter from a user column menu', async ({

@@ -1,5 +1,6 @@
 import type {
   DefaultColumnMenuItem,
+  FilterOpenedEvent,
   GetColumnMenuItemsParams,
   MenuItemDef,
 } from 'ag-grid-community';
@@ -11,12 +12,40 @@ import type {
  */
 const COLUMN_FILTER_ITEM = 'columnFilter';
 
+/**
+ * Focus the first control of the filter popup. AG Grid focuses a text or date filter
+ * input itself. The set filter takes no focus, so Escape never reaches its popup. The
+ * popup opens one frame after `showColumnFilter`. A set filter that refreshes its values
+ * on open rebuilds its controls when it attaches, so wait that frame before focus lands.
+ * A popup that already holds focus keeps it.
+ */
+function focusFilterPopup(filterGui: HTMLElement): void {
+  requestAnimationFrame(() => {
+    if (!filterGui.isConnected) return;
+    const active = document.activeElement;
+    if (active instanceof Node && filterGui.contains(active)) return;
+    filterGui
+      .querySelector<HTMLElement>('input, button, [tabindex]')
+      ?.focus({ preventScroll: true });
+  });
+}
+
 /** The `Filter` item that opens the AG Grid filter popup of the column. */
 function filterItem(columnId: string): MenuItemDef {
   return {
     name: 'Filter',
     icon: 'filter',
-    action: (params) => params.api.showColumnFilter(columnId),
+    action: (params) => {
+      const api = params.api;
+      const onOpened = (event: FilterOpenedEvent) => {
+        if (!event.column.isColumn || event.column.getColId() !== columnId)
+          return;
+        api.removeEventListener('filterOpened', onOpened);
+        focusFilterPopup(event.eGui);
+      };
+      api.addEventListener('filterOpened', onOpened);
+      api.showColumnFilter(columnId);
+    },
   };
 }
 
