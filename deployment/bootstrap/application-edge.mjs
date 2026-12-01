@@ -66,6 +66,9 @@ const driveRead =
 const driveWrite = /^\/api\/google\/drive\/session$/;
 const customerRead =
   /^\/api\/customer(?:\/receipts\/[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12})?$/;
+// Card B8: the job settings state and one save receipt. The save takes the bare path.
+const jobSettingsRead =
+  /^\/api\/job-settings(?:\/receipts\/[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12})?$/;
 const schoolIdPath =
   '[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}';
 const schoolRead = new RegExp(
@@ -230,6 +233,7 @@ export async function proxyApplication(
         connectionRead.test(pathname) ||
         driveRead.test(pathname) ||
         customerRead.test(pathname) ||
+        jobSettingsRead.test(pathname) ||
         pathname === '/api/schools/references' ||
         eventStreams.has(pathname) ||
         deviceRead.test(pathname) ||
@@ -250,6 +254,7 @@ export async function proxyApplication(
         connectionWrite.test(pathname) ||
         driveWrite.test(pathname) ||
         pathname === '/api/customer/settings' ||
+        pathname === '/api/job-settings' ||
         pathname === '/api/schools/references/refresh' ||
         deviceWrite.test(pathname) ||
         userWrite.test(pathname) ||

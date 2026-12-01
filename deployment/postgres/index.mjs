@@ -130,6 +130,8 @@ export async function loadMigrations() {
       '031-job-batches',
       '032-job-planner',
       '033-job-batch-dispatch',
+      '034-job-batch-runner',
+      '035-job-settings',
     ].map(async (id) => {
       const sql = await readFile(
         new URL(`./migrations/${id}.sql`, import.meta.url),
@@ -475,6 +477,21 @@ export async function migrate(client, { runtimeRole, migrations } = {}) {
         cc.record_job_batch_start(text,uuid,integer,uuid,text),
         cc.recover_job_batches(text),
         cc.close_job_batch(text,uuid,integer,integer,text,jsonb,timestamptz) TO ${role}`);
+    }
+    if (migrations.some(({ id }) => id === '034-job-batch-runner')) {
+      await client.query(`GRANT EXECUTE ON FUNCTION
+        cc.read_job_batch_run(text,uuid,integer,uuid),
+        cc.publish_job_batch_result(text,uuid,integer,uuid,integer,text,jsonb,boolean,timestamptz,jsonb),
+        cc.release_job_batch(text,uuid,integer,uuid),
+        cc.record_job_batch_failure(text,uuid,integer,uuid,text,text),
+        cc.mark_job_batch_result_retention(),
+        cc.start_job_batch_polls(text) TO ${role}`);
+    }
+    if (migrations.some(({ id }) => id === '035-job-settings')) {
+      await client.query(`GRANT EXECUTE ON FUNCTION
+        cc.read_job_settings(uuid,integer,integer),
+        cc.save_job_settings(uuid,integer,text,integer,uuid,jsonb,uuid),
+        cc.read_job_settings_receipt(uuid,integer,uuid) TO ${role}`);
     }
   } finally {
     await client.query('SELECT pg_advisory_unlock($1::bigint)', [LOCK]);
