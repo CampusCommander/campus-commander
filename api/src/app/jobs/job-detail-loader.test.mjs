@@ -125,13 +125,16 @@ const resultItem = (overrides = {}) => ({
   ...overrides,
 });
 
-/** The storage double. It answers the JSON of one artifact as one chunk. */
+/** The storage double. It answers the JSON of one artifact as one chunk on the given client. */
 function storage(files) {
   const reads = [];
+  const clients = [];
   return {
     reads,
-    async openRead(artifactId) {
+    clients,
+    async openReadWithin(client, artifactId) {
       reads.push(artifactId);
+      clients.push(client);
       const file = files[artifactId];
       if (file === undefined) throw new Error(`Missing artifact ${artifactId}`);
       const bytes = Buffer.from(JSON.stringify(file), 'utf8');
@@ -174,7 +177,7 @@ function loaderOf({ routes, files, onReplace }) {
 
 test('one load reads the changed batches and writes one row per field', async () => {
   const writes = [];
-  const { loader, store, transaction } = loaderOf({
+  const { loader, db, store, transaction } = loaderOf({
     routes: {
       begin: [
         batchRow({
@@ -211,6 +214,9 @@ test('one load reads the changed batches and writes one row per field', async ()
     'result-0',
     'result-1',
   ]);
+  // Every artifact read runs on the client of the load transaction, so it borrows no pool client.
+  assert.equal(store.clients.length, 4);
+  for (const client of store.clients) assert.equal(client, db.connection);
   // One write per changed batch, in batch order.
   assert.deepEqual(
     writes.map((values) => values[1]),

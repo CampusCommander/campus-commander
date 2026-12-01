@@ -34,7 +34,14 @@ export interface JobDetailDatabase {
 }
 /** The artifact store reads of section 2.5. The loader only reads; it stages no file. */
 export interface JobDetailStorage {
-  openRead(artifactId: string): Promise<AsyncIterable<Buffer>>;
+  /**
+   * Read one published artifact on the transaction client of the running load. The load holds
+   * that client, so the read borrows no second pool connection and cannot starve the pool.
+   */
+  openReadWithin(
+    client: JobDetailQueryClient,
+    artifactId: string,
+  ): Promise<AsyncIterable<Buffer>>;
 }
 export type JobDetailTransaction = <T>(
   run: (client: JobDetailQueryClient) => Promise<T>,
@@ -156,16 +163,16 @@ export class JobDetailLoader {
       let rows = 0;
       let readMs = 0;
       let writeMs = 0;
-      // The store reads run ahead of the writes: each open is its own connection, so the reads of
-      // the next LOAD_READS batches run while this transaction writes the current batch. The
-      // writes of one transaction run in order, because one connection carries them.
+      // The store reads run ahead of the writes on this transaction client. The reads of the next
+      // LOAD_READS batches run while the transaction writes the current batch, and no read borrows
+      // a second pool connection, so a cold read cannot starve the pool while it holds one.
       const ahead = new Map<number, Promise<LoadedBatch>>();
       const read = (index: number): void => {
         const batch = changed[index];
         if (batch === undefined) return;
         ahead.set(
           index,
-          this.readBatch(jobId, batch).then(
+          this.readBatch(client, jobId, batch).then(
             (batchRows) => ({ batch, rows: batchRows }),
             (error: unknown) => ({ batch, error }),
           ),
@@ -218,10 +225,12 @@ export class JobDetailLoader {
 
   /** The rows of one changed batch, from its input file and its current result version. */
   private async readBatch(
+    client: JobDetailQueryClient,
     jobId: string,
     batch: ChangedJobDetailBatch,
   ): Promise<JobDetailItemRow[]> {
     const input = await this.readArtifact(
+      client,
       batch.inputArtifactId,
       jobBatchInputFileSchema,
       JOB_PLAN_INPUT_MAX_BYTES,
@@ -230,6 +239,7 @@ export class JobDetailLoader {
       batch.resultArtifactId === null || batch.resultVersion === 0
         ? null
         : await this.readArtifact(
+            client,
             batch.resultArtifactId,
             jobBatchResultFileSchema,
             JOB_BATCH_RESULT_MAX_BYTES,
@@ -342,15 +352,19 @@ export class JobDetailLoader {
     return 'pending';
   }
 
-  /** Read one published artifact within its cap and parse it with its schema. */
+  /** Read one published artifact on the load client within its cap and parse it with its schema. */
   private async readArtifact<T>(
+    client: JobDetailQueryClient,
     artifactId: string,
     schema: { parse(value: unknown): T },
     maxBytes: number,
   ): Promise<T> {
     const chunks: Buffer[] = [];
     let size = 0;
-    for await (const chunk of await this.storage.openRead(artifactId)) {
+    for await (const chunk of await this.storage.openReadWithin(
+      client,
+      artifactId,
+    )) {
       const bytes = Buffer.from(chunk);
       chunks.push(bytes);
       size += bytes.length;
