@@ -40,8 +40,20 @@ it('pages, shows column tools and the status bar, and selects on the server', ()
     'filters',
   ]);
   expect(
-    options.getColumnMenuItems?.({ defaultItems: ['sortAscending'] } as never),
-  ).toEqual(['sortAscending', 'separator', 'rowGroup', 'rowUnGroup']);
+    options.getColumnMenuItems?.({
+      column: {
+        getColId: () => 'model',
+        getColDef: () => ({ filter: 'agTextColumnFilter' }),
+      },
+      defaultItems: ['sortAscending', 'columnFilter'],
+    } as never),
+  ).toEqual([
+    'sortAscending',
+    { name: 'Filter', icon: 'filter', action: expect.any(Function) },
+    'separator',
+    'rowGroup',
+    'rowUnGroup',
+  ]);
   expect(options.autoGroupColumnDef?.headerName).toBe('Group');
   expect(options.selectionColumnDef).toMatchObject({
     pinned: 'left',
@@ -97,5 +109,46 @@ it('opens the page that holds a remembered row', () => {
   expect(calls).toEqual([
     ['page', 1],
     ['row', 150, 'middle'],
+  ]);
+});
+
+/** The grid features of one device grid, with the given pending state. */
+function features(pending?: () => boolean) {
+  return deviceGridFeatures({
+    provider: {} as never,
+    tabId,
+    footer: document.createElement('div'),
+    status: document.createElement('div'),
+    pending,
+  });
+}
+
+it('keeps the Filter item in the pending view and leaves grouping out', () => {
+  const items = features(() => true).getColumnMenuItems?.({
+    column: {
+      getColId: () => 'lastContact',
+      getColDef: () => ({ filter: 'agDateColumnFilter' }),
+    },
+    defaultItems: ['sortAscending', 'columnFilter'],
+  } as never);
+  expect(items).toEqual([
+    'sortAscending',
+    { name: 'Filter', icon: 'filter', action: expect.any(Function) },
+  ]);
+});
+
+it('offers no Filter item for a column without a filter', () => {
+  const items = features().getColumnMenuItems?.({
+    column: {
+      getColId: () => 'details',
+      getColDef: () => ({ filter: false }),
+    },
+    defaultItems: ['sortAscending', 'columnFilter'],
+  } as never);
+  expect(items).toEqual([
+    'sortAscending',
+    'separator',
+    'rowGroup',
+    'rowUnGroup',
   ]);
 });

@@ -13,6 +13,7 @@ import type {
 } from '@libregrid/server-side-selection';
 import { ColumnsToolPanel } from '@libregrid/columns-tool-panel';
 import type { UserRow } from '@campus/application-contracts';
+import { columnMenuItems } from '../grid-column-menu';
 import { USER_GRID_ID } from './user-selection';
 
 /**
@@ -116,6 +117,9 @@ export function userGridFeatures(
       // AG Grid passes this through, but its selection column type omits it.
       ...({ suppressColumnsToolPanel: true } as object),
     },
+    // The Filter item opens the AG Grid filter popup, so Apply and Reset reach the
+    // filter model (FSX1). Every other default item keeps its place.
+    getColumnMenuItems: columnMenuItems,
     ssrmSelection: {
       provider: features.provider,
       gridId: USER_GRID_ID,

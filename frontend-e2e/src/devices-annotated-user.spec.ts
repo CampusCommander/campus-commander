@@ -319,7 +319,7 @@ test('finds a device with the Annotated user text filter', async ({
     }),
   ).toBeVisible();
   await expect(
-    page.getByText('1 matching devices · 6 in district'),
+    page.getByText('1 matching device · 6 in district'),
   ).toBeVisible();
   await expect(
     page.getByRole('gridcell', { name: 'C0A1-0003', exact: true }),

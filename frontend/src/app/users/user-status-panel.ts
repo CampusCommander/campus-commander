@@ -1,6 +1,7 @@
 import { Component, computed, inject } from '@angular/core';
 import { DatePipe } from '@angular/common';
 import { RouterLink } from '@angular/router';
+import { countLabel } from '../count-label';
 import { UsersStore } from './users.store';
 import { selectionScope } from './user-selection';
 
@@ -12,8 +13,8 @@ import { selectionScope } from './user-selection';
     <div class="status" aria-live="polite">
       @if (store.page(); as page) {
         <p>
-          {{ count(page.matching) }} matching users · {{ count(page.total) }} in
-          district
+          {{ countLabel(page.matching, 'matching user', 'matching users') }} ·
+          {{ count(page.total) }} in district
         </p>
         <p>
           @if (store.offline()) {
@@ -65,6 +66,8 @@ export class UserStatusPanel {
   protected readonly scope = computed(() =>
     selectionScope(this.store.selection.spec(), this.store.attributes()),
   );
+
+  protected readonly countLabel = countLabel;
 
   protected count(value: number): string {
     return value.toLocaleString('en-US');
