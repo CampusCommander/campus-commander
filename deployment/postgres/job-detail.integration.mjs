@@ -1566,6 +1566,63 @@ export async function qualifyJobDetail({
   );
 
   await check(
+    'a deleted job takes its detail rows, load rows, and read row with it',
+    async () => {
+      // The detail table holds no foreign key to cc.jobs (card B6a), so this delete proves the
+      // trigger that carries the cascade.
+      const job = await makeJob({
+        targetCount: 2,
+        batchCount: 2,
+        succeeded: 2,
+      });
+      await makeBatch(job.jobId, 0, {
+        items: [
+          updateItem(1, [
+            { field: 'notes', baselineValue: 'a', requestedValue: 'b' },
+          ]),
+        ],
+        results: [
+          resultOf(1, 'succeeded', [{ field: 'notes', observedValue: 'b' }]),
+        ],
+      });
+      await makeBatch(job.jobId, 1, {
+        items: [
+          updateItem(2, [
+            { field: 'notes', baselineValue: 'a', requestedValue: 'b' },
+          ]),
+        ],
+        results: [
+          resultOf(2, 'succeeded', [{ field: 'notes', observedValue: 'b' }]),
+        ],
+      });
+      await new JobDetailLoader({
+        database: { connection: pool },
+        transaction,
+        storage: artifactStore,
+      }).load(customer, job.jobId);
+      assert.equal((await detailRows(job.jobId)).length, 2);
+      assert.equal((await loadCount(job.jobId)).count, 2);
+      assert.equal(
+        await count(
+          'SELECT count(*)::int AS count FROM cc.job_detail_reads WHERE job_id=$1',
+          [job.jobId],
+        ),
+        1,
+      );
+      await admin('DELETE FROM cc.jobs WHERE job_id=$1', [job.jobId]);
+      assert.equal((await detailRows(job.jobId)).length, 0);
+      assert.equal((await loadCount(job.jobId)).count, 0);
+      assert.equal(
+        await count(
+          'SELECT count(*)::int AS count FROM cc.job_detail_reads WHERE job_id=$1',
+          [job.jobId],
+        ),
+        0,
+      );
+    },
+  );
+
+  await check(
     'a failed load ends a paused sibling read before the client returns to the pool',
     async () => {
       const job = await makeJob({
@@ -1911,7 +1968,12 @@ export async function qualifyJobDetail({
         const reads = readsWith(artifactStore);
         const started = performance.now();
         const answer = await reads.detail(reader, customer, job.display);
-        timings.push(performance.now() - started);
+        const elapsed = performance.now() - started;
+        timings.push(elapsed);
+        // The run order shows a slow tail that the sorted list hides.
+        process.stderr.write(
+          `job detail run ${run + 1} ${elapsed.toFixed(1)}ms at ${new Date().toISOString()}\n`,
+        );
         assert.equal(answer.progress.total, ITEMS);
         assert.equal(
           await count(
@@ -1921,13 +1983,17 @@ export async function qualifyJobDetail({
           ITEMS,
         );
       }
+      const runOrder = [...timings];
       timings.sort((left, right) => left - right);
       const stats = await adminRow(
-        `SELECT autovacuum_count, autoanalyze_count FROM pg_stat_user_tables
-         WHERE schemaname='cc' AND relname='job_detail_items'`,
+        `SELECT autovacuum_count, autoanalyze_count, last_autovacuum, last_autoanalyze
+          FROM pg_stat_user_tables WHERE schemaname='cc' AND relname='job_detail_items'`,
       );
       process.stderr.write(
-        `job detail runs ${timings.map((value) => value.toFixed(0)).join(',')} autovacuum=${stats.autovacuum_count} autoanalyze=${stats.autoanalyze_count}\n`,
+        `job detail runs in run order ${runOrder.map((value) => value.toFixed(0)).join(',')}\n`,
+      );
+      process.stderr.write(
+        `job detail runs sorted ${timings.map((value) => value.toFixed(0)).join(',')} autovacuum=${stats.autovacuum_count} autoanalyze=${stats.autoanalyze_count} last_autovacuum=${stats.last_autovacuum?.toISOString?.() ?? stats.last_autovacuum} last_autoanalyze=${stats.last_autoanalyze?.toISOString?.() ?? stats.last_autoanalyze}\n`,
       );
       const p50 = timings[Math.ceil(0.5 * timings.length) - 1];
       const p95 = timings[Math.ceil(0.95 * timings.length) - 1];
@@ -1938,6 +2004,114 @@ export async function qualifyJobDetail({
         p95 <= 3_000,
         `The first read of 100,000 items answered p50=${p50.toFixed(1)}ms p95=${p95.toFixed(1)}ms, above the 3,000 ms budget.`,
       );
+      // Section 10.3 keeps the plan it had with the full attention index (card B6a). Each statement
+      // is the read of `job-detail-reads.ts`, with the job of this fixture. One failed row gives
+      // the attention index an entry to answer. The comparison builds the full index inside a
+      // transaction that rolls back, so the two plans differ only by the index predicate.
+      await admin(
+        "UPDATE cc.job_detail_items SET outcome='failed',reason='policy' WHERE job_id=$1 AND operation_number=1",
+        [job.jobId],
+      );
+      const scansOf = (plan) => {
+        const nodes = [];
+        const walk = (node) => {
+          if (!node) return;
+          nodes.push(node);
+          for (const child of node['Plans'] ?? []) walk(child);
+        };
+        walk(plan.Plan);
+        return nodes.filter(
+          (node) => node['Relation Name'] === 'job_detail_items',
+        );
+      };
+      const page = `SELECT d.operation_number,d.field_position,d.entity_id,d.serial_number,
+        d.outcome,d.updated_at,u.action
+        FROM cc.job_detail_items d
+        JOIN cc.jobs j ON j.job_id=d.job_id
+        LEFT JOIN cc.device_update_jobs u ON u.job_id=d.job_id
+        WHERE j.customer_id=$3 AND j.display_id=$4 AND cc.job_visible($1,$2,$3,j.requested_by)
+          AND ($5::boolean IS NOT TRUE OR d.outcome IN ('failed','unknown','expired'))
+          AND ($6::int[] IS NULL OR d.operation_number=ANY($6::int[]))
+          AND ($7::int IS NULL OR (d.operation_number,d.field_position)>($7::int,$8::int))
+        ORDER BY d.operation_number,d.field_position LIMIT $9`;
+      const samples = `SELECT s.operation_number,s.updated_at
+        FROM (SELECT DISTINCT ON (i.operation_number) i.operation_number,i.field_position,
+            i.updated_at FROM cc.job_detail_items i
+          WHERE i.job_id=$1 AND i.outcome=$2
+          ORDER BY i.operation_number,i.field_position) s
+        ORDER BY s.updated_at DESC,s.operation_number ASC LIMIT 3`;
+      const pagePlans = {
+        'operations page': [
+          page,
+          [requester, 1, customer, job.display, false, null, null, null, 101],
+        ],
+        'operations page attention': [
+          page,
+          [requester, 1, customer, job.display, true, null, null, null, 1001],
+        ],
+        'latest activity samples': [samples, [job.jobId, 'failed']],
+        'import report line': [
+          `SELECT i.outcome FROM cc.job_detail_items i
+            WHERE i.job_id=$1 AND i.operation_number=$2
+            ORDER BY i.field_position LIMIT 1`,
+          [job.jobId, 1],
+        ],
+      };
+      const plansOf = async (fullIndex) => {
+        await admin('BEGIN');
+        try {
+          if (fullIndex) {
+            await admin('DROP INDEX cc.job_detail_items_attention');
+            await admin(
+              `CREATE INDEX job_detail_items_attention ON cc.job_detail_items(job_id,outcome,
+                updated_at DESC,operation_number,field_position)`,
+            );
+          }
+          await admin('ANALYZE cc.job_detail_items');
+          const plans = {};
+          for (const [name, [text, values]] of Object.entries(pagePlans))
+            plans[name] = (
+              await admin(`EXPLAIN (ANALYZE, FORMAT JSON) ${text}`, values)
+            )[0]['QUERY PLAN'][0];
+          return plans;
+        } finally {
+          await admin('ROLLBACK');
+        }
+      };
+      const access = (plan) =>
+        scansOf(plan).map((node) =>
+          node['Node Type'] === 'Seq Scan'
+            ? 'seq'
+            : `index:${node['Index Name'] ?? ''}`,
+        );
+      const partialPlans = await plansOf(false);
+      const fullPlans = await plansOf(true);
+      for (const name of Object.keys(pagePlans)) {
+        const scans = scansOf(partialPlans[name]);
+        assert.ok(scans.length > 0, `${name} reads the detail table.`);
+        assert.deepEqual(
+          access(partialPlans[name]),
+          access(fullPlans[name]),
+          `${name} keeps the plan it had with the full attention index.`,
+        );
+        if (
+          name === 'operations page attention' ||
+          name === 'latest activity samples'
+        ) {
+          assert.ok(
+            scans.some(
+              (node) => node['Index Name'] === 'job_detail_items_attention',
+            ),
+            `${name} reads the attention index.`,
+          );
+          for (const node of scans)
+            assert.notEqual(
+              node['Node Type'],
+              'Seq Scan',
+              `${name} keeps an index plan at 100,000 items.`,
+            );
+        }
+      }
       // One run of four changed fields per item, for the record. It asserts no budget.
       for (let batch = 0; batch < BATCHES; batch += 1)
         await admin(
