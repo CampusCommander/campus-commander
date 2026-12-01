@@ -10,6 +10,7 @@ import { MatButtonModule } from '@angular/material/button';
 import { MatIconModule } from '@angular/material/icon';
 import { MatTableModule } from '@angular/material/table';
 import { RouterLink } from '@angular/router';
+import { countLabel } from '../count-label';
 import { freshnessBanner } from '../devices/device-freshness';
 import {
   syncFailureText,
@@ -161,7 +162,7 @@ export class FleetStatusPage implements OnInit, OnDestroy {
 
   private meta(total: number, noData: number): SectionMeta {
     return {
-      total: `${fleetCount(total)} devices`,
+      total: countLabel(total, 'device', 'devices'),
       noData: `No data ${fleetCount(noData)}`,
       observed: `Observed ${this.age()}`,
       exact: this.exact(),
