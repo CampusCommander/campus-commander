@@ -54,15 +54,61 @@ export interface DeviceArtifactReader {
 /** The store of a process that both writes export files and reads uploaded files. */
 export interface DeviceArtifactStore
   extends DeviceExportStore,
-    DeviceArtifactReader {}
+    DeviceArtifactReader {
+  /**
+   * Stage one JSON stream inside the caller's database transaction, with a null retention
+   * (addendum sections 2.5 and 6.3). The caller removes the file of a rolled-back attempt with
+   * `discardStaged`.
+   */
+  stageStreamWithin(
+    client: DeviceArtifactTransactionClient,
+    manifest: DeviceExportStreamManifest,
+    source: AsyncIterable<Buffer>,
+  ): Promise<DeviceArtifactDescriptor>;
+  /** Remove the attempt file of a stage whose transaction rolled back. */
+  discardStaged(descriptor: {
+    artifactId: string;
+    attemptId: string;
+  }): Promise<boolean>;
+}
+
+/** One staged artifact identity and its measured bytes. */
+export interface DeviceArtifactDescriptor {
+  artifactId: string;
+  attemptId: string;
+  sizeBytes: number;
+  sha256: string;
+}
+
+/** The client call of the caller's transaction, as the storage module uses it. */
+export interface DeviceArtifactTransactionClient {
+  query(
+    text: string,
+    values?: unknown[],
+  ): Promise<{ rows: Record<string, unknown>[] }>;
+}
+
+/** One decision of the caller's transaction. */
+export type DeviceArtifactTransaction = <T>(
+  run: (client: DeviceArtifactTransactionClient) => Promise<T>,
+) => Promise<T>;
 
 interface ArtifactStore {
   stageStream(
     manifest: DeviceExportStreamManifest & { retentionUntil: string },
     source: AsyncIterable<Buffer>,
   ): Promise<Omit<DeviceExportDescriptor, 'expiresAt'>>;
+  stageStreamWithin(
+    client: DeviceArtifactTransactionClient,
+    manifest: DeviceExportStreamManifest & { retentionUntil: string | null },
+    source: AsyncIterable<Buffer>,
+  ): Promise<DeviceArtifactDescriptor>;
   publish(descriptor: unknown): Promise<unknown>;
   remove(descriptor: {
+    artifactId: string;
+    attemptId: string;
+  }): Promise<boolean>;
+  discardStaged(descriptor: {
     artifactId: string;
     attemptId: string;
   }): Promise<boolean>;
@@ -116,6 +162,15 @@ export async function createDeviceExportStore(
     },
     publish: (descriptor) => store.publish(descriptor),
     remove: (descriptor) => store.remove(descriptor),
+    stageStreamWithin: (client, manifest, source) =>
+      // A result version that a later publish replaces gets its retention from the trigger
+      // (card B5a), so the stage itself keeps a null retention (addendum section 2.5).
+      store.stageStreamWithin(
+        client,
+        { ...manifest, retentionUntil: null },
+        source,
+      ),
+    discardStaged: (descriptor) => store.discardStaged(descriptor),
     openRead: (artifactId) => store.openRead(artifactId),
     close: () => store.close(),
   };

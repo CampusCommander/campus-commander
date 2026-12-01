@@ -4,6 +4,7 @@ import test from 'node:test';
 import {
   handleDeviceSyncDispatch,
   handleEntitySyncDispatch,
+  handleJobBatchDispatch,
   handleUserSyncDispatch,
 } from './dispatch.ts';
 import { DeviceSyncError } from './device-sync.ts';
@@ -146,4 +147,124 @@ test('the user sync dispatch answers the finished state with its execution id', 
     status: 'completed',
     sync: state,
   });
+});
+
+/** The eight keys of the job batch flow body. */
+const jobBatchBody = () => ({
+  executionId: 'execution-1',
+  customerId,
+  jobId: randomUUID(),
+  kind: 'device-update',
+  batch: 0,
+  attemptId: randomUUID(),
+  inputArtifactId: 'batch-input-0',
+  correlationId: randomUUID(),
+});
+
+test('the job batch dispatch answers every runner outcome with 200', async () => {
+  for (const outcome of [
+    'superseded',
+    'stopped',
+    'busy',
+    'done',
+    'input-mismatch',
+    'settled',
+    'awaiting-devices',
+    'released',
+    'attempt-fenced',
+  ]) {
+    const answer = response();
+    const body = jobBatchBody();
+    const handled = await handleJobBatchDispatch(
+      request('/dispatch/job-batch', body),
+      answer,
+      { secret, signal: AbortSignal.timeout(5000) },
+      {
+        async runJobBatch(received) {
+          assert.deepEqual(received, body);
+          return { outcome, failure: null, versions: 1 };
+        },
+      },
+    );
+    assert.equal(handled, true);
+    assert.equal(answer.status, 200);
+    assert.deepEqual(JSON.parse(answer.body), {
+      executionId: body.executionId,
+      correlationId: body.correlationId,
+      status: outcome,
+      outcome,
+      failure: null,
+      versions: 1,
+    });
+  }
+});
+
+test('a bad job batch body answers 400 and never reaches the runner', async () => {
+  for (const body of [
+    { ...jobBatchBody(), extra: true },
+    { ...jobBatchBody(), kind: 'device-export' },
+    { ...jobBatchBody(), batch: -1 },
+    { ...jobBatchBody(), jobId: 'not-a-uuid' },
+  ]) {
+    const answer = response();
+    let called = false;
+    const handled = await handleJobBatchDispatch(
+      request('/dispatch/job-batch', body),
+      answer,
+      { secret, signal: AbortSignal.timeout(5000) },
+      {
+        async runJobBatch() {
+          called = true;
+          return { outcome: 'settled' };
+        },
+      },
+    );
+    assert.equal(handled, true);
+    assert.equal(answer.status, 400);
+    assert.deepEqual(JSON.parse(answer.body), { error: 'invalid-payload' });
+    assert.equal(called, false);
+  }
+});
+
+test('a store failure of the job batch answers 503', async () => {
+  const answer = response();
+  const handled = await handleJobBatchDispatch(
+    request('/dispatch/job-batch', jobBatchBody()),
+    answer,
+    { secret, signal: AbortSignal.timeout(5000) },
+    {
+      async runJobBatch() {
+        throw new DeviceSyncError('store-unavailable');
+      },
+    },
+  );
+  assert.equal(handled, true);
+  assert.equal(answer.status, 503);
+  assert.deepEqual(JSON.parse(answer.body), { error: 'store-unavailable' });
+});
+
+test('the job batch dispatch refuses another route and another method', async () => {
+  const answer = response();
+  const handled = await handleJobBatchDispatch(
+    request('/dispatch/device-export', jobBatchBody()),
+    answer,
+    { secret, signal: AbortSignal.timeout(5000) },
+    {},
+  );
+  assert.equal(handled, false);
+  const wrongMethod = {
+    ...request('/dispatch/job-batch', jobBatchBody()),
+    method: 'GET',
+  };
+  const second = response();
+  assert.equal(
+    await handleJobBatchDispatch(
+      wrongMethod,
+      second,
+      { secret, signal: AbortSignal.timeout(5000) },
+      {},
+    ),
+    false,
+  );
+  assert.equal(second.status, 0);
 });
