@@ -19,8 +19,8 @@
   <p id="settings-status" tabindex="-1" role="status">{{ statusText() }}</p>
   @if (!store.readable() && !auth.interrupted()) {
   <p role="alert">
-    You do not have permission to view these settings. Contact your administrator
-    for access.
+    You do not have permission to view these settings. Contact your
+    administrator for access.
   </p>
   <a routerLink="/account">Return to your account</a>
   }
@@ -76,13 +76,14 @@
           [name]="field.key"
           [ngModel]="drafts()[field.key]"
           (ngModelChange)="edit(field.key, $event)"
+          [readonly]="frozen()"
           [attr.aria-invalid]="errorOf(field.key) ? 'true' : null"
         />
-        <span matTextSuffix>{{ field.unit }}</span>
+        <span matTextSuffix class="unit">{{ field.unit }}</span>
         @if (errorOf(field.key); as message) {
-        <mat-hint class="field-error" [id]="field.key + '-error'">{{
-          message
-        }}</mat-hint>
+        <mat-hint class="field-error" [id]="field.key + '-error'"
+          >{{ message }}</mat-hint
+        >
         } @else {
         <mat-hint [id]="field.key + '-hint'">{{ hintOf(field) }}</mat-hint>
         } @if (endHintOf(field.key); as end) {
@@ -94,8 +95,8 @@
         mat-button
         type="button"
         (click)="useInstaller()"
-        [disabled]="installerMode()"
-        [disabledInteractive]="installerMode()"
+        [disabled]="installerMode() || frozen()"
+        [disabledInteractive]="installerMode() || frozen()"
       >
         Use installer value
       </button>
@@ -155,6 +156,7 @@
       >
         Check save status
       </button>
+      @if (canWrite()) {
       <button
         mat-stroked-button
         type="button"
@@ -163,6 +165,7 @@
       >
         Retry save
       </button>
+      }
     </div>
   </section>
   } @if (confirmed().length) {

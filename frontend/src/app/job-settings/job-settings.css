@@ -53,8 +53,9 @@
   margin-block: -8px;
   color: var(--cc-text-secondary);
 }
-/* The unit after each value. */
-.settings-content .mat-mdc-form-field-text-suffix {
+/* The unit after each value. Material's suffix wrapper takes no page encapsulation attribute,
+   so the projected span carries the class (R8). */
+.settings-content .unit {
   color: var(--cc-text-secondary);
   white-space: nowrap;
 }

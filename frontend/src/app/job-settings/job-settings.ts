@@ -46,14 +46,38 @@ import {
 import { JobSettingsStore } from './job-settings.store';
 
 type PendingSave = z.infer<typeof jobSettingsWriteSchema>;
-type Drafts = Record<keyof JobSettings, string>;
-type StoredKey = Exclude<keyof JobSettings, 'batchConcurrency'>;
+type SettingKey = keyof JobSettings;
+type Drafts = Record<SettingKey, string>;
 
 interface ConfirmedChange {
-  readonly key: keyof JobSettings;
+  readonly key: SettingKey;
   readonly text: string;
   readonly timing: string;
 }
+
+/**
+ * The stored pending save. The changed keys and the installer value survive a reload, so a
+ * matching receipt still shows `Save confirmed` after the read already holds the write (R2).
+ */
+interface PendingRecord {
+  readonly request: PendingSave;
+  readonly changed: readonly SettingKey[];
+  readonly installerBatchConcurrency: number;
+}
+
+const settingKeySchema = z.enum([
+  'batchConcurrency',
+  'jobBatchSize',
+  'googleBatchLimit',
+  'quotaTimeLimitSeconds',
+  'quotaMaxWaitSeconds',
+]);
+
+const pendingRecordSchema = z.strictObject({
+  request: jobSettingsWriteSchema,
+  changed: z.array(settingKeySchema).min(1),
+  installerBatchConcurrency: z.number().int().min(1).max(64),
+});
 
 const EMPTY_DRAFTS: Drafts = {
   batchConcurrency: '',
@@ -84,12 +108,13 @@ export class JobSettingsPage implements OnDestroy, OnInit {
     fields: JOB_SETTINGS_FIELDS.filter((field) => field.card === card.id),
   }));
   protected readonly drafts = signal<Drafts>(EMPTY_DRAFTS);
+  /** The keys the person edited. A newer read never turns an untouched field into an edit. */
+  protected readonly edited = signal<ReadonlySet<SettingKey>>(new Set());
   protected readonly installerMode = signal(false);
   protected readonly baseRevision = signal<number | null>(null);
-  protected readonly dirty = signal(false);
   protected readonly busy = signal(false);
   protected readonly saving = signal(false);
-  protected readonly pending = signal<PendingSave | null>(null);
+  protected readonly pending = signal<PendingRecord | null>(null);
   protected readonly receipt = signal<JobSettingsReceipt | null>(null);
   protected readonly confirmed = signal<readonly ConfirmedChange[]>([]);
   protected readonly conflict = signal(false);
@@ -115,6 +140,13 @@ export class JobSettingsPage implements OnDestroy, OnInit {
   /** The pending section replaces the action row until a save request starts again. */
   protected readonly pendingVisible = computed(
     () => !!this.pending() && !this.saving(),
+  );
+  /**
+   * The draft waits for a request answer or for a pending save to settle (R1). The inputs and
+   * the installer action take no change while a request runs or a pending save exists.
+   */
+  protected readonly frozen = computed(
+    () => this.busy() || this.saving() || !!this.pending(),
   );
   protected readonly changed = computed(() =>
     JOB_SETTINGS_FIELDS.filter((field) => this.changedOf(field.key)).map(
@@ -175,9 +207,9 @@ export class JobSettingsPage implements OnDestroy, OnInit {
     try {
       const raw = sessionStorage.getItem(this.storageKey);
       if (raw) {
-        const saved = jobSettingsWriteSchema.parse(JSON.parse(raw));
-        this.pending.set(saved);
-        this.applyPending(saved);
+        const record = pendingRecordSchema.parse(JSON.parse(raw));
+        this.pending.set(record);
+        this.applyPending(record);
       }
     } catch {
       this.storageError.set(
@@ -206,8 +238,7 @@ export class JobSettingsPage implements OnDestroy, OnInit {
     effect(() => {
       const state = this.store.state();
       untracked(() => {
-        if (!state || this.dirty() || this.pending()) return;
-        this.loadDrafts(state);
+        if (state) this.syncState(state);
       });
     });
   }
@@ -225,14 +256,14 @@ export class JobSettingsPage implements OnDestroy, OnInit {
     return hintText(field, this.store.state()?.installerBatchConcurrency ?? 1);
   }
 
-  protected errorOf(key: keyof JobSettings): string {
+  protected errorOf(key: SettingKey): string {
     const state = this.store.state();
     if (!state || !this.store.readable() || this.auth.interrupted()) return '';
     const field = fieldOf(key);
     if (key === 'batchConcurrency' && this.installerMode()) return '';
+    // A saved value keeps its meaning until the person edits the field (design gap 3, R7).
+    if (!this.edited().has(key)) return '';
     const text = this.drafts()[key];
-    if (text === inputText(pageValue(appliedStored(state, key), field)))
-      return '';
     if (!/^\d+$/.test(text)) return rangeErrorText(field);
     const value = Number(text);
     return value >= field.min && value <= field.max
@@ -240,9 +271,9 @@ export class JobSettingsPage implements OnDestroy, OnInit {
       : rangeErrorText(field);
   }
 
-  protected changedOf(key: keyof JobSettings): boolean {
+  protected changedOf(key: SettingKey): boolean {
     const state = this.store.state();
-    if (!state) return false;
+    if (!state || !this.edited().has(key)) return false;
     const stored = savedStored(state, key);
     if (key === 'batchConcurrency') {
       const installer = stored === null;
@@ -257,40 +288,39 @@ export class JobSettingsPage implements OnDestroy, OnInit {
     );
   }
 
-  protected endHintOf(key: keyof JobSettings): string {
+  protected endHintOf(key: SettingKey): string {
     const state = this.store.state();
     if (!state || !this.changedOf(key) || this.errorOf(key)) return '';
     const field = fieldOf(key);
-    return changedText(
-      field,
-      pageValue(appliedStored(state, key), field),
-    );
+    return changedText(field, pageValue(appliedStored(state, key), field));
   }
 
-  protected valueOf(key: keyof JobSettings): string {
+  protected valueOf(key: SettingKey): string {
     const state = this.store.state();
     if (!state) return '';
     const field = fieldOf(key);
     return `${valueText(pageValue(appliedStored(state, key), field))} ${field.unit}`;
   }
 
-  protected edit(key: keyof JobSettings, value: string) {
+  protected edit(key: SettingKey, value: string) {
+    if (this.frozen()) return;
     this.drafts.update((drafts) => ({ ...drafts, [key]: value }));
     if (key === 'batchConcurrency') this.installerMode.set(false);
-    this.dirty.set(true);
+    this.edited.update((edited) => new Set(edited).add(key));
     this.receipt.set(null);
     this.confirmed.set([]);
   }
 
   protected useInstaller() {
     const state = this.store.state();
-    if (!state || this.installerMode() || !this.canWrite()) return;
+    if (!state || this.frozen() || this.installerMode() || !this.canWrite())
+      return;
     this.installerMode.set(true);
     this.drafts.update((drafts) => ({
       ...drafts,
       batchConcurrency: inputText(state.installerBatchConcurrency),
     }));
-    this.dirty.set(true);
+    this.edited.update((edited) => new Set(edited).add('batchConcurrency'));
     this.receipt.set(null);
     this.confirmed.set([]);
     this.focusResult(this.operation, 'input#batchConcurrency');
@@ -323,41 +353,69 @@ export class JobSettingsPage implements OnDestroy, OnInit {
     void this.store.refresh();
   }
 
-  private loadDrafts(state: JobSettingsState) {
-    const saved = state.settings?.batchConcurrency ?? null;
-    this.installerMode.set(saved === null);
-    this.drafts.set({
-      batchConcurrency: inputText(saved ?? state.installerBatchConcurrency),
-      jobBatchSize: inputText(
-        pageValue(savedNumber(state, 'jobBatchSize'), fieldOf('jobBatchSize')),
-      ),
-      googleBatchLimit: inputText(
-        pageValue(
-          savedNumber(state, 'googleBatchLimit'),
-          fieldOf('googleBatchLimit'),
-        ),
-      ),
-      quotaTimeLimitSeconds: inputText(
-        pageValue(
-          savedNumber(state, 'quotaTimeLimitSeconds'),
-          fieldOf('quotaTimeLimitSeconds'),
-        ),
-      ),
-      quotaMaxWaitSeconds: inputText(
-        pageValue(
-          savedNumber(state, 'quotaMaxWaitSeconds'),
-          fieldOf('quotaMaxWaitSeconds'),
-        ),
-      ),
-    });
-    this.baseRevision.set(state.revision);
-    this.dirty.set(false);
+  /** The text of a field that holds its saved value. */
+  private savedText(state: JobSettingsState, key: SettingKey): string {
+    if (key === 'batchConcurrency')
+      return inputText(
+        state.settings?.batchConcurrency ?? state.installerBatchConcurrency,
+      );
+    return inputText(pageValue(savedNumber(state, key), fieldOf(key)));
   }
 
-  private applyPending(input: PendingSave) {
+  private loadDrafts(state: JobSettingsState) {
+    this.installerMode.set((state.settings?.batchConcurrency ?? null) === null);
+    this.drafts.set({
+      batchConcurrency: this.savedText(state, 'batchConcurrency'),
+      jobBatchSize: this.savedText(state, 'jobBatchSize'),
+      googleBatchLimit: this.savedText(state, 'googleBatchLimit'),
+      quotaTimeLimitSeconds: this.savedText(state, 'quotaTimeLimitSeconds'),
+      quotaMaxWaitSeconds: this.savedText(state, 'quotaMaxWaitSeconds'),
+    });
+    this.baseRevision.set(state.revision);
+    this.edited.set(new Set());
+  }
+
+  /**
+   * A newer read lands over the form (R5). Edited fields keep their draft. Untouched fields take
+   * the new saved values, so the next save never repeats an old value over a concurrent change.
+   */
+  private rebase(state: JobSettingsState) {
+    const edited = this.edited();
+    const drafts = { ...this.drafts() };
+    for (const field of JOB_SETTINGS_FIELDS)
+      if (!edited.has(field.key))
+        drafts[field.key] = this.savedText(state, field.key);
+    if (!edited.has('batchConcurrency'))
+      this.installerMode.set(
+        (state.settings?.batchConcurrency ?? null) === null,
+      );
+    this.drafts.set(drafts);
+    this.baseRevision.set(state.revision);
+  }
+
+  private syncState(state: JobSettingsState) {
+    if (this.pending()) {
+      // The pending request is frozen. An installer-mode draft names the loaded installer value.
+      if (this.installerMode())
+        this.drafts.update((drafts) => ({
+          ...drafts,
+          batchConcurrency: inputText(state.installerBatchConcurrency),
+        }));
+      return;
+    }
+    if (this.edited().size) this.rebase(state);
+    else this.loadDrafts(state);
+  }
+
+  private applyPending(record: PendingRecord) {
+    const input = record.request;
     this.installerMode.set(input.settings.batchConcurrency === null);
     this.drafts.set({
-      batchConcurrency: inputText(input.settings.batchConcurrency ?? 1),
+      batchConcurrency: inputText(
+        input.settings.batchConcurrency ??
+          this.store.state()?.installerBatchConcurrency ??
+          record.installerBatchConcurrency,
+      ),
       jobBatchSize: inputText(input.settings.jobBatchSize),
       googleBatchLimit: inputText(input.settings.googleBatchLimit),
       quotaTimeLimitSeconds: inputText(
@@ -366,19 +424,21 @@ export class JobSettingsPage implements OnDestroy, OnInit {
       quotaMaxWaitSeconds: inputText(input.settings.quotaMaxWaitSeconds),
     });
     this.baseRevision.set(input.expectedRevision);
-    this.dirty.set(true);
+    this.edited.set(new Set(record.changed));
   }
 
-  private numberFor(state: JobSettingsState, key: StoredKey): number {
-    if (!this.changedOf(key)) return savedNumber(state, key);
+  /** The value that a save body sends for one field. An untouched field keeps the saved value. */
+  private storedFor(state: JobSettingsState, key: SettingKey): number | null {
+    if (!this.changedOf(key)) return savedStored(state, key);
+    if (key === 'batchConcurrency')
+      return this.installerMode() ? null : Number(this.drafts()[key]);
     return Number(this.drafts()[key]) * fieldOf(key).scale;
   }
 
-  private persistPending(value: PendingSave | null) {
+  private persistPending(value: PendingRecord | null) {
     this.pending.set(value);
     try {
-      if (value)
-        sessionStorage.setItem(this.storageKey, JSON.stringify(value));
+      if (value) sessionStorage.setItem(this.storageKey, JSON.stringify(value));
       else sessionStorage.removeItem(this.storageKey);
       this.storageError.set('');
     } catch {
@@ -422,36 +482,37 @@ export class JobSettingsPage implements OnDestroy, OnInit {
     )
       return;
     const retry = !!this.pending();
-    let input = this.pending();
-    if (input && input.customerId !== state.customerId) {
+    let record = this.pending();
+    if (record && record.request.customerId !== state.customerId) {
       this.error.set(
         'The pending save belongs to another customer. Contact the installation operator.',
       );
       return;
     }
-    const before = state;
-    if (!input) {
+    if (!record) {
       if (!this.changed().length || this.errorCount()) return;
       const parsed = jobSettingsWriteSchema.safeParse({
         requestId: crypto.randomUUID(),
         customerId: state.customerId,
         expectedRevision: this.baseRevision() ?? state.revision,
         settings: {
-          batchConcurrency: this.installerMode()
-            ? null
-            : Number(this.drafts().batchConcurrency),
-          jobBatchSize: this.numberFor(state, 'jobBatchSize'),
-          googleBatchLimit: this.numberFor(state, 'googleBatchLimit'),
-          quotaTimeLimitSeconds: this.numberFor(state, 'quotaTimeLimitSeconds'),
-          quotaMaxWaitSeconds: this.numberFor(state, 'quotaMaxWaitSeconds'),
+          batchConcurrency: this.storedFor(state, 'batchConcurrency'),
+          jobBatchSize: this.storedFor(state, 'jobBatchSize'),
+          googleBatchLimit: this.storedFor(state, 'googleBatchLimit'),
+          quotaTimeLimitSeconds: this.storedFor(state, 'quotaTimeLimitSeconds'),
+          quotaMaxWaitSeconds: this.storedFor(state, 'quotaMaxWaitSeconds'),
         },
       });
       if (!parsed.success) {
         this.error.set('The settings are invalid. Check each value and retry.');
         return;
       }
-      input = parsed.data;
-      this.persistPending(input);
+      record = {
+        request: parsed.data,
+        changed: this.changed(),
+        installerBatchConcurrency: state.installerBatchConcurrency,
+      };
+      this.persistPending(record);
     }
     const operation = ++this.operation;
     const csrf = this.auth.session()?.csrfToken;
@@ -461,10 +522,13 @@ export class JobSettingsPage implements OnDestroy, OnInit {
     this.notice.set('');
     this.receipt.set(null);
     try {
-      const response = await this.auth.request('/api/job-settings', input);
+      const response = await this.auth.request(
+        '/api/job-settings',
+        record.request,
+      );
       const body: unknown = await response.json();
       if (!this.current(operation, csrf)) return;
-      if (response.ok) this.acceptReceipt(body, input, before);
+      if (response.ok) await this.acceptReceipt(body, record);
       else if (response.status === 409) {
         this.persistPending(null);
         this.conflict.set(true);
@@ -498,9 +562,9 @@ export class JobSettingsPage implements OnDestroy, OnInit {
   }
 
   protected async checkReceipt() {
-    const input = this.pending();
+    const record = this.pending();
     if (
-      !input ||
+      !record ||
       this.busy() ||
       !this.store.readable() ||
       this.auth.interrupted()
@@ -513,14 +577,12 @@ export class JobSettingsPage implements OnDestroy, OnInit {
     this.notice.set('Checking the save receipt.');
     try {
       const response = await this.auth.request(
-        `/api/job-settings/receipts/${input.requestId}`,
+        `/api/job-settings/receipts/${record.request.requestId}`,
       );
       const body: unknown = await response.json();
       if (!this.current(operation, csrf)) return;
-      const state = this.store.state();
-      if (response.ok) {
-        if (state) this.acceptReceipt(body, input, state);
-      } else if (response.status === 404)
+      if (response.ok) await this.acceptReceipt(body, record);
+      else if (response.status === 404)
         this.notice.set(
           'The save is not confirmed yet. Select Retry save to try again.',
         );
@@ -547,12 +609,10 @@ export class JobSettingsPage implements OnDestroy, OnInit {
     return '#settings-status';
   }
 
-  private async acceptReceipt(
-    body: unknown,
-    input: PendingSave,
-    before: JobSettingsState,
-  ) {
+  /** The receipt must match this save. The stored change list survives a reload (R2, R3). */
+  private async acceptReceipt(body: unknown, record: PendingRecord) {
     const receipt = jobSettingsReceiptSchema.parse(body);
+    const input = record.request;
     if (
       receipt.requestId !== input.requestId ||
       receipt.customerId !== input.customerId ||
@@ -562,27 +622,27 @@ export class JobSettingsPage implements OnDestroy, OnInit {
       )
     )
       throw new Error();
+    const installer =
+      this.store.state()?.installerBatchConcurrency ??
+      record.installerBatchConcurrency;
     this.receipt.set(receipt);
     this.baseRevision.set(receipt.revision);
     this.confirmed.set(
-      JOB_SETTINGS_FIELDS.filter(
-        (field) =>
-          receipt.settings[field.key] !== savedStored(before, field.key),
-      ).map((field) => ({
-        key: field.key,
-        text: `${field.label}: ${valueText(
-          pageValue(
-            receipt.settings[field.key] ?? before.installerBatchConcurrency,
-            field,
-          ),
-        )} ${field.unit}.`,
-        timing: field.after,
-      })),
+      record.changed.map((key) => {
+        const field = fieldOf(key);
+        return {
+          key,
+          text: `${field.label}: ${valueText(
+            pageValue(receipt.settings[key] ?? installer, field),
+          )} ${field.unit}.`,
+          timing: field.after,
+        };
+      }),
     );
     this.conflict.set(false);
     this.notice.set('');
     this.error.set('');
-    this.dirty.set(false);
+    this.edited.set(new Set());
     this.persistPending(null);
     await this.store.refresh();
   }

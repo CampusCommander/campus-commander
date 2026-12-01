@@ -171,9 +171,7 @@ export const routes: Routes = [
             inject(Router).parseUrl('/account'),
         ],
         loadComponent: () =>
-          import('./job-settings/job-settings').then(
-            (m) => m.JobSettingsPage,
-          ),
+          import('./job-settings/job-settings').then((m) => m.JobSettingsPage),
       },
       {
         path: 'google-connection',

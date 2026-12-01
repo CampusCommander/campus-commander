@@ -1,4 +1,7 @@
-import type { JobSettings, JobSettingsState } from '@campus/application-contracts';
+import type {
+  JobSettings,
+  JobSettingsState,
+} from '@campus/application-contracts';
 import { countText } from '../users/user-attribute-messages';
 
 /**
@@ -109,7 +112,8 @@ export function savedStored(
   state: JobSettingsState,
   key: keyof JobSettings,
 ): number | null {
-  if (key === 'batchConcurrency') return state.settings?.batchConcurrency ?? null;
+  if (key === 'batchConcurrency')
+    return state.settings?.batchConcurrency ?? null;
   return state.settings?.[key] ?? state.effective[key];
 }
 
@@ -135,10 +139,7 @@ export function appliedStored(
 }
 
 /** A stored value in the unit that the page shows. */
-export function pageValue(
-  stored: number,
-  field: JobSettingField,
-): number {
+export function pageValue(stored: number, field: JobSettingField): number {
   return stored / field.scale;
 }
 
@@ -147,9 +148,9 @@ export function valueText(value: number): string {
   return countText(Number(value.toFixed(2)));
 }
 
-/** The text of an input, which holds digits without separators. */
+/** The text of an input, which holds digits without separators and at most two decimals. */
 export function inputText(value: number): string {
-  return String(value);
+  return String(Number(value.toFixed(2)));
 }
 
 /** The start hint of one field (notes, composition choice 6). */
@@ -173,9 +174,6 @@ export function rangeErrorText(field: JobSettingField): string {
 }
 
 /** The end hint of a changed field (notes, composition choice 7). */
-export function changedText(
-  field: JobSettingField,
-  savedPage: number,
-): string {
+export function changedText(field: JobSettingField, savedPage: number): string {
   return `Changed from ${valueText(savedPage)}. ${field.before}`;
 }
