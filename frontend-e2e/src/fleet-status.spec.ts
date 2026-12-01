@@ -6,6 +6,7 @@ import {
   type Page,
   type TestInfo,
 } from '@playwright/test';
+import { GOOGLE_HEALTH_CAPABILITY_IDS } from '@campus/application-contracts';
 import { installLiveStreams, liveStreams } from './live-streams';
 
 const customerId = 'C0123456';
@@ -13,7 +14,16 @@ const observedAt = '2026-11-30T12:12:00.000Z';
 /** The scenario instant of the stored design: Monday, November 30, 2026, 9:15 AM Eastern. */
 const frozenNow = '2026-11-30T14:15:00.000Z';
 const readAt = '2026-11-30T14:15:00.000Z';
-const grants = [
+/** A health check older than GOOGLE_HEALTH_FRESH_SECONDS, against the frozen clock. */
+const staleCheckAt = '2026-11-29T14:00:00.000Z';
+
+type Grant = {
+  action: string;
+  scope: { kind: 'district'; customerId: string } | { kind: 'platform' };
+};
+
+/** The Platform Admin persona of the stored frames 01 to 08. */
+const grants: Grant[] = [
   { action: 'devices:read', scope: { kind: 'district', customerId } },
   { action: 'devices:write', scope: { kind: 'district', customerId } },
   { action: 'devices:commands', scope: { kind: 'district', customerId } },
@@ -26,9 +36,13 @@ const grants = [
   { action: 'users:read', scope: { kind: 'district', customerId } },
   { action: 'jobs:read', scope: { kind: 'district', customerId } },
   { action: 'connection:diagnose', scope: { kind: 'district', customerId } },
+  { action: 'connection:read', scope: { kind: 'platform' } },
+  { action: 'customer:read', scope: { kind: 'platform' } },
+  { action: 'schools:read', scope: { kind: 'district', customerId } },
+  { action: 'platform-users:read', scope: { kind: 'platform' } },
 ];
 /** The device-only person of frame 09: Device Read and Job Read, without User Read. */
-const devicesOnlyGrants = [
+const devicesOnlyGrants: Grant[] = [
   { action: 'devices:read', scope: { kind: 'district', customerId } },
   { action: 'jobs:read', scope: { kind: 'district', customerId } },
 ];
@@ -129,6 +143,8 @@ interface Options {
   matching?: number;
   /** The display name of the signed-in person. */
   displayName?: string;
+  /** The device-only persona of frame 09, without the Platform Admin shell data. */
+  scoped?: boolean;
 }
 
 /** The session, the count route, and every route that the Devices page needs. */
@@ -156,7 +172,7 @@ async function signIn(page: Page, options: Options = {}) {
             id: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
             displayName: options.displayName ?? 'Review administrator',
             permissionVersion: 1,
-            permissions: [],
+            permissions: options.scoped ? [] : ['diagnostics:read'],
             grants: options.grants ?? grants,
             preferences: {
               theme: options.theme ?? 'light',
@@ -228,12 +244,83 @@ async function signIn(page: Page, options: Options = {}) {
           checkedAt: observedAt,
         },
       });
+    if (path === '/api/jobs/activity')
+      return route.fulfill({ json: { summary: null } });
     if (path === '/api/customer')
-      return route.fulfill({ json: { customer: null } });
+      return route.fulfill({
+        json: {
+          customer: options.scoped
+            ? null
+            : {
+                customerId,
+                primaryDomain: 'example.org',
+                settings: { displayName: 'example.org' },
+                revision: 1,
+                lastRequestId: null,
+                onboarding: {
+                  customerConfirmedAt: observedAt,
+                  settingsConfirmedAt: null,
+                  lastGoogleObservationAt: observedAt,
+                },
+              },
+        },
+      });
     if (path === '/api/google-connection')
-      return route.fulfill({ json: { connection: null } });
+      return route.fulfill({
+        json: {
+          connection: options.scoped
+            ? null
+            : {
+                customerId,
+                generation: 1,
+                observation: {
+                  customerId,
+                  primaryDomain: 'example.org',
+                  domains: [
+                    {
+                      name: 'example.org',
+                      primary: true,
+                      verified: true,
+                      aliases: [],
+                    },
+                  ],
+                },
+                observedAt,
+                confirmedAt: observedAt,
+                clientId: '100000000000000000001',
+                subject: 'admin@example.org',
+              },
+        },
+      });
     if (path === '/api/google-connection/health')
-      return route.fulfill({ json: { health: null } });
+      return route.fulfill({
+        json: {
+          health: options.scoped
+            ? null
+            : {
+                connectionState: 'active',
+                customerId,
+                generation: 1,
+                observedAt: readAt,
+                backgroundFailure: null,
+                check: null,
+                capabilities: GOOGLE_HEALTH_CAPABILITY_IDS.map(
+                  (capability) => ({
+                    capability,
+                    scopeVerified: true,
+                    failure: null,
+                    checkedAt: staleCheckAt,
+                    lastSucceededAt: staleCheckAt,
+                    correlationId: null,
+                  }),
+                ),
+              },
+        },
+      });
+    if (path === '/api/diagnostics')
+      return route.fulfill({
+        json: { status: 'ready', observedAt: readAt, checks: [] },
+      });
     return route.fulfill({ status: 404, json: {} });
   });
 }
@@ -319,6 +406,52 @@ test('draws the overview and places the navigation item after Users', async ({
   await expect(
     page.getByRole('button', { name: 'Refresh Devices' }),
   ).toBeVisible();
+  // The filled app shell of the stored Platform Admin frames, not an empty district persona.
+  await expect(page.locator('.customer-identity')).toContainText('example.org');
+  await expect(page.locator('.customer-identity')).toContainText(customerId);
+  const navLabels = await page
+    .locator('nav a[aria-label]')
+    .evaluateAll((links) =>
+      links.map((link) => link.getAttribute('aria-label')),
+    );
+  expect(navLabels).toEqual([
+    'Devices',
+    'Users',
+    'Fleet Status',
+    'Jobs',
+    'Google connection',
+    'Customer settings',
+    'Your account',
+    'Diagnostics',
+    'Schools',
+    'Platform access',
+    'Platform invitations',
+  ]);
+  await expect(
+    page.locator('footer a', { hasText: 'Services ready' }),
+  ).toBeVisible();
+  await expect(
+    page.locator('footer a', { hasText: 'Google results are out of date' }),
+  ).toBeVisible();
+  // Ordinary Contact and Battery rows align with their column headings: no tree-toggle spacer.
+  for (const index of [1, 2]) {
+    const section = page.locator('section.sec').nth(index);
+    const headingX = await section
+      .locator('th.mat-mdc-header-cell')
+      .first()
+      .evaluate((cell) => {
+        const range = document.createRange();
+        range.selectNodeContents(cell);
+        return range.getBoundingClientRect().x;
+      });
+    const label = await section
+      .locator('td.mat-mdc-cell')
+      .first()
+      .locator('span')
+      .first()
+      .boundingBox();
+    expect(Math.abs((label?.x ?? -1) - headingX)).toBeLessThanOrEqual(1);
+  }
   // The active navigation item marks the page.
   await expect(page.locator('nav a.active')).toHaveAttribute(
     'aria-label',
@@ -417,6 +550,9 @@ test('shows the failed sync with the stale banner and Stale sections', async ({
   await expect(
     page.getByRole('link', { name: '205 devices, battery Replace now' }),
   ).toBeVisible();
+  // The approved stale banner keeps the paragraph margin: 104 px high.
+  const banner = await page.locator('section.banner').boundingBox();
+  expect(Math.abs((banner?.height ?? 0) - 104)).toBeLessThanOrEqual(2);
   await shot(page, testInfo, '06-stale-failed');
   const results = await new AxeBuilder({ page }).analyze();
   expect(results.violations).toEqual([]);
@@ -458,6 +594,11 @@ test('shows the first-run card and starts a refresh', async ({
     page.getByRole('link', { name: 'Fleet Status help' }),
   ).toBeVisible();
   await expect(page.locator('section.sec')).toHaveCount(0);
+  // The approved first-run geometry: a 24 px head and a 142 px card.
+  const head = await page.locator('.empty-head').boundingBox();
+  const card = await page.locator('section.empty-card').boundingBox();
+  expect(Math.abs((head?.height ?? 0) - 24)).toBeLessThanOrEqual(1);
+  expect(Math.abs((card?.height ?? 0) - 142)).toBeLessThanOrEqual(2);
   await shot(page, testInfo, '07-first-run');
   const results = await new AxeBuilder({ page }).analyze();
   expect(results.violations).toEqual([]);
@@ -810,6 +951,7 @@ test('shows Fleet Status to a person without User Read', async ({
   await signIn(page, {
     grants: devicesOnlyGrants,
     displayName: 'Sam Ruiz',
+    scoped: true,
   });
   await page.goto('/fleet-status');
   await expect(

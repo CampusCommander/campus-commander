@@ -69,6 +69,7 @@ function setup(
     loaded?: boolean;
     loading?: boolean;
     denied?: boolean;
+    readable?: boolean;
     error?: string;
   } = {},
 ) {
@@ -89,7 +90,7 @@ function setup(
     refreshPending: computed(
       () => starting() || state()?.sync?.status === 'running',
     ),
-    readable: signal(true),
+    readable: signal(options.readable ?? true),
     init: vi.fn().mockResolvedValue(undefined),
     leave: vi.fn(),
     retry: vi.fn(),
@@ -465,4 +466,39 @@ it('shows the exact time on hover and on keyboard focus', () => {
   expect(time?.getAttribute('tabindex')).toBe('0');
   expect(time?.querySelector('.exact')?.textContent).toBe(exact);
   // The browser check proves the reveal: the unit environment applies no focus style.
+});
+
+it('keeps Try again after a failed reread and keeps the cached sections', () => {
+  const { section, button, store, text } = setup({
+    error: 'The device counts did not load.',
+  });
+  expect(text()).toContain('The device counts did not load.');
+  expect(section('Battery')).toBeDefined();
+  const retry = button('Try again');
+  expect(retry).toBeDefined();
+  retry?.click();
+  expect(store.retry).toHaveBeenCalled();
+});
+
+it('hides the sections when Device Read disappears', () => {
+  const { text } = setup({ readable: false });
+  expect(text()).toContain('Fleet Status');
+  expect(text()).not.toContain('Devices by organization unit');
+  expect(text()).not.toContain('Refresh Devices');
+});
+
+it('closes the root from its toggle and keeps focus', () => {
+  const { fixture, element, section } = setup();
+  const ou = section('Devices by organization unit');
+  const toggle = ou?.querySelector<HTMLButtonElement>(
+    'button[aria-label="Collapse /"]',
+  );
+  expect(toggle?.getAttribute('aria-expanded')).toBe('true');
+  toggle?.focus();
+  toggle?.click();
+  fixture.detectChanges();
+  expect(toggle?.getAttribute('aria-expanded')).toBe('false');
+  expect(document.activeElement).toBe(toggle);
+  expect(element.querySelector('[aria-label="Expand /Carts"]')).toBeNull();
+  expect(element.querySelector('[aria-label="Expand /"]')).not.toBeNull();
 });
