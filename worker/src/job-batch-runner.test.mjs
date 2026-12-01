@@ -1,11 +1,19 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import test from 'node:test';
+import { JWT, OAuth2Client } from 'google-auth-library';
 import {
   BatchServiceError,
+  GoogleBatchService,
   GoogleConnectionError,
+  GoogleDeviceReader,
 } from '@campus/google-connection';
 import { JOB_BATCH_INPUT_MAX_BYTES } from '@campus/application-contracts';
+import {
+  fakeGoogle,
+  perKey,
+  testClock,
+} from '../../libs/google-connection/src/lib/batch-fake.mjs';
 import { JobBatchRunner, jobBatchRequestSchema } from './job-batch-runner.ts';
 import { DeviceSyncError } from './device-sync.ts';
 
@@ -533,6 +541,62 @@ function seedCurrent(store, state, file) {
   store.files.set(state.resultArtifactId, JSON.stringify(file));
 }
 
+/** One ChromeOS device answer of the production reader. */
+const directoryDeviceReply = (id, extra = {}) => ({
+  status: 200,
+  body: {
+    deviceId: id,
+    serialNumber: `S-${id}`,
+    orgUnitPath: '/School A',
+    status: 'ACTIVE',
+    annotatedLocation: extra.annotatedLocation ?? null,
+  },
+});
+
+/** One 429 answer with a Retry-After hint. */
+const quotaReply = (seconds) => ({
+  status: 429,
+  body: { error: { code: 429, errors: [{ reason: 'rateLimitExceeded' }] } },
+  headers: { 'Retry-After': String(seconds) },
+});
+
+/**
+ * The production reader and the production batch service on one fake clock. The mock token client
+ * replaces the OAuth exchange, so the retry, the hinted wait, and the stall clock all run the
+ * shipped code without a live Google call.
+ */
+function productionReader(t, answer, outer, advance) {
+  const google = fakeGoogle(answer, outer === undefined ? {} : { outer });
+  t.mock.method(JWT.prototype, 'getAccessToken', async function () {
+    return { token: 'fixture-token' };
+  });
+  t.mock.method(JWT.prototype, 'getTokenInfo', async function () {
+    return {
+      scopes: [...this.scopes],
+      expiry_date: Date.now() + 3_500_000,
+    };
+  });
+  t.mock.method(OAuth2Client.prototype, 'request', (options) =>
+    google.client.request(options),
+  );
+  const clock = testClock(() => 0.5);
+  const sleep = advance === undefined ? clock.sleep : advance(clock);
+  return {
+    google,
+    clock,
+    sleep,
+    reader: new GoogleDeviceReader({
+      batch: new GoogleBatchService({
+        now: clock.now,
+        sleep,
+        random: clock.random,
+      }),
+      sleep,
+      backoff: () => 0,
+    }),
+  };
+}
+
 test('the request schema refuses a body that is not the eight flow keys', () => {
   assert.throws(() =>
     jobBatchRequestSchema.parse({ ...requestOf(), extra: 1 }),
@@ -867,6 +931,45 @@ test('a publish that reads a cancel request keeps the round at home', async () =
   );
 });
 
+test('the final publication applies the cancel request that commits before its lock', async () => {
+  // R5: the reader fails before any write leaves, so the attempt records network-failure. The
+  // cancel request commits after that record and before the final publication takes the job lock.
+  const fixtureValue = fixture({
+    cancelRequested: true,
+    failure: { outcome: 'recorded', failure: 'network-failure' },
+    renew: () => ({
+      outcome: 'renewed',
+      cancelRequested: true,
+      stopReason: null,
+    }),
+  });
+  fixtureValue.reader.patchDevices = async () => {
+    throw new GoogleConnectionError('network-failure');
+  };
+  seedInput(fixtureValue.store, inputFile([updateItem(1, 'd1')]));
+  const answer = await runnerOf(fixtureValue).run(
+    requestOf(),
+    AbortSignal.timeout(5000),
+  );
+  assert.equal(answer.outcome, 'settled');
+  assert.equal(answer.failure, null);
+  const versions = stagedVersions(fixtureValue.store);
+  assert.equal(versions.length, 1);
+  assert.deepEqual(
+    versions[0].items.map((item) => [item.outcome, item.reason]),
+    [['cancelled', 'cancelled']],
+  );
+  assert.deepEqual(JSON.parse(fixtureValue.state.publishCalls.at(-1).counts), {
+    succeeded: 0,
+    failed: 0,
+    unknown: 0,
+    skipped: 0,
+    cancelled: 1,
+    expired: 0,
+    issued: 0,
+  });
+});
+
 test('a rejected publish answers attempt-fenced without a send', async () => {
   const fixtureValue = fixture({ publishRejection: 'lease-expired' });
   seedInput(fixtureValue.store, inputFile([updateItem(1, 'd1')]));
@@ -986,12 +1089,62 @@ test('the 55-minute timer publishes an empty sending list and releases the batch
   );
 });
 
-test('a quota stall past the time limit fails the open items with quota-time-limit', async () => {
-  const fixtureValue = fixture({ failParts: new Set(['d2']) });
+test('a hinted quota stall retries past the old count and settles on the fake clock', async (t) => {
+  const fixtureValue = fixture();
+  fixtureValue.state.settings = {
+    ...settings,
+    quotaTimeLimitSeconds: 900,
+    quotaMaxWaitSeconds: 1,
+  };
+  seedInput(fixtureValue.store, inputFile([updateItem(1, 'd1')]));
+  const { google, clock, reader } = productionReader(
+    t,
+    perKey({
+      d1: [
+        ...Array(50).fill(quotaReply(1)),
+        directoryDeviceReply('d1', { annotatedLocation: '/School B' }),
+      ],
+    }),
+  );
+  fixtureValue.reader = reader;
+  const answer = await runnerOf(fixtureValue).run(
+    requestOf(),
+    AbortSignal.timeout(5000),
+  );
+  assert.equal(answer.outcome, 'settled');
+  const final = stagedVersions(fixtureValue.store).at(-1);
+  assert.deepEqual(
+    [final.items[0].outcome, final.items[0].quotaRetries],
+    ['succeeded', 50],
+  );
+  assert.equal(google.sent.length, 51, '50 retries then the success');
+  assert.equal(clock.waits.length, 50);
+  assert.deepEqual(
+    new Set(clock.waits),
+    new Set([1_050]),
+    'every hinted wait is capped at one second plus five percent',
+  );
+});
+
+test('a quota stall past the time limit settles the open item failed', async (t) => {
+  const fixtureValue = fixture();
+  fixtureValue.state.settings = {
+    ...settings,
+    quotaTimeLimitSeconds: 2,
+    quotaMaxWaitSeconds: 1,
+  };
   seedInput(
     fixtureValue.store,
     inputFile([updateItem(1, 'd1'), updateItem(2, 'd2')]),
   );
+  const { google, clock, reader } = productionReader(
+    t,
+    perKey({
+      d1: [directoryDeviceReply('d1', { annotatedLocation: '/School B' })],
+      d2: Array(100).fill(quotaReply(1)),
+    }),
+  );
+  fixtureValue.reader = reader;
   const answer = await runnerOf(fixtureValue).run(
     requestOf(),
     AbortSignal.timeout(5000),
@@ -1006,8 +1159,15 @@ test('a quota stall past the time limit fails the open items with quota-time-lim
       ['failed', 'quota-time-limit'],
     ],
   );
-  // No retry count ended the call: the one round carried both items.
-  assert.deepEqual(fixtureValue.reader.calls, [['d1', 'd2']]);
+  assert.equal(
+    google.sent.flat().filter((part) => part.key === 'd2').length,
+    3,
+    'the retry that would pass the limit never reaches the transport',
+  );
+  assert.ok(
+    clock.waits.every((wait) => wait <= 1_050),
+    JSON.stringify(clock.waits),
+  );
 });
 
 test('a Wipe user data command gets a 30-day watch window', async () => {
@@ -1678,6 +1838,71 @@ test('the renewal keeps running during the final read-back', async () => {
     fixtureValue.state.renewCalls >= before + 3,
     `renewals during the read-back: ${fixtureValue.state.renewCalls - before}`,
   );
+});
+
+test('a quota-stalled final read-back keeps the renewal running on the fake clock', async (t) => {
+  const harness = timerHarness();
+  const fixtureValue = fixture();
+  fixtureValue.state.settings = {
+    ...settings,
+    quotaTimeLimitSeconds: 3600,
+    quotaMaxWaitSeconds: 60,
+  };
+  seedInput(fixtureValue.store, inputFile([updateItem(1, 'd1')]));
+  // A malformed write answer stamps the sent item without settling it. The final read-back then
+  // stalls on hinted quota answers for 50 rounds before it finds the device.
+  let boundary = 0;
+  const { clock, sleep, reader, google } = productionReader(
+    t,
+    perKey({
+      d1: [
+        ...Array(50).fill(quotaReply(30)),
+        directoryDeviceReply('d1', { annotatedLocation: '/School B' }),
+      ],
+    }),
+    (round) =>
+      round === 0
+        ? {
+            status: 200,
+            headers: { 'content-type': 'text/html' },
+            data: '<html>',
+          }
+        : undefined,
+    (fakeClock) => async (milliseconds, signal) => {
+      const progressed = await fakeClock.sleep(milliseconds, signal);
+      const reached = Math.floor(fakeClock.time / 30_000);
+      while (boundary < reached) {
+        boundary += 1;
+        harness.fireInterval(30_000);
+      }
+      return progressed;
+    },
+  );
+  fixtureValue.reader = reader;
+  const before = fixtureValue.state.renewCalls;
+  const answer = await runnerOf(fixtureValue, {
+    timers: harness.timers,
+    sleep: async (milliseconds, signal) => {
+      await sleep(milliseconds, signal);
+      return !signal.aborted;
+    },
+  }).run(requestOf(), AbortSignal.timeout(5_000));
+  assert.equal(answer.outcome, 'settled');
+  const final = stagedVersions(fixtureValue.store).at(-1);
+  assert.deepEqual(
+    [final.items[0].outcome, final.items[0].verifiedBy],
+    ['succeeded', 'read-back'],
+  );
+  assert.equal(
+    google.sent.flat().filter((part) => part.key === 'd1').length,
+    52,
+    'the write, then the 50 quota-stalled GET rounds and the success',
+  );
+  assert.ok(
+    fixtureValue.state.renewCalls - before >= 50,
+    `renewals during the quota stall: ${fixtureValue.state.renewCalls - before}`,
+  );
+  assert.ok(clock.time >= 50 * 30_000, `virtual stall time: ${clock.time}`);
 });
 
 test('a command poll is scheduled from the final settlement, not its round', async () => {

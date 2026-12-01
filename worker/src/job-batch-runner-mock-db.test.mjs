@@ -14,11 +14,12 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Readable } from 'node:stream';
 import { after, before, test } from 'node:test';
-import { JWT } from 'google-auth-library';
+import { JWT, OAuth2Client } from 'google-auth-library';
 import pg from 'pg';
 import { startMock } from '@campuscommander/admin-sdk-mock';
 import { GOOGLE_CAPABILITIES } from '@campus/application-contracts';
 import {
+  GoogleConnectionError,
   GoogleDeviceReader,
   validateServiceAccount,
 } from '@campus/google-connection';
@@ -694,6 +695,185 @@ async function readVersion(artifactId) {
     chunks.push(Buffer.from(chunk));
   return JSON.parse(Buffer.concat(chunks).toString('utf8'));
 }
+
+test(
+  'a cancel request committed before the final publication lock cancels the unsent item',
+  { timeout: 120_000 },
+  async () => {
+    const target = seeded.filter((device) => device.status === 'ACTIVE')[6];
+    const job = await makeStatusJob(
+      [
+        {
+          deviceId: target.deviceId,
+          serialNumber: target.serialNumber,
+          orgUnitPath: target.orgUnitPath,
+          status: target.status,
+        },
+      ],
+      domain.confirmer,
+    );
+    const reservation = await reserve(job.jobId);
+    let transactions = 0;
+    // R5: the failure is already closed as skipped before the final publication. The cancel
+    // commits after that close and before the publication takes the job lock, as the final
+    // stage did at the reviewed head.
+    const cancellingDatabase = {
+      query: (sql, values) => database.query(sql, values),
+      async transaction(run) {
+        transactions += 1;
+        if (transactions === 1)
+          await migrator.query(
+            `UPDATE cc.jobs SET cancel_requested_at=clock_timestamp(),cancel_requested_by=$2
+             WHERE job_id=$1`,
+            [job.jobId, domain.confirmer.id],
+          );
+        return database.transaction(run);
+      },
+    };
+    const failingReader = {
+      patchDevices: (...args) => reader.patchDevices(...args),
+      issueDeviceCommands: (...args) => reader.issueDeviceCommands(...args),
+      changeDeviceStatus: async () => {
+        throw new GoogleConnectionError('network-failure');
+      },
+      deviceStates: (...args) => reader.deviceStates(...args),
+    };
+    const answer = await new JobBatchRunner(
+      cancellingDatabase,
+      cipher,
+      store,
+      cache(),
+      failingReader,
+    ).run(request(job, reservation), AbortSignal.timeout(120_000));
+    assert.deepEqual(answer, {
+      outcome: 'settled',
+      failure: null,
+      versions: 1,
+    });
+    const batch = await one(
+      `SELECT status,succeeded,failed,unknown,skipped,cancelled,issued,
+        result_version,result_artifact_id
+       FROM cc.job_batches WHERE job_id=$1 AND batch=0`,
+      [job.jobId],
+    );
+    assert.equal(batch.status, 'settled');
+    assert.equal(batch.cancelled, 1);
+    assert.equal(batch.skipped, 0);
+    assert.equal(batch.failed, 0);
+    assert.equal(batch.unknown, 0);
+    assert.equal(batch.issued, 0);
+    assert.equal(batch.result_version, 1);
+    const version = await readVersion(batch.result_artifact_id);
+    assert.deepEqual(
+      version.items.map((item) => [item.outcome, item.reason]),
+      [['cancelled', 'cancelled']],
+    );
+    const jobRow = await one(
+      'SELECT status,failure,cancel_requested_at FROM cc.jobs WHERE job_id=$1',
+      [job.jobId],
+    );
+    assert.equal(jobRow.status, 'cancelled');
+    assert.equal(jobRow.failure, 'network-failure');
+    assert.notEqual(jobRow.cancel_requested_at, null);
+  },
+);
+
+test(
+  'an OAuth mint denial records the failure, sends nothing, and stops the sibling claim',
+  { timeout: 180_000 },
+  async () => {
+    const active = seeded.filter((device) => device.status === 'ACTIVE');
+    const [first, second] = [7, 8].map((index) => ({
+      deviceId: active[index].deviceId,
+      serialNumber: active[index].serialNumber,
+      orgUnitPath: active[index].orgUnitPath,
+      status: active[index].status,
+    }));
+    const job = await makeMultiBatchJob(
+      [[first], [second]],
+      domain.confirmer,
+      'reboot',
+    );
+    const { rows } = await migrator.query(
+      'SELECT cc.reserve_job_batches($1,2) AS result',
+      [domain.customerId],
+    );
+    const reservations = rows[0].result.filter(
+      (entry) => entry.jobId === job.jobId,
+    );
+    assert.equal(reservations.length, 2);
+    const [firstReservation, secondReservation] = reservations;
+    assert.equal(firstReservation.batch, 0);
+    assert.equal(secondReservation.batch, 1);
+    // The mock grants the inventory scope alone. The command call requests the write scope, so
+    // the token endpoint refuses the mint before any multipart request.
+    const key = mock.credential(domain.customerId, [scopes[0]]);
+    const inventoryOnly = {
+      serviceAccount: validateServiceAccount(key, key.client_id),
+      subject: domain.adminEmail,
+    };
+    const restricted = new JobBatchRunner(
+      database,
+      { open: () => inventoryOnly },
+      store,
+      cache(),
+      reader,
+    );
+    const originalRequest = OAuth2Client.prototype.request;
+    const multipart = [];
+    OAuth2Client.prototype.request = function (options) {
+      if (String(options?.url ?? '').includes('/batch/'))
+        multipart.push(options.url);
+      return originalRequest.call(this, options);
+    };
+    let answer;
+    try {
+      answer = await restricted.run(
+        request(job, firstReservation),
+        AbortSignal.timeout(120_000),
+      );
+    } finally {
+      OAuth2Client.prototype.request = originalRequest;
+    }
+    assert.deepEqual(answer, {
+      outcome: 'settled',
+      failure: 'delegation-not-authorized',
+      versions: 1,
+    });
+    assert.deepEqual(multipart, [], 'no multipart request leaves the worker');
+    const batch = await one(
+      `SELECT status,skipped,issued,result_artifact_id
+       FROM cc.job_batches WHERE job_id=$1 AND batch=0`,
+      [job.jobId],
+    );
+    assert.equal(batch.status, 'settled');
+    assert.equal(batch.skipped, 1);
+    assert.equal(batch.issued, 0);
+    const version = await readVersion(batch.result_artifact_id);
+    assert.deepEqual(
+      version.items.map((item) => [item.outcome, item.reason]),
+      [['skipped', 'delegation-not-authorized']],
+    );
+    const jobRow = await one(
+      'SELECT status,failure FROM cc.jobs WHERE job_id=$1',
+      [job.jobId],
+    );
+    assert.equal(jobRow.status, 'running');
+    assert.equal(jobRow.failure, 'delegation-not-authorized');
+    const detail = await one(
+      'SELECT scope_failure,scope_observations FROM cc.device_update_jobs WHERE job_id=$1',
+      [job.jobId],
+    );
+    assert.equal(detail.scope_failure, 'delegation-not-authorized');
+    assert.equal(detail.scope_observations, 1);
+    // The next batch of the stopped job claims nothing and sends nothing.
+    const sibling = await restricted.run(
+      request(job, secondReservation),
+      AbortSignal.timeout(30_000),
+    );
+    assert.deepEqual(sibling, { outcome: 'stopped' });
+  },
+);
 
 test(
   'a reboot batch issues one command and waits for the poll',
