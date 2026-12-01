@@ -84,7 +84,9 @@ export interface JobBatchPollCallOptions {
   /** The request IDs of a multipart request that is about to leave the worker. */
   onSend?(requestIds: readonly string[]): void | Promise<void>;
   /** Every resolved part answer, as the batch service reports it. */
-  onResponse?(event: BatchResponseEvent<DeviceCommandObservation>): void | Promise<void>;
+  onResponse?(
+    event: BatchResponseEvent<DeviceCommandObservation>,
+  ): void | Promise<void>;
 }
 
 /** The timers and the local clock of one poll. A test supplies a fake. */
@@ -230,7 +232,10 @@ export class JobBatchPoll {
   private readonly cipher: Pick<CredentialCipher, 'open'>;
   private readonly store: DeviceArtifactStore;
   private readonly reader: JobBatchPollReader;
-  private readonly setTimeout: (handler: () => void, milliseconds: number) => unknown;
+  private readonly setTimeout: (
+    handler: () => void,
+    milliseconds: number,
+  ) => unknown;
   private readonly clearTimeout: (handle: unknown) => void;
   private readonly now: () => number;
 
@@ -245,7 +250,8 @@ export class JobBatchPoll {
     this.cipher = cipher;
     this.store = store;
     this.reader = reader;
-    this.setTimeout = options.setTimeout ?? ((handler, ms) => setTimeout(handler, ms));
+    this.setTimeout =
+      options.setTimeout ?? ((handler, ms) => setTimeout(handler, ms));
     this.clearTimeout =
       options.clearTimeout ??
       ((handle) => clearTimeout(handle as ReturnType<typeof setTimeout>));
@@ -305,7 +311,8 @@ export class JobBatchPoll {
     let settled = 0;
     // Section 4 step 9: an item past its deadline settles unknown before any GET. A poll that
     // cannot use its credential still settles these items (review R4).
-    for (const item of items) this.settleOverdue(item, now, () => (settled += 1));
+    for (const item of items)
+      this.settleOverdue(item, now, () => (settled += 1));
     const limit = Math.min(POLL_LIMIT, settings.googleBatchLimit);
     const due = items
       .filter(
@@ -371,7 +378,8 @@ export class JobBatchPoll {
     // Review R3: a deadline can elapse during the GET, and Google's first expiry can move the
     // deadline into the past. A final clock read settles every item that is still issued.
     const sweep = await this.clock();
-    for (const item of items) this.settleOverdue(item, sweep, () => (settled += 1));
+    for (const item of items)
+      this.settleOverdue(item, sweep, () => (settled += 1));
     const results = items.map((item) => item.result);
     const anyChange =
       polled > 0 ||
@@ -501,11 +509,7 @@ export class JobBatchPoll {
   }
 
   /** Settle one still-issued item whose deadline came at or before the clock read. */
-  private settleOverdue(
-    item: PollItem,
-    now: Date,
-    count: () => void,
-  ): void {
+  private settleOverdue(item: PollItem, now: Date, count: () => void): void {
     if (item.result.outcome !== 'issued') return;
     if (!pastDeadline(item.result, now)) return;
     item.result = overdueResult(item.result);

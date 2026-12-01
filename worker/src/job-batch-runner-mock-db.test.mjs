@@ -19,10 +19,15 @@ import pg from 'pg';
 import { startMock } from '@campuscommander/admin-sdk-mock';
 import { GOOGLE_CAPABILITIES } from '@campus/application-contracts';
 import {
+  GoogleBatchService,
   GoogleConnectionError,
   GoogleDeviceReader,
   validateServiceAccount,
 } from '@campus/google-connection';
+import {
+  fakeGoogle,
+  perKey,
+} from '../../libs/google-connection/src/lib/batch-fake.mjs';
 import {
   loadMigrations,
   migrate,
@@ -1471,9 +1476,8 @@ test(
     assert.equal(settledVersion.items[0].outcome, 'unknown');
     assert.equal(settledVersion.items[0].reason, 'not-observed');
     assert.equal(
-      (
-        await one('SELECT status FROM cc.jobs WHERE job_id=$1', [job.jobId])
-      ).status,
+      (await one('SELECT status FROM cc.jobs WHERE job_id=$1', [job.jobId]))
+        .status,
       'needs-review',
     );
     console.log(
@@ -1524,6 +1528,317 @@ test(
     assert.equal(version.items[0].outcome, 'issued');
     console.log(
       `MEASURE batch_poll_fenced version=${after.result_version} issued=${after.issued}`,
+    );
+  },
+);
+
+/**
+ * Rewrite the current result version so its issued items are due and past their deadline. The
+ * poll reads the same version number from a new artifact, as the deadline fixture of card B5c.
+ */
+async function makeOverdue(jobId, artifactId) {
+  const version = await readVersion(artifactId);
+  const deadline = new Date(Date.now() - 3_600_000).toISOString();
+  const rewritten = {
+    ...version,
+    items: version.items.map((item) => ({
+      ...item,
+      pollAfter: deadline,
+      pollDeadlineAt: deadline,
+    })),
+  };
+  const staged = await store.stageStream(
+    { schemaVersion: 1, maxBytes: 1_000_000 },
+    Readable.from([Buffer.from(JSON.stringify(rewritten))]),
+  );
+  await store.publish(staged);
+  await migrator.query(
+    `UPDATE cc.job_batches
+     SET result_artifact_id=$2,next_poll_at=clock_timestamp()-interval '1 second'
+     WHERE job_id=$1 AND batch=0`,
+    [jobId, staged.artifactId],
+  );
+}
+
+/** Rewrite the current version so its issued items are due now, with their deadlines unchanged. */
+async function makeDue(jobId, artifactId) {
+  const version = await readVersion(artifactId);
+  const due = new Date(Date.now() - 1_000).toISOString();
+  const rewritten = {
+    ...version,
+    items: version.items.map((item) => ({ ...item, pollAfter: due })),
+  };
+  const staged = await store.stageStream(
+    { schemaVersion: 1, maxBytes: 1_000_000 },
+    Readable.from([Buffer.from(JSON.stringify(rewritten))]),
+  );
+  await store.publish(staged);
+  await migrator.query(
+    `UPDATE cc.job_batches SET result_artifact_id=$2 WHERE job_id=$1 AND batch=0`,
+    [jobId, staged.artifactId],
+  );
+}
+
+test(
+  'a poll without a usable connection settles an overdue item and sends no GET (R4)',
+  { timeout: 180_000 },
+  async () => {
+    // A disconnected connection: the poll fence is its attempt and live lease, not the credential.
+    const { job, before } = await issuedCommandJob();
+    await makeOverdue(job.jobId, before.result_artifact_id);
+    const picked = await startPoll(job.jobId);
+    let sends = 0;
+    const spy = {
+      deviceCommands: (...args) => {
+        sends += 1;
+        return reader.deviceCommands(...args);
+      },
+    };
+    await migrator.query(
+      'UPDATE cc.google_connection SET active=false WHERE customer_id=$1',
+      [domain.customerId],
+    );
+    try {
+      const poll = new JobBatchPoll(database, cipher, store, spy);
+      const answer = await poll.run(
+        {
+          executionId: `b5c-${randomUUID().slice(0, 8)}`,
+          customerId: domain.customerId,
+          jobId: job.jobId,
+          batch: 0,
+          leaseId: picked.pollAttempt,
+          correlationId: picked.correlationId,
+        },
+        AbortSignal.timeout(60_000),
+      );
+      assert.deepEqual(answer, { outcome: 'settled', polled: 0, settled: 1 });
+      assert.equal(sends, 0, 'no connection means no Google request');
+      const after = await one(
+        `SELECT status,unknown,issued,result_version,result_artifact_id
+         FROM cc.job_batches WHERE job_id=$1 AND batch=0`,
+        [job.jobId],
+      );
+      assert.equal(after.status, 'settled');
+      assert.equal(after.unknown, 1);
+      assert.equal(after.issued, 0);
+      assert.equal(after.result_version, before.result_version + 1);
+      const settledVersion = await readVersion(after.result_artifact_id);
+      assert.equal(settledVersion.attemptId, picked.pollAttempt);
+      assert.equal(settledVersion.items[0].outcome, 'unknown');
+      assert.equal(settledVersion.items[0].reason, 'not-observed');
+    } finally {
+      await migrator.query(
+        'UPDATE cc.google_connection SET active=true WHERE customer_id=$1',
+        [domain.customerId],
+      );
+    }
+
+    // A replaced generation: a live connection of another generation also answers no material.
+    const second = await issuedCommandJob();
+    await makeOverdue(second.job.jobId, second.before.result_artifact_id);
+    const secondPicked = await startPoll(second.job.jobId);
+    const connection = await one(
+      'SELECT credential_id,generation FROM cc.google_connection WHERE customer_id=$1',
+      [domain.customerId],
+    );
+    const replacement = await one(
+      `INSERT INTO cc.google_credentials(id,generation,customer_id,envelope,client_id,delegated_subject)
+       SELECT gen_random_uuid(),(SELECT max(generation)+1 FROM cc.google_credentials),customer_id,
+         envelope,client_id,delegated_subject FROM cc.google_credentials WHERE id=$1
+       RETURNING id,generation`,
+      [connection.credential_id],
+    );
+    await migrator.query(
+      'UPDATE cc.google_connection SET credential_id=$2,generation=$3 WHERE customer_id=$1',
+      [domain.customerId, replacement.id, replacement.generation],
+    );
+    try {
+      const poll = new JobBatchPoll(database, cipher, store, {
+        deviceCommands: (...args) => {
+          sends += 1;
+          return reader.deviceCommands(...args);
+        },
+      });
+      const answer = await poll.run(
+        {
+          executionId: `b5c-${randomUUID().slice(0, 8)}`,
+          customerId: domain.customerId,
+          jobId: second.job.jobId,
+          batch: 0,
+          leaseId: secondPicked.pollAttempt,
+          correlationId: secondPicked.correlationId,
+        },
+        AbortSignal.timeout(60_000),
+      );
+      assert.deepEqual(answer, { outcome: 'settled', polled: 0, settled: 1 });
+      const after = await one(
+        `SELECT status,unknown,issued,result_version
+         FROM cc.job_batches WHERE job_id=$1 AND batch=0`,
+        [second.job.jobId],
+      );
+      assert.equal(after.status, 'settled');
+      assert.equal(after.unknown, 1);
+      assert.equal(after.issued, 0);
+      assert.equal(after.result_version, second.before.result_version + 1);
+    } finally {
+      await migrator.query(
+        'UPDATE cc.google_connection SET credential_id=$2,generation=$3 WHERE customer_id=$1',
+        [domain.customerId, connection.credential_id, connection.generation],
+      );
+      await migrator.query('DELETE FROM cc.google_credentials WHERE id=$1', [
+        replacement.id,
+      ]);
+    }
+    assert.equal(sends, 0, 'no usable connection sent no Google request');
+    console.log(`MEASURE batch_poll_no_credential settled=2 sends=${sends}`);
+  },
+);
+
+test(
+  'a poll lease bounds a quota-stalled GET and keeps the resolved sibling (R1)',
+  { timeout: 120_000 },
+  async () => {
+    const active = seeded.filter((device) => device.status === 'ACTIVE');
+    const online = active.filter(
+      (device) =>
+        device.lastContact !== null &&
+        Date.now() - Date.parse(device.lastContact) < 86_400_000,
+    );
+    const devices = online.slice(-2).map(deviceOf);
+    assert.equal(devices.length, 2);
+    const job = await makeStatusJob(devices, domain.confirmer, 'reboot');
+    const reservation = await reserve(job.jobId);
+    const issued = await runner().run(
+      request(job, reservation),
+      AbortSignal.timeout(120_000),
+    );
+    assert.equal(issued.outcome, 'awaiting-devices');
+    const before = await one(
+      `SELECT status,issued,result_version,result_artifact_id
+       FROM cc.job_batches WHERE job_id=$1 AND batch=0`,
+      [job.jobId],
+    );
+    assert.equal(before.issued, 2);
+    const version = await readVersion(before.result_artifact_id);
+    assert.equal(version.items.length, 2);
+    const [first, second] = version.items;
+    assert.match(String(first.commandId), /^\d+$/);
+    assert.match(String(second.commandId), /^\d+$/);
+    // The issued schedule waits 15 seconds. Make the items due and the batch due now for the
+    // compressed poll.
+    await makeDue(job.jobId, before.result_artifact_id);
+    await migrator.query(
+      `UPDATE cc.job_batches SET next_poll_at=clock_timestamp()-interval '1 second'
+       WHERE job_id=$1 AND batch=0`,
+      [job.jobId],
+    );
+    const picked = await startPoll(job.jobId);
+    // A ten-second lease compresses the real ten-minute pick lease. The worker ends the GET one
+    // publish margin before it, so the captured answer still publishes under the live attempt.
+    await migrator.query(
+      `UPDATE cc.job_batches SET poll_lease_expires_at=clock_timestamp()+interval '10 seconds'
+       WHERE job_id=$1 AND batch=0`,
+      [job.jobId],
+    );
+    const stamp = new Date();
+    const replies = perKey({
+      [first.commandId]: [
+        {
+          status: 200,
+          body: {
+            commandId: first.commandId,
+            state: 'EXECUTED_BY_CLIENT',
+            issueTime: new Date(stamp.getTime() - 60_000).toISOString(),
+            commandExpireTime: new Date(
+              stamp.getTime() + 3_600_000,
+            ).toISOString(),
+            commandResult: {
+              result: 'SUCCESS',
+              executeTime: stamp.toISOString(),
+            },
+          },
+        },
+      ],
+      // Every retry of the sibling answers quota until the lease timer aborts the call.
+      [second.commandId]: [
+        {
+          status: 429,
+          body: {
+            error: {
+              code: 429,
+              message: 'Rate Limit Exceeded',
+              errors: [
+                {
+                  reason: 'rateLimitExceeded',
+                  message: 'Rate Limit Exceeded',
+                },
+              ],
+            },
+          },
+        },
+      ],
+    });
+    const fake = fakeGoogle((part) => replies(part));
+    // The production reader and batch service answer through a transport double only.
+    class TransportBatchService extends GoogleBatchService {
+      async execute(call) {
+        return super.execute({ ...call, getClient: fake.getClient });
+      }
+    }
+    const productionReader = new GoogleDeviceReader({
+      batch: new TransportBatchService({ random: () => 0.9 }),
+    });
+    const poll = new JobBatchPoll(database, cipher, store, productionReader);
+    const startedAt = Date.now();
+    const answer = await poll.run(
+      {
+        executionId: `b5c-${randomUUID().slice(0, 8)}`,
+        customerId: domain.customerId,
+        jobId: job.jobId,
+        batch: 0,
+        leaseId: picked.pollAttempt,
+        correlationId: picked.correlationId,
+      },
+      AbortSignal.timeout(60_000),
+    );
+    const elapsed = Date.now() - startedAt;
+    assert.deepEqual(answer, {
+      outcome: 'awaiting-devices',
+      polled: 2,
+      settled: 1,
+    });
+    assert.ok(
+      elapsed < 10_000,
+      `the GET ended inside the poll lease (${elapsed} ms)`,
+    );
+    assert.ok(fake.requests.length > 0, 'the transport sent a GET round');
+    const after = await one(
+      `SELECT status,issued,result_version,result_artifact_id
+       FROM cc.job_batches WHERE job_id=$1 AND batch=0`,
+      [job.jobId],
+    );
+    assert.equal(after.status, 'awaiting-devices');
+    assert.equal(after.issued, 1);
+    assert.equal(after.result_version, before.result_version + 1);
+    const polled = await readVersion(after.result_artifact_id);
+    assert.equal(polled.attemptId, picked.pollAttempt);
+    const resolved = polled.items.find(
+      (item) => item.operationNumber === first.operationNumber,
+    );
+    const stalled = polled.items.find(
+      (item) => item.operationNumber === second.operationNumber,
+    );
+    assert.equal(resolved.outcome, 'succeeded');
+    assert.notEqual(resolved.commandExecutedAt, null);
+    assert.equal(stalled.outcome, 'issued');
+    assert.equal(stalled.pollCount, 1);
+    assert.equal(
+      polled.items.filter((item) => item.outcome === 'issued').length,
+      1,
+    );
+    console.log(
+      `MEASURE batch_poll_lease elapsed_ms=${elapsed} rounds=${fake.requests.length} ` +
+        `resolved=${resolved.outcome} sibling=${stalled.outcome}`,
     );
   },
 );

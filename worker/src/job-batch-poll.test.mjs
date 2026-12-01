@@ -235,7 +235,11 @@ function responseOf(id, outcome) {
  * Answer one round through the same `onSend` and `onResponse` hooks that `GoogleDeviceReader`
  * drives. A double that returns a result without these hooks does not model the reader.
  */
-async function answered(options, polls, { succeeded = new Map(), failed = new Map() } = {}) {
+async function answered(
+  options,
+  polls,
+  { succeeded = new Map(), failed = new Map() } = {},
+) {
   await options?.onSend?.(polls.map((poll) => poll.deviceId));
   for (const [id, pages] of succeeded)
     await options?.onResponse?.(
@@ -975,9 +979,7 @@ test('a deadline that elapses during the GET settles in the same publication (R3
   const reader = {
     async deviceCommands(_credential, _customer, polls, _signal, options) {
       return answered(options, polls, {
-        succeeded: new Map([
-          ['device-1', [observation('PENDING')]],
-        ]),
+        succeeded: new Map([['device-1', [observation('PENDING')]]]),
       });
     },
   };
@@ -1048,7 +1050,10 @@ test('a first expiry in the past settles the item in the same publication (R3)',
     async deviceCommands(_credential, _customer, polls, _signal, options) {
       return answered(options, polls, {
         succeeded: new Map([
-          ['device-1', [observation('PENDING', { expiresAt: at(-172_800_000) })]],
+          [
+            'device-1',
+            [observation('PENDING', { expiresAt: at(-172_800_000) })],
+          ],
         ]),
       });
     },
@@ -1100,7 +1105,10 @@ test('a poll lease deadline ends the GET round and publishes the captured answer
       );
       const aborted = new Promise((resolve) => {
         if (signal.aborted) resolve(undefined);
-        else signal.addEventListener('abort', () => resolve(undefined), { once: true });
+        else
+          signal.addEventListener('abort', () => resolve(undefined), {
+            once: true,
+          });
       });
       enteredResolve(undefined);
       // The production service fails the waiting part as aborted once the signal fires.
@@ -1128,10 +1136,18 @@ test('a poll lease deadline ends the GET round and publishes the captured answer
   });
   const running = poll.run(pollRequest, AbortSignal.timeout(10_000));
   await entered;
-  assert.equal(timerDelay, 5_000, 'the call ends one publish margin before the lease');
+  assert.equal(
+    timerDelay,
+    5_000,
+    'the call ends one publish margin before the lease',
+  );
   timerHandler();
   const answer = await running;
-  assert.deepEqual(answer, { outcome: 'awaiting-devices', polled: 2, settled: 1 });
+  assert.deepEqual(answer, {
+    outcome: 'awaiting-devices',
+    polled: 2,
+    settled: 1,
+  });
   assert.equal(cleared, 1);
   const published = store.document();
   assert.equal(published.items[0].outcome, 'succeeded');
