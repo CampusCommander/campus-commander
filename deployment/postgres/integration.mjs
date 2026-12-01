@@ -1,5 +1,6 @@
 import { qualifySchoolReferences } from './school-references.integration.mjs';
 import { qualifyDeviceInventory } from './device-inventory.integration.mjs';
+import { qualifyFleetStatus } from './fleet-status.integration.mjs';
 import { qualifyUserInventory } from './user-inventory.integration.mjs';
 import { qualifyUserApi } from './user-api.integration.mjs';
 import { qualifyUserApiHttp } from './user-api-http.integration.mjs';
@@ -26,6 +27,7 @@ import { qualifyJobBatches } from './job-batches.integration.mjs';
 import { qualifyJobPlanner } from './job-planner.integration.mjs';
 import { qualifyJobBatchDispatch } from './job-batch-dispatch.integration.mjs';
 import { qualifyJobBatchRunner } from './job-batch-runner.integration.mjs';
+import { qualifyJobSettings } from './job-settings.integration.mjs';
 import { qualifyRestoredAccess } from './restore-access.integration.mjs';
 import { qualifyGoogleLifecycle } from './google-lifecycle.integration.mjs';
 import { qualifyGoogleHealth } from './google-health.integration.mjs';
@@ -598,6 +600,13 @@ try {
     })),
   );
   results.push(
+    ...(await qualifyFleetStatus({
+      runtime,
+      migrator: migrators[0],
+      issuer,
+    })),
+  );
+  results.push(
     ...(await qualifyUserInventory({
       runtime,
       migrator: migrators[0],
@@ -807,6 +816,15 @@ try {
       runtime,
       migrator: migrators[0],
       connect,
+      password,
+    })),
+  );
+  results.push(
+    ...(await qualifyJobSettings({
+      runtime,
+      migrator: migrators[0],
+      connect,
+      issuer,
       password,
     })),
   );

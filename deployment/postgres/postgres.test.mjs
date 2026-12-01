@@ -131,6 +131,7 @@ test('the release identifies its SQL migration by content checksum', async () =>
       '032-job-planner',
       '033-job-batch-dispatch',
       '034-job-batch-runner',
+      '035-job-settings',
     ],
   );
   for (const migration of migrations)

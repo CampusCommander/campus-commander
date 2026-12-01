@@ -24,6 +24,10 @@ import type {
   DevicePredicate,
   DeviceRow,
 } from '@campus/application-contracts';
+import {
+  deviceDrillThroughSchema,
+  expandDeviceDrillThrough,
+} from '@campus/application-contracts';
 import { AuthStore } from '../auth.store';
 import { DevicesStore } from './devices.store';
 import { DeviceGrid } from './device-grid';
@@ -71,6 +75,10 @@ import { GoogleHealthStore } from '../google-connection/health.store';
 /** The panel's second line while the pending view is on (mockup state 04). */
 export const PENDING_VIEW_LINE =
   'Showing only devices with pending changes. Show all devices returns to your filters.';
+
+/** The line that a Fleet Status link shows when its filters did not parse (design section 8.4). */
+export const DRILL_THROUGH_INVALID_TEXT =
+  'This Fleet Status link is not valid. The filters did not change.';
 
 /** The three Bulk Actions entries of the owner mockup of 2026-10-21, and the three of
  * 2026-10-28 below their divider (states 01). */
@@ -139,6 +147,16 @@ export class DevicesPage implements OnInit, OnDestroy {
   protected readonly gridId = DEVICE_GRID_ID;
   /** The ?job= value that opened the dialog, so a repeat does not reopen it. */
   private openedJob: string | null = null;
+  /** The ?filters= value that this page expanded, so a repeat does not replace the chips again. */
+  private landedFilters: string | null = null;
+  /** The landing that may still change the chips. A newer link, a removal, or a leave ends it. */
+  private landingToken = 0;
+  /** The page has left, so no pending landing may change state or navigate. */
+  private destroyed = false;
+  /** A Fleet Status link that did not parse kept the chips (design section 8.4). */
+  protected readonly landingError = signal(false);
+  /** The line that a failed Fleet Status landing shows. */
+  protected readonly invalidLinkText = DRILL_THROUGH_INVALID_TEXT;
   private querySub: Subscription | undefined;
   private readonly injector = inject(Injector);
   private readonly chips = viewChildren<ElementRef<HTMLButtonElement>>('chip');
@@ -475,7 +493,9 @@ export class DevicesPage implements OnInit, OnDestroy {
     void this.store.init();
     // The Activity row of an own export links here with ?job= (behavior 5). Closing the
     // dialog drops the parameter, so the same row must open it again (R3).
+    // A Fleet Status count links here with ?filters= (design section 8.4).
     this.querySub = this.route.queryParamMap.subscribe((params) => {
+      this.landDrillThrough(params.get('filters'));
       const job = params.get('job');
       if (!job) {
         this.openedJob = null;
@@ -488,8 +508,96 @@ export class DevicesPage implements OnInit, OnDestroy {
   }
 
   ngOnDestroy(): void {
+    this.destroyed = true;
+    this.landingToken += 1;
     this.querySub?.unsubscribe();
     this.store.leave();
+  }
+
+  /** The identity and permission version that a pending landing belongs to. */
+  private principal(): string {
+    const session = this.auth.session();
+    return session
+      ? `${session.identity.id}:${session.identity.permissionVersion}`
+      : '';
+  }
+
+  /** The landing may change state only while it is current, mounted, and owned by this person. */
+  private ownsLanding(token: number, principal: string): boolean {
+    return (
+      !this.destroyed &&
+      token === this.landingToken &&
+      principal === this.principal()
+    );
+  }
+
+  /**
+   * A count link of Fleet Status lands here (design section 8.4). The filters parse, a subtree
+   * expands through the OU list, and the chips become the result. The parameter then leaves the
+   * URL, and `job` stays. A link that does not parse keeps the chips and shows its line.
+   */
+  private landDrillThrough(value: string | null): void {
+    if (value === null) {
+      // Parameter removal ends a pending landing. Its answer must not replace later chips.
+      this.landingToken += 1;
+      this.landedFilters = null;
+      this.landingError.set(false);
+      return;
+    }
+    // The subscription repeats for the same parameter. One landing owns it.
+    if (value === this.landedFilters) return;
+    this.landedFilters = value;
+    this.landingToken += 1;
+    this.landingError.set(false);
+    void this.applyDrillThrough(value, this.landingToken, this.principal());
+  }
+
+  private async applyDrillThrough(
+    value: string,
+    token: number,
+    principal: string,
+  ): Promise<void> {
+    let body: unknown;
+    try {
+      body = JSON.parse(value);
+    } catch {
+      if (this.ownsLanding(token, principal)) this.landingError.set(true);
+      return;
+    }
+    const entries = deviceDrillThroughSchema.safeParse(body);
+    if (!entries.success) {
+      if (this.ownsLanding(token, principal)) this.landingError.set(true);
+      return;
+    }
+    // Only a subtree link needs the built OU list. Other links land without that read.
+    const subtree = entries.data.some(
+      (entry) => entry.field === 'orgUnitPath' && entry.operator === 'within',
+    );
+    let paths: string[] = [];
+    if (subtree) {
+      const loaded = await this.store.loadOrgUnits();
+      if (!this.ownsLanding(token, principal)) return;
+      if (!loaded) {
+        // A failed OU read keeps the chips and the parameter, so a reload can land the link.
+        this.landingError.set(true);
+        return;
+      }
+      paths = this.store.orgUnits().map((unit) => unit.path);
+    }
+    if (!this.ownsLanding(token, principal)) return;
+    const predicates = expandDeviceDrillThrough(entries.data, paths);
+    if (!predicates) {
+      this.landingError.set(true);
+      return;
+    }
+    this.store.setPredicates(predicates);
+    // The landing parameter is spent. A later chip edit stays.
+    void this.router.navigate([], {
+      relativeTo: this.route,
+      queryParams: { filters: null },
+      queryParamsHandling: 'merge',
+      replaceUrl: true,
+    });
   }
 
   protected refresh(): void {

@@ -173,6 +173,15 @@ export function expectedBattery(telemetry) {
   return reports.find((report) => report.health !== null) ?? null;
 }
 
+/**
+ * The Fleet Status contracts of card FS1a. The repository test loader resolves their extensionless
+ * imports, so the check reads the same schema, link builder, and expansion the API uses.
+ */
+async function fleetStatusContracts() {
+  await import('../libs/application-contracts/test-register.mjs');
+  return import('../libs/application-contracts/src/lib/fleet-status.ts');
+}
+
 /** Sign in as the review administrator through the simulated provider. */
 async function reviewSignIn({ request, ca, publicOrigin }) {
   const start = await request(`${publicOrigin}/api/auth/login`, { ca });
@@ -417,6 +426,117 @@ async function runAdminSdkMockIntegration({
   ).page;
   assert.equal(page.total, counts.devices);
   assert.equal(page.matching, counts.devices);
+
+  // FS1b: the Fleet Status device counts, and the T4 grid equality on the mock (T9, L2).
+  const {
+    deviceDrillThroughSchema,
+    deviceFleetStatusLink,
+    deviceFleetStatusSchema,
+    expandDeviceDrillThrough,
+  } = await fleetStatusContracts();
+  const fleetResponse = await call(
+    '/api/devices/fleet-status?timeZone=America%2FNew_York',
+  );
+  assert.equal(fleetResponse.status, 200, fleetResponse.text);
+  const fleet = deviceFleetStatusSchema.parse(JSON.parse(fleetResponse.text));
+  assert.equal(fleet.sync.status, 'ready', JSON.stringify(fleet.sync));
+  assert.equal(fleet.timeZone, 'America/New_York');
+  assert.equal(
+    fleet.devices.population +
+      fleet.devices.deprovisioned +
+      fleet.devices.otherStatus,
+    counts.devices,
+    'Population plus Deprovisioned plus Other status equals deviceCount.',
+  );
+  const contactKeys = [
+    'days0to7',
+    'days8to28',
+    'days29to90',
+    'over90',
+    'never',
+  ];
+  assert.equal(
+    contactKeys.reduce((total, key) => total + fleet.contact[key], 0),
+    fleet.devices.population,
+    'The contact bands add up to the population.',
+  );
+  assert.equal(
+    fleet.contact.noRecentContact,
+    fleet.contact.days29to90 + fleet.contact.over90 + fleet.contact.never,
+    'The headline adds 29 to 90 days, over 90 days, and never.',
+  );
+  assert.equal(
+    ['normal', 'replaceSoon', 'replaceNow', 'noReport', 'unavailable'].reduce(
+      (total, key) => total + fleet.battery[key],
+      0,
+    ),
+    fleet.devices.population,
+    'The battery classes add up to the population.',
+  );
+  const orgUnitsResponse = await call('/api/devices/org-units');
+  assert.equal(orgUnitsResponse.status, 200, orgUnitsResponse.text);
+  const fleetOrgUnitPaths = JSON.parse(orgUnitsResponse.text).orgUnits.map(
+    (entry) => entry.path,
+  );
+  const fleetCounts = [
+    [
+      'devices.population',
+      { section: 'devices', key: 'population' },
+      fleet.devices.population,
+    ],
+    [
+      'devices.deprovisioned',
+      { section: 'devices', key: 'deprovisioned' },
+      fleet.devices.deprovisioned,
+    ],
+    ...Object.entries(fleet.contact).map(([key, value]) => [
+      `contact.${key}`,
+      { section: 'contact', key },
+      value,
+    ]),
+    ...Object.entries(fleet.battery).map(([key, value]) => [
+      `battery.${key}`,
+      { section: 'battery', key },
+      value,
+    ]),
+    ...fleet.orgUnits.rows.map((row) => [
+      `orgUnits ${row.path}`,
+      { section: 'orgUnits', path: row.path },
+      row.total,
+    ]),
+  ];
+  let fleetLinks = 0;
+  for (const [label, countKey, count] of fleetCounts) {
+    const link = deviceFleetStatusLink(fleet, countKey);
+    if (count === 0) {
+      assert.equal(link, null, `${label} holds no link at zero.`);
+      continue;
+    }
+    assert.ok(link, `${label} holds a link.`);
+    fleetLinks += 1;
+    const filters = new URL(link, 'http://localhost').searchParams.get(
+      'filters',
+    );
+    const predicates = expandDeviceDrillThrough(
+      deviceDrillThroughSchema.parse(JSON.parse(filters)),
+      fleetOrgUnitPaths,
+    );
+    assert.ok(predicates, `${label} expands over the OU list.`);
+    const linked = JSON.parse(
+      (
+        await call('/api/devices/query', {
+          method: 'POST',
+          headers: headers(),
+          body: { predicates, limit: 1 },
+        })
+      ).text,
+    ).page;
+    assert.equal(linked.matching, count, `${label} matches the grid count.`);
+  }
+  assert.ok(
+    fleetLinks > 0,
+    'The answer holds at least one drill-through link.',
+  );
 
   // IB1 acceptance: Refresh all lists a device whose Asset tag holds 1,024 characters.
   const taggedPage = JSON.parse(
