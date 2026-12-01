@@ -48,6 +48,7 @@ function database({
   onPage = () => undefined,
   removed = [],
   cancels = [],
+  lease = () => undefined,
   onFinish = async () => undefined,
 } = {}) {
   const calls = [];
@@ -61,6 +62,10 @@ function database({
           code: 'P0001',
           detail: fail[name],
         });
+      if (name === 'user_sync_lease') {
+        await lease(values);
+        return { rows: [{ result: null }] };
+      }
       if (name === 'job_cancel_requested') {
         const next = cancels.length > 0 ? cancels.shift() : false;
         if (next === 'fail')
@@ -143,19 +148,27 @@ const names = (calls) => calls.map((call) => call.name);
 function timers() {
   const intervals = new Map();
   let sequence = 0;
+  const entries = (delay) =>
+    [...intervals.values()].filter(
+      (entry) => delay === undefined || entry.delay === delay,
+    );
   return {
     handle: {
-      setInterval(callback) {
+      setInterval(callback, delay) {
         const id = ++sequence;
-        intervals.set(id, callback);
+        intervals.set(id, { callback, delay });
         return id;
       },
       clearInterval(id) {
         intervals.delete(id);
       },
     },
-    async fire() {
-      for (const callback of [...intervals.values()]) await callback();
+    async fire(delay) {
+      for (const entry of entries(delay)) await entry.callback();
+    },
+    /** Start the callbacks of one delay without waiting for their answers. */
+    start(delay) {
+      return entries(delay).map((entry) => entry.callback());
     },
     get count() {
       return intervals.size;
@@ -181,6 +194,53 @@ function stallingReader() {
       await untilAborted(signal);
       throw new GoogleConnectionError('network-failure');
     },
+  };
+}
+
+/** An async iterable that runs one read and yields no page. */
+function emptyRead(read) {
+  return {
+    [Symbol.asyncIterator]: () => ({
+      next: async () => {
+        await read();
+        return { done: true, value: undefined };
+      },
+    }),
+  };
+}
+
+/** A read that stages no page. It waits until the test releases it, then raises quota. */
+function quotaReader() {
+  let started;
+  const begun = new Promise((resolve) => (started = resolve));
+  let release;
+  const gate = new Promise((resolve) => (release = resolve));
+  return {
+    started: begun,
+    release,
+    userPages: () =>
+      emptyRead(async () => {
+        started();
+        await gate;
+        throw new GoogleConnectionError('quota');
+      }),
+  };
+}
+
+/** A read that stages no page and ends when the test releases it. */
+function holdingReader() {
+  let started;
+  const begun = new Promise((resolve) => (started = resolve));
+  let release;
+  const gate = new Promise((resolve) => (release = resolve));
+  return {
+    started: begun,
+    release,
+    userPages: () =>
+      emptyRead(async () => {
+        started();
+        await gate;
+      }),
   };
 }
 
@@ -344,4 +404,125 @@ test('the cancel tick aborts the stalled read and the raising finish leaves Redi
   ]);
   assert.deepEqual(names(redis.calls), []);
   assert.equal(clock.count, 0, 'The tick stops at the end of the run.');
+});
+
+test('the lease tick renews the run every 60 seconds and a quota stop records quota', async () => {
+  const db = database();
+  const clock = timers();
+  const source = quotaReader();
+  const run = new UserSync(db, cipher, source, cache(), {
+    timers: clock.handle,
+  }).run(request, AbortSignal.timeout(5000));
+  await source.started;
+  for (let tick = 0; tick < 25; tick++) await clock.fire(60_000);
+  const claim = db.calls.find((call) => call.name === 'claim_user_sync');
+  const renewals = db.calls.filter((call) => call.name === 'user_sync_lease');
+  assert.equal(renewals.length, 25, 'One renewal per tick.');
+  for (const renewal of renewals)
+    assert.deepEqual(
+      renewal.values,
+      claim.values,
+      'The renewal carries the lease of the run.',
+    );
+  assert.equal(
+    names(db.calls).includes('stage_users'),
+    false,
+    'A quota wait stages no page.',
+  );
+  source.release();
+  assert.deepEqual(await run, state);
+  const finish = db.calls.find((call) => call.name === 'finish_user_sync');
+  assert.deepEqual(finish.values.slice(3), ['quota']);
+  assert.equal(clock.count, 0, 'Both ticks stop at the end of the run.');
+  const counted = db.calls.length;
+  await clock.fire();
+  assert.equal(
+    db.calls.length,
+    counted,
+    'No tick calls the store after the finish.',
+  );
+});
+
+test('a refused renewal aborts the read and sends no finish', async () => {
+  const db = database({ fail: { user_sync_lease: 'user-sync-changed' } });
+  const clock = timers();
+  const source = stallingReader();
+  const run = new UserSync(db, cipher, source, cache(), {
+    timers: clock.handle,
+  }).run(request, AbortSignal.timeout(5000));
+  await source.started;
+  await clock.fire(60_000);
+  await assert.rejects(
+    run,
+    (error) =>
+      error instanceof DeviceSyncError && error.code === 'user-sync-changed',
+  );
+  assert.equal(
+    names(db.calls).includes('finish_user_sync'),
+    false,
+    'A refused renewal finishes nothing.',
+  );
+  assert.equal(
+    names(db.calls).filter((name) => name === 'stage_users').length,
+    1,
+    'No stage follows the abort.',
+  );
+  assert.equal(clock.count, 0, 'Both ticks stop at the end of the run.');
+});
+
+test('a failed renewal rejects with store-unavailable and sends no finish', async () => {
+  const db = database({ fail: { user_sync_lease: 'store-down' } });
+  const clock = timers();
+  const source = stallingReader();
+  const run = new UserSync(db, cipher, source, cache(), {
+    timers: clock.handle,
+  }).run(request, AbortSignal.timeout(5000));
+  await source.started;
+  await clock.fire(60_000);
+  await assert.rejects(
+    run,
+    (error) =>
+      error instanceof DeviceSyncError && error.code === 'store-unavailable',
+  );
+  assert.equal(names(db.calls).includes('finish_user_sync'), false);
+});
+
+test('a tick sends no second renewal while one is open, and a late refusal changes nothing', async () => {
+  let release;
+  const open = new Promise((resolve) => (release = resolve));
+  const db = database({
+    lease: () =>
+      open.then(() => {
+        throw Object.assign(new Error('user_sync_lease'), {
+          code: 'P0001',
+          detail: 'user-sync-changed',
+        });
+      }),
+  });
+  const clock = timers();
+  const source = holdingReader();
+  const run = new UserSync(db, cipher, source, cache(), {
+    timers: clock.handle,
+  }).run(request, AbortSignal.timeout(5000));
+  await source.started;
+  const count = () =>
+    names(db.calls).filter((name) => name === 'user_sync_lease').length;
+  const pending = clock.start(60_000);
+  assert.equal(count(), 1, 'The first tick renews once.');
+  await clock.fire(60_000);
+  assert.equal(count(), 1, 'No second call while the first renewal is open.');
+  source.release();
+  assert.deepEqual(await run, state);
+  assert.equal(names(db.calls).includes('finish_user_sync'), true);
+  release();
+  await Promise.all(pending);
+  assert.equal(count(), 1, 'A renewal answer after the stop changes nothing.');
+  const counted = db.calls.length;
+  await clock.fire();
+  assert.equal(
+    db.calls.length,
+    counted,
+    'No tick calls the store after the finish.',
+  );
+  assert.equal(clock.count, 0);
 });
