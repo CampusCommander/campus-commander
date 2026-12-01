@@ -314,3 +314,109 @@ it('reads again for another person while the page is mounted', async () => {
   TestBed.tick();
   await vi.waitFor(() => expect(request).toHaveBeenCalledTimes(2));
 });
+
+it('clears the refresh request after a 409 and sends another POST', async () => {
+  let posts = 0;
+  const request = vi.fn(async (path: string) => {
+    if (path === '/api/devices/sync') {
+      posts += 1;
+      return Response.json({ reason: 'device-sync-running' }, { status: 409 });
+    }
+    return ready();
+  });
+  const store = setup(request);
+  await store.init();
+  await store.refreshAll();
+  expect(posts).toBe(1);
+  expect(store.starting()).toBe(false);
+  await store.refreshAll();
+  expect(posts).toBe(2);
+});
+
+it('clears the refresh request when a count read lands during the POST', async () => {
+  let posts = 0;
+  let release!: (response: Response) => void;
+  const held = new Promise<Response>((resolve) => {
+    release = resolve;
+  });
+  const request = vi.fn(async (path: string) => {
+    if (path === '/api/devices/sync') {
+      posts += 1;
+      return held;
+    }
+    return ready();
+  });
+  const store = setup(request);
+  await store.init();
+  const refreshing = store.refreshAll();
+  await store.load();
+  release(Response.json({ sync: answer().sync }));
+  await refreshing;
+  expect(store.starting()).toBe(false);
+  await store.refreshAll();
+  expect(posts).toBe(2);
+});
+
+it('clears the protected counts when the same person loses Device Read', async () => {
+  const request = vi.fn().mockResolvedValue(ready());
+  const session = signal(sessionFor('actor'));
+  const store = setup(request, session);
+  await store.init();
+  expect(store.answer()?.devices?.population).toBe(4812);
+  session.set(sessionFor('actor', ['users:read']));
+  TestBed.tick();
+  await vi.waitFor(() => expect(store.answer()).toBeNull());
+  expect(store.readable()).toBe(false);
+  expect(store.denied()).toBe(true);
+  expect(store.loaded()).toBe(false);
+});
+
+it('drops a pending answer when the same person loses Device Read', async () => {
+  let release!: (response: Response) => void;
+  const held = new Promise<Response>((resolve) => {
+    release = resolve;
+  });
+  const request = vi.fn().mockReturnValueOnce(held);
+  const session = signal(sessionFor('actor'));
+  const store = setup(request, session);
+  const initializing = store.init();
+  session.set(sessionFor('actor', ['users:read']));
+  TestBed.tick();
+  release(ready());
+  await initializing;
+  await Promise.resolve();
+  expect(store.answer()).toBeNull();
+  expect(store.denied()).toBe(true);
+});
+
+it('hides the sections when Refresh Devices answers 403', async () => {
+  const request = vi.fn(async (path: string) => {
+    if (path === '/api/devices/sync')
+      return Response.json({ code: 'forbidden' }, { status: 403 });
+    return ready();
+  });
+  const store = setup(request);
+  await store.init();
+  await store.refreshAll();
+  expect(store.denied()).toBe(true);
+  expect(store.answer()).toBeNull();
+  expect(store.loaded()).toBe(true);
+});
+
+it('does not subscribe or read after a leave during the first read', async () => {
+  let release!: (response: Response) => void;
+  const held = new Promise<Response>((resolve) => {
+    release = resolve;
+  });
+  const request = vi.fn().mockReturnValueOnce(held);
+  const store = setup(request);
+  const opened = streams(store);
+  const initializing = store.init();
+  store.leave();
+  release(ready());
+  await initializing;
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  expect(opened).toHaveLength(0);
+  expect(request).toHaveBeenCalledTimes(1);
+  expect(store.answer()).toBeNull();
+});

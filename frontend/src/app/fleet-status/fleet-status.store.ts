@@ -67,26 +67,44 @@ export class FleetStatusStore {
   private wanted = false;
   /** Invalidates an answer that a newer read, a leave, or another person replaced. */
   private generation = 0;
-  private identity: string | null = null;
+  /** Owns the pending refresh request, apart from the count-read generation. */
+  private refreshToken = 0;
+  /** The identity, permission version, and readability that the current state belongs to. */
+  private access = '';
 
   constructor() {
     effect(() => {
-      const identity = this.auth.session()?.identity.id ?? null;
-      untracked(() => this.switchPerson(identity));
+      const key = this.accessKey();
+      untracked(() => this.switchAccess(key));
     });
   }
 
-  /** Counts belong to one person. Another sign-in starts clean and reads again. */
-  private switchPerson(identity: string | null): void {
-    if (identity === this.identity) return;
-    this.identity = identity;
+  /** The identity, permission version, and readability that the current state belongs to. */
+  private accessKey(): string {
+    const session = this.auth.session();
+    return `${session?.identity.id ?? ''}:${
+      session?.identity.permissionVersion ?? 0
+    }:${this.readable()}`;
+  }
+
+  /**
+   * Counts belong to one person and to one readable state. Another sign-in or a lost Device Read
+   * starts clean, and a returned Device Read reads again.
+   */
+  private switchAccess(key: string): void {
+    if (key === this.access) return;
+    this.access = key;
     this.generation += 1;
+    this.refreshToken += 1;
     this.answer.set(null);
     this.loaded.set(false);
-    this.denied.set(false);
+    this.denied.set(!this.readable());
     this.error.set('');
     this.loading.set(false);
     this.starting.set(false);
+    // A new person has no claim on the old connection.
+    this.feed?.close();
+    this.feed = null;
     if (!this.wanted || !this.readable()) return;
     void this.load();
   }
@@ -107,6 +125,8 @@ export class FleetStatusStore {
     this.wanted = true;
     if (!this.readable()) return;
     await this.load();
+    // A leave while the first read was held must not open a subscription or read off-page.
+    if (!this.wanted || !this.readable()) return;
     this.follow();
   }
 
@@ -114,15 +134,19 @@ export class FleetStatusStore {
   leave(): void {
     this.wanted = false;
     this.generation += 1;
+    this.refreshToken += 1;
+    this.loading.set(false);
+    this.starting.set(false);
     this.feed?.close();
     this.feed = null;
   }
 
   /** Reads the counts. A failed read keeps the last answer, so no count turns into zero. */
   async load(): Promise<void> {
-    if (!this.readable()) return;
-    // The read belongs to the person of this session, so the person effect starts no second read.
-    this.identity = this.auth.session()?.identity.id ?? null;
+    if (!this.wanted || !this.readable()) return;
+    // The read belongs to this person and this readable state, so the access effect starts no
+    // second read when it observes the same key.
+    this.access = this.accessKey();
     const generation = ++this.generation;
     this.loading.set(true);
     const response = await this.call(
@@ -137,10 +161,9 @@ export class FleetStatusStore {
     // A 401 ends the session, and the shell reports it. A 403 hides the device sections.
     if (response.status === 401) return;
     if (response.status === 403) {
-      this.answer.set(null);
+      this.clearProtected();
       this.denied.set(true);
       this.loaded.set(true);
-      this.error.set('');
       return;
     }
     if (!response.ok) {
@@ -161,6 +184,12 @@ export class FleetStatusStore {
     this.error.set('');
   }
 
+  /** The counts and the sync belong to one readable answer. A refusal drops both. */
+  private clearProtected(): void {
+    this.answer.set(null);
+    this.error.set('');
+  }
+
   /** Try again after a failed read. */
   retry(): void {
     void this.load();
@@ -169,17 +198,17 @@ export class FleetStatusStore {
   /** Refresh Devices starts the built full sync. A 409 `device-sync-running` reads as running. */
   async refreshAll(): Promise<void> {
     if (!this.readable() || this.refreshPending()) return;
+    const token = ++this.refreshToken;
     this.starting.set(true);
-    const generation = this.generation;
     try {
       const response = await this.call('/api/devices/sync', {});
-      if (generation !== this.generation) return;
+      if (token !== this.refreshToken) return;
       if (!response) {
         this.error.set(refreshStartFailureText(null));
         return;
       }
       const body = await response.json().catch(() => null);
-      if (generation !== this.generation) return;
+      if (token !== this.refreshToken) return;
       if (response.status === 409 && body?.reason === 'device-sync-running') {
         await this.load();
         return;
@@ -187,6 +216,12 @@ export class FleetStatusStore {
       if (!response.ok) {
         // A 401 ends the session, and the shell reports it.
         if (response.status === 401) return;
+        if (response.status === 403) {
+          this.clearProtected();
+          this.denied.set(true);
+          this.loaded.set(true);
+          return;
+        }
         this.error.set(refreshStartFailureText(body?.reason));
         return;
       }
@@ -202,7 +237,8 @@ export class FleetStatusStore {
       );
       if (!this.answer()) await this.load();
     } finally {
-      if (generation === this.generation) this.starting.set(false);
+      // A count reload during the POST advances the read generation, not the refresh token.
+      if (token === this.refreshToken) this.starting.set(false);
     }
   }
 
@@ -214,9 +250,11 @@ export class FleetStatusStore {
       events: ['full-sync'],
       opened: (replaced) => {
         // A replaced connection missed events, so it reads the counts again.
-        if (replaced) void this.load();
+        if (replaced && this.wanted) void this.load();
       },
-      changed: (data) => this.onEvent(data),
+      changed: (data) => {
+        if (this.wanted) this.onEvent(data);
+      },
     });
   }
 
