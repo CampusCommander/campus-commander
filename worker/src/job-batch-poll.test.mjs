@@ -1083,6 +1083,97 @@ test('a first expiry in the past settles the item in the same publication (R3)',
   );
 });
 
+test('a thrown answer with no observation still settles the elapsed deadline (R3)', async () => {
+  // The item deadline is ahead before the call. The reader crosses it and then throws without
+  // any `onResponse`, so only the final clock read can settle the item (review R3).
+  for (const sent of [true, false]) {
+    const current = resultFile(1, [
+      resultItem(1, 'issued', {
+        pollAfter: at(-1_000),
+        pollDeadlineAt: at(1_000),
+        commandExpiresAt: at(86_400_000),
+      }),
+    ]);
+    const store = storeOf({
+      [inputArtifactId]: {
+        schemaVersion: 1,
+        jobId,
+        batch,
+        items: [commandItem(1, 'device-1')],
+      },
+      'batch-result-1': current,
+    });
+    let clock = base;
+    const reader = {
+      async deviceCommands(_credential, _customer, polls, _signal, options) {
+        if (sent) await options.onSend?.(polls.map((poll) => poll.deviceId));
+        // The deadline elapses while the reader runs, and Google answers nothing.
+        clock = base + 2_000;
+        throw new BatchServiceError(
+          'malformed-response',
+          'The batch answer is malformed.',
+        );
+      },
+    };
+    const { poll, database } = pollOf({
+      run: ready(1),
+      store,
+      reader,
+      routes: [
+        ['SELECT cc.read_job_batch_run', () => [{ result: ready(1) }]],
+        ['SELECT cc.job_settings', () => [{ result: settings }]],
+        [
+          'SELECT artifact_id FROM cc.job_audit_files',
+          () => [{ artifact_id: inputArtifactId }],
+        ],
+        ['SELECT clock_timestamp', () => [{ result: new Date(clock) }]],
+        [
+          'SELECT cc.publish_job_batch_result',
+          () => [
+            {
+              result: {
+                outcome: 'published',
+                version: 2,
+                batchStatus: 'settled',
+              },
+            },
+          ],
+        ],
+      ],
+    });
+    const answer = await poll.run(pollRequest, AbortSignal.timeout(10_000));
+    assert.deepEqual(
+      answer,
+      { outcome: 'settled', polled: sent ? 1 : 0, settled: 1 },
+      sent
+        ? 'the sent GET counts and the final sweep settles the item'
+        : 'a failure before the send still settles the item',
+    );
+    const published = store.document();
+    assert.equal(published.version, 2);
+    const [item] = published.items;
+    assert.equal(item.outcome, 'unknown');
+    assert.equal(item.reason, 'not-observed');
+    assert.equal(item.pollAfter, null, 'the next poll is cleared');
+    assert.equal(item.pollDeadlineAt, null);
+    assert.equal(item.pollCount ?? 0, sent ? 1 : 0);
+    const call = database.calls.find((entry) =>
+      entry.text.includes('cc.publish_job_batch_result'),
+    );
+    assert.equal(call.values[7], true, 'the version is final');
+    assert.deepEqual(JSON.parse(call.values[6]), {
+      succeeded: 0,
+      failed: 0,
+      unknown: 1,
+      skipped: 0,
+      cancelled: 0,
+      expired: 0,
+      issued: 0,
+    });
+    assert.equal(call.values[8], null, 'no next poll is scheduled');
+  }
+});
+
 test('a poll lease deadline ends the GET round and publishes the captured answer (R1)', async () => {
   const { store } = twoItemPoll();
   let enteredResolve;
