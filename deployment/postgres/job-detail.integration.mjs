@@ -1806,6 +1806,18 @@ export async function qualifyJobDetail({
           true,
           `${signature} is executable by the application role.`,
         );
+      // The delete trigger answers a job delete, so no role holds EXECUTE on it.
+      assert.equal(
+        (
+          await adminRow('SELECT has_function_privilege($1,$2,$3) AS granted', [
+            'cc-app',
+            'cc.delete_job_detail_rows()',
+            'EXECUTE',
+          ])
+        ).granted,
+        false,
+        'The delete trigger is executable by no application role.',
+      );
       // Another role holds no grant on the tables and no EXECUTE on the functions.
       const role = `cc-detail-probe-${randomUUID().slice(0, 8)}`;
       const superuser = await connect('postgres', 'cc-app');
@@ -1835,6 +1847,7 @@ export async function qualifyJobDetail({
             ],
             ['SELECT cc.finish_job_detail_load($1)', [randomUUID()]],
             ['SELECT cc.expire_job_details()', []],
+            ['SELECT cc.delete_job_detail_rows()', []],
             ['SELECT count(*) FROM cc.job_detail_items', []],
           ]) {
             await assert.rejects(
