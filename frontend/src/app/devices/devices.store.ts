@@ -1075,12 +1075,21 @@ export class DevicesStore {
     return deviceDetailSchema.parse((await response.json()).device);
   }
 
-  async loadOrgUnits(): Promise<void> {
+  /**
+   * Reads the OU list. False means the read failed, so a caller can keep its state instead of
+   * expanding from an empty or cached path list.
+   */
+  async loadOrgUnits(): Promise<boolean> {
     const response = await this.call('/api/devices/org-units');
-    if (!response?.ok) return;
-    this.orgUnits.set(
-      deviceOrgUnitsSchema.parse((await response.json()).orgUnits),
-    );
+    if (!response?.ok) return false;
+    try {
+      this.orgUnits.set(
+        deviceOrgUnitsSchema.parse((await response.json()).orgUnits),
+      );
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   /** Chips and column filters both land here. The grid applies them and reloads itself. */

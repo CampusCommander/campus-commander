@@ -149,6 +149,10 @@ export class DevicesPage implements OnInit, OnDestroy {
   private openedJob: string | null = null;
   /** The ?filters= value that this page expanded, so a repeat does not replace the chips again. */
   private landedFilters: string | null = null;
+  /** The landing that may still change the chips. A newer link, a removal, or a leave ends it. */
+  private landingToken = 0;
+  /** The page has left, so no pending landing may change state or navigate. */
+  private destroyed = false;
   /** A Fleet Status link that did not parse kept the chips (design section 8.4). */
   protected readonly landingError = signal(false);
   /** The line that a failed Fleet Status landing shows. */
@@ -504,8 +508,27 @@ export class DevicesPage implements OnInit, OnDestroy {
   }
 
   ngOnDestroy(): void {
+    this.destroyed = true;
+    this.landingToken += 1;
     this.querySub?.unsubscribe();
     this.store.leave();
+  }
+
+  /** The identity and permission version that a pending landing belongs to. */
+  private principal(): string {
+    const session = this.auth.session();
+    return session
+      ? `${session.identity.id}:${session.identity.permissionVersion}`
+      : '';
+  }
+
+  /** The landing may change state only while it is current, mounted, and owned by this person. */
+  private ownsLanding(token: number, principal: string): boolean {
+    return (
+      !this.destroyed &&
+      token === this.landingToken &&
+      principal === this.principal()
+    );
   }
 
   /**
@@ -514,7 +537,9 @@ export class DevicesPage implements OnInit, OnDestroy {
    * URL, and `job` stays. A link that does not parse keeps the chips and shows its line.
    */
   private landDrillThrough(value: string | null): void {
-    if (!value) {
+    if (value === null) {
+      // Parameter removal ends a pending landing. Its answer must not replace later chips.
+      this.landingToken += 1;
       this.landedFilters = null;
       this.landingError.set(false);
       return;
@@ -522,33 +547,44 @@ export class DevicesPage implements OnInit, OnDestroy {
     // The subscription repeats for the same parameter. One landing owns it.
     if (value === this.landedFilters) return;
     this.landedFilters = value;
+    this.landingToken += 1;
     this.landingError.set(false);
-    void this.applyDrillThrough(value);
+    void this.applyDrillThrough(value, this.landingToken, this.principal());
   }
 
-  private async applyDrillThrough(value: string): Promise<void> {
+  private async applyDrillThrough(
+    value: string,
+    token: number,
+    principal: string,
+  ): Promise<void> {
     let body: unknown;
     try {
       body = JSON.parse(value);
     } catch {
-      this.landingError.set(true);
+      if (this.ownsLanding(token, principal)) this.landingError.set(true);
       return;
     }
     const entries = deviceDrillThroughSchema.safeParse(body);
     if (!entries.success) {
-      this.landingError.set(true);
+      if (this.ownsLanding(token, principal)) this.landingError.set(true);
       return;
     }
-    // The subtree expands through the built OU list, so the chip stays short in the URL.
-    let paths: string[];
-    try {
-      await this.store.loadOrgUnits();
+    // Only a subtree link needs the built OU list. Other links land without that read.
+    const subtree = entries.data.some(
+      (entry) => entry.field === 'orgUnitPath' && entry.operator === 'within',
+    );
+    let paths: string[] = [];
+    if (subtree) {
+      const loaded = await this.store.loadOrgUnits();
+      if (!this.ownsLanding(token, principal)) return;
+      if (!loaded) {
+        // A failed OU read keeps the chips and the parameter, so a reload can land the link.
+        this.landingError.set(true);
+        return;
+      }
       paths = this.store.orgUnits().map((unit) => unit.path);
-    } catch {
-      // A failed OU read keeps the parameter and reports the link, so a reload can land it.
-      this.landingError.set(true);
-      return;
     }
+    if (!this.ownsLanding(token, principal)) return;
     const predicates = expandDeviceDrillThrough(entries.data, paths);
     if (!predicates) {
       this.landingError.set(true);
