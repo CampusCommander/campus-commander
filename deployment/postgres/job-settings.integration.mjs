@@ -175,10 +175,11 @@ export async function qualifyJobSettings({
       await adminSession.query(`GRANT USAGE ON SCHEMA cc TO "${roleName}"`);
       outsiderRole = await connect(roleName, 'cc-app');
       await assert.rejects(
-        outsiderRole.query(
-          'SELECT cc.read_job_settings($1,$2,$3) AS result',
-          [actor, 1, null],
-        ),
+        outsiderRole.query('SELECT cc.read_job_settings($1,$2,$3) AS result', [
+          actor,
+          1,
+          null,
+        ]),
         denied,
       );
       await assert.rejects(
@@ -279,7 +280,11 @@ export async function qualifyJobSettings({
       { ...lowest, jobBatchSize: '500' },
       { ...lowest, googleBatchLimit: null },
     ]) {
-      await assert.rejects(save(settings, 0), invalid, JSON.stringify(settings));
+      await assert.rejects(
+        save(settings, 0),
+        invalid,
+        JSON.stringify(settings),
+      );
     }
     assert.equal(await revisionCount(), 0);
 
@@ -383,9 +388,7 @@ export async function qualifyJobSettings({
       jobSettingsReceiptSchema.parse(numericSaved).settings.batchConcurrency,
       9,
     );
-    const numericState = jobSettingsStateSchema.parse(
-      await read(actor, 1, 10),
-    );
+    const numericState = jobSettingsStateSchema.parse(await read(actor, 1, 10));
     assert.equal(numericState.settings.batchConcurrency, 9);
     assert.equal(numericState.effective.batchConcurrency, 9);
     assert.equal(
@@ -429,7 +432,15 @@ export async function qualifyJobSettings({
     try {
       // A permission-version change refuses the save.
       await refusedAcrossLock(
-        () => save({ ...lowest, jobBatchSize: 3 }, 4, randomUUID(), actor, 1, replica),
+        () =>
+          save(
+            { ...lowest, jobBatchSize: 3 },
+            4,
+            randomUUID(),
+            actor,
+            1,
+            replica,
+          ),
         () =>
           locker.query(
             'UPDATE cc.application_principals SET permission_version=2 WHERE id=$1',
@@ -442,7 +453,14 @@ export async function qualifyJobSettings({
       // A person disabled during the wait is refused.
       await refusedAcrossLock(
         () =>
-          save({ ...lowest, jobBatchSize: 5 }, 4, randomUUID(), disablee, 1, replica),
+          save(
+            { ...lowest, jobBatchSize: 5 },
+            4,
+            randomUUID(),
+            disablee,
+            1,
+            replica,
+          ),
         () =>
           locker.query(
             'UPDATE cc.application_principals SET enabled=false WHERE id=$1',
@@ -455,7 +473,14 @@ export async function qualifyJobSettings({
       // A manage grant revoked during the wait is refused.
       await refusedAcrossLock(
         () =>
-          save({ ...lowest, jobBatchSize: 6 }, 4, randomUUID(), revokee, 1, replica),
+          save(
+            { ...lowest, jobBatchSize: 6 },
+            4,
+            randomUUID(),
+            revokee,
+            1,
+            replica,
+          ),
         () =>
           locker.query(
             "DELETE FROM cc.application_grants WHERE principal_id=$1 AND action='job-settings:manage'",
