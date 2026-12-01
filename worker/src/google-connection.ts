@@ -48,6 +48,11 @@ import {
   type JobBatchRequest,
 } from './job-batch-runner';
 import {
+  JobBatchPoll,
+  type JobBatchPollAnswer,
+  type JobBatchPollRequest,
+} from './job-batch-poll';
+import {
   createDeviceExportStore,
   type DeviceArtifactStore,
 } from './device-export-store';
@@ -442,6 +447,24 @@ export class GoogleWorker {
       cipher,
       store,
       deferredEntityCache(() => this.cache()),
+      new GoogleDeviceReader(),
+    ).run(input, signal);
+  }
+
+  /**
+   * The command poll of one job batch (addendum section 6.6): the current version, one GET round,
+   * the settlements of command design section 4 steps 7 to 9, and one new version.
+   */
+  async runJobBatchPoll(
+    input: JobBatchPollRequest,
+    signal: AbortSignal,
+  ): Promise<JobBatchPollAnswer> {
+    const { pool, cipher } = this.resources();
+    const store = await this.exportStore(pool);
+    return new JobBatchPoll(
+      this.importDatabase(pool),
+      cipher,
+      store,
       new GoogleDeviceReader(),
     ).run(input, signal);
   }

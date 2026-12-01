@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  JOB_BATCH_RESULT_MAX_BYTES,
   jobBatchInputFileSchema,
   jobBatchManifestSchema,
   jobBatchResultFileSchema,
@@ -94,6 +95,7 @@ test('the three file shapes accept the documents of the addendum', () => {
         outcome: 'issued',
         quotaRetries: 0,
         transientRetries: 0,
+        pollCount: 3,
         fields: [],
         commandId: '1234',
         commandState: 'pending-delivery',
@@ -103,6 +105,7 @@ test('the three file shapes accept the documents of the addendum', () => {
     ],
   });
   assert.equal(result.version, 1);
+  assert.equal(result.items[1].pollCount, 3);
 });
 
 test('a field list that leaves the contract order is refused', () => {
@@ -166,6 +169,42 @@ test('an update item carries no item-level value', () => {
     ],
   });
   assert.equal(update.success, false);
+});
+
+test('the result bound holds one thousand items with their poll counts', () => {
+  const items = Array.from({ length: 1_000 }, (_, index) => ({
+    operationNumber: index + 1,
+    outcome: 'issued',
+    reason: null,
+    googleStatus: null,
+    googleReason: null,
+    quotaRetries: 0,
+    transientRetries: 0,
+    pollCount: 999_999_999,
+    observedAt: null,
+    verifiedBy: null,
+    fields: [],
+    commandId: '4100000001',
+    commandState: 'pending-delivery',
+    commandExpiresAt: null,
+    commandExecutedAt: null,
+    pollAfter: '2026-12-01T00:00:15.000Z',
+    pollDeadlineAt: '2026-12-08T00:00:00.000Z',
+  }));
+  const file = jobBatchResultFileSchema.parse({
+    schemaVersion: 1,
+    jobId: JOB,
+    batch: 0,
+    attemptId: ARTIFACT,
+    version: 2,
+    sending: [],
+    items,
+  });
+  assert.ok(
+    Buffer.byteLength(JSON.stringify(file), 'utf8') <
+      JOB_BATCH_RESULT_MAX_BYTES,
+    'the result bound counts the poll count of every item',
+  );
 });
 
 test('a manifest requires the sealed digest and the batch inputs', () => {

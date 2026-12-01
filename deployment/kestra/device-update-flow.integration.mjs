@@ -23,6 +23,7 @@ const flows = [
   'device-update.yaml',
   'device-update-reconcile.yaml',
   'job-batch.yaml',
+  'device-command-poll.yaml',
 ];
 const runtime = JSON.parse(
   await readFile('deployment/kestra/runtime.json', 'utf8'),
@@ -498,6 +499,101 @@ test('Kestra runs job_batch with the seven inputs and no item data', async () =>
   process.stdout.write(
     `${JSON.stringify({
       scenario: 'job_batch',
+      executionId,
+      dispatchRequests: dispatches.length,
+    })}\n`,
+  );
+});
+
+test('Kestra runs device_command_poll with a batch and no item data', async () => {
+  assert.ok(fixture, 'The Kestra fixture did not start.');
+  const jobId = randomUUID();
+  const leaseId = randomUUID();
+  const correlationId = randomUUID();
+  const recordsBefore = (await fixture.records()).length;
+  const executionId = await fixture.start('device_command_poll', {
+    customerId: 'C0123456',
+    jobId,
+    leaseId,
+    correlationId,
+    batch: 6,
+  });
+  await fixture.waitForState(executionId, 'SUCCESS');
+  const records = (await fixture.records()).slice(recordsBefore);
+  const dispatches = records.filter(
+    (record) => record.path === '/dispatch/device-command-poll',
+  );
+  assert.equal(dispatches.length, 1, 'One execution posts one poll request.');
+  const [dispatch] = dispatches;
+  assert.equal(dispatch.method, 'POST');
+  assert.equal(dispatch.status, 200);
+  assert.equal(dispatch.body.executionId, executionId);
+  assert.equal(dispatch.body.customerId, 'C0123456');
+  assert.equal(dispatch.body.jobId, jobId);
+  assert.equal(dispatch.body.leaseId, leaseId);
+  assert.equal(dispatch.body.correlationId, correlationId);
+  // The INT input reaches the worker as a JSON number.
+  assert.equal(dispatch.body.batch, 6);
+  // The flow carries identities only (rule J8).
+  assert.deepEqual(Object.keys(dispatch.body).sort(), [
+    'batch',
+    'correlationId',
+    'customerId',
+    'executionId',
+    'jobId',
+    'leaseId',
+  ]);
+  process.stdout.write(
+    `${JSON.stringify({
+      scenario: 'device_command_poll',
+      executionId,
+      dispatchRequests: dispatches.length,
+    })}\n`,
+  );
+});
+
+test('Kestra runs device_command_poll with the four inputs and a null batch', async () => {
+  assert.ok(fixture, 'The Kestra fixture did not start.');
+  const jobId = randomUUID();
+  const leaseId = randomUUID();
+  const correlationId = randomUUID();
+  const recordsBefore = (await fixture.records()).length;
+  // The old poll shape: the flow starts with its four required inputs and no batch.
+  const executionId = await fixture.start('device_command_poll', {
+    customerId: 'C0123456',
+    jobId,
+    leaseId,
+    correlationId,
+  });
+  await fixture.waitForState(executionId, 'SUCCESS');
+  const records = (await fixture.records()).slice(recordsBefore);
+  const dispatches = records.filter(
+    (record) => record.path === '/dispatch/device-command-poll',
+  );
+  assert.equal(dispatches.length, 1, 'One execution posts one poll request.');
+  const [dispatch] = dispatches;
+  assert.equal(dispatch.method, 'POST');
+  assert.equal(dispatch.status, 200);
+  assert.equal(dispatch.body.executionId, executionId);
+  assert.equal(dispatch.body.customerId, 'C0123456');
+  assert.equal(dispatch.body.jobId, jobId);
+  assert.equal(dispatch.body.leaseId, leaseId);
+  assert.equal(dispatch.body.correlationId, correlationId);
+  // The optional INT input is absent or null, so the route keeps the old poll shape. Kestra omits
+  // an absent optional input from the rendered body, and a null value is accepted the same way.
+  assert.ok(
+    dispatch.body.batch == null,
+    'the four-input body carries no numeric batch',
+  );
+  assert.deepEqual(
+    Object.keys(dispatch.body)
+      .filter((key) => key !== 'batch')
+      .sort(),
+    ['correlationId', 'customerId', 'executionId', 'jobId', 'leaseId'],
+  );
+  process.stdout.write(
+    `${JSON.stringify({
+      scenario: 'device_command_poll_legacy',
       executionId,
       dispatchRequests: dispatches.length,
     })}\n`,

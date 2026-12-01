@@ -12,6 +12,10 @@ inputs:
     type: STRING
   - id: correlationId
     type: STRING
+  # The job batch of a fan-out poll run (addendum section 6.6). Absent for the old command poll.
+  - id: batch
+    type: INT
+    required: false
 tasks:
   - id: poll
     type: io.kestra.plugin.core.http.Request
@@ -26,7 +30,8 @@ tasks:
         "customerId": inputs.customerId,
         "jobId": inputs.jobId,
         "leaseId": inputs.leaseId,
-        "correlationId": inputs.correlationId
+        "correlationId": inputs.correlationId,
+        "batch": inputs.batch
       } | json }}
     timeout: PT1H
     options:
