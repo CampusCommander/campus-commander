@@ -479,6 +479,20 @@ export async function qualifyJobBatchRunner({
       jobId,
       batch,
     ]);
+  /** The lease deadline of the attempt or the poll, in epoch milliseconds. */
+  const leaseMs = async (jobId, batch, poll) =>
+    Number(
+      (
+        await adminRow(
+          poll
+            ? `SELECT floor(extract(epoch FROM poll_lease_expires_at)*1000)::bigint AS ms
+                FROM cc.job_batches WHERE job_id=$1 AND batch=$2`
+            : `SELECT floor(extract(epoch FROM lease_expires_at)*1000)::bigint AS ms
+                FROM cc.job_batches WHERE job_id=$1 AND batch=$2`,
+          [jobId, batch],
+        )
+      ).ms,
+    );
   const batchSnapshot = (jobId, batch) =>
     adminRow(
       'SELECT to_jsonb(b) AS row FROM cc.job_batches b WHERE b.job_id=$1 AND b.batch=$2',
@@ -584,6 +598,12 @@ export async function qualifyJobBatchRunner({
         assert.equal(answer.generation, generation);
         assert.equal(answer.credentialId, connection.credential_id);
         assert.deepEqual(answer.envelope, credential.envelope);
+        assert.equal(answer.hasCredential, true);
+        assert.equal(
+          Date.parse(answer.leaseExpiresAt),
+          await leaseMs(jobId, 0, false),
+          'the runner answer names the attempt lease.',
+        );
         assert.equal(answer.delegatedSubject, 'runner@example.org');
         assert.equal(answer.action, 'annotated-location');
         assert.equal(answer.deprovisionReason, null);
@@ -642,6 +662,13 @@ export async function qualifyJobBatchRunner({
         assert.equal(polled.attemptId, pollAttempt);
         assert.equal(polled.resultArtifactId, pollArtifact);
         assert.equal(polled.resultVersion, 7);
+        assert.equal(polled.hasCredential, true);
+        assert.equal(polled.generation, generation);
+        assert.equal(
+          Date.parse(polled.leaseExpiresAt),
+          await leaseMs(pollJob, 0, true),
+          'the poll answer names the poll lease.',
+        );
         assert.deepEqual(polled.envelope, credential.envelope);
         assert.equal(polled.delegatedSubject, 'runner@example.org');
         assert.equal(polled.action, 'reboot');
@@ -2041,7 +2068,7 @@ export async function qualifyJobBatchRunner({
     );
 
     await check(
-      'a replaced or disconnected connection refuses the runner and the poll read',
+      'the runner refuses a replaced or disconnected connection, and the poll reads metadata without one',
       async () => {
         const jobId = await makeJob({
           kind: 'device-update',
@@ -2112,6 +2139,20 @@ export async function qualifyJobBatchRunner({
           attempt: pollAttempt,
         });
         assert.equal((await readRun(pollJob, 0, pollAttempt)).outcome, 'ready');
+        // The poll keeps the result pointer as metadata, so a credential-free read can still
+        // settle a deadline (review R4).
+        const pollArtifact = await makeArtifact();
+        await admin(
+          'UPDATE cc.job_batches SET result_artifact_id=$3,result_version=5 WHERE job_id=$1 AND batch=$2',
+          [pollJob, 0, pollArtifact],
+        );
+        const livePoll = await readRun(pollJob, 0, pollAttempt);
+        assert.equal(livePoll.outcome, 'ready');
+        assert.equal(livePoll.hasCredential, true);
+        assert.equal(livePoll.generation, generation);
+        assert.equal(livePoll.resultArtifactId, pollArtifact);
+        assert.equal(livePoll.resultVersion, 5);
+        assert.ok(Number.isFinite(Date.parse(livePoll.leaseExpiresAt)));
         const pollReplaced = await adminRow(
           `INSERT INTO cc.google_credentials(id,generation,customer_id,envelope,client_id,delegated_subject)
             SELECT gen_random_uuid(),(SELECT max(generation)+1 FROM cc.google_credentials),customer_id,
@@ -2124,10 +2165,17 @@ export async function qualifyJobBatchRunner({
           [customer, pollReplaced.id, pollReplaced.generation],
         );
         try {
-          assert.equal(
-            (await readRun(pollJob, 0, pollAttempt)).outcome,
-            'superseded',
-          );
+          const replacedPoll = await readRun(pollJob, 0, pollAttempt);
+          assert.equal(replacedPoll.outcome, 'ready');
+          assert.equal(replacedPoll.hasCredential, false);
+          assert.equal(replacedPoll.credentialId, undefined);
+          assert.equal(replacedPoll.envelope, undefined);
+          assert.equal(replacedPoll.generation, undefined);
+          assert.equal(replacedPoll.action, 'reboot');
+          assert.equal(replacedPoll.deprovisionReason, null);
+          assert.equal(replacedPoll.resultArtifactId, pollArtifact);
+          assert.equal(replacedPoll.resultVersion, 5);
+          assert.ok(Number.isFinite(Date.parse(replacedPoll.leaseExpiresAt)));
         } finally {
           await admin(
             'UPDATE cc.google_connection SET credential_id=$2,generation=$3 WHERE customer_id=$1',
@@ -2142,22 +2190,51 @@ export async function qualifyJobBatchRunner({
           [customer],
         );
         try {
-          assert.equal(
-            (await readRun(pollJob, 0, pollAttempt)).outcome,
-            'superseded',
-          );
+          const disconnectedPoll = await readRun(pollJob, 0, pollAttempt);
+          assert.equal(disconnectedPoll.outcome, 'ready');
+          assert.equal(disconnectedPoll.hasCredential, false);
+          assert.equal(disconnectedPoll.credentialId, undefined);
+          assert.equal(disconnectedPoll.envelope, undefined);
+          assert.equal(disconnectedPoll.generation, undefined);
+          assert.equal(disconnectedPoll.action, 'reboot');
+          assert.equal(disconnectedPoll.resultArtifactId, pollArtifact);
+          assert.equal(disconnectedPoll.resultVersion, 5);
         } finally {
           await admin(
             'UPDATE cc.google_connection SET active=true WHERE customer_id=$1',
             [customer],
           );
         }
-        assert.equal((await readRun(pollJob, 0, pollAttempt)).outcome, 'ready');
+        // A live connection without an envelope answers no credential too.
+        await admin(
+          'UPDATE cc.google_credentials SET envelope=NULL WHERE id=$1',
+          [connection.credential_id],
+        );
+        try {
+          const emptyPoll = await readRun(pollJob, 0, pollAttempt);
+          assert.equal(emptyPoll.outcome, 'ready');
+          assert.equal(emptyPoll.hasCredential, false);
+          assert.equal(emptyPoll.envelope, undefined);
+          assert.equal(
+            (await readRun(jobId, 0, reserved.attemptId)).outcome,
+            'superseded',
+            'The runner path stays fenced without an envelope.',
+          );
+        } finally {
+          await admin(
+            'UPDATE cc.google_credentials SET envelope=$2 WHERE id=$1',
+            [connection.credential_id, credential.envelope],
+          );
+        }
+        const restoredPoll = await readRun(pollJob, 0, pollAttempt);
+        assert.equal(restoredPoll.outcome, 'ready');
+        assert.equal(restoredPoll.hasCredential, true);
+        assert.equal(restoredPoll.resultArtifactId, pollArtifact);
       },
     );
 
     await check(
-      'a credential replacement committed in the connection wait refuses the read',
+      'a credential replacement committed in the connection wait refuses the runner read and leaves the poll read credential-free',
       async () => {
         const jobId = await makeJob({
           kind: 'device-update',
@@ -2221,7 +2298,16 @@ export async function qualifyJobBatchRunner({
           );
           await holder.query('COMMIT');
           assert.equal((await runnerRead).outcome, 'superseded');
-          assert.equal((await pollRead).outcome, 'superseded');
+          const waitedPoll = await pollRead;
+          assert.equal(
+            waitedPoll.outcome,
+            'ready',
+            'The poll read sees the replacement and answers no credential.',
+          );
+          assert.equal(waitedPoll.hasCredential, false);
+          assert.equal(waitedPoll.credentialId, undefined);
+          assert.equal(waitedPoll.envelope, undefined);
+          assert.equal(waitedPoll.generation, undefined);
         } finally {
           await holder.query('ROLLBACK').catch(() => undefined);
           await runnerRead?.catch(() => undefined);

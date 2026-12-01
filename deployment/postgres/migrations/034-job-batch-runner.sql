@@ -3,17 +3,23 @@
 -- index, function, or row changes, so the old device write path and the B1 to B4 objects keep
 -- running.
 
--- Section 6.1. The runner and the poll read the credential of their live attempt. The claim of
+-- Section 6.1 and command design section 4 step 12. The runner reads the credential of its live
+-- attempt, and the poll reads metadata even when no usable connection exists. The claim of
 -- section 6.1 carries no envelope, so this call reads it under the same connection row lock that
 -- the claim takes (031:304). A batch in another state, a replaced attempt, and a lapsed lease
--- answer superseded. A replaced or disconnected connection answers superseded too, because the
--- job confirmed the generation of its own claim. The action and the Deprovision reason follow the
--- old claim answer (017-jobs.sql:2653-2661).
+-- answer superseded. The runner path also answers superseded for a replaced or disconnected
+-- connection, because the job confirmed the generation of its own claim. The poll path validates
+-- only the poll attempt and its live lease: a missing, inactive, replaced, or empty credential
+-- answers ready with `hasCredential` false and no material, so a poll can settle a deadline with
+-- no credential (review R4). The ready answer names the lease deadline, so a worker can end a
+-- Google call before the lease lapses (review R1). The action and the Deprovision reason follow
+-- the old claim answer (017-jobs.sql:2653-2661).
 CREATE FUNCTION cc.read_job_batch_run(p_customer text,p_job uuid,p_batch integer,p_attempt uuid)
 RETURNS jsonb
 LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,cc AS $$
 DECLARE job cc.jobs; batch cc.job_batches; connection cc.google_connection; credential cc.google_credentials;
   now_at timestamptz; poll boolean; action_value text; reason text; subject text;
+  usable boolean; answer jsonb;
 BEGIN
   IF p_customer IS NULL OR p_job IS NULL OR p_batch IS NULL OR p_attempt IS NULL THEN
     RAISE EXCEPTION 'The job batch run read is invalid.' USING ERRCODE='22023';
@@ -31,30 +37,34 @@ BEGIN
   -- replacement or a disconnect that commits while this read waits must reach the answer below.
   SELECT * INTO connection FROM cc.google_connection c WHERE c.customer_id=p_customer FOR KEY SHARE;
   now_at:=clock_timestamp();
-  -- The job confirmed one generation, and an active connection holds the credential. A read of
-  -- another generation, or of a disconnected connection, returns no credential material (review
-  -- R2). The answer below reports the confirmed generation, never the current one.
-  IF connection.customer_id IS NULL OR NOT connection.active OR
-    connection.generation IS DISTINCT FROM job.generation THEN
-    RETURN jsonb_build_object('outcome','superseded');
-  END IF;
+  -- The runner keeps the connection fence of its claim: active, same generation, and an envelope.
+  -- The poll fence is its attempt and its live lease. The detail row supplies the action and the
+  -- Deprovision reason with no credential, so the poll path still answers those.
   IF batch.status='running' THEN
     poll:=false;
     IF batch.attempt_id IS DISTINCT FROM p_attempt OR batch.lease_expires_at IS NULL OR
       batch.lease_expires_at<=now_at THEN
       RETURN jsonb_build_object('outcome','superseded');
     END IF;
+    IF connection.customer_id IS NULL OR NOT connection.active OR
+      connection.generation IS DISTINCT FROM job.generation THEN
+      RETURN jsonb_build_object('outcome','superseded');
+    END IF;
+    SELECT g.* INTO credential FROM cc.google_credentials g WHERE g.id=connection.credential_id;
+    IF credential.envelope IS NULL THEN
+      RETURN jsonb_build_object('outcome','superseded');
+    END IF;
+    usable:=true;
   ELSIF batch.status='awaiting-devices' THEN
     poll:=true;
     IF batch.poll_attempt IS DISTINCT FROM p_attempt OR batch.poll_lease_expires_at IS NULL OR
       batch.poll_lease_expires_at<=now_at THEN
       RETURN jsonb_build_object('outcome','superseded');
     END IF;
+    SELECT g.* INTO credential FROM cc.google_credentials g WHERE g.id=connection.credential_id;
+    usable:=connection.customer_id IS NOT NULL AND connection.active AND
+      connection.generation IS NOT DISTINCT FROM job.generation AND credential.envelope IS NOT NULL;
   ELSE
-    RETURN jsonb_build_object('outcome','superseded');
-  END IF;
-  SELECT g.* INTO credential FROM cc.google_credentials g WHERE g.id=connection.credential_id;
-  IF credential.envelope IS NULL THEN
     RETURN jsonb_build_object('outcome','superseded');
   END IF;
   -- A device write job froze its subject, its action, and the Deprovision reason at confirmation.
@@ -64,12 +74,18 @@ BEGIN
     JOIN cc.device_update_previews p ON p.preview_id=u.preview_id WHERE u.job_id=p_job;
   SELECT u.delegated_subject INTO subject FROM cc.device_update_jobs u WHERE u.job_id=p_job;
   subject:=COALESCE(subject,credential.delegated_subject);
-  RETURN jsonb_build_object('outcome','ready','customerId',p_customer,'jobId',p_job,
+  answer:=jsonb_build_object('outcome','ready','customerId',p_customer,'jobId',p_job,
     'displayId',job.display_id,'kind',job.kind,'batch',p_batch,'attemptId',p_attempt,'poll',poll,
-    'generation',job.generation,'credentialId',connection.credential_id,
-    'envelope',credential.envelope,'delegatedSubject',subject,'action',action_value,
+    'hasCredential',usable,'delegatedSubject',subject,'action',action_value,
     'deprovisionReason',reason,'resultArtifactId',batch.result_artifact_id,
-    'resultVersion',batch.result_version);
+    'resultVersion',batch.result_version,
+    'leaseExpiresAt',CASE WHEN poll THEN batch.poll_lease_expires_at ELSE batch.lease_expires_at END);
+  -- No credential material on the poll path without a usable connection (review R4).
+  IF usable THEN
+    answer:=answer||jsonb_build_object('generation',job.generation,
+      'credentialId',connection.credential_id,'envelope',credential.envelope);
+  END IF;
+  RETURN answer;
 END;
 $$;
 
