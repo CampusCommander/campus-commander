@@ -28,6 +28,7 @@ import { qualifyJobPlanner } from './job-planner.integration.mjs';
 import { qualifyJobBatchDispatch } from './job-batch-dispatch.integration.mjs';
 import { qualifyJobBatchRunner } from './job-batch-runner.integration.mjs';
 import { qualifyJobSettings } from './job-settings.integration.mjs';
+import { qualifyJobDetail } from './job-detail.integration.mjs';
 import { qualifyRestoredAccess } from './restore-access.integration.mjs';
 import { qualifyGoogleLifecycle } from './google-lifecycle.integration.mjs';
 import { qualifyGoogleHealth } from './google-health.integration.mjs';
@@ -825,6 +826,15 @@ try {
       migrator: migrators[0],
       connect,
       issuer,
+      password,
+    })),
+  );
+  results.push(
+    ...(await qualifyJobDetail({
+      runtime,
+      migrator: migrators[0],
+      connect,
+      close,
       password,
     })),
   );

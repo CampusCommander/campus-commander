@@ -985,6 +985,7 @@ test('a slow tick never delays the relay', async () => {
       () => [{ customer_id: CUSTOMER }],
     ],
     ['SELECT cc.read_job_publications', () => [{ result: [element()] }]],
+    ['SELECT cc.expire_job_details()', () => [{ result: 0 }]],
   ]);
   const orchestration = orchestrationOf({
     startDeviceUpdate: async () => {
@@ -1005,6 +1006,7 @@ test('a slow tick never delays the relay', async () => {
 const pollTickDatabase = (
   due = [{ jobId: OTHER_JOB, leaseId: LEASE }],
   batchPolls = [],
+  expire = () => [{ result: 0 }],
 ) =>
   databaseOf([
     [
@@ -1026,6 +1028,7 @@ const pollTickDatabase = (
     ['SELECT cc.recover_job_batches', () => [{ result: [] }]],
     ['SELECT cc.reserve_job_batches', () => [{ result: [] }]],
     ['SELECT cc.start_job_batch_polls', () => [{ result: batchPolls }]],
+    ['SELECT cc.expire_job_details()', expire],
   ]);
 
 test('the tick starts one poll flow for each due command job and records it', async () => {
@@ -1057,6 +1060,43 @@ test('the tick starts one poll flow for each due command job and records it', as
     LEASE,
     'poll-execution-1',
   ]);
+});
+
+test('the tick expires the job detail rows once, after the customer work', async () => {
+  const database = pollTickDatabase();
+  const service = serviceOf({
+    database,
+    cache: cacheOf(),
+    orchestration: orchestrationOf(),
+  });
+  await service.tick();
+  const expired = database.calls.filter((call) =>
+    call.text.includes('cc.expire_job_details'),
+  );
+  // One pass covers every customer, so a tick with two customers still calls once.
+  assert.equal(expired.length, 1);
+  const lastBatchStep = database.calls.findLastIndex((call) =>
+    call.text.includes('cc.start_job_batch_polls'),
+  );
+  assert.ok(database.calls.indexOf(expired[0]) > lastBatchStep);
+});
+
+test('a failed expiry pass leaves the customer work done for the next tick', async () => {
+  const database = pollTickDatabase(undefined, [], () => {
+    throw new Error('job detail expiry unavailable');
+  });
+  const service = serviceOf({
+    database,
+    cache: cacheOf(),
+    orchestration: orchestrationOf(),
+  });
+  await service.tick();
+  // The failed step does not undo the poll start of the same tick.
+  assert.ok(
+    database.calls.some((call) =>
+      call.text.includes('cc.record_device_command_poll_start'),
+    ),
+  );
 });
 
 test('a poll start that fails leaves the lease to lapse and runs the rest of the tick', async () => {
