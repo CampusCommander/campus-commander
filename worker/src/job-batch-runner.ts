@@ -938,30 +938,40 @@ export class JobBatchRunner {
       );
       return;
     }
-    await this.reader.changeDeviceStatus(
-      ctx.credential,
-      ctx.customer,
-      pending.map((item) => ({
-        deviceId: item.operation.entityId,
-        action:
-          ctx.action === 'reenable'
-            ? 'reenable'
-            : ctx.action === 'deprovision'
-              ? 'deprovision'
-              : 'disable',
-        // The frozen reason of the job travels in every Deprovision change (section 4).
-        ...(ctx.action === 'deprovision'
-          ? { deprovisionReason: ctx.deprovisionReason ?? undefined }
-          : {}),
-      })),
-      signal,
-      {
-        ...common,
-        onSend: (parts) => this.roundStart(ctx, parts, watchdog, stop),
-        onResponse: (event) => this.roundResponse(ctx, event),
-        onBatch: () => this.roundDelivered(ctx, watchdog, stop),
-      },
-    );
+    // A status part carries up to 50 devices, so the call would put 1,000 items in one round. Section
+    // 6.3 caps a round at 250 items, so the runner cuts the status items into rounds here.
+    for (
+      let start = 0;
+      start < pending.length;
+      start += ctx.settings.googleBatchLimit
+    ) {
+      const round = pending.slice(start, start + ctx.settings.googleBatchLimit);
+      await this.reader.changeDeviceStatus(
+        ctx.credential,
+        ctx.customer,
+        round.map((item) => ({
+          deviceId: item.operation.entityId,
+          action:
+            ctx.action === 'reenable'
+              ? 'reenable'
+              : ctx.action === 'deprovision'
+                ? 'deprovision'
+                : 'disable',
+          // The frozen reason of the job travels in every Deprovision change (section 4).
+          ...(ctx.action === 'deprovision'
+            ? { deprovisionReason: ctx.deprovisionReason ?? undefined }
+            : {}),
+        })),
+        signal,
+        {
+          ...common,
+          onSend: (parts) => this.roundStart(ctx, parts, watchdog, stop),
+          onResponse: (event) => this.roundResponse(ctx, event),
+          onBatch: () => this.roundDelivered(ctx, watchdog, stop),
+        },
+      );
+      if (signal.aborted) return;
+    }
   }
 
   /** The parts of a status round, or null when the round holds plain request IDs. */

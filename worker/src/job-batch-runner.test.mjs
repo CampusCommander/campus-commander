@@ -79,6 +79,19 @@ function commandItem(operationNumber, entityId) {
   };
 }
 
+/** One status item of a fixture input file. */
+function statusItem(operationNumber, entityId) {
+  return {
+    operationNumber,
+    entityId,
+    serialNumber: `S-${entityId}`,
+    orgUnitPath: '/School A',
+    fields: [],
+    baselineValue: 'ACTIVE',
+    requestedValue: 'DISABLED',
+  };
+}
+
 function inputFile(items, batch = 0) {
   return { schemaVersion: 1, jobId, batch, items };
 }
@@ -672,6 +685,36 @@ test('a command item in sending becomes unknown and is never sent again', async 
   assert.equal(final.items[1].outcome, 'issued');
   assert.equal(final.items[1].commandId, '9001');
   assert.equal(final.items[1].commandState, 'pending-delivery');
+});
+
+test('a status batch holds at most 250 items in a round', async () => {
+  const fixtureValue = fixture({ kind: 'device-status', action: 'disable' });
+  const items = Array.from({ length: 600 }, (_, index) =>
+    statusItem(index + 1, `d${index + 1}`),
+  );
+  seedInput(fixtureValue.store, inputFile(items));
+  const answer = await runnerOf(fixtureValue).run(
+    requestOf({ kind: 'device-status' }),
+    AbortSignal.timeout(5000),
+  );
+  assert.equal(answer.outcome, 'settled');
+  // A status part carries up to 50 devices. Without the runner's own cut, the service would put
+  // the whole batch in one round, so the version would hold 600 items in `sending`.
+  const seen = fixtureValue.state.roundsSeen.filter(
+    (round) => round.kind === 'device-status',
+  );
+  assert.equal(seen.length, 3);
+  const versions = stagedVersions(fixtureValue.store);
+  assert.equal(versions.length, 4);
+  assert.deepEqual(
+    versions.slice(0, 3).map((file) => file.sending.length),
+    [250, 250, 100],
+  );
+  assert.deepEqual(versions[3].sending, []);
+  assert.deepEqual(
+    versions[3].items.map((item) => item.outcome),
+    Array(600).fill('succeeded'),
+  );
 });
 
 test('a renew that reads a cancel request stops the next round', async () => {
