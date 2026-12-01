@@ -19,7 +19,10 @@ function shellRoute(path: string) {
   return shell?.children?.find((route) => route.path === path);
 }
 
-function guardResult(grants: string[], path = 'fleet-status'): boolean | UrlTree {
+function guardResult(
+  grants: string[],
+  path = 'fleet-status',
+): boolean | UrlTree {
   TestBed.resetTestingModule();
   TestBed.configureTestingModule({
     providers: [
@@ -41,9 +44,7 @@ function guardResult(grants: string[], path = 'fleet-status'): boolean | UrlTree
       },
     ],
   });
-  const guard = shellRoute(path)?.canActivate?.[0] as
-    | CanActivateFn
-    | undefined;
+  const guard = shellRoute(path)?.canActivate?.[0] as CanActivateFn | undefined;
   if (!guard) throw new Error(`${path} has no guard.`);
   return TestBed.runInInjectionContext(
     () => guard({} as never, {} as never) as boolean | UrlTree,

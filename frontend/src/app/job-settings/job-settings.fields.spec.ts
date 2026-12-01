@@ -37,10 +37,7 @@ const fresh = (overrides: Partial<JobSettingsState> = {}): JobSettingsState =>
     ...overrides,
   });
 
-const withSetting = (
-  key: keyof JobSettings,
-  value: number,
-): JobSettings => ({
+const withSetting = (key: keyof JobSettings, value: number): JobSettings => ({
   batchConcurrency: 4,
   jobBatchSize: 500,
   googleBatchLimit: 250,
@@ -58,7 +55,10 @@ it('holds the stored defaults of the job batch migration', () => {
   });
   // The defaults reach the contract in the stored unit, as the migration sets them.
   expect(
-    jobSettingsSchema.parse({ batchConcurrency: null, ...JOB_SETTINGS_DEFAULTS }),
+    jobSettingsSchema.parse({
+      batchConcurrency: null,
+      ...JOB_SETTINGS_DEFAULTS,
+    }),
   ).toEqual({ batchConcurrency: null, ...JOB_SETTINGS_DEFAULTS });
 });
 
@@ -97,6 +97,9 @@ it('shows a saved minute value with separators, or up to two decimals', () => {
   expect(valueText(pageValue(1000, fieldOf('jobBatchSize')))).toBe('1,000');
   // The input keeps the digits of the same value.
   expect(inputText(pageValue(90, field))).toBe('1.5');
+  // A saved value with more than two decimals keeps bounded precision in the input (R7).
+  expect(inputText(pageValue(61, field))).toBe('1.02');
+  expect(inputText(pageValue(900, field))).toBe('15');
 });
 
 it('reads the start hint with the bounds, the default, and the installer source', () => {
@@ -104,11 +107,15 @@ it('reads the start hint with the bounds, the default, and the installer source'
     '1 to 64 · Default 4, set by the installer',
   );
   expect(hintText(fieldOf('jobBatchSize'), 4)).toBe('1 to 1,000 · Default 500');
-  expect(hintText(fieldOf('googleBatchLimit'), 4)).toBe('1 to 250 · Default 250');
+  expect(hintText(fieldOf('googleBatchLimit'), 4)).toBe(
+    '1 to 250 · Default 250',
+  );
   expect(hintText(fieldOf('quotaTimeLimitSeconds'), 4)).toBe(
     '1 to 60 · Default 15',
   );
-  expect(hintText(fieldOf('quotaMaxWaitSeconds'), 4)).toBe('1 to 300 · Default 60');
+  expect(hintText(fieldOf('quotaMaxWaitSeconds'), 4)).toBe(
+    '1 to 300 · Default 60',
+  );
 });
 
 it('names the bounds of a field in its error and its end hint', () => {

@@ -145,7 +145,10 @@ it('drops the previous settings when the session changes', async () => {
 
 describe('jobSettingsReadable', () => {
   it('needs phase 3', () => {
-    const auth = { metadata: () => ({ phase: 2 }), session: () => ({ identity }) };
+    const auth = {
+      metadata: () => ({ phase: 2 }),
+      session: () => ({ identity }),
+    };
     expect(jobSettingsReadable(auth as never)).toBe(false);
   });
 
@@ -155,10 +158,20 @@ describe('jobSettingsReadable', () => {
         metadata: () => ({ phase: 3 }),
         session: () => ({ identity: { ...identity, grants } }),
       } as never);
-    expect(readable([{ action: 'job-settings:read', scope: { kind: 'platform' } }])).toBe(true);
-    expect(readable([{ action: 'job-settings:read', scope: { kind: 'district' } }])).toBe(true);
-    expect(readable([{ action: 'job-settings:read', scope: { kind: 'customer' } }])).toBe(false);
-    expect(readable([{ action: 'job-settings:manage', scope: { kind: 'platform' } }])).toBe(false);
+    expect(
+      readable([{ action: 'job-settings:read', scope: { kind: 'platform' } }]),
+    ).toBe(true);
+    expect(
+      readable([{ action: 'job-settings:read', scope: { kind: 'district' } }]),
+    ).toBe(true);
+    expect(
+      readable([{ action: 'job-settings:read', scope: { kind: 'customer' } }]),
+    ).toBe(false);
+    expect(
+      readable([
+        { action: 'job-settings:manage', scope: { kind: 'platform' } },
+      ]),
+    ).toBe(false);
     expect(readable([])).toBe(false);
   });
 });

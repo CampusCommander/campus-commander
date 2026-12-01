@@ -97,10 +97,14 @@ type Answer = { status: number; json: unknown };
 interface Control {
   state: JobSettingsState | null;
   readStatus: number;
+  /** The grants of the signed-in person. A reload reads this field again. */
+  grants: Grant[];
   /** The answer of a save. The default accepts the body and advances the revision. */
   save: (body: SaveBody) => Answer;
   /** The answer of a receipt read. The default reports no receipt. */
   receipt: (requestId: string) => Answer;
+  /** Holds the save answer while a test inspects the frozen draft. */
+  hold?: Promise<void>;
   writes: SaveBody[];
   receiptReads: string[];
   reads: number;
@@ -115,7 +119,7 @@ const receiptOf = (body: SaveBody): JobSettingsReceipt =>
     savedAt,
   });
 
-const advanced = (body: SaveBody): JobSettingsState =>
+const advanced = (body: SaveBody, installer = 4): JobSettingsState =>
   jobSettingsStateSchema.parse({
     customerId: body.customerId,
     revision: body.expectedRevision + 1,
@@ -123,10 +127,9 @@ const advanced = (body: SaveBody): JobSettingsState =>
     settings: body.settings,
     effective: {
       ...body.settings,
-      batchConcurrency:
-        body.settings.batchConcurrency ?? 4,
+      batchConcurrency: body.settings.batchConcurrency ?? installer,
     },
-    installerBatchConcurrency: 4,
+    installerBatchConcurrency: installer,
     lastChange: {
       actorId: principal,
       actorDisplayName: 'Review administrator',
@@ -150,6 +153,7 @@ async function signIn(page: Page, options: Options = {}): Promise<Control> {
   const control: Control = {
     state: options.state === undefined ? fresh() : options.state,
     readStatus: options.readStatus ?? 200,
+    grants: options.grants ?? grants,
     save: (body) => {
       const receipt = receiptOf(body);
       control.state = advanced(body);
@@ -180,7 +184,7 @@ async function signIn(page: Page, options: Options = {}): Promise<Control> {
             displayName: options.person ?? 'Review administrator',
             permissionVersion: 1,
             permissions: ['diagnostics:read'],
-            grants: options.grants ?? grants,
+            grants: control.grants,
             preferences: {
               theme: options.theme ?? 'light',
               navigationCollapsed: false,
@@ -204,15 +208,14 @@ async function signIn(page: Page, options: Options = {}): Promise<Control> {
     if (path === '/api/job-settings' && request.method() === 'POST') {
       const body = jobSettingsWriteSchema.parse(request.postDataJSON());
       control.writes.push(body);
+      if (control.hold) await control.hold;
       const answer = control.save(body);
       return route.fulfill(answer);
     }
     if (path.startsWith('/api/job-settings/receipts/')) {
       const requestId = path.split('/').pop() ?? '';
       control.receiptReads.push(requestId);
-      const answer = control.receipt(requestId);
-      if (answer.status === 200) control.state = saved();
-      return route.fulfill(answer);
+      return route.fulfill(control.receipt(requestId));
     }
     if (path === '/api/customer')
       return route.fulfill({
@@ -356,15 +359,30 @@ test('draws frame 01, the fresh installation, and places the navigation entry', 
   await expect(
     page.getByRole('button', { name: 'Save job settings' }),
   ).toBeDisabled();
-  await expect(page.getByRole('button', { name: 'Discard edits' })).toBeDisabled();
+  await expect(
+    page.getByRole('button', { name: 'Discard edits' }),
+  ).toBeDisabled();
   await expect(
     page.getByRole('button', { name: 'Use installer value', exact: true }),
   ).toBeDisabled();
   await expect(page.locator('.save-state')).toHaveText('');
+  // R8: every unit suffix takes the approved secondary text color.
+  const unitColors = await page
+    .locator('.settings-content .unit')
+    .evaluateAll((spans) => spans.map((span) => getComputedStyle(span).color));
+  expect(unitColors).toEqual([
+    'rgb(95, 99, 104)',
+    'rgb(95, 99, 104)',
+    'rgb(95, 99, 104)',
+    'rgb(95, 99, 104)',
+    'rgb(95, 99, 104)',
+  ]);
   // The navigation order of the shell, with the Fleet Status entry of card FS1c.
   const labels = await page
     .locator('nav a[aria-label]')
-    .evaluateAll((links) => links.map((link) => link.getAttribute('aria-label')));
+    .evaluateAll((links) =>
+      links.map((link) => link.getAttribute('aria-label')),
+    );
   expect(labels).toEqual([
     'Devices',
     'Users',
@@ -425,7 +443,9 @@ test('draws frame 02 with the two edits and their end hints', async ({
 
   // Acceptance 3: the body of the save of frame 02, with the three unedited values.
   await page.getByRole('button', { name: 'Save job settings' }).click();
-  await expect(page.getByRole('heading', { name: 'Save confirmed' })).toBeFocused();
+  await expect(
+    page.getByRole('heading', { name: 'Save confirmed' }),
+  ).toBeFocused();
   expect(control.writes).toHaveLength(1);
   expect(control.writes[0].expectedRevision).toBe(0);
   expect(control.writes[0].settings).toEqual({
@@ -444,7 +464,9 @@ test('draws frame 03 with two field errors and no save', async ({
   await open(page);
   await field(page, 'jobBatchSize').fill('1500');
   await field(page, 'googleBatchLimit').fill('300');
-  await expect(page.locator('#jobBatchSize-error')).toHaveText('Enter 1 to 1,000.');
+  await expect(page.locator('#jobBatchSize-error')).toHaveText(
+    'Enter 1 to 1,000.',
+  );
   await expect(page.locator('#googleBatchLimit-error')).toHaveText(
     'Enter 1 to 250.',
   );
@@ -468,13 +490,17 @@ test('draws frame 03 with two field errors and no save', async ({
   expect(control.writes).toHaveLength(0);
 });
 
-test('draws frame 04 after the save of frame 02', async ({ page }, testInfo) => {
+test('draws frame 04 after the save of frame 02', async ({
+  page,
+}, testInfo) => {
   await signIn(page);
   await open(page);
   await field(page, 'batchConcurrency').fill('8');
   await field(page, 'quotaTimeLimitSeconds').fill('20');
   await page.getByRole('button', { name: 'Save job settings' }).click();
-  await expect(page.getByRole('heading', { name: 'Save confirmed' })).toBeFocused();
+  await expect(
+    page.getByRole('heading', { name: 'Save confirmed' }),
+  ).toBeFocused();
   await expect(page.locator('#settings-status')).toHaveText(
     'Last changed by Review administrator · Nov 30, 2026, 10:42:15 AM',
   );
@@ -501,7 +527,11 @@ test('draws frame 04 after the save of frame 02', async ({ page }, testInfo) => 
 test('draws frame 05 to a person who reads but does not manage', async ({
   page,
 }, testInfo) => {
-  await signIn(page, { grants: readerGrants, state: saved(), person: 'Review recipient' });
+  await signIn(page, {
+    grants: readerGrants,
+    state: saved(),
+    person: 'Review recipient',
+  });
   await page.goto('/job-settings');
   await expect(
     page.getByRole('heading', { name: 'Job settings', exact: true }),
@@ -540,6 +570,16 @@ test('draws frame 05 to a person who reads but does not manage', async ({
 test('captures the dark theme of frame 01', async ({ page }, testInfo) => {
   await signIn(page, { theme: 'dark' });
   await open(page);
+  const unitColors = await page
+    .locator('.settings-content .unit')
+    .evaluateAll((spans) => spans.map((span) => getComputedStyle(span).color));
+  expect(unitColors).toEqual([
+    'rgb(154, 160, 166)',
+    'rgb(154, 160, 166)',
+    'rgb(154, 160, 166)',
+    'rgb(154, 160, 166)',
+    'rgb(154, 160, 166)',
+  ]);
   await shot(page, testInfo, '01-defaults-dark');
 });
 
@@ -547,10 +587,16 @@ test('hides the entry and routes a person without job-settings:read to the accou
   page,
 }) => {
   await signIn(page, {
-    grants: grants.filter((grant) => grant.action !== 'job-settings:read' && grant.action !== 'job-settings:manage'),
+    grants: grants.filter(
+      (grant) =>
+        grant.action !== 'job-settings:read' &&
+        grant.action !== 'job-settings:manage',
+    ),
   });
   await page.goto('/account');
-  await expect(page.getByRole('heading', { name: 'Your account' })).toBeVisible();
+  await expect(
+    page.getByRole('heading', { name: 'Your account' }),
+  ).toBeVisible();
   await expect(page.locator('nav a[aria-label="Job settings"]')).toHaveCount(0);
   await page.goto('/job-settings');
   await expect(page).toHaveURL(/\/account$/);
@@ -570,7 +616,9 @@ test('saves the installer value as null and keeps a saved null', async ({
   await expect(field(page, 'batchConcurrency')).toBeFocused();
   await expect(field(page, 'batchConcurrency')).toHaveValue('4');
   await page.getByRole('button', { name: 'Save job settings' }).click();
-  await expect(page.getByRole('heading', { name: 'Save confirmed' })).toBeVisible();
+  await expect(
+    page.getByRole('heading', { name: 'Save confirmed' }),
+  ).toBeVisible();
   expect(control.writes).toHaveLength(1);
   expect(control.writes[0].settings.batchConcurrency).toBeNull();
   expect(control.writes[0].settings.quotaMaxWaitSeconds).toBe(90);
@@ -587,7 +635,9 @@ test('saves the installer value as null and keeps a saved null', async ({
     page.getByRole('button', { name: 'Use installer value' }),
   ).toBeDisabled();
   await page.getByRole('button', { name: 'Save job settings' }).click();
-  await expect(page.getByRole('heading', { name: 'Save confirmed' })).toBeVisible();
+  await expect(
+    page.getByRole('heading', { name: 'Save confirmed' }),
+  ).toBeVisible();
   expect(control.writes).toHaveLength(2);
   expect(control.writes[1].settings.batchConcurrency).toBeNull();
   expect(control.writes[1].settings.jobBatchSize).toBe(400);
@@ -665,7 +715,9 @@ test('keeps the edits through a conflict and saves the new revision', async ({
     return { status: 200, json: receipt };
   };
   await page.getByRole('button', { name: 'Save job settings' }).click();
-  await expect(page.getByRole('heading', { name: 'Save confirmed' })).toBeVisible();
+  await expect(
+    page.getByRole('heading', { name: 'Save confirmed' }),
+  ).toBeVisible();
   expect(control.writes).toHaveLength(2);
   expect(control.writes[1].expectedRevision).toBe(2);
   expect(control.writes[1].settings.quotaMaxWaitSeconds).toBe(90);
@@ -685,7 +737,12 @@ test('restores a pending save after a reload and confirms it once', async ({
   await expect(
     page.getByRole('heading', { name: 'Check whether your changes saved' }),
   ).toBeFocused();
-  await expect(page.locator('.error', { hasText: 'We have not received a save confirmation. Check the save status before editing.' })).toBeVisible();
+  await expect(
+    page.locator('.error', {
+      hasText:
+        'We have not received a save confirmation. Check the save status before editing.',
+    }),
+  ).toBeVisible();
   expect(control.writes).toHaveLength(1);
   const requestId = control.writes[0].requestId;
 
@@ -699,7 +756,9 @@ test('restores a pending save after a reload and confirms it once', async ({
       ? { status: 200, json: receiptOf(control.writes[0]) }
       : { status: 404, json: { reason: 'receipt-not-found' } };
   await page.getByRole('button', { name: 'Check save status' }).click();
-  await expect(page.getByRole('heading', { name: 'Save confirmed' })).toBeFocused();
+  await expect(
+    page.getByRole('heading', { name: 'Save confirmed' }),
+  ).toBeFocused();
   await expect(page.locator('.saved-changes li')).toHaveText([
     'Parallel batches: 8 batches. Applies now. Running batches continue.',
   ]);
@@ -726,7 +785,9 @@ test('shows the read failure without a default value, and the connect text', asy
   await expect(page.locator('input')).toHaveCount(0);
   await expect(page.getByText('Default 500')).toHaveCount(0);
   await expect(
-    page.getByText('No saved changes. The installer value and the defaults apply.'),
+    page.getByText(
+      'No saved changes. The installer value and the defaults apply.',
+    ),
   ).toHaveCount(0);
 
   await signIn(page, { state: null });
@@ -759,7 +820,9 @@ test('keeps focus on Refresh and completes a keyboard-only save', async ({
   const save = page.getByRole('button', { name: 'Save job settings' });
   await save.focus();
   await page.keyboard.press('Enter');
-  await expect(page.getByRole('heading', { name: 'Save confirmed' })).toBeFocused();
+  await expect(
+    page.getByRole('heading', { name: 'Save confirmed' }),
+  ).toBeFocused();
 });
 
 test('reflows at 320 pixels and at 200 percent zoom without a horizontal scroll', async ({
@@ -784,4 +847,258 @@ test('reflows at 320 pixels and at 200 percent zoom without a horizontal scroll'
   // The hint and the unit stay with their field at the narrow width.
   await expect(field(page, 'jobBatchSize')).toBeVisible();
   await expect(page.getByText('1 to 1,000 · Default 500')).toBeVisible();
+});
+
+test('freezes the five fields and the installer action while a save answer is held', async ({
+  page,
+}) => {
+  const control = await signIn(page);
+  let release: () => void = () => undefined;
+  control.hold = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  await open(page);
+  await field(page, 'batchConcurrency').fill('8');
+  await page.getByRole('button', { name: 'Save job settings' }).click();
+  for (const key of [
+    'batchConcurrency',
+    'jobBatchSize',
+    'googleBatchLimit',
+    'quotaTimeLimitSeconds',
+    'quotaMaxWaitSeconds',
+  ]) {
+    await expect(field(page, key)).toHaveJSProperty('readOnly', true);
+    await expect(field(page, key)).not.toBeEditable();
+  }
+  await expect(
+    page.getByRole('button', { name: 'Use installer value', exact: true }),
+  ).toHaveAttribute('aria-disabled', 'true');
+  release();
+  await expect(
+    page.getByRole('heading', { name: 'Save confirmed' }),
+  ).toBeFocused();
+  expect(control.writes).toHaveLength(1);
+  expect(control.writes[0].settings).toEqual({
+    batchConcurrency: 8,
+    jobBatchSize: 500,
+    googleBatchLimit: 250,
+    quotaTimeLimitSeconds: 900,
+    quotaMaxWaitSeconds: 60,
+  });
+});
+
+/** A save whose write commits while its answer is lost. */
+async function committedLostAnswer(page: Page): Promise<Control> {
+  const control = await signIn(page);
+  control.hold = Promise.resolve();
+  control.save = (body) => {
+    control.state = advanced(body);
+    return { status: 503, json: { reason: 'job-settings-store-unavailable' } };
+  };
+  await open(page);
+  await field(page, 'batchConcurrency').fill('8');
+  await page.getByRole('button', { name: 'Save job settings' }).click();
+  await expect(
+    page.getByRole('heading', { name: 'Check whether your changes saved' }),
+  ).toBeFocused();
+  expect(control.writes).toHaveLength(1);
+  await page.reload();
+  await expect(
+    page.getByRole('heading', { name: 'Check whether your changes saved' }),
+  ).toBeVisible();
+  // The read already holds the committed write.
+  await expect(field(page, 'batchConcurrency')).toHaveValue('8');
+  return control;
+}
+
+test('confirms a committed save after a reload through the receipt read', async ({
+  page,
+}) => {
+  const control = await committedLostAnswer(page);
+  const requestId = control.writes[0].requestId;
+  control.receipt = (id) =>
+    id === requestId
+      ? { status: 200, json: receiptOf(control.writes[0]) }
+      : { status: 404, json: { reason: 'receipt-not-found' } };
+  await page.getByRole('button', { name: 'Check save status' }).click();
+  await expect(
+    page.getByRole('heading', { name: 'Save confirmed' }),
+  ).toBeFocused();
+  await expect(page.locator('.saved-changes li')).toHaveText([
+    'Parallel batches: 8 batches. Applies now. Running batches continue.',
+  ]);
+  await expect(
+    page.getByRole('heading', { name: 'Check whether your changes saved' }),
+  ).toHaveCount(0);
+  expect(control.writes).toHaveLength(1);
+});
+
+test('confirms a committed save after a reload through Retry save with one request ID', async ({
+  page,
+}) => {
+  const control = await committedLostAnswer(page);
+  control.save = (body) => ({ status: 200, json: receiptOf(body) });
+  await page.getByRole('button', { name: 'Retry save' }).click();
+  await expect(
+    page.getByRole('heading', { name: 'Save confirmed' }),
+  ).toBeFocused();
+  await expect(page.locator('.saved-changes li')).toHaveText([
+    'Parallel batches: 8 batches. Applies now. Running batches continue.',
+  ]);
+  expect(control.writes).toHaveLength(2);
+  expect(new Set(control.writes.map((write) => write.requestId)).size).toBe(1);
+});
+
+test('restores an installer-mode pending save with the loaded installer value', async ({
+  page,
+}) => {
+  const installerState = jobSettingsStateSchema.parse({
+    ...saved(),
+    installerBatchConcurrency: 6,
+  });
+  const control = await signIn(page, { state: installerState });
+  control.save = (body) => {
+    control.state = advanced(body, 6);
+    return { status: 503, json: { reason: 'job-settings-store-unavailable' } };
+  };
+  await page.goto('/job-settings');
+  await expect(field(page, 'batchConcurrency')).toHaveValue('8');
+  await page.getByRole('button', { name: 'Use installer value' }).click();
+  await expect(field(page, 'batchConcurrency')).toHaveValue('6');
+  await page.getByRole('button', { name: 'Save job settings' }).click();
+  await expect(
+    page.getByRole('heading', { name: 'Check whether your changes saved' }),
+  ).toBeVisible();
+  expect(control.writes[0].settings.batchConcurrency).toBeNull();
+  await page.reload();
+  await expect(field(page, 'batchConcurrency')).toHaveValue('6');
+  await expect(field(page, 'batchConcurrency')).not.toBeEditable();
+  control.receipt = () => ({
+    status: 200,
+    json: receiptOf(control.writes[0]),
+  });
+  await page.getByRole('button', { name: 'Check save status' }).click();
+  await expect(
+    page.getByRole('heading', { name: 'Save confirmed' }),
+  ).toBeFocused();
+  await expect(page.locator('.saved-changes li')).toHaveText([
+    'Parallel batches: 6 batches. Applies now. Running batches continue.',
+  ]);
+});
+
+test('keeps a conflict edit and sends the new saved values of untouched fields', async ({
+  page,
+}) => {
+  const control = await signIn(page);
+  const concurrent = jobSettingsStateSchema.parse({
+    ...saved(),
+    revision: 2,
+    settings: {
+      batchConcurrency: 12,
+      jobBatchSize: 500,
+      googleBatchLimit: 200,
+      quotaTimeLimitSeconds: 1800,
+      quotaMaxWaitSeconds: 60,
+    },
+    effective: {
+      batchConcurrency: 12,
+      jobBatchSize: 500,
+      googleBatchLimit: 200,
+      quotaTimeLimitSeconds: 1800,
+      quotaMaxWaitSeconds: 60,
+    },
+    lastChange: {
+      actorId: principal,
+      actorDisplayName: 'Another administrator',
+      savedAt,
+    },
+  });
+  control.save = () => {
+    control.state = concurrent;
+    return { status: 409, json: { reason: 'revision-conflict' } };
+  };
+  await page.goto('/job-settings');
+  await field(page, 'quotaMaxWaitSeconds').fill('90');
+  await page.getByRole('button', { name: 'Save job settings' }).click();
+  await expect(
+    page.getByRole('heading', { name: 'Review the latest saved settings' }),
+  ).toBeFocused();
+  await expect(field(page, 'batchConcurrency')).toHaveValue('12');
+  await expect(field(page, 'jobBatchSize')).toHaveValue('500');
+  await expect(field(page, 'googleBatchLimit')).toHaveValue('200');
+  await expect(field(page, 'quotaTimeLimitSeconds')).toHaveValue('30');
+  await expect(field(page, 'quotaMaxWaitSeconds')).toHaveValue('90');
+  await page.getByRole('button', { name: 'Keep my edits' }).click();
+  control.save = (body) => {
+    const receipt = receiptOf(body);
+    control.state = advanced(body);
+    return { status: 200, json: receipt };
+  };
+  await page.getByRole('button', { name: 'Save job settings' }).click();
+  await expect(
+    page.getByRole('heading', { name: 'Save confirmed' }),
+  ).toBeVisible();
+  expect(control.writes).toHaveLength(2);
+  expect(control.writes[1].expectedRevision).toBe(2);
+  expect(control.writes[1].settings).toEqual({
+    batchConcurrency: 12,
+    jobBatchSize: 500,
+    googleBatchLimit: 200,
+    quotaTimeLimitSeconds: 1800,
+    quotaMaxWaitSeconds: 90,
+  });
+});
+
+test('shows no Retry save to a reader with a pending save', async ({
+  page,
+}) => {
+  const control = await signIn(page);
+  control.save = () => ({
+    status: 503,
+    json: { reason: 'job-settings-store-unavailable' },
+  });
+  await open(page);
+  await field(page, 'jobBatchSize').fill('400');
+  await page.getByRole('button', { name: 'Save job settings' }).click();
+  await expect(
+    page.getByRole('heading', { name: 'Check whether your changes saved' }),
+  ).toBeVisible();
+  control.grants = readerGrants;
+  await page.reload();
+  await expect(
+    page.getByText(
+      'You can view these settings. Ask your administrator for permission to edit them.',
+    ),
+  ).toBeVisible();
+  await expect(page.locator('input')).toHaveCount(0);
+  await expect(page.getByRole('button', { name: 'Retry save' })).toHaveCount(0);
+  await expect(
+    page.getByRole('button', { name: 'Check save status' }),
+  ).toBeVisible();
+  await expect(
+    page.getByRole('heading', { name: 'Check whether your changes saved' }),
+  ).toBeVisible();
+});
+
+test('shows a fractional saved minute with two decimals and rejects it after an edit', async ({
+  page,
+}) => {
+  const fractional = jobSettingsStateSchema.parse({
+    ...saved(),
+    settings: { ...saved().settings!, quotaTimeLimitSeconds: 90 },
+    effective: { ...saved().effective, quotaTimeLimitSeconds: 90 },
+  });
+  await signIn(page, { state: fractional });
+  await page.goto('/job-settings');
+  await expect(field(page, 'quotaTimeLimitSeconds')).toHaveValue('1.5');
+  await expect(page.locator('#quotaTimeLimitSeconds-error')).toHaveCount(0);
+  await expect(page.locator('.save-state')).toHaveText('');
+  await field(page, 'quotaTimeLimitSeconds').fill('2');
+  await field(page, 'quotaTimeLimitSeconds').fill('1.5');
+  await expect(page.locator('#quotaTimeLimitSeconds-error')).toHaveText(
+    'Enter 1 to 60.',
+  );
+  await expect(
+    page.getByRole('button', { name: 'Save job settings' }),
+  ).toBeDisabled();
 });
