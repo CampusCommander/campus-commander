@@ -165,7 +165,9 @@ $$;
 
 -- Section 10.2 step 5. The job service tick deletes the rows of each job whose last read is older
 -- than 30 minutes. A job that another transaction is loading keeps its rows, because that
--- transaction holds the advisory lock.
+-- transaction holds the advisory lock. A job that a reader refreshed while this pass waited for
+-- the lock keeps its rows too, so the expiry decision names the current read time and not the
+-- time of the pass start.
 CREATE FUNCTION cc.expire_job_details() RETURNS integer
 LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,cc AS $$
 DECLARE expired record; removed integer:=0;
@@ -174,6 +176,11 @@ BEGIN
     WHERE r.last_read_at<clock_timestamp()-interval '30 minutes' ORDER BY r.job_id LOOP
     IF NOT pg_try_advisory_xact_lock(hashtextextended('cc.job-detail:'||expired.job_id::text,0))
     THEN
+      CONTINUE;
+    END IF;
+    -- The lock may have waited for a loader. Recheck the read time before any delete.
+    IF NOT EXISTS(SELECT 1 FROM cc.job_detail_reads r WHERE r.job_id=expired.job_id
+      AND r.last_read_at<clock_timestamp()-interval '30 minutes') THEN
       CONTINUE;
     END IF;
     DELETE FROM cc.job_detail_items d WHERE d.job_id=expired.job_id;
