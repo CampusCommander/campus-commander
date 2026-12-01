@@ -82,18 +82,18 @@ export interface JobFilters {
   finishedTo?: string;
 }
 
-const ACTIVITY_RUNNING_ROWS = 50;
-const ACTIVITY_WAITING_ROWS = 50;
-const ACTIVITY_RECENT_ROWS = 10;
-const ACTIVITY_WINDOW = '24 hours';
+export const ACTIVITY_RUNNING_ROWS = 50;
+export const ACTIVITY_WAITING_ROWS = 50;
+export const ACTIVITY_RECENT_ROWS = 10;
+export const ACTIVITY_WINDOW = '24 hours';
 
-const measuredAt = (value: unknown): string =>
+export const measuredAt = (value: unknown): string =>
   value instanceof Date ? value.toISOString() : String(value);
-const measuredAtOrNull = (value: unknown): string | null =>
+export const measuredAtOrNull = (value: unknown): string | null =>
   value == null ? null : measuredAt(value);
-const counted = (value: unknown): number => Number(value ?? 0);
+export const counted = (value: unknown): number => Number(value ?? 0);
 
-function translate(error: unknown): never {
+export function translate(error: unknown): never {
   if (error instanceof HttpException) throw error;
   const parsed = z.object({ code: z.string() }).safeParse(error);
   if (parsed.success && parsed.data.code === '42501')
@@ -571,7 +571,7 @@ export function jobSummary(
 }
 
 /** The field IDs of an update operation, in contract order (design addendum section 1). */
-const operationFieldOrder = [
+export const operationFieldOrder = [
   'annotatedLocation',
   'annotatedAssetId',
   'annotatedUser',

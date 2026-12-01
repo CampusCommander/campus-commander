@@ -712,6 +712,27 @@ async function initializeStore({ pool, root, backend = 'local' }) {
         return file.createReadStream({ start: 0, autoClose: true });
       });
     },
+    /**
+     * Read one published artifact inside the caller's transaction. The caller already holds a
+     * database client, so this read borrows none: a caller that runs a long transaction never
+     * waits for a second pool connection. The row share lock keeps a concurrent removal from
+     * unlinking the file while it is opened, and the open descriptor outlives a later unlink.
+     */
+    async openReadWithin(client, artifactId) {
+      identity(artifactId);
+      if (typeof client?.query !== 'function')
+        throw new Error('Invalid artifact transaction client.');
+      const {
+        rows: [row],
+      } = await client.query(
+        'SELECT * FROM cc.artifacts WHERE id=$1 FOR SHARE',
+        [artifactId],
+      );
+      if (!row || row.publication_state !== 'ready')
+        throw new Error('Artifact is not ready.');
+      const file = await verifiedFile(row);
+      return file.createReadStream({ start: 0, autoClose: true });
+    },
     remove,
     /**
      * Remove the attempt file of a stage whose caller's transaction rolled back. A committed row

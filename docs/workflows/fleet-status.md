@@ -1,7 +1,8 @@
 # Fleet Status
 
-Status: on 2026-11-30 the owner approved the screens and answered every question. Owner, in the main chat: "I like the fleet status screens. I do not like the instructions added above the grids on the device and users pages. That is unnessicary."
-This record authorizes no build card. Slice FS1 starts when its build card is created from the technical design.
+Status: slice FS1 signed off on 2026-12-01. Slices FS2 and FS3 have not started. Live check L2 stays open.
+
+On 2026-11-30 the owner approved the screens and answered every question. Owner, in the main chat: "I like the fleet status screens. I do not like the instructions added above the grids on the device and users pages. That is unnessicary."
 
 Source: the owner's direction of 2026-11-30 and his answers of the same day, quoted below.
 Design: the approved [Fleet Status mockup](../ui/designs/2026-11-30-fleet-status.html), states 01 to 09, and its [notes](../ui/designs/2026-11-30-fleet-status-notes.md). The screens outrank this record on composition.
@@ -82,6 +83,32 @@ The main chat explained this and asked N1, N2, and FS9 to FS11. The owner answer
 N1 and N2 change the built Devices and Users pages. A separate frontend card carries them, outside the Fleet Status slices ([design section 9.1](../research/fleet-status-technical-design.md#91-selection-notes-on-devices-and-users-n1-a-n2-a)).
 Frames 03, 04, and 05 were revised on 2026-11-30 to draw N1. The other frames are the frames of the hand-off.
 
+## Build start and slice FS1 sign-off
+
+On 2026-11-30 the owner started the Fleet Status build.
+The main chat asked "FB1, when the Fleet Status build starts."
+Option A read "now, as the one active user workflow beside the backend pipeline work."
+Owner, in the main chat: "A".
+
+On 2026-12-01 the owner signed off slice FS1, Devices now, of Fleet Status.
+The main chat asked FS-A (package item 1), FS-B (package item 3), and FS-C, "Everything else in the package".
+FS-C option A read "sign off on the rest as recommended:".
+It kept items 2, 4, 5, 6, and 7, and it gave item 8 a small fix.
+It also listed "the 29 new strings and 26 defaults in the wording file".
+Owner, in the main chat: "fs-a) A", "fs-b) A", and "fs-c) A".
+
+On 2026-12-01 the owner chose the quota rule of the device and user refreshes (FS-A, package item 1).
+The question was "Quota retry limit for device and user refreshes".
+Option A read "the refreshes follow Retry-After and stop at the Job settings quota wait limit, the same as job batches."
+Owner, in the main chat: "fs-a) A".
+A change card builds it. It replaces the fixed limit of 25 retries for each page.
+
+On 2026-12-01 the owner chose to remove the permission note box above the Devices grid (FS-B, package item 3).
+The question was "Permission note box on Devices for a Device-Read-only person".
+Option A read "remove the box when the person has none of those permissions. Buttons stay disabled."
+Owner, in the main chat: "fs-b) A".
+A change card builds it.
+
 ## Accepted defaults
 
 The hand-off stated six defaults. The owner accepted them without objection:
@@ -118,9 +145,9 @@ The selection-note card (N1, N2) does not wait for a slice.
 
 Each slice completes when the owner sees it work on admin-sdk-mock. The section counts then come from the mock data, not from [baseline section 8](../research/fleet-status-planning-baseline.md#8-scenario-data).
 
-1. FS1: open Fleet Status from the item after Users. Select a battery count and see Devices open with the two chips and the same count. Select the No recent contact headline and see the chip "before or empty" and the same count, never-synced devices included. Select Refresh Devices and see the counts reload. Test groups T1 to T6, T9, and T10 pass. Live check L2 passes.
+1. FS1: open Fleet Status from the item after Users. Select a battery count and see Devices open with the two chips and the same count. Select the No recent contact headline and see the chip "before or empty" and the same count, never-synced devices included. Select Refresh Devices and see the counts reload. Test groups T1 to T6, T9, and T10 pass. Live check L2 passes. The owner signed off FS1 on 2026-12-01. Live check L2 stays open.
 2. FS2: show the Auto-update expiration column, then select Expired and see the same count in the grid. Test group T8 and live checks L1 and L3 pass.
 3. FS3: select Suspended and see Users with the chip "Status · Suspended" and the same count. Live check L4 passes.
-4. Selection-note card: Devices and Users with nothing selected show no note box. The Bulk Actions items stay disabled without text.
+4. Selection-note card: Devices and Users with nothing selected show no note box. The Bulk Actions items stay disabled without text. PR #299 built it. The FS1 sign-off covers it.
 
 The owner signs off each slice. Passing tests approve no screen.
