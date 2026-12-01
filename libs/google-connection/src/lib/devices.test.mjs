@@ -683,6 +683,210 @@ test('the default quota wait ends when the signal aborts', async (t) => {
   assert.ok(Date.now() - started < 5_000);
 });
 
+/** A quota answer that carries a Retry-After header as gaxios 7 answers it. */
+const quotaHintAnswer = (retryAfter) =>
+  Object.assign(new Error('quota'), {
+    response: {
+      status: 429,
+      headers: new Headers({ 'retry-after': String(retryAfter) }),
+      data: { error: { errors: [{ reason: 'rateLimitExceeded' }] } },
+    },
+  });
+
+/** A quota answer that carries a Retry-After header as a plain object. */
+const quotaPlainHintAnswer = (retryAfter) =>
+  Object.assign(new Error('quota'), {
+    response: {
+      status: 429,
+      headers: { 'Retry-After': String(retryAfter) },
+      data: { error: { errors: [{ reason: 'rateLimitExceeded' }] } },
+    },
+  });
+
+/** The injected clock, sleep, and jitter of a quota wait test. */
+function quotaClock({ start = 1_800_000_000_000, random = () => 0 } = {}) {
+  const waits = [];
+  let time = start;
+  return {
+    waits,
+    now: () => time,
+    random,
+    sleep: async (milliseconds) => {
+      waits.push(milliseconds);
+      time += milliseconds;
+    },
+    elapsed: () => time - start,
+  };
+}
+
+/** The device reader of a quota test, driven by the injected clock. */
+const quotaReader = (clock) =>
+  new GoogleDeviceReader({
+    sleep: clock.sleep,
+    now: clock.now,
+    random: clock.random,
+  });
+
+const quotaPage = (deviceId) => ({
+  chromeosdevices: [{ deviceId, orgUnitPath: '/' }],
+});
+
+test('a hinted device quota answer waits the Retry-After hint plus the jitter', async (t) => {
+  const { calls } = stub(t, [quotaHintAnswer(7), quotaPage('d1')]);
+  const clock = quotaClock({ random: () => 0.5 });
+  const pages = await collect(
+    quotaReader(clock).devicePages(credential, 'C0123456', signal(), {
+      quotaTimeLimitMs: 120_000,
+      maxDelayMs: 60_000,
+    }),
+  );
+  assert.deepEqual(
+    pages.map((page) => page.map((device) => device.deviceId)),
+    [['d1']],
+  );
+  assert.deepEqual(
+    clock.waits,
+    [7_350],
+    'The hint is 7,000 ms plus half of its 10 percent jitter.',
+  );
+  assert.equal(calls.length, 2);
+});
+
+test('a hinted device quota answer reads a plain object header too', async (t) => {
+  stub(t, [quotaPlainHintAnswer(7), quotaPage('d1')]);
+  const clock = quotaClock({ random: () => 0.5 });
+  await collect(
+    quotaReader(clock).devicePages(credential, 'C0123456', signal(), {
+      quotaTimeLimitMs: 120_000,
+      maxDelayMs: 60_000,
+    }),
+  );
+  assert.deepEqual(clock.waits, [7_350]);
+});
+
+test('a long device hint is capped at the largest single wait before its jitter', async (t) => {
+  stub(t, [quotaHintAnswer(120), quotaPage('d1')]);
+  const clock = quotaClock({ random: () => 0.999999 });
+  await collect(
+    quotaReader(clock).devicePages(credential, 'C0123456', signal(), {
+      quotaTimeLimitMs: 120_000,
+      maxDelayMs: 60_000,
+    }),
+  );
+  const [wait] = clock.waits;
+  assert.ok(
+    wait >= 60_000 && wait <= 66_000,
+    `The wait ${wait} stays within the cap and its 10 percent jitter.`,
+  );
+});
+
+test('a device quota answer without a hint waits the full-jitter backoff', async (t) => {
+  stub(t, [quotaAnswer(), quotaAnswer(), quotaAnswer(), quotaPage('d1')]);
+  const clock = quotaClock({ random: () => 0.5 });
+  await collect(
+    quotaReader(clock).devicePages(credential, 'C0123456', signal(), {
+      quotaTimeLimitMs: 120_000,
+      maxDelayMs: 1_500,
+    }),
+  );
+  assert.deepEqual(
+    clock.waits,
+    [500, 750, 750],
+    'The ceiling is 1,000, then the 1,500 cap. Full jitter halves each one.',
+  );
+});
+
+test('a persistent device quota answer ends at the wait limit the settings hold', async (t) => {
+  const { calls } = stub(
+    t,
+    Array.from({ length: 130 }, () => quotaHintAnswer(1)),
+  );
+  const clock = quotaClock();
+  await assert.rejects(
+    collect(
+      quotaReader(clock).devicePages(credential, 'C0123456', signal(), {
+        quotaTimeLimitMs: 120_000,
+        maxDelayMs: 60_000,
+      }),
+    ),
+    { name: 'GoogleConnectionError', code: 'quota' },
+  );
+  const waited = clock.waits.reduce((sum, wait) => sum + wait, 0);
+  assert.equal(waited, 120_000, 'Every wait fits inside the limit.');
+  assert.equal(clock.waits.length, 120);
+  assert.ok(
+    clock.elapsed() + 1_000 > 120_000,
+    'The next wait would fall after the limit.',
+  );
+  assert.ok(calls.length > 26, 'The 25-retry bound does not apply here.');
+});
+
+test('a loaded device page restarts the quota stall clock', async (t) => {
+  const { calls } = stub(t, [
+    quotaHintAnswer(100),
+    { nextPageToken: 'page-2', ...quotaPage('d1') },
+    quotaHintAnswer(100),
+    quotaPage('d2'),
+  ]);
+  const clock = quotaClock();
+  const pages = await collect(
+    quotaReader(clock).devicePages(credential, 'C0123456', signal(), {
+      quotaTimeLimitMs: 120_000,
+      maxDelayMs: 100_000,
+    }),
+  );
+  assert.deepEqual(
+    pages.map((page) => page.map((device) => device.deviceId)),
+    [['d1'], ['d2']],
+  );
+  assert.deepEqual(
+    clock.waits,
+    [100_000, 100_000],
+    'Each stall lasts 100 seconds of the 120-second limit.',
+  );
+  assert.equal(calls.length, 4);
+});
+
+test('a non-quota failure during a device stall throws at once', async (t) => {
+  const forbidden = Object.assign(new Error('forbidden'), {
+    response: {
+      status: 403,
+      data: { error: { errors: [{ reason: 'forbidden' }] } },
+    },
+  });
+  const { calls } = stub(t, [quotaHintAnswer(1), forbidden]);
+  const clock = quotaClock();
+  await assert.rejects(
+    collect(
+      quotaReader(clock).devicePages(credential, 'C0123456', signal(), {
+        quotaTimeLimitMs: 120_000,
+        maxDelayMs: 60_000,
+      }),
+    ),
+    { name: 'GoogleConnectionError', code: 'permission-denied' },
+  );
+  assert.equal(calls.length, 2);
+  assert.deepEqual(clock.waits, [1_000], 'The hint is honored once.');
+});
+
+test('an abort during a hinted device quota wait rejects with quota', async (t) => {
+  stub(t, [quotaHintAnswer(7)]);
+  const stopping = new AbortController();
+  await assert.rejects(
+    collect(
+      new GoogleDeviceReader({
+        now: () => 1_800_000_000_000,
+        random: () => 0,
+        sleep: async () => stopping.abort(),
+      }).devicePages(credential, 'C0123456', stopping.signal, {
+        quotaTimeLimitMs: 120_000,
+        maxDelayMs: 60_000,
+      }),
+    ),
+    { name: 'GoogleConnectionError', code: 'quota' },
+  );
+});
+
 test('other page failures do not retry', async (t) => {
   const forbidden = Object.assign(new Error('forbidden'), {
     response: {

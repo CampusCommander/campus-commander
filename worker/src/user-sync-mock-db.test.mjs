@@ -17,6 +17,7 @@ import pg from 'pg';
 import { startMock } from '@campuscommander/admin-sdk-mock';
 import { GOOGLE_CAPABILITIES } from '@campus/application-contracts';
 import {
+  GoogleConnectionError,
   GoogleUserReader,
   validateServiceAccount,
 } from '@campus/google-connection';
@@ -415,6 +416,80 @@ async function stored(userId) {
   return rows[0];
 }
 
+/** The saved `Quota wait limit` and `Longest single wait` of the quota test. */
+const quotaSettings = {
+  batchConcurrency: 4,
+  jobBatchSize: 500,
+  googleBatchLimit: 250,
+  quotaTimeLimitSeconds: 120,
+  quotaMaxWaitSeconds: 30,
+};
+
+/** Save one revision, so the run reads the two limits through cc.job_settings. */
+async function saveQuotaSettings() {
+  const actor = await principal();
+  await migrator.query(
+    `INSERT INTO cc.job_settings_revisions(request_id,customer_id,revision,settings,actor_id,actor_version,correlation_id)
+     VALUES($1,$2,1,$3,$4,1,$5)`,
+    [
+      randomUUID(),
+      domain.customerId,
+      JSON.stringify(quotaSettings),
+      actor.id,
+      randomUUID(),
+    ],
+  );
+}
+
+/** The domain answers one list call a minute, with a Retry-After hint. */
+async function quotaOnly() {
+  await mock.control('PUT', `/domains/${domain.customerId}/settings`, {
+    quota: { perMinute: 1, ceiling: 1, heavyRatio: 1, retryAfter: true },
+  });
+}
+
+/**
+ * Wait for a fresh epoch minute when this one is nearly over, so the one quota slot of the
+ * minute covers the whole run. The mock quota window is one real minute.
+ */
+async function freshQuotaMinute() {
+  const remaining = 60_000 - (Date.now() % 60_000);
+  if (remaining < 10_000)
+    await new Promise((resolve) => setTimeout(resolve, remaining + 100));
+}
+
+/** Use the only quota slot of the minute, so the refresh starts on a quota answer. */
+async function consumeQuota() {
+  try {
+    for await (const page of new GoogleUserReader({
+      sleep: async () => undefined,
+      backoff: () => 0,
+    }).userPages(credential, domain.customerId, AbortSignal.timeout(timeout))) {
+      void page;
+      break;
+    }
+  } catch (error) {
+    if (!(error instanceof GoogleConnectionError) || error.code !== 'quota')
+      throw error;
+  }
+}
+
+/** The injected clock, sleep, and jitter of the reader. */
+function readerClock() {
+  const waits = [];
+  let time = Date.parse('2026-12-01T12:00:00.000Z');
+  return {
+    waits,
+    now: () => time,
+    random: () => 0,
+    sleep: async (milliseconds) => {
+      waits.push(milliseconds);
+      time += milliseconds;
+    },
+    elapsed: () => time - Date.parse('2026-12-01T12:00:00.000Z'),
+  };
+}
+
 test('the full sync stores every mock user with its raw customSchemas answer', async () => {
   const before = await rawUsers();
   const state = await fullSync();
@@ -790,5 +865,32 @@ test('an older refresh read cannot clear a removal that a newer full sync made',
     (await stored(userId)).removed_at,
     null,
     'a read newer than the removal restores the user',
+  );
+});
+
+test('a persistent quota answer ends the user sync at the wait limit', async () => {
+  await saveQuotaSettings();
+  await quotaOnly();
+  await freshQuotaMinute();
+  await consumeQuota();
+  const clock = readerClock();
+  const state = await fullSync(
+    randomUUID(),
+    new GoogleUserReader({
+      sleep: clock.sleep,
+      now: clock.now,
+      random: clock.random,
+    }),
+  );
+  assert.equal(state.failure, 'quota', 'the run records the quota failure');
+  assert.equal(state.userCount, 0, 'the run stages no page');
+  assert.ok(clock.waits.length > 0, 'the reader honored the Retry-After hints');
+  assert.ok(
+    clock.waits.every((wait) => wait >= 5_000),
+    `every wait ${clock.waits.join(', ')} comes from the hint, not the backoff`,
+  );
+  assert.ok(
+    clock.elapsed() <= quotaSettings.quotaTimeLimitSeconds * 1_000,
+    `the stall ${clock.elapsed()} ms fits the 120-second limit`,
   );
 });

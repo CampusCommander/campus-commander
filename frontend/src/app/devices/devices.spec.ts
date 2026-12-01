@@ -2,6 +2,7 @@ import { Component, computed, input, output, signal } from '@angular/core';
 import { TestBed } from '@angular/core/testing';
 import { By } from '@angular/platform-browser';
 import { Router, provideRouter } from '@angular/router';
+import { MatMenuTrigger } from '@angular/material/menu';
 import { vi } from 'vitest';
 import type {
   DeviceFleetStatus,
@@ -27,6 +28,7 @@ import {
 } from './device-action-messages';
 import {
   EXPORT_PERMISSION_MESSAGE,
+  IMPORT_PERMISSION_MESSAGE,
   REPORT_PERMISSION_MESSAGE,
 } from './device-export-messages';
 import { DeviceFilter } from './device-filter';
@@ -824,6 +826,116 @@ describe('Bulk Actions', () => {
     // Import needs no selection (notes eng-lead answer 1).
     expect(menuItem('Import')?.disabled).toBe(false);
     expect(menuItem('Import')?.getAttribute('aria-describedby')).toBeNull();
+  });
+
+  it('shows no permission note to a person who holds none of the six permissions', () => {
+    const { element, button } = setup({
+      sync: ready(),
+      page: counted,
+      actions: ['devices:read'],
+    });
+    expect(element.querySelector('.action-note')).toBeNull();
+    expect(element.querySelectorAll('[aria-describedby]').length).toBe(0);
+    const trigger = button('Bulk Actions') as HTMLButtonElement;
+    expect(trigger.disabled).toBe(true);
+    expect(trigger.getAttribute('aria-describedby')).toBeNull();
+    expect(element.textContent).not.toContain(DEVICE_UPDATE_PERMISSION_MESSAGE);
+  });
+
+  it('keeps the offline banner and no permission note for that person offline', () => {
+    const { element } = setup({
+      sync: ready(),
+      page: counted,
+      offline: true,
+      actions: ['devices:read'],
+    });
+    expect(element.textContent).toContain('Cannot reach Campus Commander');
+    expect(element.querySelector('.action-note')).toBeNull();
+  });
+
+  it('keeps the permission notes for a person who holds only devices:bulk-actions', async () => {
+    const { element, button, openBulk, menuItem } = setup({
+      sync: ready(),
+      page: counted,
+      actions: ['devices:read', 'devices:bulk-actions'],
+    });
+    // Gap 1: devices:bulk-actions is one of the seven permissions, so the box stays.
+    expect(element.querySelector('.action-note')).not.toBeNull();
+    for (const text of [
+      DEVICE_UPDATE_PERMISSION_MESSAGE,
+      SEND_COMMAND_PERMISSION_MESSAGE,
+      CHANGE_STATUS_PERMISSION_MESSAGE,
+      EXPORT_PERMISSION_MESSAGE,
+      REPORT_PERMISSION_MESSAGE,
+      IMPORT_PERMISSION_MESSAGE,
+    ])
+      expect(element.textContent).toContain(text);
+    const trigger = button('Bulk Actions') as HTMLButtonElement;
+    expect(trigger.disabled).toBe(false);
+    expect(trigger.getAttribute('aria-describedby')).toBe('bulk-note');
+    await openBulk();
+    for (const label of [
+      'Update device',
+      'Send command',
+      'Change status',
+      'Export',
+      'Reports',
+      'Import',
+    ]) {
+      const item = menuItem(label);
+      expect(item?.disabled).toBe(true);
+      const id = item?.getAttribute('aria-describedby');
+      expect(id).not.toBeNull();
+      expect(element.querySelector(`[id="${id}"]`)).not.toBeNull();
+    }
+  });
+
+  it('keeps the six permission lines for a person who holds devices:export', async () => {
+    const { element, fixture, button, menuItem } = setup({
+      sync: ready(),
+      page: counted,
+      actions: ['devices:read', 'devices:export'],
+    });
+    for (const text of [
+      DEVICE_UPDATE_PERMISSION_MESSAGE,
+      SEND_COMMAND_PERMISSION_MESSAGE,
+      CHANGE_STATUS_PERMISSION_MESSAGE,
+      EXPORT_PERMISSION_MESSAGE,
+      REPORT_PERMISSION_MESSAGE,
+      IMPORT_PERMISSION_MESSAGE,
+    ])
+      expect(element.textContent).toContain(text);
+    // The missing Bulk Actions permission disables the trigger. Open the menu through the
+    // directive, so each entry's described-by target can be checked.
+    const triggerButton = button('Bulk Actions');
+    const trigger = fixture.debugElement
+      .queryAll(By.css('button'))
+      .find((node) => node.nativeElement === triggerButton)
+      ?.injector.get(MatMenuTrigger);
+    expect(trigger).toBeDefined();
+    trigger?.openMenu();
+    fixture.detectChanges();
+    await fixture.whenStable();
+    fixture.detectChanges();
+    for (const label of [
+      'Update device',
+      'Send command',
+      'Change status',
+      'Export',
+      'Reports',
+      'Import',
+    ]) {
+      const item = menuItem(label);
+      expect(item?.disabled).toBe(true);
+      const id = item?.getAttribute('aria-describedby');
+      expect(id).not.toBeNull();
+      expect(element.querySelector(`[id="${id}"]`)).not.toBeNull();
+    }
+    // The trigger names the same rendered group as before (built behavior).
+    expect(button('Bulk Actions')?.getAttribute('aria-describedby')).toBe(
+      'bulk-note',
+    );
+    expect(element.querySelector('#bulk-note')).not.toBeNull();
   });
 
   it('keeps the Export and Reports permission notes at an empty selection', async () => {

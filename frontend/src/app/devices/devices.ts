@@ -344,6 +344,22 @@ export class DevicesPage implements OnInit, OnDestroy {
       this.writeAccess.loading() ||
       (!this.writeAccess.access() && !this.writeAccess.message()),
   }));
+  /**
+   * The permissions that the Bulk Actions entries read: `devices:write`,
+   * `devices:commands`, `devices:wipe`, `devices:status`, `devices:deprovision`,
+   * `devices:export`, and `devices:bulk-actions`. A person who holds none of them
+   * sees no permission note above the grid (owner, 2026-12-01).
+   */
+  protected readonly holdsActionPermission = computed(
+    () =>
+      this.canWrite() ||
+      this.canCommand() ||
+      this.canWipe() ||
+      this.canStatus() ||
+      this.canDeprovision() ||
+      this.canExportAction() ||
+      this.canBulk(),
+  );
   /** One note per Bulk Actions entry. Each names its own missing permission. */
   protected readonly actionNotes = computed<
     Record<BulkActionKey, UpdateDeviceNote | null>
@@ -398,6 +414,8 @@ export class DevicesPage implements OnInit, OnDestroy {
    * without a note (owner, 2026-11-30).
    */
   protected readonly notes = computed<BulkActionNoteGroup[]>(() => {
+    // A person without one of those permissions sees no note (owner, 2026-12-01).
+    if (!this.holdsActionPermission()) return [];
     const groups: BulkActionNoteGroup[] = [];
     const entries = this.actionNotes();
     for (const key of BULK_ACTION_KEYS) {
@@ -427,8 +445,6 @@ export class DevicesPage implements OnInit, OnDestroy {
       for (const key of group.keys) map[key] = group.id;
     return map;
   });
-  /** The Bulk Actions trigger references the note of Update device. */
-  protected readonly note = computed(() => this.actionNotes().update);
 
   /**
    * The grid line of this tab's import (design section 9, behavior 7): an open plan that waits for

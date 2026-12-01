@@ -2,6 +2,7 @@ import type { IStatusPanelComp, IStatusPanelParams } from 'ag-grid-community';
 import type { SsrmSelectionService } from '@libregrid/server-side-selection';
 import { vi } from 'vitest';
 import { userGridFeatures } from './user-grid-options';
+import { focusOpenedFilter } from '../grid-column-menu';
 
 const tabId = '6f1c2f0e-4c1e-4b8e-9a51-2b7f0f6d8a10';
 
@@ -33,6 +34,8 @@ it('pages, shows column tools and the status bar, and selects on the server', ()
   expect(options.pagination).toBe(true);
   expect(options.paginationPageSize).toBe(100);
   expect(options.paginationPageSizeSelector).toEqual([50, 100, 250]);
+  // The grid moves focus into the filter popup that the header filter button opens (FSFOC).
+  expect(options.onFilterOpened).toBe(focusOpenedFilter);
   const sideBar = options.sideBar as {
     toolPanels: ({ id: string; toolPanelParams: object } | string)[];
   };

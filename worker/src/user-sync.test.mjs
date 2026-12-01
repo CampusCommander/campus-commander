@@ -50,6 +50,13 @@ function database({
   cancels = [],
   lease = () => undefined,
   onFinish = async () => undefined,
+  settings = {
+    batchConcurrency: 4,
+    jobBatchSize: 500,
+    googleBatchLimit: 250,
+    quotaTimeLimitSeconds: 900,
+    quotaMaxWaitSeconds: 60,
+  },
 } = {}) {
   const calls = [];
   return {
@@ -62,6 +69,7 @@ function database({
           code: 'P0001',
           detail: fail[name],
         });
+      if (name === 'job_settings') return { rows: [{ result: settings }] };
       if (name === 'user_sync_lease') {
         await lease(values);
         return { rows: [{ result: null }] };
@@ -254,6 +262,7 @@ test('stages every page, publishes the sync, and fills Redis with user records',
   assert.deepEqual(result, state);
   assert.deepEqual(names(db.calls), [
     'claim_user_sync',
+    'job_settings',
     'stage_users',
     'finish_user_sync',
     'page_last_removed_user_ids',
@@ -273,8 +282,8 @@ test('stages every page, publishes the sync, and fills Redis with user records',
   assert.deepEqual(JSON.parse(stage.values[3])[0].customSchemas, {
     StudentInfo: { GradeLevel: 7 },
   });
-  assert.deepEqual(db.calls[4].values, [customerId, '', 1000]);
-  assert.deepEqual(db.calls[5].values, [customerId, 'u2', 1000]);
+  assert.deepEqual(db.calls[5].values, [customerId, '', 1000]);
+  assert.deepEqual(db.calls[6].values, [customerId, 'u2', 1000]);
   assert.deepEqual(names(redis.calls), ['setRecords', 'increment', 'publish']);
   assert.deepEqual(
     redis.calls[0].args[0].map((entry) => entry.key),
@@ -398,6 +407,7 @@ test('the cancel tick aborts the stalled read and the raising finish leaves Redi
   );
   assert.deepEqual(names(db.calls), [
     'claim_user_sync',
+    'job_settings',
     'stage_users',
     'job_cancel_requested',
     'finish_user_sync',
@@ -525,4 +535,81 @@ test('a tick sends no second renewal while one is open, and a late refusal chang
     'No tick calls the store after the finish.',
   );
   assert.equal(clock.count, 0);
+});
+
+test('the run reads the job settings once after its claim and passes both wait limits to the page read', async () => {
+  const db = database({
+    settings: {
+      batchConcurrency: 4,
+      jobBatchSize: 500,
+      googleBatchLimit: 250,
+      quotaTimeLimitSeconds: 1_200,
+      quotaMaxWaitSeconds: 30,
+    },
+  });
+  const seen = [];
+  const reading = {
+    async *userPages(_credential, _customer, _signal, quota) {
+      seen.push(quota);
+      yield [user('u1')];
+    },
+  };
+  await new UserSync(db, cipher, reading, cache()).run(
+    request,
+    AbortSignal.timeout(5000),
+  );
+  assert.deepEqual(seen, [{ quotaTimeLimitMs: 1_200_000, maxDelayMs: 30_000 }]);
+  const reads = db.calls.filter((call) => call.name === 'job_settings');
+  assert.equal(reads.length, 1, 'One settings read per run.');
+  assert.deepEqual(reads[0].values, [customerId]);
+  assert.equal(
+    names(db.calls).indexOf('job_settings'),
+    1,
+    'The read follows the claim and comes before every page call.',
+  );
+});
+
+test('a failed settings read rejects with store-unavailable without a page or a finish', async () => {
+  const db = database({ fail: { job_settings: 'store-down' } });
+  const clock = timers();
+  let read = 0;
+  const reading = {
+    async *userPages() {
+      read += 1;
+      yield [];
+    },
+  };
+  await assert.rejects(
+    new UserSync(db, cipher, reading, cache(), {
+      timers: clock.handle,
+    }).run(request, AbortSignal.timeout(5000)),
+    (error) =>
+      error instanceof DeviceSyncError && error.code === 'store-unavailable',
+  );
+  assert.equal(read, 0, 'The run reads no page.');
+  assert.equal(
+    names(db.calls).includes('finish_user_sync'),
+    false,
+    'The run sends no finish.',
+  );
+  assert.deepEqual(names(db.calls), ['claim_user_sync', 'job_settings']);
+  assert.equal(clock.count, 0, 'Both ticks stop at the end of the run.');
+});
+
+test('a malformed settings answer rejects with store-unavailable', async () => {
+  const db = database({ settings: { batchConcurrency: 4 } });
+  await assert.rejects(
+    new UserSync(db, cipher, reader(), cache()).run(
+      request,
+      AbortSignal.timeout(5000),
+    ),
+    (error) =>
+      error instanceof DeviceSyncError && error.code === 'store-unavailable',
+  );
+  assert.equal(
+    names(db.calls).includes('finish_user_sync'),
+    false,
+    'A malformed answer finishes nothing.',
+  );
+  assert.equal(names(db.calls).includes('stage_users'), false);
 });
