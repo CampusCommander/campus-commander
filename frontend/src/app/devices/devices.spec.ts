@@ -4,6 +4,7 @@ import { By } from '@angular/platform-browser';
 import { Router, provideRouter } from '@angular/router';
 import { vi } from 'vitest';
 import type {
+  DeviceFleetStatus,
   DevicePredicate,
   DeviceRow,
   DeviceSelectionSpec,
@@ -33,6 +34,7 @@ import { DeviceGrid } from './device-grid';
 import { DeviceGridDraftStore } from './device-grid-draft.store';
 import { PENDING_VIEW_LINE, DevicesPage } from './devices';
 import { DevicesStore } from './devices.store';
+import { FleetStatusStore } from '../fleet-status/fleet-status.store';
 import { DeviceWriteAccessStore } from './device-write-access.store';
 import { GoogleHealthStore } from '../google-connection/health.store';
 import { AuthStore } from '../auth.store';
@@ -116,6 +118,8 @@ function setup(options: {
   request?: (path: string) => Promise<Response>;
   /** The pre-filled delegation link that the health store supplies. */
   delegationHref?: string | null;
+  /** The Fleet Status answer that a subtree landing expands. */
+  fleetAnswer?: DeviceFleetStatus | null;
 }) {
   const sync = signal(options.sync);
   const selectionSpec: DeviceSelectionSpec = {
@@ -189,10 +193,21 @@ function setup(options: {
     clearPending: vi.fn(),
     loadOrgUnits: vi.fn<() => Promise<boolean>>().mockResolvedValue(true),
   };
+  const fleetState = signal<DeviceFleetStatus | null>(
+    options.fleetAnswer ?? null,
+  );
+  const fleet = {
+    answer: fleetState,
+    init: vi.fn(async () => {
+      if (options.fleetAnswer) fleetState.set(options.fleetAnswer);
+    }),
+    leave: vi.fn(),
+  };
   TestBed.configureTestingModule({
     providers: [
       provideRouter([{ path: 'devices', children: [] }]),
       { provide: DevicesStore, useValue: store },
+      { provide: FleetStatusStore, useValue: fleet },
       {
         provide: AuthStore,
         useValue: {
@@ -262,6 +277,7 @@ function setup(options: {
     );
   return {
     store,
+    fleet,
     element,
     router,
     button,
@@ -1397,6 +1413,35 @@ const INVALID_LINK_TEXT =
 const filtersUrl = (entries: unknown[]) =>
   '/devices?filters=' + encodeURIComponent(JSON.stringify(entries));
 
+/** The count answer that a subtree landing expands. */
+const fleetAnswer = (
+  rows: { path: string; own: number; total: number }[],
+): DeviceFleetStatus => ({
+  sync: ready(),
+  readAt: '2026-11-30T14:15:00.000Z',
+  timeZone: 'America/New_York',
+  cutoffs: {
+    contact7: '2026-11-23T05:00:00.000Z',
+    contact28: '2026-11-02T05:00:00.000Z',
+    contact90: '2026-09-01T04:00:00.000Z',
+    today: '2026-11-30',
+    expirationLater: '2027-11-30',
+  },
+  devices: { population: 3415, deprovisioned: 0, otherStatus: 0 },
+  orgUnits: { rows, truncated: false },
+  contact: null,
+  battery: null,
+  autoUpdate: null,
+});
+
+const studentsAnswer = () =>
+  fleetAnswer([
+    { path: '/', own: 0, total: 3415 },
+    { path: '/Students', own: 0, total: 3415 },
+    { path: '/Students/High School', own: 1904, total: 1904 },
+    { path: '/Students/Middle School', own: 1511, total: 1511 },
+  ]);
+
 function deferred<T>() {
   let resolve!: (value: T) => void;
   const promise = new Promise<T>((accept) => {
@@ -1413,20 +1458,20 @@ const batteryLink = [
 ];
 const contactLink = [{ field: 'lastContact', operator: 'isEmpty' }];
 
-it('keeps the newest landing when an older OU read answers last', async () => {
-  const { store, router, fixture } = setup({ sync: ready() });
-  store.orgUnits.set([{ path: '/Students' }]);
-  const gate = deferred<boolean>();
-  const loads = vi.fn(() => gate.promise);
-  store.loadOrgUnits = loads;
+it('keeps the newest landing when an older count read answers last', async () => {
+  const { store, router, fixture, fleet } = setup({ sync: ready() });
+  const gate = deferred<void>();
+  fleet.init = vi.fn(async () => {
+    await gate.promise;
+    fleet.answer.set(studentsAnswer());
+  });
   await router.navigateByUrl(filtersUrl(subtreeLink));
-  expect(loads).toHaveBeenCalledTimes(1);
+  expect(fleet.init).toHaveBeenCalledTimes(1);
   const navigate = vi.spyOn(router, 'navigate');
   await router.navigateByUrl(filtersUrl(batteryLink));
   expect(store.setPredicates).toHaveBeenCalledTimes(1);
-  gate.resolve(true);
-  await Promise.resolve();
-  await Promise.resolve();
+  gate.resolve();
+  await vi.waitFor(() => expect(fleet.leave).toHaveBeenCalledTimes(1));
   fixture.detectChanges();
   expect(store.setPredicates).toHaveBeenCalledTimes(1);
   expect(store.setPredicates).toHaveBeenCalledWith(
@@ -1438,18 +1483,19 @@ it('keeps the newest landing when an older OU read answers last', async () => {
 });
 
 it('keeps the newest invalid landing when the older read answers last', async () => {
-  const { store, router, element, fixture } = setup({ sync: ready() });
-  store.orgUnits.set([{ path: '/Students' }]);
-  const gate = deferred<boolean>();
-  store.loadOrgUnits = vi.fn(() => gate.promise);
+  const { store, router, element, fixture, fleet } = setup({ sync: ready() });
+  const gate = deferred<void>();
+  fleet.init = vi.fn(async () => {
+    await gate.promise;
+    fleet.answer.set(studentsAnswer());
+  });
   await router.navigateByUrl(filtersUrl(subtreeLink));
   const navigate = vi.spyOn(router, 'navigate');
   await router.navigateByUrl('/devices?filters=not-json');
   fixture.detectChanges();
   expect(element.textContent).toContain(INVALID_LINK_TEXT);
-  gate.resolve(true);
-  await Promise.resolve();
-  await Promise.resolve();
+  gate.resolve();
+  await vi.waitFor(() => expect(fleet.leave).toHaveBeenCalledTimes(1));
   fixture.detectChanges();
   expect(store.setPredicates).not.toHaveBeenCalled();
   expect(navigate).not.toHaveBeenCalled();
@@ -1466,37 +1512,129 @@ it('treats an empty filters value as invalid and keeps the parameter', async () 
   expect(navigate).not.toHaveBeenCalled();
 });
 
-it('drops a landing answer after the page is destroyed', async () => {
-  const { store, router, fixture } = setup({ sync: ready() });
-  const gate = deferred<boolean>();
-  store.loadOrgUnits = vi.fn(() => gate.promise);
+it('ends the temporary count lifetime when the page leaves', async () => {
+  const { store, router, fixture, fleet } = setup({ sync: ready() });
+  const gate = deferred<void>();
+  fleet.init = vi.fn(async () => {
+    await gate.promise;
+    fleet.answer.set(studentsAnswer());
+  });
   await router.navigateByUrl(filtersUrl(subtreeLink));
   const navigate = vi.spyOn(router, 'navigate');
   fixture.destroy();
-  gate.resolve(true);
-  await Promise.resolve();
-  await Promise.resolve();
+  // The page owns the temporary store lifetime, so it ends with the page, not with the answer.
+  expect(fleet.leave).toHaveBeenCalledTimes(1);
+  gate.resolve();
+  await vi.waitFor(() => expect(fleet.answer()).not.toBeNull());
+  expect(fleet.leave).toHaveBeenCalledTimes(1);
   expect(store.setPredicates).not.toHaveBeenCalled();
   expect(navigate).not.toHaveBeenCalled();
 });
 
-it('keeps the chips and parameter when the OU read fails', async () => {
-  const { store, router, element, fixture } = setup({ sync: ready() });
-  store.loadOrgUnits = vi.fn().mockResolvedValue(false);
+it('keeps the chips and parameter when the count read fails', async () => {
+  const { store, router, element, fixture, fleet } = setup({ sync: ready() });
+  fleet.init = vi.fn().mockResolvedValue(undefined);
   const navigate = vi.spyOn(router, 'navigate');
   await router.navigateByUrl(filtersUrl(subtreeLink));
+  await vi.waitFor(() =>
+    expect(element.textContent).toContain(INVALID_LINK_TEXT),
+  );
   fixture.detectChanges();
   expect(router.url).toContain('filters=');
-  expect(element.textContent).toContain(INVALID_LINK_TEXT);
+  expect(store.setPredicates).not.toHaveBeenCalled();
+  expect(navigate).not.toHaveBeenCalled();
+  expect(fleet.leave).toHaveBeenCalledTimes(1);
+});
+
+it('keeps the chips and parameter when the answer holds no OU tree', async () => {
+  const answer = studentsAnswer();
+  answer.orgUnits = null;
+  const { store, router, element, fixture } = setup({
+    sync: ready(),
+    fleetAnswer: answer,
+  });
+  const navigate = vi.spyOn(router, 'navigate');
+  await router.navigateByUrl(filtersUrl(subtreeLink));
+  await vi.waitFor(() =>
+    expect(element.textContent).toContain(INVALID_LINK_TEXT),
+  );
+  fixture.detectChanges();
+  expect(router.url).toContain('filters=');
   expect(store.setPredicates).not.toHaveBeenCalled();
   expect(navigate).not.toHaveBeenCalled();
 });
 
-it('lands a link without a subtree without reading the OU list', async () => {
-  const { store, router } = setup({ sync: ready() });
-  store.loadOrgUnits = vi.fn().mockResolvedValue(false);
+it('keeps the chips and parameter when the answer holds no row for the subtree', async () => {
+  const { store, router, element, fixture } = setup({
+    sync: ready(),
+    fleetAnswer: fleetAnswer([
+      { path: '/', own: 0, total: 3415 },
+      { path: '/Staff', own: 3415, total: 3415 },
+    ]),
+  });
+  const navigate = vi.spyOn(router, 'navigate');
+  await router.navigateByUrl(filtersUrl(subtreeLink));
+  await vi.waitFor(() =>
+    expect(element.textContent).toContain(INVALID_LINK_TEXT),
+  );
+  fixture.detectChanges();
+  expect(router.url).toContain('filters=');
+  expect(store.setPredicates).not.toHaveBeenCalled();
+  expect(navigate).not.toHaveBeenCalled();
+});
+
+it('uses the stored count answer without a read', async () => {
+  const { store, router, fleet } = setup({
+    sync: ready(),
+    fleetAnswer: studentsAnswer(),
+  });
+  await router.navigateByUrl(filtersUrl(subtreeLink));
+  expect(fleet.init).not.toHaveBeenCalled();
+  expect(fleet.leave).not.toHaveBeenCalled();
+  await vi.waitFor(() =>
+    expect(store.setPredicates).toHaveBeenCalledWith([
+      {
+        field: 'orgUnitPath',
+        operator: 'in',
+        values: [
+          '/Students',
+          '/Students/High School',
+          '/Students/Middle School',
+        ],
+      },
+    ]),
+  );
+  await vi.waitFor(() => expect(router.url).not.toContain('filters='));
+});
+
+it('reads the count answer once when it holds none', async () => {
+  const { store, router, fixture, fleet } = setup({ sync: ready() });
+  fleet.init = vi.fn(async () => fleet.answer.set(studentsAnswer()));
+  await router.navigateByUrl(filtersUrl(subtreeLink));
+  fixture.detectChanges();
+  expect(fleet.init).toHaveBeenCalledTimes(1);
+  expect(fleet.leave).toHaveBeenCalledTimes(1);
+  await vi.waitFor(() =>
+    expect(store.setPredicates).toHaveBeenCalledWith([
+      {
+        field: 'orgUnitPath',
+        operator: 'in',
+        values: [
+          '/Students',
+          '/Students/High School',
+          '/Students/Middle School',
+        ],
+      },
+    ]),
+  );
+  await vi.waitFor(() => expect(router.url).not.toContain('filters='));
+});
+
+it('lands a link without a subtree without reading the count answer', async () => {
+  const { store, router, fleet } = setup({ sync: ready() });
+  fleet.init = vi.fn().mockResolvedValue(undefined);
   await router.navigateByUrl(filtersUrl(batteryLink));
-  expect(store.loadOrgUnits).not.toHaveBeenCalled();
+  expect(fleet.init).not.toHaveBeenCalled();
   expect(store.setPredicates).toHaveBeenCalledTimes(1);
 });
 

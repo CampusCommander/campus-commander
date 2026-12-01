@@ -7,6 +7,7 @@ import { schoolsReadable } from './schools/schools.store';
 import { devicesReadable } from './devices/devices.store';
 import { usersReadable } from './users/users.store';
 import { jobsReadable } from './jobs/jobs.store';
+import { jobSettingsReadable } from './job-settings/job-settings.store';
 
 const authenticated: CanActivateFn = async () => {
   const auth = inject(AuthStore),
@@ -160,6 +161,17 @@ export const routes: Routes = [
           import('./customer-settings/customer-settings').then(
             (m) => m.CustomerSettingsPage,
           ),
+      },
+      {
+        path: 'job-settings',
+        title: 'Job settings · Campus Commander',
+        canActivate: [
+          () =>
+            jobSettingsReadable(inject(AuthStore)) ||
+            inject(Router).parseUrl('/account'),
+        ],
+        loadComponent: () =>
+          import('./job-settings/job-settings').then((m) => m.JobSettingsPage),
       },
       {
         path: 'google-connection',

@@ -20,6 +20,7 @@ import { MatMenuModule } from '@angular/material/menu';
 import type { Subscription } from 'rxjs';
 import type {
   Action,
+  DeviceFleetStatus,
   DeviceReportFieldId,
   DevicePredicate,
   DeviceRow,
@@ -30,6 +31,7 @@ import {
 } from '@campus/application-contracts';
 import { AuthStore } from '../auth.store';
 import { DevicesStore } from './devices.store';
+import { FleetStatusStore } from '../fleet-status/fleet-status.store';
 import { DeviceGrid } from './device-grid';
 import { DeviceFilter } from './device-filter';
 import { DeviceUpdateSheet } from './device-update-sheet';
@@ -133,6 +135,13 @@ export class DevicesPage implements OnInit, OnDestroy {
   protected readonly orgUnitTree = inject(DeviceOrgUnitTreeStore);
   /** The one pre-filled delegation link that Diagnostics also shows. */
   protected readonly google = inject(GoogleHealthStore);
+  /** The answer that a `within` landing expands (design section 8.4). */
+  private readonly fleetStatus = inject(FleetStatusStore);
+  /** The one count read of the pending landings. */
+  private fleetStatusRead: Promise<void> | null = null;
+  /** The temporary count lifetime that this page opened, and its generation. */
+  private landingStoreToken = 0;
+  private landingStoreOwned = false;
   private readonly auth = inject(AuthStore);
   private readonly router = inject(Router);
   private readonly route = inject(ActivatedRoute);
@@ -511,6 +520,9 @@ export class DevicesPage implements OnInit, OnDestroy {
     this.destroyed = true;
     this.landingToken += 1;
     this.querySub?.unsubscribe();
+    // A pending landing opened a temporary count lifetime. End it with this page, so a late
+    // answer cannot release a newer Fleet Status page that entered the store meanwhile.
+    this.endLandingStore(this.landingStoreToken);
     this.store.leave();
   }
 
@@ -533,8 +545,9 @@ export class DevicesPage implements OnInit, OnDestroy {
 
   /**
    * A count link of Fleet Status lands here (design section 8.4). The filters parse, a subtree
-   * expands through the OU list, and the chips become the result. The parameter then leaves the
-   * URL, and `job` stays. A link that does not parse keeps the chips and shows its line.
+   * expands through the count answer, and the chips become the result. The parameter then leaves
+   * the URL, and `job` stays. A link that does not parse, or an answer that cannot honor the
+   * subtree, keeps the chips and shows its line.
    */
   private landDrillThrough(value: string | null): void {
     if (value === null) {
@@ -550,6 +563,41 @@ export class DevicesPage implements OnInit, OnDestroy {
     this.landingToken += 1;
     this.landingError.set(false);
     void this.applyDrillThrough(value, this.landingToken, this.principal());
+  }
+
+  /**
+   * The answer of the pending subtree links. The root store holds the answer of a Fleet Status
+   * visit. When it holds none, this page opens one temporary lifetime and reads once. This page
+   * owns that lifetime, so it ends with this page and never with a late answer of an older one.
+   */
+  private async loadFleetStatusAnswer(): Promise<void> {
+    if (this.fleetStatus.answer()) return;
+    if (!this.landingStoreOwned) {
+      this.landingStoreOwned = true;
+      this.landingStoreToken += 1;
+      // Concurrent landings share one read. The store does not read while no page wants it, so
+      // its page entry point is the only public read that fills the answer.
+      this.fleetStatusRead = this.fleetStatus.init().then(
+        () => undefined,
+        () => undefined,
+      );
+    }
+    const token = this.landingStoreToken;
+    try {
+      await this.fleetStatusRead;
+    } finally {
+      this.endLandingStore(token);
+    }
+  }
+
+  /** Ends the temporary count lifetime only while this page still owns it. */
+  private endLandingStore(token: number): void {
+    if (!this.landingStoreOwned || token !== this.landingStoreToken) return;
+    this.landingStoreOwned = false;
+    // The next landing opens a new lifetime, so its completion cannot answer for this one.
+    this.landingStoreToken += 1;
+    this.fleetStatus.leave();
+    this.fleetStatusRead = null;
   }
 
   private async applyDrillThrough(
@@ -569,23 +617,23 @@ export class DevicesPage implements OnInit, OnDestroy {
       if (this.ownsLanding(token, principal)) this.landingError.set(true);
       return;
     }
-    // Only a subtree link needs the built OU list. Other links land without that read.
+    // Only a subtree link needs the count answer. Other links land without that read.
     const subtree = entries.data.some(
       (entry) => entry.field === 'orgUnitPath' && entry.operator === 'within',
     );
-    let paths: string[] = [];
+    let orgUnits: DeviceFleetStatus['orgUnits'] = null;
     if (subtree) {
-      const loaded = await this.store.loadOrgUnits();
+      await this.loadFleetStatusAnswer();
       if (!this.ownsLanding(token, principal)) return;
-      if (!loaded) {
-        // A failed OU read keeps the chips and the parameter, so a reload can land the link.
+      orgUnits = this.fleetStatus.answer()?.orgUnits ?? null;
+      if (!orgUnits) {
+        // No answer, or an answer without an OU tree, keeps the chips and the parameter.
         this.landingError.set(true);
         return;
       }
-      paths = this.store.orgUnits().map((unit) => unit.path);
     }
     if (!this.ownsLanding(token, principal)) return;
-    const predicates = expandDeviceDrillThrough(entries.data, paths);
+    const predicates = expandDeviceDrillThrough(entries.data, orgUnits);
     if (!predicates) {
       this.landingError.set(true);
       return;

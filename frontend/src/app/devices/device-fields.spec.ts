@@ -318,6 +318,7 @@ it('labels every Fleet Status link after the landing expansion', () => {
         { path: '/', own: 0, total: 4849 },
         { path: '/Students', own: 0, total: 3415 },
         { path: '/Students/High School', own: 1904, total: 1904 },
+        { path: '/Students/Middle School', own: 1511, total: 1511 },
       ],
       truncated: false,
     },
@@ -338,7 +339,7 @@ it('labels every Fleet Status link after the landing expansion', () => {
     },
     autoUpdate: null,
   };
-  const paths = ['/Students', '/Students/High School'];
+  const paths = answer.orgUnits;
   const labels = (link: string | null): string[] => {
     expect(link).not.toBeNull();
     const filters = new URL(link!, 'https://example.org').searchParams.get(
@@ -379,7 +380,7 @@ it('labels every Fleet Status link after the landing expansion', () => {
     ),
   ).toEqual([
     'Status · Active, Disabled',
-    'Organization unit · /Students, /Students/High School',
+    'Organization unit · /Students, /Students/High School, /Students/Middle School',
   ]);
   expect(
     labels(
@@ -407,7 +408,7 @@ it('labels every Fleet Status link after the landing expansion', () => {
       { section: 'orgUnits', path: '/Students' },
       [
         'Status · Active, Disabled',
-        'Organization unit · /Students, /Students/High School',
+        'Organization unit · /Students, /Students/High School, /Students/Middle School',
       ],
     ],
     [
