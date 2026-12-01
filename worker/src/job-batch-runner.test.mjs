@@ -162,7 +162,13 @@ function makeDatabase(state, events) {
           if (!sql.includes('cc.publish_job_batch_result'))
             return { rows: [{ result: handle(sql) }] };
           const [, job, batch, , version, artifactId, counts, final] = values;
-          state.publishCalls.push({ version, artifactId, counts, final });
+          state.publishCalls.push({
+            version,
+            artifactId,
+            counts,
+            final,
+            nextPollAt: values[8],
+          });
           events.push(['publish', version]);
           if (state.publishRejection !== null)
             return {
@@ -685,6 +691,31 @@ test('a command item in sending becomes unknown and is never sent again', async 
   assert.equal(final.items[1].outcome, 'issued');
   assert.equal(final.items[1].commandId, '9001');
   assert.equal(final.items[1].commandState, 'pending-delivery');
+  // The batch poll starts at the earliest issued item, and the final publish names it.
+  assert.equal(
+    fixtureValue.state.publishCalls.at(-1).nextPollAt,
+    final.items[1].pollAfter,
+  );
+});
+
+test('a Reboot command gets a 7-day watch window', async () => {
+  const fixtureValue = fixture({
+    kind: 'device-command',
+    action: 'reboot',
+  });
+  seedInput(fixtureValue.store, inputFile([commandItem(1, 'd1')]));
+  const answer = await runnerOf(fixtureValue).run(
+    requestOf({ kind: 'device-command' }),
+    AbortSignal.timeout(5000),
+  );
+  assert.equal(answer.outcome, 'awaiting-devices');
+  const item = stagedVersions(fixtureValue.store).at(-1).items[0];
+  assert.equal(item.outcome, 'issued');
+  const windowMs = Date.parse(item.pollDeadlineAt) - Date.parse(item.pollAfter);
+  assert.ok(
+    windowMs > 6.99 * 86_400_000 && windowMs <= 7 * 86_400_000,
+    `a Reboot watch window is 7 days, saw ${windowMs}`,
+  );
 });
 
 test('a status batch holds at most 250 items in a round', async () => {
@@ -717,6 +748,32 @@ test('a status batch holds at most 250 items in a round', async () => {
   );
 });
 
+test('an update item in sending is read back before the next round', async () => {
+  const fixtureValue = fixture();
+  seedInput(
+    fixtureValue.store,
+    inputFile([updateItem(1, 'd1'), updateItem(2, 'd2')]),
+  );
+  seedCurrent(
+    fixtureValue.store,
+    fixtureValue.state,
+    resultFile(1, [resultItem(1, 'pending'), resultItem(2, 'pending')], ['d1']),
+  );
+  const answer = await runnerOf(fixtureValue).run(
+    requestOf(),
+    AbortSignal.timeout(5000),
+  );
+  assert.equal(answer.outcome, 'settled');
+  // The interrupted item takes the read-back, and only the other item goes to Google.
+  assert.deepEqual(fixtureValue.state.readBacks, [['d1']]);
+  assert.deepEqual(fixtureValue.reader.calls, [['d2']]);
+  const final = stagedVersions(fixtureValue.store).at(-1);
+  assert.equal(final.items[0].outcome, 'succeeded');
+  assert.equal(final.items[0].verifiedBy, 'read-back');
+  assert.equal(final.items[1].outcome, 'succeeded');
+  assert.equal(final.items[1].verifiedBy, 'write-response');
+});
+
 test('a renew that reads a cancel request stops the next round', async () => {
   const fixtureValue = fixture({
     publishedIds: ['d1'],
@@ -743,6 +800,37 @@ test('a renew that reads a cancel request stops the next round', async () => {
     ['succeeded', 'cancelled'],
   );
   assert.equal(final.items[1].reason, 'cancelled');
+});
+
+test('a renew that reads a stop ends the unsent items skipped with the failure', async () => {
+  const fixtureValue = fixture({
+    publishedIds: ['d1'],
+    renew: () => ({
+      outcome: 'renewed',
+      cancelRequested: false,
+      stopReason: 'permission-changed',
+    }),
+  });
+  fixtureValue.state.settings = { ...settings, googleBatchLimit: 1 };
+  seedInput(
+    fixtureValue.store,
+    inputFile([updateItem(1, 'd1'), updateItem(2, 'd2', '/School C')]),
+  );
+  const answer = await runnerOf(fixtureValue).run(
+    requestOf(),
+    AbortSignal.timeout(5000),
+  );
+  assert.equal(answer.outcome, 'settled');
+  assert.equal(answer.failure, 'permission-changed');
+  assert.deepEqual(fixtureValue.reader.calls, [['d1']]);
+  const final = stagedVersions(fixtureValue.store).at(-1);
+  assert.deepEqual(
+    final.items.map((item) => [item.outcome, item.reason]),
+    [
+      ['succeeded', null],
+      ['skipped', 'permission-changed'],
+    ],
+  );
 });
 
 test('a publish that reads a cancel request keeps the round at home', async () => {
