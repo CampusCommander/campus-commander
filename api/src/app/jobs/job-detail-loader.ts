@@ -112,8 +112,13 @@ const outcomes: ReadonlySet<JobBatchOutcome> = new Set<JobBatchOutcome>([
   'cancelled',
 ]);
 
-/** The batch files that one load reads at a time. Each open is its own store connection. */
-const LOAD_READS = 8;
+/** The batch files that one load reads at a time, ahead of the writes of the same load. */
+const LOAD_READS = 32;
+
+/** One changed batch with its rows, or the failure that stopped its read. */
+type LoadedBatch =
+  | { batch: ChangedJobDetailBatch; rows: JobDetailItemRow[] }
+  | { batch: ChangedJobDetailBatch; error: unknown };
 
 /** The field schema answers a string union, so one lookup names its position. */
 function fieldPosition(field: string): number {
@@ -151,35 +156,45 @@ export class JobDetailLoader {
       let rows = 0;
       let readMs = 0;
       let writeMs = 0;
-      // The store reads run in parallel, because each open is its own connection. The writes of
-      // one transaction run in order, because one connection carries them.
-      for (let index = 0; index < changed.length; index += LOAD_READS) {
-        const slice = changed.slice(index, index + LOAD_READS);
-        const readStart = performance.now();
-        const prepared = await Promise.all(
-          slice.map(async (batch) => ({
-            batch,
-            rows: await this.readBatch(jobId, batch),
-          })),
+      // The store reads run ahead of the writes: each open is its own connection, so the reads of
+      // the next LOAD_READS batches run while this transaction writes the current batch. The
+      // writes of one transaction run in order, because one connection carries them.
+      const ahead = new Map<number, Promise<LoadedBatch>>();
+      const read = (index: number): void => {
+        const batch = changed[index];
+        if (batch === undefined) return;
+        ahead.set(
+          index,
+          this.readBatch(jobId, batch).then(
+            (batchRows) => ({ batch, rows: batchRows }),
+            (error: unknown) => ({ batch, error }),
+          ),
         );
+      };
+      for (let index = 0; index < LOAD_READS; index += 1) read(index);
+      for (let index = 0; index < changed.length; index += 1) {
+        const readStart = performance.now();
+        const loaded = await ahead.get(index);
         readMs += performance.now() - readStart;
-        for (const { batch, rows: batchRows } of prepared) {
-          const writeStart = performance.now();
-          const answer = (
-            await client.query(
-              'SELECT cc.replace_job_detail_batch($1,$2,$3,$4,$5::jsonb) AS result',
-              [
-                jobId,
-                batch.batch,
-                batch.resultVersion,
-                batch.status,
-                JSON.stringify(batchRows),
-              ],
-            )
-          ).rows[0]?.['result'];
-          writeMs += performance.now() - writeStart;
-          rows += Number(answer ?? 0);
-        }
+        ahead.delete(index);
+        read(index + LOAD_READS);
+        if (loaded === undefined) continue;
+        if ('error' in loaded) throw loaded.error;
+        const writeStart = performance.now();
+        const answer = (
+          await client.query(
+            'SELECT cc.replace_job_detail_batch($1,$2,$3,$4,$5::jsonb) AS result',
+            [
+              jobId,
+              loaded.batch.batch,
+              loaded.batch.resultVersion,
+              loaded.batch.status,
+              JSON.stringify(loaded.rows),
+            ],
+          )
+        ).rows[0]?.['result'];
+        writeMs += performance.now() - writeStart;
+        rows += Number(answer ?? 0);
       }
       const finishStart = performance.now();
       await client.query('SELECT cc.finish_job_detail_load($1) AS result', [

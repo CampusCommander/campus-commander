@@ -1,0 +1,1317 @@
+import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
+import { chmod, mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { performance } from 'node:perf_hooks';
+import { pathToFileURL } from 'node:url';
+import { NotFoundException } from '@nestjs/common';
+
+// The detail table checks of card B6a: the four loader functions of addendum section 10.2, the
+// loader, the reads of section 10.3, the expiry pass, the grants, and the first-load budget of
+// section 3. Every check reports its own name, like the other integration files. A check creates
+// its own jobs and removes them, so the next check starts from an empty table.
+export async function qualifyJobDetail({
+  runtime,
+  migrator,
+  connect,
+  close,
+  password,
+}) {
+  const [connection] = (
+    await migrator.query(
+      'SELECT customer_id,generation,active FROM cc.google_connection',
+    )
+  ).rows;
+  const customer = connection.customer_id;
+  const wasActive = connection.active;
+  if (wasActive !== true)
+    await migrator.query('UPDATE cc.google_connection SET active=true');
+  const results = [];
+  const failures = [];
+  const jobs = [];
+  const previews = [];
+  const artifacts = new Set();
+  const principals = [];
+  const admin = (text, values = []) =>
+    migrator.query(text, values).then((answer) => answer.rows);
+  const adminRow = (text, values = []) =>
+    migrator.query(text, values).then((answer) => answer.rows[0]);
+  const result = (text, values = []) =>
+    runtime.query(text, values).then((answer) => answer.rows[0].result);
+  const count = async (text, values = []) =>
+    Number((await adminRow(text, values)).count);
+  const clean = async () => {
+    for (const jobId of jobs.splice(0))
+      await admin('DELETE FROM cc.jobs WHERE job_id=$1', [jobId]).catch(
+        () => undefined,
+      );
+    for (const previewId of previews.splice(0))
+      await admin('DELETE FROM cc.device_update_previews WHERE preview_id=$1', [
+        previewId,
+      ]).catch(() => undefined);
+    for (const id of principals.splice(0)) {
+      if (id === requester) continue;
+      await admin('DELETE FROM cc.application_grants WHERE principal_id=$1', [
+        id,
+      ]).catch(() => undefined);
+      await admin('DELETE FROM cc.application_principals WHERE id=$1', [
+        id,
+      ]).catch(() => undefined);
+    }
+    if (artifacts.size > 0) {
+      await admin('DELETE FROM cc.artifacts WHERE id=ANY($1::text[])', [
+        [...artifacts],
+      ]).catch(() => undefined);
+      artifacts.clear();
+    }
+  };
+  const check = async (name, body) => {
+    try {
+      await body();
+      results.push(`${name}: pass`);
+    } catch (error) {
+      failures.push(name);
+      const detail =
+        error.getResponse?.() ?? error.cause?.message ?? error.message;
+      results.push(
+        `${name}: FAIL ${typeof detail === 'string' ? detail : JSON.stringify(detail)}${error.cause?.message ? ` (${error.cause.message})` : ''}`,
+      );
+    }
+    await clean();
+    process.stderr.write(`check ${results.at(-1)}\n`);
+  };
+
+  // The real artifact store writes the files and the `cc.artifacts` rows of the batch input and
+  // result versions. Its pool holds four connections, as the API pool does (database.service.ts),
+  // so a load of many batches meets the same connection budget as the application.
+  const root = await mkdtemp(join(tmpdir(), 'cc-b6a-detail-artifacts-'));
+  await chmod(root, 0o700);
+  const { createArtifactStore } = await import(
+    pathToFileURL(resolve(process.cwd(), 'deployment/storage/index.mjs')).href
+  );
+  const poolClients = await Promise.all(
+    Array.from({ length: 4 }, () => connect('cc-app', 'cc-app')),
+  );
+  const freeClients = [...poolClients];
+  const waitingClients = [];
+  const acquireStoreClient = () =>
+    freeClients.length > 0
+      ? Promise.resolve(freeClients.pop())
+      : new Promise((resolve) => waitingClients.push(resolve));
+  const releaseStoreClient = (client) => {
+    const next = waitingClients.shift();
+    if (next) next(client);
+    else freeClients.push(client);
+  };
+  const storePool = {
+    async connect() {
+      const client = await acquireStoreClient();
+      return {
+        query: (text, values) => client.query(text, values),
+        release: async () => releaseStoreClient(client),
+      };
+    },
+    async query(text, values) {
+      const client = await acquireStoreClient();
+      try {
+        return await client.query(text, values);
+      } finally {
+        releaseStoreClient(client);
+      }
+    },
+  };
+  const artifactStore = await createArtifactStore({
+    pool: storePool,
+    root,
+    backend: 'local',
+  });
+  /** Stage one JSON file and answer its artifact ID. */
+  const stage = async (body, maxBytes = 16 * 1024 * 1024) => {
+    const client = await connect('cc-app', 'cc-app');
+    try {
+      await client.query('BEGIN');
+      const descriptor = await artifactStore.stageStreamWithin(
+        client,
+        { schemaVersion: 1, maxBytes },
+        (async function* write() {
+          yield Buffer.from(JSON.stringify(body), 'utf8');
+        })(),
+      );
+      await client.query('COMMIT');
+      artifacts.add(descriptor.artifactId);
+      return descriptor.artifactId;
+    } finally {
+      await close(client);
+    }
+  };
+  /** A storage that counts the artifact reads of one check. */
+  const countingStorage = () => {
+    const reads = [];
+    return {
+      reads,
+      openRead: (artifactId) => {
+        reads.push(artifactId);
+        return artifactStore.openRead(artifactId);
+      },
+    };
+  };
+
+  // The API modules read the files through the same store and write through the runtime role.
+  const { Jobs } = await import(
+    pathToFileURL(resolve(process.cwd(), 'api/src/app/jobs/jobs.ts')).href
+  );
+  const { JobDetailLoader } = await import(
+    pathToFileURL(
+      resolve(process.cwd(), 'api/src/app/jobs/job-detail-loader.ts'),
+    ).href
+  );
+  const { JobDetailReads } = await import(
+    pathToFileURL(
+      resolve(process.cwd(), 'api/src/app/jobs/job-detail-reads.ts'),
+    ).href
+  );
+  const jobsApi = new Jobs({ connection: runtime });
+  const transaction = async (run) => {
+    const client = await connect('cc-app', 'cc-app');
+    try {
+      await client.query('BEGIN');
+      // The application pool of the API sets the same budget (database.service.ts).
+      await client.query('SET LOCAL statement_timeout=5000');
+      const answer = await run(client);
+      await client.query('COMMIT');
+      return answer;
+    } catch (error) {
+      await client.query('ROLLBACK').catch(() => undefined);
+      throw error;
+    } finally {
+      await close(client);
+    }
+  };
+  const readsWith = (storage) =>
+    new JobDetailReads({
+      database: { connection: runtime },
+      loader: new JobDetailLoader({
+        database: { connection: runtime },
+        transaction,
+        storage,
+      }),
+    });
+
+  const makePrincipal = async (grants = []) => {
+    const id = randomUUID();
+    principals.push(id);
+    await admin(
+      'INSERT INTO cc.application_principals(id,issuer,subject,display_name,enabled) VALUES($1,$2,$3,$3,true)',
+      [id, 'job-detail', `${randomUUID()}@example.org`],
+    );
+    for (const [action, scope] of grants)
+      await admin(
+        'INSERT INTO cc.application_grants(principal_id,action,scope) VALUES($1,$2,$3)',
+        [id, action, JSON.stringify(scope)],
+      );
+    return id;
+  };
+  const session = (id, grants = []) => ({
+    identity: {
+      id,
+      displayName: 'Detail Reader',
+      permissions: ['identity:read'],
+      permissionVersion: 1,
+      grants,
+      preferences: { theme: 'system', navigationCollapsed: false },
+    },
+    expiresAt: '2026-12-02T13:00:00.000Z',
+    csrfToken: 'a'.repeat(64),
+  });
+  const district = { kind: 'district', customerId: customer };
+
+  /** One pipeline job with its preview and its batches. The counters are the caller's. */
+  const makeJob = async ({
+    status = 'completed',
+    startedAt = new Date('2026-12-01T12:00:00.000Z'),
+    finishedAt = new Date('2026-12-01T12:10:00.000Z'),
+    targetCount = 1,
+    batchCount = 1,
+    succeeded = targetCount,
+    failed = 0,
+    unknown = 0,
+  } = {}) => {
+    const jobId = randomUUID();
+    const previewId = randomUUID();
+    jobs.push(jobId);
+    previews.push(previewId);
+    await admin(
+      `INSERT INTO cc.jobs(job_id,display_id,customer_id,kind,scope_kind,status,requested_by,
+        generation,target_count,correlation_id,batch_size,batch_count,succeeded,failed,unknown,
+        changed_at,started_at,finished_at)
+        VALUES($1,cc.job_display_id('UPD',nextval('cc.job_number_upd')),$2,'device-update','devices',
+          $3,$4,$5,$6,$7,500,$8,$9,$10,$11,$12,$13,$14)`,
+      [
+        jobId,
+        customer,
+        status,
+        requester,
+        connection.generation,
+        targetCount,
+        randomUUID(),
+        batchCount,
+        succeeded,
+        failed,
+        unknown,
+        new Date('2026-12-01T12:00:00.000Z'),
+        startedAt,
+        finishedAt,
+      ],
+    );
+    await admin(
+      `INSERT INTO cc.device_update_previews(preview_id,display_id,customer_id,created_by,
+        permission_version,generation,action,action_version,selected,eligible,unchanged,excluded,
+        manifest_digest,expires_at)
+        VALUES($1,cc.job_display_id('PV',nextval('cc.preview_number_pv')),$2,$3,1,$4,
+          'annotated-location',1,$5,$5,0,0,'digest',$6)`,
+      [
+        previewId,
+        customer,
+        requester,
+        connection.generation,
+        targetCount,
+        new Date('2026-12-02T12:00:00.000Z'),
+      ],
+    );
+    await admin(
+      `INSERT INTO cc.device_update_jobs(job_id,preview_id,action,confirmed_by,
+        confirmer_permission_version,delegated_subject,batch_size,batch_count)
+        VALUES($1,$2,'annotated-location',$3,1,'admin@example.org',250,$4)`,
+      [jobId, previewId, requester, batchCount],
+    );
+    const display = (
+      await adminRow('SELECT display_id FROM cc.jobs WHERE job_id=$1', [jobId])
+    ).display_id;
+    return { jobId, previewId, display };
+  };
+
+  const updateItem = (operationNumber, fields) => ({
+    operationNumber,
+    entityId: `device-${operationNumber}`,
+    serialNumber: `SN-${operationNumber}`,
+    orgUnitPath: '/Schools/A',
+    fields,
+  });
+  const resultOf = (operationNumber, outcome, fields, overrides = {}) => ({
+    operationNumber,
+    outcome,
+    reason: overrides.reason ?? null,
+    googleStatus: overrides.googleStatus ?? 200,
+    googleReason: overrides.googleReason ?? null,
+    quotaRetries: 0,
+    transientRetries: 0,
+    observedAt: '2026-12-01T12:05:00.000Z',
+    verifiedBy: 'write-response',
+    fields,
+    ...overrides,
+  });
+  /** Stage the input and result files of one batch and insert its row. */
+  const makeBatch = async (
+    jobId,
+    batch,
+    {
+      items,
+      results = null,
+      status = 'settled',
+      resultVersion = 1,
+      closeReason = null,
+    },
+  ) => {
+    const firstItem = items[0].operationNumber;
+    const input = await stage({
+      schemaVersion: 1,
+      jobId,
+      batch,
+      items,
+    });
+    const version =
+      results === null
+        ? null
+        : await stage({
+            schemaVersion: 1,
+            jobId,
+            batch,
+            attemptId: randomUUID(),
+            version: resultVersion,
+            sending: [],
+            items: results,
+          });
+    await admin(
+      `INSERT INTO cc.job_batches(job_id,batch,first_item,item_count,input_artifact_id,
+        result_artifact_id,result_version,status,close_reason,changed_at)
+        VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`,
+      [
+        jobId,
+        batch,
+        firstItem,
+        items.length,
+        input,
+        version,
+        version === null ? 0 : resultVersion,
+        status,
+        closeReason,
+        new Date('2026-12-01T12:00:00.000Z'),
+      ],
+    );
+    return { firstItem, input, version };
+  };
+  /** The detail rows of one job, in table order. */
+  const detailRows = (jobId) =>
+    admin(
+      `SELECT operation_number,field_position,entity_id,field,baseline_value,requested_value,
+        outcome,reason,observed_value,verified_by,updated_at
+        FROM cc.job_detail_items WHERE job_id=$1
+        ORDER BY operation_number,field_position`,
+      [jobId],
+    );
+  const loadCount = (jobId) =>
+    adminRow(
+      'SELECT count(*)::int AS count FROM cc.job_detail_loads WHERE job_id=$1',
+      [jobId],
+    );
+
+  const requester = await makePrincipal([['jobs:read', district]]);
+
+  await check(
+    'the first read of a four-batch job loads every row',
+    async () => {
+      const job = await makeJob({
+        targetCount: 4,
+        batchCount: 4,
+        succeeded: 4,
+      });
+      // Batch 0 holds an update item with two changed fields and a command item.
+      await makeBatch(job.jobId, 0, {
+        items: [
+          updateItem(1, [
+            {
+              field: 'annotatedLocation',
+              baselineValue: '/A',
+              requestedValue: '/B',
+            },
+            { field: 'notes', baselineValue: 'old', requestedValue: 'new' },
+          ]),
+          {
+            ...updateItem(2, []),
+            baselineValue: 'ENABLED',
+            requestedValue: null,
+          },
+        ],
+        results: [
+          resultOf(1, 'succeeded', [
+            { field: 'annotatedLocation', observedValue: '/B' },
+            { field: 'notes', observedValue: 'new' },
+          ]),
+          resultOf(
+            2,
+            'succeeded',
+            [{ field: 'annotatedLocation', observedValue: null }],
+            {
+              googleStatus: 200,
+            },
+          ),
+        ],
+      });
+      for (const batch of [1, 2, 3])
+        await makeBatch(job.jobId, batch, {
+          items: [
+            updateItem(batch * 500 + 1, [
+              { field: 'notes', baselineValue: 'a', requestedValue: 'b' },
+            ]),
+          ],
+          results: [
+            resultOf(batch * 500 + 1, 'succeeded', [
+              { field: 'notes', observedValue: 'b' },
+            ]),
+          ],
+        });
+      const reads = readsWith(countingStorage());
+      await reads.detail(
+        session(requester, [['jobs:read', district]]),
+        customer,
+        job.display,
+      );
+      const rows = await detailRows(job.jobId);
+      // Two field rows at their contract positions, one command row at position 0, and one row
+      // for each of the three other batches.
+      assert.deepEqual(
+        rows.map((row) => [
+          row.operation_number,
+          row.field_position,
+          row.field,
+          row.observed_value,
+        ]),
+        [
+          [1, 1, 'annotatedLocation', '/B'],
+          [1, 4, 'notes', 'new'],
+          [2, 0, null, null],
+          [501, 4, 'notes', 'b'],
+          [1001, 4, 'notes', 'b'],
+          [1501, 4, 'notes', 'b'],
+        ],
+      );
+      // The command row keeps its item-level baseline, and its result holds no field value.
+      assert.deepEqual(
+        [rows[2].baseline_value, rows[2].outcome, rows[2].verified_by],
+        ['ENABLED', 'succeeded', 'write-response'],
+      );
+      assert.equal((await loadCount(job.jobId)).count, 4);
+    },
+  );
+
+  await check('a new result version reloads only its batch', async () => {
+    const job = await makeJob({
+      status: 'running',
+      finishedAt: null,
+      targetCount: 2,
+      batchCount: 2,
+      succeeded: 2,
+    });
+    const first = await makeBatch(job.jobId, 0, {
+      items: [
+        updateItem(1, [
+          { field: 'notes', baselineValue: 'a', requestedValue: 'b' },
+        ]),
+      ],
+      results: [
+        resultOf(1, 'succeeded', [{ field: 'notes', observedValue: 'b' }]),
+      ],
+    });
+    const second = await makeBatch(job.jobId, 1, {
+      items: [
+        updateItem(2, [
+          { field: 'notes', baselineValue: 'a', requestedValue: 'b' },
+        ]),
+      ],
+      results: [
+        resultOf(2, 'succeeded', [{ field: 'notes', observedValue: 'b' }]),
+      ],
+    });
+    const storage = countingStorage();
+    const reads = readsWith(storage);
+    const reader = session(requester, [['jobs:read', district]]);
+    await reads.detail(reader, customer, job.display);
+    assert.deepEqual(
+      storage.reads.slice().sort(),
+      [first.input, first.version, second.input, second.version].sort(),
+    );
+    storage.reads.length = 0;
+    // The second read reads no file, because both load rows match the batch rows.
+    await reads.detail(reader, customer, job.display);
+    assert.deepEqual(storage.reads, []);
+    // A new version of batch 1 reloads that batch alone.
+    const next = await stage({
+      schemaVersion: 1,
+      jobId: job.jobId,
+      batch: 1,
+      attemptId: randomUUID(),
+      version: 2,
+      sending: [],
+      items: [
+        resultOf(2, 'failed', [{ field: 'notes', observedValue: null }], {
+          googleStatus: 503,
+          googleReason: 'Backend error',
+          reason: 'provider-unavailable',
+        }),
+      ],
+    });
+    await admin(
+      'UPDATE cc.job_batches SET result_artifact_id=$3,result_version=2 WHERE job_id=$1 AND batch=$2',
+      [job.jobId, 1, next],
+    );
+    await reads.detail(reader, customer, job.display);
+    assert.deepEqual(storage.reads, [second.input, next]);
+    assert.deepEqual(
+      (await detailRows(job.jobId)).map((row) => [
+        row.operation_number,
+        row.outcome,
+      ]),
+      [
+        [1, 'succeeded'],
+        [2, 'failed'],
+      ],
+    );
+  });
+
+  await check(
+    'an item without an outcome reads pending and a closed batch reads its close outcome',
+    async () => {
+      const job = await makeJob({
+        status: 'running',
+        finishedAt: null,
+        targetCount: 3,
+        batchCount: 3,
+        succeeded: 1,
+      });
+      // A running batch with a version that settled only its first item.
+      await makeBatch(job.jobId, 0, {
+        status: 'running',
+        items: [
+          updateItem(1, [
+            { field: 'notes', baselineValue: 'a', requestedValue: 'b' },
+          ]),
+          updateItem(2, [
+            { field: 'notes', baselineValue: 'a', requestedValue: 'b' },
+          ]),
+        ],
+        results: [
+          resultOf(1, 'succeeded', [{ field: 'notes', observedValue: 'b' }]),
+        ],
+      });
+      await makeBatch(job.jobId, 1, {
+        status: 'cancelled',
+        results: null,
+        closeReason: 'interrupted',
+        items: [
+          updateItem(3, [
+            { field: 'notes', baselineValue: 'a', requestedValue: 'b' },
+          ]),
+        ],
+      });
+      await makeBatch(job.jobId, 2, {
+        status: 'skipped',
+        results: null,
+        closeReason: 'interrupted',
+        items: [
+          updateItem(4, [
+            { field: 'notes', baselineValue: 'a', requestedValue: 'b' },
+          ]),
+        ],
+      });
+      await readsWith(countingStorage()).detail(
+        session(requester, [['jobs:read', district]]),
+        customer,
+        job.display,
+      );
+      assert.deepEqual(
+        (await detailRows(job.jobId)).map((row) => [
+          row.operation_number,
+          row.outcome,
+          row.reason,
+          row.updated_at.toISOString(),
+        ]),
+        [
+          [1, 'succeeded', null, '2026-12-01T12:05:00.000Z'],
+          [2, 'pending', null, '2026-12-01T12:00:00.000Z'],
+          [3, 'cancelled', 'interrupted', '2026-12-01T12:00:00.000Z'],
+          [4, 'skipped', 'interrupted', '2026-12-01T12:00:00.000Z'],
+        ],
+      );
+    },
+  );
+
+  await check('two reads at the same time load each batch once', async () => {
+    const job = await makeJob({
+      status: 'running',
+      finishedAt: null,
+      targetCount: 2,
+      batchCount: 2,
+      succeeded: 2,
+    });
+    await makeBatch(job.jobId, 0, {
+      items: [
+        updateItem(1, [
+          { field: 'notes', baselineValue: 'a', requestedValue: 'b' },
+        ]),
+      ],
+      results: [
+        resultOf(1, 'succeeded', [{ field: 'notes', observedValue: 'b' }]),
+      ],
+    });
+    await makeBatch(job.jobId, 1, {
+      items: [
+        updateItem(2, [
+          { field: 'notes', baselineValue: 'a', requestedValue: 'b' },
+        ]),
+      ],
+      results: [
+        resultOf(2, 'succeeded', [{ field: 'notes', observedValue: 'b' }]),
+      ],
+    });
+    const storage = countingStorage();
+    const reads = readsWith(storage);
+    const reader = session(requester, [['jobs:read', district]]);
+    await Promise.all([
+      reads.detail(reader, customer, job.display),
+      reads.detail(reader, customer, job.display),
+    ]);
+    // Each input and each result file is read once, so the lock let one load do the work.
+    assert.equal(storage.reads.length, 4);
+    assert.equal((await loadCount(job.jobId)).count, 2);
+    assert.equal(
+      await count(
+        'SELECT count(*)::int AS count FROM cc.job_detail_items WHERE job_id=$1',
+        [job.jobId],
+      ),
+      2,
+    );
+  });
+
+  await check(
+    'detail answers the header of Jobs with the samples of the table',
+    async () => {
+      const job = await makeJob({
+        status: 'running',
+        finishedAt: null,
+        targetCount: 7,
+        batchCount: 1,
+        succeeded: 1,
+        failed: 4,
+        unknown: 2,
+      });
+      const items = [];
+      const results = [];
+      for (let number = 1; number <= 7; number += 1) {
+        items.push(
+          updateItem(number, [
+            { field: 'notes', baselineValue: 'a', requestedValue: 'b' },
+          ]),
+        );
+        results.push(
+          number <= 4
+            ? resultOf(
+                number,
+                'failed',
+                [{ field: 'notes', observedValue: null }],
+                {
+                  googleStatus: 403,
+                  googleReason: 'Permission denied',
+                  reason: 'google-permission-denied',
+                  observedAt: `2026-12-01T12:0${number}:00.000Z`,
+                },
+              )
+            : resultOf(
+                number,
+                'unknown',
+                [{ field: 'notes', observedValue: null }],
+                {
+                  observedAt: `2026-12-01T12:0${number}:00.000Z`,
+                },
+              ),
+        );
+      }
+      await makeBatch(job.jobId, 0, { items, results });
+      const reader = session(requester, [['jobs:read', district]]);
+      const reads = readsWith(countingStorage());
+      const answer = await reads.detail(reader, customer, job.display);
+      const today = await jobsApi.detail(reader, customer, job.display);
+      // The header answer is the one of today's read. Only the latest activity moves.
+      assert.deepEqual(
+        { ...answer, latestActivity: null },
+        { ...today, latestActivity: null },
+      );
+      // Three newest failed operations, then three unknown, with the counters of the header.
+      assert.deepEqual(
+        answer.latestActivity.failed.operations.map(
+          (operation) => operation.operationId,
+        ),
+        [`${job.display}-4`, `${job.display}-3`, `${job.display}-2`],
+      );
+      assert.deepEqual(
+        answer.latestActivity.unknown.operations.map(
+          (operation) => operation.operationId,
+        ),
+        [`${job.display}-7`, `${job.display}-6`, `${job.display}-5`],
+      );
+      assert.equal(answer.latestActivity.failed.count, 4);
+      assert.equal(answer.latestActivity.unknown.count, 2);
+      assert.equal(
+        answer.latestActivity.failed.operations[0].outcomeReason,
+        'google-permission-denied',
+      );
+      // Today's read names no sample, because the old operations table holds none.
+      assert.deepEqual(today.latestActivity.failed.operations, []);
+    },
+  );
+
+  await check(
+    'operations pages across the field rows of one operation',
+    async () => {
+      const job = await makeJob({
+        status: 'running',
+        finishedAt: null,
+        targetCount: 2,
+        batchCount: 1,
+        succeeded: 1,
+        failed: 1,
+      });
+      await makeBatch(job.jobId, 0, {
+        items: [
+          updateItem(1, [
+            {
+              field: 'annotatedLocation',
+              baselineValue: '/A',
+              requestedValue: '/B',
+            },
+            { field: 'notes', baselineValue: 'old', requestedValue: 'new' },
+          ]),
+          {
+            ...updateItem(2, []),
+            baselineValue: 'ENABLED',
+            requestedValue: null,
+          },
+        ],
+        results: [
+          resultOf(1, 'succeeded', [
+            { field: 'annotatedLocation', observedValue: '/B' },
+            { field: 'notes', observedValue: 'new' },
+          ]),
+          resultOf(2, 'failed', [], {
+            googleStatus: 400,
+            googleReason: 'Invalid value',
+            reason: 'invalid-response',
+          }),
+        ],
+      });
+      const reader = session(requester, [['jobs:read', district]]);
+      const reads = readsWith(countingStorage());
+      const first = await reads.operations(
+        reader,
+        customer,
+        job.display,
+        false,
+        undefined,
+        1,
+      );
+      assert.deepEqual(
+        first.operations.map((operation) => operation.operationId),
+        [`${job.display}-1-annotatedLocation`],
+      );
+      assert.equal(first.nextCursor, '1:1');
+      const second = await reads.operations(
+        reader,
+        customer,
+        job.display,
+        false,
+        first.nextCursor,
+        1,
+      );
+      assert.equal(second.operations[0].operationId, `${job.display}-1-notes`);
+      const third = await reads.operations(
+        reader,
+        customer,
+        job.display,
+        false,
+        second.nextCursor,
+        1,
+      );
+      assert.deepEqual(
+        [
+          third.operations[0].operationId,
+          third.operations[0].field,
+          third.nextCursor,
+        ],
+        [`${job.display}-2`, null, null],
+      );
+      // The attention flag keeps the failed operation, and the number list keeps one operation.
+      const attention = await reads.operations(
+        reader,
+        customer,
+        job.display,
+        true,
+        undefined,
+        100,
+      );
+      assert.deepEqual(
+        attention.operations.map(
+          (operation) => operation.operationNumber ?? operation.operationId,
+        ),
+        [`${job.display}-2`],
+      );
+      const numbered = await reads.operations(
+        reader,
+        customer,
+        job.display,
+        false,
+        undefined,
+        100,
+        [1],
+      );
+      assert.deepEqual(
+        numbered.operations.map((operation) => operation.field),
+        ['annotatedLocation', 'notes'],
+      );
+    },
+  );
+
+  await check(
+    'a running pipeline job without a start waits for its claim',
+    async () => {
+      const job = await makeJob({
+        status: 'running',
+        startedAt: null,
+        finishedAt: null,
+        targetCount: 1,
+        batchCount: 1,
+        succeeded: 0,
+      });
+      await makeBatch(job.jobId, 0, {
+        status: 'pending',
+        items: [
+          updateItem(1, [
+            { field: 'notes', baselineValue: 'a', requestedValue: 'b' },
+          ]),
+        ],
+        results: null,
+      });
+      const reader = session(requester, [['jobs:read', district]]);
+      const reads = readsWith(countingStorage());
+      const waiting = await reads.activity(reader, customer);
+      assert.ok(
+        waiting.waiting.jobs.some((row) => row.displayId === job.display),
+        'The unclaimed job sits in Waiting.',
+      );
+      assert.ok(
+        !waiting.running.jobs.some((row) => row.displayId === job.display),
+        'The unclaimed job sits in no Running list.',
+      );
+      await admin(
+        'UPDATE cc.jobs SET started_at=clock_timestamp() WHERE job_id=$1',
+        [job.jobId],
+      );
+      const running = await reads.activity(reader, customer);
+      assert.ok(
+        running.running.jobs.some((row) => row.displayId === job.display),
+        'The claimed job sits in Running.',
+      );
+      assert.ok(
+        !running.waiting.jobs.some((row) => row.displayId === job.display),
+        'The claimed job sits in no Waiting list.',
+      );
+    },
+  );
+
+  await check(
+    'expiry keeps a job read 29 minutes ago and removes one read 31 minutes ago',
+    async () => {
+      const keeps = await makeJob({
+        targetCount: 1,
+        batchCount: 1,
+        succeeded: 1,
+      });
+      const expires = await makeJob({
+        targetCount: 1,
+        batchCount: 1,
+        succeeded: 1,
+      });
+      for (const job of [keeps, expires])
+        await makeBatch(job.jobId, 0, {
+          items: [
+            updateItem(1, [
+              { field: 'notes', baselineValue: 'a', requestedValue: 'b' },
+            ]),
+          ],
+          results: [
+            resultOf(1, 'succeeded', [{ field: 'notes', observedValue: 'b' }]),
+          ],
+        });
+      const reads = readsWith(countingStorage());
+      const reader = session(requester, [['jobs:read', district]]);
+      for (const job of [keeps, expires])
+        await reads.detail(reader, customer, job.display);
+      await admin(
+        "UPDATE cc.job_detail_reads SET last_read_at=clock_timestamp()-interval '29 minutes' WHERE job_id=$1",
+        [keeps.jobId],
+      );
+      await admin(
+        "UPDATE cc.job_detail_reads SET last_read_at=clock_timestamp()-interval '31 minutes' WHERE job_id=$1",
+        [expires.jobId],
+      );
+      await result('SELECT cc.expire_job_details() AS result');
+      assert.equal(
+        await count(
+          'SELECT count(*)::int AS count FROM cc.job_detail_items WHERE job_id=$1',
+          [keeps.jobId],
+        ),
+        1,
+      );
+      assert.equal(
+        await count(
+          'SELECT count(*)::int AS count FROM cc.job_detail_items WHERE job_id=$1',
+          [expires.jobId],
+        ),
+        0,
+      );
+      assert.equal((await loadCount(expires.jobId)).count, 0);
+      // The next read loads the expired job again.
+      const storage = countingStorage();
+      await readsWith(storage).detail(reader, customer, expires.display);
+      assert.equal(
+        await count(
+          'SELECT count(*)::int AS count FROM cc.job_detail_items WHERE job_id=$1',
+          [expires.jobId],
+        ),
+        1,
+      );
+      assert.equal(storage.reads.length, 2);
+    },
+  );
+
+  await check(
+    'a caller outside the job visibility reads 404 and loads nothing',
+    async () => {
+      const job = await makeJob({
+        targetCount: 1,
+        batchCount: 1,
+        succeeded: 1,
+      });
+      await makeBatch(job.jobId, 0, {
+        items: [
+          updateItem(1, [
+            { field: 'notes', baselineValue: 'a', requestedValue: 'b' },
+          ]),
+        ],
+        results: [
+          resultOf(1, 'succeeded', [{ field: 'notes', observedValue: 'b' }]),
+        ],
+      });
+      const outsider = await makePrincipal([]);
+      const reads = readsWith(countingStorage());
+      const refused = session(outsider, []);
+      await assert.rejects(
+        () => reads.detail(refused, customer, job.display),
+        (error) => error instanceof NotFoundException,
+      );
+      await assert.rejects(
+        () => reads.operations(refused, customer, job.display),
+        (error) => error instanceof NotFoundException,
+      );
+      assert.equal((await loadCount(job.jobId)).count, 0);
+    },
+  );
+
+  await check(
+    'the batch writer refuses a row outside its batch, a bad position, and a bad outcome',
+    async () => {
+      const job = await makeJob({
+        targetCount: 1,
+        batchCount: 1,
+        succeeded: 0,
+      });
+      await makeBatch(job.jobId, 0, {
+        status: 'running',
+        items: [
+          updateItem(1, [
+            { field: 'notes', baselineValue: 'a', requestedValue: 'b' },
+          ]),
+        ],
+        results: null,
+      });
+      const good = {
+        operationNumber: 1,
+        fieldPosition: 4,
+        entityId: 'device-1',
+        serialNumber: 'SN-1',
+        orgUnitPath: '/Schools/A',
+        field: 'notes',
+        baselineValue: 'a',
+        requestedValue: 'b',
+        outcome: 'succeeded',
+        updatedAt: '2026-12-01T12:00:00.000Z',
+      };
+      const attempt = (row) =>
+        runtime.query(
+          'SELECT cc.replace_job_detail_batch($1,$2,$3,$4,$5::jsonb) AS result',
+          [job.jobId, 0, 0, 'running', JSON.stringify([row])],
+        );
+      for (const row of [
+        { ...good, operationNumber: 2 },
+        { ...good, fieldPosition: 6 },
+        { ...good, outcome: 'dispatched' },
+        { ...good, fieldPosition: 0 },
+        { ...good, updatedAt: 'not-a-time' },
+      ])
+        await assert.rejects(
+          () => attempt(row),
+          (error) => error.code === '22023',
+        );
+      // A refused batch writes no item row and no load row.
+      assert.equal(
+        await count(
+          'SELECT count(*)::int AS count FROM cc.job_detail_items WHERE job_id=$1',
+          [job.jobId],
+        ),
+        0,
+      );
+      assert.equal((await loadCount(job.jobId)).count, 0);
+      // The accepted row writes both.
+      await attempt(good);
+      assert.equal(
+        await count(
+          'SELECT count(*)::int AS count FROM cc.job_detail_items WHERE job_id=$1',
+          [job.jobId],
+        ),
+        1,
+      );
+      assert.equal((await loadCount(job.jobId)).count, 1);
+    },
+  );
+
+  await check(
+    'the application role reads the tables and calls the functions, and another role is refused',
+    async () => {
+      const persistence = await admin(
+        `SELECT relname,relpersistence FROM pg_class
+          WHERE relnamespace='cc'::regnamespace
+            AND relname IN ('job_detail_items','job_detail_loads','job_detail_reads')`,
+      );
+      assert.deepEqual(
+        persistence
+          .sort((left, right) => left.relname.localeCompare(right.relname))
+          .map((row) => row.relpersistence),
+        ['u', 'u', 'u'],
+      );
+      const grants = await admin(
+        `SELECT table_name,privilege_type FROM information_schema.role_table_grants
+          WHERE grantee='cc-app' AND table_name IN ('job_detail_items','job_detail_loads','job_detail_reads')
+          ORDER BY table_name,privilege_type`,
+      );
+      assert.deepEqual(
+        [...new Set(grants.map((row) => row.privilege_type))],
+        ['SELECT'],
+      );
+      assert.equal(grants.length, 3);
+      for (const signature of [
+        'cc.begin_job_detail_load(text,uuid)',
+        'cc.replace_job_detail_batch(uuid,integer,integer,text,jsonb)',
+        'cc.finish_job_detail_load(uuid)',
+        'cc.expire_job_details()',
+      ])
+        assert.equal(
+          (
+            await adminRow(
+              'SELECT has_function_privilege($1,$2,$3) AS granted',
+              ['cc-app', signature, 'EXECUTE'],
+            )
+          ).granted,
+          true,
+          `${signature} is executable by the application role.`,
+        );
+      // Another role holds no grant on the tables and no EXECUTE on the functions.
+      const role = `cc-detail-probe-${randomUUID().slice(0, 8)}`;
+      const superuser = await connect('postgres', 'cc-app');
+      try {
+        await superuser.query(
+          `CREATE ROLE "${role}" LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS PASSWORD '${password}'`,
+        );
+        await superuser.query(
+          `GRANT CONNECT ON DATABASE "cc-app" TO "${role}"`,
+        );
+        await superuser.query(`GRANT USAGE ON SCHEMA cc TO "${role}"`);
+        assert.equal(
+          (
+            await adminRow(
+              'SELECT has_function_privilege($1,$2,$3) AS granted',
+              [role, 'cc.begin_job_detail_load(text,uuid)', 'EXECUTE'],
+            )
+          ).granted,
+          false,
+        );
+        const outsider = await connect(role, 'cc-app');
+        try {
+          for (const [text, values] of [
+            [
+              'SELECT * FROM cc.begin_job_detail_load($1,$2)',
+              [customer, randomUUID()],
+            ],
+            ['SELECT cc.finish_job_detail_load($1)', [randomUUID()]],
+            ['SELECT cc.expire_job_details()', []],
+            ['SELECT count(*) FROM cc.job_detail_items', []],
+          ]) {
+            await assert.rejects(
+              () => outsider.query(text, values),
+              (error) => error.code === '42501',
+            );
+          }
+        } finally {
+          await close(outsider);
+        }
+      } finally {
+        await superuser
+          .query(`REVOKE ALL ON DATABASE "cc-app" FROM "${role}"`)
+          .catch(() => undefined);
+        await superuser
+          .query(`REVOKE ALL ON SCHEMA cc FROM "${role}"`)
+          .catch(() => undefined);
+        await superuser
+          .query(`DROP ROLE IF EXISTS "${role}"`)
+          .catch(() => undefined);
+        await close(superuser);
+      }
+    },
+  );
+
+  await check(
+    'the first read of 100,000 items stays under the three second budget',
+    async () => {
+      const ITEMS = 100_000;
+      const BATCH = 500;
+      const BATCHES = ITEMS / BATCH;
+      const job = await makeJob({
+        targetCount: ITEMS,
+        batchCount: BATCHES,
+        succeeded: ITEMS,
+      });
+      const oneField = [];
+      const fourFields = [];
+      for (let batch = 0; batch < BATCHES; batch += 1) {
+        const first = batch * BATCH + 1;
+        const items = [];
+        const results = [];
+        const wide = [];
+        for (let offset = 0; offset < BATCH; offset += 1) {
+          const number = first + offset;
+          items.push(
+            updateItem(number, [
+              { field: 'notes', baselineValue: 'old', requestedValue: 'new' },
+            ]),
+          );
+          results.push(
+            resultOf(number, 'succeeded', [
+              { field: 'notes', observedValue: 'new' },
+            ]),
+          );
+          wide.push(
+            updateItem(number, [
+              {
+                field: 'annotatedLocation',
+                baselineValue: '/A',
+                requestedValue: '/B',
+              },
+              {
+                field: 'annotatedAssetId',
+                baselineValue: 'a',
+                requestedValue: 'b',
+              },
+              {
+                field: 'annotatedUser',
+                baselineValue: 'c',
+                requestedValue: 'd',
+              },
+              { field: 'notes', baselineValue: 'old', requestedValue: 'new' },
+            ]),
+          );
+        }
+        oneField.push(
+          await stage({ schemaVersion: 1, jobId: job.jobId, batch, items }),
+        );
+        fourFields.push(
+          await stage({
+            schemaVersion: 1,
+            jobId: job.jobId,
+            batch,
+            items: wide,
+          }),
+        );
+        const version = await stage({
+          schemaVersion: 1,
+          jobId: job.jobId,
+          batch,
+          attemptId: randomUUID(),
+          version: 1,
+          sending: [],
+          items: results,
+        });
+        await admin(
+          `INSERT INTO cc.job_batches(job_id,batch,first_item,item_count,input_artifact_id,
+          result_artifact_id,result_version,status,succeeded,settled_at,changed_at)
+          VALUES($1,$2,$3,$4,$5,$6,1,'settled',$4,$7,$7)`,
+          [
+            job.jobId,
+            batch,
+            first,
+            BATCH,
+            oneField[batch],
+            version,
+            new Date('2026-12-01T12:00:00.000Z'),
+          ],
+        );
+      }
+      const reader = session(requester, [['jobs:read', district]]);
+      const clear = async () => {
+        // The acceptance reads each run from an empty table, so the table holds no row and no dead
+        // tuple of an earlier run. A delete leaves the storage of the rows behind.
+        await admin('TRUNCATE cc.job_detail_items, cc.job_detail_loads');
+      };
+      // One run prints the time of each load stage.
+      await clear();
+      const staged = await new JobDetailLoader({
+        database: { connection: runtime },
+        transaction,
+        storage: artifactStore,
+      }).load(customer, job.jobId);
+      process.stderr.write(
+        `job detail stages begin=${staged.timings.beginMs.toFixed(1)} read=${staged.timings.readMs.toFixed(1)} write=${staged.timings.writeMs.toFixed(1)} finish=${staged.timings.finishMs.toFixed(1)} total=${staged.timings.totalMs.toFixed(1)}\n`,
+      );
+      const timings = [];
+      for (let run = 0; run < 20; run += 1) {
+        await clear();
+        const reads = readsWith(artifactStore);
+        const started = performance.now();
+        const answer = await reads.detail(reader, customer, job.display);
+        timings.push(performance.now() - started);
+        assert.equal(answer.progress.total, ITEMS);
+        assert.equal(
+          await count(
+            'SELECT count(*)::int AS count FROM cc.job_detail_items WHERE job_id=$1',
+            [job.jobId],
+          ),
+          ITEMS,
+        );
+      }
+      timings.sort((left, right) => left - right);
+      const stats = await adminRow(
+        `SELECT autovacuum_count, autoanalyze_count FROM pg_stat_user_tables
+         WHERE schemaname='cc' AND relname='job_detail_items'`,
+      );
+      process.stderr.write(
+        `job detail runs ${timings.map((value) => value.toFixed(0)).join(',')} autovacuum=${stats.autovacuum_count} autoanalyze=${stats.autoanalyze_count}\n`,
+      );
+      const p50 = timings[Math.ceil(0.5 * timings.length) - 1];
+      const p95 = timings[Math.ceil(0.95 * timings.length) - 1];
+      process.stderr.write(
+        `job detail first load 100000 items p50=${p50.toFixed(1)}ms p95=${p95.toFixed(1)}ms\n`,
+      );
+      assert.ok(
+        p95 <= 3_000,
+        `The first read of 100,000 items answered p50=${p50.toFixed(1)}ms p95=${p95.toFixed(1)}ms, above the 3,000 ms budget.`,
+      );
+      // One run of four changed fields per item, for the record. It asserts no budget.
+      for (let batch = 0; batch < BATCHES; batch += 1)
+        await admin(
+          'UPDATE cc.job_batches SET input_artifact_id=$3 WHERE job_id=$1 AND batch=$2',
+          [job.jobId, batch, fourFields[batch]],
+        );
+      await clear();
+      const wideStarted = performance.now();
+      await readsWith(artifactStore).detail(reader, customer, job.display);
+      process.stderr.write(
+        `job detail first load 100000 items with four fields total=${(performance.now() - wideStarted).toFixed(1)}ms\n`,
+      );
+      assert.equal(
+        await count(
+          'SELECT count(*)::int AS count FROM cc.job_detail_items WHERE job_id=$1',
+          [job.jobId],
+        ),
+        ITEMS * 4,
+      );
+    },
+  );
+
+  await artifactStore.close().catch(() => undefined);
+  for (const client of poolClients) await close(client).catch(() => undefined);
+  await rm(root, { recursive: true, force: true }).catch(() => undefined);
+  if (wasActive !== true)
+    await migrator
+      .query('UPDATE cc.google_connection SET active=$1', [wasActive])
+      .catch(() => undefined);
+  if (failures.length > 0)
+    throw new Error(`The job detail checks failed: ${failures.join('; ')}`);
+  return results;
+}

@@ -94,13 +94,14 @@ BEGIN
 END;
 $$;
 
--- Section 10.2 step 3. The one writer of the item table. It refuses a row outside the batch, a
--- field position outside 0 to 5, an outcome outside the section 2.5 set, and a value of another
--- domain. Then it deletes the rows of the batch, inserts the new rows, and writes the load row.
+-- Section 10.2 step 3. The one writer of the item table. One pass: it deletes the rows of the
+-- batch, inserts the rows that lie inside the batch, and refuses a value that the table bounds or
+-- a row outside the batch. The block answers one refusal code whatever the violated bound, so the
+-- loader sees one failure class (section 10.2 step 3).
 CREATE FUNCTION cc.replace_job_detail_batch(p_job uuid,p_batch integer,p_version integer,
   p_status text,p_rows jsonb) RETURNS integer
 LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,cc AS $$
-DECLARE batch_row cc.job_batches; bad integer; inserted integer;
+DECLARE batch_row cc.job_batches; inserted integer; wanted integer;
 BEGIN
   IF p_job IS NULL OR p_batch IS NULL OR p_version IS NULL OR p_status IS NULL OR p_rows IS NULL OR
     p_batch<0 OR p_version<0 OR
@@ -115,48 +116,30 @@ BEGIN
   IF batch_row.job_id IS NULL THEN
     RAISE EXCEPTION 'The job batch does not exist.' USING ERRCODE='22023';
   END IF;
-  SELECT count(*) INTO bad FROM jsonb_array_elements(p_rows) e
-    WHERE jsonb_typeof(e) IS DISTINCT FROM 'object'
-      OR jsonb_typeof(e->'operationNumber') IS DISTINCT FROM 'number'
-      OR NOT COALESCE(pg_input_is_valid(e->>'operationNumber','integer'),false)
-      OR (e->>'operationNumber')::integer NOT BETWEEN batch_row.first_item
-        AND batch_row.first_item+batch_row.item_count-1
-      OR jsonb_typeof(e->'fieldPosition') IS DISTINCT FROM 'number'
-      OR NOT COALESCE(pg_input_is_valid(e->>'fieldPosition','integer'),false)
-      OR (e->>'fieldPosition')::integer NOT BETWEEN 0 AND 5
-      OR jsonb_typeof(e->'outcome') IS DISTINCT FROM 'string'
-      OR (e->>'outcome') NOT IN ('pending','issued','succeeded','failed','unknown','skipped',
-        'expired','cancelled')
-      OR ((e->>'fieldPosition')::integer=0) IS DISTINCT FROM
-        (e->'field' IS NULL OR jsonb_typeof(e->'field')='null')
-      OR jsonb_typeof(e->'entityId') IS DISTINCT FROM 'string'
-      OR jsonb_typeof(e->'serialNumber') IS DISTINCT FROM 'string'
-      OR jsonb_typeof(e->'orgUnitPath') IS DISTINCT FROM 'string'
-      OR jsonb_typeof(e->'updatedAt') IS DISTINCT FROM 'string'
-      OR NOT COALESCE(pg_input_is_valid(e->>'updatedAt','timestamptz'),false)
-      OR (e->>'commandState' IS NOT NULL AND (e->>'commandState') NOT IN ('pending-delivery',
-        'sent','acknowledged'))
-      OR (e->>'verifiedBy' IS NOT NULL AND (e->>'verifiedBy') NOT IN ('write-response',
-        'read-back'));
-  IF bad>0 THEN
-    RAISE EXCEPTION 'The job detail rows are invalid.' USING ERRCODE='22023';
-  END IF;
-  DELETE FROM cc.job_detail_items d WHERE d.job_id=p_job
-    AND d.operation_number BETWEEN batch_row.first_item
+  wanted:=jsonb_array_length(p_rows);
+  BEGIN
+    DELETE FROM cc.job_detail_items d WHERE d.job_id=p_job AND d.batch=p_batch;
+    INSERT INTO cc.job_detail_items(job_id,operation_number,field_position,batch,entity_id,
+      serial_number,org_unit_path,field,baseline_value,requested_value,outcome,reason,
+      google_status,google_reason,observed_value,observed_at,updated_at,command_id,command_state,
+      command_expires_at,verified_by,command_executed_at)
+    SELECT p_job,(e->>'operationNumber')::integer,(e->>'fieldPosition')::integer,p_batch,
+      e->>'entityId',e->>'serialNumber',e->>'orgUnitPath',e->>'field',
+      e->>'baselineValue',e->>'requestedValue',e->>'outcome',e->>'reason',
+      (e->>'googleStatus')::integer,e->>'googleReason',e->>'observedValue',
+      (e->>'observedAt')::timestamptz,(e->>'updatedAt')::timestamptz,
+      e->>'commandId',e->>'commandState',(e->>'commandExpiresAt')::timestamptz,
+      e->>'verifiedBy',(e->>'commandExecutedAt')::timestamptz
+    FROM jsonb_array_elements(p_rows) e
+    WHERE (e->>'operationNumber')::integer BETWEEN batch_row.first_item
       AND batch_row.first_item+batch_row.item_count-1;
-  INSERT INTO cc.job_detail_items(job_id,operation_number,field_position,batch,entity_id,
-    serial_number,org_unit_path,field,baseline_value,requested_value,outcome,reason,google_status,
-    google_reason,observed_value,observed_at,updated_at,command_id,command_state,
-    command_expires_at,verified_by,command_executed_at)
-  SELECT p_job,(e->>'operationNumber')::integer,(e->>'fieldPosition')::integer,p_batch,
-    e->>'entityId',e->>'serialNumber',e->>'orgUnitPath',e->>'field',
-    e->>'baselineValue',e->>'requestedValue',e->>'outcome',e->>'reason',
-    (e->>'googleStatus')::integer,e->>'googleReason',e->>'observedValue',
-    (e->>'observedAt')::timestamptz,(e->>'updatedAt')::timestamptz,
-    e->>'commandId',e->>'commandState',(e->>'commandExpiresAt')::timestamptz,
-    e->>'verifiedBy',(e->>'commandExecutedAt')::timestamptz
-  FROM jsonb_array_elements(p_rows) e;
-  GET DIAGNOSTICS inserted = ROW_COUNT;
+    GET DIAGNOSTICS inserted = ROW_COUNT;
+    IF inserted<>wanted THEN
+      RAISE EXCEPTION 'The job detail rows are invalid.' USING ERRCODE='22023';
+    END IF;
+  EXCEPTION WHEN data_exception OR integrity_constraint_violation THEN
+    RAISE EXCEPTION 'The job detail rows are invalid.' USING ERRCODE='22023';
+  END;
   INSERT INTO cc.job_detail_loads(job_id,batch,result_version,status,loaded_at)
     VALUES(p_job,p_batch,p_version,p_status,clock_timestamp())
     ON CONFLICT(job_id,batch) DO UPDATE SET result_version=EXCLUDED.result_version,
