@@ -1,11 +1,15 @@
+import 'reflect-metadata';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
+import { createRequire } from 'node:module';
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import pg from 'pg';
 import { ForbiddenException } from '@nestjs/common';
 import {
   deviceDrillThroughSchema,
   deviceFleetStatusLink,
+  deviceFleetStatusSchema,
   expandDeviceDrillThrough,
 } from '../../libs/application-contracts/src/lib/fleet-status.ts';
 import { deviceFleetCutoffs } from '../../api/src/app/devices/device-fleet-status.ts';
@@ -14,6 +18,9 @@ import {
   deviceOrgUnitsSql,
   devicePageSql,
 } from '../../api/src/app/devices/device-query.ts';
+import { migrate } from './index.mjs';
+
+const require = createRequire(import.meta.url);
 
 /**
  * T1, T3, T4, T5, and T10 of design section 12.1 against seeded cc.devices rows.
@@ -276,8 +283,31 @@ export async function qualifyFleetStatus({ runtime, migrator, issuer }) {
   const stateExisted = original !== undefined;
   let baseline = [];
   let baselineBeforeOrEmpty = 0;
+  /** The scratch database and HTTP app of the isolated T4 fixtures. */
+  let scratch = null;
+
+  /**
+   * The shared database holds one Google connection, and earlier suites reference it. The T4
+   * fixtures therefore run in their own migrated database, where each fixture seeds its own
+   * customer. Every resource closes here, whatever the check does.
+   */
+  const closeScratch = async () => {
+    if (!scratch) return;
+    const current = scratch;
+    scratch = null;
+    await current.app?.close().catch(() => undefined);
+    await current.runtime?.end().catch(() => undefined);
+    await current.migrator?.end().catch(() => undefined);
+    if (current.admin) {
+      await current.admin
+        .query(`DROP DATABASE IF EXISTS "${current.name}" WITH (FORCE)`)
+        .catch(() => undefined);
+      await current.admin.end().catch(() => undefined);
+    }
+  };
 
   const cleanup = async () => {
+    await closeScratch();
     await migrator.query(
       'DELETE FROM cc.devices WHERE customer_id=$1 AND device_id=ANY($2::text[])',
       [customer, deviceIds],
@@ -650,28 +680,190 @@ export async function qualifyFleetStatus({ runtime, migrator, issuer }) {
     await check(
       'T4: every OU link lands with the count of its answer row',
       async () => {
-        const seedFleetRows = async (rows) => {
+        const load = (path) =>
+          import(pathToFileURL(resolve(process.cwd(), path)).href);
+        const [
+          { DevicesController },
+          { DevicesService },
+          { AuthGuard },
+          security,
+        ] = await Promise.all([
+          load('api/src/app/devices/devices.controller.ts'),
+          load('api/src/app/devices/devices.service.ts'),
+          load('api/src/app/auth/auth.guard.ts'),
+          load('api/src/app/security.ts'),
+        ]);
+        const { Module } = require('@nestjs/common');
+        const { Test } = require('@nestjs/testing');
+        const parameters = migrator.connectionParameters;
+        assert.ok(
+          parameters.password,
+          'The integration harness holds the database password.',
+        );
+        const clientOptions = (user, database) => ({
+          host: parameters.host,
+          port: parameters.port,
+          user,
+          database,
+          password: parameters.password,
+          connectionTimeoutMillis: 5000,
+        });
+        // The shared database holds one Google connection, and earlier suites reference it. The
+        // fixtures run in their own migrated database, so each one seeds a customer of its own.
+        const name = `cc-fs1d-${randomUUID()}`;
+        const admin = new pg.Client(clientOptions('postgres', 'postgres'));
+        await admin.connect();
+        scratch = { admin, name };
+        await admin.query(
+          `CREATE DATABASE "${name}" OWNER "cc-migrator" ENCODING 'UTF8' TEMPLATE template0`,
+        );
+        await admin.query(`GRANT CONNECT ON DATABASE "${name}" TO "cc-app"`);
+        const scratchMigrator = new pg.Client(
+          clientOptions('cc-migrator', name),
+        );
+        await scratchMigrator.connect();
+        scratch.migrator = scratchMigrator;
+        await migrate(scratchMigrator, { runtimeRole: 'cc-app' });
+        const scratchRuntime = new pg.Client(clientOptions('cc-app', name));
+        await scratchRuntime.connect();
+        scratch.runtime = scratchRuntime;
+
+        const fixtureReader = randomUUID();
+        await scratchMigrator.query(
+          'INSERT INTO cc.application_principals(id,issuer,subject,display_name) VALUES($1,$2,$3,$4)',
+          [
+            fixtureReader,
+            issuer,
+            `fs1d-http-${fixtureReader}`,
+            'FS1d fixture reader',
+          ],
+        );
+        await scratchMigrator.query(
+          'INSERT INTO cc.application_grants(principal_id,action,scope) VALUES($1,$2,$3)',
+          [fixtureReader, 'devices:read', { kind: 'platform' }],
+        );
+
+        // The real count route: the controller, the service, the guard boundary, and the
+        // exception filter answer over the scratch database.
+        const scratchDatabase = {
+          connection: {
+            query: (text, values) => scratchRuntime.query(text, values),
+          },
+          async transaction(run) {
+            await scratchRuntime.query('BEGIN');
+            try {
+              const result = await run(scratchRuntime);
+              await scratchRuntime.query('COMMIT');
+              return result;
+            } catch (error) {
+              await scratchRuntime.query('ROLLBACK').catch(() => undefined);
+              throw error;
+            }
+          },
+        };
+        const service = new DevicesService(scratchDatabase, {}, {});
+        class FixtureAuthService {}
+        class FixtureGoogleConnectionService {}
+        Reflect.defineMetadata(
+          'design:paramtypes',
+          [DevicesService, FixtureAuthService, FixtureGoogleConnectionService],
+          DevicesController,
+        );
+        class FleetFixtureModule {}
+        Module({
+          controllers: [DevicesController],
+          providers: [
+            { provide: DevicesService, useValue: service },
+            {
+              provide: FixtureAuthService,
+              useValue: { authorize: () => undefined },
+            },
+            { provide: FixtureGoogleConnectionService, useValue: {} },
+          ],
+        })(FleetFixtureModule);
+        const moduleRef = await Test.createTestingModule({
+          imports: [FleetFixtureModule],
+        })
+          .overrideGuard(AuthGuard)
+          .useValue({
+            canActivate(context) {
+              const request = context.switchToHttp().getRequest();
+              request.session = {
+                identity: {
+                  id: fixtureReader,
+                  displayName: 'FS1d fixture reader',
+                  permissions: [],
+                  permissionVersion: 1,
+                  grants: [
+                    { action: 'devices:read', scope: { kind: 'platform' } },
+                  ],
+                  preferences: {},
+                },
+                expiresAt: new Date(Date.now() + 60 * 60 * 1000).toISOString(),
+                csrfToken: 'a'.repeat(64),
+              };
+              request.correlationId = randomUUID();
+              return true;
+            },
+          })
+          .compile();
+        const app = moduleRef.createNestApplication({ logger: false });
+        app.use(security.securityHeaders);
+        app.useGlobalFilters(new security.ApplicationExceptionFilter());
+        await app.listen(0, '127.0.0.1');
+        scratch.app = app;
+        const origin = `http://127.0.0.1:${app.getHttpServer().address().port}`;
+
+        const observation = (id) => ({
+          customerId: id,
+          primaryDomain: 'example.org',
+          domains: [
+            { name: 'example.org', primary: true, verified: true, aliases: [] },
+          ],
+        });
+        const resetCustomer = async (id) => {
+          await scratchMigrator.query('DELETE FROM cc.devices');
+          await scratchMigrator.query('DELETE FROM cc.device_sync_state');
+          await scratchMigrator.query('DELETE FROM cc.google_connection');
+          await scratchMigrator.query('DELETE FROM cc.google_credentials');
+          const credential = randomUUID();
+          await scratchMigrator.query(
+            'INSERT INTO cc.google_credentials(id,generation,customer_id,envelope,client_id,delegated_subject) VALUES($1,1,$2,NULL,$3,$4)',
+            [credential, id, '123456', 'admin@example.org'],
+          );
+          await scratchMigrator.query(
+            'INSERT INTO cc.google_connection(customer_id,credential_id,generation,observation,observed_at,confirmed_by,encryption_key_id) VALUES($1,$2,1,$3,clock_timestamp(),$4,$5)',
+            [id, credential, observation(id), fixtureReader, 'fixture-key'],
+          );
+          await scratchMigrator.query(
+            'INSERT INTO cc.device_sync_state(customer_id,generation,observed_at) VALUES($1,1,clock_timestamp())',
+            [id],
+          );
+        };
+        const seedFleetRows = async (id, rows) => {
           for (let start = 0; start < rows.length; start += 500) {
             const chunk = rows.slice(start, start + 500);
             const values = [];
             const tuples = chunk.map((row, index) => {
               const base = index * 5;
-              values.push(
-                customer,
-                row.id,
-                `SN-${row.id}`,
-                row.path,
-                row.status,
-              );
+              values.push(id, row.id, `SN-${row.id}`, row.path, row.status);
               return `($${base + 1},$${base + 2},$${base + 3},$${base + 4},$${base + 5},'no-report',clock_timestamp())`;
             });
-            await migrator.query(
+            await scratchMigrator.query(
               `INSERT INTO cc.devices(customer_id,device_id,serial_number,org_unit_path,
                  status,battery_status,last_entity_sync)
                VALUES ${tuples.join(',')}`,
               values,
             );
           }
+        };
+        const readAnswer = async () => {
+          const response = await fetch(
+            `${origin}/api/devices/fleet-status?timeZone=UTC`,
+          );
+          const body = await response.json();
+          assert.equal(response.status, 200, JSON.stringify(body));
+          return deviceFleetStatusSchema.parse(body);
         };
         const population = (id, path) => ({ id, path, status: 'ACTIVE' });
         const deprovisioned = (id, path) => ({
@@ -711,123 +903,155 @@ export async function qualifyFleetStatus({ runtime, migrator, issuer }) {
           population('fs1d-3-b2', '/B/2'),
           population('fs1d-3-b3', '/B/3'),
         ];
-        const currentAnswer = async () =>
-          service.fleetStatus(
-            sessionFor(reader),
-            await syncAs(reader),
-            timeZone,
-            readAt,
-          );
-        const linksOf = (fixtureAnswer, path) => {
-          const key = { section: 'orgUnits', path };
-          const link = deviceFleetStatusLink(fixtureAnswer, key);
-          if (!link) return null;
+        /** The raw link entries of a row, apart from any expansion. */
+        const linkEntries = (fixtureAnswer, path) => {
+          const link = deviceFleetStatusLink(fixtureAnswer, {
+            section: 'orgUnits',
+            path,
+          });
+          if (link === null) return null;
           const url = new URL(link, 'http://localhost');
-          const entries = deviceDrillThroughSchema.parse(
+          return deviceDrillThroughSchema.parse(
             JSON.parse(url.searchParams.get('filters')),
           );
-          return expandDeviceDrillThrough(entries, fixtureAnswer.orgUnits);
         };
-        const checkRow = async (label, fixtureAnswer, row) => {
-          const predicates = linksOf(fixtureAnswer, row.path);
-          if (!predicates) {
-            // No link means the landing cannot honor the count. The expansion agrees.
-            const entries = [
-              {
-                field: 'status',
-                operator: 'is',
-                values: ['ACTIVE', 'DISABLED'],
-              },
-              {
-                field: 'orgUnitPath',
-                operator: 'within',
-                path: row.path,
-              },
-            ];
+        const gridMatching = async (id, predicates) => {
+          const sql = devicePageSql(id, {
+            predicates,
+            sort: { field: 'serialNumber', direction: 'asc' },
+            offset: 0,
+            limit: 1,
+          });
+          return (await scratchRuntime.query(sql.count.text, sql.count.values))
+            .rows[0].matching;
+        };
+        const withinEntries = (path) => [
+          { field: 'status', operator: 'is', values: ['ACTIVE', 'DISABLED'] },
+          { field: 'orgUnitPath', operator: 'within', path },
+        ];
+        const checkRow = async (label, id, fixtureAnswer, row) => {
+          const entries = linkEntries(fixtureAnswer, row.path);
+          if (entries === null) {
+            // A raw URL of null means the landing cannot honor the count. The expansion agrees.
             assert.equal(
-              expandDeviceDrillThrough(entries, fixtureAnswer.orgUnits),
+              expandDeviceDrillThrough(
+                withinEntries(row.path),
+                fixtureAnswer.orgUnits,
+              ),
               null,
-              `${label} ${row.path} holds no link and no expansion.`,
+              `${label} ${row.path} holds no raw URL and no expansion.`,
             );
             return;
           }
+          const expansion = expandDeviceDrillThrough(
+            entries,
+            fixtureAnswer.orgUnits,
+          );
+          assert.ok(
+            expansion,
+            `${label} ${row.path}: the offered URL expands.`,
+          );
           assert.equal(
-            await matching(predicates),
+            await gridMatching(id, expansion),
             row.total,
             `${label} ${row.path} counts ${row.total}.`,
           );
         };
 
-        await seedFleetRows(fixtureOne);
-        const one = await currentAnswer();
+        const one = 'CFS1D001';
+        await resetCustomer(one);
+        await seedFleetRows(one, fixtureOne);
+        const first = await readAnswer();
+        assert.equal(first.devices.population, 1);
         assert.deepEqual(
-          one.orgUnits.rows.find((row) => row.path === '/Z'),
+          first.orgUnits.rows.find((row) => row.path === '/Z'),
           { path: '/Z', own: 0, total: 1 },
         );
-        const z = linksOf(one, '/Z');
-        assert.ok(z, 'The /Z row holds a link.');
+        const zEntries = linkEntries(first, '/Z');
+        assert.ok(zEntries, 'The /Z row holds a URL.');
+        const zExpanded = expandDeviceDrillThrough(zEntries, first.orgUnits);
+        assert.ok(zExpanded, 'The /Z URL expands over the answer.');
         assert.deepEqual(
-          z.find((predicate) => predicate.field === 'orgUnitPath').values,
+          zExpanded.find((predicate) => predicate.field === 'orgUnitPath')
+            .values,
           ['/Z', '/Z/Leaf'],
         );
-        assert.equal(await matching(z), 1);
+        assert.equal(await gridMatching(one, zExpanded), 1);
+        const built = deviceOrgUnitsSql(one);
         const builtPaths = (
-          await runtime.query(
-            deviceOrgUnitsSql(customer).text,
-            deviceOrgUnitsSql(customer).values,
-          )
+          await scratchRuntime.query(built.text, built.values)
         ).rows.map((row) => row.org_unit_path);
+        assert.equal(builtPaths.length, 10_000);
         assert.equal(
           builtPaths.includes('/Z/Leaf'),
           false,
           'The built OU list leaves out the Active path.',
         );
-        for (const row of one.orgUnits.rows)
-          await checkRow('fixture 1', one, row);
+        for (const row of first.orgUnits.rows)
+          await checkRow('fixture 1', one, first, row);
 
-        await seedFleetRows(fixtureTwo);
-        const two = await currentAnswer();
+        const two = 'CFS1D002';
+        await resetCustomer(two);
+        await seedFleetRows(two, fixtureTwo);
+        const second = await readAnswer();
         assert.deepEqual(
-          two.orgUnits.rows.find((row) => row.path === '/ReviewScope'),
+          second.orgUnits.rows.find((row) => row.path === '/ReviewScope'),
           { path: '/ReviewScope', own: 1, total: 1 },
         );
-        const review = linksOf(two, '/ReviewScope');
-        assert.ok(review, 'The /ReviewScope row holds a link.');
+        const reviewEntries = linkEntries(second, '/ReviewScope');
+        assert.ok(reviewEntries, 'The /ReviewScope row holds a URL.');
+        const reviewExpanded = expandDeviceDrillThrough(
+          reviewEntries,
+          second.orgUnits,
+        );
+        assert.ok(
+          reviewExpanded,
+          'The /ReviewScope URL expands over the answer.',
+        );
         assert.deepEqual(
-          review.find((predicate) => predicate.field === 'orgUnitPath').values,
+          reviewExpanded.find((predicate) => predicate.field === 'orgUnitPath')
+            .values,
           ['/ReviewScope'],
         );
-        assert.equal(await matching(review), 1);
-        for (const row of two.orgUnits.rows)
-          await checkRow('fixture 2', two, row);
+        assert.equal(await gridMatching(two, reviewExpanded), 1);
+        for (const row of second.orgUnits.rows)
+          await checkRow('fixture 2', two, second, row);
 
-        await seedFleetRows(fixtureThree);
-        const three = await currentAnswer();
-        assert.equal(three.orgUnits.rows.length, 10_000);
-        assert.equal(three.orgUnits.truncated, true);
+        const three = 'CFS1D003';
+        await resetCustomer(three);
+        await seedFleetRows(three, fixtureThree);
+        const third = await readAnswer();
+        assert.equal(third.orgUnits.rows.length, 10_000);
+        assert.equal(third.orgUnits.truncated, true);
         assert.deepEqual(
-          three.orgUnits.rows.find((row) => row.path === '/B'),
+          third.orgUnits.rows.find((row) => row.path === '/B'),
           { path: '/B', own: 0, total: 3 },
         );
         assert.equal(
-          three.orgUnits.rows.some((row) => row.path.startsWith('/B/')),
+          third.orgUnits.rows.some((row) => row.path.startsWith('/B/')),
           false,
           'The three child rows lie past the cut.',
         );
         for (const path of ['/', '/A', '/A/P00001', '/A/P09997', '/B']) {
-          const row = three.orgUnits.rows.find(
+          const row = third.orgUnits.rows.find(
             (candidate) => candidate.path === path,
           );
           assert.ok(row, `${path} holds a row.`);
-          await checkRow('fixture 3', three, row);
+          await checkRow('fixture 3', three, third, row);
         }
-        assert.equal(linksOf(three, '/B'), null, '/B holds no link.');
-        assert.equal(linksOf(three, '/A'), null, '/A holds no link (E8).');
-        assert.ok(linksOf(three, '/A/P00001'), '/A/P00001 holds a link.');
-        assert.ok(linksOf(three, '/A/P09997'), '/A/P09997 holds a link.');
-        const root = three.orgUnits.rows.find((row) => row.path === '/');
-        const rootPredicates = linksOf(three, '/');
-        assert.equal(await matching(rootPredicates), root.total);
+        // The raw URL, not the expansion, decides whether a row offers a link (R2).
+        assert.equal(linkEntries(third, '/B'), null, '/B holds no URL.');
+        assert.equal(linkEntries(third, '/A'), null, '/A holds no URL (E8).');
+        assert.ok(linkEntries(third, '/A/P00001'), '/A/P00001 holds a URL.');
+        assert.ok(linkEntries(third, '/A/P09997'), '/A/P09997 holds a URL.');
+        const root = third.orgUnits.rows.find((row) => row.path === '/');
+        assert.equal(
+          await gridMatching(
+            three,
+            expandDeviceDrillThrough(linkEntries(third, '/'), third.orgUnits),
+          ),
+          root.total,
+        );
       },
     );
 

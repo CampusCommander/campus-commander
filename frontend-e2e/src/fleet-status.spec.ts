@@ -135,6 +135,8 @@ interface Options {
   fleet?: Record<string, unknown> | (() => Record<string, unknown>);
   /** The status of the count route. */
   fleetStatus?: number;
+  /** Holds one count read until the test releases it. The argument is the read number. */
+  fleetWait?: (read: number) => Promise<void> | void;
   /** The body of the full sync route. */
   syncAnswer?: Record<string, unknown>;
   /** The theme preference of the person. */
@@ -155,6 +157,7 @@ async function signIn(page: Page, options: Options = {}) {
   // relative to that scenario, as the approved frames draw them.
   await page.clock.setFixedTime(new Date(frozenNow));
   await installLiveStreams(page);
+  let fleetReads = 0;
   await page.route('**/api/**', async (route) => {
     const request = route.request();
     const path = new URL(request.url()).pathname;
@@ -190,6 +193,8 @@ async function signIn(page: Page, options: Options = {}) {
     if (path === '/api/devices/fleet-status') {
       if (options.fleetStatus)
         return route.fulfill({ status: options.fleetStatus, json: {} });
+      const read = ++fleetReads;
+      await options.fleetWait?.(read);
       const body =
         typeof options.fleet === 'function' ? options.fleet() : options.fleet;
       return route.fulfill({ json: body ?? answer() });
@@ -522,9 +527,11 @@ test('lands the Devices page with the count filters and drops the parameter', as
   await expect(chips.nth(1)).toContainText('/Students/High School');
   await expect(chips.nth(1)).toContainText('/Students/Middle School');
   // The subtree expanded before the row query, so the chip holds every unit path.
-  expect(
-    queries.some((body) => body.includes('"/Students/Middle School"')),
-  ).toBe(true);
+  await expect
+    .poll(() =>
+      queries.some((body) => body.includes('"/Students/Middle School"')),
+    )
+    .toBe(true);
   await expect(
     page.getByRole('link', { name: 'Fleet Status', exact: true }),
   ).toBeVisible();
@@ -643,6 +650,93 @@ test('keeps the direct link filters when the count route fails', async ({
   ).toBeVisible();
   await expect(page).toHaveURL(/filters=/);
   await expect(page.locator('.chip-body')).toHaveCount(0);
+});
+
+/** A gate that the test opens when a held count read may answer. */
+function heldGate() {
+  let open!: () => void;
+  const promise = new Promise<void>((resolve) => (open = resolve));
+  return { promise, open };
+}
+
+const studentsLink = encodeURIComponent(
+  JSON.stringify([
+    { field: 'status', operator: 'is', values: ['ACTIVE', 'DISABLED'] },
+    { field: 'orgUnitPath', operator: 'within', path: '/Students' },
+  ]),
+);
+
+test('keeps the Fleet Status answer when an older landing read answers last', async ({
+  page,
+}) => {
+  const landing = heldGate();
+  const current = heldGate();
+  await signIn(page, {
+    fleetWait: async (read) => {
+      if (read === 1) await landing.promise;
+      if (read === 2) await current.promise;
+    },
+  });
+  await page.goto(`/devices?filters=${studentsLink}`);
+  await expect(
+    page.getByRole('heading', { name: 'Devices', exact: true }),
+  ).toBeVisible();
+  // The direct link holds its count read. The page then takes the same root store.
+  await page.getByRole('link', { name: 'Fleet Status', exact: true }).click();
+  await expect(page).toHaveURL(/\/fleet-status$/);
+  await expect(
+    page.getByRole('heading', { name: 'Fleet Status', exact: true }),
+  ).toBeVisible();
+  await expect(page.getByText('Loading device inventory…')).toBeVisible();
+  // The obsolete landing answers first. Its cleanup must not release the current page.
+  landing.open();
+  await page.waitForTimeout(250);
+  current.open();
+  await expect(
+    page.getByRole('heading', { name: 'Battery', exact: true }),
+  ).toBeVisible();
+  await expect(page.getByText('Loading device inventory…')).toHaveCount(0);
+});
+
+test('keeps following full syncs after an obsolete landing read answers', async ({
+  page,
+}) => {
+  const landing = heldGate();
+  await signIn(page, {
+    fleetWait: async (read) => {
+      if (read === 1) await landing.promise;
+    },
+  });
+  const reads: string[] = [];
+  page.on('request', (request) => {
+    if (new URL(request.url()).pathname === '/api/devices/fleet-status')
+      reads.push(request.url());
+  });
+  await page.goto(`/devices?filters=${studentsLink}`);
+  await expect(
+    page.getByRole('heading', { name: 'Devices', exact: true }),
+  ).toBeVisible();
+  await page.getByRole('link', { name: 'Fleet Status', exact: true }).click();
+  await expect(
+    page.getByRole('heading', { name: 'Battery', exact: true }),
+  ).toBeVisible();
+  await liveStreams(page).waitForOpen('/api/events');
+  expect(reads).toHaveLength(2);
+  // A full sync reloads the current counts.
+  await liveStreams(page).send('/api/events', 'full-sync', {
+    type: 'full-sync',
+    sync: sync(),
+  });
+  await expect.poll(() => reads.length).toBe(3);
+  // The obsolete landing answers after the current page settled.
+  landing.open();
+  await page.waitForTimeout(150);
+  // The current page still follows its stream, so a second full sync reads again.
+  await liveStreams(page).send('/api/events', 'full-sync', {
+    type: 'full-sync',
+    sync: sync(),
+  });
+  await expect.poll(() => reads.length).toBe(4);
 });
 
 test('shows the failed sync with the stale banner and Stale sections', async ({
