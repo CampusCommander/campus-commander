@@ -26,6 +26,7 @@ import {
   type BatchResult,
 } from './batch';
 import { GoogleConnectionError, failure, scopedClient } from './provider';
+import { quotaWaitAfter, type QuotaWaitOptions } from './quota-wait';
 
 const directory = 'https://admin.googleapis.com/admin/directory/v1';
 const batchEndpoint = 'https://www.googleapis.com/batch/admin/directory_v1';
@@ -270,6 +271,10 @@ export interface GoogleUserReaderOptions {
   batch?: GoogleBatchService;
   sleep?(milliseconds: number, signal: AbortSignal): Promise<void>;
   backoff?(attempt: number): number;
+  /** The clock of the quota wait. Defaults to `Date.now`. */
+  now?(): number;
+  /** A number from 0 up to 1, for the quota jitter. Defaults to `Math.random`. */
+  random?(): number;
 }
 
 /**
@@ -282,15 +287,23 @@ export class GoogleUserReader {
     signal: AbortSignal,
   ) => Promise<void>;
   private readonly backoff: (attempt: number) => number;
+  private readonly now: () => number;
+  private readonly random: () => number;
   private readonly batch: GoogleBatchService;
 
   constructor(options: GoogleUserReaderOptions = {}) {
     this.sleep = options.sleep ?? quotaSleep;
     this.backoff = options.backoff ?? quotaBackoff;
+    this.now = options.now ?? Date.now;
+    this.random = options.random ?? Math.random;
     this.batch = options.batch ?? new GoogleBatchService();
   }
 
-  /** Follow page tokens. A quota answer retries the same page up to 25 times, then fails with quota. */
+  /**
+   * Follow page tokens. Without quota options a quota answer retries the same page up to 25
+   * times. With them the page follows Retry-After and stops at the Quota wait limit (FSQA),
+   * and a loaded page ends the stall.
+   */
   private async *pages<T>(
     credential: DelegatedCredential,
     scope: string,
@@ -303,12 +316,15 @@ export class GoogleUserReader {
       items: T[];
       nextPageToken: string | undefined;
     }>,
+    quota?: QuotaWaitOptions,
   ): AsyncGenerator<T[]> {
     let client = await scopedClient(credential, scope, signal, limit);
     let issuedAt = Date.now();
     let pageToken: string | undefined;
     for (let page = 0; page < maximumPages; page++) {
       let result;
+      // A loaded page stops the stall clock, so every page starts without one.
+      let stalledAt: number | null = null;
       for (let attempt = 0; ; attempt++) {
         if (Date.now() - issuedAt > tokenRenewalMilliseconds) {
           client = await scopedClient(credential, scope, signal, limit);
@@ -319,12 +335,22 @@ export class GoogleUserReader {
           break;
         } catch (error) {
           const classified = failure(error);
-          if (
-            classified.code !== 'quota' ||
-            attempt >= BATCH_DEFAULTS.maxQuotaRetries
-          )
-            throw classified;
-          await this.sleep(this.backoff(attempt), signal);
+          if (classified.code !== 'quota') throw classified;
+          if (quota === undefined) {
+            if (attempt >= BATCH_DEFAULTS.maxQuotaRetries) throw classified;
+            await this.sleep(this.backoff(attempt), signal);
+            if (signal.aborted) throw new GoogleConnectionError('quota');
+            continue;
+          }
+          const wait = quotaWaitAfter(
+            error,
+            { stalledAt, attempts: attempt + 1 },
+            { now: this.now, random: this.random },
+            quota,
+          );
+          if (wait === null) throw new GoogleConnectionError('quota');
+          stalledAt = wait.stalledAt;
+          await this.sleep(wait.delayMs, signal);
           if (signal.aborted) throw new GoogleConnectionError('quota');
         }
       }
@@ -343,6 +369,7 @@ export class GoogleUserReader {
     credential: DelegatedCredential,
     customerId: string,
     signal: AbortSignal,
+    quota?: QuotaWaitOptions,
   ): AsyncGenerator<UserObservation[]> {
     googleCustomerIdSchema.parse(customerId);
     return this.pages(
@@ -371,6 +398,7 @@ export class GoogleUserReader {
           nextPageToken: data.nextPageToken,
         };
       },
+      quota,
     );
   }
 

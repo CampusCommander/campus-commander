@@ -95,7 +95,7 @@ export const TOKEN_RENEWAL_MS = 45 * 60_000;
 /** Failure reason of a request that the quota time limit stopped (J14). */
 export const QUOTA_TIME_LIMIT_REASON = 'quota-time-limit';
 /** J13: a hinted quota wait spreads by up to 10 percent of its capped value. */
-const QUOTA_HINT_JITTER = 0.1;
+export const QUOTA_HINT_JITTER = 0.1;
 export const BATCH_DEFAULTS: Readonly<BatchOptions> = Object.freeze({
   initialDelayMs: 1_000,
   multiplier: 2,
