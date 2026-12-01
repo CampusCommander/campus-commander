@@ -148,6 +148,33 @@ const fullSync = (observedAt: string) => ({
 
 const ready = () => Response.json(answer());
 
+/** A count answer whose body decodes when the test releases it. */
+function heldBody(): {
+  response: () => Response;
+  decoding: () => boolean;
+  release: () => void;
+} {
+  let release: () => void = () => undefined;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  let started = false;
+  const response = () => {
+    const full = Response.json(answer());
+    const parse = full.json.bind(full);
+    return {
+      status: full.status,
+      ok: full.ok,
+      json: async () => {
+        started = true;
+        await gate;
+        return parse();
+      },
+    } as Response;
+  };
+  return { response, decoding: () => started, release };
+}
+
 it('reads the count route with the browser time zone', async () => {
   const request = vi.fn().mockResolvedValue(ready());
   const store = setup(request);
@@ -401,6 +428,62 @@ it('hides the sections when Refresh Devices answers 403', async () => {
   expect(store.denied()).toBe(true);
   expect(store.answer()).toBeNull();
   expect(store.loaded()).toBe(true);
+});
+
+it('keeps the refusal when a count answer that began before it lands', async () => {
+  let release: (response: Response) => void = () => undefined;
+  const held = new Promise<Response>((resolve) => {
+    release = resolve;
+  });
+  let reads = 0;
+  const request = vi.fn(async (path: string) => {
+    if (path === '/api/devices/sync')
+      return Response.json({ code: 'forbidden' }, { status: 403 });
+    reads += 1;
+    return reads === 2 ? held : ready();
+  });
+  const store = setup(request);
+  await store.init();
+  const rereading = store.load();
+  expect(store.loading()).toBe(true);
+  await store.refreshAll();
+  expect(store.denied()).toBe(true);
+  expect(store.loading()).toBe(false);
+  // The answer began before the refusal, so it has no claim on the cleared page.
+  release(ready());
+  await rereading;
+  expect(store.denied()).toBe(true);
+  expect(store.answer()).toBeNull();
+  expect(store.loaded()).toBe(true);
+  expect(store.loading()).toBe(false);
+  // A later authorized read recovers the page.
+  await store.load();
+  expect(store.denied()).toBe(false);
+  expect(store.answer()?.devices?.population).toBe(4812);
+});
+
+it('keeps the refusal when a count body that began before it decodes', async () => {
+  const body = heldBody();
+  let reads = 0;
+  const request = vi.fn(async (path: string) => {
+    if (path === '/api/devices/sync')
+      return Response.json({ code: 'forbidden' }, { status: 403 });
+    reads += 1;
+    return reads === 2 ? body.response() : ready();
+  });
+  const store = setup(request);
+  await store.init();
+  const rereading = store.load();
+  await vi.waitFor(() => expect(body.decoding()).toBe(true));
+  await store.refreshAll();
+  expect(store.denied()).toBe(true);
+  // The HTTP answer is complete; its body decodes after the refusal.
+  body.release();
+  await rereading;
+  expect(store.denied()).toBe(true);
+  expect(store.answer()).toBeNull();
+  expect(store.loaded()).toBe(true);
+  expect(store.error()).toBe('');
 });
 
 it('does not subscribe or read after a leave during the first read', async () => {

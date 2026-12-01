@@ -186,6 +186,10 @@ export class FleetStatusStore {
 
   /** The counts and the sync belong to one readable answer. A refusal drops both. */
   private clearProtected(): void {
+    // A count read that began before the refusal has no claim on the cleared page. Its generation
+    // is older now, so a late response or a late body decodes nothing and cannot clear denial.
+    this.generation += 1;
+    this.loading.set(false);
     this.answer.set(null);
     this.error.set('');
   }
