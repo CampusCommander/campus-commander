@@ -26,4 +26,6 @@ export const actionLabels: Record<Action, string> = {
   'users:bulk-actions': 'Run user bulk actions',
   'jobs:read': 'View jobs',
   'jobs:manage': 'Manage jobs',
+  'job-settings:read': 'View job settings',
+  'job-settings:manage': 'Manage job settings',
 };

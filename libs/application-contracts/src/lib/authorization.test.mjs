@@ -398,3 +398,50 @@ test('users:read takes platform and district scopes, and the platform administra
     false,
   );
 });
+
+test('job settings actions take platform and district scopes, and only the platform administrator holds them', () => {
+  for (const action of ['job-settings:read', 'job-settings:manage']) {
+    assert.ok(
+      actionSchema.options.includes(action),
+      `${action} is a declared action`,
+    );
+    assert.deepEqual(actionScopeKinds[action], ['platform', 'district']);
+    for (const scope of [platform, district])
+      assert.equal(
+        grantSchema.safeParse({ action, scope }).success,
+        true,
+        `${action} takes the ${scope.kind} scope`,
+      );
+    assert.equal(
+      grantSchema.safeParse({ action, scope: school }).success,
+      false,
+    );
+    assert.equal(
+      isAuthorized(
+        grantsForPreset('platform-administrator', platform),
+        action,
+        district,
+      ),
+      true,
+      'The platform administrator preset holds both job settings actions.',
+    );
+    assert.equal(
+      isAuthorized(
+        grantsForPreset('district-administrator', district),
+        action,
+        district,
+      ),
+      false,
+      'The district administrator preset holds no job settings action.',
+    );
+    assert.equal(
+      isAuthorized(grantsForPreset('viewer', district), action, district),
+      false,
+      'The viewer preset holds no job settings action.',
+    );
+  }
+  // Job settings read opens no other job route.
+  const reader = [{ action: 'job-settings:read', scope: district }];
+  assert.equal(isAuthorized(reader, 'jobs:read', district), false);
+  assert.equal(isAuthorized(reader, 'job-settings:manage', district), false);
+});

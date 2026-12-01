@@ -26,6 +26,8 @@ export const actionSchema = z.enum([
   'users:bulk-actions',
   'jobs:read',
   'jobs:manage',
+  'job-settings:read',
+  'job-settings:manage',
 ]);
 export type Action = z.infer<typeof actionSchema>;
 
@@ -66,6 +68,8 @@ export const actionScopeKinds: Readonly<
   'users:bulk-actions': ['platform', 'district'],
   'jobs:read': ['platform', 'district'],
   'jobs:manage': ['platform', 'district'],
+  'job-settings:read': ['platform', 'district'],
+  'job-settings:manage': ['platform', 'district'],
 };
 
 export const grantSchema = z
