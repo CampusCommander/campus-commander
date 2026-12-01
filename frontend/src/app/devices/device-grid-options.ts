@@ -12,7 +12,7 @@ import type {
 import { ColumnsToolPanel } from '@libregrid/columns-tool-panel';
 import { getSsrmRoute } from '@libregrid/server-side-row-model';
 import type { DeviceRow } from '@campus/application-contracts';
-import { columnMenuItems } from '../grid-column-menu';
+import { columnMenuItems, focusOpenedFilter } from '../grid-column-menu';
 import { deviceGroupColumn } from './device-columns';
 import { DEVICE_GRID_ID } from './device-selection';
 
@@ -119,6 +119,9 @@ export function deviceGridFeatures(
         ? items
         : [...items, 'separator', 'rowGroup', 'rowUnGroup'];
     },
+    // The header filter button and the column menu Filter item open a popup. The set
+    // filter takes no focus on its own, so the grid moves focus in (FSFOC).
+    onFilterOpened: focusOpenedFilter,
     ssrmSelection: {
       provider: features.provider,
       gridId: DEVICE_GRID_ID,

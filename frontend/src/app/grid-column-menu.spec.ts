@@ -1,6 +1,6 @@
 import type { Column, FilterOpenedEvent, MenuItemDef } from 'ag-grid-community';
 import { vi } from 'vitest';
-import { columnMenuItems } from './grid-column-menu';
+import { columnMenuItems, focusOpenedFilter } from './grid-column-menu';
 
 /** A column whose definition holds the given filter. */
 function column(id: string, filter: unknown): Column {
@@ -10,38 +10,43 @@ function column(id: string, filter: unknown): Column {
   } as unknown as Column;
 }
 
-/** The grid API calls of one Filter item, and the listener that it registers. */
-function filterApi() {
-  let opened: ((event: FilterOpenedEvent) => void) | undefined;
-  const api = {
-    showColumnFilter: vi.fn(),
-    addEventListener: vi.fn(
-      (type: string, listener: (event: FilterOpenedEvent) => void) => {
-        if (type === 'filterOpened') opened = listener;
-      },
-    ),
-    removeEventListener: vi.fn(),
-  };
-  return {
-    api,
-    open: (event: { column?: unknown; eGui: HTMLElement }) =>
-      opened?.(event as FilterOpenedEvent),
-  };
-}
-
-/** The Filter item of the default menu. */
-function filterItemOf(id: string, filter: unknown): MenuItemDef {
-  const items = columnMenuItems({
-    column: column(id, filter),
-    defaultItems: ['sortAscending', 'columnFilter', 'resetColumns'],
-  });
-  return items[1] as MenuItemDef;
-}
-
 const defaultItems = ['sortAscending', 'columnFilter', 'resetColumns'] as const;
 
+/** A `filterOpened` event for one filter GUI, opened from the column menu or a tool panel. */
+function opened(
+  gui: HTMLElement,
+  source: FilterOpenedEvent['source'] = 'COLUMN_MENU',
+): FilterOpenedEvent {
+  return {
+    column: { isColumn: true, getColId: () => 'battery' },
+    source,
+    eGui: gui,
+  } as unknown as FilterOpenedEvent;
+}
+
+/** A filter popup that holds a set filter's search box and value list. */
+function popup(): {
+  menu: HTMLElement;
+  gui: HTMLElement;
+  search: HTMLInputElement;
+} {
+  const menu = document.createElement('div');
+  menu.className = 'ag-menu ag-filter-menu';
+  const gui = document.createElement('div');
+  gui.className = 'ag-filter';
+  const search = document.createElement('input');
+  search.type = 'search';
+  search.setAttribute('aria-label', 'Search filter values');
+  gui.append(search);
+  menu.append(gui);
+  document.body.append(menu);
+  return { menu, gui, search };
+}
+
+const frame = () => new Promise((resolve) => requestAnimationFrame(resolve));
+
 it('replaces the column filter item and keeps every other item in place', () => {
-  const { api } = filterApi();
+  const api = { showColumnFilter: vi.fn() };
   const items = columnMenuItems({
     column: column('model', 'agTextColumnFilter'),
     defaultItems: [...defaultItems],
@@ -53,10 +58,6 @@ it('replaces the column filter item and keeps every other item in place', () => 
   expect(filter).toMatchObject({ name: 'Filter', icon: 'filter' });
   filter.action?.({ api } as never);
   expect(api.showColumnFilter).toHaveBeenCalledWith('model');
-  expect(api.addEventListener).toHaveBeenCalledWith(
-    'filterOpened',
-    expect.any(Function),
-  );
 });
 
 it('adds no Filter item for a column without a filter', () => {
@@ -76,44 +77,38 @@ it('adds no Filter item for a column group', () => {
 });
 
 it('moves focus into a set filter popup that takes none', async () => {
-  const { api, open } = filterApi();
-  const filterGui = document.createElement('div');
-  const search = document.createElement('input');
-  search.type = 'search';
-  filterGui.append(search);
-  document.body.append(filterGui);
+  const { menu, gui, search } = popup();
 
-  filterItemOf('battery', 'agSetColumnFilter').action?.({ api } as never);
-  open({
-    column: { isColumn: true, getColId: () => 'battery' },
-    eGui: filterGui,
-  });
+  focusOpenedFilter(opened(gui));
+  await frame();
 
-  expect(api.removeEventListener).toHaveBeenCalledWith(
-    'filterOpened',
-    expect.any(Function),
-  );
-  await new Promise((resolve) => requestAnimationFrame(resolve));
   expect(document.activeElement).toBe(search);
-  filterGui.remove();
+  menu.remove();
 });
 
 it('keeps the focus that a text filter takes', async () => {
-  const { api, open } = filterApi();
-  const filterGui = document.createElement('div');
-  const operator = document.createElement('button');
+  const { menu, gui } = popup();
   const input = document.createElement('input');
-  filterGui.append(operator, input);
-  document.body.append(filterGui);
+  gui.append(input);
   input.focus();
 
-  filterItemOf('model', 'agTextColumnFilter').action?.({ api } as never);
-  open({
-    column: { isColumn: true, getColId: () => 'model' },
-    eGui: filterGui,
-  });
+  focusOpenedFilter(opened(gui));
+  await frame();
 
-  await new Promise((resolve) => requestAnimationFrame(resolve));
   expect(document.activeElement).toBe(input);
-  filterGui.remove();
+  menu.remove();
+});
+
+it('ignores a tool panel open', async () => {
+  const card = document.createElement('div');
+  card.className = 'lgr-filter-card-body';
+  const input = document.createElement('input');
+  card.append(input);
+  document.body.append(card);
+
+  focusOpenedFilter(opened(card, 'TOOLBAR'));
+  await frame();
+
+  expect(document.activeElement).not.toBe(input);
+  card.remove();
 });
