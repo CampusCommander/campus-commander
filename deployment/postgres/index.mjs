@@ -132,6 +132,7 @@ export async function loadMigrations() {
       '033-job-batch-dispatch',
       '034-job-batch-runner',
       '035-job-settings',
+      '036-job-detail',
     ].map(async (id) => {
       const sql = await readFile(
         new URL(`./migrations/${id}.sql`, import.meta.url),
@@ -492,6 +493,18 @@ export async function migrate(client, { runtimeRole, migrations } = {}) {
         cc.read_job_settings(uuid,integer,integer),
         cc.save_job_settings(uuid,integer,text,integer,uuid,jsonb,uuid),
         cc.read_job_settings_receipt(uuid,integer,uuid) TO ${role}`);
+    }
+    if (migrations.some(({ id }) => id === '036-job-detail')) {
+      // The read cache of addendum section 10.1. The application role reads the detail rows and
+      // the batch rows. Only the loader functions write the detail table, so it holds no INSERT,
+      // UPDATE, or DELETE grant (section 10.2).
+      await client.query(`GRANT SELECT ON cc.job_detail_items, cc.job_detail_loads,
+        cc.job_detail_reads, cc.job_batches TO ${role};
+        GRANT EXECUTE ON FUNCTION
+        cc.begin_job_detail_load(text,uuid),
+        cc.replace_job_detail_batch(uuid,integer,integer,text,jsonb),
+        cc.finish_job_detail_load(uuid),
+        cc.expire_job_details() TO ${role}`);
     }
   } finally {
     await client.query('SELECT pg_advisory_unlock($1::bigint)', [LOCK]);
