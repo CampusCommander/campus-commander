@@ -1681,7 +1681,7 @@ for (const ended of ['expired', 'nothing-selected'] as const) {
     await showSelected.click();
     // The selected dataset holds one row, and the district total stays.
     await expect(
-      page.getByText('1 matching users · 6 in district'),
+      page.getByText('1 matching user · 6 in district'),
     ).toBeVisible();
     await expect(userCell(page, 'Abdul Karim')).toHaveCount(0);
 
