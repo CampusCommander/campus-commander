@@ -886,6 +886,10 @@ test('a persistent quota answer ends the user sync at the wait limit', async () 
   assert.equal(state.userCount, 0, 'the run stages no page');
   assert.ok(clock.waits.length > 0, 'the reader honored the Retry-After hints');
   assert.ok(
+    clock.waits.every((wait) => wait >= 5_000),
+    `every wait ${clock.waits.join(', ')} comes from the hint, not the backoff`,
+  );
+  assert.ok(
     clock.elapsed() <= quotaSettings.quotaTimeLimitSeconds * 1_000,
     `the stall ${clock.elapsed()} ms fits the 120-second limit`,
   );
