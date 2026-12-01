@@ -502,3 +502,48 @@ it('closes the root from its toggle and keeps focus', () => {
   expect(element.querySelector('[aria-label="Expand /Carts"]')).toBeNull();
   expect(element.querySelector('[aria-label="Expand /"]')).not.toBeNull();
 });
+
+const metaLines: [number, string][] = [
+  [0, '0 devices'],
+  [1, '1 device'],
+  [2, '2 devices'],
+];
+
+it.each(metaLines)(
+  'writes the section meta line for a population of %i',
+  (population, line) => {
+    const { section } = setup({
+      answer: answer({
+        devices: { population, deprovisioned: 0, otherStatus: 0 },
+        orgUnits: {
+          rows: [{ path: '/', own: 0, total: population }],
+          truncated: false,
+        },
+        contact: {
+          days0to7: population,
+          days8to28: 0,
+          days29to90: 0,
+          over90: 0,
+          never: 0,
+          noRecentContact: population,
+        },
+        battery: {
+          normal: population,
+          replaceSoon: 0,
+          replaceNow: 0,
+          noReport: 0,
+          unavailable: 0,
+        },
+      }),
+    });
+    for (const title of [
+      'Devices by organization unit',
+      'No recent contact',
+      'Battery',
+    ]) {
+      expect(
+        section(title)?.querySelector('.sec-meta .total')?.textContent,
+      ).toBe(line);
+    }
+  },
+);
