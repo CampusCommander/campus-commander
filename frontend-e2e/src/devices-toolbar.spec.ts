@@ -415,6 +415,88 @@ test('disables the selection entries without a note when nothing is selected', a
   );
 });
 
+/** The Device Read person of FS-B: no Bulk Actions permission and none of the six. */
+const readOnlyGrants = grants.filter(
+  (grant) => grant.action === 'devices:read',
+);
+
+/** The FS-B control: one of the six permissions keeps the note box. */
+const exportOnlyGrants = [
+  ...readOnlyGrants,
+  { action: 'devices:export', scope: { kind: 'district', customerId } },
+];
+
+test('shows no permission note box to a person who holds only devices:read', async ({
+  page,
+}, testInfo) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  const { refresh, bulk } = await openDevices(page, { grants: readOnlyGrants });
+
+  // FS-B option A: the box and its permission lines are absent.
+  await expect(page.locator('.action-note')).toHaveCount(0);
+  await expect(page.locator('#bulk-note')).toHaveCount(0);
+  await expect(bulk).toBeDisabled();
+  expect(await bulk.getAttribute('aria-describedby')).toBeNull();
+  expect(await bulk.getAttribute('title')).toBeNull();
+
+  // The grid, the chips, and the Refresh menu work as for the administrator.
+  for (const row of rows)
+    await expect(
+      page.getByRole('gridcell', { name: row.serialNumber, exact: true }),
+    ).toBeVisible();
+  await page.getByRole('button', { name: 'Add a filter' }).click();
+  await page.getByRole('combobox', { name: 'Filter field' }).fill('Serial');
+  await page.getByRole('option', { name: 'Serial', exact: true }).click();
+  await page.getByLabel('Value').fill('C0A1-0001');
+  await page.getByRole('button', { name: 'Apply', exact: true }).click();
+  await expect(page.locator('.chip-body')).toContainText(
+    'Serial contains: C0A1-0001',
+  );
+  await page.getByRole('button', { name: 'Clear filters' }).click();
+  await expect(page.locator('.chip-body')).toHaveCount(0);
+
+  const menu = await openMenu(page, refresh);
+  const items = menu.getByRole('menuitem');
+  await expect(items).toHaveCount(3);
+  await expect(items.nth(1)).toContainText('Refresh Devices');
+  await expect(items.nth(1)).toBeEnabled();
+  await items.nth(1).click();
+  await expect(page.getByRole('menu')).toHaveCount(0);
+  await expect(
+    page.getByRole('button', { name: 'Refresh', exact: true }),
+  ).toBeVisible();
+
+  await expectNoAxeViolations(page);
+  await page.evaluate(() => window.scrollTo(0, 0));
+  for (const theme of ['light', 'dark'] as const) {
+    await page.evaluate((value) => {
+      document.documentElement.dataset['theme'] = value;
+    }, theme);
+    await page.screenshot({
+      path: testInfo.outputPath(`devices-read-only-${theme}.png`),
+    });
+  }
+});
+
+test('keeps the six permission lines for a person who holds devices:export', async ({
+  page,
+}) => {
+  await openDevices(page, { grants: exportOnlyGrants });
+  const box = page.locator('.action-note');
+  await expect(box).toBeVisible();
+  await expect(box.locator('.action-note-group')).toHaveCount(6);
+  for (const line of [
+    'to update devices',
+    'to send device commands',
+    'to change device status',
+    'to export devices',
+    'to create a report',
+    'to import devices',
+  ])
+    await expect(box).toContainText(line);
+  await expectNoAxeViolations(page);
+});
+
 test('reaches each enabled Refresh item by keyboard', async ({ page }) => {
   const { refresh } = await openDevices(page);
   await tabTo(page, refresh);
