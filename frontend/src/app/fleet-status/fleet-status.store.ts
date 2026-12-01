@@ -106,7 +106,13 @@ export class FleetStatusStore {
     this.feed?.close();
     this.feed = null;
     if (!this.wanted || !this.readable()) return;
-    void this.load();
+    // Read the counts of the new access state, then follow the stream again. The access key
+    // fences a recovery that a newer access state, or a leave, replaced.
+    void this.load().then(() => {
+      if (!this.wanted || !this.readable()) return;
+      if (this.access !== key) return;
+      this.follow();
+    });
   }
 
   private async call(path: string, body?: unknown): Promise<Response | null> {

@@ -148,6 +148,12 @@ const fullSync = (observedAt: string) => ({
 
 const ready = () => Response.json(answer());
 
+/** The count reads of a request mock. */
+const countReads = (request: ReturnType<typeof vi.fn>): number =>
+  request.mock.calls.filter(([path]) =>
+    String(path).startsWith('/api/devices/fleet-status'),
+  ).length;
+
 /** A count answer whose body decodes when the test releases it. */
 function heldBody(): {
   response: () => Response;
@@ -501,5 +507,75 @@ it('does not subscribe or read after a leave during the first read', async () =>
   await new Promise((resolve) => setTimeout(resolve, 10));
   expect(opened).toHaveLength(0);
   expect(request).toHaveBeenCalledTimes(1);
+  expect(store.answer()).toBeNull();
+});
+
+it('follows the stream again after Device Read returns', async () => {
+  const request = vi.fn().mockResolvedValue(ready());
+  const session = signal(sessionFor('actor'));
+  const store = setup(request, session);
+  const opened = streams(store);
+  await store.init();
+  expect(opened).toHaveLength(1);
+  session.set(sessionFor('actor', ['users:read']));
+  TestBed.tick();
+  await vi.waitFor(() => expect(store.denied()).toBe(true));
+  expect(opened[0].closed).toBe(true);
+  session.set(sessionFor('actor'));
+  TestBed.tick();
+  await vi.waitFor(() => expect(store.denied()).toBe(false));
+  // One current subscription, which receives the events of the shared connection again.
+  await vi.waitFor(() => expect(opened).toHaveLength(2));
+  const reads = countReads(request);
+  opened[1].send('full-sync', fullSync('2026-11-30T14:55:00.000Z'));
+  await vi.waitFor(() => expect(countReads(request)).toBe(reads + 1));
+  // A second handler would send the same event twice.
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  expect(countReads(request)).toBe(reads + 1);
+});
+
+it('reloads on a replaced connection after access returns', async () => {
+  const request = vi.fn().mockResolvedValue(ready());
+  const session = signal(sessionFor('actor'));
+  const store = setup(request, session);
+  const opened = streams(store);
+  await store.init();
+  session.set(sessionFor('actor', ['users:read']));
+  TestBed.tick();
+  await vi.waitFor(() => expect(store.denied()).toBe(true));
+  session.set(sessionFor('actor'));
+  TestBed.tick();
+  await vi.waitFor(() => expect(opened).toHaveLength(2));
+  opened[1].open();
+  opened[1].fail(2);
+  await vi.waitFor(() => expect(opened).toHaveLength(3));
+  const reads = countReads(request);
+  opened[2].open();
+  await vi.waitFor(() => expect(countReads(request)).toBe(reads + 1));
+});
+
+it('does not subscribe when the page leaves during a recovery read', async () => {
+  let release: (response: Response) => void = () => undefined;
+  const held = new Promise<Response>((resolve) => {
+    release = resolve;
+  });
+  const request = vi
+    .fn()
+    .mockResolvedValueOnce(ready())
+    .mockReturnValueOnce(held);
+  const session = signal(sessionFor('actor'));
+  const store = setup(request, session);
+  const opened = streams(store);
+  await store.init();
+  session.set(sessionFor('actor', ['users:read']));
+  TestBed.tick();
+  await vi.waitFor(() => expect(store.denied()).toBe(true));
+  session.set(sessionFor('actor'));
+  TestBed.tick();
+  await vi.waitFor(() => expect(countReads(request)).toBe(2));
+  store.leave();
+  release(ready());
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  expect(opened).toHaveLength(1);
   expect(store.answer()).toBeNull();
 });
