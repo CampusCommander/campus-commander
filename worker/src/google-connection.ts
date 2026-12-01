@@ -43,6 +43,11 @@ import {
   type DeviceExportSheetClient,
 } from './device-export';
 import {
+  JobBatchRunner,
+  type JobBatchAnswer,
+  type JobBatchRequest,
+} from './job-batch-runner';
+import {
   createDeviceExportStore,
   type DeviceArtifactStore,
 } from './device-export-store';
@@ -418,6 +423,26 @@ export class GoogleWorker {
         drive: (credential, subject, runSignal) =>
           personDriveClient(credential, subject, runSignal),
       },
+    ).run(input, signal);
+  }
+
+  /**
+   * One job batch of the fan-out pipeline (addendum sections 6.1 to 6.4): the claim, the input
+   * file and the current version, the rounds, the versions, and the settlement. The runner uses
+   * the batch size of the claim settings, never the device update setting.
+   */
+  async runJobBatch(
+    input: JobBatchRequest,
+    signal: AbortSignal,
+  ): Promise<JobBatchAnswer> {
+    const { pool, cipher } = this.resources();
+    const store = await this.exportStore(pool);
+    return new JobBatchRunner(
+      this.importDatabase(pool),
+      cipher,
+      store,
+      deferredEntityCache(() => this.cache()),
+      new GoogleDeviceReader(),
     ).run(input, signal);
   }
 

@@ -565,7 +565,8 @@ export interface WriteOutcome {
   scopeFailure?: string;
 }
 
-interface TrackedWrite {
+/** One tracked request of the old write path. The batch runner reuses the same state shape. */
+export interface TrackedWrite {
   operation: ClaimedOperation;
   /** True when the batch service sent this request at least once. */
   sent: boolean;

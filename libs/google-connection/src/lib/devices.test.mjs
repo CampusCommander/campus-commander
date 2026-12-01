@@ -1725,3 +1725,70 @@ test('deviceCommands refuses a command ID that is not digits', async (t) => {
   );
   assert.equal(google.sent.length, 0);
 });
+
+/** A batch service that records the options of each call and answers no part. */
+function recordingBatch() {
+  const calls = [];
+  return {
+    calls,
+    async execute(options) {
+      calls.push(options.options);
+      return { succeeded: new Map(), failed: new Map() };
+    },
+  };
+}
+
+test('every device write and read call forwards the quota options', async () => {
+  const batch = recordingBatch();
+  const reader = new GoogleDeviceReader({ batch });
+  const quota = { quotaTimeLimitMs: 900_000, maxDelayMs: 60_000 };
+  await reader.patchDevices(
+    credential,
+    'C0123456',
+    [{ deviceId: 'd1', fields: { annotatedLocation: '/School A' } }],
+    signal(),
+    quota,
+  );
+  await reader.issueDeviceCommands(
+    credential,
+    'C0123456',
+    [{ deviceId: 'd1', commandType: 'REBOOT' }],
+    signal(),
+    quota,
+  );
+  await reader.deviceCommands(
+    credential,
+    'C0123456',
+    [{ deviceId: 'd1', commandId: '4100000001' }],
+    signal(),
+    quota,
+  );
+  await reader.changeDeviceStatus(
+    credential,
+    'C0123456',
+    [{ deviceId: 'd1', action: 'disable' }],
+    signal(),
+    quota,
+  );
+  await reader.deviceStates(credential, 'C0123456', ['d1'], signal(), quota);
+  assert.equal(batch.calls.length, 5);
+  for (const options of batch.calls) {
+    assert.equal(options.quotaTimeLimitMs, 900_000);
+    assert.equal(options.maxDelayMs, 60_000);
+  }
+});
+
+test('a call without quota options keeps the batch defaults', async () => {
+  const batch = recordingBatch();
+  const reader = new GoogleDeviceReader({ batch });
+  await reader.patchDevices(
+    credential,
+    'C0123456',
+    [{ deviceId: 'd1', fields: { annotatedLocation: '/School A' } }],
+    signal(),
+  );
+  assert.equal(batch.calls.length, 1);
+  assert.equal('quotaTimeLimitMs' in batch.calls[0], false);
+  assert.equal('maxDelayMs' in batch.calls[0], false);
+  assert.equal(batch.calls[0].batchSize, 250);
+});
