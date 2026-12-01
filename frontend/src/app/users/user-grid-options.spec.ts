@@ -36,10 +36,7 @@ it('pages, shows column tools and the status bar, and selects on the server', ()
   const sideBar = options.sideBar as {
     toolPanels: ({ id: string; toolPanelParams: object } | string)[];
   };
-  expect(sideBar.toolPanels).toMatchObject([
-    { id: 'columns' },
-    'filters',
-  ]);
+  expect(sideBar.toolPanels).toMatchObject([{ id: 'columns' }, 'filters']);
   // LibreGrid creates status panels with new, no Angular injector, and agInit.
   const panels = (options.statusBar?.statusPanels ?? []).map((definition) => {
     const Panel = definition.statusPanel as new () => IStatusPanelComp & {

@@ -190,7 +190,10 @@ function contactMatches(lastContact: string | null, predicate: QueryPredicate) {
   }
 }
 
-function userMatches(row: (typeof userRows)[number], predicate: QueryPredicate) {
+function userMatches(
+  row: (typeof userRows)[number],
+  predicate: QueryPredicate,
+) {
   switch (predicate.field) {
     case 'fullName':
       return (row.fullName ?? '')
@@ -385,7 +388,9 @@ async function ensureColumnVisible(page: Page, host: string, colId: string) {
           };
         }
       ).ng;
-      ng?.getComponent(document.querySelector(host)!)?.api?.ensureColumnVisible(colId);
+      ng?.getComponent(document.querySelector(host)!)?.api?.ensureColumnVisible(
+        colId,
+      );
     },
     { host, colId },
   );
@@ -414,8 +419,7 @@ async function waitForPopupFocus(page: Page) {
   await expect
     .poll(() =>
       page.evaluate(
-        () =>
-          !!document.activeElement?.closest('.ag-menu.ag-filter-menu'),
+        () => !!document.activeElement?.closest('.ag-menu.ag-filter-menu'),
       ),
     )
     .toBe(true);
@@ -432,7 +436,9 @@ async function closeFilterPopup(page: Page, colId: string) {
   if (focused) await page.keyboard.press('Escape');
   else
     await page
-      .locator(`.ag-header-cell[col-id="${colId}"] .ag-header-cell-filter-button`)
+      .locator(
+        `.ag-header-cell[col-id="${colId}"] .ag-header-cell-filter-button`,
+      )
       .click();
   await expect(filterPopup(page)).toHaveCount(0);
 }
@@ -701,10 +707,7 @@ test('applies a text filter and a date filter from a user column menu', async ({
   }).format(day);
   await openColumnFilter(page, USER_GRID, 'lastLoginTime');
   await chooseOperator(page, 'On or after');
-  await filterPopup(page)
-    .locator('input[type="date"]')
-    .nth(0)
-    .fill(inputDay);
+  await filterPopup(page).locator('input[type="date"]').nth(0).fill(inputDay);
   await filterPopup(page)
     .getByRole('button', { name: 'Apply', exact: true })
     .click();

@@ -10,11 +10,7 @@ function column(id: string, filter: unknown): Column {
   } as unknown as Column;
 }
 
-const defaultItems = [
-  'sortAscending',
-  'columnFilter',
-  'resetColumns',
-] as const;
+const defaultItems = ['sortAscending', 'columnFilter', 'resetColumns'] as const;
 
 it('replaces the column filter item and keeps every other item in place', () => {
   const showColumnFilter = vi.fn();
