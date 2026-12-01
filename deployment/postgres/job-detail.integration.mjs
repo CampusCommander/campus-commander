@@ -1448,6 +1448,124 @@ export async function qualifyJobDetail({
   );
 
   await check(
+    'the batch writer deletes its rows through the operation range index',
+    async () => {
+      // A first load inserts every row before the next batch deletes. A delete that scans the whole
+      // job makes the load quadratic in the batch count, so the writer must use the primary key
+      // (job_id,operation_number,field_position) as a range of the batch.
+      const BATCHES_IN_FIXTURE = 40;
+      const BATCH_ROWS = 500;
+      const job = await makeJob({
+        targetCount: BATCHES_IN_FIXTURE * BATCH_ROWS,
+        batchCount: BATCHES_IN_FIXTURE,
+        succeeded: BATCHES_IN_FIXTURE * BATCH_ROWS,
+      });
+      // The writer reads only cc.job_batches, so one staged artifact serves every batch row.
+      const artifact = await stage({
+        schemaVersion: 1,
+        jobId: job.jobId,
+        batch: 0,
+        items: [
+          updateItem(1, [
+            { field: 'notes', baselineValue: 'a', requestedValue: 'b' },
+          ]),
+        ],
+      });
+      await admin(
+        `INSERT INTO cc.job_batches(job_id,batch,first_item,item_count,input_artifact_id,
+          result_artifact_id,result_version,status,succeeded,settled_at,changed_at)
+          SELECT $1,b,b*$2+1,$2,$3,$3,1,'settled',$2,clock_timestamp(),clock_timestamp()
+          FROM generate_series(0,$4) AS b`,
+        [job.jobId, BATCH_ROWS, artifact, BATCHES_IN_FIXTURE - 1],
+      );
+      const rowsFor = (batch) =>
+        Array.from({ length: BATCH_ROWS }, (_, offset) => {
+          const number = batch * BATCH_ROWS + offset + 1;
+          return {
+            operationNumber: number,
+            fieldPosition: 4,
+            entityId: `device-${number}`,
+            serialNumber: `SN-${number}`,
+            orgUnitPath: '/Schools/A',
+            field: 'notes',
+            baselineValue: 'a',
+            requestedValue: 'b',
+            outcome: 'succeeded',
+            reason: null,
+            googleStatus: 200,
+            googleReason: null,
+            observedValue: 'b',
+            observedAt: '2026-12-01T12:00:00.000Z',
+            updatedAt: '2026-12-01T12:00:00.000Z',
+            commandId: null,
+            commandState: null,
+            commandExpiresAt: null,
+            verifiedBy: 'write-response',
+            commandExecutedAt: null,
+          };
+        });
+      for (let batch = 0; batch < BATCHES_IN_FIXTURE; batch += 1)
+        await result(
+          'SELECT cc.replace_job_detail_batch($1,$2,1,$3,$4::jsonb) AS result',
+          [job.jobId, batch, 'settled', JSON.stringify(rowsFor(batch))],
+        );
+      // The delete that the writer runs, bound to the last batch of the fixture.
+      const source = (
+        await adminRow(
+          `SELECT p.prosrc FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace
+            WHERE n.nspname='cc' AND p.proname='replace_job_detail_batch'`,
+        )
+      ).prosrc;
+      const statement = source.match(
+        /DELETE FROM cc\.job_detail_items[^;]*;/,
+      )?.[0];
+      assert.ok(statement, 'The writer holds one delete statement.');
+      const last = BATCHES_IN_FIXTURE - 1;
+      const bound = statement
+        .replaceAll('p_job', `'${job.jobId}'::uuid`)
+        .replaceAll('p_batch', String(last))
+        .replaceAll('batch_row.first_item', String(last * BATCH_ROWS + 1))
+        .replaceAll('batch_row.item_count', String(BATCH_ROWS));
+      await admin('BEGIN');
+      let plan;
+      try {
+        // A sequential scan would hide a predicate that the index cannot answer.
+        await admin('SET LOCAL enable_seqscan=off');
+        plan = (await adminRow(`EXPLAIN (ANALYZE, FORMAT JSON) ${bound}`))[
+          'QUERY PLAN'
+        ];
+      } finally {
+        await admin('ROLLBACK');
+      }
+      const nodes = [];
+      const walk = (node) => {
+        if (!node) return;
+        nodes.push(node);
+        for (const child of node['Plans'] ?? []) walk(child);
+      };
+      walk(plan[0].Plan);
+      const scan = nodes.find(
+        (node) =>
+          node['Relation Name'] === 'job_detail_items' &&
+          node['Node Type'] !== 'ModifyTable',
+      );
+      assert.ok(scan, 'The delete reads the detail table.');
+      assert.equal(
+        scan['Rows Removed by Filter'] ?? 0,
+        0,
+        'The delete scans no row outside the batch.',
+      );
+      assert.equal(scan['Actual Rows'], BATCH_ROWS);
+      assert.ok(
+        nodes.some((node) =>
+          String(node['Index Cond'] ?? '').includes('operation_number'),
+        ),
+        'The operation range is an index condition.',
+      );
+    },
+  );
+
+  await check(
     'a failed load ends a paused sibling read before the client returns to the pool',
     async () => {
       const job = await makeJob({

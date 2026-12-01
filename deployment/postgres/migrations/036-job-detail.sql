@@ -118,7 +118,13 @@ BEGIN
   END IF;
   wanted:=jsonb_array_length(p_rows);
   BEGIN
-    DELETE FROM cc.job_detail_items d WHERE d.job_id=p_job AND d.batch=p_batch;
+    -- Delete by the operation range of the batch: the primary key (job_id,operation_number,
+    -- field_position) answers it with a range scan of the batch rows. A predicate on the batch
+    -- column alone holds no index, so it would scan every row that earlier batches of the same job
+    -- inserted, and a first load of 100,000 items would scan about ten million rows. Every row of
+    -- the batch lies inside this range; the insert below refuses a row outside it.
+    DELETE FROM cc.job_detail_items d WHERE d.job_id=p_job AND d.operation_number
+      BETWEEN batch_row.first_item AND batch_row.first_item+batch_row.item_count-1;
     INSERT INTO cc.job_detail_items(job_id,operation_number,field_position,batch,entity_id,
       serial_number,org_unit_path,field,baseline_value,requested_value,outcome,reason,
       google_status,google_reason,observed_value,observed_at,updated_at,command_id,command_state,
