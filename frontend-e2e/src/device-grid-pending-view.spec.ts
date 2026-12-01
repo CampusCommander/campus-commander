@@ -439,7 +439,7 @@ test('step 2: the pending view lists changed rows outside the filter and returns
   // The person's query keeps one device. The other pending change leaves the filter.
   await filterSerial(page, 'C0A1-0001');
   await expect(
-    page.getByText('1 matching devices · 6 in district'),
+    page.getByText('1 matching device · 6 in district'),
   ).toBeVisible();
   await expect(
     page.getByRole('gridcell', { name: 'C0A1-0004', exact: true }),
@@ -509,7 +509,7 @@ test('step 2: the pending view lists changed rows outside the filter and returns
     page.getByRole('button', { name: 'Show pending changes', exact: true }),
   ).toHaveAttribute('aria-pressed', 'false');
   await expect(
-    page.getByText('1 matching devices · 6 in district'),
+    page.getByText('1 matching device · 6 in district'),
   ).toBeVisible();
   await expect(
     page.getByRole('gridcell', { name: 'C0A1-0004', exact: true }),
@@ -555,7 +555,7 @@ test('reverting a pending row in the pending view removes it and keeps the other
     page.getByRole('gridcell', { name: 'C0A1-0002', exact: true }),
   ).toBeVisible();
   await expect(
-    page.getByText('1 matching devices · 6 in district'),
+    page.getByText('1 matching device · 6 in district'),
   ).toBeVisible();
   await expect(page.locator('#draft-count')).toHaveText(
     '1 pending change · 1 device',
@@ -646,7 +646,7 @@ test('restores the person grouping after the pending view', async ({
     page.getByRole('gridcell', { name: 'C0A1-0001', exact: true }),
   ).toBeVisible();
   await expect(
-    page.getByText('1 matching devices · 6 in district'),
+    page.getByText('1 matching device · 6 in district'),
   ).toBeVisible();
   await screenshot(page, 'grid-pending-view-from-grouped.png');
 
@@ -718,7 +718,7 @@ test('Select All in the pending view selects only the changed devices', async ({
   await editText(page, 'C0A1-0001', 'assetTag', 'CB-ONE');
   await page.getByRole('button', { name: 'Show pending changes' }).click();
   await expect(
-    page.getByText('1 matching devices · 6 in district'),
+    page.getByText('1 matching device · 6 in district'),
   ).toBeVisible();
 
   await page.getByRole('button', { name: 'Select All (1)' }).click();
@@ -758,7 +758,7 @@ test('keeps the pending view through a reconnect and a completed full sync', asy
   ).toHaveAttribute('aria-pressed', 'true');
   await expect(pendingCell).toBeVisible();
   await expect(
-    page.getByText('1 matching devices · 6 in district'),
+    page.getByText('1 matching device · 6 in district'),
   ).toBeVisible();
   expect(log.sorts).toHaveLength(queries);
   expect(log.byIds).toHaveLength(2);
@@ -766,7 +766,7 @@ test('keeps the pending view through a reconnect and a completed full sync', asy
   await fullSync(page, '2026-10-23T12:00:00.000Z');
   await expect(pendingCell).toBeVisible();
   await expect(
-    page.getByText('1 matching devices · 6 in district'),
+    page.getByText('1 matching device · 6 in district'),
   ).toBeVisible();
   expect(log.sorts).toHaveLength(queries);
   expect(log.byIds).toHaveLength(3);
@@ -813,7 +813,7 @@ test('keeps the pending rows flat through the grouping controls', async ({
   ).toHaveCount(0);
   await expect(pendingCell).toBeVisible();
   await expect(
-    page.getByText('1 matching devices · 6 in district'),
+    page.getByText('1 matching device · 6 in district'),
   ).toBeVisible();
   await screenshot(page, 'grid-pending-view-flat.png');
 });
@@ -831,7 +831,7 @@ test('restores the grouped query count after the pending view', async ({
 
   await page.getByRole('button', { name: 'Show pending changes' }).click();
   await expect(
-    page.getByText('1 matching devices · 6 in district'),
+    page.getByText('1 matching device · 6 in district'),
   ).toBeVisible();
 
   await page.getByRole('button', { name: 'Show all devices' }).click();

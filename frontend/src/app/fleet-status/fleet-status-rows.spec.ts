@@ -322,3 +322,87 @@ describe('batteryRows', () => {
     expect(batteryRows(answer({ battery: null }))).toEqual([]);
   });
 });
+
+/** Every count of the answer set to `count`, so one test reads one noun. */
+function countedAnswer(count: number): DeviceFleetStatus {
+  return answer({
+    devices: { population: count, deprovisioned: count, otherStatus: 0 },
+    orgUnits: {
+      rows: [
+        { path: '/', own: 0, total: count },
+        { path: '/Carts', own: count, total: count },
+      ],
+      truncated: false,
+    },
+    contact: {
+      days0to7: count,
+      days8to28: count,
+      days29to90: count,
+      over90: count,
+      never: count,
+      noRecentContact: count,
+    },
+    battery: {
+      normal: count,
+      replaceSoon: count,
+      replaceNow: count,
+      noReport: count,
+      unavailable: count,
+    },
+  });
+}
+
+const nouns: [number, string][] = [
+  [0, 'devices'],
+  [1, 'device'],
+  [2, 'devices'],
+];
+
+describe('singular and plural count labels', () => {
+  it.each(nouns)('writes the root count for a count of %i', (count, noun) => {
+    const rows = orgUnitRows(countedAnswer(count), new Set(['/']));
+    expect(rows[0].aria).toBe(`${count} ${noun} in all organization units`);
+  });
+
+  it.each(nouns.slice(1))(
+    'writes a unit count for a count of %i',
+    (count, noun) => {
+      const rows = orgUnitRows(countedAnswer(count), new Set(['/']));
+      expect(rows[1].aria).toBe(`${count} ${noun} in /Carts`);
+    },
+  );
+
+  it('hides a unit with no devices, so no unit label writes a zero count', () => {
+    const rows = orgUnitRows(countedAnswer(0), new Set(['/']));
+    expect(rows.map((row) => row.key)).not.toContain('/Carts');
+  });
+
+  it.each(nouns)(
+    'writes the Deprovisioned count for a count of %i',
+    (count, noun) => {
+      const row = orgUnitRows(countedAnswer(count), new Set(['/'])).find(
+        (candidate) => candidate.key === 'deprovisioned',
+      );
+      expect(row?.aria).toBe(`${count} deprovisioned ${noun}`);
+    },
+  );
+
+  it.each(nouns)(
+    'writes each contact band count for a count of %i',
+    (count, noun) => {
+      const rows = contactRows(countedAnswer(count));
+      expect(rows[0].aria).toBe(`${count} ${noun}, last contact 0 to 7 days`);
+      expect(rows[4].aria).toBe(`${count} ${noun}, last contact Never`);
+      expect(rows[5].aria).toBe(`${count} ${noun} with no recent contact`);
+    },
+  );
+
+  it.each(nouns)(
+    'writes each battery class count for a count of %i',
+    (count, noun) => {
+      const rows = batteryRows(countedAnswer(count));
+      expect(rows[0].aria).toBe(`${count} ${noun}, battery Normal`);
+      expect(rows[2].aria).toBe(`${count} ${noun}, battery Replace now`);
+    },
+  );
+});

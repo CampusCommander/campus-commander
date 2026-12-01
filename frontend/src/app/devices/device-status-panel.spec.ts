@@ -129,3 +129,32 @@ it('counts the pending view while the grid shows it', () => {
     '1,234 matching devices · 128,431 in district',
   );
 });
+
+const matchingLines: [number, string][] = [
+  [0, '0 matching devices · 6 in district'],
+  [1, '1 matching device · 6 in district'],
+  [2, '2 matching devices · 6 in district'],
+];
+
+it.each(matchingLines)(
+  'writes the matching count %i with its noun',
+  (matching, line) => {
+    const { element } = setup({
+      matching,
+      total: 6,
+      observedAt: '2026-10-05T12:00:00.000Z',
+    });
+    expect(element.textContent).toContain(line);
+  },
+);
+
+it('writes the singular noun for a pending matching count of one', () => {
+  const { store, element, render } = setup({
+    matching: 6,
+    total: 6,
+    observedAt: '2026-10-05T12:00:00.000Z',
+  });
+  store.pendingMatching.set(1);
+  render();
+  expect(element.textContent).toContain('1 matching device · 6 in district');
+});
