@@ -741,7 +741,7 @@ test('applies a text filter and a date filter from a user column menu', async ({
     value: 'Aaliyah',
   });
   await expect(
-    page.getByText('1 matching users · 6 in district'),
+    page.getByText('1 matching user · 6 in district'),
   ).toBeVisible();
 
   // A date filter on Last sign-in. The day follows the test clock.
