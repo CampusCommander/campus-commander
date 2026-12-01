@@ -1,0 +1,351 @@
+import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
+import { actionScopeKinds } from '@campus/application-contracts';
+
+/**
+ * Card B8. The job settings read, save, and receipt functions of migration 035, their bounds, the
+ * installer value of a null batchConcurrency, the revision and request conflicts, and the
+ * authority guard that the save repeats after the global access lock.
+ */
+export async function qualifyJobSettings({
+  runtime,
+  migrator,
+  connect,
+  issuer,
+}) {
+  const customerId = (
+    await migrator.query('SELECT customer_id FROM cc.google_connection')
+  ).rows[0].customer_id;
+  const actor = randomUUID(),
+    reader = randomUUID(),
+    outsider = randomUUID();
+  const saved = [];
+  const principalIds = [actor, reader, outsider];
+  try {
+    for (const id of principalIds) {
+      await migrator.query(
+        'INSERT INTO cc.application_principals(id,issuer,subject,display_name) VALUES($1,$2,$3,$4)',
+        [id, issuer, id, `Job settings ${id.slice(0, 8)}`],
+      );
+      for (const action of id === reader
+        ? ['job-settings:read']
+        : ['job-settings:read', 'job-settings:manage']) {
+        await migrator.query(
+          'INSERT INTO cc.application_grants(principal_id,action,scope) VALUES($1,$2,$3)',
+          [
+            id,
+            action,
+            JSON.stringify({
+              kind: 'district',
+              customerId: id === outsider ? 'C9999999' : customerId,
+            }),
+          ],
+        );
+      }
+    }
+    const read = async (id = actor, version = 1, installer = null) =>
+      (
+        await runtime.query('SELECT cc.read_job_settings($1,$2,$3) AS result', [
+          id,
+          version,
+          installer,
+        ])
+      ).rows[0].result;
+    const save = async (
+      settings,
+      expectedRevision,
+      requestId = randomUUID(),
+      id = actor,
+      version = 1,
+      client = runtime,
+    ) =>
+      (
+        await client.query(
+          'SELECT cc.save_job_settings($1,$2,$3,$4,$5,$6,$7) AS result',
+          [
+            id,
+            version,
+            customerId,
+            expectedRevision,
+            requestId,
+            JSON.stringify(settings),
+            randomUUID(),
+          ],
+        )
+      ).rows[0].result;
+    const receipts = async (id = actor, version = 1, requestId) =>
+      (
+        await runtime.query(
+          'SELECT cc.read_job_settings_receipt($1,$2,$3) AS result',
+          [id, version, requestId],
+        )
+      ).rows[0].result;
+    const effective = async (installer = null) =>
+      (
+        await runtime.query('SELECT cc.job_settings($1,$2) AS result', [
+          customerId,
+          installer,
+        ])
+      ).rows[0].result;
+    const revisionCount = async () =>
+      (
+        await migrator.query(
+          'SELECT count(*)::int AS count FROM cc.job_settings_revisions WHERE customer_id=$1',
+          [customerId],
+        )
+      ).rows[0].count;
+    const denied = (error) => error.code === '42501';
+    const invalid = (error) => error.code === '22023';
+    const conflict = (error) =>
+      error.code === 'P0001' &&
+      ['request-conflict', 'revision-conflict'].includes(error.detail);
+
+    // Both actions exist once, with the scope kinds of `actionScopeKinds`.
+    assert.deepEqual(
+      (
+        await migrator.query(
+          "SELECT action,scope_kinds FROM cc.application_actions WHERE action IN ('job-settings:read','job-settings:manage') ORDER BY action",
+        )
+      ).rows,
+      [
+        {
+          action: 'job-settings:manage',
+          scope_kinds: actionScopeKinds['job-settings:manage'],
+        },
+        {
+          action: 'job-settings:read',
+          scope_kinds: actionScopeKinds['job-settings:read'],
+        },
+      ],
+    );
+
+    // The runtime role holds EXECUTE on the three functions and no access to the private ones.
+    for (const sql of [
+      'SELECT * FROM cc.job_settings_revisions',
+      'INSERT INTO cc.job_settings_revisions(request_id,customer_id,revision,settings,actor_id,actor_version,correlation_id) VALUES(gen_random_uuid(),null,1,null,null,1,gen_random_uuid())',
+      "SELECT cc.job_settings_receipt('aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa')",
+      "SELECT cc.job_settings_valid('{}')",
+    ]) {
+      await assert.rejects(runtime.query(sql), denied);
+    }
+
+    // A fresh install reads revision 0, no saved settings, and the section 2.4 defaults.
+    const initial = await read();
+    assert.equal(initial.customerId, customerId);
+    assert.equal(initial.revision, 0);
+    assert.equal(initial.lastRequestId, null);
+    assert.equal(initial.settings, null);
+    assert.equal(initial.lastChange, null);
+    assert.equal(initial.installerBatchConcurrency, 4);
+    assert.deepEqual(initial.effective, {
+      batchConcurrency: 4,
+      jobBatchSize: 500,
+      googleBatchLimit: 250,
+      quotaTimeLimitSeconds: 900,
+      quotaMaxWaitSeconds: 60,
+    });
+    assert.equal((await read(actor, 1, 10)).installerBatchConcurrency, 10);
+    assert.equal((await read(actor, 1, 10)).effective.batchConcurrency, 10);
+    // The installer value of the caller reaches cc.job_settings unchanged.
+    assert.equal((await effective(10)).batchConcurrency, 10);
+    assert.equal((await effective()).batchConcurrency, 4);
+
+    // The read and the receipt need job-settings:read. The save needs job-settings:manage.
+    await assert.rejects(read(outsider), denied);
+    await assert.rejects(receipts(outsider, 1, randomUUID()), denied);
+    const lowest = {
+      batchConcurrency: 1,
+      jobBatchSize: 1,
+      googleBatchLimit: 1,
+      quotaTimeLimitSeconds: 60,
+      quotaMaxWaitSeconds: 1,
+    };
+    await assert.rejects(save(lowest, 0, randomUUID(), reader), denied);
+    assert.equal(await revisionCount(), 0);
+
+    // Each bound value is accepted, and each value outside a bound is refused with 22023.
+    for (const [key, below, above] of [
+      ['batchConcurrency', 0, 65],
+      ['jobBatchSize', 0, 1001],
+      ['googleBatchLimit', 0, 251],
+      ['quotaTimeLimitSeconds', 59, 3601],
+      ['quotaMaxWaitSeconds', 0, 301],
+    ]) {
+      for (const value of [below, above, 1.5]) {
+        await assert.rejects(
+          save({ ...lowest, [key]: value }, 0),
+          invalid,
+          `${key}=${value} is invalid.`,
+        );
+      }
+    }
+    for (const settings of [
+      {},
+      { ...lowest, extra: 1 },
+      { ...lowest, jobBatchSize: '500' },
+      { ...lowest, googleBatchLimit: null },
+    ]) {
+      await assert.rejects(save(settings, 0), invalid);
+    }
+    assert.equal(await revisionCount(), 0);
+
+    // The bound values are stored, and the receipt echoes the stored settings.
+    const request = randomUUID();
+    const first = await save(lowest, 0, request);
+    saved.push(request);
+    assert.equal(first.revision, 1);
+    assert.equal(first.customerId, customerId);
+    assert.deepEqual(first.settings, lowest);
+    assert.match(first.savedAt, /^\d{4}-\d{2}-\d{2}T/);
+    assert.equal(await revisionCount(), 1);
+
+    // A repeated request ID answers the same receipt. Other settings under the same ID conflict.
+    assert.deepEqual(await save(lowest, 0, request), first);
+    assert.deepEqual(await receipts(reader, 1, request), first);
+    await assert.rejects(
+      save({ ...lowest, jobBatchSize: 2 }, 0, request),
+      conflict,
+    );
+    // A stale expected revision conflicts.
+    await assert.rejects(save(lowest, 0), conflict);
+    assert.equal(await revisionCount(), 1);
+
+    // The state names the actor and the time of the newest revision.
+    const named = await read();
+    assert.equal(named.revision, 1);
+    assert.equal(named.lastRequestId, request);
+    assert.deepEqual(named.settings, lowest);
+    assert.equal(named.lastChange.actorId, actor);
+    assert.equal(
+      named.lastChange.actorDisplayName,
+      `Job settings ${actor.slice(0, 8)}`,
+    );
+    assert.equal(named.lastChange.savedAt, first.savedAt);
+    assert.deepEqual(
+      (
+        await migrator.query(
+          'SELECT actor_id,revision FROM cc.job_settings_revisions WHERE request_id=$1',
+          [request],
+        )
+      ).rows,
+      [{ actor_id: actor, revision: 1 }],
+    );
+
+    // A null batchConcurrency stores the installer value. A later number replaces it again.
+    const installerRequest = randomUUID();
+    const installerSaved = await save(
+      { ...lowest, batchConcurrency: null },
+      1,
+      installerRequest,
+    );
+    saved.push(installerRequest);
+    assert.equal(installerSaved.revision, 2);
+    assert.equal(installerSaved.settings.batchConcurrency, null);
+    assert.equal((await effective(10)).batchConcurrency, 10);
+    assert.equal((await effective()).batchConcurrency, 4);
+    const installerState = await read(actor, 1, 10);
+    assert.equal(installerState.settings.batchConcurrency, null);
+    assert.equal(installerState.installerBatchConcurrency, 10);
+    assert.equal(installerState.effective.batchConcurrency, 10);
+    const numericRequest = randomUUID();
+    const numericSaved = await save(
+      { ...lowest, batchConcurrency: 9 },
+      2,
+      numericRequest,
+    );
+    saved.push(numericRequest);
+    assert.equal(numericSaved.revision, 3);
+    assert.equal((await effective(10)).batchConcurrency, 9);
+    assert.equal((await read(actor, 1, 10)).effective.batchConcurrency, 9);
+    assert.equal((await read()).effective.batchConcurrency, 9);
+    assert.equal(await revisionCount(), 3);
+
+    // The save takes the global access lock first. A permission change committed during that wait
+    // refuses the save and adds no revision. The control run without the change saves.
+    const locker = await connect('cc-migrator', 'cc-app');
+    const replica = await connect('cc-app', 'cc-app');
+    const lockerPid = (await locker.query('SELECT pg_backend_pid() AS pid'))
+      .rows[0].pid;
+    /** True while a session waits behind the locker's advisory lock. */
+    const blocked = async () =>
+      (
+        await migrator.query(
+          `SELECT EXISTS(SELECT 1 FROM pg_stat_activity a
+            WHERE a.datname=current_database() AND $1::int=ANY(pg_blocking_pids(a.pid))) AS waiting`,
+          [lockerPid],
+        )
+      ).rows[0].waiting;
+    const waitForLockWait = async () => {
+      for (let attempt = 0; attempt < 400; attempt += 1) {
+        if (await blocked()) return;
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      }
+      throw new Error('The save never waited on the global access lock.');
+    };
+    try {
+      await locker.query('BEGIN');
+      await locker.query('SELECT pg_advisory_xact_lock(7240173008)');
+      const refused = save(
+        { ...lowest, jobBatchSize: 3 },
+        3,
+        randomUUID(),
+        actor,
+        1,
+        replica,
+      );
+      const settled = assert.rejects(refused, denied);
+      await waitForLockWait();
+      await locker.query(
+        'UPDATE cc.application_principals SET permission_version=2 WHERE id=$1',
+        [actor],
+      );
+      await locker.query('COMMIT');
+      await settled;
+      assert.equal(await revisionCount(), 3);
+      await assert.rejects(read(actor, 1), denied);
+
+      await locker.query('BEGIN');
+      await locker.query('SELECT pg_advisory_xact_lock(7240173008)');
+      const control = save(
+        { ...lowest, jobBatchSize: 4 },
+        3,
+        randomUUID(),
+        actor,
+        2,
+        replica,
+      );
+      await waitForLockWait();
+      await locker.query('COMMIT');
+      const controlled = await control;
+      saved.push(controlled.requestId);
+      assert.equal(controlled.revision, 4);
+      assert.equal(await revisionCount(), 4);
+      assert.equal((await read(actor, 2)).revision, 4);
+    } finally {
+      await locker.query('ROLLBACK').catch(() => undefined);
+    }
+
+    return [
+      'job settings hold their two actions, their five bounds, and the installer value of a null batchConcurrency: pass',
+      'job settings saves keep the request replay, the expected revision, and the two conflict details: pass',
+      'job settings reads and saves refuse a caller without the action and a caller of another district: pass',
+      'job settings reads name the actor and the time of the newest revision: pass',
+      'a permission change during the global access lock refuses the save and adds no revision: pass',
+    ];
+  } finally {
+    for (const id of saved)
+      await migrator
+        .query('DELETE FROM cc.job_settings_revisions WHERE request_id=$1', [
+          id,
+        ])
+        .catch(() => undefined);
+    for (const id of principalIds) {
+      await migrator
+        .query('DELETE FROM cc.application_grants WHERE principal_id=$1', [id])
+        .catch(() => undefined);
+      await migrator
+        .query('DELETE FROM cc.application_principals WHERE id=$1', [id])
+        .catch(() => undefined);
+    }
+  }
+}
