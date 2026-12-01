@@ -22,7 +22,8 @@ LANGUAGE sql IMMUTABLE SET search_path=pg_catalog,cc AS $$
       FROM unnest(ARRAY['jobBatchSize','googleBatchLimit','quotaTimeLimitSeconds',
         'quotaMaxWaitSeconds']) k) AND
     (CASE WHEN jsonb_typeof(p_value->'batchConcurrency')='null' THEN true
-      WHEN (p_value->>'batchConcurrency') ~ '^[0-9]{1,5}$'
+      WHEN jsonb_typeof(p_value->'batchConcurrency')='number' AND
+        (p_value->>'batchConcurrency') ~ '^[0-9]{1,5}$'
       THEN (p_value->>'batchConcurrency')::integer BETWEEN 1 AND 64 ELSE false END) AND
     (CASE WHEN (p_value->>'jobBatchSize') ~ '^[0-9]{1,5}$'
       THEN (p_value->>'jobBatchSize')::integer BETWEEN 1 AND 1000 ELSE false END) AND
