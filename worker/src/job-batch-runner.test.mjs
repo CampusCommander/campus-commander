@@ -291,7 +291,27 @@ function makeReader(state, events) {
       events.push(['send', chunk]);
       calls.push(chunk);
       if (partsOf === undefined) {
-        for (const id of chunk)
+        for (const id of chunk) {
+          if (state.failParts?.has(id)) {
+            events.push(['fail', id]);
+            await options.onResponse({
+              id,
+              request: { id },
+              attempts: { quota: 2, transient: 0 },
+              status: 0,
+              outcome: {
+                kind: 'failed',
+                failure: {
+                  kind: 'quota',
+                  status: 0,
+                  reason: 'quota-time-limit',
+                  attempts: { quota: 2, transient: 0 },
+                  body: null,
+                },
+              },
+            });
+            continue;
+          }
           await options.onResponse({
             id,
             request: { id },
@@ -304,6 +324,7 @@ function makeReader(state, events) {
               hasNextPage: false,
             },
           });
+        }
       } else {
         for (const part of partsOf(chunk))
           await options.onResponse({
@@ -441,6 +462,7 @@ function fixture(overrides = {}) {
     readBacks: [],
     readBackValue: '/School B',
     readBackStatus: 'DISABLED',
+    failParts: null,
     ...overrides,
   };
   const database = makeDatabase(state, events);
@@ -843,6 +865,63 @@ test('the 55-minute timer publishes an empty sending list and releases the batch
     versions[0].items.map((item) => item.outcome),
     ['pending', 'pending'],
   );
+});
+
+test('a quota stall past the time limit fails the open items with quota-time-limit', async () => {
+  const fixtureValue = fixture({ failParts: new Set(['d2']) });
+  seedInput(
+    fixtureValue.store,
+    inputFile([updateItem(1, 'd1'), updateItem(2, 'd2')]),
+  );
+  const answer = await runnerOf(fixtureValue).run(
+    requestOf(),
+    AbortSignal.timeout(5000),
+  );
+  assert.equal(answer.outcome, 'settled');
+  assert.equal(answer.failure, null);
+  const final = stagedVersions(fixtureValue.store).at(-1);
+  assert.deepEqual(
+    final.items.map((item) => [item.outcome, item.reason]),
+    [
+      ['succeeded', null],
+      ['failed', 'quota-time-limit'],
+    ],
+  );
+  // No retry count ended the call: the one round carried both items.
+  assert.deepEqual(fixtureValue.reader.calls, [['d1', 'd2']]);
+});
+
+test('a Wipe user data command gets a 30-day watch window', async () => {
+  const fixtureValue = fixture({
+    kind: 'device-command',
+    action: 'wipe-users',
+  });
+  seedInput(fixtureValue.store, inputFile([commandItem(1, 'd1')]));
+  const answer = await runnerOf(fixtureValue).run(
+    requestOf({ kind: 'device-command' }),
+    AbortSignal.timeout(5000),
+  );
+  assert.equal(answer.outcome, 'awaiting-devices');
+  const final = stagedVersions(fixtureValue.store).at(-1);
+  const item = final.items[0];
+  assert.equal(item.outcome, 'issued');
+  const windowMs = Date.parse(item.pollDeadlineAt) - Date.parse(item.pollAfter);
+  assert.ok(
+    windowMs > 29.9 * 86_400_000 && windowMs <= 30 * 86_400_000,
+    `a Wipe user data watch window is 30 days, saw ${windowMs}`,
+  );
+});
+
+test('another input artifact answers input-mismatch and sends nothing', async () => {
+  const fixtureValue = fixture();
+  seedInput(fixtureValue.store, inputFile([updateItem(1, 'd1')]));
+  const answer = await runnerOf(fixtureValue).run(
+    requestOf({ inputArtifactId: 'batch-input-9' }),
+    AbortSignal.timeout(5000),
+  );
+  assert.deepEqual(answer, { outcome: 'input-mismatch' });
+  assert.deepEqual(fixtureValue.reader.calls, []);
+  assert.deepEqual(stagedVersions(fixtureValue.store), []);
 });
 
 test('a store failure during the publish answers a store error', async () => {

@@ -18,6 +18,7 @@ import {
 import {
   BatchServiceError,
   GoogleConnectionError,
+  QUOTA_TIME_LIMIT_REASON,
   type BatchResponseEvent,
   type CredentialCipher,
   type DelegatedCredential,
@@ -1143,11 +1144,22 @@ export class JobBatchRunner {
     item: RunItem,
   ): { outcome: WriteOutcome; observedFailure: string | null } {
     const stopFailure = ctx.stopReason ?? ctx.failureCode;
-    if (ctx.kind === 'device-command')
-      return classifyWrite(item.tracked, stopFailure, true, false);
-    if (ctx.kind === 'device-status')
-      return classifyStatus(item.tracked, stopFailure);
-    return classifyWrite(item.tracked, stopFailure, false, true);
+    const classified =
+      ctx.kind === 'device-command'
+        ? classifyWrite(item.tracked, stopFailure, true, false)
+        : ctx.kind === 'device-status'
+          ? classifyStatus(item.tracked, stopFailure)
+          : classifyWrite(item.tracked, stopFailure, false, true);
+    // J14: a stall past the quota time limit names the limit, not the quota answer.
+    if (item.tracked.final?.reason === QUOTA_TIME_LIMIT_REASON)
+      return {
+        ...classified,
+        outcome: {
+          ...classified.outcome,
+          outcomeReason: QUOTA_TIME_LIMIT_REASON,
+        },
+      };
+    return classified;
   }
 
   /**
