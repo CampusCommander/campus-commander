@@ -676,6 +676,7 @@ test('applies and resets the Battery set filter from the header filter button wi
     exact: true,
   });
   await apply.focus();
+  const beforeApply = deviceQueries.length;
   await page.keyboard.press('Enter');
   await expect(filterPopup(page)).toHaveCount(0);
   await expect(
@@ -684,6 +685,8 @@ test('applies and resets the Battery set filter from the header filter button wi
       exact: true,
     }),
   ).toBeVisible();
+  // One model change sends one query.
+  expect(deviceQueries.length).toBe(beforeApply + 1);
   await expect(
     page.getByText('6 matching devices · 6 in district'),
   ).toBeVisible();
@@ -849,11 +852,14 @@ test('applies and resets the Status set filter from the header filter button wit
     exact: true,
   });
   await apply.focus();
+  const beforeApply = userQueries.length;
   await page.keyboard.press('Enter');
   await expect(filterPopup(page)).toHaveCount(0);
   await expect(
     page.getByRole('button', { name: 'Status · Active', exact: true }),
   ).toBeVisible();
+  // One model change sends one query.
+  expect(userQueries.length).toBe(beforeApply + 1);
   expect(userQueries.at(-1)?.predicates).toContainEqual({
     field: 'status',
     operator: 'is',
