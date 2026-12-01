@@ -11,6 +11,7 @@ import type { PoolClient } from 'pg';
 import { z } from 'zod';
 import {
   deviceFreshnessSchema,
+  deviceFleetStatusSchema,
   deviceGroupPageSchema,
   deviceSyncFailureSchema,
   freshnessCutoff,
@@ -18,6 +19,7 @@ import {
   devicePageSchema,
   deviceSyncStateSchema,
   type DeviceDetail,
+  type DeviceFleetStatus,
   type DeviceFreshness,
   type DeviceGroupField,
   type DeviceGroupPage,
@@ -50,9 +52,11 @@ import {
 import { DatabaseService } from '../database/database.service';
 import { jobReadable } from '../jobs/jobs';
 import { OrchestrationService } from '../orchestration/orchestration.service';
+import { deviceFleetCutoffs, deviceFleetOrgUnits } from './device-fleet-status';
 import {
   deviceDetail,
   deviceDetailSql,
+  deviceFleetStatusSql,
   deviceGroupsSql,
   groupSelectionSql,
   deviceOrgUnitsSql,
@@ -332,6 +336,79 @@ export class DevicesService {
       },
       [],
     );
+  }
+
+  /**
+   * The device counts of design section 7.2. The gate and the one statement run in one
+   * transaction. A null sync answers the read time, the zone, and null for every other key.
+   */
+  async fleetStatus(
+    session: SessionResponse,
+    sync: DeviceSyncState | null,
+    timeZone: string,
+    readAt: Date,
+  ): Promise<DeviceFleetStatus> {
+    const cutoffs = deviceFleetCutoffs(readAt, timeZone);
+    const unanswered = (state: DeviceSyncState | null): DeviceFleetStatus =>
+      deviceFleetStatusSchema.parse({
+        sync: state,
+        readAt: readAt.toISOString(),
+        timeZone,
+        cutoffs: null,
+        devices: null,
+        orgUnits: null,
+        contact: null,
+        battery: null,
+        autoUpdate: null,
+      });
+    // No Google connection answers no counts (design section 11).
+    if (!sync) return unanswered(null);
+    const answer = await this.read(
+      session,
+      async (client, customerId) => {
+        const sql = deviceFleetStatusSql(customerId, cutoffs);
+        const groups = (await client.query(sql.text, sql.values)).rows;
+        const sum = (column: string) =>
+          groups.reduce((total, row) => total + Number(row[column] ?? 0), 0);
+        return deviceFleetStatusSchema.parse({
+          sync,
+          readAt: readAt.toISOString(),
+          timeZone,
+          cutoffs,
+          devices: {
+            population: sum('population'),
+            deprovisioned: sum('deprovisioned'),
+            otherStatus: sum('other_status'),
+          },
+          orgUnits: deviceFleetOrgUnits(
+            groups.map((row) => ({
+              path: String(row['org_unit_path']),
+              own: Number(row['population'] ?? 0),
+            })),
+          ),
+          contact: {
+            days0to7: sum('days_0_7'),
+            days8to28: sum('days_8_28'),
+            days29to90: sum('days_29_90'),
+            over90: sum('over_90'),
+            never: sum('never'),
+            noRecentContact: sum('no_recent_contact'),
+          },
+          battery: {
+            normal: sum('battery_normal'),
+            replaceSoon: sum('battery_replace_soon'),
+            replaceNow: sum('battery_replace_now'),
+            noReport: sum('battery_no_report'),
+            unavailable: sum('battery_unavailable'),
+          },
+          // Slice FS2 fills the auto-update counts.
+          autoUpdate: null,
+        });
+      },
+      null,
+    );
+    // A connection that closes between the gate and the statement answers the null state.
+    return answer ?? unanswered(null);
   }
 
   async device(

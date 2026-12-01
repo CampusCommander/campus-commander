@@ -1,5 +1,6 @@
 import { qualifySchoolReferences } from './school-references.integration.mjs';
 import { qualifyDeviceInventory } from './device-inventory.integration.mjs';
+import { qualifyFleetStatus } from './fleet-status.integration.mjs';
 import { qualifyUserInventory } from './user-inventory.integration.mjs';
 import { qualifyUserApi } from './user-api.integration.mjs';
 import { qualifyUserApiHttp } from './user-api-http.integration.mjs';
@@ -593,6 +594,13 @@ try {
   );
   results.push(
     ...(await qualifyDeviceInventory({
+      runtime,
+      migrator: migrators[0],
+      issuer,
+    })),
+  );
+  results.push(
+    ...(await qualifyFleetStatus({
       runtime,
       migrator: migrators[0],
       issuer,

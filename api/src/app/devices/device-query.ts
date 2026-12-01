@@ -2,6 +2,7 @@ import {
   deviceDetailSchema,
   deviceRowSchema,
   type DeviceDetail,
+  type DeviceFleetCutoffs,
   type DeviceGroupField,
   type DeviceGrouping,
   type DevicePredicate,
@@ -362,6 +363,51 @@ export function deviceOrgUnitsSql(customerId: string): SqlStatement {
   return {
     text: `SELECT d.org_unit_path,count(*)::integer AS devices ${from} WHERE s.customer_id=$1 AND d.removed_at IS NULL GROUP BY d.org_unit_path ORDER BY d.org_unit_path LIMIT 10000`,
     values: [customerId],
+  };
+}
+
+/**
+ * One row per organization unit path, with every device count of design section 7.2 (E2).
+ * The WHERE base is the grid's, so an OU scope clause covers the counts and the grid together.
+ * The statement has no row limit. The API sums the groups for every section total.
+ */
+export function deviceFleetStatusSql(
+  customerId: string,
+  cutoffs: Pick<DeviceFleetCutoffs, 'contact7' | 'contact28' | 'contact90'>,
+): SqlStatement {
+  const values: unknown[] = [customerId];
+  const where = deviceWhere([], values);
+  const add = adder(values);
+  const contact7 = add(cutoffs.contact7);
+  const contact28 = add(cutoffs.contact28);
+  const contact90 = add(cutoffs.contact90);
+  const population = "d.status IN ('ACTIVE','DISABLED')";
+  const count = (clause: string) =>
+    `count(*) FILTER (WHERE ${clause})::integer`;
+  const counted = (clause: string) => count(`${population} AND (${clause})`);
+  const contact7Param = `${contact7}::timestamptz`;
+  const contact28Param = `${contact28}::timestamptz`;
+  const contact90Param = `${contact90}::timestamptz`;
+  const reported =
+    "s.telemetry_failure IS NULL AND d.battery_status='reported'";
+  return {
+    text: `SELECT d.org_unit_path,
+      ${count(population)} AS population,
+      ${count("d.status='DEPROVISIONED'")} AS deprovisioned,
+      ${count("d.status IS NULL OR d.status NOT IN ('ACTIVE','DISABLED','DEPROVISIONED')")} AS other_status,
+      ${counted(`d.last_contact>=${contact7Param}`)} AS days_0_7,
+      ${counted(`d.last_contact>=${contact28Param} AND d.last_contact<${contact7Param}`)} AS days_8_28,
+      ${counted(`d.last_contact>=${contact90Param} AND d.last_contact<${contact28Param}`)} AS days_29_90,
+      ${counted(`d.last_contact<${contact90Param}`)} AS over_90,
+      ${counted('d.last_contact IS NULL')} AS never,
+      ${counted(`d.last_contact<${contact28Param} OR d.last_contact IS NULL`)} AS no_recent_contact,
+      ${counted(`${reported} AND d.battery_health='normal'`)} AS battery_normal,
+      ${counted(`${reported} AND d.battery_health='replace-soon'`)} AS battery_replace_soon,
+      ${counted(`${reported} AND d.battery_health='replace-now'`)} AS battery_replace_now,
+      ${counted(`${batteryStatus}='no-report'`)} AS battery_no_report,
+      ${counted(`${batteryStatus}='unavailable'`)} AS battery_unavailable
+      ${from} WHERE ${where} GROUP BY d.org_unit_path`,
+    values,
   };
 }
 
