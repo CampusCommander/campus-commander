@@ -1,0 +1,113 @@
+.settings-content {
+  max-width: var(--cc-content-max-width);
+  margin-inline: auto;
+}
+.settings-content .card {
+  margin-block: var(--cc-space-xl);
+}
+.settings-content mat-form-field {
+  display: block;
+  width: 100%;
+  margin-block: var(--cc-space-lg);
+}
+.settings-content .actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--cc-space-lg);
+  margin-block: var(--cc-space-lg);
+}
+.settings-content button {
+  max-width: 100%;
+  height: auto;
+  min-height: 40px;
+  white-space: normal;
+  padding-block: var(--cc-space-sm);
+}
+.settings-content dt {
+  font-weight: 500;
+}
+.settings-content dd {
+  margin-inline-start: 0;
+  margin-bottom: var(--cc-space-md);
+}
+.settings-content p,
+.settings-content li,
+.settings-content dd {
+  overflow-wrap: anywhere;
+}
+/* The help link at the end of the title row takes no height of the 32 px title line. */
+.title-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--cc-space-sm);
+  margin-block: 0.67em;
+  font-size: 24px;
+}
+.title-row h1 {
+  margin: 0;
+}
+.title-row .mat-mdc-icon-button {
+  flex: none;
+  margin-block: -8px;
+  color: var(--cc-text-secondary);
+}
+/* The unit after each value. */
+.settings-content .mat-mdc-form-field-text-suffix {
+  color: var(--cc-text-secondary);
+  white-space: nowrap;
+}
+.settings-content .settings-form input {
+  font-variant-numeric: tabular-nums;
+}
+/* A changed field: the pending surface of the in-grid draft cell. */
+.is-changed ::ng-deep .mdc-text-field--outlined {
+  background: var(--cc-surface-selected);
+  border-radius: var(--cc-radius-control);
+}
+.is-changed {
+  --mat-form-field-outlined-outline-color: var(--cc-accent);
+  --mat-form-field-outlined-outline-width: 2px;
+}
+/* A field with an error keeps the Material error look without a bound form control. */
+.is-invalid {
+  --mat-form-field-outlined-outline-color: var(--cc-status-error-text);
+  --mat-form-field-outlined-hover-outline-color: var(--cc-status-error-text);
+  --mat-form-field-outlined-focus-outline-color: var(--cc-status-error-text);
+  --mat-form-field-outlined-label-text-color: var(--cc-status-error-text);
+  --mat-form-field-outlined-hover-label-text-color: var(--cc-status-error-text);
+  --mat-form-field-outlined-focus-label-text-color: var(--cc-status-error-text);
+}
+.field-error {
+  color: var(--cc-status-error-text);
+}
+/* The state text beside the save action. */
+.save-state {
+  margin: 0;
+  color: var(--cc-text-secondary);
+}
+.save-state.error {
+  color: var(--cc-status-error-text);
+}
+/* The save confirmation: an h3 and its lines. */
+.saved-changes {
+  margin: 0;
+  padding-inline-start: var(--cc-space-xl);
+}
+.saved-changes li {
+  margin-block: var(--cc-space-xs);
+}
+.saved-changes .when {
+  color: var(--cc-text-secondary);
+}
+/* Read-only values: a dl without inputs. */
+.settings-content dd.value {
+  font-variant-numeric: tabular-nums;
+}
+.skeleton {
+  height: var(--cc-space-xl);
+  margin-block: var(--cc-space-md);
+  background: var(--cc-surface-hover);
+  border-radius: var(--cc-radius-control);
+}

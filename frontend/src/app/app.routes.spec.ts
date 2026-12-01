@@ -19,7 +19,7 @@ function shellRoute(path: string) {
   return shell?.children?.find((route) => route.path === path);
 }
 
-function guardResult(grants: string[]): boolean | UrlTree {
+function guardResult(grants: string[], path = 'fleet-status'): boolean | UrlTree {
   TestBed.resetTestingModule();
   TestBed.configureTestingModule({
     providers: [
@@ -41,10 +41,10 @@ function guardResult(grants: string[]): boolean | UrlTree {
       },
     ],
   });
-  const guard = shellRoute('fleet-status')?.canActivate?.[0] as
+  const guard = shellRoute(path)?.canActivate?.[0] as
     | CanActivateFn
     | undefined;
-  if (!guard) throw new Error('Fleet Status has no guard.');
+  if (!guard) throw new Error(`${path} has no guard.`);
   return TestBed.runInInjectionContext(
     () => guard({} as never, {} as never) as boolean | UrlTree,
   );
@@ -90,4 +90,25 @@ it('removes the four update pages from the routes', () => {
   expect(paths).not.toContain('devices/update');
   expect(paths).not.toContain('devices/update/previews/:previewId');
   expect(paths).not.toContain('devices/update/previews/:previewId/confirm');
+});
+
+it('declares the Job settings page after Customer settings with its title', () => {
+  const paths = shellPaths();
+  expect(paths).toContain('job-settings');
+  expect(paths.indexOf('job-settings')).toBeGreaterThan(
+    paths.indexOf('customer-settings'),
+  );
+  const route = shellRoute('job-settings');
+  expect(route?.title).toBe('Job settings · Campus Commander');
+  expect(route?.canActivate).toHaveLength(1);
+});
+
+it('allows Job settings with job-settings:read', () => {
+  expect(guardResult(['job-settings:read'], 'job-settings')).toBe(true);
+});
+
+it('sends a person without job-settings:read from Job settings to the account page', () => {
+  const result = guardResult(['job-settings:manage'], 'job-settings');
+  expect(result).toBeInstanceOf(UrlTree);
+  expect(result instanceof UrlTree ? result.toString() : '').toBe('/account');
 });

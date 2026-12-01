@@ -40,6 +40,7 @@ const phase3Pages = new Set([
   '/devices',
   '/users',
   '/fleet-status',
+  '/job-settings',
 ]);
 const invitationReads = new Set([
   '/api/auth/invitations',

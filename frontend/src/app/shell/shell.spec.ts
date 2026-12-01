@@ -18,7 +18,7 @@ class TestRoute {}
 
 function configure(
   options: {
-    grants?: { action: string }[];
+    grants?: { action: string; scope?: object }[];
     devices?: boolean;
     users?: boolean;
     phase?: number;
@@ -242,6 +242,37 @@ describe('Shell navigation', () => {
       ),
     ].map((link) => link.getAttribute('aria-label'));
     expect(labels.indexOf('Devices')).toBeLessThan(labels.indexOf('Users'));
+  });
+
+  it('shows Job settings after Jobs to a job-settings:read holder', async () => {
+    configure({
+      grants: [
+        { action: 'jobs:read' },
+        { action: 'job-settings:read', scope: { kind: 'platform' } },
+      ],
+    });
+    const fixture = await renderAt('/account');
+    const link = nav(fixture, 'Job settings');
+    expect(link?.getAttribute('href')).toBe('/job-settings');
+    const labels = [
+      ...(fixture.nativeElement as HTMLElement).querySelectorAll(
+        'nav a[aria-label]',
+      ),
+    ].map((candidate) => candidate.getAttribute('aria-label'));
+    expect(labels.indexOf('Job settings')).toBeGreaterThan(
+      labels.indexOf('Jobs'),
+    );
+    expect(labels.indexOf('Job settings')).toBeLessThan(
+      labels.indexOf('Your account'),
+    );
+  });
+
+  it('hides Job settings without the read grant', async () => {
+    configure({
+      grants: [{ action: 'job-settings:manage', scope: { kind: 'platform' } }],
+    });
+    const fixture = await renderAt('/account');
+    expect(nav(fixture, 'Job settings')).toBeNull();
   });
 });
 

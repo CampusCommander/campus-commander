@@ -1,0 +1,182 @@
+<div class="settings-content">
+  <div class="title-row">
+    <h1>Job settings</h1>
+    <a
+      mat-icon-button
+      routerLink="/account"
+      fragment="application-help"
+      aria-label="Job settings help"
+      ><mat-icon fontSet="material-symbols-outlined">info</mat-icon></a
+    >
+  </div>
+  @if (error()) {
+  <p class="error" role="alert">{{ error() }}</p>
+  } @if (store.error()) {
+  <p class="error" role="alert">{{ store.error() }}</p>
+  } @if (storageError()) {
+  <p class="error" role="alert">{{ storageError() }}</p>
+  }
+  <p id="settings-status" tabindex="-1" role="status">{{ statusText() }}</p>
+  @if (!store.readable() && !auth.interrupted()) {
+  <p role="alert">
+    You do not have permission to view these settings. Contact your administrator
+    for access.
+  </p>
+  <a routerLink="/account">Return to your account</a>
+  }
+  <button
+    mat-stroked-button
+    type="button"
+    (click)="refresh()"
+    [disabled]="refreshDisabled()"
+    [disabledInteractive]="refreshDisabled()"
+  >
+    Refresh saved settings
+  </button>
+  @if (readOnly()) {
+  <p>
+    You can view these settings. Ask your administrator for permission to edit
+    them.
+  </p>
+  } @if (store.stale() && store.loaded()) {
+  <p>These settings are out of date. Refresh them before saving.</p>
+  } @if (store.loading() && !store.loaded()) {
+  <section aria-label="Loading job settings" aria-busy="true">
+    <p role="status">Loading saved job settings.</p>
+    <div class="skeleton" aria-hidden="true"></div>
+    <div class="skeleton" aria-hidden="true"></div>
+  </section>
+  } @if (store.state()) {
+  <form class="settings-form" aria-label="Job settings" (ngSubmit)="save()">
+    @for (card of cards; track card.id) {
+    <section class="card" [attr.aria-labelledby]="card.id + '-title'">
+      <h2 [id]="card.id + '-title'">{{ card.title }}</h2>
+      @if (readOnly()) {
+      <dl>
+        @for (field of card.fields; track field.key) {
+        <dt>{{ field.label }}</dt>
+        <dd class="value">{{ valueOf(field.key) }}</dd>
+        }
+      </dl>
+      } @else { @for (field of card.fields; track field.key) {
+      <mat-form-field
+        appearance="outline"
+        subscriptSizing="dynamic"
+        [class.is-changed]="changedOf(field.key) && !errorOf(field.key)"
+        [class.is-invalid]="!!errorOf(field.key)"
+      >
+        <mat-label>{{ field.label }}</mat-label>
+        <input
+          matInput
+          type="text"
+          inputmode="numeric"
+          autocomplete="off"
+          spellcheck="false"
+          [id]="field.key"
+          [name]="field.key"
+          [ngModel]="drafts()[field.key]"
+          (ngModelChange)="edit(field.key, $event)"
+          [attr.aria-invalid]="errorOf(field.key) ? 'true' : null"
+        />
+        <span matTextSuffix>{{ field.unit }}</span>
+        @if (errorOf(field.key); as message) {
+        <mat-hint class="field-error" [id]="field.key + '-error'">{{
+          message
+        }}</mat-hint>
+        } @else {
+        <mat-hint [id]="field.key + '-hint'">{{ hintOf(field) }}</mat-hint>
+        } @if (endHintOf(field.key); as end) {
+        <mat-hint align="end" [id]="field.key + '-end'">{{ end }}</mat-hint>
+        }
+      </mat-form-field>
+      } @if (card.id === 'all') {
+      <button
+        mat-button
+        type="button"
+        (click)="useInstaller()"
+        [disabled]="installerMode()"
+        [disabledInteractive]="installerMode()"
+      >
+        Use installer value
+      </button>
+      } }
+    </section>
+    } @if (!readOnly() && !pendingVisible()) {
+    <div class="actions">
+      <button mat-flat-button type="submit" [disabled]="saveDisabled()">
+        Save job settings
+      </button>
+      <button
+        mat-button
+        type="button"
+        (click)="discard()"
+        [disabled]="discardDisabled()"
+      >
+        Discard edits
+      </button>
+      <p class="save-state" [class.error]="errorCount() > 0" role="status">
+        {{ stateText() }}
+      </p>
+    </div>
+    }
+  </form>
+  @if (conflict()) {
+  <section aria-labelledby="conflict-title">
+    <h3 id="conflict-title" tabindex="-1">Review the latest saved settings</h3>
+    <p>
+      Someone saved a change since you opened this form. Compare the saved
+      settings with your edits before saving.
+    </p>
+    <button
+      mat-stroked-button
+      type="button"
+      (click)="keepEdits()"
+      [disabled]="busy() || store.stale() || store.loading()"
+    >
+      Keep my edits
+    </button>
+  </section>
+  } @if (pendingVisible()) {
+  <section aria-labelledby="pending-title">
+    <h3 id="pending-title" tabindex="-1">Check whether your changes saved</h3>
+    <p>
+      We have not received a save confirmation. Check the save status before
+      making more changes.
+    </p>
+    @if (notice()) {
+    <p class="save-state" role="status">{{ notice() }}</p>
+    }
+    <div class="actions">
+      <button
+        mat-flat-button
+        type="button"
+        (click)="checkReceipt()"
+        [disabled]="busy() || auth.interrupted() || !store.readable()"
+      >
+        Check save status
+      </button>
+      <button
+        mat-stroked-button
+        type="button"
+        (click)="save()"
+        [disabled]="busy() || !canWrite() || store.stale() || store.loading()"
+      >
+        Retry save
+      </button>
+    </div>
+  </section>
+  } @if (confirmed().length) {
+  <section aria-labelledby="receipt-title">
+    <h3 id="receipt-title" tabindex="-1">Save confirmed</h3>
+    <ul class="saved-changes">
+      @for (item of confirmed(); track item.key) {
+      <li>{{ item.text }} <span class="when">{{ item.timing }}</span></li>
+      }
+    </ul>
+  </section>
+  } } @else if (store.loaded()) {
+  <p>Connect your Google Workspace account before saving these settings.</p>
+  @if (auth.can('connection:read', { kind: 'platform' })) {
+  <a routerLink="/google-connection">Connect Google customer</a>
+  } }
+</div>
