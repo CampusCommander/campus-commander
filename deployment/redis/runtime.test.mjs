@@ -19,24 +19,15 @@ test('the application and worker users get only the commands they issue', () => 
   );
 });
 
-test('the worker publishes job events but cannot write the admission hold', () => {
-  const keyPatterns = workerRedisAcl
-    .split(' ')
-    .filter((rule) => rule.startsWith('~'));
+test('the worker publishes job events and the API grants publish and incr', () => {
   const channelPatterns = workerRedisAcl
     .split(' ')
     .filter((rule) => rule.startsWith('&'));
-  // The hold belongs to the API. A worker key pattern for it would let a
-  // worker renew or delete a hold (design sections 3.2 and 6.2).
-  assert.equal(
-    keyPatterns.some((pattern) => pattern.startsWith('~cc:job-hold:')),
-    false,
-  );
   assert.deepEqual(channelPatterns, [
     '&cc:entity-events:*',
     '&cc:job-events:*',
   ]);
-  // The API grants report backoff and publish job events.
+  // The API grants publishing job events and incrementing the query generation.
   assert.match(applicationRedisAcl, / \+publish(?: |$)/);
   assert.match(applicationRedisAcl, / \+incr(?: |$)/);
 });

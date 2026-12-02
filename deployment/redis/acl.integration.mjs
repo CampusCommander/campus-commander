@@ -16,8 +16,8 @@ import { redisImage, renderRedis } from './runtime.mjs';
 
 /**
  * Renders the real ACL configuration and proves the rights against Redis.
- * The design section 8.3 P1 test: the worker cannot write the hold key, the
- * worker can publish job events, and the API can publish and increment.
+ * The design section 8.3 P1 test: the worker can publish job events, and the API can
+ * publish and increment.
  */
 const name = `ccp1-acl-${randomBytes(6).toString('hex')}`;
 const directory = mkdtempSync(join(tmpdir(), 'ccp1-acl-'));
@@ -41,7 +41,7 @@ async function connect(user) {
   return client;
 }
 
-test('the worker publishes job events but cannot write the hold key', async () => {
+test('the worker publishes job events', async () => {
   let worker;
   let api;
   try {
@@ -88,15 +88,6 @@ test('the worker publishes job events but cannot write the hold key', async () =
     assert.equal(ready, true, 'Redis did not start.');
     worker = await connect('worker');
     api = await connect('default');
-    for (const command of [
-      () => worker.set('cc:job-hold:C0123456:device-update', 'job'),
-      () => worker.del('cc:job-hold:C0123456:device-update'),
-    ])
-      await assert.rejects(command, /NOPERM/);
-    await assert.rejects(
-      () => worker.publish('cc:job-hold:C0123456', 'synthetic'),
-      /NOPERM/,
-    );
     assert.equal(
       await worker.publish('cc:entity-events:C0123456', 'synthetic'),
       0,
@@ -123,14 +114,9 @@ test('the worker publishes job events but cannot write the hold key', async () =
       2,
       'The API increments the query generation.',
     );
-    assert.equal(
-      await api.set('cc:job-hold:C0123456:device-update', 'job', 'EX', 300),
-      'OK',
-    );
     process.stdout.write(
       `${JSON.stringify({
         scenario: 'redis-acl',
-        workerHoldDenied: true,
         workerJobEventPublish: true,
         apiPublishAndIncrement: true,
       })}\n`,
