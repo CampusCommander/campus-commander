@@ -638,12 +638,36 @@ test('the reconcile flow posts one request with its inputs', async () => {
   assert.equal(reconciles.length, 1);
   assert.equal(reconciles[0].body.operationNumber, 'all');
   assert.equal('verifyAttempt' in reconciles[0].body, false);
+
+  // The batch body carries the batch and the verify attempt, and no other input.
+  const batchJobId = randomUUID();
+  const batchAttempt = randomUUID();
+  const batchBefore = (await fixture.records()).length;
+  const batchExecution = await fixture.start('device_update_reconcile', {
+    customerId: 'C0123456',
+    jobId: batchJobId,
+    operationNumber: 'all',
+    verifyAttempt: batchAttempt,
+    batch: 3,
+    correlationId: randomUUID(),
+  });
+  await fixture.waitForState(batchExecution, 'SUCCESS');
+  records = (await fixture.records()).slice(batchBefore);
+  reconciles = records.filter(
+    (record) => record.path === '/dispatch/device-update-reconcile',
+  );
+  assert.equal(reconciles.length, 1);
+  assert.equal(reconciles[0].body.operationNumber, 'all');
+  assert.equal(reconciles[0].body.batch, 3);
+  assert.equal(reconciles[0].body.verifyAttempt, batchAttempt);
+  assert.equal(reconciles[0].body.jobId, batchJobId);
   process.stdout.write(
     `${JSON.stringify({
       scenario: 'device_update_reconcile',
       executionId,
       allExecution,
-      reconcileRequests: 2,
+      batchExecution,
+      reconcileRequests: 3,
     })}\n`,
   );
 });
