@@ -12,6 +12,31 @@ import { pathToFileURL } from 'node:url';
 const workspace = resolve(import.meta.dirname, '../..');
 const load = (path) => import(pathToFileURL(resolve(workspace, path)).href);
 
+/**
+ * The check recorder of one suite. `check` runs one check and records its line. `finish` throws after
+ * the caller's cleanup when any check failed, so a failed check fails the caller's run instead of
+ * only printing a line. The adjacent device suites throw the same way.
+ */
+export function createChecks(label) {
+  const results = [];
+  const failures = [];
+  const check = async (name, body) => {
+    try {
+      await body();
+      results.push(`${name}: pass`);
+    } catch (error) {
+      failures.push(name);
+      results.push(`${name}: FAIL ${error.message}`);
+    }
+    process.stderr.write(`check ${results.at(-1)}\n`);
+  };
+  const finish = () => {
+    if (failures.length) throw new Error(`${label}: ${failures.join(' | ')}`);
+    return results;
+  };
+  return { check, finish };
+}
+
 export async function qualifyDeviceWriteConfirm({
   runtime,
   migrator,
@@ -25,6 +50,7 @@ export async function qualifyDeviceWriteConfirm({
     { DeviceWriteConfirm },
     { JobPlanner },
     { JobService },
+    { DeviceImportExecute },
     { createArtifactStore },
   ] = await Promise.all([
     load('api/src/app/devices/device-updates.ts'),
@@ -33,6 +59,7 @@ export async function qualifyDeviceWriteConfirm({
     load('api/src/app/devices/device-write-confirm.ts'),
     load('api/src/app/jobs/job-planner.ts'),
     load('api/src/app/jobs/job-service.ts'),
+    load('api/src/app/devices/device-import-execute.ts'),
     load('deployment/storage/index.mjs'),
   ]);
   const connection = (
@@ -46,18 +73,9 @@ export async function qualifyDeviceWriteConfirm({
   const selectionKey = selectionStorageKey(actor, key);
   const selections = new Map();
   const cache = { get: async (name) => selections.get(name) ?? null };
-  const results = [];
-  const failures = [];
-  const check = async (name, body) => {
-    try {
-      await body();
-      results.push(`${name}: pass`);
-    } catch (error) {
-      failures.push(name);
-      results.push(`${name}: FAIL ${error.message}`);
-    }
-    process.stderr.write(`check ${results.at(-1)}\n`);
-  };
+  const { check, finish } = createChecks(
+    'Device write confirmation checks failed',
+  );
   const rejects = async (promise, status, reason) => {
     try {
       await promise;
@@ -234,6 +252,139 @@ export async function qualifyDeviceWriteConfirm({
         )
       ).rows[0].count,
     );
+  /**
+   * Save one job-settings revision with the batch concurrency that a check needs. Earlier suites
+   * leave their own revision, so a check that needs two free batch slots saves its own.
+   */
+  const ensureConcurrency = async (batchConcurrency) => {
+    const revision = Number(
+      (
+        await migrator.query(
+          'SELECT COALESCE(max(revision),0)+1 AS revision FROM cc.job_settings_revisions WHERE customer_id=$1',
+          [customer],
+        )
+      ).rows[0].revision,
+    );
+    await migrator.query(
+      `INSERT INTO cc.job_settings_revisions(request_id,customer_id,revision,settings,actor_id,
+         actor_version,correlation_id)
+       VALUES($1,$2,$3,$4,$5,1,$6)`,
+      [
+        randomUUID(),
+        customer,
+        revision,
+        JSON.stringify({
+          batchConcurrency,
+          jobBatchSize: 500,
+          googleBatchLimit: 250,
+          quotaTimeLimitSeconds: 900,
+          quotaMaxWaitSeconds: 60,
+        }),
+        actor,
+        randomUUID(),
+      ],
+    );
+  };
+  /** End every pipeline job of the customer except the named ones, so a pass owns its batch slots. */
+  const cancelOtherPipelineJobs = async (keep = []) => {
+    await migrator.query(
+      `UPDATE cc.jobs SET status='cancelled',cancel_requested_at=clock_timestamp(),
+         cancel_requested_by=$2
+        WHERE customer_id=$1 AND batch_count IS NOT NULL AND status='running'
+          AND NOT (job_id=ANY($3::uuid[]))`,
+      [customer, actor, keep],
+    );
+    await migrator.query(
+      `UPDATE cc.job_batches b SET status='cancelled',close_reason='cancelled'
+         FROM cc.jobs j
+        WHERE j.job_id=b.job_id AND j.customer_id=$1 AND b.status IN ('pending','starting')
+          AND NOT (j.job_id=ANY($2::uuid[]))`,
+      [customer, keep],
+    );
+  };
+  /** One import plan with its change rows, opened by the validation finish. */
+  const importPlan = async (lines) => {
+    const created = (
+      await database.connection.query(
+        `SELECT cc.create_device_import_job($1,$2,$3,$4,$5,$6,$7,$8,$9) AS result`,
+        [
+          actor,
+          1,
+          customer,
+          'sync-changes',
+          'csv',
+          'devices.csv',
+          2048,
+          ['disable'],
+          randomUUID(),
+        ],
+      )
+    ).rows[0].result;
+    assert.equal(created.outcome, 'created', JSON.stringify(created));
+    const jobId = created.receipt.jobId;
+    const lease = randomUUID();
+    const claimed = (
+      await database.connection.query(
+        'SELECT cc.claim_device_import_job($1,$2,$3) AS result',
+        [customer, jobId, lease],
+      )
+    ).rows[0].result;
+    assert.equal(claimed.outcome, 'claimed', JSON.stringify(claimed));
+    const stored = (
+      await database.connection.query(
+        'SELECT cc.store_device_import_lines($1,$2,$3,$4,$5) AS result',
+        [customer, jobId, lease, claimed.attempt, JSON.stringify(lines)],
+      )
+    ).rows[0].result;
+    assert.equal(stored.outcome, 'stored', JSON.stringify(stored));
+    const finished = (
+      await database.connection.query(
+        'SELECT cc.finish_device_import_job($1,$2,$3,$4,$5) AS result',
+        [
+          customer,
+          jobId,
+          lease,
+          claimed.attempt,
+          JSON.stringify({
+            rows: lines.length,
+            unchanged: 0,
+            noChangeNeeded: 0,
+            proposed: lines.length,
+            rejected: 0,
+            candidateRows: lines.length,
+            staleDevicesRead: 0,
+            oldestObservedAt: null,
+          }),
+        ],
+      )
+    ).rows[0].result;
+    assert.equal(finished.outcome, 'finished', JSON.stringify(finished));
+    const detail = (
+      await migrator.query(
+        'SELECT plan_id,plan_revision FROM cc.device_import_jobs WHERE job_id=$1',
+        [jobId],
+      )
+    ).rows[0];
+    return {
+      jobId,
+      displayId: created.receipt.displayId,
+      planId: detail.plan_id,
+      revision: Number(detail.plan_revision),
+    };
+  };
+  /** The items of one batch input file, as the planner staged them. */
+  const inputItems = async (jobId) => {
+    const artifactId = (
+      await migrator.query(
+        'SELECT input_artifact_id FROM cc.job_batches WHERE job_id=$1 AND batch=0',
+        [jobId],
+      )
+    ).rows[0].input_artifact_id;
+    const chunks = [];
+    for await (const chunk of await artifactStore.openRead(artifactId))
+      chunks.push(chunk);
+    return JSON.parse(Buffer.concat(chunks).toString()).items;
+  };
   const cleanup = async () => {
     await migrator.query(
       'DELETE FROM cc.job_audit_files WHERE job_id IN (SELECT job_id FROM cc.jobs WHERE requested_by=$1)',
@@ -252,6 +403,10 @@ export async function qualifyDeviceWriteConfirm({
       [actor],
     );
     await migrator.query('DELETE FROM cc.jobs WHERE requested_by=$1', [actor]);
+    await migrator.query(
+      'DELETE FROM cc.job_settings_revisions WHERE actor_id=$1',
+      [actor],
+    );
     await migrator.query(
       'DELETE FROM cc.application_grants WHERE principal_id=$1',
       [actor],
@@ -678,6 +833,86 @@ export async function qualifyDeviceWriteConfirm({
     );
 
     await check(
+      'B9c two live confirmations both reserve a batch in one dispatcher pass',
+      async () => {
+        // Two free batch slots, and no other pipeline job of the customer in the pass. Both jobs
+        // under test stay live, so the pass must reserve one batch of each (J1, J10).
+        await ensureConcurrency(4);
+        await cancelOtherPipelineJobs();
+        const updatePreview = await updates.preview(session, current, {
+          ...key,
+          changes: [
+            { field: 'annotatedLocation', mode: 'replace', value: 'Room 9' },
+          ],
+        });
+        const updateAnswer = await updates.confirm(
+          session,
+          current,
+          updatePreview.previewId,
+          {
+            manifestDigest: updatePreview.manifestDigest,
+            acknowledged: true,
+          },
+        );
+        const statusPreview = await actions.preview(
+          session,
+          current,
+          'disable',
+          key,
+        );
+        const statusAnswer = await actions.confirm(
+          session,
+          current,
+          statusPreview.previewId,
+          {
+            manifestDigest: statusPreview.manifestDigest,
+            acknowledged: true,
+          },
+          ['disable', 'reenable', 'deprovision'],
+        );
+        startFails = false;
+        const before = starts.length;
+        const started = await jobs.dispatchBatches(customer);
+        const inputs = starts.slice(before);
+        const updateInputs = inputs.filter(
+          (input) => input.jobId === updateAnswer.receipt.jobId,
+        );
+        const statusInputs = inputs.filter(
+          (input) => input.jobId === statusAnswer.receipt.jobId,
+        );
+        assert.equal(started, 2, 'One pass reserves both confirmed jobs.');
+        assert.equal(updateInputs.length, 1);
+        assert.equal(statusInputs.length, 1);
+        assert.equal(updateInputs[0].kind, 'device-update');
+        assert.equal(statusInputs[0].kind, 'device-status');
+        for (const input of [updateInputs[0], statusInputs[0]]) {
+          const batch = (
+            await migrator.query(
+              'SELECT * FROM cc.job_batches WHERE job_id=$1 AND batch=$2',
+              [input.jobId, input.batch],
+            )
+          ).rows[0];
+          assert.equal(batch.status, 'starting');
+          assert.ok(batch.execution_id);
+          assert.equal(batch.attempt_id, input.attemptId);
+        }
+        // Neither job finished, so both batches held a slot at the same time.
+        const live = (
+          await migrator.query(
+            `SELECT status,finished_at FROM cc.jobs
+              WHERE job_id=ANY($1::uuid[]) ORDER BY display_id`,
+            [[updateAnswer.receipt.jobId, statusAnswer.receipt.jobId]],
+          )
+        ).rows;
+        assert.equal(live.length, 2);
+        for (const row of live) {
+          assert.equal(row.status, 'running');
+          assert.equal(row.finished_at, null);
+        }
+      },
+    );
+
+    await check(
       'B9c a failed start leaves its batch starting for the recovery pass',
       async () => {
         // End the earlier jobs of this suite, so this check owns the free batch slots.
@@ -719,6 +954,201 @@ export async function qualifyDeviceWriteConfirm({
         assert.equal(Number(batch.attempt_count), 1);
       },
     );
+
+    await check(
+      'B9c a mixed import Execute links each change to its batch input operation and starts both jobs',
+      async () => {
+        // Two free batch slots, and no other pipeline job of the customer in the pass.
+        await ensureConcurrency(4);
+        await cancelOtherPipelineJobs();
+        await migrator.query(
+          `UPDATE cc.devices SET notes='old'
+            WHERE customer_id=$1 AND device_id IN ('b9c-a','b9c-b')`,
+          [customer],
+        );
+        // One field change and one Disable change for each of two devices.
+        const plan = await importPlan([
+          {
+            kind: 'change',
+            sourceRow: 1,
+            deviceId: 'b9c-a',
+            changeType: 'field',
+            field: 'notes',
+            mode: 'replace',
+            currentValue: 'old',
+            newValue: 'new-b9c-a',
+          },
+          {
+            kind: 'change',
+            sourceRow: 2,
+            deviceId: 'b9c-b',
+            changeType: 'field',
+            field: 'notes',
+            mode: 'replace',
+            currentValue: 'old',
+            newValue: 'new-b9c-b',
+          },
+          {
+            kind: 'change',
+            sourceRow: 3,
+            deviceId: 'b9c-a',
+            changeType: 'status',
+            action: 'disable',
+            currentValue: 'ACTIVE',
+            newValue: 'DISABLED',
+          },
+          {
+            kind: 'change',
+            sourceRow: 4,
+            deviceId: 'b9c-b',
+            changeType: 'status',
+            action: 'disable',
+            currentValue: 'ACTIVE',
+            newValue: 'DISABLED',
+          },
+        ]);
+        const recorded = [];
+        const recorder = {
+          query(text, values) {
+            recorded.push({ text, values });
+            return runtime.query(text, values);
+          },
+        };
+        const execute = new DeviceImportExecute(
+          databaseFor(recorder),
+          plannerStorage,
+          jobs,
+          { confirm: confirmations },
+        );
+        startFails = false;
+        const before = starts.length;
+        const answer = await execute.execute(
+          session,
+          current,
+          plan.displayId,
+          {
+            planId: plan.planId,
+            planRevision: plan.revision,
+            typedPhrase: null,
+          },
+          randomUUID(),
+        );
+        assert.deepEqual(
+          answer.receipts.map((receipt) => receipt.action),
+          ['update-device-annotations', 'disable-devices'],
+          'Execute creates the update job first, then the Disable job.',
+        );
+        const fieldJob = answer.receipts[0].jobId;
+        const statusJob = answer.receipts[1].jobId;
+        // The stored link of each change holds the operation number of its item in the real batch
+        // input file that the planner staged for that job.
+        const fieldOperations = new Map(
+          (await inputItems(fieldJob)).map((item) => [
+            item.entityId,
+            item.operationNumber,
+          ]),
+        );
+        const statusOperations = new Map(
+          (await inputItems(statusJob)).map((item) => [
+            item.entityId,
+            item.operationNumber,
+          ]),
+        );
+        assert.deepEqual([...fieldOperations.values()].sort(), [1, 2]);
+        assert.deepEqual([...statusOperations.values()].sort(), [1, 2]);
+        const changes = (
+          await migrator.query(
+            `SELECT ordinal,device_id,change_type,field,status_action,linked_job_id,
+               operation_number,not_run_reason
+              FROM cc.device_import_changes WHERE job_id=$1 ORDER BY ordinal`,
+            [plan.jobId],
+          )
+        ).rows;
+        assert.equal(changes.length, 4);
+        for (const change of changes) {
+          assert.equal(change.not_run_reason, null);
+          if (change.change_type === 'field') {
+            assert.equal(change.linked_job_id, fieldJob);
+            assert.equal(
+              Number(change.operation_number),
+              fieldOperations.get(change.device_id),
+            );
+          } else {
+            assert.equal(change.linked_job_id, statusJob);
+            assert.equal(
+              Number(change.operation_number),
+              statusOperations.get(change.device_id),
+            );
+          }
+        }
+        const previewIds = (
+          await migrator.query(
+            `SELECT p.preview_id FROM cc.device_update_previews p
+              JOIN cc.device_update_jobs u ON u.job_id=p.job_id
+              WHERE u.import_job_id=$1 ORDER BY p.preview_id`,
+            [plan.jobId],
+          )
+        ).rows.map((row) => row.preview_id);
+        assert.equal(previewIds.length, 2);
+        // The link reads the preview targets, so it runs before the plan's one drop. The drop names
+        // every preview of the plan.
+        const linkAt = recorded.findIndex((call) =>
+          call.text.includes('cc.link_device_import_jobs'),
+        );
+        const drops = recorded.filter((call) =>
+          call.text.includes('cc.drop_confirmed_preview_targets'),
+        );
+        assert.ok(linkAt >= 0, 'The Execute runs the import link.');
+        assert.equal(drops.length, 1, 'One drop for the whole plan.');
+        assert.ok(
+          recorded.indexOf(drops[0]) > linkAt,
+          'The link runs before the drop of the preview targets.',
+        );
+        assert.deepEqual(
+          JSON.parse(drops[0].values[0]).slice().sort(),
+          previewIds.slice().sort(),
+        );
+        const detail = (
+          await migrator.query(
+            'SELECT plan_state,plan_revision FROM cc.device_import_jobs WHERE job_id=$1',
+            [plan.jobId],
+          )
+        ).rows[0];
+        assert.equal(detail.plan_state, 'executed');
+        assert.equal(Number(detail.plan_revision), plan.revision + 1);
+        // The status job starts at once. No batch waits for the update job (J1).
+        const inputs = starts.slice(before);
+        const updateInputs = inputs.filter((input) => input.jobId === fieldJob);
+        const statusInputs = inputs.filter(
+          (input) => input.jobId === statusJob,
+        );
+        assert.equal(updateInputs.length, 1);
+        assert.equal(statusInputs.length, 1);
+        for (const input of [updateInputs[0], statusInputs[0]]) {
+          const batch = (
+            await migrator.query(
+              'SELECT * FROM cc.job_batches WHERE job_id=$1 AND batch=$2',
+              [input.jobId, input.batch],
+            )
+          ).rows[0];
+          assert.equal(batch.status, 'starting');
+          assert.ok(batch.execution_id);
+          assert.equal(batch.attempt_id, input.attemptId);
+        }
+        const live = (
+          await migrator.query(
+            `SELECT status,finished_at FROM cc.jobs WHERE job_id=ANY($1::uuid[])
+              ORDER BY display_id`,
+            [[fieldJob, statusJob]],
+          )
+        ).rows;
+        assert.equal(live.length, 2);
+        for (const row of live) {
+          assert.equal(row.status, 'running');
+          assert.equal(row.finished_at, null);
+        }
+      },
+    );
   } finally {
     await migrator
       .query(
@@ -735,5 +1165,5 @@ export async function qualifyDeviceWriteConfirm({
     await artifactStore.close().catch(() => undefined);
     await rm(artifactDirectory, { recursive: true, force: true });
   }
-  return results;
+  return finish();
 }

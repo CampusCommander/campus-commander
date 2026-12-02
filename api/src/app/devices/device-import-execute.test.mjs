@@ -1368,7 +1368,7 @@ test('a plan without a Deprovision ignores a typed phrase', async () => {
   );
 });
 
-test('a status plan fills one preview per action and reason, and every job waits', async () => {
+test('a status plan fills one preview per action and reason, and links every job once', async () => {
   reset();
   changes = [
     fieldChange(0, 'dev-a'),

@@ -224,17 +224,45 @@ export async function qualifyDeviceUpdates({
     new DeviceWriteConfirm(target, new JobPlanner(storage), storage);
   const confirmations = confirmationsFor(database);
   const updates = new DeviceUpdates(database, cache, confirmations);
+  /**
+   * The old confirmation of card B10, as today's path runs it: read the preview manifest through
+   * `cc.read_device_update_preview_manifest`, store it, and confirm through
+   * `cc.confirm_device_update_preview`. The planner drops the preview targets, so a check that
+   * reads the operations or the manifest of an old job takes its job from here.
+   */
+  const oldPathStage = async (
+    preview,
+    version = session.identity.permissionVersion,
+  ) => {
+    const previewId = preview.previewId ?? preview.preview_id;
+    const manifest = (
+      await database.connection.query(
+        `SELECT cc.read_device_update_preview_manifest($1::uuid,$2::integer,$3::text,$4::uuid)
+          AS result`,
+        [session.identity.id, version, customer, previewId],
+      )
+    ).rows[0].result;
+    if (manifest.outcome !== 'manifest')
+      throw new Error(
+        `The manifest read answered ${JSON.stringify(manifest)}.`,
+      );
+    const artifactId = await storeJsonDocument(
+      artifactStore,
+      manifest.manifest,
+    );
+    createdArtifacts.add(artifactId);
+    return {
+      previewId,
+      digest: manifest.manifest.preview.manifestDigest,
+      artifactId,
+    };
+  };
   /** One confirmation through the old function, for a check that reads its operations. */
   const oldPathConfirm = async (
     preview,
     version = session.identity.permissionVersion,
   ) => {
-    const previewId = preview.previewId ?? preview.preview_id;
-    const digest = preview.manifestDigest ?? preview.manifest_digest;
-    const artifactId = await storeJsonDocument(artifactStore, {
-      preview: { previewId },
-    });
-    createdArtifacts.add(artifactId);
+    const staged = await oldPathStage(preview, version);
     const result = (
       await database.connection.query(
         `SELECT cc.confirm_device_update_preview($1::uuid,$2::integer,$3::text,
@@ -243,9 +271,9 @@ export async function qualifyDeviceUpdates({
           session.identity.id,
           version,
           customer,
-          previewId,
-          digest,
-          artifactId,
+          staged.previewId,
+          staged.digest,
+          staged.artifactId,
           randomUUID(),
         ],
       )
@@ -800,6 +828,9 @@ export async function qualifyDeviceUpdates({
         chunks.push(chunk);
       const document = JSON.parse(Buffer.concat(chunks).toString());
       assert.equal(document.preview.previewId, preview.previewId);
+      assert.equal(document.targets.length, 4);
+      assert.equal(document.requester, actor);
+      assert.equal(document.confirmer, actor);
     });
 
     await check(
@@ -928,6 +959,83 @@ export async function qualifyDeviceUpdates({
           await artifactStore.remove({ artifactId, attemptId }),
           true,
           'An unreferenced manifest is removable.',
+        );
+      },
+    );
+
+    await check(
+      'B3 a manifest removed before the confirmation fails it',
+      async () => {
+        fresh(['b3-a']);
+        const other = await updates.preview(session, current, {
+          ...key,
+          changes: [
+            { field: 'annotatedLocation', mode: 'replace', value: 'Room 12' },
+          ],
+        });
+        const staged = await oldPathStage(other);
+        const attemptId = (
+          await migrator.query(
+            'SELECT attempt_id FROM cc.artifacts WHERE id=$1',
+            [staged.artifactId],
+          )
+        ).rows[0].attempt_id;
+        assert.equal(
+          await artifactStore.remove({
+            artifactId: staged.artifactId,
+            attemptId,
+          }),
+          true,
+        );
+        // The old function checks the manifest artifact of its caller. A removed manifest refuses
+        // the confirmation, as today's API path answers a 500 from this outcome.
+        const result = (
+          await database.connection.query(
+            `SELECT cc.confirm_device_update_preview($1::uuid,$2::integer,$3::text,
+              $4::uuid,$5::text,$6::text,$7::uuid) AS result`,
+            [
+              session.identity.id,
+              1,
+              customer,
+              staged.previewId,
+              staged.digest,
+              staged.artifactId,
+              randomUUID(),
+            ],
+          )
+        ).rows[0].result;
+        assert.equal(result.outcome, 'artifact-missing');
+        assert.equal(
+          (
+            await migrator.query(
+              'SELECT job_id FROM cc.device_update_previews WHERE preview_id=$1',
+              [staged.previewId],
+            )
+          ).rows[0].job_id,
+          null,
+          'The refused preview holds no job.',
+        );
+        assert.equal(
+          (
+            await migrator.query(
+              `SELECT count(*)::integer AS count FROM cc.jobs j
+               JOIN cc.device_update_previews p ON p.job_id=j.job_id
+               WHERE p.preview_id=$1`,
+              [staged.previewId],
+            )
+          ).rows[0].count,
+          0,
+          'A missing manifest creates no job.',
+        );
+        assert.equal(
+          (
+            await migrator.query(
+              'SELECT count(*)::integer AS count FROM cc.artifacts WHERE id=$1',
+              [staged.artifactId],
+            )
+          ).rows[0].count,
+          0,
+          'The removed manifest holds no artifact row.',
         );
       },
     );
@@ -1774,6 +1882,135 @@ export async function qualifyDeviceUpdates({
         }
       },
     );
+
+    // R2-F1 (round 4) stays with the old path until card B10 removes it: the clock has no lock. A
+    // confirmation that waits on the manifest artifact reads the expiry again after every blocking
+    // lock and before its first write.
+    const oldPathWaitPastExpiry = async ({ name, lock, blockingLock }) => {
+      await check(name, async () => {
+        fresh(['b3-a']);
+        const other = await updates.preview(session, current, {
+          ...key,
+          changes: [
+            { field: 'annotatedLocation', mode: 'replace', value: 'Room 12' },
+          ],
+        });
+        const staged = await oldPathStage(other);
+        const holder = await connect('cc-migrator', 'cc-app');
+        const caller = await connect('cc-app', 'cc-app');
+        let pending;
+        try {
+          await holder.query('BEGIN');
+          await holder.query(lock, [staged.artifactId]);
+          const holderPid = (
+            await holder.query('SELECT pg_backend_pid() AS pid')
+          ).rows[0].pid;
+          const callerPid = (
+            await caller.query('SELECT pg_backend_pid() AS pid')
+          ).rows[0].pid;
+          await migrator.query(
+            "UPDATE cc.device_update_previews SET expires_at=clock_timestamp()+interval '3 seconds' WHERE preview_id=$1",
+            [staged.previewId],
+          );
+          pending = caller
+            .query(
+              `SELECT cc.confirm_device_update_preview($1::uuid,$2::integer,$3::text,
+                $4::uuid,$5::text,$6::text,$7::uuid) AS result`,
+              [
+                session.identity.id,
+                1,
+                customer,
+                staged.previewId,
+                staged.digest,
+                staged.artifactId,
+                randomUUID(),
+              ],
+            )
+            .then(
+              (value) => ({ value }),
+              (error) => ({ error }),
+            );
+          let waited = false;
+          for (let round = 0; round < 200; round += 1) {
+            const held = (
+              await migrator.query(
+                'SELECT $2::int = ANY(pg_blocking_pids($1::int)) AS held',
+                [callerPid, holderPid],
+              )
+            ).rows[0].held;
+            if (held === true) {
+              waited = true;
+              break;
+            }
+            await sleep(25);
+          }
+          assert.equal(waited, true, blockingLock);
+          await sleep(3300);
+          await holder.query('COMMIT');
+          const answer = await pending;
+          assert.equal(
+            answer.error,
+            undefined,
+            `The confirmation failed: ${answer.error?.message}`,
+          );
+          const result = answer.value.rows[0].result;
+          assert.equal(
+            result.outcome,
+            'preview-expired',
+            'The confirmation refuses after the wait crosses the expiry.',
+          );
+          assert.equal(
+            (
+              await migrator.query(
+                'SELECT job_id FROM cc.device_update_previews WHERE preview_id=$1',
+                [staged.previewId],
+              )
+            ).rows[0].job_id,
+            null,
+            'The expired preview holds no job.',
+          );
+          assert.equal(
+            (
+              await migrator.query(
+                `SELECT count(*)::integer AS count FROM cc.jobs j
+                 JOIN cc.device_update_previews p ON p.job_id=j.job_id
+                 WHERE p.preview_id=$1`,
+                [staged.previewId],
+              )
+            ).rows[0].count,
+            0,
+            'The expired confirmation creates no job.',
+          );
+          assert.equal(
+            (
+              await migrator.query(
+                'SELECT reference_count FROM cc.artifacts WHERE id=$1',
+                [staged.artifactId],
+              )
+            ).rows[0].reference_count,
+            0,
+            'The expired confirmation references no manifest artifact.',
+          );
+        } finally {
+          await holder.query('ROLLBACK').catch(() => undefined);
+          if (pending) await pending;
+          await Promise.allSettled([holder.end(), caller.end()]);
+        }
+      });
+    };
+
+    await oldPathWaitPastExpiry({
+      name: 'B3 confirmation rechecks expiry after the manifest advisory lock waits',
+      lock: 'SELECT pg_advisory_xact_lock(hashtextextended($1::text,0))',
+      blockingLock:
+        'The confirmation waits on the manifest artifact advisory lock.',
+    });
+
+    await oldPathWaitPastExpiry({
+      name: 'B3 confirmation rechecks expiry after the artifact row lock waits',
+      lock: 'SELECT 1 FROM cc.artifacts WHERE id=$1 FOR UPDATE',
+      blockingLock: 'The confirmation waits on the artifact row lock.',
+    });
 
     await check(
       'B3 confirmation takes the global access lock before its preview row',
