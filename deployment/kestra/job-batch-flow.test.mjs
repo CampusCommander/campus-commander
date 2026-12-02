@@ -19,7 +19,7 @@ const jobBatchInputs = [
   'inputArtifactId',
   'correlationId',
 ];
-/** The retry of deployment/kestra/device-update.yaml. */
+/** The retry of deployment/kestra/job-batch.yaml. */
 const dispatchRetry = {
   type: 'constant',
   interval: 'PT5S',

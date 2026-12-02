@@ -19,7 +19,6 @@ import { qualifyDeviceStatusJobs } from './device-status-jobs.integration.mjs';
 import { qualifyDeviceCommandPolls } from './device-command-polls.integration.mjs';
 import { qualifyDeviceCommandAnswers } from './device-command-answers.integration.mjs';
 import { qualifyEntityEntries } from './entity-entries.integration.mjs';
-import { qualifyWorkerWrites } from './worker-write.integration.mjs';
 import { qualifyJobsApi } from './jobs-api.integration.mjs';
 import { qualifyJobService } from './job-service.integration.mjs';
 import { qualifyDeviceExportImport } from './device-export-import.integration.mjs';
@@ -754,13 +753,6 @@ try {
   );
   results.push(
     ...(await qualifyEntityEntries({
-      runtime,
-      migrator: migrators[0],
-      issuer,
-    })),
-  );
-  results.push(
-    ...(await qualifyWorkerWrites({
       runtime,
       migrator: migrators[0],
       issuer,
