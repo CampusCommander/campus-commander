@@ -1,4 +1,8 @@
-import { jobDetailSchema } from '@campus/application-contracts';
+import { NotFoundException } from '@nestjs/common';
+import {
+  jobDetailSchema,
+  jobOperationsPageSchema,
+} from '@campus/application-contracts';
 import type {
   JobActivity,
   JobDetail,
@@ -7,7 +11,7 @@ import type {
   JobSummary,
   SessionResponse,
 } from '@campus/application-contracts';
-import type { Jobs, ReconcileAuthorizer } from './jobs';
+import { decodeOperationCursor, type Jobs, type ReconcileAuthorizer } from './jobs';
 import type { JobBatchCancel } from './job-batch-cancel';
 import type { JobBatchReconcile } from './job-batch-reconcile';
 
@@ -15,7 +19,7 @@ import type { JobBatchReconcile } from './job-batch-reconcile';
  * The route switch of the device write jobs (fan-out addendum section 10.3, card B9b). Each route
  * reads the job header through `Jobs.header`, which applies `cc.job_visible` after `Jobs.customer`,
  * and chooses the pipeline read only for a job with a `batch_count`. A missing header and a header
- * without a `batch_count` keep today's read, and a refused person receives today's refusal.
+ * without a `batch_count` keep today's answer, and a refused person receives today's refusal.
  *
  * The loader runs only for a pipeline job. A job without a `batch_count` never reaches it.
  */
@@ -33,15 +37,6 @@ export interface JobRouteSwitchJobs {
     displayId: string,
     query?: unknown,
   ): Promise<JobDetail>;
-  operations(
-    session: SessionResponse,
-    customerId: string,
-    displayId: string,
-    attention: boolean,
-    cursor: string | undefined,
-    limit: number | undefined,
-    numbers?: number[],
-  ): Promise<JobOperationsPage>;
   cancel(
     session: SessionResponse,
     customerId: string,
@@ -143,7 +138,10 @@ export class JobRouteSwitch {
       : jobDetailSchema.parse({ ...answer, executionCounts: counts });
   }
 
-  /** One page of the operations of one job. */
+  /**
+   * One page of the operations of one job. A job without a `batch_count` holds no operation rows,
+   * so it runs the header read and the cursor check and answers the empty page (card B10a item 4).
+   */
   async operations(
     session: SessionResponse,
     customerId: string,
@@ -164,15 +162,15 @@ export class JobRouteSwitch {
         limit,
         numbers,
       );
-    return this.jobs.operations(
-      session,
-      customerId,
-      displayId,
-      attention,
-      cursor,
-      limit,
-      numbers,
-    );
+    if (job === undefined)
+      throw new NotFoundException({ reason: 'job-not-found' });
+    // The cursor must satisfy the route's domain. A cursor outside it answers job-not-found, as
+    // the old operations read answers it.
+    decodeOperationCursor(cursor);
+    return jobOperationsPageSchema.parse({
+      operations: [],
+      nextCursor: null,
+    });
   }
 
   /** Request the cancel of one job. The SQL function of the job kind decides every refusal. */
