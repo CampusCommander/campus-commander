@@ -585,7 +585,8 @@ export async function qualifyJobBatchRunner({
     admin(
       `SELECT publication_id::text AS publication_id,revision::integer AS revision,
         status_changed,device_ids,removed_ids,batch
-        FROM cc.job_publications WHERE job_id=$1 ORDER BY publication_id`,
+        FROM cc.job_publications WHERE job_id=$1
+        ORDER BY cc.job_publications.publication_id`,
       [jobId],
     );
   const artifactRow = (id) =>
@@ -1030,7 +1031,8 @@ export async function qualifyJobBatchRunner({
         const publication = await adminRow(
           `SELECT publication_id::text AS publication_id,device_ids,removed_ids,batch
             FROM cc.job_publications
-            WHERE job_id=$1 ORDER BY publication_id DESC LIMIT 1`,
+            WHERE job_id=$1
+            ORDER BY cc.job_publications.publication_id DESC LIMIT 1`,
           [jobId],
         );
         assert.deepEqual(publication.device_ids, [kept]);
