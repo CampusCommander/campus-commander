@@ -5,7 +5,7 @@ import { parse } from 'yaml';
 
 /** The inputs of the validation flow, in contract order (design section 6). */
 const deviceImportInputs = ['customerId', 'jobId', 'leaseId', 'correlationId'];
-/** The retry of deployment/kestra/device-update.yaml. */
+/** The retry of deployment/kestra/job-batch.yaml. */
 const dispatchRetry = {
   type: 'constant',
   interval: 'PT5S',

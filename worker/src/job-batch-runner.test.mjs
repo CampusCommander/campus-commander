@@ -15,6 +15,7 @@ import {
   testClock,
 } from '../../libs/google-connection/src/lib/batch-fake.mjs';
 import { JobBatchRunner, jobBatchRequestSchema } from './job-batch-runner.ts';
+import { EntityCacheError } from './entity-cache.ts';
 import { DeviceSyncError } from './device-sync.ts';
 
 /**
@@ -79,6 +80,28 @@ function updateItem(operationNumber, entityId, requestedValue = '/School B') {
   };
 }
 
+/** One update item of a fixture input file with two field rows. */
+function twoFieldItem(operationNumber, entityId) {
+  return {
+    operationNumber,
+    entityId,
+    serialNumber: `S-${entityId}`,
+    orgUnitPath: '/School A',
+    fields: [
+      {
+        field: 'annotatedLocation',
+        baselineValue: '/School A',
+        requestedValue: '/School B',
+      },
+      {
+        field: 'annotatedUser',
+        baselineValue: null,
+        requestedValue: 'teacher@example.org',
+      },
+    ],
+  };
+}
+
 /** One command item of a fixture input file. */
 function commandItem(operationNumber, entityId) {
   return {
@@ -124,6 +147,7 @@ function resultFile(version, items, sending = [], batch = 0) {
 /** A database that answers the batch functions and records the publish order. */
 function makeDatabase(state, events) {
   const sqls = [];
+  const calls = [];
   const answers = {
     'cc.claim_job_batch': () => {
       const outcome = state.busyAlways
@@ -167,14 +191,17 @@ function makeDatabase(state, events) {
   }
   return {
     sqls,
-    async query(sql) {
+    calls,
+    async query(sql, values) {
       sqls.push(sql);
+      calls.push({ sql, values });
       return { rows: [{ result: handle(sql) }] };
     },
     async transaction(run) {
       return run({
         async query(sql, values) {
           sqls.push(sql);
+          calls.push({ sql, values });
           if (!sql.includes('cc.publish_job_batch_result'))
             return { rows: [{ result: handle(sql) }] };
           const [, job, batch, , version, artifactId, counts, final] = values;
@@ -184,6 +211,7 @@ function makeDatabase(state, events) {
             counts,
             final,
             nextPollAt: values[8],
+            entities: JSON.parse(values[9]),
           });
           events.push(['publish', version]);
           if (state.publishRejection !== null)
@@ -739,6 +767,203 @@ test('the final version carries the write-response observation', async () => {
   ]);
 });
 
+test('a divergent 2xx answer settles value-differs with the observed value', async () => {
+  const fixtureValue = fixture();
+  seedInput(fixtureValue.store, inputFile([updateItem(1, 'd1')]));
+  fixtureValue.reader.patchDevices = async (
+    _credential,
+    _customer,
+    writes,
+    _signal,
+    options,
+  ) => {
+    const id = writes[0].deviceId;
+    await options.onSend([id]);
+    // Google accepts the write but answers another value than the one requested. The comparison
+    // fails, and the answer is still the observation that the cache must show.
+    await options.onResponse({
+      id,
+      request: { id },
+      attempts: { quota: 0, transient: 0 },
+      status: 200,
+      outcome: {
+        kind: 'success',
+        pageIndex: 0,
+        hasNextPage: false,
+        page: {
+          deviceId: id,
+          serialNumber: `S-${id}`,
+          model: null,
+          assetTag: null,
+          orgUnitPath: '/School A',
+          lastContact: null,
+          annotatedLocation: '/School C',
+          annotatedUser: null,
+          notes: null,
+          status: 'ACTIVE',
+        },
+      },
+    });
+    await options.onBatch({ round: 1, sentCount: 1 });
+  };
+  const answer = await runnerOf(fixtureValue).run(
+    requestOf(),
+    AbortSignal.timeout(5000),
+  );
+  assert.equal(answer.outcome, 'settled');
+  const final = stagedVersions(fixtureValue.store).at(-1);
+  assert.deepEqual(
+    [
+      final.items[0].outcome,
+      final.items[0].reason,
+      final.items[0].verifiedBy,
+      final.items[0].googleStatus,
+    ],
+    ['failed', 'value-differs', 'write-response', 200],
+  );
+  assert.deepEqual(final.items[0].fields, [
+    { field: 'annotatedLocation', observedValue: '/School C' },
+  ]);
+  // J2: the cache shows the state of Google, so the observed value of the answered item is the
+  // published evidence even though the comparison failed.
+  assert.deepEqual(fixtureValue.state.publishCalls.at(-1).entities, [
+    {
+      operationNumber: 1,
+      deviceId: 'd1',
+      source: 'write-response',
+      observedAt: new Date(base + 1000).toISOString(),
+      values: { annotatedLocation: '/School C' },
+    },
+  ]);
+});
+
+test('a successful transient retry records its history and the returned value', async () => {
+  const fixtureValue = fixture();
+  seedInput(fixtureValue.store, inputFile([updateItem(1, 'd1')]));
+  fixtureValue.reader.patchDevices = async (
+    _credential,
+    _customer,
+    writes,
+    _signal,
+    options,
+  ) => {
+    const id = writes[0].deviceId;
+    await options.onSend([id]);
+    await options.onResponse(retryEvent(id));
+    await options.onResponse({
+      id,
+      request: { id },
+      attempts: { quota: 0, transient: 1 },
+      status: 200,
+      outcome: {
+        kind: 'success',
+        pageIndex: 0,
+        hasNextPage: false,
+        page: {
+          deviceId: id,
+          serialNumber: `S-${id}`,
+          model: null,
+          assetTag: null,
+          orgUnitPath: '/School A',
+          lastContact: null,
+          annotatedLocation: '/School B',
+          annotatedUser: null,
+          notes: null,
+          status: 'ACTIVE',
+        },
+      },
+    });
+    await options.onBatch({ round: 2, sentCount: 1 });
+  };
+  const answer = await runnerOf(fixtureValue).run(
+    requestOf(),
+    AbortSignal.timeout(5000),
+  );
+  assert.equal(answer.outcome, 'settled');
+  const final = stagedVersions(fixtureValue.store).at(-1);
+  assert.deepEqual(
+    [
+      final.items[0].outcome,
+      final.items[0].transientRetries,
+      final.items[0].verifiedBy,
+    ],
+    ['succeeded', 1, 'write-response'],
+  );
+  assert.deepEqual(final.items[0].fields, [
+    { field: 'annotatedLocation', observedValue: '/School B' },
+  ]);
+});
+
+test('one PATCH per device carries both fields and returns both observations', async () => {
+  const fixtureValue = fixture();
+  const writesSeen = [];
+  fixtureValue.reader.patchDevices = async (
+    _credential,
+    _customer,
+    writes,
+    _signal,
+    options,
+  ) => {
+    writesSeen.push(
+      writes.map((write) => ({
+        deviceId: write.deviceId,
+        fields: { ...write.fields },
+      })),
+    );
+    const ids = writes.map((write) => write.deviceId);
+    await options.onSend(ids);
+    for (const write of writes)
+      await options.onResponse({
+        id: write.deviceId,
+        request: { id: write.deviceId },
+        attempts: { quota: 0, transient: 0 },
+        status: 200,
+        outcome: {
+          kind: 'success',
+          pageIndex: 0,
+          hasNextPage: false,
+          page: {
+            deviceId: write.deviceId,
+            serialNumber: `S-${write.deviceId}`,
+            model: null,
+            assetTag: null,
+            orgUnitPath: '/School A',
+            lastContact: null,
+            annotatedLocation: write.fields.annotatedLocation ?? null,
+            annotatedUser: write.fields.annotatedUser ?? null,
+            notes: null,
+            status: 'ACTIVE',
+          },
+        },
+      });
+    await options.onBatch({ round: 1, sentCount: ids.length });
+  };
+  seedInput(fixtureValue.store, inputFile([twoFieldItem(1, 'd1')]));
+  const answer = await runnerOf(fixtureValue).run(
+    requestOf(),
+    AbortSignal.timeout(5000),
+  );
+  assert.equal(answer.outcome, 'settled');
+  // One write leaves for the device, with both requested values in the same PATCH.
+  assert.deepEqual(writesSeen, [
+    [
+      {
+        deviceId: 'd1',
+        fields: {
+          annotatedLocation: '/School B',
+          annotatedUser: 'teacher@example.org',
+        },
+      },
+    ],
+  ]);
+  const final = stagedVersions(fixtureValue.store).at(-1);
+  assert.equal(final.items[0].outcome, 'succeeded');
+  assert.deepEqual(final.items[0].fields, [
+    { field: 'annotatedLocation', observedValue: '/School B' },
+    { field: 'annotatedUser', observedValue: 'teacher@example.org' },
+  ]);
+});
+
 test('a command item in sending becomes unknown and is never sent again', async () => {
   const fixtureValue = fixture({ kind: 'device-command', action: 'reboot' });
   seedInput(
@@ -768,6 +993,45 @@ test('a command item in sending becomes unknown and is never sent again', async 
     fixtureValue.state.publishCalls.at(-1).nextPollAt,
     final.items[1].pollAfter,
   );
+});
+
+test('a lost issuance answer settles the command unknown and never issued', async () => {
+  // The port of check D1 of device-command-answers.integration.mjs: the issue POST leaves the
+  // worker and its answer never arrives before the call ends. The old command job that D1 built
+  // no longer exists, so the runner carries the rule: the item ends unknown, and the fan-in turns
+  // that settlement into needs-review.
+  const fixtureValue = fixture({ kind: 'device-command', action: 'reboot' });
+  seedInput(fixtureValue.store, inputFile([commandItem(1, 'd1')]));
+  let sent = 0;
+  fixtureValue.reader.issueDeviceCommands = async (
+    _credential,
+    _customer,
+    commands,
+    _signal,
+    options,
+  ) => {
+    sent += 1;
+    await options.onSend(commands.map((command) => command.deviceId));
+    // The POST left the worker, and the call ends before its answer arrives.
+  };
+  const answer = await runnerOf(fixtureValue).run(
+    requestOf({ kind: 'device-command' }),
+    AbortSignal.timeout(5000),
+  );
+  assert.equal(answer.outcome, 'settled');
+  assert.equal(sent, 1);
+  const final = stagedVersions(fixtureValue.store).at(-1);
+  assert.deepEqual(
+    [
+      final.items[0].outcome,
+      final.items[0].reason,
+      final.items[0].googleStatus,
+      final.items[0].commandId,
+    ],
+    ['unknown', 'ambiguous', null, null],
+  );
+  // No HTTP answer, so no stored status and no issued command.
+  assert.equal(fixtureValue.reader.calls.length, 0);
 });
 
 test('a Reboot command gets a 7-day watch window', async () => {
@@ -844,6 +1108,47 @@ test('an update item in sending is read back before the next round', async () =>
   assert.equal(final.items[0].verifiedBy, 'read-back');
   assert.equal(final.items[1].outcome, 'succeeded');
   assert.equal(final.items[1].verifiedBy, 'write-response');
+});
+
+test('more than 250 unknown targets read back in bounded rounds', async () => {
+  const fixtureValue = fixture();
+  const count = 501;
+  const items = Array.from({ length: count }, (_, index) =>
+    updateItem(index + 1, `d${index + 1}`),
+  );
+  seedInput(fixtureValue.store, inputFile(items));
+  // Every operation of the earlier version was in flight, so each one needs the read-back.
+  seedCurrent(
+    fixtureValue.store,
+    fixtureValue.state,
+    resultFile(
+      1,
+      items.map((item) => resultItem(item.operationNumber, 'pending')),
+      items.map((item) => item.entityId),
+    ),
+  );
+  const answer = await runnerOf(fixtureValue).run(
+    requestOf(),
+    AbortSignal.timeout(30_000),
+  );
+  assert.equal(answer.outcome, 'settled');
+  // The read-back cuts its targets at the legal chunk of 250, not at the old five SQL settlements.
+  assert.deepEqual(
+    fixtureValue.state.readBacks.map((ids) => ids.length),
+    [250, 250, 1],
+  );
+  assert.equal(
+    new Set(fixtureValue.state.readBacks.flat()).size,
+    count,
+    'a target was read back twice or never',
+  );
+  const final = stagedVersions(fixtureValue.store).at(-1);
+  assert.equal(
+    final.items.filter(
+      (item) => item.outcome === 'succeeded' && item.verifiedBy === 'read-back',
+    ).length,
+    count,
+  );
 });
 
 test('a renew that reads a cancel request stops the next round', async () => {
@@ -1009,6 +1314,290 @@ test('a credential that cannot open records key-unavailable and skips every item
       ['skipped', 'key-unavailable'],
       ['skipped', 'key-unavailable'],
     ],
+  );
+});
+
+test('a refused part fails its operation without a read-back or a job failure', async () => {
+  const refusals = [
+    {
+      status: 403,
+      kind: 'auth',
+      reason: 'forbidden',
+      outcomeReason: 'forbidden',
+      jobFailure: 'permission-denied',
+    },
+    {
+      status: 400,
+      kind: 'rejected',
+      reason: 'badRequest',
+      outcomeReason: 'badRequest',
+      jobFailure: null,
+    },
+    {
+      status: 404,
+      kind: 'not-found',
+      reason: 'notFound',
+      outcomeReason: 'not-found',
+      jobFailure: null,
+    },
+  ];
+  for (const refusal of refusals) {
+    const fixtureValue = fixture();
+    let reads = 0;
+    let groups = 0;
+    const reader = fixtureValue.reader;
+    const states = reader.deviceStates.bind(reader);
+    reader.deviceStates = async (...args) => {
+      reads += 1;
+      return states(...args);
+    };
+    reader.patchDevices = async (
+      _credential,
+      _customer,
+      writes,
+      _signal,
+      options,
+    ) => {
+      groups += 1;
+      await options.onSend(writes.map((write) => write.deviceId));
+      for (const write of writes)
+        await options.onResponse({
+          id: write.deviceId,
+          request: { id: write.deviceId },
+          attempts: { quota: 0, transient: 0 },
+          status: refusal.status,
+          outcome: {
+            kind: 'failed',
+            failure: {
+              kind: refusal.kind,
+              status: refusal.status,
+              reason: refusal.reason,
+              attempts: { quota: 0, transient: 0 },
+              body: null,
+            },
+          },
+        });
+      await options.onBatch({ round: 1, sentCount: writes.length });
+    };
+    seedInput(
+      fixtureValue.store,
+      inputFile([updateItem(1, 'd1'), updateItem(2, 'd2')]),
+    );
+    const answer = await runnerOf(fixtureValue).run(
+      requestOf(),
+      AbortSignal.timeout(5000),
+    );
+    assert.equal(answer.outcome, 'settled', `status ${refusal.status}`);
+    assert.equal(
+      answer.failure,
+      refusal.jobFailure,
+      `status ${refusal.status}`,
+    );
+    assert.equal(
+      reads,
+      0,
+      `status ${refusal.status} read a refused operation back`,
+    );
+    assert.equal(groups, 1, `status ${refusal.status} sent a second round`);
+    const final = stagedVersions(fixtureValue.store).at(-1);
+    assert.deepEqual(
+      final.items.map((item) => [item.outcome, item.reason, item.googleStatus]),
+      [
+        ['failed', refusal.outcomeReason, refusal.status],
+        ['failed', refusal.outcomeReason, refusal.status],
+      ],
+      `status ${refusal.status}`,
+    );
+  }
+});
+
+test('a Redis failure keeps the publication row for the relay', async () => {
+  const fixtureValue = fixture({ publishedIds: ['d1'] });
+  let increments = 0;
+  fixtureValue.cache.increment = async () => {
+    increments += 1;
+    throw new EntityCacheError();
+  };
+  seedInput(fixtureValue.store, inputFile([updateItem(1, 'd1')]));
+  const answer = await runnerOf(fixtureValue).run(
+    requestOf(),
+    AbortSignal.timeout(5000),
+  );
+  // The publication carries a device, so the cache call runs and fails. The settlement stands.
+  assert.equal(increments, 2, 'the failure hook did not run');
+  assert.equal(answer.outcome, 'settled');
+  assert.equal(answer.failure, null);
+  // The publication row stays for the relay, so the worker completes none.
+  assert.equal(
+    fixtureValue.database.sqls.filter((sql) =>
+      sql.includes('cc.complete_job_publications'),
+    ).length,
+    0,
+    'the worker completed the publication row after a Redis failure',
+  );
+  const final = stagedVersions(fixtureValue.store).at(-1);
+  assert.deepEqual(
+    final.items.map((item) => [item.outcome, item.reason]),
+    [['succeeded', null]],
+  );
+  assert.equal(fixtureValue.state.publishCalls.at(-1).final, true);
+});
+
+test('a successful publication completes the row that the relay would keep', async () => {
+  // The control of the Redis case: the same device-bearing publication, with a working cache,
+  // completes each committed row. Without this case the "completed none" assertion would hold
+  // even when the publication never reached the cache at all.
+  const fixtureValue = fixture({ publishedIds: ['d1'] });
+  let increments = 0;
+  fixtureValue.cache.increment = async () => {
+    increments += 1;
+  };
+  seedInput(fixtureValue.store, inputFile([updateItem(1, 'd1')]));
+  const answer = await runnerOf(fixtureValue).run(
+    requestOf(),
+    AbortSignal.timeout(5000),
+  );
+  assert.equal(answer.outcome, 'settled');
+  assert.equal(answer.failure, null);
+  assert.equal(increments, 2, 'the publication did not reach the cache');
+  assert.equal(
+    fixtureValue.database.sqls.filter((sql) =>
+      sql.includes('cc.complete_job_publications'),
+    ).length,
+    2,
+    'the successful publication left its row for the relay',
+  );
+});
+
+test('a lost request then a refusal is read back to succeeded with the refusal kept', async () => {
+  const fixtureValue = fixture();
+  seedInput(fixtureValue.store, inputFile([updateItem(1, 'd1')]));
+  fixtureValue.reader.patchDevices = async (
+    _credential,
+    _customer,
+    writes,
+    _signal,
+    options,
+  ) => {
+    const id = writes[0].deviceId;
+    await options.onSend([id]);
+    // The request leaves and its answer is lost, so the round records a retry.
+    await options.onResponse({
+      id,
+      request: { id },
+      attempts: { quota: 0, transient: 0 },
+      status: 0,
+      outcome: {
+        kind: 'retry',
+        failure: {
+          kind: 'transient',
+          status: 0,
+          reason: 'timeout',
+          attempts: { quota: 0, transient: 0 },
+          body: null,
+        },
+        retryInMs: 1_000,
+      },
+    });
+    // The retry then receives an auth refusal. The refusal is the failure of the attempt.
+    await options.onResponse({
+      id,
+      request: { id },
+      attempts: { quota: 0, transient: 1 },
+      status: 403,
+      outcome: {
+        kind: 'failed',
+        failure: {
+          kind: 'auth',
+          status: 403,
+          reason: 'forbidden',
+          attempts: { quota: 0, transient: 1 },
+          body: null,
+        },
+      },
+    });
+    await options.onBatch({ round: 2, sentCount: 1 });
+  };
+  const answer = await runnerOf(fixtureValue, {
+    sleep: async (milliseconds) => {
+      fixtureValue.state.clockMs += milliseconds;
+      return true;
+    },
+  }).run(requestOf(), AbortSignal.timeout(5000));
+  assert.equal(answer.outcome, 'settled');
+  // The refusal after a lost request keeps the job failure while the read-back proves the write.
+  assert.equal(answer.failure, 'permission-denied');
+  assert.deepEqual(fixtureValue.state.readBacks, [['d1']]);
+  const final = stagedVersions(fixtureValue.store).at(-1);
+  assert.deepEqual(
+    [
+      final.items[0].outcome,
+      final.items[0].reason,
+      final.items[0].verifiedBy,
+      final.items[0].transientRetries,
+    ],
+    ['succeeded', null, 'read-back', 1],
+  );
+  assert.deepEqual(final.items[0].fields, [
+    { field: 'annotatedLocation', observedValue: '/School B' },
+  ]);
+});
+
+test('an invalid_scope part answer records the scope failure of the observation', async () => {
+  const fixtureValue = fixture();
+  seedInput(fixtureValue.store, inputFile([updateItem(1, 'd1')]));
+  fixtureValue.reader.patchDevices = async (
+    _credential,
+    _customer,
+    writes,
+    _signal,
+    options,
+  ) => {
+    const id = writes[0].deviceId;
+    await options.onSend([id]);
+    // Google answers the part with an auth failure whose body names invalid_scope. The worker
+    // must detect the scope code and forward it as its own failure of the observation.
+    await options.onResponse({
+      id,
+      request: { id },
+      attempts: { quota: 0, transient: 0 },
+      status: 403,
+      outcome: {
+        kind: 'failed',
+        failure: {
+          kind: 'auth',
+          status: 403,
+          reason: 'invalid_scope',
+          attempts: { quota: 0, transient: 0 },
+          body: { error: { errors: [{ reason: 'invalid_scope' }] } },
+        },
+      },
+    });
+    await options.onBatch({ round: 1, sentCount: 1 });
+  };
+  const answer = await runnerOf(fixtureValue).run(
+    requestOf(),
+    AbortSignal.timeout(5000),
+  );
+  assert.equal(answer.outcome, 'settled');
+  assert.equal(answer.failure, 'scope-mismatch');
+  const recorded = fixtureValue.database.calls.find(({ sql }) =>
+    sql.includes('cc.record_job_batch_failure'),
+  );
+  assert.ok(recorded, 'the worker recorded no job failure');
+  // [customer, job, batch, attempt, failure, scope failure]
+  assert.deepEqual(recorded.values.slice(4), [
+    'scope-mismatch',
+    'scope-mismatch',
+  ]);
+  const final = stagedVersions(fixtureValue.store).at(-1);
+  assert.deepEqual(
+    [
+      final.items[0].outcome,
+      final.items[0].reason,
+      final.items[0].googleStatus,
+    ],
+    ['failed', 'invalid_scope', 403],
   );
 });
 
@@ -1386,6 +1975,70 @@ test('a fatal batch response still waits 30 s before the read-back', async () =>
   const final = stagedVersions(fixtureValue.store).at(-1);
   assert.equal(final.items[0].outcome, 'succeeded');
   assert.equal(final.items[0].verifiedBy, 'read-back');
+});
+
+test('a fatal batch answer keeps its 2xx and reads the unanswered sibling back', async () => {
+  const fixtureValue = fixture();
+  seedInput(
+    fixtureValue.store,
+    inputFile([updateItem(1, 'd1'), updateItem(2, 'd2')]),
+  );
+  fixtureValue.reader.patchDevices = async (
+    _credential,
+    _customer,
+    writes,
+    _signal,
+    options,
+  ) => {
+    const [answered, unanswered] = writes.map((write) => write.deviceId);
+    await options.onSend([answered, unanswered]);
+    // The first item receives its 2xx page. The second leaves and the call dies before any answer.
+    await options.onResponse({
+      id: answered,
+      request: { id: answered },
+      attempts: { quota: 0, transient: 0 },
+      status: 200,
+      outcome: {
+        kind: 'success',
+        pageIndex: 0,
+        hasNextPage: false,
+        page: {
+          deviceId: answered,
+          serialNumber: `S-${answered}`,
+          model: null,
+          assetTag: null,
+          orgUnitPath: '/School A',
+          lastContact: null,
+          annotatedLocation: '/School B',
+          annotatedUser: null,
+          notes: null,
+          status: 'ACTIVE',
+        },
+      },
+    });
+    throw new BatchServiceError(
+      'malformed-response',
+      'The multipart answer is malformed.',
+    );
+  };
+  const answer = await runnerOf(fixtureValue, {
+    sleep: async (milliseconds) => {
+      fixtureValue.state.clockMs += milliseconds;
+      return true;
+    },
+  }).run(requestOf(), AbortSignal.timeout(5000));
+  assert.equal(answer.outcome, 'settled');
+  assert.equal(answer.failure, 'invalid-response');
+  // Only the unanswered item needs the read-back; the answered 2xx keeps its own observation.
+  assert.deepEqual(fixtureValue.state.readBacks, [['d2']]);
+  const final = stagedVersions(fixtureValue.store).at(-1);
+  assert.deepEqual(
+    final.items.map((item) => [item.outcome, item.verifiedBy]),
+    [
+      ['succeeded', 'write-response'],
+      ['succeeded', 'read-back'],
+    ],
+  );
 });
 
 test('a preserved unknown result stays while a recovered sending item is read back', async () => {

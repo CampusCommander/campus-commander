@@ -3,14 +3,7 @@ import { readFile } from 'node:fs/promises';
 import test from 'node:test';
 import { parse } from 'yaml';
 
-/** The design section 5.1 inputs, in contract order. */
-const deviceUpdateInputs = [
-  'customerId',
-  'jobId',
-  'dispatchToken',
-  'batches',
-  'correlationId',
-];
+/** The reconcile inputs, in contract order. The batch and the attempt are required. */
 const reconcileInputs = [
   'customerId',
   'jobId',
@@ -44,70 +37,7 @@ async function flow(name) {
   }
 }
 
-test('device_update has the section 5.1 inputs and no flow concurrency limit', async () => {
-  const flowDefinition = await flow('device-update.yaml');
-  assert.equal(flowDefinition.id, 'device_update');
-  assert.equal(flowDefinition.namespace, 'campus.application');
-  assert.deepEqual(
-    flowDefinition.inputs.map((input) => input.id),
-    deviceUpdateInputs,
-  );
-  // The job service admits one write job. A flow-level queue would hold a
-  // superseded execution ahead of the current one (design section 5.3).
-  assert.equal(flowDefinition.concurrency, undefined);
-});
-
-test('device_update posts one batch at a time to the dispatch endpoint', async () => {
-  const flowDefinition = await flow('device-update.yaml');
-  const batches = flowDefinition.tasks.find((task) => task.id === 'batches');
-  assert.equal(batches.type, 'io.kestra.plugin.core.flow.ForEach');
-  assert.equal(batches.values, '{{ inputs.batches }}');
-  assert.equal(batches.concurrencyLimit, 1);
-  assert.equal(batches.tasks.length, 1);
-  const dispatch = batches.tasks[0];
-  assert.equal(dispatch.type, 'io.kestra.plugin.core.http.Request');
-  assert.equal(dispatch.method, 'POST');
-  assert.match(dispatch.uri, /\/dispatch\/device-update-batch$/);
-  assert.deepEqual(dispatch.retry, dispatchRetry);
-  for (const field of [
-    'executionId',
-    'customerId',
-    'jobId',
-    'dispatchToken',
-    'batch',
-    'correlationId',
-  ])
-    assert.match(dispatch.body, new RegExp(`"${field}"`), field);
-  assert.match(dispatch.body, /taskrun\.value/);
-});
-
-test('device_update finishes once after the batches and on flow failure', async () => {
-  const flowDefinition = await flow('device-update.yaml');
-  const finish = flowDefinition.tasks.find((task) => task.id === 'finish');
-  assert.equal(finish.type, 'io.kestra.plugin.core.http.Request');
-  assert.match(finish.uri, /\/dispatch\/device-update-finish$/);
-  for (const field of [
-    'executionId',
-    'customerId',
-    'jobId',
-    'dispatchToken',
-    'correlationId',
-  ])
-    assert.match(finish.body, new RegExp(`"${field}"`), field);
-  assert.equal(Array.isArray(flowDefinition.errors), true);
-  assert.ok(flowDefinition.errors.length >= 1);
-  for (const task of flowDefinition.errors) {
-    assert.equal(task.type, 'io.kestra.plugin.core.http.Request');
-    assert.match(task.uri, /\/dispatch\/device-update-finish$/);
-    assert.equal(task.method, 'POST');
-  }
-  assert.equal(
-    flowDefinition.tasks.filter((task) => task.id === 'finish').length,
-    1,
-  );
-});
-
-test('device_command_poll posts one worker request with the four inputs and the optional batch', async () => {
+test('device_command_poll posts one worker request with the five inputs and the required batch', async () => {
   const flowDefinition = await flow('device-command-poll.yaml');
   assert.equal(flowDefinition.id, 'device_command_poll');
   assert.equal(flowDefinition.namespace, 'campus.application');
@@ -115,9 +45,9 @@ test('device_command_poll posts one worker request with the four inputs and the 
     flowDefinition.inputs.map((input) => input.id),
     ['customerId', 'jobId', 'leaseId', 'correlationId', 'batch'],
   );
-  // The batch belongs to a fan-out poll run. The old command poll sends no value (section 6.6).
+  // The batch names the job batch of a poll run, so the flow requires it (section 6.6).
   assert.equal(flowDefinition.inputs[4].type, 'INT');
-  assert.equal(flowDefinition.inputs[4].required, false);
+  assert.equal(flowDefinition.inputs[4].required, undefined);
   assert.equal(flowDefinition.concurrency, undefined);
   assert.equal(flowDefinition.tasks.length, 1);
   const [poll] = flowDefinition.tasks;
@@ -138,7 +68,7 @@ test('device_command_poll posts one worker request with the four inputs and the 
   assert.equal(flowDefinition.errors, undefined);
 });
 
-test('device_update_reconcile has one task with the section 5.1 inputs', async () => {
+test('device_update_reconcile has one task and requires the batch and the verify attempt', async () => {
   const flowDefinition = await flow('device-update-reconcile.yaml');
   assert.equal(flowDefinition.id, 'device_update_reconcile');
   assert.equal(flowDefinition.namespace, 'campus.application');
@@ -146,11 +76,12 @@ test('device_update_reconcile has one task with the section 5.1 inputs', async (
     flowDefinition.inputs.map((input) => input.id),
     reconcileInputs,
   );
-  // verifyAttempt accompanies one operation number only, and batch is optional too.
+  // The API claim sets the verify attempt, and the batch names the settled job batch, so the flow
+  // refuses a start that omits either one (addendum section 10.4).
   for (const id of ['verifyAttempt', 'batch'])
     assert.equal(
       flowDefinition.inputs.find((input) => input.id === id).required,
-      false,
+      undefined,
       id,
     );
   assert.equal(

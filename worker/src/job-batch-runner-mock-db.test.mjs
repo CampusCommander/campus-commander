@@ -178,6 +178,7 @@ async function seedConnection() {
     'devices:status',
     'devices:commands',
     'devices:write',
+    'devices:deprovision',
   ])
     await migrator.query(
       'INSERT INTO cc.application_grants(principal_id,action,scope) VALUES($1,$2,$3)',
@@ -267,13 +268,21 @@ function itemOf(device, index, action, firstItem = 1) {
               ? 'DISABLED'
               : action === 'reenable'
                 ? 'ACTIVE'
-                : null,
+                : action === 'deprovision'
+                  ? 'DEPROVISIONED'
+                  : null,
         }),
   };
 }
 
 /** Insert the job, the preview, and the detail row that the batch runner reads. */
-async function createJob(confirmer, action, totalItems, batchCount) {
+async function createJob(
+  confirmer,
+  action,
+  totalItems,
+  batchCount,
+  deprovisionReason = null,
+) {
   const kind = kindOf(action);
   const [label, sequence] = {
     'device-update': ['UPD', 'cc.job_number_upd'],
@@ -319,7 +328,7 @@ async function createJob(confirmer, action, totalItems, batchCount) {
       permission_version,generation,action,action_version,selected,eligible,unchanged,excluded,
       deprovision_reason,manifest_digest,expires_at)
      VALUES($1,cc.job_display_id('PV',nextval('cc.preview_number_pv')),$2,$3,$4,1,$5,1,
-      $6,$6,0,0,NULL,'manifest-digest',clock_timestamp()+interval '1 hour')`,
+      $6,$6,0,0,$7,'manifest-digest',clock_timestamp()+interval '1 hour')`,
     [
       previewId,
       domain.customerId,
@@ -327,6 +336,7 @@ async function createJob(confirmer, action, totalItems, batchCount) {
       confirmer.version,
       action,
       totalItems,
+      deprovisionReason,
     ],
   );
   await migrator.query(
@@ -379,8 +389,19 @@ async function addBatch(jobId, batch, firstItem, devices, action) {
  * One running job with one pending batch. The detail row and the preview freeze the action and
  * the confirmer of the job.
  */
-async function makeStatusJob(devices, confirmer, action = 'disable') {
-  const job = await createJob(confirmer, action, devices.length, 1);
+async function makeStatusJob(
+  devices,
+  confirmer,
+  action = 'disable',
+  deprovisionReason = null,
+) {
+  const job = await createJob(
+    confirmer,
+    action,
+    devices.length,
+    1,
+    deprovisionReason,
+  );
   const artifactId = await addBatch(job.jobId, 0, 1, devices, action);
   return { ...job, artifactId, itemCount: devices.length };
 }
@@ -699,6 +720,146 @@ test('a stale attempt sends nothing', { timeout: 120_000 }, async () => {
   assert.deepEqual(answer, { outcome: 'superseded' });
   assert.equal((await rawDevice(target.deviceId)).status, 'ACTIVE');
 });
+
+test(
+  'a DISABLED target of a Disable job settles status-conflict on the mock',
+  { timeout: 180_000 },
+  async () => {
+    const active = seeded.filter((device) => device.status === 'ACTIVE')[9];
+    const disabled = seeded.find((device) => device.status === 'DISABLED');
+    assert.ok(active, 'the mock seeds a tenth ACTIVE device');
+    assert.ok(disabled, 'the mock seeds a DISABLED device');
+    const job = await makeStatusJob(
+      [deviceOf(active), deviceOf(disabled)],
+      domain.confirmer,
+    );
+    const reservation = await reserve(job.jobId);
+    const answer = await runner().run(
+      request(job, reservation),
+      AbortSignal.timeout(120_000),
+    );
+    assert.deepEqual(answer, {
+      outcome: 'settled',
+      failure: null,
+      versions: 2,
+    });
+    const batch = await one(
+      'SELECT * FROM cc.job_batches WHERE job_id=$1 AND batch=0',
+      [job.jobId],
+    );
+    assert.equal(batch.status, 'settled');
+    assert.equal(batch.succeeded, 1);
+    assert.equal(batch.failed, 1);
+    const version = await readVersion(batch.result_artifact_id);
+    assert.deepEqual(
+      version.items.map((item) => [
+        item.operationNumber,
+        item.outcome,
+        item.reason ?? null,
+      ]),
+      [
+        [1, 'succeeded', null],
+        // Google answers one element per device (section 3): code 9 refuses the DISABLED one.
+        [2, 'failed', 'status-conflict'],
+      ],
+    );
+    assert.equal(
+      version.items[1].googleReason,
+      'A device with status DISABLED does not allow this action.',
+    );
+    // Google keeps the status of the refused device.
+    assert.equal((await rawDevice(disabled.deviceId)).status, 'DISABLED');
+    assert.equal((await rawDevice(active.deviceId)).status, 'DISABLED');
+  },
+);
+
+test(
+  'a Deprovision job on the mock takes ACTIVE and DISABLED targets and refuses a deprovisioned one',
+  { timeout: 180_000 },
+  async () => {
+    const active = seeded.filter((device) => device.status === 'ACTIVE')[10];
+    const disabled = seeded.filter((device) => device.status === 'DISABLED')[0];
+    assert.ok(active, 'the mock seeds an eleventh ACTIVE device');
+    assert.ok(disabled, 'the mock seeds a DISABLED device');
+    const reason = 'DEPROVISION_REASON_RETIRING_DEVICE';
+    const first = await makeStatusJob(
+      [deviceOf(active), deviceOf(disabled)],
+      domain.confirmer,
+      'deprovision',
+      reason,
+    );
+    const firstAnswer = await runner().run(
+      request(first, await reserve(first.jobId)),
+      AbortSignal.timeout(120_000),
+    );
+    assert.deepEqual(firstAnswer, {
+      outcome: 'settled',
+      failure: null,
+      versions: 2,
+    });
+    const firstBatch = await one(
+      'SELECT * FROM cc.job_batches WHERE job_id=$1 AND batch=0',
+      [first.jobId],
+    );
+    assert.equal(firstBatch.status, 'settled');
+    assert.equal(firstBatch.succeeded, 2);
+    const firstVersion = await readVersion(firstBatch.result_artifact_id);
+    assert.deepEqual(
+      firstVersion.items.map((item) => [
+        item.operationNumber,
+        item.outcome,
+        item.reason ?? null,
+      ]),
+      [
+        [1, 'succeeded', null],
+        [2, 'succeeded', null],
+      ],
+      'An ACTIVE and a DISABLED device both accept a Deprovision.',
+    );
+    // A stored reason proves the job sent one, because the mock refuses a Deprovision without it.
+    for (const device of [active, disabled]) {
+      const stored = await rawDevice(device.deviceId);
+      assert.equal(stored.status, 'DEPROVISIONED', device.deviceId);
+      assert.equal(stored.deprovisionReason, reason, device.deviceId);
+    }
+    // A second job on a device that is now DEPROVISIONED fails with Google's code 9.
+    const second = await makeStatusJob(
+      [deviceOf(active)],
+      domain.confirmer,
+      'deprovision',
+      reason,
+    );
+    const secondAnswer = await runner().run(
+      request(second, await reserve(second.jobId)),
+      AbortSignal.timeout(120_000),
+    );
+    assert.deepEqual(secondAnswer, {
+      outcome: 'settled',
+      failure: null,
+      versions: 2,
+    });
+    const secondBatch = await one(
+      'SELECT * FROM cc.job_batches WHERE job_id=$1 AND batch=0',
+      [second.jobId],
+    );
+    assert.equal(secondBatch.failed, 1);
+    const secondVersion = await readVersion(secondBatch.result_artifact_id);
+    assert.deepEqual(
+      secondVersion.items.map((item) => [
+        item.outcome,
+        item.reason ?? null,
+        item.googleReason,
+      ]),
+      [
+        [
+          'failed',
+          'status-conflict',
+          'A device with status DEPROVISIONED does not allow this action.',
+        ],
+      ],
+    );
+  },
+);
 
 /** Read one published result version from the store and parse it as JSON. */
 async function readVersion(artifactId) {
