@@ -53,6 +53,11 @@ import {
   type JobBatchPollRequest,
 } from './job-batch-poll';
 import {
+  JobBatchReconcile,
+  type JobBatchReconcileAnswer,
+  type JobBatchReconcileRequest,
+} from './job-batch-reconcile';
+import {
   createDeviceExportStore,
   type DeviceArtifactStore,
 } from './device-export-store';
@@ -465,6 +470,26 @@ export class GoogleWorker {
       this.importDatabase(pool),
       cipher,
       store,
+      new GoogleDeviceReader(),
+    ).run(input, signal);
+  }
+
+  /**
+   * One read-back reconcile of one settled job batch (addendum section 10.4): the verify lease,
+   * the input file and the current version, one GET per target item, the settlements of write
+   * jobs design section 5.7, and one new version.
+   */
+  async reconcileJobBatch(
+    input: JobBatchReconcileRequest,
+    signal: AbortSignal,
+  ): Promise<JobBatchReconcileAnswer> {
+    const { pool, cipher } = this.resources();
+    const store = await this.exportStore(pool);
+    return new JobBatchReconcile(
+      this.importDatabase(pool),
+      cipher,
+      store,
+      deferredEntityCache(() => this.cache()),
       new GoogleDeviceReader(),
     ).run(input, signal);
   }

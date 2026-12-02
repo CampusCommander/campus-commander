@@ -4,6 +4,7 @@ import test from 'node:test';
 import {
   handleDeviceCommandPollDispatch,
   handleDeviceSyncDispatch,
+  handleDeviceUpdateReconcileDispatch,
   handleEntitySyncDispatch,
   handleJobBatchDispatch,
   handleUserSyncDispatch,
@@ -395,6 +396,142 @@ test('a store failure of the batch poll answers 503', async () => {
     { secret, signal: AbortSignal.timeout(5000) },
     {
       async runJobBatchPoll() {
+        throw new DeviceSyncError('store-unavailable');
+      },
+    },
+  );
+  assert.equal(handled, true);
+  assert.equal(answer.status, 503);
+  assert.deepEqual(JSON.parse(answer.body), { error: 'store-unavailable' });
+});
+
+/** The seven keys of the batch reconcile body. */
+const batchReconcileBody = () => ({
+  executionId: 'execution-1',
+  customerId,
+  jobId: randomUUID(),
+  batch: 0,
+  operationNumber: 'all',
+  verifyAttempt: randomUUID(),
+  correlationId: randomUUID(),
+});
+
+test('a numeric batch runs the batch reconcile and answers its outcome', async () => {
+  for (const outcome of [
+    'superseded',
+    'version-changed',
+    'nothing-to-do',
+    'attempt-fenced',
+    'settled',
+  ]) {
+    const answer = response();
+    const body = batchReconcileBody();
+    const handled = await handleDeviceUpdateReconcileDispatch(
+      request('/dispatch/device-update-reconcile', body),
+      answer,
+      { secret, signal: AbortSignal.timeout(5000) },
+      {
+        async reconcileJobBatch(received) {
+          assert.deepEqual(received, body);
+          return { outcome, verified: 2, settled: 1 };
+        },
+        async reconcileDeviceUpdate() {
+          assert.fail('A batch body must not run the old reconcile.');
+        },
+      },
+    );
+    assert.equal(handled, true);
+    assert.equal(answer.status, 200);
+    assert.deepEqual(JSON.parse(answer.body), {
+      executionId: body.executionId,
+      correlationId: body.correlationId,
+      status: outcome,
+      outcome,
+      verified: 2,
+      settled: 1,
+    });
+  }
+});
+
+test('a body without a batch keeps the old reconcile schema', async () => {
+  for (const body of [
+    (() => {
+      const { batch, ...rest } = batchReconcileBody();
+      return { ...rest, operationNumber: 3 };
+    })(),
+    // The reconcile flow sends the optional input as null when it is absent.
+    { ...batchReconcileBody(), batch: null, operationNumber: 3 },
+  ]) {
+    const answer = response();
+    const handled = await handleDeviceUpdateReconcileDispatch(
+      request('/dispatch/device-update-reconcile', body),
+      answer,
+      { secret, signal: AbortSignal.timeout(5000) },
+      {
+        async reconcileDeviceUpdate(received) {
+          assert.deepEqual(received, {
+            customerId: body.customerId,
+            jobId: body.jobId,
+            operationNumber: 3,
+            verifyAttempt: body.verifyAttempt,
+            correlationId: body.correlationId,
+          });
+          return { outcome: 'settled', settled: 1 };
+        },
+        async reconcileJobBatch() {
+          assert.fail(
+            'A body without a numeric batch must not run the batch reconcile.',
+          );
+        },
+      },
+    );
+    assert.equal(handled, true);
+    assert.equal(answer.status, 200);
+    assert.deepEqual(JSON.parse(answer.body), {
+      executionId: body.executionId,
+      correlationId: body.correlationId,
+      status: 'completed',
+      outcome: 'settled',
+      settled: 1,
+    });
+  }
+});
+
+test('a bad batch reconcile body answers 400 and never reaches a reconcile', async () => {
+  for (const body of [
+    { ...batchReconcileBody(), extra: true },
+    { ...batchReconcileBody(), batch: -1 },
+    { ...batchReconcileBody(), verifyAttempt: 'not-a-uuid' },
+    { ...batchReconcileBody(), operationNumber: 'ALL' },
+  ]) {
+    const answer = response();
+    const handled = await handleDeviceUpdateReconcileDispatch(
+      request('/dispatch/device-update-reconcile', body),
+      answer,
+      { secret, signal: AbortSignal.timeout(5000) },
+      {
+        async reconcileJobBatch() {
+          assert.fail('A bad body must not reach the batch reconcile.');
+        },
+        async reconcileDeviceUpdate() {
+          assert.fail('A bad body must not reach the old reconcile.');
+        },
+      },
+    );
+    assert.equal(handled, true);
+    assert.equal(answer.status, 400);
+    assert.deepEqual(JSON.parse(answer.body), { error: 'invalid-payload' });
+  }
+});
+
+test('a store failure of the batch reconcile answers 503', async () => {
+  const answer = response();
+  const handled = await handleDeviceUpdateReconcileDispatch(
+    request('/dispatch/device-update-reconcile', batchReconcileBody()),
+    answer,
+    { secret, signal: AbortSignal.timeout(5000) },
+    {
+      async reconcileJobBatch() {
         throw new DeviceSyncError('store-unavailable');
       },
     },

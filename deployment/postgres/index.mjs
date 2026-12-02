@@ -133,6 +133,7 @@ export async function loadMigrations() {
       '034-job-batch-runner',
       '035-job-settings',
       '036-job-detail',
+      '037-job-batch-cancel-reconcile',
     ].map(async (id) => {
       const sql = await readFile(
         new URL(`./migrations/${id}.sql`, import.meta.url),
@@ -506,6 +507,17 @@ export async function migrate(client, { runtimeRole, migrations } = {}) {
         cc.replace_job_detail_batch(uuid,integer,integer,text,jsonb),
         cc.finish_job_detail_load(uuid),
         cc.expire_job_details() TO ${role}`);
+    }
+    if (migrations.some(({ id }) => id === '037-job-batch-cancel-reconcile')) {
+      // The batch cancel transaction of addendum section 11 and the reconcile functions of section
+      // 10.4. The entity application stays private, because only
+      // `cc.publish_job_batch_reconcile` calls it.
+      await client.query(`GRANT EXECUTE ON FUNCTION
+        cc.request_job_batch_cancel(uuid,integer,text,text,uuid),
+        cc.claim_job_batch_verification(text,uuid,integer,integer,uuid),
+        cc.read_job_batch_verification(text,uuid,integer,uuid),
+        cc.renew_job_batch_verification(text,uuid,integer,uuid),
+        cc.publish_job_batch_reconcile(text,uuid,integer,uuid,integer,text,jsonb,jsonb) TO ${role}`);
     }
   } finally {
     await client.query('SELECT pg_advisory_unlock($1::bigint)', [LOCK]);

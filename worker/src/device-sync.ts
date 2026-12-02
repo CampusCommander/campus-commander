@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import {
   deviceSyncStateSchema,
+  effectiveJobSettingsSchema,
   entityEntrySchema,
   entityEventsChannel,
   entityKey,
@@ -16,6 +17,7 @@ import {
   GoogleConnectionError,
   type CredentialCipher,
   type DelegatedCredential,
+  type QuotaWaitOptions,
 } from '@campus/google-connection';
 import { recordSeconds, type EntityCache } from './entity-cache';
 
@@ -31,11 +33,13 @@ export interface DeviceReader {
     credential: DelegatedCredential,
     customerId: string,
     signal: AbortSignal,
+    quota?: QuotaWaitOptions,
   ): AsyncIterable<DeviceObservation[]>;
   batteryPages(
     credential: DelegatedCredential,
     customerId: string,
     signal: AbortSignal,
+    quota?: QuotaWaitOptions,
   ): AsyncIterable<BatteryObservation[]>;
 }
 
@@ -125,6 +129,27 @@ export async function readCancelRequested(
     );
   if (!answer.success) throw new DeviceSyncError('store-unavailable');
   return answer.data;
+}
+
+/**
+ * The quota wait of one refresh (FSQA). Each refresh reads the effective job settings once,
+ * after its claim and before its first page. A failed call or a malformed answer stops the
+ * run with `store-unavailable`, before any page or finish.
+ */
+export async function readQuotaWait(
+  database: DeviceSyncDatabase,
+  customerId: string,
+): Promise<QuotaWaitOptions> {
+  const answer = effectiveJobSettingsSchema.safeParse(
+    await callStore(database, 'SELECT cc.job_settings($1,NULL) AS result', [
+      customerId,
+    ]),
+  );
+  if (!answer.success) throw new DeviceSyncError('store-unavailable');
+  return {
+    quotaTimeLimitMs: answer.data.quotaTimeLimitSeconds * 1_000,
+    maxDelayMs: answer.data.quotaMaxWaitSeconds * 1_000,
+  };
 }
 
 /**
@@ -353,6 +378,8 @@ export class DeviceSync {
     let telemetryFailure: string | null = null;
     try {
       try {
+        // FSQA: one settings read after the claim, before the first page of the run.
+        const quota = await readQuotaWait(this.database, input.customerId);
         const credential = this.cipher.open(claim.envelope, {
           recordId: claim.credentialId,
           customerId: input.customerId,
@@ -362,6 +389,7 @@ export class DeviceSync {
           credential,
           input.customerId,
           renewal.signal,
+          quota,
         )) {
           renewal.throwIfRefused();
           await this.call('SELECT cc.stage_devices($1,$2,$3,$4) AS result', [
@@ -374,6 +402,7 @@ export class DeviceSync {
             credential,
             input.customerId,
             renewal.signal,
+            quota,
           )) {
             renewal.throwIfRefused();
             await this.call(

@@ -177,7 +177,7 @@
         type="button"
         [matMenuTriggerFor]="bulkMenu"
         [disabled]="!canBulk()"
-        [attr.aria-describedby]="note()?.text ? 'bulk-note' : null"
+        [attr.aria-describedby]="describedBy()['update'] ?? null"
         (menuOpened)="bulkMenuOpen.set(true)"
         (menuClosed)="bulkMenuOpen.set(false)"
       >

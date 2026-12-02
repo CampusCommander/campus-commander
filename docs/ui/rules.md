@@ -70,7 +70,7 @@ Rule IDs provide references for implementation plans, review findings, and accep
 - Prefer `Update devices` and `View job` over `Proceed` and `Submit`.
 - Use persistent field labels. Add helper text and specific validation errors where required.
 - Distinguish disabled, read-only, empty, and invalid controls.
-- Explain permission or prerequisite restrictions near the affected control. An empty selection needs no explanation.
+- Explain permission or prerequisite restrictions near the affected control. An empty selection needs no explanation. A person who holds no Bulk Actions permission sees no permission note (owner, 2026-12-01).
 - Implement default, hover, focus, filled, error, and disabled states wherever applicable.
 - Keep checkbox selection and focus independent. Support checked, unchecked, and indeterminate selection.
 - Do not ship inert prototype controls or simulated downloads as working features.

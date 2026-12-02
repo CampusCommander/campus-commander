@@ -47,6 +47,13 @@ function database({
   cancels = [],
   lease = () => undefined,
   onFinish = async () => undefined,
+  settings = {
+    batchConcurrency: 4,
+    jobBatchSize: 500,
+    googleBatchLimit: 250,
+    quotaTimeLimitSeconds: 900,
+    quotaMaxWaitSeconds: 60,
+  },
 } = {}) {
   const calls = [];
   return {
@@ -59,6 +66,7 @@ function database({
           code: 'P0001',
           detail: fail[name],
         });
+      if (name === 'job_settings') return { rows: [{ result: settings }] };
       if (name === 'device_sync_lease') {
         await lease(values);
         return { rows: [{ result: null }] };
@@ -281,6 +289,7 @@ test('stages every page, publishes, fills Redis, and bumps the query generation'
   assert.deepEqual(result, state);
   assert.deepEqual(names(db.calls), [
     'claim_device_sync',
+    'job_settings',
     'stage_devices',
     'stage_device_batteries',
     'finish_device_sync',
@@ -288,8 +297,8 @@ test('stages every page, publishes, fills Redis, and bumps the query generation'
     'page_device_records',
     'page_device_records',
   ]);
-  assert.deepEqual(db.calls[5].values, [customerId, '', 1000]);
-  assert.deepEqual(db.calls[6].values, [customerId, 'd2', 1000]);
+  assert.deepEqual(db.calls[6].values, [customerId, '', 1000]);
+  assert.deepEqual(db.calls[7].values, [customerId, 'd2', 1000]);
   assert.deepEqual(names(redis.calls), ['setRecords', 'increment', 'publish']);
   assert.deepEqual(
     redis.calls[0].args[0].map((entry) => entry.key),
@@ -407,6 +416,7 @@ test('the no-op cache lets a full sync publish without Redis', async () => {
   assert.deepEqual(result, state);
   assert.deepEqual(names(db.calls), [
     'claim_device_sync',
+    'job_settings',
     'stage_devices',
     'stage_device_batteries',
     'finish_device_sync',
@@ -503,6 +513,7 @@ test('the cancel tick aborts the stalled read and the raising finish leaves Redi
   );
   assert.deepEqual(names(db.calls), [
     'claim_device_sync',
+    'job_settings',
     'stage_devices',
     'job_cancel_requested',
     'finish_device_sync',
@@ -533,6 +544,7 @@ test('a cancel that the finish does not refuse still runs no Redis step and publ
   assert.deepEqual(result, state);
   assert.deepEqual(names(db.calls), [
     'claim_device_sync',
+    'job_settings',
     'stage_devices',
     'stage_device_batteries',
     'finish_device_sync',
@@ -566,6 +578,7 @@ test('a failed cancel read leaves the sync running and the next tick reads again
   );
   assert.deepEqual(names(db.calls), [
     'claim_device_sync',
+    'job_settings',
     'stage_devices',
     'job_cancel_requested',
     'device_sync_lease',
@@ -698,4 +711,93 @@ test('a tick sends no second renewal while one is open, and a late refusal chang
     'No tick calls the store after the finish.',
   );
   assert.equal(clock.count, 0);
+});
+
+test('the run reads the job settings once after its claim and passes both wait limits to every page', async () => {
+  const db = database({
+    settings: {
+      batchConcurrency: 4,
+      jobBatchSize: 500,
+      googleBatchLimit: 250,
+      quotaTimeLimitSeconds: 1_200,
+      quotaMaxWaitSeconds: 30,
+    },
+  });
+  const seen = [];
+  const reading = {
+    async *devicePages(_credential, _customer, _signal, quota) {
+      seen.push(['device', quota]);
+      yield [device('d1')];
+    },
+    async *batteryPages(_credential, _customer, _signal, quota) {
+      seen.push(['battery', quota]);
+      yield [];
+    },
+  };
+  await new DeviceSync(db, cipher, reading, cache()).run(
+    request,
+    AbortSignal.timeout(5000),
+  );
+  const expected = { quotaTimeLimitMs: 1_200_000, maxDelayMs: 30_000 };
+  assert.deepEqual(seen, [
+    ['device', expected],
+    ['battery', expected],
+  ]);
+  const reads = db.calls.filter((call) => call.name === 'job_settings');
+  assert.equal(reads.length, 1, 'One settings read per run.');
+  assert.deepEqual(reads[0].values, [customerId]);
+  assert.equal(
+    names(db.calls).indexOf('job_settings'),
+    1,
+    'The read follows the claim and comes before every page call.',
+  );
+});
+
+test('a failed settings read rejects with store-unavailable without a page or a finish', async () => {
+  const db = database({ fail: { job_settings: 'store-down' } });
+  const clock = timers();
+  let read = 0;
+  const reading = {
+    async *devicePages() {
+      read += 1;
+      yield [];
+    },
+    async *batteryPages() {
+      read += 1;
+      yield [];
+    },
+  };
+  await assert.rejects(
+    new DeviceSync(db, cipher, reading, cache(), {
+      timers: clock.handle,
+    }).run(request, AbortSignal.timeout(5000)),
+    (error) =>
+      error instanceof DeviceSyncError && error.code === 'store-unavailable',
+  );
+  assert.equal(read, 0, 'The run reads no page.');
+  assert.equal(
+    names(db.calls).includes('finish_device_sync'),
+    false,
+    'The run sends no finish.',
+  );
+  assert.deepEqual(names(db.calls), ['claim_device_sync', 'job_settings']);
+  assert.equal(clock.count, 0, 'Both ticks stop at the end of the run.');
+});
+
+test('a malformed settings answer rejects with store-unavailable', async () => {
+  const db = database({ settings: { batchConcurrency: 4 } });
+  await assert.rejects(
+    new DeviceSync(db, cipher, reader(), cache()).run(
+      request,
+      AbortSignal.timeout(5000),
+    ),
+    (error) =>
+      error instanceof DeviceSyncError && error.code === 'store-unavailable',
+  );
+  assert.equal(
+    names(db.calls).includes('finish_device_sync'),
+    false,
+    'A malformed answer finishes nothing.',
+  );
+  assert.equal(names(db.calls).includes('stage_devices'), false);
 });

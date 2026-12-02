@@ -396,6 +396,70 @@ test('startDeviceUpdateReconcile deploys and starts the packaged reconcile flow'
   }
 });
 
+test('startDeviceUpdateReconcile carries the fan-out batch for an `all` reconcile', async () => {
+  const layout = await packagedLayout();
+  const stub = await kestraStub();
+  try {
+    const orchestration = await starter(stub);
+    const verifyAttempt = randomUUID();
+    process.chdir(layout);
+    let executionId;
+    try {
+      executionId = await orchestration.startDeviceUpdateReconcile({
+        customerId: identity.customerId,
+        jobId: identity.jobId,
+        operationNumber: 'all',
+        batch: 4,
+        verifyAttempt,
+        correlationId: identity.correlationId,
+      });
+    } catch (error) {
+      assert.fail(`startDeviceUpdateReconcile failed: ${error.message}`);
+    }
+    const [execution] = executionRequests(stub.requests);
+    assert.ok(execution, 'The starter started an execution.');
+    assert.equal(field(execution.body, 'operationNumber'), 'all');
+    assert.equal(field(execution.body, 'batch'), '4');
+    assert.equal(field(execution.body, 'verifyAttempt'), verifyAttempt);
+    assert.equal(executionId, execution.executionId);
+    // The packaged flow declares the optional INT input and sends it in the body.
+    const flow = await packaged(
+      layout,
+      'deployment/kestra/device-update-reconcile.yaml',
+    );
+    assert.match(
+      flow,
+      /\n {2}- id: batch\n {4}type: INT\n {4}required: false\n/,
+    );
+    assert.match(flow, /"batch": inputs\.batch/);
+  } finally {
+    process.chdir(repo);
+    await stub.close();
+  }
+});
+
+test('startDeviceUpdateReconcile refuses a batch without an attempt', async () => {
+  const stub = await kestraStub();
+  try {
+    const orchestration = await starter(stub);
+    await assert.rejects(
+      () =>
+        orchestration.startDeviceUpdateReconcile({
+          customerId: identity.customerId,
+          jobId: identity.jobId,
+          operationNumber: 'all',
+          batch: 0,
+          correlationId: identity.correlationId,
+        }),
+      (error) => error?.name === 'ZodError',
+    );
+    // The refusal comes before the flow start.
+    assert.equal(executionRequests(stub.requests).length, 0);
+  } finally {
+    await stub.close();
+  }
+});
+
 test('startDeviceCommandPoll deploys and starts the packaged poll flow', async () => {
   const layout = await packagedLayout();
   const stub = await kestraStub();
