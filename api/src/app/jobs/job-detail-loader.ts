@@ -119,8 +119,17 @@ const outcomes: ReadonlySet<JobBatchOutcome> = new Set<JobBatchOutcome>([
   'cancelled',
 ]);
 
-/** The batch files that one load reads at a time, ahead of the writes of the same load. */
-const LOAD_READS = 32;
+/**
+ * The batch files that one load reads at a time, ahead of the writes of the same load.
+ *
+ * The read-ahead keeps a file read behind the write of the batch before it, but every read is
+ * another query on the one transaction client, so a deep queue puts the reads of 64 artifacts in
+ * front of the next write. Card B6a measured the first load of 100,000 items at 4 CPUs: a
+ * read-ahead of 32 answered p50 911.6 and 913.5 ms, a read-ahead of 8 answered 881.1 and 863.2 ms,
+ * and a read-ahead of 4 answered 848.4 ms. Eight still holds four batches of input and result
+ * files ready while the writer works.
+ */
+const LOAD_READS = 8;
 
 /** One changed batch with its rows, or the failure that stopped its read. */
 type LoadedBatch =
@@ -200,12 +209,17 @@ function fieldPosition(field: string): number {
  * The payload of one batch: the rows with their null fields dropped. The SQL recordset reads a
  * missing key as NULL, so the request carries no `null` tokens. Card B6a measured the smaller
  * request at 0.7 ms less per batch, because PostgreSQL parses the request once per call.
+ *
+ * A null becomes `undefined` rather than a deleted property. `JSON.stringify` omits an
+ * undefined property, so the request is the same, and the object keeps one shape: deleting a
+ * property moves the object to dictionary mode, which made this loop the largest client cost
+ * of a load (177 ms against 69 ms for 200 batches of 500 rows).
  */
 function payloadRows(rows: JobDetailItemRow[]): string {
   for (const row of rows) {
     const entry = row as unknown as Record<string, unknown>;
     for (const key of Object.keys(entry))
-      if (entry[key] === null) delete entry[key];
+      if (entry[key] === null) entry[key] = undefined;
   }
   return JSON.stringify(rows);
 }

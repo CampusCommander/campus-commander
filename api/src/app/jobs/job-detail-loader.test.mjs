@@ -289,6 +289,53 @@ test('one load reads the changed batches and writes one row per field', async ()
   );
 });
 
+test('one load reads at most nine batches ahead of its first write', async () => {
+  const batches = 20;
+  const files = {};
+  for (let index = 0; index < batches; index += 1)
+    files[`input-${index}`] = inputFile(
+      [
+        updateItem({
+          operationNumber: index + 1,
+          entityId: `device-${index + 1}`,
+          serialNumber: `SN-${index + 1}`,
+        }),
+      ],
+      { batch: index },
+    );
+  const store = storage(files);
+  // Each read is another query on the one transaction client, so a deep read-ahead puts many
+  // artifact reads in front of the next write. The loader holds eight batches ahead, and it
+  // starts the ninth read before it sends the first write.
+  let readsAtFirstWrite;
+  const { loader } = loaderOf({
+    routes: {
+      begin: Array.from({ length: batches }, (_, index) =>
+        batchRow({
+          batch: index,
+          first_item: index * 2 + 1,
+          item_count: 2,
+          input_artifact_id: `input-${index}`,
+          result_artifact_id: null,
+          result_version: 0,
+        }),
+      ),
+    },
+    files,
+    storage: store,
+    onReplace: () => {
+      readsAtFirstWrite ??= store.reads.length;
+    },
+  });
+  const result = await loader.load(CUSTOMER, JOB);
+  assert.equal(result.batches, batches);
+  assert.ok(
+    readsAtFirstWrite <= 9,
+    `The first write started after ${readsAtFirstWrite} batch reads, above the nine of the read-ahead bound.`,
+  );
+  assert.equal(store.reads.length, batches);
+});
+
 test('an item without a result item reads pending and keeps the batch change time', async () => {
   const writes = [];
   const { loader } = loaderOf({
