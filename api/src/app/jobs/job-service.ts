@@ -60,6 +60,8 @@ export interface JobServiceOrchestration extends JobBatchOrchestration {
     customerId: string;
     jobId: string;
     operationNumber: number | 'all';
+    /** The batch of a fan-out reconcile (addendum section 10.4). */
+    batch?: number;
     verifyAttempt?: string;
     correlationId: string;
   }): Promise<string>;
@@ -310,10 +312,65 @@ export class JobService {
     let closed = 0;
     for (const batch of closing) {
       const after = await this.maxPublication(customerId);
-      if (await dispatcher.close(batch)) closed += 1;
+      if (await dispatcher.close(batch)) {
+        closed += 1;
+        // Section 6.5: a closing write with `unknown` update or status items starts one
+        // reconcile of the whole batch.
+        await this.startBatchReconcileLocked(customerId, batch);
+      }
       await this.publishCommittedRows(customerId, after);
     }
     return closed;
+  }
+
+  /**
+   * Section 6.5: after a closing write with `unknown` update or status items, claim the batch
+   * read-back with a new attempt and start one `all` reconcile. A command batch gets no reconcile
+   * (command design section 4 step 11). A failed claim or start is not retried, as the recovery
+   * reconcile of section 5.10 is not (eng-lead ruling 6).
+   */
+  private async startBatchReconcileLocked(
+    customerId: string,
+    batch: ClosingJobBatch,
+  ): Promise<void> {
+    try {
+      const row = (
+        await this.rows(
+          `SELECT j.kind,b.result_version,b.unknown
+            FROM cc.job_batches b JOIN cc.jobs j ON j.job_id=b.job_id
+            WHERE b.job_id=$1 AND b.batch=$2`,
+          [batch.jobId, batch.batch],
+        )
+      )[0];
+      if (!row) return;
+      const kind = String(row['kind']);
+      // A command item never reconciles; Google holds the command, and its polls settle it.
+      if (kind !== 'device-update' && kind !== 'device-status') return;
+      if (Number(row['unknown'] ?? 0) < 1) return;
+      const attempt = randomUUID();
+      const claimed = await this.result<{ outcome?: unknown } | undefined>(
+        'SELECT cc.claim_job_batch_verification($1,$2,$3,$4,$5) AS result',
+        [
+          customerId,
+          batch.jobId,
+          batch.batch,
+          Number(row['result_version']),
+          attempt,
+        ],
+      );
+      // A held batch starts no second flow. A rejected claim changes nothing.
+      if (claimed?.outcome !== 'claimed') return;
+      await this.orchestration.startDeviceUpdateReconcile({
+        customerId,
+        jobId: batch.jobId,
+        operationNumber: 'all',
+        batch: batch.batch,
+        verifyAttempt: attempt,
+        correlationId: randomUUID(),
+      });
+    } catch {
+      // A failed claim or start is not retried. The verify lease lapses after 120 seconds.
+    }
   }
 
   /**

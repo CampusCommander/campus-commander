@@ -23,6 +23,7 @@ import { DeviceImportError, deviceImportRequestSchema } from './device-import';
 import { userSchemaChangeRequestSchema } from './user-schema-change';
 import { jobBatchRequestSchema } from './job-batch-runner';
 import { jobBatchPollRequestSchema } from './job-batch-poll';
+import { jobBatchReconcileRequestSchema } from './job-batch-reconcile';
 import {
   userAttributeUpdateRequestSchema,
   userAttributeReconcileRequestSchema,
@@ -570,7 +571,8 @@ export async function handleDeviceUpdateFinishDispatch(
   return true;
 }
 
-/** One reconcile read: one operation, or every unknown operation (ruling 2). */
+/** One reconcile read: one operation, or every unknown operation (ruling 2). A numeric `batch`
+ * runs the batch reconcile of a settled job batch (addendum section 10.4). */
 export async function handleDeviceUpdateReconcileDispatch(
   request: IncomingMessage,
   response: ServerResponse,
@@ -584,8 +586,22 @@ export async function handleDeviceUpdateReconcileDispatch(
     return false;
   if (rejected(request, response, context)) return true;
   try {
+    const body = await readJson(request);
+    // The reconcile flow adds an INT `batch` for a fan-out reconcile. The old reconcile sends the
+    // field as null, so a null value keeps today's schema and `reconcileDeviceUpdate`.
+    if (numericBatch(body)) {
+      const input = jobBatchReconcileRequestSchema.parse(body);
+      const answer = await google.reconcileJobBatch(input, context.signal);
+      respond(response, 200, {
+        executionId: input.executionId,
+        correlationId: input.correlationId,
+        status: answer.outcome,
+        ...answer,
+      });
+      return true;
+    }
     const { executionId, ...input } = deviceUpdateReconcileDispatchSchema.parse(
-      await readJson(request),
+      withoutNullBatch(body),
     );
     const answer = await google.reconcileDeviceUpdate(input, context.signal);
     respond(response, 200, {

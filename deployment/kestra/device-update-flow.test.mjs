@@ -17,6 +17,8 @@ const reconcileInputs = [
   'operationNumber',
   'verifyAttempt',
   'correlationId',
+  // The job batch of a fan-out reconcile (addendum section 10.4).
+  'batch',
 ];
 /** The retry of deployment/kestra/entity-sync.yaml. */
 const dispatchRetry = {
@@ -144,11 +146,16 @@ test('device_update_reconcile has one task with the section 5.1 inputs', async (
     flowDefinition.inputs.map((input) => input.id),
     reconcileInputs,
   );
-  // verifyAttempt accompanies one operation number only.
+  // verifyAttempt accompanies one operation number only, and batch is optional too.
+  for (const id of ['verifyAttempt', 'batch'])
+    assert.equal(
+      flowDefinition.inputs.find((input) => input.id === id).required,
+      false,
+      id,
+    );
   assert.equal(
-    flowDefinition.inputs.find((input) => input.id === 'verifyAttempt')
-      .required,
-    false,
+    flowDefinition.inputs.find((input) => input.id === 'batch').type,
+    'INT',
   );
   assert.equal(flowDefinition.tasks.length, 1);
   const [dispatch] = flowDefinition.tasks;
@@ -162,6 +169,7 @@ test('device_update_reconcile has one task with the section 5.1 inputs', async (
     'operationNumber',
     'verifyAttempt',
     'correlationId',
+    'batch',
   ])
     assert.match(dispatch.body, new RegExp(`"${field}"`), field);
 });

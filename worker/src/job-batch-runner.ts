@@ -2,13 +2,9 @@ import { z } from 'zod';
 import {
   JOB_BATCH_INPUT_MAX_BYTES,
   JOB_BATCH_RESULT_MAX_BYTES,
-  entityEventsChannel,
-  entityKey,
   googleCustomerIdSchema,
   jobBatchInputFileSchema,
   jobBatchResultFileSchema,
-  jobEventsChannel,
-  queryGenerationKey,
   type DeviceObservation,
   type JobBatchInputFile,
   type JobBatchInputItem,
@@ -28,18 +24,23 @@ import {
   type IssuedDeviceCommand,
 } from '@campus/google-connection';
 import { DeviceSyncError } from './device-sync';
-import { EntityCacheError, type EntityCache } from './entity-cache';
+import type { EntityCache } from './entity-cache';
 import {
   classifyStatus,
   classifyWrite,
   isScopeFailure,
-  observedField,
-  sameFieldValue,
   type ClaimedOperation,
   type PublicationElement,
   type TrackedWrite,
   type WriteOutcome,
 } from './device-update';
+import {
+  notFoundResult,
+  settleReadBack,
+  statusValues,
+  verificationFailedResult,
+} from './job-batch-readback';
+import { publicationOf, publishPublication } from './job-batch-publication';
 import type {
   DeviceArtifactDescriptor,
   DeviceArtifactStore,
@@ -209,12 +210,6 @@ const DAY_MS = 86_400_000;
 const COMMAND_WINDOW_MS = 7 * DAY_MS;
 /** Wipe user data and Powerwash keep a 30-day watch window (ruling 2). */
 const LONG_COMMAND_WINDOW_MS = 30 * DAY_MS;
-
-const statusValues: Readonly<Record<string, string>> = {
-  disable: 'DISABLED',
-  reenable: 'ACTIVE',
-  deprovision: 'DEPROVISIONED',
-};
 
 /** The Google command type of each command action (device-update.ts:171-177). */
 const commandTypes: Readonly<Record<string, string>> = {
@@ -1445,16 +1440,7 @@ export class JobBatchRunner {
           continue;
         }
         if (state.status === 'missing') {
-          item.result = {
-            ...item.result,
-            outcome: 'failed',
-            reason: 'not-found',
-            googleStatus: 404,
-            googleReason: null,
-            observedAt: checkedAt.toISOString(),
-            verifiedBy: 'read-back',
-            fields: [],
-          };
+          item.result = notFoundResult(item.result, checkedAt);
           ctx.entities.push({
             operationNumber: item.operation.operationNumber,
             deviceId: item.operation.entityId,
@@ -1474,14 +1460,7 @@ export class JobBatchRunner {
    * `verification-failed`. The retry evidence of the write stays on the item (R8).
    */
   private failVerification(item: RunItem): void {
-    item.result = {
-      ...item.result,
-      outcome: 'unknown',
-      reason: 'verification-failed',
-      observedAt: null,
-      verifiedBy: null,
-      fields: [],
-    };
+    item.result = verificationFailedResult(item.result);
   }
 
   /** One read-back answer that found the device: compare the observation with the request. */
@@ -1491,53 +1470,27 @@ export class JobBatchRunner {
     device: DeviceObservation,
     stamp: Date,
   ): void {
-    if (ctx.kind === 'device-status') {
-      const observed = device.status ?? null;
-      const requested =
-        item.operation.requestedValue ?? statusValues[ctx.action ?? ''] ?? null;
-      const same = sameFieldValue('status', observed, requested);
-      item.result = {
-        ...item.result,
-        outcome: same ? 'succeeded' : 'failed',
-        reason: same ? null : 'value-differs',
-        observedAt: stamp.toISOString(),
-        verifiedBy: 'read-back',
-        fields: [],
-      };
-      ctx.entities.push({
-        operationNumber: item.operation.operationNumber,
-        deviceId: item.operation.entityId,
-        source: 'read-back',
-        observedAt: stamp.toISOString(),
-        values: { status: observed },
-      });
-      return;
-    }
-    const values: Record<string, string | null> = {};
-    let differs = false;
-    for (const field of item.operation.fields) {
-      const observed = observedField(device, field.field);
-      values[field.field] = observed;
-      if (!sameFieldValue(field.field, observed, field.requestedValue))
-        differs = true;
-    }
+    const settlement = settleReadBack(
+      ctx.kind === 'device-status' ? 'device-status' : 'device-update',
+      ctx.action,
+      item.operation,
+      device,
+      stamp,
+    );
     item.result = {
       ...item.result,
-      outcome: differs ? 'failed' : 'succeeded',
-      reason: differs ? 'value-differs' : null,
-      observedAt: stamp.toISOString(),
-      verifiedBy: 'read-back',
-      fields: item.operation.fields.map((field) => ({
-        field: field.field,
-        observedValue: values[field.field] ?? null,
-      })),
+      outcome: settlement.outcome,
+      reason: settlement.reason,
+      observedAt: settlement.observedAt,
+      verifiedBy: settlement.verifiedBy,
+      fields: settlement.fields,
     };
     ctx.entities.push({
       operationNumber: item.operation.operationNumber,
       deviceId: item.operation.entityId,
       source: 'read-back',
-      observedAt: stamp.toISOString(),
-      values,
+      observedAt: settlement.observedAt,
+      values: settlement.values,
     });
   }
 
@@ -1800,49 +1753,16 @@ export class JobBatchRunner {
     customer: string,
     element: PublicationElement | null,
   ): Promise<void> {
-    if (element === null) return;
-    const present = element.deviceIds;
-    const removed = element.removedIds;
-    const withDevices = present.length > 0 || removed.length > 0;
-    if (!element.statusChanged && !withDevices) return;
-    try {
-      if (removed.length > 0)
-        await this.cache.remove(
-          removed.map((id) => entityKey('device', customer, id)),
-        );
-      if (withDevices) {
-        await this.cache.increment(queryGenerationKey('device', customer));
-        await this.cache.publish(
-          entityEventsChannel(customer),
-          JSON.stringify({
-            type: 'entity-batch',
-            jobId: element.jobId,
-            entityType: 'device',
-            batch: element.batch ?? 0,
-            batchCount: element.batchCount,
-            deviceIds: present,
-            removedIds: removed,
-          }),
-        );
-      }
-      await this.cache.publish(
-        jobEventsChannel(customer),
-        JSON.stringify({
-          type: 'job-changed',
-          jobId: element.jobId,
-          displayId: element.displayId,
-          revision: element.revision,
-          requestedBy: element.requestedBy,
-        }),
-      );
-      await this.call('SELECT cc.complete_job_publications($1,$2) AS result', [
-        customer,
-        JSON.stringify([element.publicationId]),
-      ]);
-    } catch (error) {
-      if (error instanceof EntityCacheError) return;
-      throw error;
-    }
+    await publishPublication(
+      this.cache,
+      (publicationIds) =>
+        this.call('SELECT cc.complete_job_publications($1,$2) AS result', [
+          customer,
+          JSON.stringify(publicationIds),
+        ]),
+      customer,
+      element,
+    );
   }
 
   /** A clock read. It reads no table, and the worker holds no lock between calls. */
@@ -2091,25 +2011,4 @@ type PublishOutcome =
 /** One JSON document as a one-chunk stream. */
 async function* streamOf(text: string): AsyncIterable<Buffer> {
   yield Buffer.from(text, 'utf8');
-}
-
-const publicationShape = z
-  .object({
-    publicationId: z.number().int().positive(),
-    jobId: z.uuid(),
-    displayId: z.string().min(1),
-    requestedBy: z.uuid(),
-    revision: z.number().int().min(1),
-    statusChanged: z.boolean(),
-    deviceIds: z.array(z.string()).max(1000),
-    removedIds: z.array(z.string()).max(1000),
-    batch: z.number().int().min(0).nullable(),
-    batchCount: z.number().int().min(1).nullable(),
-  })
-  .passthrough();
-
-/** Parse the publication element of a publish answer. */
-function publicationOf(value: unknown): PublicationElement | null {
-  if (value === null || value === undefined) return null;
-  return publicationShape.parse(value) as PublicationElement;
 }

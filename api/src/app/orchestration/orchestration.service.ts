@@ -282,6 +282,8 @@ export class OrchestrationService {
     customerId: string;
     jobId: string;
     operationNumber: number | 'all';
+    /** The batch of a fan-out reconcile (addendum section 10.4). */
+    batch?: number;
     verifyAttempt?: string;
     correlationId: string;
   }): Promise<string> {
@@ -293,14 +295,20 @@ export class OrchestrationService {
           z.literal('all'),
           z.number().int().min(1).max(2147483647),
         ]),
+        /** The batch number runs from 0. The batch count is bounded by the planner. */
+        batch: z.number().int().min(0).max(99_999).optional(),
         verifyAttempt: z.uuid().optional(),
         correlationId: z.uuid(),
       })
       .refine(
         (value) =>
-          value.operationNumber === 'all'
-            ? value.verifyAttempt === undefined
-            : value.verifyAttempt !== undefined,
+          // A batch reconcile claims one attempt for `all` or for one operation. The old
+          // reconcile names one attempt for one operation and none for `all`.
+          value.batch !== undefined
+            ? value.verifyAttempt !== undefined
+            : value.operationNumber === 'all'
+              ? value.verifyAttempt === undefined
+              : value.verifyAttempt !== undefined,
         { message: 'A read-back attempt accompanies one operation number.' },
       )
       .parse(input);
@@ -313,6 +321,7 @@ export class OrchestrationService {
       jobId: values.jobId,
       operationNumber: String(values.operationNumber),
       ...(values.verifyAttempt ? { verifyAttempt: values.verifyAttempt } : {}),
+      ...(values.batch === undefined ? {} : { batch: String(values.batch) }),
       correlationId: values.correlationId,
     });
   }
