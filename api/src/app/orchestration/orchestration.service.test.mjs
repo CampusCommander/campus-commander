@@ -11,9 +11,8 @@ import esbuild from 'esbuild';
 /**
  * The API runtime reads its flows from `deployment/kestra` under the process
  * working directory. This suite builds the final image layout from the
- * checked-in COPY instructions and exercises both write-job starters against
- * it (review R1-F1). It also pins the design's valid write-job batch counts
- * (review R1-F2).
+ * checked-in COPY instructions and exercises the packaged flow starters against
+ * it (review R1-F1).
  */
 const repo = fileURLToPath(new URL('../../../../', import.meta.url));
 const identity = {
@@ -253,55 +252,6 @@ test('startUserSync deploys and starts the packaged user_sync flow', async () =>
   }
 });
 
-test('startDeviceUpdate deploys and starts the packaged device_update flow', async () => {
-  const layout = await packagedLayout();
-  const stub = await kestraStub();
-  try {
-    const orchestration = await starter(stub);
-    process.chdir(layout);
-    let executionId;
-    try {
-      executionId = await orchestration.startDeviceUpdate({
-        ...identity,
-        batchCount: 3,
-      });
-    } catch (error) {
-      assert.fail(`startDeviceUpdate failed: ${error.message}`);
-    }
-    const flow = stub.requests.find(
-      (request) =>
-        request.method === 'POST' && request.url === '/api/v1/main/flows',
-    );
-    assert.ok(flow, 'The starter deployed the flow.');
-    assert.match(flow.body, /^id: device_update$/m);
-    const [execution] = executionRequests(stub.requests);
-    assert.ok(execution, 'The starter started an execution.');
-    assert.equal(
-      execution.url,
-      '/api/v1/main/executions/campus.application/device_update',
-    );
-    assert.equal(
-      execution.contentType?.startsWith('multipart/form-data'),
-      true,
-    );
-    assert.equal(field(execution.body, 'customerId'), identity.customerId);
-    assert.equal(field(execution.body, 'jobId'), identity.jobId);
-    assert.equal(
-      field(execution.body, 'dispatchToken'),
-      identity.dispatchToken,
-    );
-    assert.equal(
-      field(execution.body, 'correlationId'),
-      identity.correlationId,
-    );
-    assert.deepEqual(JSON.parse(field(execution.body, 'batches')), [0, 1, 2]);
-    assert.equal(executionId, execution.executionId);
-  } finally {
-    process.chdir(repo);
-    await stub.close();
-  }
-});
-
 test('startDeviceExport deploys and starts the packaged export flow', async () => {
   const layout = await packagedLayout();
   const stub = await kestraStub();
@@ -363,6 +313,7 @@ test('startDeviceUpdateReconcile deploys and starts the packaged reconcile flow'
         customerId: identity.customerId,
         jobId: identity.jobId,
         operationNumber: 3,
+        batch: 0,
         verifyAttempt,
         correlationId: identity.correlationId,
       });
@@ -384,6 +335,7 @@ test('startDeviceUpdateReconcile deploys and starts the packaged reconcile flow'
     assert.equal(field(execution.body, 'customerId'), identity.customerId);
     assert.equal(field(execution.body, 'jobId'), identity.jobId);
     assert.equal(field(execution.body, 'operationNumber'), '3');
+    assert.equal(field(execution.body, 'batch'), '0');
     assert.equal(field(execution.body, 'verifyAttempt'), verifyAttempt);
     assert.equal(
       field(execution.body, 'correlationId'),
@@ -438,116 +390,30 @@ test('startDeviceUpdateReconcile carries the fan-out batch for an `all` reconcil
   }
 });
 
-test('startDeviceUpdateReconcile refuses a batch without an attempt', async () => {
+test('startDeviceUpdateReconcile refuses a batch or an attempt that is missing', async () => {
   const stub = await kestraStub();
   try {
     const orchestration = await starter(stub);
-    await assert.rejects(
-      () =>
-        orchestration.startDeviceUpdateReconcile({
-          customerId: identity.customerId,
-          jobId: identity.jobId,
-          operationNumber: 'all',
-          batch: 0,
-          correlationId: identity.correlationId,
-        }),
-      (error) => error?.name === 'ZodError',
-    );
+    const base = {
+      customerId: identity.customerId,
+      jobId: identity.jobId,
+      operationNumber: 'all',
+      batch: 0,
+      verifyAttempt: randomUUID(),
+      correlationId: identity.correlationId,
+    };
+    for (const input of [
+      { ...base, verifyAttempt: undefined },
+      { ...base, batch: undefined },
+    ]) {
+      await assert.rejects(
+        () => orchestration.startDeviceUpdateReconcile(input),
+        (error) => error?.name === 'ZodError',
+      );
+    }
     // The refusal comes before the flow start.
     assert.equal(executionRequests(stub.requests).length, 0);
   } finally {
-    await stub.close();
-  }
-});
-
-test('startDeviceCommandPoll deploys and starts the packaged poll flow', async () => {
-  const layout = await packagedLayout();
-  const stub = await kestraStub();
-  try {
-    const orchestration = await starter(stub);
-    process.chdir(layout);
-    let executionId;
-    try {
-      executionId = await orchestration.startDeviceCommandPoll({
-        customerId: identity.customerId,
-        jobId: identity.jobId,
-        leaseId: identity.dispatchToken,
-        correlationId: identity.correlationId,
-      });
-    } catch (error) {
-      assert.fail(`startDeviceCommandPoll failed: ${error.message}`);
-    }
-    const flow = stub.requests.find(
-      (request) =>
-        request.method === 'POST' && request.url === '/api/v1/main/flows',
-    );
-    assert.ok(flow, 'The starter deployed the flow.');
-    assert.match(flow.body, /^id: device_command_poll$/m);
-    const [execution] = executionRequests(stub.requests);
-    assert.ok(execution, 'The starter started an execution.');
-    assert.equal(
-      execution.url,
-      '/api/v1/main/executions/campus.application/device_command_poll',
-    );
-    assert.equal(field(execution.body, 'customerId'), identity.customerId);
-    assert.equal(field(execution.body, 'jobId'), identity.jobId);
-    assert.equal(field(execution.body, 'leaseId'), identity.dispatchToken);
-    assert.equal(
-      field(execution.body, 'correlationId'),
-      identity.correlationId,
-    );
-    assert.equal(executionId, execution.executionId);
-  } finally {
-    process.chdir(repo);
-    await stub.close();
-  }
-});
-
-test('startDeviceUpdate accepts a valid job above 1,000 batches', async () => {
-  const layout = await packagedLayout();
-  const stub = await kestraStub();
-  try {
-    const orchestration = await starter(stub);
-    process.chdir(layout);
-    for (const batchCount of [1_001, 2_000]) {
-      try {
-        await orchestration.startDeviceUpdate({ ...identity, batchCount });
-      } catch (error) {
-        assert.fail(
-          `startDeviceUpdate rejected ${batchCount} batches: ${error.message}`,
-        );
-      }
-      const execution = executionRequests(stub.requests).at(-1);
-      const batches = JSON.parse(field(execution.body, 'batches'));
-      assert.equal(batches.length, batchCount, `${batchCount} batch indexes`);
-      assert.equal(batches.at(-1), batchCount - 1);
-    }
-  } finally {
-    process.chdir(repo);
-    await stub.close();
-  }
-});
-
-test('startDeviceUpdate accepts the maximum valid write-job batch count', async () => {
-  const layout = await packagedLayout();
-  const stub = await kestraStub();
-  try {
-    const orchestration = await starter(stub);
-    const batchCount = 100_000;
-    process.chdir(layout);
-    try {
-      await orchestration.startDeviceUpdate({ ...identity, batchCount });
-    } catch (error) {
-      assert.fail(
-        `startDeviceUpdate rejected ${batchCount} batches: ${error.message}`,
-      );
-    }
-    const execution = executionRequests(stub.requests).at(-1);
-    const batches = JSON.parse(field(execution.body, 'batches'));
-    assert.equal(batches.length, batchCount);
-    assert.equal(batches.at(-1), batchCount - 1);
-  } finally {
-    process.chdir(repo);
     await stub.close();
   }
 });

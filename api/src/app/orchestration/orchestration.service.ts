@@ -157,36 +157,6 @@ export class OrchestrationService {
     });
   }
 
-  async startDeviceUpdate(input: {
-    customerId: string;
-    jobId: string;
-    dispatchToken: string;
-    batchCount: number;
-    correlationId: string;
-  }): Promise<string> {
-    const values = z
-      .strictObject({
-        customerId: z.string().regex(/^[A-Za-z0-9_-]{1,128}$/),
-        jobId: z.uuid(),
-        dispatchToken: z.uuid(),
-        // The design permits 100,000 devices and batch sizes 1 to 250, so one
-        // write job can hold 100,000 batches (design section 5.2).
-        batchCount: z.number().int().min(1).max(100_000),
-        correlationId: z.uuid(),
-      })
-      .parse(input);
-    await this.deployFlow('device-update.yaml', 'device_update');
-    return this.execute('device_update', {
-      customerId: values.customerId,
-      jobId: values.jobId,
-      dispatchToken: values.dispatchToken,
-      batches: JSON.stringify(
-        Array.from({ length: values.batchCount }, (_, index) => index),
-      ),
-      correlationId: values.correlationId,
-    });
-  }
-
   /**
    * Start one job batch. The flow carries identities and file references only (addendum section 5,
    * rule J8). The dispatcher counts the batch slots, so the flow sets no concurrency limit.
@@ -283,8 +253,8 @@ export class OrchestrationService {
     jobId: string;
     operationNumber: number | 'all';
     /** The batch of a fan-out reconcile (addendum section 10.4). */
-    batch?: number;
-    verifyAttempt?: string;
+    batch: number;
+    verifyAttempt: string;
     correlationId: string;
   }): Promise<string> {
     const values = z
@@ -296,21 +266,10 @@ export class OrchestrationService {
           z.number().int().min(1).max(2147483647),
         ]),
         /** The batch number runs from 0. The batch count is bounded by the planner. */
-        batch: z.number().int().min(0).max(99_999).optional(),
-        verifyAttempt: z.uuid().optional(),
+        batch: z.number().int().min(0).max(99_999),
+        verifyAttempt: z.uuid(),
         correlationId: z.uuid(),
       })
-      .refine(
-        (value) =>
-          // A batch reconcile claims one attempt for `all` or for one operation. The old
-          // reconcile names one attempt for one operation and none for `all`.
-          value.batch !== undefined
-            ? value.verifyAttempt !== undefined
-            : value.operationNumber === 'all'
-              ? value.verifyAttempt === undefined
-              : value.verifyAttempt !== undefined,
-        { message: 'A read-back attempt accompanies one operation number.' },
-      )
       .parse(input);
     await this.deployFlow(
       'device-update-reconcile.yaml',
@@ -320,32 +279,8 @@ export class OrchestrationService {
       customerId: values.customerId,
       jobId: values.jobId,
       operationNumber: String(values.operationNumber),
-      ...(values.verifyAttempt ? { verifyAttempt: values.verifyAttempt } : {}),
-      ...(values.batch === undefined ? {} : { batch: String(values.batch) }),
-      correlationId: values.correlationId,
-    });
-  }
-
-  /** Start the poll run of one awaiting-devices command job (design section 4 step 5). */
-  async startDeviceCommandPoll(input: {
-    customerId: string;
-    jobId: string;
-    leaseId: string;
-    correlationId: string;
-  }): Promise<string> {
-    const values = z
-      .strictObject({
-        customerId: z.string().regex(/^[A-Za-z0-9_-]{1,128}$/),
-        jobId: z.uuid(),
-        leaseId: z.uuid(),
-        correlationId: z.uuid(),
-      })
-      .parse(input);
-    await this.deployFlow('device-command-poll.yaml', 'device_command_poll');
-    return this.execute('device_command_poll', {
-      customerId: values.customerId,
-      jobId: values.jobId,
-      leaseId: values.leaseId,
+      verifyAttempt: values.verifyAttempt,
+      batch: String(values.batch),
       correlationId: values.correlationId,
     });
   }

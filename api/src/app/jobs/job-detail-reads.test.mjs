@@ -200,7 +200,6 @@ test('detail loads first, then answers the header with the samples of the table'
       'FROM cc.job_detail_items i',
       (values) => (values[1] === 'failed' ? failed : unknown),
     ],
-    ['FROM cc.device_update_operations', []],
   ]);
   const reads = new JobDetailReads({ database: db, loader: loaderOf(db) });
   const detail = await reads.detail(session(), CUSTOMER, 'UPD-006');
@@ -273,7 +272,6 @@ test('detail answers one header snapshot when the header moves during the load',
       'FROM cc.job_detail_items i',
       (values) => (values[1] === 'failed' ? failed : []),
     ],
-    ['FROM cc.device_update_operations', []],
   ]);
   const reads = new JobDetailReads({ database: db, loader: loaderOf(db) });
   const detail = await reads.detail(session(), CUSTOMER, 'UPD-006');

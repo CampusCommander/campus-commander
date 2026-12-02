@@ -355,7 +355,7 @@ test('a pipeline job takes the operations read with the route arguments', async 
   ]);
 });
 
-test('another job keeps the old operations read', async () => {
+test('a job without a batch answers the empty operations page', async () => {
   const {
     switch: routes,
     calls,
@@ -364,7 +364,7 @@ test('another job keeps the old operations read', async () => {
     header: { batch_count: null },
   });
 
-  await routes.operations(
+  const answer = await routes.operations(
     session,
     CUSTOMER,
     DISPLAY,
@@ -374,10 +374,39 @@ test('another job keeps the old operations read', async () => {
     undefined,
   );
 
-  assert.deepEqual(calls, []);
+  assert.deepEqual(answer, { operations: [], nextCursor: null });
+  assert.deepEqual(calls, [], 'The empty page reads no pipeline service.');
   assert.deepEqual(
     jobsCalls.map(([name]) => name),
-    ['header', 'operations'],
+    ['header'],
+    'The empty page reads one header and no operation row.',
+  );
+});
+
+test('a job without a batch answers job-not-found for a cursor outside the route domain', async () => {
+  for (const cursor of ['3', '3:0:1', 'x:0', '0:0', '3:-1']) {
+    const { switch: routes } = arrange({ header: { batch_count: null } });
+    await assert.rejects(
+      routes.operations(
+        session,
+        CUSTOMER,
+        DISPLAY,
+        false,
+        cursor,
+        100,
+        undefined,
+      ),
+      (error) => error?.getResponse?.().reason === 'job-not-found',
+      `The cursor ${cursor} must be refused.`,
+    );
+  }
+});
+
+test('a missing heading answers job-not-found on the operations route', async () => {
+  const { switch: routes } = arrange({ header: undefined });
+  await assert.rejects(
+    routes.operations(session, CUSTOMER, DISPLAY, false, '1:0', 100, undefined),
+    (error) => error?.getResponse?.().reason === 'job-not-found',
   );
 });
 
@@ -452,7 +481,7 @@ test('a reconcile checks the read before the routing read and then uses the batc
   ]);
 });
 
-test('another job keeps the old reconcile with the orchestration service', async () => {
+test('another job hands the reconcile to Jobs.reconcile with the orchestration service', async () => {
   const {
     switch: routes,
     calls,

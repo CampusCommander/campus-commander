@@ -78,16 +78,19 @@ const jobRow = (overrides = {}) => ({
   ...overrides,
 });
 
-/** One operation row, with every column the reconcile query selects. */
-const operationRow = (overrides = {}) => ({
+/**
+ * One operation row of a pipeline job. The pipeline reconcile double answers it, so the route test
+ * checks only that the route passes the batch reconcile through.
+ */
+const pipelineRow = (overrides = {}) => ({
   operation_number: 1,
   device_id: 'device-1',
   serial_number: 'C0A1-0001',
   org_unit_path: '/Schools/A',
-  action: 'deprovision',
-  mode: null,
-  baseline_value: null,
-  requested_value: 'DEPROVISIONED',
+  action: 'annotated-location',
+  mode: 'replace',
+  baseline_value: 'Room 1',
+  requested_value: 'Room 12',
   status: 'unknown',
   outcome_reason: null,
   google_status: null,
@@ -188,22 +191,13 @@ function database(routes) {
   };
 }
 
-/** A database for one Reconcile: the connected customer, the header, the row, and the claim. */
-function reconcileDatabase(job = {}, operation = {}) {
+/** A database for one Reconcile of a job that holds no operation row: the customer and the header. */
+function headerDatabase(job = {}) {
   return database([
     ['cc.job_reader', [{ customer_id: CUSTOMER }]],
     ['p.display_name AS requested_by_name', [jobRow(job)]],
-    ['o.operation_number=$5', [operationRow(operation)]],
-    [
-      'claim_device_update_verification',
-      [{ result: [{ operationNumber: 1 }] }],
-    ],
   ]);
 }
-
-const claimCount = (db) =>
-  db.calls.filter(([text]) => text.includes('claim_device_update_verification'))
-    .length;
 
 const session = (actions) => ({
   identity: {
@@ -397,49 +391,42 @@ function arrange(db, actions) {
   auditEvents = [];
   startedFlows = [];
   pipelineReconcileCalls = [];
-  pipelineOperation = jobOperation(operationRow(), 'UPD-007');
+  pipelineOperation = jobOperation(pipelineRow(), 'UPD-007');
 }
 
-test('the reconcile route answers 202 and the Deprovision operation with devices:deprovision', async () => {
-  const db = reconcileDatabase();
-  // The caller holds the read action and the Deprovision action only: neither devices:write
-  // nor devices:status may be required for this operation.
-  arrange(db, ['jobs:read', 'devices:deprovision']);
+test('the reconcile route answers 404 operation-not-found for a job that is not a value job', async () => {
+  for (const kind of [
+    'inventory-refresh',
+    'device-update',
+    'device-status',
+    'device-command',
+  ]) {
+    const db = headerDatabase({ kind, action: 'deprovision' });
+    // Every permission a caller could hold. The job kind decides the refusal.
+    arrange(db, [
+      'jobs:read',
+      'devices:write',
+      'devices:status',
+      'devices:deprovision',
+    ]);
 
-  const answer = await reconcile('STS-002');
+    const answer = await reconcile('STS-002');
 
-  assert.equal(answer.status, 202);
-  assert.deepEqual(answer.body, {
-    operationId: 'STS-002-1',
-    deviceId: 'device-1',
-    serialNumber: 'C0A1-0001',
-    orgUnitPath: '/Schools/A',
-    field: null,
-    operation: 'deprovision',
-    baselineValue: null,
-    requestedValue: 'DEPROVISIONED',
-    outcome: 'unknown',
-    outcomeReason: null,
-    googleStatus: null,
-    googleReason: null,
-    observedValue: null,
-    verifiedBy: null,
-    commandId: null,
-    commandState: null,
-    commandExpiresAt: null,
-    commandExecutedAt: null,
-    updatedAt: '2026-10-21T12:00:00.000Z',
-  });
-  assert.equal(claimCount(db), 1, 'The accepted request claims the read-back.');
-  assert.equal(startedFlows.length, 1, 'The accepted request starts one flow.');
-  const [flow] = startedFlows;
-  assert.equal(flow.customerId, CUSTOMER);
-  assert.equal(flow.jobId, JOB_ID);
-  assert.equal(flow.operationNumber, 1);
-  assert.match(flow.verifyAttempt, /^[0-9a-f-]{36}$/);
-  assert.equal(flow.correlationId, answer.correlationId);
-  // No refusal reached the audit store.
-  assert.deepEqual(auditEvents, []);
+    assert.equal(answer.status, 404);
+    assert.deepEqual(answer.body, { reason: 'operation-not-found' });
+    // No operation row is read, no read-back is claimed, and no flow starts.
+    assert.equal(
+      db.calls.some(([text]) => text.includes('o.operation_number=$5')),
+      false,
+    );
+    assert.equal(
+      db.calls.some(([text]) =>
+        text.includes('claim_device_update_verification'),
+      ),
+      false,
+    );
+    assert.deepEqual(startedFlows, []);
+  }
 });
 
 test('a pipeline job reconciles through the batch reconcile and claims on no old row', async () => {
@@ -456,7 +443,13 @@ test('a pipeline job reconciles through the batch reconcile and claims on no old
 
   assert.equal(answer.status, 202);
   jobOperationSchema.parse(answer.body);
-  assert.equal(claimCount(db), 0, 'A pipeline job claims on no old row.');
+  assert.equal(
+    db.calls.some(([text]) =>
+      text.includes('claim_device_update_verification'),
+    ),
+    false,
+    'A pipeline job claims on no old row.',
+  );
   assert.equal(pipelineReconcileCalls.length, 1);
   const [call] = pipelineReconcileCalls;
   assert.equal(call[0].identity.id, ACTOR);
@@ -467,27 +460,8 @@ test('a pipeline job reconciles through the batch reconcile and claims on no old
   assert.deepEqual(startedFlows, [], 'The old flow starter is not called.');
 });
 
-test('the reconcile route answers 403 without devices:deprovision and starts no flow', async () => {
-  const db = reconcileDatabase();
-  // The caller holds devices:status, which is the permission of the Disable and Re-enable
-  // operations, and jobs:read. A Deprovision takes devices:deprovision.
-  arrange(db, ['jobs:read', 'devices:status']);
-
-  const answer = await reconcile('STS-002');
-
-  assert.equal(answer.status, 403);
-  assert.match(String(answer.body.message), /permission/);
-  assert.equal(claimCount(db), 0, 'A refused request claims nothing.');
-  assert.deepEqual(startedFlows, [], 'A refused request starts no flow.');
-  // The production authorization records the refused action before it answers 403.
-  assert.deepEqual(
-    auditEvents.map((entry) => [entry[0], entry[3]]),
-    [['access-denied', 'devices:deprovision']],
-  );
-});
-
 test('the reconcile route answers 403 without jobs:read before it reads the job', async () => {
-  const db = reconcileDatabase();
+  const db = headerDatabase({ action: 'deprovision' });
   arrange(db, ['devices:deprovision']);
 
   const answer = await reconcile('STS-002');
@@ -507,58 +481,10 @@ test('the reconcile route answers 403 without jobs:read before it reads the job'
   assert.deepEqual(startedFlows, []);
 });
 
-test('the reconcile route answers 409 reconcile-unsupported for Wipe user data', async () => {
-  const db = reconcileDatabase(
-    { kind: 'device-command', action: 'wipe-users', deprovision_reason: null },
-    {
-      action: 'wipe-users',
-      mode: null,
-      baseline_value: null,
-      requested_value: null,
-    },
-  );
-  // Every permission a caller could hold. The rule is the operation kind, not the grants.
-  arrange(db, [
-    'jobs:read',
-    'devices:write',
-    'devices:status',
-    'devices:deprovision',
-  ]);
-
-  const answer = await reconcile('CMD-003');
-
-  assert.equal(answer.status, 409);
-  assert.deepEqual(answer.body, { reason: 'reconcile-unsupported' });
-  assert.equal(claimCount(db), 0, 'A command operation claims nothing.');
-  assert.deepEqual(startedFlows, [], 'A command operation starts no flow.');
-});
-
-test('the reconcile route answers 409 reconcile-unsupported for Powerwash', async () => {
-  const db = reconcileDatabase(
-    { kind: 'device-command', action: 'powerwash', deprovision_reason: null },
-    {
-      action: 'powerwash',
-      mode: null,
-      baseline_value: null,
-      requested_value: null,
-    },
-  );
-  arrange(db, [
-    'jobs:read',
-    'devices:write',
-    'devices:status',
-    'devices:deprovision',
-  ]);
-
-  const answer = await reconcile('CMD-004');
-
-  assert.equal(answer.status, 409);
-  assert.deepEqual(answer.body, { reason: 'reconcile-unsupported' });
-  assert.equal(claimCount(db), 0, 'A command operation claims nothing.');
-  assert.deepEqual(startedFlows, [], 'A command operation starts no flow.');
-});
-
-/** A database for one operations read: the connected customer, the header, and no operation. */
+/**
+ * A database for one operations read: the connected customer and the header of a job without a
+ * `batch_count`, so the route answers the empty page (card B10a item 4).
+ */
 function operationsDatabase() {
   return database([
     ['cc.job_reader', [{ customer_id: CUSTOMER }]],
@@ -566,11 +492,10 @@ function operationsDatabase() {
       'p.display_name AS requested_by_name',
       [jobRow({ display_id: 'UPD-006', kind: 'device-update' })],
     ],
-    ['FROM cc.device_update_operations o', []],
   ]);
 }
 
-test('the operations route reads at most ten operation numbers', async () => {
+test('the operations route answers an empty page for a job without a batch', async () => {
   const db = operationsDatabase();
   arrange(db, ['jobs:read']);
   const url = new URL(`${origin}/api/jobs/UPD-006/operations`);
@@ -581,12 +506,12 @@ test('the operations route reads at most ten operation numbers', async () => {
 
   assert.equal(answer.status, 200);
   assert.deepEqual(await answer.json(), { operations: [], nextCursor: null });
-  const [text, values] = db.calls.find(([sql]) =>
-    sql.includes('FROM cc.device_update_operations o'),
+  // The route reads one header and no operation row (card B10a item 4).
+  assert.equal(
+    db.calls.length,
+    2,
+    'The route reads the customer and the header.',
   );
-  // The repeated key reaches the statement as one array of numbers.
-  assert.ok(text.includes('o.operation_number=ANY($10::integer[])'));
-  assert.deepEqual(values[9], [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
 
   // An eleventh number answers 400 before the route reads the job.
   url.searchParams.append('number', '11');
@@ -594,6 +519,16 @@ test('the operations route reads at most ten operation numbers', async () => {
   const refused = await fetch(url);
   assert.equal(refused.status, 400);
   assert.equal(db.calls.length, before, 'A refused query reads nothing.');
+});
+
+test('the operations route answers 400 for a malformed cursor', async () => {
+  const db = operationsDatabase();
+  arrange(db, ['jobs:read']);
+  const answer = await fetch(
+    `${origin}/api/jobs/UPD-006/operations?cursor=not-a-cursor`,
+  );
+  assert.equal(answer.status, 400);
+  assert.equal(db.calls.length, 0, 'The query schema refuses before any read.');
 });
 
 test('the reconcile route reads one value operation back with users:write', async () => {
@@ -648,12 +583,6 @@ test('the reconcile route reads one value operation back with users:write', asyn
   assert.match(flow.verifyAttempt, /^[0-9a-f-]{36}$/);
   assert.equal(flow.correlationId, answer.correlationId);
   // The value read-back never calls the device flow.
-  assert.equal(
-    db.calls.some(([text]) =>
-      text.includes('FROM cc.device_update_operations o'),
-    ),
-    false,
-  );
 });
 
 test('the reconcile route answers 409 operation-settled for a settled value operation', async () => {

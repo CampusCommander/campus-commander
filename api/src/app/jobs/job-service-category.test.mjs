@@ -42,9 +42,6 @@ const cacheOf = () => {
     };
   return {
     calls,
-    get: async () => null,
-    set: record('set'),
-    release: record('release'),
     publish: record('publish'),
     increment: record('increment'),
   };
@@ -59,14 +56,9 @@ const orchestrationOf = (overrides = {}) => {
   };
   return {
     calls,
-    startDeviceUpdate: call('startDeviceUpdate', overrides.startDeviceUpdate),
     startDeviceUpdateReconcile: call(
       'startDeviceUpdateReconcile',
       overrides.startDeviceUpdateReconcile,
-    ),
-    startDeviceCommandPoll: call(
-      'startDeviceCommandPoll',
-      overrides.startDeviceCommandPoll,
     ),
     startUserSchemaChange: call(
       'startUserSchemaChange',
@@ -90,7 +82,6 @@ const serviceOf = ({ database, cache, orchestration }) =>
     database,
     cache,
     orchestration,
-    clock: () => 0,
   });
 
 const admissionDatabase = ({ job = admitted(), publications = [] } = {}) =>
@@ -250,10 +241,6 @@ for (const [label, failure] of [
 test('a recovery start of a category job starts its own flow', async () => {
   const database = databaseOf([
     ['SELECT COALESCE(max(publication_id),0)', () => [{ value: '0' }]],
-    [
-      'SELECT cc.recover_device_update_jobs',
-      () => [{ result: { starts: [] } }],
-    ],
     ['SELECT cc.recover_device_file_jobs', () => [{ result: { failed: [] } }]],
     [
       'SELECT cc.recover_user_schema_change_jobs',
@@ -272,11 +259,10 @@ test('a recovery start of a category job starts its own flow', async () => {
   assert.equal(orchestration.calls[0].input.jobId, JOB);
 });
 
-test('a terminal category job runs cleanup and admission, and the customer list names the kind', async () => {
+test('a terminal category job runs the admission, and the customer list names the kind', async () => {
   const database = databaseOf([
     ['SELECT DISTINCT j.customer_id', () => [{ customer_id: CUSTOMER }]],
     ['SELECT 1 FROM cc.jobs j WHERE', () => [{ '?column?': 1 }]],
-    ['SELECT j.job_id FROM cc.jobs j JOIN cc.device_update_jobs u', () => []],
     ['SELECT COALESCE(max(publication_id),0)', () => [{ value: '0' }]],
     ['SELECT cc.admit_device_update_job', () => [{ result: null }]],
     ['SELECT p.publication_id,p.job_id', () => []],
@@ -295,4 +281,11 @@ test('a terminal category job runs cleanup and admission, and the customer list 
   );
   assert.ok(changedCall.text.includes("'user-schema-change'"));
   assert.deepEqual(changedCall.values, [CUSTOMER, JOB]);
+  assert.equal(
+    database.calls.filter((call) =>
+      call.text.includes('cc.admit_device_update_job'),
+    ).length,
+    1,
+    'The terminal status runs one admission decision.',
+  );
 });

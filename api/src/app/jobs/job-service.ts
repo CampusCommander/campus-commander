@@ -15,19 +15,11 @@ import {
   type JobBatchTransaction,
 } from './job-batch-dispatcher';
 
-/** The hold lives five minutes (design section 6.2). */
-export const JOB_HOLD_SECONDS = 300;
 /** The tick and the relay each run on their own five-second timer (design section 3.6). */
 export const JOB_TICK_MS = 5_000;
 export const JOB_RELAY_MS = 5_000;
-/** An apply that took longer than this skips the Redis write and keeps the registry entry (R9). */
-export const HOLD_WRITE_DEADLINE_MS = 5_000;
 /** One relay run reads at most 500 rows (design section 3.6). */
 export const JOB_RELAY_LIMIT = 500;
-
-/** The hold key of one customer and the canonical write job type. */
-export const jobHoldKey = (customerId: string) =>
-  `cc:job-hold:${customerId}:device-update`;
 
 interface QueryResult {
   rows: Record<string, unknown>[];
@@ -39,38 +31,20 @@ export interface JobServiceDatabase {
   connection: QueryClient;
 }
 
-/** The Redis commands of the job service. Its ACL line allows get, set, eval, publish, and incr. */
+/** The Redis commands of the job service: the job and entity events, and the query generation. */
 export interface JobServiceCache {
-  get(key: string): Promise<string | null>;
-  set(key: string, value: string, seconds: number): Promise<unknown>;
-  release(key: string, owner: string): Promise<unknown>;
   publish(channel: string, message: string): Promise<unknown>;
   increment(key: string): Promise<unknown>;
 }
 
 export interface JobServiceOrchestration extends JobBatchOrchestration {
-  startDeviceUpdate(input: {
-    customerId: string;
-    jobId: string;
-    dispatchToken: string;
-    batchCount: number;
-    correlationId: string;
-  }): Promise<string>;
   startDeviceUpdateReconcile(input: {
     customerId: string;
     jobId: string;
     operationNumber: number | 'all';
     /** The batch of a fan-out reconcile (addendum section 10.4). */
-    batch?: number;
-    verifyAttempt?: string;
-    correlationId: string;
-  }): Promise<string>;
-  /** Start the poll run of one awaiting-devices command job (design section 4 step 5). */
-  startDeviceCommandPoll(input: {
-    customerId: string;
-    jobId: string;
-    /** The identity of the lease the due call granted. The flow must present it again. */
-    leaseId: string;
+    batch: number;
+    verifyAttempt: string;
     correlationId: string;
   }): Promise<string>;
   /** Start the poll run of one awaiting-devices job batch (addendum section 6.6 step 4). */
@@ -119,8 +93,6 @@ export interface JobServiceOptions {
   transaction?: JobBatchTransaction;
   /** The installer batch concurrency. The module passes the value of the configuration. */
   installerBatchConcurrency?: number | null;
-  /** Monotonic milliseconds. The hold write measures its own stall on it, never on the wall clock. */
-  clock?: () => number;
 }
 
 /** One admitted job, as `cc.admit_device_update_job` answers it. */
@@ -149,16 +121,17 @@ interface PublicationElement {
 }
 
 /**
- * A job that keeps no write slot. A terminal job released it, and a command job in
- * `awaiting-devices` released it when issuing ended (design section 1). Its hold and the
- * next admission therefore run without waiting for the last command. A cancelled job is
- * finished and holds no slot (cancel design section 4).
+ * A job in one of these statuses keeps no write slot: it finished, or a command job in
+ * `awaiting-devices` released the slot when issuing ended (design section 1). The next admission
+ * therefore runs without waiting for the last command. A cancelled job is finished and keeps no
+ * slot (cancel design section 4).
  */
-const holdReleased = `('completed','completed-with-errors','failed','needs-review','awaiting-devices','cancelled')`;
+const slotReleased = `('completed','completed-with-errors','failed','needs-review','awaiting-devices','cancelled')`;
 
 /**
  * The job service of design section 6 and the relay of section 3.6. It runs inside the API process as
- * one instance. One in-process lock serializes every admission decision, hold write, and cleanup.
+ * one instance. One in-process lock serializes every admission decision, every recovery, and every
+ * batch step.
  *
  * Every database call is its own statement, so no transaction spans two 017 function calls (rule G).
  * The tick and the relay never share a timer or a lock: a slow Kestra start delays no relay run.
@@ -168,7 +141,6 @@ export class JobService {
   private readonly cache: JobServiceCache;
   private readonly orchestration: JobServiceOrchestration;
   private readonly batch?: JobBatchDispatcher;
-  private readonly clock: () => number;
   private lock: Promise<void> = Promise.resolve();
   private relaying = false;
 
@@ -186,7 +158,6 @@ export class JobService {
             installerBatchConcurrency: options.installerBatchConcurrency,
           })
         : undefined;
-    this.clock = options.clock ?? (() => performance.now());
   }
 
   private async rows(text: string, values: unknown[] = []) {
@@ -221,33 +192,21 @@ export class JobService {
   async customers(): Promise<string[]> {
     const rows = await this.rows(
       `SELECT DISTINCT j.customer_id FROM cc.jobs j
-        WHERE (j.kind IN ('device-update','device-command','device-status','user-schema-change','user-attribute-update') AND (j.status IN ('accepted','queued','held','running','awaiting-devices')
-          OR EXISTS(SELECT 1 FROM cc.device_update_jobs u WHERE u.job_id=j.job_id
-            AND u.hold_written_at IS NOT NULL AND u.hold_cleaned_at IS NULL)))
+        WHERE (j.kind IN ('device-update','device-command','device-status','user-schema-change','user-attribute-update') AND j.status IN ('accepted','queued','held','running','awaiting-devices'))
           OR (j.kind IN ('device-export','device-import') AND j.status='running')
         ORDER BY j.customer_id`,
     );
     return rows.map((row) => String(row['customer_id']));
   }
 
-  /** One tick: the hold write, the recovery function, cleanup, and admission (design section 6.5). */
+  /** One tick: the recovery functions, the user-kind admission, and the batch steps. */
   async tick(): Promise<void> {
     await this.exclusive(async () => {
       for (const customer of await this.customers()) {
-        const hold = await this.step(() => this.applyHoldLocked(customer));
-        if (hold) {
-          const refused = await this.step(() => this.admitLocked(customer));
-          if (refused === true) await this.retryAfterRefusal(customer);
-        }
-        const recovered = await this.step(() => this.recoverLocked(customer));
-        if (recovered === true) {
-          await this.step(() => this.cleanupLocked(customer));
-          await this.step(() => this.admitLocked(customer));
-        }
-        await this.step(() => this.cleanupLocked(customer));
-        const refused = await this.step(() => this.admitLocked(customer));
-        if (refused === true) await this.retryAfterRefusal(customer);
-        await this.step(() => this.pollLocked(customer));
+        // The file, category, and value recovery of design section 5, then one admission
+        // decision for the user kinds (design section 6.5).
+        await this.step(() => this.recoverLocked(customer));
+        await this.step(() => this.admitLocked(customer));
         // Section 4.1: the batch recovery, the closing writes, and one dispatch pass. Each step
         // repairs its own state, so a failed step never stops the next one.
         const closing = await this.step(() =>
@@ -374,42 +333,8 @@ export class JobService {
   }
 
   /**
-   * Start one poll flow for each due command job (design section 4 step 5). The lease that the due
-   * function sets keeps one flow per job; a start that fails waits for that lease to lapse.
-   */
-  private async pollLocked(customerId: string): Promise<void> {
-    const due =
-      (await this.result<{ jobId?: unknown; leaseId?: unknown }[] | null>(
-        'SELECT cc.due_device_command_polls($1) AS result',
-        [customerId],
-      )) ?? [];
-    for (const one of Array.isArray(due) ? due : []) {
-      const jobId = String(one.jobId ?? '');
-      const leaseId = String(one.leaseId ?? '');
-      if (jobId === '' || leaseId === '') continue;
-      try {
-        const executionId = await this.orchestration.startDeviceCommandPoll({
-          customerId,
-          jobId,
-          leaseId,
-          correlationId: randomUUID(),
-        });
-        // Only the flow that holds this lease identity records its execution. A delayed record for
-        // a replaced lease changes nothing.
-        await this.result(
-          'SELECT cc.record_device_command_poll_start($1,$2,$3,$4) AS result',
-          [customerId, jobId, leaseId, executionId],
-        ).catch(() => undefined);
-      } catch {
-        // The ten-minute lease lapses, and the next tick retries.
-      }
-    }
-  }
-
-  /**
    * Start one poll flow for each due batch (addendum section 6.6 step 4). The call sets the poll
-   * attempt and a ten-minute poll lease. A failed start waits for that lease to lapse, as the old
-   * poll start does.
+   * attempt and a ten-minute poll lease. A failed start waits for that lease to lapse.
    */
   private async pollBatchesLocked(customerId: string): Promise<void> {
     const picked =
@@ -443,8 +368,8 @@ export class JobService {
   }
 
   /**
-   * A terminal `job-changed` runs cleanup and admission at once (design section 6.4). The tick repeats
-   * the work, so a lost event only waits for the next tick.
+   * A terminal `job-changed` runs admission at once (design section 6.4). The tick repeats the
+   * work, so a lost event only waits for the next tick.
    */
   async changed(customerId: string, jobId: string): Promise<void> {
     await this.exclusive(async () => {
@@ -453,19 +378,13 @@ export class JobService {
       await this.step(() => this.dispatchBatchesLocked(customerId));
       const rows = await this.rows(
         `SELECT 1 FROM cc.jobs j WHERE j.customer_id=$1 AND j.job_id=$2
-          AND j.kind IN ('device-update','device-command','device-status','user-schema-change','user-attribute-update') AND j.status IN ${holdReleased}`,
+          AND j.kind IN ('device-update','device-command','device-status','user-schema-change','user-attribute-update') AND j.status IN ${slotReleased}`,
         [customerId, jobId],
       );
-      // Cleanup filters its own registry rows, and admission sees the freed write slot.
+      // A job that keeps no write slot frees it for the next admission.
       if (rows.length === 0) return;
-      await this.cleanupLocked(customerId);
       await this.admitLocked(customerId);
     });
-  }
-
-  private async retryAfterRefusal(customerId: string): Promise<void> {
-    await this.step(() => this.cleanupLocked(customerId));
-    await this.step(() => this.admitLocked(customerId));
   }
 
   /** A failed step leaves the next step and the next tick to repair the state. */
@@ -477,50 +396,21 @@ export class JobService {
     }
   }
 
-  /** Apply the newest accepted backoff report, then write the hold (design section 6.3). */
-  async applyHold(customerId: string): Promise<boolean> {
-    return this.exclusive(() => this.applyHoldLocked(customerId));
-  }
-
-  private async applyHoldLocked(customerId: string): Promise<boolean> {
-    const startedAt = this.clock();
-    const accepted = await this.result<{ jobId?: string } | null>(
-      'SELECT cc.accept_device_update_hold($1) AS result',
-      [customerId],
-    );
-    const jobId = accepted?.jobId;
-    if (jobId == null) return false;
-    // A stalled process never renews a hold from a stale report. The registry entry stays (design 1266).
-    if (this.clock() - startedAt > HOLD_WRITE_DEADLINE_MS) return true;
-    // No NX and no XX: the newest owner replaces the owner and resets the TTL to 300 seconds.
-    await this.cache.set(
-      jobHoldKey(customerId),
-      String(jobId),
-      JOB_HOLD_SECONDS,
-    );
-    return true;
-  }
-
   /** One admission decision (design section 6.5). Returns true when the start was refused. */
   async admit(customerId: string): Promise<boolean> {
     return this.exclusive(() => this.admitLocked(customerId));
   }
 
   private async admitLocked(customerId: string): Promise<boolean> {
-    // A Redis error counts as held. Admission fails closed and retries on the next tick.
-    let held = true;
-    try {
-      held = (await this.cache.get(jobHoldKey(customerId))) !== null;
-    } catch {
-      held = true;
-    }
     const after = await this.maxPublication(customerId);
+    // Card B10e removes the hold parameter. No hold exists, so the flag reads false.
     const admitted = await this.result<AdmittedJob | null>(
       'SELECT cc.admit_device_update_job($1,$2) AS result',
-      [customerId, held],
+      [customerId, false],
     );
-    // An admission, a label, a refused start, and a reaper run publish at once (design sections 3.2, 6.5).
-    // A publication failure leaves the rows for the relay and cancels no committed start (R1-F1).
+    // An admission, a label, a refused start, and a recovery run publish at once (design sections
+    // 3.2, 6.5). A publication failure leaves the rows for the relay and cancels no committed
+    // start (R1-F1).
     await this.publishCommittedRows(customerId, after);
     if (!admitted) return false;
     return this.startLocked(customerId, admitted);
@@ -535,59 +425,18 @@ export class JobService {
     customerId: string,
     admitted: AdmittedJob,
   ): Promise<boolean> {
-    const jobId = String(admitted.jobId);
-    const token = String(admitted.dispatchToken);
-    // A category job starts its own flow. A value job starts the value flow. The device path below
-    // stays unchanged (design card K16, K24).
+    // A category job starts its own flow. A value job starts the value flow (design card K16,
+    // K24). No other kind takes an admission after card B9c.
     if (String(admitted.kind ?? '') === 'user-schema-change')
       return this.startUserSchemaChangeLocked(customerId, admitted);
     if (String(admitted.kind ?? '') === 'user-attribute-update')
       return this.startUserAttributeUpdateLocked(customerId, admitted);
-    const detail = (
-      await this.rows(
-        'SELECT batch_count FROM cc.device_update_jobs WHERE job_id=$1',
-        [jobId],
-      )
-    )[0];
-    const batchCount = Number(detail?.['batch_count']);
-    if (!Number.isInteger(batchCount) || batchCount < 1) return false;
-    let executionId: string;
-    try {
-      executionId = await this.orchestration.startDeviceUpdate({
-        customerId,
-        jobId,
-        dispatchToken: token,
-        batchCount,
-        correlationId: String(admitted.correlationId),
-      });
-    } catch (error) {
-      if (
-        error instanceof ServiceResponseError &&
-        error.status >= 400 &&
-        error.status < 500
-      ) {
-        const after = await this.maxPublication(customerId);
-        await this.result(
-          'SELECT cc.abandon_device_update_start($1,$2,$3) AS result',
-          [customerId, jobId, token],
-        );
-        // The refusal stands even when its publication fails. Cleanup and admission still follow.
-        await this.publishCommittedRows(customerId, after);
-        return true;
-      }
-      return false;
-    }
-    // A superseded recording changes nothing. The deadline and the reaper own that state.
-    await this.result(
-      'SELECT cc.record_device_update_start($1,$2,$3,$4) AS result',
-      [customerId, jobId, token, executionId],
-    ).catch(() => undefined);
     return false;
   }
 
   /**
-   * Start the one call of an admitted category job. The rules of the device start hold: only a 4xx
-   * answer runs the refused start, and a timeout or a 5xx answer waits for the start deadline.
+   * Start the one call of an admitted category job. Only a 4xx answer runs the refused start, and
+   * a timeout or a 5xx answer waits for the start deadline.
    */
   private async startUserSchemaChangeLocked(
     customerId: string,
@@ -627,9 +476,8 @@ export class JobService {
   }
 
   /**
-   * Start the one run of an admitted value job. The rules of the device start hold: only a 4xx answer
-   * runs the refused start, and a timeout or a 5xx answer waits for the start deadline (design card
-   * K24, B section 7.2).
+   * Start the one run of an admitted value job. Only a 4xx answer runs the refused start, and a
+   * timeout or a 5xx answer waits for the start deadline (design card K24, B section 7.2).
    */
   private async startUserAttributeUpdateLocked(
     customerId: string,
@@ -670,9 +518,9 @@ export class JobService {
 
   /**
    * Run the recovery functions and start what they ask for (design sections 5.3, 5.10, and 5).
-   * `cc.recover_device_update_jobs` repairs the write jobs. `cc.recover_device_file_jobs` fails a
-   * lost export or validation run with `interrupted`. `cc.recover_user_schema_change_jobs` restarts
-   * a category start and ends a lost category runner.
+   * `cc.recover_device_file_jobs` fails a lost export or validation run with `interrupted`.
+   * `cc.recover_user_schema_change_jobs` restarts a category start and ends a lost category runner.
+   * `cc.recover_user_attribute_jobs` restarts a value start and ends a lost value runner.
    */
   async recover(customerId: string): Promise<boolean> {
     return this.exclusive(() => this.recoverLocked(customerId));
@@ -680,11 +528,6 @@ export class JobService {
 
   private async recoverLocked(customerId: string): Promise<boolean> {
     const after = await this.maxPublication(customerId);
-    const recovered =
-      (await this.result<{ starts?: unknown[]; reconciles?: unknown[] }>(
-        'SELECT cc.recover_device_update_jobs($1) AS result',
-        [customerId],
-      )) ?? {};
     const files =
       (await this.step(() =>
         this.result<{ failed?: unknown[] } | null>(
@@ -692,10 +535,6 @@ export class JobService {
           [customerId],
         ),
       )) ?? {};
-    const starts = Array.isArray(recovered.starts) ? recovered.starts : [];
-    const reconciles = Array.isArray(recovered.reconciles)
-      ? recovered.reconciles
-      : [];
     // A recovered file run needs no start and no reconcile: it ends Failed or Cancelled.
     const failedFiles = Array.isArray(files.failed) ? files.failed : [];
     // A category start that never claimed and a lost category runner need the same tick.
@@ -716,64 +555,16 @@ export class JobService {
         ),
       )) ?? {};
     const valueStarts = Array.isArray(value.starts) ? value.starts : [];
-    for (const start of [...starts, ...schemaStarts, ...valueStarts])
+    for (const start of [...schemaStarts, ...valueStarts])
       await this.startLocked(customerId, start as AdmittedJob);
-    // The recovery result is committed. A publication failure leaves its rows for the relay and never
-    // drops the reconcile starts that the reaper asked for (R1-F1).
+    // The recovery result is committed. A publication failure leaves its rows for the relay and
+    // never drops a committed start (R1-F1).
     await this.publishCommittedRows(customerId, after);
-    for (const jobId of reconciles) {
-      try {
-        // P2 claims the chunks of `all` itself, so the flow carries no verify attempt.
-        await this.orchestration.startDeviceUpdateReconcile({
-          customerId,
-          jobId: String(jobId),
-          operationNumber: 'all',
-          correlationId: randomUUID(),
-        });
-      } catch {
-        // After a reaper run the job service does not retry the flow for `all` (eng-lead ruling 6).
-      }
-    }
     return (
-      starts.length > 0 ||
       schemaStarts.length > 0 ||
       valueStarts.length > 0 ||
-      reconciles.length > 0 ||
       failedFiles.length > 0
     );
-  }
-
-  /** Delete the hold of every terminal job through the compare-and-delete script (design section 6.4). */
-  async cleanup(customerId: string): Promise<number> {
-    return this.exclusive(() => this.cleanupLocked(customerId));
-  }
-
-  private async cleanupLocked(customerId: string): Promise<number> {
-    const rows = await this.rows(
-      `SELECT j.job_id FROM cc.jobs j JOIN cc.device_update_jobs u ON u.job_id=j.job_id
-        WHERE j.customer_id=$1 AND j.kind IN ('device-update','device-command','device-status') AND j.status IN ${holdReleased}
-          AND u.hold_written_at IS NOT NULL AND u.hold_cleaned_at IS NULL
-        ORDER BY j.finished_at, j.display_id`,
-      [customerId],
-    );
-    let cleaned = 0;
-    for (const row of rows) {
-      const jobId = String(row['job_id']);
-      try {
-        // The script deletes the key only while it still holds this job. A previous owner never
-        // deletes the hold of a newer owner.
-        await this.cache.release(jobHoldKey(customerId), jobId);
-      } catch {
-        // A Redis error keeps the registry entry for the next run.
-        continue;
-      }
-      await this.result('SELECT cc.clean_device_update_hold($1,$2) AS result', [
-        customerId,
-        jobId,
-      ]);
-      cleaned += 1;
-    }
-    return cleaned;
   }
 
   private async maxPublication(customerId: string): Promise<string> {
@@ -788,7 +579,7 @@ export class JobService {
 
   /**
    * Publish the rows that a committed dispatch decision produced. A Redis failure leaves them for the
-   * relay and never cancels the start, the cleanup, or the admission that follows (R1-F1).
+   * relay and never cancels the start or the admission that follows (R1-F1).
    */
   private async publishCommittedRows(
     customerId: string,

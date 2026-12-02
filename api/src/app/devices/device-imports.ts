@@ -11,7 +11,6 @@ import * as z from 'zod';
 import {
   DEVICE_ACTION_PERMISSIONS,
   DEVICE_EDIT_TEMPLATE_HEADERS,
-  DEVICE_IMPORT_FAILED_OUTCOMES,
   DEVICE_IMPORT_NOT_RUN_TEXTS,
   DEVICE_IMPORT_REPORT_PAGE_SIZE,
   createCsvWriter,
@@ -212,29 +211,29 @@ const pipelineImportSql = `SELECT EXISTS(
     WHERE c.job_id=$1 AND c.linked_job_id IS NOT NULL AND j.batch_count IS NOT NULL
   ) AS pipeline`;
 
-/** One change line, joined with its device and the operation that runs it (design section 8). The
- * statement pages in source-row and ordinal order, so every page of a view is stable. */
+/** One change line, joined with its device and the job that runs it (design section 8). The
+ * statement pages in source-row and ordinal order, so every page of a view is stable. Card B10a
+ * removes the operation read, so an outcome reads null. */
 const changeLineSql = `SELECT c.source_row,c.device_id,left(d.serial_number,256) AS serial_number,
   c.change_type,c.field,c.mode,c.status_action,c.deprovision_reason,c.current_value,c.new_value,
-  c.not_run_reason,j.display_id AS linked_display_id,c.operation_number,o.status AS operation_status
+  c.not_run_reason,j.display_id AS linked_display_id,c.operation_number,NULL::text AS operation_status
   FROM cc.device_import_changes c
   LEFT JOIN cc.devices d ON d.customer_id=$1 AND d.device_id=c.device_id
   LEFT JOIN cc.jobs j ON j.job_id=c.linked_job_id
-  LEFT JOIN cc.device_update_operations o
-    ON o.job_id=c.linked_job_id AND o.operation_number=c.operation_number
   WHERE c.job_id=$2
   ORDER BY c.source_row,c.ordinal LIMIT $3 OFFSET $4`;
 
-/** The Failed tab joins each change with its operation and lists only the failed outcomes. */
+/**
+ * The Failed tab of an import that does not run through the pipeline. Such an import links no job
+ * and holds no operation outcome, so the view answers no line (card B10a item 5).
+ */
 const failedLineSql = `SELECT c.source_row,c.device_id,left(d.serial_number,256) AS serial_number,
   c.change_type,c.field,c.mode,c.status_action,c.deprovision_reason,c.current_value,c.new_value,
-  c.not_run_reason,j.display_id AS linked_display_id,c.operation_number,o.status AS operation_status
+  c.not_run_reason,j.display_id AS linked_display_id,c.operation_number,NULL::text AS operation_status
   FROM cc.device_import_changes c
   LEFT JOIN cc.devices d ON d.customer_id=$1 AND d.device_id=c.device_id
   LEFT JOIN cc.jobs j ON j.job_id=c.linked_job_id
-  JOIN cc.device_update_operations o
-    ON o.job_id=c.linked_job_id AND o.operation_number=c.operation_number
-  WHERE c.job_id=$2 AND o.status=ANY($5::text[])
+  WHERE c.job_id=$2 AND false
   ORDER BY c.source_row,c.ordinal LIMIT $3 OFFSET $4`;
 
 const rejectedLineSql = `SELECT r.source_row,left(r.device_id_cell,128) AS device_id,r.column_name,
@@ -821,13 +820,9 @@ export class DeviceImports {
           'SELECT count(*)::integer AS total FROM cc.device_import_changes WHERE job_id=$1',
         );
       case 'failed':
-        return count(
-          `SELECT count(*)::integer AS total FROM cc.device_import_changes c
-            JOIN cc.device_update_operations o
-              ON o.job_id=c.linked_job_id AND o.operation_number=c.operation_number
-            WHERE c.job_id=$1 AND o.status=ANY($2::text[])`,
-          [jobId, [...DEVICE_IMPORT_FAILED_OUTCOMES]],
-        );
+        // An import that does not run through the pipeline links no job, so it holds no failed
+        // outcome (card B10a item 5).
+        return 0;
       case 'rejected':
         return count(
           'SELECT count(*)::integer AS total FROM cc.device_import_rejections WHERE job_id=$1',
@@ -868,7 +863,6 @@ export class DeviceImports {
             jobId,
             DEVICE_IMPORT_REPORT_PAGE_SIZE,
             offset,
-            [...DEVICE_IMPORT_FAILED_OUTCOMES],
           ])
         ).map((row) => this.changeLine(row));
       case 'rejected':

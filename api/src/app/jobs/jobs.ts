@@ -10,13 +10,11 @@ import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import {
   isAuthorized,
-  jobActivitySchema,
   jobAttributeRowsPageSchema,
   jobCancelRefusalSchema,
   jobCategoryDetailSchema,
   jobDetailSchema,
   jobListSchema,
-  jobOperationsPageSchema,
   jobRequestersSchema,
   jobSeenSchema,
   jobSummarySchema,
@@ -24,7 +22,6 @@ import {
   userAttributeFailureText,
   type EntityType,
   type JobAction,
-  type JobActivity,
   type JobAttributeRow,
   type JobAttributeRowView,
   type JobAttributeRowsPage,
@@ -38,7 +35,6 @@ import {
   type JobLatestActivity,
   type JobList,
   type JobOperation,
-  type JobOperationsPage,
   type JobOutcome,
   type JobRequesters,
   type JobSeen,
@@ -1000,10 +996,7 @@ export class Jobs {
           i.proposed, i.rejected,
           i.refusal, i.refusal_text, i.plan_id, i.plan_revision, i.plan_state, i.plan_expires_at,
           i.plan_changed_by, i.plan_changed_at, pc.display_name AS plan_changed_by_name,
-          impj.display_id AS import_display_id, waitj.display_id AS waits_for_display_id,
-          (SELECT array_agg(w.display_id ORDER BY w.display_id)
-            FROM cc.device_update_jobs wu JOIN cc.jobs w ON w.job_id=wu.job_id
-            WHERE wu.wait_for_job_id=j.job_id) AS waiting_display_ids
+          impj.display_id AS import_display_id
         FROM cc.jobs j
         JOIN cc.application_principals p ON p.id=j.requested_by
         LEFT JOIN cc.application_principals cb ON cb.id=j.cancel_requested_by
@@ -1014,7 +1007,6 @@ export class Jobs {
         LEFT JOIN cc.device_import_jobs i ON i.job_id=j.job_id
         LEFT JOIN cc.application_principals pc ON pc.id=i.plan_changed_by
         LEFT JOIN cc.jobs impj ON impj.job_id=u.import_job_id
-        LEFT JOIN cc.jobs waitj ON waitj.job_id=u.wait_for_job_id
         LEFT JOIN LATERAL (
           SELECT jsonb_agg(
             jsonb_strip_nulls(jsonb_build_object('field',ch.field,'mode',ch.mode,'value',ch.value))
@@ -1029,17 +1021,24 @@ export class Jobs {
     )[0];
   }
 
-  private async samples(
+  /**
+   * The changes of an executed plan by outcome (design section 8). A change without a link counts
+   * as not run, and a linked change counts as pending, because card B10a removes the operation
+   * read. The route switch answers the pipeline counts of an import with a linked pipeline job.
+   */
+  private async executionCounts(
     jobId: unknown,
-    status: 'failed' | 'unknown',
-  ): Promise<Record<string, unknown>[]> {
-    return this.rows(
-      `SELECT operation_number,device_id,serial_number,outcome_reason,google_status,
-        google_reason,updated_at FROM cc.device_update_operations
-      WHERE job_id=$1 AND status=$2
-      ORDER BY updated_at DESC, operation_number ASC LIMIT 3`,
-      [jobId, status],
-    );
+  ): Promise<Record<string, unknown> | undefined> {
+    return (
+      await this.rows(
+        `SELECT
+          count(*) FILTER (WHERE c.linked_job_id IS NULL)::int AS not_run,
+          count(*) FILTER (WHERE c.linked_job_id IS NOT NULL)::int AS pending
+        FROM cc.device_import_changes c
+        WHERE c.job_id=$1`,
+        [jobId],
+      )
+    )[0];
   }
 
   /**
@@ -1060,33 +1059,6 @@ export class Jobs {
     );
   }
 
-  /**
-   * The changes of an executed plan by outcome (design section 8). One aggregate query joins each
-   * change with its operation. A change that Execute never ran holds no link and counts as not run.
-   */
-  private async executionCounts(
-    jobId: unknown,
-  ): Promise<Record<string, unknown> | undefined> {
-    return (
-      await this.rows(
-        `SELECT
-          count(*) FILTER (WHERE c.linked_job_id IS NULL)::int AS not_run,
-          count(*) FILTER (WHERE o.status='succeeded')::int AS succeeded,
-          count(*) FILTER (WHERE o.status='failed')::int AS failed,
-          count(*) FILTER (WHERE o.status='unknown')::int AS unknown,
-          count(*) FILTER (WHERE o.status='skipped')::int AS skipped,
-          count(*) FILTER (WHERE o.status='expired')::int AS expired,
-          count(*) FILTER (WHERE o.status='cancelled')::int AS cancelled,
-          count(*) FILTER (WHERE o.status IN ('pending','dispatched','issued'))::int AS pending
-        FROM cc.device_import_changes c
-        LEFT JOIN cc.device_update_operations o
-          ON o.job_id=c.linked_job_id AND o.operation_number=c.operation_number
-        WHERE c.job_id=$1`,
-        [jobId],
-      )
-    )[0];
-  }
-
   async detail(
     session: SessionResponse,
     customerId: string,
@@ -1100,9 +1072,7 @@ export class Jobs {
     // Only an executed plan holds jobs and results. An open, cancelled, or expired plan holds none.
     const executed =
       job['kind'] === 'device-import' && planState === 'executed';
-    const [failed, unknown, planJobs, counts] = await Promise.all([
-      this.samples(job['job_id'], 'failed'),
-      this.samples(job['job_id'], 'unknown'),
+    const [planJobs, counts] = await Promise.all([
       executed ? this.planJobs(job['job_id']) : Promise.resolve(null),
       executed ? this.executionCounts(job['job_id']) : Promise.resolve(null),
     ]);
@@ -1188,8 +1158,10 @@ export class Jobs {
               changedAt: measuredAtOrNull(job['plan_changed_at']),
             },
       importDisplayId: job['import_display_id'] ?? null,
-      waitsForDisplayId: job['waits_for_display_id'] ?? null,
-      waitingDisplayIds: job['waiting_display_ids'] ?? null,
+      // The write jobs no longer wait for another job (card B10a). The contract keeps both fields
+      // until card F1 or a later card removes them with the client.
+      waitsForDisplayId: null,
+      waitingDisplayIds: null,
       planJobs:
         planJobs === null ? null : planJobs.map((row) => jobSummary(row, now)),
       executionCounts:
@@ -1206,69 +1178,7 @@ export class Jobs {
               notRun: counted(counts['not_run']),
             },
       correlationId: job['correlation_id'],
-      latestActivity: latestActivity(
-        job,
-        failed,
-        unknown,
-        String(job['display_id']),
-      ),
-    });
-  }
-
-  async operations(
-    session: SessionResponse,
-    customerId: string,
-    displayId: string,
-    attention: boolean,
-    cursor: string | undefined,
-    limit: number | undefined,
-    numbers: number[] | undefined = undefined,
-  ): Promise<JobOperationsPage> {
-    const job = await this.header(session, customerId, displayId);
-    if (!job) throw new NotFoundException({ reason: 'job-not-found' });
-    const pageSize = Math.min(Math.max(limit ?? 100, 1), 1000);
-    // An update job answers one row per operation and field, so the cursor is "<number>:<position>"
-    // (design addendum section 1).
-    const after = decodeOperationCursor(cursor);
-    const rows = await this.rows(
-      `SELECT o.*, u.action, f.field,
-        f.baseline_value AS field_baseline_value,
-        f.requested_value AS field_requested_value,
-        f.observed_value AS field_observed_value,
-        CASE WHEN f.field IS NULL THEN 0
-          ELSE array_position($7::text[],f.field) END AS field_position
-        FROM cc.device_update_operations o
-        JOIN cc.jobs j ON j.job_id=o.job_id
-        LEFT JOIN cc.device_update_jobs u ON u.job_id=o.job_id
-        LEFT JOIN cc.device_update_operation_fields f
-          ON f.job_id=o.job_id AND f.operation_number=o.operation_number
-        WHERE j.customer_id=$3 AND j.display_id=$4
-          AND cc.job_visible($1,$2,$3,j.requested_by)
-          AND ($5::boolean IS NOT TRUE OR o.status IN ('failed','unknown','expired'))
-          AND ($10::integer[] IS NULL OR o.operation_number=ANY($10::integer[]))
-          AND ($6::integer IS NULL OR (o.operation_number,
-            CASE WHEN f.field IS NULL THEN 0 ELSE array_position($7::text[],f.field) END)
-            > ($6::integer,$8::integer))
-        ORDER BY o.operation_number, field_position LIMIT $9`,
-      [
-        ...this.actor(session),
-        customerId,
-        displayId,
-        attention,
-        after?.number ?? null,
-        operationFieldOrder,
-        after?.position ?? null,
-        pageSize + 1,
-        numbers ?? null,
-      ],
-    );
-    const page = rows.slice(0, pageSize);
-    return jobOperationsPageSchema.parse({
-      operations: page.map((row) => jobOperation(row, displayId)),
-      nextCursor:
-        rows.length > pageSize && page.length > 0
-          ? operationCursor(page[page.length - 1]!)
-          : null,
+      latestActivity: latestActivity(job, [], [], String(job['display_id'])),
     });
   }
 
@@ -1355,12 +1265,14 @@ export class Jobs {
   }
 
   /**
-   * Reconcile one `unknown` operation (design section 2.6). The route claims the read-back with a new
-   * attempt and starts one reconcile flow. An operation under a live read-back lease claims nothing,
-   * so it answers 202 without a second flow.
+   * Reconcile one `unknown` operation of a value job (design section 2.6). The route claims the
+   * read-back with a new attempt and starts one reconcile flow. An operation under a live read-back
+   * lease claims nothing, so it answers 202 without a second flow.
    *
-   * The permission checks run in the order of the route: the job read before the job lookup, then the
-   * write permission of the operation kind (design section 6). A refused request claims nothing.
+   * The permission checks run in the order of the route: the job read before the job lookup, then
+   * the write permission of the operation kind (design section 6). A refused request claims
+   * nothing. Every other kind of job has no operation to reconcile, so it answers
+   * `operation-not-found`.
    */
   async reconcile(
     session: SessionResponse,
@@ -1388,89 +1300,9 @@ export class Jobs {
         authorize,
         session,
       );
-    const row = (
-      await this.rows(
-        `SELECT o.*, u.action, f.field,
-          f.baseline_value AS field_baseline_value,
-          f.requested_value AS field_requested_value,
-          f.observed_value AS field_observed_value,
-          CASE WHEN f.field IS NULL THEN 0
-            ELSE array_position($6::text[],f.field) END AS field_position
-          FROM cc.device_update_operations o
-          JOIN cc.jobs j ON j.job_id=o.job_id
-          JOIN cc.device_update_jobs u ON u.job_id=o.job_id
-          LEFT JOIN cc.device_update_operation_fields f
-            ON f.job_id=o.job_id AND f.operation_number=o.operation_number
-          WHERE j.customer_id=$3 AND j.display_id=$4
-            AND cc.job_visible($1,$2,$3,j.requested_by) AND o.operation_number=$5
-          ORDER BY field_position LIMIT 1`,
-        [
-          ...this.actor(session),
-          customerId,
-          displayId,
-          operationNumber,
-          operationFieldOrder,
-        ],
-      )
-    )[0];
-    // A refresh job holds no operation rows, so it also answers operation-not-found.
-    if (!row) throw new NotFoundException({ reason: 'operation-not-found' });
-    const operation = operationOf(
-      row,
-      (row['field'] as JobOperation['field']) ?? null,
-    );
-    // A command operation has no Reconcile: record default 4 keeps a lost answer unknown, and the
-    // job ends as Needs review (section 4 step 11). The rule covers Wipe user data and Powerwash
-    // beside Reboot. No permission allows it.
-    if (
-      operation === 'reboot' ||
-      operation === 'wipe-users' ||
-      operation === 'powerwash'
-    )
-      throw new ConflictException({ reason: 'reconcile-unsupported' });
-    // A status operation reads the status back, so it takes the permission of its action instead
-    // of `devices:write`. A Deprovision takes `devices:deprovision` (record default 4).
-    await authorize(
-      operation === 'disable' || operation === 'reenable'
-        ? 'status'
-        : operation === 'deprovision'
-          ? 'deprovision'
-          : 'update',
-    );
-    if (String(row['status']) !== 'unknown')
-      throw new ConflictException({ reason: 'operation-settled' });
-    const attempt = randomUUID();
-    const claimed = (
-      await this.rows(
-        `SELECT cc.claim_device_update_verification($1,$2,$3::jsonb,$4,$5,$6) AS result`,
-        [
-          customerId,
-          jobId,
-          JSON.stringify([operationNumber]),
-          attempt,
-          null,
-          null,
-        ],
-      )
-    )[0];
-    const held = Array.isArray(claimed?.['result']) ? claimed['result'] : [];
-    if (held.length > 0) {
-      try {
-        await orchestration.startDeviceUpdateReconcile({
-          customerId,
-          jobId,
-          operationNumber,
-          verifyAttempt: attempt,
-          correlationId,
-        });
-      } catch {
-        // The claim expires after 120 seconds, so the person can try again (design 653).
-        throw new ServiceUnavailableException({
-          reason: 'reconcile-unavailable',
-        });
-      }
-    }
-    return jobOperation(row, displayId);
+    // Only a value job reconciles an operation. Every other job answers operation-not-found (card
+    // B10a item 3).
+    throw new NotFoundException({ reason: 'operation-not-found' });
   }
 
   /**
@@ -1579,138 +1411,6 @@ export class Jobs {
     const job = await this.header(session, customerId, displayId);
     if (!job) throw new NotFoundException({ reason: 'job-not-found' });
     return jobSummary(job);
-  }
-
-  async activity(
-    session: SessionResponse,
-    customerId: string,
-  ): Promise<JobActivity> {
-    const actor = this.actor(session);
-    const visible = `j.customer_id=$3 AND cc.job_visible($1,$2,$3,j.requested_by)`;
-    const nowRow = (await this.rows('SELECT clock_timestamp() AS now'))[0];
-    const observedAt = measuredAt(nowRow?.['now']);
-    const seenRow = (
-      await this.rows(
-        'SELECT seen_at FROM cc.job_activity_seen WHERE principal_id=$1',
-        [actor[0]],
-      )
-    )[0];
-    const seenAt = measuredAtOrNull(seenRow?.['seen_at']);
-    const runningCount = (
-      await this.rows(
-        `SELECT count(*)::int AS count FROM cc.jobs j WHERE ${visible} AND j.status IN ('running','awaiting-devices')`,
-        [...actor, customerId],
-      )
-    )[0];
-    const running = await this.rows(
-      `SELECT j.*, u.action, p.display_name AS requested_by_name,
-        cb.display_name AS cancel_requested_by_name,
-        catp.action AS plan_action,
-        COALESCE(catp.body->>'displayName', catp.phrase) AS plan_scope_name,
-        e.purpose AS export_purpose,
-        i.mode AS import_mode, i.plan_state, i.plan_expires_at, i.proposed, i.rejected, i.refusal
-        FROM cc.jobs j
-        JOIN cc.application_principals p ON p.id=j.requested_by
-        LEFT JOIN cc.application_principals cb ON cb.id=j.cancel_requested_by
-        LEFT JOIN cc.device_update_jobs u ON u.job_id=j.job_id
-        LEFT JOIN cc.user_schema_change_jobs sj ON sj.job_id=j.job_id
-        LEFT JOIN cc.user_category_plans catp ON catp.plan_id=sj.plan_id
-        LEFT JOIN cc.device_export_jobs e ON e.job_id=j.job_id
-        LEFT JOIN cc.device_import_jobs i ON i.job_id=j.job_id
-        WHERE ${visible} AND j.status IN ('running','awaiting-devices')
-        ORDER BY j.created_at DESC, j.display_id DESC LIMIT ${ACTIVITY_RUNNING_ROWS}`,
-      [...actor, customerId],
-    );
-    const waitingCount = (
-      await this.rows(
-        `SELECT count(*)::int AS count FROM cc.jobs j
-          WHERE ${visible} AND j.status IN ('accepted','queued','held')`,
-        [...actor, customerId],
-      )
-    )[0];
-    const waiting = await this.rows(
-      `SELECT j.*, u.action, p.display_name AS requested_by_name,
-        cb.display_name AS cancel_requested_by_name,
-        catp.action AS plan_action,
-        COALESCE(catp.body->>'displayName', catp.phrase) AS plan_scope_name,
-        e.purpose AS export_purpose,
-        i.mode AS import_mode, i.plan_state, i.plan_expires_at, i.proposed, i.rejected, i.refusal
-        FROM cc.jobs j
-        JOIN cc.application_principals p ON p.id=j.requested_by
-        LEFT JOIN cc.application_principals cb ON cb.id=j.cancel_requested_by
-        LEFT JOIN cc.device_update_jobs u ON u.job_id=j.job_id
-        LEFT JOIN cc.user_schema_change_jobs sj ON sj.job_id=j.job_id
-        LEFT JOIN cc.user_category_plans catp ON catp.plan_id=sj.plan_id
-        LEFT JOIN cc.device_export_jobs e ON e.job_id=j.job_id
-        LEFT JOIN cc.device_import_jobs i ON i.job_id=j.job_id
-        WHERE ${visible} AND j.status IN ('accepted','queued','held')
-        ORDER BY j.target_count ASC NULLS LAST, j.created_at ASC, j.display_id ASC
-        LIMIT ${ACTIVITY_WAITING_ROWS}`,
-      [...actor, customerId],
-    );
-    const recentCount = (
-      await this.rows(
-        `SELECT count(*)::int AS count,
-          min(j.finished_at) + interval '${ACTIVITY_WINDOW}' AS next_expiry_at
-        FROM cc.jobs j
-        WHERE ${visible} AND j.finished_at IS NOT NULL
-          AND j.finished_at >= clock_timestamp() - interval '${ACTIVITY_WINDOW}'`,
-        [...actor, customerId],
-      )
-    )[0];
-    const recent = await this.rows(
-      `SELECT j.*, u.action, p.display_name AS requested_by_name,
-        cb.display_name AS cancel_requested_by_name,
-        catp.action AS plan_action,
-        COALESCE(catp.body->>'displayName', catp.phrase) AS plan_scope_name,
-        e.purpose AS export_purpose,
-        i.mode AS import_mode, i.plan_state, i.plan_expires_at, i.proposed, i.rejected, i.refusal
-        FROM cc.jobs j
-        JOIN cc.application_principals p ON p.id=j.requested_by
-        LEFT JOIN cc.application_principals cb ON cb.id=j.cancel_requested_by
-        LEFT JOIN cc.device_update_jobs u ON u.job_id=j.job_id
-        LEFT JOIN cc.user_schema_change_jobs sj ON sj.job_id=j.job_id
-        LEFT JOIN cc.user_category_plans catp ON catp.plan_id=sj.plan_id
-        LEFT JOIN cc.device_export_jobs e ON e.job_id=j.job_id
-        LEFT JOIN cc.device_import_jobs i ON i.job_id=j.job_id
-        WHERE ${visible} AND j.finished_at IS NOT NULL
-          AND j.finished_at >= clock_timestamp() - interval '${ACTIVITY_WINDOW}'
-        ORDER BY j.finished_at DESC LIMIT ${ACTIVITY_RECENT_ROWS}`,
-      [...actor, customerId],
-    );
-    // The stored seen time is compared in SQL, so database microseconds decide the answer. A
-    // cancelled job raises attention only with a failed or Unknown operation (record default 17).
-    const attention = (
-      await this.rows(
-        `SELECT EXISTS(SELECT 1 FROM cc.jobs j WHERE ${visible}
-          AND j.finished_at IS NOT NULL
-          AND (j.status IN ('needs-review','completed-with-errors','failed')
-            OR (j.status='cancelled' AND (j.failed>0 OR j.unknown>0)))
-          AND j.finished_at > COALESCE((SELECT s.seen_at FROM cc.job_activity_seen s
-            WHERE s.principal_id=$4),'-infinity'::timestamptz)) AS attention`,
-        [...actor, customerId, actor[0]],
-      )
-    )[0];
-    // One clock read gives every row of the panel one plan-expiry decision.
-    const now = Date.now();
-    return jobActivitySchema.parse({
-      running: {
-        count: counted(runningCount?.['count']),
-        jobs: running.map((row) => jobSummary(row, now)),
-      },
-      waiting: {
-        count: counted(waitingCount?.['count']),
-        jobs: waiting.map((row) => jobSummary(row, now)),
-      },
-      recent: {
-        count: counted(recentCount?.['count']),
-        jobs: recent.map((row) => jobSummary(row, now)),
-        nextExpiryAt: measuredAtOrNull(recentCount?.['next_expiry_at']),
-      },
-      attention: attention?.['attention'] === true,
-      seenAt,
-      observedAt,
-    });
   }
 
   async seen(session: SessionResponse): Promise<JobSeen> {
