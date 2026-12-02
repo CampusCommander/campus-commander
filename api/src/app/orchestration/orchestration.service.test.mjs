@@ -186,7 +186,7 @@ test('the API image packages the update and export flows', async () => {
   const layout = await packagedLayout();
   // The parser must see the kestra COPY line, so a missing match fails here.
   await packaged(layout, 'deployment/kestra/entity-sync.yaml');
-  await packaged(layout, 'deployment/kestra/device-update.yaml');
+  await packaged(layout, 'deployment/kestra/job-batch.yaml');
   await packaged(layout, 'deployment/kestra/device-update-reconcile.yaml');
   await packaged(layout, 'deployment/kestra/device-export.yaml');
 });
@@ -374,15 +374,13 @@ test('startDeviceUpdateReconcile carries the fan-out batch for an `all` reconcil
     assert.equal(field(execution.body, 'batch'), '4');
     assert.equal(field(execution.body, 'verifyAttempt'), verifyAttempt);
     assert.equal(executionId, execution.executionId);
-    // The packaged flow declares the optional INT input and sends it in the body.
+    // The packaged flow declares the required INT input and sends it in the body.
     const flow = await packaged(
       layout,
       'deployment/kestra/device-update-reconcile.yaml',
     );
-    assert.match(
-      flow,
-      /\n {2}- id: batch\n {4}type: INT\n {4}required: false\n/,
-    );
+    assert.match(flow, /\n {2}- id: batch\n {4}type: INT\n/);
+    assert.doesNotMatch(flow, /required: false/);
     assert.match(flow, /"batch": inputs\.batch/);
   } finally {
     process.chdir(repo);
