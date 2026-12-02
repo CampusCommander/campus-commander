@@ -2103,6 +2103,22 @@ export class DeviceImportJobs {
       });
       return { lines, reasons };
     }
+    // A row that deprovisions a device cannot change its other fields, because the field writes
+    // would run first (owner ruling on IMP-1, option A). A cell that equals the fresh value adds
+    // no field line, so an echoed export row with a Deprovision code stays valid.
+    if (
+      action === 'deprovision' &&
+      lines.some(
+        (line) => line.kind === 'change' && line.changeType === 'field',
+      )
+    ) {
+      reasons.push({
+        column: STATUS_HEADER,
+        submittedValue: statusCell,
+        reason: DEVICE_IMPORT_REJECTION_TEXTS['deprovision-with-field-changes'],
+      });
+      return { lines: [], reasons };
+    }
     lines.push({
       kind: 'change',
       sourceRow: row.sourceRow,

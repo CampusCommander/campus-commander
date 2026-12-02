@@ -12,6 +12,7 @@ import {
   DEVICE_EDIT_TEMPLATE_COLUMNS,
   DEVICE_EDIT_TEMPLATE_HEADERS,
   DEVICE_IMPORT_ROW_LIMIT,
+  DEVICE_IMPORT_REJECTION_TEXTS,
   deviceEditFieldChange,
   deviceEditRowChecksum,
   deviceEditStatusCellIntent,
@@ -1662,6 +1663,266 @@ test('a field value past its limit rejects its row', async () => {
   assert.match(
     harnessed.database.calls.lines.flat()[0].reason,
     /Notes holds 1 to 500 characters\./,
+  );
+});
+
+test('a row that changes a field and deprovisions rejects on the Status column', async () => {
+  const text = csvText([
+    cellsOf({
+      deviceId: 'dev-a',
+      annotatedAssetId: 'AT-NEW',
+      status: 'DEPROVISION:RETIRING_DEVICE',
+    }),
+    cellsOf({ deviceId: 'dev-b', notes: 'a new note' }),
+  ]);
+  const harnessed = harness({
+    text,
+    devices: [
+      device('dev-a', { last_entity_sync: fresh() }),
+      device('dev-b', { last_entity_sync: fresh() }),
+    ],
+  });
+
+  const answer = await harnessed.run();
+
+  assert.equal(answer.outcome, 'completed');
+  assert.equal(answer.counts.rejected, 1);
+  assert.equal(answer.counts.proposed, 1);
+  assert.equal(answer.plan?.state, 'open');
+  const lines = harnessed.database.calls.lines.flat();
+  assert.deepEqual(
+    lines
+      .filter((line) => line.kind === 'rejection')
+      .map((line) => [
+        line.sourceRow,
+        line.column,
+        line.submittedValue,
+        line.reason,
+      ]),
+    [
+      [
+        2,
+        DEVICE_EDIT_TEMPLATE_COLUMNS[column('status')].header,
+        'DEPROVISION:RETIRING_DEVICE',
+        DEVICE_IMPORT_REJECTION_TEXTS['deprovision-with-field-changes'],
+      ],
+    ],
+  );
+  // The rejected row holds no field change in the plan, and the other row keeps its own.
+  assert.deepEqual(
+    lines
+      .filter((line) => line.kind === 'change')
+      .map((line) => [line.deviceId, line.field, line.newValue]),
+    [['dev-b', 'notes', 'a new note']],
+  );
+});
+
+test('a clear of a held value with a Deprovision code rejects its row', async () => {
+  const text = csvText([
+    cellsOf({
+      deviceId: 'dev-a',
+      annotatedLocation: '[clear]',
+      status: 'DEPROVISION:RETIRING_DEVICE',
+    }),
+  ]);
+  const harnessed = harness({
+    text,
+    devices: [
+      device('dev-a', {
+        annotated_location: 'Building A',
+        last_entity_sync: fresh(),
+      }),
+    ],
+  });
+
+  const answer = await harnessed.run();
+
+  assert.equal(answer.outcome, 'completed');
+  assert.equal(answer.counts.rejected, 1);
+  assert.equal(answer.counts.proposed, 0);
+  assert.equal(answer.plan, null);
+  const lines = harnessed.database.calls.lines.flat();
+  assert.deepEqual(
+    lines.filter((line) => line.kind === 'change'),
+    [],
+    'The rejected row adds no change line.',
+  );
+  assert.deepEqual(
+    lines
+      .filter((line) => line.kind === 'rejection')
+      .map((line) => [line.column, line.submittedValue, line.reason]),
+    [
+      [
+        DEVICE_EDIT_TEMPLATE_COLUMNS[column('status')].header,
+        'DEPROVISION:RETIRING_DEVICE',
+        DEVICE_IMPORT_REJECTION_TEXTS['deprovision-with-field-changes'],
+      ],
+    ],
+  );
+});
+
+test('an echoed export row with a Deprovision code keeps one status change', async () => {
+  const echoed = {
+    deviceId: 'dev-a',
+    annotatedAssetId: 'AT-1',
+    annotatedLocation: 'Building A',
+    annotatedUser: 'jdoe@example.org',
+    notes: 'note',
+    orgUnitPath: '/Schools/North',
+  };
+  const text = csvText([
+    cellsOf({ ...echoed, status: 'DEPROVISION:RETIRING_DEVICE' }),
+  ]);
+  const harnessed = harness({
+    text,
+    devices: [
+      device('dev-a', {
+        status: 'ACTIVE',
+        asset_tag: 'AT-1',
+        annotated_location: 'Building A',
+        annotated_user: 'jdoe@example.org',
+        notes: 'note',
+        last_entity_sync: fresh(),
+      }),
+    ],
+  });
+
+  const answer = await harnessed.run();
+
+  assert.equal(answer.outcome, 'completed');
+  assert.equal(answer.counts.proposed, 1);
+  assert.equal(answer.counts.rejected, 0);
+  assert.equal(answer.plan?.state, 'open');
+  // A cell that equals the fresh value adds no field line, so the row keeps its Deprovision.
+  assert.deepEqual(harnessed.database.calls.lines.flat(), [
+    {
+      kind: 'change',
+      sourceRow: 2,
+      deviceId: 'dev-a',
+      changeType: 'status',
+      action: 'deprovision',
+      reason: 'DEPROVISION_REASON_RETIRING_DEVICE',
+      currentValue: 'ACTIVE',
+      newValue: 'DEPROVISIONED',
+    },
+  ]);
+});
+
+test('a Disable and a Re-enable row keep their field changes', async () => {
+  const text = csvText([
+    cellsOf({ deviceId: 'dev-a', notes: 'new a', status: 'ACTIVE' }),
+    cellsOf({ deviceId: 'dev-b', notes: 'new b', status: 'DISABLED' }),
+  ]);
+  const harnessed = harness({
+    text,
+    devices: [
+      device('dev-a', { status: 'DISABLED', last_entity_sync: fresh() }),
+      device('dev-b', { status: 'ACTIVE', last_entity_sync: fresh() }),
+    ],
+  });
+
+  const answer = await harnessed.run();
+
+  assert.equal(answer.outcome, 'completed');
+  assert.equal(answer.counts.proposed, 2);
+  assert.equal(answer.counts.rejected, 0);
+  assert.deepEqual(
+    harnessed.database.calls.lines
+      .flat()
+      .filter((line) => line.kind === 'change')
+      .map((line) => [
+        line.deviceId,
+        line.changeType === 'status' ? line.action : line.field,
+        line.newValue,
+      ]),
+    [
+      ['dev-a', 'notes', 'new a'],
+      ['dev-a', 'reenable', 'ACTIVE'],
+      ['dev-b', 'notes', 'new b'],
+      ['dev-b', 'disable', 'DISABLED'],
+    ],
+  );
+});
+
+test('a Deprovision code on a deprovisioned device keeps its field change alone', async () => {
+  const text = csvText([
+    cellsOf({
+      deviceId: 'dev-a',
+      notes: 'a new note',
+      status: 'DEPROVISION:RETIRING_DEVICE',
+    }),
+  ]);
+  const harnessed = harness({
+    text,
+    devices: [
+      device('dev-a', {
+        status: 'DEPROVISIONED',
+        last_entity_sync: fresh(),
+      }),
+    ],
+  });
+
+  const answer = await harnessed.run();
+
+  assert.equal(answer.outcome, 'completed');
+  assert.equal(answer.counts.proposed, 1);
+  assert.equal(answer.counts.rejected, 0);
+  assert.deepEqual(
+    harnessed.database.calls.lines
+      .flat()
+      .map((line) => [
+        line.kind,
+        line.changeType ?? null,
+        line.field ?? line.action ?? null,
+        line.newValue ?? null,
+      ]),
+    [['change', 'field', 'notes', 'a new note']],
+  );
+});
+
+test('an invalid field cell rejects its row before the compare pass', async () => {
+  // The header pass checks every field cell before a row becomes a compare candidate, so a row
+  // that holds an invalid field cell never reaches the Deprovision and field-changes check. This
+  // test pins the answer of the built pipeline: the field reason alone, and no change line.
+  const long = 'n'.repeat(501);
+  const text = csvText([
+    cellsOf({
+      deviceId: 'dev-a',
+      annotatedLocation: '[clear]',
+      notes: long,
+      status: 'DEPROVISION:RETIRING_DEVICE',
+    }),
+  ]);
+  const harnessed = harness({
+    text,
+    devices: [
+      device('dev-a', {
+        annotated_location: 'Building A',
+        last_entity_sync: fresh(),
+      }),
+    ],
+  });
+
+  const answer = await harnessed.run();
+
+  assert.equal(answer.outcome, 'completed');
+  assert.equal(answer.counts.rejected, 1);
+  const lines = harnessed.database.calls.lines.flat();
+  assert.deepEqual(
+    lines
+      .filter((line) => line.kind === 'rejection')
+      .map((line) => [line.column, line.reason]),
+    [
+      [
+        DEVICE_EDIT_TEMPLATE_COLUMNS[column('notes')].header,
+        deviceEditFieldChange('notes', long).reason,
+      ],
+    ],
+  );
+  assert.deepEqual(
+    lines.filter((line) => line.kind === 'change'),
+    [],
+    'The rejected row adds no change line.',
   );
 });
 
