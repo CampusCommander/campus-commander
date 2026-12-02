@@ -5579,14 +5579,17 @@ export async function qualifyDeviceWriteJobs({
       },
     );
 
-    // R1c: the fan-in publication precedes the entity application, so its device IDs and the device
-    // row follow a wait on the overlay row.
+    // R1c: the fan-in publication precedes the entity application, so its device IDs, device row,
+    // and overlay follow a wait on the overlay row. The header change and the publication stamp
+    // keep the pre-wait publish clock, and nothing reads them as an order. The device row stamp and
+    // the overlay stamp follow the overlay wait (eng-lead ruling, 2026-12-02).
     await ruleCheck(
       'S1 a publish that waits on the overlay row writes the device and the overlay after the wait',
       async () => {
         await upsert([device('r1c-b')], new Date(Date.now() - 60 * 60 * 1000));
         const job = await planJob({ devices: ['r1c-b'] });
         const { batch, attemptId } = await reserveAndClaim(job.jobId);
+        const observedAt = new Date();
         await admin(
           `INSERT INTO cc.device_write_overlays(customer_id,device_id,field,value,observed_at,source,
             job_id,operation_number,expires_at)
@@ -5594,6 +5597,7 @@ export async function qualifyDeviceWriteJobs({
             'write-response',$2,1,clock_timestamp()+interval '35 hours')`,
           [customer, job.jobId],
         );
+        const earlier = await overlay('r1c-b');
         const { answer } = await heldCall(
           [
             'SELECT 1 FROM cc.device_write_overlays WHERE customer_id=$1 AND device_id=$2 FOR UPDATE',
@@ -5601,10 +5605,17 @@ export async function qualifyDeviceWriteJobs({
           ],
           publishSql,
           await publishValues(job.jobId, batch, attemptId, [
-            entity(1, 'r1c-b', new Date(), { annotatedLocation: 'Room 12' }),
+            entity(1, 'r1c-b', observedAt, { annotatedLocation: 'Room 12' }),
           ]),
           async () => {
-            assert.equal((await deviceRow('r1c-b')).annotated_location, null);
+            const [waiting, held] = await Promise.all([
+              deviceRow('r1c-b'),
+              overlay('r1c-b'),
+            ]);
+            assert.equal(waiting.annotated_location, null);
+            assert.equal(waiting.annotated_location_observed_at, null);
+            assert.equal(held.value, 'Earlier');
+            assert.deepEqual(held.observed_at, earlier.observed_at);
             assert.deepEqual(
               (
                 await adminRow(
@@ -5618,10 +5629,16 @@ export async function qualifyDeviceWriteJobs({
         );
         assert.equal(answer.outcome, 'published');
         assert.deepEqual(answer.published, ['r1c-b']);
-        assert.equal((await deviceRow('r1c-b')).annotated_location, 'Room 12');
+        const row = await deviceRow('r1c-b');
         const written = await overlay('r1c-b');
+        assert.equal(row.annotated_location, 'Room 12');
         assert.equal(written.value, 'Room 12');
         assert.equal(written.job_id, job.jobId);
+        assert.deepEqual(
+          [row.annotated_location_observed_at, written.observed_at],
+          [observedAt, observedAt],
+          'The device row stamp and the overlay stamp follow the overlay wait.',
+        );
         const publication = await adminRow(
           'SELECT device_ids,batch FROM cc.job_publications WHERE publication_id=$1',
           [answer.publication.publicationId],
