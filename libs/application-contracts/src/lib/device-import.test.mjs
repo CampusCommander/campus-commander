@@ -601,6 +601,10 @@ test('each rejected row reason and each warning names the rule of the design', (
     'Organization unit check unavailable.',
   );
   assert.equal(
+    DEVICE_IMPORT_REJECTION_TEXTS['deprovision-with-field-changes'],
+    'A row that deprovisions a device cannot change its other fields. Remove the field changes or the Deprovision code.',
+  );
+  assert.equal(
     deviceImportUnitRejectionText('/Libary'),
     'No organization unit has the path /Libary.',
   );
