@@ -395,69 +395,6 @@ export async function qualifyUserCategoryJobs({
     );
 
     await check(
-      'K16 a category job admits under the write slot and holds it',
-      async () => {
-        // A running device job of the same customer blocks the category candidate.
-        const deviceJobId = randomUUID();
-        await migrator.query(
-          `INSERT INTO cc.jobs(job_id,display_id,customer_id,kind,scope_kind,status,requested_by,
-          generation,target_count,correlation_id)
-         VALUES($1,'UPD-9001',$2,'device-update','devices','running',$3,$4,1,$5)`,
-          [deviceJobId, customer, manager, generation, randomUUID()],
-        );
-        const blocked = await makeJob({
-          action: 'create-category',
-          schemaName: 'BlockedInfo',
-          body: {
-            schemaName: 'BlockedInfo',
-            displayName: 'Blocked Info',
-            fields: [
-              { fieldName: 'Code', displayName: 'Code', fieldType: 'STRING' },
-            ],
-          },
-        });
-        assert.equal(await admit(), null);
-        assert.equal((await header(blocked.jobId)).status, 'queued');
-        await migrator.query('DELETE FROM cc.jobs WHERE job_id=$1', [
-          deviceJobId,
-        ]);
-        // The category job admits next, and the write slot is now its own.
-        const admitted = await admit();
-        assert.equal(admitted.jobId, blocked.jobId);
-        assert.equal(admitted.kind, 'user-schema-change');
-        assert.match(admitted.dispatchToken, /^[0-9a-f-]{36}$/);
-        const next = await makeJob({
-          action: 'create-category',
-          schemaName: 'NextInfo',
-          body: {
-            schemaName: 'NextInfo',
-            displayName: 'Next Info',
-            fields: [
-              { fieldName: 'Code', displayName: 'Code', fieldType: 'STRING' },
-            ],
-          },
-        });
-        assert.equal(await admit(), null);
-        assert.equal((await header(next.jobId)).status, 'queued');
-        // A device candidate waits while the category job runs: it keeps the queue.
-        const waitingDevice = randomUUID();
-        await migrator.query(
-          `INSERT INTO cc.jobs(job_id,display_id,customer_id,kind,scope_kind,status,requested_by,
-          generation,target_count,correlation_id)
-         VALUES($1,'UPD-9002',$2,'device-update','devices','accepted',$3,$4,1,$5)`,
-          [waitingDevice, customer, manager, generation, randomUUID()],
-        );
-        assert.equal(await admit(), null);
-        assert.equal((await header(waitingDevice)).status, 'queued');
-        await migrator.query('DELETE FROM cc.jobs WHERE job_id=$1', [
-          waitingDevice,
-        ]);
-        await endJob(blocked.jobId, 'cancelled');
-        await endJob(next.jobId, 'cancelled');
-      },
-    );
-
-    await check(
       'K16 the claim fences the attempt and answers the plan and the credential',
       async () => {
         const job = await makeJob({

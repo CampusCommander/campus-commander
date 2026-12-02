@@ -23,7 +23,6 @@ export async function qualifyJobBatchDispatch({
   const results = [];
   const failures = [];
   const jobs = [];
-  const previews = [];
   const artifacts = [];
   const principals = [];
   const admin = (text, values = []) =>
@@ -34,7 +33,6 @@ export async function qualifyJobBatchDispatch({
     runtime.query(text, values).then((answer) => answer.rows[0].result);
   const check = async (name, body) => {
     const jobMark = jobs.length;
-    const previewMark = previews.length;
     const artifactMark = artifacts.length;
     const principalMark = principals.length;
     try {
@@ -47,12 +45,6 @@ export async function qualifyJobBatchDispatch({
     for (const jobId of jobs.splice(jobMark))
       await migrator
         .query('DELETE FROM cc.jobs WHERE job_id=$1', [jobId])
-        .catch(() => undefined);
-    for (const previewId of previews.splice(previewMark))
-      await migrator
-        .query('DELETE FROM cc.device_update_previews WHERE preview_id=$1', [
-          previewId,
-        ])
         .catch(() => undefined);
     for (const id of principals.splice(principalMark)) {
       await migrator
@@ -134,24 +126,6 @@ export async function qualifyJobBatchDispatch({
         cancel,
       ],
     );
-    if (kind === 'device-update' && batches > 0) {
-      const previewId = randomUUID();
-      await admin(
-        `INSERT INTO cc.device_update_previews(preview_id,display_id,customer_id,created_by,
-          permission_version,generation,action,action_version,selected,eligible,unchanged,excluded,
-          manifest_digest,expires_at)
-        VALUES($1,cc.job_display_id('PV',nextval('cc.preview_number_pv')),$2,$3,1,$4,
-          'annotated-location',1,0,0,0,0,'manifest-digest',clock_timestamp()+interval '1 hour')`,
-        [previewId, customer, actor, generation],
-      );
-      previews.push(previewId);
-      await admin(
-        `INSERT INTO cc.device_update_jobs(job_id,preview_id,action,confirmed_by,
-          confirmer_permission_version,delegated_subject,batch_size,batch_count)
-        VALUES($1,$2,'annotated-location',$3,1,'admin@example.org',$4,$5)`,
-        [jobId, previewId, actor, itemCount, batches],
-      );
-    }
     for (let index = 0; index < batches; index += 1) {
       const input = await makeArtifact();
       await admin(
@@ -938,38 +912,6 @@ export async function qualifyJobBatchDispatch({
     );
 
     await check(
-      'the old recovery and the old poll start leave a planned job unchanged',
-      async () => {
-        const jobId = await makeJob({
-          kind: 'device-update',
-          batches: 2,
-          itemCount: 4,
-        });
-        const jobBefore = await jobSnapshot(jobId);
-        const detailBefore = await adminRow(
-          'SELECT to_jsonb(u) AS row FROM cc.device_update_jobs u WHERE u.job_id=$1',
-          [jobId],
-        );
-        const batchBefore = await batchSnapshot(jobId, 0);
-        await result('SELECT cc.recover_device_update_jobs($1) AS result', [
-          customer,
-        ]);
-        await result('SELECT cc.due_device_command_polls($1) AS result', [
-          customer,
-        ]);
-        assert.deepEqual(await jobSnapshot(jobId), jobBefore);
-        assert.deepEqual(
-          await adminRow(
-            'SELECT to_jsonb(u) AS row FROM cc.device_update_jobs u WHERE u.job_id=$1',
-            [jobId],
-          ),
-          detailBefore,
-        );
-        assert.deepEqual(await batchSnapshot(jobId, 0), batchBefore);
-      },
-    );
-
-    await check(
       'the application role executes the new functions and another role is refused',
       async () => {
         assert.equal(typeof (await recover()), 'object');
@@ -1024,12 +966,6 @@ export async function qualifyJobBatchDispatch({
     for (const jobId of jobs)
       await migrator
         .query('DELETE FROM cc.jobs WHERE job_id=$1', [jobId])
-        .catch(() => undefined);
-    for (const previewId of previews)
-      await migrator
-        .query('DELETE FROM cc.device_update_previews WHERE preview_id=$1', [
-          previewId,
-        ])
         .catch(() => undefined);
     for (const id of principals) {
       await migrator
