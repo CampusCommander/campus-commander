@@ -145,7 +145,7 @@ const database = {
 
 const reconcile = (options = {}) =>
   new JobBatchReconcile(
-    database,
+    options.database ?? database,
     cipher,
     store,
     options.cache ?? deviceCache(),
@@ -412,7 +412,7 @@ async function setLocation(deviceId, value) {
 }
 
 /** A reader over a fake Google transport, so one device answers its own script. */
-function fakeReader(replies, clock) {
+function fakeReader(replies, clock, random = () => 0.5) {
   const fake = fakeGoogle((part) => replies(part));
   class TransportBatchService extends GoogleBatchService {
     async execute(call) {
@@ -425,10 +425,63 @@ function fakeReader(replies, clock) {
       batch: new TransportBatchService({
         now: clock.now,
         sleep: clock.sleep,
-        random: () => 0.5,
+        random,
       }),
     }),
   };
+}
+
+/**
+ * A fake clock that also drives the worker renewal timer. A Google sleep advances the clock to each
+ * renewal instant and runs that renewal there, so renewals follow simulated time rather than the
+ * test's real time.
+ */
+function scheduledClock() {
+  const clock = {
+    time: 0,
+    waits: [],
+    intervals: [],
+    fired: [],
+    timers: new Map(),
+    nextId: 1,
+    now: () => clock.time,
+    random: () => 0,
+    setInterval(handler, milliseconds) {
+      const id = clock.nextId;
+      clock.nextId += 1;
+      clock.intervals.push(milliseconds);
+      clock.timers.set(id, {
+        handler,
+        everyMs: milliseconds,
+        dueAt: clock.time + milliseconds,
+      });
+      return id;
+    },
+    clearInterval(id) {
+      clock.timers.delete(id);
+    },
+    async sleep(milliseconds, signal) {
+      clock.waits.push(milliseconds);
+      const target = clock.time + milliseconds;
+      for (;;) {
+        let due = null;
+        for (const [id, timer] of clock.timers) {
+          if (timer.dueAt > target) continue;
+          if (due === null || timer.dueAt < due.timer.dueAt)
+            due = { id, timer };
+        }
+        if (due === null) break;
+        clock.time = due.timer.dueAt;
+        clock.fired.push(clock.time);
+        due.timer.dueAt += due.timer.everyMs;
+        due.timer.handler();
+        // Let the renewal statement run at its scheduled instant.
+        await new Promise((resolve) => setImmediate(resolve));
+      }
+      if (!signal?.aborted) clock.time = target;
+    },
+  };
+  return clock;
 }
 
 /** One device body of a GET answer, shaped as `DeviceObservation` reads it. A null field is left
@@ -454,6 +507,12 @@ const quotaAnswer = {
       errors: [{ reason: 'rateLimitExceeded', message: 'Rate Limit Exceeded' }],
     },
   },
+};
+
+/** A quota answer that names a 120 second wait. `quotaMaxWaitSeconds` caps the wait at 60. */
+const hintedQuotaAnswer = {
+  ...quotaAnswer,
+  headers: { 'Retry-After': '120' },
 };
 
 before(async () => {
@@ -803,6 +862,88 @@ test(
 );
 
 test(
+  'hinted quota waits past 120 seconds renew the lease every 30 seconds and publish',
+  { timeout: 180_000 },
+  async () => {
+    const device = `hinted-${randomUUID().slice(0, 8)}`;
+    const batch = await settledBatch(domain.confirmer, [
+      { deviceId: device, requestedValue: 'Room 12' },
+    ]);
+    // One shared clock drives the Google waits and the worker renewal timer. The 120 second hint
+    // caps at quotaMaxWaitSeconds, so three waits pass 120 seconds of simulated time.
+    const clock = scheduledClock();
+    const { fake, reader: quotaReader } = fakeReader(
+      perKey({
+        [device]: [
+          hintedQuotaAnswer,
+          hintedQuotaAnswer,
+          hintedQuotaAnswer,
+          {
+            status: 200,
+            body: deviceBody(device, { annotatedLocation: 'Room 12' }),
+          },
+        ],
+      }),
+      clock,
+      () => 0,
+    );
+    const renewalCalls = [];
+    const counted = {
+      query: async (sql, values) => {
+        if (sql.includes('cc.renew_job_batch_verification'))
+          renewalCalls.push(clock.time);
+        return database.query(sql, values);
+      },
+      transaction: (run) => database.transaction(run),
+    };
+    const answer = await reconcile({
+      reader: quotaReader,
+      timers: clock,
+      database: counted,
+    }).run(bodyOf(batch.jobId, batch.attempt), AbortSignal.timeout(120_000));
+    assert.deepEqual(answer, { outcome: 'settled', verified: 1, settled: 1 });
+    assert.deepEqual(
+      clock.waits,
+      [60_000, 60_000, 60_000],
+      'each hinted wait caps at quotaMaxWaitSeconds',
+    );
+    assert.ok(
+      clock.time >= 180_000,
+      `the hinted waits passed 120 seconds (${clock.time} ms)`,
+    );
+    // The worker asks for a renewal every 30 seconds, and this clock fires each one on time.
+    assert.deepEqual(
+      clock.intervals,
+      [30_000],
+      'the renewal cadence is 30 seconds',
+    );
+    assert.deepEqual(
+      clock.fired,
+      [30_000, 60_000, 90_000, 120_000, 150_000, 180_000],
+    );
+    assert.ok(
+      renewalCalls.length >= 4,
+      `the verify lease renewed during the waits (${renewalCalls.length} renewals)`,
+    );
+    assert.ok(
+      fake.requests.length >= 4,
+      'the GET retried after each quota answer',
+    );
+    const row = await one(
+      `SELECT result_version,result_artifact_id,unknown,verify_attempt
+       FROM cc.job_batches WHERE job_id=$1 AND batch=0`,
+      [batch.jobId],
+    );
+    assert.equal(row.result_version, 2);
+    assert.equal(row.unknown, 0);
+    assert.equal(row.verify_attempt, null);
+    const version = await readArtifact(row.result_artifact_id);
+    assert.equal(version.items[0].outcome, 'succeeded');
+    assert.equal(version.items[0].verifiedBy, 'read-back');
+  },
+);
+
+test(
   'a stall past the quota time limit keeps the item unknown with verification-failed',
   { timeout: 180_000 },
   async () => {
@@ -900,6 +1041,95 @@ test(
     );
     assert.equal(row.verify_attempt, null);
     assert.equal(row.result_version, 2);
+  },
+);
+
+test(
+  'a renewal that fails after the final GET publishes nothing',
+  { timeout: 180_000 },
+  async () => {
+    const device = `held-${randomUUID().slice(0, 8)}`;
+    const batch = await settledBatch(domain.confirmer, [
+      { deviceId: device, requestedValue: 'Room 12' },
+    ]);
+    const before = await one(
+      `SELECT result_version,result_artifact_id,unknown FROM cc.job_batches
+       WHERE job_id=$1 AND batch=0`,
+      [batch.jobId],
+    );
+    let open;
+    const gate = new Promise((resolve) => {
+      open = resolve;
+    });
+    let renewalCalls = 0;
+    // The renewal statement waits on the gate, then fails. The SQL lease stays live, so only the
+    // local fence answer can stop the publish.
+    const held = {
+      query: async (sql, values) => {
+        if (sql.includes('cc.renew_job_batch_verification')) {
+          renewalCalls += 1;
+          await gate;
+          throw new Error('the renewal statement failed');
+        }
+        return database.query(sql, values);
+      },
+      transaction: (run) => database.transaction(run),
+    };
+    const handlers = [];
+    const timers = {
+      setInterval(handler, milliseconds) {
+        handlers.push({ handler, milliseconds });
+        return handlers.length;
+      },
+      clearInterval() {
+        // The handler already fired; the run has no timer to clear.
+      },
+    };
+    const slowReader = {
+      async deviceStates() {
+        handlers[0].handler();
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        // Open the gate on the next turn, after this GET returned and the item settled.
+        setTimeout(open, 0);
+        return [
+          {
+            deviceId: device,
+            status: 'found',
+            device: deviceBody(device, { annotatedLocation: 'Room 12' }),
+          },
+        ];
+      },
+    };
+    const answer = await reconcile({
+      reader: slowReader,
+      timers,
+      database: held,
+    }).run(bodyOf(batch.jobId, batch.attempt), AbortSignal.timeout(120_000));
+    assert.deepEqual(answer, { outcome: 'attempt-fenced' });
+    assert.equal(renewalCalls, 1);
+    assert.equal(handlers[0].milliseconds, 30_000);
+    const after = await one(
+      `SELECT result_version,result_artifact_id,unknown,verify_attempt
+       FROM cc.job_batches WHERE job_id=$1 AND batch=0`,
+      [batch.jobId],
+    );
+    assert.equal(after.result_version, before.result_version);
+    assert.equal(after.result_artifact_id, before.result_artifact_id);
+    assert.equal(after.unknown, before.unknown);
+    assert.equal(after.verify_attempt, batch.attempt);
+    const audit = await one(
+      `SELECT count(*)::integer AS count FROM cc.job_audit_files
+       WHERE job_id=$1 AND role='reconcile-result'`,
+      [batch.jobId],
+    );
+    assert.equal(audit.count, 0);
+    const row = await one(
+      `SELECT annotated_location,annotated_location_observed_at FROM cc.devices
+       WHERE customer_id=$1 AND device_id=$2`,
+      [domain.customerId, device],
+    );
+    assert.equal(row.annotated_location, null);
+    assert.equal(row.annotated_location_observed_at, null);
   },
 );
 
