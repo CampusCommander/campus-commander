@@ -134,6 +134,7 @@ export async function loadMigrations() {
       '035-job-settings',
       '036-job-detail',
       '037-job-batch-cancel-reconcile',
+      '038-device-write-switch',
     ].map(async (id) => {
       const sql = await readFile(
         new URL(`./migrations/${id}.sql`, import.meta.url),
@@ -518,6 +519,13 @@ export async function migrate(client, { runtimeRole, migrations } = {}) {
         cc.read_job_batch_verification(text,uuid,integer,uuid),
         cc.renew_job_batch_verification(text,uuid,integer,uuid),
         cc.publish_job_batch_reconcile(text,uuid,integer,uuid,integer,text,jsonb,jsonb) TO ${role}`);
+    }
+    if (migrations.some(({ id }) => id === '038-device-write-switch')) {
+      // The two halves of the planner confirmation of section 3. Every replaced function of the
+      // migration keeps its released grant, so this block names the two new functions only.
+      await client.query(`GRANT EXECUTE ON FUNCTION
+        cc.begin_device_write_confirm(uuid,integer,text,uuid,text,text),
+        cc.finish_device_write_confirm(uuid,integer,text,uuid,uuid) TO ${role}`);
     }
   } finally {
     await client.query('SELECT pg_advisory_unlock($1::bigint)', [LOCK]);
