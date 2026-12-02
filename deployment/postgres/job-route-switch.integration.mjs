@@ -432,10 +432,13 @@ export async function qualifyJobRouteSwitch({
     );
 
     await check(
-      'a job without batch_count keeps the old operation rows and loads nothing',
+      'a job without batch_count is a refresh job: the detail reads no operation row and answers null waits',
       async () => {
         await clean();
         const job = await makeJob({
+          kind: 'inventory-refresh',
+          displayPrefix: 'REF',
+          sequence: 'cc.job_number_ref',
           status: 'running',
           batchCount: null,
           succeeded: 0,
@@ -443,26 +446,24 @@ export async function qualifyJobRouteSwitch({
           targetCount: 1,
         });
         await admin(
-          `INSERT INTO cc.device_update_operations(job_id,operation_number,device_id,serial_number,
-            org_unit_path,baseline_value,requested_value,batch,status,observed_value,observed_at,
-            verified_by,outcome_reason)
-            VALUES($1,1,'old-device','OLD-SN','/Schools/A',null,'Front desk',0,'failed',null,
-              '2026-12-01T12:05:00.000Z','write-response','google-error')`,
-          [job.jobId],
-        );
-        await admin(
           `UPDATE cc.jobs SET changed_at='2026-12-01T12:05:00.000Z' WHERE job_id=$1`,
           [job.jobId],
         );
 
-        const answer = await controller.detail(request, job.display, {});
+        const detail = await controller.detail(request, job.display, {});
 
-        jobDetailSchema.parse(answer);
-        assert.equal(answer.latestActivity.failed.count, 1);
-        assert.equal(
-          answer.latestActivity.failed.operations[0].operationId,
-          `${job.display}-1`,
-        );
+        jobDetailSchema.parse(detail);
+        assert.equal(detail.latestActivity.failed.count, 1);
+        assert.deepEqual(detail.latestActivity.failed.operations, []);
+        assert.deepEqual(detail.latestActivity.unknown.operations, []);
+        // The contract keeps both wait fields, and the old wait is gone (card B10a item 3).
+        assert.equal(detail.waitsForDisplayId, null);
+        assert.equal(detail.waitingDisplayIds, null);
+        assert.equal(await loads(job.jobId), 0);
+
+        // The operations route answers the empty page for the same job (item 4).
+        const page = await controller.operations(request, job.display, {});
+        assert.deepEqual(page, { operations: [], nextCursor: null });
         assert.equal(await loads(job.jobId), 0);
       },
     );

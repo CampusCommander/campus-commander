@@ -292,50 +292,8 @@ export async function qualifyJobsApi({ runtime, migrator, issuer }) {
         Math.max(1, Math.ceil(operations / 250)),
       ],
     );
-    for (let index = 1; index <= operations; index += 1) {
-      const outcome =
-        index <= failed
-          ? 'failed'
-          : index <= failed + unknown
-            ? 'unknown'
-            : 'succeeded';
-      await admin(
-        `INSERT INTO cc.device_update_operations(job_id,operation_number,device_id,serial_number,
-          org_unit_path,baseline_value,requested_value,batch,status,outcome_reason,google_status,
-          google_reason,updated_at)
-        VALUES($1,$2,$3,$4,'/School A',$7,$8,$5,$6,
-          CASE WHEN $6='failed' THEN 'not-found' WHEN $6='unknown' THEN 'ambiguous' END,
-          CASE WHEN $6='failed' THEN 404 END,
-          CASE WHEN $6='failed' THEN 'notFound' END,
-          clock_timestamp()-(interval '1 second' * $2::int))`,
-        [
-          job.job_id,
-          index,
-          `device-${index}`,
-          `SN-${index}`,
-          Math.floor((index - 1) / 250),
-          outcome,
-          action === 'annotated-location' ? 'Room 1' : 'ACTIVE',
-          value,
-        ],
-      );
-    }
     return job;
   };
-  /** One field row of one operation: its baseline and its request (addendum section 2). */
-  const addFieldRow = (
-    jobId,
-    operationNumber,
-    field,
-    baselineValue,
-    requestedValue,
-  ) =>
-    admin(
-      `INSERT INTO cc.device_update_operation_fields(job_id,operation_number,field,
-        baseline_value,requested_value)
-      VALUES($1,$2,$3,$4,$5)`,
-      [jobId, operationNumber, field, baselineValue, requestedValue],
-    );
 
   // --- The live stream harness: the production Events controller, a real fanout on a test Redis,
   // --- and the jobs and Devices reads through the runtime role.
@@ -616,8 +574,6 @@ export async function qualifyJobsApi({ runtime, migrator, issuer }) {
           job.display_id,
         );
         assert.equal(detail.displayId, job.display_id);
-        const activity = await jobs.activity(jobReaderSession, customer);
-        assert.equal(activity.running.count, 0);
         const first = await jobs.seen(jobReaderSession);
         assert.ok(first.seenAt);
         assert.equal(
@@ -1140,19 +1096,6 @@ export async function qualifyJobsApi({ runtime, migrator, issuer }) {
         assert.equal(detail.commandType, 'REMOTE_POWERWASH');
         assert.equal(detail.statusAction, null);
         assert.equal(detail.deprovisionReason, null);
-        const page = await jobs.operations(
-          auditorSession,
-          customer,
-          powerwash.display_id,
-          false,
-          undefined,
-          100,
-        );
-        assert.deepEqual(
-          page.operations.map((operation) => operation.operation),
-          ['powerwash'],
-        );
-        assert.equal(page.operations[0].requestedValue, null);
         const listed = async (action) =>
           (
             await jobs.list(
@@ -1195,19 +1138,6 @@ export async function qualifyJobsApi({ runtime, migrator, issuer }) {
         assert.equal(detail.statusAction, 'deprovision');
         assert.equal(detail.commandType, null);
         assert.equal(detail.deprovisionReason, reason);
-        const page = await jobs.operations(
-          auditorSession,
-          customer,
-          job.display_id,
-          false,
-          undefined,
-          100,
-        );
-        assert.deepEqual(
-          page.operations.map((operation) => operation.operation),
-          ['deprovision'],
-        );
-        assert.equal(page.operations[0].requestedValue, 'DEPROVISIONED');
         const listed = await jobs.list(
           auditorSession,
           customer,
@@ -1219,116 +1149,6 @@ export async function qualifyJobsApi({ runtime, migrator, issuer }) {
           listed.jobs.map((entry) => entry.displayId),
           [job.display_id],
         );
-      },
-    );
-
-    await check(
-      'the activity badge follows a job that starts and finishes',
-      async () => {
-        await reset();
-        const job = await header({
-          requestedBy: auditor,
-          status: 'queued',
-          targetCount: 4,
-          createdAt: new Date().toISOString(),
-        });
-        let activity = await jobs.activity(auditorSession, customer);
-        assert.equal(activity.running.count, 0);
-        assert.equal(activity.waiting.count, 1);
-        await admin("UPDATE cc.jobs SET status='running' WHERE job_id=$1", [
-          job.job_id,
-        ]);
-        activity = await jobs.activity(auditorSession, customer);
-        assert.equal(activity.running.count, 1);
-        assert.equal(activity.waiting.count, 0);
-        await admin(
-          "UPDATE cc.jobs SET status='failed',failure='quota',finished_at=clock_timestamp() WHERE job_id=$1",
-          [job.job_id],
-        );
-        activity = await jobs.activity(auditorSession, customer);
-        assert.equal(activity.running.count, 0);
-        assert.equal(activity.recent.count, 1);
-        assert.equal(activity.attention, true);
-      },
-    );
-
-    await check(
-      'the activity sections cap at 50 running, 50 waiting, and 10 recent rows',
-      async () => {
-        await reset();
-        await admin(
-          `INSERT INTO cc.jobs(job_id,display_id,customer_id,kind,scope_kind,status,requested_by,generation,
-          target_count,correlation_id,created_at,started_at)
-        SELECT gen_random_uuid(),cc.job_display_id('REF',nextval('cc.job_number_ref')),$1,
-          'inventory-refresh','devices','running',$2,$3,1,gen_random_uuid(),clock_timestamp(),clock_timestamp()
-        FROM generate_series(1,51)`,
-          [customer, auditor, generation],
-        );
-        await admin(
-          `INSERT INTO cc.jobs(job_id,display_id,customer_id,kind,scope_kind,status,requested_by,generation,
-          target_count,correlation_id,created_at)
-        SELECT gen_random_uuid(),cc.job_display_id('REF',nextval('cc.job_number_ref')),$1,
-          'inventory-refresh','devices','queued',$2,$3,1,gen_random_uuid(),clock_timestamp()
-        FROM generate_series(1,51)`,
-          [customer, auditor, generation],
-        );
-        await admin(
-          `INSERT INTO cc.jobs(job_id,display_id,customer_id,kind,scope_kind,status,requested_by,generation,
-          target_count,correlation_id,created_at,finished_at)
-        SELECT gen_random_uuid(),cc.job_display_id('REF',nextval('cc.job_number_ref')),$1,
-          'inventory-refresh','devices','failed',$2,$3,1,gen_random_uuid(),
-          clock_timestamp()-interval '2 hours',clock_timestamp()-interval '1 hour'
-        FROM generate_series(1,11)`,
-          [customer, auditor, generation],
-        );
-        const activity = await jobs.activity(auditorSession, customer);
-        assert.equal(activity.running.count, 51);
-        assert.equal(activity.running.jobs.length, 50);
-        assert.equal(activity.waiting.count, 51);
-        assert.equal(activity.waiting.jobs.length, 50);
-        assert.equal(activity.recent.count, 11);
-        assert.equal(activity.recent.jobs.length, 10);
-        assert.ok(activity.recent.nextExpiryAt);
-      },
-    );
-
-    await check(
-      'attention clears after seen, and the window expires from the oldest counted job',
-      async () => {
-        await reset();
-        await admin(
-          `INSERT INTO cc.jobs(job_id,display_id,customer_id,kind,scope_kind,status,requested_by,generation,
-          target_count,correlation_id,created_at,finished_at)
-        SELECT gen_random_uuid(),cc.job_display_id('REF',nextval('cc.job_number_ref')),$1,
-          'inventory-refresh','devices','failed',$2,$3,1,gen_random_uuid(),
-          clock_timestamp()-interval '2 hours',clock_timestamp()-interval '1 hour'
-        FROM generate_series(1,2)`,
-          [customer, auditor, generation],
-        );
-        const oldest = await adminRow(
-          `SELECT finished_at + interval '24 hours' AS expiry,
-          (SELECT min(finished_at) FROM cc.jobs WHERE customer_id=$1
-            AND finished_at IS NOT NULL) AS first FROM cc.jobs
-          WHERE customer_id=$1 AND finished_at IS NOT NULL ORDER BY finished_at LIMIT 1`,
-          [customer],
-        );
-        let activity = await jobs.activity(auditorSession, customer);
-        assert.equal(activity.attention, true);
-        assert.equal(activity.seenAt, null);
-        assert.ok(
-          Math.abs(
-            Date.parse(activity.recent.nextExpiryAt) -
-              (Date.parse(oldest.first) + 24 * 3_600_000),
-          ) < 1000,
-        );
-        const seen = await jobs.seen(auditorSession);
-        activity = await jobs.activity(auditorSession, customer);
-        assert.equal(activity.attention, false);
-        assert.equal(activity.seenAt, seen.seenAt);
-        await reset();
-        const empty = await jobs.activity(auditorSession, customer);
-        assert.equal(empty.recent.count, 0);
-        assert.equal(empty.recent.nextExpiryAt, null);
       },
     );
 
@@ -1356,19 +1176,6 @@ export async function qualifyJobsApi({ runtime, migrator, issuer }) {
           jobs.detail(ownerSession, customer, other.display_id),
           (error) => error.status === 404,
         );
-        await assert.rejects(
-          jobs.operations(
-            ownerSession,
-            customer,
-            other.display_id,
-            false,
-            undefined,
-            10,
-          ),
-          (error) => error.status === 404,
-        );
-        const activity = await jobs.activity(ownerSession, customer);
-        assert.equal(activity.recent.count, 1);
         const requesters = await jobs.requesters(
           ownerSession,
           customer,
@@ -1445,11 +1252,6 @@ export async function qualifyJobsApi({ runtime, migrator, issuer }) {
         assert.equal(first.revision, 1);
         const at = first.latestActivity.at;
         await admin(
-          `UPDATE cc.device_update_operations SET status='succeeded',outcome_reason=NULL,verified_by='write-response',
-          updated_at=clock_timestamp() WHERE job_id=$1 AND operation_number=1`,
-          [job.job_id],
-        );
-        await admin(
           `UPDATE cc.jobs SET unknown=1,succeeded=2,revision=revision+1,changed_at=clock_timestamp() WHERE job_id=$1`,
           [job.job_id],
         );
@@ -1461,90 +1263,23 @@ export async function qualifyJobsApi({ runtime, migrator, issuer }) {
         assert.equal(second.revision, first.revision + 1);
         assert.ok(Date.parse(second.latestActivity.at) > Date.parse(at));
         assert.equal(second.latestActivity.unknown.count, 1);
-        assert.equal(second.latestActivity.unknown.operations.length, 1);
+        // The counters come from the header, and the page samples are empty (card B10a item 3).
+        assert.deepEqual(second.latestActivity.unknown.operations, []);
+        assert.deepEqual(second.latestActivity.failed.operations, []);
       },
     );
 
     await check(
-      'Latest activity names failures from the whole job, not the visible page',
+      'the operations route answers the empty page for a job without a batch',
       async () => {
         await reset();
-        const job = await writeJob({
+        const job = await header({
+          kind: 'inventory-refresh',
           requestedBy: auditor,
-          operations: 300,
-          failed: 0,
-          unknown: 3,
-        });
-        await admin(
-          `UPDATE cc.device_update_operations SET status='failed',outcome_reason='not-found',
-          google_status=404,google_reason='notFound',updated_at=clock_timestamp()
-        WHERE job_id=$1 AND operation_number IN (298,299,300)`,
-          [job.job_id],
-        );
-        await admin(
-          `UPDATE cc.jobs SET failed=5,unknown=3,succeeded=292,revision=revision+1,
-          changed_at=clock_timestamp() WHERE job_id=$1`,
-          [job.job_id],
-        );
-        const detail = await jobs.detail(
-          auditorSession,
-          customer,
-          job.display_id,
-        );
-        assert.equal(detail.latestActivity.failed.count, 5);
-        assert.equal(detail.latestActivity.failed.operations.length, 3);
-        assert.equal(detail.latestActivity.unknown.operations.length, 3);
-        for (const sample of [
-          ...detail.latestActivity.failed.operations,
-          ...detail.latestActivity.unknown.operations,
-        ])
-          assert.ok(sample.updatedAt);
-        assert.ok(
-          detail.latestActivity.failed.operations.some(
-            (sample) => Number(sample.operationId.split('-').at(-1)) > 250,
-          ),
-          'A failed sample sits past the first operations page.',
-        );
-        const secondPage = await jobs.operations(
-          auditorSession,
-          customer,
-          job.display_id,
-          true,
-          '100:0',
-          100,
-        );
-        assert.ok(
-          secondPage.operations.every((operation) =>
-            ['failed', 'unknown'].includes(operation.outcome),
-          ),
-        );
-        assert.equal(
-          secondPage.operations.length,
-          3,
-          'The second page holds the failed operations beyond operation 100.',
-        );
-      },
-    );
-
-    await check(
-      "the operations route follows the cursor it returned across one device's fields",
-      async () => {
-        await reset();
-        const job = await writeJob({
-          requestedBy: auditor,
-          operations: 2,
           status: 'running',
+          targetCount: 3,
+          failed: 1,
         });
-        // Two fields of operation 1 and one field of operation 2 (addendum section 2).
-        await addFieldRow(
-          job.job_id,
-          1,
-          'annotatedLocation',
-          'Room 1',
-          'Room 4',
-        );
-        await addFieldRow(job.job_id, 1, 'annotatedUser', null, 'Ada Lovelace');
-        await addFieldRow(job.job_id, 2, 'notes', null, 'Front desk');
         const controller = new JobsController(
           jobsService,
           streamAuth,
@@ -1555,76 +1290,27 @@ export async function qualifyJobsApi({ runtime, migrator, issuer }) {
           session: auditorSession,
           correlationId: randomUUID(),
         };
-        const first = await controller.operations(request, job.display_id, {
-          limit: '1',
+        // The cursor of the route domain is accepted and answers the empty page (item 4).
+        const page = await controller.operations(request, job.display_id, {
+          cursor: '1:0',
         });
-        assert.deepEqual(
-          first.operations.map((operation) => operation.operationId),
-          [`${job.display_id}-1-annotatedLocation`],
+        assert.deepEqual(page, { operations: [], nextCursor: null });
+        // A malformed cursor answers 400 before the header read.
+        await assert.rejects(
+          () =>
+            controller.operations(request, job.display_id, {
+              cursor: 'not-a-cursor',
+            }),
+          (error) => error.name === 'ZodError',
         );
-        // The route answers a cursor within operation 1, and accepts it back. The position is
-        // the contract order, so the second field of the operation sits at position 3.
-        assert.equal(first.nextCursor, '1:1');
-        const second = await controller.operations(request, job.display_id, {
-          cursor: first.nextCursor,
-          limit: '1',
-        });
-        assert.deepEqual(
-          second.operations.map((operation) => operation.operationId),
-          [`${job.display_id}-1-annotatedUser`],
+        // The detail of the same job answers null waits.
+        const detail = await jobs.detail(
+          auditorSession,
+          customer,
+          job.display_id,
         );
-        assert.equal(second.nextCursor, '1:3');
-        const third = await controller.operations(request, job.display_id, {
-          cursor: second.nextCursor,
-          limit: '1',
-        });
-        assert.deepEqual(
-          third.operations.map((operation) => operation.operationId),
-          [`${job.display_id}-2-notes`],
-        );
-        assert.equal(third.nextCursor, null);
-      },
-    );
-
-    await check(
-      'the operations route pages a status and a command job by a position-zero cursor',
-      async () => {
-        for (const action of ['disable', 'reboot']) {
-          await reset();
-          const job = await writeJob({
-            requestedBy: auditor,
-            action,
-            operations: 2,
-            status: 'running',
-          });
-          const controller = new JobsController(
-            jobsService,
-            streamAuth,
-            {},
-            routeSwitch,
-          );
-          const request = {
-            session: auditorSession,
-            correlationId: randomUUID(),
-          };
-          const first = await controller.operations(request, job.display_id, {
-            limit: '1',
-          });
-          assert.deepEqual(
-            first.operations.map((operation) => operation.operationId),
-            [`${job.display_id}-1`],
-          );
-          assert.equal(first.nextCursor, '1:0');
-          const second = await controller.operations(request, job.display_id, {
-            cursor: first.nextCursor,
-            limit: '1',
-          });
-          assert.deepEqual(
-            second.operations.map((operation) => operation.operationId),
-            [`${job.display_id}-2`],
-          );
-          assert.equal(second.nextCursor, null);
-        }
+        assert.equal(detail.waitsForDisplayId, null);
+        assert.equal(detail.waitingDisplayIds, null);
       },
     );
 
@@ -1682,132 +1368,6 @@ export async function qualifyJobsApi({ runtime, migrator, issuer }) {
         close: () => app.close(),
       };
     };
-
-    await check(
-      'a no-answer write settles null through the runtime writer and both job GET routes answer 200',
-      async () => {
-        await reset();
-        const attempt = randomUUID();
-        const token = randomUUID();
-        const job = await writeJob({
-          requestedBy: auditor,
-          operations: 2,
-          status: 'running',
-        });
-        // The state that a batch claim produces: the two operations dispatched under one live batch.
-        await admin(
-          `UPDATE cc.device_update_operations SET status='dispatched',attempt_id=$2,updated_at=clock_timestamp()
-            WHERE job_id=$1`,
-          [job.job_id, attempt],
-        );
-        for (const operationNumber of [1, 2]) {
-          await addFieldRow(
-            job.job_id,
-            operationNumber,
-            'annotatedUser',
-            null,
-            'Ada Lovelace',
-          );
-          await addFieldRow(
-            job.job_id,
-            operationNumber,
-            'notes',
-            null,
-            'Front desk',
-          );
-        }
-        await admin(
-          `INSERT INTO cc.device_update_batches(job_id,batch,attempt_id,execution_id,lease_expires_at,claimed_at)
-          VALUES($1,0,$2,'integration-check',clock_timestamp()+interval '180 seconds',clock_timestamp())`,
-          [job.job_id, attempt],
-        );
-        await admin(
-          'UPDATE cc.device_update_jobs SET dispatch_token=$2 WHERE job_id=$1',
-          [job.job_id, token],
-        );
-        // A Google call that never answered. The worker now sends null, and an older worker sent the
-        // transport zero. The writer stores null for both (fix D1), so both routes stay readable.
-        const [settled] = await statement(
-          'SELECT cc.settle_device_update_operations($1,$2,$3,$4,$5,$6,$7) AS result',
-          [
-            customer,
-            job.job_id,
-            token,
-            attempt,
-            'write',
-            JSON.stringify([
-              {
-                operationNumber: 1,
-                outcome: 'unknown',
-                outcomeReason: 'ambiguous',
-                googleStatus: null,
-              },
-              {
-                operationNumber: 2,
-                outcome: 'unknown',
-                outcomeReason: 'ambiguous',
-                googleStatus: 0,
-              },
-            ]),
-            new Date().toISOString(),
-          ],
-        );
-        assert.equal(settled.result.outcome, 'settled');
-        assert.deepEqual(
-          settled.result.settled.map((one) => one.status),
-          ['unknown', 'unknown'],
-        );
-        await statement(
-          'SELECT cc.release_device_update_batch($1,$2,$3,$4,$5) AS result',
-          [customer, job.job_id, token, 0, attempt],
-        );
-        const [finished] = await statement(
-          'SELECT cc.finish_device_update_job($1,$2,$3,$4) AS result',
-          [customer, job.job_id, token, null],
-        );
-        assert.equal(finished.result.status, 'needs-review');
-        const routes = await startJobRoutes();
-        try {
-          const detailAnswer = await routes.get(`/api/jobs/${job.display_id}`);
-          assert.equal(detailAnswer.status, 200);
-          const detail = await detailAnswer.json();
-          assert.equal(detail.status, 'needs-review');
-          assert.equal(detail.latestActivity.unknown.count, 2);
-          const pageAnswer = await routes.get(
-            `/api/jobs/${job.display_id}/operations?limit=1000`,
-          );
-          assert.equal(pageAnswer.status, 200);
-          const page = await pageAnswer.json();
-          assert.deepEqual(
-            page.operations.map((operation) => operation.operationId),
-            [
-              `${job.display_id}-1-annotatedUser`,
-              `${job.display_id}-1-notes`,
-              `${job.display_id}-2-annotatedUser`,
-              `${job.display_id}-2-notes`,
-            ],
-            'Both fields of both devices answer one row each.',
-          );
-          for (const operation of page.operations) {
-            assert.equal(operation.outcome, 'unknown');
-            assert.equal(operation.outcomeReason, 'ambiguous');
-            assert.equal(operation.googleStatus, null);
-          }
-        } finally {
-          await routes.close();
-        }
-        const stored = await admin(
-          `SELECT operation_number,google_status FROM cc.device_update_operations
-            WHERE job_id=$1 ORDER BY operation_number`,
-          [job.job_id],
-        );
-        assert.deepEqual(
-          stored.map((one) => one.google_status),
-          [null, null],
-          'A stored no-answer status is null.',
-        );
-      },
-    );
 
     await check(
       'J4 the value result route pages both views from ordinal zero with stable totals',
@@ -2222,101 +1782,6 @@ export async function qualifyJobsApi({ runtime, migrator, issuer }) {
     );
 
     await check(
-      'the attention page selects failed, unknown, and expired operations in number order',
-      async () => {
-        await reset();
-        // A command job suits the expired status (design section 4 step 9).
-        const job = await writeJob({
-          requestedBy: auditor,
-          action: 'reboot',
-          operations: 6,
-          failed: 0,
-          unknown: 0,
-          status: 'needs-review',
-        });
-        await admin(
-          `UPDATE cc.device_update_operations SET status='failed',outcome_reason='not-found',
-            google_status=404,google_reason='notFound',updated_at=clock_timestamp()
-          WHERE job_id=$1 AND operation_number=2`,
-          [job.job_id],
-        );
-        await admin(
-          `UPDATE cc.device_update_operations SET status='unknown',outcome_reason='ambiguous',
-            updated_at=clock_timestamp()
-          WHERE job_id=$1 AND operation_number=3`,
-          [job.job_id],
-        );
-        await admin(
-          `UPDATE cc.device_update_operations SET status='expired',outcome_reason='not-observed',
-            command_id='4100000001',updated_at=clock_timestamp()
-          WHERE job_id=$1 AND operation_number=4`,
-          [job.job_id],
-        );
-        await admin(
-          `UPDATE cc.device_update_operations SET status='issued',outcome_reason=NULL,
-            command_id='4100000002',command_state='sent',poll_after=clock_timestamp(),
-            poll_deadline_at=clock_timestamp()+interval '1 hour',updated_at=clock_timestamp()
-          WHERE job_id=$1 AND operation_number=5`,
-          [job.job_id],
-        );
-        await admin(
-          `UPDATE cc.device_update_operations SET status='skipped',
-            outcome_reason='permission-withdrawn',updated_at=clock_timestamp()
-          WHERE job_id=$1 AND operation_number=6`,
-          [job.job_id],
-        );
-        await admin(
-          `UPDATE cc.jobs SET succeeded=1,failed=1,unknown=1,skipped=1,expired=1,
-            revision=revision+1,changed_at=clock_timestamp() WHERE job_id=$1`,
-          [job.job_id],
-        );
-        const numbers = (page) =>
-          page.operations.map((operation) =>
-            Number(operation.operationId.split('-').at(-1)),
-          );
-        // The matching operations span two pages: failed, unknown, then expired.
-        const first = await jobs.operations(
-          auditorSession,
-          customer,
-          job.display_id,
-          true,
-          undefined,
-          2,
-        );
-        assert.deepEqual(numbers(first), [2, 3]);
-        assert.deepEqual(
-          first.operations.map((operation) => operation.outcome),
-          ['failed', 'unknown'],
-        );
-        assert.equal(first.nextCursor, '3:0');
-        const second = await jobs.operations(
-          auditorSession,
-          customer,
-          job.display_id,
-          true,
-          first.nextCursor,
-          2,
-        );
-        assert.deepEqual(numbers(second), [4]);
-        assert.deepEqual(
-          second.operations.map((operation) => operation.outcome),
-          ['expired'],
-        );
-        assert.equal(second.nextCursor, null);
-        const all = await jobs.operations(
-          auditorSession,
-          customer,
-          job.display_id,
-          false,
-          undefined,
-          10,
-        );
-        assert.deepEqual(numbers(all), [1, 2, 3, 4, 5, 6]);
-        assert.equal(all.nextCursor, null);
-      },
-    );
-
-    await check(
       'a refresh job returns empty Latest activity samples',
       async () => {
         await reset();
@@ -2414,36 +1879,6 @@ export async function qualifyJobsApi({ runtime, migrator, issuer }) {
         assert.deepEqual(
           [firstPage.jobs[0].displayId, secondPage.jobs[0].displayId].sort(),
           [first.display_id, second.display_id].sort(),
-        );
-      },
-    );
-
-    await check(
-      'attention compares the stored seen time at database precision',
-      async () => {
-        await reset();
-        await header({
-          requestedBy: auditor,
-          status: 'failed',
-          failure: 'quota',
-          createdAt: '2026-10-06T12:00:00.000000Z',
-          finishedAt: '2026-10-06T12:00:00.123800Z',
-        });
-        await admin(
-          `INSERT INTO cc.job_activity_seen(principal_id,seen_at)
-          VALUES($1,'2026-10-06T12:00:00.123900Z')`,
-          [auditor],
-        );
-        const activity = await jobs.activity(auditorSession, customer);
-        assert.equal(
-          activity.attention,
-          false,
-          'A job finished before the stored seen time needs no attention.',
-        );
-        assert.equal(
-          activity.seenAt,
-          '2026-10-06T12:00:00.123Z',
-          'The wire answer rounds the stored time.',
         );
       },
     );
