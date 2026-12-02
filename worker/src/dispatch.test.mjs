@@ -3,10 +3,17 @@ import { randomUUID } from 'node:crypto';
 import test from 'node:test';
 import {
   handleDeviceCommandPollDispatch,
+  handleDeviceExportDispatch,
+  handleDeviceImportDispatch,
   handleDeviceSyncDispatch,
   handleDeviceUpdateReconcileDispatch,
   handleEntitySyncDispatch,
+  handleGoogleDispatch,
   handleJobBatchDispatch,
+  handleSyntheticDispatch,
+  handleUserAttributeReconcileDispatch,
+  handleUserAttributeUpdateDispatch,
+  handleUserSchemaChangeDispatch,
   handleUserSyncDispatch,
 } from './dispatch.ts';
 import { DeviceSyncError } from './device-sync.ts';
@@ -271,7 +278,7 @@ test('the job batch dispatch refuses another route and another method', async ()
   assert.equal(second.status, 0);
 });
 
-/** The four keys of the old command poll body. */
+/** The four keys of a poll body. `batch` is the only other key the route accepts. */
 const commandPollBody = () => ({
   executionId: 'execution-1',
   customerId,
@@ -298,9 +305,6 @@ test('a numeric batch runs the job batch poll and answers its outcome', async ()
           assert.deepEqual(received, body);
           return { outcome, polled: 2, settled: 1 };
         },
-        async pollDeviceCommands() {
-          assert.fail('A batch body must not run the old poll.');
-        },
       },
     );
     assert.equal(handled, true);
@@ -316,44 +320,29 @@ test('a numeric batch runs the job batch poll and answers its outcome', async ()
   }
 });
 
-test('a body without a batch keeps the old schema and runs the old poll', async () => {
+test('a poll body without a numeric batch answers 400 and reaches no poll', async () => {
   for (const body of [
     commandPollBody(),
-    // The poll flow sends the optional input as null when it is absent.
+    // A null value names no batch either.
     { ...commandPollBody(), batch: null },
   ]) {
     const answer = response();
+    let called = false;
     const handled = await handleDeviceCommandPollDispatch(
       request('/dispatch/device-command-poll', body),
       answer,
       { secret, signal: AbortSignal.timeout(5000) },
       {
-        async pollDeviceCommands(received) {
-          assert.deepEqual(received, {
-            customerId: body.customerId,
-            jobId: body.jobId,
-            leaseId: body.leaseId,
-            correlationId: body.correlationId,
-          });
-          return { outcome: 'settled', claimed: 1, settled: 1 };
-        },
         async runJobBatchPoll() {
-          assert.fail(
-            'A body without a numeric batch must not run the batch poll.',
-          );
+          called = true;
+          return { outcome: 'settled' };
         },
       },
     );
     assert.equal(handled, true);
-    assert.equal(answer.status, 200);
-    assert.deepEqual(JSON.parse(answer.body), {
-      executionId: body.executionId,
-      correlationId: body.correlationId,
-      status: 'settled',
-      outcome: 'settled',
-      claimed: 1,
-      settled: 1,
-    });
+    assert.equal(answer.status, 400);
+    assert.deepEqual(JSON.parse(answer.body), { error: 'invalid-payload' });
+    assert.equal(called, false);
   }
 });
 
@@ -371,10 +360,6 @@ test('a bad batch poll body answers 400 and never reaches a poll', async () => {
       { secret, signal: AbortSignal.timeout(5000) },
       {
         async runJobBatchPoll() {
-          called = true;
-          return { outcome: 'settled' };
-        },
-        async pollDeviceCommands() {
           called = true;
           return { outcome: 'settled' };
         },
@@ -435,9 +420,6 @@ test('a numeric batch runs the batch reconcile and answers its outcome', async (
           assert.deepEqual(received, body);
           return { outcome, verified: 2, settled: 1 };
         },
-        async reconcileDeviceUpdate() {
-          assert.fail('A batch body must not run the old reconcile.');
-        },
       },
     );
     assert.equal(handled, true);
@@ -453,47 +435,34 @@ test('a numeric batch runs the batch reconcile and answers its outcome', async (
   }
 });
 
-test('a body without a batch keeps the old reconcile schema', async () => {
+test('a reconcile body without a numeric batch answers 400 and reaches no read', async () => {
   for (const body of [
     (() => {
       const { batch, ...rest } = batchReconcileBody();
       return { ...rest, operationNumber: 3 };
     })(),
-    // The reconcile flow sends the optional input as null when it is absent.
+    // A null value names no batch either.
     { ...batchReconcileBody(), batch: null, operationNumber: 3 },
+    // Kestra renders the INT input as a JSON number, so text is a bad payload.
+    { ...batchReconcileBody(), batch: '3', operationNumber: 3 },
   ]) {
     const answer = response();
+    let called = false;
     const handled = await handleDeviceUpdateReconcileDispatch(
       request('/dispatch/device-update-reconcile', body),
       answer,
       { secret, signal: AbortSignal.timeout(5000) },
       {
-        async reconcileDeviceUpdate(received) {
-          assert.deepEqual(received, {
-            customerId: body.customerId,
-            jobId: body.jobId,
-            operationNumber: 3,
-            verifyAttempt: body.verifyAttempt,
-            correlationId: body.correlationId,
-          });
-          return { outcome: 'settled', settled: 1 };
-        },
         async reconcileJobBatch() {
-          assert.fail(
-            'A body without a numeric batch must not run the batch reconcile.',
-          );
+          called = true;
+          return { outcome: 'settled' };
         },
       },
     );
     assert.equal(handled, true);
-    assert.equal(answer.status, 200);
-    assert.deepEqual(JSON.parse(answer.body), {
-      executionId: body.executionId,
-      correlationId: body.correlationId,
-      status: 'completed',
-      outcome: 'settled',
-      settled: 1,
-    });
+    assert.equal(answer.status, 400);
+    assert.deepEqual(JSON.parse(answer.body), { error: 'invalid-payload' });
+    assert.equal(called, false);
   }
 });
 
@@ -512,9 +481,6 @@ test('a bad batch reconcile body answers 400 and never reaches a reconcile', asy
       {
         async reconcileJobBatch() {
           assert.fail('A bad body must not reach the batch reconcile.');
-        },
-        async reconcileDeviceUpdate() {
-          assert.fail('A bad body must not reach the old reconcile.');
         },
       },
     );
@@ -539,4 +505,46 @@ test('a store failure of the batch reconcile answers 503', async () => {
   assert.equal(handled, true);
   assert.equal(answer.status, 503);
   assert.deepEqual(JSON.parse(answer.body), { error: 'store-unavailable' });
+});
+
+/** Every dispatch handler of the worker. The removed routes must find none of them. */
+const handlers = [
+  handleSyntheticDispatch,
+  handleGoogleDispatch,
+  handleDeviceSyncDispatch,
+  handleUserSyncDispatch,
+  handleEntitySyncDispatch,
+  handleUserSchemaChangeDispatch,
+  handleUserAttributeUpdateDispatch,
+  handleUserAttributeReconcileDispatch,
+  handleDeviceExportDispatch,
+  handleDeviceImportDispatch,
+  handleJobBatchDispatch,
+  handleDeviceUpdateReconcileDispatch,
+  handleDeviceCommandPollDispatch,
+];
+
+test('an unclaimed dispatch path answers as any unknown path does', async () => {
+  // The removed batch and finish routes are gone from the router, so no handler claims their
+  // path. The route table holds no line that names them, and each handler leaves an unclaimed
+  // path to the worker, which answers 404 not-found.
+  const body = {
+    customerId,
+    jobId: randomUUID(),
+    dispatchToken: randomUUID(),
+    batch: 0,
+    correlationId: randomUUID(),
+  };
+  for (const handler of handlers) {
+    const answer = response();
+    const handled = await handler(
+      request('/dispatch/unclaimed-route', body),
+      answer,
+      { secret, signal: AbortSignal.timeout(5000) },
+      {},
+    );
+    assert.equal(handled, false, `${handler.name} claimed the unclaimed path`);
+    assert.equal(answer.status, 0);
+    assert.equal(answer.headersSent, false);
+  }
 });

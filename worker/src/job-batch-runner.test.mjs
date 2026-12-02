@@ -15,6 +15,7 @@ import {
   testClock,
 } from '../../libs/google-connection/src/lib/batch-fake.mjs';
 import { JobBatchRunner, jobBatchRequestSchema } from './job-batch-runner.ts';
+import { EntityCacheError } from './entity-cache.ts';
 import { DeviceSyncError } from './device-sync.ts';
 
 /**
@@ -1010,6 +1011,96 @@ test('a credential that cannot open records key-unavailable and skips every item
       ['skipped', 'key-unavailable'],
     ],
   );
+});
+
+test('a part refusal fails both operations, sends nothing more, and reads back nothing', async () => {
+  const fixtureValue = fixture({
+    failure: { outcome: 'recorded', failure: 'permission-denied' },
+  });
+  let reads = 0;
+  let groups = 0;
+  const reader = fixtureValue.reader;
+  const states = reader.deviceStates.bind(reader);
+  reader.deviceStates = async (...args) => {
+    reads += 1;
+    return states(...args);
+  };
+  reader.patchDevices = async (
+    _credential,
+    _customer,
+    writes,
+    _signal,
+    options,
+  ) => {
+    groups += 1;
+    await options.onSend(writes.map((write) => write.deviceId));
+    for (const write of writes)
+      await options.onResponse({
+        id: write.deviceId,
+        request: { id: write.deviceId },
+        attempts: { quota: 0, transient: 0 },
+        status: 403,
+        outcome: {
+          kind: 'failed',
+          failure: {
+            kind: 'auth',
+            status: 403,
+            reason: 'forbidden',
+            attempts: { quota: 0, transient: 0 },
+            body: null,
+          },
+        },
+      });
+    await options.onBatch({ round: 1, sentCount: writes.length });
+  };
+  seedInput(
+    fixtureValue.store,
+    inputFile([updateItem(1, 'd1'), updateItem(2, 'd2')]),
+  );
+  const answer = await runnerOf(fixtureValue).run(
+    requestOf(),
+    AbortSignal.timeout(5000),
+  );
+  assert.equal(answer.outcome, 'settled');
+  // The first refusal is the failure of the attempt, and no request is read back.
+  assert.equal(answer.failure, 'permission-denied');
+  assert.equal(reads, 0, 'a refused operation was read back');
+  assert.equal(groups, 1, 'a second round left after the refusal');
+  const final = stagedVersions(fixtureValue.store).at(-1);
+  assert.deepEqual(
+    final.items.map((item) => [item.outcome, item.reason, item.googleStatus]),
+    [
+      ['failed', 'forbidden', 403],
+      ['failed', 'forbidden', 403],
+    ],
+  );
+});
+
+test('a Redis failure keeps the publication row for the relay', async () => {
+  const fixtureValue = fixture();
+  fixtureValue.cache.increment = async () => {
+    throw new EntityCacheError();
+  };
+  seedInput(fixtureValue.store, inputFile([updateItem(1, 'd1')]));
+  const answer = await runnerOf(fixtureValue).run(
+    requestOf(),
+    AbortSignal.timeout(5000),
+  );
+  // The settlement stands. The publication row stays for the relay, so the worker completes none.
+  assert.equal(answer.outcome, 'settled');
+  assert.equal(answer.failure, null);
+  assert.ok(
+    !fixtureValue.database.sqls.some((sql) =>
+      sql.includes('cc.complete_job_publications'),
+    ),
+    'the worker completed the publication row after a Redis failure',
+  );
+  const final = stagedVersions(fixtureValue.store).at(-1);
+  assert.deepEqual(
+    final.items.map((item) => [item.outcome, item.reason]),
+    [['succeeded', null]],
+  );
+  assert.equal(fixtureValue.state.publishCalls.at(-1).final, true);
 });
 
 test('the 55-minute timer publishes an empty sending list and releases the batch', async () => {
