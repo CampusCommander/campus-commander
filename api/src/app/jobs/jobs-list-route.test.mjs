@@ -4,6 +4,10 @@ import { readFileSync } from 'node:fs';
 import { createRequire, registerHooks } from 'node:module';
 import { fileURLToPath } from 'node:url';
 import { after, before, test } from 'node:test';
+import {
+  jobActivitySchema,
+  jobDetailSchema,
+} from '@campus/application-contracts';
 import esbuild from 'esbuild';
 
 /**
@@ -159,6 +163,10 @@ let origin;
 let currentSession;
 /** The database behind the production JobsService. */
 let activeDb;
+/** The pipeline detail answer, the pipeline activity answer, and their calls. */
+let pipelineDetail;
+let pipelineActivity;
+let pipelineReadCalls;
 
 before(async () => {
   const [
@@ -168,6 +176,8 @@ before(async () => {
     jobsServiceModule,
     authModule,
     orchestrationModule,
+    routeSwitchModule,
+    jobsModule,
   ] = await Promise.all([
     import('./jobs.controller.ts'),
     import('../security.ts'),
@@ -175,6 +185,8 @@ before(async () => {
     import('./jobs.service.ts'),
     import('../auth/auth.service.ts'),
     import('../orchestration/orchestration.service.ts'),
+    import('./job-route-switch.ts'),
+    import('./jobs.ts'),
   ]);
   const { JobsController } = controllerModule;
   const { ApplicationExceptionFilter, securityHeaders } = securityModule;
@@ -182,11 +194,13 @@ before(async () => {
   const { JobsService } = jobsServiceModule;
   const { AuthService } = authModule;
   const { OrchestrationService } = orchestrationModule;
+  const { JobRouteSwitch } = routeSwitchModule;
+  const { jobSummary } = jobsModule;
 
   // esbuild does not emit decorator metadata, so the harness names the constructor tokens.
   Reflect.defineMetadata(
     'design:paramtypes',
-    [JobsService, AuthService, OrchestrationService],
+    [JobsService, AuthService, OrchestrationService, JobRouteSwitch],
     JobsController,
   );
 
@@ -196,12 +210,41 @@ before(async () => {
       query: (text, values) => activeDb.connection.query(text, values),
     },
   });
+  // The pipeline services are doubles. A job without a batch_count must never reach them.
+  const routes = new JobRouteSwitch({
+    jobs,
+    reads: {
+      detail: async (...args) => {
+        pipelineReadCalls.push(['detail', ...args]);
+        return pipelineDetail;
+      },
+      operations: async () => {
+        throw new Error('The list route read pipeline operations.');
+      },
+      activity: async (...args) => {
+        pipelineReadCalls.push(['activity', ...args]);
+        return pipelineActivity;
+      },
+      importCounts: async () => null,
+    },
+    batchCancel: {
+      cancel: async () => {
+        throw new Error('The list route ran a pipeline cancel.');
+      },
+    },
+    batchReconcile: {
+      reconcile: async () => {
+        throw new Error('The list route ran a pipeline reconcile.');
+      },
+    },
+  });
 
   class ListRouteModule {}
   Module({
     controllers: [JobsController],
     providers: [
       { provide: JobsService, useValue: jobs },
+      { provide: JobRouteSwitch, useValue: routes },
       // The list and the detail read no permission decision: `cc.job_reader` decides.
       { provide: AuthService, useValue: {} },
       { provide: OrchestrationService, useValue: {} },
@@ -240,7 +283,70 @@ const get = async (path) => {
 function arrange(rows, options) {
   activeDb = readDatabase(rows, options);
   currentSession = session(['jobs:read']);
+  pipelineReadCalls = [];
+  pipelineDetail = pipelineDetailOf();
+  pipelineActivity = {
+    running: { count: 0, jobs: [] },
+    waiting: { count: 0, jobs: [] },
+    recent: { count: 0, jobs: [], nextExpiryAt: null },
+    attention: false,
+    seenAt: null,
+    observedAt: '2026-11-18T12:10:00.000Z',
+  };
   return activeDb;
+}
+
+/** One valid pipeline detail, with the part that only the detail table answers. */
+function pipelineDetailOf() {
+  return jobDetailSchema.parse({
+    jobId: '11111111-1111-4111-8111-111111111111',
+    displayId: 'UPD-007',
+    revision: 2,
+    action: 'update-device-annotations',
+    status: 'running',
+    entityType: 'device',
+    scope: { kind: 'devices', deviceCount: 2 },
+    requestedBy: { id: REQUESTER, displayName: 'Ada Lovelace' },
+    createdAt: '2026-11-18T12:00:00.000Z',
+    startedAt: null,
+    finishedAt: null,
+    progress: {
+      total: 2,
+      succeeded: 0,
+      failed: 0,
+      unknown: 0,
+      skipped: 0,
+      expired: 0,
+      cancelled: 0,
+      pending: 2,
+    },
+    phase: null,
+    exportSummary: null,
+    importSummary: null,
+    failure: null,
+    cancelRequest: null,
+    confirmedBy: null,
+    previewDisplayId: null,
+    changes: null,
+    commandType: null,
+    statusAction: null,
+    deprovisionReason: null,
+    targetOrgUnitPaths: null,
+    exportFile: null,
+    importSource: null,
+    plan: null,
+    importDisplayId: null,
+    waitsForDisplayId: null,
+    waitingDisplayIds: null,
+    planJobs: null,
+    executionCounts: null,
+    correlationId: '33333333-3333-4333-8333-333333333333',
+    latestActivity: {
+      at: '2026-11-18T12:05:00.000Z',
+      failed: { count: 0, operations: [] },
+      unknown: { count: 0, operations: [] },
+    },
+  });
 }
 
 const statements = (db, needle) =>
@@ -318,6 +424,46 @@ test('the list refuses an entity type outside the contract', async () => {
     assert.equal(answer.body.code, 'invalid-request', query);
     assert.deepEqual(db.calls, [], query);
   }
+});
+
+test('the detail of a pipeline job answers from the detail read and never reads the old samples', async () => {
+  const db = arrange([
+    jobRow({ display_id: 'UPD-007', status: 'running', batch_count: 2 }),
+  ]);
+
+  const answer = await get('/api/jobs/UPD-007');
+
+  assert.equal(answer.status, 200);
+  assert.deepEqual(answer.body, pipelineDetail);
+  jobDetailSchema.parse(answer.body);
+  assert.deepEqual(
+    pipelineReadCalls.map(([route]) => route),
+    ['detail'],
+  );
+  assert.equal(
+    statements(db, 'FROM cc.device_update_operations').length,
+    0,
+    'The pipeline detail reads no old operation row.',
+  );
+});
+
+test('the activity route answers the one activity read for old and pipeline jobs', async () => {
+  const db = arrange([]);
+
+  const answer = await get('/api/jobs/activity');
+
+  assert.equal(answer.status, 200);
+  assert.deepEqual(answer.body, pipelineActivity);
+  jobActivitySchema.parse(answer.body);
+  assert.deepEqual(
+    pipelineReadCalls.map(([route]) => route),
+    ['activity'],
+  );
+  assert.equal(
+    statements(db, 'FROM cc.jobs j').length,
+    0,
+    'The activity route reads the shared service, not the old statements.',
+  );
 });
 
 test('the detail names the entity type of a user refresh', async () => {

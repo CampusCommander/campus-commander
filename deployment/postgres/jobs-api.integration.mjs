@@ -26,6 +26,7 @@ export async function qualifyJobsApi({ runtime, migrator, issuer }) {
     { EventFanout, redisSubscriber },
     { JobsController },
     { JobsService },
+    { JobRouteSwitch },
     { DevicesService },
     { UsersService },
     { EventsController },
@@ -37,6 +38,7 @@ export async function qualifyJobsApi({ runtime, migrator, issuer }) {
     load('api/src/app/devices/device-events.ts'),
     load('api/src/app/jobs/jobs.controller.ts'),
     load('api/src/app/jobs/jobs.service.ts'),
+    load('api/src/app/jobs/job-route-switch.ts'),
     load('api/src/app/devices/devices.service.ts'),
     load('api/src/app/users/users.service.ts'),
     load('api/src/app/events/events.controller.ts'),
@@ -368,6 +370,22 @@ export async function qualifyJobsApi({ runtime, migrator, issuer }) {
   };
   const jobsService = new JobsService({
     connection: { query: (text, values) => runtime.query(text, values) },
+  });
+  // Every fixture job of this suite runs on today's objects, so the route switch keeps today's
+  // reads. A pipeline read here would mean a fixture gained a batch_count by mistake.
+  const unusedPipeline = async (route) => {
+    throw new Error(`The ${route} route reached a pipeline read.`);
+  };
+  const routeSwitch = new JobRouteSwitch({
+    jobs: jobsService,
+    reads: {
+      detail: () => unusedPipeline('detail'),
+      operations: () => unusedPipeline('operations'),
+      activity: () => unusedPipeline('activity'),
+      importCounts: () => unusedPipeline('import-counts'),
+    },
+    batchCancel: { cancel: () => unusedPipeline('cancel') },
+    batchReconcile: { reconcile: () => unusedPipeline('reconcile') },
   });
   const devicesService = new DevicesService(
     { connection: { query: (text, values) => runtime.query(text, values) } },
@@ -1527,7 +1545,12 @@ export async function qualifyJobsApi({ runtime, migrator, issuer }) {
         );
         await addFieldRow(job.job_id, 1, 'annotatedUser', null, 'Ada Lovelace');
         await addFieldRow(job.job_id, 2, 'notes', null, 'Front desk');
-        const controller = new JobsController(jobsService, streamAuth, {});
+        const controller = new JobsController(
+          jobsService,
+          streamAuth,
+          {},
+          routeSwitch,
+        );
         const request = {
           session: auditorSession,
           correlationId: randomUUID(),
@@ -1574,7 +1597,12 @@ export async function qualifyJobsApi({ runtime, migrator, issuer }) {
             operations: 2,
             status: 'running',
           });
-          const controller = new JobsController(jobsService, streamAuth, {});
+          const controller = new JobsController(
+            jobsService,
+            streamAuth,
+            {},
+            routeSwitch,
+          );
           const request = {
             session: auditorSession,
             correlationId: randomUUID(),
@@ -1613,7 +1641,7 @@ export async function qualifyJobsApi({ runtime, migrator, issuer }) {
       class ConfigurationServiceToken {}
       Reflect.defineMetadata(
         'design:paramtypes',
-        [JobsService, AuthService, OrchestrationServiceToken],
+        [JobsService, AuthService, OrchestrationServiceToken, JobRouteSwitch],
         JobsController,
       );
       Reflect.defineMetadata(
@@ -1626,6 +1654,7 @@ export async function qualifyJobsApi({ runtime, migrator, issuer }) {
         controllers: [JobsController],
         providers: [
           { provide: JobsService, useValue: jobsService },
+          { provide: JobRouteSwitch, useValue: routeSwitch },
           {
             provide: AuthService,
             useValue: {

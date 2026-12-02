@@ -346,9 +346,7 @@ export class JobDetailReads {
         WHERE ${visible}
           AND (j.status IN ('accepted','queued','held')
             OR (j.status='running' AND j.batch_count IS NOT NULL AND j.started_at IS NULL))
-        ORDER BY CASE WHEN j.batch_count IS NULL THEN 0 ELSE 1 END,
-          CASE WHEN j.batch_count IS NULL THEN j.target_count END ASC NULLS LAST,
-          j.created_at ASC, j.display_id ASC
+        ORDER BY j.created_at ASC, j.display_id ASC
         LIMIT ${ACTIVITY_WAITING_ROWS}`,
       [...actor, customerId],
     );
@@ -435,14 +433,7 @@ export class JobDetailReads {
       throw new NotFoundException({ reason: 'job-not-found' });
     const jobId = String(row['job_id']);
     // Each linked pipeline job loads first, so every change reads a current outcome.
-    const linked = await this.rows(
-      `SELECT DISTINCT c.linked_job_id AS job_id
-        FROM cc.device_import_changes c
-        JOIN cc.jobs j ON j.job_id=c.linked_job_id
-        WHERE c.job_id=$1 AND c.linked_job_id IS NOT NULL AND j.batch_count IS NOT NULL
-        ORDER BY 1`,
-      [jobId],
-    );
+    const linked = await this.linkedPipelineJobs(jobId);
     for (const link of linked)
       await this.loader.load(customerId, String(link['job_id']));
     const changeTotal = Number(
@@ -518,6 +509,48 @@ export class JobDetailReads {
       },
       executionCounts: await this.executionCounts(jobId),
     };
+  }
+
+  /**
+   * The execution counts of one pipeline import, or null for another import (card B9b item 3).
+   * Each linked pipeline job loads first, so every change reads a current outcome. An import never
+   * mixes the two kinds, because one Execute creates every job of a plan in one transaction.
+   */
+  async importCounts(
+    session: SessionResponse,
+    customerId: string,
+    displayId: string,
+  ): Promise<JobExecutionCounts | null> {
+    const row = (
+      await this.rows(
+        `SELECT j.job_id,j.display_id,cc.job_visible($1,$2,$3,j.requested_by) AS visible
+          FROM cc.jobs j
+          WHERE j.customer_id=$3 AND j.display_id=$4 AND j.kind='device-import'`,
+        [...this.actor(session), customerId, displayId],
+      )
+    )[0];
+    if (!row || row['visible'] !== true)
+      throw new NotFoundException({ reason: 'job-not-found' });
+    const jobId = String(row['job_id']);
+    const linked = await this.linkedPipelineJobs(jobId);
+    if (linked.length === 0) return null;
+    for (const link of linked)
+      await this.loader.load(customerId, String(link['job_id']));
+    return this.executionCounts(jobId);
+  }
+
+  /** The linked jobs of one import that run through the batch pipeline. */
+  private async linkedPipelineJobs(
+    jobId: string,
+  ): Promise<Record<string, unknown>[]> {
+    return this.rows(
+      `SELECT DISTINCT c.linked_job_id AS job_id
+        FROM cc.device_import_changes c
+        JOIN cc.jobs j ON j.job_id=c.linked_job_id
+        WHERE c.job_id=$1 AND c.linked_job_id IS NOT NULL AND j.batch_count IS NOT NULL
+        ORDER BY 1`,
+      [jobId],
+    );
   }
 
   /** The change counts of one import, as `Jobs.executionCounts` counts them. */

@@ -24,6 +24,7 @@ import { AuthGuard, type AuthenticatedRequest } from '../auth/auth.guard';
 import { AuthService } from '../auth/auth.service';
 import { requireReconcileActions } from '../devices/device-updates-actions';
 import { OrchestrationService } from '../orchestration/orchestration.service';
+import { JobRouteSwitch } from './job-route-switch';
 import { JobsService } from './jobs.service';
 import { attributeRowCursorSchema, operationCursorSchema } from './jobs';
 
@@ -109,6 +110,7 @@ export class JobsController {
     private readonly jobs: JobsService,
     private readonly auth: AuthService,
     private readonly orchestration: OrchestrationService,
+    private readonly routes: JobRouteSwitch,
   ) {}
 
   @Get()
@@ -127,7 +129,7 @@ export class JobsController {
   @Get('activity')
   async activity(@Req() request: AuthenticatedRequest) {
     const customerId = await this.jobs.customer(request.session);
-    return this.jobs.activity(request.session, customerId);
+    return this.routes.activity(request.session, customerId);
   }
 
   @Post('activity/seen')
@@ -162,7 +164,7 @@ export class JobsController {
     const customerId = await this.jobs.customer(request.session);
     // The read validates the page parameters only after it identifies a category job, because
     // every other kind of job ignores them (card J4, item 6).
-    return this.jobs.detail(request.session, customerId, id, query);
+    return this.routes.detail(request.session, customerId, id, query);
   }
 
   @Get(':displayId/operations')
@@ -174,7 +176,7 @@ export class JobsController {
     const input = operationsQuerySchema.parse(query);
     const id = jobDisplayIdSchema.parse(displayId);
     const customerId = await this.jobs.customer(request.session);
-    return this.jobs.operations(
+    return this.routes.operations(
       request.session,
       customerId,
       id,
@@ -216,7 +218,7 @@ export class JobsController {
     cancelBodySchema.parse(body ?? {});
     const id = jobDisplayIdSchema.parse(displayId);
     const customerId = await this.jobs.customer(request.session);
-    return this.jobs.cancel(
+    return this.routes.cancel(
       request.session,
       customerId,
       id,
@@ -235,7 +237,7 @@ export class JobsController {
     const id = jobDisplayIdSchema.parse(displayId);
     const number = operationNumberSchema.parse(operationNumber);
     const customerId = await this.jobs.customer(request.session);
-    return this.jobs.reconcile(
+    return this.routes.reconcile(
       request.session,
       customerId,
       id,

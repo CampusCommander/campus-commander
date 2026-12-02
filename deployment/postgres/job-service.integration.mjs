@@ -24,6 +24,7 @@ export async function qualifyJobService({ runtime, migrator, issuer }) {
     { CacheService },
     { Jobs },
     { JobsController },
+    { JobRouteSwitch },
     { ServiceResponseError },
     { DeviceUpdateJobs },
     { DeviceUpdatesController },
@@ -32,6 +33,7 @@ export async function qualifyJobService({ runtime, migrator, issuer }) {
     load('api/src/app/cache/cache.service.ts'),
     load('api/src/app/jobs/jobs.ts'),
     load('api/src/app/jobs/jobs.controller.ts'),
+    load('api/src/app/jobs/job-route-switch.ts'),
     load('api/src/app/configuration/service-http.ts'),
     load('worker/src/device-update.ts'),
     load('api/src/app/devices/device-updates.controller.ts'),
@@ -662,7 +664,27 @@ export async function qualifyJobService({ runtime, migrator, issuer }) {
         throw new ForbiddenException({ reason: 'forbidden' });
     },
   };
-  const controller = new JobsController(jobs, authorizer, orchestration);
+  // These fixtures hold old write jobs, so a pipeline read is a fault.
+  const unused = async () => {
+    throw new Error('A job service check reached a pipeline read.');
+  };
+  const routes = new JobRouteSwitch({
+    jobs,
+    reads: {
+      detail: unused,
+      operations: unused,
+      activity: unused,
+      importCounts: unused,
+    },
+    batchCancel: { cancel: unused },
+    batchReconcile: { reconcile: unused },
+  });
+  const controller = new JobsController(
+    jobs,
+    authorizer,
+    orchestration,
+    routes,
+  );
   const request = (current) => ({
     session: current,
     headers: {},

@@ -28,6 +28,7 @@ export async function qualifyDeviceCommandAnswers({
     authModule,
     orchestrationModule,
     securityModule,
+    routeSwitchModule,
   ] = await Promise.all([
     load('worker/src/device-update.ts'),
     load('api/src/app/jobs/jobs.ts'),
@@ -37,6 +38,7 @@ export async function qualifyDeviceCommandAnswers({
     load('api/src/app/auth/auth.service.ts'),
     load('api/src/app/orchestration/orchestration.service.ts'),
     load('api/src/app/security.ts'),
+    load('api/src/app/jobs/job-route-switch.ts'),
   ]);
   const { DeviceUpdateJobs } = worker;
   const { Jobs } = jobsModule;
@@ -46,6 +48,7 @@ export async function qualifyDeviceCommandAnswers({
   const { AuthService } = authModule;
   const { OrchestrationService } = orchestrationModule;
   const { ApplicationExceptionFilter, securityHeaders } = securityModule;
+  const { JobRouteSwitch } = routeSwitchModule;
   const connection = (
     await migrator.query('SELECT * FROM cc.google_connection')
   ).rows[0];
@@ -141,14 +144,30 @@ export async function qualifyDeviceCommandAnswers({
     // rehearsal's 400 passed through. The guard override supplies the seeded session only.
     Reflect.defineMetadata(
       'design:paramtypes',
-      [JobsService, AuthService, OrchestrationService],
+      [JobsService, AuthService, OrchestrationService, JobRouteSwitch],
       JobsController,
     );
+    // These fixtures hold old command jobs, so a pipeline read is a fault.
+    const unused = async () => {
+      throw new Error('A command answer check reached a pipeline read.');
+    };
+    const routes = new JobRouteSwitch({
+      jobs: api,
+      reads: {
+        detail: unused,
+        operations: unused,
+        activity: unused,
+        importCounts: unused,
+      },
+      batchCancel: { cancel: unused },
+      batchReconcile: { reconcile: unused },
+    });
     class DeviceCommandAnswersModule {}
     Module({
       controllers: [JobsController],
       providers: [
         { provide: JobsService, useValue: api },
+        { provide: JobRouteSwitch, useValue: routes },
         { provide: AuthService, useValue: {} },
         { provide: OrchestrationService, useValue: {} },
       ],

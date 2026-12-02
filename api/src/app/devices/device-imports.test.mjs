@@ -187,6 +187,9 @@ let driveCalls;
 let driveSource;
 /** The refusal that the Drive read raises, if any. */
 let driveFails;
+/** Whether the import under test links a pipeline job, and the report read double. */
+let pipelineImport;
+let reportReads;
 
 const statusGrant = (action) => ({
   action: action === 'deprovision' ? 'devices:deprovision' : 'devices:status',
@@ -230,6 +233,8 @@ before(async () => {
   stages = [];
   discarded = [];
   starts = [];
+  pipelineImport = false;
+  reportReads = { calls: [], answer: null };
 
   const answer = (text, values) => {
     if (text.includes('cc.create_device_import_job')) {
@@ -254,6 +259,8 @@ before(async () => {
       const person = people.get(values[0]);
       return { rows: person ? [person] : [] };
     }
+    if (text.includes('AS pipeline'))
+      return { rows: [{ pipeline: pipelineImport }] };
     if (text.includes('count(*)::integer AS total')) {
       if (text.includes('o.status=ANY('))
         return {
@@ -422,6 +429,12 @@ before(async () => {
           storage,
           orchestration,
           drive,
+          {
+            importReport: async (...args) => {
+              reportReads.calls.push(args);
+              return reportReads.answer;
+            },
+          },
         ),
       },
       {
@@ -471,6 +484,8 @@ function reset({
   discarded = [];
   starts = [];
   probe = undefined;
+  pipelineImport = false;
+  reportReads = { calls: [], answer: null };
   stageFails = false;
   createThrows = false;
   startFails = false;
@@ -1114,6 +1129,166 @@ test('the report answers the counts, the change line, and the plan', async () =>
   assert.deepEqual(answer.body.plan, job.job);
 });
 
+test('a pipeline import takes the proposed view from the detail table', async () => {
+  reset();
+  const job = importJob();
+  jobs.set('IMP-001', job);
+  pipelineImport = true;
+  const line = {
+    row: 7,
+    deviceId: 'dev-7',
+    serialNumber: 'SN-7',
+    change: {
+      type: 'field',
+      field: 'notes',
+      operation: 'replace',
+      currentValue: 'old',
+      newValue: 'new',
+    },
+    column: null,
+    submittedValue: null,
+    reason: null,
+    notRun: null,
+    jobDisplayId: 'UPD-007',
+    operationNumber: 3,
+    outcome: 'failed',
+  };
+  reportReads.answer = {
+    displayId: 'IMP-001',
+    pageSize: 10,
+    changes: { total: 12, page: 1, pageCount: 2, lines: [line] },
+    failed: { total: 0, page: 0, pageCount: 1, lines: [] },
+    executionCounts: {
+      succeeded: 0,
+      failed: 1,
+      unknown: 0,
+      skipped: 0,
+      expired: 0,
+      cancelled: 0,
+      pending: 0,
+      notRun: 0,
+    },
+  };
+
+  const answer = await request('/api/devices/imports/IMP-001/report?page=1');
+
+  assert.equal(answer.status, 200, JSON.stringify(answer.body));
+  assert.equal(reportReads.calls.length, 1);
+  assert.equal(reportReads.calls[0][1], customer);
+  assert.equal(reportReads.calls[0][2], 'IMP-001');
+  assert.equal(reportReads.calls[0][3], 1);
+  // The total, the page, the page count, and the lines are the matching table list.
+  assert.equal(answer.body.total, 12);
+  assert.equal(answer.body.page, 1);
+  assert.equal(answer.body.pageCount, 2);
+  assert.deepEqual(answer.body.lines, [line]);
+  // The counts and the plan stay on the job row.
+  assert.equal(answer.body.counts.proposed, 1);
+  assert.deepEqual(answer.body.plan, job.job);
+  // The old change statement never ran.
+  assert.equal(
+    statements.filter(({ text }) =>
+      text.includes('LEFT JOIN cc.device_update_operations'),
+    ).length,
+    0,
+  );
+});
+
+test('a pipeline import takes the failed view from the table and keeps the rejected view', async () => {
+  reset();
+  jobs.set('IMP-001', importJob());
+  pipelineImport = true;
+  const line = {
+    row: 9,
+    deviceId: 'dev-9',
+    serialNumber: null,
+    change: {
+      type: 'status',
+      action: 'disable',
+      reason: null,
+      currentValue: 'ENABLED',
+      newValue: 'DISABLED',
+    },
+    column: null,
+    submittedValue: null,
+    reason: null,
+    notRun: null,
+    jobDisplayId: 'UPD-008',
+    operationNumber: 5,
+    outcome: 'failed',
+  };
+  reportReads.answer = {
+    displayId: 'IMP-001',
+    pageSize: 10,
+    changes: { total: 20, page: 0, pageCount: 2, lines: [] },
+    failed: { total: 3, page: 1, pageCount: 1, lines: [line] },
+    executionCounts: {
+      succeeded: 0,
+      failed: 3,
+      unknown: 0,
+      skipped: 0,
+      expired: 0,
+      cancelled: 0,
+      pending: 0,
+      notRun: 0,
+    },
+  };
+  report.rejections = [
+    {
+      source_row: 4,
+      device_id: 'dev-4',
+      column_name: 'orgUnitPath',
+      submitted_value: '/Schools/B',
+      reason: 'The OrgUnit path is not in the cache.',
+      serial_number: 'SN-4',
+      ordinal: 1,
+    },
+  ];
+
+  const failed = await request(
+    '/api/devices/imports/IMP-001/report?view=failed',
+  );
+
+  assert.equal(failed.status, 200, JSON.stringify(failed.body));
+  assert.equal(failed.body.total, 3);
+  assert.equal(failed.body.page, 1);
+  assert.equal(failed.body.pageCount, 1);
+  assert.deepEqual(failed.body.lines, [line]);
+  assert.equal(reportReads.calls.length, 1);
+
+  const rejected = await request(
+    '/api/devices/imports/IMP-001/report?view=rejected',
+  );
+
+  assert.equal(rejected.status, 200, JSON.stringify(rejected.body));
+  assert.equal(
+    rejected.body.lines[0].reason,
+    'The OrgUnit path is not in the cache.',
+  );
+  assert.equal(
+    reportReads.calls.length,
+    1,
+    "The rejected view keeps today's statement.",
+  );
+});
+
+test('an import with old jobs keeps the old report statements', async () => {
+  reset();
+  jobs.set('IMP-001', importJob());
+
+  const answer = await request('/api/devices/imports/IMP-001/report');
+
+  assert.equal(answer.status, 200, JSON.stringify(answer.body));
+  assert.deepEqual(reportReads.calls, []);
+  assert.equal(answer.body.total, 1);
+  assert.equal(
+    statements.filter(({ text }) =>
+      text.includes('LEFT JOIN cc.device_update_operations'),
+    ).length,
+    1,
+  );
+});
+
 test('a status change names its action and its reason', async () => {
   reset();
   jobs.set('IMP-001', importJob());
@@ -1249,7 +1424,7 @@ test('a page past the last page answers the last page', async () => {
   assert.equal(answer.body.total, 25);
   assert.equal(answer.body.lines.length, 5);
   const page = statements.find((statement) =>
-    statement.text.includes('FROM cc.device_import_changes c'),
+    statement.text.includes('ORDER BY c.source_row'),
   );
   assert.equal(page.values[3], 20, 'The last page reads its own offset.');
 });
