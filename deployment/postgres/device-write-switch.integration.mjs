@@ -146,13 +146,14 @@ export async function qualifyDeviceWriteSwitch({
         .catch(() => undefined);
     process.stderr.write(`check ${results.at(-1)}\n`);
   };
-  /** One staged file. The schema accepts a staging row without a digest or a size. */
-  const makeArtifact = async () => {
+  /** One published job file: ready, inactive, with a digest and a size. */
+  const publishArtifact = async () => {
     const id = `b9a-artifact-${randomUUID()}`;
     await admin(
-      `INSERT INTO cc.artifacts(id,backend,locator,schema_version,attempt_id)
-        VALUES($1,'s3',gen_random_uuid()::text,1,$2)`,
-      [id, randomUUID()],
+      `INSERT INTO cc.artifacts(id,backend,locator,schema_version,attempt_id,sha256,size_bytes,
+        publication_state,active,reference_count)
+      VALUES($1,'s3',gen_random_uuid()::text,1,$2,$3,1,'ready',false,0)`,
+      [id, randomUUID(), 'a'.repeat(64)],
     );
     artifacts.push(id);
     return id;
@@ -368,37 +369,16 @@ export async function qualifyDeviceWriteSwitch({
         );
     return { previewId, eligible, excluded, conflicts };
   };
-  /** The detail row of one device write job. */
-  const makeWriteDetail = async ({
-    jobId,
-    previewId,
-    action,
-    actor,
-    batches,
-  }) => {
-    await admin(
-      `INSERT INTO cc.device_update_jobs(job_id,preview_id,action,
-        confirmed_by,confirmer_permission_version,delegated_subject,batch_size,batch_count)
-      VALUES($1,$2,$3,$4,$5,$6,250,$7)`,
-      [jobId, previewId, action, actor.id, actor.version, subject, batches],
-    );
-  };
   /**
-   * One pipeline write job with its preview, detail row, and pending batches. A versioned batch
-   * holds result version 1 with its `batch-result` audit row, as a first publish leaves it.
+   * One pipeline write job with its preview and pending batches. The production planner writes the
+   * header, the detail row, and the batches, so no fixture names a column that card B10e removes.
    */
   const makePipelineWriteJob = async ({
-    kind = 'device-update',
     action = 'annotated-location',
-    status = 'running',
     batches = 2,
     itemCount = 2,
     targetCount = null,
     requestedBy = null,
-    finished = false,
-    cancel = false,
-    batchStatus = 'pending',
-    versionedBatches = [],
     preview = null,
     targets = null,
     fields = [],
@@ -424,59 +404,44 @@ export async function qualifyDeviceWriteSwitch({
       (await makePreview({
         action,
         createdBy: confirmer,
-        eligible: itemCount,
+        eligible: batches * itemCount,
         targets,
         fields,
       }));
-    const total = targetCount ?? batches * itemCount;
-    const job = await makeJobHeader({
-      kind,
-      status,
-      targetCount: total,
-      requestedBy: confirmer.id,
-      batchCount: batches,
-      batchSize: itemCount,
-      finished,
-      cancel,
-    });
-    await makeWriteDetail({
-      jobId: job.jobId,
-      previewId: frozen.previewId,
-      action,
-      actor: confirmer,
-      batches,
-    });
-    await admin(
-      'UPDATE cc.device_update_previews SET job_id=$2 WHERE preview_id=$1',
-      [frozen.previewId, job.jobId],
-    );
-    for (let index = 0; index < batches; index += 1) {
-      const input = await makeArtifact();
-      const versioned = versionedBatches.includes(index);
-      const output = versioned ? await makeArtifact() : null;
-      await admin(
-        `INSERT INTO cc.job_batches(job_id,batch,first_item,item_count,input_artifact_id,status,
-          result_artifact_id,result_version)
-        VALUES($1,$2,$3,$4,$5,$6,$7,$8)`,
+    const planBatches = [];
+    for (let index = 0; index < batches; index += 1)
+      planBatches.push({
+        batch: index,
+        firstItem: index * itemCount + 1,
+        itemCount,
+        inputArtifactId: await publishArtifact(),
+      });
+    const jobId = randomUUID();
+    const manifest = await publishArtifact();
+    const planned = (
+      await adminRow(
+        `SELECT cc.create_job_plan($1::text,$2::uuid,$3::uuid,$4::uuid,$5::integer,$6::uuid,
+          $7::text,$8::integer,$9::jsonb) AS result`,
         [
-          job.jobId,
-          index,
-          index * itemCount + 1,
+          customer,
+          frozen.previewId,
+          jobId,
+          confirmer.id,
+          confirmer.version,
+          randomUUID(),
+          manifest,
           itemCount,
-          input,
-          batchStatus,
-          output,
-          versioned ? 1 : 0,
+          JSON.stringify(planBatches),
         ],
-      );
-      if (versioned)
-        await admin(
-          `INSERT INTO cc.job_audit_files(job_id,role,batch,result_version,artifact_id)
-            VALUES($1,'batch-result',$2,1,$3)`,
-          [job.jobId, index, output],
-        );
-    }
-    return { ...job, previewId: frozen.previewId };
+      )
+    ).result;
+    jobs.push(jobId);
+    if (targetCount !== null)
+      await admin('UPDATE cc.jobs SET target_count=$2 WHERE job_id=$1', [
+        jobId,
+        targetCount,
+      ]);
+    return { jobId, displayId: planned.displayId, previewId: frozen.previewId };
   };
   /** One user-attribute-update job with its edit-list preview and detail row. */
   const makeUserJob = async ({
@@ -633,7 +598,6 @@ export async function qualifyDeviceWriteSwitch({
           fields: [{ field: 'notes' }],
         });
         const status = await makePipelineWriteJob({
-          kind: 'device-status',
           action: 'disable',
           requestedBy: actor.id,
           batches: 1,
@@ -726,7 +690,7 @@ export async function qualifyDeviceWriteSwitch({
      * targets alone: one field change or one status change per target. A quadratic rank reads
      * progressively larger prefixes and hits 57014 here; the fix ranks each preview once.
      */
-    const linkScaleImport = async ({ changeType, action, kind }) => {
+    const linkScaleImport = async ({ changeType, action }) => {
       const actor = await makePrincipal({
         grants: [
           district('devices:read'),
@@ -741,19 +705,6 @@ export async function qualifyDeviceWriteSwitch({
         eligible: 0,
         targets: [],
       });
-      const job = await makePipelineWriteJob({
-        kind,
-        action,
-        requestedBy: actor.id,
-        preview,
-        batches: 200,
-        itemCount: 250,
-      });
-      await admin(
-        `UPDATE cc.device_update_previews SET selected=50000,eligible=50000,field_changes=$2
-            WHERE preview_id=$1`,
-        [preview.previewId, changeType === 'field' ? 50000 : 0],
-      );
       await admin(
         `INSERT INTO cc.device_update_preview_targets(preview_id,ordinal,device_id,serial_number,
             org_unit_path,observed_value,observed_at,disposition)
@@ -770,6 +721,18 @@ export async function qualifyDeviceWriteSwitch({
             FROM generate_series(0,49999) g(ordinal)`,
           [preview.previewId],
         );
+      const job = await makePipelineWriteJob({
+        action,
+        requestedBy: actor.id,
+        preview,
+        batches: 200,
+        itemCount: 250,
+      });
+      await admin(
+        `UPDATE cc.device_update_previews SET selected=50000,eligible=50000,field_changes=$2
+            WHERE preview_id=$1`,
+        [preview.previewId, changeType === 'field' ? 50000 : 0],
+      );
       const importJob = await makeJobHeader({
         kind: 'device-import',
         scopeKind: 'rows',
@@ -874,7 +837,6 @@ export async function qualifyDeviceWriteSwitch({
         linkScaleImport({
           changeType: 'field',
           action: 'annotated-location',
-          kind: 'device-update',
         }),
     );
 
@@ -884,7 +846,6 @@ export async function qualifyDeviceWriteSwitch({
         linkScaleImport({
           changeType: 'status',
           action: 'disable',
-          kind: 'device-status',
         }),
     );
 

@@ -62,11 +62,6 @@ const load = async () => {
       resolve(process.cwd(), 'api/src/app/auth/authorize-action.ts'),
     ).href
   );
-  const artifacts = await import(
-    pathToFileURL(
-      resolve(process.cwd(), 'api/src/app/storage/json-artifact.ts'),
-    ).href
-  );
   const store = await import(
     pathToFileURL(resolve(process.cwd(), 'deployment/storage/index.mjs')).href
   );
@@ -110,7 +105,6 @@ const load = async () => {
     selectionStorageKey: selection.selectionStorageKey,
     requireDeviceUpdateActions: actions.requireDeviceUpdateActions,
     authorizeAction: authorize.authorizeAction,
-    storeJsonDocument: artifacts.storeJsonDocument,
     createArtifactStore: store.createArtifactStore,
     DeviceUpdatesController: controller.DeviceUpdatesController,
     DevicesService: devices.DevicesService,
@@ -143,7 +137,6 @@ export async function qualifyDeviceUpdates({
     selectionStorageKey,
     requireDeviceUpdateActions,
     authorizeAction,
-    storeJsonDocument,
     createArtifactStore,
     DeviceUpdatesController,
     DevicesService,

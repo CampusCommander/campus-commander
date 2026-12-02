@@ -15,6 +15,7 @@ import { qualifyDeviceWriteJobs } from './device-write-jobs.integration.mjs';
 import { qualifyDeviceWriteAccess } from './device-write-access.integration.mjs';
 import { qualifyDeviceUpdates } from './device-updates.integration.mjs';
 import { qualifyDeviceActions } from './device-actions.integration.mjs';
+import { qualifyDeviceStatusJobs } from './device-status-jobs.integration.mjs';
 import { qualifyEntityEntries } from './entity-entries.integration.mjs';
 import { qualifyJobsApi } from './jobs-api.integration.mjs';
 import { qualifyJobService } from './job-service.integration.mjs';
@@ -724,6 +725,12 @@ try {
       migrator: migrators[0],
       connect,
       issuer,
+    })),
+  );
+  results.push(
+    ...(await qualifyDeviceStatusJobs({
+      runtime,
+      migrator: migrators[0],
     })),
   );
   results.push(

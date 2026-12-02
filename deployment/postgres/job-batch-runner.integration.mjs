@@ -109,7 +109,15 @@ export async function qualifyJobBatchRunner({
           [customer, deviceId],
         )
         .catch(() => undefined);
-    for (const jobId of jobs.splice(jobMark))
+    const removedJobs = jobs.splice(jobMark);
+    if (removedJobs.length)
+      await migrator
+        .query(
+          'UPDATE cc.device_update_previews SET job_id=NULL WHERE job_id=ANY($1::uuid[])',
+          [removedJobs],
+        )
+        .catch(() => undefined);
+    for (const jobId of removedJobs)
       await migrator
         .query('DELETE FROM cc.jobs WHERE job_id=$1', [jobId])
         .catch(() => undefined);
@@ -147,6 +155,18 @@ export async function qualifyJobBatchRunner({
       `INSERT INTO cc.artifacts(id,backend,locator,schema_version,attempt_id)
         VALUES($1,'s3',gen_random_uuid()::text,1,$2)`,
       [id, randomUUID()],
+    );
+    artifacts.push(id);
+    return id;
+  };
+  /** One published job file: ready, inactive, with a digest and a size. */
+  const publishArtifact = async () => {
+    const id = `batch-runner-${randomUUID()}`;
+    await admin(
+      `INSERT INTO cc.artifacts(id,backend,locator,schema_version,attempt_id,sha256,size_bytes,
+        publication_state,active,reference_count)
+      VALUES($1,'s3',gen_random_uuid()::text,1,$2,$3,1,'ready',false,0)`,
+      [id, randomUUID(), 'a'.repeat(64)],
     );
     artifacts.push(id);
     return id;
@@ -273,78 +293,111 @@ export async function qualifyJobBatchRunner({
     const jobId = randomUUID();
     const [label, sequence] = prefix[kind];
     const total = targetCount ?? batches * itemCount;
-    const requestedBy =
-      action && actionOf[kind]
-        ? (await makeConfirmer(action)).id
-        : (await makeConfirmer()).id;
-    await admin(
-      `INSERT INTO cc.jobs(job_id,display_id,customer_id,kind,scope_kind,status,requested_by,
-        generation,target_count,correlation_id,batch_size,batch_count,failure,
-        cancel_requested_at,cancel_requested_by)
-      VALUES($1,cc.job_display_id($2,nextval($3)),$4,$5,'devices',$6,$7,$8,$9,$10,$11,$12,$13,
-        CASE WHEN $14 THEN clock_timestamp() ELSE NULL END,
-        CASE WHEN $14 THEN $7::uuid ELSE NULL END)`,
-      [
-        jobId,
-        label,
-        sequence,
-        customer,
-        kind,
-        status,
-        requestedBy,
-        generation,
-        total,
-        randomUUID(),
-        itemCount,
-        pipeline ? batches : null,
-        failure,
-        cancel,
-      ],
-    );
     const resolvedAction = action ?? actionOf[kind];
-    if (pipeline && resolvedAction && batches > 0) {
-      const confirmer = await makeConfirmer(resolvedAction);
+    const confirmer = await makeConfirmer(resolvedAction);
+    const plan = pipeline && resolvedAction && batches > 0;
+    if (plan) {
+      // The production planner writes the header, the detail row, and the pending batches. The
+      // fixture names no detail column, so the suite survives the removal of card B10e.
       const previewId = randomUUID();
       await admin(
         `INSERT INTO cc.device_update_previews(preview_id,display_id,customer_id,created_by,
           permission_version,generation,action,action_version,selected,eligible,unchanged,excluded,
           deprovision_reason,manifest_digest,expires_at)
-        VALUES($1,cc.job_display_id('PV',nextval('cc.preview_number_pv')),$2,$3,$4,$5,$6,1,0,0,0,0,
-          $7,'manifest-digest',clock_timestamp()+interval '1 hour')`,
+        VALUES($1,cc.job_display_id('PV',nextval('cc.preview_number_pv')),$2,$3,$4,$5,$6,1,$7,$7,0,0,
+          $8,'manifest-digest',clock_timestamp()+interval '1 hour')`,
         [
           previewId,
           customer,
-          requestedBy,
+          confirmer.id,
           confirmer.version,
           generation,
           resolvedAction,
+          batches * itemCount,
           deprovisionReason,
         ],
       );
       previews.push(previewId);
       await admin(
-        `INSERT INTO cc.device_update_jobs(job_id,preview_id,action,confirmed_by,
-          confirmer_permission_version,delegated_subject,batch_size,batch_count)
-        VALUES($1,$2,$3,$4,$5,$6,$7,$8)`,
+        `INSERT INTO cc.device_update_preview_targets(preview_id,ordinal,device_id,serial_number,
+          org_unit_path,observed_value,observed_at,disposition)
+        SELECT $1::uuid,g.ordinal,'runner-target-'||$1::text||'-'||g.ordinal,'SN-runner-'||g.ordinal,
+          '/B5A School','ACTIVE',clock_timestamp(),'eligible'
+        FROM generate_series(0,$2::integer-1) g(ordinal)`,
+        [previewId, batches * itemCount],
+      );
+      const planBatches = [];
+      for (let index = 0; index < batches; index += 1)
+        planBatches.push({
+          batch: index,
+          firstItem: index * itemCount + 1,
+          itemCount,
+          inputArtifactId: await publishArtifact(),
+        });
+      const manifest = await publishArtifact();
+      await adminRow(
+        `SELECT cc.create_job_plan($1::text,$2::uuid,$3::uuid,$4::uuid,$5::integer,$6::uuid,
+          $7::text,$8::integer,$9::jsonb) AS result`,
         [
-          jobId,
+          customer,
           previewId,
-          resolvedAction,
+          jobId,
           confirmer.id,
           confirmer.version,
-          subject,
+          randomUUID(),
+          manifest,
           itemCount,
-          batches,
+          JSON.stringify(planBatches),
         ],
       );
-    }
-    for (let index = 0; index < batches; index += 1) {
-      const input = await makeArtifact();
+      // The fixture keeps the shape of a directly inserted job. The planner records one creation
+      // publication and freezes the shared credential subject; the checks count later publications
+      // alone and read the subject that the case sets.
+      await admin('DELETE FROM cc.job_publications WHERE job_id=$1', [jobId]);
       await admin(
-        `INSERT INTO cc.job_batches(job_id,batch,first_item,item_count,input_artifact_id,status)
-          VALUES($1,$2,$3,$4,$5,'pending')`,
-        [jobId, index, index * itemCount + 1, itemCount, input],
+        'UPDATE cc.device_update_jobs SET delegated_subject=$2 WHERE job_id=$1',
+        [jobId, subject],
       );
+      await admin(
+        `UPDATE cc.jobs SET status=$2,failure=$3,target_count=$4,
+          cancel_requested_at=CASE WHEN $5 THEN clock_timestamp() ELSE NULL END,
+          cancel_requested_by=CASE WHEN $5 THEN $6::uuid ELSE NULL END
+        WHERE job_id=$1`,
+        [jobId, status, failure, total, cancel, confirmer.id],
+      );
+    } else {
+      await admin(
+        `INSERT INTO cc.jobs(job_id,display_id,customer_id,kind,scope_kind,status,requested_by,
+          generation,target_count,correlation_id,batch_size,batch_count,failure,
+          cancel_requested_at,cancel_requested_by)
+        VALUES($1,cc.job_display_id($2,nextval($3)),$4,$5,'devices',$6,$7,$8,$9,$10,$11,$12,$13,
+          CASE WHEN $14 THEN clock_timestamp() ELSE NULL END,
+          CASE WHEN $14 THEN $7::uuid ELSE NULL END)`,
+        [
+          jobId,
+          label,
+          sequence,
+          customer,
+          kind,
+          status,
+          confirmer.id,
+          generation,
+          total,
+          randomUUID(),
+          itemCount,
+          pipeline ? batches : null,
+          failure,
+          cancel,
+        ],
+      );
+      for (let index = 0; index < batches; index += 1) {
+        const input = await makeArtifact();
+        await admin(
+          `INSERT INTO cc.job_batches(job_id,batch,first_item,item_count,input_artifact_id,status)
+            VALUES($1,$2,$3,$4,$5,'pending')`,
+          [jobId, index, index * itemCount + 1, itemCount, input],
+        );
+      }
     }
     jobs.push(jobId);
     return jobId;
@@ -2703,6 +2756,13 @@ export async function qualifyJobBatchRunner({
         .query(
           'DELETE FROM cc.device_write_overlays WHERE customer_id=$1 AND device_id=$2',
           [customer, deviceId],
+        )
+        .catch(() => undefined);
+    if (jobs.length)
+      await migrator
+        .query(
+          'UPDATE cc.device_update_previews SET job_id=NULL WHERE job_id=ANY($1::uuid[])',
+          [jobs],
         )
         .catch(() => undefined);
     for (const jobId of jobs)
