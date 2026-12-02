@@ -426,6 +426,54 @@ export async function qualifyDeviceUpdates({
     );
 
     await check(
+      'B3c the API confirmation creates one running pipeline job with batches',
+      async () => {
+        fresh(['b3-a']);
+        const other = await updates.preview(session, current, {
+          ...key,
+          changes: [
+            { field: 'annotatedLocation', mode: 'replace', value: 'Room 12' },
+          ],
+        });
+        const confirmed = await updates.confirm(
+          session,
+          current,
+          other.previewId,
+          { manifestDigest: other.manifestDigest, acknowledged: true },
+        );
+        assert.equal(confirmed.existing, false);
+        assert.equal(confirmed.receipt.deviceCount, 1);
+        assert.equal(confirmed.receipt.updateCount, 1);
+        const pipeline = (
+          await migrator.query(
+            `SELECT j.status,j.kind,j.target_count,j.batch_count,j.batch_size,
+              (SELECT count(*)::integer FROM cc.job_batches b WHERE b.job_id=j.job_id) AS batches
+            FROM cc.jobs j WHERE j.job_id=$1`,
+            [confirmed.receipt.jobId],
+          )
+        ).rows[0];
+        assert.deepEqual(pipeline, {
+          status: 'running',
+          kind: 'device-update',
+          target_count: 1,
+          batch_count: 1,
+          batch_size: 500,
+          batches: 1,
+        });
+        assert.equal(
+          (
+            await migrator.query(
+              'SELECT count(*)::integer AS count FROM cc.device_update_preview_targets WHERE preview_id=$1',
+              [other.previewId],
+            )
+          ).rows[0].count,
+          0,
+          'The planner drops the confirmed targets.',
+        );
+      },
+    );
+
+    await check(
       'B3 confirmation references the published manifest artifact',
       async () => {
         fresh(['b3-a']);
