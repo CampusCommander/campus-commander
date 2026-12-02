@@ -196,10 +196,11 @@ export class DeviceUpdatesController {
       input,
     );
     if (result.existing) response.status(200);
-    // After the commit, run admission (design section 2.4). A missed run repeats on the next tick.
+    // After the commit, run the dispatcher (design section 4.1). A missed run repeats on the next
+    // tick.
     if (!result.existing)
       await this.jobs
-        .admit(current.customerId)
+        .dispatchBatches(current.customerId)
         .catch((failure: unknown) =>
           logSwallowedError(
             'DeviceUpdatesController',

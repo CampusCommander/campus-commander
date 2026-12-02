@@ -61,6 +61,21 @@ const device = (id, extra = {}) => ({
   removed_at: null,
   ...extra,
 });
+/** A confirmer that a preview-only test never reaches. */
+const unusedConfirmations = {
+  async confirm() {
+    throw new Error('This test confirms nothing.');
+  },
+};
+/** The receipt of the confirmation suite. The schema holds these five fields. */
+const receipt = (overrides = {}) => ({
+  jobId: '44444444-4444-4444-8444-444444444444',
+  displayId: 'UPD-001',
+  status: 'accepted',
+  deviceCount: 2,
+  updateCount: 2,
+  ...overrides,
+});
 const location = (mode, value) =>
   value === undefined
     ? { field: 'annotatedLocation', mode }
@@ -293,7 +308,7 @@ test('the targets page reads each request and baseline from its frozen row', asy
       },
     },
     { get: async () => null },
-    { storeJson: async () => 'unused' },
+    unusedConfirmations,
   );
   const page = await updates.targets(session, previewId, 'conflict');
   assert.deepEqual(page, {
@@ -488,7 +503,7 @@ test('an expired selection answers 409 selection-expired with its expiry time', 
           changedAt,
         }),
     },
-    { storeJson: async () => 'artifact' },
+    unusedConfirmations,
   );
   await assert.rejects(
     updates.preview(session, current, {
@@ -513,7 +528,7 @@ test('an empty selection answers 422 nothing-selected', async () => {
       transaction: async () => ({}),
     },
     { get: async () => null },
-    { storeJson: async () => 'artifact' },
+    unusedConfirmations,
   );
   await assert.rejects(
     updates.preview(session, current, {
@@ -560,61 +575,63 @@ test('a JSON document is staged and published as one artifact', async () => {
   assert.equal(calls[1].name, 'publish');
 });
 
-test('an artifact failure fails the confirmation', async () => {
+test('the confirmation delegates to the write confirmer and answers its receipt', async () => {
   const calls = [];
-  const previewId = '33333333-3333-4333-8333-333333333333';
-  const manifest = {
-    preview: { previewId, manifestDigest: 'a'.repeat(64) },
-    targets: [],
-    requester: actor,
-    confirmer: actor,
+  const confirmations = {
+    async confirm(request) {
+      calls.push(request);
+      return { receipt: receipt(), existing: false };
+    },
   };
   const updates = new DeviceUpdates(
     {
-      connection: {
-        query: async (text) => {
-          calls.push(text);
-          if (text.includes('cc.read_device_update_preview_manifest'))
-            return { rows: [{ result: { outcome: 'manifest', manifest } }] };
-          if (text.includes('cc.confirm_device_update_preview'))
-            return {
-              rows: [
-                {
-                  result: {
-                    outcome: 'created',
-                    receipt: {
-                      jobId: '44444444-4444-4444-8444-444444444444',
-                      displayId: 'UPD-001',
-                      status: 'accepted',
-                      deviceCount: 1,
-                      updateCount: 1,
-                    },
-                  },
-                },
-              ],
-            };
-          return { rows: [] };
-        },
-      },
+      connection: { query: async () => ({ rows: [] }) },
       transaction: async () => {
-        throw new Error('The transaction must not run.');
+        throw new Error('The write confirmer owns the transaction.');
+      },
+    },
+    { get: async () => null },
+    confirmations,
+  );
+  const result = await updates.confirm(session, current, previewId, {
+    manifestDigest: 'a'.repeat(64),
+    acknowledged: true,
+  });
+  assert.deepEqual(calls, [
+    {
+      actorId: actor,
+      permissionVersion: 1,
+      customerId: customer,
+      previewId,
+      manifestDigest: 'a'.repeat(64),
+      typedPhrase: null,
+    },
+  ]);
+  assert.equal(result.existing, false);
+  assert.equal(result.receipt.updateCount, 2);
+});
+test('an existing confirmation answers the stored receipt', async () => {
+  const updates = new DeviceUpdates(
+    {
+      connection: { query: async () => ({ rows: [] }) },
+      transaction: async () => {
+        throw new Error('The write confirmer owns the transaction.');
       },
     },
     { get: async () => null },
     {
-      storeJson: async () => {
-        throw new Error('The artifact store is unavailable.');
-      },
+      confirm: async () => ({
+        receipt: receipt({ displayId: 'UPD-009' }),
+        existing: true,
+      }),
     },
   );
-  await assert.rejects(
-    updates.confirm(session, current, previewId, {
-      manifestDigest: 'a'.repeat(64),
-      acknowledged: true,
-    }),
-    /artifact store is unavailable/,
-  );
-  assert.match(calls[0], /cc\.read_device_update_preview_manifest/);
+  const result = await updates.confirm(session, current, previewId, {
+    manifestDigest: 'a'.repeat(64),
+    acknowledged: true,
+  });
+  assert.equal(result.existing, true);
+  assert.equal(result.receipt.displayId, 'UPD-009');
 });
 test('a selection above the 100,000 cap answers 422 selection-too-large', async () => {
   const rows = Array.from({ length: 100_001 }, (_, index) => ({
@@ -642,7 +659,7 @@ test('a selection above the 100,000 cap answers 422 selection-too-large', async 
           changedAt: new Date().toISOString(),
         }),
     },
-    { storeJson: async () => 'unused' },
+    unusedConfirmations,
   );
   await assert.rejects(
     updates.preview(session, current, {
@@ -666,7 +683,7 @@ test('an unknown preview answers 404 preview-not-found', async () => {
       },
     },
     { get: async () => null },
-    { storeJson: async () => 'unused' },
+    unusedConfirmations,
   );
   await assert.rejects(
     updates.previewById(session, '33333333-3333-4333-8333-333333333333'),
@@ -707,7 +724,7 @@ test('a preview without change rows answers no changes and its conflict count', 
       },
     },
     { get: async () => null },
-    { storeJson: async () => 'unused' },
+    unusedConfirmations,
   );
   const preview = await updates.previewById(session, previewId);
   assert.equal(reads, 2, 'The answer reads the preview and its change rows.');
@@ -775,7 +792,7 @@ test('the preview create function freezes every target', async () => {
         }),
     },
     { get: async () => selectionJson },
-    { storeJson: async () => 'unused' },
+    unusedConfirmations,
   );
   const result = await updates.preview(session, current, {
     ...key,
@@ -822,7 +839,7 @@ test('a forbidden preview create answers 403', async () => {
       transaction: async (run) => run({ query: async () => ({ rows: [{}] }) }),
     },
     { get: async () => selectionJson },
-    { storeJson: async () => 'unused' },
+    unusedConfirmations,
   );
   await assert.rejects(
     updates.preview(session, current, {
@@ -835,180 +852,6 @@ test('a forbidden preview create answers 403', async () => {
     },
   );
   assert.match(calls.join('\n'), /cc\.create_device_update_preview/);
-});
-
-test('a lost grant stores no manifest artifact', async () => {
-  const calls = [];
-  const stored = [];
-  const updates = new DeviceUpdates(
-    {
-      connection: {
-        query: async (text) => {
-          calls.push(text);
-          if (text.includes('cc.read_device_update_preview_manifest'))
-            return { rows: [{ result: { outcome: 'permission-changed' } }] };
-          if (text.includes('FROM cc.device_update_previews'))
-            return { rows: [previewRow()] };
-          return { rows: [] };
-        },
-      },
-      transaction: async (run) =>
-        run({
-          query: async (text) =>
-            text.includes('SELECT CASE')
-              ? { rows: [{ reason: 'permission-changed' }] }
-              : { rows: [{}] },
-        }),
-    },
-    { get: async () => null },
-    {
-      storeJson: async (document) => {
-        stored.push(document);
-        return 'artifact';
-      },
-    },
-  );
-  let error;
-  try {
-    await updates.confirm(session, current, previewId, {
-      manifestDigest: 'a'.repeat(64),
-      acknowledged: true,
-    });
-  } catch (failure) {
-    error = failure;
-  }
-  assert.match(
-    calls[0],
-    /cc\.read_device_update_preview_manifest/,
-    'The manifest function runs first.',
-  );
-  assert.equal(error?.getStatus(), 409);
-  assert.equal(error?.getResponse()?.reason, 'permission-changed');
-  assert.equal(stored.length, 0);
-});
-
-test('a preview with a conflict stores no manifest artifact and answers preview-conflict', async () => {
-  const calls = [];
-  const stored = [];
-  const updates = new DeviceUpdates(
-    {
-      connection: {
-        query: async (text) => {
-          calls.push(text);
-          if (text.includes('cc.read_device_update_preview_manifest'))
-            return { rows: [{ result: { outcome: 'preview-conflict' } }] };
-          if (text.includes('FROM cc.device_update_previews'))
-            return { rows: [previewRow({ conflicts: 1 })] };
-          return { rows: [] };
-        },
-      },
-      transaction: async () => {
-        throw new Error('A conflict preview writes nothing.');
-      },
-    },
-    { get: async () => null },
-    {
-      storeJson: async (document) => {
-        stored.push(document);
-        return 'artifact';
-      },
-    },
-  );
-  await assert.rejects(
-    updates.confirm(session, current, previewId, {
-      manifestDigest: 'a'.repeat(64),
-      acknowledged: true,
-    }),
-    (error) => {
-      assert.equal(error.getStatus(), 409);
-      assert.equal(error.getResponse()?.reason, 'preview-conflict');
-      return true;
-    },
-  );
-  assert.match(
-    calls[0],
-    /cc\.read_device_update_preview_manifest/,
-    'The conflict answers before the confirm function runs.',
-  );
-  assert.equal(
-    calls.some((text) => text.includes('cc.confirm_device_update_preview')),
-    false,
-    'A conflict preview creates no job.',
-  );
-  assert.equal(stored.length, 0, 'A conflict preview stores no artifact.');
-});
-
-test('every confirmation outcome maps to its status and code', async () => {
-  const cases = [
-    [
-      { outcome: 'preview-expired', expiresAt: '2026-10-19T12:00:00.000Z' },
-      410,
-      'preview-expired',
-    ],
-    [{ outcome: 'preview-changed' }, 409, 'preview-changed'],
-    [{ outcome: 'preview-conflict' }, 409, 'preview-conflict'],
-    [{ outcome: 'preview-unsealed' }, 409, 'preview-unsealed'],
-    [{ outcome: 'connection-changed' }, 409, 'connection-changed'],
-    [{ outcome: 'nothing-to-update' }, 422, 'nothing-to-update'],
-    [{ outcome: 'not-found' }, 404, 'preview-not-found'],
-  ];
-  for (const [result, status, reason] of cases) {
-    const calls = [];
-    const updates = new DeviceUpdates(
-      {
-        connection: {
-          query: async (text) => {
-            calls.push(text);
-            if (text.includes('cc.read_device_update_preview_manifest'))
-              return {
-                rows: [
-                  {
-                    result: {
-                      outcome: 'manifest',
-                      manifest: manifestDocument(),
-                    },
-                  },
-                ],
-              };
-            if (text.includes('cc.confirm_device_update_preview'))
-              return { rows: [{ result }] };
-            if (text.includes('FROM cc.device_update_previews'))
-              return { rows: [previewRow()] };
-            return { rows: [] };
-          },
-        },
-        transaction: async (run) =>
-          run({
-            query: async (text) =>
-              text.includes('SELECT CASE')
-                ? { rows: [{ reason: null }] }
-                : { rows: [{}] },
-          }),
-      },
-      { get: async () => null },
-      { storeJson: async () => 'artifact' },
-    );
-    let error;
-    try {
-      await updates.confirm(session, current, previewId, {
-        manifestDigest: 'a'.repeat(64),
-        acknowledged: true,
-      });
-    } catch (failure) {
-      error = failure;
-    }
-    assert.match(
-      calls[0],
-      /cc\.read_device_update_preview_manifest/,
-      `${result.outcome} reads the manifest first.`,
-    );
-    assert.equal(error?.getStatus(), status, `${result.outcome} status.`);
-    assert.equal(
-      error?.getResponse()?.reason,
-      reason,
-      `${result.outcome} reason.`,
-    );
-  }
 });
 
 test('a selection that resolves to no devices answers 422 nothing-selected', async () => {
@@ -1046,7 +889,7 @@ test('a selection that resolves to no devices answers 422 nothing-selected', asy
           changedAt: new Date().toISOString(),
         }),
     },
-    { storeJson: async () => 'unused' },
+    unusedConfirmations,
   );
   await assert.rejects(
     updates.preview(session, current, {
@@ -1059,51 +902,6 @@ test('a selection that resolves to no devices answers 422 nothing-selected', asy
       return true;
     },
   );
-});
-
-test('a missing manifest artifact fails the confirmation', async () => {
-  const missing = '55555555-5555-4555-8555-555555555555';
-  const updates = new DeviceUpdates(
-    {
-      connection: {
-        query: async (text) => {
-          if (text.includes('cc.read_device_update_preview_manifest'))
-            return {
-              rows: [
-                {
-                  result: {
-                    outcome: 'manifest',
-                    manifest: manifestDocument(),
-                  },
-                },
-              ],
-            };
-          if (text.includes('cc.confirm_device_update_preview'))
-            return { rows: [{ result: { outcome: 'artifact-missing' } }] };
-          return { rows: [] };
-        },
-      },
-      transaction: async (run) => run({ query: async () => ({ rows: [] }) }),
-    },
-    { get: async () => null },
-    { storeJson: async () => missing },
-  );
-  let error;
-  try {
-    await updates.confirm(session, current, previewId, {
-      manifestDigest: 'a'.repeat(64),
-      acknowledged: true,
-    });
-  } catch (failure) {
-    error = failure;
-  }
-  assert.equal(
-    typeof error?.getStatus,
-    'function',
-    'The confirmation answers with an HTTP error.',
-  );
-  assert.equal(error.getStatus(), 500);
-  assert.match(String(error.message), /manifest artifact/i);
 });
 
 test('the preview route names the field and its limit for every over-limit value', () => {
@@ -1381,7 +1179,7 @@ test('the edit preview freezes no change list and stores every row value', async
       },
     },
     { get: async () => null },
-    { storeJson: async () => 'unused' },
+    unusedConfirmations,
   );
   const rows = [freshRow('d1', { notes: 'Old note' })];
   const edits = [
@@ -1462,7 +1260,7 @@ test('a conflict preview is created, and only confirmation refuses it', async ()
       transaction: async () => ({}),
     },
     { get: async () => null },
-    { storeJson: async () => 'unused' },
+    unusedConfirmations,
   );
   const preview = await updates.editPreview(
     session,
@@ -1550,7 +1348,7 @@ function duplicateUpdates({ page, previewTags, holders }) {
       transaction: async () => ({}),
     },
     { get: async () => null },
-    { storeJson: async () => 'unused' },
+    unusedConfirmations,
   );
   return { updates, calls };
 }

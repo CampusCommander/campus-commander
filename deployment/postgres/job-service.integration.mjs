@@ -1472,9 +1472,9 @@ export async function qualifyJobService({ runtime, migrator, issuer }) {
     );
 
     await check(
-      'the confirm route runs admission once after a created confirmation',
+      'the confirm route runs one dispatcher pass after a created confirmation',
       async () => {
-        const admissions = [];
+        const dispatches = [];
         const receipt = {
           jobId: 'UPD-1',
           displayId: 'UPD-1',
@@ -1491,9 +1491,9 @@ export async function qualifyJobService({ runtime, migrator, issuer }) {
           { authorize: async () => undefined },
           {},
           {
-            admit: async (id) => {
-              admissions.push(id);
-              return false;
+            dispatchBatches: async (id) => {
+              dispatches.push(id);
+              return 0;
             },
           },
         );
@@ -1508,7 +1508,7 @@ export async function qualifyJobService({ runtime, migrator, issuer }) {
           ),
           receipt,
         );
-        assert.deepEqual(admissions, [customer]);
+        assert.deepEqual(dispatches, [customer]);
         updates.confirm = async () => ({ receipt, existing: true });
         await confirmController.confirm(
           request(ownerSession),
@@ -1516,7 +1516,11 @@ export async function qualifyJobService({ runtime, migrator, issuer }) {
           body,
           response,
         );
-        assert.deepEqual(admissions, [customer]);
+        assert.deepEqual(
+          dispatches,
+          [customer],
+          'An existing confirmation runs no second pass.',
+        );
       },
     );
 

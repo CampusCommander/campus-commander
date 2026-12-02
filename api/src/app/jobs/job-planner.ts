@@ -15,7 +15,7 @@ import { randomUUID } from 'node:crypto';
  * batch input file per job batch and the job manifest, writes the job through
  * `cc.create_job_plan`, and drops the confirmed preview targets last.
  *
- * Card B9 calls it inside the confirm transaction. No module registers it and no route calls it.
+ * Card B9 calls it inside the confirmation transaction. The devices module registers it.
  */
 
 export interface PlannerQueryResult {
@@ -60,6 +60,18 @@ export interface PlannedJobBatch {
   firstItem: number;
   itemCount: number;
   inputArtifactId: string;
+}
+
+/** One plan request beyond the preview: the caller's staged files, and the preview-target rule. */
+export interface JobPlanOptions {
+  /** The files this caller already staged, kept for `discardStaged` after a rollback. */
+  staged?: PlannerStagedArtifact[];
+  /**
+   * Keep the confirmed preview targets in the caller's transaction. Execute sets it, because its
+   * link reads the targets before the caller's one drop. The default drops them last, as section 3
+   * step 4 requires of a confirmation.
+   */
+  keepPreviewTargets?: boolean;
 }
 
 /** The result of one plan. The caller commits the transaction. */
@@ -207,17 +219,19 @@ export class JobPlanner {
 
   /**
    * Plan one confirmed preview. Every row lands through `cc.create_job_plan`, and
-   * `cc.drop_confirmed_preview_targets` runs last, in the caller's transaction. A throw leaves the
-   * caller to roll back and pass `staged` to `discardStaged`.
+   * `cc.drop_confirmed_preview_targets` runs last, in the caller's transaction, unless the caller
+   * keeps the targets for its import link. A throw leaves the caller to roll back and pass
+   * `options.staged` to `discardStaged`.
    *
-   * `staged` collects the files this call staged as they land, so the caller holds them when the
-   * call throws. The result carries the same list.
+   * `options.staged` collects the files this call staged as they land, so the caller holds them
+   * when the call throws. The result carries the same list.
    */
   async plan(
     client: PlannerQueryClient,
     input: JobPlannerInput,
-    staged: PlannerStagedArtifact[] = [],
+    options: JobPlanOptions = {},
   ): Promise<JobPlan> {
+    const staged = options.staged ?? [];
     const settings = await this.one(
       client,
       'SELECT cc.job_settings($1) AS settings',
@@ -347,11 +361,13 @@ export class JobPlanner {
       ],
     );
     const result = written['result'] as Record<string, unknown>;
-    // Section 3 step 4: the confirmed preview targets leave last, in the same transaction.
-    await client.query(
-      'SELECT cc.drop_confirmed_preview_targets($1::jsonb) AS result',
-      [JSON.stringify([input.previewId])],
-    );
+    // Section 3 step 4: the confirmed preview targets leave last, in the same transaction. Execute
+    // keeps them for its link and drops every preview of the plan after that link.
+    if (options.keepPreviewTargets !== true)
+      await client.query(
+        'SELECT cc.drop_confirmed_preview_targets($1::jsonb) AS result',
+        [JSON.stringify([input.previewId])],
+      );
     return {
       jobId,
       displayId: String(result['displayId']),

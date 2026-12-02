@@ -7,6 +7,7 @@ import { DatabaseModule } from '../database/database.module';
 import { DriveService } from '../drive/drive.service';
 import { JobDetailLoader } from '../jobs/job-detail-loader';
 import { JobDetailReads } from '../jobs/job-detail-reads';
+import { JobPlanner } from '../jobs/job-planner';
 import { JobServiceModule } from '../jobs/job-service.module';
 import { OrchestrationModule } from '../orchestration/orchestration.module';
 import { StorageService } from '../storage/storage.service';
@@ -26,6 +27,7 @@ import { DeviceActionsService } from './device-actions.service';
 import { DeviceUpdatesController } from './device-updates.controller';
 import { DeviceUpdatesService } from './device-updates.service';
 import { DeviceWriteAccessService } from './device-write-access.service';
+import { DeviceWriteConfirm } from './device-write-confirm';
 import { DevicesController } from './devices.controller';
 import { DevicesService } from './devices.service';
 
@@ -57,6 +59,22 @@ import { DevicesService } from './devices.service';
     DeviceActionsService,
     DeviceWriteAccessService,
     DeviceFreshReadService,
+    // The planner stages the manifest and the batch input files on the confirmation transaction.
+    {
+      provide: JobPlanner,
+      useFactory: (storage: StorageService) => new JobPlanner(storage),
+      inject: [StorageService],
+    },
+    // One confirmation transaction: the begin check, the planner, and the finish check (card B9c).
+    {
+      provide: DeviceWriteConfirm,
+      useFactory: (
+        database: DatabaseService,
+        planner: JobPlanner,
+        storage: StorageService,
+      ) => new DeviceWriteConfirm(database, planner, storage),
+      inject: [DatabaseService, JobPlanner, StorageService],
+    },
     // The export and import routes run the Drive exchange of this service, and the Drive module
     // declares its controller against it.
     DriveService,

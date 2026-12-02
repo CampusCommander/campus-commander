@@ -76,6 +76,14 @@ let targetReads;
 let freshRead;
 /** The answers of the fresh-read double, in call order. */
 let reads;
+/** The confirmations that reached the service double, in call order. */
+let confirmations;
+/** The answer of the next confirmation. */
+let confirmAnswer;
+/** The dispatcher passes that the job service double ran. */
+let dispatched;
+/** A dispatcher failure that the next confirmation must swallow. */
+let dispatchFailure;
 
 before(async () => {
   const [
@@ -130,6 +138,19 @@ before(async () => {
   syncAnswer = connected;
   freshRead = [];
   reads = [];
+  confirmations = [];
+  dispatched = [];
+  dispatchFailure = null;
+  confirmAnswer = {
+    receipt: {
+      jobId: '44444444-4444-4444-8444-444444444444',
+      displayId: 'UPD-001',
+      status: 'accepted',
+      deviceCount: 2,
+      updateCount: 2,
+    },
+    existing: false,
+  };
   class PreviewRouteModule {}
   Module({
     controllers: [DeviceUpdatesController],
@@ -158,11 +179,24 @@ before(async () => {
             targetReads += 1;
             return { targets: [], nextCursor: null };
           },
+          confirm: async (_session, _connected, id, input) => {
+            confirmations.push({ previewId: id, input });
+            return confirmAnswer;
+          },
         },
       },
       { provide: AuthService, useValue: { authorize: async () => undefined } },
       { provide: DeviceWriteAccessService, useValue: {} },
-      { provide: JobService, useValue: {} },
+      {
+        provide: JobService,
+        useValue: {
+          dispatchBatches: async (customerId) => {
+            dispatched.push(customerId);
+            if (dispatchFailure) throw dispatchFailure;
+            return 0;
+          },
+        },
+      },
       {
         provide: DeviceFreshReadService,
         useValue: {
@@ -567,6 +601,68 @@ test('a credential refusal after the route check answers 403 and reads nothing',
   );
 });
 
+const confirmBody = {
+  manifestDigest: 'a'.repeat(64),
+  acknowledged: true,
+};
+
+test('a committed confirmation answers its receipt and runs one dispatcher pass', async () => {
+  confirmations.length = 0;
+  dispatched.length = 0;
+  const response = await fetch(
+    `${origin}/api/devices/updates/previews/${previewId}/confirm`,
+    {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(confirmBody),
+    },
+  );
+
+  assert.equal(response.status, 201);
+  assert.deepEqual(await response.json(), confirmAnswer.receipt);
+  assert.deepEqual(confirmations, [{ previewId, input: confirmBody }]);
+  assert.deepEqual(
+    dispatched,
+    [connected.customerId],
+    'The controller runs one dispatcher pass after the commit.',
+  );
+});
+
+test('an existing confirmation answers the stored receipt without a dispatcher pass', async () => {
+  confirmAnswer = { ...confirmAnswer, existing: true };
+  dispatched.length = 0;
+  const response = await fetch(
+    `${origin}/api/devices/updates/previews/${previewId}/confirm`,
+    {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(confirmBody),
+    },
+  );
+
+  assert.equal(response.status, 200);
+  assert.deepEqual(await response.json(), confirmAnswer.receipt);
+  assert.deepEqual(dispatched, [], 'An existing job needs no new pass.');
+  confirmAnswer = { ...confirmAnswer, existing: false };
+});
+
+test('a failed dispatcher pass still answers the committed receipt', async () => {
+  dispatched.length = 0;
+  dispatchFailure = new Error('The dispatcher is unavailable.');
+  const response = await fetch(
+    `${origin}/api/devices/updates/previews/${previewId}/confirm`,
+    {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(confirmBody),
+    },
+  );
+
+  assert.equal(response.status, 201);
+  assert.deepEqual(await response.json(), confirmAnswer.receipt);
+  assert.deepEqual(dispatched, [connected.customerId]);
+  dispatchFailure = null;
+});
 async function get(path) {
   const response = await fetch(`${origin}${path}`);
   return { status: response.status, body: await response.json() };

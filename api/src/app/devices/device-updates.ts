@@ -8,12 +8,11 @@ import {
   ServiceUnavailableException,
   UnprocessableEntityException,
 } from '@nestjs/common';
-import { createHash, randomUUID } from 'node:crypto';
+import { createHash } from 'node:crypto';
 import {
   DEVICE_UPDATE_FIELD_ORDER,
   deviceUpdateChangesInOrder,
   deviceUpdateEditPreviewRequestSchema,
-  deviceUpdateJobReceiptSchema,
   deviceUpdatePreviewRequestSchema,
   deviceUpdatePreviewSchema,
   deviceUpdateTargetSchema,
@@ -43,6 +42,7 @@ import {
   hasSelection,
 } from './device-selection';
 import { selectionIdsSql, type SqlStatement } from './device-query';
+import type { DeviceWriteConfirm } from './device-write-confirm';
 
 /** A preview expires 15 minutes after its preparation. */
 const PREVIEW_MINUTES = 15;
@@ -69,9 +69,6 @@ export interface UpdatesDatabase {
 }
 export interface UpdatesCache {
   get(key: string): Promise<string | null>;
-}
-export interface UpdatesStorage {
-  storeJson(document: unknown): Promise<string>;
 }
 
 export interface PreviewField {
@@ -509,23 +506,19 @@ export function deviceWriteFunctionError(
   throw new Error(`The device update function returned ${outcome}.`);
 }
 
-function receiptOf(value: unknown): DeviceUpdateJobReceipt {
-  return deviceUpdateJobReceiptSchema.parse(value);
-}
-
 export class DeviceUpdates {
   private readonly database: UpdatesDatabase;
   private readonly cache: UpdatesCache;
-  private readonly storage: UpdatesStorage;
+  private readonly confirmations: DeviceWriteConfirm;
 
   constructor(
     database: UpdatesDatabase,
     cache: UpdatesCache,
-    storage: UpdatesStorage,
+    confirmations: DeviceWriteConfirm,
   ) {
     this.database = database;
     this.cache = cache;
-    this.storage = storage;
+    this.confirmations = confirmations;
   }
 
   private async selection(session: SessionResponse, key: DeviceSelectionKey) {
@@ -799,44 +792,15 @@ export class DeviceUpdates {
     previewId: string,
     input: DeviceUpdateConfirmRequest,
   ): Promise<{ receipt: DeviceUpdateJobReceipt; existing: boolean }> {
-    const manifest = await this.call<Record<string, unknown>>(
-      this.database.connection,
-      `SELECT cc.read_device_update_preview_manifest($1::uuid,$2::integer,$3::text,$4::uuid)
-        AS result`,
-      [
-        session.identity.id,
-        session.identity.permissionVersion,
-        current.customerId,
-        previewId,
-      ],
-    );
-    if (manifest['outcome'] === 'existing')
-      return { receipt: receiptOf(manifest['receipt']), existing: true };
-    if (manifest['outcome'] !== 'manifest') this.functionError(manifest);
-    const document = manifest['manifest'] as {
-      preview?: { manifestDigest?: unknown };
-    };
-    if (document.preview?.manifestDigest !== input.manifestDigest)
-      throw new ConflictException({ reason: 'preview-changed' });
-    const artifactId = await this.storage.storeJson(document);
-    const result = await this.call<Record<string, unknown>>(
-      this.database.connection,
-      `SELECT cc.confirm_device_update_preview($1::uuid,$2::integer,$3::text,$4::uuid,
-        $5::text,$6::text,$7::uuid) AS result`,
-      [
-        session.identity.id,
-        session.identity.permissionVersion,
-        current.customerId,
-        previewId,
-        input.manifestDigest,
-        artifactId,
-        randomUUID(),
-      ],
-    );
-    if (result['outcome'] === 'created')
-      return { receipt: receiptOf(result['receipt']), existing: false };
-    if (result['outcome'] === 'existing')
-      return { receipt: receiptOf(result['receipt']), existing: true };
-    return this.functionError(result);
+    // The begin check, the planner, and the finish check run in one transaction. The typed phrase
+    // of an action runs in the begin check, so this family passes none.
+    return this.confirmations.confirm({
+      actorId: session.identity.id,
+      permissionVersion: session.identity.permissionVersion,
+      customerId: current.customerId,
+      previewId,
+      manifestDigest: input.manifestDigest,
+      typedPhrase: null,
+    });
   }
 }
