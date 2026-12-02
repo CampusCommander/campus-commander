@@ -1,4 +1,4 @@
--- The device write switch of card B9a (fan-out addendum sections 2.1, 3, 4.2, 11, and 16 row B9).
+-- The device write switch of card B9a (fan-out addendum sections 2.1, 3, and 16 row B9).
 -- Every statement is a new function or a replaced definition of the same signature, except the one
 -- write slot of section 2.1 row 1. No table, row, or file of 001 to 037 changes. The old device
 -- write path keeps running and its suites pass unchanged until card B10 removes it.
@@ -104,221 +104,6 @@ BEGIN
 END;
 $$;
 
--- Section 4.2 and the import wait. The reservation repeats 031:195-252 with one more pick rule: a
--- status job of an import plan waits for its update job until that job finishes, cancelled included
--- (import design line 132). The update job's terminal fan-in records a job change, so the next
--- dispatcher pass reserves the status job (J11). Every other line is the released one.
-CREATE OR REPLACE FUNCTION cc.reserve_job_batches(p_customer text,p_installer_concurrency integer DEFAULT NULL)
-RETURNS jsonb
-LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,cc AS $$
-DECLARE settings jsonb; free integer; now_at timestamptz; picked record; attempt uuid;
-  reserved jsonb:='[]'::jsonb; step integer; claimed_batch integer; attempt_number integer;
-  artifact text; locked cc.jobs;
-BEGIN
-  IF p_customer IS NULL THEN
-    RAISE EXCEPTION 'The job batch customer is invalid.' USING ERRCODE='22023';
-  END IF;
-  PERFORM pg_advisory_xact_lock(hashtext('cc.job-batches:'||p_customer)::bigint);
-  now_at:=clock_timestamp();
-  settings:=cc.job_settings(p_customer,p_installer_concurrency);
-  free:=LEAST((settings->>'batchConcurrency')::integer-
-    (SELECT count(*) FROM cc.job_batches b JOIN cc.jobs j ON j.job_id=b.job_id
-      WHERE j.customer_id=p_customer AND b.status IN ('starting','running')),64);
-  FOR step IN 1..GREATEST(free,0) LOOP
-    -- The order of section 4.2 step 2: fewest active batches, then the oldest dispatch (null first),
-    -- then the oldest job, then the display ID. A batch that a stop closed is never reserved again.
-    SELECT j.job_id,j.display_id,j.kind,j.correlation_id INTO picked
-      FROM cc.jobs j
-      WHERE j.customer_id=p_customer AND j.status='running' AND j.batch_count IS NOT NULL AND
-        j.cancel_requested_at IS NULL AND
-        NOT EXISTS(SELECT 1 FROM cc.device_update_jobs u JOIN cc.jobs w ON w.job_id=u.wait_for_job_id
-          WHERE u.job_id=j.job_id AND w.finished_at IS NULL) AND
-        EXISTS(SELECT 1 FROM cc.job_batches b WHERE b.job_id=j.job_id AND b.status='pending' AND
-          b.close_reason IS NULL)
-      ORDER BY (SELECT count(*) FROM cc.job_batches b WHERE b.job_id=j.job_id AND
-          b.status IN ('starting','running')),
-        j.last_dispatched_at ASC NULLS FIRST,j.created_at,j.display_id
-      LIMIT 1;
-    EXIT WHEN picked.job_id IS NULL;
-    -- The lowest pending batch of that job.
-    SELECT b.batch,b.input_artifact_id INTO claimed_batch,artifact FROM cc.job_batches b
-      WHERE b.job_id=picked.job_id AND b.status='pending' AND b.close_reason IS NULL
-      ORDER BY b.batch LIMIT 1;
-    EXIT WHEN claimed_batch IS NULL;
-    -- The header lock waits for a cancellation that commits during this pass. The eligibility repeats
-    -- under the lock, so a cancelled job takes no reservation and no bookkeeping change (review R3).
-    SELECT * INTO locked FROM cc.jobs j WHERE j.job_id=picked.job_id FOR UPDATE;
-    CONTINUE WHEN locked.job_id IS NULL OR locked.status<>'running' OR locked.batch_count IS NULL OR
-      locked.cancel_requested_at IS NOT NULL;
-    attempt:=gen_random_uuid();
-    -- The job row locks first, then the batch row, so a claim and a reservation never wait in a cycle.
-    UPDATE cc.job_batches b SET status='starting',attempt_id=attempt,
-      attempt_count=b.attempt_count+1,start_deadline_at=now_at+interval '120 seconds',
-      lease_expires_at=NULL,claimed_at=NULL,heartbeat_at=NULL,changed_at=now_at
-      WHERE b.job_id=picked.job_id AND b.batch=claimed_batch AND b.status='pending' AND
-        b.close_reason IS NULL
-      RETURNING b.attempt_count INTO attempt_number;
-    CONTINUE WHEN attempt_number IS NULL;
-    UPDATE cc.jobs SET last_dispatched_at=now_at WHERE job_id=picked.job_id;
-    reserved:=reserved||jsonb_build_object('customerId',p_customer,'jobId',picked.job_id,
-      'displayId',picked.display_id,'kind',picked.kind,'batch',claimed_batch,
-      'attemptId',attempt,'attemptCount',attempt_number,'inputArtifactId',artifact,
-      'correlationId',picked.correlation_id);
-  END LOOP;
-  RETURN reserved;
-END;
-$$;
-
--- Section 11 and cancel design items 7 and 8. The batch cancel of 037:14-112, plus the waiting status
--- jobs of an import's update job. Each waiting header locks after the update's open batches, in
--- display ID order, each with its open batches in batch order, so a later-created job never overtakes
--- an earlier display ID. The principal and connection locks and the authority recheck stay after the
--- last of these locks (037:58-73). Each waiting job receives the same request columns, ends its
--- never-sent batches cancelled, runs one fan-in, and keeps one audit row.
-CREATE OR REPLACE FUNCTION cc.request_job_batch_cancel(p_actor uuid,p_version integer,p_customer text,
-  p_display_id text,p_correlation uuid) RETURNS jsonb
-LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,cc AS $$
-DECLARE job cc.jobs; now_at timestamptz; open_batches cc.job_batches[]:='{}'; open_batch cc.job_batches;
-  update_detail cc.device_update_jobs; waiting_jobs cc.jobs[]:='{}'; waiting_job cc.jobs;
-  waiting_batches cc.job_batches[]:='{}'; waiting_batch cc.job_batches;
-BEGIN
-  IF p_actor IS NULL OR p_customer IS NULL OR p_display_id IS NULL OR p_correlation IS NULL THEN
-    RAISE EXCEPTION 'The cancel request is invalid.' USING ERRCODE='22023';
-  END IF;
-  -- Section 11 lock order: the customer batch lock first.
-  PERFORM pg_advisory_xact_lock(hashtext('cc.job-batches:'||p_customer)::bigint);
-  SELECT * INTO job FROM cc.jobs j WHERE j.customer_id=p_customer AND j.display_id=p_display_id
-    FOR UPDATE;
-  IF job.job_id IS NULL THEN
-    RAISE EXCEPTION 'The job does not exist.' USING DETAIL='job-not-found';
-  END IF;
-  -- Only a pipeline job holds batches. Card B9 routes every other job to `cc.request_job_cancel`.
-  IF job.batch_count IS NULL THEN
-    RAISE EXCEPTION 'The job holds no batches.' USING ERRCODE='22023';
-  END IF;
-  -- The refusals and their order stay those of 029:1170-1226, so a refused person learns nothing
-  -- about the job.
-  IF NOT cc.job_visible(p_actor,p_version,p_customer,job.requested_by) THEN
-    RAISE EXCEPTION 'The job does not exist.' USING DETAIL='job-not-found';
-  END IF;
-  IF job.requested_by<>p_actor AND NOT EXISTS(SELECT 1 FROM cc.application_grants g
-      WHERE g.principal_id=p_actor AND g.action='jobs:manage' AND
-      (g.scope='{"kind":"platform"}'::jsonb OR
-      (g.scope->>'kind'='district' AND g.scope->>'customerId'=p_customer))) THEN
-    RAISE EXCEPTION 'The cancel is not permitted.' USING DETAIL='cancel-not-permitted';
-  END IF;
-  -- A header that holds a request answers repeated and keeps the first person and time. A repeated
-  -- request writes no second audit row.
-  IF job.cancel_requested_at IS NOT NULL THEN
-    RETURN jsonb_build_object('outcome','repeated');
-  END IF;
-  IF job.finished_at IS NOT NULL THEN
-    RAISE EXCEPTION 'The job has finished.' USING DETAIL='job-finished';
-  END IF;
-  -- The open batch rows lock in batch order, as the reservation, the claim, and the publish take
-  -- them. A batch that waits for its command polls, or that already ended, stays out of this set.
-  FOR open_batch IN SELECT b.* FROM cc.job_batches b WHERE b.job_id=job.job_id AND
-      b.status IN ('pending','starting','running') ORDER BY b.batch FOR UPDATE LOOP
-    open_batches:=open_batches||open_batch;
-  END LOOP;
-  -- The waiting status jobs of an import's update job lock after the update's open batches (cancel
-  -- design item 8), in display ID order. Each one locks its own open batches in batch order, so the
-  -- later write below never waits on a row that this call holds.
-  IF job.kind='device-update' THEN
-    SELECT * INTO update_detail FROM cc.device_update_jobs u WHERE u.job_id=job.job_id;
-    IF update_detail.import_job_id IS NOT NULL THEN
-      FOR waiting_job IN SELECT w.* FROM cc.jobs w JOIN cc.device_update_jobs u ON u.job_id=w.job_id
-          WHERE u.wait_for_job_id=job.job_id AND w.finished_at IS NULL
-          ORDER BY w.display_id FOR UPDATE OF w LOOP
-        waiting_jobs:=waiting_jobs||waiting_job;
-        FOR waiting_batch IN SELECT b.* FROM cc.job_batches b WHERE b.job_id=waiting_job.job_id AND
-            b.status IN ('pending','starting','running') ORDER BY b.batch FOR UPDATE LOOP
-          waiting_batches:=waiting_batches||waiting_batch;
-        END LOOP;
-      END LOOP;
-    END IF;
-  END IF;
-  -- The request names the actor and the publication names the connection row. The principal row
-  -- locks before the connection row, as the credential functions take them.
-  PERFORM 1 FROM cc.application_principals p WHERE p.id=p_actor FOR KEY SHARE;
-  PERFORM 1 FROM cc.google_connection c WHERE c.customer_id=p_customer FOR KEY SHARE;
-  -- The job row lock guards the job, not the person. An access change that committed during either
-  -- wait above leaves the early checks stale, so both rules run again after the last blocking lock
-  -- and before the first write. `cc.job_visible` holds the enabled state and the permission version.
-  IF NOT cc.job_visible(p_actor,p_version,p_customer,job.requested_by) THEN
-    RAISE EXCEPTION 'The job does not exist.' USING DETAIL='job-not-found';
-  END IF;
-  IF job.requested_by<>p_actor AND NOT EXISTS(SELECT 1 FROM cc.application_grants g
-      WHERE g.principal_id=p_actor AND g.action='jobs:manage' AND
-      (g.scope='{"kind":"platform"}'::jsonb OR
-      (g.scope->>'kind'='district' AND g.scope->>'customerId'=p_customer))) THEN
-    RAISE EXCEPTION 'The cancel is not permitted.' USING DETAIL='cancel-not-permitted';
-  END IF;
-  -- A job that waits for its command polls holds nothing to stop (cancel design line 110). A job
-  -- without a pending, starting, or running batch holds nothing to stop either.
-  IF job.status='awaiting-devices' OR cardinality(open_batches)=0 THEN
-    RAISE EXCEPTION 'The job holds no work to stop.' USING DETAIL='nothing-to-stop';
-  END IF;
-  now_at:=clock_timestamp();
-  UPDATE cc.jobs SET cancel_requested_at=now_at,cancel_requested_by=p_actor WHERE job_id=job.job_id;
-  FOREACH open_batch IN ARRAY open_batches LOOP
-    -- A running batch keeps its rows. Its runner reads the request at its next renewal or publish
-    -- (section 6.2), and its final version gives the unsent items cancelled.
-    CONTINUE WHEN open_batch.status='running';
-    IF open_batch.result_version=0 THEN
-      -- A batch without a version sent nothing, so it ends here. It takes the rows of 031:331-339:
-      -- the attempt, the execution, the lease, and the start deadline clear, and a later claim of
-      -- the cleared attempt answers superseded.
-      UPDATE cc.job_batches b SET status='cancelled',
-        succeeded=0,failed=0,unknown=0,expired=0,issued=0,
-        cancelled=b.item_count,skipped=0,
-        attempt_id=NULL,execution_id=NULL,lease_expires_at=NULL,start_deadline_at=NULL,
-        close_reason='cancelled',settled_at=now_at,changed_at=now_at
-        WHERE b.job_id=job.job_id AND b.batch=open_batch.batch;
-    ELSE
-      -- The file holds the outcomes. The fence of 031:340-345 records the close reason and clears
-      -- the attempt, so the B4 recovery lists the batch and the closing write publishes its final
-      -- version (section 6.5).
-      UPDATE cc.job_batches b SET attempt_id=NULL,execution_id=NULL,lease_expires_at=NULL,
-        start_deadline_at=NULL,close_reason='cancelled',changed_at=now_at
-        WHERE b.job_id=job.job_id AND b.batch=open_batch.batch;
-    END IF;
-  END LOOP;
-  -- One fan-in records the change and derives the status. A job whose batches all ended in this
-  -- transaction ends cancelled.
-  PERFORM cc.fan_in_job_batches(job.job_id);
-  -- The same request lands on each waiting status job of an import's update job. Each one takes the
-  -- rows of 037:85-101 for its own batches, runs one fan-in, and keeps one audit row for the one
-  -- request (design section 3, "The cancel").
-  FOREACH waiting_job IN ARRAY waiting_jobs LOOP
-    UPDATE cc.jobs SET cancel_requested_at=now_at,cancel_requested_by=p_actor
-      WHERE job_id=waiting_job.job_id;
-    FOREACH waiting_batch IN ARRAY waiting_batches LOOP
-      CONTINUE WHEN waiting_batch.job_id<>waiting_job.job_id OR waiting_batch.status='running';
-      IF waiting_batch.result_version=0 THEN
-        UPDATE cc.job_batches b SET status='cancelled',
-          succeeded=0,failed=0,unknown=0,expired=0,issued=0,
-          cancelled=b.item_count,skipped=0,
-          attempt_id=NULL,execution_id=NULL,lease_expires_at=NULL,start_deadline_at=NULL,
-          close_reason='cancelled',settled_at=now_at,changed_at=now_at
-          WHERE b.job_id=waiting_job.job_id AND b.batch=waiting_batch.batch;
-      ELSE
-        UPDATE cc.job_batches b SET attempt_id=NULL,execution_id=NULL,lease_expires_at=NULL,
-          start_deadline_at=NULL,close_reason='cancelled',changed_at=now_at
-          WHERE b.job_id=waiting_job.job_id AND b.batch=waiting_batch.batch;
-      END IF;
-    END LOOP;
-    PERFORM cc.fan_in_job_batches(waiting_job.job_id);
-    INSERT INTO cc.security_events(id,actor_id,event,correlation_id,detail)
-      VALUES(gen_random_uuid(),p_actor,'job-cancel-requested',p_correlation,waiting_job.display_id);
-  END LOOP;
-  -- One audit row per request. The display ID names the job, and the row holds no reason.
-  INSERT INTO cc.security_events(id,actor_id,event,correlation_id,detail)
-    VALUES(gen_random_uuid(),p_actor,'job-cancel-requested',p_correlation,job.display_id);
-  RETURN jsonb_build_object('outcome','requested');
-END;
-$$;
-
 -- Section 3 lines 207-209. The import link of 017:2062-2209, with one change: each operation number
 -- comes from the preview targets, as the rank of the eligible target among the eligible targets of
 -- its preview by ordinal. The planner numbers items the same way, and so does today's confirmation
@@ -330,7 +115,7 @@ CREATE OR REPLACE FUNCTION cc.link_device_import_jobs(p_actor uuid,p_version int
   p_plan_id uuid,p_previews jsonb,p_not_run jsonb,p_correlation uuid) RETURNS jsonb
 LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,cc AS $$
 DECLARE job cc.jobs; detail cc.device_import_jobs; now_at timestamptz; bad integer;
-  linked integer; plan jsonb;
+  linked integer; plan jsonb; preview record; v_devices jsonb; v_ranks jsonb;
 BEGIN
   -- The reasons arrive through cc.mark_device_import_changes in pages of 250, so this list is one page
   -- at most and no call carries the whole plan (design section 7, "Bounded serialization"; review
@@ -412,42 +197,56 @@ BEGIN
       WHERE p2.preview_id IN (SELECT (e #>> '{}')::uuid FROM jsonb_array_elements(p_previews) e)
         AND p2.action='annotated-location');
   -- The reasons of the caller land before the links, and a reason that the caller names wins over the
-  -- derived one. A field change links to its device operation and its field row.
+  -- derived one. The operation number of a change is the rank of its eligible target among the
+  -- eligible targets of its preview, by ordinal, as the planner and the confirmation number them. One
+  -- ordered pass ranks each preview into a map before the change rows read it, so a full import reads
+  -- each target list once; a prefix count per change made a supported import quadratic (review round
+  -- 1, R1). A field change links to its device operation and its field row. A status change links to
+  -- its status job. The change rows read the map and join nothing, so no plan can rescan a target
+  -- list per change.
   UPDATE cc.device_import_changes c SET not_run_reason=n.reason
   FROM (SELECT (e->>'ordinal')::integer AS ordinal,e->>'reason' AS reason
     FROM jsonb_array_elements(p_not_run) e) n
   WHERE c.job_id=p_job AND c.ordinal=n.ordinal AND c.linked_job_id IS NULL AND c.not_run_reason IS NULL;
-  UPDATE cc.device_import_changes c SET linked_job_id=g.job_id,operation_number=g.operation_number
-  FROM (SELECT DISTINCT c2.ordinal,p.job_id,
-      (SELECT count(*)::integer FROM cc.device_update_preview_targets r
-        WHERE r.preview_id=p.preview_id AND r.disposition='eligible' AND r.ordinal<=t.ordinal)
-        AS operation_number
-    FROM cc.device_import_changes c2
-    JOIN cc.device_update_previews p ON
-      p.preview_id IN (SELECT (e #>> '{}')::uuid FROM jsonb_array_elements(p_previews) e)
-      AND p.action='annotated-location'
-    JOIN cc.device_update_preview_targets t ON t.preview_id=p.preview_id AND
-      t.device_id=c2.device_id AND t.disposition='eligible'
-    JOIN cc.device_update_target_fields f ON f.preview_id=t.preview_id AND f.ordinal=t.ordinal AND
-      f.field=c2.field AND f.disposition='eligible'
-    WHERE c2.job_id=p_job AND c2.change_type='field') g
-  WHERE c.job_id=p_job AND c.ordinal=g.ordinal AND c.linked_job_id IS NULL AND
-    c.not_run_reason IS NULL;
-  -- A status change links to its status job and its device operation.
-  UPDATE cc.device_import_changes c SET linked_job_id=g.job_id,operation_number=g.operation_number
-  FROM (SELECT DISTINCT c2.ordinal,p.job_id,
-      (SELECT count(*)::integer FROM cc.device_update_preview_targets r
-        WHERE r.preview_id=p.preview_id AND r.disposition='eligible' AND r.ordinal<=t.ordinal)
-        AS operation_number
-    FROM cc.device_import_changes c2
-    JOIN cc.device_update_previews p ON
-      p.preview_id IN (SELECT (e #>> '{}')::uuid FROM jsonb_array_elements(p_previews) e)
-      AND p.action=c2.status_action
-    JOIN cc.device_update_preview_targets t ON t.preview_id=p.preview_id AND
-      t.device_id=c2.device_id AND t.disposition='eligible'
-    WHERE c2.job_id=p_job AND c2.change_type='status') g
-  WHERE c.job_id=p_job AND c.ordinal=g.ordinal AND c.linked_job_id IS NULL AND
-    c.not_run_reason IS NULL;
+  FOR preview IN
+    SELECT p.preview_id,p.job_id,p.action FROM cc.device_update_previews p
+    WHERE p.preview_id IN (SELECT (e #>> '{}')::uuid FROM jsonb_array_elements(p_previews) e)
+    ORDER BY p.preview_id
+  LOOP
+    -- Each preview is read in ordered passes and nothing joins: stale statistics estimate a
+    -- preview's target list at one row, and a join between the target and field rows then falls into
+    -- a quadratic nested loop (review round 1, R1). One pass ranks the eligible targets and records
+    -- their devices; a second pairs each eligible field row with its target's rank. The key holds the
+    -- field and the device, and the field names hold no colon, so the key is unambiguous.
+    IF preview.action='annotated-location' THEN
+      SELECT jsonb_object_agg(r.ordinal::text,r.device_id),
+        jsonb_object_agg(r.ordinal::text,r.operation_number)
+      INTO v_devices,v_ranks
+      FROM (SELECT t.ordinal,t.device_id,
+          (row_number() OVER (ORDER BY t.ordinal))::integer AS operation_number
+        FROM cc.device_update_preview_targets t
+        WHERE t.preview_id=preview.preview_id AND t.disposition='eligible') r;
+      SELECT jsonb_object_agg(f.field||':'||(v_devices->>f.ordinal::text),
+          (v_ranks->f.ordinal::text)::integer) INTO v_ranks
+      FROM cc.device_update_target_fields f
+      WHERE f.preview_id=preview.preview_id AND f.disposition='eligible' AND
+        v_devices ? f.ordinal::text;
+      UPDATE cc.device_import_changes c SET linked_job_id=preview.job_id,
+        operation_number=(v_ranks->>(c.field||':'||c.device_id))::integer
+      WHERE c.job_id=p_job AND c.change_type='field' AND c.linked_job_id IS NULL AND
+        c.not_run_reason IS NULL AND (v_ranks->>(c.field||':'||c.device_id)) IS NOT NULL;
+    ELSE
+      SELECT jsonb_object_agg(r.device_id,r.operation_number) INTO v_ranks
+      FROM (SELECT t.device_id,(row_number() OVER (ORDER BY t.ordinal))::integer AS operation_number
+        FROM cc.device_update_preview_targets t
+        WHERE t.preview_id=preview.preview_id AND t.disposition='eligible') r;
+      UPDATE cc.device_import_changes c SET linked_job_id=preview.job_id,
+        operation_number=(v_ranks->>c.device_id)::integer
+      WHERE c.job_id=p_job AND c.change_type='status' AND c.status_action=preview.action AND
+        c.linked_job_id IS NULL AND c.not_run_reason IS NULL AND
+        (v_ranks->>c.device_id) IS NOT NULL;
+    END IF;
+  END LOOP;
   -- A change whose device left the inventory reads removed.
   UPDATE cc.device_import_changes c SET not_run_reason='removed'
   WHERE c.job_id=p_job AND c.linked_job_id IS NULL AND c.not_run_reason IS NULL AND

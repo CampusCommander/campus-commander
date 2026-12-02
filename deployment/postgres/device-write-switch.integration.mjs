@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 
-// The device write switch of card B9a: the write slot, the admission, the import wait, the import
-// cancel, the import link, the receipt, and the two confirm checks of addendum sections 2.1, 3, 4.2,
-// and 11. Every check calls the functions directly, as the card asks. No check calls Google.
+// The device write switch of card B9a: the write slot, the admission, the import link, the receipt,
+// and the two confirm checks of addendum sections 2.1, 3, and 16. Every check calls the functions
+// directly, as the card asks. No check calls Google.
 export async function qualifyDeviceWriteSwitch({
   runtime,
   migrator,
@@ -375,24 +375,12 @@ export async function qualifyDeviceWriteSwitch({
     action,
     actor,
     batches,
-    importJobId = null,
-    waitForJobId = null,
   }) => {
     await admin(
-      `INSERT INTO cc.device_update_jobs(job_id,preview_id,import_job_id,wait_for_job_id,action,
+      `INSERT INTO cc.device_update_jobs(job_id,preview_id,action,
         confirmed_by,confirmer_permission_version,delegated_subject,batch_size,batch_count)
-      VALUES($1,$2,$3,$4,$5,$6,$7,$8,250,$9)`,
-      [
-        jobId,
-        previewId,
-        importJobId,
-        waitForJobId,
-        action,
-        actor.id,
-        actor.version,
-        subject,
-        batches,
-      ],
+      VALUES($1,$2,$3,$4,$5,$6,250,$7)`,
+      [jobId, previewId, action, actor.id, actor.version, subject, batches],
     );
   };
   /**
@@ -407,8 +395,6 @@ export async function qualifyDeviceWriteSwitch({
     itemCount = 2,
     targetCount = null,
     requestedBy = null,
-    importJobId = null,
-    waitForJobId = null,
     finished = false,
     cancel = false,
     batchStatus = 'pending',
@@ -459,8 +445,6 @@ export async function qualifyDeviceWriteSwitch({
       action,
       actor: confirmer,
       batches,
-      importJobId,
-      waitForJobId,
     });
     await admin(
       'UPDATE cc.device_update_previews SET job_id=$2 WHERE preview_id=$1',
@@ -586,31 +570,6 @@ export async function qualifyDeviceWriteSwitch({
       FROM cc.jobs WHERE job_id=$1`,
       [jobId],
     );
-  const batchRows = (jobId) =>
-    admin(
-      `SELECT batch,item_count,status,cancelled,result_version,close_reason,attempt_id
-      FROM cc.job_batches WHERE job_id=$1 ORDER BY batch`,
-      [jobId],
-    );
-  const cancelEvents = async (displayId) =>
-    (
-      await adminRow(
-        `SELECT count(*)::integer AS n FROM cc.security_events
-          WHERE event='job-cancel-requested' AND detail=$1`,
-        [displayId],
-      )
-    ).n;
-  const cancelSql =
-    'SELECT cc.request_job_batch_cancel($1,$2,$3,$4,$5) AS result';
-  const cancelValues = (actor, displayId) => [
-    actor.id,
-    actor.version,
-    customer,
-    displayId,
-    randomUUID(),
-  ];
-  const cancel = (actor, displayId) =>
-    result(cancelSql, cancelValues(actor, displayId));
   const beginSql =
     'SELECT cc.begin_device_write_confirm($1,$2,$3,$4,$5,$6) AS result';
   const begin = (actor, previewId, digest = 'a'.repeat(64), phrase = null) =>
@@ -731,321 +690,6 @@ export async function qualifyDeviceWriteSwitch({
         assert.equal(refused, null);
         assert.equal((await jobRow(queuedJob.jobId)).status, 'queued');
         assert.equal((await jobRow(old.jobId)).status, 'running');
-      },
-    );
-
-    await check(
-      'the reservation waits for an unfinished import update job and reserves after it ends',
-      async () => {
-        const actor = await makePrincipal({ grants: [district('jobs:read')] });
-        const terminal = ['completed', 'failed', 'cancelled'];
-        const updates = [];
-        const waiters = [];
-        for (const unused of terminal) {
-          const update = await makePipelineWriteJob({
-            requestedBy: actor.id,
-            batches: 1,
-            itemCount: 2,
-          });
-          const waiter = await makePipelineWriteJob({
-            kind: 'device-status',
-            action: 'disable',
-            requestedBy: actor.id,
-            batches: 1,
-            itemCount: 2,
-            waitForJobId: update.jobId,
-          });
-          updates.push(update);
-          waiters.push(waiter);
-        }
-        // A job without a wait reserves as before.
-        const free = await makePipelineWriteJob({
-          requestedBy: actor.id,
-          batches: 1,
-          itemCount: 2,
-        });
-        const reserve = () =>
-          result('SELECT cc.reserve_job_batches($1,$2) AS result', [
-            customer,
-            8,
-          ]);
-        const first = await reserve();
-        const firstJobs = new Set(first.map((batch) => batch.jobId));
-        for (const waiter of waiters)
-          assert.equal(
-            firstJobs.has(waiter.jobId),
-            false,
-            'the waiting status job takes no reservation',
-          );
-        for (const update of updates)
-          assert.equal(firstJobs.has(update.jobId), true);
-        assert.equal(firstJobs.has(free.jobId), true);
-        for (const waiter of waiters)
-          assert.equal((await batchRows(waiter.jobId))[0].status, 'pending');
-        // The fan-in of each update job ends it, and the next pass reserves its status job.
-        const counters = [
-          { succeeded: 2, failed: 0, cancelled: 0 },
-          { succeeded: 0, failed: 2, cancelled: 0 },
-          { succeeded: 0, failed: 0, cancelled: 2 },
-        ];
-        for (const [index, update] of updates.entries()) {
-          const counter = counters[index];
-          // A cancelled job holds its request, as the cancel path leaves it (the jobs check requires
-          // the request when the status is cancelled).
-          if (terminal[index] === 'cancelled')
-            await admin(
-              `UPDATE cc.jobs SET cancel_requested_at=clock_timestamp(),cancel_requested_by=$2
-                WHERE job_id=$1`,
-              [update.jobId, actor.id],
-            );
-          await admin(
-            `UPDATE cc.job_batches SET status='settled',result_version=1,
-              succeeded=$2,failed=$3,cancelled=$4,changed_at=clock_timestamp()
-              WHERE job_id=$1`,
-            [
-              update.jobId,
-              counter.succeeded,
-              counter.failed,
-              counter.cancelled,
-            ],
-          );
-          await admin('SELECT cc.fan_in_job_batches($1) AS result', [
-            update.jobId,
-          ]);
-          const row = await jobRow(update.jobId);
-          assert.equal(row.status, terminal[index]);
-          assert.notEqual(row.finished_at, null);
-        }
-        const second = await reserve();
-        const secondJobs = new Set(second.map((batch) => batch.jobId));
-        for (const waiter of waiters)
-          assert.equal(
-            secondJobs.has(waiter.jobId),
-            true,
-            'the status job reserves after its update job ends',
-          );
-      },
-    );
-
-    await check(
-      'the cancel of an import update job ends each waiting status job in the same transaction',
-      async () => {
-        const actor = await makePrincipal({ grants: [district('jobs:read')] });
-        const importJob = await makeJobHeader({
-          kind: 'device-import',
-          scopeKind: 'rows',
-          targetCount: 4,
-          requestedBy: actor.id,
-        });
-        const update = await makePipelineWriteJob({
-          requestedBy: actor.id,
-          batches: 2,
-          itemCount: 3,
-          importJobId: importJob.jobId,
-        });
-        const first = await makePipelineWriteJob({
-          kind: 'device-status',
-          action: 'disable',
-          requestedBy: actor.id,
-          batches: 2,
-          itemCount: 2,
-          waitForJobId: update.jobId,
-        });
-        const second = await makePipelineWriteJob({
-          kind: 'device-status',
-          action: 'reenable',
-          requestedBy: actor.id,
-          batches: 1,
-          itemCount: 4,
-          waitForJobId: update.jobId,
-        });
-        // A waiting job with one sent batch keeps its rows and takes the cancel fence.
-        const fenced = await makePipelineWriteJob({
-          kind: 'device-status',
-          action: 'disable',
-          requestedBy: actor.id,
-          batches: 2,
-          itemCount: 2,
-          waitForJobId: update.jobId,
-          versionedBatches: [1],
-        });
-        const answer = await cancel(actor, update.displayId);
-        assert.equal(answer.outcome, 'requested');
-        const updateRow = await jobRow(update.jobId);
-        assert.notEqual(updateRow.cancel_requested_at, null);
-        assert.equal(await cancelEvents(update.displayId), 1);
-        for (const batch of await batchRows(update.jobId)) {
-          assert.equal(batch.status, 'cancelled');
-          assert.equal(batch.cancelled, batch.item_count);
-        }
-        assert.equal(updateRow.status, 'cancelled');
-        for (const waiter of [first, second]) {
-          const row = await jobRow(waiter.jobId);
-          assert.equal(row.cancel_requested_by, actor.id);
-          assert.deepEqual(
-            row.cancel_requested_at,
-            updateRow.cancel_requested_at,
-          );
-          assert.equal(row.status, 'cancelled');
-          assert.notEqual(row.finished_at, null);
-          for (const batch of await batchRows(waiter.jobId)) {
-            assert.equal(batch.status, 'cancelled');
-            assert.equal(batch.cancelled, batch.item_count);
-            assert.equal(batch.attempt_id, null);
-          }
-          assert.equal(await cancelEvents(waiter.displayId), 1);
-        }
-        // A batch with a version keeps its status and takes the fence, so its job stays open.
-        const fencedRow = await jobRow(fenced.jobId);
-        assert.equal(fencedRow.cancel_requested_by, actor.id);
-        assert.equal(fencedRow.status, 'running');
-        const fencedBatches = await batchRows(fenced.jobId);
-        assert.equal(fencedBatches[0].status, 'cancelled');
-        assert.equal(fencedBatches[0].cancelled, fencedBatches[0].item_count);
-        assert.equal(fencedBatches[1].status, 'pending');
-        assert.equal(fencedBatches[1].close_reason, 'cancelled');
-        assert.equal(fencedBatches[1].attempt_id, null);
-        assert.equal(await cancelEvents(fenced.displayId), 1);
-        // An update job without an import leaves its waiting jobs alone.
-        const plain = await makePipelineWriteJob({
-          requestedBy: actor.id,
-          batches: 1,
-          itemCount: 2,
-        });
-        const plainWaiter = await makePipelineWriteJob({
-          kind: 'device-status',
-          action: 'disable',
-          requestedBy: actor.id,
-          batches: 1,
-          itemCount: 2,
-          waitForJobId: plain.jobId,
-        });
-        assert.equal(
-          (await cancel(actor, plain.displayId)).outcome,
-          'requested',
-        );
-        assert.equal(
-          (await jobRow(plainWaiter.jobId)).cancel_requested_at,
-          null,
-        );
-        assert.equal(await cancelEvents(plainWaiter.displayId), 0);
-      },
-    );
-
-    await check(
-      'a disabled person refuses the cancel that waited on a waiting status job',
-      async () => {
-        const administrator = await makeAdministrator();
-        const owner = await makePrincipal({ grants: [district('jobs:read')] });
-        const importJob = await makeJobHeader({
-          kind: 'device-import',
-          scopeKind: 'rows',
-          targetCount: 2,
-          requestedBy: owner.id,
-        });
-        const update = await makePipelineWriteJob({
-          requestedBy: owner.id,
-          batches: 1,
-          itemCount: 2,
-          importJobId: importJob.jobId,
-        });
-        const waiter = await makePipelineWriteJob({
-          kind: 'device-status',
-          action: 'disable',
-          requestedBy: owner.id,
-          batches: 1,
-          itemCount: 2,
-          waitForJobId: update.jobId,
-        });
-        const holder = await connect('cc-migrator', 'cc-app');
-        const canceller = await connect('cc-app', 'cc-app');
-        const cancellerPid = await backendPid(canceller);
-        let pending = null;
-        try {
-          await holder.query('BEGIN');
-          // The waiting status job row is a later blocking lock of the cancel.
-          await holder.query(
-            'SELECT 1 FROM cc.jobs WHERE job_id=$1 FOR UPDATE',
-            [waiter.jobId],
-          );
-          pending = callOn(
-            canceller,
-            cancelSql,
-            cancelValues(owner, update.displayId),
-          );
-          pending.catch(() => undefined);
-          assert.equal(
-            await waitBlocked(cancellerPid),
-            true,
-            'The cancel waits on the waiting status job row.',
-          );
-          // The production access function disables the person and advances its version.
-          await holder.query(
-            'SELECT cc.change_platform_access($1,$2,$3,$4,$5,$6,$7,$8) AS result',
-            [
-              administrator.id,
-              administrator.version,
-              owner.id,
-              owner.version,
-              false,
-              JSON.stringify([]),
-              randomUUID(),
-              JSON.stringify([]),
-            ],
-          );
-          await holder.query('COMMIT');
-          await assert.rejects(pending, (error) => {
-            assert.equal(error.code, 'P0001');
-            assert.equal(error.detail, 'job-not-found');
-            return true;
-          });
-          assert.equal((await jobRow(update.jobId)).cancel_requested_at, null);
-          assert.equal((await jobRow(waiter.jobId)).cancel_requested_at, null);
-          for (const batch of await batchRows(update.jobId))
-            assert.equal(batch.status, 'pending');
-          for (const batch of await batchRows(waiter.jobId))
-            assert.equal(batch.status, 'pending');
-          assert.equal(await cancelEvents(update.displayId), 0);
-          assert.equal(await cancelEvents(waiter.displayId), 0);
-        } finally {
-          await holder.query('ROLLBACK').catch(() => undefined);
-          await pending?.catch(() => undefined);
-          await Promise.allSettled([holder.end(), canceller.end()]);
-        }
-        // The control run without the access change stores the request on both jobs.
-        const controlOwner = await makePrincipal({
-          grants: [district('jobs:read')],
-        });
-        const controlImport = await makeJobHeader({
-          kind: 'device-import',
-          scopeKind: 'rows',
-          targetCount: 2,
-          requestedBy: controlOwner.id,
-        });
-        const controlUpdate = await makePipelineWriteJob({
-          requestedBy: controlOwner.id,
-          batches: 1,
-          itemCount: 2,
-          importJobId: controlImport.jobId,
-        });
-        const controlWaiter = await makePipelineWriteJob({
-          kind: 'device-status',
-          action: 'disable',
-          requestedBy: controlOwner.id,
-          batches: 1,
-          itemCount: 2,
-          waitForJobId: controlUpdate.jobId,
-        });
-        const control = await cancel(controlOwner, controlUpdate.displayId);
-        assert.equal(control.outcome, 'requested');
-        assert.equal(
-          (await jobRow(controlUpdate.jobId)).cancel_requested_by,
-          controlOwner.id,
-        );
-        assert.equal(
-          (await jobRow(controlWaiter.jobId)).cancel_requested_by,
-          controlOwner.id,
-        );
       },
     );
 
@@ -1177,6 +821,183 @@ export async function qualifyDeviceWriteSwitch({
           2,
         );
       },
+    );
+
+    /**
+     * One import plan whose preview holds 50,000 eligible targets, linked as the application role
+     * under the production statement timeout (`api/src/app/database/database.service.ts:45`), then
+     * dropped as Execute does. The fixture writes no operation row, so the link must rank the preview
+     * targets alone: one field change or one status change per target. A quadratic rank reads
+     * progressively larger prefixes and hits 57014 here; the fix ranks each preview once.
+     */
+    const linkScaleImport = async ({ changeType, action, kind }) => {
+      const actor = await makePrincipal({
+        grants: [
+          district('devices:read'),
+          district('devices:write'),
+          district('devices:bulk-actions'),
+          district('jobs:read'),
+        ],
+      });
+      const preview = await makePreview({
+        action,
+        createdBy: actor,
+        eligible: 0,
+        targets: [],
+      });
+      const job = await makePipelineWriteJob({
+        kind,
+        action,
+        requestedBy: actor.id,
+        preview,
+        batches: 200,
+        itemCount: 250,
+      });
+      await admin(
+        `UPDATE cc.device_update_previews SET selected=50000,eligible=50000,field_changes=$2
+            WHERE preview_id=$1`,
+        [preview.previewId, changeType === 'field' ? 50000 : 0],
+      );
+      await admin(
+        `INSERT INTO cc.device_update_preview_targets(preview_id,ordinal,device_id,serial_number,
+            org_unit_path,observed_value,observed_at,disposition)
+          SELECT $1,g.ordinal,'b9a-scale-'||$2||'-'||g.ordinal,'SERIAL-b9a-scale-'||g.ordinal,
+            '/B9A School','ACTIVE',clock_timestamp(),'eligible'
+          FROM generate_series(0,49999) g(ordinal)`,
+        [preview.previewId, action],
+      );
+      if (changeType === 'field')
+        await admin(
+          `INSERT INTO cc.device_update_target_fields(preview_id,ordinal,field,requested_value,
+              baseline_value,observed_value,disposition)
+            SELECT $1,g.ordinal,'notes','b9a new note','b9a old note',NULL,'eligible'
+            FROM generate_series(0,49999) g(ordinal)`,
+          [preview.previewId],
+        );
+      const importJob = await makeJobHeader({
+        kind: 'device-import',
+        scopeKind: 'rows',
+        targetCount: 50000,
+        requestedBy: actor.id,
+      });
+      const planId = randomUUID();
+      await admin(
+        `INSERT INTO cc.device_import_jobs(job_id,mode,source_type,source_name,source_size_bytes,
+            plan_id,plan_revision,plan_state,plan_expires_at)
+          VALUES($1,'sync-changes','csv','changes.csv',10,$2,1,'open',
+            clock_timestamp()+interval '1 hour')`,
+        [importJob.jobId, planId],
+      );
+      if (changeType === 'field')
+        await admin(
+          `INSERT INTO cc.device_import_changes(job_id,ordinal,source_row,device_id,change_type,field,
+              mode,current_value,new_value)
+            SELECT $1,g.ordinal,g.ordinal+1,'b9a-scale-'||$2||'-'||g.ordinal,'field','notes','replace',
+              'b9a old note','b9a new note'
+            FROM generate_series(0,49999) g(ordinal)`,
+          [importJob.jobId, action],
+        );
+      else
+        await admin(
+          `INSERT INTO cc.device_import_changes(job_id,ordinal,source_row,device_id,change_type,
+              status_action)
+            SELECT $1,g.ordinal,g.ordinal+1,'b9a-scale-'||$2||'-'||g.ordinal,'status','disable'
+            FROM generate_series(0,49999) g(ordinal)`,
+          [importJob.jobId, action],
+        );
+      // The link runs in one transaction as the application role, under the production timeout.
+      const session = await connect('cc-app', 'cc-app');
+      let answer;
+      try {
+        await session.query('BEGIN');
+        await session.query("SET LOCAL statement_timeout='5000ms'");
+        answer = (
+          await session.query(
+            'SELECT cc.link_device_import_jobs($1,$2,$3,$4,$5,$6,$7,$8) AS result',
+            [
+              actor.id,
+              actor.version,
+              customer,
+              importJob.jobId,
+              planId,
+              JSON.stringify([preview.previewId]),
+              JSON.stringify([]),
+              randomUUID(),
+            ],
+          )
+        ).rows[0].result;
+        await session.query('COMMIT');
+      } catch (error) {
+        await session.query('ROLLBACK').catch(() => undefined);
+        throw error;
+      } finally {
+        await close(session);
+      }
+      assert.equal(answer.outcome, 'executed');
+      assert.equal(answer.linked, 50000);
+      const linked = await adminRow(
+        `SELECT count(*)::integer AS changes,
+            (count(*) FILTER (WHERE linked_job_id IS NULL))::integer AS unlinked,
+            (count(DISTINCT linked_job_id))::integer AS jobs,
+            min(operation_number)::integer AS first, max(operation_number)::integer AS last
+          FROM cc.device_import_changes WHERE job_id=$1`,
+        [importJob.jobId],
+      );
+      assert.equal(linked.changes, 50000);
+      assert.equal(linked.unlinked, 0);
+      assert.equal(linked.jobs, 1);
+      assert.equal(linked.first, 1);
+      assert.equal(linked.last, 50000);
+      for (const ordinal of [0, 25000, 49999])
+        assert.deepEqual(
+          await adminRow(
+            `SELECT linked_job_id,operation_number FROM cc.device_import_changes
+                WHERE job_id=$1 AND ordinal=$2`,
+            [importJob.jobId, ordinal],
+          ),
+          { linked_job_id: job.jobId, operation_number: ordinal + 1 },
+        );
+      // The pipeline path holds no operation row, and the link writes none.
+      assert.equal(
+        await count(
+          'SELECT count(*)::integer AS n FROM cc.device_update_operations WHERE job_id=$1',
+          [job.jobId],
+        ),
+        0,
+      );
+      // The caller drops the preview targets after the link, and the links stay.
+      const dropped = await result(
+        'SELECT cc.drop_confirmed_preview_targets($1) AS result',
+        [JSON.stringify([preview.previewId])],
+      );
+      assert.equal(dropped, 50000);
+      assert.equal(
+        await count(
+          'SELECT count(*)::integer AS n FROM cc.device_import_changes WHERE job_id=$1 AND linked_job_id IS NOT NULL',
+          [importJob.jobId],
+        ),
+        50000,
+      );
+    };
+
+    await check(
+      'the import link ranks 50,000 field changes once per preview under the production timeout',
+      () =>
+        linkScaleImport({
+          changeType: 'field',
+          action: 'annotated-location',
+          kind: 'device-update',
+        }),
+    );
+
+    await check(
+      'the import link ranks 50,000 status changes once per preview under the production timeout',
+      () =>
+        linkScaleImport({
+          changeType: 'status',
+          action: 'disable',
+          kind: 'device-status',
+        }),
     );
 
     await check(
