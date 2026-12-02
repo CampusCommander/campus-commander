@@ -12,12 +12,6 @@ import type { GoogleWorker } from './google-connection';
 import { EntityCacheError } from './entity-cache';
 import { DeviceSyncError, deviceSyncRequestSchema } from './device-sync';
 import { userSyncRequestSchema } from './user-sync';
-import {
-  deviceCommandPollRequestSchema,
-  deviceUpdateBatchRequestSchema,
-  deviceUpdateFinishRequestSchema,
-  deviceUpdateReconcileRequestSchema,
-} from './device-update';
 import { DeviceExportError, deviceExportRequestSchema } from './device-export';
 import { DeviceImportError, deviceImportRequestSchema } from './device-import';
 import { userSchemaChangeRequestSchema } from './user-schema-change';
@@ -401,25 +395,6 @@ export async function handleEntitySyncDispatch(
 
 const executionIdSchema = z.string().regex(/^[A-Za-z0-9_-]{1,64}$/);
 
-const deviceUpdateBatchDispatchSchema = deviceUpdateBatchRequestSchema.extend({
-  executionId: executionIdSchema,
-});
-
-const deviceUpdateFinishDispatchSchema = deviceUpdateFinishRequestSchema.extend(
-  {
-    executionId: executionIdSchema,
-  },
-);
-
-const deviceUpdateReconcileDispatchSchema =
-  deviceUpdateReconcileRequestSchema.extend({
-    executionId: executionIdSchema,
-  });
-
-const deviceCommandPollDispatchSchema = deviceCommandPollRequestSchema.extend({
-  executionId: executionIdSchema,
-});
-
 const deviceExportDispatchSchema = deviceExportRequestSchema.extend({
   executionId: executionIdSchema,
 });
@@ -506,73 +481,10 @@ export async function handleDeviceImportDispatch(
   return true;
 }
 
-/** One write batch. Every Google outcome and every fenced result answers 200. */
-export async function handleDeviceUpdateBatchDispatch(
-  request: IncomingMessage,
-  response: ServerResponse,
-  context: DispatchContext,
-  google: GoogleWorker,
-): Promise<boolean> {
-  if (
-    request.method !== 'POST' ||
-    request.url !== '/dispatch/device-update-batch'
-  )
-    return false;
-  if (rejected(request, response, context)) return true;
-  try {
-    const { executionId, ...input } = deviceUpdateBatchDispatchSchema.parse(
-      await readJson(request),
-    );
-    const answer = await google.updateDevices(input, context.signal);
-    respond(response, 200, {
-      executionId,
-      correlationId: input.correlationId,
-      status:
-        answer.outcome === 'stopped'
-          ? 'stopped'
-          : answer.outcome === 'busy'
-            ? 'busy'
-            : 'completed',
-      ...answer,
-    });
-  } catch (error) {
-    respondUpdateError(response, error, 'device-update-unavailable');
-  }
-  return true;
-}
-
-/** The finish step of one job. It is idempotent (section 5.10). */
-export async function handleDeviceUpdateFinishDispatch(
-  request: IncomingMessage,
-  response: ServerResponse,
-  context: DispatchContext,
-  google: GoogleWorker,
-): Promise<boolean> {
-  if (
-    request.method !== 'POST' ||
-    request.url !== '/dispatch/device-update-finish'
-  )
-    return false;
-  if (rejected(request, response, context)) return true;
-  try {
-    const { executionId, ...input } = deviceUpdateFinishDispatchSchema.parse(
-      await readJson(request),
-    );
-    const answer = await google.finishDeviceUpdate(input, context.signal);
-    respond(response, 200, {
-      executionId,
-      correlationId: input.correlationId,
-      status: answer.outcome === 'finished' ? 'finished' : answer.outcome,
-      ...answer,
-    });
-  } catch (error) {
-    respondUpdateError(response, error, 'device-update-unavailable');
-  }
-  return true;
-}
-
-/** One reconcile read: one operation, or every unknown operation (ruling 2). A numeric `batch`
- * runs the batch reconcile of a settled job batch (addendum section 10.4). */
+/**
+ * One reconcile read of one job batch (addendum section 10.4). The flow requires `batch` and
+ * `verifyAttempt`, so a body without a numeric `batch` answers 400 `invalid-payload`.
+ */
 export async function handleDeviceUpdateReconcileDispatch(
   request: IncomingMessage,
   response: ServerResponse,
@@ -586,28 +498,12 @@ export async function handleDeviceUpdateReconcileDispatch(
     return false;
   if (rejected(request, response, context)) return true;
   try {
-    const body = await readJson(request);
-    // The reconcile flow adds an INT `batch` for a fan-out reconcile. The old reconcile sends the
-    // field as null, so a null value keeps today's schema and `reconcileDeviceUpdate`.
-    if (numericBatch(body)) {
-      const input = jobBatchReconcileRequestSchema.parse(body);
-      const answer = await google.reconcileJobBatch(input, context.signal);
-      respond(response, 200, {
-        executionId: input.executionId,
-        correlationId: input.correlationId,
-        status: answer.outcome,
-        ...answer,
-      });
-      return true;
-    }
-    const { executionId, ...input } = deviceUpdateReconcileDispatchSchema.parse(
-      withoutNullBatch(body),
-    );
-    const answer = await google.reconcileDeviceUpdate(input, context.signal);
+    const input = jobBatchReconcileRequestSchema.parse(await readJson(request));
+    const answer = await google.reconcileJobBatch(input, context.signal);
     respond(response, 200, {
-      executionId,
+      executionId: input.executionId,
       correlationId: input.correlationId,
-      status: 'completed',
+      status: answer.outcome,
       ...answer,
     });
   } catch (error) {
@@ -616,8 +512,10 @@ export async function handleDeviceUpdateReconcileDispatch(
   return true;
 }
 
-/** One poll run. A numeric `batch` polls a job batch (addendum section 6.6). Every fenced result and
- * every GET answer answers 200. */
+/**
+ * One poll run of one job batch (addendum section 6.6). Every fenced result and every GET answer
+ * answers 200. The flow requires `batch`, so a body without a numeric one answers 400.
+ */
 export async function handleDeviceCommandPollDispatch(
   request: IncomingMessage,
   response: ServerResponse,
@@ -631,53 +529,18 @@ export async function handleDeviceCommandPollDispatch(
     return false;
   if (rejected(request, response, context)) return true;
   try {
-    const body = await readJson(request);
-    // The poll flow adds an INT `batch` for a fan-out poll run. The old command poll sends the
-    // field as null, so a null value keeps today's schema and `runPoll`.
-    if (numericBatch(body)) {
-      const input = jobBatchPollRequestSchema.parse(body);
-      const answer = await google.runJobBatchPoll(input, context.signal);
-      respond(response, 200, {
-        executionId: input.executionId,
-        correlationId: input.correlationId,
-        status: answer.outcome,
-        ...answer,
-      });
-      return true;
-    }
-    const { executionId, ...input } = deviceCommandPollDispatchSchema.parse(
-      withoutNullBatch(body),
-    );
-    const answer = await google.pollDeviceCommands(input, context.signal);
+    const input = jobBatchPollRequestSchema.parse(await readJson(request));
+    const answer = await google.runJobBatchPoll(input, context.signal);
     respond(response, 200, {
-      executionId,
+      executionId: input.executionId,
       correlationId: input.correlationId,
-      status: answer.outcome === 'completed' ? 'completed' : 'settled',
+      status: answer.outcome,
       ...answer,
     });
   } catch (error) {
     respondUpdateError(response, error, 'device-command-poll-unavailable');
   }
   return true;
-}
-
-/** True when the body carries a numeric `batch`, the fan-out poll run of section 6.6. */
-function numericBatch(body: unknown): boolean {
-  return (
-    body !== null &&
-    typeof body === 'object' &&
-    !Array.isArray(body) &&
-    typeof (body as { batch?: unknown }).batch === 'number'
-  );
-}
-
-/** Drop a null or absent `batch` of the poll flow, so the old schema keeps its strict shape. */
-function withoutNullBatch(body: unknown): unknown {
-  if (body === null || typeof body !== 'object' || Array.isArray(body))
-    return body;
-  const copy = { ...(body as Record<string, unknown>) };
-  if (copy['batch'] == null) delete copy['batch'];
-  return copy;
 }
 
 /** One job batch of the fan-out pipeline. Every runner outcome answers 200 with its `outcome`. */

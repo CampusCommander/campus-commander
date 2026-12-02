@@ -28,14 +28,6 @@ import {
 } from './entity-cache';
 import { EntitySyncBatch, type EntityReader } from './entity-sync';
 import {
-  DeviceUpdateJobs,
-  resolveDeviceUpdateBatchSize,
-  type DeviceCommandPollRequest,
-  type DeviceUpdateBatchRequest,
-  type DeviceUpdateFinishRequest,
-  type DeviceUpdateReconcileRequest,
-} from './device-update';
-import {
   DeviceExportJobs,
   type DeviceExportAnswer,
   type DeviceExportRequest,
@@ -96,25 +88,6 @@ export class GoogleWorker {
   private config?: DeploymentConfig;
   private redis?: WorkerRedis;
   private artifacts?: Promise<DeviceArtifactStore>;
-  /** Section 9: reject a value outside 1 to 250 when the process starts. */
-  private readonly batchSize = resolveDeviceUpdateBatchSize(
-    process.env['CC_DEVICE_UPDATE_BATCH_SIZE'],
-  );
-
-  /**
-   * The device write jobs of one process. A Redis configuration or secret that
-   * is missing reports `cache-unavailable`, so every publication row stays for
-   * the relay (R1-F2). Writes themselves need no Redis.
-   */
-  private updates(pool: Pool, cipher: CredentialCipher): DeviceUpdateJobs {
-    return new DeviceUpdateJobs(
-      pool,
-      cipher,
-      new GoogleDeviceReader(),
-      deferredEntityCache(() => this.cache()),
-      { batchSize: this.batchSize },
-    );
-  }
 
   /** Redis for records, in-flight IDs, and events. The worker user shares the application password. */
   private cache(): WorkerRedis {
@@ -249,39 +222,6 @@ export class GoogleWorker {
       this.entityReader(),
       this.cache(),
     ).run(input, signal);
-  }
-
-  /** One device write batch. Kestra repeats a failed batch with the same dispatch token. */
-  async updateDevices(input: DeviceUpdateBatchRequest, signal: AbortSignal) {
-    const { pool, cipher } = this.resources();
-    return this.updates(pool, cipher).runBatch(input, signal);
-  }
-
-  /** The finish step of one device update job (section 5.10). */
-  async finishDeviceUpdate(
-    input: DeviceUpdateFinishRequest,
-    signal: AbortSignal,
-  ) {
-    const { pool, cipher } = this.resources();
-    return this.updates(pool, cipher).runFinish(input, signal);
-  }
-
-  /** One Reconcile read of one operation, or of every unknown operation (ruling 2). */
-  async reconcileDeviceUpdate(
-    input: DeviceUpdateReconcileRequest,
-    signal: AbortSignal,
-  ) {
-    const { pool, cipher } = this.resources();
-    return this.updates(pool, cipher).runReconcile(input, signal);
-  }
-
-  /** One poll run of one awaiting-devices command job (design section 4 steps 5 to 7). */
-  async pollDeviceCommands(
-    input: DeviceCommandPollRequest,
-    signal: AbortSignal,
-  ) {
-    const { pool, cipher } = this.resources();
-    return this.updates(pool, cipher).runPoll(input, signal);
   }
 
   /** The one call of a category job (design card K16, document B section 7.1). */

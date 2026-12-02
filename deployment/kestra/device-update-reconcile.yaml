@@ -10,18 +10,14 @@ inputs:
   # A whole operation number, or `all`.
   - id: operationNumber
     type: STRING
-  # Only a whole number names one read-back attempt. `all` claims its own
-  # attempts, so the input stays absent for it.
+  # The verify attempt that the API claim set.
   - id: verifyAttempt
     type: STRING
-    required: false
   - id: correlationId
     type: STRING
-  # The job batch of a fan-out reconcile (addendum section 10.4). Absent for
-  # the old reconcile of one operation.
+  # The job batch of a reconcile (addendum section 10.4).
   - id: batch
     type: INT
-    required: false
 tasks:
   - id: dispatch
     type: io.kestra.plugin.core.http.Request

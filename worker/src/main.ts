@@ -12,8 +12,6 @@ import {
   handleDeviceSyncDispatch,
   handleUserSyncDispatch,
   handleEntitySyncDispatch,
-  handleDeviceUpdateBatchDispatch,
-  handleDeviceUpdateFinishDispatch,
   handleDeviceUpdateReconcileDispatch,
   handleDeviceCommandPollDispatch,
   handleJobBatchDispatch,
@@ -130,24 +128,6 @@ async function routeRequest(
     return;
   if (
     await handleEntitySyncDispatch(
-      request,
-      response,
-      { secret: dispatchSecret, signal: stopping.signal },
-      google,
-    )
-  )
-    return;
-  if (
-    await handleDeviceUpdateBatchDispatch(
-      request,
-      response,
-      { secret: dispatchSecret, signal: stopping.signal },
-      google,
-    )
-  )
-    return;
-  if (
-    await handleDeviceUpdateFinishDispatch(
       request,
       response,
       { secret: dispatchSecret, signal: stopping.signal },
