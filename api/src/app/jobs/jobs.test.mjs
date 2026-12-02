@@ -1289,9 +1289,7 @@ test('a Powerwash job detail answers powerwash-devices and REMOTE_POWERWASH', as
     status: 'awaiting-devices',
     target_count: 1,
   });
-  const db = database([
-    ['pr.deprovision_reason', [row]],
-  ]);
+  const db = database([['pr.deprovision_reason', [row]]]);
   const detail = await new Jobs(db).detail(session(), 'C0123456', 'CMD-002');
   assert.equal(detail.action, 'powerwash-devices');
   assert.equal(detail.commandType, 'REMOTE_POWERWASH');
@@ -1313,9 +1311,7 @@ test('a Deprovision job detail answers deprovision and its reason', async () => 
     deprovision_reason: reason,
     preview_display_id: 'PV-002',
   });
-  const db = database([
-    ['pr.deprovision_reason', [row]],
-  ]);
+  const db = database([['pr.deprovision_reason', [row]]]);
   const detail = await new Jobs(db).detail(session(), 'C0123456', 'STS-002');
   assert.equal(detail.action, 'deprovision-devices');
   assert.equal(detail.statusAction, 'deprovision');

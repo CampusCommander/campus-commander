@@ -507,7 +507,11 @@ test('the operations route answers an empty page for a job without a batch', asy
   assert.equal(answer.status, 200);
   assert.deepEqual(await answer.json(), { operations: [], nextCursor: null });
   // The route reads one header and no operation row (card B10a item 4).
-  assert.equal(db.calls.length, 2, 'The route reads the customer and the header.');
+  assert.equal(
+    db.calls.length,
+    2,
+    'The route reads the customer and the header.',
+  );
 
   // An eleventh number answers 400 before the route reads the job.
   url.searchParams.append('number', '11');

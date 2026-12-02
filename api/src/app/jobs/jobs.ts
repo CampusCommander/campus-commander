@@ -1178,12 +1178,7 @@ export class Jobs {
               notRun: counted(counts['not_run']),
             },
       correlationId: job['correlation_id'],
-      latestActivity: latestActivity(
-        job,
-        [],
-        [],
-        String(job['display_id']),
-      ),
+      latestActivity: latestActivity(job, [], [], String(job['display_id'])),
     });
   }
 

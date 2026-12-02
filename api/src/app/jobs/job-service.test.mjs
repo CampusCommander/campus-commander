@@ -118,7 +118,10 @@ const tickDatabase = ({
       () => [{ customer_id: CUSTOMER }],
     ],
     ['SELECT COALESCE(max(publication_id),0)', () => [{ value: '0' }]],
-    ['SELECT cc.recover_device_file_jobs', () => [{ result: { failed: files } }]],
+    [
+      'SELECT cc.recover_device_file_jobs',
+      () => [{ result: { failed: files } }],
+    ],
     [
       'SELECT cc.recover_user_schema_change_jobs',
       () => [{ result: { starts: schemaStarts } }],
@@ -241,7 +244,9 @@ test('a failed file recovery never blocks the category recovery', async () => {
     ],
     [
       'SELECT cc.recover_user_schema_change_jobs',
-      () => [{ result: { starts: [admitted({ kind: 'user-schema-change' })] } }],
+      () => [
+        { result: { starts: [admitted({ kind: 'user-schema-change' })] } },
+      ],
     ],
     [
       'SELECT cc.recover_user_attribute_jobs',
@@ -492,9 +497,7 @@ test('a terminal job-changed runs one dispatch pass and the admission, and anoth
     ...batchDependencies(),
   }).changed(CUSTOMER, JOB);
   assert.equal(
-    idle.calls.some((call) =>
-      call.text.includes('cc.admit_device_update_job'),
-    ),
+    idle.calls.some((call) => call.text.includes('cc.admit_device_update_job')),
     false,
   );
   assert.deepEqual(idleOrchestration.calls, []);
@@ -577,9 +580,7 @@ test('a failed expiry pass leaves the customer work done for the next tick', asy
   await service.tick();
   // The failed step does not undo the dispatch pass of the same tick.
   assert.ok(
-    database.calls.some((call) =>
-      call.text.includes('cc.reserve_job_batches'),
-    ),
+    database.calls.some((call) => call.text.includes('cc.reserve_job_batches')),
   );
 });
 

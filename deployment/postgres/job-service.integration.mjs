@@ -489,7 +489,8 @@ export async function qualifyJobService({ runtime, migrator, issuer }) {
         await service.relay();
         assert.equal((await publications(jobId)).length, 0);
         await waitFor(
-          () => take('job').filter((event) => event.jobId === jobId).length === 1,
+          () =>
+            take('job').filter((event) => event.jobId === jobId).length === 1,
         );
         assert.equal(
           take('job').filter((event) => event.jobId === jobId).length,
@@ -512,7 +513,8 @@ export async function qualifyJobService({ runtime, migrator, issuer }) {
         assert.equal((await publications(jobId)).length, 3);
         await service.relay();
         await waitFor(
-          () => take('job').filter((event) => event.jobId === jobId).length === 1,
+          () =>
+            take('job').filter((event) => event.jobId === jobId).length === 1,
         );
         assert.equal(
           take('job').filter((event) => event.jobId === jobId).length,
