@@ -103,15 +103,21 @@ const batchDependencies = () => ({
   },
 });
 
-/** One tick with one customer and no work, plus the files, starts, polls, and expiry given. */
-const tickDatabase = ({
-  publications = [],
-  files = [],
-  schemaStarts = [],
-  valueStarts = [],
-  batchPolls = [],
-  expire = () => [{ result: 0 }],
-} = {}) =>
+/**
+ * One tick with one customer and no work, plus the files, starts, polls, and expiry given. Extra
+ * routes let one test serve the tick and the relay from the same database.
+ */
+const tickDatabase = (
+  {
+    publications = [],
+    files = [],
+    schemaStarts = [],
+    valueStarts = [],
+    batchPolls = [],
+    expire = () => [{ result: 0 }],
+  } = {},
+  extraRoutes = [],
+) =>
   databaseOf([
     [
       'SELECT DISTINCT j.customer_id FROM cc.jobs j',
@@ -137,6 +143,7 @@ const tickDatabase = ({
     ['SELECT cc.reserve_job_batches', () => [{ result: [] }]],
     ['SELECT cc.start_job_batch_polls', () => [{ result: batchPolls }]],
     ['SELECT cc.expire_job_details()', expire],
+    ...extraRoutes,
   ]);
 
 test('a tick runs the recovery, one admission, the batch steps, and the expiry pass', async () => {
@@ -503,16 +510,44 @@ test('a terminal job-changed runs one dispatch pass and the admission, and anoth
   assert.deepEqual(idleOrchestration.calls, []);
 });
 
+/** Reject when a promise outlasts `ms`, so a lock regression fails the test and never hangs it. */
+const within = async (promise, ms, message) => {
+  let timer;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error(message)), ms);
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+};
+
 test('a slow tick never delays the relay', async () => {
   let finishStart;
   const starting = new Promise((resolve) => {
     finishStart = resolve;
   });
-  const database = tickDatabase({
-    schemaStarts: [admitted({ kind: 'user-schema-change' })],
+  let enterStart;
+  const entered = new Promise((resolve) => {
+    enterStart = resolve;
   });
+  // One instance serves both calls, so the tick and the relay share the admission lock.
+  const database = tickDatabase(
+    { schemaStarts: [admitted({ kind: 'user-schema-change' })] },
+    [
+      [
+        'SELECT DISTINCT customer_id FROM cc.job_publications',
+        () => [{ customer_id: CUSTOMER }],
+      ],
+      ['SELECT cc.read_job_publications', () => [{ result: [element()] }]],
+    ],
+  );
   const orchestration = orchestrationOf({
     startUserSchemaChange: async () => {
+      enterStart();
       await starting;
       return 'execution-1';
     },
@@ -525,24 +560,24 @@ test('a slow tick never delays the relay', async () => {
     ...batchDependencies(),
   });
   const tick = service.tick();
-  // The relay shares no lock with the tick, so it runs while the start waits.
-  const relayDatabase = databaseOf([
-    [
-      'SELECT DISTINCT customer_id FROM cc.job_publications',
-      () => [{ customer_id: CUSTOMER }],
-    ],
-    ['SELECT cc.read_job_publications', () => [{ result: [element()] }]],
-    ['SELECT cc.complete_job_publications', () => [{ result: 1 }]],
-  ]);
-  const relay = serviceOf({
-    database: relayDatabase,
-    cache,
-    orchestration,
-  });
-  assert.equal(await relay.relay(), true);
-  assert.ok(cache.calls.some((call) => call.name === 'publish'));
-  finishStart();
-  await tick;
+  try {
+    // The held category start owns the lock until it is released, and the relay shares no lock
+    // with it, so the relay completes while the start waits.
+    await within(entered, 2000, 'The tick reached the held category start.');
+    assert.equal(
+      await within(
+        service.relay(),
+        2000,
+        'The relay waited for the tick lock.',
+      ),
+      true,
+    );
+    assert.ok(cache.calls.some((call) => call.name === 'publish'));
+  } finally {
+    // Release the start and let the tick finish, so a failed assertion leaks no pending work.
+    finishStart();
+    await within(tick, 2000, 'The tick finished after the start was released.');
+  }
 });
 
 test('the tick expires the job detail rows once, after the customer work', async () => {
