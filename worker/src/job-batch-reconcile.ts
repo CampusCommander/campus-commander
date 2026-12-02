@@ -507,11 +507,13 @@ export class JobBatchReconcile {
           });
         }
       }
-      return fenced;
     } finally {
       this.timers.clearInterval(timer);
+      // Drain the pending renewal before the fence answer. A renewal that answers `fenced` or
+      // fails while the final GET finishes still fences the run, so the publish never starts.
       await renewalWork;
     }
+    return fenced || callSignal.aborted;
   }
 
   /**

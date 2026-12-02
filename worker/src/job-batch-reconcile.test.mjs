@@ -205,10 +205,13 @@ function cipherOf({ broken = false } = {}) {
 /** A timer double. The test fires the interval handler when it wants one renewal. */
 function timersOf() {
   const handlers = [];
+  const requests = [];
   return {
     handlers,
-    setInterval(handler) {
+    requests,
+    setInterval(handler, milliseconds) {
       handlers.push(handler);
+      requests.push(milliseconds);
       return handlers.length;
     },
     clearInterval() {
@@ -221,6 +224,17 @@ function timersOf() {
       await new Promise((resolve) => setTimeout(resolve, 0));
     },
   };
+}
+
+/** A promise that one test settles by hand. */
+function deferredOf() {
+  let resolve;
+  let reject;
+  const promise = new Promise((settle, fail) => {
+    resolve = settle;
+    reject = fail;
+  });
+  return { promise, resolve, reject };
 }
 
 /** A ready answer of `cc.read_job_batch_verification`. */
@@ -723,6 +737,141 @@ test('a fenced renewal aborts the call and publishes nothing', async () => {
     database.calls.some((call) => call.text.includes('publish_job_batch')),
     false,
   );
+});
+
+/**
+ * A reader whose GET starts one renewal and answers its observation first. The renewal route waits
+ * on a gate that opens after the final GET has settled the item, so the renewal lands while the run
+ * drains it. `renewAnswer` is the renewal result, or an Error that the statement throws.
+ */
+function heldRenewalOf(renewAnswer) {
+  const gate = deferredOf();
+  const timers = timersOf();
+  let publishCalls = 0;
+  const routes = [
+    ['SELECT cc.read_job_batch_verification', () => [{ result: ready(1) }]],
+    [
+      'SELECT cc.renew_job_batch_verification',
+      async () => {
+        await gate.promise;
+        if (renewAnswer instanceof Error) throw renewAnswer;
+        return [{ result: renewAnswer }];
+      },
+    ],
+    ['SELECT clock_timestamp', () => [{ result: new Date(base) }]],
+    [
+      'SELECT cc.publish_job_batch_reconcile',
+      () => {
+        publishCalls += 1;
+        return [
+          {
+            result: {
+              outcome: 'published',
+              version: 2,
+              publication: publication(),
+            },
+          },
+        ];
+      },
+    ],
+    [
+      'SELECT cc.complete_job_publications',
+      () => [{ result: { completed: 1 } }],
+    ],
+  ];
+  const reader = {
+    async deviceStates() {
+      timers.handlers[0]();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      // Open the gate on the next turn, after this GET returned and the item settled.
+      setTimeout(() => gate.resolve(), 0);
+      return [
+        {
+          deviceId: 'device-1',
+          status: 'found',
+          device: observation('device-1', { annotatedLocation: 'Room 12' }),
+        },
+      ];
+    },
+  };
+  return { routes, reader, timers, publishCalls: () => publishCalls };
+}
+
+/** One unknown item, its input, and its current result version. */
+function oneUnknownStore() {
+  return storeOf({
+    [inputArtifactId]: {
+      schemaVersion: 1,
+      jobId,
+      batch,
+      items: [inputItem(1, 'device-1')],
+    },
+    'batch-result-1': resultFile(1, [
+      resultItem(1, 'unknown', { reason: 'verification-failed' }),
+    ]),
+  });
+}
+
+test('a renewal that answers fenced after the final GET publishes nothing', async () => {
+  const store = oneUnknownStore();
+  const held = heldRenewalOf({ outcome: 'fenced' });
+  const cache = cacheOf();
+  const { reconcile } = reconcileOf({
+    run: ready(1),
+    store,
+    reader: held.reader,
+    cache,
+    timers: held.timers,
+    routes: held.routes,
+  });
+  const answer = await reconcile.run(bodyOf('all'), AbortSignal.timeout(5000));
+  assert.deepEqual(answer, { outcome: 'attempt-fenced' });
+  assert.equal(store.staged.length, 0);
+  assert.equal(store.discarded.length, 0);
+  assert.equal(held.publishCalls(), 0);
+  assert.equal(cache.events.length, 0);
+  assert.deepEqual(held.timers.requests, [30_000]);
+});
+
+test('a renewal that fails after the final GET publishes nothing', async () => {
+  const store = oneUnknownStore();
+  const held = heldRenewalOf(new Error('the renewal statement failed'));
+  const cache = cacheOf();
+  const { reconcile } = reconcileOf({
+    run: ready(1),
+    store,
+    reader: held.reader,
+    cache,
+    timers: held.timers,
+    routes: held.routes,
+  });
+  const answer = await reconcile.run(bodyOf('all'), AbortSignal.timeout(5000));
+  assert.deepEqual(answer, { outcome: 'attempt-fenced' });
+  assert.equal(store.staged.length, 0);
+  assert.equal(store.discarded.length, 0);
+  assert.equal(held.publishCalls(), 0);
+  assert.equal(cache.events.length, 0);
+  assert.deepEqual(held.timers.requests, [30_000]);
+});
+
+test('a renewal that finishes after the final GET still publishes the settled version', async () => {
+  const store = oneUnknownStore();
+  const held = heldRenewalOf({
+    outcome: 'renewed',
+    leaseExpiresAt: at(150_000),
+  });
+  const { reconcile } = reconcileOf({
+    run: ready(1),
+    store,
+    reader: held.reader,
+    timers: held.timers,
+    routes: held.routes,
+  });
+  const answer = await reconcile.run(bodyOf('all'), AbortSignal.timeout(5000));
+  assert.deepEqual(answer, { outcome: 'settled', verified: 1, settled: 1 });
+  assert.equal(store.staged.length, 1);
+  assert.equal(held.publishCalls(), 1);
+  assert.deepEqual(held.timers.requests, [30_000]);
 });
 
 test('a rejected publish discards the staged version and answers attempt-fenced', async () => {
