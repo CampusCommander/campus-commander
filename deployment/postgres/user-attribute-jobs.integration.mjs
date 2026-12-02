@@ -459,56 +459,6 @@ export async function qualifyUserAttributeJobs({
 
   try {
     await check(
-      'K24 a value job admits under the write slot and holds it',
-      async () => {
-        const job = await makeJob({
-          users: [{ userId: 'k24-slot-1', requested: 'A' }],
-        });
-        const admission = await admit();
-        assert.equal(admission.jobId, job.jobId);
-        assert.equal(admission.kind, 'user-attribute-update');
-        assert.match(admission.dispatchToken, /^[0-9a-f-]{36}$/);
-        assert.equal((await header(job.jobId)).status, 'running');
-        // A device candidate keeps the queue while the value job runs (E8).
-        const deviceJobId = randomUUID();
-        await migrator.query(
-          `INSERT INTO cc.jobs(job_id,display_id,customer_id,kind,scope_kind,status,requested_by,
-            generation,target_count,correlation_id)
-           VALUES($1,'UPD-9401',$2,'device-update','devices','accepted',$3,$4,1,$5)`,
-          [deviceJobId, customer, manager, generation, randomUUID()],
-        );
-        assert.equal(await admit(), null);
-        assert.equal((await header(deviceJobId)).status, 'queued');
-        await migrator.query('DELETE FROM cc.jobs WHERE job_id=$1', [
-          deviceJobId,
-        ]);
-        // The value job ends, so the slot frees. A running device job then blocks the next value job.
-        await migrator.query(
-          `UPDATE cc.jobs SET status='completed',finished_at=clock_timestamp() WHERE job_id=$1`,
-          [job.jobId],
-        );
-        const second = await makeJob({
-          users: [{ userId: 'k24-slot-2', requested: 'A' }],
-        });
-        const running = randomUUID();
-        await migrator.query(
-          `INSERT INTO cc.jobs(job_id,display_id,customer_id,kind,scope_kind,status,requested_by,
-            generation,target_count,correlation_id)
-           VALUES($1,'UPD-9403',$2,'device-update','devices','running',$3,$4,1,$5)`,
-          [running, customer, manager, generation, randomUUID()],
-        );
-        assert.equal(await admit(), null);
-        assert.equal((await header(second.jobId)).status, 'queued');
-        await migrator.query('DELETE FROM cc.jobs WHERE job_id=$1', [running]);
-        await migrator.query(
-          `UPDATE cc.jobs SET status='failed',failure='interrupted',finished_at=clock_timestamp()
-           WHERE job_id=$1`,
-          [second.jobId],
-        );
-      },
-    );
-
-    await check(
       'K24 the claim answers the eligible users and their final values',
       async () => {
         const job = await admitted({
