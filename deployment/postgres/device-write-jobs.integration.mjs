@@ -231,7 +231,15 @@ export async function qualifyDeviceWriteJobs({
           field_changes,manifest_digest,expires_at)
         VALUES($1,cc.job_display_id('PV',nextval('cc.preview_number_pv')),$2,$3,$4,$5,$6,2,$7,$7,0,0,
           $7,'manifest-digest',clock_timestamp()+interval '1 hour')`,
-        [previewId, customer, confirmer, version, generation, action, devices.length],
+        [
+          previewId,
+          customer,
+          confirmer,
+          version,
+          generation,
+          action,
+          devices.length,
+        ],
       );
       for (const [index, deviceId] of devices.entries())
         await admin(
@@ -302,7 +310,15 @@ export async function qualifyDeviceWriteJobs({
       observedAt: observedAt.toISOString(),
       values,
     });
-    const publishBatch = (jobId, batch, attempt, version, entities, final, counts) => {
+    const publishBatch = (
+      jobId,
+      batch,
+      attempt,
+      version,
+      entities,
+      final,
+      counts,
+    ) => {
       const artifact = makeArtifact();
       return artifact.then((id) =>
         result(
@@ -1778,7 +1794,7 @@ export async function qualifyDeviceWriteJobs({
       },
     );
 
-// The publication outbox of section 3.6.
+    // The publication outbox of section 3.6.
     await check(
       'the relay reads progress-only and refresh rows at once and other rows after five seconds',
       async () => {
@@ -1875,7 +1891,7 @@ export async function qualifyDeviceWriteJobs({
       },
     );
 
-// Section 5.8: a lock-contended observation waits for the publication and then sees its overlay.
+    // Section 5.8: a lock-contended observation waits for the publication and then sees its overlay.
     await check(
       'a list blocked behind a settlement keeps the accepted value and its overlay',
       async () => {
