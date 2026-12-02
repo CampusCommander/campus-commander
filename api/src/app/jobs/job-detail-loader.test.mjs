@@ -253,6 +253,7 @@ test('one load reads the changed batches and writes one row per field', async ()
     ],
   );
   // The command item gives one row at position 0 with no field, and reads pending without a result.
+  // The payload drops a null field, so the SQL recordset reads the absent key as NULL.
   assert.deepEqual(
     [
       rows[2].operationNumber,
@@ -260,8 +261,17 @@ test('one load reads the changed batches and writes one row per field', async ()
       rows[2].field,
       rows[2].outcome,
     ],
-    [2, 0, null, 'pending'],
+    [2, 0, undefined, 'pending'],
   );
+  assert.equal(rows[2].field, undefined);
+  assert.equal('reason' in rows[2], false);
+  for (const row of rows)
+    for (const [key, value] of Object.entries(row))
+      assert.notEqual(
+        value,
+        null,
+        `${key} keeps no null in the batch payload.`,
+      );
   // The status item carries its item-level baseline and request at position 0.
   assert.deepEqual(
     [rows[3].fieldPosition, rows[3].baselineValue, rows[3].requestedValue],
@@ -277,6 +287,53 @@ test('one load reads the changed batches and writes one row per field', async ()
     ],
     ['read-back', 200, '2026-12-01T12:00:01.25Z', '2026-12-01T12:00:01.25Z'],
   );
+});
+
+test('one load reads at most nine batches ahead of its first write', async () => {
+  const batches = 20;
+  const files = {};
+  for (let index = 0; index < batches; index += 1)
+    files[`input-${index}`] = inputFile(
+      [
+        updateItem({
+          operationNumber: index + 1,
+          entityId: `device-${index + 1}`,
+          serialNumber: `SN-${index + 1}`,
+        }),
+      ],
+      { batch: index },
+    );
+  const store = storage(files);
+  // Each read is another query on the one transaction client, so a deep read-ahead puts many
+  // artifact reads in front of the next write. The loader holds eight batches ahead, and it
+  // starts the ninth read before it sends the first write.
+  let readsAtFirstWrite;
+  const { loader } = loaderOf({
+    routes: {
+      begin: Array.from({ length: batches }, (_, index) =>
+        batchRow({
+          batch: index,
+          first_item: index * 2 + 1,
+          item_count: 2,
+          input_artifact_id: `input-${index}`,
+          result_artifact_id: null,
+          result_version: 0,
+        }),
+      ),
+    },
+    files,
+    storage: store,
+    onReplace: () => {
+      readsAtFirstWrite ??= store.reads.length;
+    },
+  });
+  const result = await loader.load(CUSTOMER, JOB);
+  assert.equal(result.batches, batches);
+  assert.ok(
+    readsAtFirstWrite <= 9,
+    `The first write started after ${readsAtFirstWrite} batch reads, above the nine of the read-ahead bound.`,
+  );
+  assert.equal(store.reads.length, batches);
 });
 
 test('an item without a result item reads pending and keeps the batch change time', async () => {
@@ -302,8 +359,9 @@ test('an item without a result item reads pending and keeps the batch change tim
   assert.equal(rows.length, 2);
   for (const row of rows) {
     assert.equal(row.outcome, 'pending');
-    assert.equal(row.observedValue, null);
-    assert.equal(row.verifiedBy, null);
+    // The payload omits a null field; the SQL recordset reads the missing key as NULL.
+    assert.equal(row.observedValue, undefined);
+    assert.equal(row.verifiedBy, undefined);
     assert.equal(row.updatedAt, '2026-12-01T12:00:00.500Z');
   }
 });

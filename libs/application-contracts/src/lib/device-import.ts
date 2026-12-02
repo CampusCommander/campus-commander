@@ -125,6 +125,7 @@ export const DEVICE_IMPORT_REJECTIONS = [
   'device-removed',
   'current-values-unavailable',
   'org-unit-unavailable',
+  'deprovision-with-field-changes',
 ] as const;
 export const deviceImportRejectionSchema = z.enum(DEVICE_IMPORT_REJECTIONS);
 export type DeviceImportRejection = z.infer<typeof deviceImportRejectionSchema>;
@@ -142,6 +143,8 @@ export const DEVICE_IMPORT_REJECTION_TEXTS: Readonly<
   'device-removed': 'Google no longer returns this device.',
   'current-values-unavailable': 'Current values unavailable.',
   'org-unit-unavailable': 'Organization unit check unavailable.',
+  'deprovision-with-field-changes':
+    'A row that deprovisions a device cannot change its other fields. Remove the field changes or the Deprovision code.',
 });
 
 /** The reason of a row that moves a device to a unit outside the organization unit tree. */
