@@ -4999,6 +4999,10 @@ export async function qualifyDeviceWriteJobs({
       async () => {
         const listAt = new Date();
         await upsert(
+          [device('u1')],
+          new Date(listAt.getTime() - 4 * 60 * 60 * 1000),
+        );
+        await upsert(
           [device('u1', { annotatedLocation: 'listed-room' })],
           listAt,
         );
