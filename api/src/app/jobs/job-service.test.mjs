@@ -1240,3 +1240,221 @@ test('the tick reads a customer with an awaiting-devices command job', async () 
   await service.customers();
   assert.match(database.calls[0].text, /awaiting-devices/);
 });
+
+/** The closing batch of one fan-out job, as `cc.recover_job_batches` answers it. */
+const closingBatchOf = (overrides = {}) => ({
+  customerId: CUSTOMER,
+  jobId: JOB,
+  displayId: DISPLAY,
+  kind: 'device-update',
+  batch: 0,
+  itemCount: 2,
+  closeReason: 'finished',
+  inputArtifactId: 'batch-input-0',
+  resultArtifactId: 'batch-result-2',
+  resultVersion: 2,
+  ...overrides,
+});
+
+/** The two files of one closed batch. The second item waits in `sending`. */
+const closingFiles = () => ({
+  'batch-input-0': {
+    schemaVersion: 1,
+    jobId: JOB,
+    batch: 0,
+    items: [1, 2].map((operationNumber) => ({
+      operationNumber,
+      entityId: `device-${operationNumber}`,
+      serialNumber: `S-device-${operationNumber}`,
+      orgUnitPath: '/Schools/A',
+      fields: [
+        {
+          field: 'annotatedLocation',
+          baselineValue: null,
+          requestedValue: 'Room 12',
+        },
+      ],
+    })),
+  },
+  'batch-result-2': {
+    schemaVersion: 1,
+    jobId: JOB,
+    batch: 0,
+    attemptId: '77777777-7777-4777-8777-777777777777',
+    version: 2,
+    sending: ['2'],
+    items: [1, 2].map((operationNumber) => ({
+      operationNumber,
+      outcome: 'pending',
+      reason: null,
+      googleStatus: null,
+      googleReason: null,
+      quotaRetries: 0,
+      transientRetries: 0,
+      observedAt: null,
+      verifiedBy: null,
+      fields: [],
+      commandId: null,
+      commandState: null,
+      commandExpiresAt: null,
+      commandExecutedAt: null,
+      pollAfter: null,
+      pollDeadlineAt: null,
+    })),
+  },
+});
+
+/** The storage and transaction of one closing write. */
+const closingDependencies = (files) => ({
+  storage: {
+    async openRead(artifactId) {
+      const text = JSON.stringify(files[artifactId]);
+      return (async function* () {
+        yield Buffer.from(text);
+      })();
+    },
+    async storeJsonStreamWithin() {
+      return {
+        artifactId: 'staged-1',
+        attemptId: '88888888-8888-4888-8888-888888888888',
+        sizeBytes: 1,
+        sha256: 'a'.repeat(64),
+      };
+    },
+    async discardStaged() {
+      return true;
+    },
+  },
+  transaction: async (run) =>
+    run({
+      async query() {
+        return { rows: [{ result: { outcome: 'closed' } }] };
+      },
+    }),
+});
+
+/** One tick whose closing write ends one batch with the given batch row answer. */
+const closingTick = (batchRow, claim = { outcome: 'claimed' }) =>
+  databaseOf([
+    [
+      'SELECT DISTINCT j.customer_id FROM cc.jobs j',
+      () => [{ customer_id: CUSTOMER }],
+    ],
+    ['SELECT cc.accept_device_update_hold', () => []],
+    ['SELECT COALESCE(max(publication_id),0)', () => [{ value: '0' }]],
+    ['SELECT cc.admit_device_update_job', () => []],
+    ['SELECT p.publication_id,p.job_id', () => []],
+    [
+      'SELECT cc.recover_device_update_jobs',
+      () => [{ result: { starts: [], reconciles: [] } }],
+    ],
+    ['SELECT cc.recover_device_file_jobs', () => [{ result: { failed: [] } }]],
+    ['SELECT j.job_id FROM cc.jobs j JOIN', () => []],
+    ['SELECT cc.due_device_command_polls', () => [{ result: [] }]],
+    ['SELECT cc.record_device_command_poll_start', () => [{ result: true }]],
+    ['SELECT cc.recover_job_batches', () => [{ result: [closingBatchOf()] }]],
+    ['SELECT cc.close_job_batch', () => [{ result: { outcome: 'closed' } }]],
+    ['SELECT j.kind,b.result_version,b.unknown', () => [batchRow]],
+    ['SELECT cc.claim_job_batch_verification', () => [{ result: claim }]],
+    ['SELECT cc.reserve_job_batches', () => [{ result: [] }]],
+    ['SELECT cc.start_job_batch_polls', () => [{ result: [] }]],
+    ['SELECT cc.expire_job_details()', () => [{ result: 0 }]],
+  ]);
+
+test('a closing write with an unknown item starts one `all` reconcile of the batch', async () => {
+  const database = closingTick({
+    kind: 'device-update',
+    result_version: 2,
+    unknown: 1,
+  });
+  const orchestration = orchestrationOf();
+  const service = serviceOf({
+    database,
+    cache: cacheOf(),
+    orchestration,
+    ...closingDependencies(closingFiles()),
+  });
+  await service.tick();
+  const started = orchestration.calls.filter(
+    (call) => call.name === 'startDeviceUpdateReconcile',
+  );
+  assert.equal(started.length, 1);
+  assert.equal(started[0].input.customerId, CUSTOMER);
+  assert.equal(started[0].input.jobId, JOB);
+  assert.equal(started[0].input.operationNumber, 'all');
+  assert.equal(started[0].input.batch, 0);
+  assert.match(
+    started[0].input.verifyAttempt,
+    /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/,
+  );
+  assert.match(
+    started[0].input.correlationId,
+    /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/,
+  );
+  // The claim holds the batch row version and the attempt of the started flow.
+  const claim = database.calls.find((call) =>
+    call.text.includes('cc.claim_job_batch_verification'),
+  );
+  assert.equal(claim.values[0], CUSTOMER);
+  assert.equal(claim.values[1], JOB);
+  assert.equal(claim.values[2], 0);
+  assert.equal(claim.values[3], 2);
+  assert.equal(claim.values[4], started[0].input.verifyAttempt);
+});
+
+test('a closing write starts no reconcile without an unknown item, for a command, or when held', async () => {
+  for (const [batchRow, claim] of [
+    [{ kind: 'device-update', result_version: 2, unknown: 0 }, undefined],
+    [{ kind: 'device-command', result_version: 2, unknown: 1 }, undefined],
+    [
+      { kind: 'device-status', result_version: 2, unknown: 1 },
+      { outcome: 'held' },
+    ],
+  ]) {
+    const database = closingTick(batchRow, claim);
+    const orchestration = orchestrationOf();
+    const service = serviceOf({
+      database,
+      cache: cacheOf(),
+      orchestration,
+      ...closingDependencies(closingFiles()),
+    });
+    await service.tick();
+    assert.equal(
+      orchestration.calls.filter(
+        (call) => call.name === 'startDeviceUpdateReconcile',
+      ).length,
+      0,
+      `no reconcile for ${JSON.stringify(batchRow)} and ${JSON.stringify(claim)}`,
+    );
+  }
+});
+
+test('a failed reconcile start after a closing write stops no later step', async () => {
+  const database = closingTick({
+    kind: 'device-status',
+    result_version: 2,
+    unknown: 1,
+  });
+  const orchestration = orchestrationOf({
+    startDeviceUpdateReconcile: async () => {
+      throw new Error('kestra unavailable');
+    },
+  });
+  const service = serviceOf({
+    database,
+    cache: cacheOf(),
+    orchestration,
+    ...closingDependencies(closingFiles()),
+  });
+  await service.tick();
+  // The failure is not retried, and the dispatcher and poll passes still run.
+  assert.ok(
+    database.calls.some((call) => call.text.includes('cc.reserve_job_batches')),
+  );
+  assert.ok(
+    database.calls.some((call) =>
+      call.text.includes('cc.start_job_batch_polls'),
+    ),
+  );
+});

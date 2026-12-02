@@ -17,6 +17,11 @@ inputs:
     required: false
   - id: correlationId
     type: STRING
+  # The job batch of a fan-out reconcile (addendum section 10.4). Absent for
+  # the old reconcile of one operation.
+  - id: batch
+    type: INT
+    required: false
 tasks:
   - id: dispatch
     type: io.kestra.plugin.core.http.Request
@@ -32,7 +37,8 @@ tasks:
         "jobId": inputs.jobId,
         "operationNumber": inputs.operationNumber,
         "verifyAttempt": inputs.verifyAttempt,
-        "correlationId": inputs.correlationId
+        "correlationId": inputs.correlationId,
+        "batch": inputs.batch
       } | json }}
     timeout: PT1H
     options:
