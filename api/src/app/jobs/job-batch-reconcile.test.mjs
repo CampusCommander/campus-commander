@@ -222,7 +222,7 @@ test('a claimed operation starts one batch reconcile and returns the item row', 
   });
 });
 
-test('a job without a batch count answers 404 job-not-found before the loader', async () => {
+test('a hidden job or a job without a batch count answers 404 job-not-found before the loader', async () => {
   for (const header of [null, jobRow({ batch_count: null })]) {
     const { reconcile, loads, authorize } = service({ header });
     await assert.rejects(
