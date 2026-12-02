@@ -138,7 +138,6 @@ const readDatabase = (rows, { matching = rows.length } = {}) =>
     ],
     ['ORDER BY j.created_at DESC', rows],
     ['LEFT JOIN cc.device_update_jobs u', rows],
-    ['FROM cc.device_update_operations', []],
   ]);
 
 const session = (actions) => ({
@@ -439,11 +438,6 @@ test('the detail of a pipeline job answers from the detail read and never reads 
   assert.deepEqual(
     pipelineReadCalls.map(([route]) => route),
     ['detail'],
-  );
-  assert.equal(
-    statements(db, 'FROM cc.device_update_operations').length,
-    0,
-    'The pipeline detail reads no old operation row.',
   );
 });
 

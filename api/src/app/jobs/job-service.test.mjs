@@ -1,12 +1,10 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { ServiceResponseError } from '../configuration/service-http.ts';
-import {
-  HOLD_WRITE_DEADLINE_MS,
-  JOB_HOLD_SECONDS,
-  JobService,
-  jobHoldKey,
-} from './job-service.ts';
+import { JobService } from './job-service.ts';
+
+// The batch steps of the job service and the relay. Card B10a removes the hold, the device
+// admission and start, and the old recovery and poll, so this suite keeps the file, category, and
+// value recovery, the user-kind admission, the batch steps, and the relay.
 
 const CUSTOMER = 'C0123456';
 const JOB = '11111111-1111-4111-8111-111111111111';
@@ -47,9 +45,6 @@ const cacheOf = (overrides = {}) => {
     };
   return {
     calls,
-    get: overrides.get ?? (async () => null),
-    set: overrides.set ?? record('set'),
-    release: overrides.release ?? record('release'),
     publish: overrides.publish ?? record('publish'),
     increment: overrides.increment ?? record('increment'),
   };
@@ -57,32 +52,26 @@ const cacheOf = (overrides = {}) => {
 
 const orchestrationOf = (overrides = {}) => {
   const calls = [];
+  const call = (name, answer) => async (input) => {
+    calls.push({ name, input });
+    if (answer) return answer(input);
+    return `${name}-execution`;
+  };
   return {
     calls,
-    startDeviceUpdate: async (input) => {
-      calls.push({ name: 'startDeviceUpdate', input });
-      if (overrides.startDeviceUpdate)
-        return overrides.startDeviceUpdate(input);
-      return 'execution-1';
-    },
-    startDeviceUpdateReconcile: async (input) => {
-      calls.push({ name: 'startDeviceUpdateReconcile', input });
-      if (overrides.startDeviceUpdateReconcile)
-        return overrides.startDeviceUpdateReconcile(input);
-      return 'execution-2';
-    },
-    startDeviceCommandPoll: async (input) => {
-      calls.push({ name: 'startDeviceCommandPoll', input });
-      if (overrides.startDeviceCommandPoll)
-        return overrides.startDeviceCommandPoll(input);
-      return 'poll-execution-1';
-    },
-    startJobBatchPoll: async (input) => {
-      calls.push({ name: 'startJobBatchPoll', input });
-      if (overrides.startJobBatchPoll)
-        return overrides.startJobBatchPoll(input);
-      return 'batch-poll-execution-1';
-    },
+    startDeviceUpdateReconcile: call(
+      'startDeviceUpdateReconcile',
+      overrides.startDeviceUpdateReconcile,
+    ),
+    startJobBatchPoll: call('startJobBatchPoll', overrides.startJobBatchPoll),
+    startUserSchemaChange: call(
+      'startUserSchemaChange',
+      overrides.startUserSchemaChange,
+    ),
+    startUserAttributeUpdate: call(
+      'startUserAttributeUpdate',
+      overrides.startUserAttributeUpdate,
+    ),
   };
 };
 
@@ -95,22 +84,8 @@ const admitted = (overrides = {}) => ({
   ...overrides,
 });
 
-const serviceOf = ({
-  database,
-  cache,
-  orchestration,
-  clock,
-  storage,
-  transaction,
-}) =>
-  new JobService({
-    database,
-    cache,
-    orchestration,
-    storage,
-    transaction,
-    clock: clock ?? (() => 0),
-  });
+const serviceOf = ({ database, cache, orchestration, storage, transaction }) =>
+  new JobService({ database, cache, orchestration, storage, transaction });
 
 /** An artifact store and transaction that no empty tick reaches. */
 const batchDependencies = () => ({
@@ -123,304 +98,123 @@ const batchDependencies = () => ({
     },
     discardStaged: async () => true,
   },
-  transaction: async (run) => {
+  transaction: async () => {
     throw new Error('No transaction opens in an empty tick.');
   },
 });
 
-const admissionDatabase = ({ heldAnswer = null, publications = [] } = {}) =>
+/** One tick with one customer and no work, plus the files, starts, polls, and expiry given. */
+const tickDatabase = ({
+  publications = [],
+  files = [],
+  schemaStarts = [],
+  valueStarts = [],
+  batchPolls = [],
+  expire = () => [{ result: 0 }],
+} = {}) =>
   databaseOf([
+    [
+      'SELECT DISTINCT j.customer_id FROM cc.jobs j',
+      () => [{ customer_id: CUSTOMER }],
+    ],
     ['SELECT COALESCE(max(publication_id),0)', () => [{ value: '0' }]],
+    ['SELECT cc.recover_device_file_jobs', () => [{ result: { failed: files } }]],
     [
-      'SELECT cc.admit_device_update_job',
-      (values) => (values[1] === true ? [] : [{ result: admitted() }]),
+      'SELECT cc.recover_user_schema_change_jobs',
+      () => [{ result: { starts: schemaStarts } }],
     ],
     [
-      'SELECT batch_count FROM cc.device_update_jobs',
-      () => [{ batch_count: 1 }],
+      'SELECT cc.recover_user_attribute_jobs',
+      () => [{ result: { starts: valueStarts } }],
     ],
+    ['SELECT cc.admit_device_update_job', () => []],
     ['SELECT p.publication_id,p.job_id', () => publications],
-    ['SELECT cc.record_device_update_start', () => [{ result: null }]],
-    ['SELECT cc.abandon_device_update_start', () => [{ result: null }]],
     ['SELECT cc.complete_job_publications', () => [{ result: 1 }]],
-    [
-      'SELECT cc.accept_device_update_hold',
-      () => (heldAnswer ? [{ result: heldAnswer }] : []),
-    ],
+    ['SELECT cc.recover_job_batches', () => [{ result: [] }]],
+    ['SELECT cc.reserve_job_batches', () => [{ result: [] }]],
+    ['SELECT cc.start_job_batch_polls', () => [{ result: batchPolls }]],
+    ['SELECT cc.expire_job_details()', expire],
   ]);
 
-test('an admission starts device_update and records the execution with the same token', async () => {
-  const database = admissionDatabase();
-  const cache = cacheOf();
-  const orchestration = orchestrationOf();
-  const service = serviceOf({ database, cache, orchestration });
-  assert.equal(await service.admit(CUSTOMER), false);
-  assert.deepEqual(orchestration.calls[0], {
-    name: 'startDeviceUpdate',
-    input: {
-      customerId: CUSTOMER,
-      jobId: JOB,
-      dispatchToken: TOKEN,
-      batchCount: 1,
-      correlationId: CORRELATION,
-    },
-  });
-  const recorded = database.calls.find((call) =>
-    call.text.includes('cc.record_device_update_start'),
-  );
-  assert.deepEqual(recorded.values, [CUSTOMER, JOB, TOKEN, 'execution-1']);
-});
-
-test('a 4xx start runs the refused start and publishes its row at once', async () => {
-  const rows = [
-    {
-      publication_id: '7',
-      job_id: JOB,
-      display_id: DISPLAY,
-      revision: '4',
-      requested_by: REQUESTER,
-    },
-  ];
-  // The admission call commits no row here. The refused start commits the published row.
-  const database = admissionDatabase();
-  const originalQuery = database.connection.query.bind(database.connection);
-  let reads = 0;
-  database.connection.query = (text, values = []) => {
-    if (text.includes('SELECT p.publication_id,p.job_id')) {
-      reads += 1;
-      return Promise.resolve({ rows: reads > 1 ? rows : [] });
-    }
-    return originalQuery(text, values);
-  };
-  const cache = cacheOf();
-  const orchestration = orchestrationOf({
-    startDeviceUpdate: () => {
-      throw new ServiceResponseError(400);
-    },
-  });
-  const service = serviceOf({ database, cache, orchestration });
-  assert.equal(await service.admit(CUSTOMER), true);
-  assert.ok(
-    database.calls.some((call) =>
-      call.text.includes('cc.abandon_device_update_start'),
-    ),
-  );
-  const published = cache.calls.filter((call) => call.name === 'publish');
-  assert.equal(published.length, 1);
-  assert.deepEqual(JSON.parse(published[0].values[1]), {
-    type: 'job-changed',
-    jobId: JOB,
-    displayId: DISPLAY,
-    revision: 4,
-    requestedBy: REQUESTER,
-  });
-  assert.ok(
-    database.calls.some((call) =>
-      call.text.includes('cc.complete_job_publications'),
-    ),
-  );
-});
-
-for (const [label, failure] of [
-  ['a 5xx answer', new ServiceResponseError(503)],
-  ['a timeout', new Error('timed out')],
-]) {
-  test(`${label} changes nothing at once`, async () => {
-    const database = admissionDatabase();
-    const cache = cacheOf();
-    const orchestration = orchestrationOf({
-      startDeviceUpdate: () => {
-        throw failure;
-      },
-    });
-    const service = serviceOf({ database, cache, orchestration });
-    assert.equal(await service.admit(CUSTOMER), false);
-    assert.ok(
-      !database.calls.some((call) =>
-        call.text.includes('cc.abandon_device_update_start'),
-      ),
-    );
-    assert.ok(
-      !database.calls.some((call) =>
-        call.text.includes('cc.record_device_update_start'),
-      ),
-    );
-  });
-}
-
-test('a Redis error on the hold read admits nothing, and the next call admits the job', async () => {
-  const database = admissionDatabase();
-  let fail = true;
-  const cache = cacheOf({
-    get: async (key) => {
-      if (fail) throw new Error('redis unavailable');
-      return null;
-    },
-  });
-  const orchestration = orchestrationOf();
-  const service = serviceOf({ database, cache, orchestration });
-  assert.equal(await service.admit(CUSTOMER), false);
-  assert.equal(orchestration.calls.length, 0);
-  fail = false;
-  assert.equal(await service.admit(CUSTOMER), false);
-  assert.equal(orchestration.calls.length, 1);
-});
-
-test('the hold write uses SET with EX 300 and no NX or XX', async () => {
-  const database = admissionDatabase({
-    heldAnswer: { jobId: JOB, displayId: DISPLAY },
-  });
+test('a tick runs the recovery, one admission, the batch steps, and the expiry pass', async () => {
+  const database = tickDatabase();
   const cache = cacheOf();
   const service = serviceOf({
     database,
     cache,
     orchestration: orchestrationOf(),
-    clock: () => 0,
+    ...batchDependencies(),
   });
-  assert.equal(await service.applyHold(CUSTOMER), true);
-  assert.deepEqual(cache.calls, [
-    {
-      name: 'set',
-      values: [jobHoldKey(CUSTOMER), JOB, JOB_HOLD_SECONDS],
-    },
-  ]);
-});
-
-test('an apply that stalls beyond five seconds skips the SET and keeps the registry entry', async () => {
-  const database = admissionDatabase({
-    heldAnswer: { jobId: JOB, displayId: DISPLAY },
-  });
-  const cache = cacheOf();
-  const ticks = [0, HOLD_WRITE_DEADLINE_MS + 1];
-  const service = serviceOf({
-    database,
-    cache,
-    orchestration: orchestrationOf(),
-    clock: () => ticks.shift() ?? 0,
-  });
-  assert.equal(await service.applyHold(CUSTOMER), true);
-  assert.ok(!cache.calls.some((call) => call.name === 'set'));
-});
-
-test('cleanup deletes through the compare-and-delete script and marks the registry entry', async () => {
-  const database = databaseOf([
-    [
-      'SELECT j.job_id FROM cc.jobs j JOIN cc.device_update_jobs u',
-      () => [{ job_id: JOB }],
-    ],
-    ['SELECT cc.clean_device_update_hold', () => [{ result: true }]],
-  ]);
-  const cache = cacheOf();
-  const service = serviceOf({
-    database,
-    cache,
-    orchestration: orchestrationOf(),
-  });
-  assert.equal(await service.cleanup(CUSTOMER), 1);
-  assert.deepEqual(cache.calls, [
-    { name: 'release', values: [jobHoldKey(CUSTOMER), JOB] },
-  ]);
+  await service.tick();
+  const statements = database.calls.map((call) => call.text);
+  const at = (match) => statements.findIndex((text) => text.includes(match));
+  const order = [
+    'cc.recover_device_file_jobs',
+    'cc.recover_user_schema_change_jobs',
+    'cc.recover_user_attribute_jobs',
+    'cc.admit_device_update_job',
+    'cc.recover_job_batches',
+    'cc.reserve_job_batches',
+    'cc.start_job_batch_polls',
+    'cc.expire_job_details()',
+  ].map(at);
   assert.ok(
-    database.calls.some((call) =>
-      call.text.includes('cc.clean_device_update_hold'),
-    ),
+    order.every((position) => position >= 0),
+    `The tick ran every step in order: ${JSON.stringify(order)}`,
   );
+  assert.deepEqual(
+    [...order].sort((left, right) => left - right),
+    order,
+    'The tick runs its steps in the documented order.',
+  );
+  assert.equal(
+    statements.filter((text) => text.includes('cc.admit_device_update_job'))
+      .length,
+    1,
+    'One admission decision runs for the user kinds.',
+  );
+  // The hold is gone: the tick issues no Redis command on an empty customer.
+  assert.deepEqual(cache.calls, []);
 });
 
-test('a Redis error during cleanup keeps the registry entry for the next run', async () => {
-  const database = databaseOf([
-    [
-      'SELECT j.job_id FROM cc.jobs j JOIN cc.device_update_jobs u',
-      () => [{ job_id: JOB }],
-    ],
-  ]);
-  const cache = cacheOf({
-    release: async () => {
-      throw new Error('redis unavailable');
-    },
-  });
-  const service = serviceOf({
-    database,
-    cache,
-    orchestration: orchestrationOf(),
-  });
-  assert.equal(await service.cleanup(CUSTOMER), 0);
-  assert.ok(
-    !database.calls.some((call) =>
-      call.text.includes('cc.clean_device_update_hold'),
-    ),
-  );
-});
-
-test('recovery starts each element with its new token and starts one reconcile flow for all', async () => {
-  const database = databaseOf([
-    ['SELECT COALESCE(max(publication_id),0)', () => [{ value: '0' }]],
-    [
-      'SELECT cc.recover_device_update_jobs',
-      () => [
-        {
-          result: {
-            starts: [admitted({ dispatchToken: TOKEN })],
-            reconciles: [OTHER_JOB],
-          },
-        },
-      ],
-    ],
-    ['SELECT cc.recover_device_file_jobs', () => [{ result: { failed: [] } }]],
-    [
-      'SELECT batch_count FROM cc.device_update_jobs',
-      () => [{ batch_count: 2 }],
-    ],
-    ['SELECT cc.record_device_update_start', () => [{ result: null }]],
-    ['SELECT p.publication_id', () => []],
-    ['SELECT cc.complete_job_publications', () => [{ result: 0 }]],
-  ]);
-  const orchestration = orchestrationOf();
+test('the customers query keeps every kind and status and reads no hold', async () => {
+  const database = tickDatabase();
   const service = serviceOf({
     database,
     cache: cacheOf(),
-    orchestration,
+    orchestration: orchestrationOf(),
   });
-  assert.equal(await service.recover(CUSTOMER), true);
-  assert.deepEqual(orchestration.calls[0], {
-    name: 'startDeviceUpdate',
-    input: {
-      customerId: CUSTOMER,
-      jobId: JOB,
-      dispatchToken: TOKEN,
-      batchCount: 2,
-      correlationId: CORRELATION,
-    },
-  });
-  const reconcile = orchestration.calls[1];
-  assert.equal(reconcile.name, 'startDeviceUpdateReconcile');
-  assert.equal(reconcile.input.operationNumber, 'all');
-  assert.equal('verifyAttempt' in reconcile.input, false);
-  assert.equal(reconcile.input.jobId, OTHER_JOB);
+  assert.deepEqual(await service.customers(), [CUSTOMER]);
+  const query = database.calls[0].text;
+  for (const value of [
+    'device-update',
+    'device-command',
+    'device-status',
+    'user-schema-change',
+    'user-attribute-update',
+    "'accepted'",
+    "'queued'",
+    "'held'",
+    "'running'",
+    "'awaiting-devices'",
+    "'device-export'",
+    "'device-import'",
+  ])
+    assert.ok(query.includes(value), `The customer query names ${value}.`);
+  assert.equal(
+    /hold_written_at|hold_cleaned_at|EXISTS/.test(query),
+    false,
+    'The customer query holds no hold clause.',
+  );
 });
 
 test('the recovery fails a lost export and a lost validation run', async () => {
-  const database = databaseOf([
-    ['SELECT COALESCE(max(publication_id),0)', () => [{ value: '0' }]],
-    [
-      'SELECT cc.recover_device_update_jobs',
-      () => [{ result: { starts: [], reconciles: [] } }],
+  const database = tickDatabase({
+    files: [
+      { jobId: JOB, displayId: 'EXP-001', status: 'failed' },
+      { jobId: OTHER_JOB, displayId: 'IMP-001', status: 'cancelled' },
     ],
-    [
-      'SELECT cc.recover_device_file_jobs',
-      () => [
-        {
-          result: {
-            failed: [
-              { jobId: JOB, displayId: 'EXP-001', status: 'failed' },
-              { jobId: OTHER_JOB, displayId: 'IMP-001', status: 'cancelled' },
-            ],
-          },
-        },
-      ],
-    ],
-    ['SELECT p.publication_id', () => []],
-  ]);
+  });
   const orchestration = orchestrationOf();
   const service = serviceOf({
     database,
@@ -436,13 +230,9 @@ test('the recovery fails a lost export and a lost validation run', async () => {
   assert.deepEqual(orchestration.calls, []);
 });
 
-test('a failed file recovery never blocks the write recovery', async () => {
+test('a failed file recovery never blocks the category recovery', async () => {
   const database = databaseOf([
     ['SELECT COALESCE(max(publication_id),0)', () => [{ value: '0' }]],
-    [
-      'SELECT cc.recover_device_update_jobs',
-      () => [{ result: { starts: [admitted()], reconciles: [] } }],
-    ],
     [
       'SELECT cc.recover_device_file_jobs',
       () => {
@@ -450,10 +240,13 @@ test('a failed file recovery never blocks the write recovery', async () => {
       },
     ],
     [
-      'SELECT batch_count FROM cc.device_update_jobs',
-      () => [{ batch_count: 1 }],
+      'SELECT cc.recover_user_schema_change_jobs',
+      () => [{ result: { starts: [admitted({ kind: 'user-schema-change' })] } }],
     ],
-    ['SELECT cc.record_device_update_start', () => [{ result: null }]],
+    [
+      'SELECT cc.recover_user_attribute_jobs',
+      () => [{ result: { starts: [] } }],
+    ],
     ['SELECT p.publication_id', () => []],
   ]);
   const orchestration = orchestrationOf();
@@ -463,199 +256,47 @@ test('a failed file recovery never blocks the write recovery', async () => {
     orchestration,
   });
   assert.equal(await service.recover(CUSTOMER), true);
-  assert.equal(orchestration.calls[0].name, 'startDeviceUpdate');
+  assert.equal(orchestration.calls[0].name, 'startUserSchemaChange');
 });
 
-test('the tick visits a customer with a running export or validation run and recovers it', async () => {
-  const database = databaseOf([
-    [
-      'SELECT DISTINCT j.customer_id FROM cc.jobs j',
-      () => [{ customer_id: CUSTOMER }],
+test('the recovery starts each category and value start with its own flow', async () => {
+  const database = tickDatabase({
+    schemaStarts: [admitted({ kind: 'user-schema-change' })],
+    valueStarts: [
+      admitted({
+        jobId: OTHER_JOB,
+        kind: 'user-attribute-update',
+        dispatchToken: LEASE,
+      }),
     ],
-    ['SELECT cc.accept_device_update_hold', () => []],
-    ['SELECT COALESCE(max(publication_id),0)', () => [{ value: '0' }]],
-    ['SELECT cc.admit_device_update_job', () => []],
-    ['SELECT p.publication_id,p.job_id', () => []],
-    [
-      'SELECT cc.recover_device_update_jobs',
-      () => [{ result: { starts: [], reconciles: [] } }],
-    ],
-    [
-      'SELECT cc.recover_device_file_jobs',
-      () => [
-        {
-          result: {
-            failed: [{ jobId: JOB, displayId: 'EXP-001', status: 'failed' }],
-          },
-        },
-      ],
-    ],
-    ['SELECT j.job_id FROM cc.jobs j JOIN', () => []],
-    ['SELECT cc.due_device_command_polls', () => [{ result: [] }]],
-  ]);
+  });
   const orchestration = orchestrationOf();
   const service = serviceOf({
     database,
     cache: cacheOf(),
     orchestration,
   });
-  await service.tick();
-  const customers = database.calls.find(({ text }) =>
-    text.includes('SELECT DISTINCT j.customer_id FROM cc.jobs j'),
+  assert.equal(await service.recover(CUSTOMER), true);
+  assert.deepEqual(
+    orchestration.calls.map((call) => [call.name, call.input.jobId]),
+    [
+      ['startUserSchemaChange', JOB],
+      ['startUserAttributeUpdate', OTHER_JOB],
+    ],
   );
-  assert.ok(
-    customers.text.includes(
-      "j.kind IN ('device-export','device-import') AND j.status='running'",
-    ),
-  );
-  const recovered = database.calls.find(({ text }) =>
-    text.includes('cc.recover_device_file_jobs'),
-  );
-  assert.deepEqual(recovered.values, [CUSTOMER]);
-  // The recovered run ends in the function. It starts no flow.
+});
+
+test('a recovery answer without a start dispatches nothing', async () => {
+  const database = tickDatabase();
+  const orchestration = orchestrationOf();
+  const service = serviceOf({
+    database,
+    cache: cacheOf(),
+    orchestration,
+  });
+  // A cancelled lost runner ends through the finalizer, which asks for no start.
+  assert.equal(await service.recover(CUSTOMER), false);
   assert.deepEqual(orchestration.calls, []);
-});
-
-test('a failed publication after admission leaves the row for the relay and still starts the job', async () => {
-  const row = {
-    publication_id: '7',
-    job_id: JOB,
-    display_id: DISPLAY,
-    revision: '4',
-    requested_by: REQUESTER,
-  };
-  const database = admissionDatabase({ publications: [row] });
-  const cache = cacheOf({
-    publish: async () => {
-      throw new Error('redis unavailable');
-    },
-  });
-  const orchestration = orchestrationOf();
-  const service = serviceOf({ database, cache, orchestration });
-  assert.equal(await service.admit(CUSTOMER), false);
-  assert.equal(orchestration.calls.length, 1);
-  assert.equal(orchestration.calls[0].name, 'startDeviceUpdate');
-  // The publisher failed, so the row stays for the relay.
-  assert.ok(
-    !database.calls.some((call) =>
-      call.text.includes('cc.complete_job_publications'),
-    ),
-  );
-});
-
-test('a failed publication after a refused start still reports the refusal', async () => {
-  const database = admissionDatabase();
-  const originalQuery = database.connection.query.bind(database.connection);
-  let reads = 0;
-  database.connection.query = (text, values = []) => {
-    if (text.includes('SELECT p.publication_id,p.job_id')) {
-      reads += 1;
-      return Promise.resolve({
-        rows: reads > 1 ? [{ publication_id: '7' }] : [],
-      });
-    }
-    return originalQuery(text, values);
-  };
-  const cache = cacheOf({
-    publish: async () => {
-      throw new Error('redis unavailable');
-    },
-  });
-  const orchestration = orchestrationOf({
-    startDeviceUpdate: () => {
-      throw new ServiceResponseError(400);
-    },
-  });
-  const service = serviceOf({ database, cache, orchestration });
-  assert.equal(await service.admit(CUSTOMER), true);
-  assert.ok(
-    database.calls.some((call) =>
-      call.text.includes('cc.abandon_device_update_start'),
-    ),
-  );
-  assert.ok(
-    !database.calls.some((call) =>
-      call.text.includes('cc.complete_job_publications'),
-    ),
-  );
-});
-
-test('a failed publication after a reaper run still starts the reconcile flow for all', async () => {
-  const database = databaseOf([
-    ['SELECT COALESCE(max(publication_id),0)', () => [{ value: '0' }]],
-    [
-      'SELECT cc.recover_device_update_jobs',
-      () => [{ result: { starts: [], reconciles: [OTHER_JOB] } }],
-    ],
-    ['SELECT cc.recover_device_file_jobs', () => [{ result: { failed: [] } }]],
-    [
-      'SELECT p.publication_id,p.job_id',
-      () => [
-        {
-          publication_id: '9',
-          job_id: OTHER_JOB,
-          display_id: DISPLAY,
-          revision: '5',
-          requested_by: REQUESTER,
-        },
-      ],
-    ],
-  ]);
-  const cache = cacheOf({
-    publish: async () => {
-      throw new Error('redis unavailable');
-    },
-  });
-  const orchestration = orchestrationOf();
-  const service = serviceOf({ database, cache, orchestration });
-  assert.equal(await service.recover(CUSTOMER), true);
-  const reconcile = orchestration.calls.find(
-    (call) => call.name === 'startDeviceUpdateReconcile',
-  );
-  assert.ok(reconcile, 'The reaper started the reconcile flow.');
-  assert.equal(reconcile.input.jobId, OTHER_JOB);
-  assert.equal(reconcile.input.operationNumber, 'all');
-  assert.equal('verifyAttempt' in reconcile.input, false);
-  assert.equal(
-    orchestration.calls.filter(
-      (call) => call.name === 'startDeviceUpdateReconcile',
-    ).length,
-    1,
-  );
-  assert.ok(
-    !database.calls.some((call) =>
-      call.text.includes('cc.complete_job_publications'),
-    ),
-  );
-});
-
-test('a failed reconcile start after a reaper run is not retried', async () => {
-  const database = databaseOf([
-    ['SELECT COALESCE(max(publication_id),0)', () => [{ value: '0' }]],
-    [
-      'SELECT cc.recover_device_update_jobs',
-      () => [{ result: { starts: [], reconciles: [OTHER_JOB] } }],
-    ],
-    ['SELECT cc.recover_device_file_jobs', () => [{ result: { failed: [] } }]],
-    ['SELECT p.publication_id', () => []],
-  ]);
-  const orchestration = orchestrationOf({
-    startDeviceUpdateReconcile: () => {
-      throw new Error('kestra unavailable');
-    },
-  });
-  const service = serviceOf({
-    database,
-    cache: cacheOf(),
-    orchestration,
-  });
-  assert.equal(await service.recover(CUSTOMER), true);
-  assert.equal(
-    orchestration.calls.filter(
-      (call) => call.name === 'startDeviceUpdateReconcile',
-    ).length,
-    1,
-  );
 });
 
 const relayDatabase = (elements) =>
@@ -799,162 +440,64 @@ test('one relay run executes at a time', async () => {
   assert.equal(await first, true);
 });
 
-test('a terminal job-changed runs cleanup and admission, and another status runs neither', async () => {
+test('a terminal job-changed runs one dispatch pass and the admission, and another status runs no admission', async () => {
   const database = databaseOf([
     ['SELECT 1 FROM cc.jobs j WHERE', () => [{ '?column?': 1 }]],
-    [
-      'SELECT j.job_id FROM cc.jobs j JOIN cc.device_update_jobs u',
-      () => [{ job_id: JOB }],
-    ],
-    ['SELECT cc.clean_device_update_hold', () => [{ result: true }]],
     ['SELECT COALESCE(max(publication_id),0)', () => [{ value: '0' }]],
-    ['SELECT cc.admit_device_update_job', () => [{ result: admitted() }]],
-    [
-      'SELECT batch_count FROM cc.device_update_jobs',
-      () => [{ batch_count: 1 }],
-    ],
+    ['SELECT cc.admit_device_update_job', () => [{ result: null }]],
     ['SELECT p.publication_id,p.job_id', () => []],
-    ['SELECT cc.record_device_update_start', () => [{ result: null }]],
+    ['SELECT cc.reserve_job_batches', () => [{ result: [] }]],
   ]);
   const cache = cacheOf();
-  const orchestration = orchestrationOf();
-  const service = serviceOf({ database, cache, orchestration });
+  const service = serviceOf({
+    database,
+    cache,
+    orchestration: orchestrationOf(),
+    ...batchDependencies(),
+  });
   await service.changed(CUSTOMER, JOB);
-  assert.deepEqual(
-    cache.calls.map((call) => call.name),
-    ['release'],
+  // The event runs the dispatch pass, then the admission sees the freed write slot.
+  const statements = database.calls.map((call) => call.text);
+  const dispatch = statements.findIndex((text) =>
+    text.includes('cc.reserve_job_batches'),
   );
-  assert.equal(cache.calls[0].values[1], JOB);
-  assert.ok(
-    database.calls.some((call) =>
-      call.text.includes('cc.clean_device_update_hold'),
-    ),
+  const admission = statements.findIndex((text) =>
+    text.includes('cc.admit_device_update_job'),
   );
-  assert.ok(
-    database.calls.some((call) =>
-      call.text.includes('cc.admit_device_update_job'),
-    ),
+  assert.ok(dispatch >= 0, 'The event ran the dispatch pass.');
+  assert.ok(admission > dispatch, 'The admission follows the dispatch pass.');
+  assert.equal(
+    statements.filter((text) => text.includes('cc.admit_device_update_job'))
+      .length,
+    1,
   );
-  assert.equal(orchestration.calls.length, 1);
+  // No hold command runs.
+  assert.deepEqual(cache.calls, []);
+  const changedQuery = database.calls.find((call) =>
+    call.text.includes('SELECT 1 FROM cc.jobs j WHERE'),
+  );
+  assert.ok(changedQuery.text.includes("'user-schema-change'"));
+  assert.deepEqual(changedQuery.values, [CUSTOMER, JOB]);
 
-  // A job that is not terminal changes nothing.
-  const idle = databaseOf([['SELECT 1 FROM cc.jobs j WHERE', () => []]]);
-  const idleCache = cacheOf();
+  // A job that keeps its write slot changes nothing.
+  const idle = databaseOf([
+    ['SELECT 1 FROM cc.jobs j WHERE', () => []],
+    ['SELECT cc.reserve_job_batches', () => [{ result: [] }]],
+  ]);
   const idleOrchestration = orchestrationOf();
   await serviceOf({
     database: idle,
-    cache: idleCache,
-    orchestration: idleOrchestration,
-  }).changed(CUSTOMER, JOB);
-  assert.equal(idle.calls.length, 1);
-  assert.deepEqual(idleCache.calls, []);
-  assert.deepEqual(idleOrchestration.calls, []);
-});
-
-test('an awaiting-devices command job releases its hold and admits the next job', async () => {
-  const database = databaseOf([
-    ['SELECT 1 FROM cc.jobs j WHERE', () => [{ '?column?': 1 }]],
-    [
-      'SELECT j.job_id FROM cc.jobs j JOIN cc.device_update_jobs u',
-      () => [{ job_id: JOB }],
-    ],
-    ['SELECT cc.clean_device_update_hold', () => [{ result: true }]],
-    ['SELECT COALESCE(max(publication_id),0)', () => [{ value: '0' }]],
-    ['SELECT cc.admit_device_update_job', () => [{ result: admitted() }]],
-    [
-      'SELECT batch_count FROM cc.device_update_jobs',
-      () => [{ batch_count: 1 }],
-    ],
-    ['SELECT p.publication_id,p.job_id', () => []],
-    ['SELECT cc.record_device_update_start', () => [{ result: null }]],
-  ]);
-  const cache = cacheOf();
-  const orchestration = orchestrationOf();
-  const service = serviceOf({ database, cache, orchestration });
-  await service.changed(CUSTOMER, JOB);
-  // A command job in awaiting-devices still waits for Google. It keeps no write slot, so its
-  // hold is released and the next job admits (design section 1, section 4 step 4).
-  const changedCall = database.calls.find((call) =>
-    call.text.includes('SELECT 1 FROM cc.jobs j WHERE'),
-  );
-  assert.ok(changedCall.text.includes("'awaiting-devices'"));
-  const cleanupCall = database.calls.find((call) =>
-    call.text.includes(
-      'SELECT j.job_id FROM cc.jobs j JOIN cc.device_update_jobs u',
-    ),
-  );
-  assert.ok(cleanupCall.text.includes("'awaiting-devices'"));
-  assert.deepEqual(
-    cache.calls.map((call) => call.name),
-    ['release'],
-  );
-  assert.equal(orchestration.calls.length, 1);
-});
-
-test('a cancelled job releases its hold and admits the next job', async () => {
-  const database = databaseOf([
-    ['SELECT 1 FROM cc.jobs j WHERE', () => [{ '?column?': 1 }]],
-    [
-      'SELECT j.job_id FROM cc.jobs j JOIN cc.device_update_jobs u',
-      () => [{ job_id: JOB }],
-    ],
-    ['SELECT cc.clean_device_update_hold', () => [{ result: true }]],
-    ['SELECT COALESCE(max(publication_id),0)', () => [{ value: '0' }]],
-    ['SELECT cc.admit_device_update_job', () => [{ result: admitted() }]],
-    [
-      'SELECT batch_count FROM cc.device_update_jobs',
-      () => [{ batch_count: 1 }],
-    ],
-    ['SELECT p.publication_id,p.job_id', () => []],
-    ['SELECT cc.record_device_update_start', () => [{ result: null }]],
-  ]);
-  const cache = cacheOf();
-  const orchestration = orchestrationOf();
-  const service = serviceOf({ database, cache, orchestration });
-  await service.changed(CUSTOMER, JOB);
-  // A cancelled job is finished. Its hold leaves, and the write slot admits the next job.
-  const changedCall = database.calls.find((call) =>
-    call.text.includes('SELECT 1 FROM cc.jobs j WHERE'),
-  );
-  assert.ok(changedCall.text.includes("'cancelled'"));
-  const cleanupCall = database.calls.find((call) =>
-    call.text.includes(
-      'SELECT j.job_id FROM cc.jobs j JOIN cc.device_update_jobs u',
-    ),
-  );
-  assert.ok(cleanupCall.text.includes("'cancelled'"));
-  assert.deepEqual(
-    cache.calls.map((call) => call.name),
-    ['release'],
-  );
-  assert.equal(cache.calls[0].values[1], JOB);
-  assert.ok(
-    database.calls.some((call) =>
-      call.text.includes('cc.clean_device_update_hold'),
-    ),
-  );
-  assert.equal(orchestration.calls.length, 1);
-});
-
-test('a recovery answer without a start dispatches nothing', async () => {
-  const database = databaseOf([
-    ['SELECT COALESCE(max(publication_id),0)', () => [{ value: '0' }]],
-    [
-      'SELECT cc.recover_device_update_jobs',
-      () => [{ result: { starts: [], reconciles: [] } }],
-    ],
-    ['SELECT cc.recover_device_file_jobs', () => [{ result: { failed: [] } }]],
-    ['SELECT p.publication_id', () => []],
-  ]);
-  const orchestration = orchestrationOf();
-  const service = serviceOf({
-    database,
     cache: cacheOf(),
-    orchestration,
-  });
-  // A cancelled lost runner ends through the finalizer, which asks for no start.
-  assert.equal(await service.recover(CUSTOMER), false);
-  assert.deepEqual(orchestration.calls, []);
+    orchestration: idleOrchestration,
+    ...batchDependencies(),
+  }).changed(CUSTOMER, JOB);
+  assert.equal(
+    idle.calls.some((call) =>
+      call.text.includes('cc.admit_device_update_job'),
+    ),
+    false,
+  );
+  assert.deepEqual(idleOrchestration.calls, []);
 });
 
 test('a slow tick never delays the relay', async () => {
@@ -962,112 +505,50 @@ test('a slow tick never delays the relay', async () => {
   const starting = new Promise((resolve) => {
     finishStart = resolve;
   });
-  const database = databaseOf([
-    [
-      'SELECT DISTINCT j.customer_id FROM cc.jobs j',
-      () => [{ customer_id: CUSTOMER }],
-    ],
-    ['SELECT cc.accept_device_update_hold', () => []],
-    ['SELECT COALESCE(max(publication_id),0)', () => [{ value: '0' }]],
-    [
-      'SELECT cc.recover_device_update_jobs',
-      () => [{ result: { starts: [admitted()], reconciles: [] } }],
-    ],
-    ['SELECT cc.recover_device_file_jobs', () => [{ result: { failed: [] } }]],
-    [
-      'SELECT batch_count FROM cc.device_update_jobs',
-      () => [{ batch_count: 1 }],
-    ],
-    ['SELECT cc.record_device_update_start', () => [{ result: null }]],
-    ['SELECT cc.complete_job_publications', () => [{ result: 0 }]],
-    [
-      'SELECT DISTINCT customer_id FROM cc.job_publications',
-      () => [{ customer_id: CUSTOMER }],
-    ],
-    ['SELECT cc.read_job_publications', () => [{ result: [element()] }]],
-    ['SELECT cc.expire_job_details()', () => [{ result: 0 }]],
-  ]);
+  const database = tickDatabase({
+    schemaStarts: [admitted({ kind: 'user-schema-change' })],
+  });
   const orchestration = orchestrationOf({
-    startDeviceUpdate: async () => {
+    startUserSchemaChange: async () => {
       await starting;
       return 'execution-1';
     },
   });
   const cache = cacheOf();
-  const service = serviceOf({ database, cache, orchestration });
+  const service = serviceOf({
+    database,
+    cache,
+    orchestration,
+    ...batchDependencies(),
+  });
   const tick = service.tick();
-  assert.equal(await service.relay(), true);
+  // The relay shares no lock with the tick, so it runs while the start waits.
+  const relayDatabase = databaseOf([
+    [
+      'SELECT DISTINCT customer_id FROM cc.job_publications',
+      () => [{ customer_id: CUSTOMER }],
+    ],
+    ['SELECT cc.read_job_publications', () => [{ result: [element()] }]],
+    ['SELECT cc.complete_job_publications', () => [{ result: 1 }]],
+  ]);
+  const relay = serviceOf({
+    database: relayDatabase,
+    cache,
+    orchestration,
+  });
+  assert.equal(await relay.relay(), true);
   assert.ok(cache.calls.some((call) => call.name === 'publish'));
   finishStart();
   await tick;
 });
 
-/** The statements of one tick with no work, plus a due poll job and due batch polls. */
-const pollTickDatabase = (
-  due = [{ jobId: OTHER_JOB, leaseId: LEASE }],
-  batchPolls = [],
-  expire = () => [{ result: 0 }],
-) =>
-  databaseOf([
-    [
-      'SELECT DISTINCT j.customer_id FROM cc.jobs j',
-      () => [{ customer_id: CUSTOMER }],
-    ],
-    ['SELECT cc.accept_device_update_hold', () => []],
-    ['SELECT COALESCE(max(publication_id),0)', () => [{ value: '0' }]],
-    ['SELECT cc.admit_device_update_job', () => []],
-    ['SELECT p.publication_id,p.job_id', () => []],
-    [
-      'SELECT cc.recover_device_update_jobs',
-      () => [{ result: { starts: [], reconciles: [] } }],
-    ],
-    ['SELECT cc.recover_device_file_jobs', () => [{ result: { failed: [] } }]],
-    ['SELECT j.job_id FROM cc.jobs j JOIN', () => []],
-    ['SELECT cc.due_device_command_polls', () => [{ result: due }]],
-    ['SELECT cc.record_device_command_poll_start', () => [{ result: true }]],
-    ['SELECT cc.recover_job_batches', () => [{ result: [] }]],
-    ['SELECT cc.reserve_job_batches', () => [{ result: [] }]],
-    ['SELECT cc.start_job_batch_polls', () => [{ result: batchPolls }]],
-    ['SELECT cc.expire_job_details()', expire],
-  ]);
-
-test('the tick starts one poll flow for each due command job and records it', async () => {
-  const database = pollTickDatabase();
-  const orchestration = orchestrationOf();
-  const service = serviceOf({
-    database,
-    cache: cacheOf(),
-    orchestration,
-  });
-  await service.tick();
-  const started = orchestration.calls.filter(
-    (call) => call.name === 'startDeviceCommandPoll',
-  );
-  assert.equal(started.length, 1);
-  assert.equal(started[0].input.customerId, CUSTOMER);
-  assert.equal(started[0].input.jobId, OTHER_JOB);
-  assert.equal(started[0].input.leaseId, LEASE);
-  assert.match(
-    started[0].input.correlationId,
-    /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/,
-  );
-  const recorded = database.calls.find((call) =>
-    call.text.includes('cc.record_device_command_poll_start'),
-  );
-  assert.deepEqual(recorded.values, [
-    CUSTOMER,
-    OTHER_JOB,
-    LEASE,
-    'poll-execution-1',
-  ]);
-});
-
 test('the tick expires the job detail rows once, after the customer work', async () => {
-  const database = pollTickDatabase();
+  const database = tickDatabase();
   const service = serviceOf({
     database,
     cache: cacheOf(),
     orchestration: orchestrationOf(),
+    ...batchDependencies(),
   });
   await service.tick();
   const expired = database.calls.filter((call) =>
@@ -1082,58 +563,31 @@ test('the tick expires the job detail rows once, after the customer work', async
 });
 
 test('a failed expiry pass leaves the customer work done for the next tick', async () => {
-  const database = pollTickDatabase(undefined, [], () => {
-    throw new Error('job detail expiry unavailable');
+  const database = tickDatabase({
+    expire: () => {
+      throw new Error('job detail expiry unavailable');
+    },
   });
   const service = serviceOf({
     database,
     cache: cacheOf(),
     orchestration: orchestrationOf(),
+    ...batchDependencies(),
   });
   await service.tick();
-  // The failed step does not undo the poll start of the same tick.
+  // The failed step does not undo the dispatch pass of the same tick.
   assert.ok(
     database.calls.some((call) =>
-      call.text.includes('cc.record_device_command_poll_start'),
+      call.text.includes('cc.reserve_job_batches'),
     ),
   );
-});
-
-test('a poll start that fails leaves the lease to lapse and runs the rest of the tick', async () => {
-  const database = pollTickDatabase([
-    { jobId: JOB, leaseId: LEASE },
-    { jobId: OTHER_JOB, leaseId: LEASE },
-  ]);
-  const orchestration = orchestrationOf({
-    startDeviceCommandPoll: async (input) => {
-      if (input.jobId === JOB) throw new Error('kestra unavailable');
-      return 'poll-execution-2';
-    },
-  });
-  const service = serviceOf({ database, cache: cacheOf(), orchestration });
-  await service.tick();
-  const recorded = database.calls.filter((call) =>
-    call.text.includes('cc.record_device_command_poll_start'),
-  );
-  assert.equal(
-    recorded.length,
-    1,
-    'Only the started flow records an execution.',
-  );
-  assert.deepEqual(recorded[0].values, [
-    CUSTOMER,
-    OTHER_JOB,
-    LEASE,
-    'poll-execution-2',
-  ]);
 });
 
 test('the tick starts one batch poll flow for each due batch after the dispatch pass', async () => {
   const attempt = '77777777-7777-4777-8777-777777777777';
   const correlation = '88888888-8888-4888-8888-888888888888';
-  const database = pollTickDatabase(
-    [],
-    [
+  const database = tickDatabase({
+    batchPolls: [
       {
         customerId: CUSTOMER,
         jobId: JOB,
@@ -1142,7 +596,7 @@ test('the tick starts one batch poll flow for each due batch after the dispatch 
         correlationId: correlation,
       },
     ],
-  );
+  });
   const orchestration = orchestrationOf();
   const service = serviceOf({
     database,
@@ -1180,9 +634,8 @@ test('the tick starts one batch poll flow for each due batch after the dispatch 
 });
 
 test('a failed batch poll start leaves the lease to lapse and starts the rest', async () => {
-  const database = pollTickDatabase(
-    [],
-    [
+  const database = tickDatabase({
+    batchPolls: [
       {
         customerId: CUSTOMER,
         jobId: JOB,
@@ -1206,7 +659,7 @@ test('a failed batch poll start leaves the lease to lapse and starts the rest', 
         correlationId: CORRELATION,
       },
     ],
-  );
+  });
   const orchestration = orchestrationOf({
     startJobBatchPoll: async (input) => {
       if (input.jobId === JOB) throw new Error('kestra unavailable');
@@ -1230,8 +683,8 @@ test('a failed batch poll start leaves the lease to lapse and starts the rest', 
   );
 });
 
-test('the tick reads a customer with an awaiting-devices command job', async () => {
-  const database = pollTickDatabase([]);
+test('the customers read names the awaiting-devices status', async () => {
+  const database = tickDatabase();
   const service = serviceOf({
     database,
     cache: cacheOf(),
@@ -1340,18 +793,18 @@ const closingTick = (batchRow, claim = { outcome: 'claimed' }) =>
       'SELECT DISTINCT j.customer_id FROM cc.jobs j',
       () => [{ customer_id: CUSTOMER }],
     ],
-    ['SELECT cc.accept_device_update_hold', () => []],
     ['SELECT COALESCE(max(publication_id),0)', () => [{ value: '0' }]],
+    ['SELECT cc.recover_device_file_jobs', () => [{ result: { failed: [] } }]],
+    [
+      'SELECT cc.recover_user_schema_change_jobs',
+      () => [{ result: { starts: [] } }],
+    ],
+    [
+      'SELECT cc.recover_user_attribute_jobs',
+      () => [{ result: { starts: [] } }],
+    ],
     ['SELECT cc.admit_device_update_job', () => []],
     ['SELECT p.publication_id,p.job_id', () => []],
-    [
-      'SELECT cc.recover_device_update_jobs',
-      () => [{ result: { starts: [], reconciles: [] } }],
-    ],
-    ['SELECT cc.recover_device_file_jobs', () => [{ result: { failed: [] } }]],
-    ['SELECT j.job_id FROM cc.jobs j JOIN', () => []],
-    ['SELECT cc.due_device_command_polls', () => [{ result: [] }]],
-    ['SELECT cc.record_device_command_poll_start', () => [{ result: true }]],
     ['SELECT cc.recover_job_batches', () => [{ result: [closingBatchOf()] }]],
     ['SELECT cc.close_job_batch', () => [{ result: { outcome: 'closed' } }]],
     ['SELECT j.kind,b.result_version,b.unknown', () => [batchRow]],

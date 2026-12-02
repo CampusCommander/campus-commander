@@ -100,9 +100,7 @@ const databaseOf = () => {
 
 const orchestrationOf = () => ({
   startJobBatch: async () => 'execution-1',
-  startDeviceUpdate: async () => 'device-execution',
   startDeviceUpdateReconcile: async () => 'reconcile-execution',
-  startDeviceCommandPoll: async () => 'poll-execution',
 });
 
 const cacheOf = () => ({

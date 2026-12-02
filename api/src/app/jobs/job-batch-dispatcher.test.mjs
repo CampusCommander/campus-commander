@@ -75,9 +75,7 @@ const orchestrationOf = (overrides = {}) => {
         return overrides.startJobBatch(input, calls.length);
       return `execution-${calls.length}`;
     },
-    startDeviceUpdate: async () => 'device-execution',
     startDeviceUpdateReconcile: async () => 'reconcile-execution',
-    startDeviceCommandPoll: async () => 'poll-execution',
   };
 };
 

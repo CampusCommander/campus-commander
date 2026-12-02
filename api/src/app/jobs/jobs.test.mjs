@@ -2,7 +2,6 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   BadRequestException,
-  ConflictException,
   ForbiddenException,
   NotFoundException,
 } from '@nestjs/common';
@@ -230,7 +229,6 @@ test('the detail of a user refresh names the user entity type', async () => {
       'LEFT JOIN cc.device_update_jobs u',
       [jobRow({ display_id: 'REF-004', entity_type: 'user', target_count: 4 })],
     ],
-    ['FROM cc.device_update_operations', []],
   ]);
   const detail = await new Jobs(db).detail(session(), 'C0123456', 'REF-004');
   assert.equal(detail.entityType, 'user');
@@ -701,7 +699,7 @@ test('the list filters both new actions and carries their blocks', async () => {
   assert.deepEqual(pagedValues[3], ['device-export', 'device-import']);
 });
 
-test('the detail joins the write fields and derives Latest activity from every operation', async () => {
+test('the detail joins the write fields and passes empty samples to Latest activity', async () => {
   const db = database([
     [
       'LEFT JOIN cc.device_update_jobs u',
@@ -723,30 +721,6 @@ test('the detail joins the write fields and derives Latest activity from every o
         }),
       ],
     ],
-    [
-      'FROM cc.device_update_operations',
-      (values) =>
-        values[1] === 'failed'
-          ? [
-              {
-                operation_number: 299,
-                device_id: 'd299',
-                serial_number: 'C0A1-0001',
-                outcome_reason: 'not-found',
-                google_status: 404,
-                google_reason: 'notFound',
-                updated_at: new Date('2026-10-06T12:04:00.000Z'),
-              },
-            ]
-          : [
-              {
-                operation_number: 7,
-                device_id: 'd7',
-                serial_number: 'C0A1-0002',
-                updated_at: new Date('2026-10-06T12:03:00.000Z'),
-              },
-            ],
-    ],
   ]);
   const detail = await new Jobs(db).detail(session(), 'C0123456', 'UPD-006');
   assert.equal(detail.displayId, 'UPD-006');
@@ -758,21 +732,12 @@ test('the detail joins the write fields and derives Latest activity from every o
   assert.deepEqual(detail.changes, [
     { field: 'annotatedLocation', mode: 'replace', value: 'Room 10' },
   ]);
+  // The counters come from the header, and the page samples are empty (card B10a item 3).
   assert.equal(detail.latestActivity.at, '2026-10-06T12:05:00.000Z');
   assert.equal(detail.latestActivity.failed.count, 1);
-  assert.deepEqual(detail.latestActivity.failed.operations[0], {
-    operationId: 'UPD-006-299',
-    deviceId: 'd299',
-    serialNumber: 'C0A1-0001',
-    outcomeReason: 'not-found',
-    googleStatus: 404,
-    googleReason: 'notFound',
-    updatedAt: '2026-10-06T12:04:00.000Z',
-  });
-  assert.equal(
-    detail.latestActivity.unknown.operations[0].operationId,
-    'UPD-006-7',
-  );
+  assert.deepEqual(detail.latestActivity.failed.operations, []);
+  assert.equal(detail.latestActivity.unknown.count, 2);
+  assert.deepEqual(detail.latestActivity.unknown.operations, []);
 });
 
 test('the detail carries the file of a completed export', async () => {
@@ -1207,14 +1172,8 @@ test('the detail of an executed plan carries its jobs and the counts of state 17
       'FROM cc.device_import_changes c',
       [
         {
-          not_run: 0,
-          succeeded: 10,
-          failed: 1,
-          unknown: 0,
-          skipped: 0,
-          expired: 0,
-          cancelled: 0,
-          pending: 0,
+          not_run: 3,
+          pending: 8,
         },
       ],
     ],
@@ -1230,17 +1189,17 @@ test('the detail of an executed plan carries its jobs and the counts of state 17
       ['STS-003', 'deprovision-devices', 'completed'],
     ],
   );
+  // Card B10a item 3: a linked change counts as pending, and the operation table is gone.
   assert.deepEqual(detail.executionCounts, {
-    succeeded: 10,
-    failed: 1,
+    succeeded: 0,
+    failed: 0,
     unknown: 0,
     skipped: 0,
     expired: 0,
     cancelled: 0,
-    pending: 0,
-    notRun: 0,
+    pending: 8,
+    notRun: 3,
   });
-  // State 17b: 11 changes = 10 Succeeded + 1 Failed.
   const counts = detail.executionCounts;
   assert.equal(
     counts.succeeded +
@@ -1258,20 +1217,11 @@ test('the detail of an executed plan carries its jobs and the counts of state 17
     text.includes('FROM cc.device_import_changes c'),
   );
   assert.equal(queries.length, 1, 'One aggregate query fills the counts.');
-  for (const term of [
-    'c.linked_job_id IS NULL',
-    "o.status='succeeded'",
-    "o.status='failed'",
-    "o.status='unknown'",
-    "o.status='skipped'",
-    "o.status='expired'",
-    "o.status='cancelled'",
-    "o.status IN ('pending','dispatched','issued')",
-  ])
+  for (const term of ['c.linked_job_id IS NULL', 'c.linked_job_id IS NOT NULL'])
     assert.ok(queries[0][0].includes(term), `The aggregate counts ${term}.`);
 });
 
-test('a write job of an import names its import and the job it waits for', async () => {
+test('a write job of an import names its import and no wait', async () => {
   const db = database([
     [
       'LEFT JOIN cc.device_update_jobs u',
@@ -1285,7 +1235,6 @@ test('a write job of an import names its import and the job it waits for', async
           succeeded: 0,
           failed: 1,
           import_display_id: 'IMP-001',
-          waits_for_display_id: 'UPD-001',
         }),
       ],
     ],
@@ -1293,13 +1242,14 @@ test('a write job of an import names its import and the job it waits for', async
   ]);
   const detail = await new Jobs(db).detail(session(), 'C0123456', 'STS-002');
   assert.equal(detail.importDisplayId, 'IMP-001');
-  assert.equal(detail.waitsForDisplayId, 'UPD-001');
+  // The contract keeps both fields, and the old wait is gone (card B10a item 3).
+  assert.equal(detail.waitsForDisplayId, null);
   assert.equal(detail.waitingDisplayIds, null);
   assert.equal(detail.planJobs, null);
   assert.equal(detail.executionCounts, null);
 });
 
-test('an update job of an import names the status jobs that wait for it', async () => {
+test('an update job of an import names no waiting status job', async () => {
   const db = database([
     [
       'LEFT JOIN cc.device_update_jobs u',
@@ -1312,8 +1262,6 @@ test('an update job of an import names the status jobs that wait for it', async 
           target_count: 6,
           succeeded: 6,
           import_display_id: 'IMP-001',
-          waits_for_display_id: null,
-          waiting_display_ids: ['STS-001', 'STS-002', 'STS-003'],
         }),
       ],
     ],
@@ -1322,7 +1270,7 @@ test('an update job of an import names the status jobs that wait for it', async 
   const detail = await new Jobs(db).detail(session(), 'C0123456', 'UPD-001');
   assert.equal(detail.importDisplayId, 'IMP-001');
   assert.equal(detail.waitsForDisplayId, null);
-  assert.deepEqual(detail.waitingDisplayIds, ['STS-001', 'STS-002', 'STS-003']);
+  assert.equal(detail.waitingDisplayIds, null);
 });
 
 test('an unknown or purged job answers 404', async () => {
@@ -1343,7 +1291,6 @@ test('a Powerwash job detail answers powerwash-devices and REMOTE_POWERWASH', as
   });
   const db = database([
     ['pr.deprovision_reason', [row]],
-    ['FROM cc.device_update_operations', []],
   ]);
   const detail = await new Jobs(db).detail(session(), 'C0123456', 'CMD-002');
   assert.equal(detail.action, 'powerwash-devices');
@@ -1368,7 +1315,6 @@ test('a Deprovision job detail answers deprovision and its reason', async () => 
   });
   const db = database([
     ['pr.deprovision_reason', [row]],
-    ['FROM cc.device_update_operations', []],
   ]);
   const detail = await new Jobs(db).detail(session(), 'C0123456', 'STS-002');
   assert.equal(detail.action, 'deprovision-devices');
@@ -1376,148 +1322,6 @@ test('a Deprovision job detail answers deprovision and its reason', async () => 
   assert.equal(detail.commandType, null);
   assert.equal(detail.deprovisionReason, reason);
   assert.equal(detail.previewDisplayId, 'PV-002');
-});
-
-test('the operations page filters attention and pages by operation and field', async () => {
-  const db = database([
-    [
-      'FROM cc.device_update_operations o',
-      [
-        {
-          operation_number: 4,
-          device_id: 'd4',
-          serial_number: 'C0A1-0004',
-          org_unit_path: '/Schools/A',
-          status: 'dispatched',
-          action: 'annotated-location',
-          mode: 'replace',
-          field: 'annotatedLocation',
-          baseline_value: 'Room 1',
-          requested_value: 'Room 4',
-          field_baseline_value: 'Room 1',
-          field_requested_value: 'Room 4',
-          field_observed_value: null,
-          field_position: 1,
-          outcome_reason: null,
-          google_status: null,
-          google_reason: null,
-          observed_value: null,
-          verified_by: null,
-          updated_at: new Date('2026-10-06T12:04:00.000Z'),
-        },
-        {
-          operation_number: 4,
-          device_id: 'd4',
-          serial_number: 'C0A1-0004',
-          org_unit_path: '/Schools/A',
-          status: 'dispatched',
-          action: 'annotated-location',
-          mode: 'replace',
-          field: 'notes',
-          baseline_value: 'Room 1',
-          requested_value: 'Room 4',
-          field_baseline_value: null,
-          field_requested_value: 'Front desk',
-          field_observed_value: null,
-          field_position: 3,
-          outcome_reason: null,
-          google_status: null,
-          google_reason: null,
-          observed_value: null,
-          verified_by: null,
-          updated_at: new Date('2026-10-06T12:04:00.000Z'),
-        },
-      ],
-    ],
-    ['LEFT JOIN cc.device_update_jobs u', [jobRow({ kind: 'device-update' })]],
-  ]);
-  const page = await new Jobs(db).operations(
-    session(),
-    'C0123456',
-    'UPD-006',
-    true,
-    '3:0',
-    1,
-  );
-  assert.deepEqual(
-    page.operations.map((operation) => operation.operationId),
-    ['UPD-006-4-annotatedLocation'],
-  );
-  assert.equal(page.operations[0].outcome, 'pending');
-  assert.equal(page.operations[0].operation, 'replace');
-  assert.equal(page.operations[0].field, 'annotatedLocation');
-  assert.equal(page.operations[0].baselineValue, 'Room 1');
-  assert.equal(page.operations[0].requestedValue, 'Room 4');
-  assert.equal(page.nextCursor, '4:1');
-  const [, values] = db.calls[1];
-  assert.equal(values[4], true);
-  assert.equal(values[5], 3);
-  assert.equal(values[7], 0);
-  assert.deepEqual(values[6], [
-    'annotatedLocation',
-    'annotatedAssetId',
-    'annotatedUser',
-    'notes',
-    'orgUnitPath',
-  ]);
-});
-
-test('an operation cursor that is not two positions answers job-not-found', async () => {
-  for (const cursor of ['3', '3:0:1', 'x:0', '0:0', '3:-1']) {
-    const db = database([
-      [
-        'LEFT JOIN cc.device_update_jobs u',
-        [jobRow({ kind: 'device-update' })],
-      ],
-    ]);
-    await assert.rejects(
-      new Jobs(db).operations(
-        session(),
-        'C0123456',
-        'UPD-006',
-        false,
-        cursor,
-        100,
-      ),
-      (error) =>
-        error instanceof NotFoundException &&
-        error.getResponse().reason === 'job-not-found',
-      `The cursor ${cursor} must be refused.`,
-    );
-  }
-});
-
-test('the operations page reads the numbers of one results page', async () => {
-  const routes = () => [
-    ['FROM cc.device_update_operations o', []],
-    ['LEFT JOIN cc.device_update_jobs u', [jobRow({ kind: 'device-update' })]],
-  ];
-  const filtered = database(routes());
-  const page = await new Jobs(filtered).operations(
-    session(),
-    'C0123456',
-    'UPD-006',
-    false,
-    undefined,
-    100,
-    [3, 7, 8],
-  );
-  assert.deepEqual(page.operations, []);
-  const [sql, values] = filtered.calls[1];
-  assert.ok(sql.includes('o.operation_number=ANY($10::integer[])'));
-  assert.deepEqual(values[9], [3, 7, 8]);
-
-  // A call without numbers reads every operation of the job.
-  const whole = database(routes());
-  await new Jobs(whole).operations(
-    session(),
-    'C0123456',
-    'UPD-006',
-    false,
-    undefined,
-    100,
-  );
-  assert.equal(whole.calls[1][1][9], null);
 });
 
 test('the operations route schema accepts the cursor format the route answers', () => {
@@ -1626,141 +1430,6 @@ test('a field row reads its own values and names its field position', () => {
   assert.equal(operationCursor(row), '12:4');
 });
 
-test('the activity answer caps each section and derives the window and attention', async () => {
-  let now = 0;
-  const db = database([
-    [
-      'clock_timestamp() AS now',
-      [{ now: new Date('2026-10-06T12:00:00.000Z') }],
-    ],
-    [
-      'SELECT seen_at FROM cc.job_activity_seen WHERE principal_id',
-      [{ seen_at: new Date('2026-10-06T10:00:00.000Z') }],
-    ],
-    [
-      "j.status IN ('running','awaiting-devices')",
-      (values, text) =>
-        text.includes('count(*)::int')
-          ? [{ count: 51 }]
-          : [
-              jobRow({
-                kind: 'device-export',
-                status: 'running',
-                display_id: 'EXP-001',
-                phase: 'write-rows',
-                phase_done: 12,
-                phase_total: 48,
-                export_purpose: 'edit',
-              }),
-            ],
-    ],
-    [
-      "j.status IN ('accepted','queued','held')",
-      (values, text) =>
-        text.includes('count(*)::int')
-          ? [{ count: 60 }]
-          : [jobRow({ status: 'queued', display_id: 'UPD-008' })],
-    ],
-    [
-      'j.finished_at >= clock_timestamp()',
-      (values, text) => {
-        now += 1;
-        return text.includes('count(*)::int')
-          ? [
-              {
-                count: 12,
-                next_expiry_at: new Date('2026-10-07T09:00:00.000Z'),
-              },
-            ]
-          : [jobRow({ status: 'failed', display_id: 'REF-003' })];
-      },
-    ],
-    ['AS attention', [{ attention: true }]],
-  ]);
-  const activity = await new Jobs(db).activity(session(), 'C0123456');
-  assert.equal(activity.running.count, 51);
-  assert.equal(activity.waiting.count, 60);
-  assert.equal(activity.recent.count, 12);
-  assert.equal(activity.recent.nextExpiryAt, '2026-10-07T09:00:00.000Z');
-  assert.equal(activity.attention, true);
-  assert.equal(activity.seenAt, '2026-10-06T10:00:00.000Z');
-  assert.equal(activity.observedAt, '2026-10-06T12:00:00.000Z');
-  // A running export row of the panel carries the blocks of its state 26 line.
-  assert.deepEqual(activity.running.jobs[0].phase, {
-    name: 'write-rows',
-    done: 12,
-    total: 48,
-  });
-  assert.deepEqual(activity.running.jobs[0].exportSummary, { purpose: 'edit' });
-  assert.equal(now, 2);
-  const attentionCall = db.calls.find(([text]) =>
-    text.includes('AS attention'),
-  );
-  assert.equal(attentionCall[1][3], ACTOR);
-  assert.ok(
-    attentionCall[0].includes('cc.job_activity_seen'),
-    'The attention comparison reads the stored seen time.',
-  );
-  assert.ok(
-    !attentionCall[0].includes('$4::timestamptz IS NULL'),
-    'The rounded wire time never decides attention.',
-  );
-});
-
-test('reconcile refuses a command operation with reconcile-unsupported', async () => {
-  const db = database([
-    [
-      'p.display_name AS requested_by_name',
-      [
-        jobRow({
-          kind: 'device-command',
-          action: 'reboot',
-          status: 'needs-review',
-        }),
-      ],
-    ],
-    [
-      'o.operation_number=$5',
-      [
-        {
-          operation_number: 1,
-          device_id: 'device-1',
-          status: 'unknown',
-          action: 'reboot',
-          mode: null,
-        },
-      ],
-    ],
-  ]);
-  const orchestration = {
-    started: [],
-    async startDeviceUpdateReconcile(input) {
-      this.started.push(input);
-      return 'execution';
-    },
-  };
-  const authorize = authorizer(['read', 'update', 'status']);
-  await assert.rejects(
-    new Jobs(db).reconcile(
-      session(),
-      'C0123456',
-      'CMD-001',
-      1,
-      '55555555-5555-4555-8555-555555555555',
-      orchestration,
-      authorize,
-    ),
-    (error) =>
-      error instanceof ConflictException &&
-      error.getResponse().reason === 'reconcile-unsupported',
-  );
-  assert.deepEqual(orchestration.started, []);
-  // No permission allows a command Reconcile, so the kind permission never runs.
-  assert.deepEqual(authorize.checks, ['read']);
-  // A command operation claims nothing, so no read-back starts.
-  assert.equal(claimCount(db), 0);
-});
-
 /** A fake Reconcile authorizer. The granted checks stand in for the caller's actions. */
 function authorizer(grants) {
   const checks = [];
@@ -1775,246 +1444,7 @@ function authorizer(grants) {
   return authorize;
 }
 
-const operationRow = (overrides = {}) => ({
-  operation_number: 1,
-  device_id: 'device-1',
-  serial_number: 'C0A1-0001',
-  org_unit_path: '/Schools/A',
-  action: 'annotated-location',
-  mode: 'replace',
-  baseline_value: 'Room 1',
-  requested_value: 'Room 12',
-  status: 'unknown',
-  outcome_reason: 'ambiguous',
-  google_status: null,
-  google_reason: null,
-  observed_value: null,
-  verified_by: null,
-  command_id: null,
-  command_state: null,
-  command_expires_at: null,
-  command_executed_at: null,
-  updated_at: new Date('2026-10-21T12:00:00.000Z'),
-  ...overrides,
-});
-
-/** A database for one Reconcile: the header, the operation row, and the claim. */
-function reconcileDatabase(job = {}, operation = {}) {
-  return database([
-    ['p.display_name AS requested_by_name', [jobRow(job)]],
-    ['o.operation_number=$5', [operationRow(operation)]],
-    [
-      'claim_device_update_verification',
-      [{ result: [{ operationNumber: 1 }] }],
-    ],
-  ]);
-}
-
-const reconcileOrchestration = () => ({
-  started: [],
-  async startDeviceUpdateReconcile(input) {
-    this.started.push(input);
-    return 'execution';
-  },
-});
-
-const claimCount = (db) =>
-  db.calls.filter(([text]) => text.includes('claim_device_update_verification'))
-    .length;
-
-test('reconcile of a status operation takes devices:status and claims the read-back', async () => {
-  const db = reconcileDatabase(
-    { kind: 'device-status', action: 'disable' },
-    { action: 'disable', mode: null, requested_value: 'DISABLED' },
-  );
-  const orchestration = reconcileOrchestration();
-  // jobs:read and devices:status, without devices:write.
-  const authorize = authorizer(['read', 'status']);
-  const operation = await new Jobs(db).reconcile(
-    session(),
-    'C0123456',
-    'STS-001',
-    1,
-    '55555555-5555-4555-8555-555555555555',
-    orchestration,
-    authorize,
-  );
-  assert.equal(operation.operation, 'disable');
-  assert.deepEqual(authorize.checks, ['read', 'status']);
-  assert.equal(claimCount(db), 1);
-  assert.equal(orchestration.started.length, 1);
-});
-
-test('reconcile of a status operation refuses devices:write without devices:status', async () => {
-  const db = reconcileDatabase(
-    { kind: 'device-status', action: 'disable' },
-    { action: 'disable', mode: null },
-  );
-  const orchestration = reconcileOrchestration();
-  // jobs:read and devices:write, without devices:status.
-  const authorize = authorizer(['read', 'update']);
-  await assert.rejects(
-    new Jobs(db).reconcile(
-      session(),
-      'C0123456',
-      'STS-001',
-      1,
-      '55555555-5555-4555-8555-555555555555',
-      orchestration,
-      authorize,
-    ),
-    (error) => error instanceof ForbiddenException && error.getStatus() === 403,
-  );
-  assert.deepEqual(authorize.checks, ['read', 'status']);
-  assert.equal(claimCount(db), 0);
-  assert.deepEqual(orchestration.started, []);
-});
-
-test('reconcile refuses a Wipe user data operation with reconcile-unsupported', async () => {
-  const db = database([
-    [
-      'p.display_name AS requested_by_name',
-      [jobRow({ kind: 'device-command', action: 'wipe-users' })],
-    ],
-    [
-      'o.operation_number=$5',
-      [
-        {
-          operation_number: 1,
-          status: 'unknown',
-          action: 'wipe-users',
-          mode: null,
-        },
-      ],
-    ],
-  ]);
-  const orchestration = reconcileOrchestration();
-  const authorize = authorizer(['read', 'update', 'status', 'deprovision']);
-  await assert.rejects(
-    new Jobs(db).reconcile(
-      session(),
-      'C0123456',
-      'CMD-003',
-      1,
-      '55555555-5555-4555-8555-555555555555',
-      orchestration,
-      authorize,
-    ),
-    (error) =>
-      error instanceof ConflictException &&
-      error.getResponse().reason === 'reconcile-unsupported',
-  );
-  assert.deepEqual(authorize.checks, ['read']);
-  assert.equal(claimCount(db), 0);
-  assert.deepEqual(orchestration.started, []);
-});
-
-test('reconcile refuses a Powerwash operation with reconcile-unsupported', async () => {
-  const db = database([
-    [
-      'p.display_name AS requested_by_name',
-      [jobRow({ kind: 'device-command', action: 'powerwash' })],
-    ],
-    [
-      'o.operation_number=$5',
-      [
-        {
-          operation_number: 1,
-          status: 'unknown',
-          action: 'powerwash',
-          mode: null,
-        },
-      ],
-    ],
-  ]);
-  const orchestration = reconcileOrchestration();
-  const authorize = authorizer(['read', 'update', 'status', 'deprovision']);
-  await assert.rejects(
-    new Jobs(db).reconcile(
-      session(),
-      'C0123456',
-      'CMD-004',
-      1,
-      '55555555-5555-4555-8555-555555555555',
-      orchestration,
-      authorize,
-    ),
-    (error) =>
-      error instanceof ConflictException &&
-      error.getResponse().reason === 'reconcile-unsupported',
-  );
-  assert.deepEqual(authorize.checks, ['read']);
-  assert.equal(claimCount(db), 0);
-  assert.deepEqual(orchestration.started, []);
-});
-
-test('reconcile of a Deprovision operation takes devices:deprovision', async () => {
-  const db = reconcileDatabase(
-    { kind: 'device-status', action: 'deprovision' },
-    { action: 'deprovision', mode: null, requested_value: 'DEPROVISIONED' },
-  );
-  const orchestration = reconcileOrchestration();
-  const authorize = authorizer(['read', 'deprovision']);
-  const operation = await new Jobs(db).reconcile(
-    session(),
-    'C0123456',
-    'STS-002',
-    1,
-    '55555555-5555-4555-8555-555555555555',
-    orchestration,
-    authorize,
-  );
-  assert.equal(operation.operation, 'deprovision');
-  assert.deepEqual(authorize.checks, ['read', 'deprovision']);
-  assert.equal(claimCount(db), 1);
-  assert.equal(orchestration.started.length, 1);
-});
-
-test('reconcile of a Deprovision operation refuses devices:status without devices:deprovision', async () => {
-  const db = reconcileDatabase(
-    { kind: 'device-status', action: 'deprovision' },
-    { action: 'deprovision', mode: null, requested_value: 'DEPROVISIONED' },
-  );
-  const orchestration = reconcileOrchestration();
-  const authorize = authorizer(['read', 'status']);
-  await assert.rejects(
-    new Jobs(db).reconcile(
-      session(),
-      'C0123456',
-      'STS-002',
-      1,
-      '55555555-5555-4555-8555-555555555555',
-      orchestration,
-      authorize,
-    ),
-    (error) => error instanceof ForbiddenException && error.getStatus() === 403,
-  );
-  assert.deepEqual(authorize.checks, ['read', 'deprovision']);
-  assert.equal(claimCount(db), 0);
-  assert.deepEqual(orchestration.started, []);
-});
-
-test('reconcile of an update operation refuses devices:status without devices:write', async () => {
-  const db = reconcileDatabase();
-  const orchestration = reconcileOrchestration();
-  // jobs:read and devices:status, without devices:write.
-  const authorize = authorizer(['read', 'status']);
-  await assert.rejects(
-    new Jobs(db).reconcile(
-      session(),
-      'C0123456',
-      'UPD-001',
-      1,
-      '55555555-5555-4555-8555-555555555555',
-      orchestration,
-      authorize,
-    ),
-    (error) => error instanceof ForbiddenException && error.getStatus() === 403,
-  );
-  assert.deepEqual(authorize.checks, ['read', 'update']);
-  assert.equal(claimCount(db), 0);
-  assert.deepEqual(orchestration.started, []);
-});
+const reconcileOrchestration = () => ({ started: [] });
 
 test('reconcile refuses a caller without jobs:read before it reads the job', async () => {
   const db = database([]);
@@ -2037,98 +1467,40 @@ test('reconcile refuses a caller without jobs:read before it reads the job', asy
   assert.deepEqual(orchestration.started, []);
 });
 
-test('reconcile checks the settled state after the kind permission', async () => {
-  const db = reconcileDatabase(
-    { kind: 'device-status', action: 'reenable' },
-    { action: 'reenable', mode: null, status: 'succeeded' },
-  );
-  const orchestration = reconcileOrchestration();
-  const authorize = authorizer(['read', 'status']);
-  await assert.rejects(
-    new Jobs(db).reconcile(
-      session(),
-      'C0123456',
-      'STS-001',
-      1,
-      '55555555-5555-4555-8555-555555555555',
-      orchestration,
-      authorize,
-    ),
-    (error) =>
-      error instanceof ConflictException &&
-      error.getResponse().reason === 'operation-settled',
-  );
-  assert.deepEqual(authorize.checks, ['read', 'status']);
-  assert.equal(claimCount(db), 0);
-  assert.deepEqual(orchestration.started, []);
-});
-
-test('reconcile claims an unknown update operation and starts its read-back', async () => {
-  const db = database([
-    [
-      'p.display_name AS requested_by_name',
-      [jobRow({ kind: 'device-update', action: 'annotated-location' })],
-    ],
-    [
-      'o.operation_number=$5',
-      [
-        {
-          operation_number: 1,
-          status: 'unknown',
-          action: 'annotated-location',
-          mode: 'replace',
-        },
-      ],
-    ],
-    [
-      'claim_device_update_verification',
-      [{ result: [{ operationNumber: 1 }] }],
-    ],
-  ]);
-  const orchestration = {
-    started: [],
-    async startDeviceUpdateReconcile(input) {
-      this.started.push(input);
-      return 'execution';
-    },
-  };
-  const operation = await new Jobs(db).reconcile(
-    session(),
-    'C0123456',
-    'UPD-001',
-    1,
-    '55555555-5555-4555-8555-555555555555',
-    orchestration,
-    authorizer(['read', 'update']),
-  );
-  assert.equal(operation.operationId, 'UPD-001-1');
-  assert.equal(orchestration.started.length, 1);
-  assert.equal(orchestration.started[0].operationNumber, 1);
-});
-
-test('an empty activity window gives a null next expiry', async () => {
-  const db = database([
-    ['clock_timestamp() AS now', [{ now: new Date() }]],
-    ['SELECT seen_at FROM cc.job_activity_seen WHERE principal_id', []],
-    [
-      "j.status IN ('running','awaiting-devices')",
-      (v, text) => (text.includes('count(*)') ? [{ count: 0 }] : []),
-    ],
-    [
-      "j.status IN ('accepted','queued','held')",
-      (v, text) => (text.includes('count(*)') ? [{ count: 0 }] : []),
-    ],
-    [
-      'j.finished_at >= clock_timestamp()',
-      (v, text) =>
-        text.includes('count(*)') ? [{ count: 0, next_expiry_at: null }] : [],
-    ],
-    ['AS attention', [{ attention: false }]],
-  ]);
-  const activity = await new Jobs(db).activity(session(), 'C0123456');
-  assert.equal(activity.recent.nextExpiryAt, null);
-  assert.equal(activity.seenAt, null);
-  assert.equal(activity.attention, false);
+test('reconcile of a job that is not a value job answers operation-not-found', async () => {
+  for (const kind of ['device-update', 'device-status', 'device-command']) {
+    const db = database([
+      ['p.display_name AS requested_by_name', [jobRow({ kind })]],
+    ]);
+    const orchestration = reconcileOrchestration();
+    const authorize = authorizer(['read', 'update', 'status']);
+    await assert.rejects(
+      new Jobs(db).reconcile(
+        session(),
+        'C0123456',
+        'UPD-001',
+        1,
+        '55555555-5555-4555-8555-555555555555',
+        orchestration,
+        authorize,
+      ),
+      (error) =>
+        error instanceof NotFoundException &&
+        error.getResponse().reason === 'operation-not-found',
+      `A ${kind} job holds no operation row.`,
+    );
+    // The read permission comes first, and the refusal reads one header.
+    assert.deepEqual(authorize.checks, ['read']);
+    assert.equal(db.calls.length, 1);
+    // No claim and no read-back of the old path runs.
+    assert.equal(
+      db.calls.some(([text]) =>
+        text.includes('claim_device_update_verification'),
+      ),
+      false,
+    );
+    assert.deepEqual(orchestration.started, []);
+  }
 });
 
 test('the seen answer returns the stored time', async () => {
@@ -2513,94 +1885,6 @@ test('the detail carries the cancel request of its header', async () => {
   );
 });
 
-test('attention counts a cancelled job only with a failed or Unknown operation', async () => {
-  const db = database([
-    [
-      'clock_timestamp() AS now',
-      [{ now: new Date('2026-10-26T12:10:00.000Z') }],
-    ],
-    [
-      'SELECT seen_at FROM cc.job_activity_seen WHERE principal_id',
-      [{ seen_at: new Date('2026-10-26T10:00:00.000Z') }],
-    ],
-    [
-      "j.status IN ('running','awaiting-devices')",
-      (v, text) => (text.includes('count(*)') ? [{ count: 0 }] : []),
-    ],
-    [
-      "j.status IN ('accepted','queued','held')",
-      (v, text) => (text.includes('count(*)') ? [{ count: 0 }] : []),
-    ],
-    [
-      'j.finished_at >= clock_timestamp()',
-      (v, text) =>
-        text.includes('count(*)')
-          ? [{ count: 1, next_expiry_at: null }]
-          : [cancelledRow({ failed: 1 })],
-    ],
-    ['AS attention', [{ attention: true }]],
-  ]);
-  const activity = await new Jobs(db).activity(session(), 'C0123456');
-  assert.equal(activity.attention, true);
-  assert.equal(activity.recent.jobs[0].status, 'cancelled');
-  const [[sql]] = db.calls.filter(([text]) => text.includes('AS attention'));
-  assert.ok(
-    sql.includes(
-      "j.status IN ('needs-review','completed-with-errors','failed')",
-    ),
-    'The built rule stays.',
-  );
-  assert.ok(
-    sql.includes("(j.status='cancelled' AND (j.failed>0 OR j.unknown>0))"),
-    'A cancelled job raises attention only with a failed or Unknown operation.',
-  );
-});
-
-test('a cancelled job counts as finished, not running', async () => {
-  const db = database([
-    [
-      'clock_timestamp() AS now',
-      [{ now: new Date('2026-10-26T12:10:00.000Z') }],
-    ],
-    [
-      'SELECT seen_at FROM cc.job_activity_seen WHERE principal_id',
-      [{ seen_at: null }],
-    ],
-    [
-      "j.status IN ('running','awaiting-devices')",
-      (v, text) => (text.includes('count(*)') ? [{ count: 0 }] : []),
-    ],
-    [
-      "j.status IN ('accepted','queued','held')",
-      (v, text) => (text.includes('count(*)') ? [{ count: 0 }] : []),
-    ],
-    [
-      'j.finished_at >= clock_timestamp()',
-      (v, text) =>
-        text.includes('count(*)')
-          ? [{ count: 1, next_expiry_at: null }]
-          : [cancelledRow({ cancelled: 2 })],
-    ],
-    ['AS attention', [{ attention: false }]],
-  ]);
-  const activity = await new Jobs(db).activity(session(), 'C0123456');
-  assert.equal(activity.running.count, 0);
-  assert.deepEqual(
-    activity.recent.jobs.map((job) => job.status),
-    ['cancelled'],
-  );
-  const runningRows = db.calls.find(
-    ([text]) =>
-      text.includes("j.status IN ('running','awaiting-devices')") &&
-      text.includes('ORDER BY'),
-  );
-  assert.equal(
-    runningRows[0].includes("'cancelled'"),
-    false,
-    'The running count and list hold no cancelled job.',
-  );
-});
-
 test('seesEveryJob accepts jobs:read or jobs:manage at the customer scope', () => {
   const district = (action, customerId = 'C0123456') =>
     session([{ action, scope: { kind: 'district', customerId } }]);
@@ -2619,55 +1903,4 @@ test('seesEveryJob accepts jobs:read or jobs:manage at the customer scope', () =
     false,
   );
   assert.equal(seesEveryJob(session(), 'C0123456'), false);
-});
-
-test('an Unknown row of a cancelled job keeps Reconcile', async () => {
-  const db = reconcileDatabase(
-    {
-      status: 'cancelled',
-      cancelled: 1,
-      finished_at: new Date('2026-10-26T12:06:05.000Z'),
-      cancel_requested_at: CANCEL_AT,
-      cancel_requested_by: REQUESTER,
-      cancel_requested_by_name: 'Ada Lovelace',
-    },
-    { status: 'unknown' },
-  );
-  const orchestration = reconcileOrchestration();
-  const operation = await new Jobs(db).reconcile(
-    session(),
-    'C0123456',
-    'UPD-001',
-    1,
-    '55555555-5555-4555-8555-555555555555',
-    orchestration,
-    authorizer(['read', 'update']),
-  );
-  assert.equal(operation.outcome, 'unknown');
-  assert.equal(claimCount(db), 1, 'The cancelled job keeps its read-back.');
-  assert.equal(orchestration.started.length, 1);
-});
-
-test('a Cancelled row holds no Reconcile', async () => {
-  const db = reconcileDatabase(
-    { status: 'cancelled', cancelled: 1 },
-    { status: 'cancelled' },
-  );
-  const orchestration = reconcileOrchestration();
-  await assert.rejects(
-    new Jobs(db).reconcile(
-      session(),
-      'C0123456',
-      'UPD-001',
-      1,
-      '55555555-5555-4555-8555-555555555555',
-      orchestration,
-      authorizer(['read', 'update']),
-    ),
-    (error) =>
-      error instanceof ConflictException &&
-      error.getResponse().reason === 'operation-settled',
-  );
-  assert.equal(claimCount(db), 0);
-  assert.deepEqual(orchestration.started, []);
 });

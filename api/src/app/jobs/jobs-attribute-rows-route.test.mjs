@@ -278,7 +278,6 @@ const readDatabase = (
     ['AS all_rows', totals ?? [{ all_rows: 0, failed_rows: 0 }]],
     ['row_number() OVER (ORDER BY o.ordinal)', values],
     ['LEFT JOIN cc.device_update_jobs u', rows],
-    ['FROM cc.device_update_operations', []],
   ]);
 
 const arrange = (rows, options) => {

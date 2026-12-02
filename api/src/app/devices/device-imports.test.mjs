@@ -262,16 +262,6 @@ before(async () => {
     if (text.includes('AS pipeline'))
       return { rows: [{ pipeline: pipelineImport }] };
     if (text.includes('count(*)::integer AS total')) {
-      if (text.includes('o.status=ANY('))
-        return {
-          rows: [
-            {
-              total: report.changes.filter((row) =>
-                values[1].includes(row.operation_status),
-              ).length,
-            },
-          ],
-        };
       if (text.includes('FROM cc.device_import_rejections'))
         return { rows: [{ total: report.rejections.length }] };
       if (text.includes('FROM cc.device_import_warnings'))
@@ -280,6 +270,9 @@ before(async () => {
     }
     if (text.includes('field_changes')) return { rows: [report.summary] };
     if (text.includes('FROM cc.device_import_changes c')) {
+      // The failed view of an import without a pipeline job carries `AND false`, so it answers
+      // no row (card B10a item 5).
+      if (/WHERE c\.job_id=\$\d+ AND false/.test(text)) return { rows: [] };
       const limit = clauseValue(text, 'LIMIT', values);
       const offset = clauseValue(text, 'OFFSET', values);
       assert.match(
@@ -287,14 +280,8 @@ before(async () => {
         /ORDER BY c\.source_row,c\.ordinal/,
         'A change page is ordered by source row and ordinal.',
       );
-      const outcomes = /ANY\(\$(\d+)/.exec(text);
-      const rows = outcomes
-        ? report.changes.filter((row) =>
-            values[Number(outcomes[1]) - 1].includes(row.operation_status),
-          )
-        : report.changes;
       return {
-        rows: [...rows]
+        rows: [...report.changes]
           .sort(
             (left, right) =>
               left.source_row - right.source_row ||
@@ -1185,13 +1172,6 @@ test('a pipeline import takes the proposed view from the detail table', async ()
   // The counts and the plan stay on the job row.
   assert.equal(answer.body.counts.proposed, 1);
   assert.deepEqual(answer.body.plan, job.job);
-  // The old change statement never ran.
-  assert.equal(
-    statements.filter(({ text }) =>
-      text.includes('LEFT JOIN cc.device_update_operations'),
-    ).length,
-    0,
-  );
 });
 
 test('a pipeline import takes the failed view from the table and keeps the rejected view', async () => {
@@ -1272,7 +1252,7 @@ test('a pipeline import takes the failed view from the table and keeps the rejec
   );
 });
 
-test('an import with old jobs keeps the old report statements', async () => {
+test('an import with old jobs keeps the report statements and reads no operation table', async () => {
   reset();
   jobs.set('IMP-001', importJob());
 
@@ -1281,12 +1261,12 @@ test('an import with old jobs keeps the old report statements', async () => {
   assert.equal(answer.status, 200, JSON.stringify(answer.body));
   assert.deepEqual(reportReads.calls, []);
   assert.equal(answer.body.total, 1);
-  assert.equal(
-    statements.filter(({ text }) =>
-      text.includes('LEFT JOIN cc.device_update_operations'),
-    ).length,
-    1,
+  // Card B10a item 5: the change line carries a null outcome, and the page joins no operation.
+  const page = statements.find(({ text }) =>
+    text.includes('ORDER BY c.source_row'),
   );
+  assert.ok(page.text.includes('NULL::text AS operation_status'));
+  assert.equal(answer.body.lines[0].outcome, null);
 });
 
 test('a status change names its action and its reason', async () => {
@@ -1347,7 +1327,7 @@ test('a proposed line after Execute names its job, operation, and outcome', asyn
   assert.equal(answer.body.lines[1].jobDisplayId, null);
 });
 
-test('the failed view lists one change of each outcome and only the failed ones', async () => {
+test('the failed view of an import without a pipeline job answers no line', async () => {
   reset();
   jobs.set('IMP-001', importJob());
   const outcomes = [
@@ -1380,35 +1360,14 @@ test('the failed view lists one change of each outcome and only the failed ones'
     '/api/devices/imports/IMP-001/report?view=failed',
   );
   assert.equal(answer.status, 200, JSON.stringify(answer.body));
-  assert.equal(
-    answer.body.total,
-    2,
-    'The failed total counts the failed and unknown outcomes.',
-  );
-  assert.deepEqual(
-    answer.body.lines.map((line) => [line.row, line.outcome]),
-    [
-      [3, 'failed'],
-      [4, 'unknown'],
-    ],
-  );
+  // Card B10a item 5: an import that links no pipeline job holds no operation outcome.
+  assert.equal(answer.body.total, 0);
+  assert.deepEqual(answer.body.lines, []);
   const failed = statements
-    .filter((statement) => statement.text.includes('o.status=ANY('))
+    .filter((statement) => statement.text.includes('AND false'))
     .at(-1);
-  assert.deepEqual(
-    failed.values[4],
-    ['failed', 'unknown'],
-    'The failed view passes the outcomes of its constant.',
-  );
-  assert.equal(
-    report.changes.filter((row) => row.not_run_reason !== null).length,
-    1,
-    'The not-run fixture stays out of the failed lines.',
-  );
-  assert.equal(
-    answer.body.lines.some((line) => line.notRun !== null),
-    false,
-  );
+  assert.ok(failed, 'The failed view keeps its statement.');
+  assert.equal(failed.values[3], 0, 'The empty view reads its first page.');
 });
 
 test('a page past the last page answers the last page', async () => {
