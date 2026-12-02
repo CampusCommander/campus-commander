@@ -8,8 +8,12 @@
 -- 1-based position of its field in the contract order. UNLOGGED: the table is a cache, so a crash
 -- empties it and the next read reloads it. The load and read rows are UNLOGGED too, so a crash
 -- empties them with the items and the loader cannot skip a batch that lost its rows.
+-- The job_id carries no foreign key: a first load inserts 100,000 rows, and a per-row check of the
+-- same job costs a third of the load (card B6a). The batch row that the writer reads proves the job,
+-- the delete below removes the rows of a deleted job, and `finish_job_detail_load` keeps its foreign
+-- key, so a load whose job vanished before the commit fails and writes no orphan row.
 CREATE UNLOGGED TABLE cc.job_detail_items (
-  job_id uuid NOT NULL REFERENCES cc.jobs(job_id) ON DELETE CASCADE,
+  job_id uuid NOT NULL,
   operation_number integer NOT NULL CHECK(operation_number>=1),
   field_position integer NOT NULL CHECK(field_position BETWEEN 0 AND 5),
   batch integer NOT NULL CHECK(batch>=0),
@@ -43,9 +47,24 @@ CREATE UNLOGGED TABLE cc.job_detail_items (
   -- Position 0 holds a command or a status row. An update row holds a field.
   CHECK((field_position=0)=(field IS NULL))
 );
--- Section 10.1. The attention filter and the latest activity samples read this index.
+-- Section 10.1. The attention filter and the latest activity samples read this index. Only the
+-- attention outcomes fill it: a load of 100,000 succeeded items writes no entry (card B6a). The
+-- other reads of section 10.3 name a job and an operation, so they read the primary key. The
+-- first-load check proves each read keeps the plan it had with the full index.
 CREATE INDEX job_detail_items_attention ON cc.job_detail_items(job_id,outcome,updated_at DESC,
-  operation_number,field_position);
+  operation_number,field_position) WHERE outcome IN ('failed','unknown','expired');
+
+-- Section 10.1. A deleted job takes its detail rows with it. The table holds no foreign key to
+-- cc.jobs (see above), so this trigger carries the cascade that the key carried before card B6a.
+CREATE FUNCTION cc.delete_job_detail_rows() RETURNS trigger
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,cc AS $$
+BEGIN
+  DELETE FROM cc.job_detail_items d WHERE d.job_id=OLD.job_id;
+  RETURN NULL;
+END;
+$$;
+CREATE TRIGGER job_detail_items_delete AFTER DELETE ON cc.jobs
+  FOR EACH ROW EXECUTE FUNCTION cc.delete_job_detail_rows();
 
 -- Section 10.2. The result version and status that the loader wrote for each batch. The loader
 -- compares this row with cc.job_batches and reloads a changed batch.
@@ -129,15 +148,19 @@ BEGIN
       serial_number,org_unit_path,field,baseline_value,requested_value,outcome,reason,
       google_status,google_reason,observed_value,observed_at,updated_at,command_id,command_state,
       command_expires_at,verified_by,command_executed_at)
-    SELECT p_job,(e->>'operationNumber')::integer,(e->>'fieldPosition')::integer,p_batch,
-      e->>'entityId',e->>'serialNumber',e->>'orgUnitPath',e->>'field',
-      e->>'baselineValue',e->>'requestedValue',e->>'outcome',e->>'reason',
-      (e->>'googleStatus')::integer,e->>'googleReason',e->>'observedValue',
-      (e->>'observedAt')::timestamptz,(e->>'updatedAt')::timestamptz,
-      e->>'commandId',e->>'commandState',(e->>'commandExpiresAt')::timestamptz,
-      e->>'verifiedBy',(e->>'commandExecutedAt')::timestamptz
-    FROM jsonb_array_elements(p_rows) e
-    WHERE (e->>'operationNumber')::integer BETWEEN batch_row.first_item
+    -- One recordset parse per batch in place of 20 `->>` reads and casts per row (card B6a).
+    SELECT p_job,e."operationNumber",e."fieldPosition",p_batch,e."entityId",e."serialNumber",
+      e."orgUnitPath",e."field",e."baselineValue",e."requestedValue",e."outcome",e."reason",
+      e."googleStatus",e."googleReason",e."observedValue",e."observedAt",e."updatedAt",
+      e."commandId",e."commandState",e."commandExpiresAt",e."verifiedBy",e."commandExecutedAt"
+    FROM jsonb_to_recordset(p_rows) AS e("operationNumber" integer,"fieldPosition" integer,
+      "entityId" text,"serialNumber" text,"orgUnitPath" text,"field" text,
+      "baselineValue" text,"requestedValue" text,"outcome" text,"reason" text,
+      "googleStatus" integer,"googleReason" text,"observedValue" text,
+      "observedAt" timestamptz,"updatedAt" timestamptz,"commandId" text,
+      "commandState" text,"commandExpiresAt" timestamptz,"verifiedBy" text,
+      "commandExecutedAt" timestamptz)
+    WHERE e."operationNumber" BETWEEN batch_row.first_item
       AND batch_row.first_item+batch_row.item_count-1;
     GET DIAGNOSTICS inserted = ROW_COUNT;
     IF inserted<>wanted THEN
@@ -199,6 +222,8 @@ END;
 $$;
 
 REVOKE ALL ON cc.job_detail_items, cc.job_detail_loads, cc.job_detail_reads FROM PUBLIC;
+-- The delete trigger answers the job delete, not a caller, so no role takes EXECUTE on it.
+REVOKE ALL ON FUNCTION cc.delete_job_detail_rows() FROM PUBLIC;
 REVOKE ALL ON FUNCTION cc.begin_job_detail_load(text,uuid),
   cc.replace_job_detail_batch(uuid,integer,integer,text,jsonb),
   cc.finish_job_detail_load(uuid),cc.expire_job_details() FROM PUBLIC;
