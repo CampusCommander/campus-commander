@@ -41,6 +41,10 @@ export async function qualifyDeviceWriteJobs({
     migrator.query(text, values).then((r) => r.rows);
   const adminRow = (text, values = []) =>
     migrator.query(text, values).then((r) => r.rows[0]);
+  const countJobs = (table, jobId) =>
+    result(`SELECT count(*)::int AS result FROM ${table} WHERE job_id=$1`, [
+      jobId,
+    ]);
   const rejects = async (promise, code, detail) => {
     try {
       await promise;
@@ -491,13 +495,7 @@ export async function qualifyDeviceWriteJobs({
           "UPDATE cc.jobs SET finished_at=finished_at-interval '8 days' WHERE job_id=$1",
           [refresh],
         );
-        assert.equal(
-          await result(
-            'SELECT count(*)::int AS result FROM cc.job_targets WHERE job_id=$1',
-            [refresh],
-          ),
-          2,
-        );
+        assert.equal(await countJobs('cc.job_targets', refresh), 2);
         await resetSync();
         const lapsed = await requestAs(reader);
         await migrator.query(
@@ -528,34 +526,10 @@ export async function qualifyDeviceWriteJobs({
             100,
           ])) >= 1,
         );
-        assert.equal(
-          await result(
-            'SELECT count(*)::int AS result FROM cc.jobs WHERE job_id=$1',
-            [write.jobId],
-          ),
-          1,
-        );
-        assert.equal(
-          await result(
-            'SELECT count(*)::int AS result FROM cc.jobs WHERE job_id=$1',
-            [refresh],
-          ),
-          0,
-        );
-        assert.equal(
-          await result(
-            'SELECT count(*)::int AS result FROM cc.job_targets WHERE job_id=$1',
-            [refresh],
-          ),
-          0,
-        );
-        assert.equal(
-          await result(
-            'SELECT count(*)::int AS result FROM cc.entity_sync_jobs WHERE job_id=$1',
-            [refresh],
-          ),
-          0,
-        );
+        assert.equal(await countJobs('cc.jobs', write.jobId), 1);
+        assert.equal(await countJobs('cc.jobs', refresh), 0);
+        assert.equal(await countJobs('cc.job_targets', refresh), 0);
+        assert.equal(await countJobs('cc.entity_sync_jobs', refresh), 0);
         const closed = await jobRow(lapsed.id);
         assert.equal(closed.status, 'failed');
         assert.equal(closed.failure, 'interrupted');
@@ -5414,12 +5388,11 @@ export async function qualifyDeviceWriteJobs({
       async () => {
         await upsert([device('r1a')], new Date(Date.now() - 60 * 60 * 1000));
         const job = await planJob({ devices: ['r1a'] });
-        const mine = (
-          await result('SELECT cc.reserve_job_batches($1,$2) AS result', [
-            customer,
-            64,
-          ])
-        ).find((row) => row.jobId === job.jobId);
+        const reserved = await result(
+          'SELECT cc.reserve_job_batches($1,$2) AS result',
+          [customer, 64],
+        );
+        const mine = reserved.find((row) => row.jobId === job.jobId);
         assert.ok(mine, 'The dispatcher reserves the planned batch.');
         const { permission_version: version } = await adminRow(
           'SELECT permission_version FROM cc.application_principals WHERE id=$1',
@@ -5553,9 +5526,7 @@ export async function qualifyDeviceWriteJobs({
             heldConnectionRow(),
             publishSql,
             await publishValues(job.jobId, batch, attemptId, [
-              entity(1, 'r1c-a', new Date(), {
-                annotatedLocation: 'Room 12',
-              }),
+              entity(1, 'r1c-a', new Date(), { annotatedLocation: 'Room 12' }),
             ]),
             async () => {
               // The plan and the first claim each record one publication.
@@ -5630,9 +5601,7 @@ export async function qualifyDeviceWriteJobs({
           ],
           publishSql,
           await publishValues(job.jobId, batch, attemptId, [
-            entity(1, 'r1c-b', new Date(), {
-              annotatedLocation: 'Room 12',
-            }),
+            entity(1, 'r1c-b', new Date(), { annotatedLocation: 'Room 12' }),
           ]),
           async () => {
             assert.equal((await deviceRow('r1c-b')).annotated_location, null);
@@ -5695,11 +5664,7 @@ export async function qualifyDeviceWriteJobs({
             batch,
             attemptId,
             1,
-            [
-              entity(1, deviceId, new Date(), {
-                annotatedLocation: 'Room 12',
-              }),
-            ],
+            [entity(1, deviceId, new Date(), { annotatedLocation: 'Room 12' })],
             final,
             countsOf(1),
           );
