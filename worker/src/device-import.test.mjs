@@ -1926,6 +1926,43 @@ test('an invalid field cell rejects its row before the compare pass', async () =
   );
 });
 
+test('the compare pass keeps the field reason beside the Deprovision rejection', () => {
+  // Pass 1 rejects an invalid field cell before the compare pass, so the import pipeline never
+  // reaches this state. This test reaches compareRow alone, where the branch lives: the row
+  // keeps its Notes reason, gains the Status reason, and adds no change line.
+  const long = 'n'.repeat(501);
+  const row = {
+    sourceRow: 2,
+    deviceId: 'dev-a',
+    deviceIdCell: 'dev-a',
+    cells: cellsOf({
+      annotatedLocation: '[clear]',
+      notes: long,
+      status: 'DEPROVISION:RETIRING_DEVICE',
+    }),
+  };
+  const stored = device('dev-a', {
+    annotated_location: 'Building A',
+    last_entity_sync: fresh(),
+  });
+
+  const answer = DeviceImportJobs.prototype.compareRow.call(null, row, stored);
+
+  assert.deepEqual(answer.reasons, [
+    {
+      column: DEVICE_EDIT_TEMPLATE_COLUMNS[column('notes')].header,
+      submittedValue: long,
+      reason: deviceEditFieldChange('notes', long).reason,
+    },
+    {
+      column: DEVICE_EDIT_TEMPLATE_COLUMNS[column('status')].header,
+      submittedValue: 'DEPROVISION:RETIRING_DEVICE',
+      reason: DEVICE_IMPORT_REJECTION_TEXTS['deprovision-with-field-changes'],
+    },
+  ]);
+  assert.deepEqual(answer.lines, []);
+});
+
 test('a stored cancel aborts a pending provider read', async () => {
   const timers = fakeTimers();
   let entered;
