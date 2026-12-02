@@ -4907,6 +4907,79 @@ export async function qualifyDeviceWriteJobs({
       },
     );
 
+    // Design section 7.2: every report with a scope code counts an observation, and the latest
+    // code wins while the first job failure stays.
+    await ruleCheck(
+      'B2c item 28 each scope observation counts and the latest code wins',
+      async () => {
+        await upsert([device('sc1')], new Date(Date.now() - 60 * 60 * 1000));
+        const job = await planJob({ devices: ['sc1'] });
+        const { attemptId } = await reserveAndClaim(job.jobId);
+        const first = await result(
+          'SELECT cc.record_job_batch_failure($1,$2,$3,$4,$5,$6) AS result',
+          [
+            customer,
+            job.jobId,
+            0,
+            attemptId,
+            'api-not-enabled',
+            'delegation-not-authorized',
+          ],
+        );
+        assert.equal(first.outcome, 'recorded');
+        assert.equal(first.failure, 'api-not-enabled');
+        assert.equal(first.scopeFailure, 'delegation-not-authorized');
+        assert.equal(first.scopeObservations, 1);
+        const second = await result(
+          'SELECT cc.record_job_batch_failure($1,$2,$3,$4,$5,$6) AS result',
+          [customer, job.jobId, 0, attemptId, 'quota', 'scope-mismatch'],
+        );
+        assert.equal(second.outcome, 'recorded');
+        assert.equal(second.failure, 'api-not-enabled');
+        assert.equal(second.scopeFailure, 'scope-mismatch');
+        assert.equal(second.scopeObservations, 2);
+        assert.deepEqual(
+          await adminRow(
+            'SELECT scope_observations,scope_failure FROM cc.device_update_jobs WHERE job_id=$1',
+            [job.jobId],
+          ),
+          { scope_observations: 2, scope_failure: 'scope-mismatch' },
+        );
+      },
+    );
+
+    // Design section 7.2: an out-of-domain scope code rejects before the job lock. The holder
+    // below keeps that lock, so a post-lock check answers 55P03 under the short lock timeout.
+    await ruleCheck(
+      'B2c item 30 an out-of-domain scope input rejects before any lock',
+      async () => {
+        await upsert([device('sc2')], new Date(Date.now() - 60 * 60 * 1000));
+        const job = await planJob({ devices: ['sc2'] });
+        const { attemptId } = await reserveAndClaim(job.jobId);
+        const holder = await connect('cc-migrator', 'cc-app');
+        const caller = await connect('cc-app', 'cc-app');
+        try {
+          await holder.query('BEGIN');
+          await holder.query(
+            'SELECT 1 FROM cc.jobs WHERE job_id=$1 FOR UPDATE',
+            [job.jobId],
+          );
+          await caller.query("SET lock_timeout='200ms'");
+          const answer = await caller
+            .query(
+              'SELECT cc.record_job_batch_failure($1,$2,$3,$4,$5,$6) AS result',
+              [customer, job.jobId, 0, attemptId, 'quota', 'not-a-scope'],
+            )
+            .then((answer) => answer.rows[0].result)
+            .catch((error) => error);
+          assert.equal(answer.code, '22023');
+        } finally {
+          await holder.query('ROLLBACK').catch(() => undefined);
+          await Promise.allSettled([holder.end(), caller.end()]);
+        }
+      },
+    );
+
     // Accepted stale observations of design section 9. A read-back that loses the stamp rule keeps
     // its result version and its publication row, and it changes no device row and no overlay.
     await ruleCheck(
