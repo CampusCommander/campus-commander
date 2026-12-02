@@ -181,6 +181,7 @@ before(async () => {
     jobsServiceModule,
     authModule,
     orchestrationModule,
+    routeSwitchModule,
   ] = await Promise.all([
     import('./jobs.controller.ts'),
     import('../security.ts'),
@@ -188,6 +189,7 @@ before(async () => {
     import('./jobs.service.ts'),
     import('../auth/auth.service.ts'),
     import('../orchestration/orchestration.service.ts'),
+    import('./job-route-switch.ts'),
   ]);
   const { JobsController } = controllerModule;
   const { ApplicationExceptionFilter, securityHeaders } = securityModule;
@@ -195,10 +197,11 @@ before(async () => {
   const { JobsService } = jobsServiceModule;
   const { AuthService } = authModule;
   const { OrchestrationService } = orchestrationModule;
+  const { JobRouteSwitch } = routeSwitchModule;
 
   Reflect.defineMetadata(
     'design:paramtypes',
-    [JobsService, AuthService, OrchestrationService],
+    [JobsService, AuthService, OrchestrationService, JobRouteSwitch],
     JobsController,
   );
 
@@ -207,12 +210,28 @@ before(async () => {
       query: (text, values) => activeDb.connection.query(text, values),
     },
   });
+  // This suite holds no pipeline job, so a pipeline read is a fault.
+  const unused = async () => {
+    throw new Error('A category route reached a pipeline read.');
+  };
+  const routes = new JobRouteSwitch({
+    jobs,
+    reads: {
+      detail: unused,
+      operations: unused,
+      activity: unused,
+      importCounts: unused,
+    },
+    batchCancel: { cancel: unused },
+    batchReconcile: { reconcile: unused },
+  });
 
   class JobsJ4Module {}
   Module({
     controllers: [JobsController],
     providers: [
       { provide: JobsService, useValue: jobs },
+      { provide: JobRouteSwitch, useValue: routes },
       { provide: AuthService, useValue: {} },
       { provide: OrchestrationService, useValue: {} },
     ],

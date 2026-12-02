@@ -52,6 +52,7 @@ import {
   type SessionResponse,
 } from '@campus/application-contracts';
 import type { StagedUpload } from '../storage/storage.service';
+import type { JobDetailReads } from '../jobs/job-detail-reads';
 import { logSwallowedError } from '../error-log';
 import { measuredAt } from './device-updates';
 
@@ -159,6 +160,9 @@ export interface DeviceImportRejectedFile {
   chunks: AsyncIterable<Buffer>;
 }
 
+/** The import report reads of the detail table (card B9b item 4). */
+export type DeviceImportReportReads = Pick<JobDetailReads, 'importReport'>;
+
 /**
  * The job, its detail row, its plan, and the caller's visibility, in one statement. The customer
  * predicate keeps another customer's display ID out of the answer, so the caller reads a missing
@@ -200,6 +204,13 @@ const changeSummarySql = `SELECT count(*) FILTER (WHERE change_type='field')::in
       FROM cc.device_import_changes WHERE job_id=$1 AND change_type='status'
         AND status_action='deprovision' GROUP BY deprovision_reason) d),'[]'::jsonb) AS deprovision
   FROM cc.device_import_changes WHERE job_id=$1`;
+
+/** True when one import links a job with a `batch_count` (card B9b items 3 and 4). */
+const pipelineImportSql = `SELECT EXISTS(
+    SELECT 1 FROM cc.device_import_changes c
+    JOIN cc.jobs j ON j.job_id=c.linked_job_id
+    WHERE c.job_id=$1 AND c.linked_job_id IS NOT NULL AND j.batch_count IS NOT NULL
+  ) AS pipeline`;
 
 /** One change line, joined with its device and the operation that runs it (design section 8). The
  * statement pages in source-row and ordinal order, so every page of a view is stable. */
@@ -401,6 +412,7 @@ export class DeviceImports {
   private readonly storage: ImportsStorage;
   private readonly orchestration: ImportsOrchestration;
   private readonly drive: ImportsDrive;
+  private readonly reportReads: DeviceImportReportReads;
   private readonly clock: () => number;
 
   constructor(
@@ -408,12 +420,14 @@ export class DeviceImports {
     storage: ImportsStorage,
     orchestration: ImportsOrchestration,
     drive: ImportsDrive,
+    reportReads: DeviceImportReportReads,
     clock: () => number = () => Date.now(),
   ) {
     this.database = database;
     this.storage = storage;
     this.orchestration = orchestration;
     this.drive = drive;
+    this.reportReads = reportReads;
     this.clock = clock;
   }
 
@@ -680,13 +694,6 @@ export class DeviceImports {
     const job = await this.namedJob(session, current, displayId);
     this.requireReport(job);
     const jobId = String(job['job_id']);
-    const total = await this.viewTotal(jobId, query.view);
-    const pageCount = Math.max(
-      1,
-      Math.ceil(total / DEVICE_IMPORT_REPORT_PAGE_SIZE),
-    );
-    // A page past the last page answers the last page (ruling 2).
-    const page = Math.min(query.page, pageCount - 1);
     const counts: DeviceImportCounts = deviceImportCountsSchema.parse({
       rows: Number(job['rows_read']),
       unchanged: Number(job['unchanged']),
@@ -694,6 +701,44 @@ export class DeviceImports {
       proposed: Number(job['proposed']),
       rejected: Number(job['rejected']),
     });
+    const refresh = {
+      staleDevicesRead: Number(job['stale_devices_read']),
+      oldestObservedAt: measuredAt(job['oldest_observed_at']),
+    };
+    // A pipeline import takes the proposed and failed views from the detail table (card B9b
+    // item 4). The other views, the counts, and the plan keep today's statements.
+    if (
+      (query.view === 'proposed' || query.view === 'failed') &&
+      (await this.pipelineImport(jobId))
+    ) {
+      const table = await this.reportReads.importReport(
+        session,
+        current.customerId,
+        displayId,
+        query.page,
+      );
+      const lines = query.view === 'proposed' ? table.changes : table.failed;
+      return deviceImportReportSchema.parse({
+        jobId,
+        displayId,
+        view: query.view,
+        page: lines.page,
+        pageCount: lines.pageCount,
+        counts,
+        refresh,
+        changes: await this.changeSummary(jobId),
+        lines: lines.lines,
+        total: lines.total,
+        plan: this.plan(job),
+      });
+    }
+    const total = await this.viewTotal(jobId, query.view);
+    const pageCount = Math.max(
+      1,
+      Math.ceil(total / DEVICE_IMPORT_REPORT_PAGE_SIZE),
+    );
+    // A page past the last page answers the last page (ruling 2).
+    const page = Math.min(query.page, pageCount - 1);
     return deviceImportReportSchema.parse({
       jobId,
       displayId,
@@ -701,15 +746,20 @@ export class DeviceImports {
       page,
       pageCount,
       counts,
-      refresh: {
-        staleDevicesRead: Number(job['stale_devices_read']),
-        oldestObservedAt: measuredAt(job['oldest_observed_at']),
-      },
+      refresh,
       changes: await this.changeSummary(jobId),
       lines: await this.viewLines(current.customerId, jobId, query.view, page),
       total,
       plan: this.plan(job),
     });
+  }
+
+  /** True when one import links a job that runs through the batch pipeline. */
+  private async pipelineImport(jobId: string): Promise<boolean> {
+    const row = (
+      await this.database.connection.query(pipelineImportSql, [jobId])
+    ).rows[0];
+    return row?.['pipeline'] === true;
   }
 
   /** The field changes and each status action of the plan, as state 13 shows them. */

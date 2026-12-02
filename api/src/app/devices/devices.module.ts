@@ -2,10 +2,14 @@ import { Module } from '@nestjs/common';
 import { AuthModule } from '../auth/auth.module';
 import { CacheModule } from '../cache/cache.module';
 import { ConfigurationModule } from '../configuration/configuration.module';
+import { DatabaseService } from '../database/database.service';
 import { DatabaseModule } from '../database/database.module';
 import { DriveService } from '../drive/drive.service';
+import { JobDetailLoader } from '../jobs/job-detail-loader';
+import { JobDetailReads } from '../jobs/job-detail-reads';
 import { JobServiceModule } from '../jobs/job-service.module';
 import { OrchestrationModule } from '../orchestration/orchestration.module';
+import { StorageService } from '../storage/storage.service';
 import { StorageModule } from '../storage/storage.module';
 import { DeviceEventsService } from './device-events.service';
 import { DeviceExportsController } from './device-exports.controller';
@@ -56,6 +60,21 @@ import { DevicesService } from './devices.service';
     // The export and import routes run the Drive exchange of this service, and the Drive module
     // declares its controller against it.
     DriveService,
+    // The import report reads the change outcomes of the detail table (card B9b item 4). The
+    // factory builds its own loader, so the module needs no import from the jobs module.
+    {
+      provide: JobDetailReads,
+      useFactory: (database: DatabaseService, storage: StorageService) =>
+        new JobDetailReads({
+          database,
+          loader: new JobDetailLoader({
+            database,
+            transaction: (run) => database.transaction((client) => run(client)),
+            storage,
+          }),
+        }),
+      inject: [DatabaseService, StorageService],
+    },
   ],
   // One subscriber connection serves the devices stream and the jobs stream.
   exports: [DeviceEventsService, DevicesService, DriveService],

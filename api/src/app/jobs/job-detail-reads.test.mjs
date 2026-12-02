@@ -445,7 +445,7 @@ test('operations keeps the default of 100 and the limit of 1,000', async () => {
   assert.deepEqual(pages, [101, 1001]);
 });
 
-test('a running pipeline job without a claim waits, and the old order stays', async () => {
+test('a running pipeline job without a claim waits, and every waiting job shares one order', async () => {
   const old = jobRow({
     job_id: '66666666-6666-4666-8666-666666666666',
     display_id: 'REF-001',
@@ -529,9 +529,10 @@ test('a running pipeline job without a claim waits, and the old order stays', as
     waitingList[0],
     /OR \(j\.status='running' AND j\.batch_count IS NOT NULL AND j\.started_at IS NULL\)/,
   );
-  assert.match(
-    waitingList[0],
-    /ORDER BY CASE WHEN j\.batch_count IS NULL THEN 0 ELSE 1 END/,
+  assert.match(waitingList[0], /ORDER BY j\.created_at ASC, j\.display_id ASC/);
+  assert.ok(
+    !waitingList[0].includes('j.batch_count IS NULL THEN'),
+    'A waiting job is never ordered by the engine that runs it.',
   );
 });
 

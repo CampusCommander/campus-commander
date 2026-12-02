@@ -231,6 +231,10 @@ let activeDb;
 let auditEvents;
 /** The reconcile flows that the production controller started. */
 let startedFlows;
+/** The pipeline reconcile calls of the current test, and the operation row they answer. */
+let pipelineReconcileCalls;
+let pipelineOperation;
+let jobOperation;
 
 before(async () => {
   const [
@@ -241,6 +245,8 @@ before(async () => {
     authModule,
     authzModule,
     orchestrationModule,
+    routeSwitchModule,
+    jobsModule,
   ] = await Promise.all([
     import('./jobs.controller.ts'),
     import('../security.ts'),
@@ -249,6 +255,8 @@ before(async () => {
     import('../auth/auth.service.ts'),
     import('../auth/authorize-action.ts'),
     import('../orchestration/orchestration.service.ts'),
+    import('./job-route-switch.ts'),
+    import('./jobs.ts'),
   ]);
   const { JobsController } = controllerModule;
   const { ApplicationExceptionFilter, securityHeaders } = securityModule;
@@ -257,20 +265,52 @@ before(async () => {
   const { AuthService } = authModule;
   const { authorizeAction } = authzModule;
   const { OrchestrationService } = orchestrationModule;
+  const { JobRouteSwitch } = routeSwitchModule;
+  jobOperation = jobsModule.jobOperation;
 
   // esbuild does not emit decorator metadata, so the harness names the constructor tokens.
   Reflect.defineMetadata(
     'design:paramtypes',
-    [JobsService, AuthService, OrchestrationService],
+    [JobsService, AuthService, OrchestrationService, JobRouteSwitch],
     JobsController,
   );
 
   auditEvents = [];
   startedFlows = [];
+  pipelineReconcileCalls = [];
   const jobs = new JobsService({
     // The production service decides; each test names the rows that PostgreSQL answers.
     connection: {
       query: (text, values) => activeDb.connection.query(text, values),
+    },
+  });
+  // The pipeline services are doubles. A pipeline job must never reach today's claim.
+  const routes = new JobRouteSwitch({
+    jobs,
+    reads: {
+      detail: async () => {
+        throw new Error('The reconcile route read a pipeline detail.');
+      },
+      operations: async () => {
+        throw new Error('The reconcile route read pipeline operations.');
+      },
+      activity: async () => {
+        throw new Error('The reconcile route read the activity panel.');
+      },
+      importCounts: async () => {
+        throw new Error('The reconcile route read pipeline import counts.');
+      },
+    },
+    batchCancel: {
+      cancel: async () => {
+        throw new Error('The reconcile route ran a pipeline cancel.');
+      },
+    },
+    batchReconcile: {
+      reconcile: async (...args) => {
+        pipelineReconcileCalls.push(args);
+        return pipelineOperation;
+      },
     },
   });
 
@@ -279,6 +319,7 @@ before(async () => {
     controllers: [JobsController],
     providers: [
       { provide: JobsService, useValue: jobs },
+      { provide: JobRouteSwitch, useValue: routes },
       {
         // The session and the audit store are test doubles. The permission decision,
         // `authorizeAction`, and the action selection in `requireReconcileActions` are real.
@@ -355,6 +396,8 @@ function arrange(db, actions) {
   currentSession = session(actions);
   auditEvents = [];
   startedFlows = [];
+  pipelineReconcileCalls = [];
+  pipelineOperation = jobOperation(operationRow(), 'UPD-007');
 }
 
 test('the reconcile route answers 202 and the Deprovision operation with devices:deprovision', async () => {
@@ -397,6 +440,31 @@ test('the reconcile route answers 202 and the Deprovision operation with devices
   assert.equal(flow.correlationId, answer.correlationId);
   // No refusal reached the audit store.
   assert.deepEqual(auditEvents, []);
+});
+
+test('a pipeline job reconciles through the batch reconcile and claims on no old row', async () => {
+  const db = database([
+    ['cc.job_reader', [{ customer_id: CUSTOMER }]],
+    [
+      'p.display_name AS requested_by_name',
+      [jobRow({ display_id: 'UPD-007', batch_count: 2 })],
+    ],
+  ]);
+  arrange(db, ['jobs:read', 'devices:write']);
+
+  const answer = await reconcile('UPD-007');
+
+  assert.equal(answer.status, 202);
+  jobOperationSchema.parse(answer.body);
+  assert.equal(claimCount(db), 0, 'A pipeline job claims on no old row.');
+  assert.equal(pipelineReconcileCalls.length, 1);
+  const [call] = pipelineReconcileCalls;
+  assert.equal(call[0].identity.id, ACTOR);
+  assert.equal(call[1], CUSTOMER);
+  assert.equal(call[2], 'UPD-007');
+  assert.equal(call[3], 1);
+  assert.equal(call[4], answer.correlationId);
+  assert.deepEqual(startedFlows, [], 'The old flow starter is not called.');
 });
 
 test('the reconcile route answers 403 without devices:deprovision and starts no flow', async () => {

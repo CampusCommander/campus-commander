@@ -4,6 +4,7 @@ import { readFileSync } from 'node:fs';
 import { createRequire, registerHooks } from 'node:module';
 import { fileURLToPath } from 'node:url';
 import { after, before, test } from 'node:test';
+import { jobSummarySchema } from '@campus/application-contracts';
 import esbuild from 'esbuild';
 
 /**
@@ -172,6 +173,10 @@ let currentSession;
 let activeDb;
 /** The audit rows that the production authorization wrote. */
 let auditEvents;
+/** The pipeline cancel calls of the current test, and the summary they answer. */
+let pipelineCancelCalls;
+let pipelineCancelAnswer;
+let jobSummary;
 
 before(async () => {
   const [
@@ -182,6 +187,8 @@ before(async () => {
     authModule,
     authzModule,
     orchestrationModule,
+    routeSwitchModule,
+    jobsModule,
   ] = await Promise.all([
     import('./jobs.controller.ts'),
     import('../security.ts'),
@@ -190,6 +197,8 @@ before(async () => {
     import('../auth/auth.service.ts'),
     import('../auth/authorize-action.ts'),
     import('../orchestration/orchestration.service.ts'),
+    import('./job-route-switch.ts'),
+    import('./jobs.ts'),
   ]);
   const { JobsController } = controllerModule;
   const { ApplicationExceptionFilter, securityHeaders } = securityModule;
@@ -198,19 +207,51 @@ before(async () => {
   const { AuthService } = authModule;
   const { authorizeAction } = authzModule;
   const { OrchestrationService } = orchestrationModule;
+  const { JobRouteSwitch } = routeSwitchModule;
+  jobSummary = jobsModule.jobSummary;
 
   // esbuild does not emit decorator metadata, so the harness names the constructor tokens.
   Reflect.defineMetadata(
     'design:paramtypes',
-    [JobsService, AuthService, OrchestrationService],
+    [JobsService, AuthService, OrchestrationService, JobRouteSwitch],
     JobsController,
   );
 
   auditEvents = [];
+  pipelineCancelCalls = [];
   const jobs = new JobsService({
     // The production service decides; each test names the rows that PostgreSQL answers.
     connection: {
       query: (text, values) => activeDb.connection.query(text, values),
+    },
+  });
+  // The pipeline services are doubles. A pipeline job must never reach today's cancel function.
+  const routes = new JobRouteSwitch({
+    jobs,
+    reads: {
+      detail: async () => {
+        throw new Error('The cancel route read a pipeline detail.');
+      },
+      operations: async () => {
+        throw new Error('The cancel route read pipeline operations.');
+      },
+      activity: async () => {
+        throw new Error('The cancel route read the activity panel.');
+      },
+      importCounts: async () => {
+        throw new Error('The cancel route read pipeline import counts.');
+      },
+    },
+    batchCancel: {
+      cancel: async (...args) => {
+        pipelineCancelCalls.push(args);
+        return pipelineCancelAnswer;
+      },
+    },
+    batchReconcile: {
+      reconcile: async () => {
+        throw new Error('The cancel route ran a pipeline reconcile.');
+      },
     },
   });
 
@@ -219,6 +260,7 @@ before(async () => {
     controllers: [JobsController],
     providers: [
       { provide: JobsService, useValue: jobs },
+      { provide: JobRouteSwitch, useValue: routes },
       {
         // The session and the audit store are test doubles. The permission decision,
         // `authorizeAction`, and the guard are real.
@@ -292,6 +334,8 @@ function arrange(db, actions) {
   activeDb = db;
   currentSession = session(actions);
   auditEvents = [];
+  pipelineCancelCalls = [];
+  pipelineCancelAnswer = jobSummary(jobRow({ batch_count: 2 }));
 }
 
 const statements = (db, needle) =>
@@ -344,6 +388,35 @@ test('the cancel route answers 200 with the summary and passes the actor and per
   assert.deepEqual(auditEvents, []);
 });
 
+test('a pipeline job cancels through the batch cancel and never calls the old function', async () => {
+  const db = cancelDatabase({ row: { batch_count: 2 } });
+  arrange(db, ['jobs:read']);
+  pipelineCancelAnswer = jobSummary(
+    jobRow({
+      batch_count: 2,
+      status: 'cancelled',
+      cancelled: 3,
+      finished_at: new Date('2026-10-26T12:06:01.000Z'),
+      revision: 5,
+      ...request,
+    }),
+  );
+
+  const answer = await cancel();
+
+  assert.equal(answer.status, 200);
+  jobSummarySchema.parse(answer.body);
+  assert.equal(answer.body.status, 'cancelled');
+  // The routing read chose the pipeline service, and the old cancel function ran nowhere.
+  assert.equal(statements(db, 'cc.request_job_cancel').length, 0);
+  assert.equal(pipelineCancelCalls.length, 1);
+  const [call] = pipelineCancelCalls;
+  assert.equal(call[0].identity.id, ACTOR);
+  assert.equal(call[1], CUSTOMER);
+  assert.equal(call[2], 'UPD-001');
+  assert.equal(call[3], answer.correlationId);
+});
+
 test('each cancel refusal answers its status and reason and reads no summary', async () => {
   const cases = [
     ['job-not-found', 404],
@@ -359,10 +432,20 @@ test('each cancel refusal answers its status and reason and reads no summary', a
 
     assert.equal(answer.status, status, reason);
     assert.deepEqual(answer.body, { reason }, reason);
+    // The routing read names the header before the function. A refusal answers it, and no
+    // second header read follows the refusal.
+    const texts = db.calls.map(([text]) => text);
+    const refusedAt = texts.findIndex((text) =>
+      text.includes('cc.request_job_cancel'),
+    );
+    assert.ok(refusedAt >= 0, reason);
     assert.equal(
-      statements(db, 'p.display_name AS requested_by_name').length,
+      texts
+        .slice(refusedAt + 1)
+        .filter((text) => text.includes('p.display_name AS requested_by_name'))
+        .length,
       0,
-      `A ${reason} refusal reads no summary.`,
+      `A ${reason} refusal reads no summary after it.`,
     );
     assert.deepEqual(
       auditEvents,
