@@ -7,6 +7,7 @@ import { after, before, test } from 'node:test';
 import esbuild from 'esbuild';
 import {
   DEVICE_EDIT_TEMPLATE_HEADERS,
+  DEVICE_IMPORT_REJECTION_TEXTS,
   createCsvReader,
   deviceEditEscapeCell,
   deviceEditUnescapeCell,
@@ -1408,6 +1409,22 @@ test('the rejected file streams a CSV attachment with every reason of a row', as
       ],
       reasons: 'The row holds no Device ID.; Another row uses this Device ID.',
     },
+    {
+      source_row: 7,
+      template_cells: [
+        'dev-dep',
+        'SN-dep',
+        'Model 2',
+        'DEPROVISION:RETIRING_DEVICE',
+        'AT-2',
+        '',
+        '',
+        '',
+        '/Schools/A',
+        '0000',
+      ],
+      reasons: DEVICE_IMPORT_REJECTION_TEXTS['deprovision-with-field-changes'],
+    },
   ];
   const answer = await request('/api/devices/imports/IMP-001/rejected');
   assert.equal(answer.status, 200);
@@ -1425,8 +1442,14 @@ test('the rejected file streams a CSV attachment with every reason of a row', as
   );
   assert.match(
     text,
-    /\r\ndev-bad,SN-bad,Model 1,ACTIVE,AT-1,\t=formula,user@example\.org,note,\/Schools\/A,0000,4,The row holds no Device ID\.; Another row uses this Device ID\.\r\n$/,
+    /\r\ndev-bad,SN-bad,Model 1,ACTIVE,AT-1,\t=formula,user@example\.org,note,\/Schools\/A,0000,4,The row holds no Device ID\.; Another row uses this Device ID\.\r\n/,
     'One row carries the ten cells, its row, and every reason.',
+  );
+  // A row that a Deprovision and field changes reject keeps the reason in its download.
+  assert.equal(
+    text.split('\r\n')[2],
+    `dev-dep,SN-dep,Model 2,DEPROVISION:RETIRING_DEVICE,AT-2,,,,/Schools/A,0000,7,${DEVICE_IMPORT_REJECTION_TEXTS['deprovision-with-field-changes']}`,
+    'The second row carries the Status reason.',
   );
   const file = statements.find((statement) =>
     statement.text.includes('string_agg(r.reason'),
