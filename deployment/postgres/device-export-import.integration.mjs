@@ -140,16 +140,23 @@ export async function qualifyDeviceExportImport({
     );
   const jobRow = (jobId) =>
     admin('SELECT * FROM cc.jobs WHERE job_id=$1', [jobId]).then((r) => r[0]);
-  const cancelAs = (actor, displayId, version = 1, client = null) =>
-    (client ?? runtime)
-      .query('SELECT cc.request_job_cancel($1,$2,$3,$4,$5) AS result', [
-        actor,
-        version,
-        customer,
-        displayId,
-        randomUUID(),
-      ])
+  const cancelAs = async (actor, displayId, version = 1, client = null) => {
+    const runner = client ?? runtime;
+    // Card B9 routes a pipeline job to its batch cancel; the header answers no operation rows.
+    const batchCount = (
+      await runner.query(
+        'SELECT batch_count FROM cc.jobs WHERE customer_id=$1 AND display_id=$2',
+        [customer, displayId],
+      )
+    ).rows[0]?.batch_count;
+    const text =
+      batchCount === null || batchCount === undefined
+        ? 'SELECT cc.request_job_cancel($1,$2,$3,$4,$5) AS result'
+        : 'SELECT cc.request_job_batch_cancel($1,$2,$3,$4,$5) AS result';
+    return runner
+      .query(text, [actor, version, customer, displayId, randomUUID()])
       .then((r) => r.rows[0].result);
+  };
   const claimExport = (jobId, lease, client = null) =>
     (client ?? runtime)
       .query('SELECT cc.claim_device_export_job($1,$2,$3) AS result', [
@@ -1881,12 +1888,6 @@ export async function qualifyDeviceExportImport({
           assert.ok(!index.indexdef.includes('device-import'));
           assert.ok(index.indexdef.includes('device-update'));
         }
-        // A running write job also leaves both file jobs running: the unique index never covers them.
-        const admitted = await result(
-          'SELECT cc.admit_device_update_job($1,$2) AS result',
-          [customer, false],
-        );
-        assert.equal(admitted, null);
       },
     );
 
@@ -2400,29 +2401,86 @@ export async function qualifyDeviceExportImport({
         'SELECT cc.read_device_update_preview_manifest($1,$2,$3,$4) AS result',
         [actor, version, customer, previewId],
       );
-    const confirmPreview = (
+    const beginPreview = (
       actor,
       version,
       previewId,
       digest,
-      artifact,
+      phrase = null,
       client = runtime,
     ) =>
       client
         .query(
-          'SELECT cc.confirm_device_update_preview($1,$2,$3,$4,$5,$6,$7,$8) AS result',
-          [
-            actor,
-            version,
-            customer,
-            previewId,
-            digest,
-            artifact,
-            randomUUID(),
-            null,
-          ],
+          'SELECT cc.begin_device_write_confirm($1::uuid,$2::integer,$3::text,$4::uuid,$5::text,$6::text) AS result',
+          [actor, version, customer, previewId, digest, phrase],
         )
         .then((r) => r.rows[0].result);
+    /**
+     * One confirmation through the planner path: the begin check, the job plan, and the finish
+     * check. The plan stages one input file per batch of 1,000 items and one manifest; the caller
+     * drops the preview targets after the link, as Execute does.
+     */
+    const planConfirm = async (
+      actor,
+      version,
+      previewId,
+      digest,
+      client = runtime,
+    ) => {
+      const began = await beginPreview(
+        actor,
+        version,
+        previewId,
+        digest,
+        null,
+        client,
+      );
+      assert.equal(began.outcome, 'ready', JSON.stringify(began));
+      const eligible = (
+        await client.query(
+          `SELECT count(*)::integer AS count FROM cc.device_update_preview_targets
+            WHERE preview_id=$1 AND disposition='eligible'`,
+          [previewId],
+        )
+      ).rows[0].count;
+      const batchSize = 1000;
+      const batches = [];
+      for (let start = 0; start < eligible; start += batchSize)
+        batches.push({
+          batch: batches.length,
+          firstItem: start + 1,
+          itemCount: Math.min(batchSize, eligible - start),
+          inputArtifactId: await publishArtifact(),
+        });
+      const jobId = randomUUID();
+      const manifest = await publishArtifact();
+      const planned = (
+        await client.query(
+          `SELECT cc.create_job_plan($1::text,$2::uuid,$3::uuid,$4::uuid,$5::integer,$6::uuid,
+            $7::text,$8::integer,$9::jsonb) AS result`,
+          [
+            customer,
+            previewId,
+            jobId,
+            actor,
+            version,
+            randomUUID(),
+            manifest,
+            batchSize,
+            JSON.stringify(batches),
+          ],
+        )
+      ).rows[0].result;
+      assert.equal(planned.jobId, jobId);
+      const finished = (
+        await client.query(
+          'SELECT cc.finish_device_write_confirm($1::uuid,$2::integer,$3::text,$4::uuid,$5::uuid) AS result',
+          [actor, version, customer, previewId, jobId],
+        )
+      ).rows[0].result;
+      assert.equal(finished.outcome, 'created', JSON.stringify(finished));
+      return finished;
+    };
     const target = (ordinal, deviceId, extra = {}) => ({
       ordinal,
       device_id: deviceId,
@@ -2446,11 +2504,6 @@ export async function qualifyDeviceExportImport({
           },
         ],
       });
-    const statusTarget = (ordinal, deviceId) =>
-      target(ordinal, deviceId, {
-        observed_value: 'ACTIVE',
-        observed_at: new Date().toISOString(),
-      });
     const digestFor = (seed) =>
       createHash('sha256').update(seed.join('\n')).digest('hex');
     const fieldChange = (sourceRow, deviceId, extra = {}) => ({
@@ -2463,15 +2516,6 @@ export async function qualifyDeviceExportImport({
       currentValue: 'old',
       newValue: `new-${deviceId}`,
       ...extra,
-    });
-    const statusChange = (sourceRow, deviceId, action = 'disable') => ({
-      kind: 'change',
-      sourceRow,
-      deviceId,
-      changeType: 'status',
-      action,
-      currentValue: 'ACTIVE',
-      newValue: action === 'disable' ? 'DISABLED' : 'ACTIVE',
     });
     // One import plan from its stored lines. The fixture claims the validation job, stores the lines in
     // calls of 1,000, and finishes the job, which opens the plan.
@@ -2536,7 +2580,6 @@ export async function qualifyDeviceExportImport({
         field = 'notes',
         requestFor = (deviceId) => `new-${deviceId}`,
         baselineFor = () => 'old',
-        statusDevices = {},
       },
     ) => {
       const locked = await planLock(
@@ -2551,14 +2594,7 @@ export async function qualifyDeviceExportImport({
       const previews = [];
       let fieldJob = null;
       const confirmed = async (previewId, digest) =>
-        confirmPreview(
-          planActor,
-          1,
-          previewId,
-          digest,
-          await publishArtifact(),
-          client,
-        );
+        planConfirm(planActor, 1, previewId, digest, client);
       if (fieldDevices.length) {
         const opened = await openPreview(
           planActor,
@@ -2595,31 +2631,6 @@ export async function qualifyDeviceExportImport({
         previews.push(previewId);
         fieldJob = answer.receipt;
       }
-      const statusJobs = [];
-      for (const [action, devices] of Object.entries(statusDevices)) {
-        const opened = await openPreview(planActor, 1, action, null, client);
-        assert.equal(opened.outcome, 'opened');
-        const previewId = opened.preview.preview_id;
-        for (let start = 0; start < devices.length; start += 250) {
-          const page = devices
-            .slice(start, start + 250)
-            .map((deviceId, index) => statusTarget(start + index, deviceId));
-          const added = await addTargets(planActor, 1, previewId, page, client);
-          assert.equal(added.outcome, 'added');
-          assert.ok(added.added <= 250, 'one add call carries one page');
-        }
-        const digest = digestFor(
-          devices.map((device) => `${action}:${device}`),
-        );
-        assert.equal(
-          (await sealPreview(planActor, 1, previewId, digest, client)).outcome,
-          'sealed',
-        );
-        const answer = await confirmed(previewId, digest);
-        assert.equal(answer.outcome, 'created');
-        previews.push(previewId);
-        statusJobs.push(answer.receipt);
-      }
       const plan = await linkJobs(
         planActor,
         1,
@@ -2629,7 +2640,7 @@ export async function qualifyDeviceExportImport({
         [],
         client,
       );
-      return { locked, plan, previews, fieldJob, statusJobs };
+      return { locked, plan, previews, fieldJob };
     };
     // A write job that this module leaves behind ends through the one cancel route.
     const retire = async (displayId) => {
@@ -2688,7 +2699,6 @@ export async function qualifyDeviceExportImport({
           assert.match(opened.preview.display_id, /^PV-\d{3,}$/);
           assert.equal(opened.preview.selected, 0);
           assert.equal(opened.preview.manifest_digest, null);
-          const artifact = await publishArtifact();
           // An unsealed preview answers no manifest page, no manifest, and no job.
           assert.equal(
             (await readPage(planActor, 1, previewId)).outcome,
@@ -2699,15 +2709,8 @@ export async function qualifyDeviceExportImport({
             'preview-unsealed',
           );
           assert.equal(
-            (
-              await confirmPreview(
-                planActor,
-                1,
-                previewId,
-                'a'.repeat(64),
-                artifact,
-              )
-            ).outcome,
+            (await beginPreview(planActor, 1, previewId, 'a'.repeat(64)))
+              .outcome,
             'preview-unsealed',
           );
           const firstPage = devices
@@ -2818,35 +2821,16 @@ export async function qualifyDeviceExportImport({
           assert.equal(manifest.manifest.confirmer, planActor);
           // The confirmation takes the sealed digest once and answers the same job after that.
           assert.equal(
-            (
-              await confirmPreview(
-                planActor,
-                1,
-                previewId,
-                'c'.repeat(64),
-                artifact,
-              )
-            ).outcome,
+            (await beginPreview(planActor, 1, previewId, 'c'.repeat(64)))
+              .outcome,
             'preview-changed',
           );
-          const created = await confirmPreview(
-            planActor,
-            1,
-            previewId,
-            digest,
-            artifact,
-          );
+          const created = await planConfirm(planActor, 1, previewId, digest);
           assert.equal(created.outcome, 'created', JSON.stringify(created));
           assert.match(created.receipt.displayId, /^UPD-/);
           assert.equal(created.receipt.updateCount, 260);
           jobs.push(created.receipt.jobId);
-          const again = await confirmPreview(
-            planActor,
-            1,
-            previewId,
-            digest,
-            artifact,
-          );
+          const again = await beginPreview(planActor, 1, previewId, digest);
           assert.equal(again.outcome, 'existing');
           assert.deepEqual(again.receipt, created.receipt);
           // The one-call preview takes the same page bound and the same seal.
@@ -3043,7 +3027,7 @@ export async function qualifyDeviceExportImport({
           assert.deepEqual(detail.execute_receipts, executed.plan.receipts);
           const links = await admin(
             `SELECT c.ordinal,c.linked_job_id,c.operation_number,c.not_run_reason,
-               u.import_job_id,u.wait_for_job_id
+               u.import_job_id
              FROM cc.device_import_changes c
              JOIN cc.device_update_jobs u ON u.job_id=c.linked_job_id
              WHERE c.job_id=$1 ORDER BY c.ordinal`,
@@ -3055,7 +3039,6 @@ export async function qualifyDeviceExportImport({
           );
           assert.ok(links.every((row) => row.linked_job_id === job.jobId));
           assert.ok(links.every((row) => row.import_job_id === plan.jobId));
-          assert.ok(links.every((row) => row.wait_for_job_id === null));
           assert.ok(links.every((row) => row.not_run_reason === null));
           assert.equal(
             (
@@ -3319,278 +3302,7 @@ export async function qualifyDeviceExportImport({
       );
 
       await check(
-        'S3 the wait keeps a status job queued and admission takes the update job',
-        async () => {
-          const plan = await importPlan({
-            lines: [
-              fieldChange(2, 'S3-1'),
-              fieldChange(3, 'S3-2'),
-              statusChange(4, 'S3-1'),
-            ],
-          });
-          await deviceFixture('S3-1');
-          await deviceFixture('S3-2');
-          const session = await connect('cc-app', 'cc-app');
-          let executed;
-          try {
-            await session.query('BEGIN');
-            executed = await executePlan(session, {
-              jobId: plan.jobId,
-              planId: plan.planId,
-              revision: plan.revision,
-              fieldDevices: ['S3-1', 'S3-2'],
-              statusDevices: { disable: ['S3-1'] },
-            });
-            await session.query('COMMIT');
-          } catch (error) {
-            await session.query('ROLLBACK').catch(() => undefined);
-            throw error;
-          } finally {
-            await close(session);
-          }
-          assert.equal(executed.plan.outcome, 'executed');
-          jobs.push(
-            executed.fieldJob.jobId,
-            ...executed.statusJobs.map((entry) => entry.jobId),
-          );
-          const links = await admin(
-            `SELECT u.job_id,u.import_job_id,u.wait_for_job_id,j.display_id,j.kind,j.target_count
-             FROM cc.device_update_jobs u JOIN cc.jobs j ON j.job_id=u.job_id
-             WHERE u.import_job_id=$1 ORDER BY j.kind`,
-            [plan.jobId],
-          );
-          assert.equal(links.length, 2);
-          const update = links.find((row) => row.kind === 'device-update');
-          const status = links.find((row) => row.kind === 'device-status');
-          assert.equal(update.wait_for_job_id, null);
-          assert.equal(status.wait_for_job_id, update.job_id);
-          assert.equal(update.target_count, 2);
-          assert.equal(status.target_count, 1);
-          // Admission is customer wide, and an earlier module leaves its write jobs open. The check
-          // closes them so its own two candidates hold the only choice.
-          await migrator.query(
-            `UPDATE cc.jobs SET status='failed',failure=COALESCE(failure,'interrupted'),
-               finished_at=clock_timestamp()
-             WHERE customer_id=$1 AND kind IN ('device-update','device-command','device-status')
-               AND finished_at IS NULL AND job_id<>ALL($2::uuid[])`,
-            [customer, [update.job_id, status.job_id]],
-          );
-          // A quota hold never overrides the required queued state of a waiting job. The status job keeps
-          // the queue, and the update job takes the held label alone.
-          const held = await result(
-            'SELECT cc.admit_device_update_job($1,$2) AS result',
-            [customer, true],
-          );
-          assert.equal(held, null, 'a held admission admits no job');
-          assert.equal((await jobRow(status.job_id)).status, 'queued');
-          assert.equal((await jobRow(update.job_id)).status, 'held');
-          // The status job orders first and still waits, so the update job takes the write slot.
-          const admitted = await result(
-            'SELECT cc.admit_device_update_job($1,$2) AS result',
-            [customer, false],
-          );
-          assert.equal(admitted.jobId, update.job_id);
-          assert.equal(admitted.displayId, update.display_id);
-          assert.equal((await jobRow(status.job_id)).status, 'queued');
-          const updateRow = await jobRow(update.job_id);
-          assert.equal(updateRow.status, 'running');
-          assert.notEqual(updateRow.admitted_at, null);
-          assert.equal(updateRow.finished_at, null);
-          // The awaited job becomes final. The cancel route ends its waiting jobs in the same call, so
-          // the fixture finishes this one directly to observe the release.
-          await migrator.query(
-            "UPDATE cc.jobs SET status='completed',finished_at=clock_timestamp() WHERE job_id=$1",
-            [update.job_id],
-          );
-          const released = await result(
-            'SELECT cc.admit_device_update_job($1,$2) AS result',
-            [customer, false],
-          );
-          assert.equal(
-            released.jobId,
-            status.job_id,
-            'the status job runs after its wait ends',
-          );
-          assert.equal((await jobRow(status.job_id)).status, 'running');
-          await retire(status.display_id);
-          assert.equal((await jobRow(status.job_id)).status, 'cancelled');
-        },
-      );
-
-      await check(
-        'S3 the cancel of the update job ends each waiting status job with one audit row',
-        async () => {
-          const plan = await importPlan({
-            lines: [fieldChange(2, 'S3C-1'), statusChange(3, 'S3C-1')],
-          });
-          await deviceFixture('S3C-1');
-          const session = await connect('cc-app', 'cc-app');
-          let executed;
-          try {
-            await session.query('BEGIN');
-            executed = await executePlan(session, {
-              jobId: plan.jobId,
-              planId: plan.planId,
-              revision: plan.revision,
-              fieldDevices: ['S3C-1'],
-              statusDevices: { disable: ['S3C-1'] },
-            });
-            await session.query('COMMIT');
-          } catch (error) {
-            await session.query('ROLLBACK').catch(() => undefined);
-            throw error;
-          } finally {
-            await close(session);
-          }
-          assert.equal(executed.plan.outcome, 'executed');
-          const update = executed.fieldJob;
-          const status = executed.statusJobs[0];
-          jobs.push(update.jobId, status.jobId);
-          assert.equal((await jobRow(status.jobId)).status, 'accepted');
-          const cancelled = await cancelAs(planActor, update.displayId);
-          assert.equal(cancelled.outcome, 'requested');
-          const updateRow = await jobRow(update.jobId);
-          const statusRow = await jobRow(status.jobId);
-          assert.equal(updateRow.status, 'cancelled');
-          assert.equal(statusRow.status, 'cancelled');
-          assert.notEqual(updateRow.finished_at, null);
-          assert.equal(
-            statusRow.finished_at.toISOString(),
-            updateRow.finished_at.toISOString(),
-          );
-          assert.equal(statusRow.cancel_requested_by, planActor);
-          assert.equal(
-            statusRow.cancel_requested_at.toISOString(),
-            updateRow.cancel_requested_at.toISOString(),
-          );
-          for (const jobId of [update.jobId, status.jobId])
-            assert.deepEqual(
-              (
-                await admin(
-                  'SELECT status FROM cc.device_update_operations WHERE job_id=$1',
-                  [jobId],
-                )
-              ).map((row) => row.status),
-              ['cancelled'],
-            );
-          // One audit row per affected job, with the same actor and correlation ID, and no duplicate
-          // when the same request repeats.
-          const audits = () =>
-            admin(
-              `SELECT detail,actor_id,correlation_id FROM cc.security_events
-               WHERE event=$1 AND detail=ANY($2::text[])`,
-              ['job-cancel-requested', [update.displayId, status.displayId]],
-            );
-          const first = await audits();
-          assert.equal(first.length, 2, 'one audit row per affected job');
-          const byDetail = new Map(first.map((row) => [row.detail, row]));
-          assert.equal(byDetail.get(update.displayId).actor_id, planActor);
-          assert.equal(byDetail.get(status.displayId).actor_id, planActor);
-          assert.equal(
-            byDetail.get(update.displayId).correlation_id,
-            byDetail.get(status.displayId).correlation_id,
-          );
-          const repeated = await cancelAs(planActor, update.displayId);
-          assert.equal(repeated.outcome, 'repeated');
-          assert.equal(
-            (await audits()).length,
-            2,
-            'a repeat writes no audit row',
-          );
-        },
-      );
-
-      await check(
-        'S3 the cancel locks each waiting status header in display ID order across the rollover',
-        async () => {
-          const taken = (
-            await admin(
-              "SELECT count(*)::integer AS rows FROM cc.jobs WHERE display_id IN ('STS-999','STS-1000')",
-            )
-          )[0].rows;
-          assert.equal(taken, 0, 'the rollover display IDs are free');
-          const plan = await importPlan({
-            lines: [
-              fieldChange(2, 'S3D-1'),
-              statusChange(3, 'S3D-1', 'disable'),
-              statusChange(4, 'S3D-1', 'reenable'),
-            ],
-          });
-          await deviceFixture('S3D-1');
-          await migrator.query("SELECT setval('cc.job_number_sts',998,true)");
-          const session = await connect('cc-app', 'cc-app');
-          let executed;
-          try {
-            await session.query('BEGIN');
-            executed = await executePlan(session, {
-              jobId: plan.jobId,
-              planId: plan.planId,
-              revision: plan.revision,
-              fieldDevices: ['S3D-1'],
-              statusDevices: { disable: ['S3D-1'], reenable: ['S3D-1'] },
-            });
-            await session.query('COMMIT');
-          } catch (error) {
-            await session.query('ROLLBACK').catch(() => undefined);
-            throw error;
-          } finally {
-            await close(session);
-          }
-          assert.equal(executed.plan.outcome, 'executed');
-          const update = executed.fieldJob;
-          const statuses = executed.statusJobs;
-          assert.deepEqual(
-            statuses.map((entry) => entry.displayId),
-            ['STS-999', 'STS-1000'],
-            'the rollover display IDs',
-          );
-          jobs.push(update.jobId, ...statuses.map((entry) => entry.jobId));
-          const holder = await connect('postgres', 'cc-app');
-          const waiter = await connect('cc-app', 'cc-app');
-          // The probe takes a row lock of its own, and cc-app holds only SELECT on cc.jobs.
-          const probe = await connect('postgres', 'cc-app');
-          let pending = null;
-          try {
-            await holder.query('BEGIN');
-            await holder.query(
-              "SELECT 1 FROM cc.jobs WHERE display_id='STS-999' FOR UPDATE",
-            );
-            const holderPid = await backendPid(holder);
-            const waiterPid = await backendPid(waiter);
-            pending = waiter
-              .query('SELECT cc.request_job_cancel($1,$2,$3,$4,$5) AS result', [
-                planActor,
-                1,
-                customer,
-                update.displayId,
-                randomUUID(),
-              ])
-              .then((r) => r.rows[0].result);
-            await waitBlocked(waiterPid, holderPid, 'the cascade cancel');
-            // Display ID order locks STS-1000 before STS-999, so the canceller holds STS-1000 while it
-            // waits for the holder of STS-999. Creation order would leave STS-1000 unlocked.
-            await rejects(
-              probe.query(
-                "SELECT 1 FROM cc.jobs WHERE display_id='STS-1000' FOR UPDATE NOWAIT",
-              ),
-              '55P03',
-            );
-            await holder.query('COMMIT');
-            assert.equal((await pending).outcome, 'requested');
-          } finally {
-            await holder.query('ROLLBACK').catch(() => undefined);
-            await pending?.catch(() => undefined);
-            await close(holder);
-            await close(waiter);
-            await close(probe);
-          }
-          for (const entry of statuses)
-            assert.equal((await jobRow(entry.jobId)).status, 'cancelled');
-        },
-      );
-
-      await check(
-        'S3 a job cancel races Execute and admission without a deadlock',
+        'S3 a plan cancel races Execute without a deadlock',
         async () => {
           const plan = await importPlan({ lines: [fieldChange(2, 'S3R-1')] });
           await deviceFixture('S3R-1');
@@ -3628,61 +3340,6 @@ export async function qualifyDeviceExportImport({
               answer.detail,
               'job-finished',
               'the finished validation job refuses a cancel',
-            );
-            // Admission and the cancel of one write job take the admission lock in one order.
-            const statusPlan = await importPlan({
-              lines: [fieldChange(2, 'S3R-2'), statusChange(3, 'S3R-2')],
-            });
-            await deviceFixture('S3R-2');
-            await executor.query('BEGIN');
-            const statusExecuted = await executePlan(executor, {
-              jobId: statusPlan.jobId,
-              planId: statusPlan.planId,
-              revision: statusPlan.revision,
-              fieldDevices: ['S3R-2'],
-              statusDevices: { disable: ['S3R-2'] },
-            });
-            await executor.query('COMMIT');
-            assert.equal(statusExecuted.plan.outcome, 'executed');
-            jobs.push(
-              statusExecuted.fieldJob.jobId,
-              ...statusExecuted.statusJobs.map((entry) => entry.jobId),
-            );
-            const [admission, cancellation] = await Promise.all([
-              executor
-                .query('SELECT cc.admit_device_update_job($1,$2) AS result', [
-                  customer,
-                  false,
-                ])
-                .then((r) => r.rows[0].result)
-                .catch((error) => error),
-              canceller
-                .query(
-                  'SELECT cc.request_job_cancel($1,$2,$3,$4,$5) AS result',
-                  [
-                    planActor,
-                    1,
-                    customer,
-                    statusExecuted.fieldJob.displayId,
-                    randomUUID(),
-                  ],
-                )
-                .then((r) => r.rows[0].result)
-                .catch((error) => error),
-            ]);
-            assert.equal(
-              admission?.code,
-              undefined,
-              'admission holds no deadlock',
-            );
-            assert.equal(
-              cancellation?.code,
-              undefined,
-              'the cancel holds no deadlock',
-            );
-            assert.equal(
-              (await jobRow(statusExecuted.fieldJob.jobId)).status,
-              'cancelled',
             );
           } finally {
             await executor.query('ROLLBACK').catch(() => undefined);
@@ -4077,20 +3734,16 @@ export async function qualifyDeviceExportImport({
             const job = executed.plan.receipts[0];
             jobs.push(job.jobId);
             assert.equal(job.updateCount, count);
-            for (const table of [
-              'device_update_operations',
-              'device_update_operation_fields',
-            ])
-              assert.equal(
-                (
-                  await admin(
-                    `SELECT count(*)::integer AS rows FROM cc.${table} WHERE job_id=$1`,
-                    [job.jobId],
-                  )
-                )[0].rows,
-                count,
-                table,
-              );
+            // The plan covers every change once: one item per batch row across the job.
+            const planned = (
+              await admin(
+                `SELECT count(*)::integer AS batches,COALESCE(sum(item_count),0)::integer AS items
+                 FROM cc.job_batches WHERE job_id=$1`,
+                [job.jobId],
+              )
+            )[0];
+            assert.equal(planned.items, count);
+            assert.equal(planned.batches, Math.ceil(count / 1000));
             const sealed = (
               await admin(
                 'SELECT selected,field_changes FROM cc.device_update_previews WHERE job_id=$1',
@@ -4180,13 +3833,7 @@ export async function qualifyDeviceExportImport({
             (await sealPreview(planActor, 1, previewId, digest)).outcome,
             'sealed',
           );
-          const writeJob = await confirmPreview(
-            planActor,
-            1,
-            previewId,
-            digest,
-            await publishArtifact(),
-          );
+          const writeJob = await planConfirm(planActor, 1, previewId, digest);
           assert.equal(writeJob.outcome, 'created');
           jobs.push(writeJob.receipt.jobId);
           await migrator.query(
@@ -4236,7 +3883,7 @@ export async function qualifyDeviceExportImport({
             await lineRows('device_import_changes', recent.jobId),
             1,
           );
-          // The write job, its operations, and its field rows never leave.
+          // The write job and its plan payload never leave.
           assert.equal(
             (
               await admin(
@@ -4247,14 +3894,12 @@ export async function qualifyDeviceExportImport({
             1,
           );
           assert.equal(
-            await lineRows('device_update_operations', writeJob.receipt.jobId),
-            1,
-          );
-          assert.equal(
-            await lineRows(
-              'device_update_operation_fields',
-              writeJob.receipt.jobId,
-            ),
+            (
+              await admin(
+                'SELECT count(*)::integer AS batches FROM cc.job_batches WHERE job_id=$1',
+                [writeJob.receipt.jobId],
+              )
+            )[0].batches,
             1,
           );
         },

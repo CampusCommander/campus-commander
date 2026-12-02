@@ -1623,14 +1623,6 @@ export async function qualifyJobBatchRunner({
           expected.slice(10),
         );
         assert.deepEqual(await startPolls(), []);
-        // The old poll start answers nothing for these pipeline jobs, because no operation is issued on
-        // a pipeline batch and it skips a planned job.
-        assert.deepEqual(
-          await result('SELECT cc.due_device_command_polls($1) AS result', [
-            customer,
-          ]),
-          [],
-        );
         assert.equal(
           (await batchRow(leased, 0)).poll_attempt === null,
           false,

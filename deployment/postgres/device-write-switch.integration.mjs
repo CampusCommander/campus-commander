@@ -478,50 +478,6 @@ export async function qualifyDeviceWriteSwitch({
     }
     return { ...job, previewId: frozen.previewId };
   };
-  /** One old write job: a header without a batch count, a preview, and a detail row. */
-  const makeOldWriteJob = async ({
-    kind = 'device-update',
-    action = 'annotated-location',
-    status = 'running',
-    targetCount = 2,
-    requestedBy = null,
-  }) => {
-    const confirmer =
-      requestedBy === null
-        ? await makePrincipal({ grants: [district('jobs:read')] })
-        : {
-            id: requestedBy,
-            version: (
-              await adminRow(
-                'SELECT permission_version FROM cc.application_principals WHERE id=$1',
-                [requestedBy],
-              )
-            ).permission_version,
-          };
-    const frozen = await makePreview({
-      action,
-      createdBy: confirmer,
-      eligible: targetCount,
-    });
-    const job = await makeJobHeader({
-      kind,
-      status,
-      targetCount,
-      requestedBy: confirmer.id,
-    });
-    await makeWriteDetail({
-      jobId: job.jobId,
-      previewId: frozen.previewId,
-      action,
-      actor: confirmer,
-      batches: 1,
-    });
-    await admin(
-      'UPDATE cc.device_update_previews SET job_id=$2 WHERE preview_id=$1',
-      [frozen.previewId, job.jobId],
-    );
-    return { ...job, previewId: frozen.previewId };
-  };
   /** One user-attribute-update job with its edit-list preview and detail row. */
   const makeUserJob = async ({
     status = 'accepted',
@@ -585,19 +541,6 @@ export async function qualifyDeviceWriteSwitch({
     'SELECT cc.finish_device_write_confirm($1,$2,$3,$4,$5) AS result';
   const finish = (actor, previewId, jobId) =>
     result(finishSql, [actor.id, actor.version, customer, previewId, jobId]);
-  const confirmSql =
-    'SELECT cc.confirm_device_update_preview($1,$2,$3,$4,$5,$6,$7,$8) AS result';
-  const confirm = (actor, previewId, digest = 'a'.repeat(64), phrase = null) =>
-    result(confirmSql, [
-      actor.id,
-      actor.version,
-      customer,
-      previewId,
-      digest,
-      'b9a-manifest-artifact',
-      randomUUID(),
-      phrase,
-    ]);
   const receipt = (jobId) =>
     adminRow('SELECT cc.device_update_receipt($1) AS result', [jobId]).then(
       (row) => row.result,
@@ -620,23 +563,6 @@ export async function qualifyDeviceWriteSwitch({
         assert.ok(running >= 2, 'two pipeline jobs hold running at once');
         assert.notEqual((await jobRow(first.jobId)).status, 'completed');
         assert.notEqual((await jobRow(second.jobId)).status, 'completed');
-        // An old device write job still takes the one slot of the user kinds.
-        const old = await makeOldWriteJob({ requestedBy: actor.id });
-        assert.equal((await jobRow(old.jobId)).status, 'running');
-        await assert.rejects(
-          () => makeOldWriteJob({ requestedBy: actor.id }),
-          (error) => error.code === '23505',
-        );
-        // A running user-kind job beside the running old device job also refuses.
-        await assert.rejects(
-          async () => {
-            const detail = await makeUserJob({ requestedBy: actor.id });
-            await admin(`UPDATE cc.jobs SET status='running' WHERE job_id=$1`, [
-              detail.jobId,
-            ]);
-          },
-          (error) => error.code === '23505',
-        );
         // The index keeps the user kinds in its predicate, so card B10 can narrow it later.
         const index = await adminRow(
           `SELECT indexdef FROM pg_indexes WHERE schemaname='cc' AND
@@ -672,24 +598,6 @@ export async function qualifyDeviceWriteSwitch({
         assert.equal((await jobRow(admittedJob.jobId)).status, 'running');
         // The pipeline job took no admission state and holds no write slot.
         assert.equal((await jobRow(pipeline.jobId)).status, 'running');
-        // Take the admitted job out of running, then a running old device job holds the slot.
-        await admin(
-          `UPDATE cc.jobs SET status='completed',finished_at=clock_timestamp()
-            WHERE job_id=$1`,
-          [admittedJob.jobId],
-        );
-        const old = await makeOldWriteJob({ requestedBy: actor.id });
-        const queuedJob = await makeUserJob({
-          status: 'accepted',
-          requestedBy: actor.id,
-        });
-        const refused = await result(
-          'SELECT cc.admit_device_update_job($1,$2) AS result',
-          [customer, false],
-        );
-        assert.equal(refused, null);
-        assert.equal((await jobRow(queuedJob.jobId)).status, 'queued');
-        assert.equal((await jobRow(old.jobId)).status, 'running');
       },
     );
 
@@ -779,27 +687,15 @@ export async function qualifyDeviceWriteSwitch({
         assert.equal(changes[0].operation_number, 2);
         assert.equal(changes[1].linked_job_id, status.jobId);
         assert.equal(changes[1].operation_number, 2);
-        // The link reads no operation row and writes none.
-        assert.equal(
-          await count(
-            'SELECT count(*)::integer AS n FROM cc.device_update_operations WHERE job_id=ANY($1::uuid[])',
-            [[update.jobId, status.jobId]],
-          ),
-          0,
-        );
-        // The status job waits on the update job, and every plan job holds the import link.
+        // The link writes no operation row.
+        // Every plan job holds the import link.
         const details = await admin(
-          `SELECT job_id,import_job_id,wait_for_job_id FROM cc.device_update_jobs
+          `SELECT job_id,import_job_id FROM cc.device_update_jobs
             WHERE job_id=ANY($1::uuid[]) ORDER BY job_id`,
           [[update.jobId, status.jobId]],
         );
         for (const detail of details)
           assert.equal(detail.import_job_id, importJob.jobId);
-        assert.equal(
-          details.find((detail) => detail.job_id === status.jobId)
-            .wait_for_job_id,
-          update.jobId,
-        );
         // The caller drops the preview targets after the link, and the links stay.
         const dropped = await result(
           'SELECT cc.drop_confirmed_preview_targets($1) AS result',
@@ -957,14 +853,6 @@ export async function qualifyDeviceWriteSwitch({
           ),
           { linked_job_id: job.jobId, operation_number: ordinal + 1 },
         );
-      // The pipeline path holds no operation row, and the link writes none.
-      assert.equal(
-        await count(
-          'SELECT count(*)::integer AS n FROM cc.device_update_operations WHERE job_id=$1',
-          [job.jobId],
-        ),
-        0,
-      );
       // The caller drops the preview targets after the link, and the links stay.
       const dropped = await result(
         'SELECT cc.drop_confirmed_preview_targets($1) AS result',
@@ -1001,7 +889,7 @@ export async function qualifyDeviceWriteSwitch({
     );
 
     await check(
-      'the receipt counts the target count of a pipeline job and the operation rows of an old job',
+      'the receipt counts the target count of a pipeline job',
       async () => {
         const actor = await makePrincipal({ grants: [district('jobs:read')] });
         const pipeline = await makePipelineWriteJob({
@@ -1010,42 +898,10 @@ export async function qualifyDeviceWriteSwitch({
           itemCount: 3,
           targetCount: 7,
         });
-        for (let index = 1; index <= 2; index += 1)
-          await admin(
-            `INSERT INTO cc.device_update_operations(job_id,operation_number,device_id,serial_number,
-              org_unit_path,batch,status)
-            VALUES($1,$2,$3,$4,'/B9A School',0,'pending')`,
-            [
-              pipeline.jobId,
-              index,
-              `b9a-op-${index}`,
-              `SERIAL-b9a-op-${index}`,
-            ],
-          );
         const pipelineReceipt = await receipt(pipeline.jobId);
         assert.equal(pipelineReceipt.status, 'accepted');
         assert.equal(pipelineReceipt.deviceCount, 7);
         assert.equal(pipelineReceipt.updateCount, 7);
-        const old = await makeOldWriteJob({
-          status: 'accepted',
-          targetCount: 5,
-        });
-        for (let index = 1; index <= 3; index += 1)
-          await admin(
-            `INSERT INTO cc.device_update_operations(job_id,operation_number,device_id,serial_number,
-              org_unit_path,batch,status)
-            VALUES($1,$2,$3,$4,'/B9A School',0,'pending')`,
-            [
-              old.jobId,
-              index,
-              `b9a-old-op-${index}`,
-              `SERIAL-b9a-old-op-${index}`,
-            ],
-          );
-        const oldReceipt = await receipt(old.jobId);
-        assert.equal(oldReceipt.status, 'accepted');
-        assert.equal(oldReceipt.deviceCount, 5);
-        assert.equal(oldReceipt.updateCount, 3);
       },
     );
 
@@ -1100,22 +956,14 @@ export async function qualifyDeviceWriteSwitch({
           (await begin(actor, missing, digest)).outcome,
           'not-found',
         );
-        assert.equal(
-          (await confirm(actor, missing, digest)).outcome,
-          'not-found',
-        );
         // ready: a sealed, eligible, live preview.
         assert.deepEqual(await begin(actor, ready.previewId, digest), {
           outcome: 'ready',
         });
-        // permission-changed: a stale permission version refuses both calls.
+        // permission-changed: a stale permission version refuses the call.
         const stale = { ...actor, version: actor.version + 1 };
         assert.equal(
           (await begin(stale, ready.previewId, digest)).outcome,
-          'permission-changed',
-        );
-        assert.equal(
-          (await confirm(stale, ready.previewId, digest)).outcome,
           'permission-changed',
         );
         // preview-changed: the frozen action version is no longer current.
@@ -1123,17 +971,9 @@ export async function qualifyDeviceWriteSwitch({
           (await begin(actor, staleAction.previewId, digest)).outcome,
           'preview-changed',
         );
-        assert.equal(
-          (await confirm(actor, staleAction.previewId, digest)).outcome,
-          'preview-changed',
-        );
         // preview-unsealed: no digest matches an unsealed preview.
         assert.equal(
           (await begin(actor, unsealed.previewId, digest)).outcome,
-          'preview-unsealed',
-        );
-        assert.equal(
-          (await confirm(actor, unsealed.previewId, digest)).outcome,
           'preview-unsealed',
         );
         // preview-conflict: a frozen conflict device never confirms.
@@ -1141,34 +981,18 @@ export async function qualifyDeviceWriteSwitch({
           (await begin(actor, conflicted.previewId, digest)).outcome,
           'preview-conflict',
         );
-        assert.equal(
-          (await confirm(actor, conflicted.previewId, digest)).outcome,
-          'preview-conflict',
-        );
         // existing: a preview that holds a job answers the same receipt.
         const existingBegin = await begin(actor, confirmed.previewId, digest);
-        const existingConfirm = await confirm(
-          actor,
-          confirmed.previewId,
-          digest,
-        );
         assert.equal(existingBegin.outcome, 'existing');
-        assert.equal(existingConfirm.outcome, 'existing');
-        assert.deepEqual(existingBegin.receipt, existingConfirm.receipt);
+        assert.equal(existingBegin.receipt.jobId, confirmed.jobId);
         assert.equal(existingBegin.receipt.updateCount, 2);
         // preview-expired: the fast path refuses an expired preview.
         const expiredBegin = await begin(actor, expired.previewId, digest);
-        const expiredConfirm = await confirm(actor, expired.previewId, digest);
         assert.equal(expiredBegin.outcome, 'preview-expired');
-        assert.equal(expiredConfirm.outcome, 'preview-expired');
-        assert.deepEqual(expiredBegin.expiresAt, expiredConfirm.expiresAt);
-        // preview-changed: a different digest refuses both calls.
+        assert.ok(expiredBegin.expiresAt);
+        // preview-changed: a different digest refuses the call.
         assert.equal(
           (await begin(actor, ready.previewId, 'c'.repeat(64))).outcome,
-          'preview-changed',
-        );
-        assert.equal(
-          (await confirm(actor, ready.previewId, 'c'.repeat(64))).outcome,
           'preview-changed',
         );
         // phrase-mismatch: the typed phrase of the action.
@@ -1177,27 +1001,14 @@ export async function qualifyDeviceWriteSwitch({
             .outcome,
           'phrase-mismatch',
         );
-        assert.equal(
-          (await confirm(actor, phrasePreview.previewId, digest, 'WRONG'))
-            .outcome,
-          'phrase-mismatch',
-        );
         // connection-changed: a preview that froze another generation.
         assert.equal(
           (await begin(actor, frozen.previewId, digest)).outcome,
           'connection-changed',
         );
-        assert.equal(
-          (await confirm(actor, frozen.previewId, digest)).outcome,
-          'connection-changed',
-        );
         // nothing-to-update: an eligible count of zero.
         assert.equal(
           (await begin(actor, empty.previewId, digest)).outcome,
-          'nothing-to-update',
-        );
-        assert.equal(
-          (await confirm(actor, empty.previewId, digest)).outcome,
           'nothing-to-update',
         );
         // The checks write no row.

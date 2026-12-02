@@ -938,38 +938,6 @@ export async function qualifyJobBatchDispatch({
     );
 
     await check(
-      'the old recovery and the old poll start leave a planned job unchanged',
-      async () => {
-        const jobId = await makeJob({
-          kind: 'device-update',
-          batches: 2,
-          itemCount: 4,
-        });
-        const jobBefore = await jobSnapshot(jobId);
-        const detailBefore = await adminRow(
-          'SELECT to_jsonb(u) AS row FROM cc.device_update_jobs u WHERE u.job_id=$1',
-          [jobId],
-        );
-        const batchBefore = await batchSnapshot(jobId, 0);
-        await result('SELECT cc.recover_device_update_jobs($1) AS result', [
-          customer,
-        ]);
-        await result('SELECT cc.due_device_command_polls($1) AS result', [
-          customer,
-        ]);
-        assert.deepEqual(await jobSnapshot(jobId), jobBefore);
-        assert.deepEqual(
-          await adminRow(
-            'SELECT to_jsonb(u) AS row FROM cc.device_update_jobs u WHERE u.job_id=$1',
-            [jobId],
-          ),
-          detailBefore,
-        );
-        assert.deepEqual(await batchSnapshot(jobId, 0), batchBefore);
-      },
-    );
-
-    await check(
       'the application role executes the new functions and another role is refused',
       async () => {
         assert.equal(typeof (await recover()), 'object');
