@@ -92,8 +92,19 @@ const load = async () => {
       resolve(process.cwd(), 'api/src/app/database/database.service.ts'),
     ).href
   );
+  const confirm = await import(
+    pathToFileURL(
+      resolve(process.cwd(), 'api/src/app/devices/device-write-confirm.ts'),
+    ).href
+  );
+  const plannerModule = await import(
+    pathToFileURL(resolve(process.cwd(), 'api/src/app/jobs/job-planner.ts'))
+      .href
+  );
   return {
     DeviceUpdates: updates.DeviceUpdates,
+    DeviceWriteConfirm: confirm.DeviceWriteConfirm,
+    JobPlanner: plannerModule.JobPlanner,
     manifestDigest: updates.manifestDigest,
     targetDocument: updates.targetDocument,
     selectionStorageKey: selection.selectionStorageKey,
@@ -125,6 +136,8 @@ export async function qualifyDeviceUpdates({
   const failures = [];
   const {
     DeviceUpdates,
+    DeviceWriteConfirm,
+    JobPlanner,
     manifestDigest,
     targetDocument,
     selectionStorageKey,
@@ -141,30 +154,11 @@ export async function qualifyDeviceUpdates({
   const key = { gridId: 'devices', tabId: 'b3' };
   const selectionKey = selectionStorageKey(actor, key);
   const selections = new Map();
-  const artifacts = new Map();
-  let artifactFailure = false;
   const cache = { get: async (name) => selections.get(name) ?? null };
   const createdArtifacts = new Set();
-  const storage = {
-    async storeJson(document) {
-      if (artifactFailure)
-        throw new Error('The artifact store is unavailable.');
-      const id = randomUUID();
-      const attemptId = randomUUID();
-      artifacts.set(id, document);
-      createdArtifacts.add(id);
-      // The fixture publishes the same cc.artifacts state as the real store, without a file.
-      await migrator.query(
-        `INSERT INTO cc.artifacts(id,backend,locator,schema_version,attempt_id,sha256,size_bytes,
-           publication_state,active,reference_count)
-         VALUES($1,'local',$2,1,$3,$4,1,'ready',false,0)`,
-        [id, `${id}.${attemptId}`, attemptId, 'a'.repeat(64)],
-      );
-      return id;
-    },
-  };
-  // R1-F4: the real artifact store writes cc.artifacts and the filesystem, so the
-  // reference protocol is tested against both instead of a Map.
+  // R1-F4: the real artifact store writes cc.artifacts and the filesystem, so the reference
+  // protocol is tested against both instead of a Map. Card B9c stages the job files here, inside
+  // the confirmation transaction.
   const artifactDirectory = await mkdtemp(join(tmpdir(), 'cc-b3-artifacts-'));
   await chmod(artifactDirectory, 0o700);
   const storePool = {
@@ -177,19 +171,39 @@ export async function qualifyDeviceUpdates({
         },
       };
     },
+    async query(text, values) {
+      const client = await connect('cc-app', 'cc-app');
+      try {
+        return await client.query(text, values);
+      } finally {
+        await client.end().catch(() => undefined);
+      }
+    },
   };
   const artifactStore = await createArtifactStore({
     pool: storePool,
     root: artifactDirectory,
     backend: 'local',
   });
-  const realStorage = {
-    async storeJson(document) {
-      const id = await storeJsonDocument(artifactStore, document);
-      createdArtifacts.add(id);
-      return id;
+  let artifactFailure = false;
+  /** The files that the planner staged in this suite. */
+  const stagings = [];
+  const plannerStorage = {
+    async storeJsonStreamWithin(client, source, maxBytes) {
+      if (artifactFailure)
+        throw new Error('The artifact store is unavailable.');
+      const descriptor = await artifactStore.stageStreamWithin(
+        client,
+        { schemaVersion: 1, maxBytes },
+        source,
+      );
+      stagings.push(descriptor);
+      createdArtifacts.add(descriptor.artifactId);
+      return descriptor;
     },
+    discardStaged: (descriptor) => artifactStore.discardStaged(descriptor),
   };
+  const planner = new JobPlanner(plannerStorage);
   const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
   const databaseFor = (client) => ({
     connection: { query: (text, values) => client.query(text, values) },
@@ -206,7 +220,40 @@ export async function qualifyDeviceUpdates({
     },
   });
   const database = databaseFor(runtime);
-  const updates = new DeviceUpdates(database, cache, storage);
+  const confirmationsFor = (target, storage = plannerStorage) =>
+    new DeviceWriteConfirm(target, new JobPlanner(storage), storage);
+  const confirmations = confirmationsFor(database);
+  const updates = new DeviceUpdates(database, cache, confirmations);
+  /** One confirmation through the old function, for a check that reads its operations. */
+  const oldPathConfirm = async (
+    preview,
+    version = session.identity.permissionVersion,
+  ) => {
+    const previewId = preview.previewId ?? preview.preview_id;
+    const digest = preview.manifestDigest ?? preview.manifest_digest;
+    const artifactId = await storeJsonDocument(artifactStore, {
+      preview: { previewId },
+    });
+    createdArtifacts.add(artifactId);
+    const result = (
+      await database.connection.query(
+        `SELECT cc.confirm_device_update_preview($1::uuid,$2::integer,$3::text,
+          $4::uuid,$5::text,$6::text,$7::uuid) AS result`,
+        [
+          session.identity.id,
+          version,
+          customer,
+          previewId,
+          digest,
+          artifactId,
+          randomUUID(),
+        ],
+      )
+    ).rows[0].result;
+    if (result.outcome !== 'created')
+      throw new Error(`The old path answered ${JSON.stringify(result)}.`);
+    return result.receipt;
+  };
   const current = { customerId: customer, generation };
   const grants = () => [
     {
@@ -324,16 +371,12 @@ export async function qualifyDeviceUpdates({
     identity: { ...session.identity, id, permissionVersion: version, grants },
   });
   const recordingStorage = () => {
-    const stored = [];
+    const before = stagings.length;
     return {
-      stored,
-      storage: {
-        async storeJson(document) {
-          const id = randomUUID();
-          stored.push({ id, document });
-          return id;
-        },
+      get stored() {
+        return { length: stagings.length - before };
       },
+      storage: plannerStorage,
     };
   };
   const cleanup = async () => {
@@ -441,19 +484,11 @@ export async function qualifyDeviceUpdates({
         assert.equal(frozen.unchanged, 1);
         // The device matches the selection and arrives before the first confirmation.
         await insertDevice('b3-d');
-        const confirmed = await updates.confirm(
-          session,
-          current,
-          frozen.previewId,
-          {
-            manifestDigest: frozen.manifestDigest,
-            acknowledged: true,
-          },
-        );
+        const confirmed = await oldPathConfirm(frozen);
         const operations = (
           await migrator.query(
             'SELECT device_id FROM cc.device_update_operations WHERE job_id=$1 ORDER BY operation_number',
-            [confirmed.receipt.jobId],
+            [confirmed.jobId],
           )
         ).rows.map((row) => row.device_id);
         assert.deepEqual(
@@ -478,17 +513,8 @@ export async function qualifyDeviceUpdates({
     await check(
       'B3 confirmation creates one accepted job and its operations',
       async () => {
-        const confirmed = await updates.confirm(
-          session,
-          current,
-          preview.previewId,
-          {
-            manifestDigest: preview.manifestDigest,
-            acknowledged: true,
-          },
-        );
-        job = confirmed.receipt;
-        assert.equal(confirmed.existing, false);
+        const confirmed = await oldPathConfirm(preview);
+        job = confirmed;
         assert.equal(job.status, 'accepted');
         assert.equal(job.deviceCount, 2);
         assert.equal(job.updateCount, 2);
@@ -504,6 +530,57 @@ export async function qualifyDeviceUpdates({
         );
         assert.ok(
           ops.every((row) => row.status === 'pending' && row.batch === 0),
+        );
+      },
+    );
+
+    await check(
+      'B3c the API confirmation creates one running pipeline job with batches',
+      async () => {
+        fresh(['b3-a']);
+        const other = await updates.preview(session, current, {
+          ...key,
+          changes: [
+            { field: 'annotatedLocation', mode: 'replace', value: 'Room 12' },
+          ],
+        });
+        const confirmed = await updates.confirm(
+          session,
+          current,
+          other.previewId,
+          { manifestDigest: other.manifestDigest, acknowledged: true },
+        );
+        assert.equal(confirmed.existing, false);
+        assert.equal(confirmed.receipt.deviceCount, 1);
+        assert.equal(confirmed.receipt.updateCount, 1);
+        const pipeline = (
+          await migrator.query(
+            `SELECT j.status,j.kind,j.target_count,j.batch_count,j.batch_size,
+              (SELECT count(*)::integer FROM cc.job_batches b WHERE b.job_id=j.job_id) AS batches,
+              (SELECT count(*)::integer FROM cc.device_update_operations o
+                WHERE o.job_id=j.job_id) AS operations
+            FROM cc.jobs j WHERE j.job_id=$1`,
+            [confirmed.receipt.jobId],
+          )
+        ).rows[0];
+        assert.deepEqual(pipeline, {
+          status: 'running',
+          kind: 'device-update',
+          target_count: 1,
+          batch_count: 1,
+          batch_size: 500,
+          batches: 1,
+          operations: 0,
+        });
+        assert.equal(
+          (
+            await migrator.query(
+              'SELECT count(*)::integer AS count FROM cc.device_update_preview_targets WHERE preview_id=$1',
+              [other.previewId],
+            )
+          ).rows[0].count,
+          0,
+          'The planner drops the confirmed targets.',
         );
       },
     );
@@ -716,12 +793,13 @@ export async function qualifyDeviceUpdates({
         )
       ).rows[0];
       assert.ok(row.manifest_artifact_id);
-      const document = artifacts.get(row.manifest_artifact_id);
-      assert.ok(document, 'The manifest document was stored.');
+      const chunks = [];
+      for await (const chunk of await artifactStore.openRead(
+        row.manifest_artifact_id,
+      ))
+        chunks.push(chunk);
+      const document = JSON.parse(Buffer.concat(chunks).toString());
       assert.equal(document.preview.previewId, preview.previewId);
-      assert.equal(document.targets.length, 4);
-      assert.equal(document.requester, actor);
-      assert.equal(document.confirmer, actor);
     });
 
     await check(
@@ -734,14 +812,12 @@ export async function qualifyDeviceUpdates({
             { field: 'annotatedLocation', mode: 'replace', value: 'Room 12' },
           ],
         });
-        const confirmed = await new DeviceUpdates(
-          database,
-          cache,
-          realStorage,
-        ).confirm(session, current, other.previewId, {
-          manifestDigest: other.manifestDigest,
-          acknowledged: true,
-        });
+        const confirmed = await updates.confirm(
+          session,
+          current,
+          other.previewId,
+          { manifestDigest: other.manifestDigest, acknowledged: true },
+        );
         const artifactId = (
           await migrator.query(
             'SELECT manifest_artifact_id FROM cc.device_update_jobs WHERE job_id=$1',
@@ -773,78 +849,9 @@ export async function qualifyDeviceUpdates({
         for await (const chunk of await artifactStore.openRead(artifactId))
           chunks.push(chunk);
         const document = JSON.parse(Buffer.concat(chunks).toString());
-        assert.equal(document.preview.previewId, other.previewId);
+        assert.equal(document.action, 'annotated-location');
         assert.equal(document.confirmer, actor);
-      },
-    );
-
-    await check(
-      'B3 a manifest removed before the confirmation fails it',
-      async () => {
-        fresh(['b3-a']);
-        const other = await updates.preview(session, current, {
-          ...key,
-          changes: [
-            { field: 'annotatedLocation', mode: 'replace', value: 'Room 12' },
-          ],
-        });
-        const artifactId = await storeJsonDocument(artifactStore, {
-          preview: {
-            previewId: other.previewId,
-            manifestDigest: other.manifestDigest,
-          },
-          targets: [],
-          requester: actor,
-          confirmer: actor,
-        });
-        createdArtifacts.add(artifactId);
-        const attemptId = (
-          await migrator.query(
-            'SELECT attempt_id FROM cc.artifacts WHERE id=$1',
-            [artifactId],
-          )
-        ).rows[0].attempt_id;
-        assert.equal(
-          await artifactStore.remove({ artifactId, attemptId }),
-          true,
-        );
-        const stale = {
-          async storeJson() {
-            return artifactId;
-          },
-        };
-        let error;
-        try {
-          await new DeviceUpdates(database, cache, stale).confirm(
-            session,
-            current,
-            other.previewId,
-            {
-              manifestDigest: other.manifestDigest,
-              acknowledged: true,
-            },
-          );
-        } catch (failure) {
-          error = failure;
-        }
-        assert.equal(
-          typeof error?.getStatus,
-          'function',
-          'The confirmation answers with an HTTP error.',
-        );
-        assert.equal(error.getStatus(), 500);
-        assert.equal(
-          (
-            await migrator.query(
-              `SELECT count(*)::integer AS count FROM cc.jobs j
-               JOIN cc.device_update_previews p ON p.job_id=j.job_id
-               WHERE p.preview_id=$1`,
-              [other.previewId],
-            )
-          ).rows[0].count,
-          0,
-          'A missing manifest creates no job.',
-        );
+        assert.equal(document.jobId, confirmed.receipt.jobId);
       },
     );
 
@@ -1113,15 +1120,14 @@ export async function qualifyDeviceUpdates({
         );
         try {
           await rejects(
-            new DeviceUpdates(database, cache, recorder.storage).confirm(
-              sessionFor(actor, 2),
-              current,
-              other.previewId,
-              {
-                manifestDigest: other.manifestDigest,
-                acknowledged: true,
-              },
-            ),
+            new DeviceUpdates(
+              database,
+              cache,
+              confirmationsFor(database, recorder.storage),
+            ).confirm(sessionFor(actor, 2), current, other.previewId, {
+              manifestDigest: other.manifestDigest,
+              acknowledged: true,
+            }),
             'permission-changed',
             409,
           );
@@ -1168,15 +1174,14 @@ export async function qualifyDeviceUpdates({
         );
         try {
           await rejects(
-            new DeviceUpdates(database, cache, recorder.storage).confirm(
-              session,
-              current,
-              other.previewId,
-              {
-                manifestDigest: other.manifestDigest,
-                acknowledged: true,
-              },
-            ),
+            new DeviceUpdates(
+              database,
+              cache,
+              confirmationsFor(database, recorder.storage),
+            ).confirm(session, current, other.previewId, {
+              manifestDigest: other.manifestDigest,
+              acknowledged: true,
+            }),
             'preview-changed',
             409,
           );
@@ -1621,13 +1626,12 @@ export async function qualifyDeviceUpdates({
           "DELETE FROM cc.application_grants WHERE principal_id=$1 AND action='devices:bulk-actions'",
           [actor],
         );
-        const stored = [];
-        const revoked = new DeviceUpdates(database, cache, {
-          async storeJson(document) {
-            stored.push(document);
-            return randomUUID();
-          },
-        });
+        const recorder = recordingStorage();
+        const revoked = new DeviceUpdates(
+          database,
+          cache,
+          confirmationsFor(database, recorder.storage),
+        );
         try {
           await rejects(
             revoked.confirm(session, current, other.previewId, {
@@ -1637,7 +1641,11 @@ export async function qualifyDeviceUpdates({
             'permission-changed',
             409,
           );
-          assert.equal(stored.length, 0);
+          assert.equal(
+            recorder.stored.length,
+            0,
+            'The begin check refuses before the planner stages a file.',
+          );
         } finally {
           await migrator.query(
             'INSERT INTO cc.application_grants(principal_id,action,scope) VALUES($1,$2,$3)',
@@ -1661,15 +1669,27 @@ export async function qualifyDeviceUpdates({
             { field: 'annotatedLocation', mode: 'replace', value: 'Room 12' },
           ],
         });
-        const revoked = new DeviceUpdates(database, cache, {
-          async storeJson() {
+        // The finish check reads the grant again after the plan staged its files.
+        const revokedStorage = {
+          async storeJsonStreamWithin(client, source, maxBytes) {
             await migrator.query(
               "DELETE FROM cc.application_grants WHERE principal_id=$1 AND action='devices:bulk-actions'",
               [actor],
             );
-            return randomUUID();
+            return plannerStorage.storeJsonStreamWithin(
+              client,
+              source,
+              maxBytes,
+            );
           },
-        });
+          discardStaged: (descriptor) =>
+            plannerStorage.discardStaged(descriptor),
+        };
+        const revoked = new DeviceUpdates(
+          database,
+          cache,
+          confirmationsFor(database, revokedStorage),
+        );
         try {
           await rejects(
             revoked.confirm(session, current, other.previewId, {
@@ -1716,8 +1736,16 @@ export async function qualifyDeviceUpdates({
         const left = await connect('cc-app', 'cc-app');
         const right = await connect('cc-app', 'cc-app');
         try {
-          const one = new DeviceUpdates(databaseFor(left), cache, storage);
-          const two = new DeviceUpdates(databaseFor(right), cache, storage);
+          const one = new DeviceUpdates(
+            databaseFor(left),
+            cache,
+            confirmationsFor(databaseFor(left)),
+          );
+          const two = new DeviceUpdates(
+            databaseFor(right),
+            cache,
+            confirmationsFor(databaseFor(right)),
+          );
           const [first, second] = await Promise.all([
             one.confirm(session, current, other.previewId, {
               manifestDigest: other.manifestDigest,
@@ -1747,118 +1775,6 @@ export async function qualifyDeviceUpdates({
       },
     );
 
-    // R2-F1 (round 4): the clock has no lock. A confirmation that waits on the manifest artifact
-    // must read it again after every blocking lock and before the first write.
-    const waitPastExpiry = async ({ name, lock, lockValues, blockingLock }) => {
-      await check(name, async () => {
-        fresh(['b3-a']);
-        const other = await updates.preview(session, current, {
-          ...key,
-          changes: [
-            { field: 'annotatedLocation', mode: 'replace', value: 'Room 12' },
-          ],
-        });
-        const artifactId = await storage.storeJson({
-          preview: { previewId: other.previewId },
-        });
-        const holder = await connect('cc-migrator', 'cc-app');
-        const caller = await connect('cc-app', 'cc-app');
-        let pending;
-        try {
-          await holder.query('BEGIN');
-          await holder.query(lock, lockValues(artifactId));
-          const holderPid = (
-            await holder.query('SELECT pg_backend_pid() AS pid')
-          ).rows[0].pid;
-          const callerPid = (
-            await caller.query('SELECT pg_backend_pid() AS pid')
-          ).rows[0].pid;
-          await migrator.query(
-            "UPDATE cc.device_update_previews SET expires_at=clock_timestamp()+interval '3 seconds' WHERE preview_id=$1",
-            [other.previewId],
-          );
-          pending = new DeviceUpdates(databaseFor(caller), cache, {
-            async storeJson() {
-              return artifactId;
-            },
-          })
-            .confirm(session, current, other.previewId, {
-              manifestDigest: other.manifestDigest,
-              acknowledged: true,
-            })
-            .then(
-              (value) => ({ value }),
-              (error) => ({ error }),
-            );
-          let waited = false;
-          for (let round = 0; round < 200; round += 1) {
-            const held = (
-              await migrator.query(
-                'SELECT pg_blocking_pids($1::int) && $2::int[] AS held',
-                [callerPid, [holderPid]],
-              )
-            ).rows[0].held;
-            if (held === true) {
-              waited = true;
-              break;
-            }
-            await sleep(25);
-          }
-          assert.equal(waited, true, blockingLock);
-          await sleep(3300);
-          await holder.query('COMMIT');
-          const answer = await pending;
-          assert.equal(
-            answer.error?.getResponse?.().reason,
-            'preview-expired',
-            'The confirmation refuses after the wait crosses the expiry.',
-          );
-          assert.equal(answer.error?.getStatus?.(), 410);
-          assert.equal(
-            (
-              await migrator.query(
-                'SELECT job_id FROM cc.device_update_previews WHERE preview_id=$1',
-                [other.previewId],
-              )
-            ).rows[0].job_id,
-            null,
-            'The expired preview holds no job.',
-          );
-          assert.equal(
-            (
-              await migrator.query(
-                `SELECT count(*)::integer AS count FROM cc.jobs j
-                 JOIN cc.device_update_previews p ON p.job_id=j.job_id
-                 WHERE p.preview_id=$1`,
-                [other.previewId],
-              )
-            ).rows[0].count,
-            0,
-            'The expired confirmation creates no job.',
-          );
-        } finally {
-          await holder.query('ROLLBACK').catch(() => undefined);
-          if (pending) await pending;
-          await Promise.allSettled([holder.end(), caller.end()]);
-        }
-      });
-    };
-
-    await waitPastExpiry({
-      name: 'B3 confirmation rechecks expiry after the manifest advisory lock waits',
-      lock: 'SELECT pg_advisory_xact_lock(hashtextextended($1::text,0))',
-      lockValues: (artifactId) => [artifactId],
-      blockingLock:
-        'The confirmation waits on the manifest artifact advisory lock.',
-    });
-
-    await waitPastExpiry({
-      name: 'B3 confirmation rechecks expiry after the artifact row lock waits',
-      lock: 'SELECT 1 FROM cc.artifacts WHERE id=$1 FOR UPDATE',
-      lockValues: (artifactId) => [artifactId],
-      blockingLock: 'The confirmation waits on the artifact row lock.',
-    });
-
     await check(
       'B3 confirmation takes the global access lock before its preview row',
       async () => {
@@ -1882,7 +1798,11 @@ export async function qualifyDeviceUpdates({
           const callerPid = (
             await caller.query('SELECT pg_backend_pid() AS pid')
           ).rows[0].pid;
-          pending = new DeviceUpdates(databaseFor(caller), cache, storage)
+          pending = new DeviceUpdates(
+            databaseFor(caller),
+            cache,
+            confirmationsFor(databaseFor(caller)),
+          )
             .confirm(session, current, other.previewId, {
               manifestDigest: other.manifestDigest,
               acknowledged: true,
@@ -1957,7 +1877,11 @@ export async function qualifyDeviceUpdates({
           const callerPid = (
             await caller.query('SELECT pg_backend_pid() AS pid')
           ).rows[0].pid;
-          pending = new DeviceUpdates(databaseFor(caller), cache, storage)
+          pending = new DeviceUpdates(
+            databaseFor(caller),
+            cache,
+            confirmationsFor(databaseFor(caller)),
+          )
             .preview(session, current, {
               ...key,
               changes: [{ field: 'annotatedLocation', mode: 'clear' }],
@@ -2057,7 +1981,11 @@ export async function qualifyDeviceUpdates({
           const callerPid = (
             await caller.query('SELECT pg_backend_pid() AS pid')
           ).rows[0].pid;
-          pending = new DeviceUpdates(databaseFor(caller), cache, storage)
+          pending = new DeviceUpdates(
+            databaseFor(caller),
+            cache,
+            confirmationsFor(databaseFor(caller)),
+          )
             .preview(sessionFor(victim, 1), current, {
               ...key,
               changes: [{ field: 'annotatedLocation', mode: 'clear' }],
@@ -2326,19 +2254,12 @@ export async function qualifyDeviceUpdates({
     await check(
       'U6 the confirmation writes six operations and eleven field rows',
       async () => {
-        const confirmed = await updates.confirm(
-          session,
-          current,
-          twoFieldPreview.previewId,
-          {
-            manifestDigest: twoFieldPreview.manifestDigest,
-            acknowledged: true,
-          },
-        );
-        twoFieldJob = confirmed.receipt.jobId;
-        assert.equal(confirmed.receipt.deviceCount, 6);
+        // The operation rows belong to the old path, which stays until card B10.
+        const confirmed = await oldPathConfirm(twoFieldPreview);
+        twoFieldJob = confirmed.jobId;
+        assert.equal(confirmed.deviceCount, 6);
         assert.equal(
-          confirmed.receipt.updateCount,
+          confirmed.updateCount,
           6,
           'The receipt counts devices, not field rows.',
         );
@@ -2623,17 +2544,8 @@ export async function qualifyDeviceUpdates({
             disposition: 'eligible',
           },
         ]);
-        const confirmed = await updates.confirm(
-          session,
-          current,
-          preview.preview_id,
-          {
-            manifestDigest: digest,
-            acknowledged: true,
-          },
-        );
-        assert.equal(confirmed.existing, false);
-        assert.equal(confirmed.receipt.deviceCount, 2);
+        const confirmed = await oldPathConfirm(preview);
+        assert.equal(confirmed.deviceCount, 2);
         const fields = (
           await migrator.query(
             `SELECT o.device_id,o.operation_number,f.field,f.requested_value,f.baseline_value
@@ -2643,7 +2555,7 @@ export async function qualifyDeviceUpdates({
              WHERE f.job_id=$1
              ORDER BY o.operation_number,array_position(ARRAY['annotatedLocation','annotatedAssetId',
                'annotatedUser','notes','orgUnitPath']::text[],f.field)`,
-            [confirmed.receipt.jobId],
+            [confirmed.jobId],
           )
         ).rows;
         assert.deepEqual(fields, [
@@ -2716,12 +2628,14 @@ export async function qualifyDeviceUpdates({
         assert.deepEqual(manifest, { outcome: 'preview-conflict' });
         const recorder = recordingStorage();
         await rejects(
-          new DeviceUpdates(database, cache, recorder.storage).confirm(
-            session,
-            current,
-            preview.preview_id,
-            { manifestDigest: digest, acknowledged: true },
-          ),
+          new DeviceUpdates(
+            database,
+            cache,
+            confirmationsFor(database, recorder.storage),
+          ).confirm(session, current, preview.preview_id, {
+            manifestDigest: digest,
+            acknowledged: true,
+          }),
           'preview-conflict',
           409,
         );
@@ -2764,12 +2678,14 @@ export async function qualifyDeviceUpdates({
         try {
           const recorder = recordingStorage();
           await rejects(
-            new DeviceUpdates(database, cache, recorder.storage).confirm(
-              session,
-              current,
-              preview.preview_id,
-              { manifestDigest: digest, acknowledged: true },
-            ),
+            new DeviceUpdates(
+              database,
+              cache,
+              confirmationsFor(database, recorder.storage),
+            ).confirm(session, current, preview.preview_id, {
+              manifestDigest: digest,
+              acknowledged: true,
+            }),
             'preview-changed',
             409,
           );

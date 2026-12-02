@@ -34,7 +34,11 @@ registerHooks({
 });
 
 const require = createRequire(import.meta.url);
-const { ForbiddenException, Module } = require('@nestjs/common');
+const {
+  ForbiddenException,
+  Module,
+  UnprocessableEntityException,
+} = require('@nestjs/common');
 const { Test } = require('@nestjs/testing');
 
 const selection = {
@@ -95,7 +99,14 @@ let respond;
 let syncAnswer;
 /** The number of database calls, so a refused read shows that it called no service method. */
 let serviceCalls;
-let storeJsonCalls;
+/** The confirmations that reached the write confirmer, in call order. */
+let confirmRequests;
+/** The answer of the next confirmation. */
+let confirmAnswer;
+/** A refusal that the next confirmation raises. */
+let confirmFailure;
+/** The dispatcher passes that the job service double ran. */
+let dispatched;
 
 before(async () => {
   const [
@@ -131,7 +142,19 @@ before(async () => {
   allowed = new Set();
   syncAnswer = connected;
   serviceCalls = 0;
-  storeJsonCalls = 0;
+  confirmRequests = [];
+  dispatched = [];
+  confirmFailure = null;
+  confirmAnswer = {
+    receipt: {
+      jobId: '44444444-4444-4444-8444-444444444444',
+      displayId: 'CMB-001',
+      status: 'accepted',
+      deviceCount: 1,
+      updateCount: 1,
+    },
+    existing: false,
+  };
   respond = async () => ({ rows: [] });
   const database = {
     connection: { query: (text, values) => respond(text, values) },
@@ -150,9 +173,10 @@ before(async () => {
         }),
     },
     {
-      storeJson: async () => {
-        storeJsonCalls += 1;
-        return 'artifact';
+      confirm: async (request) => {
+        confirmRequests.push(request);
+        if (confirmFailure) throw confirmFailure;
+        return confirmAnswer;
       },
     },
   );
@@ -184,7 +208,15 @@ before(async () => {
       { provide: DevicesService, useValue: { sync: async () => syncAnswer } },
       { provide: DeviceActionsService, useValue: actions },
       { provide: AuthService, useValue: auth },
-      { provide: JobService, useValue: { admit: async () => undefined } },
+      {
+        provide: JobService,
+        useValue: {
+          dispatchBatches: async (customerId) => {
+            dispatched.push(customerId);
+            return 0;
+          },
+        },
+      },
     ],
   })(ActionRoutesModule);
 
@@ -385,103 +417,63 @@ test('a preview whose action the person lacks answers 403 after the family guard
   ]);
 });
 
-test('WIPE on a Powerwash preview answers 422 and stores no manifest', async () => {
+test('WIPE on a Powerwash preview answers the phrase refusal of the confirmer', async () => {
   checks = [];
   allowed = new Set(['devices:read', 'devices:bulk-actions', 'devices:wipe']);
-  storeJsonCalls = 0;
-  respond = async (text) => {
-    if (text.includes('FROM cc.device_update_previews'))
-      return { rows: [previewRow({ action: 'powerwash' })] };
-    if (text.includes('cc.read_device_update_preview_manifest'))
-      return {
-        rows: [
-          {
-            result: {
-              outcome: 'manifest',
-              manifest: {
-                preview: {
-                  previewId,
-                  action: 'powerwash',
-                  manifestDigest: digest,
-                },
-                targets: [],
-              },
-            },
-          },
-        ],
-      };
-    return { rows: [] };
-  };
+  confirmRequests.length = 0;
+  dispatched.length = 0;
+  confirmFailure = new UnprocessableEntityException({
+    reason: 'phrase-mismatch',
+  });
+  respond = async (text) =>
+    text.includes('FROM cc.device_update_previews')
+      ? { rows: [previewRow({ action: 'powerwash' })] }
+      : { rows: [] };
   const answer = await post(
     `/api/devices/commands/previews/${previewId}/confirm`,
     { manifestDigest: digest, acknowledged: true, typedPhrase: 'WIPE' },
   );
   assert.equal(answer.status, 422, JSON.stringify(answer.body));
   assert.deepEqual(answer.body, { reason: 'phrase-mismatch' });
-  assert.equal(storeJsonCalls, 0, 'A mismatch stores no manifest.');
+  assert.deepEqual(
+    confirmRequests.map((request) => request.typedPhrase),
+    ['WIPE'],
+    'The confirmer compares the typed phrase in its begin function.',
+  );
+  assert.deepEqual(
+    dispatched,
+    [],
+    'A refused confirmation dispatches nothing.',
+  );
   assert.deepEqual(checks, [
     'devices:read',
     'devices:bulk-actions',
     'devices:wipe',
   ]);
+  confirmFailure = null;
 });
 
-test('a trimmed DEPROVISION phrase creates a status job', async () => {
+test('a trimmed DEPROVISION phrase reaches the status confirmation', async () => {
   checks = [];
   allowed = new Set([
     'devices:read',
     'devices:bulk-actions',
     'devices:deprovision',
   ]);
-  storeJsonCalls = 0;
-  let confirmValues;
-  respond = async (text, values) => {
-    if (text.includes('FROM cc.device_update_previews'))
-      return {
-        rows: [
-          previewRow({ action: 'deprovision', deprovision_reason: RETIRING }),
-        ],
-      };
-    if (text.includes('cc.read_device_update_preview_manifest'))
-      return {
-        rows: [
-          {
-            result: {
-              outcome: 'manifest',
-              manifest: {
-                preview: {
-                  previewId,
-                  action: 'deprovision',
-                  deprovisionReason: RETIRING,
-                  manifestDigest: digest,
-                },
-                targets: [],
-              },
-            },
-          },
-        ],
-      };
-    if (text.includes('cc.confirm_device_update_preview')) {
-      confirmValues = values;
-      return {
-        rows: [
-          {
-            result: {
-              outcome: 'created',
-              receipt: {
-                jobId: '44444444-4444-4444-8444-444444444444',
-                displayId: 'STS-001',
-                status: 'accepted',
-                deviceCount: 1,
-                updateCount: 1,
-              },
-            },
-          },
-        ],
-      };
-    }
-    return { rows: [] };
+  confirmRequests.length = 0;
+  dispatched.length = 0;
+  confirmAnswer = {
+    receipt: { ...confirmAnswer.receipt, displayId: 'STS-001' },
+    existing: false,
   };
+  respond = async (text) =>
+    text.includes('FROM cc.device_update_previews')
+      ? {
+          rows: [
+            previewRow({ action: 'deprovision', deprovision_reason: RETIRING }),
+          ],
+        }
+      : { rows: [] };
   const answer = await post(
     `/api/devices/status-changes/previews/${previewId}/confirm`,
     {
@@ -493,42 +485,38 @@ test('a trimmed DEPROVISION phrase creates a status job', async () => {
   assert.equal(answer.status, 201, JSON.stringify(answer.body));
   assert.equal(answer.body.displayId, 'STS-001');
   assert.equal(answer.body.status, 'accepted');
-  assert.equal(confirmValues[7], 'DEPROVISION', 'The route trims the phrase.');
-  assert.equal(storeJsonCalls, 1, 'The matching phrase stores the manifest.');
+  assert.equal(
+    confirmRequests[0].typedPhrase,
+    'DEPROVISION',
+    'The route trims the phrase.',
+  );
+  assert.deepEqual(
+    dispatched,
+    [connected.customerId],
+    'A committed confirmation runs one dispatcher pass.',
+  );
+  confirmAnswer = {
+    receipt: { ...confirmAnswer.receipt, displayId: 'CMB-001' },
+    existing: false,
+  };
 });
 
-test('a Reboot confirm refuses a typed phrase', async () => {
+test('a Reboot confirm forwards its typed phrase and answers the refusal', async () => {
   checks = [];
   allowed = new Set([
     'devices:read',
     'devices:bulk-actions',
     'devices:commands',
   ]);
-  storeJsonCalls = 0;
-  respond = async (text) => {
-    if (text.includes('FROM cc.device_update_previews'))
-      return { rows: [previewRow()] };
-    if (text.includes('cc.read_device_update_preview_manifest'))
-      return {
-        rows: [
-          {
-            result: {
-              outcome: 'manifest',
-              manifest: {
-                preview: {
-                  previewId,
-                  action: 'reboot',
-                  deprovisionReason: null,
-                  manifestDigest: digest,
-                },
-                targets: [],
-              },
-            },
-          },
-        ],
-      };
-    return { rows: [] };
-  };
+  confirmRequests.length = 0;
+  dispatched.length = 0;
+  confirmFailure = new UnprocessableEntityException({
+    reason: 'phrase-mismatch',
+  });
+  respond = async (text) =>
+    text.includes('FROM cc.device_update_previews')
+      ? { rows: [previewRow()] }
+      : { rows: [] };
   const answer = await post(
     `/api/devices/commands/previews/${previewId}/confirm`,
     { manifestDigest: digest, acknowledged: true, typedPhrase: 'REBOOT' },
@@ -536,15 +524,16 @@ test('a Reboot confirm refuses a typed phrase', async () => {
   assert.equal(answer.status, 422, JSON.stringify(answer.body));
   assert.deepEqual(answer.body, { reason: 'phrase-mismatch' });
   assert.equal(
-    storeJsonCalls,
-    0,
-    'An action without a phrase stores no manifest.',
+    confirmRequests[0].typedPhrase,
+    'REBOOT',
+    'An action without a phrase answers the begin refusal.',
   );
   assert.deepEqual(checks, [
     'devices:read',
     'devices:bulk-actions',
     'devices:commands',
   ]);
+  confirmFailure = null;
 });
 
 /**

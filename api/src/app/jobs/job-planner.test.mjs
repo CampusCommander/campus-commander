@@ -342,6 +342,26 @@ test('the writer receives the plan and the drop runs last', async () => {
   );
 });
 
+test('the kept preview targets leave for the caller to drop after its link', async () => {
+  const targets = [targetOf(0), targetOf(1), targetOf(2)];
+  const database = databaseOf(
+    routesOf({ preview: previewOf(), targets, fields: [] }),
+  );
+  const storage = storageOf();
+  const plan = await new JobPlanner(storage).plan(database, inputOf(), {
+    keepPreviewTargets: true,
+  });
+
+  assert.equal(plan.batchCount, 1);
+  assert.equal(
+    database.calls.some((call) =>
+      call.text.includes('cc.drop_confirmed_preview_targets('),
+    ),
+    false,
+    'Execute drops every preview of the plan after its link.',
+  );
+});
+
 test('a storage failure keeps the earlier staged files for the caller to discard', async () => {
   const targets = Array.from({ length: 1001 }, (_, ordinal) =>
     targetOf(ordinal),
@@ -353,7 +373,7 @@ test('a storage failure keeps the earlier staged files for the caller to discard
   const staged = [];
 
   await assert.rejects(
-    new JobPlanner(storage).plan(database, inputOf(), staged),
+    new JobPlanner(storage).plan(database, inputOf(), { staged }),
     /The artifact store is unavailable\./,
   );
   assert.equal(staged.length, 1);

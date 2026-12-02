@@ -160,8 +160,8 @@ let planLock;
 let allowed;
 /** The action checks that the route ran, in order. */
 let checks;
-/** The admissions that ran after the commit. */
-let admissions;
+/** The dispatcher passes that ran after the commit. */
+let dispatches;
 /** Header checks that the guard refused. */
 let denied;
 
@@ -292,7 +292,7 @@ function reset({ actions, recordedStatuses = null } = {}) {
   nowOffset = 0;
   pool = { inUse: 0, peak: 0, failures: 0 };
   planLock = { owner: null, waiters: [] };
-  admissions = [];
+  dispatches = [];
   checks = [];
   denied = [];
   allowed = new Set(
@@ -490,21 +490,34 @@ function manifestAnswer(values) {
   };
 }
 
-/** The job that one confirmation creates, as `cc.confirm_device_update_preview` creates it. */
-function confirmAnswer(values) {
-  const [, , customerId, previewId, digest, artifactId, , phrase] = values;
-  const preview = previews.get(previewId);
+/**
+ * The confirmation of card B9c, as `DeviceWriteConfirm.confirmWithin` answers it inside the Execute
+ * transaction. The begin check, the planner, and the finish check run in their own unit tests and in
+ * the device write confirm integration suite. This double records the request, stages one job
+ * manifest, and answers the receipt.
+ */
+function confirmWithinAnswer(client, request, options) {
+  assert.equal(
+    client.transaction,
+    true,
+    'The confirmation runs on the Execute transaction.',
+  );
+  const preview = previews.get(request.previewId);
   assert.ok(preview, 'A confirmation names one preview of this Execute.');
   assert.equal(
-    digest,
+    request.manifestDigest,
     preview.manifest_digest,
     'The seal digest is confirmed.',
   );
-  assert.ok(artifactId, 'The confirmation names a stored manifest.');
   assert.equal(
-    phrase,
+    request.typedPhrase,
     preview.action === 'deprovision' ? 'DEPROVISION' : null,
     'Only a Deprovision confirmation carries the phrase.',
+  );
+  assert.equal(
+    options.keepPreviewTargets,
+    true,
+    'Execute keeps the targets for its link and drops them after.',
   );
   const eligible = preview.targets.filter(
     (target) => target.disposition === 'eligible',
@@ -516,18 +529,35 @@ function confirmAnswer(values) {
     // cc.device_update_jobs.action holds the preview action, not the job action.
     action: preview.action,
     deviceCount: eligible.length,
-    customerId,
+    customerId: request.customerId,
   };
   createdJobs.push(job);
   preview.job = job;
-  confirmations.push({ previewId, phrase, digest });
-  if (confirmExisting)
-    return { outcome: 'existing', receipt: storedReceipt(job) };
-  return {
-    outcome: 'created',
-    // The stored receipt of `cc.device_update_receipt` holds no action, and the route adds it.
-    receipt: storedReceipt(job),
+  confirmations.push({
+    previewId: request.previewId,
+    phrase: request.typedPhrase,
+    digest: request.manifestDigest,
+  });
+  const staged = {
+    artifactId: `artifact-job-${createdJobs.length}`,
+    attemptId: `attempt-job-${createdJobs.length}`,
+    sizeBytes: 10,
+    sha256: 'b'.repeat(64),
   };
+  options.staged.push(staged);
+  artifacts.push(
+    Buffer.from(
+      JSON.stringify({
+        jobId: job.jobId,
+        displayId: job.displayId,
+        action: job.action,
+        previewId: request.previewId,
+        deviceCount: job.deviceCount,
+      }),
+    ),
+  );
+  if (confirmExisting) return { existing: true, receipt: storedReceipt(job) };
+  return { existing: false, receipt: storedReceipt(job) };
 }
 
 /** The links, the waits, and the executed plan, as `cc.link_device_import_jobs` writes them. */
@@ -740,10 +770,18 @@ before(async () => {
       return { rows: [{ result: sealAnswer(values) }] };
     if (text.includes('cc.read_device_update_preview_manifest_page'))
       return { rows: [{ result: manifestAnswer(values) }] };
-    if (text.includes('cc.confirm_device_update_preview'))
-      return { rows: [{ result: confirmAnswer(values) }] };
     if (text.includes('cc.link_device_import_jobs'))
       return { rows: [{ result: linkAnswer(values) }] };
+    if (text.includes('cc.drop_confirmed_preview_targets')) {
+      const dropped = jsonb(values[0]);
+      assert.ok(
+        dropped.length >= 1,
+        'One drop names every preview of the plan.',
+      );
+      return {
+        rows: [{ result: { outcome: 'dropped', dropped: dropped.length } }],
+      };
+    }
     if (text.includes('FROM page p')) return { rows: pageRows(values) };
     if (text.includes("change_type='status' AND status_action='deprovision'"))
       return {
@@ -897,12 +935,18 @@ before(async () => {
   };
   const orchestration = { startDeviceImport: async () => 'execution-1' };
   const jobs = {
-    admit: async (customerId) => {
-      admissions.push(customerId);
-      return true;
+    dispatchBatches: async (customerId) => {
+      dispatches.push(customerId);
+      return 1;
     },
   };
-  executeService = new DeviceImportExecute(database, storage, jobs, testClock);
+  executeService = new DeviceImportExecute(database, storage, jobs, {
+    clock: testClock,
+    confirm: {
+      confirmWithin: async (client, request, options) =>
+        confirmWithinAnswer(client, request, options),
+    },
+  });
   const devicesService = {
     sync: async () => {
       if (!allowed.has('devices:read'))
@@ -1037,9 +1081,9 @@ test('an execute fills one edit preview, links each change, and answers its rece
     'Every step runs in one transaction.',
   );
   assert.deepEqual(
-    admissions,
+    dispatches,
     [customer],
-    'The handler admits after the commit.',
+    'The handler dispatches after the commit.',
   );
   // The steps of design section 7 run in order, and the link comes after every confirmation.
   assert.deepEqual(
@@ -1053,13 +1097,9 @@ test('an execute fills one edit preview, links each change, and answers its rece
         return 'add';
       if (statement.text.includes('cc.seal_device_update_preview'))
         return 'seal';
-      if (
-        statement.text.includes('cc.read_device_update_preview_manifest_page')
-      )
-        return 'manifest';
-      if (statement.text.includes('cc.confirm_device_update_preview'))
-        return 'confirm';
       if (statement.text.includes('cc.link_device_import_jobs')) return 'link';
+      if (statement.text.includes('cc.drop_confirmed_preview_targets'))
+        return 'drop';
       if (
         statement.text.includes('i.status_permissions') ||
         statement.text.includes('WHERE j.customer_id=$1 AND j.display_id=$2')
@@ -1085,9 +1125,8 @@ test('an execute fills one edit preview, links each change, and answers its rece
       'open',
       'add',
       'seal',
-      'manifest',
-      'confirm',
       'link',
+      'drop',
       'counts',
       'person',
       'receipt-actions',
@@ -1098,87 +1137,23 @@ test('an execute fills one edit preview, links each change, and answers its rece
     ['devices:read', 'devices:write', 'devices:bulk-actions'],
     'A plan of field changes rechecks no status permission.',
   );
-  // The manifest is staged as one artifact of the streamed stage.
+  // The planner stages one job manifest per job. The preview manifest is gone (card B9c).
   assert.equal(artifacts.length, 1);
   const document = JSON.parse(artifacts[0].toString('utf8'));
-  assert.equal(document.preview.previewId, [...previews.keys()][0]);
-  assert.equal(document.preview.action, 'annotated-location');
+  assert.equal(document.previewId, [...previews.keys()][0]);
+  assert.equal(document.action, 'annotated-location');
+  assert.equal(document.jobId, createdJobs[0].jobId);
+  assert.equal(document.displayId, createdJobs[0].displayId);
+  assert.equal(document.deviceCount, 1);
   assert.equal(
-    document.preview.manifestDigest,
-    sealedDigests.values().next().value,
+    statementsOf('cc.read_device_update_preview_manifest_page').length,
+    0,
+    'A confirmation stages no preview manifest.',
   );
-  assert.equal(document.preview.eligible, 1);
-  assert.equal(document.targets.length, 1);
-  assert.equal(document.targets[0].device_id, 'dev-a');
-  assert.deepEqual(document.targets[0].fields, [
-    {
-      field: 'notes',
-      requestedValue: 'Note dev-a',
-      observedValue: null,
-      baselineValue: null,
-      disposition: 'eligible',
-    },
-  ]);
-  assert.equal(document.requester, actor);
-  assert.equal(document.confirmer, actor);
-});
-
-test('the streamed manifest holds the bytes of the built document', async () => {
-  reset();
-  const answer = await execute();
-  assert.equal(answer.status, 200, JSON.stringify(answer.body));
-  const preview = [...previews.values()][0];
-  const [head, ...rest] = artifacts;
-  assert.equal(rest.length, 0);
-  const document = {
-    preview: {
-      previewId: preview.preview_id,
-      displayId: preview.display_id,
-      customerId: customer,
-      createdBy: actor,
-      permissionVersion: 7,
-      generation: 3,
-      action: 'annotated-location',
-      deprovisionReason: null,
-      changes: [],
-      selected: 1,
-      eligible: 1,
-      unchanged: 0,
-      excluded: 0,
-      conflicts: 0,
-      fieldChanges: 1,
-      oldestObservedAt: null,
-      preparedAt: preview.prepared_at,
-      expiresAt: preview.expires_at,
-      manifestDigest: sealedDigests.get(preview.preview_id),
-    },
-    targets: [
-      {
-        ordinal: 0,
-        device_id: 'dev-a',
-        serial_number: 'SN-dev-a',
-        org_unit_path: '/School A',
-        observed_at: preview.targets[0].observed_at,
-        disposition: 'eligible',
-        exclusion_reason: null,
-        fields: [
-          {
-            field: 'notes',
-            requestedValue: 'Note dev-a',
-            observedValue: null,
-            baselineValue: null,
-            disposition: 'eligible',
-          },
-        ],
-      },
-    ],
-    requester: actor,
-    confirmer: actor,
-  };
   assert.equal(
-    head.toString('utf8'),
-    `${JSON.stringify(document)}\n`,
-    'The stream carries the built document and one trailing newline.',
+    statementsOf('cc.drop_confirmed_preview_targets').length,
+    1,
+    'One drop removes every preview target of the plan.',
   );
 });
 
@@ -1341,21 +1316,13 @@ test('a plan of 260 devices fills its preview in pages of 250 and keeps the buil
     manifestDigest(built),
     'The paged digest equals the built one.',
   );
-  // The manifest streams 250 targets per read, and the document holds every target.
-  const reads = statementsOf('cc.read_device_update_preview_manifest_page');
-  assert.equal(reads.length, 2, 'One full page and the short closing read.');
-  assert.deepEqual(
-    reads.map((read) => read.values[4]),
-    [null, 249],
-    'Each read names the ordinal after the page before it.',
+  assert.equal(
+    statementsOf('cc.read_device_update_preview_manifest_page').length,
+    0,
+    'A confirmation stages no preview manifest.',
   );
-  const document = JSON.parse(artifacts[0].toString('utf8'));
-  assert.equal(document.targets.length, 260);
-  assert.deepEqual(
-    ids(document.targets.map((target) => target.device_id)),
-    names,
-    'The manifest keeps the device ID order of the plan read.',
-  );
+  assert.equal(artifacts.length, 1, 'One plan stages one job manifest.');
+  assert.equal(JSON.parse(artifacts[0].toString('utf8')).deviceCount, 260);
 });
 
 test('a Deprovision plan needs the typed phrase, trimmed and compared exactly', async () => {
@@ -1521,9 +1488,13 @@ test('an executed plan answers 200 with its stored receipts and creates no job',
   assert.equal(answer.body.conflicts, 1);
   assert.equal(createdJobs.length, 1, 'A repeat creates no second job.');
   assert.equal(statementsOf('cc.add_device_update_preview_targets').length, 0);
-  assert.equal(statementsOf('cc.confirm_device_update_preview').length, 0);
+  assert.equal(
+    confirmations.length,
+    0,
+    'An executed repeat confirms nothing new.',
+  );
   assert.equal(statementsOf('cc.link_device_import_jobs').length, 0);
-  assert.deepEqual(admissions, [], 'A repeat admits nothing new.');
+  assert.deepEqual(dispatches, [], 'A repeat dispatches nothing new.');
 });
 
 test('another plan revision answers 409 and an expired plan answers 410', async () => {
@@ -1572,7 +1543,7 @@ test('a plan with no change left answers 409 nothing-to-run and stays open', asy
   assert.deepEqual(transactions, ['rollback']);
   assert.equal(createdJobs.length, 0);
   assert.equal(statementsOf('cc.link_device_import_jobs').length, 0);
-  assert.equal(admissions.length, 0);
+  assert.equal(dispatches.length, 0);
   assert.equal(
     changes[0].not_run_reason,
     null,
@@ -1590,11 +1561,11 @@ test('a refused link rolls back every job of the plan', async () => {
   assert.equal(createdJobs.length, 0, 'No job survives the refusal.');
   assert.equal(planState, 'open');
   assert.equal(changes[0].linked_job_id, null);
-  assert.equal(admissions.length, 0);
+  assert.equal(dispatches.length, 0);
   assert.deepEqual(
     discards.map((one) => one.artifactId),
-    ['artifact-manifest-1', 'artifact-manifest-2'],
-    'The store removes the manifest file of each preview that rolled back.',
+    ['artifact-job-1', 'artifact-job-2'],
+    'The store removes the job manifest file of each preview that rolled back.',
   );
 });
 
@@ -1698,15 +1669,20 @@ test('no call of Execute passes more than one page', async () => {
       'A mark call names 250 reasons.',
     );
   }
-  const reads = statementsOf('cc.read_device_update_preview_manifest_page');
-  assert.ok(reads.length >= 3, 'The manifest arrives in pages.');
+  const reads = statementsOf('FROM page p');
+  assert.ok(reads.length >= 3, 'The plan read takes one page at a time.');
+  assert.equal(
+    statementsOf('cc.read_device_update_preview_manifest_page').length,
+    0,
+    'A confirmation stages no preview manifest.',
+  );
   const link = statementsOf('cc.link_device_import_jobs')[0];
   assert.ok(
     jsonb(link.values[5]).length <= 7,
     'A link call names seven previews at most.',
   );
   const document = JSON.parse(artifacts[0].toString('utf8'));
-  assert.equal(document.targets.length, 600);
+  assert.equal(document.deviceCount, 600);
 });
 
 test('the link binds its previews and its reasons as JSON documents', async () => {
@@ -1748,8 +1724,8 @@ test('a plan that expires during a mark answers 410 and rolls back every preview
   assert.deepEqual(transactions, ['rollback'], 'The refusal rolls back.');
   assert.equal(createdJobs.length, 0);
   assert.equal(planState, 'open');
-  assert.equal(statementsOf('cc.confirm_device_update_preview').length, 0);
-  assert.deepEqual(admissions, []);
+  assert.equal(confirmations.length, 0, 'An expired plan confirms no preview.');
+  assert.deepEqual(dispatches, []);
 });
 
 test('four replays of an executed plan answer the receipts on four pool connections', async () => {
@@ -1845,5 +1821,5 @@ test('four Executes of one open plan create one set of jobs on four pool connect
     0,
     'No Execute waits for a connection that its own lock holder needs.',
   );
-  assert.deepEqual(admissions, [customer], 'Only the executor admits.');
+  assert.deepEqual(dispatches, [customer], 'Only the executor dispatches.');
 });

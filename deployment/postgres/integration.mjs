@@ -32,6 +32,7 @@ import { qualifyJobDetail } from './job-detail.integration.mjs';
 import { qualifyJobBatchCancelReconcile } from './job-batch-cancel-reconcile.integration.mjs';
 import { qualifyJobRouteSwitch } from './job-route-switch.integration.mjs';
 import { qualifyDeviceWriteSwitch } from './device-write-switch.integration.mjs';
+import { qualifyDeviceWriteConfirm } from './device-write-confirm.integration.mjs';
 import { qualifyRestoredAccess } from './restore-access.integration.mjs';
 import { qualifyGoogleLifecycle } from './google-lifecycle.integration.mjs';
 import { qualifyGoogleHealth } from './google-health.integration.mjs';
@@ -865,6 +866,14 @@ try {
       connect,
       close,
       password,
+    })),
+  );
+  results.push(
+    ...(await qualifyDeviceWriteConfirm({
+      runtime,
+      migrator: migrators[0],
+      connect,
+      issuer,
     })),
   );
   const broken = [

@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict';
 import { createHash, randomUUID } from 'node:crypto';
+import { chmod, mkdtemp, rm } from 'node:fs/promises';
 import { readFileSync } from 'node:fs';
 import { registerHooks } from 'node:module';
-import { resolve } from 'node:path';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { transformSync } from 'esbuild';
 import 'reflect-metadata';
@@ -51,8 +53,12 @@ const load = async () => {
   const devices = await module('api/src/app/devices/devices.service.ts');
   const auth = await module('api/src/app/auth/auth.service.ts');
   const database = await module('api/src/app/database/database.service.ts');
+  const confirm = await module('api/src/app/devices/device-write-confirm.ts');
+  const planner = await module('api/src/app/jobs/job-planner.ts');
   return {
     DeviceActions: actions.DeviceActions,
+    DeviceWriteConfirm: confirm.DeviceWriteConfirm,
+    JobPlanner: planner.JobPlanner,
     COMMAND_PREVIEW_FAMILY: actions.COMMAND_PREVIEW_FAMILY,
     STATUS_PREVIEW_FAMILY: actions.STATUS_PREVIEW_FAMILY,
     actionManifestDigest: actions.actionManifestDigest,
@@ -81,6 +87,8 @@ export async function qualifyDeviceActions({ runtime, migrator, issuer }) {
   const failures = [];
   const {
     DeviceActions,
+    DeviceWriteConfirm,
+    JobPlanner,
     COMMAND_PREVIEW_FAMILY,
     STATUS_PREVIEW_FAMILY,
     DEVICE_ACTION_ROUTE_ACTIONS,
@@ -106,7 +114,6 @@ export async function qualifyDeviceActions({ runtime, migrator, issuer }) {
   const selectionKey = selectionStorageKey(actor, key);
   const selections = new Map();
   const cache = { get: async (name) => selections.get(name) ?? null };
-  const storedDocuments = [];
   /** A published, ready artifact row for one stored manifest. The confirmation checks its state. */
   const publishArtifact = async () => {
     const id = randomUUID();
@@ -123,11 +130,39 @@ export async function qualifyDeviceActions({ runtime, migrator, issuer }) {
   };
   // The service stores the manifest before the confirmation function runs. Publish a real, ready
   // artifact for each stored document, so a confirmation that reaches the function finds one.
-  const storage = {
-    storeJson: async (document) => {
-      storedDocuments.push(document);
-      return publishArtifact();
+  // Card B9c stages the job files on the confirmation transaction, in a real artifact store.
+  const artifactDirectory = await mkdtemp(join(tmpdir(), 'cc-b3a-artifacts-'));
+  await chmod(artifactDirectory, 0o700);
+  const storePool = {
+    async connect() {
+      return {
+        query: (text, values) => runtime.query(text, values),
+        release: async () => undefined,
+      };
     },
+    query: (text, values) => runtime.query(text, values),
+  };
+  const { createArtifactStore } = await import(
+    pathToFileURL(resolve(process.cwd(), 'deployment/storage/index.mjs')).href
+  );
+  const artifactStore = await createArtifactStore({
+    pool: storePool,
+    root: artifactDirectory,
+    backend: 'local',
+  });
+  const stagings = [];
+  const plannerStorage = {
+    async storeJsonStreamWithin(client, source, maxBytes) {
+      const descriptor = await artifactStore.stageStreamWithin(
+        client,
+        { schemaVersion: 1, maxBytes },
+        source,
+      );
+      stagings.push(descriptor);
+      artifacts.add(descriptor.artifactId);
+      return descriptor;
+    },
+    discardStaged: (descriptor) => artifactStore.discardStaged(descriptor),
   };
   const database = {
     connection: { query: (text, values) => runtime.query(text, values) },
@@ -143,7 +178,35 @@ export async function qualifyDeviceActions({ runtime, migrator, issuer }) {
       }
     },
   };
-  const actions = new DeviceActions(database, cache, storage);
+  const confirmations = new DeviceWriteConfirm(
+    database,
+    new JobPlanner(plannerStorage),
+    plannerStorage,
+  );
+  const actions = new DeviceActions(database, cache, confirmations);
+  /** One confirmation through the old function, for a check that reads its operations. */
+  const oldPathConfirm = async (preview, actorSession, phrase) => {
+    const artifactId = await publishArtifact();
+    const result = (
+      await database.connection.query(
+        `SELECT cc.confirm_device_update_preview($1::uuid,$2::integer,$3::text,
+          $4::uuid,$5::text,$6::text,$7::uuid,$8::text) AS result`,
+        [
+          actorSession.identity.id,
+          actorSession.identity.permissionVersion,
+          customer,
+          preview.previewId,
+          preview.manifestDigest,
+          artifactId,
+          randomUUID(),
+          phrase,
+        ],
+      )
+    ).rows[0].result;
+    if (result.outcome !== 'created')
+      throw new Error(`The old path answered ${JSON.stringify(result)}.`);
+    return result.receipt;
+  };
   const current = { customerId: customer, generation };
   const grants = (
     names = [
@@ -1670,7 +1733,7 @@ export async function qualifyDeviceActions({ runtime, migrator, issuer }) {
           key,
         );
         assert.equal(preview.action, 'powerwash');
-        const storedBefore = storedDocuments.length;
+        const storedBefore = stagings.length;
         const jobsBefore = (
           await adminRow(
             'SELECT count(*)::integer AS count FROM cc.device_update_previews WHERE created_by=$1 AND job_id IS NOT NULL',
@@ -1698,9 +1761,9 @@ export async function qualifyDeviceActions({ runtime, migrator, issuer }) {
           },
         );
         assert.equal(
-          storedDocuments.length,
+          stagings.length,
           storedBefore,
-          'A mismatch stores no manifest.',
+          'A mismatch stages no job file.',
         );
         assert.equal(
           (
@@ -1737,6 +1800,33 @@ export async function qualifyDeviceActions({ runtime, migrator, issuer }) {
         assert.equal(accepted.existing, false);
         assert.match(accepted.receipt.displayId, /^CMD-\d{3,}$/);
         jobs.push(accepted.receipt.jobId);
+        // The API confirmation writes a pipeline job, and the old operation row stays absent.
+        const pipeline = await adminRow(
+          `SELECT j.status,j.kind,j.target_count,j.batch_count,
+            (SELECT count(*)::integer FROM cc.job_batches b WHERE b.job_id=j.job_id) AS batches,
+            (SELECT count(*)::integer FROM cc.device_update_operations o
+              WHERE o.job_id=j.job_id) AS operations
+          FROM cc.jobs j WHERE j.job_id=$1`,
+          [accepted.receipt.jobId],
+        );
+        assert.deepEqual(pipeline, {
+          status: 'running',
+          kind: 'device-command',
+          target_count: 1,
+          batch_count: 1,
+          batches: 1,
+          operations: 0,
+        });
+        assert.equal(
+          (
+            await adminRow(
+              'SELECT count(*)::integer AS count FROM cc.device_update_preview_targets WHERE preview_id=$1',
+              [preview.previewId],
+            )
+          ).count,
+          0,
+          'The planner drops the confirmed targets.',
+        );
       },
     );
 
@@ -1763,37 +1853,31 @@ export async function qualifyDeviceActions({ runtime, migrator, issuer }) {
           ),
           { action: 'deprovision', deprovision_reason: SAME_MODEL },
         );
-        const confirmed = await actions.confirm(
+        // The operation row belongs to the old path, which stays until card B10.
+        const confirmed = await oldPathConfirm(
+          preview,
           wipeSession,
-          current,
-          preview.previewId,
-          {
-            manifestDigest: preview.manifestDigest,
-            acknowledged: true,
-            typedPhrase: ' DEPROVISION ',
-          },
-          STATUS_PREVIEW_FAMILY,
+          'DEPROVISION',
         );
-        assert.equal(confirmed.existing, false);
-        assert.match(confirmed.receipt.displayId, /^STS-\d{3,}$/);
-        jobs.push(confirmed.receipt.jobId);
+        assert.match(confirmed.displayId, /^STS-\d{3,}$/);
+        jobs.push(confirmed.jobId);
         assert.deepEqual(
           await adminRow(`SELECT kind FROM cc.jobs WHERE job_id=$1`, [
-            confirmed.receipt.jobId,
+            confirmed.jobId,
           ]),
           { kind: 'device-status' },
         );
         assert.deepEqual(
           await adminRow(
             `SELECT action,preview_id FROM cc.device_update_jobs WHERE job_id=$1`,
-            [confirmed.receipt.jobId],
+            [confirmed.jobId],
           ),
           { action: 'deprovision', preview_id: preview.previewId },
         );
         assert.deepEqual(
           await adminRow(
             `SELECT baseline_value,requested_value FROM cc.device_update_operations WHERE job_id=$1`,
-            [confirmed.receipt.jobId],
+            [confirmed.jobId],
           ),
           { baseline_value: 'ACTIVE', requested_value: 'DEPROVISIONED' },
         );
@@ -1808,6 +1892,8 @@ export async function qualifyDeviceActions({ runtime, migrator, issuer }) {
       [customer, generation],
     );
     await cleanup().catch(() => undefined);
+    await artifactStore.close().catch(() => undefined);
+    await rm(artifactDirectory, { recursive: true, force: true });
   }
   if (failures.length)
     throw new Error(`Device action checks failed: ${failures.join(' | ')}`);

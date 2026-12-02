@@ -86,11 +86,24 @@ const previewRow = (extra = {}) => ({
   job_id: null,
   ...extra,
 });
+const unusedConfirmations = {
+  async confirm() {
+    throw new Error('This test confirms nothing.');
+  },
+};
+const receipt = (overrides = {}) => ({
+  jobId: '44444444-4444-4444-8444-444444444444',
+  displayId: 'STS-001',
+  status: 'accepted',
+  deviceCount: 1,
+  updateCount: 1,
+  ...overrides,
+});
 const actionsWith = (database) =>
   new DeviceActions(
     database,
     { get: async () => selectionJson },
-    { storeJson: async () => 'unused' },
+    unusedConfirmations,
   );
 const databaseOf = (query) => ({
   connection: { query },
@@ -456,31 +469,69 @@ test('a Deprovision preview freezes its reason, its digest, and its SQL argument
   );
 });
 
-test('a confirmation with no eligible target answers 422 nothing-to-update', async () => {
-  const actions = actionsWith(
-    databaseOf(async (text) => {
-      if (text.includes('FROM cc.device_update_previews'))
-        return { rows: [previewRow()] };
-      if (text.includes('cc.read_device_update_preview_manifest'))
-        return {
-          rows: [
-            {
-              result: {
-                outcome: 'manifest',
-                manifest: {
-                  preview: { previewId, manifestDigest: 'a'.repeat(64) },
-                  targets: [],
-                  requester: actor,
-                  confirmer: actor,
-                },
-              },
-            },
-          ],
-        };
-      if (text.includes('cc.confirm_device_update_preview'))
-        return { rows: [{ result: { outcome: 'nothing-to-update' } }] };
-      return { rows: [] };
-    }),
+test('a confirmation delegates to the write confirmer with the trimmed phrase', async () => {
+  const calls = [];
+  const confirmations = {
+    async confirm(request) {
+      calls.push(request);
+      return { receipt: receipt(), existing: false };
+    },
+  };
+  const actions = new DeviceActions(
+    databaseOf(async (text) =>
+      text.includes('FROM cc.device_update_previews')
+        ? {
+            rows: [
+              previewRow({
+                action: 'deprovision',
+                deprovision_reason: 'DEPROVISION_REASON_RETIRING_DEVICE',
+              }),
+            ],
+          }
+        : { rows: [] },
+    ),
+    { get: async () => selectionJson },
+    confirmations,
+  );
+  const result = await actions.confirm(
+    session,
+    current,
+    previewId,
+    {
+      manifestDigest: 'a'.repeat(64),
+      acknowledged: true,
+      typedPhrase: ' DEPROVISION ',
+    },
+    STATUS_PREVIEW_FAMILY,
+  );
+  assert.equal(result.existing, false);
+  assert.deepEqual(calls, [
+    {
+      actorId: actor,
+      permissionVersion: 1,
+      customerId: customer,
+      previewId,
+      manifestDigest: 'a'.repeat(64),
+      typedPhrase: 'DEPROVISION',
+    },
+  ]);
+});
+
+test('a confirmation of another route family answers 404 before the confirmer', async () => {
+  let confirmed = 0;
+  const actions = new DeviceActions(
+    databaseOf(async (text) =>
+      text.includes('FROM cc.device_update_previews')
+        ? { rows: [previewRow({ action: 'reboot' })] }
+        : { rows: [] },
+    ),
+    { get: async () => selectionJson },
+    {
+      confirm: async () => {
+        confirmed += 1;
+        return { receipt: receipt(), existing: false };
+      },
+    },
   );
   await assert.rejects(
     actions.confirm(
@@ -491,11 +542,12 @@ test('a confirmation with no eligible target answers 422 nothing-to-update', asy
       STATUS_PREVIEW_FAMILY,
     ),
     (error) => {
-      assert.equal(error.getStatus(), 422);
-      assert.deepEqual(error.getResponse(), { reason: 'nothing-to-update' });
+      assert.equal(error.getStatus(), 404);
+      assert.deepEqual(error.getResponse(), { reason: 'preview-not-found' });
       return true;
     },
   );
+  assert.equal(confirmed, 0, 'Another family reaches no confirmation.');
 });
 
 test('a status route does not read a command preview', async () => {
@@ -531,7 +583,7 @@ test('an empty selection answers 422 nothing-selected before any query', async (
       },
     },
     { get: async () => null },
-    { storeJson: async () => 'unused' },
+    unusedConfirmations,
   );
   await assert.rejects(
     actions.preview(session, current, 'reboot', key),
@@ -684,134 +736,6 @@ test('a stored action that the person may not use answers 403', async () => {
       return true;
     },
   );
-});
-
-test('a typed phrase mismatch answers 422 and stores no manifest', async () => {
-  let stored = 0;
-  let confirmed = 0;
-  const reason = 'DEPROVISION_REASON_RETIRING_DEVICE';
-  const actions = new DeviceActions(
-    databaseOf(async (text) => {
-      if (text.includes('FROM cc.device_update_previews'))
-        return {
-          rows: [
-            previewRow({ action: 'deprovision', deprovision_reason: reason }),
-          ],
-        };
-      if (text.includes('cc.read_device_update_preview_manifest'))
-        return {
-          rows: [
-            {
-              result: {
-                outcome: 'manifest',
-                manifest: {
-                  preview: {
-                    previewId,
-                    action: 'deprovision',
-                    manifestDigest: 'a'.repeat(64),
-                  },
-                  targets: [],
-                },
-              },
-            },
-          ],
-        };
-      if (text.includes('cc.confirm_device_update_preview')) {
-        confirmed += 1;
-        return { rows: [] };
-      }
-      return { rows: [] };
-    }),
-    { get: async () => selectionJson },
-    {
-      storeJson: async () => {
-        stored += 1;
-        return 'artifact';
-      },
-    },
-  );
-  for (const typedPhrase of ['WIPE', 'wipe', ' DEPROVISIONX ']) {
-    await assert.rejects(
-      actions.confirm(
-        session,
-        current,
-        previewId,
-        { manifestDigest: 'a'.repeat(64), acknowledged: true, typedPhrase },
-        STATUS_PREVIEW_FAMILY,
-      ),
-      (error) => {
-        assert.equal(error.getStatus(), 422, typedPhrase);
-        assert.deepEqual(error.getResponse(), { reason: 'phrase-mismatch' });
-        return true;
-      },
-    );
-  }
-  assert.equal(stored, 0, 'A mismatch stores no manifest.');
-  assert.equal(confirmed, 0, 'A mismatch calls no confirmation function.');
-});
-
-test('the trimmed phrase reaches the confirmation function', async () => {
-  const reason = 'DEPROVISION_REASON_RETIRING_DEVICE';
-  let confirmValues;
-  const actions = new DeviceActions(
-    databaseOf(async (text, values) => {
-      if (text.includes('FROM cc.device_update_previews'))
-        return {
-          rows: [
-            previewRow({ action: 'deprovision', deprovision_reason: reason }),
-          ],
-        };
-      if (text.includes('cc.read_device_update_preview_manifest'))
-        return {
-          rows: [
-            {
-              result: {
-                outcome: 'manifest',
-                manifest: {
-                  preview: { previewId, manifestDigest: 'a'.repeat(64) },
-                  targets: [],
-                },
-              },
-            },
-          ],
-        };
-      if (text.includes('cc.confirm_device_update_preview')) {
-        confirmValues = values;
-        return {
-          rows: [
-            {
-              result: {
-                outcome: 'created',
-                receipt: {
-                  jobId: '44444444-4444-4444-8444-444444444444',
-                  displayId: 'STS-001',
-                  status: 'accepted',
-                  deviceCount: 1,
-                  updateCount: 1,
-                },
-              },
-            },
-          ],
-        };
-      }
-      return { rows: [] };
-    }),
-    { get: async () => selectionJson },
-    { storeJson: async () => 'artifact' },
-  );
-  const result = await actions.confirm(
-    session,
-    current,
-    previewId,
-    {
-      manifestDigest: 'a'.repeat(64),
-      acknowledged: true,
-      typedPhrase: ' DEPROVISION ',
-    },
-    STATUS_PREVIEW_FAMILY,
-  );
-  assert.equal(result.existing, false);
-  assert.equal(confirmValues[7], 'DEPROVISION', 'The API trims the phrase.');
 });
 
 test('each Reconcile check runs its own action at the district scope', async () => {

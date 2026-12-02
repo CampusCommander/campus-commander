@@ -179,8 +179,11 @@ export class DeviceCommandsController {
       actionAuthorizer(this.auth, request, current),
     );
     if (result.existing) response.status(200);
+    // After the commit, run the dispatcher (design section 4.1). A missed run repeats on the tick.
     if (!result.existing)
-      await this.jobs.admit(current.customerId).catch(() => undefined);
+      await this.jobs
+        .dispatchBatches(current.customerId)
+        .catch(() => undefined);
     return result.receipt;
   }
 }
@@ -283,7 +286,9 @@ export class DeviceStatusChangesController {
     );
     if (result.existing) response.status(200);
     if (!result.existing)
-      await this.jobs.admit(current.customerId).catch(() => undefined);
+      await this.jobs
+        .dispatchBatches(current.customerId)
+        .catch(() => undefined);
     return result.receipt;
   }
 }

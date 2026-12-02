@@ -4,10 +4,8 @@ import {
   NotFoundException,
   UnprocessableEntityException,
 } from '@nestjs/common';
-import { createHash, randomUUID } from 'node:crypto';
+import { createHash } from 'node:crypto';
 import {
-  DEVICE_ACTION_PHRASES,
-  deviceActionJobReceiptSchema,
   deviceActionPreviewSchema,
   deviceActionTargetSchema,
   type DeprovisionReason,
@@ -27,8 +25,8 @@ import {
   measuredAt,
   type UpdatesCache,
   type UpdatesDatabase,
-  type UpdatesStorage,
 } from './device-updates';
+import type { DeviceWriteConfirm } from './device-write-confirm';
 import {
   hasSelection,
   parseSelection,
@@ -234,24 +232,20 @@ export function actionTargetRow(
   });
 }
 
-function receiptOf(value: unknown): DeviceActionJobReceipt {
-  return deviceActionJobReceiptSchema.parse(value);
-}
-
 /** The command and status previews and confirmations of section 7. */
 export class DeviceActions {
   private readonly database: UpdatesDatabase;
   private readonly cache: UpdatesCache;
-  private readonly storage: UpdatesStorage;
+  private readonly confirmations: DeviceWriteConfirm;
 
   constructor(
     database: UpdatesDatabase,
     cache: UpdatesCache,
-    storage: UpdatesStorage,
+    confirmations: DeviceWriteConfirm,
   ) {
     this.database = database;
     this.cache = cache;
-    this.storage = storage;
+    this.confirmations = confirmations;
   }
 
   private async selection(session: SessionResponse, key: DeviceSelectionKey) {
@@ -414,54 +408,16 @@ export class DeviceActions {
     family: readonly DeviceAction[],
     authorize?: DeviceActionAuthorizer,
   ): Promise<{ receipt: DeviceActionJobReceipt; existing: boolean }> {
-    // A preview of another route family answers as a missing preview before any job is read.
-    const row = await this.load(session, previewId, family, authorize);
-    const manifest = await this.call<Record<string, unknown>>(
-      this.database.connection,
-      `SELECT cc.read_device_update_preview_manifest($1::uuid,$2::integer,$3::text,$4::uuid)
-        AS result`,
-      [
-        session.identity.id,
-        session.identity.permissionVersion,
-        current.customerId,
-        previewId,
-      ],
-    );
-    if (manifest['outcome'] === 'existing')
-      return { receipt: receiptOf(manifest['receipt']), existing: true };
-    if (manifest['outcome'] !== 'manifest') deviceWriteFunctionError(manifest);
-    const document = manifest['manifest'] as {
-      preview?: { manifestDigest?: unknown };
-    };
-    if (document.preview?.manifestDigest !== input.manifestDigest)
-      throw new ConflictException({ reason: 'preview-changed' });
-    // The typed phrase of the action sits beside the digest check, before the manifest is stored,
-    // so a mismatch leaves no artifact (section 1).
-    const phrase = input.typedPhrase?.trim() ?? null;
-    const expected =
-      DEVICE_ACTION_PHRASES[row['action'] as DeviceAction] ?? null;
-    if (phrase !== expected)
-      throw new UnprocessableEntityException({ reason: 'phrase-mismatch' });
-    const artifactId = await this.storage.storeJson(document);
-    const result = await this.call<Record<string, unknown>>(
-      this.database.connection,
-      `SELECT cc.confirm_device_update_preview($1::uuid,$2::integer,$3::text,$4::uuid,
-        $5::text,$6::text,$7::uuid,$8::text) AS result`,
-      [
-        session.identity.id,
-        session.identity.permissionVersion,
-        current.customerId,
-        previewId,
-        input.manifestDigest,
-        artifactId,
-        randomUUID(),
-        phrase,
-      ],
-    );
-    if (result['outcome'] === 'created')
-      return { receipt: receiptOf(result['receipt']), existing: false };
-    if (result['outcome'] === 'existing')
-      return { receipt: receiptOf(result['receipt']), existing: true };
-    return deviceWriteFunctionError(result);
+    // A preview of another route family answers as a missing preview before any job is read. The
+    // typed phrase runs in `cc.begin_device_write_confirm`, so a mismatch stages no file.
+    await this.load(session, previewId, family, authorize);
+    return this.confirmations.confirm({
+      actorId: session.identity.id,
+      permissionVersion: session.identity.permissionVersion,
+      customerId: current.customerId,
+      previewId,
+      manifestDigest: input.manifestDigest,
+      typedPhrase: input.typedPhrase?.trim() ?? null,
+    });
   }
 }

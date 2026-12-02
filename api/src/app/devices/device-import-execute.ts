@@ -5,7 +5,6 @@ import {
   NotFoundException,
   UnprocessableEntityException,
 } from '@nestjs/common';
-import { randomUUID } from 'node:crypto';
 import {
   DEPROVISION_REASONS,
   DEVICE_ACTION_PHRASES,
@@ -34,13 +33,13 @@ import {
   ManifestDigest,
   deviceWriteFunctionError,
   editPreviewTargets,
-  measuredAt,
   targetDocument,
   type PreviewTarget,
 } from './device-updates';
 import { importPlanAnswer } from './device-imports';
 import type { StagedArtifact } from '../storage/storage.service';
 import { logSwallowedError } from '../error-log';
+import { DeviceWriteConfirm } from './device-write-confirm';
 
 /**
  * Execute of one import plan
@@ -55,13 +54,6 @@ const PAGE_SIZE = 250;
 
 /** A preview of Execute lives 15 minutes, as the built preview routes do. */
 const PREVIEW_MINUTES = 15;
-
-/**
- * The largest manifest that Execute streams. The seal keeps 100,000 targets, and a target holds at
- * most 51,648 UTF-16 units, which JSON escapes into at most six characters each. 64 GiB stays above
- * that arithmetic bound of the target domain.
- */
-const MANIFEST_MAX_BYTES = 64 * 1024 * 1024 * 1024;
 
 /** The status actions of a plan, in the run order of their jobs (design section 7, step 8). */
 const STATUS_ACTIONS: readonly DeviceStatusAction[] = [
@@ -131,11 +123,7 @@ const addSql =
 const sealSql =
   'SELECT cc.seal_device_update_preview($1::uuid,$2::integer,$3::text,$4::uuid,$5::text) AS result';
 
-const manifestPageSql =
-  'SELECT cc.read_device_update_preview_manifest_page($1::uuid,$2::integer,$3::text,$4::uuid,$5::integer) AS result';
-
-const confirmSql =
-  'SELECT cc.confirm_device_update_preview($1::uuid,$2::integer,$3::text,$4::uuid,$5::text,$6::text,$7::uuid,$8::text) AS result';
+const dropSql = 'SELECT cc.drop_confirmed_preview_targets($1::jsonb) AS result';
 
 const linkSql =
   'SELECT cc.link_device_import_jobs($1::uuid,$2::integer,$3::text,$4::uuid,$5::uuid,$6::jsonb,$7::jsonb,$8::uuid) AS result';
@@ -178,8 +166,17 @@ export interface ExecuteStorage {
     attemptId: string;
   }): Promise<unknown>;
 }
-export interface ExecuteAdmission {
-  admit(customerId: string): Promise<boolean>;
+export interface ExecuteDispatch {
+  /** One dispatcher pass after the commit (addendum section 4.1). */
+  dispatchBatches(customerId: string): Promise<number>;
+}
+
+/** One Execute service: the clock and the confirmation of card B9c. */
+export interface DeviceImportExecuteOptions {
+  /** Monotonic milliseconds of the plan status answer. */
+  clock?: () => number;
+  /** The begin check, the planner, and the finish check of every preview. */
+  confirm: DeviceWriteConfirm;
 }
 
 /** One change that Execute leaves out of its previews, with its reason. */
@@ -388,51 +385,24 @@ function paginate<T>(values: readonly T[]): T[][] {
   return pages;
 }
 
-/**
- * The preview part of one manifest document, in the shape of
- * `cc.read_device_update_preview_manifest` (017-jobs.sql). An edit list stores its requests on its
- * targets, so its change list is empty.
- */
-function manifestPreview(row: Record<string, unknown>) {
-  return {
-    previewId: row['preview_id'],
-    displayId: row['display_id'],
-    customerId: row['customer_id'],
-    createdBy: row['created_by'],
-    permissionVersion: row['permission_version'],
-    generation: row['generation'],
-    action: row['action'],
-    deprovisionReason: row['deprovision_reason'] ?? null,
-    changes: [],
-    selected: row['selected'],
-    eligible: row['eligible'],
-    unchanged: row['unchanged'],
-    excluded: row['excluded'],
-    conflicts: row['conflicts'],
-    fieldChanges: row['field_changes'],
-    oldestObservedAt: measuredAt(row['oldest_observed_at']),
-    preparedAt: measuredAt(row['prepared_at']),
-    expiresAt: measuredAt(row['expires_at']),
-    manifestDigest: row['manifest_digest'],
-  };
-}
-
 export class DeviceImportExecute {
   private readonly database: ExecuteDatabase;
   private readonly storage: ExecuteStorage;
-  private readonly jobs: ExecuteAdmission;
+  private readonly jobs: ExecuteDispatch;
+  private readonly confirmations: DeviceWriteConfirm;
   private readonly clock: () => number;
 
   constructor(
     database: ExecuteDatabase,
     storage: ExecuteStorage,
-    jobs: ExecuteAdmission,
-    clock: () => number = () => Date.now(),
+    jobs: ExecuteDispatch,
+    options: DeviceImportExecuteOptions,
   ) {
     this.database = database;
     this.storage = storage;
     this.jobs = jobs;
-    this.clock = clock;
+    this.confirmations = options.confirm;
+    this.clock = options.clock ?? (() => Date.now());
   }
 
   /** Run one SECURITY DEFINER function and return its JSON result. */
@@ -448,10 +418,10 @@ export class DeviceImportExecute {
   }
 
   /**
-   * Run the thirteen steps of design section 7 in one transaction, then admit the jobs that it
-   * created. A document, a result set, and a call of this method never hold more than one page.
-   * Every step reads through the transaction client, so a plan lock holder never borrows a second
-   * connection from the pool (review round 1, R3).
+   * Run the thirteen steps of design section 7 in one transaction, then run one dispatcher pass
+   * for the jobs that it created. A document, a result set, and a call of this method never hold
+   * more than one page. Every step reads through the transaction client, so a plan lock holder
+   * never borrows a second connection from the pool (review round 1, R3).
    */
   async execute(
     session: SessionResponse,
@@ -460,8 +430,8 @@ export class DeviceImportExecute {
     input: DeviceImportExecuteRequest,
     correlationId: string,
   ): Promise<DeviceImportExecuteAnswer> {
-    // The manifests of a rolled-back transaction lose their artifact rows. Their files leave with
-    // the transaction, so the store removes each attempted file after the rollback.
+    // The files of a rolled-back transaction lose their artifact rows. Their files leave with the
+    // transaction, so the store removes each attempted file after the rollback.
     const staged: StagedArtifact[] = [];
     let outcome: LockedOutcome;
     try {
@@ -480,11 +450,11 @@ export class DeviceImportExecute {
       await this.discard(staged);
       throw error;
     }
-    // After the commit, run admission (design section 7, step 13). A missed run repeats on the tick.
-    // A plan that ran before created no job here, so it admits nothing (step 3).
+    // After the commit, run one dispatcher pass (addendum section 4.1). A missed run repeats on the
+    // tick. A plan that ran before created no job here, so it dispatches nothing (step 3).
     if (outcome.created)
       await this.jobs
-        .admit(current.customerId)
+        .dispatchBatches(current.customerId)
         .catch((failure: unknown) =>
           logSwallowedError('DeviceImportExecute', failure, correlationId),
         );
@@ -590,6 +560,11 @@ export class DeviceImportExecute {
       JSON.stringify(runs.map((run) => run.previewId)),
       JSON.stringify([]),
       correlationId,
+    ]);
+    // Section 3 line 209: the link reads the eligible preview targets, so the one drop of every
+    // preview of the plan runs after it.
+    await this.call(client, dropSql, [
+      JSON.stringify(runs.map((run) => run.previewId)),
     ]);
     return {
       answer: await this.answer(client, current, jobId, linked, receipts),
@@ -872,9 +847,9 @@ export class DeviceImportExecute {
   }
 
   /**
-   * Steps 9 to 11 for one preview: the seal, the streamed manifest, and the confirmation. A
-   * Deprovision passes the phrase. The document is written page by page, so the whole manifest
-   * never exists as one string.
+   * Steps 9 to 11 for one preview: the seal, then the begin check, the planner, and the finish check
+   * of card B9c on this Execute transaction. A Deprovision passes the phrase. The preview targets
+   * stay for the link of `locked`, which runs before the plan's one drop.
    */
   private async confirmPreview(
     client: QueryClient,
@@ -898,84 +873,24 @@ export class DeviceImportExecute {
     ]);
     if (String(sealed['outcome']) !== 'sealed')
       deviceWriteFunctionError(sealed);
-    // A Deprovision preview receives the phrase of its action, so the confirm checks it again. The
-    // step 2 gate already read it, and a plan without a Deprovision sends none (design section 7).
+    // A Deprovision preview receives the phrase of its action, so the begin check reads it again.
+    // The step 2 gate already read it, and a plan without a Deprovision sends none.
     const phrase =
       run.action === 'deprovision' ? (input.typedPhrase ?? '').trim() : null;
-    // The manifest stages inside this transaction, so the plan lock holder needs no second pool
-    // connection (review round 1, R3). The artifact row commits with the jobs.
-    const artifact = await this.storage.storeJsonStreamWithin(
+    // The plan stages its files on this transaction, so the plan lock holder needs no second pool
+    // connection (review round 1, R3). The artifact rows commit with the jobs.
+    const confirmed = await this.confirmations.confirmWithin(
       client,
-      this.manifest(
-        client,
-        session,
-        sealed['preview'] as Record<string, unknown>,
-        digest,
-      ),
-      MANIFEST_MAX_BYTES,
-    );
-    staged.push(artifact);
-    const confirmed = await this.call<Record<string, unknown>>(
-      client,
-      confirmSql,
-      [
-        session.identity.id,
-        session.identity.permissionVersion,
-        current.customerId,
+      {
+        actorId: session.identity.id,
+        permissionVersion: session.identity.permissionVersion,
+        customerId: current.customerId,
         previewId,
-        digest,
-        artifact.artifactId,
-        randomUUID(),
-        phrase,
-      ],
+        manifestDigest: digest,
+        typedPhrase: phrase,
+      },
+      { staged, keepPreviewTargets: true },
     );
-    if (String(confirmed['outcome']) === 'existing')
-      // Confirm is idempotent: a preview that holds a job answers its receipt.
-      return confirmed['receipt'] as Record<string, unknown>;
-    if (String(confirmed['outcome']) !== 'created')
-      deviceWriteFunctionError(confirmed);
-    return confirmed['receipt'] as Record<string, unknown>;
-  }
-
-  /**
-   * One manifest, page by page, in the shape of `cc.read_device_update_preview_manifest`. Each read
-   * of the function answers 250 targets at most, so no string and no result set holds the plan.
-   */
-  private async *manifest(
-    client: QueryClient,
-    session: SessionResponse,
-    sealed: Record<string, unknown>,
-    digest: string,
-  ): AsyncIterable<Buffer> {
-    const actor = session.identity.id;
-    const preview = { ...manifestPreview(sealed), manifestDigest: digest };
-    yield Buffer.from(`{"preview":${JSON.stringify(preview)},"targets":[`);
-    let after: number | null = null;
-    let first = true;
-    for (;;) {
-      const page: Record<string, unknown> = await this.call<
-        Record<string, unknown>
-      >(client, manifestPageSql, [
-        actor,
-        session.identity.permissionVersion,
-        String(sealed['customer_id']),
-        sealed['preview_id'],
-        after,
-      ]);
-      if (String(page['outcome']) !== 'page')
-        throw new Error(
-          `The preview manifest returned ${String(page['outcome'])}.`,
-        );
-      for (const target of page['targets'] as unknown[]) {
-        yield Buffer.from(`${first ? '' : ','}${JSON.stringify(target)}`);
-        first = false;
-      }
-      const next: unknown = page['nextOrdinal'];
-      if (next === null || next === undefined) break;
-      after = Number(next);
-    }
-    yield Buffer.from(
-      `],"requester":${JSON.stringify(actor)},"confirmer":${JSON.stringify(actor)}}\n`,
-    );
+    return { ...confirmed.receipt } as Record<string, unknown>;
   }
 }

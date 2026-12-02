@@ -244,7 +244,7 @@ export async function qualifyJobPlanner({ runtime, migrator, connect, close }) {
     const staged = [];
     try {
       await client.query('BEGIN');
-      const plan = await plannerInstance.plan(client, input, staged);
+      const plan = await plannerInstance.plan(client, input, { staged });
       await client.query('COMMIT');
       for (const file of plan.files) artifacts.add(file.artifactId);
       return plan;
@@ -776,7 +776,7 @@ export async function qualifyJobPlanner({ runtime, migrator, connect, close }) {
           new JobPlanner(failing).plan(
             client,
             inputOf(preview.previewId, confirmer),
-            staged,
+            { staged },
           ),
           /The artifact store is unavailable\./,
         );
