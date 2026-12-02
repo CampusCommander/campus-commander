@@ -236,7 +236,7 @@ export async function qualifyDeviceCommandAnswers({
     };
 
     await check(
-      'D1 a lost issuance answer ends needs-review and GET /api/jobs/<displayId>/operations answers 200 with the unknown row',
+      'D1 a lost issuance answer ends needs-review and GET /api/jobs/<displayId>/operations answers 200 with the empty page',
       async () => {
         const job = await makeJob();
         /** Google receives the POST and never answers it before the call ends. */
@@ -296,20 +296,14 @@ export async function qualifyDeviceCommandAnswers({
         assert.equal(detailResponse.status, 200, JSON.stringify(detail));
         assert.equal(detail.status, 'needs-review');
         // GET /api/jobs/<displayId>/operations: the route that answered 400 in the rehearsal.
+        // This job holds no `batch_count`, so it holds no operation rows. It answers the empty
+        // page (card B10a item 4); the stored row below still records the lost answer.
         const response = await fetch(
           `${origin}/api/jobs/${job.displayId}/operations`,
         );
         const page = await response.json();
         assert.equal(response.status, 200, JSON.stringify(page));
-        assert.equal(page.operations.length, 1);
-        assert.deepEqual(
-          {
-            deviceId: page.operations[0].deviceId,
-            outcome: page.operations[0].outcome,
-            googleStatus: page.operations[0].googleStatus,
-          },
-          { deviceId: 'd1-lost-1', outcome: 'unknown', googleStatus: null },
-        );
+        assert.deepEqual(page, { operations: [], nextCursor: null });
         const stored = await adminRow(
           'SELECT status,outcome_reason,google_status,google_reason FROM cc.device_update_operations WHERE job_id=$1',
           [job.jobId],
