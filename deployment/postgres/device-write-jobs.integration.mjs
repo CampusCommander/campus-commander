@@ -77,6 +77,13 @@ export async function qualifyDeviceWriteJobs({
     }
     process.stderr.write(`check ${results.at(-1)}\n`);
   };
+  // The round-6 and B2b checks of retained rules share the pipeline cleanup. The old write-job
+  // cleanup is gone with the old write path; releaseLeftovers closes the sync state and the
+  // pipeline jobs of a failed rule check.
+  const ruleCheck = async (name, body) => {
+    await releaseLeftovers();
+    await check(name, body);
+  };
   await migrator.query('UPDATE cc.google_connection SET active=true');
   const principal = async (subject, grants = []) => {
     const id = randomUUID();
@@ -218,7 +225,11 @@ export async function qualifyDeviceWriteJobs({
       artifacts.push(id);
       return id;
     };
-    const planJob = async ({ devices, action = 'annotated-location' }) => {
+    const planJob = async ({
+      devices,
+      action = 'annotated-location',
+      batchSize = 250,
+    }) => {
       const jobId = randomUUID();
       const previewId = randomUUID();
       const { permission_version: version } = await adminRow(
@@ -248,15 +259,18 @@ export async function qualifyDeviceWriteJobs({
           [previewId, index, deviceId, `SN-${deviceId}`],
         );
       const manifest = await makeArtifact(true);
-      const input = await makeArtifact(true);
-      const plan = [
-        {
-          batch: 0,
-          firstItem: 1,
-          itemCount: devices.length,
-          inputArtifactId: input,
-        },
-      ];
+      const plan = [];
+      for (
+        let first = 1, batch = 0;
+        first <= devices.length;
+        first += batchSize, batch += 1
+      )
+        plan.push({
+          batch,
+          firstItem: first,
+          itemCount: Math.min(batchSize, devices.length - first + 1),
+          inputArtifactId: await makeArtifact(true),
+        });
       await result(
         `SELECT cc.create_job_plan($1::text,$2::uuid,$3::uuid,$4::uuid,$5::integer,$6::uuid,
           $7::text,$8::integer,$9::jsonb) AS result`,
@@ -268,11 +282,11 @@ export async function qualifyDeviceWriteJobs({
           version,
           randomUUID(),
           manifest,
-          250,
+          batchSize,
           JSON.stringify(plan),
         ],
       );
-      return { jobId, previewId, batchCount: 1 };
+      return { jobId, previewId, batchCount: plan.length };
     };
     const reserveAndClaim = async (jobId) => {
       const reserved = await result(
@@ -2750,6 +2764,2423 @@ export async function qualifyDeviceWriteJobs({
           ).map((row) => row.device_id),
           ['sd-a', 'sd-b'],
         );
+      },
+    );
+
+    // Restored round-6 and B2b checks of retained sync, refresh, retention, lock-order, upsert,
+    // and helper-grant rules. Their old write-job fixture cleanup is replaced by releaseLeftovers.
+
+    const headerWait = async (client, jobId) => {
+      const locked = await client.query(
+        'SELECT 1 FROM cc.jobs WHERE job_id=$1 FOR UPDATE',
+        [jobId],
+      );
+      return locked;
+    };
+
+    const pidOf = async (client) =>
+      (await client.query('SELECT pg_backend_pid() AS pid')).rows[0].pid;
+
+    const makeRefresh = async (ids = ['s1-a', 's1-b'], batchSize = 1) => {
+      const refresh = randomUUID();
+      await result(
+        'SELECT cc.create_entity_sync_job($1,1,$2,$3,$4,$5,$6,$7) AS result',
+        [
+          reader,
+          customer,
+          'device',
+          JSON.stringify(ids),
+          batchSize,
+          refresh,
+          randomUUID(),
+        ],
+      );
+      return refresh;
+    };
+
+    const makeSync = async () => {
+      await resetSync();
+      const sync = await requestAs(reader);
+      const attempt = randomUUID();
+      await claimSync(sync.id, attempt);
+      return { id: sync.id, attempt };
+    };
+
+    const headerBlocks = async ({ name, role, prepare, run }) => {
+      const sync = await makeSync();
+      if (prepare) await prepare(sync);
+      const holder = await connect('cc-migrator', 'cc-app');
+      const caller = await connect(role, 'cc-app');
+      try {
+        await holder.query('BEGIN');
+        await headerWait(holder, sync.id);
+        await caller.query("SET lock_timeout='300ms'");
+        const code = await run(caller, sync).then(
+          () => null,
+          (error) => error.code,
+        );
+        assert.equal(
+          code,
+          '55P03',
+          `${name} must wait for the full-sync header.`,
+        );
+      } finally {
+        await holder.query('ROLLBACK').catch(() => undefined);
+        await Promise.allSettled([holder.end(), caller.end()]);
+      }
+      await resetSync();
+    };
+
+    const waitsOnHeaderWithoutDetail = async (name, run) => {
+      const refresh = await makeRefresh();
+      const holder = await connect('cc-migrator', 'cc-app');
+      const caller = await connect('cc-app', 'cc-app');
+      const observer = await connect('cc-migrator', 'cc-app');
+      let pending = null;
+      try {
+        await holder.query('BEGIN');
+        await headerWait(holder, refresh);
+        const holderPid = await pidOf(holder);
+        const callerPid = await pidOf(caller);
+        pending = run(caller, refresh);
+        pending.catch(() => undefined);
+        assert.equal(
+          await waitsFor(callerPid, holderPid),
+          true,
+          `${name} waits for the header row.`,
+        );
+        await observer.query('BEGIN');
+        const detailFree = await observer
+          .query(
+            'SELECT 1 FROM cc.entity_sync_jobs WHERE job_id=$1 FOR UPDATE NOWAIT',
+            [refresh],
+          )
+          .then(
+            () => true,
+            (error) => error.code,
+          );
+        await observer.query('ROLLBACK');
+        assert.equal(
+          detailFree,
+          true,
+          `${name} holds no detail lock while it waits for the header.`,
+        );
+        await holder.query('COMMIT');
+        await pending;
+      } finally {
+        await holder.query('ROLLBACK').catch(() => undefined);
+        await observer.query('ROLLBACK').catch(() => undefined);
+        if (pending) await pending.catch(() => undefined);
+        await Promise.allSettled([holder.end(), caller.end(), observer.end()]);
+      }
+    };
+
+    await ruleCheck(
+      'S1 a sync claim takes the full-sync header before it mutates',
+      async () => {
+        await headerBlocks({
+          name: 'The sync claim',
+          role: 'cc-app',
+          run: (client, sync) =>
+            client.query('SELECT cc.claim_device_sync($1,$2,$3)', [
+              customer,
+              sync.id,
+              sync.attempt,
+            ]),
+        });
+      },
+    );
+
+    await ruleCheck(
+      'S1 a sync lease takes the full-sync header before it mutates',
+      async () => {
+        await headerBlocks({
+          name: 'The sync lease',
+          role: 'cc-migrator',
+          run: (client, sync) =>
+            client.query('SELECT cc.device_sync_lease($1,$2,$3)', [
+              customer,
+              sync.id,
+              sync.attempt,
+            ]),
+        });
+      },
+    );
+
+    await ruleCheck(
+      'S1 a staged battery page takes the full-sync header before it mutates',
+      async () => {
+        await headerBlocks({
+          name: 'The staged battery page',
+          role: 'cc-app',
+          prepare: (sync) =>
+            upsert(
+              [device(`bt-${sync.id}`)],
+              new Date(Date.now() - 60 * 60 * 1000),
+            ),
+          run: (client, sync) =>
+            client.query('SELECT cc.stage_device_batteries($1,$2,$3,$4)', [
+              customer,
+              sync.id,
+              sync.attempt,
+              JSON.stringify([
+                {
+                  deviceId: `bt-${sync.id}`,
+                  battery: {
+                    status: 'reported',
+                    health: 'normal',
+                    capacityPercent: 90,
+                    reportedAt: '2026-10-05T12:00:00.000Z',
+                  },
+                  reports: [],
+                },
+              ]),
+            ]),
+        });
+      },
+    );
+
+    await ruleCheck(
+      'S1 a refresh batch waits for the header without holding the detail row',
+      async () => {
+        await waitsOnHeaderWithoutDetail(
+          'The refresh batch',
+          (client, refresh) =>
+            client.query('SELECT cc.finish_entity_sync_batch($1,$2,$3,$4)', [
+              customer,
+              refresh,
+              0,
+              null,
+            ]),
+        );
+      },
+    );
+
+    await ruleCheck(
+      'S1 an abandoned refresh waits for the header without holding the detail row',
+      async () => {
+        await waitsOnHeaderWithoutDetail(
+          'The abandoned refresh',
+          (client, refresh) =>
+            client.query('SELECT cc.abandon_entity_sync_job($1,$2,$3,$4)', [
+              reader,
+              1,
+              customer,
+              refresh,
+            ]),
+        );
+      },
+    );
+
+    await ruleCheck(
+      'S3 a completed refresh keeps its outcome against a late batch',
+      async () => {
+        const refresh = await makeRefresh(['lb-a'], 1);
+        await result(
+          'SELECT cc.finish_entity_sync_batch($1,$2,$3,$4) AS result',
+          [customer, refresh, 0, null],
+        );
+        const before = await jobRow(refresh);
+        assert.equal(before.status, 'completed');
+        await result(
+          'SELECT cc.finish_entity_sync_batch($1,$2,$3,$4) AS result',
+          [customer, refresh, 0, 'quota'],
+        );
+        assert.deepEqual(await jobRow(refresh), before);
+        assert.equal(
+          (
+            await admin(
+              'SELECT count(*)::int AS result FROM cc.entity_sync_batches WHERE job_id=$1',
+              [refresh],
+            )
+          )[0].result,
+          1,
+        );
+      },
+    );
+
+    await ruleCheck(
+      'S1 a completed refresh repeat does not wait on its detail row',
+      async () => {
+        const refresh = await makeRefresh(['r6h-a'], 1);
+        await result(
+          'SELECT cc.finish_entity_sync_batch($1,$2,$3,$4) AS result',
+          [customer, refresh, 0, null],
+        );
+        const before = await jobRow(refresh);
+        assert.equal(before.status, 'completed');
+        const holder = await connect('cc-migrator', 'cc-app');
+        const caller = await connect('cc-app', 'cc-app');
+        try {
+          await holder.query('BEGIN');
+          await holder.query(
+            'SELECT 1 FROM cc.entity_sync_jobs WHERE job_id=$1 FOR UPDATE',
+            [refresh],
+          );
+          await caller.query("SET lock_timeout='300ms'");
+          const answer = await caller
+            .query(
+              'SELECT cc.finish_entity_sync_batch($1,$2,$3,$4) AS result',
+              [customer, refresh, 0, 'quota'],
+            )
+            .then(
+              (rows) => ({ result: rows.rows[0].result }),
+              (error) => ({ code: error.code, message: error.message }),
+            );
+          assert.equal(
+            answer.code,
+            undefined,
+            `A completed refresh must check its header before its detail lock: ${answer.message ?? ''}`,
+          );
+          assert.ok(answer.result, 'The repeat returns the job projection.');
+        } finally {
+          await holder.query('ROLLBACK').catch(() => undefined);
+          await Promise.allSettled([holder.end(), caller.end()]);
+        }
+        assert.deepEqual(await jobRow(refresh), before);
+        assert.equal(
+          (
+            await admin(
+              'SELECT count(*)::int AS result FROM cc.entity_sync_batches WHERE job_id=$1',
+              [refresh],
+            )
+          )[0].result,
+          1,
+          'A completed refresh keeps its one batch record.',
+        );
+      },
+    );
+
+    await ruleCheck(
+      'S1 an abandoned completed refresh rejects before its detail lock',
+      async () => {
+        const refresh = await makeRefresh(['r6i-a'], 1);
+        await result(
+          'SELECT cc.finish_entity_sync_batch($1,$2,$3,$4) AS result',
+          [customer, refresh, 0, null],
+        );
+        const before = await jobRow(refresh);
+        const published = await publications(refresh);
+        const holder = await connect('cc-migrator', 'cc-app');
+        const caller = await connect('cc-app', 'cc-app');
+        try {
+          await holder.query('BEGIN');
+          await holder.query(
+            'SELECT 1 FROM cc.entity_sync_jobs WHERE job_id=$1 FOR UPDATE',
+            [refresh],
+          );
+          await caller.query("SET lock_timeout='300ms'");
+          const answer = await caller
+            .query('SELECT cc.abandon_entity_sync_job($1,$2,$3,$4) AS result', [
+              reader,
+              1,
+              customer,
+              refresh,
+            ])
+            .then(
+              () => ({ accepted: true }),
+              (error) => ({ code: error.code, detail: error.detail }),
+            );
+          assert.notEqual(
+            answer.code,
+            '55P03',
+            'An abandoned completed refresh must not wait on its detail row.',
+          );
+          assert.equal(answer.detail, 'entity-sync-changed');
+        } finally {
+          await holder.query('ROLLBACK').catch(() => undefined);
+          await Promise.allSettled([holder.end(), caller.end()]);
+        }
+        assert.deepEqual(await jobRow(refresh), before);
+        assert.equal(await publications(refresh), published);
+      },
+    );
+
+    const syncStateRow = () =>
+      adminRow(
+        `SELECT sync_id,sync_attempt,sync_expires_at FROM cc.device_sync_state
+          WHERE customer_id=$1`,
+        [customer],
+      );
+
+    await ruleCheck(
+      'S1 a sync claim validates the full-sync header before it mutates',
+      async () => {
+        await resetSync();
+        const sync = await requestAs(reader);
+        const attempt = randomUUID();
+        await claimSync(sync.id, attempt);
+        await migrator.query(
+          "UPDATE cc.jobs SET status='failed',finished_at=clock_timestamp() WHERE job_id=$1",
+          [sync.id],
+        );
+        // The state tuple keeps a live lease while its header is terminal.
+        await migrator.query(
+          `UPDATE cc.device_sync_state SET sync_attempt=NULL,
+            sync_expires_at=clock_timestamp()+interval '5 minutes' WHERE customer_id=$1`,
+          [customer],
+        );
+        const before = await syncStateRow();
+        await rejects(
+          claimSync(sync.id, randomUUID()),
+          null,
+          'device-sync-changed',
+        );
+        assert.equal(
+          (
+            await adminRow(
+              'SELECT sync_attempt FROM cc.device_sync_state WHERE customer_id=$1',
+              [customer],
+            )
+          ).sync_attempt,
+          null,
+          'A rejected claim writes no attempt.',
+        );
+        assert.deepEqual(await syncStateRow(), before);
+        // A state tuple whose header is missing rejects too.
+        await migrator.query('DELETE FROM cc.jobs WHERE job_id=$1', [sync.id]);
+        await rejects(
+          claimSync(sync.id, randomUUID()),
+          null,
+          'device-sync-changed',
+        );
+        assert.deepEqual(await syncStateRow(), before);
+        await resetSync();
+      },
+    );
+
+    await ruleCheck(
+      'S1 a sync lease validates the full-sync header before it renews',
+      async () => {
+        await resetSync();
+        const sync = await requestAs(reader);
+        const attempt = randomUUID();
+        await claimSync(sync.id, attempt);
+        await migrator.query(
+          "UPDATE cc.jobs SET status='failed',finished_at=clock_timestamp() WHERE job_id=$1",
+          [sync.id],
+        );
+        const before = await syncStateRow();
+        // The lease helper carries no execute grant for the runtime role.
+        const renewer = await connect('cc-migrator', 'cc-app');
+        try {
+          await rejects(
+            renewer.query('SELECT cc.device_sync_lease($1,$2,$3)', [
+              customer,
+              sync.id,
+              attempt,
+            ]),
+            null,
+            'device-sync-changed',
+          );
+        } finally {
+          await renewer.end();
+        }
+        assert.deepEqual(await syncStateRow(), before);
+        // The staging entry point shares the helper's fence, so it writes no page either.
+        await rejects(
+          stage(sync.id, attempt, [device('r6k-a')]),
+          null,
+          'device-sync-changed',
+        );
+        assert.deepEqual(await syncStateRow(), before);
+        assert.equal(
+          await result(
+            'SELECT count(*)::int AS result FROM cc.job_targets WHERE job_id=$1',
+            [sync.id],
+          ),
+          0,
+        );
+        assert.equal(
+          await result(
+            'SELECT count(*)::int AS result FROM cc.devices WHERE customer_id=$1 AND device_id=$2',
+            [customer, 'r6k-a'],
+          ),
+          0,
+        );
+        // A state tuple whose header is missing rejects and renews nothing.
+        await migrator.query('DELETE FROM cc.jobs WHERE job_id=$1', [sync.id]);
+        const gone = await connect('cc-migrator', 'cc-app');
+        try {
+          await rejects(
+            gone.query('SELECT cc.device_sync_lease($1,$2,$3)', [
+              customer,
+              sync.id,
+              attempt,
+            ]),
+            null,
+            'device-sync-changed',
+          );
+        } finally {
+          await gone.end();
+        }
+        assert.deepEqual(await syncStateRow(), before);
+        await resetSync();
+      },
+    );
+
+    const makeRetentionSync = async () => {
+      await migrator.query(
+        `UPDATE cc.jobs SET status='failed',finished_at=COALESCE(finished_at,clock_timestamp())
+          WHERE customer_id=$1 AND kind='inventory-refresh' AND scope_kind='all-devices'
+            AND status='running'`,
+        [customer],
+      );
+      await resetSync();
+      const sync = await requestAs(reader);
+      const attempt = randomUUID();
+      await claimSync(sync.id, attempt);
+      await finishSync(sync.id, attempt);
+      await migrator.query(
+        "UPDATE cc.jobs SET finished_at=clock_timestamp()-interval '8 days' WHERE job_id=$1",
+        [sync.id],
+      );
+      await resetSync();
+      return sync.id;
+    };
+
+    await ruleCheck(
+      'S1 full-sync retention takes the sync state before it deletes the header',
+      async () => {
+        const candidate = await makeRetentionSync();
+        const before = await jobRow(candidate);
+        const holder = await connect('cc-migrator', 'cc-app');
+        const purge = await connect('cc-migrator', 'cc-app');
+        try {
+          await holder.query('BEGIN');
+          await holder.query(
+            'SELECT 1 FROM cc.device_sync_state WHERE customer_id=$1 FOR UPDATE',
+            [customer],
+          );
+          await purge.query("SET lock_timeout='300ms'");
+          const answer = await purge
+            .query('SELECT cc.purge_jobs($1,$2) AS result', [customer, 100])
+            .then(
+              () => ({ accepted: true }),
+              (error) => ({ code: error.code }),
+            );
+          assert.equal(
+            answer.code,
+            '55P03',
+            'A full-sync retention writer must take the sync state before the header.',
+          );
+        } finally {
+          await holder.query('ROLLBACK').catch(() => undefined);
+          await Promise.allSettled([holder.end(), purge.end()]);
+        }
+        assert.deepEqual(await jobRow(candidate), before);
+        // The control: with the state row free, retention still deletes the completed sync.
+        await result('SELECT cc.purge_jobs($1,$2) AS result', [customer, 100]);
+        assert.equal(
+          await result(
+            'SELECT count(*)::int AS result FROM cc.jobs WHERE job_id=$1',
+            [candidate],
+          ),
+          0,
+          'Retention still deletes a completed full sync after seven days.',
+        );
+      },
+    );
+
+    await ruleCheck(
+      'S1 full-sync retention rechecks its candidate after the state wait',
+      async () => {
+        const candidate = await makeRetentionSync();
+        const holder = await connect('cc-migrator', 'cc-app');
+        const purge = await connect('cc-migrator', 'cc-app');
+        let run = null;
+        let removed = null;
+        try {
+          const holderPid = await pidOf(holder);
+          const purgePid = await pidOf(purge);
+          await holder.query('BEGIN');
+          await holder.query(
+            'SELECT 1 FROM cc.device_sync_state WHERE customer_id=$1 FOR UPDATE',
+            [customer],
+          );
+          run = purge.query('SELECT cc.purge_jobs($1,$2) AS result', [
+            customer,
+            100,
+          ]);
+          run.catch(() => undefined);
+          assert.equal(
+            await waitsFor(purgePid, holderPid),
+            true,
+            'The purge waits for the sync state row.',
+          );
+          // A concurrent retention session removes the candidate during the wait.
+          await holder.query('DELETE FROM cc.jobs WHERE job_id=$1', [
+            candidate,
+          ]);
+          await holder.query('COMMIT');
+          removed = (await run).rows[0].result;
+        } finally {
+          await holder.query('ROLLBACK').catch(() => undefined);
+          if (run) await run.catch(() => undefined);
+          await Promise.allSettled([holder.end(), purge.end()]);
+        }
+        assert.equal(
+          removed,
+          0,
+          'A candidate removed in the wait is not deleted or counted again.',
+        );
+        assert.equal(
+          await result(
+            'SELECT count(*)::int AS result FROM cc.jobs WHERE job_id=$1',
+            [candidate],
+          ),
+          0,
+        );
+      },
+    );
+
+    const syncWait = async ({
+      rows,
+      sql,
+      values,
+      prepare = null,
+      during = null,
+      commit = false,
+    }) => {
+      const holder = await connect('cc-migrator', 'cc-app');
+      const caller = await connect('cc-app', 'cc-app');
+      let pending = null;
+      try {
+        if (prepare) await prepare(caller);
+        await holder.query('BEGIN');
+        for (const [text, args] of rows) await holder.query(text, args);
+        const holderPid = await pidOf(holder);
+        const callerPid = await pidOf(caller);
+        pending = caller.query(sql, values).then(
+          (queried) => ({ rows: queried.rows }),
+          (error) => ({
+            code: error.code,
+            detail: error.detail,
+            message: error.message,
+          }),
+        );
+        assert.equal(
+          await waitsFor(callerPid, holderPid),
+          true,
+          'The call waits on the held row.',
+        );
+        if (during) await during(holder);
+        const releasedAt = (
+          await holder.query('SELECT clock_timestamp() AS at')
+        ).rows[0].at;
+        await holder.query(commit ? 'COMMIT' : 'ROLLBACK');
+        return { answer: await pending, releasedAt };
+      } finally {
+        await holder.query('ROLLBACK').catch(() => undefined);
+        if (pending) await pending;
+        await Promise.allSettled([holder.end(), caller.end()]);
+      }
+    };
+
+    const stateSnapshot = () =>
+      adminRow('SELECT * FROM cc.device_sync_state WHERE customer_id=$1', [
+        customer,
+      ]);
+
+    const heldSyncState = () => [
+      'SELECT 1 FROM cc.device_sync_state WHERE customer_id=$1 FOR UPDATE',
+      [customer],
+    ];
+
+    const heldConnection = () => [
+      'SELECT 1 FROM cc.google_connection WHERE customer_id=$1 FOR UPDATE',
+      [customer],
+    ];
+
+    const heldDevice = (deviceId) => [
+      'SELECT 1 FROM cc.devices WHERE customer_id=$1 AND device_id=$2 FOR UPDATE',
+      [customer, deviceId],
+    ];
+
+    const disableConnection = (holder) =>
+      holder.query(
+        'UPDATE cc.google_connection SET active=false WHERE customer_id=$1',
+        [customer],
+      );
+
+    const restoreConnection = () =>
+      migrator.query('UPDATE cc.google_connection SET active=true');
+
+    const shortSyncLease = () =>
+      migrator.query(
+        "UPDATE cc.device_sync_state SET sync_expires_at=clock_timestamp()+interval '1200 milliseconds' WHERE customer_id=$1",
+        [customer],
+      );
+
+    const syncLeaseLapses = async () =>
+      assert.equal(
+        await until(
+          'SELECT clock_timestamp()>sync_expires_at AS lapsed FROM cc.device_sync_state WHERE customer_id=$1',
+          [customer],
+        ),
+        true,
+        'The sync lease lapses in the wait.',
+      );
+
+    const requestSql =
+      'SELECT cc.request_device_sync($1,$2,$3,$4,$5,$6) AS result';
+
+    const createSql =
+      'SELECT cc.create_entity_sync_job($1,1,$2,$3,$4,$5,$6,$7) AS result';
+
+    const purgeSql = 'SELECT cc.purge_jobs($1,$2) AS result';
+
+    const closeRunningSyncs = async () => {
+      await migrator.query(
+        `UPDATE cc.jobs SET status='failed',finished_at=COALESCE(finished_at,clock_timestamp())
+          WHERE customer_id=$1 AND kind='inventory-refresh' AND scope_kind='all-devices'
+            AND status='running'`,
+        [customer],
+      );
+      await resetSync();
+    };
+
+    const purgeAgainstClaim = async (prepare) => {
+      await closeRunningSyncs();
+      const interrupted = await makeRefresh(['r1f1-closed'], 1);
+      await migrator.query(
+        "UPDATE cc.jobs SET created_at=clock_timestamp()-interval '3 hours' WHERE job_id=$1",
+        [interrupted],
+      );
+      const prepared = await prepare();
+      const sync = await requestAs(reader);
+      const holder = await connect('cc-migrator', 'cc-app');
+      const claimant = await connect('cc-app', 'cc-app');
+      const purger = await connect('cc-app', 'cc-app');
+      // The claim answer carries a credential envelope. Only its outcome enters the result.
+      const outcomeOf = (promise) =>
+        promise.then(
+          () => ({ accepted: true }),
+          (error) => ({
+            accepted: false,
+            code: error.code,
+            message: error.message,
+          }),
+        );
+      let claimRun = null;
+      let purgeRun = null;
+      try {
+        const holderPid = await pidOf(holder);
+        const claimPid = await pidOf(claimant);
+        const purgePid = await pidOf(purger);
+        await holder.query('BEGIN');
+        await holder.query('SELECT 1 FROM cc.jobs WHERE job_id=$1 FOR UPDATE', [
+          sync.id,
+        ]);
+        claimRun = outcomeOf(
+          claimant.query('SELECT cc.claim_device_sync($1,$2,$3) AS result', [
+            customer,
+            sync.id,
+            randomUUID(),
+          ]),
+        );
+        assert.equal(
+          await waitsFor(claimPid, holderPid),
+          true,
+          'The claim holds the sync state and waits for its header.',
+        );
+        purgeRun = outcomeOf(purger.query(purgeSql, [customer, 100]));
+        assert.equal(
+          await waitsFor(purgePid, claimPid),
+          true,
+          'The purge waits for the sync state that the claim holds.',
+        );
+        await holder.query('COMMIT');
+        const [claimed, purged] = await Promise.all([claimRun, purgeRun]);
+        assert.notEqual(
+          claimed.code,
+          '40P01',
+          'The claim must not deadlock against the purge.',
+        );
+        assert.notEqual(
+          purged.code,
+          '40P01',
+          'The purge must not deadlock against the claim.',
+        );
+        assert.equal(claimed.accepted, true, claimed.message);
+        assert.equal(purged.accepted, true, purged.message);
+      } finally {
+        await holder.query('ROLLBACK').catch(() => undefined);
+        if (claimRun) await claimRun;
+        if (purgeRun) await purgeRun;
+        await Promise.allSettled([holder.end(), claimant.end(), purger.end()]);
+      }
+      const closed = await jobRow(interrupted);
+      assert.equal(closed.status, 'failed');
+      assert.equal(closed.failure, 'interrupted');
+      await resetSync();
+      return prepared;
+    };
+
+    await ruleCheck(
+      'R1-F1 a purge that closes and deletes refresh jobs does not deadlock a full-sync claim',
+      async () => {
+        const retained = await purgeAgainstClaim(async () => {
+          const old = await makeRefresh(['r1f1-old'], 1);
+          await result(
+            'SELECT cc.finish_entity_sync_batch($1,$2,$3,$4) AS result',
+            [customer, old, 0, null],
+          );
+          await migrator.query(
+            "UPDATE cc.jobs SET finished_at=clock_timestamp()-interval '8 days' WHERE job_id=$1",
+            [old],
+          );
+          return old;
+        });
+        assert.equal(
+          await jobRow(retained),
+          undefined,
+          'Retention still deletes the old refresh job.',
+        );
+      },
+    );
+
+    await ruleCheck(
+      'R1-F1 a purge that closes a refresh job and an unnamed full sync does not deadlock a full-sync claim',
+      async () => {
+        const orphan = await purgeAgainstClaim(async () => {
+          // A running full-sync header that the sync state no longer names.
+          const unnamed = await requestAs(reader);
+          await resetSync();
+          return unnamed.id;
+        });
+        const closed = await jobRow(orphan);
+        assert.equal(closed.status, 'failed');
+        assert.equal(closed.failure, 'interrupted');
+      },
+    );
+
+    await ruleCheck(
+      'R1-F2 a replacement request rejects a sync pointer whose scoped header is missing',
+      async () => {
+        await closeRunningSyncs();
+        const sync = await requestAs(reader);
+        await migrator.query(
+          "UPDATE cc.device_sync_state SET sync_expires_at=clock_timestamp()-interval '1 second' WHERE customer_id=$1",
+          [customer],
+        );
+        await migrator.query('DELETE FROM cc.jobs WHERE job_id=$1', [sync.id]);
+        const before = await stateSnapshot();
+        const replacement = randomUUID();
+        await rejects(
+          result(requestSql, [
+            reader,
+            1,
+            customer,
+            generation,
+            replacement,
+            randomUUID(),
+          ]),
+          null,
+          'device-sync-changed',
+        );
+        assert.deepEqual(await stateSnapshot(), before);
+        assert.equal(await jobRow(replacement), undefined);
+        await resetSync();
+      },
+    );
+
+    await ruleCheck(
+      'R1-F2 retention keeps the full-sync header that the sync state names, and a replacement request succeeds',
+      async () => {
+        await closeRunningSyncs();
+        const sync = await requestAs(reader);
+        await migrator.query(
+          "UPDATE cc.device_sync_state SET sync_expires_at=clock_timestamp()-interval '1 second' WHERE customer_id=$1",
+          [customer],
+        );
+        await result(purgeSql, [customer, 100]);
+        const closed = await jobRow(sync.id);
+        assert.equal(closed.status, 'failed');
+        assert.equal(closed.failure, 'interrupted');
+        assert.equal(
+          (await syncStateRow()).sync_id,
+          sync.id,
+          'The closure keeps the expired state pointer.',
+        );
+        await migrator.query(
+          "UPDATE cc.jobs SET finished_at=clock_timestamp()-interval '8 days' WHERE job_id=$1",
+          [sync.id],
+        );
+        await result(purgeSql, [customer, 100]);
+        assert.ok(
+          await jobRow(sync.id),
+          'Retention keeps the header that the sync state still names.',
+        );
+        const replacement = await requestAs(reader);
+        assert.equal(replacement.state.status, 'running');
+        assert.equal((await syncStateRow()).sync_id, replacement.id);
+        await result(purgeSql, [customer, 100]);
+        assert.equal(
+          await jobRow(sync.id),
+          undefined,
+          'Retention deletes the old header once the state names its replacement.',
+        );
+        await closeRunningSyncs();
+      },
+    );
+
+    for (const [label, held] of [
+      ['sync-state', heldSyncState],
+      ['connection', heldConnection],
+    ])
+      await ruleCheck(
+        `R1-F2 a request revalidates a connection disabled in its ${label} wait`,
+        async () => {
+          await closeRunningSyncs();
+          const id = randomUUID();
+          let observed;
+          try {
+            observed = await syncWait({
+              rows: [held()],
+              sql: requestSql,
+              values: [reader, 1, customer, generation, id, randomUUID()],
+              during: disableConnection,
+              commit: true,
+            });
+          } finally {
+            await restoreConnection();
+          }
+          assert.equal(
+            observed.answer.detail,
+            'connection-changed',
+            `A request must revalidate the connection after its ${label} wait: ${observed.answer.message ?? 'accepted'}`,
+          );
+          assert.equal(await jobRow(id), undefined);
+          assert.equal((await syncStateRow()).sync_id, null);
+        },
+      );
+
+    await ruleCheck(
+      'S1 a request that waits on the connection row stamps its sync after the wait',
+      async () => {
+        await closeRunningSyncs();
+        const id = randomUUID();
+        const { answer, releasedAt } = await syncWait({
+          rows: [heldConnection()],
+          sql: requestSql,
+          values: [reader, 1, customer, generation, id, randomUUID()],
+          during: () => sleep(200),
+        });
+        assert.equal(answer.code, undefined, answer.message);
+        const header = await jobRow(id);
+        assert.ok(
+          header.started_at >= releasedAt,
+          'The request stamps started_at after the wait.',
+        );
+        assert.ok(
+          (await stateSnapshot()).sync_started_at >= releasedAt,
+          'The request stamps the sync state after the wait.',
+        );
+        await closeRunningSyncs();
+      },
+    );
+
+    const againstCredentialAction = async ({ actor, sql, values }) => {
+      const action = await connect('cc-migrator', 'cc-app');
+      const caller = await connect('cc-app', 'cc-app');
+      let pending = null;
+      try {
+        await action.query('BEGIN');
+        await action.query('SELECT pg_advisory_xact_lock(7240173008)');
+        await action.query(
+          'SELECT 1 FROM cc.application_principals WHERE id=$1 FOR UPDATE',
+          [actor],
+        );
+        const actionPid = await pidOf(action);
+        const callerPid = await pidOf(caller);
+        pending = caller.query(sql, values).then(
+          () => ({ accepted: true }),
+          (error) => ({
+            accepted: false,
+            code: error.code,
+            message: error.message,
+          }),
+        );
+        assert.equal(
+          await waitsFor(callerPid, actionPid),
+          true,
+          'The call waits for the principal row of its actor.',
+        );
+        const locked = await action
+          .query(
+            'SELECT 1 FROM cc.google_connection WHERE customer_id=$1 FOR UPDATE',
+            [customer],
+          )
+          .then(
+            () => ({ accepted: true }),
+            (error) => ({
+              accepted: false,
+              code: error.code,
+              message: error.message,
+            }),
+          );
+        await action.query(locked.accepted ? 'COMMIT' : 'ROLLBACK');
+        const answer = await pending;
+        assert.notEqual(
+          answer.code,
+          '40P01',
+          'The call must not deadlock against a credential action.',
+        );
+        assert.notEqual(
+          locked.code,
+          '40P01',
+          'A credential action must not deadlock against the call.',
+        );
+        assert.equal(answer.accepted, true, answer.message);
+        assert.equal(locked.accepted, true, locked.message);
+      } finally {
+        await action.query('ROLLBACK').catch(() => undefined);
+        if (pending) await pending;
+        await Promise.allSettled([action.end(), caller.end()]);
+      }
+    };
+
+    await ruleCheck(
+      'S1 a request takes its principal rows before the connection row',
+      async () => {
+        await closeRunningSyncs();
+        await againstCredentialAction({
+          actor: reader,
+          sql: requestSql,
+          values: [reader, 1, customer, generation, randomUUID(), randomUUID()],
+        });
+        await closeRunningSyncs();
+      },
+    );
+
+    await ruleCheck(
+      'S1 a first request takes its principal row before its state insert locks the connection row',
+      async () => {
+        await closeRunningSyncs();
+        const kept = (
+          await adminRow(
+            'SELECT to_jsonb(s) AS row FROM cc.device_sync_state s WHERE customer_id=$1',
+            [customer],
+          )
+        ).row;
+        await migrator.query(
+          'DELETE FROM cc.device_sync_state WHERE customer_id=$1',
+          [customer],
+        );
+        try {
+          await againstCredentialAction({
+            actor: reader,
+            sql: requestSql,
+            values: [
+              reader,
+              1,
+              customer,
+              generation,
+              randomUUID(),
+              randomUUID(),
+            ],
+          });
+        } finally {
+          await migrator.query(
+            'INSERT INTO cc.device_sync_state(customer_id) VALUES($1) ON CONFLICT(customer_id) DO NOTHING',
+            [customer],
+          );
+          await closeRunningSyncs();
+          // The version trigger keeps every version on an update. Only an insert restores
+          // a stored version, so the fixture replaces the row instead of updating it.
+          await migrator.query(
+            'DELETE FROM cc.device_sync_state WHERE customer_id=$1',
+            [customer],
+          );
+          await migrator.query(
+            'INSERT INTO cc.device_sync_state SELECT * FROM jsonb_populate_record(NULL::cc.device_sync_state,$1::jsonb)',
+            [JSON.stringify(kept)],
+          );
+        }
+        assert.deepEqual(
+          (
+            await adminRow(
+              'SELECT to_jsonb(s) AS row FROM cc.device_sync_state s WHERE customer_id=$1',
+              [customer],
+            )
+          ).row,
+          kept,
+          'The check restores the sync state row.',
+        );
+      },
+    );
+
+    await ruleCheck(
+      'S1 a refresh job creation takes its principal row before the connection row',
+      async () => {
+        await againstCredentialAction({
+          actor: reader,
+          sql: createSql,
+          values: [
+            reader,
+            customer,
+            'device',
+            JSON.stringify(['r2p-a']),
+            1,
+            randomUUID(),
+            randomUUID(),
+          ],
+        });
+      },
+    );
+
+    await ruleCheck(
+      'S1 control: a failed full-sync finish takes its principal row before the connection row',
+      async () => {
+        const sync = await makeSync();
+        await againstCredentialAction({
+          actor: reader,
+          sql: 'SELECT cc.finish_device_sync($1,$2,$3,$4,$5) AS result',
+          values: [customer, sync.id, sync.attempt, 'quota', null],
+        });
+        assert.equal((await jobRow(sync.id)).status, 'failed');
+        await resetSync();
+      },
+    );
+
+    await ruleCheck(
+      'S1 control: an abandoned full sync takes its principal row before the connection row',
+      async () => {
+        await closeRunningSyncs();
+        const sync = await requestAs(reader);
+        await againstCredentialAction({
+          actor: reader,
+          sql: 'SELECT cc.abandon_device_sync($1,$2,$3,$4,$5) AS result',
+          values: [reader, 1, customer, sync.id, 'orchestration-unavailable'],
+        });
+        assert.equal((await jobRow(sync.id)).status, 'failed');
+        await resetSync();
+      },
+    );
+
+    for (const [label, held] of [
+      ['connection', heldConnection],
+      ['advisory', () => ['SELECT pg_advisory_xact_lock(7240173008)', []]],
+    ])
+      await ruleCheck(
+        `R1-F3 a sync claim rejects a lease that lapses in its ${label} wait`,
+        async () => {
+          await closeRunningSyncs();
+          const sync = await requestAs(reader);
+          await shortSyncLease();
+          const before = await stateSnapshot();
+          const { answer } = await syncWait({
+            rows: [held()],
+            sql: 'SELECT cc.claim_device_sync($1,$2,$3) AS result',
+            values: [customer, sync.id, randomUUID()],
+            during: syncLeaseLapses,
+          });
+          assert.equal(
+            answer.detail,
+            'device-sync-changed',
+            `A claim whose lease lapsed in its ${label} wait must reject: ${answer.message ?? 'accepted'}`,
+          );
+          assert.equal(
+            answer.rows,
+            undefined,
+            'A rejected claim returns no credential envelope.',
+          );
+          assert.deepEqual(await stateSnapshot(), before);
+          await resetSync();
+        },
+      );
+
+    const withShortStagingLease = async (body, milliseconds = 1200) => {
+      await migrator.query(`CREATE FUNCTION cc.test_short_sync_lease() RETURNS trigger
+        LANGUAGE plpgsql AS $f$
+        BEGIN
+          IF current_setting('cc.test_short_lease',true)='on' AND NEW.sync_expires_at IS NOT NULL THEN
+            NEW.sync_expires_at:=LEAST(NEW.sync_expires_at,clock_timestamp()+interval '${milliseconds} milliseconds');
+          END IF;
+          RETURN NEW;
+        END
+        $f$`);
+      try {
+        await migrator.query(`CREATE TRIGGER test_short_sync_lease BEFORE UPDATE ON cc.device_sync_state
+          FOR EACH ROW EXECUTE FUNCTION cc.test_short_sync_lease()`);
+        return await body();
+      } finally {
+        await migrator.query(
+          'DROP TRIGGER IF EXISTS test_short_sync_lease ON cc.device_sync_state',
+        );
+        await migrator.query(
+          'DROP FUNCTION IF EXISTS cc.test_short_sync_lease()',
+        );
+      }
+    };
+
+    const shortLeaseSession = (caller) =>
+      caller.query("SET cc.test_short_lease='on'");
+
+    await ruleCheck(
+      'R1-F4 a staged device page rejects a lease that lapses in its device wait',
+      async () => {
+        await closeRunningSyncs();
+        await upsert(
+          [device('r1f4-a', { annotatedLocation: 'Before' })],
+          new Date(Date.now() - 60 * 60 * 1000),
+        );
+        const sync = await makeSync();
+        const snapshot = async () => ({
+          state: await stateSnapshot(),
+          header: await jobRow(sync.id),
+          published: await publications(sync.id),
+          device: await adminRow(
+            'SELECT * FROM cc.devices WHERE customer_id=$1 AND device_id=$2',
+            [customer, 'r1f4-a'],
+          ),
+          targets: await admin('SELECT * FROM cc.job_targets WHERE job_id=$1', [
+            sync.id,
+          ]),
+        });
+        const before = await snapshot();
+        const { answer } = await withShortStagingLease(() =>
+          syncWait({
+            rows: [heldDevice('r1f4-a')],
+            prepare: shortLeaseSession,
+            sql: 'SELECT cc.stage_devices($1,$2,$3,$4) AS result',
+            values: [
+              customer,
+              sync.id,
+              sync.attempt,
+              JSON.stringify([
+                device('r1f4-a', { annotatedLocation: 'After' }),
+              ]),
+            ],
+            during: () => sleep(1600),
+          }),
+        );
+        assert.equal(
+          answer.detail,
+          'device-sync-changed',
+          `A page whose lease lapsed in its device wait must reject: ${answer.message ?? 'accepted'}`,
+        );
+        assert.deepEqual(
+          await snapshot(),
+          before,
+          'An expired page changes no target, device, state, revision, or publication.',
+        );
+        await resetSync();
+      },
+    );
+
+    await ruleCheck(
+      'R1-F5 a staged battery page rejects a lease that lapses in its device wait',
+      async () => {
+        await closeRunningSyncs();
+        await upsert([device('r1f5-a')], new Date(Date.now() - 60 * 60 * 1000));
+        const sync = await makeSync();
+        const page = (capacity) =>
+          JSON.stringify([
+            {
+              deviceId: 'r1f5-a',
+              battery: {
+                status: 'reported',
+                health: 'normal',
+                capacityPercent: capacity,
+                reportedAt: '2026-10-17T12:00:00.000Z',
+              },
+              reports: [],
+            },
+          ]);
+        await result(
+          'SELECT cc.stage_device_batteries($1,$2,$3,$4) AS result',
+          [customer, sync.id, sync.attempt, page(90)],
+        );
+        const snapshot = async () => ({
+          state: await stateSnapshot(),
+          device: await adminRow(
+            'SELECT * FROM cc.devices WHERE customer_id=$1 AND device_id=$2',
+            [customer, 'r1f5-a'],
+          ),
+        });
+        const before = await snapshot();
+        assert.equal(before.device.battery_capacity_percent, 90);
+        const { answer } = await withShortStagingLease(() =>
+          syncWait({
+            rows: [heldDevice('r1f5-a')],
+            prepare: shortLeaseSession,
+            sql: 'SELECT cc.stage_device_batteries($1,$2,$3,$4) AS result',
+            values: [customer, sync.id, sync.attempt, page(77)],
+            during: () => sleep(1600),
+          }),
+        );
+        assert.equal(
+          answer.detail,
+          'device-sync-changed',
+          `A battery page whose lease lapsed in its device wait must reject: ${answer.message ?? 'accepted'}`,
+        );
+        assert.deepEqual(
+          await snapshot(),
+          before,
+          'An expired battery page changes no battery and no lease.',
+        );
+        await resetSync();
+      },
+    );
+
+    await ruleCheck(
+      'R1-F6 a failed full-sync finish rejects a lease that lapses in its connection wait',
+      async () => {
+        await closeRunningSyncs();
+        const sync = await makeSync();
+        await shortSyncLease();
+        const before = {
+          state: await stateSnapshot(),
+          header: await jobRow(sync.id),
+          published: await publications(sync.id),
+        };
+        const { answer } = await syncWait({
+          rows: [heldConnection()],
+          sql: 'SELECT cc.finish_device_sync($1,$2,$3,$4,$5) AS result',
+          values: [customer, sync.id, sync.attempt, 'quota', null],
+          during: syncLeaseLapses,
+        });
+        assert.equal(
+          answer.detail,
+          'device-sync-changed',
+          `A failed finish whose lease lapsed in its connection wait must reject: ${answer.message ?? 'accepted'}`,
+        );
+        assert.deepEqual(
+          {
+            state: await stateSnapshot(),
+            header: await jobRow(sync.id),
+            published: await publications(sync.id),
+          },
+          before,
+          'A rejected failed finish changes no state, status, revision, or publication.',
+        );
+        await resetSync();
+      },
+    );
+
+    await ruleCheck(
+      'S1 a refresh job creation revalidates a connection disabled in its connection wait',
+      async () => {
+        const job = randomUUID();
+        let observed;
+        try {
+          observed = await syncWait({
+            rows: [heldConnection()],
+            sql: createSql,
+            values: [
+              reader,
+              customer,
+              'device',
+              JSON.stringify(['r2c-a']),
+              1,
+              job,
+              randomUUID(),
+            ],
+            during: disableConnection,
+            commit: true,
+          });
+        } finally {
+          await restoreConnection();
+        }
+        assert.equal(
+          observed.answer.detail,
+          'connection-changed',
+          `A refresh job creation must revalidate the connection after its wait: ${observed.answer.message ?? 'accepted'}`,
+        );
+        assert.equal(await jobRow(job), undefined);
+      },
+    );
+
+    await ruleCheck(
+      'S1 a refresh batch that waits on the connection row stamps its writes after the wait',
+      async () => {
+        const refresh = await makeRefresh(['r2c-b'], 1);
+        const { answer, releasedAt } = await syncWait({
+          rows: [heldConnection()],
+          sql: 'SELECT cc.finish_entity_sync_batch($1,$2,$3,$4) AS result',
+          values: [customer, refresh, 0, null],
+          during: () => sleep(200),
+        });
+        assert.equal(answer.code, undefined, answer.message);
+        const header = await jobRow(refresh);
+        assert.equal(header.status, 'completed');
+        assert.ok(
+          header.finished_at >= releasedAt,
+          'The batch stamps finished_at after the wait.',
+        );
+      },
+    );
+
+    await ruleCheck(
+      'S1 an abandoned refresh that waits on the connection row stamps its writes after the wait',
+      async () => {
+        const refresh = await makeRefresh(['r2c-c'], 1);
+        const { answer, releasedAt } = await syncWait({
+          rows: [heldConnection()],
+          sql: 'SELECT cc.abandon_entity_sync_job($1,$2,$3,$4) AS result',
+          values: [reader, 1, customer, refresh],
+          during: () => sleep(200),
+        });
+        assert.equal(answer.code, undefined, answer.message);
+        const header = await jobRow(refresh);
+        assert.equal(header.status, 'failed');
+        assert.ok(
+          header.finished_at >= releasedAt,
+          'The abandonment stamps finished_at after the wait.',
+        );
+      },
+    );
+
+    await ruleCheck(
+      'S1 an abandoned full sync that waits on the connection row stamps its writes after the wait',
+      async () => {
+        await closeRunningSyncs();
+        const sync = await requestAs(reader);
+        const { answer, releasedAt } = await syncWait({
+          rows: [heldConnection()],
+          sql: 'SELECT cc.abandon_device_sync($1,$2,$3,$4,$5) AS result',
+          values: [reader, 1, customer, sync.id, 'orchestration-unavailable'],
+          during: () => sleep(200),
+        });
+        assert.equal(answer.code, undefined, answer.message);
+        const header = await jobRow(sync.id);
+        assert.equal(header.status, 'failed');
+        assert.ok(
+          header.finished_at >= releasedAt,
+          'The abandonment stamps finished_at after the wait.',
+        );
+        assert.ok(
+          (await stateSnapshot()).checked_at >= releasedAt,
+          'The abandonment stamps the sync state after the wait.',
+        );
+        await resetSync();
+      },
+    );
+
+    await ruleCheck(
+      'S1 a purge that waits on the connection row stamps its closures after the wait',
+      async () => {
+        await closeRunningSyncs();
+        const refresh = await makeRefresh(['r2c-d'], 1);
+        await migrator.query(
+          "UPDATE cc.jobs SET created_at=clock_timestamp()-interval '3 hours' WHERE job_id=$1",
+          [refresh],
+        );
+        const unnamed = await requestAs(reader);
+        await resetSync();
+        const { answer, releasedAt } = await syncWait({
+          rows: [heldConnection()],
+          sql: purgeSql,
+          values: [customer, 100],
+          during: () => sleep(200),
+        });
+        assert.equal(answer.code, undefined, answer.message);
+        for (const jobId of [refresh, unnamed.id]) {
+          const closed = await jobRow(jobId);
+          assert.equal(closed.failure, 'interrupted');
+          assert.ok(
+            closed.finished_at >= releasedAt,
+            'The purge stamps finished_at after the wait.',
+          );
+        }
+      },
+    );
+
+    await ruleCheck('S2 the purge rejects a null customer', async () => {
+      await rejects(result(purgeSql, [null, 100]), '22023');
+    });
+
+    const outcomeOf = (promise) =>
+      promise.then(
+        () => ({ accepted: true }),
+        (error) => ({
+          accepted: false,
+          code: error.code,
+          detail: error.detail,
+          message: error.message,
+        }),
+      );
+
+    const waitsForAny = async (blockedPid, holderPids) => {
+      for (let round = 0; round < 200; round += 1) {
+        const state = await adminRow(
+          'SELECT pg_blocking_pids($1::int) && $2::int[] AS held',
+          [blockedPid, holderPids],
+        );
+        if (state?.held === true) return true;
+        await sleep(25);
+      }
+      return false;
+    };
+
+    const globalLockFirst = async ({ name, sql, values, free }) => {
+      const holder = await connect('cc-migrator', 'cc-app');
+      const caller = await connect('cc-app', 'cc-app');
+      const observer = await connect('cc-migrator', 'cc-app');
+      let pending = null;
+      try {
+        await holder.query('BEGIN');
+        await holder.query('SELECT pg_advisory_xact_lock(7240173008)');
+        const holderPid = await pidOf(holder);
+        const callerPid = await pidOf(caller);
+        // The answer of a claim carries a credential envelope. Only its outcome enters the result.
+        pending = outcomeOf(caller.query(sql, values));
+        assert.equal(
+          await waitsFor(callerPid, holderPid),
+          true,
+          `${name} waits for the global access lock.`,
+        );
+        for (const [label, text, args] of free) {
+          const locked = await observer.query(text, args).then(
+            () => true,
+            (error) => error.code,
+          );
+          assert.equal(
+            locked,
+            true,
+            `${name} holds no ${label} row while it waits for the global access lock.`,
+          );
+        }
+        await holder.query('COMMIT');
+        const answer = await pending;
+        assert.equal(answer.accepted, true, answer.message);
+      } finally {
+        await holder.query('ROLLBACK').catch(() => undefined);
+        if (pending) await pending;
+        await Promise.allSettled([holder.end(), caller.end(), observer.end()]);
+      }
+    };
+
+    const freeSyncState = () => [
+      'sync-state',
+      'SELECT 1 FROM cc.device_sync_state WHERE customer_id=$1 FOR UPDATE NOWAIT',
+      [customer],
+    ];
+
+    const freeHeader = (jobId) => [
+      'job header',
+      'SELECT 1 FROM cc.jobs WHERE job_id=$1 FOR UPDATE NOWAIT',
+      [jobId],
+    ];
+
+    await ruleCheck(
+      'G a full-sync claim takes the global access lock before any row lock',
+      async () => {
+        await closeRunningSyncs();
+        const sync = await requestAs(reader);
+        await globalLockFirst({
+          name: 'A full-sync claim',
+          sql: 'SELECT cc.claim_device_sync($1,$2,$3) AS result',
+          values: [customer, sync.id, randomUUID()],
+          free: [freeSyncState(), freeHeader(sync.id)],
+        });
+        assert.ok(
+          (await syncStateRow()).sync_attempt,
+          'The claim records its attempt.',
+        );
+        await closeRunningSyncs();
+      },
+    );
+
+    for (const [label, failure] of [
+      ['successful', null],
+      ['failed', 'quota'],
+    ])
+      await ruleCheck(
+        `G a ${label} full-sync finish takes the global access lock before any row lock`,
+        async () => {
+          await closeRunningSyncs();
+          await upsert(
+            [device(`g-finish-${label}`)],
+            new Date(Date.now() - 60 * 60 * 1000),
+          );
+          const sync = await makeSync();
+          await globalLockFirst({
+            name: `A ${label} full-sync finish`,
+            sql: 'SELECT cc.finish_device_sync($1,$2,$3,$4,$5) AS result',
+            values: [customer, sync.id, sync.attempt, failure, null],
+            free: [
+              freeSyncState(),
+              freeHeader(sync.id),
+              [
+                'device',
+                'SELECT 1 FROM cc.devices WHERE customer_id=$1 AND device_id=$2 FOR UPDATE NOWAIT',
+                [customer, `g-finish-${label}`],
+              ],
+            ],
+          });
+          assert.equal(
+            (await jobRow(sync.id)).status,
+            failure === null ? 'completed' : 'failed',
+          );
+          await closeRunningSyncs();
+        },
+      );
+
+    const diagnostician = await principal(`${randomUUID()}`, [
+      ['devices:read', district()],
+      ['connection:diagnose', district()],
+    ]);
+
+    const threeWriters = async ({ role, writer }) => {
+      await closeRunningSyncs();
+      const sync = randomUUID();
+      const attempt = randomUUID();
+      await result(requestSql, [
+        diagnostician,
+        1,
+        customer,
+        generation,
+        sync,
+        randomUUID(),
+      ]);
+      if (writer === 'finish') await claimSync(sync, attempt);
+      const observation = JSON.stringify(
+        (
+          await adminRow(
+            'SELECT observation FROM cc.google_connection WHERE customer_id=$1',
+            [customer],
+          )
+        ).observation,
+      );
+      const holder = await connect('cc-migrator', 'cc-app');
+      const syncWriter = await connect(role, 'cc-app');
+      const requester = await connect(role, 'cc-app');
+      const google = await connect(role, 'cc-app');
+      const runs = [];
+      try {
+        const holderPid = await pidOf(holder);
+        const writerPid = await pidOf(syncWriter);
+        const requestPid = await pidOf(requester);
+        const googlePid = await pidOf(google);
+        await holder.query('BEGIN');
+        await holder.query('SELECT 1 FROM cc.jobs WHERE job_id=$1 FOR UPDATE', [
+          sync,
+        ]);
+        // The answer of a claim carries a credential envelope. Only the outcome of each call enters the result.
+        runs.push(
+          outcomeOf(
+            writer === 'claim'
+              ? syncWriter.query(
+                  'SELECT cc.claim_device_sync($1,$2,$3) AS result',
+                  [customer, sync, attempt],
+                )
+              : syncWriter.query(
+                  'SELECT cc.finish_device_sync($1,$2,$3,$4,$5) AS result',
+                  [customer, sync, attempt, null, null],
+                ),
+          ),
+        );
+        assert.equal(
+          await waitsFor(writerPid, holderPid),
+          true,
+          `The ${writer} holds the sync state and waits for its header.`,
+        );
+        runs.push(
+          outcomeOf(
+            requester.query(requestSql, [
+              diagnostician,
+              1,
+              customer,
+              generation,
+              randomUUID(),
+              randomUUID(),
+            ]),
+          ),
+        );
+        assert.equal(
+          await waitsFor(requestPid, writerPid),
+          true,
+          'The duplicate request holds its principal row and waits for the sync state.',
+        );
+        runs.push(
+          outcomeOf(
+            google.query(
+              'SELECT cc.record_google_observation($1,$2,$3,$4,$5,$6) AS result',
+              [
+                customer,
+                generation,
+                observation,
+                randomUUID(),
+                diagnostician,
+                1,
+              ],
+            ),
+          ),
+        );
+        assert.equal(
+          await waitsForAny(googlePid, [requestPid, writerPid]),
+          true,
+          'The observation waits for the requester principal or for the global access lock.',
+        );
+        await holder.query('COMMIT');
+        const [written, requested, observed] = await Promise.all(runs);
+        // Each call catches its own error in outcomeOf, so a deadlock reaches this assertion as code 40P01.
+        const codes = {
+          [writer]: written.code ?? null,
+          request: requested.code ?? null,
+          observation: observed.code ?? null,
+        };
+        assert.equal(
+          Object.values(codes).filter((code) => code === '40P01').length,
+          0,
+          `No call ends with 40P01 in a principal, sync-state, and global-lock cycle. Codes: ${JSON.stringify(codes)}.`,
+        );
+        assert.equal(written.accepted, true, written.message);
+        if (writer === 'claim')
+          assert.equal(
+            requested.detail,
+            'device-sync-running',
+            `The duplicate request rejects the running sync: ${requested.message ?? 'accepted'}`,
+          );
+        else assert.equal(requested.accepted, true, requested.message);
+        assert.equal(observed.accepted, true, observed.message);
+      } finally {
+        await holder.query('ROLLBACK').catch(() => undefined);
+        await Promise.allSettled(runs);
+        await Promise.allSettled([
+          holder.end(),
+          syncWriter.end(),
+          requester.end(),
+          google.end(),
+        ]);
+      }
+      await closeRunningSyncs();
+    };
+
+    for (const [label, role] of [
+      ['owner', 'cc-migrator'],
+      ['runtime role', 'cc-app'],
+    ]) {
+      await ruleCheck(
+        `B2b R2-F1 a duplicate request, a full-sync claim, and a same-actor Google observation do not deadlock (${label})`,
+        () => threeWriters({ role, writer: 'claim' }),
+      );
+      await ruleCheck(
+        `B2b R2-F1 a duplicate request, a successful full-sync finish, and a same-actor Google observation do not deadlock (${label})`,
+        () => threeWriters({ role, writer: 'finish' }),
+      );
+    }
+
+    for (const [label, role] of [
+      ['owner', 'cc-migrator'],
+      ['runtime role', 'cc-app'],
+    ])
+      await ruleCheck(
+        `B2b R2-F2 a staged battery page rejects a lease that lapses in its helper wait on a newly visible device (${label})`,
+        async () => {
+          await closeRunningSyncs();
+          const first = `r2f2-${role}-a`;
+          const second = `r2f2-${role}-b`;
+          const listedAt = new Date(Date.now() - 60 * 60 * 1000);
+          await upsert([device(first)], listedAt);
+          assert.equal(
+            await deviceRow(second),
+            undefined,
+            'The second device does not exist before the page.',
+          );
+          const sync = await makeSync();
+          const page = JSON.stringify(
+            [first, second].map((deviceId) => ({
+              deviceId,
+              battery: {
+                status: 'reported',
+                health: 'normal',
+                capacityPercent: 77,
+                reportedAt: '2026-10-17T12:00:00.000Z',
+              },
+              reports: [],
+            })),
+          );
+          const snapshot = async () => ({
+            state: await stateSnapshot(),
+            devices: await admin(
+              'SELECT * FROM cc.devices WHERE customer_id=$1 AND device_id=ANY($2::text[]) ORDER BY device_id',
+              [customer, [first, second]],
+            ),
+          });
+          let before = null;
+          const answer = await withShortStagingLease(async () => {
+            const holderA = await connect('cc-migrator', 'cc-app');
+            const holderB = await connect('cc-migrator', 'cc-app');
+            const caller = await connect(role, 'cc-app');
+            let pending = null;
+            try {
+              await shortLeaseSession(caller);
+              const holderAPid = await pidOf(holderA);
+              const holderBPid = await pidOf(holderB);
+              const callerPid = await pidOf(caller);
+              await holderA.query('BEGIN');
+              await holderA.query(...heldDevice(first));
+              pending = outcomeOf(
+                caller.query(
+                  'SELECT cc.stage_device_batteries($1,$2,$3,$4) AS result',
+                  [customer, sync.id, sync.attempt, page],
+                ),
+              );
+              assert.equal(
+                await waitsFor(callerPid, holderAPid),
+                true,
+                'The page waits on the first device of its first snapshot.',
+              );
+              await upsert([device(second)], listedAt);
+              await holderB.query('BEGIN');
+              await holderB.query(...heldDevice(second));
+              before = await snapshot();
+              await holderA.query('ROLLBACK');
+              assert.equal(
+                await waitsFor(callerPid, holderBPid),
+                true,
+                'The helper waits on the newly visible device after the page fence.',
+              );
+              // The renewed lease lapses in this second wait.
+              await sleep(2400);
+              await holderB.query('ROLLBACK');
+              return await pending;
+            } finally {
+              await holderA.query('ROLLBACK').catch(() => undefined);
+              await holderB.query('ROLLBACK').catch(() => undefined);
+              if (pending) await pending;
+              await Promise.allSettled([
+                holderA.end(),
+                holderB.end(),
+                caller.end(),
+              ]);
+            }
+          }, 2000);
+          assert.equal(
+            answer.detail,
+            'device-sync-changed',
+            `A battery page whose lease lapsed in its helper wait must reject: ${answer.message ?? 'accepted'}`,
+          );
+          assert.deepEqual(
+            await snapshot(),
+            before,
+            'An expired battery page changes no battery, no device, and no lease.',
+          );
+          await resetSync();
+        },
+      );
+
+    const heldConnectionRow = () => [
+      'SELECT 1 FROM cc.google_connection WHERE customer_id=$1 FOR UPDATE',
+      [customer],
+    ];
+
+    await ruleCheck(
+      'S2 the claim revalidation helper is not executable by PUBLIC or the application role',
+      async () => {
+        for (const signature of [
+          'cc.write_capable(uuid,text,text)',
+          'cc.device_update_stop_reason(text,uuid,integer,integer,text)',
+        ]) {
+          const privileges = await adminRow(
+            `SELECT count(p.oid)=1 AS present,
+              bool_and(p.proacl IS NOT NULL AND NOT EXISTS(SELECT 1 FROM aclexplode(p.proacl) a
+                WHERE a.privilege_type='EXECUTE' AND a.grantee<>p.proowner)) AS owner_only
+             FROM pg_proc p WHERE p.oid=to_regprocedure($1)`,
+            [signature],
+          );
+          assert.equal(privileges.present, true, `${signature} exists.`);
+          assert.equal(
+            privileges.owner_only,
+            true,
+            `${signature} grants EXECUTE to its owner only.`,
+          );
+        }
+      },
+    );
+
+    await ruleCheck(
+      'S2 the failure enumeration helper is not executable by PUBLIC or the application role',
+      async () => {
+        const signature = 'cc.job_failure_known(text)';
+        const privileges = await adminRow(
+          `SELECT count(p.oid)=1 AS present,
+            bool_and(p.proacl IS NOT NULL AND NOT EXISTS(SELECT 1 FROM aclexplode(p.proacl) a
+              WHERE a.privilege_type='EXECUTE' AND a.grantee<>p.proowner)) AS owner_only
+           FROM pg_proc p WHERE p.oid=to_regprocedure($1)`,
+          [signature],
+        );
+        assert.equal(privileges.present, true, `${signature} exists.`);
+        assert.equal(
+          privileges.owner_only,
+          true,
+          `${signature} grants EXECUTE to its owner only.`,
+        );
+      },
+    );
+
+    await ruleCheck(
+      'B2c item 33 an upsert locks the connection row before its device rows',
+      async () => {
+        await upsert(
+          [device('b2c-f1-x', { annotatedLocation: 'Old' })],
+          new Date(Date.now() - 60 * 60 * 1000),
+        );
+        const holder = await connect('cc-migrator', 'cc-app');
+        const caller = await connect('cc-app', 'cc-app');
+        const probe = await connect('cc-migrator', 'cc-app');
+        let pending = null;
+        try {
+          await holder.query('BEGIN');
+          await holder.query(...heldConnectionRow());
+          const holderPid = await pidOf(holder);
+          const callerPid = await pidOf(caller);
+          pending = caller
+            .query('SELECT cc.upsert_devices($1,$2,$3,$4) AS result', [
+              customer,
+              JSON.stringify([device('b2c-f1-x'), device('b2c-f1-y')]),
+              new Date(),
+              'list',
+            ])
+            .then(
+              (queried) => ({ rows: queried.rows }),
+              (error) => ({ code: error.code, message: error.message }),
+            );
+          assert.equal(
+            await waitsFor(callerPid, holderPid),
+            true,
+            'The upsert waits on the connection row.',
+          );
+          await probe.query('BEGIN');
+          const free = await probe
+            .query(
+              'SELECT 1 FROM cc.devices WHERE customer_id=$1 AND device_id=$2 FOR UPDATE NOWAIT',
+              [customer, 'b2c-f1-x'],
+            )
+            .then(
+              () => true,
+              (error) => error.code,
+            );
+          await probe.query('ROLLBACK');
+          assert.equal(
+            free,
+            true,
+            'The existing device row stays free while the upsert waits for the connection row.',
+          );
+          await holder.query('ROLLBACK');
+          const answer = await pending;
+          assert.equal(answer.code, undefined, answer.message);
+          assert.equal(answer.rows[0].result, 2);
+        } finally {
+          await probe.query('ROLLBACK').catch(() => undefined);
+          await holder.query('ROLLBACK').catch(() => undefined);
+          if (pending) await pending;
+          await Promise.allSettled([probe.end(), holder.end(), caller.end()]);
+        }
+        assert.ok(await deviceRow('b2c-f1-y'));
+      },
+    );
+
+    await ruleCheck(
+      'B2c item 34 an upsert and a full-sync finish form no deadlock',
+      async () => {
+        await upsert(
+          [device('b2c-f1-dx', { annotatedLocation: 'Old' })],
+          new Date(Date.now() - 60 * 60 * 1000),
+        );
+        const sync = await makeSync();
+        const candidate = await adminRow(
+          `SELECT (SELECT d.last_entity_sync FROM cc.devices d
+              WHERE d.customer_id=$1 AND d.device_id='b2c-f1-dx')
+            < (SELECT s.sync_started_at FROM cc.device_sync_state s WHERE s.customer_id=$1) AS candidate`,
+          [customer],
+        );
+        assert.equal(
+          candidate.candidate,
+          true,
+          'The device X is a removal candidate of the sync.',
+        );
+        const holder = await connect('cc-migrator', 'cc-app');
+        const finisher = await connect('cc-app', 'cc-app');
+        const upsertCaller = await connect('cc-app', 'cc-app');
+        let finishPending = null;
+        let upsertPending = null;
+        try {
+          await holder.query('BEGIN');
+          await holder.query(...heldConnectionRow());
+          const holderPid = await pidOf(holder);
+          const finisherPid = await pidOf(finisher);
+          finishPending = finisher
+            .query('SELECT cc.finish_device_sync($1,$2,$3,$4,$5) AS result', [
+              customer,
+              sync.id,
+              sync.attempt,
+              null,
+              null,
+            ])
+            .then(
+              (queried) => ({ rows: queried.rows }),
+              (error) => ({ code: error.code, message: error.message }),
+            );
+          assert.equal(
+            await waitsFor(finisherPid, holderPid),
+            true,
+            'The finish waits on the connection row.',
+          );
+          const upsertPid = await pidOf(upsertCaller);
+          upsertPending = upsertCaller
+            .query('SELECT cc.upsert_devices($1,$2,$3,$4) AS result', [
+              customer,
+              JSON.stringify([device('b2c-f1-dx'), device('b2c-f1-dy')]),
+              new Date(),
+              'list',
+            ])
+            .then(
+              (queried) => ({ rows: queried.rows }),
+              (error) => ({ code: error.code, message: error.message }),
+            );
+          assert.equal(
+            await waitsForAny(upsertPid, [holderPid, finisherPid]),
+            true,
+            'The upsert waits on the connection row behind the holder and the finish.',
+          );
+          await holder.query('ROLLBACK');
+          const [finished, upserted] = await Promise.all([
+            finishPending,
+            upsertPending,
+          ]);
+          assert.notEqual(
+            finished.code,
+            '40P01',
+            'The full-sync finish does not deadlock.',
+          );
+          assert.notEqual(
+            upserted.code,
+            '40P01',
+            'The upsert does not deadlock.',
+          );
+          assert.equal(finished.code, undefined, finished.message);
+          assert.equal(upserted.code, undefined, upserted.message);
+          assert.equal(upserted.rows[0].result, 2);
+        } finally {
+          await holder.query('ROLLBACK').catch(() => undefined);
+          if (finishPending) await finishPending;
+          if (upsertPending) await upsertPending;
+          await Promise.allSettled([
+            holder.end(),
+            finisher.end(),
+            upsertCaller.end(),
+          ]);
+        }
+        assert.ok(await deviceRow('b2c-f1-dy'));
+        await resetSync();
+      },
+    );
+
+    await ruleCheck(
+      'B2c item 58 a malformed upsert element leaves no row, publication, or sync change',
+      async () => {
+        const before = {
+          publications: (
+            await adminRow(
+              'SELECT count(*)::int AS count FROM cc.job_publications WHERE customer_id=$1',
+              [customer],
+            )
+          ).count,
+          sync: await adminRow(
+            `SELECT sync_id,sync_attempt,sync_expires_at,failure,failure_requested_by,telemetry_failure,
+              telemetry_failure_requested_by,generation,observed_at,device_count,checked_at
+              FROM cc.device_sync_state WHERE customer_id=$1`,
+            [customer],
+          ),
+        };
+        const error = await rejects(
+          upsert(
+            [device('q3-a'), device('q3-b', { lastContact: 'not-a-time' })],
+            new Date(),
+          ),
+        );
+        assert.equal(error.code, '22007');
+        assert.equal(await deviceRow('q3-a'), undefined);
+        assert.equal(await deviceRow('q3-b'), undefined);
+        assert.equal(
+          (
+            await adminRow(
+              'SELECT count(*)::int AS count FROM cc.job_publications WHERE customer_id=$1',
+              [customer],
+            )
+          ).count,
+          before.publications,
+        );
+        assert.deepEqual(
+          await adminRow(
+            `SELECT sync_id,sync_attempt,sync_expires_at,failure,failure_requested_by,telemetry_failure,
+              telemetry_failure_requested_by,generation,observed_at,device_count,checked_at
+              FROM cc.device_sync_state WHERE customer_id=$1`,
+            [customer],
+          ),
+          before.sync,
+        );
+      },
+    );
+
+    // Retained rules that the removed family measured through the old write fixture. The purge lock
+    // order and the scope-column domain stay, so they run on a pipeline job instead.
+    await ruleCheck(
+      'S1 the purge locks the device row of an expired overlay before it deletes the overlay',
+      async () => {
+        await upsert([device('r2o-a')], new Date());
+        const job = await planJob({ devices: ['r2o-a'] });
+        await admin(
+          `INSERT INTO cc.device_write_overlays(customer_id,device_id,field,value,observed_at,source,job_id,expires_at)
+            VALUES($1,'r2o-a','annotatedLocation','Room 12',clock_timestamp()-interval '40 hours','write-response',$2,
+              clock_timestamp()-interval '1 hour')`,
+          [customer, job.jobId],
+        );
+        const holder = await connect('cc-migrator', 'cc-app');
+        const purge = await connect('cc-app', 'cc-app');
+        try {
+          await holder.query('BEGIN');
+          await holder.query(...heldDevice('r2o-a'));
+          await purge.query("SET lock_timeout='300ms'");
+          const answer = await purge.query(purgeSql, [customer, 100]).then(
+            () => ({ accepted: true }),
+            (error) => ({ code: error.code }),
+          );
+          assert.equal(
+            answer.code,
+            '55P03',
+            'The purge must lock the device row before it deletes its overlay.',
+          );
+        } finally {
+          await holder.query('ROLLBACK').catch(() => undefined);
+          await Promise.allSettled([holder.end(), purge.end()]);
+        }
+        assert.ok(
+          await overlay('r2o-a'),
+          'The overlay stays while its device row is held.',
+        );
+        await result(purgeSql, [customer, 100]);
+        assert.equal(await overlay('r2o-a'), undefined);
+      },
+    );
+
+    await ruleCheck(
+      'B2c item 32 the scope columns hold their domain and the partial index exists',
+      async () => {
+        const job = await planJob({ devices: ['b2c32-a'] });
+        assert.deepEqual(
+          await adminRow(
+            'SELECT scope_observations,scope_failure FROM cc.device_update_jobs WHERE job_id=$1',
+            [job.jobId],
+          ),
+          { scope_observations: 0, scope_failure: null },
+        );
+        await rejects(
+          migrator.query(
+            'UPDATE cc.device_update_jobs SET scope_observations=-1 WHERE job_id=$1',
+            [job.jobId],
+          ),
+          '23514',
+        );
+        await rejects(
+          migrator.query(
+            "UPDATE cc.device_update_jobs SET scope_observations=0,scope_failure='scope-mismatch' WHERE job_id=$1",
+            [job.jobId],
+          ),
+          '23514',
+        );
+        await rejects(
+          migrator.query(
+            'UPDATE cc.device_update_jobs SET scope_observations=1,scope_failure=NULL WHERE job_id=$1',
+            [job.jobId],
+          ),
+          '23514',
+        );
+        await rejects(
+          migrator.query(
+            "UPDATE cc.device_update_jobs SET scope_observations=0,scope_failure='permission-changed' WHERE job_id=$1",
+            [job.jobId],
+          ),
+          '23514',
+        );
+        const index = await adminRow(
+          `SELECT indexdef FROM pg_indexes WHERE schemaname='cc' AND tablename='device_update_jobs'
+            AND indexname='device_update_jobs_scope_observations'`,
+        );
+        assert.ok(index, 'The partial index exists.');
+        assert.match(index.indexdef, /WHERE \(scope_observations > 0\)/);
+      },
+    );
+
+    // Accepted stale observations of design section 9. A read-back that loses the stamp rule keeps
+    // its result version and its publication row, and it changes no device row and no overlay.
+    await ruleCheck(
+      'an older read-back records its evidence and publishes nothing',
+      async () => {
+        const listed = new Date(Date.now() - 3 * 60 * 60 * 1000);
+        await upsert([device('s1')], listed);
+        const writtenAt = new Date(Date.now() - 2 * 60 * 60 * 1000);
+        const newer = await planJob({ devices: ['s1'] });
+        const newerAnswer = await publishFinal(newer.jobId, [
+          entity(1, 's1', writtenAt, { annotatedLocation: 'quiet-room' }),
+        ]);
+        assert.deepEqual(newerAnswer.published, ['s1']);
+        await upsert(
+          [device('s1', { annotatedLocation: 'quiet-room' })],
+          new Date(Date.now() - 60 * 60 * 1000),
+        );
+        assert.equal(await overlay('s1'), undefined);
+        const older = await planJob({ devices: ['s1'] });
+        const before = await publications(older.jobId);
+        const answer = await publishFinal(older.jobId, [
+          entity(
+            1,
+            's1',
+            new Date(listed.getTime() + 30 * 60 * 1000),
+            { annotatedLocation: 'stale-room' },
+            'read-back',
+          ),
+        ]);
+        assert.deepEqual(answer.published, []);
+        // One publication for the first claim and one for the final fan-in.
+        assert.equal(await publications(older.jobId), before + 2);
+        assert.deepEqual(
+          await adminRow(
+            'SELECT result_version,succeeded FROM cc.job_batches WHERE job_id=$1 AND batch=0',
+            [older.jobId],
+          ),
+          { result_version: 1, succeeded: 1 },
+        );
+        const row = await deviceRow('s1');
+        assert.equal(row.annotated_location, 'quiet-room');
+        assert.equal(
+          row.annotated_location_observed_at.getTime(),
+          writtenAt.getTime(),
+        );
+        assert.equal(await overlay('s1'), undefined);
+      },
+    );
+
+    await ruleCheck(
+      'a read-back settled after a newer refresh read publishes nothing',
+      async () => {
+        await upsert([device('t1')], new Date(Date.now() - 3 * 60 * 60 * 1000));
+        const job = await planJob({ devices: ['t1'] });
+        const readAt = new Date(Date.now() - 60 * 60 * 1000);
+        await upsert(
+          [device('t1', { annotatedLocation: 'read-room' })],
+          readAt,
+          'read',
+        );
+        const answer = await publishFinal(job.jobId, [
+          entity(
+            1,
+            't1',
+            new Date(Date.now() - 2 * 60 * 60 * 1000),
+            { annotatedLocation: 'late-room' },
+            'read-back',
+          ),
+        ]);
+        assert.deepEqual(answer.published, []);
+        assert.deepEqual(
+          await adminRow(
+            'SELECT result_version,succeeded FROM cc.job_batches WHERE job_id=$1 AND batch=0',
+            [job.jobId],
+          ),
+          { result_version: 1, succeeded: 1 },
+        );
+        const row = await deviceRow('t1');
+        assert.equal(row.annotated_location, 'read-room');
+        assert.equal(
+          row.annotated_location_observed_at.getTime(),
+          readAt.getTime(),
+        );
+        assert.equal(await overlay('t1'), undefined);
+      },
+    );
+
+    await ruleCheck(
+      'a list never moves the stamp and a lost row takes the read value with its stamp',
+      async () => {
+        const listAt = new Date();
+        await upsert(
+          [device('u1', { annotatedLocation: 'listed-room' })],
+          listAt,
+        );
+        assert.equal(
+          (await deviceRow('u1')).annotated_location_observed_at,
+          null,
+        );
+        const readAt = new Date(listAt.getTime() - 60 * 60 * 1000);
+        await upsert(
+          [device('u1', { annotatedLocation: 'read-room' })],
+          readAt,
+          'read',
+        );
+        const row = await deviceRow('u1');
+        assert.equal(row.annotated_location, 'read-room');
+        assert.equal(
+          row.annotated_location_observed_at.getTime(),
+          readAt.getTime(),
+        );
+        const job = await planJob({ devices: ['u1'] });
+        const answer = await publishFinal(job.jobId, [
+          entity(
+            1,
+            'u1',
+            new Date(listAt.getTime() - 2 * 60 * 60 * 1000),
+            { annotatedLocation: 'stale-room' },
+            'read-back',
+          ),
+        ]);
+        assert.deepEqual(answer.published, []);
+        const afterReadBack = await deviceRow('u1');
+        assert.equal(afterReadBack.annotated_location, 'read-room');
+        assert.equal(
+          afterReadBack.annotated_location_observed_at.getTime(),
+          readAt.getTime(),
+        );
+        assert.equal(await overlay('u1'), undefined);
+      },
+    );
+
+    // Section 6.2: the renewal reads its clock after its row locks. A lease that lapses while the
+    // renewal waits for the job row fences the renewal and stays expired.
+    await ruleCheck(
+      'a renewal that waits on the job row does not revive the lease that lapsed in the wait',
+      async () => {
+        const job = await planJob({ devices: ['rn-b'] });
+        const { batch, attemptId } = await reserveAndClaim(job.jobId);
+        const holder = await connect('cc-migrator', 'cc-app');
+        const renewer = await connect('cc-app', 'cc-app');
+        let pending = null;
+        try {
+          await holder.query('BEGIN');
+          await holder.query(
+            'SELECT 1 FROM cc.jobs WHERE job_id=$1 FOR UPDATE',
+            [job.jobId],
+          );
+          const holderPid = await pidOf(holder);
+          const renewerPid = await pidOf(renewer);
+          pending = renewer.query(
+            'SELECT cc.renew_job_batch_lease($1,$2,$3,$4) AS result',
+            [customer, job.jobId, batch, attemptId],
+          );
+          pending.catch(() => undefined);
+          assert.equal(
+            await waitsFor(renewerPid, holderPid),
+            true,
+            'The renewal waits for the job row.',
+          );
+          await migrator.query(
+            `UPDATE cc.job_batches SET lease_expires_at=clock_timestamp()-interval '1 second'
+              WHERE job_id=$1 AND batch=$2`,
+            [job.jobId, batch],
+          );
+          const expired = await adminRow(
+            'SELECT attempt_id,lease_expires_at FROM cc.job_batches WHERE job_id=$1 AND batch=$2',
+            [job.jobId, batch],
+          );
+          await holder.query('COMMIT');
+          const answer = (await pending).rows[0].result;
+          assert.equal(answer.outcome, 'fenced');
+          assert.deepEqual(
+            await adminRow(
+              'SELECT attempt_id,lease_expires_at FROM cc.job_batches WHERE job_id=$1 AND batch=$2',
+              [job.jobId, batch],
+            ),
+            expired,
+          );
+        } finally {
+          await holder.query('ROLLBACK').catch(() => undefined);
+          if (pending) await pending.catch(() => undefined);
+          await Promise.allSettled([holder.end(), renewer.end()]);
+        }
+      },
+    );
+
+    // Section 2.3: the first claim stamps started_at and records one publication row. A rollback
+    // leaves neither. The takeover counters of the old operation rows are gone with the old path.
+    await ruleCheck(
+      'a first claim and a takeover record their visible changes',
+      async () => {
+        await upsert(
+          [device('k1'), device('k2')],
+          new Date(Date.now() - 60 * 60 * 1000),
+        );
+        const job = await planJob({ devices: ['k1', 'k2'], batchSize: 1 });
+        const before = await jobRow(job.jobId);
+        const recorded = await publications(job.jobId);
+        assert.equal(before.started_at, null);
+        const first = await reserveAndClaim(job.jobId);
+        assert.equal(first.batch, 0);
+        const afterClaim = await jobRow(job.jobId);
+        assert.notEqual(afterClaim.started_at, null);
+        assert.equal(Number(afterClaim.revision), Number(before.revision) + 1);
+        assert.equal(await publications(job.jobId), recorded + 1);
+        const reserved = await result(
+          'SELECT cc.reserve_job_batches($1,$2) AS result',
+          [customer, 64],
+        );
+        const secondBatch =
+          reserved.find((row) => row.jobId === job.jobId && row.batch === 1) ??
+          (await adminRow(
+            'SELECT attempt_id FROM cc.job_batches WHERE job_id=$1 AND batch=1',
+            [job.jobId],
+          ));
+        assert.ok(
+          secondBatch?.attemptId ?? secondBatch?.attempt_id,
+          'The dispatcher reserves the second batch.',
+        );
+        const second = await result(
+          'SELECT cc.claim_job_batch($1,$2,$3,$4,$5) AS result',
+          [
+            customer,
+            job.jobId,
+            1,
+            secondBatch.attemptId ?? secondBatch.attempt_id,
+            'write-jobs-second-batch',
+          ],
+        );
+        assert.equal(second.outcome, 'claimed');
+        assert.equal(
+          Number((await jobRow(job.jobId)).revision),
+          Number(afterClaim.revision),
+          'A later claim of the started job records no new publication.',
+        );
+        assert.equal(await publications(job.jobId), recorded + 1);
+        await upsert([device('k3')], new Date(Date.now() - 60 * 60 * 1000));
+        const rolled = await planJob({ devices: ['k3'] });
+        const rolledReserved = await result(
+          'SELECT cc.reserve_job_batches($1,$2) AS result',
+          [customer, 64],
+        );
+        const rolledBatch = rolledReserved.find(
+          (row) => row.jobId === rolled.jobId,
+        );
+        assert.ok(rolledBatch, 'The dispatcher reserves the rollback batch.');
+        const rolledBefore = await jobRow(rolled.jobId);
+        const rolledPublications = await publications(rolled.jobId);
+        const session = await connect('cc-app', 'cc-app');
+        try {
+          await session.query('BEGIN');
+          const inFlight = await session.query(
+            'SELECT cc.claim_job_batch($1,$2,$3,$4,$5) AS result',
+            [
+              customer,
+              rolled.jobId,
+              rolledBatch.batch,
+              rolledBatch.attemptId,
+              'write-jobs-rollback',
+            ],
+          );
+          assert.equal(inFlight.rows[0].result.outcome, 'claimed');
+          await session.query('ROLLBACK');
+        } finally {
+          await session.end();
+        }
+        const rolledAfter = await jobRow(rolled.jobId);
+        assert.equal(rolledAfter.started_at, null);
+        assert.equal(
+          Number(rolledAfter.revision),
+          Number(rolledBefore.revision),
+        );
+        assert.equal(await publications(rolled.jobId), rolledPublications);
       },
     );
 
