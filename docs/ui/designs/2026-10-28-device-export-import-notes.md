@@ -36,7 +36,7 @@ Sources:
 
 - Version 3, in the eng-lead workspace, read only. The owner reviewed it on 2026-10-28 and removed the file previews. Version 4 copies its backgrounds, theme, Material CSS, calibration, and scripts into this folder.
 - The app: `frontend/` and `libs/` of main `5f50d7c`, read from the read-only review checkout `review-2026-10-28`. PR #157 changed job strings after version 3 (`job-fields.ts`, `job-detail-fields.ts`, `job-detail.html`, and `job-detail.ts`). The string check runs against `5f50d7c`.
-- The job semantics behind the execution results: `job-detail-fields.ts` (`OUTCOME_LABELS`, `outcomeTone`, `rowFailureText`, `outcomeNotes`), `job-fields.ts` (`JOB_STATUS_LABELS` and the progress lines), `job-detail.html` and `job-detail.css` (the outcome cell), the terminal status rule of `deployment/postgres/migrations/017-jobs.sql`, and the status-conflict results of `worker/src/device-status-mock.test.mjs`.
+- The job semantics behind the execution results: `job-detail-fields.ts` (`OUTCOME_LABELS`, `outcomeTone`, `rowFailureText`, `outcomeNotes`), `job-fields.ts` (`JOB_STATUS_LABELS` and the progress lines), `job-detail.html` and `job-detail.css` (the outcome cell), the terminal status rule of `deployment/postgres/migrations/017-jobs.sql`, and the status-conflict results of `worker/src/job-batch-runner-mock-db.test.mjs`.
 - The Admin SDK mock of the review environment: `src/directory/device-writes.ts` of the admin-sdk-mock project, read only. It answers a status change that the device status does not allow with `FAILED_PRECONDITION` and the message template of state 17b.
 - The edit template module: `libs/application-contracts/src/lib/device-edit-template.ts` of main `5f50d7c`. Its texts count as app-sourced, with the module as proof.
 - The design doctrine: the claude-design skill (Start From Context, Surface-First, Anti-Slop Rules, and Slop Diagnostic).
@@ -184,7 +184,7 @@ Why the failure is plausible:
 
 - The validation read `04XTBHJ` as Disabled. Another administrator re-enabled it in the Google Admin console after the validation and before STS-002 started.
 - `batchChangeStatus` re-enables only a disabled device. Google answers each other status with `FAILED_PRECONDITION` and the message `A device with status <status> does not allow this action.` The Admin SDK mock of the review environment returns this answer (`device-writes.ts`, the REENABLE action accepts `DISABLED` only).
-- The worker stores the answer as a failed operation with the reason `status-conflict` and the Google message (`worker/src/device-status-mock.test.mjs`). For a status job, `rowFailureText` shows the Google message under the failed row of the job page, so the dialog shows the same text.
+- The worker stores the answer as a failed operation with the reason `status-conflict` and the Google message (`worker/src/job-batch-runner-mock-db.test.mjs`). For a status job, `rowFailureText` shows the Google message under the failed row of the job page, so the dialog shows the same text.
 - A job without a success and with one failure ends Failed (`device_update_terminal_status` in `017-jobs.sql`), and its progress lines read `0 succeeded` and `1 failed` (`job-fields.ts`).
 - The app source holds the same message for the status `DEPROVISIONED` only, in its specs. The string of state 17b is therefore drafted.
 

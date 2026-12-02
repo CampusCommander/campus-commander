@@ -249,7 +249,7 @@ No test calls Google (D20, `record:111`). Each target below runs admin-sdk-mock 
 | Issue               | `worker:test`, `google-connection:test`                         | One POST per device without a payload. Both command types issue and poll on the mock.                  |
 | Lost issue answer   | `api-e2e:admin-sdk-mock-integration`                            | A hang loses a Powerwash answer. The mock holds one command, and the job needs review.                 |
 | Deprovision call    | `google-connection:test`                                        | The part carries the reason. Active and disabled devices change. A repeat answers code 9.              |
-| Deprovision job     | `worker:test` (`worker/src/device-status-mock.test.mjs`)        | Per-device results, the stored mock reason, and `status-conflict` for a deprovisioned target.          |
+| Deprovision job     | `worker:test` (`worker/src/job-batch-runner-mock-db.test.mjs`)  | Per-device results, the stored mock reason, and `status-conflict` for a deprovisioned target.          |
 | Lost status answer  | `api-e2e:admin-sdk-mock-integration`                            | A hang loses a Deprovision answer. The read-back settles `succeeded`.                                  |
 | Cache               | `deployment:postgres-integration`                               | Deprovision publishes `DEPROVISIONED` and an overlay. A lagged list keeps it. Commands write no field. |
 | Jobs API            | `api:test`, `deployment:postgres-integration`                   | Detail keys, operation words, the action filter, and both Reconcile rules.                             |
