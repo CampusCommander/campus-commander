@@ -169,7 +169,8 @@ Update task status only when its acceptance criteria have supporting evidence.
 
 ## License
 
-Campus Commander uses the [Campus Commander Community License 1.0.0](LICENSE.md).
+Campus Commander uses the [Campus Commander Community License 1.1.1](LICENSE.md).
+See the [trademark policy](TRADEMARK.md) for use of the Campus Commander name and logo.
 Public K–12 schools, their districts, and public colleges and universities qualify worldwide.
 Other nonprofits qualify only when all their services are free of charge.
 Eligible organizations receive perpetual rights for their own institutional use, subject to the license terms.

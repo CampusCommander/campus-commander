@@ -1,4 +1,4 @@
-# Campus Commander Community License 1.0.0
+# Campus Commander Community License 1.1.1
 
 This license applies to original Campus Commander code and documentation distributed with these terms.
 
@@ -58,14 +58,44 @@ These terms do not restrict rights independently granted by law or the hosting p
 
 ## Contractors
 
-An Eligible Organization can authorize contractors to install, configure, operate, maintain, and modify the Software solely on its behalf.
-Those contractors can charge for that work without a separate paid Software license for those authorized activities.
-Contractors must comply with these terms and use the Software only within the organization's authorization.
-The organization remains responsible for use under its authorization.
+An Eligible Organization can use a general-purpose cloud, hosting, or telecommunications provider for its authorized use.
+That provider supplies only the underlying compute, storage, or network infrastructure.
+That provider does not install, configure, operate, or support the Software.
 
-A contractor receives no independent license for resale, product development, code reuse, or services for other customers.
+An Eligible Organization can authorize an external IT contractor to install, configure, operate, maintain, and modify the Software.
+The contractor acts solely on that organization's behalf.
+This authorization applies only while all of the following conditions hold:
+
+1. The contractor provides ongoing day-to-day IT administration or embedded IT staff for the organization, beyond the Software.
+2. No fee, quote, statement of work, task order, support plan, or billing item is scoped to the Software or priced on it.
+3. The contractor charges no additional fee, surcharge, or higher rate because the organization uses the Software.
+4. The contractor does not offer, advertise, or sell deployment, hosting, consulting, customization, training, or support services for the Software.
+
+The contractor's general fee for the broad IT engagement is permitted when it meets these conditions.
+The contractor can bill hours of authorized work on the Software at its standard rate for that engagement.
+Those hours do not break conditions 2 and 3.
+A separate written paid license from the Licensor can permit activities that these conditions exclude.
+
+An authorized contractor must comply with these terms and stay within the organization's authorization.
+The organization remains responsible for use under its authorization.
+An authorized contractor can modify the Software for that organization under Changes and New Works License.
+Compensation for that work is permitted only through the contractor's general fee or standard rate for the broad IT engagement.
+That compensation remains subject to all four conditions above.
+The contractor must not offer, advertise, license, or sell a modification to any other party.
+The contractor must not charge any party for access to a modification or for its reuse.
+Another Eligible Organization can receive a modification only without charge, under Distribution License.
+Its authorized contractor can install that modification for it at no additional charge.
+
+An authorized contractor receives no independent license for resale, product development, code reuse, or services for other customers.
+It must not serve more than one organization from one installation of the Software.
+It must not copy one organization's installation or configuration to another customer.
 Work for another Eligible Organization requires that organization's own qualifying license and authorization.
-Contractors must stop exercising an organization's rights when its authorization ends.
+The contractor must stop exercising an organization's rights when that authorization or its general IT engagement ends.
+
+A third party that acts outside these conditions receives no license under these terms.
+Its use of the Software is unlicensed.
+An Eligible Organization that relied on a contractor in good faith keeps its 32-day opportunity under Violations.
+The organization uses that period to end the unauthorized contractor access.
 
 ## Distribution License
 
@@ -104,6 +134,7 @@ These terms promise no future versions, updates, maintenance, support, or servic
 
 Uses outside these grants require a separate written paid license from the Licensor before that use begins.
 This includes use by businesses and nonprofits that do not satisfy Eligible Organizations, except for expressly authorized contractor activities.
+It includes any third party that sells, advertises, or separately bills services for the Software.
 It includes reuse of copyright-protected portions of the Software in products or services outside Permitted Purposes.
 A quotation, request, or payment alone does not define a commercial license or grant rights.
 
@@ -138,6 +169,11 @@ As far as the law allows, the software comes as is, without any warranty or cond
 Mandatory rights and liabilities that applicable law prohibits excluding remain unaffected.
 This provision survives termination.
 These terms require neither institutional indemnification nor waiver of sovereign immunity.
+
+## Severability
+
+If a court holds any part of these terms unenforceable, the remaining terms stay in effect.
+An unenforceable condition narrows only to the minimum extent that the law requires.
 
 ## Definitions
 
