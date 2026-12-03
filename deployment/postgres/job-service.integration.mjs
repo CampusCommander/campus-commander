@@ -31,7 +31,6 @@ export async function qualifyJobService({ runtime, migrator, issuer }) {
   const results = [];
   const failures = [];
   const principals = [];
-  const fixtures = [];
   const sleep = (ms) => new Promise((done) => setTimeout(done, ms));
   const check = async (name, body) => {
     try {
@@ -347,26 +346,14 @@ export async function qualifyJobService({ runtime, migrator, issuer }) {
     return { jobId, displayId: row.display_id };
   };
   /**
-   * One preview and one write detail row for a job, so its relay row carries a batch. The relay
-   * reads the detail table for the counters of an entity event (design section 3.6).
+   * The batch columns of one header, so its relay row carries a batch. The header holds the count
+   * from card B10e on, and the relay reads it from the publication element (design section 3.6).
    */
-  const batchFixture = async (jobId) => {
-    const previewId = randomUUID();
+  const batchHeader = async (jobId) => {
     await admin(
-      `INSERT INTO cc.device_update_previews(preview_id,display_id,customer_id,created_by,
-        permission_version,generation,action,action_version,selected,eligible,unchanged,excluded,
-        manifest_digest,expires_at)
-      VALUES($1,cc.job_display_id('PV',nextval('cc.preview_number_pv')),$2,$3,1,$4,
-        'annotated-location',1,1,1,0,0,'manifest-digest',clock_timestamp()+interval '1 hour')`,
-      [previewId, customer, owner, generation],
+      'UPDATE cc.jobs SET batch_size=250,batch_count=1 WHERE job_id=$1',
+      [jobId],
     );
-    await admin(
-      `INSERT INTO cc.device_update_jobs(job_id,preview_id,action,confirmed_by,
-        confirmer_permission_version,delegated_subject,batch_size,batch_count)
-      VALUES($1,$2,'annotated-location',$3,1,'admin@example.org',250,1)`,
-      [jobId, previewId, owner],
-    );
-    fixtures.push({ jobId, previewId });
   };
   const jobs = new Jobs(database);
 
@@ -441,7 +428,7 @@ export async function qualifyJobService({ runtime, migrator, issuer }) {
       async () => {
         await quiet();
         const { jobId } = await refreshJob({ status: 'completed' });
-        await batchFixture(jobId);
+        await batchHeader(jobId);
         const key = `cc:query-gen:device:${customer}`;
         const before = Number((await publisher.get(key)) ?? 0);
         const element = await result(
@@ -598,18 +585,6 @@ export async function qualifyJobService({ runtime, migrator, issuer }) {
     );
   } finally {
     await stopRedis();
-    for (const fixture of fixtures) {
-      await migrator
-        .query('DELETE FROM cc.device_update_jobs WHERE job_id=$1', [
-          fixture.jobId,
-        ])
-        .catch(() => undefined);
-      await migrator
-        .query('DELETE FROM cc.device_update_previews WHERE preview_id=$1', [
-          fixture.previewId,
-        ])
-        .catch(() => undefined);
-    }
     await migrator
       .query('UPDATE cc.google_connection SET active=$1 WHERE customer_id=$2', [
         wasActive,

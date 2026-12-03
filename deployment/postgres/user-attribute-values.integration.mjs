@@ -334,15 +334,18 @@ export async function qualifyUserAttributeValues({
           [first],
         );
         await rejects(createValueJob(writer, 'UAT-900', 'running'), '23505');
-        await rejects(
-          adminRow(
-            `INSERT INTO cc.jobs(job_id,display_id,customer_id,kind,scope_kind,status,
-              requested_by,generation,target_count,correlation_id)
-             VALUES($1,'UPD-998',$2,'device-update','devices','running',$3,$4,1,$5)`,
-            [randomUUID(), customer, writer, generation, randomUUID()],
-          ),
-          '23505',
+        // The narrowed slot covers the two user kinds only (section 2.1 row 1, J1), so a pipeline
+        // device job runs beside a running value job.
+        const pipeline = await adminRow(
+          `INSERT INTO cc.jobs(job_id,display_id,customer_id,kind,scope_kind,status,
+            requested_by,generation,target_count,correlation_id)
+           VALUES($1,cc.job_display_id('UPD',nextval('cc.job_number_upd')),$2,'device-update',
+            'devices','running',$3,$4,1,$5) RETURNING job_id`,
+          [randomUUID(), customer, writer, generation, randomUUID()],
         );
+        await adminRow('DELETE FROM cc.jobs WHERE job_id=$1', [
+          pipeline.job_id,
+        ]);
         await migrator.query(
           "UPDATE cc.jobs SET status='completed',finished_at=clock_timestamp() WHERE job_id=$1",
           [first],

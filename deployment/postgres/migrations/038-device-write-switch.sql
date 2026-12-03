@@ -1,115 +1,13 @@
 -- The device write switch of card B9a (fan-out addendum sections 2.1, 3, and 16 row B9).
--- Every statement is a new function or a replaced definition of the same signature, except the one
--- write slot of section 2.1 row 1. No table, row, or file of 001 to 037 changes. The old device
--- write path keeps running and its suites pass unchanged until card B10 removes it.
-
--- Section 2.1 row 1 and J1. The write slot covers the user kinds only. A pipeline job always holds
--- a batch count (032:115-117), so the filter frees every job that a B9 producer creates. An old
--- device write job keeps its slot until card B10 removes the old path.
-DROP INDEX cc.jobs_one_running;
-CREATE UNIQUE INDEX jobs_one_running ON cc.jobs(customer_id)
-  WHERE kind IN ('device-update','device-command','device-status','user-schema-change',
-    'user-attribute-update') AND status='running' AND batch_count IS NULL;
-
--- Section 2.1 row 2 and J1. The admission repeats 029:1410-1498 with one more filter: a running
--- pipeline job holds no write slot and never holds back a user-kind job. `jobs_admission` stays,
--- because a pipeline job inserts as running (032:116) and never takes accepted, queued, or held.
-CREATE OR REPLACE FUNCTION cc.admit_device_update_job(p_customer text,p_held boolean) RETURNS jsonb
-LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,cc AS $$
-DECLARE job cc.jobs; candidates cc.jobs[]:='{}'; admitted jsonb:=NULL; now_at timestamptz; running boolean;
-  token uuid; label text; awaited uuid; waiting boolean;
-BEGIN
-  -- S2: the admission holds no fence without its customer. A null hold flag rejects before any lock, so an
-  -- unknown hold state never admits a job (section 6.5 step 1: admission fails closed).
-  IF p_customer IS NULL OR p_held IS NULL THEN
-    RAISE EXCEPTION 'The device update job does not exist.' USING ERRCODE='22023';
-  END IF;
-  PERFORM pg_advisory_xact_lock(hashtext('cc.job-admission:'||p_customer)::bigint);
-  -- S1: every pending header locks first, in admission order.
-  FOR job IN SELECT j.* FROM cc.jobs j WHERE j.customer_id=p_customer AND j.kind IN ('device-update','device-command','device-status','user-schema-change','user-attribute-update')
-      AND j.status IN ('accepted','queued','held') ORDER BY j.target_count,j.created_at,j.display_id FOR UPDATE LOOP
-    candidates:=candidates||job;
-  END LOOP;
-  -- S1 (round 3, R2-F3): the clock reads after every header wait, before the validation and before the
-  -- detail lock, on every path. The admitted path reads it again after its detail wait below.
-  now_at:=clock_timestamp();
-  -- S1 (round 2): the one-running flag reads after every header wait, so a job that ended in a wait
-  -- leaves the write slot free for this admission. The category and value kinds hold the same write
-  -- slot (E8).
-  SELECT EXISTS(SELECT 1 FROM cc.jobs j WHERE j.customer_id=p_customer AND j.kind IN ('device-update','device-command','device-status','user-schema-change','user-attribute-update') AND j.status='running' AND j.batch_count IS NULL)
-    INTO running;
-  -- S1 (round 3): a status change publishes, and the publication row references the connection row. A
-  -- credential read holds that row FOR UPDATE (008), so the connection row locks here, after the validation,
-  -- and no publication insert waits on it. After that wait the clock and the one-running flag read again.
-  IF cardinality(candidates)>0 THEN
-    PERFORM 1 FROM cc.google_connection c WHERE c.customer_id=p_customer FOR KEY SHARE;
-    now_at:=clock_timestamp();
-    SELECT EXISTS(SELECT 1 FROM cc.jobs j WHERE j.customer_id=p_customer AND j.kind IN ('device-update','device-command','device-status','user-schema-change','user-attribute-update') AND
-      j.status='running' AND j.batch_count IS NULL) INTO running;
-  END IF;
-  label:=CASE WHEN p_held THEN 'held' ELSE 'queued' END;
-  FOREACH job IN ARRAY candidates LOOP
-    -- A status job of an import plan waits for its update job (design section 3, "The wait"). The
-    -- awaited header reads without a lock, and final means a finished status, cancelled included.
-    -- A candidate that still waits keeps the queue and never takes the write slot or the dispatch.
-    -- A category job and a value job hold no awaited job, so the read finds no row and the candidate
-    -- never waits.
-    SELECT u.wait_for_job_id INTO awaited FROM cc.device_update_jobs u WHERE u.job_id=job.job_id;
-    waiting:=awaited IS NOT NULL AND NOT EXISTS(SELECT 1 FROM cc.jobs w WHERE w.job_id=awaited AND
-      w.finished_at IS NOT NULL);
-    IF waiting THEN
-      -- The unfinished dependency decides before the hold flag: a candidate that still waits keeps the
-      -- queue and never takes the write slot, the dispatch, or the held label (design section 3, "The
-      -- wait"; review round 1, R5).
-      IF job.status<>'queued' THEN
-        UPDATE cc.jobs SET status='queued' WHERE job_id=job.job_id;
-        PERFORM cc.record_job_change(job.job_id,true);
-      END IF;
-    ELSIF running OR p_held THEN
-      IF job.status<>label THEN
-        UPDATE cc.jobs SET status=label WHERE job_id=job.job_id;
-        PERFORM cc.record_job_change(job.job_id,true);
-      END IF;
-    ELSIF admitted IS NULL THEN
-      -- S1: the detail row locks after the validation. The clock reads again after the header, connection, and
-      -- detail waits, so a long wait never consumes the start window (round 2, round 3).
-      IF job.kind='user-schema-change' THEN
-        PERFORM 1 FROM cc.user_schema_change_jobs u WHERE u.job_id=job.job_id FOR UPDATE;
-      ELSIF job.kind='user-attribute-update' THEN
-        PERFORM 1 FROM cc.user_attribute_update_jobs u WHERE u.job_id=job.job_id FOR UPDATE;
-      ELSE
-        PERFORM 1 FROM cc.device_update_jobs u WHERE u.job_id=job.job_id FOR UPDATE;
-      END IF;
-      now_at:=clock_timestamp();
-      UPDATE cc.jobs SET status='running',admitted_at=now_at WHERE job_id=job.job_id;
-      IF job.kind='user-schema-change' THEN
-        UPDATE cc.user_schema_change_jobs SET dispatch_token=gen_random_uuid(),dispatch_count=1,
-          start_deadline_at=now_at+interval '120 seconds' WHERE job_id=job.job_id RETURNING dispatch_token INTO token;
-      ELSIF job.kind='user-attribute-update' THEN
-        UPDATE cc.user_attribute_update_jobs SET dispatch_token=gen_random_uuid(),dispatch_count=1,
-          start_deadline_at=now_at+interval '120 seconds' WHERE job_id=job.job_id RETURNING dispatch_token INTO token;
-      ELSE
-        UPDATE cc.device_update_jobs SET dispatch_token=gen_random_uuid(),dispatch_count=1,
-          start_deadline_at=now_at+interval '120 seconds' WHERE job_id=job.job_id RETURNING dispatch_token INTO token;
-      END IF;
-      PERFORM cc.record_job_change(job.job_id,true);
-      admitted:=jsonb_build_object('jobId',job.job_id,'displayId',job.display_id,'dispatchToken',token,
-        'correlationId',job.correlation_id,'targetCount',job.target_count,'kind',job.kind);
-    ELSE
-      UPDATE cc.jobs SET status='queued' WHERE job_id=job.job_id;
-      PERFORM cc.record_job_change(job.job_id,true);
-    END IF;
-  END LOOP;
-  RETURN admitted;
-END;
-$$;
+-- Every statement is a new function, or the last definition of a function that card B10e merges here.
+-- No table, row, or file of 001 to 037 changes. The write slot and the admission of section 2.1 live
+-- in 027 and 029 after card B10e.
 
 -- Section 3 lines 207-209. The import link of 017:2062-2209, with one change: each operation number
 -- comes from the preview targets, as the rank of the eligible target among the eligible targets of
 -- its preview by ordinal. The planner numbers items the same way, and so does today's confirmation
--- (017:4581), so an old job gets the same numbers as before. The function reads no
--- `cc.device_update_operations`, and the link writes the job and the operation number only: no
--- outcome lands in a table (J16, J18). The caller runs this before
+-- (017:4581). The function reads no operation row, and the link writes the job and the operation
+-- number only: no outcome lands in a table (J16, J18). The caller runs this before
 -- `cc.drop_confirmed_preview_targets`, because it reads the preview targets.
 CREATE OR REPLACE FUNCTION cc.link_device_import_jobs(p_actor uuid,p_version integer,p_customer text,p_job uuid,
   p_plan_id uuid,p_previews jsonb,p_not_run jsonb,p_correlation uuid) RETURNS jsonb
@@ -179,23 +77,12 @@ BEGIN
   END IF;
   -- S1: the change rows lock after the header and the detail row, before the first write.
   PERFORM 1 FROM cc.device_import_changes c WHERE c.job_id=p_job ORDER BY c.ordinal FOR UPDATE;
-  -- The import links of every job of the plan, and the wait of each status job on the plan's one
-  -- update job. A plan without a field change sets no wait.
+  -- The import links of every job of the plan. An import status job writes no wait (owner ruling of
+  -- 2026-12-02): the import check refuses a plan that changes fields and status of one device.
   UPDATE cc.device_update_jobs u SET import_job_id=p_job
   FROM cc.device_update_previews p
   WHERE p.preview_id IN (SELECT (e #>> '{}')::uuid FROM jsonb_array_elements(p_previews) e)
     AND u.job_id=p.job_id;
-  UPDATE cc.device_update_jobs u SET wait_for_job_id=(
-      SELECT p2.job_id FROM cc.device_update_previews p2
-      WHERE p2.preview_id IN (SELECT (e #>> '{}')::uuid FROM jsonb_array_elements(p_previews) e)
-        AND p2.action='annotated-location')
-  WHERE u.job_id IN (SELECT p3.job_id FROM cc.device_update_previews p3
-      WHERE p3.preview_id IN (SELECT (e #>> '{}')::uuid FROM jsonb_array_elements(p_previews) e)
-        AND p3.action IN ('disable','reenable','deprovision'))
-    AND EXISTS(SELECT 1 FROM cc.device_import_changes c WHERE c.job_id=p_job AND c.change_type='field')
-    AND EXISTS(SELECT 1 FROM cc.device_update_previews p2
-      WHERE p2.preview_id IN (SELECT (e #>> '{}')::uuid FROM jsonb_array_elements(p_previews) e)
-        AND p2.action='annotated-location');
   -- The reasons of the caller land before the links, and a reason that the caller names wins over the
   -- derived one. The operation number of a change is the rank of its eligible target among the
   -- eligible targets of its preview, by ordinal, as the planner and the confirmation number them. One
@@ -278,21 +165,18 @@ BEGIN
 END;
 $$;
 
--- Section 2.3 and J16. The receipt of 017:3955-3961. A pipeline job holds no operation row, and
--- `target_count` is its item count, so `updateCount` is `target_count`. The old path counts its
--- operation rows as before. `status` stays accepted.
+-- Section 2.3 and J16. The receipt of one accepted job. A pipeline job holds no operation row, and
+-- `target_count` is its item count, so `updateCount` is `target_count`. `status` stays accepted.
 CREATE OR REPLACE FUNCTION cc.device_update_receipt(p_job uuid) RETURNS jsonb
 LANGUAGE sql STABLE SECURITY DEFINER SET search_path=pg_catalog,cc AS $$
   SELECT jsonb_build_object('jobId',j.job_id,'displayId',j.display_id,'status','accepted',
-    'deviceCount',j.target_count,
-    'updateCount',CASE WHEN j.batch_count IS NOT NULL THEN j.target_count
-      ELSE (SELECT count(*)::integer FROM cc.device_update_operations o WHERE o.job_id=j.job_id) END)
+    'deviceCount',j.target_count,'updateCount',j.target_count)
   FROM cc.jobs j WHERE j.job_id=p_job AND j.kind IN ('device-update','device-command','device-status');
 $$;
 
--- Section 3 and card B9a item 8. The first half of the confirmation checks of
--- `cc.confirm_device_update_preview`, for the planner path. The planner stages its files between the
--- two calls, so the checks split here. This call runs the checks of 017:4464-4539 in their order,
+-- Section 3 and card B9a item 8. The first half of the confirmation checks, for the planner path.
+-- The planner stages its files between the two calls, so the checks split here. This call runs the
+-- checks of 017:4464-4539 in their order,
 -- with their outcomes, and takes the same locks: the global access lock, the preview row, and the
 -- connection row. The artifact check of 017:4540-4547 leaves, because `cc.create_job_plan` checks
 -- its own files. It answers `existing` with the receipt, `ready`, or the refusal outcome, and it
@@ -435,7 +319,23 @@ BEGIN
 END;
 $$;
 
--- Both new functions stay private to the application role. A replaced function keeps its released
--- privileges, and this migration grants no replaced function that the application role lacks today.
+-- Section 2.1 row 4. The publication element of 017 reads `batchCount` from the header, which holds
+-- the batch count from 031 on (card B10e). A selected device or a removed device names it; a
+-- progress-only publication leaves it null.
+CREATE OR REPLACE FUNCTION cc.job_publication_element(j cc.jobs,p cc.job_publications) RETURNS jsonb
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path=pg_catalog,cc AS $$
+  SELECT jsonb_build_object('publicationId',p.publication_id,'jobId',p.job_id,'displayId',j.display_id,
+    'requestedBy',j.requested_by,'revision',j.revision,'statusChanged',p.status_changed,
+    'deviceIds',p.device_ids,'removedIds',p.removed_ids,'batch',p.batch,
+    'batchCount',CASE WHEN jsonb_array_length(p.device_ids)+jsonb_array_length(p.removed_ids)>0
+      THEN j.batch_count END);
+$$;
+
+-- Every function of this file stays private to the application role. A function whose definition moved
+-- here from 017 is created by this migration, so PostgreSQL grants it to PUBLIC and this revoke takes
+-- that grant back. The confirmation and link functions run the receipt, which keeps the private
+-- boundary of 017: no runtime grant block names it.
 REVOKE ALL ON FUNCTION cc.begin_device_write_confirm(uuid,integer,text,uuid,text,text),
+  cc.link_device_import_jobs(uuid,integer,text,uuid,uuid,jsonb,jsonb,uuid),
+  cc.device_update_receipt(uuid),
   cc.finish_device_write_confirm(uuid,integer,text,uuid,uuid) FROM PUBLIC;

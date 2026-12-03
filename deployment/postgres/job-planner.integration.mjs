@@ -368,16 +368,14 @@ export async function qualifyJobPlanner({ runtime, migrator, connect, close }) {
       assert.equal(job.requested_by, confirmer.id);
       assert.equal(job.generation, generation);
       const detail = await adminRow(
-        `SELECT action,confirmed_by,confirmer_permission_version,delegated_subject,batch_size,
-          batch_count,manifest_artifact_id FROM cc.device_update_jobs WHERE job_id=$1`,
+        `SELECT action,confirmed_by,confirmer_permission_version,delegated_subject,
+          manifest_artifact_id FROM cc.device_update_jobs WHERE job_id=$1`,
         [plan.jobId],
       );
       assert.equal(detail.action, 'annotated-location');
       assert.equal(detail.confirmed_by, confirmer.id);
       assert.equal(detail.confirmer_permission_version, confirmer.version);
       assert.equal(detail.delegated_subject, subject);
-      assert.equal(detail.batch_size, 250);
-      assert.equal(detail.batch_count, 1);
       assert.equal(detail.manifest_artifact_id, plan.manifestArtifactId);
       assert.deepEqual(await batchRows(plan.jobId), [
         {

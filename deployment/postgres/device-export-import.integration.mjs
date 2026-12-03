@@ -1886,7 +1886,9 @@ export async function qualifyDeviceExportImport({
         for (const index of indexes) {
           assert.ok(!index.indexdef.includes('device-export'));
           assert.ok(!index.indexdef.includes('device-import'));
-          assert.ok(index.indexdef.includes('device-update'));
+          // Card B10e narrowed the slot and the admission to the two user kinds.
+          assert.ok(!index.indexdef.includes('device-update'));
+          assert.ok(index.indexdef.includes('user-schema-change'));
         }
       },
     );

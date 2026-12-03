@@ -116,12 +116,11 @@ BEGIN
   VALUES(p_job,cc.job_display_id(prefix,number),p_customer,job_kind,'devices','running',p_actor,
     preview.generation,eligible,paths,p_correlation,p_batch_size,jsonb_array_length(p_batches))
   RETURNING * INTO job;
-  -- Without the detail row the B1 claim stops every batch (031 section 6.1). The detail columns
-  -- keep today's 250-item Google batch, which the column check allows (017:211).
+  -- Without the detail row the B1 claim stops every batch (031 section 6.1). The header holds the batch
+  -- size and the batch count.
   INSERT INTO cc.device_update_jobs(job_id,preview_id,action,confirmed_by,
-    confirmer_permission_version,delegated_subject,batch_size,batch_count,manifest_artifact_id)
-  VALUES(p_job,p_preview,preview.action,p_actor,p_version,subject,250,
-    ceil(eligible/250.0),p_manifest);
+    confirmer_permission_version,delegated_subject,manifest_artifact_id)
+  VALUES(p_job,p_preview,preview.action,p_actor,p_version,subject,p_manifest);
   -- One pending row of cc.job_batches per batch, with its input file (section 2.2).
   INSERT INTO cc.job_batches(job_id,batch,first_item,item_count,input_artifact_id,status)
   SELECT p_job,(e->>'batch')::integer,(e->>'firstItem')::integer,(e->>'itemCount')::integer,

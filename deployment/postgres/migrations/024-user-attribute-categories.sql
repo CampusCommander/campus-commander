@@ -17,11 +17,6 @@ ALTER TABLE cc.jobs ADD CONSTRAINT jobs_kind_check CHECK(kind IN ('inventory-ref
 ALTER TABLE cc.jobs DROP CONSTRAINT jobs_display_id_check;
 ALTER TABLE cc.jobs ADD CONSTRAINT jobs_display_id_check
   CHECK(display_id ~ '^(UPD|REF|CMD|STS|EXP|IMP|CAT)-[0-9]{3,}$');
--- A running category job holds the write slot of the device jobs, so the two kinds never call the
--- Directory schema write together (E8).
-DROP INDEX cc.jobs_one_running;
-CREATE UNIQUE INDEX jobs_one_running ON cc.jobs(customer_id)
-  WHERE kind IN ('device-update','device-command','device-status','user-schema-change') AND status='running';
 
 -- One category change plan: the frozen editor save of document B section 6.1. It holds the body
 -- that the worker sends, the base `etag` that it compares first, and the plan answer of section 10.

@@ -318,9 +318,9 @@ export async function qualifyJobRouteSwitch({
       );
       await admin(
         `INSERT INTO cc.device_update_jobs(job_id,preview_id,action,confirmed_by,
-          confirmer_permission_version,delegated_subject,batch_size,batch_count)
-          VALUES($1,$2,'annotated-location',$3,1,'admin@example.org',250,$4)`,
-        [jobId, previewId, reader, batchCount ?? 1],
+          confirmer_permission_version,delegated_subject)
+          VALUES($1,$2,'annotated-location',$3,1,'admin@example.org')`,
+        [jobId, previewId, reader],
       );
     }
     return { jobId, display };

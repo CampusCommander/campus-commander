@@ -59,11 +59,8 @@ ALTER TABLE cc.user_attribute_preview_targets
 -- The claim and the read-back walk the same rows in ordinal order.
 CREATE INDEX user_attribute_targets_work ON cc.user_attribute_preview_targets(preview_id,ordinal)
   WHERE disposition='eligible';
--- The admission scan of 026 reads the running value job beside the device kinds.
-CREATE INDEX jobs_admission_value ON cc.jobs(customer_id) WHERE kind='user-attribute-update'
-  AND status IN ('accepted','queued','held','running');
 
--- 3. The terminal rule of a value job. It repeats the device rule (017 cc.device_update_terminal_status)
+-- 3. The terminal rule of a value job. It reads only counters, as the device rule does.
 -- over the eligible users of the preview.
 CREATE FUNCTION cc.user_attribute_terminal_status(p_job uuid) RETURNS text
 LANGUAGE sql STABLE SECURITY DEFINER SET search_path=pg_catalog,cc AS $$
@@ -1157,15 +1154,14 @@ REVOKE ALL ON FUNCTION
   cc.read_user_attribute_verification(text,uuid,uuid,integer),
   cc.record_user_attribute_start(text,uuid,uuid,text),
   cc.abandon_user_attribute_start(text,uuid,uuid) FROM PUBLIC;
--- 17. The cancel rule of B section 7.4 replaces the 026 definition with one branch for the value
--- kind. Every other branch keeps its exact text.
+-- 17. The one cancel rule of document B section 7.4 (card B10e). The definitions of 017, 020, and
+-- 026 are merged here with the one branch for the value kind. A device write job cancels through
+-- `cc.request_job_batch_cancel`, so this rule refuses it before any lock.
 CREATE OR REPLACE FUNCTION cc.request_job_cancel(p_actor uuid,p_version integer,p_customer text,p_display_id text,
   p_correlation uuid) RETURNS jsonb
 LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,cc AS $$
-DECLARE job cc.jobs; detail cc.device_update_jobs; now_at timestamptz; request_at timestamptz;
-  pending integer; dispatched integer;
-  stop_now boolean:=false; claimed_at timestamptz; waiting_jobs cc.jobs[]:='{}'; waiting_job cc.jobs;
-  waiting_detail cc.device_update_jobs; schema_detail cc.user_schema_change_jobs;
+DECLARE job cc.jobs; now_at timestamptz; request_at timestamptz;
+  stop_now boolean:=false; claimed_at timestamptz; schema_detail cc.user_schema_change_jobs;
 BEGIN
   -- S2: a null identifier never matches a header.
   IF p_actor IS NULL OR p_customer IS NULL OR p_display_id IS NULL OR p_correlation IS NULL THEN
@@ -1178,6 +1174,11 @@ BEGIN
   SELECT * INTO job FROM cc.jobs j WHERE j.customer_id=p_customer AND j.display_id=p_display_id;
   IF job.job_id IS NULL THEN
     RAISE EXCEPTION 'The job does not exist.' USING DETAIL='job-not-found';
+  END IF;
+  -- A device write job cancels through `cc.request_job_batch_cancel` (design section 11). This call
+  -- refuses it at the first unlocked read, before any lock, and changes no row.
+  IF job.kind IN ('device-update','device-command','device-status') THEN
+    RAISE EXCEPTION 'The cancel request is invalid.' USING ERRCODE='22023';
   END IF;
   IF job.scope_kind='all-devices' AND job.entity_type='user' THEN
     -- A user full sync holds its state row first, as its claim, its lease, and its finish do (020).
@@ -1262,38 +1263,6 @@ BEGIN
     stop_now:=job.status<>'running' OR
       (SELECT u.write_started_at IS NULL FROM cc.user_attribute_update_jobs u
         WHERE u.job_id=job.job_id);
-  ELSIF job.kind<>'inventory-refresh' THEN
-    -- The header lock holds every operation status: each writer of an operation status locks the header
-    -- first (017 cc.settle_device_update_operations, cc.claim_device_update_verification).
-    SELECT count(*) FILTER (WHERE o.status='pending'),count(*) FILTER (WHERE o.status='dispatched')
-      INTO pending,dispatched
-      FROM cc.device_update_operations o WHERE o.job_id=job.job_id;
-    IF job.status='awaiting-devices' OR pending+dispatched=0 THEN
-      RAISE EXCEPTION 'The job holds no work to stop.' USING DETAIL='nothing-to-stop';
-    END IF;
-    -- A job after its first claim changes only its header, and its worker settles the operations
-    -- (section 3). The claim writes first_claimed_at under the header lock, so this read holds.
-    SELECT * INTO detail FROM cc.device_update_jobs u WHERE u.job_id=job.job_id;
-    stop_now:=job.status<>'running' OR detail.first_claimed_at IS NULL;
-    -- Lock order (section 2 table): the pending operations lock by number before the requester row and
-    -- the connection row. The header lock is held, so the complete set never waits.
-    IF stop_now THEN
-      PERFORM 1 FROM cc.device_update_operations o WHERE o.job_id=job.job_id AND o.status='pending'
-        ORDER BY o.operation_number FOR UPDATE;
-    END IF;
-    -- The waiting status jobs of an import's update job (design section 3, "The cancel"). Each waiting
-    -- header locks after the update's operations, in display ID order (cancel design item 8), so a
-    -- later-created job never overtakes an earlier display ID. Its pending operations lock after its
-    -- header.
-    IF job.kind='device-update' AND detail.import_job_id IS NOT NULL THEN
-      FOR waiting_job IN SELECT w.* FROM cc.jobs w JOIN cc.device_update_jobs u ON u.job_id=w.job_id
-          WHERE u.wait_for_job_id=job.job_id AND w.finished_at IS NULL
-          ORDER BY w.display_id FOR UPDATE OF w LOOP
-        waiting_jobs:=waiting_jobs||waiting_job;
-        PERFORM 1 FROM cc.device_update_operations o WHERE o.job_id=waiting_job.job_id AND
-          o.status='pending' ORDER BY o.operation_number FOR UPDATE;
-      END LOOP;
-    END IF;
   END IF;
   -- The request names the actor and the publication names the connection row. Those rows lock before the
   -- first write, the principal row before the connection row, as the credential functions take them.
@@ -1314,8 +1283,7 @@ BEGIN
     RAISE EXCEPTION 'The cancel is not permitted.' USING DETAIL='cancel-not-permitted';
   END IF;
   now_at:=clock_timestamp();
-  -- The request time stays one value: the update job and each waiting status job store the same
-  -- request, so a reader never sees two requests for one call.
+  -- The request time stays one value, so a reader never sees two requests for one call.
   request_at:=now_at;
   UPDATE cc.jobs SET cancel_requested_at=request_at,cancel_requested_by=p_actor WHERE job_id=job.job_id;
   IF job.kind IN ('device-export','device-import') THEN
@@ -1361,37 +1329,6 @@ BEGIN
       UPDATE cc.entity_sync_jobs SET finished_at=now_at WHERE job_id=job.job_id;
     END IF;
     PERFORM cc.close_refresh_job(job.job_id,NULL);
-  ELSE
-    -- A job that never claimed stops at once: every pending operation settles Cancelled and the terminal
-    -- rule ends the job. The pending set is already locked above, and the skip re-locks rows this call
-    -- holds.
-    IF stop_now THEN
-      PERFORM cc.skip_device_update_pending(job.job_id,'cancelled');
-      PERFORM cc.refresh_device_update_counters(job.job_id);
-      -- The closure clock reads after the operation locks.
-      now_at:=clock_timestamp();
-      UPDATE cc.jobs SET status=cc.device_update_terminal_status(job.job_id),finished_at=now_at
-      WHERE job_id=job.job_id;
-    END IF;
-    -- The same request lands on each waiting status job of an import's update job. Each one that never
-    -- claimed ends at once with every operation Cancelled, and each affected job keeps one audit row
-    -- for the one request (design section 3, "The cancel").
-    FOREACH waiting_job IN ARRAY waiting_jobs LOOP
-      UPDATE cc.jobs SET cancel_requested_at=request_at,cancel_requested_by=p_actor
-      WHERE job_id=waiting_job.job_id;
-      SELECT * INTO waiting_detail FROM cc.device_update_jobs u WHERE u.job_id=waiting_job.job_id;
-      IF waiting_detail.first_claimed_at IS NULL THEN
-        PERFORM cc.skip_device_update_pending(waiting_job.job_id,'cancelled');
-        PERFORM cc.refresh_device_update_counters(waiting_job.job_id);
-        UPDATE cc.jobs SET status=cc.device_update_terminal_status(waiting_job.job_id),finished_at=now_at
-        WHERE job_id=waiting_job.job_id;
-      END IF;
-      PERFORM cc.record_job_change(waiting_job.job_id,true);
-      -- One audit row for each waiting status job that this request ends or marks, with the request's
-      -- actor and correlation ID, so a reader sees one request across the job group.
-      INSERT INTO cc.security_events(id,actor_id,event,correlation_id,detail)
-        VALUES(gen_random_uuid(),p_actor,'job-cancel-requested',p_correlation,waiting_job.display_id);
-    END LOOP;
   END IF;
   PERFORM cc.record_job_change(job.job_id,true);
   -- One audit row per request. The display ID names the job, and the row holds no reason (section 2).
@@ -1401,25 +1338,23 @@ BEGIN
 END;
 $$;
 
-REVOKE ALL ON FUNCTION cc.request_job_cancel(uuid,integer,text,text,uuid) FROM PUBLIC;
-
--- 20. The admission of the one write slot (design section 5.3; card K24). This definition repeats
--- `026-user-category-jobs.sql` with one more kind, so a value job takes the slot of a device or a
--- category job and no second write job of the customer starts beside it (E8). Every other line is
--- the released one.
-CREATE OR REPLACE FUNCTION cc.admit_device_update_job(p_customer text,p_held boolean) RETURNS jsonb
+-- 20. The admission of the one write slot (design section 5.3; card K24, section 2.1 rows 2 and 3).
+-- The two user kinds are the only candidates and the only kinds that take the write slot. A pipeline
+-- device write job takes no admission, holds no slot, and reads no wait, so this call never waits for
+-- one and never holds one back (J1, J12). Every other line is the released one.
+CREATE OR REPLACE FUNCTION cc.admit_device_update_job(p_customer text) RETURNS jsonb
 LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,cc AS $$
 DECLARE job cc.jobs; candidates cc.jobs[]:='{}'; admitted jsonb:=NULL; now_at timestamptz; running boolean;
-  token uuid; label text; awaited uuid; waiting boolean;
+  token uuid;
 BEGIN
-  -- S2: the admission holds no fence without its customer. A null hold flag rejects before any lock, so an
-  -- unknown hold state never admits a job (section 6.5 step 1: admission fails closed).
-  IF p_customer IS NULL OR p_held IS NULL THEN
+  -- S2: the admission holds no fence without its customer. A null customer rejects before any lock, so
+  -- an unknown admission never admits a job (section 6.5 step 1: admission fails closed).
+  IF p_customer IS NULL THEN
     RAISE EXCEPTION 'The device update job does not exist.' USING ERRCODE='22023';
   END IF;
   PERFORM pg_advisory_xact_lock(hashtext('cc.job-admission:'||p_customer)::bigint);
   -- S1: every pending header locks first, in admission order.
-  FOR job IN SELECT j.* FROM cc.jobs j WHERE j.customer_id=p_customer AND j.kind IN ('device-update','device-command','device-status','user-schema-change','user-attribute-update')
+  FOR job IN SELECT j.* FROM cc.jobs j WHERE j.customer_id=p_customer AND j.kind IN ('user-schema-change','user-attribute-update')
       AND j.status IN ('accepted','queued','held') ORDER BY j.target_count,j.created_at,j.display_id FOR UPDATE LOOP
     candidates:=candidates||job;
   END LOOP;
@@ -1429,7 +1364,7 @@ BEGIN
   -- S1 (round 2): the one-running flag reads after every header wait, so a job that ended in a wait
   -- leaves the write slot free for this admission. The category and value kinds hold the same write
   -- slot (E8).
-  SELECT EXISTS(SELECT 1 FROM cc.jobs j WHERE j.customer_id=p_customer AND j.kind IN ('device-update','device-command','device-status','user-schema-change','user-attribute-update') AND j.status='running')
+  SELECT EXISTS(SELECT 1 FROM cc.jobs j WHERE j.customer_id=p_customer AND j.kind IN ('user-schema-change','user-attribute-update') AND j.status='running')
     INTO running;
   -- S1 (round 3): a status change publishes, and the publication row references the connection row. A
   -- credential read holds that row FOR UPDATE (008), so the connection row locks here, after the validation,
@@ -1437,30 +1372,13 @@ BEGIN
   IF cardinality(candidates)>0 THEN
     PERFORM 1 FROM cc.google_connection c WHERE c.customer_id=p_customer FOR KEY SHARE;
     now_at:=clock_timestamp();
-    SELECT EXISTS(SELECT 1 FROM cc.jobs j WHERE j.customer_id=p_customer AND j.kind IN ('device-update','device-command','device-status','user-schema-change','user-attribute-update') AND
+    SELECT EXISTS(SELECT 1 FROM cc.jobs j WHERE j.customer_id=p_customer AND j.kind IN ('user-schema-change','user-attribute-update') AND
       j.status='running') INTO running;
   END IF;
-  label:=CASE WHEN p_held THEN 'held' ELSE 'queued' END;
   FOREACH job IN ARRAY candidates LOOP
-    -- A status job of an import plan waits for its update job (design section 3, "The wait"). The
-    -- awaited header reads without a lock, and final means a finished status, cancelled included.
-    -- A candidate that still waits keeps the queue and never takes the write slot or the dispatch.
-    -- A category job and a value job hold no awaited job, so the read finds no row and the candidate
-    -- never waits.
-    SELECT u.wait_for_job_id INTO awaited FROM cc.device_update_jobs u WHERE u.job_id=job.job_id;
-    waiting:=awaited IS NOT NULL AND NOT EXISTS(SELECT 1 FROM cc.jobs w WHERE w.job_id=awaited AND
-      w.finished_at IS NOT NULL);
-    IF waiting THEN
-      -- The unfinished dependency decides before the hold flag: a candidate that still waits keeps the
-      -- queue and never takes the write slot, the dispatch, or the held label (design section 3, "The
-      -- wait"; review round 1, R5).
+    IF running THEN
       IF job.status<>'queued' THEN
         UPDATE cc.jobs SET status='queued' WHERE job_id=job.job_id;
-        PERFORM cc.record_job_change(job.job_id,true);
-      END IF;
-    ELSIF running OR p_held THEN
-      IF job.status<>label THEN
-        UPDATE cc.jobs SET status=label WHERE job_id=job.job_id;
         PERFORM cc.record_job_change(job.job_id,true);
       END IF;
     ELSIF admitted IS NULL THEN
@@ -1468,21 +1386,16 @@ BEGIN
       -- detail waits, so a long wait never consumes the start window (round 2, round 3).
       IF job.kind='user-schema-change' THEN
         PERFORM 1 FROM cc.user_schema_change_jobs u WHERE u.job_id=job.job_id FOR UPDATE;
-      ELSIF job.kind='user-attribute-update' THEN
-        PERFORM 1 FROM cc.user_attribute_update_jobs u WHERE u.job_id=job.job_id FOR UPDATE;
       ELSE
-        PERFORM 1 FROM cc.device_update_jobs u WHERE u.job_id=job.job_id FOR UPDATE;
+        PERFORM 1 FROM cc.user_attribute_update_jobs u WHERE u.job_id=job.job_id FOR UPDATE;
       END IF;
       now_at:=clock_timestamp();
       UPDATE cc.jobs SET status='running',admitted_at=now_at WHERE job_id=job.job_id;
       IF job.kind='user-schema-change' THEN
         UPDATE cc.user_schema_change_jobs SET dispatch_token=gen_random_uuid(),dispatch_count=1,
           start_deadline_at=now_at+interval '120 seconds' WHERE job_id=job.job_id RETURNING dispatch_token INTO token;
-      ELSIF job.kind='user-attribute-update' THEN
-        UPDATE cc.user_attribute_update_jobs SET dispatch_token=gen_random_uuid(),dispatch_count=1,
-          start_deadline_at=now_at+interval '120 seconds' WHERE job_id=job.job_id RETURNING dispatch_token INTO token;
       ELSE
-        UPDATE cc.device_update_jobs SET dispatch_token=gen_random_uuid(),dispatch_count=1,
+        UPDATE cc.user_attribute_update_jobs SET dispatch_token=gen_random_uuid(),dispatch_count=1,
           start_deadline_at=now_at+interval '120 seconds' WHERE job_id=job.job_id RETURNING dispatch_token INTO token;
       END IF;
       PERFORM cc.record_job_change(job.job_id,true);
@@ -1497,4 +1410,5 @@ BEGIN
 END;
 $$;
 
-REVOKE ALL ON FUNCTION cc.admit_device_update_job(text,boolean) FROM PUBLIC;
+REVOKE ALL ON FUNCTION cc.request_job_cancel(uuid,integer,text,text,uuid),
+  cc.admit_device_update_job(text) FROM PUBLIC;

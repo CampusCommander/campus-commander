@@ -183,10 +183,9 @@ async function categoryJob(schemaName, options = {}) {
     [jobId, planId, actor],
   );
   const admitted = (
-    await runtime.query(
-      'SELECT cc.admit_device_update_job($1,false) AS result',
-      [domain.customerId],
-    )
+    await runtime.query('SELECT cc.admit_device_update_job($1) AS result', [
+      domain.customerId,
+    ])
   ).rows[0].result;
   assert.equal(admitted.jobId, jobId);
   return {

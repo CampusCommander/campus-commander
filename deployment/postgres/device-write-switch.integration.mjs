@@ -528,13 +528,15 @@ export async function qualifyDeviceWriteSwitch({
         assert.ok(running >= 2, 'two pipeline jobs hold running at once');
         assert.notEqual((await jobRow(first.jobId)).status, 'completed');
         assert.notEqual((await jobRow(second.jobId)).status, 'completed');
-        // The index keeps the user kinds in its predicate, so card B10 can narrow it later.
+        // Card B10e narrowed the index to the two user kinds, so no device kind and no batch filter
+        // appears in it.
         const index = await adminRow(
           `SELECT indexdef FROM pg_indexes WHERE schemaname='cc' AND
             indexname='jobs_one_running'`,
         );
         assert.match(index.indexdef, /user-schema-change/);
-        assert.match(index.indexdef, /batch_count IS NULL/);
+        assert.match(index.indexdef, /user-attribute-update/);
+        assert.doesNotMatch(index.indexdef, /batch_count|device-/);
       },
     );
 
@@ -556,8 +558,8 @@ export async function qualifyDeviceWriteSwitch({
           [admittedJob.jobId],
         );
         const admitted = await result(
-          'SELECT cc.admit_device_update_job($1,$2) AS result',
-          [customer, false],
+          'SELECT cc.admit_device_update_job($1) AS result',
+          [customer],
         );
         assert.equal(admitted?.jobId, admittedJob.jobId);
         assert.equal((await jobRow(admittedJob.jobId)).status, 'running');
@@ -1230,7 +1232,7 @@ export async function qualifyDeviceWriteSwitch({
           );
         // The replaced functions keep their released grants.
         for (const signature of [
-          'cc.admit_device_update_job(text,boolean)',
+          'cc.admit_device_update_job(text)',
           'cc.reserve_job_batches(text,integer)',
           'cc.request_job_batch_cancel(uuid,integer,text,text,uuid)',
           'cc.link_device_import_jobs(uuid,integer,text,uuid,uuid,jsonb,jsonb,uuid)',

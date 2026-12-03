@@ -296,8 +296,7 @@ export async function migrate(client, { runtimeRole, migrations } = {}) {
     if (migrations.some(({ id }) => id === '017-jobs')) {
       await client.query(`GRANT SELECT ON cc.jobs, cc.job_targets, cc.device_update_previews,
         cc.device_update_preview_targets, cc.device_update_changes, cc.device_update_target_fields,
-        cc.device_update_jobs, cc.device_update_batches,
-        cc.device_update_operations, cc.device_update_operation_fields, cc.device_write_overlays,
+        cc.device_update_jobs, cc.device_write_overlays,
         cc.job_activity_seen, cc.job_publications, cc.device_export_jobs, cc.device_export_targets,
         cc.device_import_jobs, cc.device_import_changes, cc.device_import_rejections,
         cc.device_import_warnings TO ${role};
@@ -305,22 +304,6 @@ export async function migrate(client, { runtimeRole, migrations } = {}) {
         cc.record_job_change(uuid,boolean,jsonb,jsonb,integer),
         cc.read_job_publications(text,integer),
         cc.complete_job_publications(text,jsonb),
-        cc.admit_device_update_job(text,boolean),
-        cc.record_device_update_start(text,uuid,uuid,text),
-        cc.abandon_device_update_start(text,uuid,uuid),
-        cc.recover_device_update_jobs(text),
-        cc.claim_device_update_batch(text,uuid,uuid,integer,uuid,text),
-        cc.renew_device_update_batch(text,uuid,uuid,integer,uuid),
-        cc.release_device_update_batch(text,uuid,uuid,integer,uuid),
-        cc.settle_device_update_operations(text,uuid,uuid,uuid,text,jsonb,timestamptz,text,text),
-        cc.claim_device_update_verification(text,uuid,jsonb,uuid,integer,integer),
-        cc.read_device_update_verification(text,uuid,uuid,jsonb),
-        cc.prepare_device_update_finish(text,uuid,uuid,text),
-        cc.finish_device_update_job(text,uuid,uuid,text),
-        cc.finalize_device_update_job(text,uuid,text),
-        cc.report_device_update_backoff(text,uuid,uuid,integer,uuid,integer),
-        cc.accept_device_update_hold(text),
-        cc.clean_device_update_hold(text,uuid),
         cc.purge_jobs(text,integer),
         cc.create_device_update_preview(uuid,integer,text,integer,text,jsonb,text,jsonb,integer,text),
         cc.open_device_update_preview(uuid,integer,text,integer,text,jsonb,integer,text),
@@ -332,17 +315,10 @@ export async function migrate(client, { runtimeRole, migrations } = {}) {
         cc.mark_device_import_changes(uuid,integer,text,uuid,uuid,jsonb,jsonb),
         cc.link_device_import_jobs(uuid,integer,text,uuid,uuid,jsonb,jsonb,uuid),
         cc.read_device_update_preview_manifest(uuid,integer,text,uuid),
-        cc.confirm_device_update_preview(uuid,integer,text,uuid,text,text,uuid,text),
-        cc.due_device_command_polls(text),
-        cc.record_device_command_poll_start(text,uuid,uuid,text),
-        cc.release_device_command_poll(text,uuid,uuid),
-        cc.claim_device_command_polls(text,uuid,uuid,uuid),
-        cc.settle_device_command_polls(text,uuid,uuid,uuid,jsonb,timestamptz),
         cc.job_reader(uuid,integer),
         cc.read_google_drive_access(uuid,integer),
         cc.record_job_activity_seen(uuid,integer),
         cc.job_cancel_requested(text,uuid),
-        cc.request_job_cancel(uuid,integer,text,text,uuid),
         cc.create_device_export_job(uuid,integer,text,text,text,text,text,text[],jsonb,uuid,text),
         cc.device_export_credential(uuid,integer,text,integer),
         cc.create_device_import_job(uuid,integer,text,text,text,text,bigint,text[],uuid,text,text,integer,text,text),
@@ -443,6 +419,8 @@ export async function migrate(client, { runtimeRole, migrations } = {}) {
     if (migrations.some(({ id }) => id === '029-user-attribute-jobs')) {
       await client.query(`GRANT SELECT ON cc.user_attribute_preview_targets TO ${role};
         GRANT EXECUTE ON FUNCTION
+        cc.admit_device_update_job(text),
+        cc.request_job_cancel(uuid,integer,text,text,uuid),
         cc.begin_user_attribute_write(text,uuid,uuid,uuid),
         cc.extend_user_attribute_attempt(text,uuid,uuid,uuid),
         cc.stop_user_attribute_job(text,uuid,uuid,uuid,text,boolean),
@@ -521,8 +499,9 @@ export async function migrate(client, { runtimeRole, migrations } = {}) {
         cc.publish_job_batch_reconcile(text,uuid,integer,uuid,integer,text,jsonb,jsonb) TO ${role}`);
     }
     if (migrations.some(({ id }) => id === '038-device-write-switch')) {
-      // The two halves of the planner confirmation of section 3. Every replaced function of the
-      // migration keeps its released grant, so this block names the two new functions only.
+      // The two halves of the planner confirmation of section 3. Both keep their released grant.
+      // The receipt stays private beneath its callers, as it was in 017. Only SECURITY DEFINER
+      // functions run it, so the application role takes no direct EXECUTE grant.
       await client.query(`GRANT EXECUTE ON FUNCTION
         cc.begin_device_write_confirm(uuid,integer,text,uuid,text,text),
         cc.finish_device_write_confirm(uuid,integer,text,uuid,uuid) TO ${role}`);
