@@ -1,4 +1,4 @@
-# Campus Commander Community License 1.1.0
+# Campus Commander Community License 1.1.1
 
 This license applies to original Campus Commander code and documentation distributed with these terms.
 
@@ -72,13 +72,15 @@ This authorization applies only while all of the following conditions hold:
 4. The contractor does not offer, advertise, or sell deployment, hosting, consulting, customization, training, or support services for the Software.
 
 The contractor's general fee for the broad IT engagement is permitted when it meets these conditions.
+The contractor can bill hours of authorized work on the Software at its standard rate for that engagement.
+Those hours do not break conditions 2 and 3.
 A separate written paid license from the Licensor can permit activities that these conditions exclude.
 
 An authorized contractor must comply with these terms and stay within the organization's authorization.
 The organization remains responsible for use under its authorization.
 An authorized contractor can modify the Software for that organization under Changes and New Works License.
-The organization can pay the contractor for the labor of that modification under their contract.
-That payment does not break these conditions.
+Compensation for that work is permitted only through the contractor's general fee or standard rate for the broad IT engagement.
+That compensation remains subject to all four conditions above.
 The contractor must not offer, advertise, license, or sell a modification to any other party.
 The contractor must not charge any party for access to a modification or for its reuse.
 Another Eligible Organization can receive a modification only without charge, under Distribution License.
@@ -132,7 +134,7 @@ These terms promise no future versions, updates, maintenance, support, or servic
 
 Uses outside these grants require a separate written paid license from the Licensor before that use begins.
 This includes use by businesses and nonprofits that do not satisfy Eligible Organizations, except for expressly authorized contractor activities.
-It includes a for-profit business that sells, advertises, or separately bills services for the Software.
+It includes any third party that sells, advertises, or separately bills services for the Software.
 It includes reuse of copyright-protected portions of the Software in products or services outside Permitted Purposes.
 A quotation, request, or payment alone does not define a commercial license or grant rights.
 
