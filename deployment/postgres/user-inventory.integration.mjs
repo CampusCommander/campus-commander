@@ -128,7 +128,7 @@ export async function qualifyUserInventory({
         ).rows.map((row) => row.id);
         assert.equal(ids.at(-2), '037-job-batch-cancel-reconcile');
         assert.equal(ids.at(-1), '038-device-write-switch');
-        assert.equal(ids.length, 38);
+        assert.equal(ids.length, 40);
       },
     );
 
