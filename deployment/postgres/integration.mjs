@@ -374,9 +374,14 @@ try {
   const ledger = await runtime.query(
     'SELECT id,checksum FROM cc.schema_migrations ORDER BY id',
   );
+  // The three 017 files run in family order, which is not their text order.
+  const migrationOrder = (left, right) =>
+    left.id < right.id ? -1 : left.id > right.id ? 1 : 0;
   assert.deepEqual(
-    ledger.rows,
-    migrations.map(({ id, checksum }) => ({ id, checksum })),
+    [...ledger.rows].sort(migrationOrder),
+    migrations
+      .map(({ id, checksum }) => ({ id, checksum }))
+      .sort(migrationOrder),
   );
   assert.equal(await checkReadiness(runtime), true);
   results.push('eight concurrent migrations apply each migration once: pass');
