@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  awaitS15Completion,
   createDb,
   createJobSettings,
   createJobTerminal,
@@ -323,20 +324,97 @@ const immediateWait = async (label, read) => {
   return value;
 };
 
-test('S15.2 fails when job H is still running', async () => {
-  const jobTerminal = createJobTerminal({
-    readJob: async () => ({ status: 'running' }),
-    wait: immediateWait,
-  });
-  await assert.rejects(jobTerminal('job-h', 900_000), /did not end/);
+/** A recorder that keeps the boundary checks and observations without a service. */
+const recording = () => {
+  const checks = [];
+  const observations = {};
+  return {
+    checks,
+    observations,
+    check(label, condition, detail) {
+      checks.push({ label, pass: Boolean(condition), detail });
+    },
+    observe(name, value) {
+      observations[name] = value;
+    },
+  };
+};
+
+/** One settled and one open batch of H, as the completion boundary reads them. */
+const s15Batches = () => [
+  {
+    batch: 0,
+    status: 'settled',
+    settled_at: '2026-12-03T12:00:00.000Z',
+    close_reason: null,
+  },
+  { batch: 1, status: 'pending', settled_at: null, close_reason: null },
+];
+
+test('S15.2 rejects an unfinished H beside a completed J', async () => {
+  const rec = recording();
+  const db = {
+    job: async (jobId) =>
+      jobId === 'job-h'
+        ? { status: 'running', succeeded: 0 }
+        : { status: 'completed', succeeded: 2 },
+    batches: async () => s15Batches(),
+  };
+  await assert.rejects(
+    awaitS15Completion({
+      rec,
+      db,
+      jobTerminal: createJobTerminal({ readJob: db.job, wait: immediateWait }),
+      wait: immediateWait,
+      jobHId: 'job-h',
+      jobJId: 'job-j',
+    }),
+    /The job job-h did not end/,
+  );
+  assert.deepEqual(
+    rec.checks.map((one) => [one.label, one.pass]),
+    [['J then runs to completion beside the throttled job', true]],
+  );
+  assert.equal('jobH' in rec.observations, false);
 });
 
-test('S15.2 returns job H when it ends', async () => {
-  const jobTerminal = createJobTerminal({
-    readJob: async () => ({ status: 'completed' }),
+test('S15.2 accepts a terminal H that did not succeed', async () => {
+  const rec = recording();
+  const db = {
+    job: async (jobId) =>
+      jobId === 'job-h'
+        ? { status: 'failed', succeeded: 1, failed: 1 }
+        : { status: 'completed', succeeded: 2 },
+    batches: async () => [
+      ...s15Batches().slice(0, 1),
+      {
+        batch: 1,
+        status: 'skipped',
+        settled_at: '2026-12-03T12:01:00.000Z',
+        close_reason: 'job-failed',
+      },
+    ],
+  };
+  const result = await awaitS15Completion({
+    rec,
+    db,
+    jobTerminal: createJobTerminal({ readJob: db.job, wait: immediateWait }),
     wait: immediateWait,
+    jobHId: 'job-h',
+    jobJId: 'job-j',
   });
-  assert.equal((await jobTerminal('job-h', 900_000)).status, 'completed');
+  assert.equal(result.jobH.status, 'failed');
+  assert.deepEqual(rec.observations.jobH, {
+    status: 'failed',
+    batches: [
+      [0, 'settled', null],
+      [1, 'skipped', 'job-failed'],
+    ],
+  });
+  assert.deepEqual(
+    rec.checks.map((one) => [one.label, one.pass]),
+    [['J then runs to completion beside the throttled job', true]],
+  );
 });
 
 /** A stand-in API that records each JSON request and answers the routes by path. */

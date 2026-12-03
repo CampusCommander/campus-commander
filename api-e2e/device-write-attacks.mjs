@@ -138,6 +138,42 @@ export function createJobTerminal({ readJob, wait = waitUntil }) {
 }
 
 /**
+ * The completion boundary of S15.2: batch 0 of H settles, J completes, and H reaches a terminal
+ * state. H that stays open rejects this read, so the attack never passes with H still open
+ * (card B10h review R3).
+ */
+export async function awaitS15Completion({
+  rec,
+  db,
+  jobTerminal,
+  wait = waitUntil,
+  jobHId,
+  jobJId,
+}) {
+  const settledFirst = await wait(
+    'Batch 0 of H did not settle',
+    async () => (await db.batches(jobHId))[0]?.settled_at ?? null,
+    { timeout: 300_000, interval: 100 },
+  );
+  rec.observe('batch0SettledAt', settledFirst);
+  const jobJ = await jobTerminal(jobJId, 600_000);
+  rec.observe('jobJ', { status: jobJ.status, succeeded: jobJ.succeeded });
+  rec.check(
+    'J then runs to completion beside the throttled job',
+    jobJ.status === 'completed',
+    jobJ.status,
+  );
+  // H survives the removed hold. The attack awaits its end, or it fails with H still open.
+  const jobH = await jobTerminal(jobHId, 900_000);
+  const batchesH = await db.batches(jobHId);
+  rec.observe('jobH', {
+    status: jobH.status,
+    batches: batchesH.map((one) => [one.batch, one.status, one.close_reason]),
+  });
+  return { jobJ, jobH, batchesH };
+}
+
+/**
  * A no-op batch start answers `done` and claims nothing (addendum section 6.1). One dispatch answer
  * is required: an execution without one proves nothing, and an answer such as `settled` or
  * `attempt-fenced` proves that the start processed the batch (card B10h review R1).
@@ -3095,25 +3131,12 @@ async function runCatalog(context) {
       previewJ.manifestDigest,
     );
     await faults.clearFaults();
-    const settledFirst = await waitUntil(
-      'Batch 0 of H did not settle',
-      async () => (await db.batches(H.jobId))[0]?.settled_at ?? null,
-      { timeout: 300_000, interval: 100 },
-    );
-    rec.observe('batch0SettledAt', settledFirst);
-    const jobJ = await jobTerminal(receiptJ.jobId, 600_000);
-    rec.observe('jobJ', { status: jobJ.status, succeeded: jobJ.succeeded });
-    rec.check(
-      'J then runs to completion beside the throttled job',
-      jobJ.status === 'completed',
-      jobJ.status,
-    );
-    // H survives the removed hold. The attack awaits its end, or it fails with H still open.
-    const jobH = await jobTerminal(H.jobId, 900_000);
-    const batchesH = await db.batches(H.jobId);
-    rec.observe('jobH', {
-      status: jobH.status,
-      batches: batchesH.map((one) => [one.batch, one.status, one.close_reason]),
+    await awaitS15Completion({
+      rec,
+      db,
+      jobTerminal,
+      jobHId: H.jobId,
+      jobJId: receiptJ.jobId,
     });
   });
 
