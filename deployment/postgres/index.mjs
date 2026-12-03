@@ -114,6 +114,8 @@ export async function loadMigrations() {
       '015-restore-revalidation',
       '016-device-inventory',
       '017-jobs',
+      '017-device-write-jobs',
+      '017-device-file-jobs',
       '018-device-write-access',
       '019-user-inventory',
       '020-user-sync',
@@ -294,31 +296,39 @@ export async function migrate(client, { runtimeRole, migrations } = {}) {
         cc.finish_entity_sync_batch(text,uuid,integer,text) TO ${role}`);
     }
     if (migrations.some(({ id }) => id === '017-jobs')) {
-      await client.query(`GRANT SELECT ON cc.jobs, cc.job_targets, cc.device_update_previews,
-        cc.device_update_preview_targets, cc.device_update_changes, cc.device_update_target_fields,
-        cc.device_update_jobs, cc.device_write_overlays,
-        cc.job_activity_seen, cc.job_publications, cc.device_export_jobs, cc.device_export_targets,
-        cc.device_import_jobs, cc.device_import_changes, cc.device_import_rejections,
-        cc.device_import_warnings TO ${role};
+      await client.query(`GRANT SELECT ON cc.jobs, cc.job_targets,
+        cc.job_activity_seen, cc.job_publications TO ${role};
         GRANT EXECUTE ON FUNCTION cc.job_visible(uuid,integer,text,uuid),
         cc.record_job_change(uuid,boolean,jsonb,jsonb,integer),
         cc.read_job_publications(text,integer),
         cc.complete_job_publications(text,jsonb),
         cc.purge_jobs(text,integer),
+        cc.job_reader(uuid,integer),
+        cc.read_google_drive_access(uuid,integer),
+        cc.record_job_activity_seen(uuid,integer),
+        cc.job_cancel_requested(text,uuid) TO ${role}`);
+    }
+    if (migrations.some(({ id }) => id === '017-device-write-jobs')) {
+      await client.query(`GRANT SELECT ON cc.device_update_previews,
+        cc.device_update_preview_targets, cc.device_update_changes, cc.device_update_target_fields,
+        cc.device_update_jobs, cc.device_write_overlays TO ${role};
+        GRANT EXECUTE ON FUNCTION
         cc.create_device_update_preview(uuid,integer,text,integer,text,jsonb,text,jsonb,integer,text),
         cc.open_device_update_preview(uuid,integer,text,integer,text,jsonb,integer,text),
         cc.add_device_update_preview_targets(uuid,integer,text,uuid,jsonb),
         cc.seal_device_update_preview(uuid,integer,text,uuid,text),
         cc.read_device_update_preview_manifest_page(uuid,integer,text,uuid,integer),
+        cc.read_device_update_preview_manifest(uuid,integer,text,uuid) TO ${role}`);
+    }
+    if (migrations.some(({ id }) => id === '017-device-file-jobs')) {
+      await client.query(`GRANT SELECT ON cc.device_export_jobs, cc.device_export_targets,
+        cc.device_import_jobs, cc.device_import_changes, cc.device_import_rejections,
+        cc.device_import_warnings TO ${role};
+        GRANT EXECUTE ON FUNCTION
         cc.cancel_device_import_plan(uuid,integer,text,uuid,uuid,integer),
         cc.lock_device_import_plan(uuid,integer,text,uuid,uuid,integer),
         cc.mark_device_import_changes(uuid,integer,text,uuid,uuid,jsonb,jsonb),
         cc.link_device_import_jobs(uuid,integer,text,uuid,uuid,jsonb,jsonb,uuid),
-        cc.read_device_update_preview_manifest(uuid,integer,text,uuid),
-        cc.job_reader(uuid,integer),
-        cc.read_google_drive_access(uuid,integer),
-        cc.record_job_activity_seen(uuid,integer),
-        cc.job_cancel_requested(text,uuid),
         cc.create_device_export_job(uuid,integer,text,text,text,text,text,text[],jsonb,uuid,text),
         cc.device_export_credential(uuid,integer,text,integer),
         cc.create_device_import_job(uuid,integer,text,text,text,text,bigint,text[],uuid,text,text,integer,text,text),
