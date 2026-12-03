@@ -1532,14 +1532,9 @@ async function runCatalog(context) {
         const firstAttempt = first.attempt_id;
         const firstDeadline = first.start_deadline_at;
         await restartApi();
-        docker('start', kestraName);
-        refreshKestraOrigin();
-        try {
-          await kestraApi.waitReady();
-        } catch (error) {
-          containerDiagnosis(rec, kestraName);
-          throw error;
-        }
+        // Kestra stays stopped, so the deadline returns the batch to pending and the dispatcher
+        // reserves the next attempt with no execution and no lease. That reservation is what gives
+        // the old attempt a deterministic superseded answer instead of a race with a live runner.
         const rotated = await waitBatch(
           jobId,
           (one) =>
@@ -1562,8 +1557,16 @@ async function runCatalog(context) {
             120_000,
           { firstDeadline, secondDeadline: rotated.start_deadline_at },
         );
+        docker('start', kestraName);
+        refreshKestraOrigin();
+        try {
+          await kestraApi.waitReady();
+        } catch (error) {
+          containerDiagnosis(rec, kestraName);
+          throw error;
+        }
         // Scope item 6: start the reserved batch again with the first attempt. The
-        // batch already names the next attempt, so the old attempt claims nothing.
+        // batch names the second attempt and holds no lease, so the old attempt claims nothing.
         const header = await db.job(jobId);
         const stale = await startBatch(header, rotated, {
           attemptId: firstAttempt,
