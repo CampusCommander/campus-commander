@@ -499,11 +499,12 @@ export async function migrate(client, { runtimeRole, migrations } = {}) {
         cc.publish_job_batch_reconcile(text,uuid,integer,uuid,integer,text,jsonb,jsonb) TO ${role}`);
     }
     if (migrations.some(({ id }) => id === '038-device-write-switch')) {
-      // The two halves of the planner confirmation of section 3. Every replaced function of the
-      // migration keeps its released grant, so this block names the two new functions only.
+      // The two halves of the planner confirmation of section 3, and the receipt that card B10e moves
+      // here. Every replaced function of the migration keeps its released grant.
       await client.query(`GRANT EXECUTE ON FUNCTION
         cc.begin_device_write_confirm(uuid,integer,text,uuid,text,text),
-        cc.finish_device_write_confirm(uuid,integer,text,uuid,uuid) TO ${role}`);
+        cc.finish_device_write_confirm(uuid,integer,text,uuid,uuid),
+        cc.device_update_receipt(uuid) TO ${role}`);
     }
   } finally {
     await client.query('SELECT pg_advisory_unlock($1::bigint)', [LOCK]);
