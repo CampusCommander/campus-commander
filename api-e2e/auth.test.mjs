@@ -997,6 +997,7 @@ test(
             redis,
             customer: mock.customerId,
             migrator,
+            artifactsRoot: config.artifacts.location,
             kestra: kestraFixture,
             docker,
             // Q1b scope item 1: replace the API container through startApi.

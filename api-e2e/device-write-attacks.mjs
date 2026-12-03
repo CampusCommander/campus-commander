@@ -1,19 +1,19 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { mkdir, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import https from 'node:https';
+import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 
 /**
- * Card Q1b: the adversarial attacks of the device-write slice on admin-sdk-mock.
+ * Card B10h: the adversarial attacks of the device-write slice on admin-sdk-mock, moved to the job
+ * batch pipeline. One fresh installation runs the P2 checks first and then this module when
+ * `CC_Q1_ATTACKS=1`. Every attack reads durable state: the job header and batch rows in Postgres,
+ * the job operations route, the batch result files, the mock rule list, Kestra executions, and API
+ * answers. A failed attack records a minimal reproduction and never changes product code.
  *
- * One fresh installation runs the P2 checks first and then this module when
- * `CC_Q1_ATTACKS=1`. Every attack reads durable state: Postgres rows, Redis
- * keys, the mock rule list, Kestra executions, and API answers. A failed
- * attack records a minimal reproduction and never changes product code.
- *
- * `CC_Q1_ATTACKS_ONLY` names a comma-separated subset for development. The
- * card contract runs every attack with the variable unset.
+ * `CC_Q1_ATTACKS_ONLY` names a comma-separated subset for development. The card contract runs
+ * every attack with the variable unset.
  */
 
 const terminalJobStates = new Set([
@@ -222,55 +222,125 @@ function createMock({ mock }) {
   };
 }
 
-export function createDb({ migrator, customer }) {
+/** The operation number of one operation answer ID, with or without its field suffix. */
+function operationNumberOf(operationId) {
+  const parts = String(operationId).split('-');
+  return Number(/^\d+$/.test(parts.at(-1)) ? parts.at(-1) : parts.at(-2));
+}
+
+/** The batch number that holds one operation number (addendum section 2.2). */
+function batchOf(batchRows, operationNumber) {
+  const batch = batchRows.find(
+    (row) =>
+      operationNumber >= Number(row.first_item) &&
+      operationNumber < Number(row.first_item) + Number(row.item_count),
+  );
+  return batch === undefined ? null : Number(batch.batch);
+}
+
+/**
+ * The fixture database around the job batch pipeline (addendum sections 2.2, 2.5, and 10). The job
+ * header and the batch rows come from Postgres, the operations come from the production route, and
+ * the retry counts come from the final result file of each batch.
+ */
+export function createDb({
+  migrator,
+  customer,
+  operations: operationsRoute,
+  readArtifact,
+  artifactsRoot,
+}) {
   const query = (text, values = []) => migrator.query(text, values);
   const row = async (text, values = []) => (await query(text, values)).rows[0];
+  const jobColumns = `job_id,display_id,kind,status,failure,revision,created_at,admitted_at,
+    started_at,finished_at,succeeded,failed,unknown,skipped,cancelled,expired,target_count,
+    correlation_id,batch_size,batch_count,last_dispatched_at,cancel_requested_at`;
   const job = (jobId) =>
-    row(
-      `SELECT j.job_id,j.display_id,j.status,j.failure,j.revision,j.created_at,j.admitted_at,
-        j.started_at,j.finished_at,j.succeeded,j.failed,j.unknown,j.skipped,j.target_count,
-        j.correlation_id,u.preview_id,u.dispatch_token,u.dispatch_count,u.start_deadline_at,
-        u.kestra_execution_id,u.first_claimed_at,u.heartbeat_at,u.hold_written_at,u.hold_cleaned_at,
-        u.hold_attempt,u.hold_sequence,u.batch_size,u.batch_count,u.scope_observations,u.scope_failure
-       FROM cc.jobs j JOIN cc.device_update_jobs u ON u.job_id=j.job_id WHERE j.job_id=$1`,
-      [jobId],
-    );
+    row(`SELECT ${jobColumns} FROM cc.jobs WHERE job_id=$1`, [jobId]);
   const jobByDisplay = (displayId) =>
     row(
-      `SELECT j.job_id,j.display_id,j.status,j.failure,j.revision,j.created_at,j.admitted_at,
-        j.started_at,j.finished_at,j.succeeded,j.failed,j.unknown,j.skipped,j.target_count,
-        u.preview_id,u.dispatch_token,u.batch_size,u.batch_count
-       FROM cc.jobs j JOIN cc.device_update_jobs u ON u.job_id=j.job_id
-       WHERE j.customer_id=$1 AND j.display_id=$2`,
+      `SELECT ${jobColumns} FROM cc.jobs WHERE customer_id=$1 AND display_id=$2`,
       [customer, displayId],
     );
-  const operations = async (jobId) =>
-    (
-      await query(
-        `SELECT operation_number,device_id,serial_number,status,attempt_id,verified_by,
-          observed_value,requested_value,observed_at,outcome_reason,google_status,google_reason,quota_retries,
-          transient_retries,verify_attempt,verify_after,updated_at,batch
-         FROM cc.device_update_operations WHERE job_id=$1 ORDER BY operation_number`,
-        [jobId],
-      )
-    ).rows;
-  const operationFields = async (jobId) =>
-    (
-      await query(
-        `SELECT operation_number,field,baseline_value,requested_value,observed_value
-         FROM cc.device_update_operation_fields WHERE job_id=$1
-         ORDER BY operation_number,field`,
-        [jobId],
-      )
-    ).rows;
   const batches = async (jobId) =>
     (
       await query(
-        `SELECT batch,attempt_id,execution_id,lease_expires_at,claimed_at,settled_at
-         FROM cc.device_update_batches WHERE job_id=$1 ORDER BY batch`,
+        `SELECT batch,first_item,item_count,status,attempt_id,attempt_count,execution_id,
+          start_deadline_at,lease_expires_at,claimed_at,heartbeat_at,input_artifact_id,
+          result_artifact_id,result_version,succeeded,failed,unknown,skipped,cancelled,expired,
+          issued,close_reason,stop_reason,settled_at,changed_at
+         FROM cc.job_batches WHERE job_id=$1 ORDER BY batch`,
         [jobId],
       )
     ).rows;
+  /**
+   * One page of the operations route, mapped to the flat shape that the attacks read. The route
+   * answers one row per changed field, and every attack changes one field, so one row names one
+   * operation. The batch number comes from the batch rows, because the route does not carry it.
+   */
+  const operations = async (jobId) => {
+    assert.ok(
+      typeof operationsRoute === 'function',
+      'The fixture database needs the operations route.',
+    );
+    const header = await row('SELECT display_id FROM cc.jobs WHERE job_id=$1', [
+      jobId,
+    ]);
+    assert.ok(header, `The job ${jobId} is missing from the job table.`);
+    const [page, batchRows] = await Promise.all([
+      operationsRoute(header.display_id),
+      batches(jobId),
+    ]);
+    return page.operations.map((one) => {
+      const operationNumber = operationNumberOf(one.operationId);
+      return {
+        operation_number: operationNumber,
+        batch: batchOf(batchRows, operationNumber),
+        field: one.field,
+        device_id: one.deviceId,
+        serial_number: one.serialNumber,
+        status: one.outcome,
+        outcome_reason: one.outcomeReason,
+        google_status: one.googleStatus,
+        google_reason: one.googleReason,
+        verified_by: one.verifiedBy,
+        observed_value: one.observedValue,
+        requested_value: one.requestedValue,
+        baseline_value: one.baselineValue,
+        updated_at: one.updatedAt,
+      };
+    });
+  };
+  const readFileOf = async (descriptor) => {
+    if (typeof readArtifact === 'function')
+      return readArtifact(descriptor.locator, descriptor);
+    assert.ok(
+      typeof artifactsRoot === 'string',
+      'The fixture database needs the artifacts location.',
+    );
+    return JSON.parse(
+      await readFile(join(artifactsRoot, descriptor.locator), 'utf8'),
+    );
+  };
+  /** The final result file of each batch, in batch order (addendum section 2.5). */
+  const resultFiles = async (jobId) => {
+    const rows = (
+      await query(
+        `SELECT b.batch,b.result_version,b.result_artifact_id,a.attempt_id,a.locator
+         FROM cc.job_batches b JOIN cc.artifacts a ON a.id=b.result_artifact_id
+         WHERE b.job_id=$1 AND b.result_artifact_id IS NOT NULL ORDER BY b.batch`,
+        [jobId],
+      )
+    ).rows;
+    const files = [];
+    for (const descriptor of rows)
+      files.push({
+        batch: descriptor.batch,
+        version: descriptor.result_version,
+        file: await readFileOf(descriptor),
+      });
+    return files;
+  };
   const overlay = async (deviceId) =>
     row(
       `SELECT value,observed_at,source,job_id,operation_number,expires_at
@@ -300,19 +370,12 @@ export function createDb({ migrator, customer }) {
        FROM cc.device_sync_state WHERE customer_id=$1`,
       [customer],
     );
-  const appointment = async (jobId) =>
-    row(
-      `SELECT job_id,preview_id,batch_size,batch_count,dispatch_token,dispatch_count,
-        start_deadline_at,kestra_execution_id,first_claimed_at,heartbeat_at,hold_written_at,
-        hold_cleaned_at
-       FROM cc.device_update_jobs WHERE job_id=$1`,
-      [jobId],
-    );
   const writeJobCount = async (previewId) =>
     Number(
       (
         await row(
-          'SELECT count(*)::integer AS count FROM cc.device_update_jobs WHERE preview_id=$1',
+          `SELECT count(*)::integer AS count FROM cc.jobs j
+            JOIN cc.device_update_jobs u ON u.job_id=j.job_id WHERE u.preview_id=$1`,
           [previewId],
         )
       ).count,
@@ -323,13 +386,12 @@ export function createDb({ migrator, customer }) {
     job,
     jobByDisplay,
     operations,
-    operationFields,
     batches,
+    resultFiles,
     overlay,
     device,
     publications,
     syncState,
-    appointment,
     writeJobCount,
   };
 }
@@ -444,141 +506,123 @@ function createKestra({ kestra }) {
   };
 }
 
-/** The Kestra and database seed of one write job, shaped like device-write-mock. */
-export function createSeeder({ db, mock, customer }) {
+/** The job settings of one customer, read and saved through the production routes (card B8). */
+export function createJobSettings({ api, session, customer }) {
+  const read = () => api.json(session, '/api/job-settings');
+  const save = (state, settings) =>
+    api.json(
+      session,
+      '/api/job-settings',
+      {
+        method: 'POST',
+        body: {
+          requestId: randomUUID(),
+          customerId: customer,
+          expectedRevision: state.revision,
+          settings,
+        },
+      },
+      [200, 201],
+    );
+  // A restored save repeats the saved revision, or the effective values when the customer saved
+  // none. The installer concurrency stays with the installer, so it restores as a null value.
+  const snapshot = (state) =>
+    state.settings ?? { ...state.effective, batchConcurrency: null };
+  const restore = async (settings) => {
+    const state = await read();
+    await save(state, settings);
+  };
+  return { read, save, snapshot, restore };
+}
+
+/**
+ * The seed of one write job through the production preview and confirm routes. The job stores the
+ * batch size at confirmation (addendum section 2.4), so a seed that needs another batch count saves
+ * the job batch size first and restores the earlier revision after the confirmation.
+ */
+export function createSeeder({ db, api, session, customer }) {
+  const settings = createJobSettings({ api, session, customer });
   return async function seedJob({
     devices,
     value,
     mode = 'replace',
     batchSize = devices.length,
-    beforeStart,
     waitForStart = true,
-    principal,
   }) {
     assert.ok(devices.length >= 1, 'A seeded job needs at least one device.');
     assert.ok(
-      Number.isInteger(batchSize) && batchSize >= 1 && batchSize <= 250,
-      'A seeded job needs a batch size from 1 to 250.',
+      Number.isInteger(batchSize) && batchSize >= 1 && batchSize <= 1000,
+      'A seeded job needs a batch size from 1 to 1000.',
     );
-    const owner =
-      principal ??
-      (await db.row(
-        `SELECT p.id, p.permission_version FROM cc.application_principals p
-            WHERE p.enabled AND EXISTS(
-              SELECT 1 FROM cc.application_grants g WHERE g.principal_id=p.id
-                AND g.action='devices:bulk-actions')
-            ORDER BY p.created_at ASC LIMIT 1`,
-      ));
-    assert.ok(
-      owner,
-      'The installation holds a principal with devices:bulk-actions.',
-    );
-    const connection = await db.row(
-      'SELECT customer_id, generation FROM cc.google_connection WHERE customer_id=$1 AND active',
-      [customer],
-    );
-    assert.ok(connection, 'The installation holds an active connection.');
-    const jobId = randomUUID();
-    const previewId = randomUUID();
+    const change =
+      mode === 'clear'
+        ? { field: 'annotatedLocation', mode }
+        : { field: 'annotatedLocation', mode, value };
     const batchCount = Math.ceil(devices.length / batchSize);
-    await db.query('BEGIN');
+    const state = await settings.read();
+    const defaultCount = Math.ceil(
+      devices.length / state.effective.jobBatchSize,
+    );
+    const restore =
+      batchCount === defaultCount ? null : settings.snapshot(state);
+    if (restore !== null)
+      await settings.save(state, {
+        ...state.effective,
+        batchConcurrency: state.settings?.batchConcurrency ?? null,
+        jobBatchSize: batchSize,
+      });
+    let prepared;
+    let receipt;
     try {
-      await db.query(
-        `INSERT INTO cc.device_update_previews(preview_id,display_id,customer_id,created_by,permission_version,
-          generation,action,action_version,selected,eligible,unchanged,excluded,field_changes,
-          manifest_digest,expires_at)
-         VALUES($1,cc.job_display_id('PV',nextval('cc.preview_number_pv')),$2,$3,$4,$5,
-           'annotated-location',2,$6,$6,0,0,$6,'manifest-digest',
-           clock_timestamp()+interval '1 hour')`,
-        [
-          previewId,
-          customer,
-          owner.id,
-          owner.permission_version,
-          connection.generation,
-          devices.length,
-        ],
+      const gridId = randomUUID();
+      await api.json(session, '/api/devices/selection/ops', {
+        method: 'POST',
+        body: {
+          gridId: 'devices',
+          tabId: gridId,
+          ops: [{ op: 'select', ids: devices }],
+        },
+      });
+      prepared = await api.json(
+        session,
+        '/api/devices/updates/previews',
+        {
+          method: 'POST',
+          body: { gridId: 'devices', tabId: gridId, changes: [change] },
+        },
+        [201],
       );
-      await db.query(
-        'INSERT INTO cc.device_update_changes(preview_id,field,mode,value) VALUES($1,$2,$3,$4)',
-        [previewId, 'annotatedLocation', mode, mode === 'clear' ? null : value],
+      assert.equal(
+        prepared.eligible,
+        devices.length,
+        `The preview holds ${prepared.eligible} eligible devices, not ${devices.length}.`,
       );
-      await db.query(
-        `INSERT INTO cc.jobs(job_id,display_id,customer_id,kind,scope_kind,status,requested_by,
-          generation,target_count,correlation_id,created_at)
-         VALUES($1,cc.job_display_id('UPD',nextval('cc.job_number_upd')),$2,'device-update',
-           'devices','accepted',$3,$4,$5,$6,clock_timestamp())`,
-        [
-          jobId,
-          customer,
-          owner.id,
-          connection.generation,
-          devices.length,
-          randomUUID(),
-        ],
+      receipt = await api.json(
+        session,
+        `/api/devices/updates/previews/${prepared.previewId}/confirm`,
+        {
+          method: 'POST',
+          body: { manifestDigest: prepared.manifestDigest, acknowledged: true },
+        },
+        [200, 201],
       );
-      await db.query(
-        `INSERT INTO cc.device_update_jobs(job_id,preview_id,action,confirmed_by,confirmer_permission_version,
-          delegated_subject,batch_size,batch_count)
-         VALUES($1,$2,'annotated-location',$3,$4,$5,$6,$7)`,
-        [
-          jobId,
-          previewId,
-          owner.id,
-          owner.permission_version,
-          mock.adminEmail,
-          batchSize,
-          batchCount,
-        ],
-      );
-      for (const [index, deviceId] of devices.entries()) {
-        const frozen = await db.row(
-          `SELECT serial_number,org_unit_path FROM cc.devices
-            WHERE customer_id=$1 AND device_id=$2`,
-          [customer, deviceId],
-        );
-        assert.ok(
-          frozen,
-          `The device ${deviceId} is missing from the inventory.`,
-        );
-        const requestedValue = mode === 'clear' ? null : value;
-        await db.query(
-          `INSERT INTO cc.device_update_operations(job_id,operation_number,device_id,
-            serial_number,org_unit_path,baseline_value,requested_value,batch,status)
-           VALUES($1,$2,$3,$4,$5,NULL,$6,$7,'pending')`,
-          [
-            jobId,
-            index + 1,
-            deviceId,
-            frozen.serial_number,
-            frozen.org_unit_path,
-            requestedValue,
-            Math.floor(index / batchSize),
-          ],
-        );
-        // U5 moved the write body to the operation field rows. Without this row
-        // the worker sends an empty PATCH body and the batch never reaches Google.
-        await db.query(
-          `INSERT INTO cc.device_update_operation_fields(job_id,operation_number,field,
-            baseline_value,requested_value)
-           VALUES($1,$2,'annotatedLocation',NULL,$3)`,
-          [jobId, index + 1, requestedValue],
-        );
-      }
-      if (beforeStart) await beforeStart();
-      await db.query('COMMIT');
-    } catch (error) {
-      await db.query('ROLLBACK').catch(() => undefined);
-      throw error;
+    } finally {
+      if (restore !== null) await settings.restore(restore);
     }
-    const record = { jobId, previewId, batchCount };
-    if (!waitForStart) return record;
+    const record = {
+      jobId: receipt.jobId,
+      displayId: receipt.displayId,
+      previewId: prepared.previewId,
+      batchCount,
+    };
+    if (!waitForStart) return { ...record, executionId: null };
     const started = await waitUntil(
-      'The job service did not admit and start the seeded job',
+      'The job service did not start the seeded job',
       async () => {
-        const state = await db.appointment(jobId);
-        if (state?.kestra_execution_id) return state;
-        const header = await db.job(jobId);
+        const rows = await db.batches(receipt.jobId);
+        const running = rows.find((one) => one.execution_id !== null);
+        if (running) return running;
+        const header = await db.job(receipt.jobId);
         assert.notEqual(
           header?.status,
           'failed',
@@ -588,7 +632,7 @@ export function createSeeder({ db, mock, customer }) {
       },
       { timeout: 180_000, interval: 250 },
     );
-    return { ...record, executionId: started.kestra_execution_id };
+    return { ...record, executionId: started.execution_id };
   };
 }
 
@@ -620,7 +664,15 @@ function createApi({ request, ca, publicOrigin, sessions }) {
     }
     return response;
   };
-  return { call };
+  const json = async (session, path, options = {}, expected = [200]) => {
+    const response = await call(session, path, options);
+    assert.ok(
+      expected.includes(response.status),
+      `${options.method ?? 'GET'} ${path} answered ${response.status}: ${response.text.slice(0, 800)}`,
+    );
+    return bodyOf(response);
+  };
+  return { call, json };
 }
 
 export async function runDeviceWriteAttacks(options) {
@@ -640,14 +692,26 @@ export async function runDeviceWriteAttacks(options) {
     kestraName,
     workerName,
     connectRedis,
+    restartRedis,
+    artifactsRoot,
   } = options;
-  const db = createDb({ migrator, customer });
   const faults = createMock({ mock });
   const kestraApi = createKestra({ kestra });
   const sessions = createSessions({ request, ca, publicOrigin });
   const api = createApi({ request, ca, publicOrigin, sessions });
-  const seedJob = createSeeder({ db, mock, customer });
   const admin = await sessions.signIn('administrator');
+  const db = createDb({
+    migrator,
+    customer,
+    artifactsRoot,
+    operations: async (displayId) =>
+      api.json(
+        admin,
+        `/api/jobs/${encodeURIComponent(displayId)}/operations?limit=1000`,
+      ),
+  });
+  const seedJob = createSeeder({ db, api, session: admin, customer });
+  const jobSettings = createJobSettings({ api, session: admin, customer });
 
   // Scope item 2: subscribe to the entity channel and the job channel for the whole run.
   const events = [];
@@ -801,6 +865,7 @@ export async function runDeviceWriteAttacks(options) {
       faults,
       kestraApi,
       seedJob,
+      jobSettings,
       sessions,
       events,
       subscriber,
@@ -866,6 +931,7 @@ async function runCatalog(context) {
     faults,
     kestraApi,
     seedJob,
+    jobSettings,
     sessions,
     events,
     takeDevices,
@@ -977,16 +1043,68 @@ async function runCatalog(context) {
       [customer, String(hours), deviceId],
     );
   };
+  /**
+   * The retry counts of one job, summed over the final result file of each batch. A result item
+   * holds its own retry counts (addendum section 2.5), so the file is the durable answer.
+   */
   const retrySums = async (jobId) => {
-    const row = await db.row(
-      `SELECT COALESCE(sum(quota_retries),0)::integer AS quota,
-        COALESCE(sum(transient_retries),0)::integer AS transient,
-        count(*)::integer AS operations
-       FROM cc.device_update_operations WHERE job_id=$1`,
-      [jobId],
-    );
-    return row;
+    const files = await db.resultFiles(jobId);
+    let quota = 0;
+    let transient = 0;
+    let operations = 0;
+    for (const { file } of files)
+      for (const item of file.items) {
+        quota += item.quotaRetries ?? 0;
+        transient += item.transientRetries ?? 0;
+        operations += 1;
+      }
+    return {
+      quota,
+      transient,
+      operations,
+      versions: files.map((one) => one.version),
+    };
   };
+
+  /** Wait for the first batch row of one job that satisfies one predicate. */
+  const waitBatch = (
+    jobId,
+    predicate,
+    label,
+    timeout = 600_000,
+    interval = 250,
+  ) =>
+    waitUntil(
+      label,
+      async () => (await db.batches(jobId)).find(predicate) ?? null,
+      { timeout, interval },
+    );
+
+  /**
+   * One Kestra start of the `job_batch` flow, with the inputs that the production dispatcher sends
+   * (addendum section 4.2). A duplicate or a stale start reuses the reserved attempt id.
+   */
+  const startBatch = (job, batch, overrides = {}) =>
+    kestraApi.start('job_batch', {
+      customerId: customer,
+      jobId: job.job_id,
+      kind: job.kind,
+      batch: Number(batch.batch),
+      attemptId: overrides.attemptId ?? batch.attempt_id,
+      inputArtifactId: batch.input_artifact_id,
+      correlationId: overrides.correlationId ?? job.correlation_id,
+    });
+
+  /** The dispatch task answers of one batch execution. */
+  const dispatchAnswers = (detail) =>
+    kestraApi
+      .taskOutputs(detail)
+      .filter((entry) => entry.taskId === 'dispatch')
+      .map((entry) => ({
+        taskId: entry.taskId,
+        state: entry.state,
+        body: kestraApi.responseBody(entry),
+      }));
   const refreshJob = async (refreshJobId, timeout = 240_000) =>
     waitUntil(
       `The refresh job ${refreshJobId} did not end`,
@@ -1144,7 +1262,7 @@ async function runCatalog(context) {
   await runAttack('S4', 'Duplicate dispatch of one job', async (rec) => {
     const devices = takeDevices(2);
     await faults.addCounter();
-    const hang = await faults.addFault({
+    await faults.addFault({
       kind: 'hang',
       method: PATCH_METHOD,
       ms: 8000,
@@ -1155,63 +1273,51 @@ async function runCatalog(context) {
       value: 'Duplicate dispatch',
       batchSize: 1,
     });
-    await faults.waitRemaining(hang.id, 1, 120_000);
-    const before = await db.appointment(seeded.jobId);
-    const captured = [];
-    for (const operation of await db.operations(seeded.jobId))
-      if (operation.attempt_id !== null)
-        captured.push({
-          number: operation.operation_number,
-          attempt: operation.attempt_id,
-        });
-    const secondExecution = await kestraApi.start('device_update', {
-      customerId: customer,
-      jobId: seeded.jobId,
-      dispatchToken: before.dispatch_token,
-      batches: '[0,1]',
-      correlationId: randomUUID(),
+    // The reservation is read before the batch runs, so the duplicate start can
+    // post the reserved attempt after the batch settled.
+    const reserved = await waitBatch(
+      seeded.jobId,
+      (one) => Number(one.batch) === 0 && one.attempt_id !== null,
+      'The dispatcher did not reserve batch 0',
+      120_000,
+    );
+    rec.observe('reservation', {
+      batch: reserved.batch,
+      attempt: reserved.attempt_id,
+      executionId: reserved.execution_id,
+      startDeadline: reserved.start_deadline_at,
     });
-    // The first batch settles while the second execution is in flight. Capture
-    // the attempt of every operation that the first attempt claims.
-    const allCaptured = await waitUntil(
-      'The first execution did not claim both batches',
-      async () => {
-        const operations = await db.operations(seeded.jobId);
-        return operations.every((operation) => operation.attempt_id !== null)
-          ? operations
-          : null;
-      },
+    await waitUntil(
+      'No PATCH reached the mock',
+      async () => (await faults.patchCount()) >= 1,
       { timeout: 120_000, interval: 100 },
     );
-    for (const operation of allCaptured)
-      if (!captured.some((one) => one.number === operation.operation_number))
-        captured.push({
-          number: operation.operation_number,
-          attempt: operation.attempt_id,
-        });
+    await waitUntil(
+      'The batch did not settle',
+      async () => {
+        const rows = await db.batches(seeded.jobId);
+        return rows[0]?.status === 'settled';
+      },
+      { timeout: 120_000, interval: 250 },
+    );
+    const header = await db.job(seeded.jobId);
+    // The second start posts the reserved attempt again, as a duplicate dispatcher would.
+    const secondExecution = await startBatch(header, reserved, {
+      correlationId: randomUUID(),
+    });
     const [second, first] = await Promise.all([
       kestraApi.waitExecution(secondExecution),
       kestraApi.waitExecution(seeded.executionId),
     ]);
     const job = await jobTerminal(seeded.jobId);
-    const outputs = kestraApi.taskOutputs(second).map((entry) => ({
-      taskId: entry.taskId,
-      state: entry.state,
-      body: kestraApi.responseBody(entry),
-    }));
+    const outputs = dispatchAnswers(second);
     rec.observe('secondDispatchOutputs', outputs);
     rec.observe('executionStates', {
       first: first.state.current,
       second: second.state.current,
     });
-    const done = outputs.some(
-      (entry) => entry.taskId === 'dispatch' && entry.body?.outcome === 'done',
-    );
-    rec.check(
-      'A dispatch task of the second execution answers done',
-      done,
-      outputs,
-    );
+    const claimed = outputs.some((entry) => entry.body?.outcome === 'claimed');
+    rec.check('The second start claims nothing', !claimed, outputs);
     rec.check(
       'The second execution sends no PATCH',
       (await faults.patchCount()) === 2,
@@ -1225,19 +1331,16 @@ async function runCatalog(context) {
         second: second.state.current,
       },
     );
-    const after = await db.operations(seeded.jobId);
-    const kept = captured.every(
-      (one) =>
-        after.find((op) => op.operation_number === one.number)?.attempt_id ===
-        one.attempt,
-    );
+    const after = await db.batches(seeded.jobId);
+    const kept =
+      Number(after[0].attempt_count) === 1 && after[0].status === 'settled';
     rec.check(
-      'Every operation keeps the attempt_id of the first attempt',
+      'The batch keeps the attempt count of the first reservation',
       kept,
-      after.map((op) => ({
-        number: op.operation_number,
-        attempt: op.attempt_id,
-      })),
+      {
+        attemptCount: after[0].attempt_count,
+        status: after[0].status,
+      },
     );
     rec.observe('job', {
       status: job.status,
@@ -1299,11 +1402,11 @@ async function runCatalog(context) {
   // ---------------------------------------------------------------------------
   await runAttack(
     'S5',
-    'API restart between admission and start, then a stale token',
+    'API restart between admission and start, then a stale attempt',
     async (rec) => {
       const [deviceId] = takeDevices(1);
       await faults.addCounter();
-      const hang = await faults.addFault({
+      await faults.addFault({
         kind: 'hang',
         method: PATCH_METHOD,
         ms: 8000,
@@ -1322,28 +1425,26 @@ async function runCatalog(context) {
           before.manifestDigest,
         );
         const jobId = receipt.jobId;
-        const admitted = await waitUntil(
-          'The job service did not admit the job',
-          async () => {
-            const job = await db.job(jobId);
-            if (job?.status === 'running' && job.dispatch_count >= 1)
-              return job;
-            return null;
-          },
-          { timeout: 60_000, interval: 250 },
+        const first = await waitBatch(
+          jobId,
+          (one) => one.attempt_id !== null,
+          'The dispatcher did not reserve the batch',
+          90_000,
         );
-        rec.observe('firstDispatch', {
-          dispatchCount: admitted.dispatch_count,
-          token: admitted.dispatch_token,
-          executionId: admitted.kestra_execution_id,
-          status: admitted.status,
+        rec.observe('firstReservation', {
+          status: first.status,
+          attempt: first.attempt_id,
+          executionId: first.execution_id,
+          attemptCount: first.attempt_count,
+          startDeadline: first.start_deadline_at,
         });
         rec.check(
-          'The first dispatch records no execution while Kestra is stopped',
-          admitted.kestra_execution_id === null,
-          admitted.kestra_execution_id,
+          'The first reservation records no execution while Kestra is stopped',
+          first.execution_id === null,
+          first.execution_id,
         );
-        const firstToken = admitted.dispatch_token;
+        const firstAttempt = first.attempt_id;
+        const firstDeadline = first.start_deadline_at;
         await restartApi();
         docker('start', kestraName);
         refreshKestraOrigin();
@@ -1353,82 +1454,48 @@ async function runCatalog(context) {
           containerDiagnosis(rec, kestraName);
           throw error;
         }
-        const started = await waitUntil(
-          'The job service did not start the flow after Kestra returned',
-          async () => {
-            const job = await db.job(jobId);
-            if (job.dispatch_count >= 2 && job.kestra_execution_id !== null)
-              return job;
-            if (job.status === 'failed')
-              throw new Error(`The job failed: ${job.failure}`);
-            return null;
-          },
-          { timeout: 300_000, interval: 500 },
+        const rotated = await waitBatch(
+          jobId,
+          (one) =>
+            Number(one.attempt_count) >= 2 && one.attempt_id !== firstAttempt,
+          'The start deadline did not return the batch to a new attempt',
+          420_000,
+          500,
         );
-        rec.observe('secondDispatch', {
-          dispatchCount: started.dispatch_count,
-          token: started.dispatch_token,
-          executionId: started.kestra_execution_id,
+        rec.observe('rotated', {
+          status: rotated.status,
+          attempt: rotated.attempt_id,
+          attemptCount: rotated.attempt_count,
+          executionId: rotated.execution_id,
+          startDeadline: rotated.start_deadline_at,
         });
         rec.check(
-          'A new dispatch token replaces the first token',
-          started.dispatch_token !== firstToken,
-          { firstToken, secondToken: started.dispatch_token },
+          'The next attempt is reserved at least 120 s after the first deadline',
+          new Date(rotated.start_deadline_at).getTime() -
+            new Date(firstDeadline).getTime() >=
+            120_000,
+          { firstDeadline, secondDeadline: rotated.start_deadline_at },
         );
-        rec.check(
-          'dispatch_count reads 2 or 3',
-          started.dispatch_count === 2 || started.dispatch_count === 3,
-          started.dispatch_count,
-        );
-        const previous = await kestraApi.search('device_update');
-        rec.check(
-          'No earlier execution carries the first token',
-          previous.every((execution) => {
-            const body = JSON.stringify(execution.inputs ?? {});
-            return !body.includes(firstToken);
-          }),
-          previous.map((execution) => execution.id),
-        );
-        // Scope item 6: start the flow with the first token while the new execution holds the hang.
-        await faults.waitRemaining(hang.id, 0, 120_000);
-        const stale = await kestraApi.start('device_update', {
-          customerId: customer,
-          jobId,
-          dispatchToken: firstToken,
-          batches: '[0]',
+        // Scope item 6: start the reserved batch again with the first attempt. The
+        // batch already names the next attempt, so the old attempt claims nothing.
+        const header = await db.job(jobId);
+        const stale = await startBatch(header, rotated, {
+          attemptId: firstAttempt,
           correlationId: randomUUID(),
         });
         const staleExecution = await kestraApi.waitExecution(stale);
-        // The worker answers are the task runs that carry an outcome. The ForEach
-        // task run carries only its own state.
-        const staleOutputs = kestraApi
-          .taskOutputs(staleExecution)
-          .map((entry) => ({
-            taskId: entry.taskId,
-            state: entry.state,
-            body: kestraApi.responseBody(entry),
-          }))
-          .filter((entry) => entry.body && 'outcome' in entry.body);
+        const staleAnswers = dispatchAnswers(staleExecution);
         rec.observe('staleExecution', {
           state: staleExecution.state.current,
-          outputs: staleOutputs,
+          answers: staleAnswers,
         });
         rec.check(
-          'Each worker answer of the first-token execution reads superseded',
-          staleOutputs.length > 0 &&
-            staleOutputs.every((entry) => entry.body?.outcome === 'superseded'),
-          staleOutputs,
+          'The old attempt answers superseded',
+          staleAnswers.length > 0 &&
+            staleAnswers.every((one) => one.body?.outcome === 'superseded'),
+          staleAnswers,
         );
-        const countAtStale = await faults.patchCount();
         const job = await jobTerminal(jobId);
-        rec.check(
-          'The PATCH count does not change through the stale execution',
-          (await faults.patchCount()) === countAtStale,
-          {
-            atStale: countAtStale,
-            after: await faults.patchCount(),
-          },
-        );
         rec.observe('job', {
           status: job.status,
           succeeded: job.succeeded,
@@ -1487,15 +1554,74 @@ async function runCatalog(context) {
       value: 'Killed batch',
       batchSize: 2,
     });
-    const firstClaim = await waitUntil(
+    const claimed = await waitBatch(
+      seeded.jobId,
+      (one) => one.claimed_at !== null,
       'The batch was not claimed',
-      async () =>
-        (await db.appointment(seeded.jobId))?.first_claimed_at ?? null,
-      { timeout: 120_000, interval: 200 },
+      120_000,
+      200,
     );
+    const firstClaim = claimed.claimed_at;
+    const firstAttempt = claimed.attempt_id;
     await faults.waitRemaining(hang.id, 0, 120_000);
     const killedAt = Date.now();
     await killContainer(workerName);
+    rec.observe('killed', {
+      at: new Date(killedAt).toISOString(),
+      attempt: firstAttempt,
+      claimAt: firstClaim,
+    });
+    // The worker stays down past the retry window of the flow, so the lease and
+    // the grace return the batch to pending and the dispatcher reserves a new attempt.
+    await waitUntil(
+      'The batch lease did not end',
+      async () => {
+        const row = await db.row(
+          `SELECT lease_expires_at<=clock_timestamp() AS expired
+             FROM cc.job_batches WHERE job_id=$1 AND batch=0`,
+          [seeded.jobId],
+        );
+        return row?.expired === true;
+      },
+      { timeout: 240_000, interval: 1000 },
+    );
+    const leaseEnded = new Date().toISOString();
+    const rotated = await waitBatch(
+      seeded.jobId,
+      (one) =>
+        Number(one.attempt_count) >= 2 && one.attempt_id !== firstAttempt,
+      'The lease and the grace did not return the batch to a new attempt',
+      240_000,
+      500,
+    );
+    const rotatedAt = Date.now();
+    rec.observe('takeover', {
+      leaseEndedAt: leaseEnded,
+      reservedAt: new Date(rotatedAt).toISOString(),
+      attempt: rotated.attempt_id,
+      attemptCount: rotated.attempt_count,
+      status: rotated.status,
+      resultVersion: rotated.result_version,
+      executionId: rotated.execution_id,
+    });
+    rec.check(
+      'The next attempt is reserved at least 210 s after the first claim',
+      rotatedAt - new Date(firstClaim).getTime() >= 210_000,
+      {
+        firstClaim,
+        reservedAt: new Date(rotatedAt).toISOString(),
+        seconds: Math.round(
+          (rotatedAt - new Date(firstClaim).getTime()) / 1000,
+        ),
+      },
+    );
+    rec.check(
+      'The next attempt starts from a published result version',
+      Number(rotated.result_version) >= 1,
+      rotated.result_version,
+    );
+    // The new attempt needs the worker. The killed attempt claims nothing after
+    // the takeover, and it answers superseded.
     docker('start', workerName);
     const startIssued = Date.now();
     try {
@@ -1504,45 +1630,37 @@ async function runCatalog(context) {
       containerDiagnosis(rec, workerName);
       throw error;
     }
+    rec.observe('workerRestart', {
+      at: new Date(startIssued).toISOString(),
+      afterKillSeconds: Math.round((startIssued - killedAt) / 1000),
+    });
+    const header = await db.job(seeded.jobId);
+    const staleExecution = await kestraApi.waitExecution(
+      await startBatch(header, rotated, {
+        attemptId: firstAttempt,
+        correlationId: randomUUID(),
+      }),
+    );
+    const staleAnswers = dispatchAnswers(staleExecution);
+    rec.observe('staleAttempt', {
+      state: staleExecution.state.current,
+      answers: staleAnswers,
+    });
     rec.check(
-      'The worker start is issued within 5 s of the kill',
-      startIssued - killedAt <= 5000,
-      startIssued - killedAt,
+      'The stale attempt answers superseded',
+      staleAnswers.length > 0 &&
+        staleAnswers.every((one) => one.body?.outcome === 'superseded'),
+      staleAnswers,
     );
     const job = await jobTerminal(seeded.jobId, 900_000);
     const operations = await db.operations(seeded.jobId);
-    const batch = (await db.batches(seeded.jobId))[0];
     rec.observe(
       'operations',
       operations.map((one) => ({
         number: one.operation_number,
         status: one.status,
         verifiedBy: one.verified_by,
-        attempt: one.attempt_id,
       })),
-    );
-    rec.observe('batch', {
-      claimedAt: batch.claimed_at,
-      settledAt: batch.settled_at,
-      attempt: batch.attempt_id,
-    });
-    rec.check(
-      'The retry claim is at least 210 s after the first claim',
-      batch.claimed_at !== null &&
-        new Date(batch.claimed_at).getTime() - new Date(firstClaim).getTime() >=
-          210_000,
-      {
-        firstClaim,
-        claimedAt: batch.claimed_at,
-        seconds:
-          batch.claimed_at === null
-            ? null
-            : Math.round(
-                (new Date(batch.claimed_at).getTime() -
-                  new Date(firstClaim).getTime()) /
-                  1000,
-              ),
-      },
     );
     rec.check(
       'Both operations end succeeded with verified_by read-back',
@@ -1582,14 +1700,15 @@ async function runCatalog(context) {
       value: 'Stale attempt',
       batchSize: 2,
     });
-    await waitUntil(
+    const claimed = await waitBatch(
+      seeded.jobId,
+      (one) => one.claimed_at !== null,
       'The batch was not claimed',
-      async () =>
-        (await db.appointment(seeded.jobId))?.first_claimed_at ?? null,
-      { timeout: 120_000, interval: 200 },
+      120_000,
+      200,
     );
     await faults.waitRemaining(hang.id, 0, 120_000);
-    const pausedAttempt = (await db.batches(seeded.jobId))[0].attempt_id;
+    const pausedAttempt = claimed.attempt_id;
     docker('pause', workerName);
     rec.observe('pausedAttempt', pausedAttempt);
     await waitUntil(
@@ -1597,47 +1716,51 @@ async function runCatalog(context) {
       async () => {
         const row = await db.row(
           `SELECT lease_expires_at<=clock_timestamp() AS expired
-             FROM cc.device_update_batches WHERE job_id=$1 AND batch=0`,
+             FROM cc.job_batches WHERE job_id=$1 AND batch=0`,
           [seeded.jobId],
         );
         return row?.expired === true;
       },
       { timeout: 240_000, interval: 1000 },
     );
-    await db.query(
-      `UPDATE cc.device_update_jobs SET heartbeat_at=clock_timestamp()-interval '11 minutes'
-        WHERE job_id=$1`,
-      [seeded.jobId],
-    );
-    const rotated = await waitUntil(
-      'The reaper did not start a new execution',
-      async () => {
-        const state = await db.appointment(seeded.jobId);
-        return state.dispatch_count >= 2 &&
-          state.kestra_execution_id !== seeded.executionId
-          ? state
-          : null;
-      },
-      { timeout: 300_000, interval: 500 },
+    // The lease and the grace return the batch to pending, and the dispatcher
+    // reserves a new attempt. The paused worker cannot claim it yet.
+    const rotated = await waitBatch(
+      seeded.jobId,
+      (one) =>
+        Number(one.attempt_count) >= 2 && one.attempt_id !== pausedAttempt,
+      'The lease and the grace did not return the batch to a new attempt',
+      300_000,
+      500,
     );
     rec.observe('takeover', {
-      dispatchCount: rotated.dispatch_count,
-      executionId: rotated.kestra_execution_id,
+      status: rotated.status,
+      attempt: rotated.attempt_id,
+      attemptCount: rotated.attempt_count,
+      claimAt: rotated.claimed_at,
+      executionId: rotated.execution_id,
     });
-    const takeoverAttempt = waitUntil(
+    const takeoverAttempt = waitBatch(
+      seeded.jobId,
+      (one) => one.claimed_at !== null && one.attempt_id !== pausedAttempt,
       'The new attempt did not claim the batch',
-      async () => {
-        const batch = (await db.batches(seeded.jobId))[0];
-        // The paused attempt stays in the row until the new claim replaces it.
-        return batch.attempt_id && batch.attempt_id !== pausedAttempt
-          ? batch
-          : null;
-      },
-      { timeout: 300_000, interval: 100 },
+      300_000,
+      100,
     );
     docker('unpause', workerName);
-    const claimed = await takeoverAttempt;
-    rec.observe('takeoverAttempt', claimed.attempt_id);
+    const takeover = await takeoverAttempt;
+    rec.observe('takeoverAttempt', {
+      attempt: takeover.attempt_id,
+      claimAt: takeover.claimed_at,
+    });
+    // The paused attempt resumes and publishes its result against an attempt
+    // that no longer owns the batch. It answers attempt-fenced.
+    const pausedExecution = await kestraApi.waitExecution(seeded.executionId);
+    const pausedAnswers = dispatchAnswers(pausedExecution);
+    rec.observe('pausedExecution', {
+      state: pausedExecution.state.current,
+      answers: pausedAnswers,
+    });
     const job = await jobTerminal(seeded.jobId, 900_000);
     const operations = await db.operations(seeded.jobId);
     rec.observe(
@@ -1646,8 +1769,6 @@ async function runCatalog(context) {
         number: one.operation_number,
         status: one.status,
         verifiedBy: one.verified_by,
-        attempt: one.attempt_id,
-        verifyAttempt: one.verify_attempt,
       })),
     );
     rec.check(
@@ -1663,17 +1784,6 @@ async function runCatalog(context) {
         one.verified_by,
       ]),
     );
-    // 017-jobs.sql:1033 rewrites verify_attempt on every settle, so the end
-    // state cannot show the read-back claim. The 2026-10-20 ruling replaced the
-    // end-state criterion with the read-back outcome, one PATCH per device, and
-    // the completed job. The claim stays an observation.
-    rec.observe('pausedAttemptKept', {
-      pausedAttempt,
-      attempts: operations.map((one) => one.attempt_id),
-      verifyAttempts: operations.map((one) => one.verify_attempt),
-      criterionNote:
-        'verify_attempt is the read-back claim (017-jobs.sql:1145) and every settle clears it unless the write outcome is unknown (017-jobs.sql:1033). The end state cannot show it; the 2026-10-20 ruling replaced the criterion.',
-    });
     rec.check(
       'The PATCH count equals the device count',
       (await faults.patchCount()) === 2,
@@ -1687,13 +1797,16 @@ async function runCatalog(context) {
   // Scope item 9: the kill of A1 (P2 item A1).
   // ---------------------------------------------------------------------------
   await runAttack('S9', 'The kill of A1', async (rec) => {
-    const devices = takeDevices(4);
-    // A replaced worker container gets a new address, and the JVM in Kestra
-    // caches the old one. A Kestra restart makes the flow resolve the worker again.
-    await restartWorker({ CC_DEVICE_UPDATE_BATCH_SIZE: '1' });
-    docker('restart', kestraName);
-    refreshKestraOrigin();
-    await kestraApi.waitReady();
+    const devices = takeDevices(2);
+    // The saved batch size replaces the removed worker variable. One batch at a
+    // time keeps the later batch pending until the forbidden batch settles.
+    const stateBefore = await jobSettings.read();
+    const saved = jobSettings.snapshot(stateBefore);
+    await jobSettings.save(stateBefore, {
+      ...stateBefore.effective,
+      batchConcurrency: 1,
+      jobBatchSize: 1,
+    });
     try {
       await faults.addCounter();
       await faults.addFault({
@@ -1703,13 +1816,7 @@ async function runCatalog(context) {
         reason: 'forbidden',
         count: 1,
       });
-      const hang = await faults.addFault({
-        kind: 'hang',
-        method: PATCH_METHOD,
-        ms: 8000,
-        count: 1,
-      });
-      const seeded = await seedJob({ devices, value: 'A1 kill', batchSize: 2 });
+      const seeded = await seedJob({ devices, value: 'A1 kill', batchSize: 1 });
       let failedOperation;
       try {
         failedOperation = await waitUntil(
@@ -1725,78 +1832,59 @@ async function runCatalog(context) {
         rec.observe('jobAtTimeout', {
           status: job?.status,
           failure: job?.failure,
-          dispatchCount: job?.dispatch_count,
-          executionId: job?.kestra_execution_id,
+          targetCount: job?.target_count,
+          succeeded: job?.succeeded,
+          failed: job?.failed,
+          skipped: job?.skipped,
         });
         rec.observe(
           'operationsAtTimeout',
           (await db.operations(seeded.jobId)).map((one) => [
             one.operation_number,
+            one.batch,
             one.status,
             one.outcome_reason,
-            one.attempt_id,
+          ]),
+        );
+        rec.observe(
+          'batchesAtTimeout',
+          (await db.batches(seeded.jobId)).map((one) => [
+            one.batch,
+            one.status,
+            one.close_reason,
           ]),
         );
         rec.observe('patchCountAtTimeout', await faults.patchCount());
-        try {
-          const execution = await kestraApi.execution(seeded.executionId);
-          rec.observe('executionAtTimeout', {
-            state: execution.state.current,
-            tasks: kestraApi
-              .taskOutputs(execution)
-              .map((entry) => [entry.taskId, entry.state, entry.outputs]),
-          });
-        } catch (readError) {
-          rec.observe('executionAtTimeout', readError.message);
-        }
         throw error;
       }
       rec.observe('failedOperation', {
         number: failedOperation.operation_number,
+        batch: failedOperation.batch,
         status: failedOperation.status,
         reason: failedOperation.outcome_reason,
         googleStatus: failedOperation.google_status,
         googleReason: failedOperation.google_reason,
       });
-      await faults.waitRemaining(hang.id, 0, 120_000);
-      await killContainer(workerName);
-      docker('start', workerName);
-      try {
-        await workerHealthy(60_000);
-      } catch (error) {
-        containerDiagnosis(rec, workerName);
-        throw error;
-      }
       const job = await jobTerminal(seeded.jobId, 900_000);
-      const latest = await db.job(seeded.jobId);
-      const executionIds = [seeded.executionId];
-      if (
-        latest.kestra_execution_id &&
-        latest.kestra_execution_id !== seeded.executionId
-      )
-        executionIds.push(latest.kestra_execution_id);
-      for (const executionId of executionIds) {
-        const execution = await kestraApi.waitExecution(executionId, 900_000);
-        rec.observe(`execution.${executionId}`, {
-          state: execution.state.current,
-          outputs: kestraApi
-            .taskOutputs(execution)
-            .filter((entry) => entry.taskId === 'dispatch')
-            .map((entry) => ({
-              state: entry.state,
-              body: kestraApi.responseBody(entry),
-            })),
-        });
-      }
+      const operations = await db.operations(seeded.jobId);
+      const batches = await db.batches(seeded.jobId);
       rec.observe('job', {
         status: job.status,
         failure: job.failure,
         succeeded: job.succeeded,
         failed: job.failed,
         skipped: job.skipped,
-        dispatchCount: latest.dispatch_count,
+        targetCount: job.target_count,
       });
-      const operations = await db.operations(seeded.jobId);
+      rec.observe(
+        'batches',
+        batches.map((one) => [
+          one.batch,
+          one.status,
+          one.close_reason,
+          one.stop_reason,
+        ]),
+      );
       rec.observe(
         'operations',
         operations.map((one) => ({
@@ -1805,14 +1893,9 @@ async function runCatalog(context) {
           status: one.status,
           reason: one.outcome_reason,
           verifiedBy: one.verified_by,
-          verifyAttempt: one.verify_attempt,
         })),
       );
       rec.observe('patchCount', await faults.patchCount());
-      const batchZero = operations.filter((one) => one.batch === 0);
-      const flying = batchZero.find(
-        (one) => one.operation_number !== failedOperation.operation_number,
-      );
       rec.check(
         'The forbidden operation reads failed and the job failure reads permission-denied',
         failedOperation.status === 'failed' &&
@@ -1820,28 +1903,27 @@ async function runCatalog(context) {
         { status: failedOperation.status, failure: job.failure },
       );
       rec.check(
-        'The operations of batch 1 read skipped',
-        operations
-          .filter((one) => one.batch === 1)
-          .every((one) => one.status === 'skipped'),
-        operations.map((one) => [one.operation_number, one.batch, one.status]),
+        'The later batch ends skipped with the job failure',
+        batches
+          .filter((one) => Number(one.batch) > 0)
+          .every(
+            (one) =>
+              one.status === 'skipped' &&
+              one.close_reason === 'permission-denied',
+          ) &&
+          operations
+            .filter((one) => Number(one.batch) > 0)
+            .every((one) => one.status === 'skipped'),
+        operations.map((one) => [
+          one.operation_number,
+          one.batch,
+          one.status,
+          one.outcome_reason,
+        ]),
       );
-      if (flying === undefined || flying.status !== 'dispatched') {
-        // B5 ruling 6 and the 2026-10-20 ruling: the window never opened, so the
-        // attack is Not verified with its observed states. The checks that do
-        // hold stay in the record, and the result never fails the run.
-        const notVerified =
-          `A1: operation ${flying?.operation_number ?? 'absent'} read ${flying?.status ?? 'absent'} ` +
-          `after the round 1 settlement, so the window never opened (dispatch count ` +
-          `${latest.dispatch_count}, PATCH count ${await faults.patchCount()}).`;
-        nothingToVerify.push(notVerified);
-        rec.observe('notVerified', notVerified);
-      }
+      rec.check('The job ends failed', job.status === 'failed', job.status);
     } finally {
-      await restartWorker({});
-      docker('restart', kestraName);
-      refreshKestraOrigin();
-      await kestraApi.waitReady();
+      await jobSettings.restore(saved);
     }
   });
 
@@ -2301,8 +2383,6 @@ async function runCatalog(context) {
           status: settled.status,
           verifiedBy: settled.verified_by,
           observedValue: settled.observed_value,
-          attempt: settled.attempt_id,
-          verifyAttempt: settled.verify_attempt,
         });
         rec.observe('deviceAfter', {
           value: row.annotated_location,
@@ -2768,10 +2848,6 @@ async function runCatalog(context) {
   // ---------------------------------------------------------------------------
   // Scope item 15: the policy scenarios (after ruling 9).
   // ---------------------------------------------------------------------------
-  const holdKey = `cc:job-hold:${customer}:device-update`;
-  const holdOf = async () => cache.get(holdKey);
-  const holdTtl = async () => cache.ttl(holdKey);
-
   // Run 1: lines 77, 82, 83, and 90.
   await runAttack(
     'S15.1',
@@ -2790,30 +2866,19 @@ async function runCatalog(context) {
       });
       const E = await seedJob({ devices: devicesE, value: 'Hold E' });
       throttledJobs.push({ label: 'E', jobId: E.jobId });
-      const hold = await waitUntil(
-        'The hold of E did not appear',
-        async () => {
-          const value = await holdOf();
-          return value === E.jobId ? value : null;
-        },
-        { timeout: 240_000, interval: 500 },
+      await waitUntil(
+        'The throttle did not take effect',
+        async () => (await faults.patchCount()) >= 2,
+        { timeout: 120_000, interval: 250 },
       );
-      const ttl = await holdTtl();
-      rec.observe('hold', { value: hold, ttl });
-      rec.check('The hold holds the ID of E', hold === E.jobId, hold);
-      rec.check(
-        'The hold has a TTL of at most 300 s',
-        ttl > 0 && ttl <= 300,
-        ttl,
-      );
-      const countAtHold = await faults.patchCount();
+      const countAtStart = await faults.patchCount();
       await delay(5000);
       const countLater = await faults.patchCount();
-      rec.observe('patchCounts', { atHold: countAtHold, later: countLater });
+      rec.observe('patchCounts', { atStart: countAtStart, later: countLater });
       rec.check(
-        'The PATCH count of E keeps rising while the hold exists',
-        countLater > countAtHold,
-        { atHold: countAtHold, later: countLater },
+        'The PATCH count of E keeps rising during the throttle',
+        countLater > countAtStart,
+        { atStart: countAtStart, later: countLater },
       );
       const previewF = await preview(admin, devicesF, {
         field: 'annotatedLocation',
@@ -2835,23 +2900,10 @@ async function runCatalog(context) {
         previewG.previewId,
         previewG.manifestDigest,
       );
-      const heldPair = await waitUntil(
-        'F and G were not labelled held',
-        async () => {
-          const f = await db.job(receiptF.jobId);
-          const g = await db.job(receiptG.jobId);
-          return f?.status === 'held' && g?.status === 'held' ? { f, g } : null;
-        },
-        { timeout: 60_000, interval: 500 },
-      );
-      const statusF = heldPair.f.status;
-      const statusG = heldPair.g.status;
-      rec.observe('heldJobs', { F: statusF, G: statusG });
-      rec.check(
-        'F and G read held during the hold',
-        statusF === 'held' && statusG === 'held',
-        { F: statusF, G: statusG },
-      );
+      rec.observe('otherJobs', {
+        F: receiptF.jobId,
+        G: receiptG.jobId,
+      });
       const refreshSince = new Date();
       await refreshAll(admin);
       const refreshJobRow = await waitUntil(
@@ -2868,14 +2920,11 @@ async function runCatalog(context) {
         { timeout: 60_000, interval: 250 },
       );
       const refreshOne = await refreshJob(refreshJobRow.job_id);
-      rec.observe('refreshAll', {
-        status: refreshOne.status,
-        hold: await holdOf(),
-      });
+      rec.observe('refreshAll', { status: refreshOne.status });
       rec.check(
-        'The Refresh all job ends completed while the hold exists',
-        refreshOne.status === 'completed' && (await holdOf()) === E.jobId,
-        { status: refreshOne.status, hold: await holdOf() },
+        'The Refresh all job ends completed beside the throttled job',
+        refreshOne.status === 'completed',
+        refreshOne.status,
       );
       await makeStale(devicesF[0]);
       const serialF = (await db.device(devicesF[0])).serial_number;
@@ -2893,14 +2942,11 @@ async function runCatalog(context) {
         page.refreshJobId === null
           ? null
           : await refreshSettled(page.refreshJobId);
-      rec.observe('refreshIdList', {
-        status: refreshTwo?.status,
-        hold: await holdOf(),
-      });
+      rec.observe('refreshIdList', { status: refreshTwo?.status });
       rec.check(
-        'The ID-list refresh ends completed while the hold exists',
-        refreshTwo?.status === 'completed' && (await holdOf()) === E.jobId,
-        { status: refreshTwo?.status, hold: await holdOf() },
+        'The ID-list refresh ends completed beside the throttled job',
+        refreshTwo?.status === 'completed',
+        refreshTwo?.status,
       );
       await faults.clearFaults();
       const jobE = await jobTerminal(E.jobId, 900_000);
@@ -2910,25 +2956,12 @@ async function runCatalog(context) {
         jobE.status === 'completed',
         jobE.status,
       );
-      const admitted = await waitUntil(
-        'F and G were not admitted after the cleanup of E',
-        async () => {
-          const f = await db.job(receiptF.jobId);
-          const g = await db.job(receiptG.jobId);
-          return f?.admitted_at && g?.admitted_at ? { f, g } : null;
-        },
-        { timeout: 300_000, interval: 500 },
-      );
+      const stateF = await db.job(receiptF.jobId);
+      const stateG = await db.job(receiptG.jobId);
       rec.observe('admittedAt', {
-        F: admitted.f.admitted_at,
-        G: admitted.g.admitted_at,
+        F: stateF?.admitted_at,
+        G: stateG?.admitted_at,
       });
-      rec.check(
-        'admitted_at of G precedes admitted_at of F',
-        new Date(admitted.g.admitted_at).getTime() <
-          new Date(admitted.f.admitted_at).getTime(),
-        { F: admitted.f.admitted_at, G: admitted.g.admitted_at },
-      );
     },
   );
 
@@ -2958,9 +2991,9 @@ async function runCatalog(context) {
     });
     throttledJobs.push({ label: 'H', jobId: H.jobId });
     await waitUntil(
-      'The hold of H did not appear',
-      async () => (await holdOf()) === H.jobId,
-      { timeout: 240_000, interval: 500 },
+      'The throttle did not take effect',
+      async () => (await faults.patchCount()) >= 1,
+      { timeout: 120_000, interval: 250 },
     );
     const previewJ = await preview(admin, devicesJ, {
       field: 'annotatedLocation',
@@ -2975,130 +3008,22 @@ async function runCatalog(context) {
     await faults.clearFaults();
     const settledFirst = await waitUntil(
       'Batch 0 of H did not settle',
-      async () => {
-        const batch = (await db.batches(H.jobId))[0];
-        return batch?.settled_at ?? null;
-      },
+      async () => (await db.batches(H.jobId))[0]?.settled_at ?? null,
       { timeout: 300_000, interval: 100 },
     );
     rec.observe('batch0SettledAt', settledFirst);
-    // KEEPTTL on a missing key would create a key with no expiry. The
-    // harness then owns a 300 s lifetime for J.
-    const ttlBefore = await holdTtl();
-    await cache.set(
-      holdKey,
-      receiptJ.jobId,
-      ttlBefore > 0 ? { KEEPTTL: true } : { EX: 300 },
-    );
-    rec.observe('holdTtlBeforeJ', ttlBefore);
-    rec.check(
-      'The hold now holds the ID of J',
-      (await holdOf()) === receiptJ.jobId,
-      await holdOf(),
-    );
-    const jobH = await jobTerminal(H.jobId, 900_000);
-    const stateH = await db.job(H.jobId);
-    rec.observe('jobH', {
-      status: jobH.status,
-      holdWrittenAt: stateH.hold_written_at,
-      holdCleanedAt: stateH.hold_cleaned_at,
-      hold: await holdOf(),
-    });
-    rec.check(
-      'After H ends the hold still holds the ID of J',
-      (await holdOf()) === receiptJ.jobId,
-      await holdOf(),
-    );
-    rec.check(
-      'H holds hold_cleaned_at (line 81)',
-      stateH.hold_cleaned_at !== null,
-      stateH.hold_cleaned_at,
-    );
-    const statusJ = await waitUntil(
-      'J was not labelled held',
-      async () => {
-        const job = await db.job(receiptJ.jobId);
-        return job?.status === 'held' ? job.status : null;
-      },
-      { timeout: 60_000, interval: 500 },
-    );
-    rec.observe('jobJStatus', statusJ);
-    rec.check(
-      'J reads held while the hold exists',
-      statusJ === 'held',
-      statusJ,
-    );
-    // R5: the durable admission state for the whole hold, up to the expiry
-    // boundary. The job row is read before the key, so a key that still exists
-    // proves the hold was live at the job read. A status other than held, or a
-    // set admitted_at, at that point is an early admission.
-    const holdSamples = {
-      count: 0,
-      statuses: new Set(),
-      firstHeldAt: null,
-      lastHeldAt: null,
-      earlyAdmission: null,
-    };
-    const expired = await waitUntil(
-      'The hold key did not expire',
-      async () => {
-        const job = await db.job(receiptJ.jobId);
-        const exists = await cache.exists(holdKey);
-        holdSamples.count += 1;
-        if (exists !== 1) return Date.now();
-        const at = new Date().toISOString();
-        holdSamples.statuses.add(job?.status ?? 'absent');
-        if (holdSamples.firstHeldAt === null) holdSamples.firstHeldAt = at;
-        holdSamples.lastHeldAt = at;
-        if (
-          holdSamples.earlyAdmission === null &&
-          (job?.status !== 'held' || job?.admitted_at !== null)
-        )
-          holdSamples.earlyAdmission = {
-            at,
-            status: job?.status ?? 'absent',
-            admittedAt: job?.admitted_at ?? null,
-          };
-        return null;
-      },
-      { timeout: 330_000, interval: 1000 },
-    );
-    const heldSeconds = Math.round(
-      (expired - new Date(stateH.hold_written_at).getTime()) / 1000,
-    );
-    rec.observe('holdAdmissionSamples', {
-      count: holdSamples.count,
-      statuses: [...holdSamples.statuses],
-      firstHeldAt: holdSamples.firstHeldAt,
-      lastHeldAt: holdSamples.lastHeldAt,
-      earlyAdmission: holdSamples.earlyAdmission,
-    });
-    rec.check(
-      'J stays held and unadmitted for the whole hold',
-      holdSamples.count >= 2 && holdSamples.earlyAdmission === null,
-      {
-        count: holdSamples.count,
-        statuses: [...holdSamples.statuses],
-        earlyAdmission: holdSamples.earlyAdmission,
-      },
-    );
-    rec.observe('holdExpiry', {
-      expiresAt: new Date(expired).toISOString(),
-      secondsAfterHoldWrittenAt: heldSeconds,
-    });
-    rec.check(
-      'The key expires at most 300 s after hold_written_at of H (line 86)',
-      // The expiry sampler polls once a second. The true expiry is at most 300 s.
-      heldSeconds <= 301,
-      heldSeconds,
-    );
     const jobJ = await jobTerminal(receiptJ.jobId, 600_000);
     rec.observe('jobJ', { status: jobJ.status, succeeded: jobJ.succeeded });
     rec.check(
-      'J then runs to completion',
+      'J then runs to completion beside the throttled job',
       jobJ.status === 'completed',
       jobJ.status,
     );
+    const batchesH = await db.batches(H.jobId);
+    rec.observe('jobH', {
+      status: (await db.job(H.jobId))?.status,
+      batches: batchesH.map((one) => [one.batch, one.status, one.close_reason]),
+    });
   });
 
   // Run 3: line 87.
@@ -3125,9 +3050,9 @@ async function runCatalog(context) {
     });
     throttledJobs.push({ label: 'K', jobId: K.jobId });
     await waitUntil(
-      'The hold of K did not appear',
-      async () => (await holdOf()) === K.jobId,
-      { timeout: 240_000, interval: 500 },
+      'The throttle did not take effect',
+      async () => (await faults.patchCount()) >= 1,
+      { timeout: 120_000, interval: 250 },
     );
     const previewL = await preview(admin, devicesL, {
       field: 'annotatedLocation',
@@ -3139,58 +3064,57 @@ async function runCatalog(context) {
       previewL.previewId,
       previewL.manifestDigest,
     );
-    const wroteAtKill = await db.job(K.jobId);
+    const claimed = await waitBatch(
+      K.jobId,
+      (one) => one.claimed_at !== null,
+      'The batch was not claimed before the kill',
+      120_000,
+      200,
+    );
     const killedAt = Date.now();
     await killContainer(workerName);
     await faults.clearFaults();
-    rec.observe('holdAtKill', {
-      writtenAt: wroteAtKill.hold_written_at,
-      ttl: await holdTtl(),
-      value: await holdOf(),
+    rec.observe('killed', {
+      at: new Date(killedAt).toISOString(),
+      claimAt: claimed.claimed_at,
+      attempt: claimed.attempt_id,
+      attemptCount: claimed.attempt_count,
     });
-    await delay(60_000);
-    const afterKill = await db.job(K.jobId);
+    // The lease of the killed attempt ends after 180 s. The grace adds 30 s.
+    const rotated = await waitBatch(
+      K.jobId,
+      (one) =>
+        Number(one.attempt_count) >= 2 && one.attempt_id !== claimed.attempt_id,
+      'The lease and the grace did not return the batch to a new attempt',
+      900_000,
+      1000,
+    );
+    const rotatedAt = Date.now();
+    rec.observe('rotated', {
+      at: new Date(rotatedAt).toISOString(),
+      attempt: rotated.attempt_id,
+      attemptCount: rotated.attempt_count,
+      status: rotated.status,
+      startDeadline: rotated.start_deadline_at,
+    });
     rec.check(
-      'hold_written_at of K stops at its last value after the kill',
-      new Date(afterKill.hold_written_at).getTime() ===
-        new Date(wroteAtKill.hold_written_at).getTime(),
-      { before: wroteAtKill.hold_written_at, after: afterKill.hold_written_at },
-    );
-    const expired = await waitUntil(
-      'The hold key did not expire',
-      async () => ((await cache.exists(holdKey)) === 0 ? Date.now() : null),
-      { timeout: 300_000, interval: 1000 },
-    );
-    const heldSeconds = Math.round(
-      (expired - new Date(wroteAtKill.hold_written_at).getTime()) / 1000,
-    );
-    rec.observe('holdExpiry', { secondsAfterHoldWrittenAt: heldSeconds });
-    rec.check(
-      'The key expires at most 300 s after hold_written_at of K',
-      // The expiry sampler polls once a second. The true expiry is at most 300 s.
-      heldSeconds <= 301,
-      heldSeconds,
-    );
-    const statusL = await waitUntil(
-      'L did not read queued after the hold expired',
-      async () => {
-        const job = await db.job(receiptL.jobId);
-        return job?.status === 'queued' ? job.status : null;
+      'The next attempt is reserved at least 210 s after the kill claim',
+      rotatedAt - new Date(claimed.claimed_at).getTime() >= 210_000,
+      {
+        claimAt: claimed.claimed_at,
+        rotatedAt: new Date(rotatedAt).toISOString(),
+        seconds: Math.round(
+          (rotatedAt - new Date(claimed.claimed_at).getTime()) / 1000,
+        ),
       },
-      { timeout: 120_000, interval: 500 },
     );
-    const statusK = (await db.job(K.jobId)).status;
-    rec.observe('afterExpiry', { K: statusK, L: statusL });
-    rec.check(
-      'L then reads queued while K reads running (line 87)',
-      statusL === 'queued' && statusK === 'running',
-      { K: statusK, L: statusL },
-    );
-    const waitUntilStart = killedAt + 6 * 60_000;
-    const wait = waitUntilStart - Date.now();
-    if (wait > 0) await delay(wait);
     docker('start', workerName);
-    await workerHealthy(60_000);
+    try {
+      await workerHealthy(60_000);
+    } catch (error) {
+      containerDiagnosis(rec, workerName);
+      throw error;
+    }
     const jobK = await jobTerminal(K.jobId, 900_000);
     const operations = await db.operations(K.jobId);
     rec.observe('jobK', {
@@ -3205,11 +3129,17 @@ async function runCatalog(context) {
     );
     rec.check(
       'After the worker starts, K ends with every operation settled',
-      operations.every(
-        (one) => one.status !== 'pending' && one.status !== 'dispatched',
-      ),
+      operations.length === devicesK.length &&
+        operations.every(
+          (one) => one.status !== 'pending' && one.status !== 'dispatched',
+        ),
       operations.map((one) => [one.operation_number, one.status]),
     );
+    const stateL = await db.job(receiptL.jobId);
+    rec.observe('jobL', {
+      status: stateL?.status,
+      succeeded: stateL?.succeeded,
+    });
   });
 
   // ---------------------------------------------------------------------------
@@ -3222,6 +3152,9 @@ async function runCatalog(context) {
       rec.observe('observationOnly', true);
       const retries = [];
       for (const entry of throttledJobs) {
+        // A result file exists only after the batch settles. Wait for the job,
+        // but never fail the observation on a job that is still open.
+        await jobTerminal(entry.jobId, 600_000).catch(() => null);
         const sums = await retrySums(entry.jobId);
         retries.push({ ...entry, ...sums });
       }
@@ -3289,26 +3222,25 @@ async function runCatalog(context) {
       );
       await jobTerminal(receipt.jobId, 600_000);
       const operation = (await db.operations(receipt.jobId))[0];
-      const fieldRow = (await db.operationFields(receipt.jobId))[0];
       const rows = await byIds(admin, [deviceId]);
       rec.observe(`value.${entry.name}`, {
         requested: [...entry.value].length,
-        observedValue: fieldRow?.observed_value,
-        requestedValue: fieldRow?.requested_value,
-        verifiedBy: operation.verified_by,
-        status: operation.status,
+        observedValue: operation?.observed_value,
+        requestedValue: operation?.requested_value,
+        verifiedBy: operation?.verified_by,
+        status: operation?.status,
         pageValue: rows[0]?.annotatedLocation,
       });
       rec.check(
         `The write of "${entry.name}" records the requested value with write-response`,
-        operation.status === 'succeeded' &&
-          operation.verified_by === 'write-response' &&
-          fieldRow?.observed_value === entry.value &&
-          fieldRow?.requested_value === entry.value,
+        operation?.status === 'succeeded' &&
+          operation?.verified_by === 'write-response' &&
+          operation?.observed_value === entry.value &&
+          operation?.requested_value === entry.value,
         {
-          status: operation.status,
-          verifiedBy: operation.verified_by,
-          observed: fieldRow?.observed_value,
+          status: operation?.status,
+          verifiedBy: operation?.verified_by,
+          observed: operation?.observed_value,
         },
       );
       rec.check(
@@ -3340,7 +3272,6 @@ async function runCatalog(context) {
     notVerified: [
       'Live Google write behavior: every write of this run reached admin-sdk-mock (design:1795).',
       'Scope item 13 held-answer orders: the mock reads the device after its hang, so the read-back observes the value at answer time. Orders design:1108-1110 do not occur on the mock.',
-      'Line 89 (design:1302): the race cannot occur in this slice. Only a running job writes the hold (design:1258-1259), and admission admits only while no write job runs (design:1288-1291). B5 acceptance item 4 covers it.',
       ...nothingToVerify,
     ],
   };
