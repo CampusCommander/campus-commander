@@ -333,8 +333,8 @@ $$;
 
 -- Every function of this file stays private to the application role. A function whose definition moved
 -- here from 017 is created by this migration, so PostgreSQL grants it to PUBLIC and this revoke takes
--- that grant back. The runtime grant block of `deployment/postgres/index.mjs` names the receipt, which
--- no earlier block names.
+-- that grant back. The confirmation and link functions run the receipt, which keeps the private
+-- boundary of 017: no runtime grant block names it.
 REVOKE ALL ON FUNCTION cc.begin_device_write_confirm(uuid,integer,text,uuid,text,text),
   cc.link_device_import_jobs(uuid,integer,text,uuid,uuid,jsonb,jsonb,uuid),
   cc.device_update_receipt(uuid),

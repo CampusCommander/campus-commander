@@ -499,12 +499,12 @@ export async function migrate(client, { runtimeRole, migrations } = {}) {
         cc.publish_job_batch_reconcile(text,uuid,integer,uuid,integer,text,jsonb,jsonb) TO ${role}`);
     }
     if (migrations.some(({ id }) => id === '038-device-write-switch')) {
-      // The two halves of the planner confirmation of section 3, and the receipt that card B10e moves
-      // here. Every replaced function of the migration keeps its released grant.
+      // The two halves of the planner confirmation of section 3. Both keep their released grant.
+      // The receipt stays private beneath its callers, as it was in 017. Only SECURITY DEFINER
+      // functions run it, so the application role takes no direct EXECUTE grant.
       await client.query(`GRANT EXECUTE ON FUNCTION
         cc.begin_device_write_confirm(uuid,integer,text,uuid,text,text),
-        cc.finish_device_write_confirm(uuid,integer,text,uuid,uuid),
-        cc.device_update_receipt(uuid) TO ${role}`);
+        cc.finish_device_write_confirm(uuid,integer,text,uuid,uuid) TO ${role}`);
     }
   } finally {
     await client.query('SELECT pg_advisory_unlock($1::bigint)', [LOCK]);

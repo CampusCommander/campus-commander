@@ -2016,15 +2016,34 @@ export async function qualifyUserCategoryJobs({
           },
         });
         // The admission takes the lowest target count, then the oldest row. Another suite of this run
-        // may leave a pending user job of this customer, so this job moves ahead of every row.
+        // may leave a pending user job of this customer, so this job moves ahead of every row. The
+        // row starts life accepted, so this case sets queued and asserts the state that it covers.
         await migrator.query(
-          `UPDATE cc.jobs SET target_count=1,created_at=clock_timestamp()-interval '100 years'
-            WHERE job_id=$1`,
+          `UPDATE cc.jobs SET status='queued',target_count=1,
+            created_at=clock_timestamp()-interval '100 years'
+           WHERE job_id=$1`,
           [queued.jobId],
+        );
+        assert.equal(
+          (
+            await one('SELECT status FROM cc.jobs WHERE job_id=$1', [
+              queued.jobId,
+            ])
+          ).status,
+          'queued',
         );
         const admitted = await admit();
         assert.equal(admitted?.jobId, queued.jobId);
         assert.equal(admitted?.kind, 'user-schema-change');
+        // The advertised candidate became the running category job.
+        assert.equal(
+          (
+            await one('SELECT status FROM cc.jobs WHERE job_id=$1', [
+              queued.jobId,
+            ])
+          ).status,
+          'running',
+        );
         // The pipeline job keeps running and took no admission state and no write slot.
         const running = await one(
           'SELECT status,admitted_at FROM cc.jobs WHERE job_id=$1',
@@ -2099,7 +2118,9 @@ export async function qualifyUserCategoryJobs({
           'claim_device_update_batch',
           'claim_device_update_verification',
           'clean_device_update_hold',
+          'complete_device_command_job',
           'confirm_device_update_preview',
+          'device_command_poll_delay',
           'device_update_terminal_status',
           'due_device_command_polls',
           'fence_device_update_operations',
@@ -2209,13 +2230,12 @@ export async function qualifyUserCategoryJobs({
     );
 
     await check(
-      'B10e the application role holds the admission, the cancel, the link, and the receipt, and PUBLIC holds none',
+      'B10e the application role holds the admission, the cancel, and the link, the receipt stays private, and PUBLIC holds none',
       async () => {
         const signatures = [
           'cc.admit_device_update_job(text)',
           'cc.request_job_cancel(uuid,integer,text,text,uuid)',
           'cc.link_device_import_jobs(uuid,integer,text,uuid,uuid,jsonb,jsonb,uuid)',
-          'cc.device_update_receipt(uuid)',
         ];
         for (const signature of signatures)
           assert.equal(
@@ -2229,6 +2249,19 @@ export async function qualifyUserCategoryJobs({
             true,
             `${signature} is executable by the application role.`,
           );
+        // The receipt keeps the private boundary of 017. Its SECURITY DEFINER callers run it, so the
+        // application role takes no direct grant and the moved definition adds no privilege.
+        assert.equal(
+          (
+            await one('SELECT has_function_privilege($1,$2,$3) AS granted', [
+              'cc-app',
+              'cc.device_update_receipt(uuid)',
+              'EXECUTE',
+            ])
+          ).granted,
+          false,
+          'cc.device_update_receipt(uuid) stays private to its callers.',
+        );
         // PostgreSQL grants EXECUTE on a new function to PUBLIC, so a definition that moved to a
         // later migration must take that grant back.
         assert.equal(
