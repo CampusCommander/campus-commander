@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { readFile } from 'node:fs/promises';
 import https from 'node:https';
 import { setTimeout as delay } from 'node:timers/promises';
 
+/** The Kestra states that end an execution. */
 const terminalStates = new Set([
   'SUCCESS',
   'FAILED',
@@ -137,9 +137,9 @@ async function storedCommands({ mock, token, customer, deviceId, limit = 24 }) {
 /**
  * Design section 8.3, items 5, 9, 14, 15, and 24 on the mock stack.
  *
- * Each check seeds a write job through the migrator pattern of B2 and waits for the
- * job service to admit it and start the deployed device_update flow through the
- * Kestra API. The real worker writes to admin-sdk-mock.
+ * Each check creates its write job through the production preview and confirm routes, as a person
+ * does. The job service deploys and starts `job_batch` itself, the real worker writes to
+ * admin-sdk-mock, and each check reads the outcome through the job routes and the batch rows.
  */
 export async function qualifyDeviceWritesOnMock({
   migrator,
@@ -155,34 +155,6 @@ export async function qualifyDeviceWritesOnMock({
   const results = [];
   const totalMs =
     Number(process.env.CC_MOCK_WRITE_TIMEOUT_SECONDS ?? 600) * 1000;
-  // The flow is deployed by the job service at start (B5). This stack runs the
-  // flow directly, so the check uploads the flow source first.
-  const flowSource = await readFile(
-    new URL('../deployment/kestra/device-update.yaml', import.meta.url),
-    'utf8',
-  );
-  const uploaded = await fetch(`${kestra.origin}/api/v1/main/flows`, {
-    method: 'POST',
-    headers: {
-      authorization: kestra.authorization,
-      'content-type': 'application/x-yaml',
-    },
-    body: flowSource,
-  });
-  if (uploaded.status !== 200) {
-    const updated = await fetch(
-      `${kestra.origin}/api/v1/main/flows/campus.application/device_update`,
-      {
-        method: 'PUT',
-        headers: {
-          authorization: kestra.authorization,
-          'content-type': 'application/x-yaml',
-        },
-        body: flowSource,
-      },
-    );
-    assert.equal(updated.status, 200, await updated.text());
-  }
   const control = async (path, options = {}) => {
     const response = await fetch(`${mock.controlUrl}${path}`, {
       method: options.method ?? 'GET',
@@ -205,26 +177,6 @@ export async function qualifyDeviceWritesOnMock({
     control(`/domains/${mock.customerId}/faults`, { method: 'DELETE' });
   const faults = () => control(`/domains/${mock.customerId}/faults`);
 
-  const principal = (
-    await migrator.query(
-      `SELECT p.id, p.permission_version FROM cc.application_principals p
-        WHERE p.enabled AND EXISTS(
-          SELECT 1 FROM cc.application_grants g WHERE g.principal_id=p.id AND g.action='devices:bulk-actions')
-        ORDER BY p.created_at ASC LIMIT 1`,
-    )
-  ).rows[0];
-  assert.ok(
-    principal,
-    'The mock stack holds a principal with devices:bulk-actions.',
-  );
-  const connection = (
-    await migrator.query(
-      'SELECT customer_id, generation FROM cc.google_connection WHERE customer_id=$1 AND active',
-      [customer],
-    )
-  ).rows[0];
-  assert.ok(connection, 'The mock stack holds an active connection.');
-
   const deviceIds = (
     await migrator.query(
       'SELECT device_id FROM cc.devices WHERE customer_id=$1 AND removed_at IS NULL ORDER BY device_id LIMIT 2',
@@ -236,201 +188,227 @@ export async function qualifyDeviceWritesOnMock({
     2,
     'The mock stack holds two devices to write.',
   );
+  /** The first ACTIVE device. A command preview excludes every other status. */
+  const activeDevice = async () => {
+    const row = (
+      await migrator.query(
+        `SELECT device_id FROM cc.devices
+          WHERE customer_id=$1 AND removed_at IS NULL AND status='ACTIVE'
+          ORDER BY device_id LIMIT 1`,
+        [customer],
+      )
+    ).rows[0];
+    assert.ok(row, 'The mock stack holds an ACTIVE device to write.');
+    return row.device_id;
+  };
 
   /**
-   * The action of every job this file seeds. The first build's `command` flag names a Reboot job;
-   * `action` names any other action of section 1.
+   * Call one API route as the review administrator. The session renews before the call, as
+   * `byIds` does, so a long battery never races the session expiry.
    */
-  const ACTIONS = {
-    'annotated-location': {
-      kind: 'device-update',
-      prefix: 'UPD',
-      sequence: 'cc.job_number_upd',
-      requestedValue: null,
-    },
-    reboot: {
-      kind: 'device-command',
-      prefix: 'CMD',
-      sequence: 'cc.job_number_cmd',
-      requestedValue: null,
-    },
-    'wipe-users': {
-      kind: 'device-command',
-      prefix: 'CMD',
-      sequence: 'cc.job_number_cmd',
-      requestedValue: null,
-    },
-    powerwash: {
-      kind: 'device-command',
-      prefix: 'CMD',
-      sequence: 'cc.job_number_cmd',
-      requestedValue: null,
-    },
-    disable: {
-      kind: 'device-status',
-      prefix: 'STS',
-      sequence: 'cc.job_number_sts',
-      requestedValue: 'DISABLED',
-    },
-    reenable: {
-      kind: 'device-status',
-      prefix: 'STS',
-      sequence: 'cc.job_number_sts',
-      requestedValue: 'ACTIVE',
-    },
-    deprovision: {
-      kind: 'device-status',
-      prefix: 'STS',
-      sequence: 'cc.job_number_sts',
-      requestedValue: 'DEPROVISIONED',
-    },
+  const api = async (path, options = {}, expected = [200]) => {
+    await session();
+    const response = await call(path, {
+      ...options,
+      headers: { ...headers(), ...(options.headers ?? {}) },
+    });
+    assert.ok(
+      expected.includes(response.status),
+      `${options.method ?? 'GET'} ${path} answered ${response.status}: ${response.text}`,
+    );
+    return response.text === '' ? null : JSON.parse(response.text);
   };
 
-  const seedJob = async ({
+  /** Select devices in a fresh grid tab, as the sheet does before a preview. */
+  const select = async (devices) => {
+    const tabId = randomUUID();
+    await api('/api/devices/selection/ops', {
+      method: 'POST',
+      body: { gridId: 'devices', tabId, ops: [{ op: 'select', ids: devices }] },
+    });
+    return tabId;
+  };
+  /** Every selected device must be eligible, or the confirmation creates no job. */
+  const expectEligible = (preview, devices) =>
+    assert.equal(
+      preview.eligible,
+      devices,
+      `The preview froze ${preview.eligible} eligible targets of ${devices}: ${JSON.stringify(preview)}`,
+    );
+
+  /**
+   * Freeze and confirm one update preview through the production routes. `prepare` runs after the
+   * preview and before the confirmation, so a fault exists before the job becomes visible.
+   */
+  const updateJob = async ({ devices, changes, prepare }) => {
+    const tabId = await select(devices);
+    const preview = await api(
+      '/api/devices/updates/previews',
+      { method: 'POST', body: { gridId: 'devices', tabId, changes } },
+      [201],
+    );
+    expectEligible(preview, devices.length);
+    if (prepare) await prepare(preview);
+    const receipt = await api(
+      `/api/devices/updates/previews/${preview.previewId}/confirm`,
+      {
+        method: 'POST',
+        body: { manifestDigest: preview.manifestDigest, acknowledged: true },
+      },
+      [200, 201],
+    );
+    return { receipt, preview };
+  };
+
+  /** Freeze and confirm one command preview. An action with a phrase sends its typed phrase. */
+  const commandJob = async ({ devices, commandType, prepare }) => {
+    const phrase = {
+      REBOOT: null,
+      WIPE_USERS: 'WIPE',
+      REMOTE_POWERWASH: 'POWERWASH',
+    }[commandType];
+    assert.notEqual(phrase, undefined, `A known command type: ${commandType}`);
+    const tabId = await select(devices);
+    const preview = await api(
+      '/api/devices/commands/previews',
+      { method: 'POST', body: { gridId: 'devices', tabId, commandType } },
+      [201],
+    );
+    expectEligible(preview, devices.length);
+    if (prepare) await prepare(preview);
+    const receipt = await api(
+      `/api/devices/commands/previews/${preview.previewId}/confirm`,
+      {
+        method: 'POST',
+        body: {
+          manifestDigest: preview.manifestDigest,
+          acknowledged: true,
+          ...(phrase === null ? {} : { typedPhrase: phrase }),
+        },
+      },
+      [200, 201],
+    );
+    return { receipt, preview };
+  };
+
+  /** Freeze and confirm one status preview. A Deprovision job sends its reason and its phrase. */
+  const statusJob = async ({
     devices,
-    value,
-    mode = 'replace',
-    command = false,
-    /** The job action of section 1. Its kind, prefix, sequence, and value follow the action. */
-    action = command ? 'reboot' : 'annotated-location',
-    /** The frozen Deprovision reason. A Deprovision job requires one (D11). */
-    deprovisionReason = null,
-    /** The field rows of every operation. The default is one `field` row from `value`. */
-    fields = null,
-    beforeStart,
+    statusAction,
+    reason = null,
+    prepare,
   }) => {
-    const plan = ACTIONS[action];
-    assert.ok(plan, `A known job action: ${action}`);
-    const update = action === 'annotated-location';
-    const jobId = randomUUID();
-    const previewId = randomUUID();
-    // One transaction: the preview, the header, the detail, and the operations become visible together.
-    // A tick that runs during the seed cannot admit a half-written job (R1-F2).
-    await migrator.query('BEGIN');
-    try {
-      await migrator.query(
-        `INSERT INTO cc.device_update_previews(preview_id,display_id,customer_id,created_by,permission_version,
-          generation,action,action_version,deprovision_reason,selected,eligible,unchanged,excluded,field_changes,
-          manifest_digest,expires_at)
-      VALUES($1,cc.job_display_id('PV',nextval('cc.preview_number_pv')),$2,$3,$4,$5,$6,$7,$8,$9,$9,0,0,$10,
-        'manifest-digest',clock_timestamp()+interval '1 hour')`,
-        [
-          previewId,
-          customer,
-          principal.id,
-          principal.permission_version,
-          connection.generation,
-          action,
-          // An update preview carries the third action version (addendum section 2).
-          update ? 3 : 1,
-          deprovisionReason,
-          devices.length,
-          update ? devices.length * (fields?.length ?? 1) : 0,
-        ],
-      );
-      // The frozen changes of the preview. Only a selection preview carries them. An Asset tag row
-      // never enters cc.device_update_changes, which keeps the four selection fields; the job's
-      // operation field rows carry every request and baseline (addendum section 2).
-      if (update)
-        for (const [field, fieldValue] of fields ?? [
-          ['annotatedLocation', mode === 'clear' ? null : value],
-        ])
-          if (field !== 'annotatedAssetId')
-            await migrator.query(
-              'INSERT INTO cc.device_update_changes(preview_id,field,mode,value) VALUES($1,$2,$3,$4)',
-              [
-                previewId,
-                field,
-                fieldValue === null ? 'clear' : 'replace',
-                fieldValue,
-              ],
-            );
-      await migrator.query(
-        `INSERT INTO cc.jobs(job_id,display_id,customer_id,kind,scope_kind,status,requested_by,generation,
-        target_count,correlation_id,created_at)
-      VALUES($1,cc.job_display_id('${plan.prefix}',nextval('${plan.sequence}')),$2,'${plan.kind}','devices','accepted',$3,$4,
-        $5,$6,clock_timestamp())`,
-        [
-          jobId,
-          customer,
-          principal.id,
-          connection.generation,
-          devices.length,
-          randomUUID(),
-        ],
-      );
-      await migrator.query(
-        `INSERT INTO cc.device_update_jobs(job_id,preview_id,action,confirmed_by,confirmer_permission_version,
-          delegated_subject,batch_size,batch_count)
-      VALUES($1,$2,$3,$4,$5,$6,$7,1)`,
-        [
-          jobId,
-          previewId,
-          action,
-          principal.id,
-          principal.permission_version,
-          mock.adminEmail,
-          devices.length,
-        ],
-      );
-      for (const [index, deviceId] of devices.entries()) {
-        // An update keeps its values in the operation's field rows, so the value columns stay null.
-        // A status change carries its requested status, as confirm writes it (section 5).
-        await migrator.query(
-          `INSERT INTO cc.device_update_operations(job_id,operation_number,device_id,serial_number,org_unit_path,
-          baseline_value,requested_value,batch,status)
-        VALUES($1,$2,$3,$4,'/School A',NULL,$5,0,'pending')`,
-          [jobId, index + 1, deviceId, `SN-${deviceId}`, plan.requestedValue],
-        );
-        // An update operation carries its values in one row per field (addendum section 2).
-        if (update)
-          for (const [field, fieldValue] of fields ?? [
-            ['annotatedLocation', mode === 'clear' ? null : value],
-          ])
-            await migrator.query(
-              `INSERT INTO cc.device_update_operation_fields(job_id,operation_number,field,
-            baseline_value,requested_value)
-          VALUES($1,$2,$3,NULL,$4)`,
-              [jobId, index + 1, field, fieldValue],
-            );
-      }
-      // The fault exists before the job becomes visible, so the started worker always meets it.
-      if (beforeStart) await beforeStart();
-      await migrator.query('COMMIT');
-    } catch (error) {
-      await migrator.query('ROLLBACK').catch(() => undefined);
-      throw error;
-    }
-    // The job service tick admits the accepted job and starts its flow (B5). Wait for that one
-    // admission and one start, then read the execution the API recorded.
-    const deadline = Date.now() + totalMs;
-    let executionId;
-    for (;;) {
-      const state = (
-        await migrator.query(
-          `SELECT j.status,j.failure,d.kestra_execution_id
-            FROM cc.jobs j JOIN cc.device_update_jobs d ON d.job_id=j.job_id WHERE j.job_id=$1`,
-          [jobId],
-        )
-      ).rows[0];
-      if (state.kestra_execution_id) {
-        executionId = state.kestra_execution_id;
-        break;
-      }
-      assert.notEqual(
-        state.status,
-        'failed',
-        `The job service failed the seeded job: ${state.failure}`,
-      );
-      assert.ok(
-        Date.now() < deadline,
-        'The job service admitted and started the seeded job.',
-      );
-      await delay(250);
-    }
-    return { jobId, executionId };
+    const phrase = statusAction === 'deprovision' ? 'DEPROVISION' : null;
+    const tabId = await select(devices);
+    const preview = await api(
+      '/api/devices/status-changes/previews',
+      {
+        method: 'POST',
+        body: {
+          gridId: 'devices',
+          tabId,
+          statusAction,
+          ...(reason === null ? {} : { deprovisionReason: reason }),
+        },
+      },
+      [201],
+    );
+    expectEligible(preview, devices.length);
+    if (prepare) await prepare(preview);
+    const receipt = await api(
+      `/api/devices/status-changes/previews/${preview.previewId}/confirm`,
+      {
+        method: 'POST',
+        body: {
+          manifestDigest: preview.manifestDigest,
+          acknowledged: true,
+          ...(phrase === null ? {} : { typedPhrase: phrase }),
+        },
+      },
+      [200, 201],
+    );
+    return { receipt, preview };
   };
 
+  /** The job detail of one job through the production route. */
+  const job = async (displayId) =>
+    api(`/api/jobs/${encodeURIComponent(displayId)}`);
+  /**
+   * One read of the job routes during a poll. The read model can answer 503 while a round
+   * publishes, so a poll treats it as "not ready yet" and reads again.
+   */
+  const polled = async (path) => {
+    await session();
+    const response = await call(path, { headers: headers() });
+    if (response.status === 503) return null;
+    assert.equal(
+      response.status,
+      200,
+      `${path} answered ${response.status}: ${response.text}`,
+    );
+    return JSON.parse(response.text);
+  };
+  /** Every operation of one job, in operation then field order. */
+  const operations = async (displayId) => {
+    const page = await api(
+      `/api/jobs/${encodeURIComponent(displayId)}/operations?limit=1000`,
+    );
+    return page.operations;
+  };
+  /** The batch rows of one job. The fan-in of a terminal job settles every batch. */
+  const batches = async (jobId) =>
+    (
+      await migrator.query(
+        `SELECT batch,status,item_count,succeeded,failed,unknown,skipped,cancelled,expired,
+          close_reason
+          FROM cc.job_batches WHERE job_id=$1 ORDER BY batch`,
+        [jobId],
+      )
+    ).rows;
+  /**
+   * The Kestra execution of the one batch of the job. The final publish clears the recorded id
+   * (`031-job-batches.sql`), so read the row while the batch runs. When the id is already gone,
+   * find the execution by the job identity in its flow inputs.
+   */
+  const executionIdFor = async (receipt) => {
+    // The dispatcher records the execution within seconds. When the id is gone after a minute,
+    // find the execution through its flow inputs instead.
+    const deadline = Date.now() + Math.min(totalMs, 60_000);
+    for (;;) {
+      const rows = (
+        await migrator.query(
+          'SELECT batch,execution_id FROM cc.job_batches WHERE job_id=$1 ORDER BY batch',
+          [receipt.jobId],
+        )
+      ).rows;
+      const recorded = rows.find((row) => row.execution_id !== null);
+      if (recorded) return recorded.execution_id;
+      if (Date.now() >= deadline) break;
+      await delay(100);
+    }
+    const response = await fetch(
+      `${kestra.origin}/api/v1/main/executions/search?namespace=campus.application&flowId=job_batch&size=100`,
+      {
+        headers: { authorization: kestra.authorization },
+        signal: AbortSignal.timeout(10_000),
+      },
+    );
+    assert.equal(
+      response.status,
+      200,
+      `The Kestra execution search answered ${response.status}.`,
+    );
+    const executions = ((await response.json()).results ?? []).filter(
+      (execution) => execution.inputs?.jobId === receipt.jobId,
+    );
+    assert.equal(
+      executions.length,
+      1,
+      `Kestra holds one job_batch execution of ${receipt.jobId}: ${JSON.stringify(executions.map((execution) => execution.id))}`,
+    );
+    return executions[0].id;
+  };
+  /** Wait for one Kestra execution to end, as the deleted flow check did. */
   const waitExecution = async (executionId) => {
     const deadline = Date.now() + totalMs;
     for (;;) {
@@ -452,69 +430,66 @@ export async function qualifyDeviceWritesOnMock({
       await delay(500);
     }
   };
-
-  const job = async (jobId) =>
+  /** The job-level scope evidence that the runner records on the detail row. */
+  const scopeEvidence = async (jobId) =>
     (
       await migrator.query(
-        `SELECT j.status,j.failure,d.scope_observations,d.scope_failure
-          FROM cc.jobs j JOIN cc.device_update_jobs d ON d.job_id=j.job_id WHERE j.job_id=$1`,
+        'SELECT scope_observations,scope_failure FROM cc.device_update_jobs WHERE job_id=$1',
         [jobId],
       )
     ).rows[0];
-  const operations = async (jobId) =>
-    (
-      await migrator.query(
-        `SELECT o.operation_number,o.device_id,o.status,o.outcome_reason,o.verified_by,o.observed_value,
-          o.google_status,o.command_id,o.command_state,f.observed_value AS field_observed_value
-          FROM cc.device_update_operations o
-          LEFT JOIN cc.device_update_operation_fields f
-            ON f.job_id=o.job_id AND f.operation_number=o.operation_number AND f.field='annotatedLocation'
-          WHERE o.job_id=$1 ORDER BY o.operation_number`,
-        [jobId],
-      )
-    ).rows;
-  // The field rows of a job, in contract order, with the value each settlement recorded.
-  const fieldRows = async (jobId) =>
-    (
-      await migrator.query(
-        `SELECT operation_number,field,requested_value,observed_value
-          FROM cc.device_update_operation_fields WHERE job_id=$1
-          ORDER BY operation_number,
-            array_position(ARRAY['annotatedLocation','annotatedAssetId','annotatedUser','notes','orgUnitPath'],field)`,
-        [jobId],
-      )
-    ).rows;
-  // The review session idles out after 60 s (auth.test.mjs:560). A DB-only wait refreshes it.
-  let sessionAt = 0;
-  const keepSession = async () => {
-    if (Date.now() - sessionAt < 20_000) return;
-    await session();
-    sessionAt = Date.now();
-  };
-  /** Wait for one job status. A failure the check does not expect ends the wait at once. */
-  const waitJob = async (jobId, wanted, label) => {
+
+  /** Wait for one terminal job status. A failure the check does not expect ends the wait at once. */
+  const waitJob = async (receipt, wanted, label) => {
     const deadline = Date.now() + totalMs;
+    const open = new Set([
+      'pending',
+      'starting',
+      'running',
+      'awaiting-devices',
+    ]);
+    let state;
+    let rows;
     for (;;) {
-      await keepSession();
-      const state = await job(jobId);
-      if (wanted.includes(state.status)) return state;
+      state = await polled(
+        `/api/jobs/${encodeURIComponent(receipt.displayId)}`,
+      );
+      rows = await batches(receipt.jobId);
+      if (state === null) {
+        assert.ok(Date.now() < deadline, `${label}: the job route stayed 503.`);
+        await delay(500);
+        continue;
+      }
+      if (
+        wanted.includes(state.status) &&
+        rows.length > 0 &&
+        rows.every((row) => !open.has(row.status))
+      )
+        break;
       if (state.status === 'failed' && !wanted.includes('failed'))
         assert.fail(`${label}: the job failed with ${state.failure}.`);
       assert.ok(
         Date.now() < deadline,
-        `${label}: the job stayed ${state.status}.`,
+        `${label}: the job stayed ${state.status} with ${JSON.stringify(rows)}.`,
       );
       await delay(500);
     }
+    assert.ok(rows.length > 0, `${label}: the job holds a batch row.`);
+    return state;
   };
   /** Wait until every operation of the job holds the command ID of its issue answer. */
-  const waitCommandIssued = async (jobId) => {
+  const waitCommandIssued = async (displayId) => {
     const deadline = Date.now() + totalMs;
     for (;;) {
-      await keepSession();
-      const rows = await operations(jobId);
-      if (rows.length > 0 && rows.every((row) => row.command_id !== null))
-        return rows;
+      const page = await polled(
+        `/api/jobs/${encodeURIComponent(displayId)}/operations?limit=1000`,
+      );
+      if (
+        page !== null &&
+        page.operations.length > 0 &&
+        page.operations.every((row) => row.commandId !== null)
+      )
+        return page.operations;
       assert.ok(Date.now() < deadline, 'The command issue settled.');
       await delay(250);
     }
@@ -563,11 +538,12 @@ export async function qualifyDeviceWritesOnMock({
   // command that Google stored. The rule sends no second POST, the operation settles unknown with
   // ambiguous, the job ends needs-review, and Reconcile answers 409.
   {
+    const target = await activeDevice();
     let hang;
-    const { jobId, executionId } = await seedJob({
-      devices: [deviceIds[0]],
-      command: true,
-      beforeStart: async () => {
+    const { receipt } = await commandJob({
+      devices: [target],
+      commandType: 'REBOOT',
+      prepare: async () => {
         const { scale } = await control('/clock');
         assert.ok(
           scale <= 50,
@@ -582,6 +558,9 @@ export async function qualifyDeviceWritesOnMock({
       },
     });
     try {
+      // The issue duration starts after the batch records its execution, as the deleted flow
+      // check did. Confirmation and scheduling stay outside the lower bound.
+      const executionId = await executionIdFor(receipt);
       const started = Date.now();
       const execution = await waitExecution(executionId);
       const elapsed = Date.now() - started;
@@ -589,6 +568,11 @@ export async function qualifyDeviceWritesOnMock({
         execution.state.current,
         'SUCCESS',
         JSON.stringify(execution),
+      );
+      const state = await waitJob(
+        receipt,
+        ['needs-review'],
+        'The hung Reboot job',
       );
       assert.ok(
         elapsed >= 10_000,
@@ -600,20 +584,14 @@ export async function qualifyDeviceWritesOnMock({
         1,
         'The rule accepted exactly one issue POST.',
       );
-      const state = await job(jobId);
       assert.equal(state.status, 'needs-review', JSON.stringify(state));
-      const [operation] = await operations(jobId);
+      const [operation] = await operations(receipt.displayId);
       assert.deepEqual(
-        [operation.status, operation.outcome_reason, operation.command_id],
+        [operation.outcome, operation.outcomeReason, operation.commandId],
         ['unknown', 'ambiguous', null],
       );
-      const displayId = (
-        await migrator.query('SELECT display_id FROM cc.jobs WHERE job_id=$1', [
-          jobId,
-        ])
-      ).rows[0].display_id;
       const reconciled = await call(
-        `/api/jobs/${displayId}/operations/1/reconcile`,
+        `/api/jobs/${receipt.displayId}/operations/1/reconcile`,
         { method: 'POST', headers: headers(), body: {} },
       );
       assert.equal(reconciled.status, 409, reconciled.text);
@@ -626,7 +604,7 @@ export async function qualifyDeviceWritesOnMock({
       const token = await mockToken(mock, writeScope);
       const host = 'admin.googleapis.com';
       const commandPath = (id) =>
-        `/admin/directory/v1/customer/${customer}/devices/chromeos/${encodeURIComponent(deviceIds[0])}/commands/${id}`;
+        `/admin/directory/v1/customer/${customer}/devices/chromeos/${encodeURIComponent(target)}/commands/${id}`;
       let stored;
       const deadline = Date.now() + 15_000;
       for (;;) {
@@ -664,11 +642,12 @@ export async function qualifyDeviceWritesOnMock({
   // B5 acceptance 4 (design section 8, transient refusal): a 503 with count 2 ends at remaining 1
   // and the operation settles unknown with ambiguous.
   {
+    const target = await activeDevice();
     let refusal;
-    const { jobId, executionId } = await seedJob({
-      devices: [deviceIds[0]],
-      command: true,
-      beforeStart: async () => {
+    const { receipt } = await commandJob({
+      devices: [target],
+      commandType: 'REBOOT',
+      prepare: async () => {
         refusal = await addFault({
           kind: 'status',
           method: 'directory.chromeos.issueCommand',
@@ -679,29 +658,30 @@ export async function qualifyDeviceWritesOnMock({
       },
     });
     try {
-      const execution = await waitExecution(executionId);
+      const execution = await waitExecution(await executionIdFor(receipt));
       assert.equal(
         execution.state.current,
         'SUCCESS',
         JSON.stringify(execution),
       );
+      const state = await waitJob(
+        receipt,
+        ['needs-review'],
+        'The refused Reboot job',
+      );
       const rule = (await faults()).find((one) => one.id === refusal.id);
       assert.equal(rule.remaining, 1, 'A refused issue POST is not repeated.');
-      const state = await job(jobId);
       assert.equal(state.status, 'needs-review', JSON.stringify(state));
-      const rows = await migrator.query(
-        `SELECT status,outcome_reason,google_status,command_id
-          FROM cc.device_update_operations WHERE job_id=$1`,
-        [jobId],
+      const rows = await operations(receipt.displayId);
+      assert.deepEqual(
+        rows.map((row) => [
+          row.outcome,
+          row.outcomeReason,
+          row.googleStatus,
+          row.commandId,
+        ]),
+        [['unknown', 'ambiguous', 503, null]],
       );
-      assert.deepEqual(rows.rows, [
-        {
-          status: 'unknown',
-          outcome_reason: 'ambiguous',
-          google_status: 503,
-          command_id: null,
-        },
-      ]);
       results.push(
         'a 503 refusal on a Reboot issue sends one POST, settles unknown ambiguous, and ends needs-review: pass',
       );
@@ -726,37 +706,30 @@ export async function qualifyDeviceWritesOnMock({
     const clock = await control('/clock');
     try {
       await control('/clock', { method: 'PUT', body: { scale: 60 } });
-      const { jobId } = await seedJob({
+      const { receipt } = await commandJob({
         devices: [online.device_id],
-        command: true,
+        commandType: 'REBOOT',
       });
-      const issued = await waitCommandIssued(jobId);
-      assert.equal(issued[0].command_state, 'pending-delivery');
+      const issued = await waitCommandIssued(receipt.displayId);
+      assert.equal(issued[0].commandState, 'pending-delivery');
       const state = await waitJob(
-        jobId,
+        receipt,
         ['completed'],
         'The online command job',
       );
       assert.equal(state.status, 'completed', JSON.stringify(state));
-      const rows = await operations(jobId);
+      const rows = await operations(receipt.displayId);
       assert.deepEqual(
-        rows.map((row) => row.status),
+        rows.map((row) => row.outcome),
         ['succeeded'],
         JSON.stringify(rows),
       );
-      const evidence = (
-        await migrator.query(
-          `SELECT command_expires_at,command_executed_at,poll_count
-            FROM cc.device_update_operations WHERE job_id=$1`,
-          [jobId],
-        )
-      ).rows[0];
       assert.ok(
-        evidence.command_expires_at,
+        rows[0].commandExpiresAt,
         'The first poll stores the expiry Google returned.',
       );
       assert.ok(
-        evidence.command_executed_at,
+        rows[0].commandExecutedAt,
         'The success stores the execution time Google returned.',
       );
       results.push(
@@ -792,19 +765,19 @@ export async function qualifyDeviceWritesOnMock({
         method: 'PUT',
         body: { writes: { commandExpirySeconds: 120 } },
       });
-      const { jobId } = await seedJob({
+      const { receipt } = await commandJob({
         devices: [offline.device_id],
-        command: true,
+        commandType: 'REBOOT',
       });
-      await waitCommandIssued(jobId);
+      await waitCommandIssued(receipt.displayId);
       const state = await waitJob(
-        jobId,
+        receipt,
         ['failed', 'completed-with-errors'],
         'The offline command job',
       );
-      const rows = await operations(jobId);
+      const rows = await operations(receipt.displayId);
       assert.deepEqual(
-        rows.map((row) => row.status),
+        rows.map((row) => row.outcome),
         ['expired'],
         JSON.stringify(rows),
       );
@@ -832,6 +805,7 @@ export async function qualifyDeviceWritesOnMock({
   // Powerwash that Google stored. The rule accepts one POST, the mock holds one REMOTE_POWERWASH
   // command, the operation settles unknown ambiguous, and the job ends needs-review.
   {
+    const target = await activeDevice();
     const clock = await control('/clock');
     assert.ok(
       clock.scale <= 50,
@@ -839,10 +813,10 @@ export async function qualifyDeviceWritesOnMock({
     );
     let hang;
     try {
-      const { jobId, executionId } = await seedJob({
-        devices: [deviceIds[0]],
-        action: 'powerwash',
-        beforeStart: async () => {
+      const { receipt } = await commandJob({
+        devices: [target],
+        commandType: 'REMOTE_POWERWASH',
+        prepare: async () => {
           hang = await addFault({
             kind: 'hang',
             method: 'directory.chromeos.issueCommand',
@@ -851,23 +825,24 @@ export async function qualifyDeviceWritesOnMock({
           });
         },
       });
-      const execution = await waitExecution(executionId);
+      const execution = await waitExecution(await executionIdFor(receipt));
       assert.equal(
         execution.state.current,
         'SUCCESS',
         JSON.stringify(execution),
       );
+      await waitJob(receipt, ['needs-review'], 'The hung Powerwash job');
       const rule = (await faults()).find((one) => one.id === hang.id);
       assert.equal(
         rule.remaining,
         1,
         'The rule accepted exactly one Powerwash issue POST.',
       );
-      const state = await job(jobId);
+      const state = await job(receipt.displayId);
       assert.equal(state.status, 'needs-review', JSON.stringify(state));
-      const [operation] = await operations(jobId);
+      const [operation] = await operations(receipt.displayId);
       assert.deepEqual(
-        [operation.status, operation.outcome_reason, operation.command_id],
+        [operation.outcome, operation.outcomeReason, operation.commandId],
         ['unknown', 'ambiguous', null],
       );
       // The mock stores the command after its delayed handler runs, which follows the lost answer.
@@ -880,7 +855,7 @@ export async function qualifyDeviceWritesOnMock({
           mock,
           token,
           customer,
-          deviceId: deviceIds[0],
+          deviceId: target,
         });
         if (
           stored.some((command) => command.type === 'REMOTE_POWERWASH') ||
@@ -921,18 +896,18 @@ export async function qualifyDeviceWritesOnMock({
     const clock = await control('/clock');
     try {
       await control('/clock', { method: 'PUT', body: { scale: 60 } });
-      const { jobId } = await seedJob({
+      const { receipt } = await commandJob({
         devices: [online.device_id],
-        action: 'wipe-users',
+        commandType: 'WIPE_USERS',
       });
-      const issued = await waitCommandIssued(jobId);
-      assert.equal(issued[0].command_state, 'pending-delivery');
+      const issued = await waitCommandIssued(receipt.displayId);
+      assert.equal(issued[0].commandState, 'pending-delivery');
       // The mock holds the command type of the job action, and the command carries no payload (D6).
       const token = await mockToken(mock, writeScope);
       const command = await mockGoogleGet({
         mock,
         host: 'admin.googleapis.com',
-        path: `/admin/directory/v1/customer/${encodeURIComponent(customer)}/devices/chromeos/${encodeURIComponent(online.device_id)}/commands/${issued[0].command_id}`,
+        path: `/admin/directory/v1/customer/${encodeURIComponent(customer)}/devices/chromeos/${encodeURIComponent(online.device_id)}/commands/${issued[0].commandId}`,
         token,
       });
       assert.equal(command.status, 200, command.text);
@@ -940,14 +915,14 @@ export async function qualifyDeviceWritesOnMock({
       assert.equal(storedCommand.type, 'WIPE_USERS', command.text);
       assert.equal('payload' in storedCommand, false, command.text);
       const state = await waitJob(
-        jobId,
+        receipt,
         ['completed'],
         'The online Wipe user data job',
       );
       assert.equal(state.status, 'completed', JSON.stringify(state));
-      const rows = await operations(jobId);
+      const rows = await operations(receipt.displayId);
       assert.deepEqual(
-        rows.map((row) => row.status),
+        rows.map((row) => row.outcome),
         ['succeeded'],
         JSON.stringify(rows),
       );
@@ -984,19 +959,19 @@ export async function qualifyDeviceWritesOnMock({
         method: 'PUT',
         body: { writes: { commandExpirySeconds: 120 } },
       });
-      const { jobId } = await seedJob({
+      const { receipt } = await commandJob({
         devices: [offline.device_id],
-        action: 'powerwash',
+        commandType: 'REMOTE_POWERWASH',
       });
-      await waitCommandIssued(jobId);
+      await waitCommandIssued(receipt.displayId);
       const state = await waitJob(
-        jobId,
+        receipt,
         ['failed', 'completed-with-errors'],
         'The offline Powerwash job',
       );
-      const rows = await operations(jobId);
+      const rows = await operations(receipt.displayId);
       assert.deepEqual(
-        rows.map((row) => row.status),
+        rows.map((row) => row.outcome),
         ['expired'],
         JSON.stringify(rows),
       );
@@ -1020,30 +995,32 @@ export async function qualifyDeviceWritesOnMock({
     }
   }
 
-  // Item 24: Kestra runs device_update against the real worker; the job reaches
+  // Item 24: Kestra runs job_batch against the real worker; the job reaches
   // its terminal status through the mock.
   {
-    const { jobId, executionId } = await seedJob({
+    const { receipt } = await updateJob({
       devices: [deviceIds[0]],
-      value: 'Room 24',
+      changes: [
+        { field: 'annotatedLocation', mode: 'replace', value: 'Room 24' },
+      ],
     });
-    const execution = await waitExecution(executionId);
+    const execution = await waitExecution(await executionIdFor(receipt));
     assert.equal(execution.state.current, 'SUCCESS', JSON.stringify(execution));
-    const state = await job(jobId);
+    const state = await waitJob(
+      receipt,
+      ['completed'],
+      'The annotated-location job',
+    );
     assert.equal(state.status, 'completed', JSON.stringify(state));
-    const rows = await operations(jobId);
+    const rows = await operations(receipt.displayId);
     assert.deepEqual(
-      rows.map((row) => [
-        row.status,
-        row.verified_by,
-        row.field_observed_value,
-      ]),
+      rows.map((row) => [row.outcome, row.verifiedBy, row.observedValue]),
       [['succeeded', 'write-response', 'Room 24']],
     );
     const device = (await byIds([deviceIds[0]]))[0];
     assert.equal(device.annotatedLocation, 'Room 24');
     results.push(
-      'Kestra runs device_update against the real worker on the mock and the job reaches completed: pass',
+      'Kestra runs job_batch against the real worker on the mock and the job reaches completed: pass',
     );
   }
 
@@ -1064,10 +1041,12 @@ export async function qualifyDeviceWritesOnMock({
     });
     try {
       let hang;
-      const { jobId, executionId } = await seedJob({
+      const { receipt } = await updateJob({
         devices: [deviceIds[0]],
-        value: 'Room 5',
-        beforeStart: async () => {
+        changes: [
+          { field: 'annotatedLocation', mode: 'replace', value: 'Room 5' },
+        ],
+        prepare: async () => {
           hang = await addFault({
             kind: 'hang',
             method: 'directory.chromeosdevices.patch',
@@ -1095,21 +1074,21 @@ export async function qualifyDeviceWritesOnMock({
         reason: 'forbidden',
         count: 1,
       });
-      const execution = await waitExecution(executionId);
+      const execution = await waitExecution(await executionIdFor(receipt));
       assert.equal(
         execution.state.current,
         'SUCCESS',
         JSON.stringify(execution),
       );
-      const state = await job(jobId);
+      const state = await waitJob(
+        receipt,
+        ['completed'],
+        'The hung annotated-location job',
+      );
       assert.equal(state.status, 'completed', JSON.stringify(state));
-      const rows = await operations(jobId);
+      const rows = await operations(receipt.displayId);
       assert.deepEqual(
-        rows.map((row) => [
-          row.status,
-          row.verified_by,
-          row.field_observed_value,
-        ]),
+        rows.map((row) => [row.outcome, row.verifiedBy, row.observedValue]),
         [['succeeded', 'read-back', 'Room 5']],
       );
       const published = events.find(
@@ -1122,7 +1101,7 @@ export async function qualifyDeviceWritesOnMock({
         `The read-back published entity-batch: ${JSON.stringify(events)}`,
       );
       assert.equal(published.type, 'entity-batch');
-      assert.equal(published.jobId, jobId);
+      assert.equal(published.jobId, receipt.jobId);
       assert.deepEqual(published.deviceIds, [deviceIds[0]]);
       assert.equal(published.batch, 0);
       assert.equal(published.batchCount, 1);
@@ -1154,14 +1133,13 @@ export async function qualifyDeviceWritesOnMock({
     });
     try {
       let hang;
-      const { jobId, executionId } = await seedJob({
+      const { receipt } = await updateJob({
         devices: [deviceIds[0]],
-        value: 'Ada Lovelace',
-        fields: [
-          ['annotatedUser', 'Ada Lovelace'],
-          ['notes', 'Front desk'],
+        changes: [
+          { field: 'annotatedUser', mode: 'replace', value: 'Ada Lovelace' },
+          { field: 'notes', mode: 'replace', value: 'Front desk' },
         ],
-        beforeStart: async () => {
+        prepare: async () => {
           hang = await addFault({
             kind: 'hang',
             method: 'directory.chromeosdevices.patch',
@@ -1189,26 +1167,29 @@ export async function qualifyDeviceWritesOnMock({
         reason: 'forbidden',
         count: 1,
       });
-      const execution = await waitExecution(executionId);
+      const execution = await waitExecution(await executionIdFor(receipt));
       assert.equal(
         execution.state.current,
         'SUCCESS',
         JSON.stringify(execution),
       );
-      const state = await job(jobId);
+      const state = await waitJob(
+        receipt,
+        ['completed'],
+        'The two-field lost-answer job',
+      );
       assert.equal(state.status, 'completed', JSON.stringify(state));
-      const rows = await fieldRows(jobId);
+      const rows = await operations(receipt.displayId);
       assert.deepEqual(
-        rows.map((row) => [row.field, row.observed_value]),
+        rows.map((row) => [row.field, row.observedValue]),
         [
           ['annotatedUser', 'Ada Lovelace'],
           ['notes', 'Front desk'],
         ],
         'The read-back settles both fields with the values Google holds.',
       );
-      const operations = await fieldRows(jobId);
       assert.ok(
-        operations.every((row) => row.observed_value === row.requested_value),
+        rows.every((row) => row.observedValue === row.requestedValue),
         'Each field row keeps the value that the read-back observed.',
       );
       const published = events.find(
@@ -1236,10 +1217,12 @@ export async function qualifyDeviceWritesOnMock({
 
   // Item 9: the write scope is missing during the batch.
   {
-    const { jobId, executionId } = await seedJob({
+    const { receipt } = await updateJob({
       devices: [deviceIds[0]],
-      value: 'Room 9',
-      beforeStart: () =>
+      changes: [
+        { field: 'annotatedLocation', mode: 'replace', value: 'Room 9' },
+      ],
+      prepare: () =>
         addFault({
           kind: 'remove-scope',
           clientId: mock.key.client_id,
@@ -1247,20 +1230,21 @@ export async function qualifyDeviceWritesOnMock({
         }),
     });
     try {
-      const execution = await waitExecution(executionId);
+      const execution = await waitExecution(await executionIdFor(receipt));
       assert.equal(
         execution.state.current,
         'SUCCESS',
         JSON.stringify(execution),
       );
-      const state = await job(jobId);
+      const state = await waitJob(receipt, ['failed'], 'The removed-scope job');
       assert.equal(state.status, 'failed', JSON.stringify(state));
       assert.equal(state.failure, 'delegation-not-authorized');
-      assert.equal(state.scope_observations, 1);
-      assert.equal(state.scope_failure, 'delegation-not-authorized');
-      const rows = await operations(jobId);
+      const evidence = await scopeEvidence(receipt.jobId);
+      assert.equal(evidence.scope_observations, 1);
+      assert.equal(evidence.scope_failure, 'delegation-not-authorized');
+      const rows = await operations(receipt.displayId);
       assert.deepEqual(
-        rows.map((row) => [row.status, row.outcome_reason]),
+        rows.map((row) => [row.outcome, row.outcomeReason]),
         [['skipped', 'delegation-not-authorized']],
       );
       results.push(
@@ -1274,13 +1258,30 @@ export async function qualifyDeviceWritesOnMock({
   // Item 14: Replace then a list behind the mock's search lag keeps the written
   // value. A flush and a later list delete the overlay.
   {
-    const { jobId, executionId } = await seedJob({
+    const written = await updateJob({
       devices: [deviceIds[1]],
-      value: 'Room 14',
+      changes: [
+        { field: 'annotatedLocation', mode: 'replace', value: 'Room 14' },
+      ],
     });
-    const execution = await waitExecution(executionId);
-    assert.equal(execution.state.current, 'SUCCESS', JSON.stringify(execution));
-    assert.equal((await operations(jobId))[0].status, 'succeeded');
+    const replaceExecution = await waitExecution(
+      await executionIdFor(written.receipt),
+    );
+    assert.equal(
+      replaceExecution.state.current,
+      'SUCCESS',
+      JSON.stringify(replaceExecution),
+    );
+    const state = await waitJob(
+      written.receipt,
+      ['completed'],
+      'The Room 14 job',
+    );
+    assert.equal(state.status, 'completed', JSON.stringify(state));
+    assert.equal(
+      (await operations(written.receipt.displayId))[0].outcome,
+      'succeeded',
+    );
     let device = (await byIds([deviceIds[1]]))[0];
     assert.equal(device.annotatedLocation, 'Room 14');
     // The mock lists the old value until its search index catches up.
@@ -1312,18 +1313,28 @@ export async function qualifyDeviceWritesOnMock({
     );
     assert.equal(after.rowCount, 0, 'A converging list deletes the overlay.');
     // Item 14: a Clear after the Replace leaves null in the row.
-    const clear = await seedJob({
+    const clear = await updateJob({
       devices: [deviceIds[1]],
-      value: null,
-      mode: 'clear',
+      changes: [{ field: 'annotatedLocation', mode: 'clear' }],
     });
-    const clearExecution = await waitExecution(clear.executionId);
+    const clearExecution = await waitExecution(
+      await executionIdFor(clear.receipt),
+    );
     assert.equal(
       clearExecution.state.current,
       'SUCCESS',
       JSON.stringify(clearExecution),
     );
-    assert.equal((await operations(clear.jobId))[0].status, 'succeeded');
+    const clearState = await waitJob(
+      clear.receipt,
+      ['completed'],
+      'The Clear job',
+    );
+    assert.equal(clearState.status, 'completed', JSON.stringify(clearState));
+    assert.equal(
+      (await operations(clear.receipt.displayId))[0].outcome,
+      'succeeded',
+    );
     device = (await byIds([deviceIds[1]]))[0];
     assert.equal(
       device.annotatedLocation,
@@ -1335,33 +1346,79 @@ export async function qualifyDeviceWritesOnMock({
     );
   }
 
-  // IB3 of the in-grid editing design: a seeded Asset tag job writes two tags on two mock devices.
+  // IB3 of the in-grid editing design: an Asset tag job writes two tags on two mock devices.
   // The job ends completed, the mock holds both tags, and a Refresh all inside the mock's 300 s
-  // search lag keeps both.
+  // search lag keeps both. An Asset tag enters through the edit route, not the selection sheet.
   {
     const tag = 'PV-CART-07';
-    const { jobId, executionId } = await seedJob({
-      devices: deviceIds,
-      fields: [['annotatedAssetId', tag]],
-    });
-    const execution = await waitExecution(executionId);
-    assert.equal(execution.state.current, 'SUCCESS', JSON.stringify(execution));
-    const state = await waitJob(jobId, ['completed'], 'The Asset tag job');
-    assert.equal(state.status, 'completed', JSON.stringify(state));
+    const token = await mockToken(mock, writeScope);
+    const current = new Map();
+    for (const deviceId of deviceIds)
+      current.set(
+        deviceId,
+        JSON.parse(
+          (
+            await mockGoogleGet({
+              mock,
+              host: 'admin.googleapis.com',
+              path: `/admin/directory/v1/customer/${encodeURIComponent(customer)}/devices/chromeos/${encodeURIComponent(deviceId)}`,
+              token,
+            })
+          ).text,
+        ),
+      );
+    const preview = await api(
+      '/api/devices/updates/edit-previews',
+      {
+        method: 'POST',
+        body: {
+          edits: deviceIds.map((deviceId) => ({
+            deviceId,
+            field: 'annotatedAssetId',
+            mode: 'replace',
+            value: tag,
+            baselineValue: current.get(deviceId).annotatedAssetId ?? null,
+          })),
+        },
+      },
+      [201],
+    );
     assert.deepEqual(
-      (await fieldRows(jobId)).map((row) => [
-        row.operation_number,
+      [
+        preview.selected,
+        preview.eligible,
+        preview.conflicts,
+        preview.fieldChanges,
+      ],
+      [2, 2, 0, 2],
+      JSON.stringify(preview),
+    );
+    const receipt = await api(
+      `/api/devices/updates/previews/${preview.previewId}/confirm`,
+      {
+        method: 'POST',
+        body: { manifestDigest: preview.manifestDigest, acknowledged: true },
+      },
+      [200, 201],
+    );
+    const execution = await waitExecution(await executionIdFor(receipt));
+    assert.equal(execution.state.current, 'SUCCESS', JSON.stringify(execution));
+    const state = await waitJob(receipt, ['completed'], 'The Asset tag job');
+    assert.equal(state.status, 'completed', JSON.stringify(state));
+    const rows = await operations(receipt.displayId);
+    assert.deepEqual(
+      rows.map((row) => [
+        row.deviceId,
         row.field,
-        row.requested_value,
-        row.observed_value,
+        row.requestedValue,
+        row.observedValue,
       ]),
       [
-        [1, 'annotatedAssetId', tag, tag],
-        [2, 'annotatedAssetId', tag, tag],
+        [deviceIds[0], 'annotatedAssetId', tag, tag],
+        [deviceIds[1], 'annotatedAssetId', tag, tag],
       ],
       'Each operation carries the tag it wrote.',
     );
-    const token = await mockToken(mock, writeScope);
     for (const deviceId of deviceIds) {
       const answer = await mockGoogleGet({
         mock,
@@ -1461,29 +1518,31 @@ export async function qualifyDeviceWritesOnMock({
       ).text,
     );
     assert.equal(read.notes, outside, 'The GET returns the direct write.');
-    await session();
     const drafted = `Set in the grid ${randomUUID().slice(0, 8)}`;
-    const answer = await call('/api/devices/updates/edit-previews', {
-      method: 'POST',
-      headers: headers(),
-      body: {
-        edits: [
-          {
-            deviceId: target,
-            field: 'notes',
-            mode: 'replace',
-            value: drafted,
-            baselineValue: baseline,
-          },
-        ],
+    const preview = await api(
+      '/api/devices/updates/edit-previews',
+      {
+        method: 'POST',
+        body: {
+          edits: [
+            {
+              deviceId: target,
+              field: 'notes',
+              mode: 'replace',
+              value: drafted,
+              baselineValue: baseline,
+            },
+          ],
+        },
       },
-    });
-    assert.equal(answer.status, 201, answer.text);
-    const preview = JSON.parse(answer.text);
-    assert.equal(preview.conflicts, 1, answer.text);
-    assert.equal(preview.eligible, 0, answer.text);
+      [201],
+    );
+    assert.equal(preview.conflicts, 1, JSON.stringify(preview));
+    assert.equal(preview.eligible, 0, JSON.stringify(preview));
+    await session();
     const page = await call(
       `/api/devices/updates/previews/${preview.previewId}/targets`,
+      { headers: headers() },
     );
     assert.equal(page.status, 200, page.text);
     const [row] = JSON.parse(page.text).targets;
@@ -1546,14 +1605,11 @@ export async function qualifyDeviceWritesOnMock({
         baselineValue: current.get(deviceIds[0]).notes ?? null,
       },
     ];
-    await session();
-    const answer = await call('/api/devices/updates/edit-previews', {
-      method: 'POST',
-      headers: headers(),
-      body: { edits },
-    });
-    assert.equal(answer.status, 201, answer.text);
-    const preview = JSON.parse(answer.text);
+    const preview = await api(
+      '/api/devices/updates/edit-previews',
+      { method: 'POST', body: { edits } },
+      [201],
+    );
     assert.deepEqual(
       [
         preview.selected,
@@ -1562,7 +1618,7 @@ export async function qualifyDeviceWritesOnMock({
         preview.fieldChanges,
       ],
       [2, 2, 0, 3],
-      answer.text,
+      JSON.stringify(preview),
     );
     // The first PATCH of the job is refused. That device keeps its old values.
     await addFault({
@@ -1572,18 +1628,16 @@ export async function qualifyDeviceWritesOnMock({
       reason: 'invalid',
       count: 1,
     });
-    const confirmed = await call(
+    const receipt = await api(
       `/api/devices/updates/previews/${preview.previewId}/confirm`,
       {
         method: 'POST',
-        headers: headers(),
         body: { manifestDigest: preview.manifestDigest, acknowledged: true },
       },
+      [200, 201],
     );
-    assert.ok([200, 201].includes(confirmed.status), confirmed.text);
-    const receipt = JSON.parse(confirmed.text);
     const state = await waitJob(
-      receipt.jobId,
+      receipt,
       ['completed', 'completed-with-errors'],
       'The edit list job',
     );
@@ -1592,26 +1646,22 @@ export async function qualifyDeviceWritesOnMock({
       'completed-with-errors',
       `One device is refused. ${JSON.stringify(state)}`,
     );
-    assert.equal(
-      (await fieldRows(receipt.jobId)).length,
-      3,
-      'The edit list writes three field rows.',
-    );
-    const operations = (
-      await migrator.query(
-        `SELECT operation_number,device_id,status,outcome_reason
-           FROM cc.device_update_operations WHERE job_id=$1 ORDER BY operation_number`,
-        [receipt.jobId],
-      )
-    ).rows;
-    const refused = operations.filter((row) => row.status === 'failed');
+    const rows = await operations(receipt.displayId);
+    assert.equal(rows.length, 3, 'The edit list writes three field rows.');
+    const refused = rows.filter((row) => row.outcome === 'failed');
     assert.equal(
       refused.length,
-      1,
-      `One operation fails. ${JSON.stringify(operations)}`,
+      2,
+      `Two fields of the refused device fail. ${JSON.stringify(rows)}`,
     );
-    const written = operations.filter((row) => row.status === 'succeeded');
-    assert.equal(written.length, 1, JSON.stringify(operations));
+    const refusedDevices = new Set(refused.map((row) => row.deviceId));
+    assert.equal(
+      refusedDevices.size,
+      1,
+      `One device is refused. ${JSON.stringify(rows)}`,
+    );
+    const written = rows.filter((row) => row.outcome === 'succeeded');
+    assert.equal(written.length, 1, JSON.stringify(rows));
     const readDevice = async (deviceId) =>
       JSON.parse(
         (
@@ -1623,21 +1673,22 @@ export async function qualifyDeviceWritesOnMock({
           })
         ).text,
       );
-    const kept = await readDevice(refused[0].device_id);
+    const [refusedDevice] = refusedDevices;
+    const kept = await readDevice(refusedDevice);
     assert.equal(
       kept.annotatedAssetId ?? null,
-      current.get(refused[0].device_id).annotatedAssetId ?? null,
+      current.get(refusedDevice).annotatedAssetId ?? null,
       'The refused device keeps its old Asset tag.',
     );
     assert.equal(
       kept.notes ?? null,
-      current.get(refused[0].device_id).notes ?? null,
+      current.get(refusedDevice).notes ?? null,
       'The refused device keeps its old Notes.',
     );
-    const done = await readDevice(written[0].device_id);
+    const done = await readDevice(written[0].deviceId);
     const requested = edits.find(
       (edit) =>
-        edit.deviceId === written[0].device_id &&
+        edit.deviceId === written[0].deviceId &&
         edit.field === 'annotatedAssetId',
     );
     assert.equal(
@@ -1670,11 +1721,11 @@ export async function qualifyDeviceWritesOnMock({
     assert.ok(target, 'The mock stack holds an ACTIVE device to deprovision.');
     let hang;
     try {
-      const { jobId, executionId } = await seedJob({
+      const { receipt } = await statusJob({
         devices: [target.device_id],
-        action: 'deprovision',
-        deprovisionReason,
-        beforeStart: async () => {
+        statusAction: 'deprovision',
+        reason: deprovisionReason,
+        prepare: async () => {
           hang = await addFault({
             kind: 'hang',
             method: 'directory.chromeos.batchChangeStatus',
@@ -1683,23 +1734,28 @@ export async function qualifyDeviceWritesOnMock({
           });
         },
       });
-      const execution = await waitExecution(executionId);
+      const execution = await waitExecution(await executionIdFor(receipt));
       assert.equal(
         execution.state.current,
         'SUCCESS',
         JSON.stringify(execution),
       );
+      await waitJob(receipt, ['completed'], 'The Deprovision job');
       const rule = (await faults()).find((one) => one.id === hang.id);
       assert.equal(
         rule.remaining,
         1,
         'The rule accepted exactly one Deprovision part.',
       );
-      const state = await waitJob(jobId, ['completed'], 'The Deprovision job');
+      const state = await job(receipt.displayId);
       assert.equal(state.status, 'completed', JSON.stringify(state));
-      const [operation] = await operations(jobId);
+      const [operation] = await operations(receipt.displayId);
+      // A status item holds no field row, so the operations route carries its requested status
+      // at the item level. A read-back outcome of succeeded means the observed status matched
+      // that request (worker/src/job-batch-readback.ts), and the mock device read below proves
+      // the observation.
       assert.deepEqual(
-        [operation.status, operation.verified_by, operation.observed_value],
+        [operation.outcome, operation.verifiedBy, operation.requestedValue],
         ['succeeded', 'read-back', 'DEPROVISIONED'],
         JSON.stringify(operation),
       );
