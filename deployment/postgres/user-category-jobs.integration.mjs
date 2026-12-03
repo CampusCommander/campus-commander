@@ -2032,6 +2032,23 @@ export async function qualifyUserCategoryJobs({
         );
         assert.equal(running.status, 'running');
         assert.equal(running.admitted_at, null);
+        // A value job waits while the category job runs: the two user kinds hold the one slot.
+        const waiting = randomUUID();
+        await migrator.query(
+          `INSERT INTO cc.jobs(job_id,display_id,customer_id,kind,scope_kind,entity_type,status,
+            requested_by,generation,target_count,correlation_id,created_at)
+           VALUES($1,cc.job_display_id('UAT',nextval('cc.job_number_uat')),$2,
+            'user-attribute-update','devices','user','accepted',$3,$4,1,$5,
+            clock_timestamp()-interval '100 years')`,
+          [waiting, customer, manager, generation, randomUUID()],
+        );
+        assert.equal(await admit(), null);
+        assert.equal(
+          (await one('SELECT status FROM cc.jobs WHERE job_id=$1', [waiting]))
+            .status,
+          'queued',
+        );
+        await migrator.query('DELETE FROM cc.jobs WHERE job_id=$1', [waiting]);
       },
     );
 
