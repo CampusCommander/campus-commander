@@ -3,6 +3,15 @@ import { randomUUID } from 'node:crypto';
 import https from 'node:https';
 import { setTimeout as delay } from 'node:timers/promises';
 
+/** The Kestra states that end an execution. */
+const terminalStates = new Set([
+  'SUCCESS',
+  'FAILED',
+  'WARNING',
+  'KILLED',
+  'CANCELLED',
+]);
+
 /** The one channel that carries the write path's entity events. */
 const entityChannel = (customer) => `cc:entity-events:${customer}`;
 
@@ -135,6 +144,7 @@ async function storedCommands({ mock, token, customer, deviceId, limit = 24 }) {
 export async function qualifyDeviceWritesOnMock({
   migrator,
   mock,
+  kestra,
   customer,
   call,
   headers,
@@ -355,6 +365,71 @@ export async function qualifyDeviceWritesOnMock({
         [jobId],
       )
     ).rows;
+  /**
+   * The Kestra execution of the one batch of the job. The final publish clears the recorded id
+   * (`031-job-batches.sql`), so read the row while the batch runs. When the id is already gone,
+   * find the execution by the job identity in its flow inputs.
+   */
+  const executionIdFor = async (receipt) => {
+    // The dispatcher records the execution within seconds. When the id is gone after a minute,
+    // find the execution through its flow inputs instead.
+    const deadline = Date.now() + Math.min(totalMs, 60_000);
+    for (;;) {
+      const rows = (
+        await migrator.query(
+          'SELECT batch,execution_id FROM cc.job_batches WHERE job_id=$1 ORDER BY batch',
+          [receipt.jobId],
+        )
+      ).rows;
+      const recorded = rows.find((row) => row.execution_id !== null);
+      if (recorded) return recorded.execution_id;
+      if (Date.now() >= deadline) break;
+      await delay(100);
+    }
+    const response = await fetch(
+      `${kestra.origin}/api/v1/main/executions/search?namespace=campus.application&flowId=job_batch&size=100`,
+      {
+        headers: { authorization: kestra.authorization },
+        signal: AbortSignal.timeout(10_000),
+      },
+    );
+    assert.equal(
+      response.status,
+      200,
+      `The Kestra execution search answered ${response.status}.`,
+    );
+    const executions = ((await response.json()).results ?? []).filter(
+      (execution) => execution.inputs?.jobId === receipt.jobId,
+    );
+    assert.equal(
+      executions.length,
+      1,
+      `Kestra holds one job_batch execution of ${receipt.jobId}: ${JSON.stringify(executions.map((execution) => execution.id))}`,
+    );
+    return executions[0].id;
+  };
+  /** Wait for one Kestra execution to end, as the deleted flow check did. */
+  const waitExecution = async (executionId) => {
+    const deadline = Date.now() + totalMs;
+    for (;;) {
+      const response = await fetch(
+        `${kestra.origin}/api/v1/main/executions/${executionId}`,
+        {
+          headers: { authorization: kestra.authorization },
+          signal: AbortSignal.timeout(5000),
+        },
+      );
+      const text = await response.text();
+      assert.equal(response.status, 200, text);
+      const execution = JSON.parse(text);
+      if (terminalStates.has(execution.state.current)) return execution;
+      if (Date.now() > deadline)
+        assert.fail(
+          `Execution ${executionId} ended ${execution.state.current}. ${JSON.stringify(execution)}`,
+        );
+      await delay(500);
+    }
+  };
   /** The job-level scope evidence that the runner records on the detail row. */
   const scopeEvidence = async (jobId) =>
     (
@@ -465,7 +540,6 @@ export async function qualifyDeviceWritesOnMock({
   {
     const target = await activeDevice();
     let hang;
-    let started;
     const { receipt } = await commandJob({
       devices: [target],
       commandType: 'REBOOT',
@@ -481,16 +555,25 @@ export async function qualifyDeviceWritesOnMock({
           ms: Math.ceil(12_000 * scale),
           count: 2,
         });
-        started = Date.now();
       },
     });
     try {
+      // The issue duration starts after the batch records its execution, as the deleted flow
+      // check did. Confirmation and scheduling stay outside the lower bound.
+      const executionId = await executionIdFor(receipt);
+      const started = Date.now();
+      const execution = await waitExecution(executionId);
+      const elapsed = Date.now() - started;
+      assert.equal(
+        execution.state.current,
+        'SUCCESS',
+        JSON.stringify(execution),
+      );
       const state = await waitJob(
         receipt,
         ['needs-review'],
         'The hung Reboot job',
       );
-      const elapsed = Date.now() - started;
       assert.ok(
         elapsed >= 10_000,
         `The issue request met the 10 s timeout: ${elapsed} ms`,
@@ -575,6 +658,12 @@ export async function qualifyDeviceWritesOnMock({
       },
     });
     try {
+      const execution = await waitExecution(await executionIdFor(receipt));
+      assert.equal(
+        execution.state.current,
+        'SUCCESS',
+        JSON.stringify(execution),
+      );
       const state = await waitJob(
         receipt,
         ['needs-review'],
@@ -736,6 +825,12 @@ export async function qualifyDeviceWritesOnMock({
           });
         },
       });
+      const execution = await waitExecution(await executionIdFor(receipt));
+      assert.equal(
+        execution.state.current,
+        'SUCCESS',
+        JSON.stringify(execution),
+      );
       await waitJob(receipt, ['needs-review'], 'The hung Powerwash job');
       const rule = (await faults()).find((one) => one.id === hang.id);
       assert.equal(
@@ -909,6 +1004,8 @@ export async function qualifyDeviceWritesOnMock({
         { field: 'annotatedLocation', mode: 'replace', value: 'Room 24' },
       ],
     });
+    const execution = await waitExecution(await executionIdFor(receipt));
+    assert.equal(execution.state.current, 'SUCCESS', JSON.stringify(execution));
     const state = await waitJob(
       receipt,
       ['completed'],
@@ -977,6 +1074,12 @@ export async function qualifyDeviceWritesOnMock({
         reason: 'forbidden',
         count: 1,
       });
+      const execution = await waitExecution(await executionIdFor(receipt));
+      assert.equal(
+        execution.state.current,
+        'SUCCESS',
+        JSON.stringify(execution),
+      );
       const state = await waitJob(
         receipt,
         ['completed'],
@@ -1064,6 +1167,12 @@ export async function qualifyDeviceWritesOnMock({
         reason: 'forbidden',
         count: 1,
       });
+      const execution = await waitExecution(await executionIdFor(receipt));
+      assert.equal(
+        execution.state.current,
+        'SUCCESS',
+        JSON.stringify(execution),
+      );
       const state = await waitJob(
         receipt,
         ['completed'],
@@ -1121,6 +1230,12 @@ export async function qualifyDeviceWritesOnMock({
         }),
     });
     try {
+      const execution = await waitExecution(await executionIdFor(receipt));
+      assert.equal(
+        execution.state.current,
+        'SUCCESS',
+        JSON.stringify(execution),
+      );
       const state = await waitJob(receipt, ['failed'], 'The removed-scope job');
       assert.equal(state.status, 'failed', JSON.stringify(state));
       assert.equal(state.failure, 'delegation-not-authorized');
@@ -1149,6 +1264,14 @@ export async function qualifyDeviceWritesOnMock({
         { field: 'annotatedLocation', mode: 'replace', value: 'Room 14' },
       ],
     });
+    const replaceExecution = await waitExecution(
+      await executionIdFor(written.receipt),
+    );
+    assert.equal(
+      replaceExecution.state.current,
+      'SUCCESS',
+      JSON.stringify(replaceExecution),
+    );
     const state = await waitJob(
       written.receipt,
       ['completed'],
@@ -1194,6 +1317,14 @@ export async function qualifyDeviceWritesOnMock({
       devices: [deviceIds[1]],
       changes: [{ field: 'annotatedLocation', mode: 'clear' }],
     });
+    const clearExecution = await waitExecution(
+      await executionIdFor(clear.receipt),
+    );
+    assert.equal(
+      clearExecution.state.current,
+      'SUCCESS',
+      JSON.stringify(clearExecution),
+    );
     const clearState = await waitJob(
       clear.receipt,
       ['completed'],
@@ -1270,6 +1401,8 @@ export async function qualifyDeviceWritesOnMock({
       },
       [200, 201],
     );
+    const execution = await waitExecution(await executionIdFor(receipt));
+    assert.equal(execution.state.current, 'SUCCESS', JSON.stringify(execution));
     const state = await waitJob(receipt, ['completed'], 'The Asset tag job');
     assert.equal(state.status, 'completed', JSON.stringify(state));
     const rows = await operations(receipt.displayId);
@@ -1601,6 +1734,12 @@ export async function qualifyDeviceWritesOnMock({
           });
         },
       });
+      const execution = await waitExecution(await executionIdFor(receipt));
+      assert.equal(
+        execution.state.current,
+        'SUCCESS',
+        JSON.stringify(execution),
+      );
       await waitJob(receipt, ['completed'], 'The Deprovision job');
       const rule = (await faults()).find((one) => one.id === hang.id);
       assert.equal(
