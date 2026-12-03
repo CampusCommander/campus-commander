@@ -3,7 +3,10 @@ import test from 'node:test';
 import {
   createDb,
   createJobSettings,
+  createJobTerminal,
   createSeeder,
+  noOpDispatchPassed,
+  retryEvidence,
 } from './device-write-attacks.mjs';
 
 const customer = 'C0123456';
@@ -108,8 +111,30 @@ test('the operation helper reads the route and names the batch of each operation
 
 test('the result-file helper reads the final file of each batch in order', async () => {
   const migrator = fakeMigrator(() => [
-    { batch: 1, result_version: 3, locator: 'b1.attempt-1' },
-    { batch: 0, result_version: 2, locator: 'b0.attempt-1' },
+    {
+      batch: 0,
+      status: 'skipped',
+      result_version: 0,
+      result_artifact_id: null,
+      artifact_id: null,
+      locator: null,
+    },
+    {
+      batch: 1,
+      status: 'settled',
+      result_version: 3,
+      result_artifact_id: 'artifact-1',
+      artifact_id: 'artifact-1',
+      locator: 'b1.attempt-1',
+    },
+    {
+      batch: 2,
+      status: 'settled',
+      result_version: 2,
+      result_artifact_id: 'artifact-0',
+      artifact_id: 'artifact-0',
+      locator: 'b2.attempt-1',
+    },
   ]);
   const read = [];
   const db = createDb({
@@ -118,20 +143,200 @@ test('the result-file helper reads the final file of each batch in order', async
     operations: fakeOperations([]).route,
     readArtifact: async (locator) => {
       read.push(locator);
-      return { items: [{ operationNumber: 1, outcome: 'succeeded' }] };
+      return { version: 1, sending: [], items: [] };
     },
   });
   const files = await db.resultFiles('job-1');
-  assert.deepEqual(read, ['b1.attempt-1', 'b0.attempt-1']);
+  assert.deepEqual(read, ['b1.attempt-1', 'b2.attempt-1']);
   assert.deepEqual(
-    files.map((one) => [one.batch, one.version]),
+    files.map((one) => [one.batch, one.status, one.version, one.pointer]),
     [
-      [1, 3],
-      [0, 2],
+      [0, 'skipped', 0, null],
+      [1, 'settled', 3, 'artifact-1'],
+      [2, 'settled', 2, 'artifact-0'],
     ],
   );
-  assert.match(migrator.queries[0].text, /FROM cc\.job_batches/);
+  assert.equal(files[0].file, null);
+  assert.match(
+    migrator.queries[0].text,
+    /FROM cc\.job_batches b LEFT JOIN cc\.artifacts/,
+  );
   assert.deepEqual(migrator.queries[0].values, ['job-1']);
+});
+
+/** One batch row of the result-file read, with a pointer unless one is overridden. */
+const resultRow = (overrides = {}) => ({
+  batch: 0,
+  status: 'settled',
+  result_version: 1,
+  result_artifact_id: 'artifact-0',
+  artifact_id: 'artifact-0',
+  locator: 'b0.v1',
+  ...overrides,
+});
+
+/** A final batch result file, with no round in flight and no pending item. */
+const resultFile = (overrides = {}) => ({
+  version: 1,
+  sending: [],
+  items: [{ outcome: 'succeeded', quotaRetries: 2, transientRetries: 0 }],
+  ...overrides,
+});
+
+/** The fixture database around one scripted batch row and one artifact file. */
+const resultDb = (rows, file) =>
+  createDb({
+    migrator: fakeMigrator(() => rows),
+    customer,
+    operations: fakeOperations([]).route,
+    readArtifact: async () => file,
+  });
+
+test('S4 passes a real no-op dispatch answer', () => {
+  assert.equal(
+    noOpDispatchPassed([
+      { taskId: 'dispatch', state: 'SUCCESS', body: { outcome: 'done' } },
+    ]),
+    true,
+  );
+});
+
+test('S4 rejects a processed dispatch answer', () => {
+  assert.equal(
+    noOpDispatchPassed([
+      { taskId: 'dispatch', state: 'SUCCESS', body: { outcome: 'settled' } },
+    ]),
+    false,
+  );
+  assert.equal(
+    noOpDispatchPassed([
+      {
+        taskId: 'dispatch',
+        state: 'FAILED',
+        body: { outcome: 'attempt-fenced' },
+      },
+    ]),
+    false,
+  );
+});
+
+test('S4 rejects a missing dispatch answer', () => {
+  assert.equal(noOpDispatchPassed([]), false);
+  assert.equal(noOpDispatchPassed([{ taskId: 'dispatch', body: null }]), false);
+});
+
+test('S16 sums retry counts from the final version of every batch', async () => {
+  const db = resultDb(
+    [
+      resultRow({ batch: 0, result_version: 2, locator: 'b0.v2' }),
+      resultRow({
+        batch: 1,
+        status: 'cancelled',
+        result_version: 0,
+        result_artifact_id: null,
+        artifact_id: null,
+        locator: null,
+      }),
+    ],
+    {
+      version: 2,
+      sending: [],
+      items: [
+        { outcome: 'succeeded', quotaRetries: 6, transientRetries: 0 },
+        { outcome: 'failed', quotaRetries: 3, transientRetries: 1 },
+      ],
+    },
+  );
+  const files = await db.resultFiles('job-1');
+  assert.deepEqual(retryEvidence({ job: { status: 'completed' }, files }), {
+    status: 'final',
+    quota: 9,
+    transient: 1,
+    operations: 2,
+    versions: [2],
+  });
+});
+
+test('S16 records unavailable evidence after the terminal wait fails', async () => {
+  const db = resultDb([resultRow()], resultFile());
+  const files = await db.resultFiles('job-1');
+  const evidence = retryEvidence({
+    job: null,
+    files,
+    waitError: 'The job job-1 did not end within 600000 ms.',
+  });
+  assert.equal(evidence.status, 'unavailable');
+  assert.match(evidence.reason, /did not end within 600000 ms/);
+  assert.equal('quota' in evidence, false);
+  assert.equal('transient' in evidence, false);
+});
+
+test('S16 records incomplete evidence for an unfinished batch', async () => {
+  const db = resultDb(
+    [resultRow({ batch: 0, status: 'running' })],
+    resultFile({
+      sending: ['request-1'],
+      items: [{ outcome: 'pending', quotaRetries: 0, transientRetries: 0 }],
+    }),
+  );
+  const files = await db.resultFiles('job-1');
+  const evidence = retryEvidence({ job: { status: 'completed' }, files });
+  assert.equal(evidence.status, 'incomplete');
+  assert.match(evidence.reason, /Batch 0 is running, not final/);
+  assert.equal('quota' in evidence, false);
+});
+
+test('S16 records incomplete evidence for a round version still in flight', async () => {
+  const db = resultDb(
+    [resultRow({ batch: 0 })],
+    resultFile({ sending: ['request-1'] }),
+  );
+  const files = await db.resultFiles('job-1');
+  const evidence = retryEvidence({ job: { status: 'completed' }, files });
+  assert.equal(evidence.status, 'incomplete');
+  assert.match(evidence.reason, /still lists a sending request/);
+});
+
+test('S16 records incomplete evidence for a missing result pointer', async () => {
+  const db = resultDb(
+    [
+      resultRow({
+        batch: 0,
+        result_version: 2,
+        result_artifact_id: null,
+        artifact_id: null,
+        locator: null,
+      }),
+    ],
+    resultFile({ version: 1 }),
+  );
+  const files = await db.resultFiles('job-1');
+  const evidence = retryEvidence({ job: { status: 'completed' }, files });
+  assert.equal(evidence.status, 'incomplete');
+  assert.match(evidence.reason, /without a result file/);
+});
+
+/** A wait that reads once and throws when the read finds nothing. */
+const immediateWait = async (label, read) => {
+  const value = await read();
+  if (!value) throw new Error(`${label} did not happen within the timeout.`);
+  return value;
+};
+
+test('S15.2 fails when job H is still running', async () => {
+  const jobTerminal = createJobTerminal({
+    readJob: async () => ({ status: 'running' }),
+    wait: immediateWait,
+  });
+  await assert.rejects(jobTerminal('job-h', 900_000), /did not end/);
+});
+
+test('S15.2 returns job H when it ends', async () => {
+  const jobTerminal = createJobTerminal({
+    readJob: async () => ({ status: 'completed' }),
+    wait: immediateWait,
+  });
+  assert.equal((await jobTerminal('job-h', 900_000)).status, 'completed');
 });
 
 /** A stand-in API that records each JSON request and answers the routes by path. */

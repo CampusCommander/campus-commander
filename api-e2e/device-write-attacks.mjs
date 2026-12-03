@@ -29,6 +29,13 @@ const terminalExecutionStates = new Set([
   'KILLED',
   'CANCELLED',
 ]);
+/** Addendum section 4.3: a batch in these states holds its final result version. */
+const finalBatchStates = new Set([
+  'settled',
+  'awaiting-devices',
+  'cancelled',
+  'skipped',
+]);
 const PATCH_METHOD = 'directory.chromeosdevices.patch';
 const GET_METHOD = 'directory.chromeosdevices.get';
 const COUNTER_COUNT = 1_000_000;
@@ -112,6 +119,103 @@ function parseJson(text, label) {
   } catch {
     throw new Error(`${label} did not answer JSON: ${text.slice(0, 500)}`);
   }
+}
+
+/**
+ * The terminal read of one job. A job that does not reach a terminal status in time throws, so an
+ * attack that awaits this read never passes with the job still open (card B10h review R3).
+ */
+export function createJobTerminal({ readJob, wait = waitUntil }) {
+  return (jobId, timeout = 600_000) =>
+    wait(
+      `The job ${jobId} did not end`,
+      async () => {
+        const job = await readJob(jobId);
+        return job && terminalJobStates.has(job.status) ? job : null;
+      },
+      { timeout, interval: 500 },
+    );
+}
+
+/**
+ * A no-op batch start answers `done` and claims nothing (addendum section 6.1). One dispatch answer
+ * is required: an execution without one proves nothing, and an answer such as `settled` or
+ * `attempt-fenced` proves that the start processed the batch (card B10h review R1).
+ */
+export function noOpDispatchPassed(answers) {
+  return (
+    Array.isArray(answers) &&
+    answers.length > 0 &&
+    answers.every((entry) => entry?.body?.outcome === 'done')
+  );
+}
+
+/**
+ * The retry sums of one job from the final result version of each batch (addendum sections 2.5 and
+ * 6.3). The evidence is final only when the terminal wait succeeded, the job is terminal, every
+ * batch ended, and every published version holds its result file at the version that the batch
+ * names. A batch that sent nothing keeps version 0 and no file, and adds no retries.
+ * (card B10h review R2).
+ */
+export function retryEvidence({ job, files, waitError = null }) {
+  if (waitError !== null)
+    return {
+      status: 'unavailable',
+      reason: `The job did not reach a terminal state: ${waitError}`,
+    };
+  if (job == null || !terminalJobStates.has(job.status))
+    return {
+      status: 'unavailable',
+      reason: `The job is ${job?.status ?? 'missing'}, not terminal.`,
+    };
+  let quota = 0;
+  let transient = 0;
+  let operations = 0;
+  const versions = [];
+  for (const entry of files) {
+    if (!finalBatchStates.has(entry.status))
+      return {
+        status: 'incomplete',
+        reason: `Batch ${entry.batch} is ${entry.status}, not final.`,
+      };
+    if (Number(entry.version) === 0) {
+      if (entry.status === 'settled' || entry.status === 'awaiting-devices')
+        return {
+          status: 'incomplete',
+          reason: `Batch ${entry.batch} ended ${entry.status} without a result version.`,
+        };
+      continue;
+    }
+    if (entry.file === null)
+      return {
+        status: 'incomplete',
+        reason: `Batch ${entry.batch} names version ${entry.version} without a result file.`,
+      };
+    if (Number(entry.file.version) !== Number(entry.version))
+      return {
+        status: 'incomplete',
+        reason: `The file of batch ${entry.batch} is version ${entry.file.version}, not ${entry.version}.`,
+      };
+    if ((entry.file.sending ?? []).length > 0)
+      return {
+        status: 'incomplete',
+        reason: `The file of batch ${entry.batch} still lists a sending request.`,
+      };
+    const items = entry.file.items ?? [];
+    const pending = items.filter((item) => item.outcome === 'pending');
+    if (pending.length > 0)
+      return {
+        status: 'incomplete',
+        reason: `The file of batch ${entry.batch} holds ${pending.length} pending items.`,
+      };
+    for (const item of items) {
+      quota += item.quotaRetries ?? 0;
+      transient += item.transientRetries ?? 0;
+      operations += 1;
+    }
+    versions.push(Number(entry.version));
+  }
+  return { status: 'final', quota, transient, operations, versions };
 }
 
 /**
@@ -322,22 +426,31 @@ export function createDb({
       await readFile(join(artifactsRoot, descriptor.locator), 'utf8'),
     );
   };
-  /** The final result file of each batch, in batch order (addendum section 2.5). */
+  /**
+   * Every batch with its result pointer, in batch order (addendum sections 2.5 and 6.3). A batch
+   * that sent nothing keeps version 0 and no pointer. The file is read only when the pointer
+   * exists, so a missing pointer stays visible to the caller.
+   */
   const resultFiles = async (jobId) => {
     const rows = (
       await query(
-        `SELECT b.batch,b.result_version,b.result_artifact_id,a.attempt_id,a.locator
-         FROM cc.job_batches b JOIN cc.artifacts a ON a.id=b.result_artifact_id
-         WHERE b.job_id=$1 AND b.result_artifact_id IS NOT NULL ORDER BY b.batch`,
+        `SELECT b.batch,b.status,b.result_version,b.result_artifact_id,
+           a.id AS artifact_id,a.locator
+         FROM cc.job_batches b LEFT JOIN cc.artifacts a ON a.id=b.result_artifact_id
+         WHERE b.job_id=$1 ORDER BY b.batch`,
         [jobId],
       )
     ).rows;
     const files = [];
     for (const descriptor of rows)
       files.push({
-        batch: descriptor.batch,
-        version: descriptor.result_version,
-        file: await readFileOf(descriptor),
+        batch: Number(descriptor.batch),
+        status: descriptor.status,
+        version: Number(descriptor.result_version),
+        pointer:
+          descriptor.artifact_id ?? descriptor.result_artifact_id ?? null,
+        file:
+          descriptor.artifact_id == null ? null : await readFileOf(descriptor),
       });
     return files;
   };
@@ -963,15 +1076,8 @@ async function runCatalog(context) {
   const tabId = () => randomUUID();
   // The harness Redis client. Scope item 11 replaces it after a restart.
   let cache = redis;
-  const jobTerminal = (jobId, timeout = 600_000) =>
-    waitUntil(
-      `The job ${jobId} did not end`,
-      async () => {
-        const job = await db.job(jobId);
-        return job && terminalJobStates.has(job.status) ? job : null;
-      },
-      { timeout, interval: 500 },
-    );
+  // A job that does not end in time throws. S15.2 awaits this read for H (card B10h review R3).
+  const jobTerminal = createJobTerminal({ readJob: db.job });
   const apiJson = async (session, path, options = {}, expected = [200]) => {
     const response = await api.call(session, path, options);
     assert.ok(
@@ -1043,29 +1149,6 @@ async function runCatalog(context) {
       [customer, String(hours), deviceId],
     );
   };
-  /**
-   * The retry counts of one job, summed over the final result file of each batch. A result item
-   * holds its own retry counts (addendum section 2.5), so the file is the durable answer.
-   */
-  const retrySums = async (jobId) => {
-    const files = await db.resultFiles(jobId);
-    let quota = 0;
-    let transient = 0;
-    let operations = 0;
-    for (const { file } of files)
-      for (const item of file.items) {
-        quota += item.quotaRetries ?? 0;
-        transient += item.transientRetries ?? 0;
-        operations += 1;
-      }
-    return {
-      quota,
-      transient,
-      operations,
-      versions: files.map((one) => one.version),
-    };
-  };
-
   /** Wait for the first batch row of one job that satisfies one predicate. */
   const waitBatch = (
     jobId,
@@ -1316,8 +1399,11 @@ async function runCatalog(context) {
       first: first.state.current,
       second: second.state.current,
     });
-    const claimed = outputs.some((entry) => entry.body?.outcome === 'claimed');
-    rec.check('The second start claims nothing', !claimed, outputs);
+    rec.check(
+      'A dispatch task of the second start answers done',
+      noOpDispatchPassed(outputs),
+      outputs,
+    );
     rec.check(
       'The second execution sends no PATCH',
       (await faults.patchCount()) === 2,
@@ -3019,9 +3105,11 @@ async function runCatalog(context) {
       jobJ.status === 'completed',
       jobJ.status,
     );
+    // H survives the removed hold. The attack awaits its end, or it fails with H still open.
+    const jobH = await jobTerminal(H.jobId, 900_000);
     const batchesH = await db.batches(H.jobId);
     rec.observe('jobH', {
-      status: (await db.job(H.jobId))?.status,
+      status: jobH.status,
       batches: batchesH.map((one) => [one.batch, one.status, one.close_reason]),
     });
   });
@@ -3152,11 +3240,27 @@ async function runCatalog(context) {
       rec.observe('observationOnly', true);
       const retries = [];
       for (const entry of throttledJobs) {
-        // A result file exists only after the batch settles. Wait for the job,
-        // but never fail the observation on a job that is still open.
-        await jobTerminal(entry.jobId, 600_000).catch(() => null);
-        const sums = await retrySums(entry.jobId);
-        retries.push({ ...entry, ...sums });
+        // A round version is not final evidence (addendum section 6.3). A timed-out terminal wait
+        // records the failure instead of a numeric total (card B10h review R2).
+        let job = null;
+        let waitError = null;
+        try {
+          job = await jobTerminal(entry.jobId, 600_000);
+        } catch (error) {
+          waitError = error.message;
+        }
+        const files = await db.resultFiles(entry.jobId);
+        const evidence = retryEvidence({ job, files, waitError });
+        retries.push({
+          ...entry,
+          ...evidence,
+          batches: files.map((one) => [
+            one.batch,
+            one.status,
+            one.version,
+            one.pointer !== null,
+          ]),
+        });
       }
       rec.observe('retrySums', retries);
       const devices = takeDevices(250);
