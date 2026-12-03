@@ -68,7 +68,7 @@ This authorization applies only while all of the following conditions hold:
 
 1. The contractor provides ongoing day-to-day IT administration or embedded IT staff for the organization, beyond the Software.
 2. No fee, quote, statement of work, task order, support plan, or billing item is scoped to the Software or priced on it.
-3. The contractor charges no Software-specific fee, surcharge, or higher rate because the organization uses the Software.
+3. The contractor charges no additional fee, surcharge, or higher rate because the organization uses the Software.
 4. The contractor does not offer, advertise, or sell deployment, hosting, consulting, customization, training, or support services for the Software.
 
 The contractor's general fee for the broad IT engagement is permitted when it meets these conditions.
