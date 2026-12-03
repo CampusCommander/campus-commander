@@ -72,6 +72,8 @@ This authorization applies only while all of the following conditions hold:
 4. The contractor does not offer, advertise, or sell deployment, hosting, consulting, customization, training, or support services for the Software.
 
 The contractor's general fee for the broad IT engagement is permitted when it meets these conditions.
+The contractor can bill hours of authorized work on the Software at its standard rate for that engagement.
+Those hours do not break conditions 2 and 3.
 A separate written paid license from the Licensor can permit activities that these conditions exclude.
 
 An authorized contractor must comply with these terms and stay within the organization's authorization.
@@ -79,7 +81,6 @@ The organization remains responsible for use under its authorization.
 An authorized contractor can modify the Software for that organization under Changes and New Works License.
 Compensation for that work is permitted only through the contractor's general fee or standard rate for the broad IT engagement.
 That compensation remains subject to all four conditions above.
-Hours recorded at that standard rate are not a fee scoped to the Software.
 The contractor must not offer, advertise, license, or sell a modification to any other party.
 The contractor must not charge any party for access to a modification or for its reuse.
 Another Eligible Organization can receive a modification only without charge, under Distribution License.
