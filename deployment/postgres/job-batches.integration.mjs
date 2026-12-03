@@ -39,6 +39,11 @@ export async function qualifyJobBatches({
     const previewMark = previews.length;
     const principalMark = principals.length;
     try {
+      // Every check owns the reservation state of the shared customer. The suite runs every module
+      // on one database with one connection row, so a pipeline job that an earlier module left
+      // otherwise counts in the slot limit and in the fair share (B10d removed the suites that
+      // ended those rows).
+      await clearPipeline();
       await body();
       results.push(`${name}: pass`);
     } catch (error) {
@@ -234,6 +239,27 @@ export async function qualifyJobBatches({
       customer,
       concurrency,
     ]);
+  /**
+   * End every pipeline job and open batch of the shared customer that an earlier check or module
+   * left. One database and one connection row serve every module of the suite, so a leftover job
+   * otherwise takes a slot of the pass limit and a share of the fair order.
+   */
+  const clearPipeline = async () => {
+    await admin(
+      `UPDATE cc.job_batches b SET status='skipped',attempt_id=NULL,execution_id=NULL,
+        lease_expires_at=NULL,start_deadline_at=NULL,close_reason='interrupted',
+        settled_at=clock_timestamp(),changed_at=clock_timestamp()
+      WHERE b.status IN ('pending','starting','running') AND b.job_id IN
+        (SELECT job_id FROM cc.jobs WHERE customer_id=$1 AND batch_count IS NOT NULL)`,
+      [customer],
+    );
+    await admin(
+      `UPDATE cc.jobs SET status='failed',failure=COALESCE(failure,'interrupted'),
+        finished_at=COALESCE(finished_at,clock_timestamp()),changed_at=clock_timestamp()
+      WHERE customer_id=$1 AND batch_count IS NOT NULL AND status='running'`,
+      [customer],
+    );
+  };
   const claim = (jobId, batch, attempt) =>
     result('SELECT cc.claim_job_batch($1,$2,$3,$4,$5) AS result', [
       customer,
@@ -1312,6 +1338,41 @@ export async function qualifyJobBatches({
         assert.equal(failedRow.status, 'failed');
         assert.equal(failedRow.failure, 'quota');
         assert.notEqual(failedRow.finished_at, null);
+      },
+    );
+
+    await check(
+      'a pass counts only the jobs of its own check, never a pipeline job an earlier module left',
+      async () => {
+        // The suite keeps one connection row, so a leftover of an earlier module stays visible to
+        // the reservation. This is the shape that failed before the module cleared the shared
+        // state: one running job with one pending batch and no active batch.
+        const leftover = await makeJob({ batches: 1, itemCount: 1 });
+        assert.equal((await jobRow(leftover)).status, 'running');
+        await clearPipeline();
+        const closed = await jobRow(leftover);
+        assert.equal(closed.status, 'failed');
+        assert.equal(closed.failure, 'interrupted');
+        const closedBatch = await batchRow(leftover, 0);
+        assert.equal(closedBatch.status, 'skipped');
+        assert.equal(closedBatch.close_reason, 'interrupted');
+        // The pass after the clear shares its slots between this check's two jobs alone.
+        const first = await makeJob({ batches: 4 });
+        const second = await makeJob({ batches: 4 });
+        const reserved = await reserve(4);
+        assert.equal(reserved.length, 4);
+        assert.equal(
+          reserved.some((entry) => entry.jobId === leftover),
+          false,
+        );
+        assert.equal(
+          reserved.filter((entry) => entry.jobId === first).length,
+          2,
+        );
+        assert.equal(
+          reserved.filter((entry) => entry.jobId === second).length,
+          2,
+        );
       },
     );
 
