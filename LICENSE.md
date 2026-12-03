@@ -1,4 +1,4 @@
-# Campus Commander Community License 1.1.0
+# Campus Commander Community License 1.1.1
 
 This license applies to original Campus Commander code and documentation distributed with these terms.
 
