@@ -1611,8 +1611,12 @@ export async function qualifyDeviceWritesOnMock({
       const state = await job(receipt.displayId);
       assert.equal(state.status, 'completed', JSON.stringify(state));
       const [operation] = await operations(receipt.displayId);
+      // A status item holds no field row, so the operations route carries its requested status
+      // at the item level. A read-back outcome of succeeded means the observed status matched
+      // that request (worker/src/job-batch-readback.ts), and the mock device read below proves
+      // the observation.
       assert.deepEqual(
-        [operation.outcome, operation.verifiedBy, operation.observedValue],
+        [operation.outcome, operation.verifiedBy, operation.requestedValue],
         ['succeeded', 'read-back', 'DEPROVISIONED'],
         JSON.stringify(operation),
       );
