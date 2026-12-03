@@ -1410,5 +1410,5 @@ BEGIN
 END;
 $$;
 
-REVOKE ALL ON FUNCTION cc.admit_device_update_job(text),
-  cc.request_job_cancel(uuid,integer,text,text,uuid) FROM PUBLIC;
+REVOKE ALL ON FUNCTION cc.request_job_cancel(uuid,integer,text,text,uuid),
+  cc.admit_device_update_job(text) FROM PUBLIC;
