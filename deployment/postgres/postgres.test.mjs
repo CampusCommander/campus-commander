@@ -114,6 +114,8 @@ test('the release identifies its SQL migration by content checksum', async () =>
       '015-restore-revalidation',
       '016-device-inventory',
       '017-jobs',
+      '017-device-write-jobs',
+      '017-device-file-jobs',
       '018-device-write-access',
       '019-user-inventory',
       '020-user-sync',
@@ -139,4 +141,85 @@ test('the release identifies its SQL migration by content checksum', async () =>
   );
   for (const migration of migrations)
     assert.match(migration.checksum, /^[a-f0-9]{64}$/);
+});
+
+const splitStatements = (sql) => {
+  const statements = [];
+  let start = null;
+  let index = 0;
+  while (index < sql.length) {
+    if (sql.startsWith('--', index)) {
+      const end = sql.indexOf('\n', index);
+      index = end === -1 ? sql.length : end;
+      continue;
+    }
+    if (sql.startsWith('/*', index)) {
+      const end = sql.indexOf('*/', index + 2);
+      index = end === -1 ? sql.length : end + 2;
+      continue;
+    }
+    if (/\s/.test(sql[index])) {
+      index += 1;
+      continue;
+    }
+    start ??= index;
+    if (sql[index] === "'") {
+      index += 1;
+      while (index < sql.length) {
+        if (sql[index] === "'") {
+          if (sql[index + 1] === "'") {
+            index += 2;
+            continue;
+          }
+          index += 1;
+          break;
+        }
+        index += 1;
+      }
+      continue;
+    }
+    if (sql[index] === '"') {
+      const end = sql.indexOf('"', index + 1);
+      index = end === -1 ? sql.length : end + 1;
+      continue;
+    }
+    if (sql[index] === '$') {
+      const tag = /^\$[A-Za-z_][A-Za-z0-9_]*\$|^\$\$/.exec(
+        sql.slice(index),
+      )?.[0];
+      if (tag) {
+        const end = sql.indexOf(tag, index + tag.length);
+        index = end === -1 ? sql.length : end + tag.length;
+        continue;
+      }
+    }
+    index += 1;
+    if (sql[index - 1] === ';') {
+      statements.push(sql.slice(start, index));
+      start = null;
+    }
+  }
+  return statements;
+};
+
+test('the three 017 migration files hold no statement in common', async () => {
+  const migrations = await loadMigrations();
+  const files = [
+    '017-jobs',
+    '017-device-write-jobs',
+    '017-device-file-jobs',
+  ].map((id) => {
+    const migration = migrations.find((candidate) => candidate.id === id);
+    assert.ok(migration, `${id} is a migration`);
+    return { id, statements: new Set(splitStatements(migration.sql)) };
+  });
+  for (const file of files)
+    assert.ok(file.statements.size > 0, `${file.id} holds a statement`);
+  for (let left = 0; left < files.length; left += 1)
+    for (let right = left + 1; right < files.length; right += 1)
+      for (const statement of files[left].statements)
+        assert.ok(
+          !files[right].statements.has(statement),
+          `${files[left].id} and ${files[right].id} share a statement: ${statement.slice(0, 80)}`,
+        );
 });
