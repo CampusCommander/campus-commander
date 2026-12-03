@@ -4,7 +4,8 @@ import { randomUUID } from 'node:crypto';
 /**
  * K16: the category job worker of document B sections 6.2, 7.3, 7.4, and 9. The checks drive the
  * admission, the claim, the settlement, the schema cache write, the purge, C12, the cancel, and the
- * recovery through the runtime role. A device job header proves the one write slot is shared (E8).
+ * recovery through the runtime role. A running pipeline device job leaves the write slot free (J1,
+ * J12), and a pipeline job refuses this call's cancel.
  */
 export async function qualifyUserCategoryJobs({
   runtime,
@@ -41,6 +42,7 @@ export async function qualifyUserCategoryJobs({
       [connection.credential_id, envelope],
     );
   const principals = [];
+  const pipelineJobs = [];
   const results = [];
   const failures = [];
   const check = async (name, body) => {
@@ -208,11 +210,43 @@ export async function qualifyUserCategoryJobs({
     );
     return { jobId, planId, displayId: row.display_id };
   };
-  const admit = (held = false) =>
-    result('SELECT cc.admit_device_update_job($1,$2) AS result', [
-      customer,
-      held,
-    ]);
+  const admit = () =>
+    result('SELECT cc.admit_device_update_job($1) AS result', [customer]);
+  /**
+   * One running pipeline write job, as `cc.create_job_plan` and the first batch claim write it. The
+   * header holds the batch count, so the route switch reads the job as a pipeline job and no
+   * admission or write slot applies to it.
+   */
+  const pipelineJob = async () => {
+    const previewId = randomUUID();
+    const jobId = randomUUID();
+    await migrator.query(
+      `INSERT INTO cc.device_update_previews(preview_id,display_id,customer_id,created_by,
+        permission_version,generation,action,action_version,selected,eligible,unchanged,excluded,
+        manifest_digest,expires_at)
+       VALUES($1,cc.job_display_id('PV',nextval('cc.preview_number_pv')),$2,$3,1,$4,
+        'annotated-location',1,1,1,0,0,'manifest-digest',clock_timestamp()+interval '1 hour')`,
+      [previewId, customer, manager, generation],
+    );
+    const row = (
+      await migrator.query(
+        `INSERT INTO cc.jobs(job_id,display_id,customer_id,kind,scope_kind,status,requested_by,
+          generation,target_count,correlation_id,batch_size,batch_count)
+         VALUES($1,cc.job_display_id('UPD',nextval('cc.job_number_upd')),$2,'device-update',
+          'devices','running',$3,$4,1,$5,250,1)
+         RETURNING display_id`,
+        [jobId, customer, manager, generation, randomUUID()],
+      )
+    ).rows[0];
+    await migrator.query(
+      `INSERT INTO cc.device_update_jobs(job_id,preview_id,action,confirmed_by,
+        confirmer_permission_version,delegated_subject)
+       VALUES($1,$2,'annotated-location',$3,1,'admin@example.org')`,
+      [jobId, previewId, manager],
+    );
+    pipelineJobs.push(jobId);
+    return { jobId, previewId, displayId: row.display_id };
+  };
   const claim = (jobId, token, attempt = randomUUID()) =>
     result('SELECT cc.claim_user_schema_change($1,$2,$3,$4) AS result', [
       customer,
@@ -1965,6 +1999,243 @@ export async function qualifyUserCategoryJobs({
         assert.equal(delayedRow.failure, 'interrupted');
       },
     );
+
+    await check(
+      'B10e a running pipeline device job leaves the write slot free, so a queued category job is admitted',
+      async () => {
+        const pipeline = await pipelineJob();
+        const queued = await makeJob({
+          action: 'create-category',
+          schemaName: 'SlotInfo',
+          body: {
+            schemaName: 'SlotInfo',
+            displayName: 'Slot Info',
+            fields: [
+              { fieldName: 'Code', displayName: 'Code', fieldType: 'STRING' },
+            ],
+          },
+        });
+        // The admission takes the lowest target count, then the oldest row. Another suite of this run
+        // may leave a pending user job of this customer, so this job moves ahead of every row.
+        await migrator.query(
+          `UPDATE cc.jobs SET target_count=1,created_at=clock_timestamp()-interval '100 years'
+            WHERE job_id=$1`,
+          [queued.jobId],
+        );
+        const admitted = await admit();
+        assert.equal(admitted?.jobId, queued.jobId);
+        assert.equal(admitted?.kind, 'user-schema-change');
+        // The pipeline job keeps running and took no admission state and no write slot.
+        const running = await one(
+          'SELECT status,admitted_at FROM cc.jobs WHERE job_id=$1',
+          [pipeline.jobId],
+        );
+        assert.equal(running.status, 'running');
+        assert.equal(running.admitted_at, null);
+      },
+    );
+
+    await check(
+      'B10e the cancel refuses a pipeline device job and changes no row',
+      async () => {
+        const pipeline = await pipelineJob();
+        const correlation = randomUUID();
+        const read = () =>
+          one(
+            `SELECT status,revision,cancel_requested_at::text AS cancel_requested_at,
+              cancel_requested_by,finished_at::text AS finished_at
+             FROM cc.jobs WHERE job_id=$1`,
+            [pipeline.jobId],
+          );
+        const before = await read();
+        let refusal;
+        try {
+          await result(
+            'SELECT cc.request_job_cancel($1,1,$2,$3,$4) AS result',
+            [manager, customer, pipeline.displayId, correlation],
+          );
+        } catch (error) {
+          refusal = error;
+        }
+        assert.equal(refusal?.code, '22023');
+        assert.equal(refusal?.message, 'The cancel request is invalid.');
+        assert.deepEqual(await read(), before);
+        assert.equal(
+          (
+            await one(
+              'SELECT count(*)::integer AS n FROM cc.security_events WHERE correlation_id=$1',
+              [correlation],
+            )
+          ).n,
+          0,
+        );
+      },
+    );
+
+    await check(
+      'B10e a fresh migration holds no old write path object',
+      async () => {
+        const functions = [
+          'accept_device_update_hold',
+          'abandon_device_update_start',
+          'claim_device_command_polls',
+          'claim_device_update_batch',
+          'claim_device_update_verification',
+          'clean_device_update_hold',
+          'confirm_device_update_preview',
+          'device_update_terminal_status',
+          'due_device_command_polls',
+          'fence_device_update_operations',
+          'finalize_device_update_job',
+          'finish_device_update_job',
+          'prepare_device_update_finish',
+          'read_device_update_verification',
+          'record_device_command_poll_start',
+          'record_device_update_start',
+          'recover_device_update_jobs',
+          'refresh_device_update_counters',
+          'release_device_command_poll',
+          'release_device_update_batch',
+          'renew_device_update_batch',
+          'report_device_update_backoff',
+          'settle_device_command_polls',
+          'settle_device_update_operations',
+          'skip_device_update_pending',
+        ];
+        assert.deepEqual(
+          (
+            await migrator.query(
+              `SELECT p.proname FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace
+               WHERE n.nspname='cc' AND p.proname=ANY($1::text[]) ORDER BY p.proname`,
+              [functions],
+            )
+          ).rows,
+          [],
+        );
+        for (const table of [
+          'device_update_batches',
+          'device_update_operations',
+          'device_update_operation_fields',
+        ])
+          assert.equal(
+            (await one('SELECT to_regclass($1) AS name', [`cc.${table}`])).name,
+            null,
+          );
+        assert.deepEqual(
+          (
+            await migrator.query(
+              `SELECT column_name FROM information_schema.columns
+               WHERE table_schema='cc' AND table_name='device_update_jobs'
+                 AND column_name=ANY($1::text[]) ORDER BY column_name`,
+              [
+                [
+                  'backoff_attempt',
+                  'backoff_reported_at',
+                  'backoff_sequence',
+                  'batch_count',
+                  'batch_size',
+                  'dispatch_count',
+                  'dispatch_token',
+                  'first_claimed_at',
+                  'hold_attempt',
+                  'hold_cleaned_at',
+                  'hold_sequence',
+                  'hold_written_at',
+                  'kestra_execution_id',
+                  'poll_execution_id',
+                  'poll_lease_expires_at',
+                  'poll_lease_id',
+                  'result_artifact_id',
+                  'start_deadline_at',
+                  'wait_for_job_id',
+                ],
+              ],
+            )
+          ).rows,
+          [],
+        );
+        assert.equal(
+          (
+            await one(
+              `SELECT count(*)::integer AS n FROM information_schema.columns
+               WHERE table_schema='cc' AND table_name='device_update_jobs'
+                 AND column_name=ANY($1::text[])`,
+              [
+                [
+                  'preview_id',
+                  'import_job_id',
+                  'action',
+                  'confirmed_by',
+                  'confirmer_permission_version',
+                  'delegated_subject',
+                  'heartbeat_at',
+                  'manifest_artifact_id',
+                  'scope_observations',
+                  'scope_failure',
+                ],
+              ],
+            )
+          ).n,
+          10,
+        );
+        assert.deepEqual(
+          (
+            await migrator.query(
+              `SELECT indexname FROM pg_indexes WHERE schemaname='cc' AND
+                indexname IN ('jobs_one_running','jobs_admission',
+                  'device_update_jobs_waiting','jobs_admission_value') ORDER BY indexname`,
+            )
+          ).rows.map((row) => row.indexname),
+          ['jobs_admission', 'jobs_one_running'],
+        );
+      },
+    );
+
+    await check(
+      'B10e the application role holds the admission, the cancel, the link, and the receipt, and PUBLIC holds none',
+      async () => {
+        const signatures = [
+          'cc.admit_device_update_job(text)',
+          'cc.request_job_cancel(uuid,integer,text,text,uuid)',
+          'cc.link_device_import_jobs(uuid,integer,text,uuid,uuid,jsonb,jsonb,uuid)',
+          'cc.device_update_receipt(uuid)',
+        ];
+        for (const signature of signatures)
+          assert.equal(
+            (
+              await one('SELECT has_function_privilege($1,$2,$3) AS granted', [
+                'cc-app',
+                signature,
+                'EXECUTE',
+              ])
+            ).granted,
+            true,
+            `${signature} is executable by the application role.`,
+          );
+        // PostgreSQL grants EXECUTE on a new function to PUBLIC, so a definition that moved to a
+        // later migration must take that grant back.
+        assert.equal(
+          (
+            await one(
+              `SELECT count(*)::integer AS n
+               FROM pg_proc p JOIN pg_namespace s ON s.oid=p.pronamespace,
+                 aclexplode(COALESCE(p.proacl,'{}'::aclitem[])) a
+               WHERE s.nspname='cc' AND p.proname=ANY($1::text[]) AND
+                 a.grantee=0 AND a.privilege_type='EXECUTE'`,
+              [
+                [
+                  'admit_device_update_job',
+                  'request_job_cancel',
+                  'link_device_import_jobs',
+                  'device_update_receipt',
+                ],
+              ],
+            )
+          ).n,
+          0,
+        );
+      },
+    );
   } finally {
     if (originalEnvelope === null)
       await migrator.query(
@@ -1975,6 +2246,20 @@ export async function qualifyUserCategoryJobs({
       'UPDATE cc.google_connection SET active=$2 WHERE customer_id=$1',
       [customer, wasActive],
     );
+    if (pipelineJobs.length) {
+      // The preview rows of these jobs name their creator, so they leave before the principal row.
+      const previews = await migrator.query(
+        'SELECT preview_id FROM cc.device_update_jobs WHERE job_id=ANY($1::uuid[])',
+        [pipelineJobs],
+      );
+      await migrator.query('DELETE FROM cc.jobs WHERE job_id=ANY($1::uuid[])', [
+        pipelineJobs,
+      ]);
+      await migrator.query(
+        'DELETE FROM cc.device_update_previews WHERE preview_id=ANY($1::uuid[])',
+        [previews.rows.map((row) => row.preview_id)],
+      );
+    }
     await migrator.query(
       `DELETE FROM cc.jobs WHERE job_id IN (SELECT job_id FROM cc.user_schema_change_jobs
         WHERE plan_id IN (SELECT plan_id FROM cc.user_category_plans WHERE customer_id=$1))`,

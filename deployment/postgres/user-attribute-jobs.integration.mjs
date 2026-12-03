@@ -215,11 +215,8 @@ export async function qualifyUserAttributeJobs({
     );
     return { jobId, previewId, displayId: row.display_id };
   };
-  const admit = (held = false) =>
-    result('SELECT cc.admit_device_update_job($1,$2) AS result', [
-      customer,
-      held,
-    ]);
+  const admit = () =>
+    result('SELECT cc.admit_device_update_job($1) AS result', [customer]);
   const header = async (jobId) =>
     (await one(
       'SELECT j.*,u.dispatch_token,u.dispatch_count,u.attempt FROM cc.jobs j LEFT JOIN cc.user_attribute_update_jobs u USING(job_id) WHERE j.job_id=$1',

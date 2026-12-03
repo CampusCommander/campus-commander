@@ -299,9 +299,9 @@ export async function qualifyJobDetail({
     );
     await admin(
       `INSERT INTO cc.device_update_jobs(job_id,preview_id,action,confirmed_by,
-        confirmer_permission_version,delegated_subject,batch_size,batch_count)
-        VALUES($1,$2,'annotated-location',$3,1,'admin@example.org',250,$4)`,
-      [jobId, previewId, requester, batchCount],
+        confirmer_permission_version,delegated_subject)
+        VALUES($1,$2,'annotated-location',$3,1,'admin@example.org')`,
+      [jobId, previewId, requester],
     );
     const display = (
       await adminRow('SELECT display_id FROM cc.jobs WHERE job_id=$1', [jobId])

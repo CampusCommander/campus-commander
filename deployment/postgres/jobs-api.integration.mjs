@@ -282,15 +282,9 @@ export async function qualifyJobsApi({ runtime, migrator, issuer }) {
       );
     await admin(
       `INSERT INTO cc.device_update_jobs(job_id,preview_id,action,confirmed_by,confirmer_permission_version,
-        delegated_subject,batch_size,batch_count)
-      VALUES($1,$2,$3,$4,1,'admin@example.org',250,$5)`,
-      [
-        job.job_id,
-        previewId,
-        action,
-        requestedBy,
-        Math.max(1, Math.ceil(operations / 250)),
-      ],
+        delegated_subject)
+      VALUES($1,$2,$3,$4,1,'admin@example.org')`,
+      [job.job_id, previewId, action, requestedBy],
     );
     return job;
   };

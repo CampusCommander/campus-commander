@@ -194,17 +194,9 @@ export async function qualifyJobBatches({
       previews.push(previewId);
       await admin(
         `INSERT INTO cc.device_update_jobs(job_id,preview_id,action,confirmed_by,
-          confirmer_permission_version,delegated_subject,batch_size,batch_count)
-        VALUES($1,$2,$3,$4,$5,'admin@example.org',$6,$7)`,
-        [
-          jobId,
-          previewId,
-          authority.action,
-          authority.id,
-          authority.version,
-          batchSize ?? itemCount,
-          batches,
-        ],
+          confirmer_permission_version,delegated_subject)
+        VALUES($1,$2,$3,$4,$5,'admin@example.org')`,
+        [jobId, previewId, authority.action, authority.id, authority.version],
       );
     }
     for (let index = 0; index < batches; index += 1) {

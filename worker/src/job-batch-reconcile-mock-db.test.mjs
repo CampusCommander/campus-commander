@@ -300,16 +300,9 @@ async function createJob(confirmer, totalItems) {
   );
   await migrator.query(
     `INSERT INTO cc.device_update_jobs(job_id,preview_id,action,confirmed_by,
-      confirmer_permission_version,delegated_subject,batch_size,batch_count)
-     VALUES($1,$2,'annotated-location',$3,$4,$5,$6,1)`,
-    [
-      jobId,
-      previewId,
-      confirmer.id,
-      confirmer.version,
-      domain.adminEmail,
-      Math.min(totalItems, 250),
-    ],
+      confirmer_permission_version,delegated_subject)
+     VALUES($1,$2,'annotated-location',$3,$4,$5)`,
+    [jobId, previewId, confirmer.id, confirmer.version, domain.adminEmail],
   );
   return jobId;
 }
