@@ -332,6 +332,8 @@ interface RunContext {
   cancelRequested: boolean;
   stopReason: string | null;
   failureCode: string | null;
+  /** The job failure that the database accepted for this attempt. It stops new work only. */
+  recordedFailure: string | null;
   scopeFailure: string | null;
   fenced: boolean;
   publishFailure: boolean;
@@ -658,6 +660,7 @@ export class JobBatchRunner {
       cancelRequested: false,
       stopReason: null,
       failureCode: credential === null ? 'key-unavailable' : null,
+      recordedFailure: null,
       scopeFailure: null,
       fenced: false,
       publishFailure: false,
@@ -1816,7 +1819,11 @@ export class JobBatchRunner {
       }
       if (typeof answer.stopReason === 'string' && answer.stopReason !== '') {
         ctx.stopReason = answer.stopReason;
-        stop.abort();
+        // Section 5.7: the job failure that this attempt reported stops new work. It does not
+        // end the read-back of the unknown items of the batch, which runs before the final
+        // version (6.3 line 339). An abort here would end the 30-second read-back wait before
+        // any device is read, because both waits are 30 seconds.
+        if (answer.stopReason !== ctx.recordedFailure) stop.abort();
       }
     } catch (error) {
       const failure =
@@ -1858,6 +1865,7 @@ export class JobBatchRunner {
       // with that accepted failure, not with its local code.
       ctx.stopReason =
         typeof answer.failure === 'string' ? answer.failure : ctx.failureCode;
+      ctx.recordedFailure = ctx.stopReason;
       return;
     }
     if (answer.reason === 'cancel-requested') {

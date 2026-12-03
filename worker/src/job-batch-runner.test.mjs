@@ -1543,6 +1543,99 @@ test('a lost request then a refusal is read back to succeeded with the refusal k
   ]);
 });
 
+test('a recorded job failure does not abort the read-back across a renewal tick', async () => {
+  const harness = timerHarness();
+  const fixtureValue = fixture();
+  // 031:400-402 answers every renewal with COALESCE(batch.stop_reason, job.failure), so a
+  // failure that is already recorded comes back as the stop of the batch on the next tick.
+  const recorded = () =>
+    fixtureValue.database.calls.some(({ sql }) =>
+      sql.includes('cc.record_job_batch_failure'),
+    );
+  fixtureValue.state.renew = () => ({
+    outcome: 'renewed',
+    cancelRequested: false,
+    stopReason: recorded() ? 'permission-denied' : null,
+  });
+  seedInput(fixtureValue.store, inputFile([updateItem(1, 'd1')]));
+  fixtureValue.reader.patchDevices = async (
+    _credential,
+    _customer,
+    writes,
+    _signal,
+    options,
+  ) => {
+    const id = writes[0].deviceId;
+    await options.onSend([id]);
+    // The request applies and its answer is lost, so the round records a retry.
+    await options.onResponse({
+      id,
+      request: { id },
+      attempts: { quota: 0, transient: 0 },
+      status: 0,
+      outcome: {
+        kind: 'retry',
+        failure: {
+          kind: 'transient',
+          status: 0,
+          reason: 'timeout',
+          attempts: { quota: 0, transient: 0 },
+          body: null,
+        },
+        retryInMs: 12_000,
+      },
+    });
+    // The retry then meets an auth refusal. The item settles unknown and the attempt records
+    // permission-denied.
+    await options.onResponse({
+      id,
+      request: { id },
+      attempts: { quota: 0, transient: 1 },
+      status: 403,
+      outcome: {
+        kind: 'failed',
+        failure: {
+          kind: 'auth',
+          status: 403,
+          reason: 'forbidden',
+          attempts: { quota: 0, transient: 1 },
+          body: null,
+        },
+      },
+    });
+    await options.onBatch({ round: 2, sentCount: 1 });
+  };
+  const answer = await runnerOf(fixtureValue, {
+    timers: harness.timers,
+    sleep: async (milliseconds, signal) => {
+      fixtureValue.state.clockMs += milliseconds;
+      // The 30 s lease tick of section 6.2 lands inside the 30 s read-back wait of 5.7.
+      harness.fireInterval(30_000);
+      await new Promise((resolve) => setImmediate(resolve));
+      return !signal.aborted;
+    },
+  }).run(requestOf(), AbortSignal.timeout(5_000));
+  assert.equal(answer.outcome, 'settled');
+  assert.equal(answer.failure, 'permission-denied');
+  // A renewal that reports the recorded failure must not cancel the read-back that section
+  // 6.3 places before the final version.
+  assert.deepEqual(fixtureValue.state.readBacks, [['d1']]);
+  const final = stagedVersions(fixtureValue.store).at(-1);
+  assert.deepEqual(
+    [final.items[0].outcome, final.items[0].reason, final.items[0].verifiedBy],
+    ['succeeded', null, 'read-back'],
+  );
+  assert.deepEqual(JSON.parse(fixtureValue.state.publishCalls.at(-1).counts), {
+    succeeded: 1,
+    failed: 0,
+    unknown: 0,
+    skipped: 0,
+    cancelled: 0,
+    expired: 0,
+    issued: 0,
+  });
+});
+
 test('an invalid_scope part answer records the scope failure of the observation', async () => {
   const fixtureValue = fixture();
   seedInput(fixtureValue.store, inputFile([updateItem(1, 'd1')]));
