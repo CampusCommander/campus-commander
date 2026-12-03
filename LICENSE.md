@@ -133,7 +133,7 @@ These terms promise no future versions, updates, maintenance, support, or servic
 
 Uses outside these grants require a separate written paid license from the Licensor before that use begins.
 This includes use by businesses and nonprofits that do not satisfy Eligible Organizations, except for expressly authorized contractor activities.
-It includes a for-profit business that sells, advertises, or separately bills services for the Software.
+It includes any third party that sells, advertises, or separately bills services for the Software.
 It includes reuse of copyright-protected portions of the Software in products or services outside Permitted Purposes.
 A quotation, request, or payment alone does not define a commercial license or grant rights.
 
