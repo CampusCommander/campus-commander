@@ -403,10 +403,10 @@ export class JobService {
 
   private async admitLocked(customerId: string): Promise<boolean> {
     const after = await this.maxPublication(customerId);
-    // Card B10e removes the hold parameter. No hold exists, so the flag reads false.
+    // Card B10e removed the hold parameter. The admission reads the customer only.
     const admitted = await this.result<AdmittedJob | null>(
-      'SELECT cc.admit_device_update_job($1,$2) AS result',
-      [customerId, false],
+      'SELECT cc.admit_device_update_job($1) AS result',
+      [customerId],
     );
     // An admission, a label, a refused start, and a recovery run publish at once (design sections
     // 3.2, 6.5). A publication failure leaves the rows for the relay and cancels no committed

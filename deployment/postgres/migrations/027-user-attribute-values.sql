@@ -20,12 +20,14 @@ ALTER TABLE cc.jobs ADD CONSTRAINT jobs_kind_check CHECK(kind IN ('inventory-ref
 ALTER TABLE cc.jobs DROP CONSTRAINT jobs_display_id_check;
 ALTER TABLE cc.jobs ADD CONSTRAINT jobs_display_id_check
   CHECK(display_id ~ '^(UPD|REF|CMD|STS|EXP|IMP|CAT|UAT)-[0-9]{3,}$');
--- A running value job holds the write slot of the device and category jobs, so the Directory write
--- calls never overlap (E8).
-DROP INDEX cc.jobs_one_running;
+-- Section 2.1 row 1 and J1: the one write slot. A running category job or value job holds it, so the
+-- two Directory schema write kinds never overlap (E8). A pipeline device write job holds no slot.
 CREATE UNIQUE INDEX jobs_one_running ON cc.jobs(customer_id)
-  WHERE kind IN ('device-update','device-command','device-status','user-schema-change',
-    'user-attribute-update') AND status='running';
+  WHERE kind IN ('user-schema-change','user-attribute-update') AND status='running';
+-- Section 2.1 row 2 and J1: the one admission order index. Both user kinds take accepted, queued, or
+-- held before admission, in the order that `cc.admit_device_update_job` reads.
+CREATE INDEX jobs_admission ON cc.jobs(customer_id,target_count,created_at,display_id)
+  WHERE kind IN ('user-schema-change','user-attribute-update') AND status IN ('accepted','queued','held');
 
 -- One value preview: the frozen final value of each user and attribute (B sections 8.4 and 10). A
 -- selection reads the cached values, and an edit list carries a baseline for each edit. The digest
