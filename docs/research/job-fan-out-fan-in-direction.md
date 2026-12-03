@@ -5,7 +5,7 @@ The owner answered decisions O1 to O5 and the seven addendum questions the same 
 
 Source: the owner, main chat, 2026-11-29. The [owner direction](#owner-direction--2026-11-29) section quotes him.
 Original source: the [2026-07-22 architecture](../archive/architecture/2026-07-22-campus-commander-architecture.md#3-jobs-pipeline-architecture-file-driven-pattern), sections 2 to 4.
-Repository: `origin/main` at `a3038d3`.
+Repository: `origin/main` at `a3038d3`. The gap table and its line citations describe that commit, before cards B1 to B10. Card B10f later split `017-jobs.sql` into `017-jobs.sql`, `017-device-write-jobs.sql`, and `017-device-file-jobs.sql`.
 
 Replaces, for separate jobs:
 
@@ -241,3 +241,36 @@ This version updates these records:
 | `docs/current-work.md`                            | The entry records the answers.                               |
 
 The design addendum replaces the admission hold section of `docs/portfolio/03-architecture.md` and its audit scope text.
+
+## Owner rulings during the build — 2026-12-02
+
+During card B9 the main chat asked the owner two questions. Each listed the recommendation as A.
+
+| No.  | Question, condensed from the chat                                                                                            | A (recommended)                                                                  |
+| ---- | ---------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------- |
+| B9-1 | The Waiting list holds jobs of the old write path and pipeline jobs. In which order does it list them?                       | The old jobs first, then the rest by creation time and display ID, capped at 50. |
+| B9-2 | The status jobs of an import wait for its update job (import record default 6). Rule J1 says that no job blocks another job. | Keep the wait for the import's own update job.                                   |
+
+His answer, verbatim:
+
+<!-- prettier-ignore -->
+> 1) This tool is still in development! No one is using it. there are no OLD job and new job.
+>
+> 2) This scenario can not happen. It would be flagged on the import step. The import check would not allow this to happen.
+
+The built import check accepted a row that deprovisions a device and changes its other fields.
+The main chat then asked him to approve a rejection with a drafted text. He answered "IMP-1) A". Option A is the rejection with this text:
+
+`A row that deprovisions a device cannot change its other fields. Remove the field changes or the Deprovision code.`
+
+| No.   | Decision                                                                                            | Built by                           |
+| ----- | --------------------------------------------------------------------------------------------------- | ---------------------------------- |
+| 1     | The Waiting list is one list of every waiting job, by creation time, then display ID, capped at 50. | Card B9b, PR #322                  |
+| 2     | No job waits for another job. The status jobs of an import start beside its update job.             | Cards B9a to B9c, PRs #321 to #323 |
+| IMP-1 | Validation rejects a row that deprovisions a device and changes its other fields.                   | PR #320                            |
+
+- No device write job reaches `queued` or `held`. The user kinds keep their queue until their slice (addendum section 15).
+- A cancel of an import's update job ends only that job, because no status job waits.
+- Since card B10a (PR #324), `waitsForDisplayId` and `waitingDisplayIds` answer `null` for every job. Card F1 removes them from the contract and the client.
+- Card F1 also changes the client text that names a wait. The owner approves its drafted strings at sign-off.
+- This version updates import record defaults 6 and 8, import design decision 7, and the import technical design.

@@ -1,6 +1,6 @@
 # Current work
 
-Updated: 2026-12-01.
+Updated: 2026-12-03.
 
 ## Authorized now
 
@@ -559,7 +559,7 @@ On 2026-11-29 the owner directed parallel fan-out and fan-in for every job. Owne
 <!-- prettier-ignore -->
 > NO job should be blocking. All jobs can run side by side.
 
-The [fan-out direction record](research/job-fan-out-fan-in-direction.md) quotes him in full and holds the gap analysis.
+The [fan-out direction record](research/job-fan-out-fan-in-direction.md) quotes him in full and holds the gap analysis. Rows B1 to B10 of the card plan have merged. On 2026-12-02 the owner ruled that no job waits for another job. The [direction record](research/job-fan-out-fan-in-direction.md#owner-rulings-during-the-build--2026-12-02) quotes him. Records written before card B9 describe the old device write path, and the fan-out design replaces those parts. Their `017-jobs.sql` line citations name the file before card B10f split it.
 
 It replaces the single write slot. The owner answered its decisions O1 to O5 the same day. He answered the seven questions of the [design addendum](superpowers/specs/2026-11-29-job-fan-out-fan-in-design.md).
 He then authorized the build. The direction record quotes his words. The addendum card plan (section 16) carries the build.

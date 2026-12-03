@@ -19,7 +19,7 @@ This addendum replaces these parts of earlier designs:
 ## Conventions
 
 - `wj §N` names a section of the device-write jobs design. `cancel §N` names a section of the job cancel design, and `cancel DN` names item N of its decision summary.
-- `017`, `024`, `027`, and `029` name files in `deployment/postgres/migrations/`.
+- `017`, `024`, `027`, and `029` name files in `deployment/postgres/migrations/`. Their line citations, and those of `017-jobs.sql`, hold at the repository base `a3038d3`. Card B10f later split `017-jobs.sql` into `017-jobs.sql`, `017-device-write-jobs.sql`, and `017-device-file-jobs.sql`.
 - `batch:N` cites `libs/google-connection/src/lib/batch.ts`. `devices:N` cites `libs/google-connection/src/lib/devices.ts`.
 - J1 to J18 name the rules of the direction record.
 - Each choice names its source: a rule, an earlier owner-approved record, or "engineering choice".
