@@ -13,7 +13,7 @@ Scope: export devices, edit the file, import it in one of two modes, review, exe
 Every job also gains Cancel pending work.
 
 Source: the owner's technical design of his earlier implementation, his notes on how that implementation behaves, and his decisions. He supplied them on 2026-10-26.
-Baseline: repository `origin/main` at `89d5478`.
+Baseline: repository `origin/main` at `89d5478`. Card B10f of the fan-out design later split `017-jobs.sql` into three files. Its line citations hold at this baseline only.
 
 Workflow record: [batch update through export and import](../workflows/batch-update-export-import.md), proposed.
 Workflow gap: [G16](../workflow-gaps.md). This design replaces the stored-baseline comparison. [Section 22](#22-records-to-update-and-next-steps) lists the affected records.
@@ -219,24 +219,24 @@ The owner's example is a set of library devices that returns to the same configu
 
 ## 5. Architecture and reuse
 
-| Responsibility           | Campus Commander component                                                                                                                                                                            | State                                   |
-| ------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------- |
-| Entry points             | Bulk Actions menu, `frontend/src/app/devices/devices.html:196-222`                                                                                                                                    | Adds Export and Import                  |
-| Export and import sheets | Bulk action sheet, `docs/ui/patterns.md:76-82`                                                                                                                                                        | New content in the existing pattern     |
-| Export scope             | Server-side selection. It expires 12 hours after its last change, `api/src/app/devices/device-selection.ts:13`.                                                                                       | Reused                                  |
-| Jobs                     | `cc.jobs`, the Jobs page, and job details, `libs/application-contracts/src/lib/jobs.ts`                                                                                                               | Adds prefixes `EXP` and `IMP`           |
-| Files                    | Artifact store: stage, publish, read, and remove, `api/src/app/storage/storage.service.ts:24-33`                                                                                                      | Reused                                  |
-| Upload                   | No upload route exists. The edge buffers request bodies and caps them, `deployment/bootstrap/application-edge.mjs:184-201`.                                                                           | New streaming route                     |
-| Current values           | Entity cache. A device counts as fresh for 24 hours, `libs/application-contracts/src/lib/entity-cache.ts:16-19`.                                                                                      | Reused                                  |
-| Refresh of stale devices | Fresh read of the edit route: Directory reads in batches of 1,000, stored as refresh reads, `api/src/app/devices/device-fresh-read.ts:89-94` and `libs/google-connection/src/lib/devices.ts:718-745`. | Reused in the validation job            |
-| Field rules              | `DEVICE_UPDATE_FIELD_LIMITS` and `deviceUpdateChangeSchema`, `libs/application-contracts/src/lib/devices.ts:437-538`                                                                                  | Reused                                  |
-| Status rules             | Status actions, permissions, and typed phrases, `libs/application-contracts/src/lib/device-actions.ts:40-66`. Four Deprovision reasons, `libs/application-contracts/src/lib/devices.ts:588-606`.      | Reused                                  |
-| Update preview           | Edit-list preview with a baseline per edit and the conflict rule, `api/src/app/devices/device-updates.ts:216-284`                                                                                     | Reused at Execute                       |
-| Status preview           | One action, and one reason for Deprovision. It takes a selection key today, `libs/application-contracts/src/lib/device-actions.ts:77-101`.                                                            | Adds a device-list input                |
-| Execution                | Update job `UPD` and status jobs `STS`, with read-back and cache update. Confirmation is idempotent, `docs/superpowers/specs/2026-10-16-device-write-jobs-design.md:578`.                             | Reused                                  |
-| Job order                | One write job runs at a time. Admission orders waiting jobs by target count, `docs/superpowers/specs/2026-10-16-device-write-jobs-design.md:280`.                                                     | Adds a wait for the import's update job |
-| Google access            | DWD capability list, `libs/application-contracts/src/lib/google-capabilities.ts`                                                                                                                      | Adds `drive.file`                       |
-| Drive files              | Google Picker in the browser. Sheets and Drive APIs in the worker.                                                                                                                                    | New                                     |
+| Responsibility           | Campus Commander component                                                                                                                                                                            | State                                |
+| ------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------ |
+| Entry points             | Bulk Actions menu, `frontend/src/app/devices/devices.html:196-222`                                                                                                                                    | Adds Export and Import               |
+| Export and import sheets | Bulk action sheet, `docs/ui/patterns.md:76-82`                                                                                                                                                        | New content in the existing pattern  |
+| Export scope             | Server-side selection. It expires 12 hours after its last change, `api/src/app/devices/device-selection.ts:13`.                                                                                       | Reused                               |
+| Jobs                     | `cc.jobs`, the Jobs page, and job details, `libs/application-contracts/src/lib/jobs.ts`                                                                                                               | Adds prefixes `EXP` and `IMP`        |
+| Files                    | Artifact store: stage, publish, read, and remove, `api/src/app/storage/storage.service.ts:24-33`                                                                                                      | Reused                               |
+| Upload                   | No upload route exists. The edge buffers request bodies and caps them, `deployment/bootstrap/application-edge.mjs:184-201`.                                                                           | New streaming route                  |
+| Current values           | Entity cache. A device counts as fresh for 24 hours, `libs/application-contracts/src/lib/entity-cache.ts:16-19`.                                                                                      | Reused                               |
+| Refresh of stale devices | Fresh read of the edit route: Directory reads in batches of 1,000, stored as refresh reads, `api/src/app/devices/device-fresh-read.ts:89-94` and `libs/google-connection/src/lib/devices.ts:718-745`. | Reused in the validation job         |
+| Field rules              | `DEVICE_UPDATE_FIELD_LIMITS` and `deviceUpdateChangeSchema`, `libs/application-contracts/src/lib/devices.ts:437-538`                                                                                  | Reused                               |
+| Status rules             | Status actions, permissions, and typed phrases, `libs/application-contracts/src/lib/device-actions.ts:40-66`. Four Deprovision reasons, `libs/application-contracts/src/lib/devices.ts:588-606`.      | Reused                               |
+| Update preview           | Edit-list preview with a baseline per edit and the conflict rule, `api/src/app/devices/device-updates.ts:216-284`                                                                                     | Reused at Execute                    |
+| Status preview           | One action, and one reason for Deprovision. It takes a selection key today, `libs/application-contracts/src/lib/device-actions.ts:77-101`.                                                            | Adds a device-list input             |
+| Execution                | Update job `UPD` and status jobs `STS`, with read-back and cache update. Confirmation is idempotent, `docs/superpowers/specs/2026-10-16-device-write-jobs-design.md:578`.                             | Reused                               |
+| Job order                | One write job runs at a time. Admission orders waiting jobs by target count, `docs/superpowers/specs/2026-10-16-device-write-jobs-design.md:280`.                                                     | Replaced on 2026-12-02: no job waits |
+| Google access            | DWD capability list, `libs/application-contracts/src/lib/google-capabilities.ts`                                                                                                                      | Adds `drive.file`                    |
+| Drive files              | Google Picker in the browser. Sheets and Drive APIs in the worker.                                                                                                                                    | New                                  |
 
 The reference design reuses its ordinary batch update executor for import execution.
 Campus Commander does the same. The import adds no second write engine.
@@ -731,15 +731,15 @@ Execute reads no Google data. The validation job already refreshed the stale dev
 - The update job runs the frozen edit-list preview with the existing executor.
 - Each device gets one PATCH with every changed field, then a read-back.
 - Each status job runs its frozen status preview with the existing status executor, as built.
-- The status jobs of an import wait until its update job reaches a final state.
-- A row with field changes and a Deprovision therefore writes the fields before the Deprovision.
+- The status jobs of an import start beside its update job. The owner ruled on 2026-12-02 that no job waits (fan-out rule J1).
+- Validation rejects a row with field changes and a Deprovision (IMP-1, PR #320).
 - A failed field write does not stop the status action of the same device.
 - Each job stores the observed values in the inventory and updates the cache.
 - The job pages show the succeeded, failed, unknown, and skipped outcomes, as built.
 - A read-back failure after a successful write keeps the write outcome.
 - The grid updates each device when its read-back arrives. A partial job updates its successful devices.
 - Each job records the validation job ID. The job pages link both ways.
-- Cancel pending work on the update job also cancels the waiting status jobs of the import (section 14.2).
+- Cancel pending work on the update job also cancels the waiting status jobs of the import (section 14.2). Since 2026-12-02 no status job waits, so this cancel ends only the update job.
 - The Execute receipt claims no Google result. The page uses success wording only after confirmed effects (`docs/portfolio/04-ux-ui-spec.md:205`).
 - Every count and every action on a result reads the job's operations. A result never claims success while an operation failed or reads unknown (`docs/portfolio/04-ux-ui-spec.md:218`).
 
@@ -1088,7 +1088,7 @@ All values are examples. They define no headers or checksum text.
 
 **F. Value changed after the export.** The export holds Asset tag "A". Another administrator sets "B", and the inventory reads "B". The person edits only Notes. The review proposes "B → A" for Asset tag and the Notes change. The person executes both or cancels.
 
-**G. Fields and Deprovision in one row.** A row holds Notes "Retired" and `DEPROVISION:RETIRING_DEVICE`. The review proposes the Notes change and a Deprovision with the reason Retiring from fleet. Execute asks for the typed phrase DEPROVISION. The update job writes Notes. The Deprovision job starts after the update job ends.
+**G. Fields and Deprovision in one row.** A row holds Notes "Retired" and `DEPROVISION:RETIRING_DEVICE`. Validation rejects the row with the IMP-1 text (PR #320). Neither change runs.
 
 **H. Wrong reason code.** A row holds `DEPROVISION:RETIRED`. The row is rejected, and the reason names the code list. Its other changes never run.
 
@@ -1292,7 +1292,7 @@ The eng-lead asked five questions about the cancel, each with a recommendation. 
 | Question                                  | Owner answer                                                              | Result       |
 | ----------------------------------------- | ------------------------------------------------------------------------- | ------------ |
 | Who can cancel                            | The requester, a person with `jobs:manage`, or a platform administrator   | Section 14.2 |
-| Cancel of the update job of an import     | Agreed: it also cancels the waiting status jobs of the import             | Section 14.2 |
+| Cancel of the update job of an import     | Replaced on 2026-12-02: no status job waits                               | Section 14.2 |
 | Cancelled job with an Unknown operation   | It ends Cancelled. The results keep every outcome from before the cancel. | Section 14.2 |
 | Command job after every command is issued | No Cancel pending work. An issued command cannot be taken back.           | Section 14.2 |
 | Build order                               | The universal job cancel ships first, as its own slice                    | Section 22   |
@@ -1321,7 +1321,7 @@ The owner can change each default.
 | Reason codes                  | The four Google reasons without the `DEPROVISION_REASON_` prefix                                                   |
 | Freshness                     | The inventory rule of 24 hours. Validation refreshes stale candidate devices only.                                 |
 | Refresh failure               | Rejects the affected rows. Other rows continue.                                                                    |
-| Job order                     | The status jobs of an import wait for its update job                                                               |
+| Job order                     | Replaced on 2026-12-02: no status job waits for the update job                                                     |
 | Default import mode           | Sync changes                                                                                                       |
 | Cancel request revision       | None. The request stops the work that remains.                                                                     |
 | Cancel of a Sheet export      | Not offered after the Sheet write starts                                                                           |

@@ -92,7 +92,7 @@ The existing update and status jobs run the changes. The job pages show each res
 - The page shows "Cancellation requested" until every operation has settled. The job then ends Cancelled.
 - The results keep every outcome from before the cancel. An Unknown operation keeps Reconcile.
 - Once every command of a command job is issued, Cancel pending work is not offered. No API cancels an issued command.
-- Cancel pending work on the update job of an import also cancels its waiting status jobs.
+- Cancel pending work on the update job of an import also cancels its waiting status jobs. Since 2026-12-02 no status job waits for the update job, so this cancel ends only the update job (default 6).
 
 ## Data and access
 
@@ -346,7 +346,7 @@ The owner settled these points on 2026-10-26:
 5. Execute asks for the typed phrase DEPROVISION when the plan holds a Deprovision, as the Deprovision sheet does (`docs/workflows/wipe-powerwash-deprovision.md:33`).
 6. Every job kind supports Cancel pending work (D6).
 7. The requester, a person with `jobs:manage`, or a platform administrator can cancel a job.
-8. Cancel pending work on the update job of an import also cancels its waiting status jobs.
+8. Cancel pending work on the update job of an import also cancels its waiting status jobs. Replaced on 2026-12-02: no status job waits (default 6), so this cancel ends only the update job.
 9. A cancelled job ends Cancelled, also with an Unknown operation. Its results keep every outcome from before the cancel.
 10. After every command of a command job is issued, Cancel pending work is not offered.
 11. The universal job cancel ships first, as its own slice.
@@ -361,7 +361,7 @@ The [technical design](../research/batch-update-export-import-technical-design.m
 3. Fresh means read from Google within 24 hours, the inventory rule (`libs/application-contracts/src/lib/entity-cache.ts:16-19`).
 4. A failed refresh read rejects only the affected rows.
 5. A field value that changes after validation stays outside the update job.
-6. The status jobs of an import wait for its update job. A row with field changes and a Deprovision writes the fields first.
+6. Replaced on 2026-12-02. The status jobs of an import start beside its update job. Validation rejects a row that deprovisions a device and changes its other fields (IMP-1, PR #320).
 7. Sync changes is the default import mode.
 8. The Checksum column is optional in Sync all rows. Every other template column is required in both modes.
 9. `[clear]` rejects the row for Asset tag and Organization unit.
@@ -373,6 +373,15 @@ The [technical design](../research/batch-update-export-import-technical-design.m
 15. A Sheet export offers no Cancel pending work after its Sheet write starts.
 16. `jobs:manage` includes the job visibility of `jobs:read`.
 17. A cancelled job with a failed or Unknown operation raises the Jobs attention dot.
+
+On 2026-12-02 the owner ruled on default 6 during the fan-out build. The [direction record](../research/job-fan-out-fan-in-direction.md#owner-rulings-during-the-build--2026-12-02) quotes the question. Owner, in the main chat:
+
+<!-- prettier-ignore -->
+> 2) This scenario can not happen. It would be flagged on the import step. The import check would not allow this to happen.
+
+He then answered "IMP-1) A". PR #320 rejects such a row with this text:
+
+`A row that deprovisions a device cannot change its other fields. Remove the field changes or the Deprovision code.`
 
 ## Design
 
@@ -419,7 +428,7 @@ The approved [CSV slice mockup](../ui/designs/2026-10-28-device-export-import.ht
 9. The conflict cards and the baseline expiry (`99:145`, `106:514`, `104:479`) contradict D1. **Superseded.** The mockup removes them.
 10. No frame shows the cancel confirmation, Cancellation requested, or a Cancelled job. `228:4524` and `228:4996` show only the control.
     **Closed** by the approved [job cancel mockup](../ui/designs/2026-10-26-job-cancel.html) and its [notes](../ui/designs/2026-10-26-job-cancel-notes.md).
-    State 16 of the approved CSV slice mockup draws the import confirmation that names the waiting status jobs.
+    State 16 of the approved CSV slice mockup draws the import confirmation that names the waiting status jobs. Since 2026-12-02 no status job waits (default 6). Card F1 of the fan-out design changes the wait text of states 16, 17, and 25.
 
 ## Exclusions and open decisions
 
@@ -466,7 +475,7 @@ Rehearsal XQ1 (card `t_dabeb6f5`) passed steps 1 to 9 at `1d6bc38`. The dry run 
 2. Import the unedited file with Sync changes. Every row is unchanged, and Execute stays disabled.
 3. Edit a field, a clear, a status code, a mistyped Organization unit, an invalid cell, and a wrong reason code. Validation refreshes a stale device first. The review shows the proposed changes, the rejected rows, the warnings, and counts that add up.
 4. Cancel the plan. Nothing runs. Cancel pending work on a running validation of a large file, and the job shows Cancelled.
-5. Import again and Execute. The typed phrase gates the Deprovision. The update job runs, then the status jobs. Rejected rows never run.
+5. Import again and Execute. The typed phrase gates the Deprovision. The update job runs, then the status jobs. Rejected rows never run. Since 2026-12-02 the update job and the status jobs run side by side (default 6).
 6. Import a saved sheet with Sync all rows. Validation refreshes the stale devices and proposes only the differences. A second import proposes nothing.
 7. A partial job shows each outcome.
 8. Create a report of selected devices to a CSV file. The file holds the visible grid columns in grid order.

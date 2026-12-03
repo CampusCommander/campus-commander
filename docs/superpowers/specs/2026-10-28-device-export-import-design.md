@@ -24,7 +24,7 @@ The approval rulings of this card, in its numbering:
 
 ## Conventions
 
-- Paths are relative to the repository root at `5f50d7c`, the base of this card. `ac/` is `libs/application-contracts/src/lib/`, `api/` is `api/src/app/`, and `fe/` is `frontend/src/app/`.
+- Paths are relative to the repository root at `5f50d7c`, the base of this card. `ac/` is `libs/application-contracts/src/lib/`, `api/` is `api/src/app/`, and `fe/` is `frontend/src/app/`. Card B10f of the fan-out design later split `017-jobs.sql` into three files, so each `017:N` citation holds at `5f50d7c` only.
 - `record:N` cites the record and `td:N` the technical design. `cancel:N` cites the job cancel design. `ig:N`, `uf:N`, and `wpd:N` cite the in-grid editing, Update device fields, and status job designs. `001`, `016`, and `017` name files in `deployment/postgres/migrations/`. `tpl:N` cites `ac/device-edit-template.ts`. `store:N` cites `deployment/storage/index.mjs`. `edge:N` cites `deployment/bootstrap/application-edge.mjs`, and `tls:N` cites `deployment/bootstrap/edge.mjs`.
 - `notes` is `docs/ui/designs/2026-10-28-device-export-import-notes.md`. State NN is `docs/ui/designs/2026-10-28-device-export-import-NN-<name>.png`. A parallel docs card stores the mockup, the notes, and the PNGs. These paths hold no file at this base, so this design cites note sections by name.
 
@@ -36,31 +36,31 @@ The approval rulings of this card, in its numbering:
 4. The upload streams through its own edge branch into a streamed artifact stage. Its 1 GiB cap derives from the encoded field limits.
 5. One worker handler per kind runs the whole job under a lease. It reads the cancel request at each batch and every 30 seconds.
 6. Execute runs one API transaction. It fills each preview in pages of 250 devices, so no string or document holds the whole plan.
-7. The status jobs of an import wait in admission for its update job. A cancel of the update job ends them in the same transaction.
+7. Replaced on 2026-12-02. The status jobs of an import start beside its update job, and a cancel ends only its own job. Validation rejects a row that deprovisions a device and changes its other fields (record default 6).
 8. The execution results read the job detail API (ruling 1). Its operations route gains a number filter. The IMP detail sums every outcome. A Failed tab lists the failed changes (ruling 4).
 9. One dialog component on the Devices page serves Export, Reports, and Import. It reuses the device dialog shell, not MatDialog.
 10. Eleven backend cards, three frontend cards, and one qa card build the slice. The Google Drive slice gets seams and no card.
 
 ## 1. Contracts
 
-| Place                                                        | Change                                                                                                                      |
-| ------------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------- |
-| `jobDisplayIdSchema`, `ac/jobs.ts:19-21`                     | Adds `EXP` and `IMP`. `jobOperationIdSchema` (`ac/jobs.ts:28-32`) stays, because neither kind holds an operation.           |
-| `jobActionSchema`, `ac/jobs.ts:60-69`                        | Adds `export-devices` and `validate-device-import` (`td:749-750`), labeled as state 26 shows them.                          |
-| `jobFailureSchema`, `ac/jobs.ts:105-108`                     | Adds `storage-unavailable`, `inventory-unavailable` (`td:1038`, `td:1049`), and `export-too-large` (section 4).             |
-| `jobSummarySchema`, `ac/jobs.ts:133-148`                     | Adds `phase` `{ name, done, total }`, `exportSummary` `{ purpose }`, and `importSummary`. Each stays null for another kind. |
-| Same schema                                                  | `importSummary` is `{ mode, planState, proposed, rejected, refusal }`. The three blocks feed state 26.                      |
-| `jobScopeSchema`, `ac/jobs.ts:125-129`                       | Adds the scope kind `rows` for both kinds. Its count holds the row count (state 26).                                        |
-| `jobDetailSchema`, `ac/jobs.ts:264-291`                      | Adds `exportFile` `{ name, sizeBytes, rows, columns, expiresAt }` for states 05 and 08.                                     |
-| Same schema                                                  | Adds `importSource` `{ name, sizeBytes, rowsRead, candidateRows, refusalText }` for states 12, 23, and 24.                  |
-| Same schema                                                  | Adds `plan` `{ planId, revision, state, expiresAt, changedBy, changedAt }` (`td:667`).                                      |
-| Same schema                                                  | Adds `importDisplayId`, `waitsForDisplayId`, and `waitingDisplayIds`, so job pages link both ways (`td:738`).               |
-| Same schema                                                  | Adds `planJobs` and `executionCounts` to an IMP job with an executed plan (section 8).                                      |
-| `operationsQuerySchema`, `api/jobs/jobs.controller.ts:62-70` | Adds `number`, a repeatable filter of at most 10 operation numbers (section 8).                                             |
-| `actionSchema`, `ac/authorization.ts:3-24`                   | Adds `devices:export` at platform and district scope. Its row joins `017:4-8` in the same card.                             |
-| New `ac/csv.ts`                                              | An incremental RFC 4180 reader and a record writer. The edit template module holds no I/O (`tpl:16`).                       |
-| New `ac/device-export.ts`                                    | The export request and receipt, the ten report field IDs, their labels, and the report cell text.                           |
-| New `ac/device-import.ts`                                    | The import receipt, report page, plan, Execute, plan cancel, refusal codes, reason texts, and the Failed tab outcomes.      |
+| Place                                                        | Change                                                                                                                                                                                                  |
+| ------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `jobDisplayIdSchema`, `ac/jobs.ts:19-21`                     | Adds `EXP` and `IMP`. `jobOperationIdSchema` (`ac/jobs.ts:28-32`) stays, because neither kind holds an operation.                                                                                       |
+| `jobActionSchema`, `ac/jobs.ts:60-69`                        | Adds `export-devices` and `validate-device-import` (`td:749-750`), labeled as state 26 shows them.                                                                                                      |
+| `jobFailureSchema`, `ac/jobs.ts:105-108`                     | Adds `storage-unavailable`, `inventory-unavailable` (`td:1038`, `td:1049`), and `export-too-large` (section 4).                                                                                         |
+| `jobSummarySchema`, `ac/jobs.ts:133-148`                     | Adds `phase` `{ name, done, total }`, `exportSummary` `{ purpose }`, and `importSummary`. Each stays null for another kind.                                                                             |
+| Same schema                                                  | `importSummary` is `{ mode, planState, proposed, rejected, refusal }`. The three blocks feed state 26.                                                                                                  |
+| `jobScopeSchema`, `ac/jobs.ts:125-129`                       | Adds the scope kind `rows` for both kinds. Its count holds the row count (state 26).                                                                                                                    |
+| `jobDetailSchema`, `ac/jobs.ts:264-291`                      | Adds `exportFile` `{ name, sizeBytes, rows, columns, expiresAt }` for states 05 and 08.                                                                                                                 |
+| Same schema                                                  | Adds `importSource` `{ name, sizeBytes, rowsRead, candidateRows, refusalText }` for states 12, 23, and 24.                                                                                              |
+| Same schema                                                  | Adds `plan` `{ planId, revision, state, expiresAt, changedBy, changedAt }` (`td:667`).                                                                                                                  |
+| Same schema                                                  | Adds `importDisplayId`, `waitsForDisplayId`, and `waitingDisplayIds`, so job pages link both ways (`td:738`). Since fan-out card B10a both wait fields answer `null`, and fan-out card F1 removes them. |
+| Same schema                                                  | Adds `planJobs` and `executionCounts` to an IMP job with an executed plan (section 8).                                                                                                                  |
+| `operationsQuerySchema`, `api/jobs/jobs.controller.ts:62-70` | Adds `number`, a repeatable filter of at most 10 operation numbers (section 8).                                                                                                                         |
+| `actionSchema`, `ac/authorization.ts:3-24`                   | Adds `devices:export` at platform and district scope. Its row joins `017:4-8` in the same card.                                                                                                         |
+| New `ac/csv.ts`                                              | An incremental RFC 4180 reader and a record writer. The edit template module holds no I/O (`tpl:16`).                                                                                                   |
+| New `ac/device-export.ts`                                    | The export request and receipt, the ten report field IDs, their labels, and the report cell text.                                                                                                       |
+| New `ac/device-import.ts`                                    | The import receipt, report page, plan, Execute, plan cancel, refusal codes, reason texts, and the Failed tab outcomes.                                                                                  |
 
 `planState` is `open`, `executed`, `cancelled`, `expired`, or null. The API derives `expired` from the expiry. Route names follow `td:906-918`. Errors follow `td:920-921`.
 
@@ -129,12 +129,12 @@ The import counts follow `td:663`, with the stale devices read and the oldest ob
 
 **Change to job and operation.** `cc.link_device_import_jobs` fills `job_id` and `operation_number` of each change row by device ID. A field change maps to the update job, the operation of its device, and the field row (`017:271-281`). The operation keeps the outcome (`017:270`, `uf:23`). A status change maps to its status job and its device operation (`017:222-261`). A change without an operation or a field row does not run. Its `not_run_reason` reads `changed-after-validation`, `no-change-needed`, `removed`, or a status exclusion (`api/devices/device-actions.ts:99-119`).
 
-**The wait.** `cc.device_update_jobs` (`017:172-205`) gains `import_job_id` and `wait_for_job_id`. Execute sets the wait on each status job of a plan with field changes. `cc.admit_device_update_job` (`017:699-757`) skips a candidate whose awaited job is not final, and that candidate takes `queued` (`017:750-752`). Final means a finished status, cancelled included. The terminal `job-changed` of the update job runs admission at once, and the tick repeats it (`api/jobs/job-service.ts:225-238`, `:169-184`).
+**The wait.** `cc.device_update_jobs` (`017:172-205`) gains `import_job_id` and `wait_for_job_id`. Execute sets the wait on each status job of a plan with field changes. `cc.admit_device_update_job` (`017:699-757`) skips a candidate whose awaited job is not final, and that candidate takes `queued` (`017:750-752`). Final means a finished status, cancelled included. The terminal `job-changed` of the update job runs admission at once, and the tick repeats it (`api/jobs/job-service.ts:225-238`, `:169-184`). Fan-out cards B9 and B10e removed the wait (decision 7).
 
 **The cancel.** `cc.request_job_cancel` (`017:537-654`) gains two branches:
 
 - EXP and IMP end at once before the first claim (`cancel:297`). After it, the function stores the request, and the worker stops (`cancel:298`).
-- On an import's update job, it stores the same request on each waiting status job by display ID (`cancel:302-303`). Each ends at once with every operation Cancelled and one audit row.
+- On an import's update job, it stores the same request on each waiting status job by display ID (`cancel:302-303`). Each ends at once with every operation Cancelled and one audit row. No status job waits after 2026-12-02, so this branch ends nothing (decision 7).
 
 **New functions.** Each runs as SECURITY DEFINER. Each joins the grant block (`deployment/postgres/index.mjs:273-311`) and the PUBLIC revoke list (`017:2982-3011`).
 
@@ -296,7 +296,7 @@ PR #165 removed HTTP/2 from the edge after this design. The edge serves HTTP/1.1
 
 **Each change.** A field change shows the outcome of its device operation (`017:270`). A status change shows its own operation.
 
-- A waiting status change reads Pending with "Starts after UPD-001 ends" (state 17). A change with `notRun` shows a drafted Not run chip and reason.
+- A waiting status change reads Pending with "Starts after UPD-001 ends" (state 17). A change with `notRun` shows a drafted Not run chip and reason. After 2026-12-02 no status job waits (decision 7). Fan-out card F1 changes this note.
 - A cancelled update job shows Cancelled with "Not sent to Google" (`fe/jobs/job-detail-fields.ts:87`, notes question 6).
 - Google's refusal of a status change fails with Google's message (`libs/google-connection/src/lib/devices.ts:344-350`, notes question 5). `rowFailureText` shows it (`fe/jobs/job-detail-fields.ts:674-686`).
 
@@ -363,7 +363,7 @@ Stop validation sends `POST /api/jobs/{displayId}/cancel`. The app holds Materia
 7. `progressLines` and `scopeLabel` (`fe/jobs/job-fields.ts:236-240`, `:114-119`) add the lines of state 26. A `rows` scope reads "30 rows", or a dash before the count.
 8. `cancelState` offers Cancel pending work on a running EXP or IMP job, as on a refresh (`fe/jobs/job-detail-fields.ts:402-414`).
 9. EXP and IMP job pages hide the counters and operations (`fe/jobs/job-detail.html:91-103`, `:106-342`). An EXP page adds the file card (notes version 2 answer 24).
-10. An import's update job page names its import and waiting jobs. Its cancel question adds the state 25 sentence (`fe/jobs/job-cancel-dialog.ts:24-28`).
+10. An import's update job page names its import and waiting jobs. Its cancel question adds the state 25 sentence (`fe/jobs/job-cancel-dialog.ts:24-28`). After 2026-12-02 no job waits. Fan-out card F1 changes the import line and the state 25 question.
 11. `statusText` and `batteryText` (`fe/devices/device-fields.ts:241`, `:251`) move to `ac/device-export.ts`, so the grid and the report share one copy.
 
 ## 10. Tests

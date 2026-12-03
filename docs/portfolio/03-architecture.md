@@ -20,7 +20,7 @@ Required experiments remain release gates. Proposed numerical settings do not re
 | Workers                | Separate worker processes or services. Google requests, parsing, verification, synchronization, and artifact processing. |
 | Orchestration          | Kestra flows define steps, parallel assignments, scheduling, timeouts, and settlement.                                   |
 | Database               | PostgreSQL holds entities, permissions, previews, job state, operation evidence, audit, and outbox records.              |
-| Cache and coordination | Redis holds sessions, browsing selections, caches, broadcasts, and job admission holds.                                  |
+| Cache and coordination | Redis holds sessions, browsing selections, caches, and broadcasts.                                                       |
 | Job storage            | Phase 1 supplies the interface, persistent local storage, and one qualified shared backend for distributed workers.      |
 | Monorepo               | Nx, TypeScript contracts, npm, one lockfile, and explicit dependency boundaries                                          |
 | Deployment             | Compose default, configurable external services, and district-operated Kubernetes profile                                |
@@ -261,7 +261,7 @@ After database restore, quarantine uncertain work before enabling mutations.
 
 ## Redis job admission after backoff
 
-This section implements the [owner decision](../reviews/2026-09-04-job-admission-policy.md). The [fan-out direction](../research/job-fan-out-fan-in-direction.md) retired the hold on 2026-11-29.
+This section implements the [owner decision](../reviews/2026-09-04-job-admission-policy.md). The [fan-out direction](../research/job-fan-out-fan-in-direction.md) retired the hold on 2026-11-29. Card B10a removed the hold. The rest of this section records the retired design.
 Workers execute greedily and report applicable Google backoff to the job service.
 Workers do not modify hold keys directly.
 
@@ -489,7 +489,7 @@ Provide redacted support bundles without automatic vendor transmission.
 
 Use district-operated PostgreSQL backup tooling or qualify pgBackRest.
 Back up application and Kestra data, artifacts, configuration, encryption-key recovery, certificates, and required Redis state.
-Document which Redis data restores and which data rebuilds. Admission holds retain their 300-second expiration semantics.
+Document which Redis data restores and which data rebuilds. Redis holds no job admission hold since card B10a.
 Keep backups outside the production host failure domain. Replication does not replace restore tests.
 
 Restore with mutations disabled. Verify matching database, artifact, and key versions.
