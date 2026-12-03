@@ -334,6 +334,11 @@ interface RunContext {
   failureCode: string | null;
   /** The job failure that the database accepted for this attempt. It stops new work only. */
   recordedFailure: string | null;
+  /**
+   * The failure report that this attempt waits for. A renewal reads the committed failure on
+   * another pool connection, so its answer can arrive before the report answer.
+   */
+  failureRecording: Promise<void> | null;
   scopeFailure: string | null;
   fenced: boolean;
   publishFailure: boolean;
@@ -661,6 +666,7 @@ export class JobBatchRunner {
       stopReason: null,
       failureCode: credential === null ? 'key-unavailable' : null,
       recordedFailure: null,
+      failureRecording: null,
       scopeFailure: null,
       fenced: false,
       publishFailure: false,
@@ -1822,8 +1828,19 @@ export class JobBatchRunner {
         // Section 5.7: the job failure that this attempt reported stops new work. It does not
         // end the read-back of the unknown items of the batch, which runs before the final
         // version (6.3 line 339). An abort here would end the 30-second read-back wait before
-        // any device is read, because both waits are 30 seconds.
-        if (answer.stopReason !== ctx.recordedFailure) stop.abort();
+        // any device is read, because both waits are 30 seconds. The renewal reads the committed
+        // row on its own pool connection, so its answer can arrive before the recording answer
+        // reaches this process: wait for the pending report and compare the accepted failure.
+        if (answer.stopReason !== ctx.recordedFailure) {
+          if (ctx.recordedFailure === null && ctx.failureRecording !== null) {
+            try {
+              await ctx.failureRecording;
+            } catch {
+              // The caller of recordFailure reports that store failure.
+            }
+          }
+          if (answer.stopReason !== ctx.recordedFailure) stop.abort();
+        }
       }
     } catch (error) {
       const failure =
@@ -1838,7 +1855,30 @@ export class JobBatchRunner {
 
   /** Section 7.2 of the write jobs design: report the job failure before the final version. */
   private async recordFailure(ctx: RunContext): Promise<void> {
-    if (ctx.failureCode === null) return;
+    const failureCode = ctx.failureCode;
+    if (failureCode === null) return;
+    // One report per attempt. The database keeps the first failure, so a second caller waits
+    // for the report that is already in flight.
+    if (ctx.failureRecording !== null) {
+      await ctx.failureRecording;
+      return;
+    }
+    const recording = this.reportFailure(ctx, failureCode);
+    // The field is set before the first await, so a renewal that observes the committed row can
+    // find the report that is still on its way.
+    ctx.failureRecording = recording;
+    try {
+      await recording;
+    } finally {
+      ctx.failureRecording = null;
+    }
+  }
+
+  /** One failure report. Its answer carries the first failure that the database accepted. */
+  private async reportFailure(
+    ctx: RunContext,
+    failureCode: string,
+  ): Promise<void> {
     const answer = z
       .object({
         outcome: z.enum(['recorded', 'rejected']),
@@ -1855,7 +1895,7 @@ export class JobBatchRunner {
             ctx.jobId,
             ctx.batch,
             ctx.attempt,
-            ctx.failureCode,
+            failureCode,
             ctx.scopeFailure,
           ],
         ),
@@ -1864,7 +1904,7 @@ export class JobBatchRunner {
       // R9: the database keeps the first failure. The attempt answers and closes its unsent items
       // with that accepted failure, not with its local code.
       ctx.stopReason =
-        typeof answer.failure === 'string' ? answer.failure : ctx.failureCode;
+        typeof answer.failure === 'string' ? answer.failure : failureCode;
       ctx.recordedFailure = ctx.stopReason;
       return;
     }

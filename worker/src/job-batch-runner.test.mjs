@@ -1636,6 +1636,136 @@ test('a recorded job failure does not abort the read-back across a renewal tick'
   });
 });
 
+test('a renewal that answers before the failure report still reads the accepted failure back', async () => {
+  // The database commits the failure before its answer reaches the worker, and the renewal
+  // reads the committed row on another pool connection. Both accepted first failures are
+  // exercised, so an exemption that only knows the local code cannot pass.
+  for (const accepted of ['permission-denied', 'permission-changed']) {
+    const harness = timerHarness();
+    const fixtureValue = fixture();
+    let committed = false;
+    let renewalTicks = 0;
+    let abortedBeforeReport = null;
+    let letRenewalAnswer;
+    const renewalAnswered = new Promise((resolve) => {
+      letRenewalAnswer = resolve;
+    });
+    fixtureValue.state.failure = {
+      outcome: 'recorded',
+      failure: accepted,
+    };
+    fixtureValue.state.renew = () => ({
+      outcome: 'renewed',
+      cancelRequested: false,
+      // 031:400-402 answers COALESCE(batch.stop_reason, job.failure). Once the report commits,
+      // every renewal answers the accepted failure.
+      stopReason: committed ? accepted : null,
+    });
+    const originalQuery = fixtureValue.database.query;
+    fixtureValue.database.query = async (sql, values) => {
+      const answer = originalQuery(sql, values);
+      if (sql.includes('cc.record_job_batch_failure')) {
+        // The function commits the failure on its connection. The lease tick reads it on
+        // another connection, and its answer arrives before the recording answer.
+        committed = true;
+        renewalTicks = harness.fireInterval(30_000);
+        if (renewalTicks === 0) letRenewalAnswer();
+        await renewalAnswered;
+        // One turn for periodicRenewal to take its abort decision before this answer arrives.
+        await new Promise((resolve) => setImmediate(resolve));
+        abortedBeforeReport = fixtureValue.state.callSignal.aborted;
+      }
+      const rows = await answer;
+      if (sql.includes('cc.renew_job_batch_lease')) letRenewalAnswer();
+      return rows;
+    };
+    seedInput(fixtureValue.store, inputFile([updateItem(1, 'd1')]));
+    fixtureValue.reader.patchDevices = async (
+      _credential,
+      _customer,
+      writes,
+      signal,
+      options,
+    ) => {
+      fixtureValue.state.callSignal = signal;
+      const id = writes[0].deviceId;
+      await options.onSend([id]);
+      // The request applies and its answer is lost, so the round records a retry.
+      await options.onResponse({
+        id,
+        request: { id },
+        attempts: { quota: 0, transient: 0 },
+        status: 0,
+        outcome: {
+          kind: 'retry',
+          failure: {
+            kind: 'transient',
+            status: 0,
+            reason: 'timeout',
+            attempts: { quota: 0, transient: 0 },
+            body: null,
+          },
+          retryInMs: 12_000,
+        },
+      });
+      // The retry then meets an auth refusal. The item settles unknown and the attempt reports
+      // permission-denied.
+      await options.onResponse({
+        id,
+        request: { id },
+        attempts: { quota: 0, transient: 1 },
+        status: 403,
+        outcome: {
+          kind: 'failed',
+          failure: {
+            kind: 'auth',
+            status: 403,
+            reason: 'forbidden',
+            attempts: { quota: 0, transient: 1 },
+            body: null,
+          },
+        },
+      });
+      await options.onBatch({ round: 2, sentCount: 1 });
+    };
+    const answer = await runnerOf(fixtureValue, {
+      timers: harness.timers,
+      sleep: async (milliseconds, signal) => {
+        fixtureValue.state.clockMs += milliseconds;
+        return !signal.aborted;
+      },
+    }).run(requestOf(), AbortSignal.timeout(5_000));
+    assert.equal(renewalTicks, 1);
+    // The renewal that reports this attempt's own failure must not abort the call signal, even
+    // when its answer arrives before the report that names the accepted failure.
+    assert.equal(abortedBeforeReport, false);
+    assert.equal(answer.outcome, 'settled');
+    assert.equal(answer.failure, accepted);
+    assert.deepEqual(fixtureValue.state.readBacks, [['d1']]);
+    const final = stagedVersions(fixtureValue.store).at(-1);
+    assert.deepEqual(
+      [
+        final.items[0].outcome,
+        final.items[0].reason,
+        final.items[0].verifiedBy,
+      ],
+      ['succeeded', null, 'read-back'],
+    );
+    assert.deepEqual(
+      JSON.parse(fixtureValue.state.publishCalls.at(-1).counts),
+      {
+        succeeded: 1,
+        failed: 0,
+        unknown: 0,
+        skipped: 0,
+        cancelled: 0,
+        expired: 0,
+        issued: 0,
+      },
+    );
+  }
+});
+
 test('an invalid_scope part answer records the scope failure of the observation', async () => {
   const fixtureValue = fixture();
   seedInput(fixtureValue.store, inputFile([updateItem(1, 'd1')]));
