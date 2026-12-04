@@ -11,7 +11,7 @@ On 2026-10-26 the owner approved the job cancel mockup. Owner, in the main chat:
 On 2026-10-28 the owner approved version 4 of the CSV slice mockup and directed its build. Owner, in the main chat: "This is perfect. Please go ahead and execute on this."
 The approved [mockup](../ui/designs/2026-10-28-device-export-import.html) and its [notes](../ui/designs/2026-10-28-device-export-import-notes.md) set the CSV slice screens. They outrank this record on composition.
 
-On 2026-10-30 the owner signed off the CSV slice. The sign-off package README asked: "Reply `sign off` to accept the CSV slice as built." Owner, in the main chat: "sign off".
+On 2026-10-30 the owner signed off the CSV slice. The sign-off package README asked: "Reply `sign off` to accept the CSV slice as built." Owner, in the main chat: "sign off". On 2026-12-04 he signed off the single import job (IMP-2). Owner, in the main chat: "SO-1 A, SO-2 A, SO-3 A".
 
 The Google Drive slice stays proposed. Its mockup is approved, and its build is not.
 On 2026-10-30 the owner approved version 1 of the Google Drive slice mockup. Owner, in the main chat: "approve, all recommended".
@@ -482,7 +482,7 @@ CQ1 cancelled a queued job and a running job of each kind on admin-sdk-mock.
 Each job page showed the actual outcomes, and nothing rolled back.
 
 The CSV slice demonstration is complete and signed off on 2026-10-30.
-Rehearsal XQ1 (card `t_dabeb6f5`) passed steps 1 to 9 at `1d6bc38`. The dry run (card `t_6cc7c0df`) passed every step at `c734ada`.
+Rehearsal XQ1 (card `t_dabeb6f5`) passed steps 1 to 9 at `1d6bc38`. The dry run (card `t_6cc7c0df`) passed every step at `c734ada`. On 2026-12-04 the owner signed off the single import job. Rehearsal Q1 (card `t_d586cb7e`) ran steps 1 and 5 at `c623636`, with one import job.
 
 1. Export selected devices for editing to a CSV file. The file holds the template, Google's status values, and the checksums.
 2. Import the unedited file with Sync changes. Every row is unchanged, and Execute stays disabled.

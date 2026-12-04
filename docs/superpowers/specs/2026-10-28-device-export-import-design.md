@@ -314,6 +314,8 @@ The owner answered "Unknown yes" on 2026-10-28, so the constant holds `failed` a
 
 **Live updates.** The dialog opens the job events stream (`api/jobs/jobs.controller.ts:147-193`). A newer revision of a plan job marks the reader dirty (`fe/jobs/job-reader.ts:40-44`). One read of the IMP detail and the page's operations runs at a time, 250 ms after an event (`fe/jobs/job-reader.ts:11-22`). With every job final, "Finished" and the end time replace the live line (state 17b). The EXP and IMP workers publish as the write worker does (`worker/src/device-update.ts:1304-1351`). The relay covers a missed publish (`api/jobs/job-service.ts:512-567`).
 
+A monitor that waits for its file reads its job again after 5 s (`fe/devices/device-export-import.store.ts` `armMonitorRead`). The read covers a `job-changed` message that never reaches the tab. The dialog no longer depends on one message for its file.
+
 ## 9. The client
 
 **Component.** `fe/devices/device-export-import-dialog.ts`, `.html`, and `.css` serve the three entries. The app uses no MatDialog. It follows the built pattern: an `[open]` input, the scrim, `cdkTrapFocus`, and the shell of `fe/devices/device-dialog.css:29-40` (`fe/devices/device-grid-revert-dialog.html:1-13`). It mounts beside the sheets (`fe/devices/devices.html:394-416`). Handlers open it as `startUpdate` opens its sheet (`fe/devices/devices.ts:405-409`).

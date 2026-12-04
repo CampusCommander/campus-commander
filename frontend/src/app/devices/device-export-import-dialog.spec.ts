@@ -557,6 +557,155 @@ describe('DeviceExportImportDialog', () => {
     ).toBe('Close');
   });
 
+  it('reaches the download link when the job finishes with no job event', async () => {
+    vi.useFakeTimers();
+    const running = exportDetail();
+    const finished = exportDetail({
+      revision: 9,
+      status: 'completed',
+      finishedAt: new Date().toISOString(),
+      phase: null,
+      progress: {
+        total: 48,
+        succeeded: 48,
+        failed: 0,
+        unknown: 0,
+        skipped: 0,
+        expired: 0,
+        cancelled: 0,
+        pending: 0,
+      },
+      exportFile: {
+        name: 'devices-for-editing-EXP-001.csv',
+        format: 'csv',
+        sizeBytes: 7987,
+        rows: 48,
+        columns: 10,
+        expiresAt: futureExpiry(),
+        sheetUrl: null,
+      },
+    });
+    let detailReads = 0;
+    const { store, fixture, panel, text } = setup(running, async (path) => {
+      if (path.startsWith('/api/jobs/')) {
+        detailReads += 1;
+        return response(detailReads === 1 ? running : finished);
+      }
+      return accepted();
+    });
+    // The configure step reads the Sheet access, and the submit reads the job once.
+    store.openExport(48);
+    for (let turn = 0; turn < 10; turn += 1) await Promise.resolve();
+    fixture.detectChanges();
+    panel()
+      ?.querySelector<HTMLButtonElement>(
+        '.export-actions button[mat-flat-button]',
+      )
+      ?.click();
+    for (let turn = 0; turn < 10; turn += 1) await Promise.resolve();
+    fixture.detectChanges();
+    expect(store.step()).toBe('monitor');
+    expect(text()).toContain('Write rows');
+    expect(
+      panel()?.querySelector('.export-actions a[mat-flat-button]'),
+    ).toBeNull();
+    // The job finishes, and the shared feed delivers no message for it.
+    await vi.advanceTimersByTimeAsync(5000);
+    fixture.detectChanges();
+    expect(detailReads).toBeGreaterThan(1);
+    expect(store.step()).toBe('file');
+    expect(
+      panel()
+        ?.querySelector<HTMLAnchorElement>('.export-actions a[mat-flat-button]')
+        ?.getAttribute('href'),
+    ).toBe('/api/devices/exports/EXP-001/file');
+  });
+
+  it('keeps reading a completed Sheet until its file arrives', async () => {
+    vi.useFakeTimers();
+    const running = exportDetail({
+      phase: { name: 'create-sheet', done: 0, total: null },
+    });
+    const preparing = exportDetail({
+      revision: 7,
+      status: 'completed',
+      finishedAt: new Date().toISOString(),
+      phase: { name: 'create-sheet', done: 0, total: null },
+    });
+    const sheetFile = {
+      name: 'devices-for-editing-EXP-001',
+      format: 'sheet' as const,
+      sizeBytes: null,
+      rows: 48,
+      columns: 10,
+      expiresAt: null,
+      sheetUrl: 'https://docs.google.com/spreadsheets/d/1Abc_def-ghi/edit',
+    };
+    const ready = exportDetail({
+      revision: 9,
+      status: 'completed',
+      finishedAt: new Date().toISOString(),
+      phase: { name: 'create-sheet', done: 0, total: null },
+      exportFile: sheetFile,
+    });
+    const answers = [running, preparing, ready];
+    let detailReads = 0;
+    const { store, fixture, panel } = setup(running, async (path) => {
+      if (path.startsWith('/api/jobs/')) {
+        detailReads += 1;
+        return response(answers[Math.min(detailReads, answers.length) - 1]);
+      }
+      return accepted();
+    });
+    store.openJob('EXP-001');
+    for (let turn = 0; turn < 10; turn += 1) await Promise.resolve();
+    fixture.detectChanges();
+    expect(store.step()).toBe('monitor');
+    // The job is final, and its Sheet still prepares: the monitor reads again.
+    await vi.advanceTimersByTimeAsync(5000);
+    fixture.detectChanges();
+    expect(store.step()).toBe('monitor');
+    await vi.advanceTimersByTimeAsync(5000);
+    fixture.detectChanges();
+    expect(store.step()).toBe('file');
+    expect(
+      panel()
+        ?.querySelector<HTMLAnchorElement>('.export-actions a[mat-flat-button]')
+        ?.getAttribute('href'),
+    ).toBe(sheetFile.sheetUrl);
+  });
+
+  it('stops reading a failed job', async () => {
+    vi.useFakeTimers();
+    const running = exportDetail();
+    const failed = exportDetail({
+      revision: 7,
+      status: 'failed',
+      failure: 'storage-unavailable',
+      finishedAt: new Date().toISOString(),
+      phase: { name: 'write-rows', done: 12, total: 48 },
+    });
+    let detailReads = 0;
+    const { store, fixture } = setup(running, async (path) => {
+      if (path.startsWith('/api/jobs/')) {
+        detailReads += 1;
+        return response(detailReads === 1 ? running : failed);
+      }
+      return accepted();
+    });
+    store.openJob('EXP-001');
+    for (let turn = 0; turn < 10; turn += 1) await Promise.resolve();
+    fixture.detectChanges();
+    expect(detailReads).toBe(1);
+    await vi.advanceTimersByTimeAsync(5000);
+    fixture.detectChanges();
+    expect(detailReads).toBe(2);
+    // The outcome is final, so the monitor reads no more.
+    await vi.advanceTimersByTimeAsync(20_000);
+    fixture.detectChanges();
+    expect(detailReads).toBe(2);
+  });
+
   it('marks a failure in Write rows and leaves Prepare download untouched', async () => {
     const { store, render, panel } = setup(
       exportDetail({
