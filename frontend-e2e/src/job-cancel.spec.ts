@@ -205,8 +205,6 @@ const updBase = {
   importSource: null,
   plan: null,
   importDisplayId: null,
-  waitsForDisplayId: null,
-  waitingDisplayIds: null,
   planJobs: null,
   executionCounts: null,
 };
@@ -240,8 +238,6 @@ const updDetail = (state: UpdState) => {
     importSource: null,
     plan: null,
     importDisplayId: null,
-    waitsForDisplayId: null,
-    waitingDisplayIds: null,
     planJobs: null,
     executionCounts: null,
   };
@@ -296,8 +292,6 @@ const updDetail = (state: UpdState) => {
     importSource: null,
     plan: null,
     importDisplayId: null,
-    waitsForDisplayId: null,
-    waitingDisplayIds: null,
     planJobs: null,
     executionCounts: null,
   };
@@ -351,8 +345,6 @@ const stsBase = {
   importSource: null,
   plan: null,
   importDisplayId: null,
-  waitsForDisplayId: null,
-  waitingDisplayIds: null,
   planJobs: null,
   executionCounts: null,
 };
@@ -454,8 +446,6 @@ const refreshAll = {
   importSource: null,
   plan: null,
   importDisplayId: null,
-  waitsForDisplayId: null,
-  waitingDisplayIds: null,
   planJobs: null,
   executionCounts: null,
 };
@@ -1323,32 +1313,27 @@ test('an obsolete answer does not release the next job request', async ({
 });
 
 /**
- * State 25 of the device export and import design: the update job of an import names the import
- * and the status jobs that wait for it, and the cancel question adds the third paragraph.
+ * State 25 of the device export and import design: the update job of an import names the import,
+ * and the cancel question keeps its two paragraphs. No job waits for another job (F1-4 A).
  */
-test('state 25: the update job of an import names its import and its waiting jobs', async ({
+test('state 25: the update job of an import names its import', async ({
   page,
 }, testInfo) => {
   const state: MockState = { upd: 'running', sts: 'queued' };
   await freeze(page, '2026-10-28T14:45:08Z');
   await signIn(page, state);
-  // The update job of the executed import IMP-001, with the three status jobs that wait.
+  // The update job of the executed import IMP-001.
   await page.route('**/api/jobs/UPD-001', (route) =>
     route.fulfill({
       json: {
         ...updDetail('running'),
         importDisplayId: 'IMP-001',
-        waitingDisplayIds: ['STS-001', 'STS-002', 'STS-003'],
       },
     }),
   );
   await page.goto('/jobs/UPD-001');
   await expect(page.getByText('Job UPD-001 · Running')).toBeVisible();
-  await expect(
-    page.getByText(
-      'Import IMP-001 · STS-001, STS-002, and STS-003 start after this job ends',
-    ),
-  ).toBeVisible();
+  await expect(page.getByText('Import IMP-001')).toBeVisible();
   await top(page);
   await page.screenshot({
     path: testInfo.outputPath('25-import-update-job.png'),
@@ -1364,11 +1349,9 @@ test('state 25: the update job of an import names its import and its waiting job
   await expect(dialog.locator('#cancel-question-two')).toHaveText(
     'Requests already sent to Google finish and keep their results. The 36 confirmed updates stay. Nothing rolls back.',
   );
-  await expect(dialog.locator('#cancel-question-three')).toHaveText(
-    'The waiting status jobs STS-001, STS-002, and STS-003 also end Cancelled and never start.',
-  );
+  await expect(dialog.locator('#cancel-question-three')).toHaveCount(0);
   await expect(dialog).toHaveAccessibleDescription(
-    /The waiting status jobs STS-001, STS-002, and STS-003 also end Cancelled and never start\.$/,
+    /The 36 confirmed updates stay\. Nothing rolls back\.$/,
   );
   await page.screenshot({
     path: testInfo.outputPath('25-update-cancel-confirm.png'),

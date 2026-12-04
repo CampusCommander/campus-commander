@@ -223,7 +223,7 @@ export function operationOfLine(
 /**
  * The Result cell of one change: the outcome chip, the failure text of `rowFailureText` under
  * it, and the notes under that (design section 8). A change that Execute left out reads the
- * Not run chip with its reason. A status change of a waiting job names the job it waits for.
+ * Not run chip with its reason. A pending change shows the notes of its own operation (F1-4 A).
  */
 export interface ResultCellView {
   readonly chip: { readonly label: string; readonly tone: OutcomeTone };
@@ -249,30 +249,11 @@ export function resultCell(
   const operation = operationOfLine(line, operations);
   const failure =
     operation && job ? (rowFailureText(job, operation) ?? '') : '';
-  // A status job starts after the update job of the plan ends (design section 3). The wait
-  // note stays only while that update still blocks the status job (R7).
-  const update = updateJobOf(jobs);
-  const waitsFor =
-    outcome === 'pending' &&
-    line.change?.type === 'status' &&
-    update !== null &&
-    !isFinal(update.status)
-      ? update.displayId
-      : null;
   return {
     chip: { label: OUTCOME_LABELS[outcome], tone: outcomeTone(outcome) },
     failure,
-    notes: waitsFor
-      ? [`Starts after ${waitsFor} ends`]
-      : operation && job
-        ? [...outcomeNotes(job, operation)]
-        : [],
+    notes: operation && job ? [...outcomeNotes(job, operation)] : [],
   };
-}
-
-/** The update job of a plan: the one job that runs before the status jobs (design section 3). */
-export function updateJobOf(jobs: readonly JobSummary[]): JobSummary | null {
-  return jobs.find((job) => job.action === 'update-device-annotations') ?? null;
 }
 
 /** The outcomes of the Failed tab, from the one constant of the contract (design section 8). */

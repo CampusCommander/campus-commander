@@ -588,10 +588,6 @@ export const jobDetailSchema = jobSummarySchema
     plan: jobImportPlanSchema.nullable(),
     /** The validation job that created this write job (design section 8). */
     importDisplayId: jobDisplayIdSchema.nullable(),
-    /** The update job that this status job of an import waits for (design section 3). */
-    waitsForDisplayId: jobDisplayIdSchema.nullable(),
-    /** The status jobs that wait for this update job (design section 3). */
-    waitingDisplayIds: z.array(jobDisplayIdSchema).max(6).nullable(),
     /** The one import job of an executed plan (design section 8, IMP-2 addendum E9). */
     planJobs: z.array(jobSummarySchema).max(1).nullable(),
     /** The changes of an executed plan by outcome (design section 8). */
@@ -630,9 +626,7 @@ export const jobDetailSchema = jobSummarySchema
       detail.action !== 'export-devices' &&
       detail.action !== 'validate-device-import'
         ? true
-        : detail.importDisplayId === null &&
-          detail.waitsForDisplayId === null &&
-          detail.waitingDisplayIds === null,
+        : detail.importDisplayId === null,
     {
       message:
         'An export or a validation job links no other job, because a plan links its own jobs.',

@@ -801,29 +801,12 @@
           <section class="confirm-main" aria-labelledby="confirm-title">
             <h3 id="confirm-title">{{ confirmView().title }}</h3>
             <p>{{ confirmView().jobs }}</p>
-            <ol class="seq plan" aria-label="Jobs that Execute creates">
-              @if (fieldChangeStep(); as step) {
+            <ol class="seq plan" aria-label="Job that Execute creates">
+              @if (planJobLines().length) {
               <li class="seq-step">
                 <span class="phase-dot" aria-hidden="true">1</span>
                 <ul class="seq-jobs">
-                  <li class="seq-job">
-                    <div class="seq-action">
-                      <span>{{ step.action }}</span>
-                      @if (step.line) {
-                      <span class="seq-line">{{ step.line }}</span>
-                      }
-                    </div>
-                    <span class="seq-scope">{{ step.scope }}</span>
-                  </li>
-                </ul>
-              </li>
-              } @if (statusJobs().length) {
-              <li class="seq-step">
-                <span class="phase-dot" aria-hidden="true"
-                  >{{ fieldChangeStep() ? 2 : 1 }}</span
-                >
-                <ul class="seq-jobs">
-                  @for (job of statusJobs(); track job.key) {
+                  @for (job of planJobLines(); track job.key) {
                   <li class="seq-job">
                     <div class="seq-action">
                       <span>{{ job.action }}</span>

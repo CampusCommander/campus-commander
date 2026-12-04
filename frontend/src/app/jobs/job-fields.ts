@@ -72,6 +72,7 @@ export const JOB_STATUSES: readonly JobStatus[] = Object.keys(
 /**
  * The Actions filter lists every job action (record D1, D3).
  * Wipe user data and Powerwash follow Reboot. Deprovision follows Re-enable.
+ * Import changes follows Validate device import (G13 A).
  * The three category actions follow the two user jobs, and Set attributes closes the list.
  */
 export const JOB_ACTIONS: readonly JobAction[] = [
@@ -85,6 +86,7 @@ export const JOB_ACTIONS: readonly JobAction[] = [
   'deprovision-devices',
   'export-devices',
   'validate-device-import',
+  'apply-device-import',
   'create-category',
   'edit-category',
   'delete-category',
@@ -217,8 +219,6 @@ function updateProgress(job: JobSummary): [string, string] {
         `${count(progress.succeeded)} of ${count(total)} complete`,
         'Waiting for dispatch',
       ];
-    case 'held':
-      return ['Waiting to start', 'Google backoff'];
     case 'running':
       return [
         `${count(progress.succeeded)} of ${count(total)} complete`,
@@ -513,12 +513,18 @@ export function formatClockTime(iso: string): string {
   });
 }
 
-/** The one line of a Waiting row. A held job never promises a start time (mockup note 5). */
+/** The Waiting row of a running pipeline job before its first batch claim (G15 A). */
+export const QUEUED_WAITING_LINE =
+  'Queued — Will start automatically as soon as resources free up.';
+
+/**
+ * The one line of a Waiting row. The server lists the waiting jobs in its own order: a pipeline
+ * job that has not claimed its first batch reads as queued, and a user job that waits for its
+ * write slot keeps its dispatch line (design section 10.3, F1-2 B).
+ */
 export function waitingLine(job: JobSummary): string {
-  const label = JOB_STATUS_LABELS[job.status];
-  return job.status === 'held'
-    ? `${label} · Google backoff · Starts when Google allows`
-    : `${label} · Waiting for dispatch`;
+  if (job.status === 'running') return QUEUED_WAITING_LINE;
+  return `${JOB_STATUS_LABELS[job.status]} · Waiting for dispatch`;
 }
 
 /** The status label with its counts for a Recent row. An unknown outcome keeps its label. */

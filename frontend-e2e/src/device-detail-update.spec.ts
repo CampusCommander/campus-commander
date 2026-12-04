@@ -317,8 +317,6 @@ class SingleDeviceSimulator {
       importSource: null,
       plan: null,
       importDisplayId: null,
-      waitsForDisplayId: null,
-      waitingDisplayIds: null,
       planJobs: null,
       executionCounts: null,
     };

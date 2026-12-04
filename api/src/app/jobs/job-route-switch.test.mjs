@@ -62,8 +62,6 @@ const detail = jobDetailSchema.parse({
   importSource: null,
   plan: null,
   importDisplayId: null,
-  waitsForDisplayId: null,
-  waitingDisplayIds: null,
   planJobs: null,
   executionCounts: null,
   correlationId: CORRELATION,

@@ -1262,7 +1262,7 @@ test('the detail of an executed plan carries the one import job and the counts o
     assert.ok(queries[0][0].includes(term), `The aggregate counts ${term}.`);
 });
 
-test('a write job of an import names its import and no wait', async () => {
+test('a write job of an import names its import', async () => {
   const db = database([
     [
       'LEFT JOIN cc.device_update_jobs u',
@@ -1283,14 +1283,11 @@ test('a write job of an import names its import and no wait', async () => {
   ]);
   const detail = await new Jobs(db).detail(session(), 'C0123456', 'STS-002');
   assert.equal(detail.importDisplayId, 'IMP-001');
-  // The contract keeps both fields, and the old wait is gone (card B10a item 3).
-  assert.equal(detail.waitsForDisplayId, null);
-  assert.equal(detail.waitingDisplayIds, null);
   assert.equal(detail.planJobs, null);
   assert.equal(detail.executionCounts, null);
 });
 
-test('an update job of an import names no waiting status job', async () => {
+test('an update job of an import names its import', async () => {
   const db = database([
     [
       'LEFT JOIN cc.device_update_jobs u',
@@ -1310,8 +1307,6 @@ test('an update job of an import names no waiting status job', async () => {
   ]);
   const detail = await new Jobs(db).detail(session(), 'C0123456', 'UPD-001');
   assert.equal(detail.importDisplayId, 'IMP-001');
-  assert.equal(detail.waitsForDisplayId, null);
-  assert.equal(detail.waitingDisplayIds, null);
 });
 
 test('an unknown or purged job answers 404', async () => {

@@ -335,8 +335,6 @@ function pipelineDetailOf() {
     importSource: null,
     plan: null,
     importDisplayId: null,
-    waitsForDisplayId: null,
-    waitingDisplayIds: null,
     planJobs: null,
     executionCounts: null,
     correlationId: '33333333-3333-4333-8333-333333333333',

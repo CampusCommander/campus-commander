@@ -93,7 +93,7 @@ function summary(state: State) {
           jobId: '2f1c2f0e-4c1e-4b8e-9a51-2b7f0f6d8a10',
           displayId: 'UPD-013',
           action: 'update-device-annotations',
-          status: 'held',
+          status: 'running',
           entityType: 'device',
           scope: { kind: 'devices', deviceCount: 24 },
           startedAt: null,
@@ -339,7 +339,9 @@ test('shows the idle, running, and attention states and the open panel', async (
     panel.getByText('3,200 devices read · District Admin'),
   ).toBeVisible();
   await expect(
-    panel.getByText('Held · Google backoff · Starts when Google allows'),
+    panel.getByText(
+      'Queued — Will start automatically as soon as resources free up.',
+    ),
   ).toBeVisible();
   await expect(
     panel.getByText('Needs review · 4 succeeded · 1 failed · 1 unknown'),

@@ -195,8 +195,6 @@ const commandJob = {
   importSource: null,
   plan: null,
   importDisplayId: null,
-  waitsForDisplayId: null,
-  waitingDisplayIds: null,
   planJobs: null,
   executionCounts: null,
 };
@@ -312,8 +310,6 @@ const statusJob = {
   importSource: null,
   plan: null,
   importDisplayId: null,
-  waitsForDisplayId: null,
-  waitingDisplayIds: null,
   planJobs: null,
   executionCounts: null,
 };
@@ -813,8 +809,6 @@ test('does not call a refused command issue an execution failure', async ({
         importSource: null,
         plan: null,
         importDisplayId: null,
-        waitsForDisplayId: null,
-        waitingDisplayIds: null,
         planJobs: null,
         executionCounts: null,
       },

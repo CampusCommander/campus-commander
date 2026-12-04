@@ -526,8 +526,6 @@ test('a cancel request names one person and one time', () => {
     importSource: null,
     plan: null,
     importDisplayId: null,
-    waitsForDisplayId: null,
-    waitingDisplayIds: null,
     planJobs: null,
     executionCounts: null,
     correlationId: jobId,
@@ -602,8 +600,6 @@ test('job detail extends the summary with the write fields', () => {
     importSource: null,
     plan: null,
     importDisplayId: null,
-    waitsForDisplayId: null,
-    waitingDisplayIds: null,
     planJobs: null,
     executionCounts: null,
     correlationId: jobId,
@@ -945,8 +941,6 @@ const detailOf = (row) => ({
   importSource: null,
   plan: null,
   importDisplayId: null,
-  waitsForDisplayId: null,
-  waitingDisplayIds: null,
   planJobs: null,
   executionCounts: null,
   correlationId: jobId,
@@ -1375,18 +1369,13 @@ test('each detail block belongs to its kind of job', () => {
     }).success,
     false,
   );
-  // A validation job links no other job, because its plan links its own jobs.
+  // A validation job links no other job, because its plan links its own job.
   assert.equal(
     jobDetailSchema.safeParse({ ...validation, importDisplayId: 'IMP-001' })
       .success,
     false,
   );
-  assert.equal(
-    jobDetailSchema.safeParse({ ...validation, waitsForDisplayId: 'UPD-001' })
-      .success,
-    false,
-  );
-  // A status job of a plan names the update job that it waits for.
+  // A write job of a plan names the validation job that created it.
   const status = detailOf({
     ...summary,
     displayId: 'STS-001',
@@ -1394,21 +1383,15 @@ test('each detail block belongs to its kind of job', () => {
     statusAction: 'disable',
   });
   assert.equal(
-    jobDetailSchema.safeParse({ ...status, waitsForDisplayId: 'UPD-001' })
-      .success,
-    true,
-  );
-  assert.equal(
     jobDetailSchema.safeParse({ ...status, importDisplayId: 'IMP-001' })
       .success,
     true,
   );
-  // An update job of a plan names the validation job and the status jobs that wait for it.
+  // An update job of a plan names its validation job too.
   assert.equal(
     jobDetailSchema.safeParse({
       ...update,
       importDisplayId: 'IMP-001',
-      waitingDisplayIds: ['STS-001', 'STS-002'],
     }).success,
     true,
   );

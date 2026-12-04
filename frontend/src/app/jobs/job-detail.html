@@ -622,7 +622,7 @@
                   Inspect failure
                 </button>
                 } @else if (operation.outcome === 'unknown' &&
-                !isCommandOperation(operation) && canReconcile() &&
+                !isCommandOperation(operation) && canReconcileRow(operation) &&
                 !isReconciling(operation)) {
                 <button mat-button type="button" (click)="reconcile(operation)">
                   Reconcile

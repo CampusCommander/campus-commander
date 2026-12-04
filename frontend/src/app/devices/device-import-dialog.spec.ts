@@ -98,8 +98,6 @@ const importDetail = (overrides: Partial<JobDetail> = {}): JobDetail => ({
   },
   plan: null,
   importDisplayId: null,
-  waitsForDisplayId: null,
-  waitingDisplayIds: null,
   planJobs: null,
   executionCounts: null,
   correlationId: 'dddddddd-dddd-4ddd-8ddd-dddddddddddd',

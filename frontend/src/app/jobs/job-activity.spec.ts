@@ -216,7 +216,7 @@ it('opens the dialog, marks the activity seen, and lists the sections', async ()
           job({
             jobId: '1f1c2f0e-4c1e-4b8e-9a51-2b7f0f6d8a10',
             displayId: 'UPD-013',
-            status: 'held',
+            status: 'running',
             scope: { kind: 'devices', deviceCount: 24 },
             startedAt: null,
             progress: {
@@ -271,7 +271,7 @@ it('opens the dialog, marks the activity seen, and lists the sections', async ()
   expect(panel?.textContent).toContain('UPD-014 · Update device annotations');
   expect(panel?.textContent).toContain('36 of 48 complete · Maya Chen');
   expect(panel?.textContent).toContain(
-    'Held · Google backoff · Starts when Google allows',
+    'Queued — Will start automatically as soon as resources free up.',
   );
   expect(panel?.textContent).toContain(
     'Completed with errors · 5 succeeded · 1 failed',

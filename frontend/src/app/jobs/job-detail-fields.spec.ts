@@ -93,8 +93,6 @@ const job = (overrides: Partial<JobDetail> = {}): JobDetail => ({
   importSource: null,
   plan: null,
   importDisplayId: null,
-  waitsForDisplayId: null,
-  waitingDisplayIds: null,
   planJobs: null,
   executionCounts: null,
   ...overrides,
@@ -160,8 +158,6 @@ const sampleJob = () =>
     importSource: null,
     plan: null,
     importDisplayId: null,
-    waitsForDisplayId: null,
-    waitingDisplayIds: null,
     planJobs: null,
     executionCounts: null,
   });
@@ -199,8 +195,6 @@ const commandJobWithFailure = (
     importSource: null,
     plan: null,
     importDisplayId: null,
-    waitsForDisplayId: null,
-    waitingDisplayIds: null,
     planJobs: null,
     executionCounts: null,
   });
@@ -373,8 +367,6 @@ describe('latest activity', () => {
       importSource: null,
       plan: null,
       importDisplayId: null,
-      waitsForDisplayId: null,
-      waitingDisplayIds: null,
       planJobs: null,
       executionCounts: null,
     });
@@ -423,8 +415,6 @@ describe('latest activity', () => {
       importSource: null,
       plan: null,
       importDisplayId: null,
-      waitsForDisplayId: null,
-      waitingDisplayIds: null,
       planJobs: null,
       executionCounts: null,
     });
@@ -482,8 +472,6 @@ describe('latest activity', () => {
       importSource: null,
       plan: null,
       importDisplayId: null,
-      waitsForDisplayId: null,
-      waitingDisplayIds: null,
       planJobs: null,
       executionCounts: null,
     });
@@ -528,8 +516,6 @@ describe('latest activity', () => {
         importSource: null,
         plan: null,
         importDisplayId: null,
-        waitsForDisplayId: null,
-        waitingDisplayIds: null,
         planJobs: null,
         executionCounts: null,
         ...overrides,
@@ -609,8 +595,6 @@ describe('latest activity', () => {
       importSource: null,
       plan: null,
       importDisplayId: null,
-      waitsForDisplayId: null,
-      waitingDisplayIds: null,
       planJobs: null,
       executionCounts: null,
     });
@@ -634,8 +618,6 @@ describe('latest activity', () => {
       importSource: null,
       plan: null,
       importDisplayId: null,
-      waitsForDisplayId: null,
-      waitingDisplayIds: null,
       planJobs: null,
       executionCounts: null,
     });
@@ -690,8 +672,6 @@ describe('latest activity', () => {
       importSource: null,
       plan: null,
       importDisplayId: null,
-      waitsForDisplayId: null,
-      waitingDisplayIds: null,
       planJobs: null,
       executionCounts: null,
     });
@@ -753,8 +733,6 @@ describe('latest activity', () => {
       importSource: null,
       plan: null,
       importDisplayId: null,
-      waitsForDisplayId: null,
-      waitingDisplayIds: null,
       planJobs: null,
       executionCounts: null,
     });
@@ -831,8 +809,6 @@ describe('latest activity', () => {
       importSource: null,
       plan: null,
       importDisplayId: null,
-      waitsForDisplayId: null,
-      waitingDisplayIds: null,
       planJobs: null,
       executionCounts: null,
     });
@@ -885,8 +861,6 @@ describe('latest activity', () => {
       importSource: null,
       plan: null,
       importDisplayId: null,
-      waitsForDisplayId: null,
-      waitingDisplayIds: null,
       planJobs: null,
       executionCounts: null,
     });
@@ -943,8 +917,6 @@ describe('latest activity', () => {
       importSource: null,
       plan: null,
       importDisplayId: null,
-      waitsForDisplayId: null,
-      waitingDisplayIds: null,
       planJobs: null,
       executionCounts: null,
     });
@@ -2088,7 +2060,7 @@ describe('cancel', () => {
     expect(question.dismissLabel).toBe('Keep job waiting');
   });
 
-  it('adds the state 25 sentence to the question of an import update job', () => {
+  it('keeps two paragraphs when the job waits for no other job', () => {
     const question = cancelQuestion(
       job({
         displayId: 'UPD-001',
@@ -2102,80 +2074,69 @@ describe('cancel', () => {
         }),
         finishedAt: null,
         importDisplayId: 'IMP-001',
-        waitingDisplayIds: ['STS-001', 'STS-002', 'STS-003'],
       }),
     );
     expect(question.title).toBe('Cancel pending work on UPD-001?');
     expect(question.paragraphs).toEqual([
       '4 of 6 operations are pending. Those that have not reached Google end Cancelled and never run.',
       'Requests already sent to Google finish and keep their results. The 2 confirmed updates stay. Nothing rolls back.',
-      'The waiting status jobs STS-001, STS-002, and STS-003 also end Cancelled and never start.',
     ]);
     expect(question.dismissLabel).toBe('Keep job running');
     expect(question.confirmLabel).toBe('Cancel pending work');
   });
 
-  it('names one waiting status job in the singular', () => {
+  it('names a running import job with its confirmed changes', () => {
     const question = cancelQuestion(
       job({
-        displayId: 'UPD-001',
+        displayId: 'CHG-001',
+        action: 'apply-device-import',
         status: 'running',
+        changes: null,
         progress: progress({
-          total: 6,
-          succeeded: 2,
+          total: 13,
+          succeeded: 4,
           failed: 0,
           unknown: 0,
-          pending: 4,
+          pending: 9,
         }),
         finishedAt: null,
         importDisplayId: 'IMP-001',
-        waitingDisplayIds: ['STS-002'],
       }),
     );
-    expect(question.paragraphs.at(-1)).toBe(
-      'The waiting status job STS-002 also ends Cancelled and never starts.',
-    );
+    expect(question.paragraphs).toEqual([
+      '9 of 13 operations are pending. Those that have not reached Google end Cancelled and never run.',
+      'Requests already sent to Google finish and keep their results. The 4 confirmed changes stay. Nothing rolls back.',
+    ]);
   });
 
-  it('keeps two paragraphs when an update job waits for no status job', () => {
+  it('names one confirmed change in the singular on an import job', () => {
     const question = cancelQuestion(
       job({
-        displayId: 'UPD-002',
+        displayId: 'CHG-001',
+        action: 'apply-device-import',
         status: 'running',
+        changes: null,
         progress: progress({
-          total: 6,
-          succeeded: 2,
+          total: 2,
+          succeeded: 1,
           failed: 0,
           unknown: 0,
-          pending: 4,
+          pending: 1,
         }),
         finishedAt: null,
+        importDisplayId: 'IMP-001',
       }),
     );
-    expect(question.paragraphs).toHaveLength(2);
+    expect(question.paragraphs[1]).toBe(
+      'Requests already sent to Google finish and keep their results. The 1 confirmed change stays. Nothing rolls back.',
+    );
   });
 
-  it('names the import and the waiting jobs of a plan job', () => {
-    expect(
-      importPlanLine({
-        importDisplayId: 'IMP-001',
-        waitingDisplayIds: ['STS-001', 'STS-002', 'STS-003'],
-      }),
-    ).toBe(
-      'Import IMP-001 · STS-001, STS-002, and STS-003 start after this job ends',
+  it('names the import of a plan job alone', () => {
+    expect(importPlanLine({ importDisplayId: 'IMP-001' })).toBe(
+      'Import IMP-001',
     );
-    expect(
-      importPlanLine({
-        importDisplayId: 'IMP-001',
-        waitingDisplayIds: ['STS-002'],
-      }),
-    ).toBe('Import IMP-001 · STS-002 starts after this job ends');
-    expect(
-      importPlanLine({ importDisplayId: 'IMP-001', waitingDisplayIds: [] }),
-    ).toBe('Import IMP-001');
-    expect(
-      importPlanLine({ importDisplayId: null, waitingDisplayIds: null }),
-    ).toBeNull();
+    expect(importPlanLine({ importDisplayId: null })).toBeNull();
   });
 
   it('names confirmed commands and status changes in a running question', () => {
@@ -2610,8 +2571,6 @@ describe('cancel', () => {
       importSource: null,
       plan: null,
       importDisplayId: null,
-      waitsForDisplayId: null,
-      waitingDisplayIds: null,
       planJobs: null,
       executionCounts: null,
     });
@@ -2647,8 +2606,6 @@ describe('cancel', () => {
       importSource: null,
       plan: null,
       importDisplayId: null,
-      waitsForDisplayId: null,
-      waitingDisplayIds: null,
       planJobs: null,
       executionCounts: null,
     });
@@ -2682,8 +2639,6 @@ describe('cancel', () => {
       importSource: null,
       plan: null,
       importDisplayId: null,
-      waitsForDisplayId: null,
-      waitingDisplayIds: null,
       planJobs: null,
       executionCounts: null,
     });
@@ -2700,5 +2655,320 @@ describe('cancel', () => {
         statusAction: null,
       }),
     ).toBe(true);
+  });
+});
+
+describe('the import job and the quota wait limit', () => {
+  const at = '2026-12-03T10:00:00.000Z';
+
+  const importJob = (overrides: Partial<JobDetail> = {}): JobDetail =>
+    job({
+      displayId: 'CHG-001',
+      action: 'apply-device-import',
+      status: 'completed-with-errors',
+      changes: null,
+      scope: { kind: 'devices', deviceCount: 1 },
+      importDisplayId: 'IMP-001',
+      planJobs: null,
+      ...overrides,
+    });
+
+  const quotaSample = (
+    overrides: Partial<JobFailedActivityOperation> = {},
+  ): JobFailedActivityOperation => ({
+    operationId: 'CHG-001-3',
+    deviceId: 'synthetic-device-3',
+    serialNumber: 'C0A1-7F84',
+    outcomeReason: 'quota-time-limit',
+    googleStatus: 429,
+    googleReason: null,
+    updatedAt: at,
+    ...overrides,
+  });
+
+  it('drafts the quota wait limit sentence on every job kind (string 1)', () => {
+    const update = sampleJob();
+    update.latestActivity.failed.operations[0] = {
+      ...update.latestActivity.failed.operations[0],
+      outcomeReason: 'quota-time-limit',
+      googleStatus: 429,
+    };
+    expect(latestActivityLine(update)).toContain(
+      'The update for C0A1-7F77 passed the quota wait limit. Try again later.',
+    );
+
+    expect(
+      latestActivityLine(
+        commandJobWithFailure(
+          commandFailure({
+            outcomeReason: 'quota-time-limit',
+            googleStatus: 429,
+          }),
+        ),
+      ),
+    ).toContain(
+      'The command for SYN-02 passed the quota wait limit. Try again later.',
+    );
+
+    const status = job({
+      displayId: 'STS-002',
+      action: 'disable-devices',
+      statusAction: 'disable',
+      status: 'completed-with-errors',
+      changes: null,
+      progress: progress({
+        total: 1,
+        succeeded: 0,
+        failed: 1,
+        unknown: 0,
+        pending: 0,
+      }),
+      latestActivity: {
+        at,
+        failed: {
+          count: 1,
+          operations: [
+            quotaSample({
+              operationId: 'STS-002-1',
+              deviceId: 'synthetic-device-1',
+            }),
+          ],
+        },
+        unknown: { count: 0, operations: [] },
+      },
+    });
+    expect(latestActivityLine(status)).toBe(
+      `${formatTime(at)} · The status change for C0A1-7F84 passed the quota wait limit. Try again later.`,
+    );
+  });
+
+  it('names the subject of each sample of an import job (G9 A)', () => {
+    const current = importJob({
+      progress: progress({
+        total: 2,
+        succeeded: 0,
+        failed: 2,
+        unknown: 0,
+        pending: 0,
+      }),
+      latestActivity: {
+        at,
+        failed: {
+          count: 2,
+          // One device holds a field row and a Disable row, so both samples stay.
+          operations: [
+            quotaSample(),
+            quotaSample({ operationId: 'CHG-001-4', statusAction: 'disable' }),
+          ],
+        },
+        unknown: { count: 0, operations: [] },
+      },
+    });
+    expect(latestActivityLine(current)).toBe(
+      `${formatTime(at)} · The update for C0A1-7F84 passed the quota wait limit. Try again later. ` +
+        'The status change for C0A1-7F84 passed the quota wait limit. Try again later.',
+    );
+  });
+
+  it('counts confirmed changes on an import job (string 11)', () => {
+    const counter = (succeeded: number, pending: number) =>
+      latestActivityLine(
+        importJob({
+          status: 'running',
+          scope: { kind: 'devices', deviceCount: 12 },
+          progress: progress({
+            total: 13,
+            succeeded,
+            failed: 0,
+            unknown: 0,
+            pending,
+          }),
+          latestActivity: {
+            at,
+            failed: { count: 0, operations: [] },
+            unknown: { count: 0, operations: [] },
+          },
+        }),
+      );
+    expect(counter(11, 2)).toBe(
+      `${formatTime(at)} · 11 changes confirmed. Two operations remain pending.`,
+    );
+    expect(counter(1, 1)).toBe(
+      `${formatTime(at)} · 1 change confirmed. One operation remains pending.`,
+    );
+  });
+
+  it('drafts the quota wait limit under a command row and a status row', () => {
+    const quotaRow = operation({
+      field: null,
+      operation: 'reboot',
+      outcome: 'failed',
+      outcomeReason: 'quota-time-limit',
+      googleStatus: 429,
+      googleReason: 'Quota exceeded',
+    });
+    expect(
+      rowFailureText(
+        job({ action: 'reboot-devices', changes: null, commandType: 'REBOOT' }),
+        quotaRow,
+      ),
+    ).toBe(
+      'The command for C0A1-7F84 passed the quota wait limit. Try again later.',
+    );
+    expect(
+      rowFailureText(
+        job({
+          action: 'disable-devices',
+          statusAction: 'disable',
+          changes: null,
+        }),
+        { ...quotaRow, operation: 'disable' },
+      ),
+    ).toBe(
+      'The status change for C0A1-7F84 passed the quota wait limit. Try again later.',
+    );
+    // An import field row names the update and an import status row the status change.
+    expect(
+      rowFailureText(importJob(), {
+        ...quotaRow,
+        field: 'annotatedLocation',
+        operation: 'replace',
+      }),
+    ).toBe(
+      'The update for C0A1-7F84 passed the quota wait limit. Try again later.',
+    );
+    expect(
+      rowFailureText(importJob(), { ...quotaRow, operation: 'deprovision' }),
+    ).toBe(
+      'The status change for C0A1-7F84 passed the quota wait limit. Try again later.',
+    );
+  });
+
+  it('names the row type of each import failure (G11 A)', () => {
+    expect(
+      rowFailureText(
+        importJob(),
+        operation({
+          outcome: 'failed',
+          outcomeReason: 'value-differs',
+          googleStatus: 200,
+          googleReason: 'Google text',
+        }),
+      ),
+    ).toBe('C0A1-7F84 does not hold the requested value.');
+    expect(
+      rowFailureText(
+        importJob(),
+        operation({
+          field: null,
+          operation: 'disable',
+          outcome: 'failed',
+          outcomeReason: 'status-conflict',
+          googleReason: 'The device status does not match.',
+        }),
+      ),
+    ).toBe('The device status does not match.');
+  });
+
+  it('omits the row total of an import job', () => {
+    const current = importJob({
+      scope: { kind: 'devices', deviceCount: 12 },
+      progress: progress({ total: 13, succeeded: 11, failed: 1 }),
+    });
+    expect(
+      operationsFooter(current, {
+        attention: false,
+        pageIndex: 0,
+        pageSize: 6,
+        shown: 6,
+        hasNext: true,
+      }),
+    ).toBe('Rows 1–6');
+    expect(
+      operationsFooter(current, {
+        attention: false,
+        pageIndex: 0,
+        pageSize: 6,
+        shown: 0,
+        hasNext: false,
+      }),
+    ).toBe('0 operations');
+    expect(
+      operationsFooter(current, {
+        attention: true,
+        pageIndex: 0,
+        pageSize: 6,
+        shown: 0,
+        hasNext: false,
+      }),
+    ).toBe('0 matching operations');
+  });
+
+  it('checks the grant of each import row type for Reconcile', () => {
+    const reader = (actions: string[]) =>
+      ({
+        metadata: () => ({ phase: 3 }),
+        session: () => ({
+          identity: {
+            grants: actions.map((action) => ({
+              action,
+              scope: { kind: 'district', customerId: 'C0123456' },
+            })),
+          },
+        }),
+      }) as unknown as Parameters<typeof canReconcile>[0];
+    const current = {
+      action: 'apply-device-import' as const,
+      statusAction: null,
+    };
+    const fieldRow = { operation: 'replace' as const };
+    const disableRow = { operation: 'disable' as const };
+    const reenableRow = { operation: 'reenable' as const };
+    const deprovisionRow = { operation: 'deprovision' as const };
+
+    expect(
+      canReconcile(reader(['jobs:read', 'devices:write']), current, fieldRow),
+    ).toBe(true);
+    expect(
+      canReconcile(reader(['jobs:read', 'devices:status']), current, fieldRow),
+    ).toBe(false);
+    expect(
+      canReconcile(
+        reader(['jobs:read', 'devices:status']),
+        current,
+        disableRow,
+      ),
+    ).toBe(true);
+    expect(
+      canReconcile(
+        reader(['jobs:read', 'devices:status']),
+        current,
+        reenableRow,
+      ),
+    ).toBe(true);
+    expect(
+      canReconcile(reader(['jobs:read', 'devices:write']), current, disableRow),
+    ).toBe(false);
+    expect(
+      canReconcile(
+        reader(['jobs:read', 'devices:deprovision']),
+        current,
+        deprovisionRow,
+      ),
+    ).toBe(true);
+    expect(
+      canReconcile(
+        reader(['jobs:read', 'devices:status']),
+        current,
+        deprovisionRow,
+      ),
+    ).toBe(false);
+    // Both row types need jobs:read.
+    expect(canReconcile(reader(['devices:write']), current, fieldRow)).toBe(
+      false,
+    );
+    expect(canReconcile(reader(['devices:status']), current, disableRow)).toBe(
+      false,
+    );
   });
 });

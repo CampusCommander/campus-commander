@@ -64,8 +64,6 @@ const detail = (overrides: Partial<JobDetail> = {}): JobDetail => ({
   importSource: null,
   plan: null,
   importDisplayId: null,
-  waitsForDisplayId: null,
-  waitingDisplayIds: null,
   planJobs: null,
   executionCounts: null,
   ...overrides,

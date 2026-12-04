@@ -456,9 +456,6 @@ export async function qualifyJobRouteSwitch({
         assert.equal(detail.latestActivity.failed.count, 1);
         assert.deepEqual(detail.latestActivity.failed.operations, []);
         assert.deepEqual(detail.latestActivity.unknown.operations, []);
-        // The contract keeps both wait fields, and the old wait is gone (card B10a item 3).
-        assert.equal(detail.waitsForDisplayId, null);
-        assert.equal(detail.waitingDisplayIds, null);
         assert.equal(await loads(job.jobId), 0);
 
         // The operations route answers the empty page for the same job (item 4).
