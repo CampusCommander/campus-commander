@@ -214,6 +214,11 @@ test('application routes require Phase 3 and exact methods and paths', async () 
       ['POST', '/api/jobs/CMD-001/operations/1/reconcile', 'api'],
       ['GET', '/api/jobs/STS-001', 'api'],
       ['POST', '/api/jobs/STS-001/operations/1/reconcile', 'api'],
+      // The one import job of Execute (IMP-2 addendum G2) reads and cancels by its CHG ID.
+      ['GET', '/api/jobs/CHG-001', 'api'],
+      ['GET', '/api/jobs/CHG-001/operations', 'api'],
+      ['POST', '/api/jobs/CHG-001/operations/1/reconcile', 'api'],
+      ['POST', '/api/jobs/CHG-001/cancel', 'api'],
       ['GET', '/api/jobs/activity', 'api'],
       ['POST', '/api/jobs/activity/seen', 'api'],
       ['GET', '/api/jobs/requesters', 'api'],
@@ -237,6 +242,8 @@ test('application routes require Phase 3 and exact methods and paths', async () 
       ['POST', `/api/devices/status-changes/previews/${id}/confirm`, 'api'],
       ['GET', '/jobs', 'frontend'],
       ['GET', '/jobs/UPD-001', 'frontend'],
+      // The job page of the one import job (IMP-2 addendum G2).
+      ['GET', '/jobs/CHG-001', 'frontend'],
       // The export and import paths of design section 1.
       ['POST', '/api/devices/exports', 'api'],
       ['GET', '/api/devices/exports/EXP-001/file', 'api'],
@@ -376,6 +383,11 @@ test('application routes require Phase 3 and exact methods and paths', async () 
       ['POST', '/api/jobs/UPD-001/cancelled', 404],
       ['POST', '/api/jobs/activity/cancel', 404],
       ['POST', '/api/jobs/not-a-display-id/cancel', 404],
+      // A CHG ID of fewer than three digits, or with a field suffix, names no job.
+      ['GET', '/api/jobs/CHG-01', 404],
+      ['GET', '/api/jobs/CHG-001-1', 404],
+      ['POST', '/api/jobs/CHG-001', 405],
+      ['GET', '/jobs/CHG-01', 404],
       ['GET', '/api/devices/updates/access/check', 405],
       ['POST', '/api/devices/updates/access', 405],
       ['GET', '/api/devices/updates/previews', 405],

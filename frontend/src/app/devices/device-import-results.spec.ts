@@ -356,23 +356,16 @@ const response = (body: unknown, status = 200) =>
     json: async () => body,
   }) as unknown as Response;
 
-/** The answer of Execute: the executed plan and one receipt for each job it created. */
+/** The answer of Execute: the executed plan and the one import job that it created. */
 const executeAnswer = () => ({
   plan: executedPlan,
   receipts: [
     {
       jobId: updateJobId,
-      displayId: 'UPD-001',
-      action: 'update-device-annotations',
+      displayId: 'CHG-001',
+      action: 'apply-device-import',
       status: 'accepted' as const,
       deviceCount: 3,
-    },
-    {
-      jobId: statusJobId,
-      displayId: 'STS-002',
-      action: 'reenable-devices',
-      status: 'accepted' as const,
-      deviceCount: 1,
     },
   ],
   conflicts: 0,

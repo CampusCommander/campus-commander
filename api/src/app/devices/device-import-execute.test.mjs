@@ -502,7 +502,7 @@ function confirmImportWithinAnswer(client, request, options) {
     request.previews.length >= 1 && request.previews.length <= 7,
     'One import confirmation names one to seven previews.',
   );
-  let devices = new Set();
+  const devices = new Set();
   for (const asked of request.previews) {
     const preview = previews.get(asked.previewId);
     assert.ok(preview, 'A confirmation names one preview of this Execute.');

@@ -1037,6 +1037,7 @@ export async function qualifyJobPlanner({ runtime, migrator, connect, close }) {
     async () => {
       for (const signature of [
         'cc.create_job_plan(text,uuid,uuid,uuid,integer,uuid,text,integer,jsonb)',
+        'cc.create_import_job_plan(text,jsonb,uuid,uuid,integer,uuid,text,integer,jsonb)',
         'cc.drop_confirmed_preview_targets(jsonb)',
       ]) {
         const privileges = await adminRow(

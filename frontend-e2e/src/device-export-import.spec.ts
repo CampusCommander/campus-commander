@@ -880,37 +880,16 @@ const operationsOf = (run: 'running' | 'finished' | 'partial', job: string) => {
   ];
 };
 
-/** The answer of Execute: the executed plan and one receipt for each job it created. */
+/** The answer of Execute: the executed plan and the one import job that it created. */
 const executeAnswer = {
   plan: executedPlan,
   receipts: [
     {
       jobId: updJobId,
-      displayId: 'UPD-001',
-      action: 'update-device-annotations',
+      displayId: 'CHG-001',
+      action: 'apply-device-import',
       status: 'accepted',
       deviceCount: 9,
-    },
-    {
-      jobId: stsDisableId,
-      displayId: 'STS-001',
-      action: 'disable-devices',
-      status: 'accepted',
-      deviceCount: 1,
-    },
-    {
-      jobId: stsReenableId,
-      displayId: 'STS-002',
-      action: 'reenable-devices',
-      status: 'accepted',
-      deviceCount: 1,
-    },
-    {
-      jobId: stsDeprovisionId,
-      displayId: 'STS-003',
-      action: 'deprovision-devices',
-      status: 'accepted',
-      deviceCount: 1,
     },
   ],
   conflicts: 0,

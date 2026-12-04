@@ -216,6 +216,7 @@ export async function qualifyJobBatchCancelReconcile({
     'device-update': ['UPD', 'cc.job_number_upd'],
     'device-command': ['CMD', 'cc.job_number_cmd'],
     'device-status': ['STS', 'cc.job_number_sts'],
+    'device-import-apply': ['CHG', 'cc.job_number_chg'],
   };
   /** One principal with its grants. The district scope names the fixture customer. */
   const makePrincipal = async ({ grants = [], enabled = true } = {}) => {
@@ -545,6 +546,32 @@ export async function qualifyJobBatchCancelReconcile({
           assert.notEqual(row.settled_at, null);
         }
         assert.equal(await cancelEvents(job.displayId), 1);
+      },
+    );
+
+    await check(
+      'a cancel request ends the one import job by the batch rules',
+      async () => {
+        // The import job cancels through the batch machinery, so the device write kinds refuse the
+        // header cancel (IMP-2 addendum section 8).
+        const actor = await makePrincipal({ grants: [district('jobs:read')] });
+        const job = await makeJob({
+          kind: 'device-import-apply',
+          requestedBy: actor.id,
+          batches: 2,
+          itemCount: 4,
+        });
+        assert.deepEqual(await cancel(actor.id, actor.version, job.displayId), {
+          outcome: 'requested',
+        });
+        const header = await jobRow(job.jobId);
+        assert.equal(header.status, 'cancelled');
+        assert.equal(header.cancelled, 8);
+        for (const batch of [0, 1]) {
+          const row = await batchRow(job.jobId, batch);
+          assert.equal(row.status, 'cancelled');
+          assert.equal(row.close_reason, 'cancelled');
+        }
       },
     );
 
@@ -985,6 +1012,21 @@ export async function qualifyJobBatchCancelReconcile({
         });
         assert.equal(
           (await claimVerification(statusJob.jobId, 0, 1, randomUUID()))
+            .outcome,
+          'claimed',
+        );
+        // An import batch takes a reconcile too: its items hold field writes and status changes
+        // (IMP-2 addendum section 14 E6).
+        const importJob = await makeJob({
+          kind: 'device-import-apply',
+          status: 'accepted',
+          batches: 1,
+          itemCount: 2,
+          versioned: true,
+          batchStatus: 'settled',
+        });
+        assert.equal(
+          (await claimVerification(importJob.jobId, 0, 1, randomUUID()))
             .outcome,
           'claimed',
         );
