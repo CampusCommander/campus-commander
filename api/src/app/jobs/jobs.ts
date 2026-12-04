@@ -474,6 +474,26 @@ function numberOrNull(value: unknown): number | null {
   return typeof value === 'number' && Number.isFinite(value) ? value : null;
 }
 
+/**
+ * The shown status of SO-2 A and design decision 1: a job sits in Waiting while no batch of it has
+ * started, so a pipeline job reads as `queued` until its first batch claim. The stored status stays
+ * `running`, because the batch reservation claims only a running job and the planner, the cancel,
+ * the recovery, and the fan-in read that stored status. The SQL fragment and the function below
+ * are the one rule in its two forms.
+ */
+export const PIPELINE_QUEUED_SQL =
+  "j.status='running' AND j.batch_count IS NOT NULL AND j.started_at IS NULL";
+
+/** The status that one job row shows. See `PIPELINE_QUEUED_SQL` for the same rule in SQL. */
+export function shownStatus(row: Record<string, unknown>): JobStatus {
+  const hasBatch =
+    row['batch_count'] !== null && row['batch_count'] !== undefined;
+  const notStarted =
+    row['started_at'] === null || row['started_at'] === undefined;
+  if (row['status'] === 'running' && hasBatch && notStarted) return 'queued';
+  return row['status'] as JobStatus;
+}
+
 /** One job header row as a summary of section 2.5. */
 export function jobSummary(
   row: Record<string, unknown>,
@@ -525,7 +545,7 @@ export function jobSummary(
     displayId: row['display_id'],
     revision: Number(row['revision']),
     action: actionOf(row),
-    status: row['status'],
+    status: shownStatus(row),
     entityType: row['entity_type'],
     scope: { kind: row['scope_kind'], deviceCount },
     ...(category === undefined ? {} : { category }),
@@ -928,7 +948,11 @@ export class Jobs {
       };
       if (filters.jobId) where.push(`j.display_id=${add(filters.jobId)}`);
       if (filters.status?.length)
-        where.push(`j.status=ANY(${add(filters.status)}::text[])`);
+        // The filter compares the shown status, so `queued` selects a not-started pipeline job
+        // and a queued user job, and `running` leaves the not-started pipeline job out.
+        where.push(
+          `(CASE WHEN ${PIPELINE_QUEUED_SQL} THEN 'queued' ELSE j.status END)=ANY(${add(filters.status)}::text[])`,
+        );
       if (filters.action?.length) {
         const kinds = [
           ...new Set(filters.action.map((action) => actionKinds[action])),
