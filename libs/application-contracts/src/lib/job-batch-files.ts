@@ -1,9 +1,12 @@
 import * as z from 'zod';
 import {
+  DEPROVISION_REASONS,
   DEVICE_UPDATE_FIELD_ORDER,
+  deprovisionReasonSchema,
   deviceUpdateChangeSchema,
   deviceUpdateFieldSchema,
 } from './devices';
+import { deviceStatusActionSchema } from './device-actions';
 
 /**
  * The three file shapes of the fan-out addendum section 2.5. Every file is one JSON document in
@@ -49,7 +52,7 @@ const orgUnitPath = z
 const value = z.string().max(JOB_BATCH_FILE_LIMITS.valueUnits);
 
 /** The seven preview actions (addendum section 1). The manifest names its action. */
-export const jobBatchActionSchema = z.enum([
+const previewActions = [
   'annotated-location',
   'reboot',
   'wipe-users',
@@ -57,6 +60,20 @@ export const jobBatchActionSchema = z.enum([
   'disable',
   'reenable',
   'deprovision',
+] as const;
+/** The action of one sealed preview (IMP-2 addendum section 2.2). */
+export const jobBatchPreviewActionSchema = z.enum(previewActions);
+export type JobBatchPreviewAction = z.infer<
+  typeof jobBatchPreviewActionSchema
+>;
+
+/**
+ * The job actions (IMP-2 addendum section 2.2). `import-changes` names the one import job; the
+ * other seven actions keep their one-action jobs.
+ */
+export const jobBatchActionSchema = z.enum([
+  ...previewActions,
+  'import-changes',
 ]);
 export type JobBatchAction = z.infer<typeof jobBatchActionSchema>;
 
@@ -114,7 +131,8 @@ export type JobBatchField = z.infer<typeof jobBatchFieldSchema>;
  * One item of a batch input file: the operation number, the entity, its OrgUnit path, and the
  * changed fields. An update item holds one entry per eligible field row in contract order. A
  * command or a status item holds an empty `fields` list. A status item also holds the baseline and
- * the request of today's operation columns at the item level, as the addendum names.
+ * the request of today's operation columns at the item level, as the addendum names, and the
+ * status action that it runs (IMP-2 addendum section 2.2).
  */
 export const jobBatchInputItemSchema = z
   .strictObject({
@@ -129,6 +147,10 @@ export const jobBatchInputItemSchema = z
      */
     baselineValue: value.nullable().optional(),
     requestedValue: value.nullable().optional(),
+    /** The status action of a status item of an import job. A field item carries none. */
+    statusAction: deviceStatusActionSchema.optional(),
+    /** The Google reason of a Deprovision status item, and no other status item. */
+    deprovisionReason: deprovisionReasonSchema.optional(),
   })
   .superRefine((item, context) => {
     refuseFieldOrder(item.fields, context);
@@ -143,6 +165,30 @@ export const jobBatchInputItemSchema = z
         code: 'custom',
         message: 'An update item carries no item-level value.',
         path: ['requestedValue'],
+      });
+    if (item.fields.length > 0 && 'statusAction' in item)
+      context.addIssue({
+        code: 'custom',
+        message: 'A status item carries no field rows.',
+        path: ['statusAction'],
+      });
+    if (
+      item.deprovisionReason !== undefined &&
+      item.statusAction !== 'deprovision'
+    )
+      context.addIssue({
+        code: 'custom',
+        message: 'A Deprovision reason belongs to a Deprovision item.',
+        path: ['deprovisionReason'],
+      });
+    if (
+      item.statusAction === 'deprovision' &&
+      item.deprovisionReason === undefined
+    )
+      context.addIssue({
+        code: 'custom',
+        message: 'A Deprovision item names its reason.',
+        path: ['deprovisionReason'],
       });
   });
 export type JobBatchInputItem = z.infer<typeof jobBatchInputItemSchema>;
@@ -160,9 +206,25 @@ export const jobBatchInputFileSchema = z.strictObject({
 export type JobBatchInputFile = z.infer<typeof jobBatchInputFileSchema>;
 
 /**
+ * One sealed preview of an import job manifest (IMP-2 addendum section 2.2). The reason is
+ * present for a Deprovision preview and null otherwise.
+ */
+export const jobBatchPreviewSchema = z.strictObject({
+  previewId: z.uuid(),
+  action: jobBatchPreviewActionSchema,
+  reason: deprovisionReasonSchema.nullable(),
+  digest: z.string().regex(/^[a-f0-9]{64}$/),
+});
+export type JobBatchPreview = z.infer<typeof jobBatchPreviewSchema>;
+
+/** The largest preview list of one import job: the field preview and a status preview per action. */
+export const JOB_BATCH_MANIFEST_PREVIEWS = 7;
+
+/**
  * The job manifest (addendum section 2.5): the action, its version, the changes in contract order,
  * the requester, the confirmer, the preview digest, the job batch size, and the input artifacts in
- * batch order.
+ * batch order. An `import-changes` manifest names the sealed previews of its one job and holds no
+ * change list (IMP-2 addendum section 2.2).
  */
 export const jobBatchManifestSchema = z
   .strictObject({
@@ -181,9 +243,36 @@ export const jobBatchManifestSchema = z
       .array(artifactId)
       .min(1)
       .max(JOB_BATCH_FILE_LIMITS.manifestArtifacts),
+    /** The sealed previews of the one import job. Only an `import-changes` manifest holds one. */
+    previews: z
+      .array(jobBatchPreviewSchema)
+      .min(1)
+      .max(JOB_BATCH_MANIFEST_PREVIEWS)
+      .optional(),
   })
   .superRefine((manifest, context) => {
     refuseFieldOrder(manifest.changes, context);
+    if (manifest.action !== 'import-changes') {
+      if (manifest.previews !== undefined)
+        context.addIssue({
+          code: 'custom',
+          message: 'Only an import-changes manifest names previews.',
+          path: ['previews'],
+        });
+      return;
+    }
+    if (manifest.previews === undefined)
+      context.addIssue({
+        code: 'custom',
+        message: 'An import-changes manifest names its previews.',
+        path: ['previews'],
+      });
+    if (manifest.changes.length > 0)
+      context.addIssue({
+        code: 'custom',
+        message: 'An import-changes manifest holds no change list.',
+        path: ['changes'],
+      });
   });
 export type JobBatchManifest = z.infer<typeof jobBatchManifestSchema>;
 
@@ -262,6 +351,12 @@ const TIMESTAMP_MAX_UNITS = 40;
 const LONGEST_FIELD_UNITS = Math.max(
   ...DEVICE_UPDATE_FIELD_ORDER.map((field) => field.length),
 );
+/** The longest status action of a status item. */
+const LONGEST_STATUS_ACTION_UNITS = 'deprovision'.length;
+/** The longest Deprovision reason of the four that Google accepts. */
+const LONGEST_DEPROVISION_REASON_UNITS = Math.max(
+  ...DEPROVISION_REASONS.map((reason) => reason.length),
+);
 const RESULT_FIELD_MAX_BYTES =
   '{"field":'.length +
   encodedStringMaxBytes(LONGEST_FIELD_UNITS) +
@@ -335,6 +430,12 @@ const INPUT_ITEM_MAX_BYTES =
   ',"orgUnitPath":'.length +
   encodedStringMaxBytes(JOB_BATCH_FILE_LIMITS.pathUnits) +
   INPUT_FIELDS_MAX_BYTES +
+  // The two status keys of an import item. A status item holds no field row, so no item carries
+  // every field and both keys. Counting both here covers either shape and keeps the bound safe.
+  ',"statusAction":'.length +
+  encodedStringMaxBytes(LONGEST_STATUS_ACTION_UNITS) +
+  ',"deprovisionReason":'.length +
+  encodedStringMaxBytes(LONGEST_DEPROVISION_REASON_UNITS) +
   '}'.length;
 
 /**

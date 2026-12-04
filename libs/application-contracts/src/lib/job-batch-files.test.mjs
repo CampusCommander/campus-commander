@@ -1,11 +1,18 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  JOB_BATCH_FILE_LIMITS,
+  JOB_BATCH_INPUT_MAX_BYTES,
+  JOB_BATCH_MANIFEST_PREVIEWS,
   JOB_BATCH_RESULT_MAX_BYTES,
   jobBatchInputFileSchema,
   jobBatchManifestSchema,
   jobBatchResultFileSchema,
 } from './job-batch-files.ts';
+import {
+  DEPROVISION_REASONS,
+  DEVICE_UPDATE_FIELD_ORDER,
+} from './devices.ts';
 
 const JOB = '11111111-1111-4111-8111-111111111111';
 const REQUESTER = '22222222-2222-4222-8222-222222222222';
@@ -228,4 +235,253 @@ test('a manifest requires the sealed digest and the batch inputs', () => {
     });
     assert.equal(parsed.success, false);
   }
+});
+
+/** One status item of an import batch input file. */
+const statusLine = (overrides = {}) =>
+  item({
+    fields: [],
+    baselineValue: 'ACTIVE',
+    requestedValue: 'DISABLED',
+    statusAction: 'disable',
+    ...overrides,
+  });
+
+test('an import input file holds field items and the two shapes of status item', () => {
+  const parsed = jobBatchInputFileSchema.parse({
+    schemaVersion: 1,
+    jobId: JOB,
+    batch: 0,
+    items: [
+      item({
+        operationNumber: 1,
+        fields: [
+          {
+            field: 'annotatedLocation',
+            baselineValue: '/Schools/A',
+            requestedValue: '/Schools/B',
+          },
+        ],
+      }),
+      statusLine({ operationNumber: 2 }),
+      statusLine({
+        operationNumber: 3,
+        requestedValue: 'DEPROVISIONED',
+        statusAction: 'deprovision',
+        deprovisionReason: 'DEPROVISION_REASON_RETIRING_DEVICE',
+      }),
+    ],
+  });
+  assert.deepEqual(
+    parsed.items.map((entry) => [entry.operationNumber, entry.statusAction]),
+    [
+      [1, undefined],
+      [2, 'disable'],
+      [3, 'deprovision'],
+    ],
+  );
+  assert.equal(
+    parsed.items[2].deprovisionReason,
+    'DEPROVISION_REASON_RETIRING_DEVICE',
+  );
+});
+
+test('the status keys are refused on a field item and away from a Deprovision item', () => {
+  const refused = [
+    // A field item carries no status action.
+    item({
+      fields: [
+        {
+          field: 'annotatedLocation',
+          baselineValue: '/Schools/A',
+          requestedValue: '/Schools/B',
+        },
+      ],
+      statusAction: 'disable',
+    }),
+    // A reason without its Deprovision action.
+    statusLine({
+      statusAction: undefined,
+      deprovisionReason: 'DEPROVISION_REASON_RETIRING_DEVICE',
+    }),
+    // A reason on a Disable item.
+    statusLine({
+      deprovisionReason: 'DEPROVISION_REASON_RETIRING_DEVICE',
+    }),
+    // A Deprovision item without its reason.
+    statusLine({ requestedValue: 'DEPROVISIONED', statusAction: 'deprovision' }),
+    // An action that Google does not accept.
+    statusLine({ statusAction: 'powerwash' }),
+    // A reason that Google does not accept.
+    statusLine({
+      statusAction: 'deprovision',
+      deprovisionReason: 'DEPROVISION_REASON_RETIRED',
+    }),
+  ];
+  for (const entry of refused) {
+    const parsed = jobBatchInputFileSchema.safeParse({
+      schemaVersion: 1,
+      jobId: JOB,
+      batch: 0,
+      items: [entry],
+    });
+    assert.equal(parsed.success, false, JSON.stringify(entry));
+  }
+});
+
+/** One sealed preview of an import job manifest. */
+const preview = (overrides = {}) => ({
+  previewId: ARTIFACT,
+  action: 'disable',
+  reason: null,
+  digest: DIGEST,
+  ...overrides,
+});
+
+/** One import-changes manifest. */
+const importManifest = (overrides = {}) => ({
+  schemaVersion: 1,
+  jobId: JOB,
+  action: 'import-changes',
+  actionVersion: 1,
+  changes: [],
+  requester: REQUESTER,
+  confirmer: CONFIRMER,
+  digest: DIGEST,
+  batchSize: 500,
+  inputArtifactIds: [ARTIFACT],
+  previews: [preview()],
+  ...overrides,
+});
+
+test('an import-changes manifest names up to seven sealed previews and no change list', () => {
+  const parsed = jobBatchManifestSchema.parse(
+    importManifest({
+      previews: [
+        preview({ action: 'annotated-location' }),
+        preview({
+          action: 'deprovision',
+          reason: 'DEPROVISION_REASON_DIFFERENT_MODEL_REPLACEMENT',
+        }),
+      ],
+    }),
+  );
+  assert.equal(parsed.action, 'import-changes');
+  assert.deepEqual(parsed.changes, []);
+  assert.deepEqual(
+    parsed.previews?.map((entry) => [entry.action, entry.reason]),
+    [
+      ['annotated-location', null],
+      ['deprovision', 'DEPROVISION_REASON_DIFFERENT_MODEL_REPLACEMENT'],
+    ],
+  );
+  assert.equal(
+    JOB_BATCH_MANIFEST_PREVIEWS,
+    7,
+    'the import plan holds one preview for each action and reason',
+  );
+});
+
+test('the preview list belongs to an import-changes manifest, and the list has bounds', () => {
+  const refused = [
+    // An import-changes manifest without its previews.
+    jobBatchManifestSchema.safeParse(importManifest({ previews: undefined })),
+    // An import-changes manifest with a change list.
+    jobBatchManifestSchema.safeParse(
+      importManifest({
+        changes: [{ field: 'notes', mode: 'replace', value: 'a note' }],
+      }),
+    ),
+    // Another action with a preview list.
+    jobBatchManifestSchema.safeParse({
+      schemaVersion: 1,
+      jobId: JOB,
+      action: 'disable',
+      actionVersion: 1,
+      changes: [],
+      requester: REQUESTER,
+      confirmer: CONFIRMER,
+      digest: DIGEST,
+      batchSize: 500,
+      inputArtifactIds: [ARTIFACT],
+      previews: [preview()],
+    }),
+    // An empty preview list.
+    jobBatchManifestSchema.safeParse(importManifest({ previews: [] })),
+    // Eight previews.
+    jobBatchManifestSchema.safeParse(
+      importManifest({
+        previews: Array.from({ length: 8 }, (_, index) =>
+          preview({ previewId: `${String(index)}${ARTIFACT.slice(1)}` }),
+        ),
+      }),
+    ),
+    // A digest that is not 64 hexadecimal characters.
+    jobBatchManifestSchema.safeParse(
+      importManifest({ previews: [preview({ digest: 'a'.repeat(63) })] }),
+    ),
+    // An action that no preview runs.
+    jobBatchManifestSchema.safeParse(
+      importManifest({ previews: [preview({ action: 'import-changes' })] }),
+    ),
+  ];
+  assert.deepEqual(
+    refused.map((parsed) => parsed.success),
+    refused.map(() => false),
+  );
+});
+
+test('the input bound covers the status keys at their largest encoding', () => {
+  // The widest JSON encoding of one string of `units` UTF-16 units: a control character takes six
+  // bytes, and the quotes take two.
+  const widest = (units) => units * 6 + 2;
+  const longestField = Math.max(
+    ...DEVICE_UPDATE_FIELD_ORDER.map((field) => field.length),
+  );
+  const longestReason = Math.max(
+    ...DEPROVISION_REASONS.map((reason) => reason.length),
+  );
+  const fieldEntry =
+    '{"field":'.length +
+    widest(longestField) +
+    ',"baselineValue":'.length +
+    widest(JOB_BATCH_FILE_LIMITS.valueUnits) +
+    ',"requestedValue":'.length +
+    widest(JOB_BATCH_FILE_LIMITS.valueUnits) +
+    '}'.length;
+  const fields =
+    ',"fields":['.length +
+    DEVICE_UPDATE_FIELD_ORDER.length * fieldEntry +
+    (DEVICE_UPDATE_FIELD_ORDER.length - 1) +
+    ']'.length;
+  const statusKeys =
+    ',"statusAction":'.length +
+    widest('deprovision'.length) +
+    ',"deprovisionReason":'.length +
+    widest(longestReason);
+  const itemBytes =
+    '{"operationNumber":'.length +
+    10 +
+    ',"entityId":'.length +
+    widest(JOB_BATCH_FILE_LIMITS.entityIdUnits) +
+    ',"serialNumber":'.length +
+    widest(JOB_BATCH_FILE_LIMITS.serialNumberUnits) +
+    ',"orgUnitPath":'.length +
+    widest(JOB_BATCH_FILE_LIMITS.pathUnits) +
+    fields +
+    statusKeys +
+    '}'.length;
+  const envelope =
+    '{"schemaVersion":1,"jobId":'.length +
+    widest(36) +
+    ',"batch":'.length +
+    10 +
+    ',"items":['.length +
+    JOB_BATCH_FILE_LIMITS.itemsPerBatch * itemBytes +
+    (JOB_BATCH_FILE_LIMITS.itemsPerBatch - 1) +
+    ']}\n'.length;
+  assert.ok(
+    JOB_BATCH_INPUT_MAX_BYTES >= envelope,
+    `the input bound counts the status action and the Deprovision reason of every item: ${JOB_BATCH_INPUT_MAX_BYTES} < ${envelope}`,
+  );
 });
