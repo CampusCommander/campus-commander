@@ -198,6 +198,18 @@ test('a write summary reads the UPD- action', () => {
   assert.equal(summary.action, 'update-device-annotations');
 });
 
+test('an import apply summary reads the CHG- action whatever its detail row stores', () => {
+  const summary = jobSummary(
+    jobRow({
+      kind: 'device-import-apply',
+      display_id: 'CHG-003',
+      action: 'import-changes',
+      status: 'running',
+    }),
+  );
+  assert.equal(summary.action, 'apply-device-import');
+});
+
 test('a summary names the entity type that its scope counts', () => {
   // A device job counts devices.
   assert.equal(jobSummary(jobRow()).entityType, 'device');
@@ -1380,6 +1392,24 @@ test('each annotation row reports its own replace or clear mode', () => {
       .operation,
     'disable',
   );
+  // A status row of the one import job names its action by the value that it requests.
+  for (const [requested, operation] of [
+    ['DISABLED', 'disable'],
+    ['ENABLED', 'reenable'],
+    ['DEPROVISIONED', 'deprovision'],
+  ])
+    assert.equal(
+      jobOperation(
+        {
+          ...row(null, null),
+          action: 'import-changes',
+          requested_value: requested,
+        },
+        'CHG-003',
+      ).operation,
+      operation,
+      `${requested} names ${operation}.`,
+    );
 });
 
 test('a field row reads its own values and names its field position', () => {

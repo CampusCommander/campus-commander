@@ -6,7 +6,6 @@ import {
   UnprocessableEntityException,
 } from '@nestjs/common';
 import {
-  DEPROVISION_REASONS,
   DEVICE_ACTION_PHRASES,
   deviceImportExecuteAnswerSchema,
   deviceImportJobReceiptSchema,
@@ -19,7 +18,6 @@ import {
   type DeviceImportNotRunReason,
   type DeviceStatusAction,
   type DeviceSyncState,
-  type JobAction,
   type SessionResponse,
 } from '@campus/application-contracts';
 import {
@@ -38,6 +36,7 @@ import {
 } from './device-updates';
 import { importPlanAnswer } from './device-imports';
 import type { StagedArtifact } from '../storage/storage.service';
+import type { JobImportPlan } from '../jobs/job-planner';
 import { logSwallowedError } from '../error-log';
 import { DeviceWriteConfirm } from './device-write-confirm';
 
@@ -55,29 +54,11 @@ const PAGE_SIZE = 250;
 /** A preview of Execute lives 15 minutes, as the built preview routes do. */
 const PREVIEW_MINUTES = 15;
 
-/** The status actions of a plan, in the run order of their jobs (design section 7, step 8). */
-const STATUS_ACTIONS: readonly DeviceStatusAction[] = [
-  'disable',
-  'reenable',
-  'deprovision',
-];
-
 /**
  * The action of one preview of Execute: the edit list or one of the device actions. The preview
  * table names the edit list `annotated-location`, which no device action carries.
  */
 type PreviewAction = 'annotated-location' | DeviceAction;
-
-/** The job action of each preview action (design section 1, `ac/device-import.ts`). */
-const JOB_ACTION: Readonly<Record<PreviewAction, JobAction>> = Object.freeze({
-  'annotated-location': 'update-device-annotations',
-  reboot: 'reboot-devices',
-  'wipe-users': 'wipe-user-data',
-  powerwash: 'powerwash-devices',
-  disable: 'disable-devices',
-  reenable: 'reenable-devices',
-  deprovision: 'deprovision-devices',
-});
 
 /** The job row that Execute names. Another customer, another kind, and an invisible job read 404. */
 const planJobSql = `SELECT j.job_id,j.display_id,j.requested_by
@@ -134,11 +115,6 @@ const countsSql = `SELECT count(*) FILTER (WHERE not_run_reason='changed-after-v
   count(*) FILTER (WHERE not_run_reason IN ('status-unknown','device-deprovisioned','device-active',
     'device-disabled'))::integer AS excluded
   FROM cc.device_import_changes WHERE job_id=$1`;
-
-/** The action of each job that a receipt names. The receipt of `cc.device_update_receipt` holds none. */
-const receiptActionSql = `SELECT u.job_id,u.action FROM cc.jobs j
-  JOIN cc.device_update_jobs u ON u.job_id=j.job_id
-  WHERE j.job_id=ANY($1::uuid[]) AND j.customer_id=$2`;
 
 interface QueryResult {
   rows: Record<string, unknown>[];
@@ -363,18 +339,15 @@ function previewKey(
   return `${action}\u0000${reason ?? ''}`;
 }
 
-/** The run order of the previews: the update job first, then Disable, Re-enable, Deprovision. */
+/**
+ * The stable order of the confirmation calls: the preview key order, which names the action and
+ * the reason of each preview. Execute keeps one preview per action and reason (IMP-2 addendum
+ * section 14 E7).
+ */
 function previewOrder(left: PreviewRun, right: PreviewRun): number {
-  const rank = (run: PreviewRun) =>
-    run.action === 'annotated-location'
-      ? 0
-      : STATUS_ACTIONS.indexOf(run.action as DeviceStatusAction) + 1;
-  const byAction = rank(left) - rank(right);
-  if (byAction !== 0) return byAction;
-  return (
-    (left.reason === null ? -1 : DEPROVISION_REASONS.indexOf(left.reason)) -
-    (right.reason === null ? -1 : DEPROVISION_REASONS.indexOf(right.reason))
-  );
+  const leftKey = previewKey(left.action, left.reason);
+  const rightKey = previewKey(right.action, right.reason);
+  return leftKey < rightKey ? -1 : leftKey > rightKey ? 1 : 0;
 }
 
 /** Chunk a list into pages of at most 250 entries. */
@@ -512,9 +485,7 @@ export class DeviceImportExecute {
           current,
           jobId,
           locked,
-          Array.isArray(locked['receipts'])
-            ? (locked['receipts'] as Record<string, unknown>[])
-            : [],
+          this.storedReceipt(locked),
         ),
         created: false,
       };
@@ -544,11 +515,28 @@ export class DeviceImportExecute {
     const runs = [...previews.values()].sort(previewOrder);
     if (runs.length === 0)
       throw new ConflictException({ reason: 'nothing-to-run' });
-    const receipts: Record<string, unknown>[] = [];
-    for (const run of runs)
-      receipts.push(
-        await this.confirmPreview(client, session, current, input, run, staged),
-      );
+    // Step 11: one confirmation covers every preview of the plan (IMP-2 addendum section 3). Every
+    // preview seals first, then the begin checks and the one planner and finish calls run in the
+    // preview key order.
+    const requests = [];
+    for (const run of runs) {
+      const sealed = await this.seal(client, session, current, input, run);
+      requests.push({
+        previewId: run.previewId as string,
+        manifestDigest: sealed.digest,
+        typedPhrase: sealed.phrase,
+      });
+    }
+    const confirmed = await this.confirmations.confirmImportWithin(
+      client,
+      {
+        actorId: actor,
+        permissionVersion: session.identity.permissionVersion,
+        customerId: current.customerId,
+        previews: requests,
+      },
+      { staged },
+    );
     // Both link arguments are JSON documents. `pg` encodes a JavaScript array as a PostgreSQL
     // array, which `$6::jsonb` and `$7::jsonb` reject with 22P02 (review round 1, R1).
     const linked = await this.call<Record<string, unknown>>(client, linkSql, [
@@ -567,7 +555,13 @@ export class DeviceImportExecute {
       JSON.stringify(runs.map((run) => run.previewId)),
     ]);
     return {
-      answer: await this.answer(client, current, jobId, linked, receipts),
+      answer: await this.answer(
+        client,
+        current,
+        jobId,
+        linked,
+        this.plannedReceipt(confirmed.plan),
+      ),
       created: true,
     };
   }
@@ -583,7 +577,7 @@ export class DeviceImportExecute {
     current: DeviceSyncState,
     jobId: string,
     value: Record<string, unknown>,
-    receipts: readonly Record<string, unknown>[],
+    receipt: DeviceImportJobReceipt,
   ): Promise<DeviceImportExecuteAnswer> {
     const outcome = String(value['outcome']);
     if (outcome === 'not-found')
@@ -607,42 +601,42 @@ export class DeviceImportExecute {
     const counts = (await client.query(countsSql, [jobId])).rows[0];
     return deviceImportExecuteAnswerSchema.parse({
       plan: await importPlanAnswer(client, this.clock, value['plan']),
-      receipts: await this.receipts(client, current, receipts),
+      receipts: [receipt],
       conflicts: Number(counts?.['conflicts'] ?? 0),
       excluded: Number(counts?.['excluded'] ?? 0),
     });
   }
 
+  /** The one receipt of an Execute that wrote the job in this transaction. */
+  private plannedReceipt(plan: JobImportPlan): DeviceImportJobReceipt {
+    return deviceImportJobReceiptSchema.parse({
+      jobId: plan.jobId,
+      displayId: plan.displayId,
+      action: 'apply-device-import',
+      status: 'accepted',
+      deviceCount: plan.deviceCount,
+    });
+  }
+
   /**
-   * The receipts of the plan jobs, in run order. `cc.device_update_receipt` holds no action, so the
-   * route reads the action of each job in one call of at most seven IDs.
+   * The one receipt of an executed plan, as `cc.link_device_import_jobs` stored it. The stored
+   * receipt holds no action, so the route names the one action of the plan.
    */
-  private async receipts(
-    client: QueryClient,
-    current: DeviceSyncState,
-    stored: readonly Record<string, unknown>[],
-  ): Promise<DeviceImportJobReceipt[]> {
-    const ids = stored.map((receipt) => String(receipt['jobId']));
-    if (ids.length === 0) return [];
-    const actions = new Map(
-      (
-        await client.query(receiptActionSql, [ids, current.customerId])
-      ).rows.map((row) => [String(row['job_id']), String(row['action'])]),
-    );
-    return stored.map((receipt) => {
-      const action = actions.get(String(receipt['jobId']));
-      const jobAction = action
-        ? JOB_ACTION[action as PreviewAction]
-        : undefined;
-      if (!jobAction)
-        throw new Error(`The receipt names no job action for ${action}.`);
-      return deviceImportJobReceiptSchema.parse({
-        jobId: receipt['jobId'],
-        displayId: receipt['displayId'],
-        action: jobAction,
-        status: receipt['status'],
-        deviceCount: Number(receipt['deviceCount']),
-      });
+  private storedReceipt(
+    value: Record<string, unknown>,
+  ): DeviceImportJobReceipt {
+    const stored = Array.isArray(value['receipts'])
+      ? (value['receipts'] as Record<string, unknown>[])
+      : [];
+    if (stored.length !== 1)
+      throw new Error('The executed import plan holds no one receipt.');
+    const receipt = stored[0] as Record<string, unknown>;
+    return deviceImportJobReceiptSchema.parse({
+      jobId: receipt['jobId'],
+      displayId: receipt['displayId'],
+      action: 'apply-device-import',
+      status: receipt['status'],
+      deviceCount: Number(receipt['deviceCount']),
     });
   }
 
@@ -847,18 +841,18 @@ export class DeviceImportExecute {
   }
 
   /**
-   * Steps 9 to 11 for one preview: the seal, then the begin check, the planner, and the finish check
-   * of card B9c on this Execute transaction. A Deprovision passes the phrase. The preview targets
-   * stay for the link of `locked`, which runs before the plan's one drop.
+   * Step 9 for one preview: the seal. A Deprovision preview passes the phrase of its action, so the
+   * begin check of the one import confirmation reads it again. The step 2 gate already read it, and
+   * a plan without a Deprovision sends none. The preview targets stay for the link of `locked`,
+   * which runs before the plan's one drop.
    */
-  private async confirmPreview(
+  private async seal(
     client: QueryClient,
     session: SessionResponse,
     current: DeviceSyncState,
     input: DeviceImportExecuteRequest,
     run: PreviewRun,
-    staged: StagedArtifact[],
-  ): Promise<Record<string, unknown>> {
+  ): Promise<{ digest: string; phrase: string | null }> {
     const previewId = run.previewId as string;
     const digest =
       run.action === 'annotated-location'
@@ -873,24 +867,10 @@ export class DeviceImportExecute {
     ]);
     if (String(sealed['outcome']) !== 'sealed')
       deviceWriteFunctionError(sealed);
-    // A Deprovision preview receives the phrase of its action, so the begin check reads it again.
-    // The step 2 gate already read it, and a plan without a Deprovision sends none.
-    const phrase =
-      run.action === 'deprovision' ? (input.typedPhrase ?? '').trim() : null;
-    // The plan stages its files on this transaction, so the plan lock holder needs no second pool
-    // connection (review round 1, R3). The artifact rows commit with the jobs.
-    const confirmed = await this.confirmations.confirmWithin(
-      client,
-      {
-        actorId: session.identity.id,
-        permissionVersion: session.identity.permissionVersion,
-        customerId: current.customerId,
-        previewId,
-        manifestDigest: digest,
-        typedPhrase: phrase,
-      },
-      { staged, keepPreviewTargets: true },
-    );
-    return { ...confirmed.receipt } as Record<string, unknown>;
+    return {
+      digest,
+      phrase:
+        run.action === 'deprovision' ? (input.typedPhrase ?? '').trim() : null,
+    };
   }
 }

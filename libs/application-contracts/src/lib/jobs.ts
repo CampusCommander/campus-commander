@@ -38,7 +38,7 @@ const productCode = z.string().min(1).max(64);
 export const jobOperationIdSchema = z
   .string()
   .regex(
-    /^(?:(?:UPD|CMD|STS|CAT|UAT)-\d{3,}-\d+|UPD-\d{3,}-\d+-(annotatedLocation|annotatedAssetId|annotatedUser|notes|orgUnitPath))$/,
+    /^(?:(?:UPD|CMD|STS|CAT|UAT|CHG)-\d{3,}-\d+|(?:UPD|CHG)-\d{3,}-\d+-(annotatedLocation|annotatedAssetId|annotatedUser|notes|orgUnitPath))$/,
   );
 
 /** The five writable field IDs of an update operation, in contract order (addendum section 1). */
@@ -69,7 +69,8 @@ export type JobStatus = z.infer<typeof jobStatusSchema>;
 /** The job actions of section 1, design section 1, and the two user job kinds. A status job holds
  * disable, re-enable, or deprovision. An export job holds `export-devices`, and a validation job
  * holds `validate-device-import`. A category job holds one of the three category actions (document B
- * section 7.1), and a value job holds `set-attributes` (document B section 7.2). */
+ * section 7.1), and a value job holds `set-attributes` (document B section 7.2). The one import job
+ * of Execute holds `apply-device-import` (IMP-2 addendum G1). */
 export const jobActionSchema = z.enum([
   'update-device-annotations',
   'refresh-inventory',
@@ -85,6 +86,7 @@ export const jobActionSchema = z.enum([
   'edit-category',
   'delete-category',
   'set-attributes',
+  'apply-device-import',
 ]);
 export type JobAction = z.infer<typeof jobActionSchema>;
 export const JOB_ACTION_LABELS: Readonly<Record<JobAction, string>> = {
@@ -104,6 +106,8 @@ export const JOB_ACTION_LABELS: Readonly<Record<JobAction, string>> = {
   'delete-category': 'Delete category',
   // The action name of the approved results screen (UM state 10).
   'set-attributes': 'Set attributes',
+  // The approved job name of the one import job (IMP-2 addendum G1).
+  'apply-device-import': 'Import changes',
 };
 
 /** A running full sync knows no total. Its pending count stays unknown. */

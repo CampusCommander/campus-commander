@@ -433,7 +433,7 @@ test('the plan cancel and the execute routes carry the plan and its revision', (
   );
 });
 
-test('the execute answer holds the plan, its jobs, and the excluded changes', () => {
+test('the execute answer holds the plan, its one job, and the excluded changes', () => {
   const answer = {
     plan: {
       ...plan,
@@ -444,17 +444,10 @@ test('the execute answer holds the plan, its jobs, and the excluded changes', ()
     receipts: [
       {
         jobId,
-        displayId: 'UPD-001',
-        action: 'update-device-annotations',
+        displayId: 'CHG-001',
+        action: 'apply-device-import',
         status: 'accepted',
         deviceCount: 6,
-      },
-      {
-        jobId: '2b3c4d5e-6f70-8192-a3b4-c5d6e7f80910',
-        displayId: 'STS-001',
-        action: 'disable-devices',
-        status: 'accepted',
-        deviceCount: 1,
       },
     ],
     conflicts: 1,
@@ -465,15 +458,15 @@ test('the execute answer holds the plan, its jobs, and the excluded changes', ()
     deviceImportExecuteAnswerSchema.safeParse({ ...answer, receipts: [] })
       .success,
     false,
-    'Execute creates at least one job.',
+    'Execute creates the one job (IMP-2 addendum E9).',
   );
   assert.equal(
     deviceImportExecuteAnswerSchema.safeParse({
       ...answer,
-      receipts: Array(8).fill(answer.receipts[0]),
+      receipts: Array(2).fill(answer.receipts[0]),
     }).success,
     false,
-    'One Execute creates seven jobs at most.',
+    'Execute creates one job and no second.',
   );
   assert.equal(
     deviceImportExecuteAnswerSchema.safeParse({

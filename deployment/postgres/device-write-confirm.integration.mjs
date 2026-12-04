@@ -956,7 +956,7 @@ export async function qualifyDeviceWriteConfirm({
     );
 
     await check(
-      'B9c a mixed import Execute links each change to its batch input operation and starts both jobs',
+      'B9c a mixed import Execute links every change to the one import job and starts it',
       async () => {
         // Two free batch slots, and no other pipeline job of the customer in the pass.
         await ensureConcurrency(4);
@@ -1035,27 +1035,29 @@ export async function qualifyDeviceWriteConfirm({
         );
         assert.deepEqual(
           answer.receipts.map((receipt) => receipt.action),
-          ['update-device-annotations', 'disable-devices'],
-          'Execute creates the update job first, then the Disable job.',
+          ['apply-device-import'],
+          'Execute creates one import job (IMP-2 addendum E9).',
         );
-        const fieldJob = answer.receipts[0].jobId;
-        const statusJob = answer.receipts[1].jobId;
-        // The stored link of each change holds the operation number of its item in the real batch
-        // input file that the planner staged for that job.
-        const fieldOperations = new Map(
-          (await inputItems(fieldJob)).map((item) => [
-            item.entityId,
+        assert.equal(answer.receipts.length, 1);
+        assert.match(answer.receipts[0].displayId, /^CHG-/);
+        assert.equal(answer.receipts[0].deviceCount, 2);
+        const job = answer.receipts[0].jobId;
+        // The one batch input file holds one field item and one status item per device, in the
+        // order of the link: the device ID, then the field target before the status target.
+        const items = await inputItems(job);
+        assert.equal(items.length, 4);
+        assert.deepEqual(
+          items.map(
+            (item) => `${item.entityId}:${item.statusAction ?? 'field'}`,
+          ),
+          ['b9c-a:field', 'b9c-a:disable', 'b9c-b:field', 'b9c-b:disable'],
+        );
+        const operationOf = new Map(
+          items.map((item) => [
+            `${item.entityId}\u0000${item.statusAction ?? 'field'}`,
             item.operationNumber,
           ]),
         );
-        const statusOperations = new Map(
-          (await inputItems(statusJob)).map((item) => [
-            item.entityId,
-            item.operationNumber,
-          ]),
-        );
-        assert.deepEqual([...fieldOperations.values()].sort(), [1, 2]);
-        assert.deepEqual([...statusOperations.values()].sort(), [1, 2]);
         const changes = (
           await migrator.query(
             `SELECT ordinal,device_id,change_type,field,status_action,linked_job_id,
@@ -1067,26 +1069,19 @@ export async function qualifyDeviceWriteConfirm({
         assert.equal(changes.length, 4);
         for (const change of changes) {
           assert.equal(change.not_run_reason, null);
-          if (change.change_type === 'field') {
-            assert.equal(change.linked_job_id, fieldJob);
-            assert.equal(
-              Number(change.operation_number),
-              fieldOperations.get(change.device_id),
-            );
-          } else {
-            assert.equal(change.linked_job_id, statusJob);
-            assert.equal(
-              Number(change.operation_number),
-              statusOperations.get(change.device_id),
-            );
-          }
+          assert.equal(change.linked_job_id, job);
+          assert.equal(
+            Number(change.operation_number),
+            operationOf.get(
+              `${change.device_id}\u0000${change.status_action ?? 'field'}`,
+            ),
+          );
         }
         const previewIds = (
           await migrator.query(
             `SELECT p.preview_id FROM cc.device_update_previews p
-              JOIN cc.device_update_jobs u ON u.job_id=p.job_id
-              WHERE u.import_job_id=$1 ORDER BY p.preview_id`,
-            [plan.jobId],
+              WHERE p.job_id=$1 ORDER BY p.preview_id`,
+            [job],
           )
         ).rows.map((row) => row.preview_id);
         assert.equal(previewIds.length, 2);
@@ -1116,37 +1111,28 @@ export async function qualifyDeviceWriteConfirm({
         ).rows[0];
         assert.equal(detail.plan_state, 'executed');
         assert.equal(Number(detail.plan_revision), plan.revision + 1);
-        // The status job starts at once. No batch waits for the update job (J1).
+        // The one import job starts at once, under the production batch dispatch.
         const inputs = starts.slice(before);
-        const updateInputs = inputs.filter((input) => input.jobId === fieldJob);
-        const statusInputs = inputs.filter(
-          (input) => input.jobId === statusJob,
-        );
-        assert.equal(updateInputs.length, 1);
-        assert.equal(statusInputs.length, 1);
-        for (const input of [updateInputs[0], statusInputs[0]]) {
-          const batch = (
-            await migrator.query(
-              'SELECT * FROM cc.job_batches WHERE job_id=$1 AND batch=$2',
-              [input.jobId, input.batch],
-            )
-          ).rows[0];
-          assert.equal(batch.status, 'starting');
-          assert.ok(batch.execution_id);
-          assert.equal(batch.attempt_id, input.attemptId);
-        }
+        assert.equal(inputs.length, 1);
+        assert.equal(inputs[0].jobId, job);
+        const batch = (
+          await migrator.query(
+            'SELECT * FROM cc.job_batches WHERE job_id=$1 AND batch=$2',
+            [inputs[0].jobId, inputs[0].batch],
+          )
+        ).rows[0];
+        assert.equal(batch.status, 'starting');
+        assert.ok(batch.execution_id);
+        assert.equal(batch.attempt_id, inputs[0].attemptId);
         const live = (
           await migrator.query(
-            `SELECT status,finished_at FROM cc.jobs WHERE job_id=ANY($1::uuid[])
-              ORDER BY display_id`,
-            [[fieldJob, statusJob]],
+            `SELECT status,finished_at FROM cc.jobs WHERE job_id=$1`,
+            [job],
           )
         ).rows;
-        assert.equal(live.length, 2);
-        for (const row of live) {
-          assert.equal(row.status, 'running');
-          assert.equal(row.finished_at, null);
-        }
+        assert.equal(live.length, 1);
+        assert.equal(live[0].status, 'running');
+        assert.equal(live[0].finished_at, null);
       },
     );
   } finally {

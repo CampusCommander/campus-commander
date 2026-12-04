@@ -192,7 +192,7 @@ export class JobService {
   async customers(): Promise<string[]> {
     const rows = await this.rows(
       `SELECT DISTINCT j.customer_id FROM cc.jobs j
-        WHERE (j.kind IN ('device-update','device-command','device-status','user-schema-change','user-attribute-update') AND j.status IN ('accepted','queued','held','running','awaiting-devices'))
+        WHERE (j.kind IN ('device-update','device-command','device-status','device-import-apply','user-schema-change','user-attribute-update') AND j.status IN ('accepted','queued','held','running','awaiting-devices'))
           OR (j.kind IN ('device-export','device-import') AND j.status='running')
         ORDER BY j.customer_id`,
     );
@@ -304,7 +304,12 @@ export class JobService {
       if (!row) return;
       const kind = String(row['kind']);
       // A command item never reconciles; Google holds the command, and its polls settle it.
-      if (kind !== 'device-update' && kind !== 'device-status') return;
+      if (
+        kind !== 'device-update' &&
+        kind !== 'device-status' &&
+        kind !== 'device-import-apply'
+      )
+        return;
       if (Number(row['unknown'] ?? 0) < 1) return;
       const attempt = randomUUID();
       const claimed = await this.result<{ outcome?: unknown } | undefined>(
@@ -378,7 +383,7 @@ export class JobService {
       await this.step(() => this.dispatchBatchesLocked(customerId));
       const rows = await this.rows(
         `SELECT 1 FROM cc.jobs j WHERE j.customer_id=$1 AND j.job_id=$2
-          AND j.kind IN ('device-update','device-command','device-status','user-schema-change','user-attribute-update') AND j.status IN ${slotReleased}`,
+          AND j.kind IN ('device-update','device-command','device-status','device-import-apply','user-schema-change','user-attribute-update') AND j.status IN ${slotReleased}`,
         [customerId, jobId],
       );
       // A job that keeps no write slot frees it for the next admission.
@@ -596,7 +601,7 @@ export class JobService {
     const rows = await this.rows(
       `SELECT p.publication_id,p.job_id,j.display_id,j.revision,j.requested_by
         FROM cc.job_publications p JOIN cc.jobs j ON j.job_id=p.job_id
-        WHERE p.customer_id=$1 AND p.publication_id>$2::bigint AND j.kind IN ('device-update','device-command','device-status','user-schema-change','user-attribute-update')
+        WHERE p.customer_id=$1 AND p.publication_id>$2::bigint AND j.kind IN ('device-update','device-command','device-status','device-import-apply','user-schema-change','user-attribute-update')
           AND p.status_changed AND jsonb_array_length(p.device_ids)=0 AND jsonb_array_length(p.removed_ids)=0
         ORDER BY p.publication_id`,
       [customerId, after],

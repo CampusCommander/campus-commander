@@ -7,6 +7,9 @@ CREATE SEQUENCE cc.job_number_cmd;
 
 CREATE SEQUENCE cc.job_number_sts;
 
+-- The display ID of the one import job that Execute creates (IMP-2 addendum section 14 E1).
+CREATE SEQUENCE cc.job_number_chg;
+
 CREATE SEQUENCE cc.preview_number_pv;
 
 -- One prepared preview of a device write. An annotated-location update carries its changes in
@@ -43,7 +46,9 @@ CREATE TABLE cc.device_update_previews (
   manifest_digest text CHECK(manifest_digest IS NULL OR length(manifest_digest) BETWEEN 1 AND 256),
   prepared_at timestamptz NOT NULL DEFAULT clock_timestamp(),
   expires_at timestamptz NOT NULL,
-  job_id uuid UNIQUE REFERENCES cc.jobs(job_id),
+  -- The confirmed job of this preview. One import job holds every preview of its plan, so the
+  -- column keeps no unique rule (IMP-2 addendum section 2.1). The index below reads the job links.
+  job_id uuid REFERENCES cc.jobs(job_id),
   CHECK(selected=eligible+unchanged+excluded+conflicts),
   -- Only a Deprovision preview carries a reason, and it always carries one (D12).
   CHECK((action='deprovision')=(deprovision_reason IS NOT NULL))
@@ -110,21 +115,33 @@ CREATE TABLE cc.device_update_target_fields (
 -- One write job, with its frozen action and its evidence files.
 CREATE TABLE cc.device_update_jobs (
   job_id uuid PRIMARY KEY REFERENCES cc.jobs(job_id) ON DELETE CASCADE,
-  preview_id uuid NOT NULL UNIQUE REFERENCES cc.device_update_previews(preview_id),
+  -- One preview confirms one job. The one import job holds every preview of its plan, so its
+  -- detail row names no preview (IMP-2 addendum section 2.1).
+  preview_id uuid UNIQUE REFERENCES cc.device_update_previews(preview_id),
   -- The validation job that Execute ran this job for (design section 7). It stays null for a job
   -- that no import produced.
   import_job_id uuid REFERENCES cc.jobs(job_id) ON DELETE SET NULL,
+  -- The preview action of a one-action job, or `import-changes` for the one import job.
   action text NOT NULL CHECK(action IN ('annotated-location','reboot','wipe-users','powerwash',
-    'disable','reenable','deprovision')),
+    'disable','reenable','deprovision','import-changes')),
   confirmed_by uuid NOT NULL REFERENCES cc.application_principals(id),
   confirmer_permission_version integer NOT NULL,
   delegated_subject text NOT NULL,
   heartbeat_at timestamptz,
   manifest_artifact_id text,
+  -- The distinct devices of the one import job. A field item and a status item of one device count
+  -- once. Every other action leaves the column null.
+  device_count integer,
   scope_observations integer NOT NULL DEFAULT 0 CHECK(scope_observations>=0),
   scope_failure text CHECK(scope_failure IS NULL OR scope_failure IN ('delegation-not-authorized','scope-mismatch')),
-  CHECK((scope_observations=0)=(scope_failure IS NULL))
+  CHECK((scope_observations=0)=(scope_failure IS NULL)),
+  CHECK((action='import-changes')=(preview_id IS NULL)),
+  CHECK((action='import-changes')=(device_count IS NOT NULL))
 );
+
+-- One job reads the previews that hold it. The import job holds every preview of its plan.
+CREATE INDEX device_update_previews_job ON cc.device_update_previews(job_id)
+  WHERE job_id IS NOT NULL;
 
 CREATE INDEX device_update_jobs_scope_observations ON cc.device_update_jobs(job_id)
   WHERE scope_observations>0;

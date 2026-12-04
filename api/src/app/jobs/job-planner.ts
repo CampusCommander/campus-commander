@@ -1,14 +1,19 @@
 import {
+  DEPROVISION_REASONS,
   DEVICE_UPDATE_FIELD_ORDER,
   JOB_BATCH_FILE_LIMITS,
   JOB_BATCH_INPUT_MAX_BYTES,
+  JOB_BATCH_MANIFEST_PREVIEWS,
   deviceUpdateModeSchema,
   jobBatchActionSchema,
+  type DeprovisionReason,
+  type DeviceStatusAction,
   type DeviceUpdateChange,
   type DeviceUpdateField,
   type JobBatchManifest,
+  type JobBatchPreview,
 } from '@campus/application-contracts';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 
 /**
  * The planner of the fan-out addendum section 3. It reads the eligible preview targets, stages one
@@ -54,6 +59,21 @@ export interface JobPlannerInput {
   correlationId: string;
 }
 
+/**
+ * The caller inputs of one import plan (IMP-2 addendum section 3). One call plans every preview of
+ * the Execute. The preview list keeps the order of the confirmation calls, and the manifest names
+ * its previews in that order.
+ */
+export interface ImportPlannerInput {
+  customerId: string;
+  previewIds: string[];
+  /** The confirmer. The job header and the detail row record it. */
+  confirmerId: string;
+  /** The confirmer permission version of the same transaction. */
+  permissionVersion: number;
+  correlationId: string;
+}
+
 /** One pending job batch, as the writer inserts it (section 2.2). */
 export interface PlannedJobBatch {
   batch: number;
@@ -85,6 +105,14 @@ export interface JobPlan {
   manifestArtifactId: string;
   /** Each file this call staged, in stage order, for `discardStaged` after a rollback. */
   files: PlannerStagedArtifact[];
+}
+
+/** The result of one import plan (IMP-2 addendum section 2.1). */
+export interface JobImportPlan extends JobPlan {
+  /** The distinct devices of the plan. A field item and a status item of one device count once. */
+  deviceCount: number;
+  /** The sealed previews of the one job, in the order that the manifest names them. */
+  previews: JobBatchPreview[];
 }
 
 /** A refusal of the planner before the writer runs. The reason follows the API vocabulary. */
@@ -144,9 +172,28 @@ const CHANGE_MAX_BYTES =
   encodedStringMaxBytes(JOB_BATCH_FILE_LIMITS.valueUnits) +
   '}'.length;
 /**
- * The largest job manifest: the envelope, every change at its largest, and one artifact ID per
- * batch at the largest width the file schema permits, in UTF-8 after JSON escaping.
+ * The largest job manifest: the envelope, every change at its largest, one artifact ID per batch at
+ * the largest width the file schema permits, and the preview list of an import manifest at its
+ * largest, in UTF-8 after JSON escaping.
  */
+const LONGEST_PREVIEW_ACTION_UNITS = Math.max(
+  ...jobBatchActionSchema.options.map((action) => action.length),
+);
+const LONGEST_PREVIEW_REASON_UNITS = Math.max(
+  ...DEPROVISION_REASONS.map((reason) => reason.length),
+  'null'.length,
+);
+/** One preview entry at its largest: its ID, its action, its reason, and its digest. */
+const PREVIEW_MAX_BYTES =
+  '{"previewId":'.length +
+  encodedStringMaxBytes(36) +
+  ',"action":'.length +
+  encodedStringMaxBytes(LONGEST_PREVIEW_ACTION_UNITS) +
+  ',"reason":'.length +
+  encodedStringMaxBytes(LONGEST_PREVIEW_REASON_UNITS) +
+  ',"digest":'.length +
+  encodedStringMaxBytes(64) +
+  '}'.length;
 export const JOB_PLAN_MANIFEST_MAX_BYTES =
   '{"schemaVersion":1,"jobId":'.length +
   encodedStringMaxBytes(36) +
@@ -170,6 +217,9 @@ export const JOB_PLAN_MANIFEST_MAX_BYTES =
   (JOB_BATCH_FILE_LIMITS.manifestArtifacts *
     (encodedStringMaxBytes(JOB_BATCH_FILE_LIMITS.artifactIdUnits) + 1) -
     1) +
+  ']'.length +
+  ',"previews":['.length +
+  (JOB_BATCH_MANIFEST_PREVIEWS * (PREVIEW_MAX_BYTES + 1) - 1) +
   ']}\n'.length;
 
 /** The contract order of the five writable fields (addendum section 2.5). */
@@ -201,6 +251,32 @@ interface PlannerTarget {
   observedValue: string | null;
   requestedValue: string | null;
   fields: PlannerField[];
+}
+
+/** The preview actions of the one import job (IMP-2 addendum section 2.2). */
+const IMPORT_PREVIEW_ACTIONS = [
+  'annotated-location',
+  'disable',
+  'reenable',
+  'deprovision',
+] as const;
+type ImportPreviewAction = (typeof IMPORT_PREVIEW_ACTIONS)[number];
+
+/** One item of the one import job (IMP-2 addendum section 2.2). */
+interface PlannerImportItem {
+  operationNumber: number;
+  entityId: string;
+  serialNumber: string;
+  orgUnitPath: string;
+  fields: PlannerField[];
+  /** The observed status of a status item, at the item level. A field item carries none. */
+  baselineValue?: string | null;
+  /** The requested status of a status item, at the item level. A field item carries none. */
+  requestedValue?: string | null;
+  /** The status action of a status item. A field item carries none. */
+  statusAction?: DeviceStatusAction;
+  /** The Google reason of a Deprovision item, and no other status item. */
+  deprovisionReason?: DeprovisionReason;
 }
 
 const stringOf = (row: Record<string, unknown>, key: string): string =>
@@ -380,7 +456,255 @@ export class JobPlanner {
     };
   }
 
-  /** The frozen changes, in contract order, in the shape of the preview manifest. */
+  /**
+   * Plan the one import job of an Execute (IMP-2 addendum sections 2.1 to 2.3 and 3). One call reads
+   * the eligible targets of every preview in one order, stages one batch input file per batch and
+   * the job manifest, and writes the header, the detail row, and the batch rows through
+   * `cc.create_import_job_plan`. The preview targets stay for the caller's import link, which runs
+   * before the caller's one drop. A throw leaves the caller to roll back and pass `options.staged`
+   * to `discardStaged`.
+   */
+  async planImport(
+    client: PlannerQueryClient,
+    input: ImportPlannerInput,
+    options: JobPlanOptions = {},
+  ): Promise<JobImportPlan> {
+    const staged = options.staged ?? [];
+    const settings = await this.one(
+      client,
+      'SELECT cc.job_settings($1) AS settings',
+      [input.customerId],
+    );
+    const batchSize = Number(
+      (settings['settings'] as Record<string, unknown>)['jobBatchSize'],
+    );
+    if (!Number.isInteger(batchSize) || batchSize < 1 || batchSize > 1000)
+      throw new JobPlannerError(
+        'plan-invalid',
+        'The job batch size is invalid.',
+      );
+    if (input.previewIds.length < 1 || input.previewIds.length > 7)
+      throw new JobPlannerError(
+        'plan-invalid',
+        'The import plan holds one to seven previews.',
+      );
+    const previewRows = await this.rows(
+      client,
+      `SELECT p.preview_id,p.customer_id,p.created_by,p.action,p.deprovision_reason,
+        p.action_version,p.manifest_digest,p.job_id
+      FROM cc.device_update_previews p
+      WHERE p.preview_id=ANY($1::uuid[]) AND p.customer_id=$2
+      ORDER BY array_position($1::uuid[],p.preview_id)`,
+      [input.previewIds, input.customerId],
+    );
+    if (previewRows.length !== input.previewIds.length)
+      throw new JobPlannerError(
+        'preview-not-found',
+        'The preview does not exist.',
+      );
+    const previews: JobBatchPreview[] = [];
+    for (const preview of previewRows) {
+      const action = stringOf(preview, 'action');
+      if (!IMPORT_PREVIEW_ACTIONS.includes(action as ImportPreviewAction))
+        throw new JobPlannerError(
+          'plan-invalid',
+          'The preview action belongs to no import job.',
+        );
+      if (preview['job_id'] !== null)
+        throw new JobPlannerError(
+          'preview-confirmed',
+          'The preview already holds a job.',
+        );
+      const digest = preview['manifest_digest'];
+      if (typeof digest !== 'string' || !/^[a-f0-9]{64}$/.test(digest))
+        throw new JobPlannerError(
+          'preview-unsealed',
+          'The preview holds no sealed digest.',
+        );
+      previews.push({
+        previewId: stringOf(preview, 'preview_id'),
+        action: action as ImportPreviewAction,
+        reason:
+          preview['deprovision_reason'] === null
+            ? null
+            : (preview['deprovision_reason'] as DeprovisionReason),
+        digest,
+      });
+    }
+    const targetRows = await this.rows(
+      client,
+      `SELECT t.preview_id,t.ordinal,t.device_id,t.serial_number,t.org_unit_path,t.observed_value,
+        p.action,p.deprovision_reason
+      FROM cc.device_update_preview_targets t
+      JOIN cc.device_update_previews p ON p.preview_id=t.preview_id
+      WHERE t.preview_id=ANY($1::uuid[]) AND p.customer_id=$2 AND t.disposition='eligible'
+      ORDER BY t.device_id COLLATE "C",
+        CASE WHEN p.action='annotated-location' THEN 0 ELSE 1 END,
+        t.preview_id,t.ordinal`,
+      [input.previewIds, input.customerId],
+    );
+    if (targetRows.length === 0)
+      throw new JobPlannerError(
+        'nothing-to-update',
+        'The preview holds no eligible target.',
+      );
+    const fieldRows = await this.rows(
+      client,
+      `SELECT f.preview_id,f.ordinal,f.field,f.baseline_value,f.requested_value
+      FROM cc.device_update_target_fields f
+      JOIN cc.device_update_preview_targets t
+        ON t.preview_id=f.preview_id AND t.ordinal=f.ordinal
+      WHERE f.preview_id=ANY($1::uuid[]) AND t.disposition='eligible' AND f.disposition='eligible'
+      ORDER BY f.preview_id,f.ordinal,array_position($2::text[],f.field)`,
+      [input.previewIds, FIELD_ORDER],
+    );
+    const items = this.importItems(targetRows, fieldRows);
+    // The job ID exists before the first stage, because every file names it.
+    const jobId = randomUUID();
+    const files: PlannerStagedArtifact[] = [];
+    const batches: PlannedJobBatch[] = [];
+    const batchCount = Math.ceil(items.length / batchSize);
+    for (let batch = 0; batch < batchCount; batch += 1) {
+      const batchItems = items.slice(
+        batch * batchSize,
+        (batch + 1) * batchSize,
+      );
+      const descriptor = await this.storage.storeJsonStreamWithin(
+        client,
+        this.importInputFile(jobId, batch, batchItems),
+        JOB_PLAN_INPUT_MAX_BYTES,
+      );
+      files.push(descriptor);
+      staged.push(descriptor);
+      batches.push({
+        batch,
+        firstItem: batch * batchSize + 1,
+        itemCount: batchItems.length,
+        inputArtifactId: descriptor.artifactId,
+      });
+    }
+    // The manifest names the sealed previews in the order of the confirmation calls. Its digest is
+    // the SHA-256 of the preview digests in that order (IMP-2 addendum section 14 E3).
+    const manifest: JobBatchManifest = {
+      schemaVersion: 1,
+      jobId,
+      action: 'import-changes',
+      actionVersion: 1,
+      changes: [],
+      requester: stringOf(
+        previewRows[0] as Record<string, unknown>,
+        'created_by',
+      ),
+      confirmer: input.confirmerId,
+      digest: createHash('sha256')
+        .update(previews.map((preview) => preview.digest).join(''))
+        .digest('hex'),
+      batchSize,
+      inputArtifactIds: batches.map((batch) => batch.inputArtifactId),
+      previews,
+    };
+    const manifestFile = await this.storage.storeJsonStreamWithin(
+      client,
+      this.manifestFile(manifest),
+      JOB_PLAN_MANIFEST_MAX_BYTES,
+    );
+    files.push(manifestFile);
+    staged.push(manifestFile);
+    const written = await this.one(
+      client,
+      `SELECT cc.create_import_job_plan($1::text,$2::jsonb,$3::uuid,$4::uuid,$5::integer,
+        $6::uuid,$7::text,$8::integer,$9::jsonb) AS result`,
+      [
+        input.customerId,
+        JSON.stringify(input.previewIds),
+        jobId,
+        input.confirmerId,
+        input.permissionVersion,
+        input.correlationId,
+        manifestFile.artifactId,
+        batchSize,
+        JSON.stringify(batches),
+      ],
+    );
+    const result = written['result'] as Record<string, unknown>;
+    return {
+      jobId,
+      displayId: String(result['displayId']),
+      batchSize,
+      batchCount,
+      targetCount: items.length,
+      deviceCount: Number(result['deviceCount']),
+      batches,
+      manifestArtifactId: manifestFile.artifactId,
+      files,
+      previews,
+    };
+  }
+
+  /**
+   * The items of the one import job, in the order of the link: the device ID in `COLLATE "C"`
+   * order, and the field target before the status target (IMP-2 addendum section 2.3). One field
+   * target becomes one field item. One status target becomes one status item with its action, its
+   * request, and the reason of a Deprovision.
+   */
+  private importItems(
+    targetRows: readonly Record<string, unknown>[],
+    fieldRows: readonly Record<string, unknown>[],
+  ): PlannerImportItem[] {
+    const fieldsByTarget = new Map<string, PlannerField[]>();
+    for (const row of fieldRows) {
+      const key = `${stringOf(row, 'preview_id')}\u0000${String(row['ordinal'])}`;
+      const fields = fieldsByTarget.get(key) ?? [];
+      fields.push({
+        field: stringOf(row, 'field') as DeviceUpdateField,
+        baselineValue: nullableString(row, 'baseline_value'),
+        requestedValue: nullableString(row, 'requested_value'),
+      });
+      fieldsByTarget.set(key, fields);
+    }
+    return targetRows.map((row, index) => {
+      const action = stringOf(row, 'action');
+      const key = `${stringOf(row, 'preview_id')}\u0000${String(row['ordinal'])}`;
+      const item: PlannerImportItem = {
+        operationNumber: index + 1,
+        entityId: stringOf(row, 'device_id'),
+        serialNumber: stringOf(row, 'serial_number'),
+        orgUnitPath: stringOf(row, 'org_unit_path'),
+        fields: fieldsByTarget.get(key) ?? [],
+      };
+      if (action === 'annotated-location') return item;
+      const statusAction = action as DeviceStatusAction;
+      return {
+        ...item,
+        baselineValue: nullableString(row, 'observed_value'),
+        requestedValue: STATUS_REQUEST[statusAction] ?? null,
+        statusAction,
+        ...(statusAction === 'deprovision'
+          ? {
+              deprovisionReason: row['deprovision_reason'] as DeprovisionReason,
+            }
+          : {}),
+      };
+    });
+  }
+
+  /** One batch input file of the one import job (IMP-2 addendum section 2.2). */
+  private async *importInputFile(
+    jobId: string,
+    batch: number,
+    items: readonly PlannerImportItem[],
+  ): AsyncIterable<Buffer> {
+    let chunk = `{"schemaVersion":1,"jobId":${JSON.stringify(jobId)},"batch":${batch},"items":[`;
+    for (const [index, item] of items.entries()) {
+      chunk += `${index === 0 ? '' : ','}${JSON.stringify(item)}`;
+      if (chunk.length >= 262_144) {
+        yield Buffer.from(chunk);
+        chunk = '';
+      }
+    }
+    yield Buffer.from(`${chunk}]}\n`);
+  }
+
   private changes(
     rows: readonly Record<string, unknown>[],
   ): DeviceUpdateChange[] {

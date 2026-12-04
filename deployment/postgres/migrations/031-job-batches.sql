@@ -258,7 +258,7 @@ CREATE FUNCTION cc.claim_job_batch(p_customer text,p_job uuid,p_batch integer,p_
 LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,cc AS $$
 DECLARE job cc.jobs; batch cc.job_batches; now_at timestamptz; requested boolean; stop_value text;
   close_outcome text; settings jsonb; element jsonb; detail cc.device_update_jobs; authority text;
-  open_batch cc.job_batches;
+  preview_action text; open_batch cc.job_batches;
 BEGIN
   IF p_customer IS NULL OR p_job IS NULL OR p_batch IS NULL OR p_attempt IS NULL OR p_execution IS NULL THEN
     RAISE EXCEPTION 'The job batch claim is invalid.' USING ERRCODE='22023';
@@ -304,13 +304,29 @@ BEGIN
   PERFORM 1 FROM cc.google_connection c WHERE c.customer_id=p_customer FOR KEY SHARE;
   -- Revalidation before dispatch (write-job design section 5.6). A device write job holds the frozen
   -- confirmer, its permission version, and the action in its detail row. A missing detail row cannot
-  -- prove authority, so it stops the job like a changed grant (review R1).
+  -- prove authority, so it stops the job like a changed grant (review R1). The one import job of
+  -- Execute holds several preview actions, so it revalidates each action in a fixed order and stops
+  -- on the first refusal (IMP-2 addendum section 8).
   IF stop_value IS NULL AND NOT requested AND
-    job.kind IN ('device-update','device-command','device-status') THEN
+    job.kind IN ('device-update','device-command','device-status','device-import-apply') THEN
     SELECT * INTO detail FROM cc.device_update_jobs u WHERE u.job_id=p_job;
-    authority:=CASE WHEN detail.job_id IS NULL THEN 'permission-changed' ELSE
-      cc.device_update_stop_reason(p_customer,detail.confirmed_by,detail.confirmer_permission_version,
-        job.generation,detail.action) END;
+    IF detail.job_id IS NULL THEN
+      authority:='permission-changed';
+    ELSIF job.kind='device-import-apply' THEN
+      FOR preview_action IN
+        SELECT d.action FROM (VALUES (1,'annotated-location'),(2,'disable'),(3,'reenable'),
+            (4,'deprovision')) o(rank,action)
+          JOIN (SELECT DISTINCT p.action FROM cc.device_update_previews p
+            WHERE p.job_id=p_job) d ON d.action=o.action
+        ORDER BY o.rank LOOP
+        authority:=cc.device_update_stop_reason(p_customer,detail.confirmed_by,
+          detail.confirmer_permission_version,job.generation,preview_action);
+        EXIT WHEN authority IS NOT NULL;
+      END LOOP;
+    ELSE
+      authority:=cc.device_update_stop_reason(p_customer,detail.confirmed_by,
+        detail.confirmer_permission_version,job.generation,detail.action);
+    END IF;
     stop_value:=authority;
   END IF;
   IF requested OR stop_value IS NOT NULL THEN

@@ -190,6 +190,8 @@ const actionKinds: Readonly<Record<JobAction, string>> = {
   'edit-category': 'user-schema-change',
   'delete-category': 'user-schema-change',
   'set-attributes': 'user-attribute-update',
+  // The one import job of Execute (IMP-2 addendum E1).
+  'apply-device-import': 'device-import-apply',
 };
 
 /**
@@ -264,6 +266,8 @@ function actionOf(row: Record<string, unknown>): JobAction {
   if (kind === 'inventory-refresh') return 'refresh-inventory';
   if (kind === 'device-export') return 'export-devices';
   if (kind === 'device-import') return 'validate-device-import';
+  // The one import job stores `import-changes` in its detail row (IMP-2 addendum E1).
+  if (kind === 'device-import-apply') return 'apply-device-import';
   if (kind === 'user-attribute-update') return 'set-attributes';
   if (kind === 'user-schema-change')
     return (
@@ -666,6 +670,19 @@ export function attributeRowCursor(row: Record<string, unknown>): string {
   )}`;
 }
 
+/**
+ * The status action that an import job row requests, from the value that the planner wrote
+ * (`job-planner.ts` `STATUS_REQUEST`). The one import job stores one action for every row, so a
+ * status row names its own action by its requested value (IMP-2 addendum section 9).
+ */
+const importStatusOperations: Readonly<
+  Record<string, JobOperation['operation']>
+> = {
+  DISABLED: 'disable',
+  ENABLED: 'reenable',
+  DEPROVISIONED: 'deprovision',
+};
+
 /** The operation word of one row: the write action, the Move of a path, or the field mode. */
 function operationOf(
   row: Record<string, unknown>,
@@ -680,6 +697,9 @@ function operationOf(
   // (addendum section 2). The job-wide header names no field, so the row decides its mode.
   if (field !== null)
     return row['field_requested_value'] == null ? 'clear' : 'replace';
+  // A status row of the one import job names its action by the value that it requests.
+  const importAction = importStatusOperations[String(row['requested_value'])];
+  if (importAction !== undefined) return importAction;
   return 'replace';
 }
 

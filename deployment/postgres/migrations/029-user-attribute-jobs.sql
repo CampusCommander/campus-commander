@@ -1175,9 +1175,10 @@ BEGIN
   IF job.job_id IS NULL THEN
     RAISE EXCEPTION 'The job does not exist.' USING DETAIL='job-not-found';
   END IF;
-  -- A device write job cancels through `cc.request_job_batch_cancel` (design section 11). This call
-  -- refuses it at the first unlocked read, before any lock, and changes no row.
-  IF job.kind IN ('device-update','device-command','device-status') THEN
+  -- A device write job cancels through `cc.request_job_batch_cancel` (design section 11). The one
+  -- import job of Execute also cancels through the batch rules (IMP-2 addendum section 8). This
+  -- call refuses both at the first unlocked read, before any lock, and changes no row.
+  IF job.kind IN ('device-update','device-command','device-status','device-import-apply') THEN
     RAISE EXCEPTION 'The cancel request is invalid.' USING ERRCODE='22023';
   END IF;
   IF job.scope_kind='all-devices' AND job.entity_type='user' THEN

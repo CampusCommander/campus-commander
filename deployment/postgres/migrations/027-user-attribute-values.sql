@@ -12,14 +12,16 @@ INSERT INTO cc.application_actions(action,scope_kinds) VALUES('users:write',ARRA
 -- The display IDs of a value job. The number carries at least three digits, as every job does.
 CREATE SEQUENCE cc.job_number_uat;
 
--- The value job kind joins the header vocabulary, the display ID rule, and the write slot.
+-- The value job kind joins the header vocabulary, the display ID rule, and the write slot. The one
+-- import job of Execute adds `device-import-apply` and its `CHG` prefix (IMP-2 addendum section
+-- 14 E1).
 ALTER TABLE cc.jobs DROP CONSTRAINT jobs_kind_check;
 ALTER TABLE cc.jobs ADD CONSTRAINT jobs_kind_check CHECK(kind IN ('inventory-refresh','device-update',
   'device-command','device-status','device-export','device-import','user-schema-change',
-  'user-attribute-update'));
+  'user-attribute-update','device-import-apply'));
 ALTER TABLE cc.jobs DROP CONSTRAINT jobs_display_id_check;
 ALTER TABLE cc.jobs ADD CONSTRAINT jobs_display_id_check
-  CHECK(display_id ~ '^(UPD|REF|CMD|STS|EXP|IMP|CAT|UAT)-[0-9]{3,}$');
+  CHECK(display_id ~ '^(UPD|REF|CMD|STS|EXP|IMP|CAT|UAT|CHG)-[0-9]{3,}$');
 -- Section 2.1 row 1 and J1: the one write slot. A running category job or value job holds it, so the
 -- two Directory schema write kinds never overlap (E8). A pipeline device write job holds no slot.
 CREATE UNIQUE INDEX jobs_one_running ON cc.jobs(customer_id)
