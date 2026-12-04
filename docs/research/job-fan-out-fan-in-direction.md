@@ -1,7 +1,7 @@
 # Job fan-out and fan-in
 
 Status: owner direction, 2026-11-29. This record holds the direction, the owner's decisions, and a gap analysis.
-The owner answered decisions O1 to O5 and the seven addendum questions the same day. He then authorized the build (section "Build authorization").
+The owner answered decisions O1 to O5 and the seven addendum questions the same day. He then authorized the build (section "Build authorization"). On 2026-12-04 he signed off the first slice (section "First slice sign-off").
 
 Source: the owner, main chat, 2026-11-29. The [owner direction](#owner-direction--2026-11-29) section quotes him.
 Original source: the [2026-07-22 architecture](../archive/architecture/2026-07-22-campus-commander-architecture.md#3-jobs-pipeline-architecture-file-driven-pattern), sections 2 to 4.
@@ -294,3 +294,20 @@ He then answered "all A" to the screen questions G1 to G17 of the [single import
 - Rule J1 stays: no job waits for another job. The field items and the status items of one import job run side by side.
 - The grid's bulk actions keep their one-action jobs.
 - Card F1 changes the client text of the import dialog and the job page. Card Q1 rehearses one import job on admin-sdk-mock.
+
+## First slice sign-off — 2026-12-04
+
+On 2026-12-04 the owner signed off the first slice of this direction, with the single import job of IMP-2. His reply, verbatim:
+
+<!-- prettier-ignore -->
+> SO-1 A, SO-2 A, SO-3 A
+
+| No.  | Question                                                                                              | Answer                                                                                                 |
+| ---- | ----------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------ |
+| SO-1 | "Do you sign off on the job fan-out and single import job screens shown above?"                       | A: yes. The screens stay as built.                                                                     |
+| SO-2 | The status of a device job before its first batch starts. The current work entry quotes the question. | A: the Jobs page and the job page show `Queued` until the first batch starts. A change card builds it. |
+| SO-3 | The counter line of an import job, `<time> · <n> changes confirmed.` (drafted string 11 of card F1)   | A: approve it.                                                                                         |
+
+- Card Q1 (`t_d586cb7e`) ran the mock stack at `c623636`. The [current work entry](../current-work.md#job-fan-out-and-the-single-import-job-first-slice-signed-off-2026-12-04) lists its results and the points that it did not verify.
+- Rule J1 holds for the device write jobs: no job waits for another job. The user kinds keep their queue until their slice (addendum section 15).
+- Card `t_ee0faef5` fixes the export dialog progress that card Q1 found.

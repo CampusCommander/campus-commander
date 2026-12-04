@@ -100,6 +100,29 @@ Option A read "remove the box when the person has none of those permissions. But
 Owner, in the main chat: "fs-b) A".
 A change card builds it.
 
+On 2026-12-04 the owner signed off the first slice of the job fan-out, with the single import job (SO-1).
+The main chat asked: "Do you sign off on the job fan-out and single import job screens shown above?"
+Option A read "yes".
+Owner, in the main chat: "SO-1 A, SO-2 A, SO-3 A".
+
+On 2026-12-04 the owner chose the status of a device job before its first batch starts (SO-2). The question and option A, as sent:
+
+<!-- prettier-ignore -->
+> A device job that hasn't started yet. The activity panel says "Queued — Will start automatically…", but the Jobs page and the job page call the same job "Running" (UPD-004 in the first screenshot).
+>
+> A (recommended): show "Queued" on the Jobs page and the job page too, until its first batch starts. That status label already exists for user jobs, so it isn't new screen design.
+
+Owner, in the main chat: "SO-1 A, SO-2 A, SO-3 A". A change card builds it.
+
+On 2026-12-04 the owner approved drafted string 11 of card F1 (SO-3). The question and option A, as sent:
+
+<!-- prettier-ignore -->
+> The count line of an import job: "`<time> · <n> changes confirmed.`"
+>
+> A (recommended): approve it.
+
+Owner, in the main chat: "SO-1 A, SO-2 A, SO-3 A".
+
 On 2026-10-21 the owner authorized development order step 5 with device commands first.
 The owner chose the answer "Device commands (Reboot, Disable, Wipe, and others)" to "What should step 5 build first?".
 The owner chose the answer "Reboot, Disable, Re-enable first; Wipe, Powerwash, Deprovision next" to "If device commands come first: which commands go in the first build?".
@@ -110,6 +133,85 @@ On 2026-10-19 the owner queued two items after the bulk-actions stage. PRs #70 a
 2. Then add pre-filled delegation links to Diagnostics and to the denied prompt on the Devices page.
 
 Device write tests use admin-sdk-mock. The existing test authorization does not include device writes.
+
+### Job fan-out and the single import job (first slice signed off 2026-12-04)
+
+The [direction record](research/job-fan-out-fan-in-direction.md) holds the owner's direction, rules J1 to J18, and his rulings during the build.
+The [design addendum](superpowers/specs/2026-11-29-job-fan-out-fan-in-design.md) holds the pipeline and the card plan.
+The [single import job design](superpowers/specs/2026-12-03-import-single-job-design.md) holds IMP-2 and its approved screen text.
+The approved [Job settings mockup](ui/designs/2026-11-30-job-settings.html) sets the Job settings page.
+
+These PRs hold the build of the first slice:
+
+| Cards          | Built                                                                                    | PRs                          |
+| -------------- | ---------------------------------------------------------------------------------------- | ---------------------------- |
+| P1, B1 to B4   | The Kestra checks, the batch table, GoogleBatchRequest, the planner, and the dispatcher  | #288, #292, #287, #295, #296 |
+| B5a to B5c     | The batch runner and the command poll                                                    | #301, #305, #308             |
+| B6a to B6c     | The job detail table, its reads, the batch cancel, and the batch reconcile               | #312, #317, #318, #319       |
+| M1, B7, B8, F2 | The Job settings mockup, the installer value, the settings routes, and the settings page | #283, #298, #303, #307       |
+| IMP-1          | The import check that rejects a Deprovision row with field changes                       | #320                         |
+| B9a to B9c     | The switch of the device write jobs to the pipeline                                      | #321, #322, #323             |
+| B10a to B10h   | The removal of the old device write path                                                 | #324 to #329, #333, #334     |
+| IMP2a to IMP2c | The single import job, after the store of its design (PR #336)                           | #337, #338, #339             |
+| F1             | The client rules of the pipeline jobs and the approved strings                           | #341                         |
+
+PR #332 fixed an intermittent test of the batch reservation. PRs #280, #335, and #340 recorded the direction and the rulings.
+No fix merged between card Q1 and the sign-off. `main` was `c623636` at the sign-off.
+
+On 2026-12-04 the owner signed off the build. Owner, in the main chat:
+
+<!-- prettier-ignore -->
+> SO-1 A, SO-2 A, SO-3 A
+
+Each answer chose the recommended option:
+
+- SO-1: the screens of the slice stay as built.
+- SO-2: a device job shows `Queued` on the Jobs page and the job page until its first batch starts. The activity panel already shows it in Waiting. A change card builds it.
+- SO-3: the counter line of an import job, `<time> · <n> changes confirmed.`, stays as built.
+
+The sign-off accepts the 11 drafted strings of card F1 as built.
+Strings 1 and 2 come from the answers F1-1 A and F1-2 B. Strings 3 to 10 come from the answer "all A" to G1 to G17.
+SO-3 approved string 11.
+
+Two examples follow. The Waiting row of the activity panel shows `Queued — Will start automatically as soon as resources free up.`
+The import review shows `Execute creates one job. It runs the field changes and the status changes side by side.`
+
+The sign-off adds no default. The engineering choices of design section 13 and of single import job design section 14 stay recorded there.
+
+These design gaps stay recorded:
+
+- The stored CSV slice mockup and its notes draw four jobs of an import. The build shows one job (IMP-2). The [import record](workflows/batch-update-export-import.md) names the expected differences.
+- The Jobs activity mockup draws a Held row (note 5). No device job reaches `held`, and F1-4 A removed that text.
+
+Card Q1 (`t_d586cb7e`) supports the sign-off. It ran at `c623636` on admin-sdk-mock 0.4.0:
+
+- Part A: the mock stack checks passed. The 20 attacks ran 93 checks, and no check failed.
+- Part B ran on tier `large` with 60,000 devices and 4 parallel batches.
+- Two overlapping Notes jobs of 10,000 devices ran side by side. At most 4 batches ran at once, and each job completed 10,000 of 10,000. UPD-004 waited 3.7 s for its first batch claim.
+- A cancel during a run ended the pending batches at once. The running batches stopped at their next publish. The job ended Cancelled with 2,400 succeeded, 600 unknown, and 7,000 cancelled.
+- After a worker kill, the batches returned when the lease and its 30-second grace ended. The second attempt completed 2,000 of 2,000, and no device took a second write.
+- After a refused Kestra start, the batch returned at its 120-second start deadline. The second attempt completed 500 of 500.
+- A Reboot job of 20 devices waited in Awaiting devices, and its poll completed 20 of 20.
+- A four-field update changed Annotated location, Annotated user, Notes, and Organization unit. The card named Asset ID, which the bulk update does not offer.
+- An import execution created one job, CHG-001. It completed 24 changes on 22 devices in 0.6 s. Its three batches ran side by side, and each batch held both change types.
+- A second import with a mock fault showed 2 succeeded and 1 failed. The failed change showed its Google reason.
+
+Card Q1 did not verify these points:
+
+- The log line of a refused Kestra start. The dispatcher writes none. It leaves the batch `starting` until its start deadline (`api/src/app/jobs/job-batch-dispatcher.ts:196-197`).
+- A batch in Awaiting devices frees its slot. No other job ran during the wait.
+- The parts of each Google batch request, and one action and one reason in each status part. The mock reports no request.
+
+This is the surface that stays unverified:
+
+- Live Google writes. Device write tests use admin-sdk-mock.
+- The three points above.
+
+These follow-ups stay open:
+
+- Card `t_ee0faef5`: the export dialog stays on `Write rows 0 of 30` after its job completes. Card Q1 found it on the HTTP/1.1 review stack.
+  The download route returned the file.
+- The SO-2 change card. After it merges, a docs card updates design sections 2.1 and 10.3 for the shown status.
 
 ### Fleet Status (slice FS1 signed off 2026-12-01)
 
@@ -559,7 +661,7 @@ On 2026-11-29 the owner directed parallel fan-out and fan-in for every job. Owne
 <!-- prettier-ignore -->
 > NO job should be blocking. All jobs can run side by side.
 
-The [fan-out direction record](research/job-fan-out-fan-in-direction.md) quotes him in full and holds the gap analysis. Rows B1 to B10 of the card plan and the single import job cards IMP2a to IMP2c have merged. On 2026-12-02 the owner ruled that no job waits for another job. The [direction record](research/job-fan-out-fan-in-direction.md#owner-rulings-during-the-build--2026-12-02) quotes him, and [its IMP-2 section](research/job-fan-out-fan-in-direction.md#owner-ruling-on-the-import-execution--2026-12-03) quotes his ruling of 2026-12-03. Records written before card B9 describe the old device write path, and the fan-out design replaces those parts. Their `017-jobs.sql` line citations name the file before card B10f split it.
+The [fan-out direction record](research/job-fan-out-fan-in-direction.md) quotes him in full and holds the gap analysis. The owner signed off the first slice on 2026-12-04 ([its section](#job-fan-out-and-the-single-import-job-first-slice-signed-off-2026-12-04)). On 2026-12-02 the owner ruled that no job waits for another job. The [direction record](research/job-fan-out-fan-in-direction.md#owner-rulings-during-the-build--2026-12-02) quotes him, and [its IMP-2 section](research/job-fan-out-fan-in-direction.md#owner-ruling-on-the-import-execution--2026-12-03) quotes his ruling of 2026-12-03. Records written before card B9 describe the old device write path, and the fan-out design replaces those parts. Their `017-jobs.sql` line citations name the file before card B10f split it.
 
 It replaces the single write slot. The owner answered its decisions O1 to O5 the same day. He answered the seven questions of the [design addendum](superpowers/specs/2026-11-29-job-fan-out-fan-in-design.md).
 He then authorized the build. The direction record quotes his words. The addendum card plan (section 16) carries the build.
