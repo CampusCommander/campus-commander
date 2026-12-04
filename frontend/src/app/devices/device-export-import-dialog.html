@@ -800,7 +800,9 @@
         <div class="step confirm">
           <section class="confirm-main" aria-labelledby="confirm-title">
             <h3 id="confirm-title">{{ confirmView().title }}</h3>
+            @if (confirmView().jobs) {
             <p>{{ confirmView().jobs }}</p>
+            }
             <ol class="seq plan" aria-label="Job that Execute creates">
               @if (planJobLines().length) {
               <li class="seq-step">

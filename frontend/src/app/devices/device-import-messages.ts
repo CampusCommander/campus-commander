@@ -680,7 +680,8 @@ export function executeConfirmTitle(changes: number, devices: number): string {
 
 /**
  * The job that Execute creates (state 16, G3 A). One import job runs the field changes and the
- * status changes side by side, so the line names the kinds that the plan holds.
+ * status changes side by side, so the line names the kinds that the plan holds. A plan with no
+ * change has no job and no approved sentence, so it answers no line.
  */
 export function executeJobsLine(
   fieldChanges: boolean,
@@ -692,7 +693,7 @@ export function executeJobsLine(
     return 'Execute creates one job. It runs the field changes.';
   if (statusChanges)
     return 'Execute creates one job. It runs the status changes.';
-  return 'Execute creates one job.';
+  return '';
 }
 
 /** The line under the job sequence: the rejected rows of the plan stay out (state 16). */

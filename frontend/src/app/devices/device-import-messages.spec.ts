@@ -26,7 +26,9 @@ describe('executeJobsLine', () => {
     );
   });
 
-  it('names one job when the plan changes nothing', () => {
-    expect(executeJobsLine(false, false)).toBe('Execute creates one job.');
+  it('answers no line when the plan changes nothing', () => {
+    // G3 A approves a sentence for each plan shape that has a change. A plan with no change has
+    // no job, so it has no approved line.
+    expect(executeJobsLine(false, false)).toBe('');
   });
 });
