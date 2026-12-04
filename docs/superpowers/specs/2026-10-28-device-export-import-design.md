@@ -36,7 +36,7 @@ The approval rulings of this card, in its numbering:
 4. The upload streams through its own edge branch into a streamed artifact stage. Its 1 GiB cap derives from the encoded field limits.
 5. One worker handler per kind runs the whole job under a lease. It reads the cancel request at each batch and every 30 seconds.
 6. Execute runs one API transaction. It fills each preview in pages of 250 devices, so no string or document holds the whole plan.
-7. Replaced on 2026-12-02. The status jobs of an import start beside its update job, and a cancel ends only its own job. Validation rejects a row that deprovisions a device and changes its other fields (record default 6).
+7. Replaced on 2026-12-02. The status jobs of an import start beside its update job, and a cancel ends only its own job. Validation rejects a row that deprovisions a device and changes its other fields (record default 6). Execute now creates one job, per the [single import job design](2026-12-03-import-single-job-design.md).
 8. The execution results read the job detail API (ruling 1). Its operations route gains a number filter. The IMP detail sums every outcome. A Failed tab lists the failed changes (ruling 4).
 9. One dialog component on the Devices page serves Export, Reports, and Import. It reuses the device dialog shell, not MatDialog.
 10. Eleven backend cards, three frontend cards, and one qa card build the slice. The Google Drive slice gets seams and no card.
