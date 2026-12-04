@@ -122,8 +122,6 @@ let people;
 let lockResult;
 /** Whether the job reads as visible to the signed-in person. */
 let jobVisible;
-/** Whether the confirmation answers the receipt of an existing job. */
-let confirmExisting;
 /** Whether the link call refuses, as an incomplete link refuses in 017-jobs.sql. */
 let linkRefuses;
 /** The previews of the current test, by preview ID. */
@@ -255,7 +253,6 @@ const storedReceipt = (job, status = 'accepted') => ({
   displayId: job.displayId,
   status,
   deviceCount: job.deviceCount,
-  updateCount: job.deviceCount,
 });
 
 const ids = (list) => list.map((value) => String(value));
@@ -276,7 +273,6 @@ function reset({ actions, recordedStatuses = null } = {}) {
   people = new Map([[actor, { id: actor, display_name: 'Test person' }]]);
   lockResult = { outcome: 'locked', plan: sqlPlan() };
   jobVisible = true;
-  confirmExisting = false;
   linkRefuses = false;
   previews = new Map();
   createdJobs = [];
@@ -491,53 +487,53 @@ function manifestAnswer(values) {
 }
 
 /**
- * The confirmation of card B9c, as `DeviceWriteConfirm.confirmWithin` answers it inside the Execute
- * transaction. The begin check, the planner, and the finish check run in their own unit tests and in
- * the device write confirm integration suite. This double records the request, stages one job
- * manifest, and answers the receipt.
+ * The one import confirmation of an Execute (IMP-2 addendum section 3), as
+ * `DeviceWriteConfirm.confirmImportWithin` answers it. The begin check, the planner, and the finish
+ * check run in their own unit tests and in the device write confirm integration suite. This double
+ * checks every preview of the request, stages one job manifest, and answers the one plan.
  */
-function confirmWithinAnswer(client, request, options) {
+function confirmImportWithinAnswer(client, request, options) {
   assert.equal(
     client.transaction,
     true,
     'The confirmation runs on the Execute transaction.',
   );
-  const preview = previews.get(request.previewId);
-  assert.ok(preview, 'A confirmation names one preview of this Execute.');
-  assert.equal(
-    request.manifestDigest,
-    preview.manifest_digest,
-    'The seal digest is confirmed.',
+  assert.ok(
+    request.previews.length >= 1 && request.previews.length <= 7,
+    'One import confirmation names one to seven previews.',
   );
-  assert.equal(
-    request.typedPhrase,
-    preview.action === 'deprovision' ? 'DEPROVISION' : null,
-    'Only a Deprovision confirmation carries the phrase.',
-  );
-  assert.equal(
-    options.keepPreviewTargets,
-    true,
-    'Execute keeps the targets for its link and drops them after.',
-  );
-  const eligible = preview.targets.filter(
-    (target) => target.disposition === 'eligible',
-  );
-  assert.ok(eligible.length > 0, 'An empty preview never confirms.');
+  const devices = new Set();
+  for (const asked of request.previews) {
+    const preview = previews.get(asked.previewId);
+    assert.ok(preview, 'A confirmation names one preview of this Execute.');
+    assert.equal(
+      asked.manifestDigest,
+      preview.manifest_digest,
+      'The seal digest is confirmed.',
+    );
+    assert.equal(
+      asked.typedPhrase,
+      preview.action === 'deprovision' ? 'DEPROVISION' : null,
+      'Only a Deprovision preview carries the phrase.',
+    );
+    for (const target of preview.targets)
+      if (target.disposition === 'eligible') devices.add(target.device_id);
+    confirmations.push({
+      previewId: asked.previewId,
+      phrase: asked.typedPhrase,
+      digest: asked.manifestDigest,
+    });
+  }
+  // One import job holds every preview of the plan (IMP-2 addendum section 14 E1).
   const job = {
     jobId: randomUUID(),
-    displayId: `${preview.action === 'annotated-location' ? 'UPD' : 'STS'}-${String(createdJobs.length + 1).padStart(3, '0')}`,
-    // cc.device_update_jobs.action holds the preview action, not the job action.
-    action: preview.action,
-    deviceCount: eligible.length,
+    displayId: `CHG-${String(createdJobs.length + 1).padStart(3, '0')}`,
+    action: 'import-changes',
+    deviceCount: devices.size,
     customerId: request.customerId,
   };
   createdJobs.push(job);
-  preview.job = job;
-  confirmations.push({
-    previewId: request.previewId,
-    phrase: request.typedPhrase,
-    digest: request.manifestDigest,
-  });
+  for (const preview of previews.values()) preview.job = job;
   const staged = {
     artifactId: `artifact-job-${createdJobs.length}`,
     attemptId: `attempt-job-${createdJobs.length}`,
@@ -551,13 +547,38 @@ function confirmWithinAnswer(client, request, options) {
         jobId: job.jobId,
         displayId: job.displayId,
         action: job.action,
-        previewId: request.previewId,
+        previews: request.previews.map((asked) => asked.previewId),
         deviceCount: job.deviceCount,
       }),
     ),
   );
-  if (confirmExisting) return { existing: true, receipt: storedReceipt(job) };
-  return { existing: false, receipt: storedReceipt(job) };
+  return {
+    plan: {
+      jobId: job.jobId,
+      displayId: job.displayId,
+      batchSize: 100,
+      batchCount: 1,
+      targetCount: request.previews.reduce(
+        (count, asked) =>
+          count +
+          previews
+            .get(asked.previewId)
+            .targets.filter((target) => target.disposition === 'eligible')
+            .length,
+        0,
+      ),
+      deviceCount: job.deviceCount,
+      batches: [],
+      manifestArtifactId: staged.artifactId,
+      files: [staged],
+      previews: request.previews.map((asked) => ({
+        previewId: asked.previewId,
+        action: previews.get(asked.previewId).action,
+        reason: previews.get(asked.previewId).deprovision_reason,
+        digest: asked.manifestDigest,
+      })),
+    },
+  };
 }
 
 /** The links, the waits, and the executed plan, as `cc.link_device_import_jobs` writes them. */
@@ -588,6 +609,27 @@ function linkAnswer(values) {
     assert.ok(preview?.job, 'Every linked preview holds a job.');
     return preview;
   });
+  // One import job holds every eligible target of every preview, in the order of the link: the
+  // device ID in `COLLATE "C"` order, then the field target before the status target (IMP-2
+  // addendum section 2.3).
+  const items = [];
+  for (const preview of runs)
+    for (const target of preview.targets)
+      if (target.disposition === 'eligible') items.push({ preview, target });
+  items.sort(
+    (left, right) =>
+      collateC(left.target.device_id, right.target.device_id) ||
+      (left.preview.action === 'annotated-location' ? 0 : 1) -
+        (right.preview.action === 'annotated-location' ? 0 : 1) ||
+      collateC(left.preview.preview_id, right.preview.preview_id) ||
+      left.target.ordinal - right.target.ordinal,
+  );
+  const ranks = new Map(
+    items.map((item, index) => [
+      `${item.preview.preview_id}\u0000${item.target.ordinal}`,
+      index + 1,
+    ]),
+  );
   for (const row of changes) {
     if (row.linked_job_id !== null || row.not_run_reason !== null) continue;
     const run = runs.find(
@@ -603,12 +645,18 @@ function linkAnswer(values) {
     );
     // 017-jobs.sql raises when a change holds neither a link nor a reason.
     if (!run) throw new Error('The import links are incomplete.');
+    const target = run.targets.find(
+      (one) =>
+        one.device_id === row.device_id && one.disposition === 'eligible',
+    );
     row.linked_job_id = run.job.jobId;
-    row.operation_number = 1;
+    row.operation_number = ranks.get(
+      `${run.preview_id}\u0000${target.ordinal}`,
+    );
   }
   planState = 'executed';
-  const receipts = runs.map((preview) => storedReceipt(preview.job));
-  planReceipts = receipts;
+  const receipt = storedReceipt(runs[0].job);
+  planReceipts = [receipt];
   plan = sqlPlan({
     revision: plan.revision + 1,
     state: 'executed',
@@ -618,7 +666,7 @@ function linkAnswer(values) {
   return {
     outcome: 'executed',
     plan: plan,
-    receipts,
+    receipts: [receipt],
     linked: changes.filter((row) => row.linked_job_id !== null).length,
   };
 }
@@ -943,8 +991,8 @@ before(async () => {
   executeService = new DeviceImportExecute(database, storage, jobs, {
     clock: testClock,
     confirm: {
-      confirmWithin: async (client, request, options) =>
-        confirmWithinAnswer(client, request, options),
+      confirmImportWithin: async (client, request, options) =>
+        confirmImportWithinAnswer(client, request, options),
     },
   });
   const devicesService = {
@@ -1068,8 +1116,9 @@ test('an execute fills one edit preview, links each change, and answers its rece
   assert.equal(answer.body.excluded, 0);
   assert.deepEqual(
     answer.body.receipts.map((one) => one.action),
-    ['update-device-annotations'],
+    ['apply-device-import'],
   );
+  assert.equal(answer.body.receipts[0].displayId, 'CHG-001');
   assert.equal(answer.body.receipts[0].deviceCount, 1);
   assert.equal(answer.body.receipts[0].status, 'accepted');
   assert.equal(createdJobs.length, 1, 'One Execute creates one job here.');
@@ -1129,7 +1178,6 @@ test('an execute fills one edit preview, links each change, and answers its rece
       'drop',
       'counts',
       'person',
-      'receipt-actions',
     ],
   );
   assert.deepEqual(
@@ -1137,13 +1185,13 @@ test('an execute fills one edit preview, links each change, and answers its rece
     ['devices:read', 'devices:write', 'devices:bulk-actions'],
     'A plan of field changes rechecks no status permission.',
   );
-  // The planner stages one job manifest per job. The preview manifest is gone (card B9c).
+  // The confirmation stages one job manifest for the one import job (IMP-2 addendum E9).
   assert.equal(artifacts.length, 1);
   const document = JSON.parse(artifacts[0].toString('utf8'));
-  assert.equal(document.previewId, [...previews.keys()][0]);
-  assert.equal(document.action, 'annotated-location');
+  assert.deepEqual(document.previews, [...previews.keys()]);
+  assert.equal(document.action, 'import-changes');
   assert.equal(document.jobId, createdJobs[0].jobId);
-  assert.equal(document.displayId, createdJobs[0].displayId);
+  assert.equal(document.displayId, 'CHG-001');
   assert.equal(document.deviceCount, 1);
   assert.equal(
     statementsOf('cc.read_device_update_preview_manifest_page').length,
@@ -1188,7 +1236,7 @@ test('one conflict device never reaches a job, and the split lands first', async
   // The preview holds the one eligible device, and no conflict device reaches a job.
   const targets = [...previews.values()].flatMap((preview) => preview.targets);
   assert.deepEqual(ids(targets.map((target) => target.device_id)), ['dev-a']);
-  assert.deepEqual(ids(createdJobs.map((job) => job.displayId)), ['UPD-001']);
+  assert.deepEqual(ids(createdJobs.map((job) => job.displayId)), ['CHG-001']);
   assert.equal(createdJobs[0].deviceCount, 1);
   const marked = statementsOf('cc.mark_device_import_changes');
   assert.equal(marked.length, 1, 'One page marks once.');
@@ -1345,9 +1393,10 @@ test('a Deprovision plan needs the typed phrase, trimmed and compared exactly', 
   assert.equal(trimmed.status, 200, JSON.stringify(trimmed.body));
   assert.deepEqual(
     trimmed.body.receipts.map((receipt) => receipt.action),
-    ['update-device-annotations', 'deprovision-devices'],
-    'The update job runs first, then the Deprovision job.',
+    ['apply-device-import'],
+    'One import job holds the field changes and the Deprovision.',
   );
+  assert.equal(trimmed.body.receipts[0].deviceCount, 1);
   assert.equal(confirmations.length, 2);
   assert.equal(confirmations[1].phrase, 'DEPROVISION');
   assert.equal(
@@ -1387,14 +1436,10 @@ test('a status plan fills one preview per action and reason, and links every job
   assert.equal(answer.status, 200, JSON.stringify(answer.body));
   assert.deepEqual(
     answer.body.receipts.map((receipt) => receipt.action),
-    [
-      'update-device-annotations',
-      'disable-devices',
-      'deprovision-devices',
-      'deprovision-devices',
-    ],
-    'One Deprovision job runs per reason.',
+    ['apply-device-import'],
+    'One import job holds every preview of the plan.',
   );
+  assert.equal(answer.body.receipts[0].deviceCount, 3);
   assert.deepEqual(
     [...previews.values()].map((preview) => [
       preview.action,
@@ -1408,10 +1453,17 @@ test('a status plan fills one preview per action and reason, and links every job
     ],
   );
   const link = statementsOf('cc.link_device_import_jobs')[0];
+  // The link takes every preview once, in the preview key order (IMP-2 addendum E7).
   assert.deepEqual(
     jsonb(link.values[5]),
-    [...previews.keys()],
-    'The link takes every preview once, in run order.',
+    [...previews.values()]
+      .sort((left, right) => {
+        const leftKey = `${left.action}\u0000${left.deprovision_reason ?? ''}`;
+        const rightKey = `${right.action}\u0000${right.deprovision_reason ?? ''}`;
+        return leftKey < rightKey ? -1 : leftKey > rightKey ? 1 : 0;
+      })
+      .map((preview) => preview.preview_id),
+    'The link takes every preview once, in preview key order.',
   );
   assert.equal(
     jsonb(link.values[5]).length,
@@ -1432,16 +1484,37 @@ test('a status plan fills one preview per action and reason, and links every job
   );
 });
 
-test('a confirmation that finds the job answers its receipt', async () => {
+test('one confirmation covers every preview and answers one job', async () => {
   reset();
-  confirmExisting = true;
+  changes = [
+    fieldChange(0, 'dev-a'),
+    statusChange(1, 'dev-b', 'disable'),
+    statusChange(2, 'dev-c', 'disable'),
+  ];
+  devices = new Map(
+    ['dev-a', 'dev-b', 'dev-c'].map((deviceId) => [
+      deviceId,
+      deviceRow(deviceId),
+    ]),
+  );
   const answer = await execute();
   assert.equal(answer.status, 200, JSON.stringify(answer.body));
-  assert.deepEqual(
-    answer.body.receipts.map((one) => one.action),
-    ['update-device-annotations'],
+  assert.equal(createdJobs.length, 1, 'One Execute creates one import job.');
+  assert.equal(answer.body.receipts.length, 1);
+  assert.equal(answer.body.receipts[0].deviceCount, 3);
+  assert.equal(
+    confirmations.length,
+    2,
+    'Every preview of the plan confirms the one job.',
   );
-  assert.equal(createdJobs.length, 1);
+  const link = statementsOf('cc.link_device_import_jobs')[0];
+  assert.equal(jsonb(link.values[5]).length, 2, 'Both previews link.');
+  for (const preview of previews.values())
+    assert.equal(
+      preview.job,
+      createdJobs[0],
+      'Every preview holds the one job.',
+    );
   assert.equal(
     planState,
     'executed',
@@ -1479,7 +1552,7 @@ test('an executed plan answers 200 with its stored receipts and creates no job',
     {
       jobId: job.jobId,
       displayId: 'UPD-004',
-      action: 'update-device-annotations',
+      action: 'apply-device-import',
       status: 'accepted',
       deviceCount: 2,
     },
@@ -1564,8 +1637,8 @@ test('a refused link rolls back every job of the plan', async () => {
   assert.equal(dispatches.length, 0);
   assert.deepEqual(
     discards.map((one) => one.artifactId),
-    ['artifact-job-1', 'artifact-job-2'],
-    'The store removes the job manifest file of each preview that rolled back.',
+    ['artifact-job-1'],
+    'The store removes the one job manifest file that rolled back.',
   );
 });
 
@@ -1703,9 +1776,18 @@ test('the link binds its previews and its reasons as JSON documents', async () =
     'string',
     'The not-run reasons are one JSON document.',
   );
-  assert.deepEqual(jsonb(link.values[5]), [...previews.keys()]);
+  assert.deepEqual(
+    jsonb(link.values[5]),
+    [...previews.values()]
+      .sort((left, right) => {
+        const leftKey = `${left.action}\u0000${left.deprovision_reason ?? ''}`;
+        const rightKey = `${right.action}\u0000${right.deprovision_reason ?? ''}`;
+        return leftKey < rightKey ? -1 : leftKey > rightKey ? 1 : 0;
+      })
+      .map((preview) => preview.preview_id),
+  );
   assert.deepEqual(jsonb(link.values[6]), []);
-  assert.equal(createdJobs.length, 2);
+  assert.equal(createdJobs.length, 1, 'Both previews link to one job.');
 });
 
 test('a plan that expires during a mark answers 410 and rolls back every preview', async () => {
@@ -1780,7 +1862,7 @@ test('four replays of an executed plan answer the receipts on four pool connecti
   assert.equal(statementsOf('cc.link_device_import_jobs').length, 0);
 });
 
-test('four Executes of one open plan create one set of jobs on four pool connections', async () => {
+test('four Executes of one open plan create one import job on four pool connections', async () => {
   reset();
   const answers = await Promise.all(
     Array.from({ length: 4 }, () =>
@@ -1797,8 +1879,8 @@ test('four Executes of one open plan create one set of jobs on four pool connect
     assert.equal(answer.plan.state, 'executed');
     assert.deepEqual(
       answer.receipts.map((one) => one.action),
-      ['update-device-annotations'],
-      'Every replay answers the receipts of the one execution.',
+      ['apply-device-import'],
+      'Every replay answers the one receipt of the one execution.',
     );
   }
   assert.equal(

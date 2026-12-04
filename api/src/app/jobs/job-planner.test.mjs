@@ -576,3 +576,229 @@ test('a 1,000-item wide update batch passes the input cap that the store enforce
   assert.equal(parsed.items.length, 1000);
   assert.ok(parsed.items.every((item) => item.fields.length === 5));
 });
+
+const FIELD_PREVIEW = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+const DEPROVISION_PREVIEW = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+const RETIRING = 'DEPROVISION_REASON_RETIRING_DEVICE';
+
+/**
+ * The routes of one import plan: two sealed previews, four eligible targets in the order of the
+ * link, and the create call of the one job.
+ */
+const importRoutesOf = ({
+  previewOverrides = {},
+  targetOverrides = [],
+  jobId = null,
+} = {}) => [
+  ['cc.job_settings(', async () => [{ settings: { jobBatchSize: 500 } }]],
+  [
+    'p.manifest_digest,p.job_id',
+    async () => [
+      {
+        preview_id: FIELD_PREVIEW,
+        customer_id: CUSTOMER,
+        created_by: REQUESTER,
+        action: 'annotated-location',
+        deprovision_reason: null,
+        action_version: 1,
+        manifest_digest: DIGEST,
+        job_id: jobId,
+        ...previewOverrides,
+      },
+      {
+        preview_id: DEPROVISION_PREVIEW,
+        customer_id: CUSTOMER,
+        created_by: REQUESTER,
+        action: 'deprovision',
+        deprovision_reason: RETIRING,
+        action_version: 1,
+        manifest_digest: DIGEST,
+        job_id: null,
+      },
+    ],
+  ],
+  // The field statement matches first, because it joins the target table.
+  [
+    'JOIN cc.device_update_preview_targets t',
+    async () => [
+      {
+        preview_id: FIELD_PREVIEW,
+        ordinal: 0,
+        field: 'notes',
+        baseline_value: 'Room 1',
+        requested_value: 'Room 2',
+      },
+      {
+        preview_id: FIELD_PREVIEW,
+        ordinal: 1,
+        field: 'notes',
+        baseline_value: 'Room 3',
+        requested_value: 'Room 4',
+      },
+    ],
+  ],
+  [
+    'FROM cc.device_update_preview_targets t',
+    async () => [
+      {
+        preview_id: FIELD_PREVIEW,
+        ordinal: 0,
+        device_id: 'device-1',
+        serial_number: 'SERIAL-1',
+        org_unit_path: '/Schools/A',
+        observed_value: null,
+        action: 'annotated-location',
+        deprovision_reason: null,
+      },
+      {
+        preview_id: DEPROVISION_PREVIEW,
+        ordinal: 0,
+        device_id: 'device-1',
+        serial_number: 'SERIAL-1',
+        org_unit_path: '/Schools/A',
+        observed_value: 'ACTIVE',
+        action: 'deprovision',
+        deprovision_reason: RETIRING,
+      },
+      {
+        preview_id: FIELD_PREVIEW,
+        ordinal: 1,
+        device_id: 'device-2',
+        serial_number: 'SERIAL-2',
+        org_unit_path: '/Schools/A',
+        observed_value: null,
+        action: 'annotated-location',
+        deprovision_reason: null,
+      },
+      {
+        preview_id: DEPROVISION_PREVIEW,
+        ordinal: 1,
+        device_id: 'device-3',
+        serial_number: 'SERIAL-3',
+        org_unit_path: '/Schools/B',
+        observed_value: 'ACTIVE',
+        action: 'deprovision',
+        deprovision_reason: RETIRING,
+      },
+      ...targetOverrides,
+    ],
+  ],
+  [
+    'cc.create_import_job_plan(',
+    async () => [{ result: { displayId: 'CHG-001', deviceCount: 3 } }],
+  ],
+];
+
+const importInput = (previewIds) => ({
+  customerId: CUSTOMER,
+  previewIds,
+  confirmerId: CONFIRMER,
+  permissionVersion: 1,
+  correlationId: CORRELATION,
+});
+
+test('planImport stages field and status items in the order of the link', async () => {
+  const database = databaseOf(importRoutesOf());
+  const storage = storageOf();
+  const plan = await new JobPlanner(storage).planImport(
+    database,
+    importInput([FIELD_PREVIEW, DEPROVISION_PREVIEW]),
+  );
+
+  assert.equal(plan.targetCount, 4);
+  assert.equal(plan.deviceCount, 3);
+  assert.equal(plan.batchCount, 1);
+  assert.deepEqual(plan.previews, [
+    {
+      previewId: FIELD_PREVIEW,
+      action: 'annotated-location',
+      reason: null,
+      digest: DIGEST,
+    },
+    {
+      previewId: DEPROVISION_PREVIEW,
+      action: 'deprovision',
+      reason: RETIRING,
+      digest: DIGEST,
+    },
+  ]);
+  const file = jobBatchInputFileSchema.parse(
+    storage.document(plan.batches[0].inputArtifactId),
+  );
+  assert.deepEqual(
+    file.items.map((item) => ({
+      operationNumber: item.operationNumber,
+      entityId: item.entityId,
+      statusAction: item.statusAction ?? null,
+      deprovisionReason: item.deprovisionReason ?? null,
+      fields: item.fields.map((field) => field.field),
+    })),
+    [
+      {
+        operationNumber: 1,
+        entityId: 'device-1',
+        statusAction: null,
+        deprovisionReason: null,
+        fields: ['notes'],
+      },
+      {
+        operationNumber: 2,
+        entityId: 'device-1',
+        statusAction: 'deprovision',
+        deprovisionReason: RETIRING,
+        fields: [],
+      },
+      {
+        operationNumber: 3,
+        entityId: 'device-2',
+        statusAction: null,
+        deprovisionReason: null,
+        fields: ['notes'],
+      },
+      {
+        operationNumber: 4,
+        entityId: 'device-3',
+        statusAction: 'deprovision',
+        deprovisionReason: RETIRING,
+        fields: [],
+      },
+    ],
+  );
+  const manifest = jobBatchManifestSchema.parse(
+    storage.document(plan.manifestArtifactId),
+  );
+  assert.equal(manifest.action, 'import-changes');
+  assert.deepEqual(manifest.previews, plan.previews);
+  const written = database.calls.find((call) =>
+    call.text.includes('cc.create_import_job_plan('),
+  );
+  assert.deepEqual(written.values.slice(0, 6), [
+    CUSTOMER,
+    JSON.stringify([FIELD_PREVIEW, DEPROVISION_PREVIEW]),
+    plan.jobId,
+    CONFIRMER,
+    1,
+    CORRELATION,
+  ]);
+  assert.equal(written.values[6], plan.manifestArtifactId);
+  assert.equal(written.values[7], 500);
+});
+
+test('planImport refuses a preview that already holds a job', async () => {
+  const database = databaseOf(
+    importRoutesOf({ previewOverrides: { job_id: randomUUID() } }),
+  );
+  const storage = storageOf();
+  await assert.rejects(
+    new JobPlanner(storage).planImport(
+      database,
+      importInput([FIELD_PREVIEW, DEPROVISION_PREVIEW]),
+    ),
+    (error) => {
+      assert.ok(error instanceof JobPlannerError);
+      assert.equal(error.reason, 'preview-confirmed');
+      return true;
+    },
+  );
+  assert.equal(storage.calls.length, 0, 'no file stages before the refusal.');
+});

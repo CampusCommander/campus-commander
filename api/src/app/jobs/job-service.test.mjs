@@ -200,6 +200,7 @@ test('the customers query keeps every kind and status and reads no hold', async 
     'device-update',
     'device-command',
     'device-status',
+    'device-import-apply',
     'user-schema-change',
     'user-attribute-update',
     "'accepted'",
@@ -889,6 +890,30 @@ test('a closing write with an unknown item starts one `all` reconcile of the bat
   assert.equal(claim.values[2], 0);
   assert.equal(claim.values[3], 2);
   assert.equal(claim.values[4], started[0].input.verifyAttempt);
+});
+
+test('a closing write of the one import job starts its one `all` reconcile', async () => {
+  // The import job holds field and status items, so one `all` reconcile covers every operation
+  // (IMP-2 addendum section 14 E6).
+  const database = closingTick({
+    kind: 'device-import-apply',
+    result_version: 3,
+    unknown: 2,
+  });
+  const orchestration = orchestrationOf();
+  const service = serviceOf({
+    database,
+    cache: cacheOf(),
+    orchestration,
+    ...closingDependencies(closingFiles()),
+  });
+  await service.tick();
+  const started = orchestration.calls.filter(
+    (call) => call.name === 'startDeviceUpdateReconcile',
+  );
+  assert.equal(started.length, 1);
+  assert.equal(started[0].input.jobId, JOB);
+  assert.equal(started[0].input.operationNumber, 'all');
 });
 
 test('a closing write starts no reconcile without an unknown item, for a command, or when held', async () => {

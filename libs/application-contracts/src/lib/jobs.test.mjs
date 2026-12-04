@@ -113,6 +113,8 @@ test('display IDs and statuses carry the job vocabulary', () => {
     'CAT-1000',
     'UAT-001',
     'UAT-1000',
+    'CHG-001',
+    'CHG-1000',
   ])
     assert.equal(jobDisplayIdSchema.safeParse(id).success, true);
   for (const id of [
@@ -159,6 +161,7 @@ test('display IDs and statuses carry the job vocabulary', () => {
     'edit-category',
     'delete-category',
     'set-attributes',
+    'apply-device-import',
   ]);
   assert.deepEqual(JOB_ACTION_LABELS, {
     'update-device-annotations': 'Update device annotations',
@@ -175,6 +178,7 @@ test('display IDs and statuses carry the job vocabulary', () => {
     'edit-category': 'Edit category',
     'delete-category': 'Delete category',
     'set-attributes': 'Set attributes',
+    'apply-device-import': 'Import changes',
   });
 });
 
@@ -233,6 +237,9 @@ test('the command and status vocabulary is accepted', () => {
     'CAT-001-1',
     'UAT-001-1',
     'UAT-001-12',
+    'CHG-001-1',
+    'CHG-001-12',
+    'CHG-001-1-notes',
   ])
     assert.equal(jobOperationIdSchema.safeParse(operationId).success, true);
   for (const operationId of [

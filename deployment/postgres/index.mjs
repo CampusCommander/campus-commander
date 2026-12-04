@@ -462,6 +462,7 @@ export async function migrate(client, { runtimeRole, migrations } = {}) {
     if (migrations.some(({ id }) => id === '032-job-planner')) {
       await client.query(`GRANT EXECUTE ON FUNCTION
         cc.create_job_plan(text,uuid,uuid,uuid,integer,uuid,text,integer,jsonb),
+        cc.create_import_job_plan(text,jsonb,uuid,uuid,integer,uuid,text,integer,jsonb),
         cc.drop_confirmed_preview_targets(jsonb) TO ${role}`);
     }
     if (migrations.some(({ id }) => id === '033-job-batch-dispatch')) {

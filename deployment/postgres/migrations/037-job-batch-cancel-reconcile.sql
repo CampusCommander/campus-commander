@@ -133,7 +133,10 @@ BEGIN
     RAISE EXCEPTION 'The job batch does not exist.' USING ERRCODE='22023';
   END IF;
   now_at:=clock_timestamp();
-  IF job.kind NOT IN ('device-update','device-status') THEN
+  -- A command item never reconciles; Google holds the command, and its polls settle it. The one
+  -- import job of Execute holds field items and status items, so it reconciles (IMP-2 addendum
+  -- section 6).
+  IF job.kind NOT IN ('device-update','device-status','device-import-apply') THEN
     RETURN jsonb_build_object('outcome','rejected','reason','unsupported');
   END IF;
   IF batch.status<>'settled' THEN

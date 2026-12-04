@@ -2483,6 +2483,76 @@ export async function qualifyDeviceExportImport({
       assert.equal(finished.outcome, 'created', JSON.stringify(finished));
       return finished;
     };
+    /**
+     * The one import confirmation of Execute (IMP-2 addendum section 3): the begin check of each
+     * preview, one `cc.create_import_job_plan`, and the finish check of each preview with the one
+     * job. The plan stages one input file per batch of 500 items and one manifest; the caller drops
+     * the preview targets after the link, as Execute does.
+     */
+    const planImportConfirm = async (
+      actor,
+      version,
+      previews,
+      client = runtime,
+    ) => {
+      for (const preview of previews) {
+        const began = await beginPreview(
+          actor,
+          version,
+          preview.previewId,
+          preview.digest,
+          null,
+          client,
+        );
+        assert.equal(began.outcome, 'ready', JSON.stringify(began));
+      }
+      const eligible = (
+        await client.query(
+          `SELECT count(*)::integer AS count FROM cc.device_update_preview_targets
+            WHERE preview_id=ANY($1::uuid[]) AND disposition='eligible'`,
+          [previews.map((preview) => preview.previewId)],
+        )
+      ).rows[0].count;
+      const batchSize = 500;
+      const batches = [];
+      for (let start = 0; start < eligible; start += batchSize)
+        batches.push({
+          batch: batches.length,
+          firstItem: start + 1,
+          itemCount: Math.min(batchSize, eligible - start),
+          inputArtifactId: await publishArtifact(),
+        });
+      const jobId = randomUUID();
+      const manifest = await publishArtifact();
+      const planned = (
+        await client.query(
+          `SELECT cc.create_import_job_plan($1::text,$2::jsonb,$3::uuid,$4::uuid,$5::integer,
+            $6::uuid,$7::text,$8::integer,$9::jsonb) AS result`,
+          [
+            customer,
+            JSON.stringify(previews.map((preview) => preview.previewId)),
+            jobId,
+            actor,
+            version,
+            randomUUID(),
+            manifest,
+            batchSize,
+            JSON.stringify(batches),
+          ],
+        )
+      ).rows[0].result;
+      assert.equal(planned.jobId, jobId);
+      for (const preview of previews) {
+        const finished = (
+          await client.query(
+            'SELECT cc.finish_device_write_confirm($1::uuid,$2::integer,$3::text,$4::uuid,$5::uuid) AS result',
+            [actor, version, customer, preview.previewId, jobId],
+          )
+        ).rows[0].result;
+        assert.equal(finished.outcome, 'created', JSON.stringify(finished));
+      }
+      return planned;
+    };
     const target = (ordinal, deviceId, extra = {}) => ({
       ordinal,
       device_id: deviceId,
@@ -2595,8 +2665,6 @@ export async function qualifyDeviceExportImport({
       if (locked.outcome !== 'locked') return { locked };
       const previews = [];
       let fieldJob = null;
-      const confirmed = async (previewId, digest) =>
-        planConfirm(planActor, 1, previewId, digest, client);
       if (fieldDevices.length) {
         const opened = await openPreview(
           planActor,
@@ -2628,10 +2696,15 @@ export async function qualifyDeviceExportImport({
           (await sealPreview(planActor, 1, previewId, digest, client)).outcome,
           'sealed',
         );
-        const answer = await confirmed(previewId, digest);
-        assert.equal(answer.outcome, 'created', JSON.stringify(answer));
+        // One import job covers every preview of the plan (IMP-2 addendum section 3).
+        const planned = await planImportConfirm(
+          planActor,
+          1,
+          [{ previewId, digest }],
+          client,
+        );
         previews.push(previewId);
-        fieldJob = answer.receipt;
+        fieldJob = planned;
       }
       const plan = await linkJobs(
         planActor,
@@ -2990,7 +3063,7 @@ export async function qualifyDeviceExportImport({
       );
 
       await check(
-        'S2 Execute creates one job per preview, links every change, and repeats',
+        'S2 Execute creates one import job, links every change, and repeats',
         async () => {
           const plan = await importPlan({
             lines: [fieldChange(2, 'S2X-1'), fieldChange(3, 'S2X-2')],
@@ -3020,8 +3093,9 @@ export async function qualifyDeviceExportImport({
           assert.equal(executed.plan.linked, 2);
           assert.equal(executed.plan.receipts.length, 1);
           const job = executed.plan.receipts[0];
-          assert.match(job.displayId, /^UPD-/);
+          assert.match(job.displayId, /^CHG-/);
           jobs.push(job.jobId);
+          assert.equal(job.deviceCount, 2);
           assert.equal(job.updateCount, 2);
           const detail = await planDetail(plan.jobId);
           assert.equal(detail.plan_state, 'executed');
@@ -3745,7 +3819,7 @@ export async function qualifyDeviceExportImport({
               )
             )[0];
             assert.equal(planned.items, count);
-            assert.equal(planned.batches, Math.ceil(count / 1000));
+            assert.equal(planned.batches, Math.ceil(count / 500));
             const sealed = (
               await admin(
                 'SELECT selected,field_changes FROM cc.device_update_previews WHERE job_id=$1',

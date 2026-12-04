@@ -97,6 +97,7 @@ export async function qualifyJobBatches({
     'device-update': ['UPD', 'cc.job_number_upd'],
     'device-command': ['CMD', 'cc.job_number_cmd'],
     'device-status': ['STS', 'cc.job_number_sts'],
+    'device-import-apply': ['CHG', 'cc.job_number_chg'],
   };
   const actionOf = {
     'device-update': 'annotated-location',
@@ -107,6 +108,8 @@ export async function qualifyJobBatches({
     'annotated-location': 'devices:write',
     reboot: 'devices:commands',
     disable: 'devices:status',
+    reenable: 'devices:status',
+    deprovision: 'devices:deprovision',
   };
   /** A confirmer with the two write action grants of its device write action. */
   const makeConfirmer = async (
@@ -136,6 +139,36 @@ export async function qualifyJobBatches({
     return { id, version: row.permission_version, action };
   };
   /**
+   * A confirmer of the one import job: one principal holds the bulk action and the action grant of
+   * every preview of the job (IMP-2 addendum section 8).
+   */
+  const makeImportConfirmer = async (actions) => {
+    const id = randomUUID();
+    await admin(
+      `INSERT INTO cc.application_principals(id,issuer,subject,display_name,enabled)
+        VALUES($1,'job-batches',$2,$2,true)`,
+      [id, `${randomUUID()}@example.org`],
+    );
+    principals.push(id);
+    for (const granted of [
+      'devices:bulk-actions',
+      ...new Set(actions.map((action) => actionGrant[action])),
+    ])
+      await admin(
+        'INSERT INTO cc.application_grants(principal_id,action,scope) VALUES($1,$2,$3)',
+        [
+          id,
+          granted,
+          JSON.stringify({ kind: 'district', customerId: customer }),
+        ],
+      );
+    const row = await adminRow(
+      'SELECT permission_version FROM cc.application_principals WHERE id=$1',
+      [id],
+    );
+    return { id, version: row.permission_version };
+  };
+  /**
    * A pipeline job with its pending batches. Tests insert pipeline jobs directly. A device write job
    * also gets the frozen preview and detail row that the claim revalidation reads (section 6.1).
    */
@@ -150,6 +183,7 @@ export async function qualifyJobBatches({
     targetCount,
     pipeline = true,
     confirmer,
+    previewActions = ['annotated-location'],
   } = {}) => {
     const jobId = randomUUID();
     const [label, sequence] = prefix[kind];
@@ -178,7 +212,40 @@ export async function qualifyJobBatches({
         cancel,
       ],
     );
-    if (pipeline && actionOf[kind] && batches > 0) {
+    if (pipeline && kind === 'device-import-apply' && batches > 0) {
+      // The one import job holds a preview per action and one detail row with a null preview id.
+      const authority =
+        confirmer ?? (await makeImportConfirmer(previewActions));
+      for (const action of previewActions) {
+        const previewId = randomUUID();
+        await admin(
+          `INSERT INTO cc.device_update_previews(preview_id,display_id,customer_id,created_by,
+            permission_version,generation,action,action_version,selected,eligible,unchanged,excluded,
+            manifest_digest,expires_at,job_id,deprovision_reason)
+          VALUES($1,cc.job_display_id('PV',nextval('cc.preview_number_pv')),$2,$3,$4,$5,$6,1,0,0,0,0,
+            'manifest-digest',clock_timestamp()+interval '1 hour',$7,$8)`,
+          [
+            previewId,
+            customer,
+            actor,
+            authority.version,
+            generation,
+            action,
+            jobId,
+            action === 'deprovision'
+              ? 'DEPROVISION_REASON_RETIRING_DEVICE'
+              : null,
+          ],
+        );
+        previews.push(previewId);
+      }
+      await admin(
+        `INSERT INTO cc.device_update_jobs(job_id,preview_id,action,confirmed_by,
+          confirmer_permission_version,delegated_subject,device_count)
+        VALUES($1,NULL,'import-changes',$2,$3,'admin@example.org',$4)`,
+        [jobId, authority.id, authority.version, total],
+      );
+    } else if (pipeline && actionOf[kind] && batches > 0) {
       const authority = confirmer ?? (await makeConfirmer(actionOf[kind]));
       const previewId = randomUUID();
       await admin(
@@ -1043,6 +1110,61 @@ export async function qualifyJobBatches({
         assert.equal(claimed.outcome, 'claimed');
         assert.equal(claimed.resultVersion, 0);
         assert.equal((await jobRow(jobId)).failure, null);
+      },
+    );
+
+    await check(
+      'the claim of the one import job revalidates every preview action',
+      async () => {
+        const authority = await makeImportConfirmer([
+          'annotated-location',
+          'deprovision',
+        ]);
+        const jobId = await makeJob({
+          kind: 'device-import-apply',
+          batches: 1,
+          itemCount: 2,
+          batchSize: 2,
+          previewActions: ['annotated-location', 'deprovision'],
+          confirmer: authority,
+        });
+        let reserved = (await reserve(4)).find(
+          (entry) => entry.jobId === jobId,
+        );
+        assert.ok(reserved);
+        // The Deprovision grant leaves: the whole job stops, field items included (addendum E5 and
+        // G16).
+        await admin(
+          "DELETE FROM cc.application_grants WHERE principal_id=$1 AND action='devices:deprovision'",
+          [authority.id],
+        );
+        assert.deepEqual(await claim(jobId, 0, reserved.attemptId), {
+          outcome: 'stopped',
+          cancelRequested: false,
+          closeReason: 'permission-changed',
+        });
+        assert.equal((await jobRow(jobId)).failure, 'permission-changed');
+        // A control with both grants claims its batch.
+        const control = await makeImportConfirmer([
+          'annotated-location',
+          'deprovision',
+        ]);
+        const controlJob = await makeJob({
+          kind: 'device-import-apply',
+          batches: 1,
+          itemCount: 2,
+          batchSize: 2,
+          previewActions: ['annotated-location', 'deprovision'],
+          confirmer: control,
+        });
+        reserved = (await reserve(4)).find(
+          (entry) => entry.jobId === controlJob,
+        );
+        assert.ok(reserved);
+        assert.equal(
+          (await claim(controlJob, 0, reserved.attemptId)).outcome,
+          'claimed',
+        );
       },
     );
 

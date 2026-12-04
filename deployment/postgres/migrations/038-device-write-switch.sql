@@ -13,7 +13,7 @@ CREATE OR REPLACE FUNCTION cc.link_device_import_jobs(p_actor uuid,p_version int
   p_plan_id uuid,p_previews jsonb,p_not_run jsonb,p_correlation uuid) RETURNS jsonb
 LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,cc AS $$
 DECLARE job cc.jobs; detail cc.device_import_jobs; now_at timestamptz; bad integer;
-  linked integer; plan jsonb; preview record; v_devices jsonb; v_ranks jsonb;
+  linked integer; plan jsonb; import_job uuid; v_status jsonb; v_fields jsonb;
 BEGIN
   -- The reasons arrive through cc.mark_device_import_changes in pages of 250, so this list is one page
   -- at most and no call carries the whole plan (design section 7, "Bounded serialization"; review
@@ -77,63 +77,57 @@ BEGIN
   END IF;
   -- S1: the change rows lock after the header and the detail row, before the first write.
   PERFORM 1 FROM cc.device_import_changes c WHERE c.job_id=p_job ORDER BY c.ordinal FOR UPDATE;
-  -- The import links of every job of the plan. An import status job writes no wait (owner ruling of
-  -- 2026-12-02): the import check refuses a plan that changes fields and status of one device.
+  -- The import links of every preview of the plan. Every preview holds the one import job, and the
+  -- detail row of that job names the validation job here.
   UPDATE cc.device_update_jobs u SET import_job_id=p_job
   FROM cc.device_update_previews p
   WHERE p.preview_id IN (SELECT (e #>> '{}')::uuid FROM jsonb_array_elements(p_previews) e)
     AND u.job_id=p.job_id;
   -- The reasons of the caller land before the links, and a reason that the caller names wins over the
-  -- derived one. The operation number of a change is the rank of its eligible target among the
-  -- eligible targets of its preview, by ordinal, as the planner and the confirmation number them. One
-  -- ordered pass ranks each preview into a map before the change rows read it, so a full import reads
-  -- each target list once; a prefix count per change made a supported import quadratic (review round
-  -- 1, R1). A field change links to its device operation and its field row. A status change links to
-  -- its status job. The change rows read the map and join nothing, so no plan can rescan a target
-  -- list per change.
+  -- derived one.
   UPDATE cc.device_import_changes c SET not_run_reason=n.reason
   FROM (SELECT (e->>'ordinal')::integer AS ordinal,e->>'reason' AS reason
     FROM jsonb_array_elements(p_not_run) e) n
   WHERE c.job_id=p_job AND c.ordinal=n.ordinal AND c.linked_job_id IS NULL AND c.not_run_reason IS NULL;
-  FOR preview IN
-    SELECT p.preview_id,p.job_id,p.action FROM cc.device_update_previews p
+  -- IMP-2 addendum section 10: one pass ranks the eligible targets of every preview in one order.
+  -- The order is the device ID in `COLLATE "C"` order, then the field target before the status
+  -- target. A field change links to the field item of its device and its field. A status change
+  -- links to the status item of its device. The maps hold every rank, and the change rows join
+  -- nothing, so no plan rescans a target list per change.
+  SELECT p.job_id INTO import_job FROM cc.device_update_previews p
     WHERE p.preview_id IN (SELECT (e #>> '{}')::uuid FROM jsonb_array_elements(p_previews) e)
-    ORDER BY p.preview_id
-  LOOP
-    -- Each preview is read in ordered passes and nothing joins: stale statistics estimate a
-    -- preview's target list at one row, and a join between the target and field rows then falls into
-    -- a quadratic nested loop (review round 1, R1). One pass ranks the eligible targets and records
-    -- their devices; a second pairs each eligible field row with its target's rank. The key holds the
-    -- field and the device, and the field names hold no colon, so the key is unambiguous.
-    IF preview.action='annotated-location' THEN
-      SELECT jsonb_object_agg(r.ordinal::text,r.device_id),
-        jsonb_object_agg(r.ordinal::text,r.operation_number)
-      INTO v_devices,v_ranks
-      FROM (SELECT t.ordinal,t.device_id,
-          (row_number() OVER (ORDER BY t.ordinal))::integer AS operation_number
-        FROM cc.device_update_preview_targets t
-        WHERE t.preview_id=preview.preview_id AND t.disposition='eligible') r;
-      SELECT jsonb_object_agg(f.field||':'||(v_devices->>f.ordinal::text),
-          (v_ranks->f.ordinal::text)::integer) INTO v_ranks
-      FROM cc.device_update_target_fields f
-      WHERE f.preview_id=preview.preview_id AND f.disposition='eligible' AND
-        v_devices ? f.ordinal::text;
-      UPDATE cc.device_import_changes c SET linked_job_id=preview.job_id,
-        operation_number=(v_ranks->>(c.field||':'||c.device_id))::integer
-      WHERE c.job_id=p_job AND c.change_type='field' AND c.linked_job_id IS NULL AND
-        c.not_run_reason IS NULL AND (v_ranks->>(c.field||':'||c.device_id)) IS NOT NULL;
-    ELSE
-      SELECT jsonb_object_agg(r.device_id,r.operation_number) INTO v_ranks
-      FROM (SELECT t.device_id,(row_number() OVER (ORDER BY t.ordinal))::integer AS operation_number
-        FROM cc.device_update_preview_targets t
-        WHERE t.preview_id=preview.preview_id AND t.disposition='eligible') r;
-      UPDATE cc.device_import_changes c SET linked_job_id=preview.job_id,
-        operation_number=(v_ranks->>c.device_id)::integer
-      WHERE c.job_id=p_job AND c.change_type='status' AND c.status_action=preview.action AND
-        c.linked_job_id IS NULL AND c.not_run_reason IS NULL AND
-        (v_ranks->>c.device_id) IS NOT NULL;
-    END IF;
-  END LOOP;
+    ORDER BY p.preview_id LIMIT 1;
+  -- Every preview of Execute holds the one import job of the plan (IMP-2 addendum section 14 E1).
+  IF import_job IS NULL OR NOT EXISTS(SELECT 1 FROM cc.jobs j WHERE j.job_id=import_job AND
+      j.kind='device-import-apply') THEN
+    RETURN jsonb_build_object('outcome','not-found');
+  END IF;
+  WITH targets AS (
+    SELECT t.preview_id,t.ordinal,t.device_id,p.action,
+      (row_number() OVER (ORDER BY t.device_id COLLATE "C",
+        CASE WHEN p.action='annotated-location' THEN 0 ELSE 1 END,
+        t.preview_id,t.ordinal))::integer AS operation_number
+    FROM cc.device_update_preview_targets t
+    JOIN cc.device_update_previews p ON p.preview_id=t.preview_id
+    WHERE t.preview_id IN (SELECT (e #>> '{}')::uuid FROM jsonb_array_elements(p_previews) e)
+      AND t.disposition='eligible')
+  SELECT
+    (SELECT jsonb_object_agg(t.device_id,t.operation_number) FROM targets t
+      WHERE t.action<>'annotated-location'),
+    (SELECT jsonb_object_agg(f.field||':'||t.device_id,t.operation_number)
+      FROM targets t
+      JOIN cc.device_update_target_fields f
+        ON f.preview_id=t.preview_id AND f.ordinal=t.ordinal AND f.disposition='eligible'
+      WHERE t.action='annotated-location')
+  INTO v_status,v_fields;
+  UPDATE cc.device_import_changes c SET linked_job_id=import_job,
+    operation_number=(v_fields->>(c.field||':'||c.device_id))::integer
+  WHERE c.job_id=p_job AND c.change_type='field' AND c.linked_job_id IS NULL AND
+    c.not_run_reason IS NULL AND (v_fields->>(c.field||':'||c.device_id)) IS NOT NULL;
+  UPDATE cc.device_import_changes c SET linked_job_id=import_job,
+    operation_number=(v_status->>c.device_id)::integer
+  WHERE c.job_id=p_job AND c.change_type='status' AND c.linked_job_id IS NULL AND
+    c.not_run_reason IS NULL AND (v_status->>c.device_id) IS NOT NULL;
   -- A change whose device left the inventory reads removed.
   UPDATE cc.device_import_changes c SET not_run_reason='removed'
   WHERE c.job_id=p_job AND c.linked_job_id IS NULL AND c.not_run_reason IS NULL AND
@@ -144,12 +138,10 @@ BEGIN
   IF bad>0 THEN
     RAISE EXCEPTION 'The import links are incomplete.' USING ERRCODE='22023';
   END IF;
-  -- The plan is executed once, with the receipts of its jobs in run order.
+  -- The plan is executed once, with the one receipt of the one import job (IMP-2 addendum E9).
   UPDATE cc.device_import_jobs i SET plan_state='executed',plan_revision=i.plan_revision+1,
     plan_changed_by=p_actor,plan_changed_at=now_at,
-    execute_receipts=(SELECT COALESCE(jsonb_agg(cc.device_update_receipt(p.job_id) ORDER BY e.ord),'[]'::jsonb)
-      FROM jsonb_array_elements(p_previews) WITH ORDINALITY e(value,ord)
-      JOIN cc.device_update_previews p ON p.preview_id=(e.value #>> '{}')::uuid)
+    execute_receipts=jsonb_build_array(cc.device_update_receipt(import_job))
   WHERE i.job_id=p_job RETURNING * INTO detail;
   PERFORM cc.record_job_change(p_job,true);
   -- One audit row names the import job that ran.
@@ -167,11 +159,16 @@ $$;
 
 -- Section 2.3 and J16. The receipt of one accepted job. A pipeline job holds no operation row, and
 -- `target_count` is its item count, so `updateCount` is `target_count`. `status` stays accepted.
+-- The one import job of Execute counts its distinct devices in `device_count` (IMP-2 addendum
+-- section 2.1, E8).
 CREATE OR REPLACE FUNCTION cc.device_update_receipt(p_job uuid) RETURNS jsonb
 LANGUAGE sql STABLE SECURITY DEFINER SET search_path=pg_catalog,cc AS $$
   SELECT jsonb_build_object('jobId',j.job_id,'displayId',j.display_id,'status','accepted',
-    'deviceCount',j.target_count,'updateCount',j.target_count)
-  FROM cc.jobs j WHERE j.job_id=p_job AND j.kind IN ('device-update','device-command','device-status');
+    'deviceCount',CASE WHEN j.kind='device-import-apply' THEN d.device_count ELSE j.target_count END,
+    'updateCount',j.target_count)
+  FROM cc.jobs j LEFT JOIN cc.device_update_jobs d ON d.job_id=j.job_id
+  WHERE j.job_id=p_job AND j.kind IN ('device-update','device-command','device-status',
+    'device-import-apply');
 $$;
 
 -- Section 3 and card B9a item 8. The first half of the confirmation checks, for the planner path.

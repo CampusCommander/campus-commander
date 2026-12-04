@@ -443,6 +443,48 @@ export async function qualifyDeviceWriteSwitch({
       ]);
     return { jobId, displayId: planned.displayId, previewId: frozen.previewId };
   };
+  /**
+   * One import job of an Execute (IMP-2 addendum section 3), through `cc.create_import_job_plan`.
+   * The preview list must hold one to seven unconfirmed previews, and the batch list covers every
+   * eligible target of every preview once.
+   */
+  const makeImportJob = async ({
+    previews,
+    actor,
+    itemCount,
+    batchSize = itemCount,
+  }) => {
+    const jobId = randomUUID();
+    const manifest = await publishArtifact();
+    const planBatches = [];
+    const batchCount = Math.ceil(itemCount / batchSize);
+    for (let index = 0; index < batchCount; index += 1)
+      planBatches.push({
+        batch: index,
+        firstItem: index * batchSize + 1,
+        itemCount: Math.min(batchSize, itemCount - index * batchSize),
+        inputArtifactId: await publishArtifact(),
+      });
+    const planned = (
+      await adminRow(
+        `SELECT cc.create_import_job_plan($1::text,$2::jsonb,$3::uuid,$4::uuid,$5::integer,
+          $6::uuid,$7::text,$8::integer,$9::jsonb) AS result`,
+        [
+          customer,
+          JSON.stringify(previews),
+          jobId,
+          actor.id,
+          actor.version,
+          randomUUID(),
+          manifest,
+          batchSize,
+          JSON.stringify(planBatches),
+        ],
+      )
+    ).result;
+    jobs.push(jobId);
+    return { jobId, displayId: planned.displayId, ...planned };
+  };
   /** One user-attribute-update job with its edit-list preview and detail row. */
   const makeUserJob = async ({
     status = 'accepted',
@@ -592,21 +634,27 @@ export async function qualifyDeviceWriteSwitch({
           { ordinal: 1, deviceId: second, disposition: 'eligible' },
           { ordinal: 2, deviceId: third, disposition: 'eligible' },
         ];
-        const update = await makePipelineWriteJob({
-          requestedBy: actor.id,
-          batches: 1,
-          itemCount: 2,
+        const update = await makePreview({
+          createdBy: actor,
+          eligible: 2,
           targets,
           fields: [{ field: 'notes' }],
         });
-        const status = await makePipelineWriteJob({
+        const status = await makePreview({
           action: 'disable',
-          requestedBy: actor.id,
-          batches: 1,
-          itemCount: 2,
+          createdBy: actor,
+          eligible: 2,
           targets,
           fields: [],
         });
+        // One import job holds both previews (IMP-2 addendum section 14 E1).
+        const deviceJob = await makeImportJob({
+          previews: [update.previewId, status.previewId],
+          actor,
+          itemCount: 4,
+          batchSize: 2,
+        });
+        assert.match(deviceJob.displayId, /^CHG-/);
         const importJob = await makeJobHeader({
           kind: 'device-import',
           scopeKind: 'rows',
@@ -643,25 +691,43 @@ export async function qualifyDeviceWriteSwitch({
         );
         assert.equal(answer.outcome, 'executed');
         assert.equal(answer.linked, 2);
-        // The operation number is the rank of the eligible target among the eligible targets.
+        // One pass ranks the eligible targets of every preview in the order of the link: the device
+        // ID in `COLLATE "C"` order, then the field target before the status target.
+        const ordered = [second, third].sort((left, right) =>
+          left < right ? -1 : left > right ? 1 : 0,
+        );
+        let rank = 0;
+        const fieldOperation = new Map();
+        const statusOperation = new Map();
+        // Both devices are eligible in both previews: one field item then one status item each.
+        for (const device of ordered) {
+          fieldOperation.set(device, ++rank);
+          statusOperation.set(device, ++rank);
+        }
         const changes = await admin(
           `SELECT ordinal,linked_job_id,operation_number FROM cc.device_import_changes
             WHERE job_id=$1 ORDER BY ordinal`,
           [importJob.jobId],
         );
-        assert.equal(changes[0].linked_job_id, update.jobId);
-        assert.equal(changes[0].operation_number, 2);
-        assert.equal(changes[1].linked_job_id, status.jobId);
-        assert.equal(changes[1].operation_number, 2);
+        assert.equal(changes[0].linked_job_id, deviceJob.jobId);
+        assert.equal(changes[0].operation_number, fieldOperation.get(third));
+        assert.equal(changes[1].linked_job_id, deviceJob.jobId);
+        assert.equal(changes[1].operation_number, statusOperation.get(third));
         // The link writes no operation row.
-        // Every plan job holds the import link.
-        const details = await admin(
-          `SELECT job_id,import_job_id FROM cc.device_update_jobs
-            WHERE job_id=ANY($1::uuid[]) ORDER BY job_id`,
-          [[update.jobId, status.jobId]],
+        // The one detail row names the validation job that the import job serves.
+        const detail = await adminRow(
+          'SELECT import_job_id FROM cc.device_update_jobs WHERE job_id=$1',
+          [deviceJob.jobId],
         );
-        for (const detail of details)
-          assert.equal(detail.import_job_id, importJob.jobId);
+        assert.equal(detail.import_job_id, importJob.jobId);
+        // E9: the plan stores one receipt, and its device count is the distinct device count.
+        const stored = await adminRow(
+          'SELECT execute_receipts FROM cc.device_import_jobs WHERE job_id=$1',
+          [importJob.jobId],
+        );
+        assert.equal(stored.execute_receipts.length, 1);
+        assert.equal(stored.execute_receipts[0].jobId, deviceJob.jobId);
+        assert.equal(stored.execute_receipts[0].deviceCount, 2);
         // The caller drops the preview targets after the link, and the links stay.
         const dropped = await result(
           'SELECT cc.drop_confirmed_preview_targets($1) AS result',
@@ -723,12 +789,11 @@ export async function qualifyDeviceWriteSwitch({
             FROM generate_series(0,49999) g(ordinal)`,
           [preview.previewId],
         );
-      const job = await makePipelineWriteJob({
-        action,
-        requestedBy: actor.id,
-        preview,
-        batches: 200,
-        itemCount: 250,
+      const job = await makeImportJob({
+        previews: [preview.previewId],
+        actor,
+        itemCount: 50000,
+        batchSize: 250,
       });
       await admin(
         `UPDATE cc.device_update_previews SET selected=50000,eligible=50000,field_changes=$2
@@ -809,6 +874,14 @@ export async function qualifyDeviceWriteSwitch({
       assert.equal(linked.jobs, 1);
       assert.equal(linked.first, 1);
       assert.equal(linked.last, 50000);
+      // The link ranks the eligible targets by device ID in `COLLATE "C"` order, which is not the
+      // ordinal order of the fixture.
+      const deviceOf = (ordinal) => `b9a-scale-${action}-${ordinal}`;
+      const rankOf = new Map(
+        Array.from({ length: 50000 }, (_, ordinal) => deviceOf(ordinal))
+          .sort((left, right) => (left < right ? -1 : left > right ? 1 : 0))
+          .map((device, index) => [device, index + 1]),
+      );
       for (const ordinal of [0, 25000, 49999])
         assert.deepEqual(
           await adminRow(
@@ -816,7 +889,10 @@ export async function qualifyDeviceWriteSwitch({
                 WHERE job_id=$1 AND ordinal=$2`,
             [importJob.jobId, ordinal],
           ),
-          { linked_job_id: job.jobId, operation_number: ordinal + 1 },
+          {
+            linked_job_id: job.jobId,
+            operation_number: rankOf.get(deviceOf(ordinal)),
+          },
         );
       // The caller drops the preview targets after the link, and the links stay.
       const dropped = await result(

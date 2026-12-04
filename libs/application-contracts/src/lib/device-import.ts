@@ -435,17 +435,14 @@ export type DeviceImportExecuteRequest = z.infer<
   typeof deviceImportExecuteRequestSchema
 >;
 
-/** One job that Execute created. It keeps the shape of the update job receipt (design section 1).
- * Execute creates one update job and the status jobs, and no other kind (design section 7). */
+/**
+ * One job that Execute created. It keeps the shape of the update job receipt (design section 1).
+ * Execute creates one import job and no other kind (IMP-2 addendum sections 3 and 14 E9).
+ */
 export const deviceImportJobReceiptSchema = z.strictObject({
   jobId: z.uuid(),
   displayId: jobDisplayIdSchema,
-  action: z.enum([
-    'update-device-annotations',
-    'disable-devices',
-    'reenable-devices',
-    'deprovision-devices',
-  ]),
+  action: z.literal('apply-device-import'),
   status: z.literal('accepted'),
   deviceCount: count,
 });
@@ -453,11 +450,11 @@ export type DeviceImportJobReceipt = z.infer<
   typeof deviceImportJobReceiptSchema
 >;
 
-/** The answer of Execute: the executed plan, its jobs, and the changes that it left out. */
+/** The answer of Execute: the executed plan, its one job, and the changes that it left out. */
 export const deviceImportExecuteAnswerSchema = z.strictObject({
   plan: jobImportPlanSchema,
-  /** The update job and the status jobs, in run order. One Execute creates seven at most. */
-  receipts: z.array(deviceImportJobReceiptSchema).min(1).max(7),
+  /** The one import job (IMP-2 addendum section 14 E9 keeps the list name). */
+  receipts: z.array(deviceImportJobReceiptSchema).length(1),
   /** The changes whose value changed after validation. */
   conflicts: count,
   /** The devices that are no longer eligible for their status action, with their reason. */
