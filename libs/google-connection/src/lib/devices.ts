@@ -13,10 +13,12 @@ import {
 import type { DelegatedCredential } from './credential';
 import {
   BATCH_DEFAULTS,
+  BATCH_SIZE_LIMIT,
   BatchServiceError,
   GoogleBatchService,
   type BatchFailure,
   type BatchOptions,
+  type BatchRequest,
   type BatchResult,
   type BatchResponseEvent,
   type BatchRoundEvent,
@@ -251,6 +253,40 @@ export interface DeviceStatusBatchOptions {
     event: BatchResponseEvent<DeviceStatusResult[]>,
   ): void | Promise<void>;
   onBatch?(event: BatchRoundEvent): void | Promise<void>;
+}
+
+/** One change of a mixed call: a field write or a status change (IMP-2 addendum section 4.1). */
+export type DeviceChange = DeviceWrite | DeviceStatusChange;
+
+/** One part of a mixed call: its call type and the device IDs it carries. */
+export interface DeviceChangePart {
+  /** `patch:<device ID>` for one field write, `status:<n>` for one status part. */
+  id: string;
+  callType: 'patch' | 'status';
+  deviceIds: string[];
+}
+
+/** The options of one mixed call. `onSend` receives the parts with their call type. */
+export interface DeviceChangeBatchOptions {
+  /** Parts of one multipart request. The worker setting defaults to 250. */
+  batchSize?: number;
+  /** End the call when one quota stall runs longer than this many milliseconds (J13). */
+  quotaTimeLimitMs?: number;
+  /** The largest quota wait of the call (J13). */
+  maxDelayMs?: number;
+  onSend?(parts: readonly DeviceChangePart[]): void | Promise<void>;
+  onResponse?(
+    event: BatchResponseEvent<DeviceObservation | DeviceStatusResult[]>,
+  ): void | Promise<void>;
+  onBatch?(event: BatchRoundEvent): void | Promise<void>;
+}
+
+/** The answer of one mixed call. */
+export interface DeviceChangeBatch {
+  /** The parts of the call, in request order. */
+  parts: DeviceChangePart[];
+  /** One answer per part: the device of a PATCH, or the device elements of a status part. */
+  result: BatchResult<DeviceObservation | DeviceStatusResult[]>;
 }
 
 /** A batch call of one result type per request. */
@@ -1139,6 +1175,112 @@ export class GoogleDeviceReader {
       ),
       parts,
     };
+  }
+
+  /**
+   * One field write and one status change mix through one call of the batch service (IMP-2
+   * addendum section 4.1). Each field write is one PATCH part with the body, the query, and the
+   * parse of `patchDevices`. The status changes keep the body and the parse of
+   * `changeDeviceStatus`, and `statusParts` groups them into parts of one action and one reason
+   * with up to 50 devices. Each request ID names its call type, so a device ID never collides
+   * with a status part ID. A quota answer retries each part; a transient answer to a status POST
+   * stays final, because the batch service never repeats an unsafe write.
+   */
+  async applyDeviceChanges(
+    credential: DelegatedCredential,
+    customerId: string,
+    changes: readonly DeviceChange[],
+    signal: AbortSignal,
+    options: DeviceChangeBatchOptions = {},
+  ): Promise<DeviceChangeBatch> {
+    googleCustomerIdSchema.parse(customerId);
+    if (changes.length > BATCH_SIZE_LIMIT)
+      throw new GoogleConnectionError('invalid-response');
+    const partById = new Map<string, DeviceChangePart>();
+    const requests: BatchRequest[] = [];
+    for (const change of changes) {
+      if (!('fields' in change)) continue;
+      const id = `patch:${change.deviceId}`;
+      if (partById.has(id)) throw new GoogleConnectionError('invalid-response');
+      partById.set(id, { id, callType: 'patch', deviceIds: [change.deviceId] });
+      requests.push({
+        id,
+        method: 'PATCH' as const,
+        path: `${directoryPath}/customer/${customerId}/devices/chromeos/${encodeURIComponent(change.deviceId)}`,
+        query: { projection: 'FULL', fields: deviceFields },
+        body: deviceWriteBody(change.fields),
+      });
+    }
+    const statusChanges = changes.filter(
+      (change): change is DeviceStatusChange => !('fields' in change),
+    );
+    for (const [index, group] of statusParts(statusChanges).entries()) {
+      const id = `status:${index + 1}`;
+      partById.set(id, {
+        id,
+        callType: 'status',
+        deviceIds: group.deviceIds,
+      });
+      requests.push({
+        id,
+        method: 'POST' as const,
+        path: `${directoryPath}/customer/${customerId}/devices/chromeos:batchChangeStatus`,
+        body: {
+          deviceIds: group.deviceIds,
+          changeChromeOsDeviceStatusAction: statusActionNames[group.action],
+          ...(group.deprovisionReason === undefined
+            ? {}
+            : { deprovisionReason: group.deprovisionReason }),
+        },
+      });
+    }
+    const send = options.onSend;
+    const mint: { failure?: GoogleConnectionError } = {};
+    const result = await this.batch.execute<
+      DeviceObservation | DeviceStatusResult[]
+    >({
+      batchUrl: batchEndpoint,
+      requests,
+      parse: (body, request) => {
+        const part = partById.get(request.id);
+        return part?.callType === 'status'
+          ? statusResults(body, part.deviceIds)
+          : deviceObservation(directoryDevice.parse(body));
+      },
+      getClient: async (runSignal) => {
+        try {
+          return await scopedClient(
+            credential,
+            scopeFor('device-changes'),
+            runSignal,
+            batchResponseLimit,
+          );
+        } catch (error) {
+          mint.failure = failure(error, 'token');
+          throw mint.failure;
+        }
+      },
+      signal,
+      options: {
+        batchSize: options.batchSize ?? BATCH_DEFAULTS.batchSize,
+        ...quotaOptions(options),
+      },
+      ...(send
+        ? {
+            onSend: async (ids: readonly string[]) => {
+              const sent = ids.flatMap((id) => {
+                const part = partById.get(id);
+                return part ? [part] : [];
+              });
+              await send(sent);
+            },
+          }
+        : {}),
+      ...(options.onResponse ? { onResponse: options.onResponse } : {}),
+      ...(options.onBatch ? { onBatch: options.onBatch } : {}),
+    });
+    if (mint.failure && !signal.aborted) throw mint.failure;
+    return { parts: [...partById.values()], result };
   }
 
   /**
