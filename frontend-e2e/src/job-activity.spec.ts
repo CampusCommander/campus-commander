@@ -93,7 +93,7 @@ function summary(state: State) {
           jobId: '2f1c2f0e-4c1e-4b8e-9a51-2b7f0f6d8a10',
           displayId: 'UPD-013',
           action: 'update-device-annotations',
-          status: 'running',
+          status: 'queued',
           entityType: 'device',
           scope: { kind: 'devices', deviceCount: 24 },
           startedAt: null,

@@ -981,26 +981,91 @@ export async function qualifyJobDetail({
       const reader = session(requester, [['jobs:read', district]]);
       const reads = readsWith(countingStorage());
       const waiting = await reads.activity(reader, customer);
-      assert.ok(
-        waiting.waiting.jobs.some((row) => row.displayId === job.display),
-        'The unclaimed job sits in Waiting.',
+      const waitingRow = waiting.waiting.jobs.find(
+        (row) => row.displayId === job.display,
       );
+      assert.ok(waitingRow, 'The unclaimed job sits in Waiting.');
+      // SO-2 A: every route names the shown status, and the stored status stays running.
+      assert.equal(waitingRow.status, 'queued');
       assert.ok(
         !waiting.running.jobs.some((row) => row.displayId === job.display),
         'The unclaimed job sits in no Running list.',
+      );
+      const queuedList = await jobsApi.list(
+        reader,
+        customer,
+        { status: ['queued'] },
+        undefined,
+        100,
+      );
+      assert.ok(
+        queuedList.jobs.some((row) => row.displayId === job.display),
+        'A list filter on queued selects the unclaimed job.',
+      );
+      assert.equal(queuedList.matching, queuedList.jobs.length);
+      const unclaimedRunning = await jobsApi.list(
+        reader,
+        customer,
+        { status: ['running'] },
+        undefined,
+        100,
+      );
+      assert.ok(
+        !unclaimedRunning.jobs.some((row) => row.displayId === job.display),
+        'A list filter on running omits the unclaimed job.',
+      );
+      assert.equal(unclaimedRunning.matching, unclaimedRunning.jobs.length);
+      assert.equal(
+        (await jobsApi.detail(reader, customer, job.display)).status,
+        'queued',
+      );
+      assert.equal(
+        (
+          await adminRow('SELECT status FROM cc.jobs WHERE job_id=$1', [
+            job.jobId,
+          ])
+        ).status,
+        'running',
       );
       await admin(
         'UPDATE cc.jobs SET started_at=clock_timestamp() WHERE job_id=$1',
         [job.jobId],
       );
       const running = await reads.activity(reader, customer);
-      assert.ok(
-        running.running.jobs.some((row) => row.displayId === job.display),
-        'The claimed job sits in Running.',
+      const runningRow = running.running.jobs.find(
+        (row) => row.displayId === job.display,
       );
+      assert.ok(runningRow, 'The claimed job sits in Running.');
+      assert.equal(runningRow.status, 'running');
       assert.ok(
         !running.waiting.jobs.some((row) => row.displayId === job.display),
         'The claimed job sits in no Waiting list.',
+      );
+      const claimedRunning = await jobsApi.list(
+        reader,
+        customer,
+        { status: ['running'] },
+        undefined,
+        100,
+      );
+      assert.ok(
+        claimedRunning.jobs.some((row) => row.displayId === job.display),
+        'A list filter on running selects the claimed job.',
+      );
+      const claimedQueued = await jobsApi.list(
+        reader,
+        customer,
+        { status: ['queued'] },
+        undefined,
+        100,
+      );
+      assert.ok(
+        !claimedQueued.jobs.some((row) => row.displayId === job.display),
+        'A list filter on queued omits the claimed job.',
+      );
+      assert.equal(
+        (await jobsApi.detail(reader, customer, job.display)).status,
+        'running',
       );
     },
   );
