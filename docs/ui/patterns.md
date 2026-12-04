@@ -244,7 +244,7 @@ Publisher source: [package metadata and README](https://registry.npmjs.org/@libr
 - Default unchecked conflicts to Keep current. Check-all must preserve that same explicit meaning.
 - Count create, update, unchanged, already-applied, conflict, invalid, and unauthorized outcomes where present.
 - Separate row totals from field-conflict totals. Do not sum overlapping categories as independent rows.
-- Require the resolved preview and explicit confirmation before creating the job.
+- Require the resolved preview and explicit confirmation before creating the job. One confirmation creates one job, which holds every change type of the plan.
 - Revalidate decisions against current observations. Never overwrite an entire row for one changed field.
 - Preserve the source file. Produce a separate result file.
 
@@ -301,7 +301,7 @@ Coalesce background announcements and keep safe work available during synchroniz
 - Preserve the Jobs query, sort, page, scroll position, and focused row when returning.
 - Show action, durable job ID, actor, timestamps, duration, and observed status together.
 - Separate succeeded, failed, unknown, pending, skipped, and cancelled counts. Derive counts from operation evidence.
-- Show entity identity, operation, baseline value, requested value, outcome, and update time in the results grid.
+- Show entity identity, operation, baseline value, requested value, outcome, and update time in the results grid. In a job with several call types, a field row names its field and a status row names its action.
 - Link each eye icon to the correct entity. Give each operation a stable identity independent of its row index.
 - Filter operation results by qualified fields. Show needs-attention shortcuts and a clear return to all operations.
 - Keep overall job counts unchanged when filtering operation results. Label the filtered result count separately.

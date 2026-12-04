@@ -263,14 +263,34 @@ The main chat then asked him to approve a rejection with a drafted text. He answ
 
 `A row that deprovisions a device cannot change its other fields. Remove the field changes or the Deprovision code.`
 
-| No.   | Decision                                                                                            | Built by                           |
-| ----- | --------------------------------------------------------------------------------------------------- | ---------------------------------- |
-| 1     | The Waiting list is one list of every waiting job, by creation time, then display ID, capped at 50. | Card B9b, PR #322                  |
-| 2     | No job waits for another job. The status jobs of an import start beside its update job.             | Cards B9a to B9c, PRs #321 to #323 |
-| IMP-1 | Validation rejects a row that deprovisions a device and changes its other fields.                   | PR #320                            |
+| No.   | Decision                                                                                                                   | Built by                           |
+| ----- | -------------------------------------------------------------------------------------------------------------------------- | ---------------------------------- |
+| 1     | The Waiting list is one list of every waiting job, by creation time, then display ID, capped at 50.                        | Card B9b, PR #322                  |
+| 2     | No job waits for another job. The status jobs of an import start beside its update job. IMP-2 later put both into one job. | Cards B9a to B9c, PRs #321 to #323 |
+| IMP-1 | Validation rejects a row that deprovisions a device and changes its other fields.                                          | PR #320                            |
 
 - No device write job reaches `queued` or `held`. The user kinds keep their queue until their slice (addendum section 15).
 - A cancel of an import's update job ends only that job, because no status job waits.
 - Since card B10a (PR #324), `waitsForDisplayId` and `waitingDisplayIds` answer `null` for every job. Card F1 removes them from the contract and the client.
 - Card F1 also changes the client text that names a wait. The owner approves its drafted strings at sign-off.
 - This version updates import record defaults 6 and 8, import design decision 7, and the import technical design.
+
+## Owner ruling on the import execution — 2026-12-03
+
+Before card F1 started, the main chat asked the owner how many jobs Execute creates (question IMP-2). Option A was one job named "Import changes".
+His ruling, verbatim:
+
+<!-- prettier-ignore -->
+> Lets make it a single job so its less confusing for the end user. Then inside the job we have some branching logic so we run parallel steps in the job for different API call types. So ONE job we handle the complexity.
+
+He then answered "all A" to the screen questions G1 to G17 of the [single import job design](../superpowers/specs/2026-12-03-import-single-job-design.md).
+
+| Card  | Built                                                                                                                        | PR   |
+| ----- | ---------------------------------------------------------------------------------------------------------------------------- | ---- |
+| IMP2a | The batch runner runs a mixed import job. One Google batch request carries the PATCH parts and the status parts of a round.  | #337 |
+| IMP2b | Execute creates one import job with the prefix `CHG` and the action `apply-device-import`. Each status row names its action. | #338 |
+| IMP2c | The job reads: `planJobs` holds one job, `scope.deviceCount` counts devices, and a failed sample names its status action.    | #339 |
+
+- Rule J1 stays: no job waits for another job. The field items and the status items of one import job run side by side.
+- The grid's bulk actions keep their one-action jobs.
+- Card F1 changes the client text of the import dialog and the job page. Card Q1 rehearses one import job on admin-sdk-mock.

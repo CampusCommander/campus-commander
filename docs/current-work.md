@@ -1,6 +1,6 @@
 # Current work
 
-Updated: 2026-12-03.
+Updated: 2026-12-04.
 
 ## Authorized now
 
@@ -335,7 +335,7 @@ The sign-off accepts the 124 drafted strings of the package's `owner-review-word
 Rehearsal XQ1 (card `t_dabeb6f5`) passed steps 1 to 9 at `1d6bc38`, on a review build whose worker it patched.
 PR #184 fixed that review build worker, and PR #185 fixed the status chip of a partial job.
 The dry run (card `t_6cc7c0df`) then passed every walkthrough step at `c734ada`, on the review build as it ships.
-Finding 7 held in both runs.
+Finding 7 held in both runs. On 2026-12-03 the owner chose one job for each import execution (IMP-2). PRs #337, #338, and #339 built it, and Execute now creates one job named Import changes.
 
 The Google Drive slice has an approved mockup. Its design addendum (card `t_a3eea4be`) comes next.
 A live Google Sheet export creates a Google file. It needs the owner's authorization, as live device writes do.
@@ -559,7 +559,7 @@ On 2026-11-29 the owner directed parallel fan-out and fan-in for every job. Owne
 <!-- prettier-ignore -->
 > NO job should be blocking. All jobs can run side by side.
 
-The [fan-out direction record](research/job-fan-out-fan-in-direction.md) quotes him in full and holds the gap analysis. Rows B1 to B10 of the card plan have merged. On 2026-12-02 the owner ruled that no job waits for another job. The [direction record](research/job-fan-out-fan-in-direction.md#owner-rulings-during-the-build--2026-12-02) quotes him. Records written before card B9 describe the old device write path, and the fan-out design replaces those parts. Their `017-jobs.sql` line citations name the file before card B10f split it.
+The [fan-out direction record](research/job-fan-out-fan-in-direction.md) quotes him in full and holds the gap analysis. Rows B1 to B10 of the card plan and the single import job cards IMP2a to IMP2c have merged. On 2026-12-02 the owner ruled that no job waits for another job. The [direction record](research/job-fan-out-fan-in-direction.md#owner-rulings-during-the-build--2026-12-02) quotes him, and [its IMP-2 section](research/job-fan-out-fan-in-direction.md#owner-ruling-on-the-import-execution--2026-12-03) quotes his ruling of 2026-12-03. Records written before card B9 describe the old device write path, and the fan-out design replaces those parts. Their `017-jobs.sql` line citations name the file before card B10f split it.
 
 It replaces the single write slot. The owner answered its decisions O1 to O5 the same day. He answered the seven questions of the [design addendum](superpowers/specs/2026-11-29-job-fan-out-fan-in-design.md).
 He then authorized the build. The direction record quotes his words. The addendum card plan (section 16) carries the build.
