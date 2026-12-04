@@ -1395,7 +1395,7 @@ test('each annotation row reports its own replace or clear mode', () => {
   // A status row of the one import job names its action by the value that it requests.
   for (const [requested, operation] of [
     ['DISABLED', 'disable'],
-    ['ENABLED', 'reenable'],
+    ['ACTIVE', 'reenable'],
     ['DEPROVISIONED', 'deprovision'],
   ])
     assert.equal(

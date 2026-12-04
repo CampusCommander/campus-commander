@@ -314,6 +314,37 @@ test('each operation kind takes its own permission', async () => {
   }
 });
 
+test('an import Re-enable row takes status authority, not update authority', async () => {
+  // The planner writes ACTIVE for Re-enable (job-planner.ts STATUS_REQUEST). A row of the one
+  // import job must authorize the status check, so the reconcile of the item takes the status
+  // permission (review R1).
+  const { reconcile, checks, starts, authorize } = service({
+    header: jobRow({
+      display_id: 'CHG-001',
+      kind: 'device-import-apply',
+    }),
+    row: [
+      statusRow({
+        action: 'import-changes',
+        requested_value: 'ACTIVE',
+      }),
+    ],
+  });
+  await reconcile.reconcile(
+    session,
+    CUSTOMER,
+    'CHG-001',
+    3,
+    CORRELATION,
+    authorize,
+  );
+  assert.deepEqual(
+    checks.filter(([kind]) => kind === 'authorize').map(([, value]) => value),
+    ['read', 'status'],
+  );
+  assert.equal(starts.length, 1);
+});
+
 test('a settled operation answers 409 operation-settled after its permission', async () => {
   for (const status of ['succeeded', 'failed', 'skipped']) {
     const { reconcile, checks, authorize, starts } = service({

@@ -1,8 +1,11 @@
 import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
 import test from 'node:test';
 import { ForbiddenException, NotFoundException } from '@nestjs/common';
+import { jobBatchInputFileSchema } from '@campus/application-contracts';
 import { JobDetailLoader } from './job-detail-loader.ts';
 import { JobDetailReads } from './job-detail-reads.ts';
+import { JobPlanner } from './job-planner.ts';
 
 const JOB = '11111111-1111-4111-8111-111111111111';
 const LINKED = '22222222-2222-4222-8222-222222222222';
@@ -441,6 +444,132 @@ test('operations keeps the default of 100 and the limit of 1,000', async () => {
     .filter(([text]) => text.includes('FROM cc.job_detail_items d'))
     .map(([, values]) => values[8]);
   assert.deepEqual(pages, [101, 1001]);
+});
+
+test('a planned import Re-enable row reads the reenable operation', async () => {
+  // The row comes from a real planImport call, so its requested value is the one that the planner
+  // writes (`STATUS_REQUEST` in job-planner.ts). A hand-written fixture could hide a mismatch
+  // between the planner and the read, as the ENABLED/ACTIVE defect did (review R1).
+  const PREVIEW = '66666666-6666-4666-8666-666666666666';
+  const files = new Map();
+  const storage = {
+    async storeJsonStreamWithin(_client, source) {
+      const chunks = [];
+      for await (const chunk of source) chunks.push(Buffer.from(chunk));
+      const bytes = Buffer.concat(chunks);
+      const artifactId = randomUUID();
+      files.set(artifactId, bytes);
+      return {
+        artifactId,
+        attemptId: randomUUID(),
+        sizeBytes: bytes.length,
+        sha256: 'b'.repeat(64),
+      };
+    },
+  };
+  const plannerDb = database([
+    ['cc.job_settings(', [{ settings: { jobBatchSize: 500 } }]],
+    [
+      'FROM cc.device_update_previews p',
+      [
+        {
+          preview_id: PREVIEW,
+          customer_id: CUSTOMER,
+          created_by: REQUESTER,
+          action: 'reenable',
+          deprovision_reason: null,
+          action_version: 1,
+          manifest_digest: 'a'.repeat(64),
+          job_id: null,
+        },
+      ],
+    ],
+    ['FROM cc.device_update_target_fields f', []],
+    [
+      'FROM cc.device_update_preview_targets t',
+      [
+        {
+          preview_id: PREVIEW,
+          ordinal: 0,
+          device_id: 'device-1',
+          serial_number: 'SN-1',
+          org_unit_path: '/Schools/A',
+          observed_value: 'DISABLED',
+          action: 'reenable',
+          deprovision_reason: null,
+        },
+      ],
+    ],
+    [
+      'cc.create_import_job_plan(',
+      [{ result: { displayId: 'CHG-001', deviceCount: 1 } }],
+    ],
+  ]);
+  const plan = await new JobPlanner(storage).planImport(
+    { query: plannerDb.connection.query },
+    {
+      customerId: CUSTOMER,
+      previewIds: [PREVIEW],
+      confirmerId: ACTOR,
+      permissionVersion: 1,
+      correlationId: '77777777-7777-4777-8777-777777777777',
+    },
+  );
+  const input = jobBatchInputFileSchema.parse(
+    JSON.parse(files.get(plan.batches[0].inputArtifactId).toString('utf8')),
+  );
+  const item = input.items[0];
+  assert.equal(item.statusAction, 'reenable');
+  assert.equal(item.requestedValue, 'ACTIVE');
+  const db = database([
+    [
+      'j.batch_count,j.changed_at,j.failed,j.unknown',
+      [
+        pipelineRow({
+          display_id: plan.displayId,
+          kind: 'device-import-apply',
+          batch_count: 1,
+        }),
+      ],
+    ],
+    ...warmLoaderRoutes(),
+    [
+      'FROM cc.job_detail_items d',
+      [
+        {
+          operation_number: item.operationNumber,
+          field_position: 0,
+          device_id: item.entityId,
+          serial_number: item.serialNumber,
+          org_unit_path: item.orgUnitPath,
+          field: null,
+          baseline_value: item.baselineValue,
+          requested_value: item.requestedValue,
+          observed_value: null,
+          field_baseline_value: null,
+          field_requested_value: null,
+          field_observed_value: null,
+          status: 'pending',
+          outcome_reason: null,
+          google_status: null,
+          google_reason: null,
+          verified_by: null,
+          command_id: null,
+          command_state: null,
+          command_expires_at: null,
+          command_executed_at: null,
+          updated_at: new Date('2026-12-01T12:02:00.000Z'),
+          action: 'import-changes',
+        },
+      ],
+    ],
+  ]);
+  const reads = new JobDetailReads({ database: db, loader: loaderOf(db) });
+  const page = await reads.operations(session(), CUSTOMER, plan.displayId);
+  assert.equal(page.operations.length, 1);
+  assert.equal(page.operations[0].operation, 'reenable');
+  assert.equal(page.operations[0].operationId, `${plan.displayId}-1`);
+  assert.equal(page.operations[0].requestedValue, 'ACTIVE');
 });
 
 test('a running pipeline job without a claim waits, and every waiting job shares one order', async () => {

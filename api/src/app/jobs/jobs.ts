@@ -679,7 +679,7 @@ const importStatusOperations: Readonly<
   Record<string, JobOperation['operation']>
 > = {
   DISABLED: 'disable',
-  ENABLED: 'reenable',
+  ACTIVE: 'reenable',
   DEPROVISIONED: 'deprovision',
 };
 
