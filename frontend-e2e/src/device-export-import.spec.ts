@@ -332,7 +332,7 @@ const planLines = (run: ImportRun): Array<Record<string, unknown>> => {
       submittedValue: null,
       reason: null,
       notRun: null,
-      jobDisplayId: 'CHG-001',
+      jobDisplayId: 'UPD-001',
       operationNumber: index + 1,
       outcome: index === 0 ? 'succeeded' : 'failed',
     }));
@@ -529,13 +529,13 @@ const summaryOf = (
 
 /** The one import job of the executed plan (IMP-2 addendum section 9). */
 const planJobs = (run: 'running' | 'finished' | 'partial') => {
-  // A partial plan ended with one success and one failure.
+  // A partial plan holds only the update job, which ended with one success and one failure.
   if (run === 'partial')
     return [
       summaryOf(
         updJobId,
-        'CHG-001',
-        'apply-device-import',
+        'UPD-001',
+        'update-device-annotations',
         'completed-with-errors',
         2,
         { succeeded: 1, failed: 1, pending: 0 },
@@ -686,7 +686,7 @@ const importDetail = (run: ImportRun) => ({
               count: 1,
               operations: [
                 {
-                  operationId: 'CHG-001-2',
+                  operationId: 'UPD-001-2',
                   deviceId: 'C0A1-0002',
                   serialNumber: '02A1MB6',
                   outcomeReason: 'permission-denied',
@@ -702,11 +702,10 @@ const importDetail = (run: ImportRun) => ({
 });
 
 const operationsOf = (run: 'running' | 'finished' | 'partial', job: string) => {
-  if (job !== 'CHG-001') return [];
   if (run === 'partial')
     return [fieldRows[0], fieldRows[3]].map(
       ([deviceId, serialNumber, field, from, to], index) => ({
-        operationId: `CHG-001-${index + 1}`,
+        operationId: `UPD-001-${index + 1}`,
         deviceId,
         serialNumber,
         orgUnitPath: '/Chrome Devices/Lowell',
@@ -727,6 +726,7 @@ const operationsOf = (run: 'running' | 'finished' | 'partial', job: string) => {
         updatedAt: at(60),
       }),
     );
+  if (job !== 'CHG-001') return [];
   const fieldOperation = (row: (typeof fieldRows)[number], number: number) => {
     const [deviceId, serialNumber, field, from, to] = row;
     const done = number <= 3 || run === 'finished';
