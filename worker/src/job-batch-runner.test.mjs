@@ -3305,6 +3305,94 @@ test('a lost mixed round reads the device once for its field item and its status
   );
 });
 
+test('a terminal item inside sending keeps its result while the interrupted items read back first', async () => {
+  const fixtureValue = fixture({ kind: 'device-import-apply' });
+  // The read-back observes values that differ from the request, so a terminal item that recovery
+  // re-verifies cannot pass by accident.
+  fixtureValue.state.readBackValue = '/School C';
+  fixtureValue.state.readBackStatus = 'ACTIVE';
+  seedInput(
+    fixtureValue.store,
+    inputFile([
+      importFieldItem(1, 'd1'),
+      importStatusItem(2, 'd2', 'disable'),
+      importStatusItem(3, 'd3', 'disable'),
+      importFieldItem(4, 'd4'),
+    ]),
+  );
+  // Item 3 is terminal in this version, and its operation number also sits in `sending`. Only a
+  // `pending` item of `sending` is interrupted (Acceptance 4), so the complete result of item 3
+  // stays as it is.
+  const terminal = resultItem(3, 'succeeded', {
+    googleStatus: 200,
+    quotaRetries: 1,
+    transientRetries: 2,
+    observedAt: new Date(base - 60_000).toISOString(),
+    verifiedBy: 'write-response',
+  });
+  seedCurrent(
+    fixtureValue.store,
+    fixtureValue.state,
+    resultFile(
+      1,
+      [
+        resultItem(1, 'pending'),
+        resultItem(2, 'pending'),
+        terminal,
+        resultItem(4, 'pending'),
+      ],
+      ['1', '2', '3'],
+    ),
+  );
+  // The read-back of the interrupted items runs before the untouched item leaves.
+  const order = [];
+  const readStates = fixtureValue.reader.deviceStates.bind(fixtureValue.reader);
+  fixtureValue.reader.deviceStates = async (...args) => {
+    order.push('read-back');
+    return readStates(...args);
+  };
+  const applyChanges = fixtureValue.reader.applyDeviceChanges.bind(
+    fixtureValue.reader,
+  );
+  fixtureValue.reader.applyDeviceChanges = async (...args) => {
+    order.push('send');
+    return applyChanges(...args);
+  };
+  const answer = await runnerOf(fixtureValue).run(
+    requestOf({ kind: 'device-import-apply' }),
+    AbortSignal.timeout(5_000),
+  );
+  assert.equal(answer.outcome, 'settled');
+  assert.deepEqual(order, ['read-back', 'send']);
+  // One read of the interrupted devices. Item 3 is no verification target of this attempt.
+  assert.deepEqual(fixtureValue.state.readBacks, [['d1', 'd2']]);
+  // Only the untouched item goes to Google.
+  assert.deepEqual(
+    fixtureValue.reader.calls.map((parts) => parts.map((part) => part.id)),
+    [['patch:d4']],
+  );
+  const final = stagedVersions(fixtureValue.store).at(-1);
+  // The terminal item keeps every piece of its evidence.
+  assert.deepEqual(
+    final.items.find((item) => item.operationNumber === 3),
+    terminal,
+  );
+  assert.deepEqual(
+    final.items.map((item) => [
+      item.operationNumber,
+      item.outcome,
+      item.reason,
+      item.verifiedBy,
+    ]),
+    [
+      [1, 'failed', 'value-differs', 'read-back'],
+      [2, 'failed', 'value-differs', 'read-back'],
+      [3, 'succeeded', null, 'write-response'],
+      [4, 'succeeded', null, 'write-response'],
+    ],
+  );
+});
+
 test('a transient answer on a status part is final and the read-back settles it', async () => {
   const fixtureValue = fixture({ kind: 'device-import-apply' });
   fixtureValue.state.importPartFailure = (part) =>
