@@ -5,7 +5,7 @@ Technical design · Campus Commander · 2026-11-30
 Status: on 2026-11-30 the owner approved the 9 screens of the mockup. Owner, in the main chat: "I like the fleet status screens. I do not like the instructions added above the grids on the device and users pages. That is unnessicary."
 He then answered N1, N2, and FS9 to FS11 ([section 14.2](#142-new-questions-answered-2026-11-30)). On 2026-11-30 he started the build ("A", FB1), and on 2026-12-01 he signed off slice FS1.
 
-On 2026-11-30 the owner also answered the eight baseline questions: FS1 B, and FS2 to FS8 A ([section 14.1](#141-baseline-questions-answered-2026-11-30)).
+On 2026-11-30 the owner also answered the eight baseline questions: FS1 B, and FS2 to FS8 A ([section 14.1](#141-baseline-questions-answered-2026-11-30)). On 2026-12-04 he deferred live checks L1 to L3 (section 12.3).
 
 Scope: the Fleet Status page, its counts, its freshness header, and the drill-through to Devices and Users.
 Workflow gap: G22 in `docs/workflow-gaps.md`, with the evaluation finding AR-17.
@@ -156,13 +156,13 @@ It declares the property as a string without a format. Source: <https://admin.go
 
 ### Provider behavior not verified
 
-| No. | Behavior                                                                                                       | Design response                                                 | Live check |
-| --- | -------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------- | ---------- |
-| N1  | The value form of `autoUpdateThrough`: a date or an RFC 3339 timestamp.                                        | The parser accepts both and stores the date part (E10).         | L1         |
-| N2  | Which devices omit `autoUpdateThrough`.                                                                        | They count as No data.                                          | L1, L3     |
-| N3  | The `fields` mask accepts `autoUpdateThrough` under the device read scope.                                     | FS2 waits for L1.                                               | L1         |
-| N4  | Device `status` values beyond `ACTIVE`, `DISABLED`, and `DEPROVISIONED`. The discovery document lists no enum. | Other status line without a link (E3).                          | L2         |
-| N5  | A device that never synced has no `lastSync`.                                                                  | Such a device counts as Never and inside the headline (FS10 B). | L2         |
+| No. | Behavior                                                                                                       | Design response                                                   | Live check |
+| --- | -------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------- | ---------- |
+| N1  | The value form of `autoUpdateThrough`: a date or an RFC 3339 timestamp.                                        | The parser accepts both and stores the date part (E10).           | L1         |
+| N2  | Which devices omit `autoUpdateThrough`.                                                                        | They count as No data.                                            | L1, L3     |
+| N3  | The `fields` mask accepts `autoUpdateThrough` under the device read scope.                                     | Both masks carry the field. L1 waits for a device (section 12.3). | L1         |
+| N4  | Device `status` values beyond `ACTIVE`, `DISABLED`, and `DEPROVISIONED`. The discovery document lists no enum. | Other status line without a link (E3).                            | L2         |
+| N5  | A device that never synced has no `lastSync`.                                                                  | Such a device counts as Never and inside the headline (FS10 B).   | L2         |
 
 ## 7. Data model
 
@@ -441,12 +441,28 @@ admin-sdk-mock is a separate repository. A pinned release carries these addition
 Live checks run under the standing read-only authorization (`AGENTS.md:38-48`). They write nothing to Google.
 Records hold counts and value forms only, never tenant values.
 
-| No. | When         | Check                                                                                                                                                    | Proves     |
-| --- | ------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------- |
-| L1  | Before FS2   | One `chromeosdevices.list` call: `maxResults=10`, `projection=FULL`, `fields=nextPageToken,chromeosdevices(deviceId,status,lastSync,autoUpdateThrough)`. | N1, N2, N3 |
-| L2  | FS1 complete | One built full device sync. Population plus Deprovisioned plus Other status equals `deviceCount`. A tally of status values and null contact.             | N4, N5     |
-| L3  | FS2 complete | L2 again. The No data count. Five stored dates equal the date part of their raw values.                                                                  | N1, N2     |
-| L4  | FS3 complete | One built full user sync. Users total equals `userCount`. Suspended equals the Users grid with Status is Suspended.                                      | T4 on live |
+| No. | When              | Check                                                                                                                                                    | Proves     |
+| --- | ----------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------- |
+| L1  | Deferred (L2-1 A) | One `chromeosdevices.list` call: `maxResults=10`, `projection=FULL`, `fields=nextPageToken,chromeosdevices(deviceId,status,lastSync,autoUpdateThrough)`. | N1, N2, N3 |
+| L2  | Deferred (L2-1 A) | One built full device sync. Population plus Deprovisioned plus Other status equals `deviceCount`. A tally of status values and null contact.             | N4, N5     |
+| L3  | Deferred (L2-1 A) | L2 again. The No data count. Five stored dates equal the date part of their raw values.                                                                  | N1, N2     |
+| L4  | FS3 complete      | One built full user sync. Users total equals `userCount`. Suspended equals the Users grid with Status is Suspended.                                      | T4 on live |
+
+On 2026-12-04 the owner deferred L1, L2, and L3 until his domain holds a ChromeOS device.
+A read-only `chromeosdevices.list` call on his domain that day answered HTTP 200 with 0 devices.
+With no device, the three checks prove only the connection.
+
+The question was "L2-1. How should we handle the live check?"
+Option A read "skip it for now. Keep the design's safe handling, record both questions as open, and move on to the Users and support-date slices. We run the live checks once the domain has a Chromebook."
+Owner, in the main chat: "L2-1 A".
+
+N1 to N5 of section 6 stay open. The build keeps the design defaults:
+
+- E3: a device status other than `ACTIVE`, `DISABLED`, and `DEPROVISIONED` counts as Other status.
+- FS10 B: a device without `lastSync` counts as Never, inside the headline.
+- E10: the parser accepts a date or an RFC 3339 timestamp and stores the date part.
+
+Slice FS2 no longer waits for L1 (section 15). L1, L2, and L3 run when the domain holds a ChromeOS device.
 
 ## 13. Risks
 
@@ -457,7 +473,7 @@ Records hold counts and value forms only, never tenant values.
 | The grid read refreshes stale rows after the landing (B16), so its count moves later.                               | Expected behavior. The scheduled sync keeps stale rows near zero.            |
 | A subtree with more than 1,000 paths exceeds the OU chip (`libs/application-contracts/src/lib/devices.ts:175-179`). | That OU row shows its count without a link (E8).                             |
 | Day bands differ from a rolling 28 days by less than one day (P6).                                                  | The definition line names local days.                                        |
-| The `autoUpdateThrough` form is unverified (N1).                                                                    | L1 runs before the FS2 build. The parser accepts both forms.                 |
+| The `autoUpdateThrough` form is unverified (N1).                                                                    | L1 waits for a device (section 12.3). The parser accepts both forms.         |
 | One statement per route slows at scale.                                                                             | T7 measures it. An index follows only from a measurement.                    |
 
 ## 14. Owner questions and engineering defaults
@@ -579,12 +595,12 @@ Baseline defaults 1 to 15 apply as written. The defaults below belong to this do
 
 No card plan. Each slice ends with a demonstration and its own owner sign-off.
 
-| Slice             | Content                                                                                            | Starts after                                                | Done when                                                                       |
-| ----------------- | -------------------------------------------------------------------------------------------------- | ----------------------------------------------------------- | ------------------------------------------------------------------------------- |
-| FS1 Devices now   | Device route, page, header, three device sections, date operators, drill-through, navigation item. | Met on 2026-11-30: the approval and the FS9 to FS11 answers | T1 to T6, T9, and T10 pass. The owner walks the scenario on the mock stack. L2. |
-| FS2 Support dates | Column, index, masks, parser, grid column, date filter, Auto-update expiration section.            | FS1, L1, and M1                                             | T8 passes. L3.                                                                  |
-| FS3 Users         | User route, Users by organization unit, Suspended users, drill-through to Users.                   | FS1                                                         | T3 to T7 pass for users. L4.                                                    |
-| FS4 Memberships   | Suspended users that keep group memberships.                                                       | The Groups workflow (G21) and its cache                     | Its own design section.                                                         |
+| Slice             | Content                                                                                            | Starts after                                                | Done when                                                                                                         |
+| ----------------- | -------------------------------------------------------------------------------------------------- | ----------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------- |
+| FS1 Devices now   | Device route, page, header, three device sections, date operators, drill-through, navigation item. | Met on 2026-11-30: the approval and the FS9 to FS11 answers | T1 to T6, T9, and T10 pass. The owner walks the scenario on the mock stack. L2 waits for a device (section 12.3). |
+| FS2 Support dates | Column, index, masks, parser, grid column, date filter, Auto-update expiration section.            | FS1 and M1                                                  | T8 passes. L1 and L3 wait for a device.                                                                           |
+| FS3 Users         | User route, Users by organization unit, Suspended users, drill-through to Users.                   | FS1                                                         | T3 to T7 pass for users. L4.                                                                                      |
+| FS4 Memberships   | Suspended users that keep group memberships.                                                       | The Groups workflow (G21) and its cache                     | Its own design section.                                                                                           |
 
 The scheduled sync is not a precondition. Until it ships, FS1 shows the age of the last manual sync (FS3 A).
 The store of the approved mockup adds the workflow record `fleet-status.md` in `docs/workflows/`. It links the record from row G22 and from `docs/current-work.md`.
