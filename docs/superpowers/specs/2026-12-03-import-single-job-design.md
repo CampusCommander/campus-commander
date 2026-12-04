@@ -1,6 +1,6 @@
 # Technical design addendum: one job for each import execution (IMP-2)
 
-Status: approved, 2026-12-03. The owner chose option A of IMP-2 and answered "all A" to the screen questions G1 to G17.
+Status: approved, 2026-12-03, and signed off on 2026-12-04 with the first fan-out slice. The owner chose option A of IMP-2 and answered "all A" to the screen questions G1 to G17.
 Section "Owner direction" quotes his words. Section 15 holds the approved screen text.
 Repository base: `origin/main` at `7ec4a5d`. Every `path:line` citation holds at that commit.
 
