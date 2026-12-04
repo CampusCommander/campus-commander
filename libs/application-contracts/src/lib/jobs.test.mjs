@@ -20,6 +20,7 @@ import {
   jobEventsChannel,
   jobExecutionCountsSchema,
   jobExportPurposeSchema,
+  jobFailedActivityOperationSchema,
   jobImportPlanStateSchema,
   jobLatestActivitySchema,
   jobListSchema,
@@ -821,6 +822,45 @@ test('latest activity stops at three samples per outcome', () => {
   );
 });
 
+test('a failed sample names its status action, and the key stays optional', () => {
+  const sample = {
+    operationId: 'CHG-001-2',
+    deviceId: 'device-2',
+    serialNumber: 'C0A1-0002',
+    outcomeReason: 'google-invalid-request',
+    googleStatus: 400,
+    googleReason: 'The request is invalid.',
+    updatedAt: at,
+  };
+  // A fixture that a client built before IMP-2 parses without the key.
+  assert.equal(
+    jobFailedActivityOperationSchema.safeParse(sample).success,
+    true,
+  );
+  assert.equal(
+    jobFailedActivityOperationSchema.parse({ ...sample, statusAction: null })
+      .statusAction,
+    null,
+  );
+  for (const action of ['disable', 'reenable', 'deprovision'])
+    assert.equal(
+      jobFailedActivityOperationSchema.safeParse({
+        ...sample,
+        statusAction: action,
+      }).success,
+      true,
+      `${action} must parse.`,
+    );
+  // A field row names no status action, so another word fails.
+  assert.equal(
+    jobFailedActivityOperationSchema.safeParse({
+      ...sample,
+      statusAction: 'replace',
+    }).success,
+    false,
+  );
+});
+
 test('job events accept only job-changed and require a requester', () => {
   const event = {
     type: 'job-changed',
@@ -1371,6 +1411,42 @@ test('each detail block belongs to its kind of job', () => {
       waitingDisplayIds: ['STS-001', 'STS-002'],
     }).success,
     true,
+  );
+});
+
+test('the plan jobs of a validation job hold one entry at most', () => {
+  const validation = detailOf({
+    ...summary,
+    displayId: 'IMP-001',
+    action: 'validate-device-import',
+    scope: { kind: 'rows', deviceCount: 48 },
+  });
+  const importJob = {
+    ...summary,
+    displayId: 'CHG-001',
+    action: 'apply-device-import',
+    scope: { kind: 'devices', deviceCount: 12 },
+    progress: {
+      total: 13,
+      succeeded: 0,
+      failed: 0,
+      unknown: 0,
+      skipped: 0,
+      expired: 0,
+      cancelled: 0,
+      pending: 13,
+    },
+  };
+  assert.equal(
+    jobDetailSchema.safeParse({ ...validation, planJobs: [importJob] }).success,
+    true,
+  );
+  assert.equal(
+    jobDetailSchema.safeParse({
+      ...validation,
+      planJobs: [importJob, importJob],
+    }).success,
+    false,
   );
 });
 

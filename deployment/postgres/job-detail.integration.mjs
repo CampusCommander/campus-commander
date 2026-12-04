@@ -246,6 +246,8 @@ export async function qualifyJobDetail({
 
   /** One pipeline job with its preview and its batches. The counters are the caller's. */
   const makeJob = async ({
+    kind = 'device-update',
+    deviceCount = null,
     status = 'completed',
     startedAt = new Date('2026-12-01T12:00:00.000Z'),
     finishedAt = new Date('2026-12-01T12:10:00.000Z'),
@@ -255,19 +257,25 @@ export async function qualifyJobDetail({
     failed = 0,
     unknown = 0,
   } = {}) => {
+    const importJob = kind === 'device-import-apply';
     const jobId = randomUUID();
-    const previewId = randomUUID();
+    const previewId = importJob ? null : randomUUID();
     jobs.push(jobId);
-    previews.push(previewId);
+    if (previewId !== null) previews.push(previewId);
+    // The one import job takes the CHG prefix (IMP-2 addendum E1).
+    const display = importJob
+      ? "cc.job_display_id('CHG',nextval('cc.job_number_chg'))"
+      : "cc.job_display_id('UPD',nextval('cc.job_number_upd'))";
     await admin(
       `INSERT INTO cc.jobs(job_id,display_id,customer_id,kind,scope_kind,status,requested_by,
         generation,target_count,correlation_id,batch_size,batch_count,succeeded,failed,unknown,
         changed_at,started_at,finished_at)
-        VALUES($1,cc.job_display_id('UPD',nextval('cc.job_number_upd')),$2,'device-update','devices',
-          $3,$4,$5,$6,$7,500,$8,$9,$10,$11,$12,$13,$14)`,
+        VALUES($1,${display},$2,$3,'devices',
+          $4,$5,$6,$7,$8,500,$9,$10,$11,$12,$13,$14,$15)`,
       [
         jobId,
         customer,
+        kind,
         status,
         requester,
         connection.generation,
@@ -282,31 +290,41 @@ export async function qualifyJobDetail({
         finishedAt,
       ],
     );
-    await admin(
-      `INSERT INTO cc.device_update_previews(preview_id,display_id,customer_id,created_by,
-        permission_version,generation,action,action_version,selected,eligible,unchanged,excluded,
-        manifest_digest,expires_at)
-        VALUES($1,cc.job_display_id('PV',nextval('cc.preview_number_pv')),$2,$3,1,$4,
-          'annotated-location',1,$5,$5,0,0,'digest',$6)`,
-      [
-        previewId,
-        customer,
-        requester,
-        connection.generation,
-        targetCount,
-        new Date('2026-12-02T12:00:00.000Z'),
-      ],
-    );
-    await admin(
-      `INSERT INTO cc.device_update_jobs(job_id,preview_id,action,confirmed_by,
-        confirmer_permission_version,delegated_subject)
-        VALUES($1,$2,'annotated-location',$3,1,'admin@example.org')`,
-      [jobId, previewId, requester],
-    );
-    const display = (
+    if (importJob) {
+      // The detail row names no preview and counts the distinct devices of the plan.
+      await admin(
+        `INSERT INTO cc.device_update_jobs(job_id,preview_id,action,confirmed_by,
+          confirmer_permission_version,delegated_subject,device_count)
+          VALUES($1,NULL,'import-changes',$2,1,'admin@example.org',$3)`,
+        [jobId, requester, deviceCount],
+      );
+    } else {
+      await admin(
+        `INSERT INTO cc.device_update_previews(preview_id,display_id,customer_id,created_by,
+          permission_version,generation,action,action_version,selected,eligible,unchanged,excluded,
+          manifest_digest,expires_at)
+          VALUES($1,cc.job_display_id('PV',nextval('cc.preview_number_pv')),$2,$3,1,$4,
+            'annotated-location',1,$5,$5,0,0,'digest',$6)`,
+        [
+          previewId,
+          customer,
+          requester,
+          connection.generation,
+          targetCount,
+          new Date('2026-12-02T12:00:00.000Z'),
+        ],
+      );
+      await admin(
+        `INSERT INTO cc.device_update_jobs(job_id,preview_id,action,confirmed_by,
+          confirmer_permission_version,delegated_subject)
+          VALUES($1,$2,'annotated-location',$3,1,'admin@example.org')`,
+        [jobId, previewId, requester],
+      );
+    }
+    const displayId = (
       await adminRow('SELECT display_id FROM cc.jobs WHERE job_id=$1', [jobId])
     ).display_id;
-    return { jobId, previewId, display };
+    return { jobId, previewId, display: displayId };
   };
 
   const updateItem = (operationNumber, fields) => ({
@@ -768,6 +786,65 @@ export async function qualifyJobDetail({
       );
       // Today's read names no sample, because the old operations table holds none.
       assert.deepEqual(today.latestActivity.failed.operations, []);
+    },
+  );
+
+  await check(
+    'a failed status sample of an import job names its action, and a field sample names none',
+    async () => {
+      const job = await makeJob({
+        kind: 'device-import-apply',
+        deviceCount: 2,
+        status: 'running',
+        finishedAt: null,
+        targetCount: 2,
+        batchCount: 1,
+        succeeded: 0,
+        failed: 2,
+      });
+      const items = [
+        updateItem(1, [
+          { field: 'notes', baselineValue: 'a', requestedValue: 'b' },
+        ]),
+        {
+          operationNumber: 2,
+          entityId: 'device-2',
+          serialNumber: 'SN-2',
+          orgUnitPath: '/Schools/A',
+          fields: [],
+          baselineValue: 'DISABLED',
+          requestedValue: 'ACTIVE',
+          statusAction: 'reenable',
+        },
+      ];
+      const results = [
+        resultOf(1, 'failed', [{ field: 'notes', observedValue: null }], {
+          googleStatus: 400,
+          googleReason: 'The request is invalid.',
+          reason: 'google-invalid-request',
+          observedAt: '2026-12-01T12:01:00.000Z',
+        }),
+        resultOf(2, 'failed', [], {
+          googleStatus: 400,
+          googleReason: 'The request is invalid.',
+          reason: 'google-invalid-request',
+          observedAt: '2026-12-01T12:02:00.000Z',
+        }),
+      ];
+      await makeBatch(job.jobId, 0, { items, results });
+      const answer = await readsWith(countingStorage()).detail(
+        session(requester, [['jobs:read', district]]),
+        customer,
+        job.display,
+      );
+      // The import job heading counts devices, and its progress counts items.
+      assert.equal(answer.scope.deviceCount, 2);
+      assert.equal(answer.progress.total, 2);
+      const [newest, older] = answer.latestActivity.failed.operations;
+      assert.equal(newest.operationId, `${job.display}-2`);
+      assert.equal(newest.statusAction, 'reenable');
+      assert.equal(older.operationId, `${job.display}-1`);
+      assert.equal(older.statusAction, null);
     },
   );
 

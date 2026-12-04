@@ -270,9 +270,6 @@ function detailHold(): DetailHold {
 
 const impJobId = '1c1c2f0e-4c1e-4b8e-9a51-2b7f0f6d8a11';
 const updJobId = '2c1c2f0e-4c1e-4b8e-9a51-2b7f0f6d8a12';
-const stsDisableId = '3c1c2f0e-4c1e-4b8e-9a51-2b7f0f6d8a13';
-const stsReenableId = '4c1c2f0e-4c1e-4b8e-9a51-2b7f0f6d8a14';
-const stsDeprovisionId = '5c1c2f0e-4c1e-4b8e-9a51-2b7f0f6d8a15';
 const planId = '6c1c2f0e-4c1e-4b8e-9a51-2b7f0f6d8a16';
 const at = (secondsAgo: number) =>
   new Date(Date.now() - secondsAgo * 1000).toISOString();
@@ -335,7 +332,7 @@ const planLines = (run: ImportRun): Array<Record<string, unknown>> => {
       submittedValue: null,
       reason: null,
       notRun: null,
-      jobDisplayId: 'UPD-001',
+      jobDisplayId: 'CHG-001',
       operationNumber: index + 1,
       outcome: index === 0 ? 'succeeded' : 'failed',
     }));
@@ -411,16 +408,8 @@ const planLines = (run: ImportRun): Array<Record<string, unknown>> => {
       submittedValue: null,
       reason: null,
       notRun: null,
-      jobDisplayId: !executed
-        ? null
-        : line.kind === 'field'
-          ? 'UPD-001'
-          : status?.action === 'disable'
-            ? 'STS-001'
-            : status?.action === 'reenable'
-              ? 'STS-002'
-              : 'STS-003',
-      operationNumber: !executed ? null : line.kind === 'field' ? index + 1 : 1,
+      jobDisplayId: !executed ? null : 'CHG-001',
+      operationNumber: !executed ? null : index + 1,
       outcome: !executed
         ? null
         : line.kind === 'field'
@@ -538,15 +527,15 @@ const summaryOf = (
   cancelRequest: null,
 });
 
-/** The jobs of the plan: the update job first, then the status jobs of the finished plan. */
+/** The one import job of the executed plan (IMP-2 addendum section 9). */
 const planJobs = (run: 'running' | 'finished' | 'partial') => {
-  // A partial plan holds only the update job, which ended with one success and one failure.
+  // A partial plan ended with one success and one failure.
   if (run === 'partial')
     return [
       summaryOf(
         updJobId,
-        'UPD-001',
-        'update-device-annotations',
+        'CHG-001',
+        'apply-device-import',
         'completed-with-errors',
         2,
         { succeeded: 1, failed: 1, pending: 0 },
@@ -558,79 +547,25 @@ const planJobs = (run: 'running' | 'finished' | 'partial') => {
     ? [
         summaryOf(
           updJobId,
-          'UPD-001',
-          'update-device-annotations',
-          'completed',
-          5,
-          { succeeded: 9, pending: 0 },
+          'CHG-001',
+          'apply-device-import',
+          'completed-with-errors',
+          8,
+          { succeeded: 11, failed: 1, pending: 0 },
           at(150),
-          9,
-        ),
-        summaryOf(
-          stsDisableId,
-          'STS-001',
-          'disable-devices',
-          'completed',
-          1,
-          { succeeded: 1, pending: 0 },
-          at(120),
-        ),
-        summaryOf(
-          stsReenableId,
-          'STS-002',
-          'reenable-devices',
-          'failed',
-          1,
-          { succeeded: 0, failed: 1, pending: 0 },
-          at(90),
-        ),
-        summaryOf(
-          stsDeprovisionId,
-          'STS-003',
-          'deprovision-devices',
-          'completed',
-          1,
-          { succeeded: 1, pending: 0 },
-          at(60),
+          12,
         ),
       ]
     : [
         summaryOf(
           updJobId,
-          'UPD-001',
-          'update-device-annotations',
+          'CHG-001',
+          'apply-device-import',
           'running',
-          5,
-          { succeeded: 3, pending: 6 },
+          8,
+          { succeeded: 3, pending: 9 },
           null,
-          9,
-        ),
-        summaryOf(
-          stsDisableId,
-          'STS-001',
-          'disable-devices',
-          'queued',
-          1,
-          { succeeded: 0, pending: 1 },
-          null,
-        ),
-        summaryOf(
-          stsReenableId,
-          'STS-002',
-          'reenable-devices',
-          'queued',
-          1,
-          { succeeded: 0, pending: 1 },
-          null,
-        ),
-        summaryOf(
-          stsDeprovisionId,
-          'STS-003',
-          'deprovision-devices',
-          'queued',
-          1,
-          { succeeded: 0, pending: 1 },
-          null,
+          12,
         ),
       ];
 };
@@ -735,7 +670,7 @@ const importDetail = (run: ImportRun) => ({
             count: 1,
             operations: [
               {
-                operationId: 'STS-002-1',
+                operationId: 'CHG-001-9',
                 deviceId: 'C0A1-0007',
                 serialNumber: '04XTBHJ',
                 outcomeReason: 'status-conflict',
@@ -751,7 +686,7 @@ const importDetail = (run: ImportRun) => ({
               count: 1,
               operations: [
                 {
-                  operationId: 'UPD-001-2',
+                  operationId: 'CHG-001-2',
                   deviceId: 'C0A1-0002',
                   serialNumber: '02A1MB6',
                   outcomeReason: 'permission-denied',
@@ -767,10 +702,11 @@ const importDetail = (run: ImportRun) => ({
 });
 
 const operationsOf = (run: 'running' | 'finished' | 'partial', job: string) => {
+  if (job !== 'CHG-001') return [];
   if (run === 'partial')
     return [fieldRows[0], fieldRows[3]].map(
       ([deviceId, serialNumber, field, from, to], index) => ({
-        operationId: `UPD-001-${index + 1}`,
+        operationId: `CHG-001-${index + 1}`,
         deviceId,
         serialNumber,
         orgUnitPath: '/Chrome Devices/Lowell',
@@ -791,77 +727,49 @@ const operationsOf = (run: 'running' | 'finished' | 'partial', job: string) => {
         updatedAt: at(60),
       }),
     );
-  if (job === 'UPD-001')
-    return fieldRows.map(
-      ([deviceId, serialNumber, field, from, to], index) => ({
-        operationId: `UPD-001-${index + 1}`,
-        deviceId,
-        serialNumber,
-        orgUnitPath: '/Chrome Devices/Lowell',
-        field,
-        operation: to === null ? 'clear' : 'replace',
-        baselineValue: from,
-        requestedValue: to,
-        outcome: index < 3 || run === 'finished' ? 'succeeded' : 'pending',
-        outcomeReason: null,
-        googleStatus: index < 3 || run === 'finished' ? 200 : null,
-        googleReason: null,
-        observedValue: index < 3 || run === 'finished' ? to : null,
-        verifiedBy: index < 3 || run === 'finished' ? 'write-response' : null,
-        commandId: null,
-        commandState: null,
-        commandExpiresAt: null,
-        commandExecutedAt: null,
-        updatedAt: at(60),
-      }),
-    );
-  const row = (
-    {
-      'STS-001': {
-        deviceId: 'C0A1-0006',
-        serialNumber: '0727D2E',
-        baselineValue: 'ACTIVE',
-        requestedValue: 'DISABLED',
-      },
-      'STS-002': {
-        deviceId: 'C0A1-0007',
-        serialNumber: '04XTBHJ',
-        baselineValue: 'DISABLED',
-        requestedValue: 'ACTIVE',
-      },
-      'STS-003': {
-        deviceId: 'C0A1-0008',
-        serialNumber: '08V5B5S',
-        baselineValue: 'ACTIVE',
-        requestedValue: 'DEPROVISIONED',
-      },
-    } as Record<
-      string,
-      {
-        deviceId: string;
-        serialNumber: string;
-        baselineValue: string;
-        requestedValue: string;
-      }
-    >
-  )[job];
-  if (!row) return [];
-  const failed = job === 'STS-002' && run === 'finished';
-  return [
-    {
-      operationId: `${job}-1`,
-      deviceId: row.deviceId,
-      serialNumber: row.serialNumber,
+  const fieldOperation = (row: (typeof fieldRows)[number], number: number) => {
+    const [deviceId, serialNumber, field, from, to] = row;
+    const done = number <= 3 || run === 'finished';
+    return {
+      operationId: `CHG-001-${number}`,
+      deviceId,
+      serialNumber,
+      orgUnitPath: '/Chrome Devices/Lowell',
+      field,
+      operation: to === null ? 'clear' : 'replace',
+      baselineValue: from,
+      requestedValue: to,
+      outcome: done ? 'succeeded' : 'pending',
+      outcomeReason: null,
+      googleStatus: done ? 200 : null,
+      googleReason: null,
+      observedValue: done ? to : null,
+      verifiedBy: done ? 'write-response' : null,
+      commandId: null,
+      commandState: null,
+      commandExpiresAt: null,
+      commandExecutedAt: null,
+      updatedAt: at(60),
+    };
+  };
+  const statusOperation = (
+    action: 'disable' | 'reenable' | 'deprovision',
+    number: number,
+    deviceId: string,
+    serialNumber: string,
+    baselineValue: string,
+    requestedValue: string,
+  ) => {
+    const failed = action === 'reenable' && run === 'finished';
+    return {
+      operationId: `CHG-001-${number}`,
+      deviceId,
+      serialNumber,
       orgUnitPath: '/Chrome Devices/Lowell',
       field: null,
-      operation:
-        job === 'STS-001'
-          ? 'disable'
-          : job === 'STS-002'
-            ? 'reenable'
-            : 'deprovision',
-      baselineValue: row.baselineValue,
-      requestedValue: row.requestedValue,
+      operation: action,
+      baselineValue,
+      requestedValue,
       outcome:
         run === 'finished' ? (failed ? 'failed' : 'succeeded') : 'pending',
       outcomeReason: failed ? 'status-conflict' : null,
@@ -876,7 +784,32 @@ const operationsOf = (run: 'running' | 'finished' | 'partial', job: string) => {
       commandExpiresAt: null,
       commandExecutedAt: null,
       updatedAt: at(60),
-    },
+    };
+  };
+  // The item numbers follow the report order: seven field changes, three status changes,
+  // then the last two field changes (IMP-2 addendum section 9).
+  return [
+    ...fieldRows
+      .slice(0, 7)
+      .map((row, index) => fieldOperation(row, index + 1)),
+    statusOperation('disable', 8, 'C0A1-0006', '0727D2E', 'ACTIVE', 'DISABLED'),
+    statusOperation(
+      'reenable',
+      9,
+      'C0A1-0007',
+      '04XTBHJ',
+      'DISABLED',
+      'ACTIVE',
+    ),
+    statusOperation(
+      'deprovision',
+      10,
+      'C0A1-0008',
+      '08V5B5S',
+      'ACTIVE',
+      'DEPROVISIONED',
+    ),
+    ...fieldRows.slice(7).map((row, index) => fieldOperation(row, index + 11)),
   ];
 };
 
@@ -1634,22 +1567,19 @@ test.describe('Execute and the results', () => {
     await expect(sum.nth(0)).toContainText('12');
     await expect(sum.nth(1)).toContainText('3');
     await expect(sum.nth(2)).toContainText('9');
-    // The four jobs of the plan, with the running bar on the update job.
-    await expect(panel.locator('.job-item')).toHaveCount(4);
+    // The one import job of the plan, with the running bar on it.
+    await expect(panel.locator('.job-item')).toHaveCount(1);
     await expect(panel.locator('.job-item').nth(0)).toContainText(
-      '3 of 9 complete · 6 pending',
+      '3 of 12 complete · 9 pending',
     );
-    await expect(panel.locator('.job-item').nth(1)).toContainText('Queued');
     await expect(panel.locator('.job-progress mat-progress-bar')).toHaveCount(
       1,
     );
-    // Ten lines on this page, and a continued status change waits for the update job.
+    // Ten lines on this page. The one import job owns every line.
     await expect(resultCells(page)).toHaveCount(10);
     await expect(panel).toContainText('Rows 1–10 of 12 changes');
     await expect(resultCells(page).nth(0)).toContainText('Succeeded');
-    await expect(resultCells(page).nth(9)).toContainText(
-      'Pending Starts after UPD-001 ends',
-    );
+    await expect(resultCells(page).nth(9)).toContainText('Pending');
     // Ten lines fit whole above the pager at 1440 x 900 (design section 9, notes choice 3).
     const runningFit = await panel
       .locator('.report-table-wrap')
@@ -1938,8 +1868,8 @@ test.describe('Execute and the results', () => {
     const send = (revision: number) =>
       streams.send('/api/events', 'job-changed', {
         type: 'job-changed',
-        jobId: stsReenableId,
-        displayId: 'STS-002',
+        jobId: updJobId,
+        displayId: 'CHG-001',
         revision,
         requestedBy: person.id,
       });

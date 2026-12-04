@@ -205,6 +205,8 @@ export async function qualifyJobsApi({ runtime, migrator, issuer }) {
     'inventory-refresh': ['REF', 'cc.job_number_ref'],
     'device-command': ['CMD', 'cc.job_number_cmd'],
     'device-status': ['STS', 'cc.job_number_sts'],
+    'device-import': ['IMP', 'cc.job_number_imp'],
+    'device-import-apply': ['CHG', 'cc.job_number_chg'],
   };
   const nextDisplay = async (kind) =>
     (
@@ -1143,6 +1145,104 @@ export async function qualifyJobsApi({ runtime, migrator, issuer }) {
           listed.jobs.map((entry) => entry.displayId),
           [job.display_id],
         );
+      },
+    );
+
+    // IMP-2 addendum sections 7 and 9: one import job counts distinct devices in its heading and
+    // items in its progress, and the validation job names it as the one plan job.
+    await check(
+      'an import job counts devices in its heading, items in its progress, and is the one plan job',
+      async () => {
+        await reset();
+        const plan = await header({
+          kind: 'device-import',
+          scope: 'rows',
+          requestedBy: owner,
+          targetCount: 13,
+          status: 'running',
+          finishedAt: null,
+        });
+        await admin(
+          `INSERT INTO cc.device_import_jobs(job_id,mode,source_type,source_name,
+            source_size_bytes,rows_read,candidate_rows,proposed,rejected,plan_id,plan_revision,
+            plan_state,plan_expires_at,plan_changed_by,plan_changed_at)
+          VALUES($1,'sync-changes','csv','example.csv',100,0,0,0,0,$2,1,'executed',
+            clock_timestamp()+interval '1 hour',$3,clock_timestamp())`,
+          [plan.job_id, randomUUID(), owner],
+        );
+        // Ten field items and three status items on twelve devices.
+        const importJob = await header({
+          kind: 'device-import-apply',
+          requestedBy: owner,
+          targetCount: 13,
+          status: 'running',
+          startedAt: new Date(),
+          finishedAt: null,
+        });
+        assert.match(importJob.display_id, /^CHG-/);
+        await admin(
+          `INSERT INTO cc.device_update_jobs(job_id,preview_id,action,confirmed_by,
+            confirmer_permission_version,delegated_subject,device_count,import_job_id)
+          VALUES($1,NULL,'import-changes',$2,1,'admin@example.org',12,$3)`,
+          [importJob.job_id, owner, plan.job_id],
+        );
+        const update = await writeJob({
+          requestedBy: owner,
+          action: 'annotated-location',
+          operations: 5,
+        });
+        const page = await jobs.list(
+          auditorSession,
+          customer,
+          {},
+          undefined,
+          10,
+        );
+        const listed = new Map(page.jobs.map((job) => [job.jobId, job]));
+        assert.equal(
+          listed.get(importJob.job_id).action,
+          'apply-device-import',
+        );
+        assert.equal(listed.get(importJob.job_id).scope.deviceCount, 12);
+        assert.equal(listed.get(importJob.job_id).progress.total, 13);
+        // Every other job keeps the item count as its heading.
+        assert.equal(listed.get(update.job_id).scope.deviceCount, 5);
+        const importDetail = await jobs.detail(
+          auditorSession,
+          customer,
+          importJob.display_id,
+        );
+        assert.equal(importDetail.scope.deviceCount, 12);
+        assert.equal(importDetail.progress.total, 13);
+        assert.equal(importDetail.action, 'apply-device-import');
+        const updateDetail = await jobs.detail(
+          auditorSession,
+          customer,
+          update.display_id,
+        );
+        assert.equal(updateDetail.scope.deviceCount, 5);
+        // The validation job detail names the one import job, and its counts stay as built.
+        const planDetail = await jobs.detail(
+          auditorSession,
+          customer,
+          plan.display_id,
+        );
+        assert.deepEqual(
+          planDetail.planJobs.map((job) => [job.displayId, job.action]),
+          [[importJob.display_id, 'apply-device-import']],
+        );
+        assert.equal(planDetail.planJobs[0].scope.deviceCount, 12);
+        assert.equal(planDetail.planJobs[0].progress.total, 13);
+        assert.deepEqual(planDetail.executionCounts, {
+          succeeded: 0,
+          failed: 0,
+          unknown: 0,
+          skipped: 0,
+          expired: 0,
+          cancelled: 0,
+          pending: 0,
+          notRun: 0,
+        });
       },
     );
 
