@@ -40,7 +40,7 @@ This addendum replaces these parts of earlier designs:
     User jobs keep their current scheduler until their own slice (section 16).
 11. The installer sets the batch concurrency. A settings page needs a design before an admin changes it (J4).
 12. The first slice moves the three device write kinds: update, command, and status change.
-    It also moves the import execution, which creates update jobs, and the import report, which reads them.
+    It also moves the import execution, which creates update jobs, and the import report, which reads them. Execute now creates one job, per the [single import job design](2026-12-03-import-single-job-design.md).
 13. A batch with issued commands waits for its polls in `awaiting-devices` before the fan-in (section 6.6).
 14. A device update keeps one PATCH per device. The files and the detail table hold one entry per changed field.
 
