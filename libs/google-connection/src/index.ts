@@ -22,6 +22,10 @@ export { GoogleConnectionProvider, GoogleStoreError } from './lib/coordinator';
 export { GoogleDeviceReader, statusResults } from './lib/devices';
 export type {
   DeviceBatchOptions,
+  DeviceChange,
+  DeviceChangeBatch,
+  DeviceChangeBatchOptions,
+  DeviceChangePart,
   DeviceCommandIssue,
   DeviceCommandObservation,
   DeviceCommandPoll,

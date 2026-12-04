@@ -18,9 +18,13 @@ import {
   type BatchResponseEvent,
   type CredentialCipher,
   type DelegatedCredential,
+  type DeviceChangePart,
   type DeviceState,
+  type DeviceStatusChange,
   type DeviceStatusPart,
   type DeviceStatusResult,
+  type DeviceWrite,
+  type DeviceWriteFields,
   type IssuedDeviceCommand,
 } from '@campus/google-connection';
 import { DeviceSyncError } from './device-sync';
@@ -63,7 +67,12 @@ export const jobBatchRequestSchema = z.strictObject({
   executionId: z.string().regex(/^[A-Za-z0-9_-]{1,64}$/),
   customerId: googleCustomerIdSchema,
   jobId: z.uuid(),
-  kind: z.enum(['device-update', 'device-command', 'device-status']),
+  kind: z.enum([
+    'device-update',
+    'device-command',
+    'device-status',
+    'device-import-apply',
+  ]),
   batch: z.number().int().min(0),
   attemptId: z.uuid(),
   inputArtifactId: z.string().min(1).max(256),
@@ -161,6 +170,14 @@ export interface JobBatchReader {
     }[],
     signal: AbortSignal,
     options: JobBatchCallOptions<DeviceStatusPart>,
+  ): Promise<unknown>;
+  /** One mixed call: a field write and a status change of the same round (IMP-2 section 4.1). */
+  applyDeviceChanges(
+    credential: DelegatedCredential,
+    customerId: string,
+    changes: readonly (DeviceWrite | DeviceStatusChange)[],
+    signal: AbortSignal,
+    options: JobBatchCallOptions<DeviceChangePart>,
   ): Promise<unknown>;
   deviceStates(
     credential: DelegatedCredential,
@@ -297,6 +314,11 @@ interface RunItem {
   claimed: ClaimedOperation;
   tracked: TrackedWrite;
   result: JobBatchResultItem;
+  /**
+   * The rule that classifies and reads back this item. An import batch holds field items and
+   * status items, and one device can hold one of each (IMP-2 addendum section 2.2).
+   */
+  itemKind: 'device-update' | 'device-command' | 'device-status';
   /** The database time of the round that answered this item in this attempt. */
   answeredAt: Date | null;
   /** True when a read-back of this attempt already ran for the item. */
@@ -307,6 +329,13 @@ interface RunItem {
    * terminal result that an earlier version holds is never a verification target (section 6.3).
    */
   verify: boolean;
+}
+
+/** One part of a round: its request ID, its call type, and the device IDs it names. */
+interface RoundPart {
+  id: string;
+  callType: 'request' | 'patch' | 'status';
+  deviceIds: readonly string[];
 }
 
 interface RunContext {
@@ -321,11 +350,15 @@ interface RunContext {
   readonly batch: number;
   readonly kind: JobBatchRequest['kind'];
   readonly items: RunItem[];
-  /** The items by entity ID, so one answer finds its item. */
-  readonly byDevice: Map<string, RunItem>;
-  /** The device IDs of each status part sent in the current round, by part ID. */
-  readonly roundParts: Map<string, readonly string[]>;
-  /** The request IDs of the round that is leaving now. */
+  /** The items by operation number, so one item never answers for another of its device. */
+  readonly byOperation: Map<number, RunItem>;
+  /** The item of each device that is not a status item: a field item, an update, or a command. */
+  readonly deviceItems: Map<string, RunItem>;
+  /** The status item of each device. An import batch names each device once. */
+  readonly statusItems: Map<string, RunItem>;
+  /** The parts of the current round, by part ID. */
+  readonly roundParts: Map<string, RoundPart>;
+  /** The operation numbers of the round that is leaving now, in decimal form. */
   roundIds: string[];
   version: number;
   entities: JobBatchEntityElement[];
@@ -449,6 +482,74 @@ function claimedOf(item: JobBatchInputItem): ClaimedOperation {
     requestedValue: item.requestedValue ?? null,
     fields: item.fields,
   };
+}
+
+/**
+ * The rule of one item. An import batch holds a field item and a status item of one device, and
+ * each type keeps its own classification, entity value, and read-back (IMP-2 addendum section 4.3).
+ */
+function itemKindOf(
+  operation: JobBatchInputItem,
+  kind: JobBatchRequest['kind'],
+): RunItem['itemKind'] {
+  if (kind === 'device-command') return 'device-command';
+  if (kind === 'device-status') return 'device-status';
+  if (kind === 'device-import-apply')
+    return operation.statusAction === undefined
+      ? 'device-update'
+      : 'device-status';
+  return 'device-update';
+}
+
+/** The final value of each changed field of one item, as a PATCH body names it. */
+function fieldsOf(item: RunItem): DeviceWriteFields {
+  const fields: DeviceWriteFields = {};
+  for (const field of item.operation.fields)
+    fields[field.field] = field.requestedValue;
+  return fields;
+}
+
+/** The status action order of one round, so one part carries one action and one reason. */
+const statusActionOrder: Readonly<Record<string, number>> = {
+  disable: 0,
+  reenable: 1,
+  deprovision: 2,
+};
+
+/**
+ * The Google changes of one import round, in operation order within each call type. The field
+ * writes come first, and the status changes follow grouped by action and reason, so `statusParts`
+ * puts each group into as few parts as its 50-device limit permits.
+ */
+function importChangesOf(
+  items: readonly RunItem[],
+): (DeviceWrite | DeviceStatusChange)[] {
+  const changes: (DeviceWrite | DeviceStatusChange)[] = [];
+  for (const item of items) {
+    if (item.itemKind !== 'device-update') continue;
+    changes.push({ deviceId: item.operation.entityId, fields: fieldsOf(item) });
+  }
+  const statuses: DeviceStatusChange[] = [];
+  for (const item of items) {
+    if (item.itemKind !== 'device-status') continue;
+    statuses.push({
+      deviceId: item.operation.entityId,
+      action: item.operation.statusAction ?? 'disable',
+      ...(item.operation.deprovisionReason === undefined
+        ? {}
+        : { deprovisionReason: item.operation.deprovisionReason }),
+    });
+  }
+  statuses.sort(
+    (left, right) =>
+      (statusActionOrder[left.action] ?? 0) -
+        (statusActionOrder[right.action] ?? 0) ||
+      (left.deprovisionReason ?? '').localeCompare(
+        right.deprovisionReason ?? '',
+      ),
+  );
+  changes.push(...statuses);
+  return changes;
 }
 
 /** An item answered with an unknown outcome. */
@@ -657,7 +758,19 @@ export class JobBatchRunner {
       batch: request.batch,
       kind: request.kind,
       items,
-      byDevice: new Map(items.map((item) => [item.operation.entityId, item])),
+      byOperation: new Map(
+        items.map((item) => [item.operation.operationNumber, item]),
+      ),
+      deviceItems: new Map(
+        items
+          .filter((item) => item.itemKind !== 'device-status')
+          .map((item) => [item.operation.entityId, item]),
+      ),
+      statusItems: new Map(
+        items
+          .filter((item) => item.itemKind === 'device-status')
+          .map((item) => [item.operation.entityId, item]),
+      ),
       roundParts: new Map(),
       roundIds: [],
       version,
@@ -893,9 +1006,10 @@ export class JobBatchRunner {
   }
 
   /**
-   * Build the item states of section 6.3. A terminal or `issued` outcome stays. An item in
-   * `sending` becomes `unknown` with reason `interrupted`, and an update or status item becomes a
-   * verification target of this attempt. Every other item stays pending.
+   * Build the item states of section 6.3. A terminal or `issued` outcome stays. An item that
+   * this version holds as `pending` and lists in `sending` becomes `unknown` with reason
+   * `interrupted`, and becomes a verification target of this attempt. Every other item stays
+   * pending. The list holds operation numbers in decimal form for every kind (IMP-2 section 4.4).
    */
   private loadItems(
     input: JobBatchInputFile,
@@ -913,17 +1027,21 @@ export class JobBatchRunner {
       // Only an item of this attempt is a verification target. A terminal result that an earlier
       // version holds, an `unknown` included, stays as it is (R4).
       let verify = false;
-      if (sending.has(operation.entityId)) {
-        // An update or status item takes the read-back of section 5.7 before a new round. A
-        // command item stays unknown and is never sent again.
+      if (
+        sending.has(String(operation.operationNumber)) &&
+        result.outcome === 'pending'
+      ) {
+        // An update, status, or field item takes the read-back of section 5.7 before a new
+        // round. A command item stays unknown and is never sent again.
         result = unknownResult(operation.operationNumber, 'interrupted');
-        verify = kind !== 'device-command';
+        verify = itemKindOf(operation, kind) !== 'device-command';
       }
       return {
         operation,
         claimed,
         tracked: trackedOf(claimed),
         result,
+        itemKind: itemKindOf(operation, kind),
         answeredAt: null,
         readBack: false,
         verify,
@@ -992,6 +1110,38 @@ export class JobBatchRunner {
       );
       return;
     }
+    if (ctx.kind === 'device-import-apply') {
+      // IMP-2 addendum section 4.1: one call per round carries the field writes and the status
+      // parts of that round. A round holds at most `googleBatchLimit` items, and one call keeps
+      // one request in flight.
+      for (
+        let start = 0;
+        start < pending.length;
+        start += ctx.settings.googleBatchLimit
+      ) {
+        const round = pending.slice(
+          start,
+          start + ctx.settings.googleBatchLimit,
+        );
+        // The part mapping covers the whole call, so a quota failure of a part that waits for a
+        // later retry still finds its devices.
+        ctx.roundParts.clear();
+        await this.reader.applyDeviceChanges(
+          ctx.credential,
+          ctx.customer,
+          importChangesOf(round),
+          signal,
+          {
+            ...common,
+            onSend: (parts) => this.roundStart(ctx, parts, watchdog, stop),
+            onResponse: (event) => this.roundResponse(ctx, event),
+            onBatch: () => this.roundDelivered(ctx, watchdog, stop),
+          },
+        );
+        if (signal.aborted) return;
+      }
+      return;
+    }
     // A status part carries up to 50 devices, so the call would put 1,000 items in one round. Section
     // 6.3 caps a round at 250 items, so the runner cuts the status items into rounds here.
     for (
@@ -1031,14 +1181,59 @@ export class JobBatchRunner {
     }
   }
 
-  /** The parts of a status round, or null when the round holds plain request IDs. */
-  private partsOf(
-    sent: readonly string[] | readonly DeviceStatusPart[],
-  ): readonly DeviceStatusPart[] | null {
-    if (sent.length === 0) return null;
-    return typeof sent[0] === 'string'
-      ? null
-      : (sent as readonly DeviceStatusPart[]);
+  /**
+   * The parts of a round, whichever shape the reader reports. A single-request call names its
+   * request IDs, a status call names its status parts, and a mixed call names its parts with
+   * their call type.
+   */
+  private sentParts(
+    sent:
+      | readonly string[]
+      | readonly DeviceStatusPart[]
+      | readonly DeviceChangePart[],
+  ): RoundPart[] {
+    if (sent.length === 0) return [];
+    const first = sent[0];
+    if (typeof first === 'string')
+      return (sent as readonly string[]).map((id) => ({
+        id,
+        callType: 'request',
+        deviceIds: [id],
+      }));
+    if ('callType' in first)
+      return (sent as readonly DeviceChangePart[]).map((part) => ({
+        id: part.id,
+        callType: part.callType,
+        deviceIds: part.deviceIds,
+      }));
+    return (sent as readonly DeviceStatusPart[]).map((part) => ({
+      id: part.id,
+      callType: 'status',
+      deviceIds: part.deviceIds,
+    }));
+  }
+
+  /**
+   * The operation numbers of the round, in part order. The `sending` list holds operation numbers
+   * for every kind, because one device can hold two items (IMP-2 addendum section 4.4).
+   */
+  private operationsOf(ctx: RunContext, parts: readonly RoundPart[]): number[] {
+    const operations: number[] = [];
+    const seen = new Set<number>();
+    for (const part of parts) {
+      for (const deviceId of part.deviceIds) {
+        const item =
+          part.callType === 'status'
+            ? ctx.statusItems.get(deviceId)
+            : ctx.deviceItems.get(deviceId);
+        if (item === undefined) continue;
+        const operationNumber = item.operation.operationNumber;
+        if (seen.has(operationNumber)) continue;
+        seen.add(operationNumber);
+        operations.push(operationNumber);
+      }
+    }
+    return operations;
   }
 
   /**
@@ -1049,7 +1244,10 @@ export class JobBatchRunner {
    */
   private async roundStart(
     ctx: RunContext,
-    sent: readonly string[] | readonly DeviceStatusPart[],
+    sent:
+      | readonly string[]
+      | readonly DeviceStatusPart[]
+      | readonly DeviceChangePart[],
     watchdog: Watchdog,
     stop: AbortController,
   ): Promise<void> {
@@ -1063,16 +1261,20 @@ export class JobBatchRunner {
       stop.signal.aborted
     )
       throw new PublishStopped();
-    const parts = this.partsOf(sent);
-    const ids =
-      parts === null
-        ? [...(sent as readonly string[])]
-        : parts.flatMap((part) => part.deviceIds);
-    if (ids.length === 0) throw new PublishStopped();
-    ctx.roundIds = ids;
-    for (const part of parts ?? []) ctx.roundParts.set(part.id, part.deviceIds);
+    const parts = this.sentParts(sent);
+    const operations = this.operationsOf(ctx, parts);
+    if (operations.length === 0) throw new PublishStopped();
+    // The version lists operation numbers in decimal form for every kind (IMP-2 section 4.4).
+    ctx.roundIds = operations.map(String);
+    for (const part of parts) ctx.roundParts.set(part.id, part);
     const version = ctx.version + 1;
-    const published = await this.publishVersion(ctx, version, ids, false, null);
+    const published = await this.publishVersion(
+      ctx,
+      version,
+      ctx.roundIds,
+      false,
+      null,
+    );
     if (published.outcome === 'rejected') {
       ctx.fenced = true;
       throw new PublishRejected(published.reason);
@@ -1090,13 +1292,14 @@ export class JobBatchRunner {
       ctx.stopReason = published.stopReason;
       throw new PublishStopped();
     }
+    const round = new Set(operations);
     for (const item of ctx.items) {
       if (item.result.outcome !== 'pending') continue;
-      if (ids.includes(item.operation.entityId)) item.tracked.sent = true;
+      if (round.has(item.operation.operationNumber)) item.tracked.sent = true;
     }
     watchdog.arm(WATCHDOG_MS);
     this.log(
-      `job batch ${ctx.jobId}/${ctx.batch}: version ${version} sends ${ids.length} items`,
+      `job batch ${ctx.jobId}/${ctx.batch}: version ${version} sends ${operations.length} items`,
     );
   }
 
@@ -1105,13 +1308,15 @@ export class JobBatchRunner {
     ctx: RunContext,
     event: BatchResponseEvent<unknown>,
   ): void {
-    if (ctx.kind === 'device-status') {
-      const ids = ctx.roundParts.get(event.id) ?? [];
+    const part = ctx.roundParts.get(event.id);
+    const callType =
+      part?.callType ?? (ctx.kind === 'device-status' ? 'status' : 'request');
+    if (callType === 'status') {
       if (event.outcome.kind === 'success') {
         // Google answers 2xx even when every device fails, so each element carries its own
-        // answer (addendum section 3).
+        // answer (addendum section 3). One device holds one status item.
         for (const answer of event.outcome.page as DeviceStatusResult[]) {
-          const item = ctx.byDevice.get(answer.deviceId);
+          const item = ctx.statusItems.get(answer.deviceId);
           if (item === undefined) continue;
           item.tracked.sent = true;
           item.tracked.statusResult = answer;
@@ -1121,8 +1326,8 @@ export class JobBatchRunner {
         return;
       }
       if (event.outcome.kind === 'retry') return;
-      for (const id of ids) {
-        const item = ctx.byDevice.get(id);
+      for (const deviceId of part?.deviceIds ?? []) {
+        const item = ctx.statusItems.get(deviceId);
         if (item === undefined) continue;
         item.tracked.sent = true;
         item.tracked.status = event.status;
@@ -1131,7 +1336,11 @@ export class JobBatchRunner {
       }
       return;
     }
-    const item = ctx.byDevice.get(event.id);
+    // A single-request call names the device itself. A PATCH part of a mixed call names the
+    // device in its part ID, so the part answers for the device it carries.
+    const deviceId =
+      part?.callType === 'patch' ? (part.deviceIds[0] ?? '') : event.id;
+    const item = ctx.deviceItems.get(deviceId);
     if (item === undefined) return;
     if (event.outcome.kind === 'success') {
       item.tracked.sent = true;
@@ -1139,7 +1348,7 @@ export class JobBatchRunner {
       item.tracked.final = null;
       item.tracked.status = event.status;
       item.tracked.attempts = event.attempts;
-      if (ctx.kind === 'device-command') {
+      if (item.itemKind === 'device-command') {
         const page = event.outcome.page as IssuedDeviceCommand;
         // The reader accepts only a digit commandId, so this is always present.
         item.tracked.commandId =
@@ -1214,10 +1423,12 @@ export class JobBatchRunner {
     const stopFailure = ctx.cancelRequested
       ? null
       : (ctx.stopReason ?? ctx.failureCode);
+    // Each item of an import batch keeps the classification of its own type: a field item is a
+    // write, and a status item is a status change (IMP-2 addendum section 4.3).
     const classified =
-      ctx.kind === 'device-command'
+      item.itemKind === 'device-command'
         ? classifyWrite(item.tracked, stopFailure, true, false)
-        : ctx.kind === 'device-status'
+        : item.itemKind === 'device-status'
           ? classifyStatus(item.tracked, stopFailure)
           : classifyWrite(item.tracked, stopFailure, false, true);
     // J14: a stall past the quota time limit is a final failure with its own reason, whatever the
@@ -1284,14 +1495,15 @@ export class JobBatchRunner {
     item.result = result;
     // An item that this attempt settles unknown is a verification target of this attempt (R8).
     // A terminal unknown that an earlier version holds never reaches this method.
-    if (result.outcome === 'unknown' && ctx.kind !== 'device-command')
+    if (result.outcome === 'unknown' && item.itemKind !== 'device-command')
       item.verify = true;
     if (outcome.verifiedBy !== 'write-response' || stamp === null) return;
-    if (ctx.kind === 'device-status') {
+    if (item.itemKind === 'device-status') {
       // A 2xx status answer that Google refused observed no new status (state the value only
-      // after a success).
+      // after a success). The status is the one of this item's own action.
       if (result.outcome !== 'succeeded') return;
-      const status = statusValues[ctx.action ?? ''];
+      const status =
+        statusValues[item.operation.statusAction ?? ctx.action ?? ''];
       if (status === undefined) return;
       ctx.entities.push({
         operationNumber: outcome.operationNumber,
@@ -1385,7 +1597,8 @@ export class JobBatchRunner {
     signal: AbortSignal,
     wait: boolean,
   ): Promise<void> {
-    if (ctx.kind === 'device-command') return;
+    // A command item is never read back (section 6.3).
+    if (ctx.items.every((item) => item.itemKind === 'device-command')) return;
     // Only this attempt's verification targets: recovered `sending` items and items that this
     // attempt settled unknown. A terminal result from an earlier version stays (R4).
     const targets = ctx.items.filter(
@@ -1417,10 +1630,11 @@ export class JobBatchRunner {
       const checkedAt = await this.clock();
       let states: DeviceState[];
       try {
+        // One device is read once per chunk, also when it holds a field item and a status item.
         states = await this.reader.deviceStates(
           ctx.credential,
           ctx.customer,
-          chunk.map((item) => item.operation.entityId),
+          [...new Set(chunk.map((item) => item.operation.entityId))],
           signal,
           {
             batchSize: ctx.settings.googleBatchLimit,
@@ -1479,9 +1693,11 @@ export class JobBatchRunner {
     device: DeviceObservation,
     stamp: Date,
   ): void {
+    // An import item settles by the rule of its own type and its own status action, so a field
+    // item compares its fields and a status item compares its requested status (IMP-2 section 5).
     const settlement = settleReadBack(
-      ctx.kind === 'device-status' ? 'device-status' : 'device-update',
-      ctx.action,
+      item.itemKind === 'device-status' ? 'device-status' : 'device-update',
+      item.operation.statusAction ?? ctx.action,
       item.operation,
       device,
       stamp,

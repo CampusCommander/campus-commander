@@ -1996,3 +1996,297 @@ test('a call without quota options keeps the batch defaults', async () => {
   assert.equal('maxDelayMs' in batch.calls[0], false);
   assert.equal(batch.calls[0].batchSize, 250);
 });
+
+/** A 2xx batchChangeStatus answer that accepts every device of the part. */
+const statusAccepted = (part) => ({
+  status: 200,
+  body: {
+    changeChromeOsDeviceStatusResults: part.body.deviceIds.map((deviceId) => ({
+      deviceId,
+      response: {},
+    })),
+  },
+});
+
+test('applyDeviceChanges sends PATCH parts and status parts in one multipart body', async (t) => {
+  const { google, scopes } = stubBatch(t, (part) =>
+    part.method === 'PATCH' ? patchedDevice(part) : statusAccepted(part),
+  );
+  const sent = [];
+  const result = await new GoogleDeviceReader({
+    batch: fastBatch(),
+  }).applyDeviceChanges(
+    credential,
+    'C0123456',
+    [
+      { deviceId: 'd1', fields: { annotatedLocation: '/School B' } },
+      { deviceId: 'd2', action: 'disable' },
+      { deviceId: 'd3', action: 'disable' },
+      {
+        deviceId: 'd4',
+        action: 'deprovision',
+        deprovisionReason: retireReason,
+      },
+      { deviceId: 'd5', fields: { notes: null } },
+    ],
+    signal(),
+    {
+      onSend: (parts) =>
+        void sent.push(
+          parts.map((part) => [part.id, part.callType, part.deviceIds]),
+        ),
+    },
+  );
+  assert.deepEqual(
+    scopes,
+    [writeScope],
+    'The mixed call reads the write scope.',
+  );
+  assert.equal(
+    google.sent.length,
+    1,
+    'One mixed round leaves in one multipart request.',
+  );
+  assert.deepEqual(
+    google.sent[0].map((part) => [part.method, part.key]),
+    [
+      ['PATCH', 'd1'],
+      ['PATCH', 'd5'],
+      ['POST', 'chromeos'],
+      ['POST', 'chromeos'],
+    ],
+  );
+  assert.deepEqual(google.sent[0][1].body, { notes: null });
+  assert.deepEqual(
+    google.sent[0]
+      .slice(2)
+      .map((part) => [
+        part.body.changeChromeOsDeviceStatusAction,
+        part.body.deviceIds,
+        part.body.deprovisionReason ?? null,
+      ]),
+    [
+      ['CHANGE_CHROME_OS_DEVICE_STATUS_ACTION_DISABLE', ['d2', 'd3'], null],
+      [
+        'CHANGE_CHROME_OS_DEVICE_STATUS_ACTION_DEPROVISION',
+        ['d4'],
+        retireReason,
+      ],
+    ],
+  );
+  assert.deepEqual(
+    sent,
+    [
+      [
+        ['patch:d1', 'patch', ['d1']],
+        ['patch:d5', 'patch', ['d5']],
+        ['status:1', 'status', ['d2', 'd3']],
+        ['status:2', 'status', ['d4']],
+      ],
+    ],
+    'onSend names the call type and the devices of every part.',
+  );
+  assert.deepEqual(
+    result.parts.map((part) => [part.id, part.callType, part.deviceIds.length]),
+    [
+      ['patch:d1', 'patch', 1],
+      ['patch:d5', 'patch', 1],
+      ['status:1', 'status', 2],
+      ['status:2', 'status', 1],
+    ],
+  );
+  assert.equal(
+    result.result.succeeded.get('patch:d1')[0].annotatedLocation,
+    '/School B',
+  );
+  assert.deepEqual(
+    result.result.succeeded.get('status:1')[0].map((answer) => answer.deviceId),
+    ['d2', 'd3'],
+  );
+  assert.deepEqual(
+    result.result.succeeded.get('status:2')[0].map((answer) => answer.outcome),
+    ['succeeded'],
+  );
+});
+
+test('a status part of a mixed call takes one action and one reason, with 50 devices at most', async (t) => {
+  const { google } = stubBatch(t, (part) =>
+    part.method === 'PATCH' ? patchedDevice(part) : statusAccepted(part),
+  );
+  const disabled = Array.from({ length: 51 }, (_, index) => `d${index + 1}`);
+  await new GoogleDeviceReader({
+    batch: fastBatch(),
+  }).applyDeviceChanges(
+    credential,
+    'C0123456',
+    [
+      ...disabled.map((deviceId) => ({ deviceId, action: 'disable' })),
+      { deviceId: 'd52', action: 'reenable' },
+      {
+        deviceId: 'd53',
+        action: 'deprovision',
+        deprovisionReason: retireReason,
+      },
+      {
+        deviceId: 'd54',
+        action: 'deprovision',
+        deprovisionReason: replacementReason,
+      },
+    ],
+    signal(),
+  );
+  assert.deepEqual(
+    google.sent[0].map((part) => [
+      part.body.changeChromeOsDeviceStatusAction,
+      part.body.deviceIds.length,
+      part.body.deprovisionReason ?? null,
+    ]),
+    [
+      ['CHANGE_CHROME_OS_DEVICE_STATUS_ACTION_DISABLE', 50, null],
+      ['CHANGE_CHROME_OS_DEVICE_STATUS_ACTION_DISABLE', 1, null],
+      ['CHANGE_CHROME_OS_DEVICE_STATUS_ACTION_REENABLE', 1, null],
+      ['CHANGE_CHROME_OS_DEVICE_STATUS_ACTION_DEPROVISION', 1, retireReason],
+      [
+        'CHANGE_CHROME_OS_DEVICE_STATUS_ACTION_DEPROVISION',
+        1,
+        replacementReason,
+      ],
+    ],
+    'Each part holds one action and one reason, and 50 devices at most.',
+  );
+});
+
+test('a transient answer on a status part of a mixed call stays final', async (t) => {
+  const { google } = stubBatch(t, (part) =>
+    part.method === 'PATCH'
+      ? patchedDevice(part)
+      : { status: 503, body: { error: { code: 503, message: 'Unavailable' } } },
+  );
+  const result = await new GoogleDeviceReader({
+    batch: fastBatch(),
+  }).applyDeviceChanges(
+    credential,
+    'C0123456',
+    [
+      { deviceId: 'd1', fields: { notes: 'a note' } },
+      { deviceId: 'd2', action: 'disable' },
+    ],
+    signal(),
+  );
+  assert.equal(
+    google.sent.length,
+    1,
+    'A status POST never repeats after a transient answer.',
+  );
+  assert.equal(result.result.failed.get('status:1').kind, 'transient');
+  assert.ok(
+    result.result.succeeded.has('patch:d1'),
+    'The field write of the same request still answers.',
+  );
+  assert.equal(result.result.failed.has('status:1'), true);
+});
+
+test('a quota answer retries each part of a mixed call under the stall clock', async (t) => {
+  const clock = quotaClock();
+  const { google } = stubBatch(t, (part, round) =>
+    round === 0
+      ? quotaPart
+      : part.method === 'PATCH'
+        ? patchedDevice(part)
+        : statusAccepted(part),
+  );
+  const result = await new GoogleDeviceReader({
+    batch: new GoogleBatchService({
+      sleep: clock.sleep,
+      now: clock.now,
+      random: clock.random,
+    }),
+  }).applyDeviceChanges(
+    credential,
+    'C0123456',
+    [
+      { deviceId: 'd1', fields: { notes: 'a note' } },
+      { deviceId: 'd2', action: 'disable' },
+    ],
+    signal(),
+    { quotaTimeLimitMs: 900_000, maxDelayMs: 60_000 },
+  );
+  assert.deepEqual(
+    google.sent.map((round) => round.map((part) => part.method)),
+    [
+      ['PATCH', 'POST'],
+      ['PATCH', 'POST'],
+    ],
+    'Every part of the round retries in the next round.',
+  );
+  assert.equal(result.result.succeeded.get('patch:d1')[0].deviceId, 'd1');
+  assert.deepEqual(
+    result.result.succeeded.get('status:1')[0].map((answer) => answer.deviceId),
+    ['d2'],
+  );
+});
+
+test('a quota stall past the limit fails both parts of a mixed call', async (t) => {
+  // A zero jitter would schedule every retry at once and never advance the stall clock.
+  const clock = quotaClock({ random: () => 1 });
+  const { google } = stubBatch(t, () => quotaPart);
+  const result = await new GoogleDeviceReader({
+    batch: new GoogleBatchService({
+      sleep: clock.sleep,
+      now: clock.now,
+      random: clock.random,
+    }),
+  }).applyDeviceChanges(
+    credential,
+    'C0123456',
+    [
+      { deviceId: 'd1', fields: { notes: 'a note' } },
+      { deviceId: 'd2', action: 'disable' },
+    ],
+    signal(),
+    { quotaTimeLimitMs: 5_000, maxDelayMs: 60_000 },
+  );
+  assert.ok(google.sent.length > 1);
+  assert.deepEqual(
+    [
+      result.result.failed.get('patch:d1'),
+      result.result.failed.get('status:1'),
+    ].map((failure) => [failure.kind, failure.reason]),
+    [
+      ['quota', 'quota-time-limit'],
+      ['quota', 'quota-time-limit'],
+    ],
+  );
+});
+
+test('a mixed call refuses more than 250 changes and a repeated field write', async (t) => {
+  const { google } = stubBatch(t, (part) =>
+    part.method === 'PATCH' ? patchedDevice(part) : statusAccepted(part),
+  );
+  const reader = new GoogleDeviceReader({ batch: fastBatch() });
+  await assert.rejects(
+    reader.applyDeviceChanges(
+      credential,
+      'C0123456',
+      Array.from({ length: 251 }, (_, index) => ({
+        deviceId: `d${index + 1}`,
+        action: 'disable',
+      })),
+      signal(),
+    ),
+    { name: 'GoogleConnectionError', code: 'invalid-response' },
+  );
+  await assert.rejects(
+    reader.applyDeviceChanges(
+      credential,
+      'C0123456',
+      [
+        { deviceId: 'd1', fields: { notes: 'one' } },
+        { deviceId: 'd1', fields: { notes: 'two' } },
+      ],
+      signal(),
+    ),
+    { name: 'GoogleConnectionError', code: 'invalid-response' },
+  );
+  assert.equal(google.sent.length, 0, 'A refused call sends nothing.');
+});

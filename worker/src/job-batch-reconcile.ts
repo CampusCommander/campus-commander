@@ -268,8 +268,13 @@ export class JobBatchReconcile {
     const request = jobBatchReconcileRequestSchema.parse(body);
     const ready = await this.readRun(request);
     if (ready.outcome !== 'ready') return { outcome: 'superseded' };
-    // A command batch never reconciles (command design section 4 step 11).
-    if (ready.kind !== 'device-update' && ready.kind !== 'device-status')
+    // A command batch never reconciles (command design section 4 step 11). An import batch holds
+    // field items and status items, and each settles by the rule of its own type (IMP-2 section 6).
+    if (
+      ready.kind !== 'device-update' &&
+      ready.kind !== 'device-status' &&
+      ready.kind !== 'device-import-apply'
+    )
       return { outcome: 'superseded' };
     const version = ready.resultVersion ?? 0;
     if (version < 1) return { outcome: 'superseded' };
@@ -304,8 +309,15 @@ export class JobBatchReconcile {
       return { outcome: 'nothing-to-do', verified: 0, settled: 0 };
     const settings = ready.settings ?? defaultSettings;
     const action = ready.action ?? null;
-    const kind: ReadBackKind =
-      ready.kind === 'device-status' ? 'device-status' : 'device-update';
+    /** The read-back rule of one item: its own type in an import batch, the batch kind otherwise. */
+    const kindOf = (operation: JobBatchInputItem): ReadBackKind =>
+      ready.kind === 'device-import-apply'
+        ? operation.statusAction === undefined
+          ? 'device-update'
+          : 'device-status'
+        : ready.kind === 'device-status'
+          ? 'device-status'
+          : 'device-update';
     let credential: DelegatedCredential | null = null;
     try {
       credential = this.openCredential(ready, request.customerId);
@@ -322,7 +334,7 @@ export class JobBatchReconcile {
       credential,
       settings,
       action,
-      kind,
+      kindOf,
       entities,
       signal,
     );
@@ -392,7 +404,7 @@ export class JobBatchReconcile {
     credential: DelegatedCredential | null,
     settings: JobBatchSettings,
     action: string | null,
-    kind: ReadBackKind,
+    kindOf: (operation: JobBatchInputItem) => ReadBackKind,
     entities: JobBatchEntityElement[],
     signal: AbortSignal,
   ): Promise<boolean> {
@@ -443,7 +455,8 @@ export class JobBatchReconcile {
           states = await this.reader.deviceStates(
             credential,
             request.customerId,
-            chunk.map((item) => item.operation.entityId),
+            // One device is read once per chunk, also when it holds a field item and a status item.
+            [...new Set(chunk.map((item) => item.operation.entityId))],
             callSignal,
             {
               batchSize: limit,
@@ -484,8 +497,8 @@ export class JobBatchReconcile {
             continue;
           }
           const settlement = settleReadBack(
-            kind,
-            action,
+            kindOf(item.operation),
+            item.operation.statusAction ?? action,
             item.operation,
             state.device,
             checkedAt,
