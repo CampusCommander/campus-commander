@@ -10,7 +10,7 @@ On 2026-10-28 he approved version 4 of the CSV slice mockup: "This is perfect. P
 The approved [mockup](../ui/designs/2026-10-28-device-export-import.html) outranks this design on composition. It places Export, Reports, Import, and the results in one dialog.
 
 Scope: export devices, edit the file, import it in one of two modes, review, execute or cancel, and inspect results.
-Every job also gains Cancel pending work.
+Every job also gains Cancel pending work. On 2026-12-03 the owner chose one job for each import execution (IMP-2). The [single import job design](../superpowers/specs/2026-12-03-import-single-job-design.md) replaces the update job and the status jobs of sections 12 to 14.
 
 Source: the owner's technical design of his earlier implementation, his notes on how that implementation behaves, and his decisions. He supplied them on 2026-10-26.
 Baseline: repository `origin/main` at `89d5478`. Card B10f of the fan-out design later split `017-jobs.sql` into three files. Its line citations hold at this baseline only.
@@ -80,7 +80,7 @@ Campus Commander refreshes device data from Google where needed and compares eac
 
 The review shows every proposed change and every rejected row.
 The person executes the valid changes or cancels.
-The existing update and status jobs run the changes. Their job pages show the actual outcomes.
+One import job runs the changes (IMP-2). Its job page shows the actual outcomes.
 
 ### Included
 
@@ -119,38 +119,38 @@ The existing update and status jobs run the changes. Their job pages show the ac
 
 ## 3. Vocabulary
 
-| Term                | Meaning                                                                                                                                           |
-| ------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Edit export         | An export for editing. It writes the fixed edit template. The purpose label reads "For editing".                                                  |
-| Report export       | An export for reading. It writes the visible grid columns and no row checksum. The label reads "Report".                                          |
-| Export job          | The background job that writes an export. Job ID prefix `EXP`.                                                                                    |
-| Source              | The CSV file or the Google Sheet tab that a person submits for import.                                                                            |
-| Validation job      | The background job that reads a source, refreshes stale device data, and builds the report and the plan. Job ID prefix `IMP`.                     |
-| Update job          | The existing job `UPD` with action `update-device-annotations`. It writes field changes.                                                          |
-| Status job          | The existing job `STS`. It holds one action: `disable-devices`, `reenable-devices`, or `deprovision-devices`. A Deprovision job holds one reason. |
-| Device ID           | Google's `deviceId`. It is the inventory key and the target of every write.                                                                       |
-| Context column      | A read-only column that helps a person recognize a device.                                                                                        |
-| Editable column     | Status, or one of the five writable fields.                                                                                                       |
-| Export-only status  | A Google status value that requests nothing, for example `DEPROVISIONED`. The export writes it, and import skips it.                              |
-| Status code         | A Status cell value that requests a status: `ACTIVE`, `DISABLED`, or `DEPROVISION:<reason code>`.                                                 |
-| Reason code         | One entry of the Deprovision reason list in section 7.5.                                                                                          |
-| Row checksum        | The fingerprint of one row's device ID, Status cell, and editable values at export.                                                               |
-| Import mode         | The choice in the import sheet: Sync changes or Sync all rows.                                                                                    |
-| Sync changes        | The import mode that validates the candidate rows that the checksum selects. The default.                                                         |
-| Sync all rows       | The import mode that ignores the checksum and validates every row. It resets the devices to the sheet.                                            |
-| Unchanged row       | In Sync changes, a row whose file values still match its row checksum.                                                                            |
-| Candidate row       | In Sync changes, a row whose file values differ from its row checksum, or whose checksum cell is blank or malformed. In Sync all rows, every row. |
-| Fresh               | Read from Google within the inventory freshness window of 24 hours.                                                                               |
-| Stale               | Older than the freshness window. Validation refreshes a stale candidate device from Google.                                                       |
-| Proposed change     | One field value that differs from the fresh current value, or one eligible status action, in a row that passes every rule.                        |
-| Rejected row        | A row that fails a structure, identity, access, field, or status rule.                                                                            |
-| Report              | The counts, rejected rows, warnings, and proposed changes of one validation job.                                                                  |
-| Plan                | The server-owned list of proposed changes, with the current value that each comparison used.                                                      |
-| Execute             | The person's choice to run the plan. It creates the jobs.                                                                                         |
-| Cancel              | The person's choice to discard the plan after validation. Nothing runs.                                                                           |
-| Cancel pending work | The job action that stops the work of a job that has not reached Google. Owner decision D6, section 14.2.                                         |
-| Clear token         | The cell text `[clear]`. It requests an empty field value.                                                                                        |
-| Source row number   | The spreadsheet row number of one logical record. The header is row 1.                                                                            |
+| Term                | Meaning                                                                                                                                                                                        |
+| ------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Edit export         | An export for editing. It writes the fixed edit template. The purpose label reads "For editing".                                                                                               |
+| Report export       | An export for reading. It writes the visible grid columns and no row checksum. The label reads "Report".                                                                                       |
+| Export job          | The background job that writes an export. Job ID prefix `EXP`.                                                                                                                                 |
+| Source              | The CSV file or the Google Sheet tab that a person submits for import.                                                                                                                         |
+| Validation job      | The background job that reads a source, refreshes stale device data, and builds the report and the plan. Job ID prefix `IMP`.                                                                  |
+| Update job          | The existing job `UPD` with action `update-device-annotations`. It writes field changes. Since IMP-2 an import creates the import job `CHG` instead.                                           |
+| Status job          | The existing job `STS`. It holds one action: `disable-devices`, `reenable-devices`, or `deprovision-devices`. A Deprovision job holds one reason. Since IMP-2 an import creates no status job. |
+| Device ID           | Google's `deviceId`. It is the inventory key and the target of every write.                                                                                                                    |
+| Context column      | A read-only column that helps a person recognize a device.                                                                                                                                     |
+| Editable column     | Status, or one of the five writable fields.                                                                                                                                                    |
+| Export-only status  | A Google status value that requests nothing, for example `DEPROVISIONED`. The export writes it, and import skips it.                                                                           |
+| Status code         | A Status cell value that requests a status: `ACTIVE`, `DISABLED`, or `DEPROVISION:<reason code>`.                                                                                              |
+| Reason code         | One entry of the Deprovision reason list in section 7.5.                                                                                                                                       |
+| Row checksum        | The fingerprint of one row's device ID, Status cell, and editable values at export.                                                                                                            |
+| Import mode         | The choice in the import sheet: Sync changes or Sync all rows.                                                                                                                                 |
+| Sync changes        | The import mode that validates the candidate rows that the checksum selects. The default.                                                                                                      |
+| Sync all rows       | The import mode that ignores the checksum and validates every row. It resets the devices to the sheet.                                                                                         |
+| Unchanged row       | In Sync changes, a row whose file values still match its row checksum.                                                                                                                         |
+| Candidate row       | In Sync changes, a row whose file values differ from its row checksum, or whose checksum cell is blank or malformed. In Sync all rows, every row.                                              |
+| Fresh               | Read from Google within the inventory freshness window of 24 hours.                                                                                                                            |
+| Stale               | Older than the freshness window. Validation refreshes a stale candidate device from Google.                                                                                                    |
+| Proposed change     | One field value that differs from the fresh current value, or one eligible status action, in a row that passes every rule.                                                                     |
+| Rejected row        | A row that fails a structure, identity, access, field, or status rule.                                                                                                                         |
+| Report              | The counts, rejected rows, warnings, and proposed changes of one validation job.                                                                                                               |
+| Plan                | The server-owned list of proposed changes, with the current value that each comparison used.                                                                                                   |
+| Execute             | The person's choice to run the plan. It creates the jobs.                                                                                                                                      |
+| Cancel              | The person's choice to discard the plan after validation. Nothing runs.                                                                                                                        |
+| Cancel pending work | The job action that stops the work of a job that has not reached Google. Owner decision D6, section 14.2.                                                                                      |
+| Clear token         | The cell text `[clear]`. It requests an empty field value.                                                                                                                                     |
+| Source row number   | The spreadsheet row number of one logical record. The header is row 1.                                                                                                                         |
 
 The device ID serves as both the device identity and the provider identity of the reference design.
 Campus Commander never guesses a device from a serial number, an Asset tag, or a row position.
@@ -200,7 +200,7 @@ Validation reads Campus Commander data and Google device data. It never writes t
 3. Choose Execute or Cancel.
 4. Execute runs the proposed changes only. Rejected rows never run.
 5. When the plan holds a Deprovision, Execute asks for the typed phrase DEPROVISION.
-6. Execute creates one update job and one status job per action and reason. The validation job page links each job.
+6. Execute creates one import job (IMP-2). The validation job page links it.
 7. Each job page shows each operation outcome and the read-back values.
 
 Cancel discards the plan. Closing the page starts nothing.
@@ -233,7 +233,7 @@ The owner's example is a set of library devices that returns to the same configu
 | Status rules             | Status actions, permissions, and typed phrases, `libs/application-contracts/src/lib/device-actions.ts:40-66`. Four Deprovision reasons, `libs/application-contracts/src/lib/devices.ts:588-606`.      | Reused                               |
 | Update preview           | Edit-list preview with a baseline per edit and the conflict rule, `api/src/app/devices/device-updates.ts:216-284`                                                                                     | Reused at Execute                    |
 | Status preview           | One action, and one reason for Deprovision. It takes a selection key today, `libs/application-contracts/src/lib/device-actions.ts:77-101`.                                                            | Adds a device-list input             |
-| Execution                | Update job `UPD` and status jobs `STS`, with read-back and cache update. Confirmation is idempotent, `docs/superpowers/specs/2026-10-16-device-write-jobs-design.md:578`.                             | Reused                               |
+| Execution                | Import job `CHG` with field items and status items, with read-back and cache update (IMP-2). Confirmation is idempotent, `docs/superpowers/specs/2026-10-16-device-write-jobs-design.md:578`.         | Extended by IMP-2                    |
 | Job order                | One write job runs at a time. Admission orders waiting jobs by target count, `docs/superpowers/specs/2026-10-16-device-write-jobs-design.md:280`.                                                     | Replaced on 2026-12-02: no job waits |
 | Google access            | DWD capability list, `libs/application-contracts/src/lib/google-capabilities.ts`                                                                                                                      | Adds `drive.file`                    |
 | Drive files              | Google Picker in the browser. Sheets and Drive APIs in the worker.                                                                                                                                    | New                                  |
@@ -302,8 +302,8 @@ flowchart TD
   end
 
   subgraph JB["4 · Jobs"]
-    J1["Update job UPD<br/>one PATCH per device, read-back, cache update"]:::reuse
-    J2["Status jobs STS, after the update job<br/>one job per action and Deprovision reason"]:::reuse
+    J1["Import job CHG · IMP-2<br/>field items and status items side by side<br/>read-back, cache update"]:::reuse
+    J2["One Google batch request per round<br/>PATCH parts and batchChangeStatus parts"]:::reuse
     J3["Results on each job page<br/>succeeded, failed, unknown, skipped"]:::reuse
     J4["Cancel pending work on any job · D6<br/>validation included · stops unsent work · no rollback"]:::decision
     J1 --> J2 --> J3
@@ -718,7 +718,7 @@ The owner set this rule on 2026-10-26. Section 21 quotes it.
 - A field whose value changed after validation becomes a conflict. Execute excludes it, and the report lists it.
 - Execute builds one status preview per action and reason from a device list.
 - The status preview excludes a device that is no longer eligible, with its reason, as built.
-- Execute confirms the previews and creates every job of the plan in one transaction, or none.
+- Execute confirms the previews and creates every job of the plan in one transaction, or none. Since IMP-2 the plan holds one import job.
 - A repeated Execute returns the same jobs. A plan runs once.
 - Later edits to the source need a new import.
 
@@ -728,10 +728,10 @@ Execute reads no Google data. The validation job already refreshed the stale dev
 
 ## 13. Execution
 
-- The update job runs the frozen edit-list preview with the existing executor.
+- The import job runs the frozen previews of the plan (IMP-2). Each round sends its field items and its status items in one Google batch request.
 - Each device gets one PATCH with every changed field, then a read-back.
-- Each status job runs its frozen status preview with the existing status executor, as built.
-- The status jobs of an import start beside its update job. The owner ruled on 2026-12-02 that no job waits (fan-out rule J1).
+- Each status item runs its status change in a `batchChangeStatus` part, one part per action and reason.
+- The field changes and the status changes of one import run side by side in one job (IMP-2, 2026-12-03).
 - Validation rejects a row with field changes and a Deprovision (IMP-1, PR #320).
 - A failed field write does not stop the status action of the same device.
 - Each job stores the observed values in the inventory and updates the cache.
@@ -739,7 +739,7 @@ Execute reads no Google data. The validation job already refreshed the stale dev
 - A read-back failure after a successful write keeps the write outcome.
 - The grid updates each device when its read-back arrives. A partial job updates its successful devices.
 - Each job records the validation job ID. The job pages link both ways.
-- Cancel pending work on the update job also cancels the waiting status jobs of the import (section 14.2). Since 2026-12-02 no status job waits, so this cancel ends only the update job.
+- Cancel pending work on the update job also cancels the waiting status jobs of the import (section 14.2). Since 2026-12-02 no status job waits, so this cancel ends only the update job. Since IMP-2 the cancel of the import job ends every unsent change of both types.
 - The Execute receipt claims no Google result. The page uses success wording only after confirmed effects (`docs/portfolio/04-ux-ui-spec.md:205`).
 - Every count and every action on a result reads the job's operations. A result never claims success while an operation failed or reads unknown (`docs/portfolio/04-ux-ui-spec.md:218`).
 
@@ -747,22 +747,22 @@ Execute reads no Google data. The validation job already refreshed the stale dev
 
 ### 14.1 Jobs of this workflow
 
-| Job        | Prefix | Action                                                          | Completion                       |
-| ---------- | ------ | --------------------------------------------------------------- | -------------------------------- |
-| Export     | `EXP`  | `export-devices`                                                | File or spreadsheet ready        |
-| Validation | `IMP`  | `validate-device-import`                                        | Report and plan ready, or failed |
-| Update     | `UPD`  | `update-device-annotations`                                     | The outcomes as built            |
-| Status     | `STS`  | `disable-devices`, `reenable-devices`, or `deprovision-devices` | The outcomes as built            |
+| Job            | Prefix       | Action                             | Completion                       |
+| -------------- | ------------ | ---------------------------------- | -------------------------------- |
+| Export         | `EXP`        | `export-devices`                   | File or spreadsheet ready        |
+| Validation     | `IMP`        | `validate-device-import`           | Report and plan ready, or failed |
+| Import         | `CHG`        | `apply-device-import`              | The outcomes as built            |
+| Update, status | `UPD`, `STS` | Grid bulk actions only since IMP-2 | The outcomes as built            |
 
 - The validation job completes when the report is ready. Review is not a running state.
-- One Execute creates at most one update job and six status jobs.
-- The six status jobs are Disable, Re-enable, and one Deprovision job per reason (`libs/application-contracts/src/lib/jobs.ts:252-255`).
-- `EXP` and `IMP` progress counts rows. `UPD` and `STS` progress counts operations, as built.
+- One Execute creates one import job (IMP-2).
+- The import job holds field items and status items. A status item holds Disable, Re-enable, or Deprovision with one reason.
+- `EXP` and `IMP` progress counts rows. `UPD` and `STS` progress counts operations, as built. `CHG` progress counts items: a device with a field change and a status change counts two.
 - Cancel works in both phases, as in the reference implementation.
 - During validation, Cancel pending work stops the validation job (section 14.2). The job produces no report and no plan.
 - A Cancel before the receipt arrives cancels the validation job as soon as its job ID arrives.
 - After validation, Cancel discards the plan. It changes the plan state, not the job status.
-- During execution, Cancel pending work stops the update job or a status job (section 14.2).
+- During execution, Cancel pending work stops the import job (section 14.2).
 - Previews and jobs carry their rows as one JSON document per database call (`api/src/app/devices/device-updates.ts:525-537`, `:785`).
 - A plan of 50,000 rows therefore never meets the database limit on bind parameters.
 - Job state lives in the database. Server events report progress. A reconnect reloads the state.
@@ -789,7 +789,7 @@ flowchart TD
   classDef decision fill:#fff3bf,stroke:#f08c00,stroke-dasharray:6 3,color:#1e1e1e
 
   C0["Job page · Cancel pending work · D6<br/>every job kind: REF, UPD, CMD, STS, IMP, EXP<br/>requester, jobs:manage, or a platform administrator"]:::decision
-  C1["Confirmation<br/>pending count · work already sent · no rollback<br/>names the waiting status jobs of an import"]:::new
+  C1["Confirmation<br/>pending count · work already sent · no rollback"]:::new
   C2["POST /api/jobs/{jobId}/cancel<br/>stores the person and the time · audit"]:::new
   C3{"Job state"}:::new
   C4["Accepted, Queued, or Held<br/>ends at once · no request reached Google"]:::new
@@ -867,10 +867,10 @@ The owner set this rule on 2026-10-26 (section 21). His answer calls the request
 
 #### Jobs of an import
 
-- The status jobs of an import wait for its update job (section 13).
-- Cancel pending work on that update job also cancels those status jobs. None of them has started. The owner agreed on 2026-10-26.
-- The confirmation names each status job that it cancels.
-- Cancel pending work on one status job cancels only that job.
+- Since IMP-2 one import job holds every change of an import. No job waits (section 13).
+- Cancel pending work on the import job ends every change that has not reached Google.
+- The confirmation names no other job.
+- Cancel pending work on any job cancels only that job.
 
 #### Screens
 
@@ -906,19 +906,19 @@ The owner set this rule on 2026-10-26 (section 21). His answer calls the request
 
 Route names are engineering defaults. The contracts define the information and the trust boundary.
 
-| Route                                       | Person supplies                                                           | Server supplies                                                        |
-| ------------------------------------------- | ------------------------------------------------------------------------- | ---------------------------------------------------------------------- |
-| `POST /api/devices/exports`                 | Purpose, format, selection key, file name                                 | Receipt of an export job                                               |
-| `GET /api/devices/exports/{jobId}/file`     | Job ID                                                                    | A short-lived download link, or the spreadsheet link                   |
-| `POST /api/devices/imports`                 | A streamed CSV file and the import mode                                   | Receipt of a validation job                                            |
-| `POST /api/devices/imports/drive`           | Drive file ID, tab ID, and the import mode                                | Receipt of a validation job                                            |
-| `GET /api/devices/imports/{jobId}/report`   | Page, filter                                                              | Counts, rows, warnings, plan ID, revision, state, and expiry           |
-| `GET /api/devices/imports/{jobId}/rejected` | Job ID                                                                    | CSV file of the rejected rows                                          |
-| `POST /api/devices/imports/{jobId}/execute` | Plan ID, revision, and the typed phrase when the plan holds a Deprovision | Receipts of the update job and the status jobs, and the conflict count |
-| `POST /api/devices/imports/{jobId}/cancel`  | Plan ID and plan revision                                                 | The cancelled plan                                                     |
-| `POST /api/jobs/{jobId}/cancel`             | Job ID. No revision.                                                      | The job detail with the cancel request (section 14.2)                  |
-| `POST /api/google/drive/session`            | Nothing                                                                   | A one-hour token, the API key, and the App ID for the person           |
-| `GET /api/google/drive/files/{fileId}/tabs` | Drive file ID                                                             | Tab IDs and titles                                                     |
+| Route                                       | Person supplies                                                           | Server supplies                                                   |
+| ------------------------------------------- | ------------------------------------------------------------------------- | ----------------------------------------------------------------- |
+| `POST /api/devices/exports`                 | Purpose, format, selection key, file name                                 | Receipt of an export job                                          |
+| `GET /api/devices/exports/{jobId}/file`     | Job ID                                                                    | A short-lived download link, or the spreadsheet link              |
+| `POST /api/devices/imports`                 | A streamed CSV file and the import mode                                   | Receipt of a validation job                                       |
+| `POST /api/devices/imports/drive`           | Drive file ID, tab ID, and the import mode                                | Receipt of a validation job                                       |
+| `GET /api/devices/imports/{jobId}/report`   | Page, filter                                                              | Counts, rows, warnings, plan ID, revision, state, and expiry      |
+| `GET /api/devices/imports/{jobId}/rejected` | Job ID                                                                    | CSV file of the rejected rows                                     |
+| `POST /api/devices/imports/{jobId}/execute` | Plan ID, revision, and the typed phrase when the plan holds a Deprovision | The receipt of the one import job (IMP-2), and the conflict count |
+| `POST /api/devices/imports/{jobId}/cancel`  | Plan ID and plan revision                                                 | The cancelled plan                                                |
+| `POST /api/jobs/{jobId}/cancel`             | Job ID. No revision.                                                      | The job detail with the cancel request (section 14.2)             |
+| `POST /api/google/drive/session`            | Nothing                                                                   | A one-hour token, the API key, and the App ID for the person      |
+| `GET /api/google/drive/files/{fileId}/tabs` | Drive file ID                                                             | Tab IDs and titles                                                |
 
 - Errors use the existing reason style. They separate an invalid source, denied access, an unknown job, an expired plan, and unavailable storage.
 - The person never supplies a storage path, a DWD subject, a credential, or a customer ID.
@@ -1060,7 +1060,7 @@ admin-sdk-mock has no Drive or Sheets methods. Tests use a fake transport.
 | Plan expired or cancelled                                     | Execute refuses. The page offers a new import.                                                  |
 | Cancel pending work during validation                         | The job stops within 30 seconds and ends Cancelled. No report and no plan.                      |
 | Cancel pending work on a running update or status job         | Sent requests settle from their answers. Unsent operations settle Cancelled.                    |
-| Cancel pending work on the update job of an import            | The waiting status jobs of the import end Cancelled. None starts.                               |
+| Cancel pending work on the import job                         | Every unsent change of both types ends Cancelled (IMP-2).                                       |
 | Cancel request after every command is issued                  | Refused. No API cancels an issued command.                                                      |
 | Field value changed in Postgres after validation              | Execute excludes the field as a conflict. The report lists it.                                  |
 | Device no longer eligible for its status action at Execute    | The status preview excludes it with its reason, as built.                                       |
@@ -1102,11 +1102,11 @@ Validation refreshes the devices whose data is older than 24 hours. Four devices
 
 **L. Mistyped unit.** A row holds Organization unit `/Libary`. The tree holds no such unit, so validation rejects the row. Nothing reaches Google.
 
-**M. Cancel during execution.** The update job of an import writes 2,000 devices. A Deprovision job of the import waits.
-After 600 devices, the person chooses Cancel pending work. The confirmation names the Deprovision job.
+**M. Cancel during execution.** The import job holds 2,000 field items and 20 Deprovision items (IMP-2).
+After 600 items, the person chooses Cancel pending work. The confirmation states the pending count and the work already sent.
 
 Within 30 seconds the worker stops. The 40 requests in flight settle from their answers.
-The update job ends Cancelled with 640 succeeded and 1,360 cancelled. The Deprovision job ends Cancelled and never starts.
+The job ends Cancelled. Each item that reached Google keeps its outcome, and each unsent item of both types ends Cancelled.
 
 ## 20. Acceptance checks
 
@@ -1163,7 +1163,7 @@ The reference product's files are not fixtures.
 - A plan with a Deprovision needs the typed phrase DEPROVISION.
 - A repeated Execute returns the same jobs.
 - A field changed in Postgres after validation stays outside the update job, and the report lists it.
-- The status jobs of one import start after its update job reaches a final state.
+- The field changes and the status changes of one import run side by side in one import job (IMP-2).
 - Drive edits after validation change nothing. They need a new import.
 - A removed permission stops Execute.
 - Another customer's person cannot read a report, a plan, or a file.
@@ -1196,7 +1196,7 @@ The reference product's files are not fixtures.
 - The requester, a person with `jobs:manage`, and a platform administrator can cancel. The API refuses anyone else.
 - A command job that awaits devices offers no Cancel pending work. The API refuses the request.
 - A cancelled full sync publishes nothing and marks no device removed.
-- A cancel of the update job of an import cancels its waiting status jobs.
+- A cancel of the import job ends every unsent change of both types (IMP-2).
 - A repeated cancel request returns the same state. The audit record holds the person and the time.
 - A cancelled job releases its write slot. The next queued job starts.
 
@@ -1292,7 +1292,7 @@ The eng-lead asked five questions about the cancel, each with a recommendation. 
 | Question                                  | Owner answer                                                              | Result       |
 | ----------------------------------------- | ------------------------------------------------------------------------- | ------------ |
 | Who can cancel                            | The requester, a person with `jobs:manage`, or a platform administrator   | Section 14.2 |
-| Cancel of the update job of an import     | Replaced on 2026-12-02: no status job waits                               | Section 14.2 |
+| Cancel of the update job of an import     | Replaced by IMP-2: the cancel ends the one import job                     | Section 14.2 |
 | Cancelled job with an Unknown operation   | It ends Cancelled. The results keep every outcome from before the cancel. | Section 14.2 |
 | Command job after every command is issued | No Cancel pending work. An issued command cannot be taken back.           | Section 14.2 |
 | Build order                               | The universal job cancel ships first, as its own slice                    | Section 22   |
@@ -1321,7 +1321,7 @@ The owner can change each default.
 | Reason codes                  | The four Google reasons without the `DEPROVISION_REASON_` prefix                                                   |
 | Freshness                     | The inventory rule of 24 hours. Validation refreshes stale candidate devices only.                                 |
 | Refresh failure               | Rejects the affected rows. Other rows continue.                                                                    |
-| Job order                     | Replaced on 2026-12-02: no status job waits for the update job                                                     |
+| Job order                     | Replaced by IMP-2: one import job runs every change                                                                |
 | Default import mode           | Sync changes                                                                                                       |
 | Cancel request revision       | None. The request stops the work that remains.                                                                     |
 | Cancel of a Sheet export      | Not offered after the Sheet write starts                                                                           |
@@ -1408,7 +1408,7 @@ Passing tests do not approve the screens or settle an open decision.
 
 | Reference design                                                                                       | Campus Commander                                                                                                  | Reason                                                                     |
 | ------------------------------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------- |
-| A separate validation job and execution job                                                            | Validation job `IMP`. Execution through the existing update job `UPD` and status jobs `STS`.                      | One write engine, as the reference design asks                             |
+| A separate validation job and execution job                                                            | Validation job `IMP`. Execution through one import job `CHG` on the job pipeline (IMP-2).                         | One write engine, as the reference design asks                             |
 | Review in a report view                                                                                | The validation job page, with Execute and Cancel                                                                  | Large reports need the job details grid. Owner decision D2.                |
 | Change marker of any form                                                                              | SHA-256 row checksum with a schema version prefix                                                                 | Owner direction: Campus Commander's own checksum                           |
 | Current values from the database only                                                                  | Stale devices refresh from Google first, in both modes                                                            | Owner decision D1, owner answer of 2026-10-26                              |

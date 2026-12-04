@@ -1,6 +1,6 @@
 # Batch update devices through export and import
 
-Status: proposed, and the owner signed off the CSV slice on 2026-10-30. On 2026-10-26 the owner answered decisions D1 to D4 and added the import modes (D5). He also supplied notes on his earlier implementation.
+Status: proposed, and the owner signed off the CSV slice on 2026-10-30. On 2026-10-26 the owner answered decisions D1 to D4 and added the import modes (D5). He also supplied notes on his earlier implementation. On 2026-12-03 he chose one job for each import execution (IMP-2).
 Later that day he answered the open defaults, directed a universal job cancel (D6), and set its rules.
 
 On 2026-10-28 the owner signed off the universal job cancel (D6). Owner: "Agreed I sign off on that."
@@ -31,7 +31,7 @@ A saved sheet also resets a set of devices to the same values every time.
 
 Campus Commander validates the rows against fresh device data. It shows every proposed change and every rejected row.
 The administrator executes the valid changes or cancels.
-The existing update and status jobs run the changes. The job pages show each result.
+One import job runs the changes (IMP-2). Its job page shows each result.
 
 ## Interaction
 
@@ -77,7 +77,7 @@ The existing update and status jobs run the changes. The job pages show each res
 - Cancel discards the plan. Nothing runs.
 - With rejected rows and no proposed change, the page shows the rejected rows. A failed import never reads as a success.
 - The plan expires 1 hour after validation completes.
-- Execute creates one update job and one status job per action and reason. The status jobs start after the update job.
+- Execute creates one job named Import changes, with the display ID prefix `CHG`. It runs the field changes and the status changes side by side (IMP-2).
 - Each job page shows each result. The grid shows each confirmed value.
 - No result shows success while an operation failed or reads unknown. Every count reads the job's operations.
 
@@ -92,7 +92,7 @@ The existing update and status jobs run the changes. The job pages show each res
 - The page shows "Cancellation requested" until every operation has settled. The job then ends Cancelled.
 - The results keep every outcome from before the cancel. An Unknown operation keeps Reconcile.
 - Once every command of a command job is issued, Cancel pending work is not offered. No API cancels an issued command.
-- Cancel pending work on the update job of an import also cancels its waiting status jobs. Since 2026-12-02 no status job waits for the update job, so this cancel ends only the update job (default 6).
+- Cancel pending work on the update job of an import also cancels its waiting status jobs. Since 2026-12-02 no status job waits for the update job, so this cancel ends only the update job (default 6). Since 2026-12-03 one import job holds every change, so this cancel ends each change that has not reached Google (IMP-2).
 
 ## Data and access
 
@@ -346,7 +346,7 @@ The owner settled these points on 2026-10-26:
 5. Execute asks for the typed phrase DEPROVISION when the plan holds a Deprovision, as the Deprovision sheet does (`docs/workflows/wipe-powerwash-deprovision.md:33`).
 6. Every job kind supports Cancel pending work (D6).
 7. The requester, a person with `jobs:manage`, or a platform administrator can cancel a job.
-8. Cancel pending work on the update job of an import also cancels its waiting status jobs. Replaced on 2026-12-02: no status job waits (default 6), so this cancel ends only the update job.
+8. Cancel pending work on the update job of an import also cancels its waiting status jobs. Replaced on 2026-12-02: no status job waits (default 6), so this cancel ends only the update job. Since IMP-2 the cancel of the one import job ends its unsent field changes and status changes.
 9. A cancelled job ends Cancelled, also with an Unknown operation. Its results keep every outcome from before the cancel.
 10. After every command of a command job is issued, Cancel pending work is not offered.
 11. The universal job cancel ships first, as its own slice.
@@ -361,7 +361,7 @@ The [technical design](../research/batch-update-export-import-technical-design.m
 3. Fresh means read from Google within 24 hours, the inventory rule (`libs/application-contracts/src/lib/entity-cache.ts:16-19`).
 4. A failed refresh read rejects only the affected rows.
 5. A field value that changes after validation stays outside the update job.
-6. Replaced on 2026-12-02. The status jobs of an import start beside its update job. Validation rejects a row that deprovisions a device and changes its other fields (IMP-1, PR #320).
+6. Replaced on 2026-12-02. The status jobs of an import start beside its update job. Validation rejects a row that deprovisions a device and changes its other fields (IMP-1, PR #320). Since 2026-12-03 one import job runs both (IMP-2).
 7. Sync changes is the default import mode.
 8. The Checksum column is optional in Sync all rows. Every other template column is required in both modes.
 9. `[clear]` rejects the row for Asset tag and Organization unit.
@@ -382,6 +382,19 @@ On 2026-12-02 the owner ruled on default 6 during the fan-out build. The [direct
 He then answered "IMP-1) A". PR #320 rejects such a row with this text:
 
 `A row that deprovisions a device cannot change its other fields. Remove the field changes or the Deprovision code.`
+
+On 2026-12-03 the owner replaced the separate jobs of an import execution with one job (IMP-2). Owner, in the main chat:
+
+<!-- prettier-ignore -->
+> Lets make it a single job so its less confusing for the end user. Then inside the job we have some branching logic so we run parallel steps in the job for different API call types. So ONE job we handle the complexity.
+
+He then answered "all A" to the screen questions G1 to G17 of the [single import job design](../superpowers/specs/2026-12-03-import-single-job-design.md).
+The [direction record](../research/job-fan-out-fan-in-direction.md#owner-ruling-on-the-import-execution--2026-12-03) records the question.
+Execute creates one job named Import changes, with the display ID prefix `CHG`. PRs #337, #338, and #339 built it.
+
+Fan-out card F1 changes the client text of states 16, 17, and 25 and of the job page.
+The stored CSV slice mockup and its notes still draw four jobs.
+The expected differences are one job row, one numbered step in state 16, and the strings of design section 15.
 
 ## Design
 
@@ -428,7 +441,7 @@ The approved [CSV slice mockup](../ui/designs/2026-10-28-device-export-import.ht
 9. The conflict cards and the baseline expiry (`99:145`, `106:514`, `104:479`) contradict D1. **Superseded.** The mockup removes them.
 10. No frame shows the cancel confirmation, Cancellation requested, or a Cancelled job. `228:4524` and `228:4996` show only the control.
     **Closed** by the approved [job cancel mockup](../ui/designs/2026-10-26-job-cancel.html) and its [notes](../ui/designs/2026-10-26-job-cancel-notes.md).
-    State 16 of the approved CSV slice mockup draws the import confirmation that names the waiting status jobs. Since 2026-12-02 no status job waits (default 6). Card F1 of the fan-out design changes the wait text of states 16, 17, and 25.
+    State 16 of the approved CSV slice mockup draws the import confirmation that names the waiting status jobs. Since 2026-12-02 no status job waits (default 6). Card F1 of the fan-out design changes the wait text of states 16, 17, and 25. Since IMP-2 state 16 lists one job (G4 A of the single import job design).
 
 ## Exclusions and open decisions
 
@@ -475,7 +488,7 @@ Rehearsal XQ1 (card `t_dabeb6f5`) passed steps 1 to 9 at `1d6bc38`. The dry run 
 2. Import the unedited file with Sync changes. Every row is unchanged, and Execute stays disabled.
 3. Edit a field, a clear, a status code, a mistyped Organization unit, an invalid cell, and a wrong reason code. Validation refreshes a stale device first. The review shows the proposed changes, the rejected rows, the warnings, and counts that add up.
 4. Cancel the plan. Nothing runs. Cancel pending work on a running validation of a large file, and the job shows Cancelled.
-5. Import again and Execute. The typed phrase gates the Deprovision. The update job runs, then the status jobs. Rejected rows never run. Since 2026-12-02 the update job and the status jobs run side by side (default 6).
+5. Import again and Execute. The typed phrase gates the Deprovision. The update job runs, then the status jobs. Rejected rows never run. Since 2026-12-02 the update job and the status jobs run side by side (default 6). Since IMP-2 one import job runs the field changes and the status changes.
 6. Import a saved sheet with Sync all rows. Validation refreshes the stale devices and proposes only the differences. A second import proposes nothing.
 7. A partial job shows each outcome.
 8. Create a report of selected devices to a CSV file. The file holds the visible grid columns in grid order.
