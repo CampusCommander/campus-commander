@@ -300,7 +300,7 @@ export class JobDetailReads {
       )
     )[0];
     const running = await this.rows(
-      `SELECT j.*, u.action, p.display_name AS requested_by_name,
+      `SELECT j.*, u.action, u.device_count, p.display_name AS requested_by_name,
         cb.display_name AS cancel_requested_by_name,
         catp.action AS plan_action,
         COALESCE(catp.body->>'displayName', catp.phrase) AS plan_scope_name,
@@ -329,7 +329,7 @@ export class JobDetailReads {
       )
     )[0];
     const waiting = await this.rows(
-      `SELECT j.*, u.action, p.display_name AS requested_by_name,
+      `SELECT j.*, u.action, u.device_count, p.display_name AS requested_by_name,
         cb.display_name AS cancel_requested_by_name,
         catp.action AS plan_action,
         COALESCE(catp.body->>'displayName', catp.phrase) AS plan_scope_name,
@@ -361,7 +361,7 @@ export class JobDetailReads {
       )
     )[0];
     const recent = await this.rows(
-      `SELECT j.*, u.action, p.display_name AS requested_by_name,
+      `SELECT j.*, u.action, u.device_count, p.display_name AS requested_by_name,
         cb.display_name AS cancel_requested_by_name,
         catp.action AS plan_action,
         COALESCE(catp.body->>'displayName', catp.phrase) AS plan_scope_name,
@@ -575,10 +575,10 @@ export class JobDetailReads {
   ): Promise<Record<string, unknown>[]> {
     return this.rows(
       `SELECT s.operation_number,s.device_id,s.serial_number,s.outcome_reason,s.google_status,
-        s.google_reason,s.updated_at
+        s.google_reason,s.field,s.requested_value,s.updated_at
         FROM (SELECT DISTINCT ON (i.operation_number) i.operation_number,
             i.entity_id AS device_id,i.serial_number,i.reason AS outcome_reason,
-            i.google_status,i.google_reason,i.updated_at,i.field_position
+            i.google_status,i.google_reason,i.field,i.requested_value,i.updated_at,i.field_position
           FROM cc.job_detail_items i
           WHERE i.job_id=$1 AND i.outcome=$2
           ORDER BY i.operation_number,i.field_position) s

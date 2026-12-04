@@ -322,12 +322,13 @@ export function formatTime(iso: string): string {
 }
 
 /**
- * The operation number of an update or status ID (`STS-002-12` gives `12`, `UPD-001-2-notes`
- * gives `2`). An update row names its field, and the field never changes the number.
+ * The operation number of an update, status, or import operation ID (`STS-002-12` gives `12`,
+ * `UPD-001-2-notes` gives `2`, `CHG-004-3` gives `3`). An update row names its field, and the
+ * field never changes the number.
  */
 export function operationNumber(operationId: string): string | null {
   // Commands offer no reconciliation (record default 4), so a CMD- ID stays invalid.
-  const match = /^(?:UPD|STS)-\d{3,}-(\d+)(?:-(.+))?$/.exec(operationId);
+  const match = /^(?:UPD|STS|CHG)-\d{3,}-(\d+)(?:-(.+))?$/.exec(operationId);
   if (!match) return null;
   const field = match[2];
   if (field !== undefined && !jobOperationFieldSchema.safeParse(field).success)
