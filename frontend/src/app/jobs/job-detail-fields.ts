@@ -616,20 +616,27 @@ export function cancelQuestion(job: JobDetail): CancelQuestion {
     job.progress.total ?? job.scope.deviceCount ?? job.progress.pending ?? 0;
   // A user job that still waits in its write slot has started nothing.
   const waiting = job.status === 'accepted' || job.status === 'queued';
-  if (waiting)
+  if (waiting) {
+    // An import job holds one or more operations per device. Its second paragraph counts
+    // devices (D1 eng-lead ruling), so 24 operations on 22 devices read "22 devices".
+    const devices =
+      job.action === 'apply-device-import'
+        ? (job.scope.deviceCount ?? total)
+        : total;
     return {
       title,
       paragraphs: [
         total === 1
           ? `No operation has started. The ${countText(total)} operation ends Cancelled.`
           : `No operation has started. All ${countText(total)} operations end Cancelled.`,
-        `No request reaches Google. The ${countText(total)} ${
-          total === 1 ? 'device keeps its' : 'devices keep their'
+        `No request reaches Google. The ${countText(devices)} ${
+          devices === 1 ? 'device keeps its' : 'devices keep their'
         } current status.`,
       ],
       dismissLabel: 'Keep job waiting',
       confirmLabel,
     };
+  }
   const pending = job.progress.pending ?? 0;
   const noun = confirmedNoun(job);
   return {
