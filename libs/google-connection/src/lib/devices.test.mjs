@@ -2037,7 +2037,11 @@ test('applyDeviceChanges sends PATCH parts and status parts in one multipart bod
         ),
     },
   );
-  assert.deepEqual(scopes, [writeScope], 'The mixed call reads the write scope.');
+  assert.deepEqual(
+    scopes,
+    [writeScope],
+    'The mixed call reads the write scope.',
+  );
   assert.equal(
     google.sent.length,
     1,
@@ -2054,11 +2058,13 @@ test('applyDeviceChanges sends PATCH parts and status parts in one multipart bod
   );
   assert.deepEqual(google.sent[0][1].body, { notes: null });
   assert.deepEqual(
-    google.sent[0].slice(2).map((part) => [
-      part.body.changeChromeOsDeviceStatusAction,
-      part.body.deviceIds,
-      part.body.deprovisionReason ?? null,
-    ]),
+    google.sent[0]
+      .slice(2)
+      .map((part) => [
+        part.body.changeChromeOsDeviceStatusAction,
+        part.body.deviceIds,
+        part.body.deprovisionReason ?? null,
+      ]),
     [
       ['CHANGE_CHROME_OS_DEVICE_STATUS_ACTION_DISABLE', ['d2', 'd3'], null],
       [
@@ -2242,9 +2248,10 @@ test('a quota stall past the limit fails both parts of a mixed call', async (t) 
   );
   assert.ok(google.sent.length > 1);
   assert.deepEqual(
-    [result.result.failed.get('patch:d1'), result.result.failed.get('status:1')].map(
-      (failure) => [failure.kind, failure.reason],
-    ),
+    [
+      result.result.failed.get('patch:d1'),
+      result.result.failed.get('status:1'),
+    ].map((failure) => [failure.kind, failure.reason]),
     [
       ['quota', 'quota-time-limit'],
       ['quota', 'quota-time-limit'],

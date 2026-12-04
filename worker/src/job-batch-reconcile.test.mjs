@@ -1059,3 +1059,73 @@ test('the entity key of a removal names the device of this customer', async () =
   ]);
   assert.equal(cache.events[0].message.removedIds[0], 'device-1');
 });
+
+test('an import batch settles a field item and a status item of one device on one read', async () => {
+  const store = storeOf({
+    [inputArtifactId]: {
+      schemaVersion: 1,
+      jobId,
+      batch,
+      items: [
+        inputItem(1, 'device-1'),
+        {
+          operationNumber: 2,
+          entityId: 'device-1',
+          serialNumber: 'S-device-1',
+          orgUnitPath: '/School A',
+          fields: [],
+          baselineValue: 'ACTIVE',
+          statusAction: 'disable',
+        },
+      ],
+    },
+    'batch-result-1': resultFile(1, [
+      resultItem(1, 'unknown', { reason: 'interrupted' }),
+      resultItem(2, 'unknown', { reason: 'interrupted' }),
+    ]),
+  });
+  const calls = [];
+  const reader = {
+    async deviceStates(_credential, customer, ids, _signal, options) {
+      calls.push({ customer, ids, options });
+      return [
+        {
+          deviceId: 'device-1',
+          status: 'found',
+          device: observation('device-1', {
+            annotatedLocation: 'Room 12',
+            status: 'DISABLED',
+          }),
+        },
+      ];
+    },
+  };
+  const { reconcile } = reconcileOf({
+    run: ready(1, { kind: 'device-import-apply', action: null }),
+    store,
+    reader,
+  });
+  const answer = await reconcile.run(bodyOf('all'), AbortSignal.timeout(5000));
+  assert.deepEqual(answer, { outcome: 'settled', verified: 2, settled: 2 });
+  // One read of the device that holds a field item and a status item.
+  assert.deepEqual(calls[0].ids, ['device-1']);
+  const document = store.document();
+  // Each item settles by the rule of its own type: the field item compares its fields, and the
+  // status item compares the status of the action it names.
+  assert.deepEqual(
+    document.items.map((item) => [
+      item.operationNumber,
+      item.outcome,
+      item.reason,
+      item.verifiedBy,
+    ]),
+    [
+      [1, 'succeeded', null, 'read-back'],
+      [2, 'succeeded', null, 'read-back'],
+    ],
+  );
+  assert.deepEqual(document.items[0].fields, [
+    { field: 'annotatedLocation', observedValue: 'Room 12' },
+  ]);
+  assert.deepEqual(document.items[1].fields, []);
+});

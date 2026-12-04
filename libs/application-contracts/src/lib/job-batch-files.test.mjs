@@ -9,10 +9,7 @@ import {
   jobBatchManifestSchema,
   jobBatchResultFileSchema,
 } from './job-batch-files.ts';
-import {
-  DEPROVISION_REASONS,
-  DEVICE_UPDATE_FIELD_ORDER,
-} from './devices.ts';
+import { DEPROVISION_REASONS, DEVICE_UPDATE_FIELD_ORDER } from './devices.ts';
 
 const JOB = '11111111-1111-4111-8111-111111111111';
 const REQUESTER = '22222222-2222-4222-8222-222222222222';
@@ -309,7 +306,10 @@ test('the status keys are refused on a field item and away from a Deprovision it
       deprovisionReason: 'DEPROVISION_REASON_RETIRING_DEVICE',
     }),
     // A Deprovision item without its reason.
-    statusLine({ requestedValue: 'DEPROVISIONED', statusAction: 'deprovision' }),
+    statusLine({
+      requestedValue: 'DEPROVISIONED',
+      statusAction: 'deprovision',
+    }),
     // An action that Google does not accept.
     statusLine({ statusAction: 'powerwash' }),
     // A reason that Google does not accept.

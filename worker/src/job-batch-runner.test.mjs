@@ -128,6 +128,67 @@ function statusItem(operationNumber, entityId) {
   };
 }
 
+/** One field item of an import batch: the item names its fields and no status action. */
+function importFieldItem(
+  operationNumber,
+  entityId,
+  requestedValue = '/School B',
+) {
+  return updateItem(operationNumber, entityId, requestedValue);
+}
+
+/** One status item of an import batch: the action and its reason travel on the item. */
+function importStatusItem(
+  operationNumber,
+  entityId,
+  statusAction,
+  deprovisionReason,
+) {
+  return {
+    operationNumber,
+    entityId,
+    serialNumber: `S-${entityId}`,
+    orgUnitPath: '/School A',
+    fields: [],
+    baselineValue: 'ACTIVE',
+    statusAction,
+    ...(deprovisionReason === undefined ? {} : { deprovisionReason }),
+  };
+}
+
+/** The parts of one mixed round, grouped as `statusParts` groups them. */
+function importPartsOf(changes) {
+  const parts = [];
+  for (const change of changes) {
+    if ('fields' in change) {
+      parts.push({
+        id: `patch:${change.deviceId}`,
+        callType: 'patch',
+        deviceIds: [change.deviceId],
+      });
+      continue;
+    }
+    const last = parts.at(-1);
+    if (
+      last?.callType === 'status' &&
+      last.action === change.action &&
+      last.reason === change.deprovisionReason &&
+      last.deviceIds.length < 50
+    ) {
+      last.deviceIds.push(change.deviceId);
+      continue;
+    }
+    parts.push({
+      id: `status:${parts.filter((part) => part.callType === 'status').length + 1}`,
+      callType: 'status',
+      action: change.action,
+      reason: change.deprovisionReason,
+      deviceIds: [change.deviceId],
+    });
+  }
+  return parts;
+}
+
 function inputFile(items, batch = 0) {
   return { schemaVersion: 1, jobId, batch, items };
 }
@@ -449,6 +510,80 @@ function makeReader(state, events) {
         ],
       );
     },
+    async applyDeviceChanges(_credential, _customer, changes, signal, options) {
+      state.signal = signal;
+      state.roundsSeen.push({ kind: 'device-import-apply', changes, options });
+      for (let start = 0; start < changes.length; start += chunkSize(options)) {
+        if (signal.aborted) return;
+        const chunk = changes.slice(start, start + chunkSize(options));
+        const parts = importPartsOf(chunk);
+        await options.onSend(parts);
+        events.push(['send', parts.map((part) => part.id)]);
+        calls.push(parts);
+        for (const part of parts) {
+          const failure = state.importPartFailure?.(part) ?? null;
+          if (failure !== null) {
+            events.push(['fail', part.id]);
+            await options.onResponse({
+              id: part.id,
+              request: { id: part.id },
+              attempts: failure.attempts,
+              status: failure.status,
+              outcome: { kind: 'failed', failure },
+            });
+            continue;
+          }
+          if (part.callType === 'patch') {
+            const write = chunk.find(
+              (change) =>
+                'fields' in change && change.deviceId === part.deviceIds[0],
+            );
+            await options.onResponse({
+              id: part.id,
+              request: { id: part.id },
+              attempts: { quota: 0, transient: 0 },
+              status: 200,
+              outcome: {
+                kind: 'success',
+                page: {
+                  deviceId: part.deviceIds[0],
+                  serialNumber: `S-${part.deviceIds[0]}`,
+                  model: null,
+                  assetTag: null,
+                  orgUnitPath: '/School A',
+                  lastContact: null,
+                  annotatedLocation: write?.fields.annotatedLocation ?? null,
+                  annotatedUser: null,
+                  notes: null,
+                  status: 'ACTIVE',
+                },
+                pageIndex: 0,
+                hasNextPage: false,
+              },
+            });
+            continue;
+          }
+          await options.onResponse({
+            id: part.id,
+            request: { id: part.id },
+            attempts: { quota: 0, transient: 0 },
+            status: 200,
+            outcome: {
+              kind: 'success',
+              page: part.deviceIds.map((deviceId) => ({
+                deviceId,
+                outcome: state.importStatusOutcome ?? 'succeeded',
+                reason: null,
+                googleReason: null,
+              })),
+              pageIndex: 0,
+              hasNextPage: false,
+            },
+          });
+        }
+        await options.onBatch({ round: calls.length, sentCount: chunk.length });
+      }
+    },
     async deviceStates(_credential, _customer, deviceIds) {
       state.readBacks.push([...deviceIds]);
       return deviceIds.map((deviceId) => ({
@@ -708,7 +843,7 @@ test('an update batch publishes the round version before the round leaves and se
   );
   const versions = stagedVersions(fixtureValue.store);
   assert.equal(versions.length, 2);
-  assert.deepEqual(versions[0].sending, ['d1', 'd2']);
+  assert.deepEqual(versions[0].sending, ['1', '2']);
   assert.deepEqual(
     versions[0].items.map((item) => item.outcome),
     ['pending', 'pending'],
@@ -973,7 +1108,7 @@ test('a command item in sending becomes unknown and is never sent again', async 
   seedCurrent(
     fixtureValue.store,
     fixtureValue.state,
-    resultFile(1, [resultItem(1, 'pending'), resultItem(2, 'pending')], ['d1']),
+    resultFile(1, [resultItem(1, 'pending'), resultItem(2, 'pending')], ['1']),
   );
   const answer = await runnerOf(fixtureValue).run(
     requestOf({ kind: 'device-command' }),
@@ -1093,7 +1228,7 @@ test('an update item in sending is read back before the next round', async () =>
   seedCurrent(
     fixtureValue.store,
     fixtureValue.state,
-    resultFile(1, [resultItem(1, 'pending'), resultItem(2, 'pending')], ['d1']),
+    resultFile(1, [resultItem(1, 'pending'), resultItem(2, 'pending')], ['1']),
   );
   const answer = await runnerOf(fixtureValue).run(
     requestOf(),
@@ -1124,7 +1259,7 @@ test('more than 250 unknown targets read back in bounded rounds', async () => {
     resultFile(
       1,
       items.map((item) => resultItem(item.operationNumber, 'pending')),
-      items.map((item) => item.entityId),
+      items.map((item) => String(item.operationNumber)),
     ),
   );
   const answer = await runnerOf(fixtureValue).run(
@@ -2280,7 +2415,7 @@ test('a preserved unknown result stays while a recovered sending item is read ba
         resultItem(2, 'pending'),
         resultItem(3, 'pending'),
       ],
-      ['d2'],
+      ['2'],
     ),
   );
   const answer = await runnerOf(fixtureValue).run(
@@ -2551,7 +2686,7 @@ test('a failed read-back settles its verification target verification-failed', a
     seedCurrent(
       fixtureValue.store,
       fixtureValue.state,
-      resultFile(1, [resultItem(1, 'pending')], ['d1']),
+      resultFile(1, [resultItem(1, 'pending')], ['1']),
     );
     fixtureValue.reader.deviceStates = async () => {
       if (mode === 'throw')
@@ -2839,7 +2974,7 @@ test('a preserved status unknown stays while a recovered status item is read bac
         resultItem(1, 'unknown', { reason: 'verification-failed' }),
         resultItem(2, 'pending'),
       ],
-      ['d2'],
+      ['2'],
     ),
   );
   const answer = await runnerOf(fixtureValue).run(
@@ -2940,6 +3075,346 @@ test('a competing failure uses the accepted first failure and keeps resolved ite
     [
       ['succeeded', null],
       ['skipped', 'permission-changed'],
+    ],
+  );
+});
+
+test('a mixed import batch sends every item of a round in one request', async () => {
+  const fixtureValue = fixture({ kind: 'device-import-apply' });
+  seedInput(
+    fixtureValue.store,
+    inputFile([
+      importFieldItem(1, 'd1'),
+      importStatusItem(2, 'd1', 'disable'),
+      importStatusItem(3, 'd2', 'disable'),
+      importStatusItem(4, 'd3', 'reenable'),
+      importStatusItem(
+        5,
+        'd4',
+        'deprovision',
+        'DEPROVISION_REASON_RETIRING_DEVICE',
+      ),
+      importStatusItem(
+        6,
+        'd5',
+        'deprovision',
+        'DEPROVISION_REASON_DIFFERENT_MODEL_REPLACEMENT',
+      ),
+      importFieldItem(7, 'd6'),
+    ]),
+  );
+  const answer = await runnerOf(fixtureValue).run(
+    requestOf({ kind: 'device-import-apply' }),
+    AbortSignal.timeout(5_000),
+  );
+  assert.equal(answer.outcome, 'settled');
+  assert.equal(answer.failure, null);
+  // One round and one request, whatever the call types of its items.
+  assert.equal(fixtureValue.state.roundsSeen.length, 1);
+  assert.equal(fixtureValue.state.roundsSeen[0].kind, 'device-import-apply');
+  assert.equal(fixtureValue.state.roundsSeen[0].changes.length, 7);
+  assert.equal(fixtureValue.reader.calls.length, 1);
+  // One PATCH part per field item, and one status part per action and reason.
+  const parts = fixtureValue.reader.calls[0];
+  assert.deepEqual(
+    parts.map((part) => [part.id, part.callType, part.deviceIds]),
+    [
+      ['patch:d1', 'patch', ['d1']],
+      ['patch:d6', 'patch', ['d6']],
+      ['status:1', 'status', ['d1', 'd2']],
+      ['status:2', 'status', ['d3']],
+      ['status:3', 'status', ['d5']],
+      ['status:4', 'status', ['d4']],
+    ],
+  );
+  // A status part carries one action and one reason.
+  assert.deepEqual(
+    parts
+      .filter((part) => part.callType === 'status')
+      .map((part) => [part.action, part.reason ?? null]),
+    [
+      ['disable', null],
+      ['reenable', null],
+      ['deprovision', 'DEPROVISION_REASON_DIFFERENT_MODEL_REPLACEMENT'],
+      ['deprovision', 'DEPROVISION_REASON_RETIRING_DEVICE'],
+    ],
+  );
+  // The round version lists operation numbers in part order. A device that holds a field item
+  // and a status item contributes two numbers.
+  const versions = stagedVersions(fixtureValue.store);
+  assert.deepEqual(versions[0].sending, ['1', '7', '2', '3', '4', '6', '5']);
+  assert.deepEqual(
+    versions[0].items.map((item) => item.outcome),
+    Array(7).fill('pending'),
+  );
+  const final = versions.at(-1);
+  assert.deepEqual(final.sending, []);
+  assert.deepEqual(
+    final.items.map((item) => [item.operationNumber, item.outcome]),
+    [
+      [1, 'succeeded'],
+      [2, 'succeeded'],
+      [3, 'succeeded'],
+      [4, 'succeeded'],
+      [5, 'succeeded'],
+      [6, 'succeeded'],
+      [7, 'succeeded'],
+    ],
+  );
+  // Each item keeps the entity value of its own type: fields for a field item, status for a
+  // status item, of the action that item names.
+  assert.deepEqual(
+    fixtureValue.state.publishCalls
+      .at(-1)
+      .entities.map((element) => [
+        element.operationNumber,
+        element.deviceId,
+        element.values,
+      ]),
+    [
+      [1, 'd1', { annotatedLocation: '/School B' }],
+      [2, 'd1', { status: 'DISABLED' }],
+      [3, 'd2', { status: 'DISABLED' }],
+      [4, 'd3', { status: 'ACTIVE' }],
+      [5, 'd4', { status: 'DEPROVISIONED' }],
+      [6, 'd5', { status: 'DEPROVISIONED' }],
+      [7, 'd6', { annotatedLocation: '/School B' }],
+    ],
+  );
+});
+
+test('a mixed import batch cuts rounds at the limit and keeps one request in flight', async (t) => {
+  const fixtureValue = fixture({ kind: 'device-import-apply' });
+  fixtureValue.state.settings = { ...settings, googleBatchLimit: 4 };
+  seedInput(
+    fixtureValue.store,
+    inputFile([
+      importFieldItem(1, 'd1'),
+      importStatusItem(2, 'd2', 'disable'),
+      importFieldItem(3, 'd3'),
+      importStatusItem(4, 'd4', 'disable'),
+      importFieldItem(5, 'd5'),
+      importStatusItem(6, 'd6', 'disable'),
+      importFieldItem(7, 'd7'),
+      importStatusItem(8, 'd8', 'disable'),
+      importFieldItem(9, 'd9'),
+      importStatusItem(10, 'd10', 'disable'),
+    ]),
+  );
+  const { google, reader } = productionReader(t, (part) =>
+    part.method === 'PATCH'
+      ? directoryDeviceReply(part.key, {
+          annotatedLocation: part.body.annotatedLocation,
+        })
+      : {
+          status: 200,
+          body: {
+            changeChromeOsDeviceStatusResults: part.body.deviceIds.map(
+              (deviceId) => ({ deviceId, response: {} }),
+            ),
+          },
+        },
+  );
+  fixtureValue.reader = reader;
+  const answer = await runnerOf(fixtureValue, {
+    sleep: async (milliseconds) => {
+      fixtureValue.state.clockMs += milliseconds;
+      return true;
+    },
+  }).run(
+    requestOf({ kind: 'device-import-apply' }),
+    AbortSignal.timeout(5_000),
+  );
+  assert.equal(answer.outcome, 'settled');
+  assert.deepEqual(
+    stagedVersions(fixtureValue.store)
+      .at(-1)
+      .items.map((item) => item.outcome),
+    Array(10).fill('succeeded'),
+  );
+  // Three rounds of four, four, and two items. The status part of a round carries both devices.
+  assert.equal(google.sent.length, 3);
+  assert.deepEqual(
+    google.sent.map((parts) => parts.length),
+    [3, 3, 2],
+  );
+  const itemCount = (parts) =>
+    parts.reduce(
+      (total, part) =>
+        total + (part.method === 'PATCH' ? 1 : part.body.deviceIds.length),
+      0,
+    );
+  assert.deepEqual(google.sent.map(itemCount), [4, 4, 2]);
+  // One call keeps one request in flight.
+  assert.equal(google.state.maxActive, 1);
+  const versions = stagedVersions(fixtureValue.store);
+  assert.deepEqual(
+    versions.map((version) => version.sending),
+    [['1', '3', '2', '4'], ['5', '7', '6', '8'], ['9', '10'], []],
+  );
+});
+
+test('a lost mixed round reads the device once for its field item and its status item', async () => {
+  const fixtureValue = fixture({ kind: 'device-import-apply' });
+  seedInput(
+    fixtureValue.store,
+    inputFile([
+      importFieldItem(1, 'd1'),
+      importStatusItem(2, 'd1', 'disable'),
+      importFieldItem(3, 'd2'),
+    ]),
+  );
+  seedCurrent(
+    fixtureValue.store,
+    fixtureValue.state,
+    resultFile(
+      1,
+      [
+        resultItem(1, 'pending'),
+        resultItem(2, 'pending'),
+        resultItem(3, 'pending'),
+      ],
+      ['1', '2'],
+    ),
+  );
+  const answer = await runnerOf(fixtureValue).run(
+    requestOf({ kind: 'device-import-apply' }),
+    AbortSignal.timeout(5_000),
+  );
+  assert.equal(answer.outcome, 'settled');
+  // One read of the device that holds two interrupted items. Its `sending` list names operation
+  // numbers, so each item becomes unknown with `interrupted`.
+  assert.deepEqual(fixtureValue.state.readBacks, [['d1']]);
+  // Each interrupted item settles by its own type, and only the untouched item goes to Google.
+  assert.deepEqual(
+    fixtureValue.reader.calls.map((parts) => parts.map((part) => part.id)),
+    [['patch:d2']],
+  );
+  const final = stagedVersions(fixtureValue.store).at(-1);
+  assert.deepEqual(
+    final.items.map((item) => [
+      item.operationNumber,
+      item.outcome,
+      item.verifiedBy,
+    ]),
+    [
+      [1, 'succeeded', 'read-back'],
+      [2, 'succeeded', 'read-back'],
+      [3, 'succeeded', 'write-response'],
+    ],
+  );
+});
+
+test('a transient answer on a status part is final and the read-back settles it', async () => {
+  const fixtureValue = fixture({ kind: 'device-import-apply' });
+  fixtureValue.state.importPartFailure = (part) =>
+    part.callType === 'status'
+      ? {
+          kind: 'transient',
+          status: 503,
+          reason: null,
+          attempts: { quota: 0, transient: 1 },
+          body: null,
+        }
+      : null;
+  seedInput(
+    fixtureValue.store,
+    inputFile([importFieldItem(1, 'd1'), importStatusItem(2, 'd2', 'disable')]),
+  );
+  const answer = await runnerOf(fixtureValue, {
+    sleep: async (milliseconds) => {
+      fixtureValue.state.clockMs += milliseconds;
+      return true;
+    },
+  }).run(
+    requestOf({ kind: 'device-import-apply' }),
+    AbortSignal.timeout(5_000),
+  );
+  assert.equal(answer.outcome, 'settled');
+  // A status POST never repeats on a transient answer, so the item waits for the read-back.
+  assert.deepEqual(
+    fixtureValue.reader.calls.map((parts) => parts.map((part) => part.id)),
+    [['patch:d1', 'status:1']],
+  );
+  assert.deepEqual(fixtureValue.state.readBacks, [['d2']]);
+  const final = stagedVersions(fixtureValue.store).at(-1);
+  assert.deepEqual(
+    final.items.map((item) => [
+      item.operationNumber,
+      item.outcome,
+      item.verifiedBy,
+    ]),
+    [
+      [1, 'succeeded', 'write-response'],
+      [2, 'succeeded', 'read-back'],
+    ],
+  );
+});
+
+test('a quota stall past the limit fails the field item and the status item', async () => {
+  const fixtureValue = fixture({ kind: 'device-import-apply' });
+  fixtureValue.state.importPartFailure = () => ({
+    kind: 'quota',
+    status: 0,
+    reason: 'quota-time-limit',
+    attempts: { quota: 2, transient: 0 },
+    body: null,
+  });
+  seedInput(
+    fixtureValue.store,
+    inputFile([importFieldItem(1, 'd1'), importStatusItem(2, 'd2', 'disable')]),
+  );
+  const answer = await runnerOf(fixtureValue).run(
+    requestOf({ kind: 'device-import-apply' }),
+    AbortSignal.timeout(5_000),
+  );
+  assert.equal(answer.outcome, 'settled');
+  // A quota stop is not a job failure, and a failed item is never read back.
+  assert.equal(answer.failure, null);
+  assert.deepEqual(fixtureValue.state.readBacks, []);
+  const final = stagedVersions(fixtureValue.store).at(-1);
+  assert.deepEqual(
+    final.items.map((item) => [item.outcome, item.reason]),
+    [
+      ['failed', 'quota-time-limit'],
+      ['failed', 'quota-time-limit'],
+    ],
+  );
+});
+
+test('a cancel request during a mixed round keeps the unsent items at home', async () => {
+  const fixtureValue = fixture({ kind: 'device-import-apply' });
+  fixtureValue.state.settings = { ...settings, googleBatchLimit: 2 };
+  fixtureValue.state.onPublish = (version) => {
+    if (version === 2) fixtureValue.state.cancelRequested = true;
+  };
+  seedInput(
+    fixtureValue.store,
+    inputFile([
+      importFieldItem(1, 'd1'),
+      importStatusItem(2, 'd2', 'disable'),
+      importFieldItem(3, 'd3'),
+      importStatusItem(4, 'd4', 'disable'),
+    ]),
+  );
+  const answer = await runnerOf(fixtureValue).run(
+    requestOf({ kind: 'device-import-apply' }),
+    AbortSignal.timeout(5_000),
+  );
+  assert.equal(answer.outcome, 'settled');
+  // Only the first round left, so one request holds four parts of two items each.
+  assert.deepEqual(
+    fixtureValue.reader.calls.map((parts) => parts.map((part) => part.id)),
+    [['patch:d1', 'status:1']],
+  );
+  const final = stagedVersions(fixtureValue.store).at(-1);
+  assert.deepEqual(
+    final.items.map((item) => [item.operationNumber, item.outcome]),
+    [
+      [1, 'succeeded'],
+      [2, 'succeeded'],
+      [3, 'cancelled'],
+      [4, 'cancelled'],
     ],
   );
 });
