@@ -373,6 +373,12 @@ export class DeviceExportImportStore {
   private readonly feeds = inject(LiveFeeds);
   /** The one shared connection of `/api/events` in this tab (finding 7). */
   private subscription: LiveFeedSubscription | null = null;
+  /**
+   * The read that follows a monitor which waits for its file. A `job-changed` message can
+   * be lost, so the monitor reads the job's own state until its file arrives (design 8,
+   * live updates).
+   */
+  private monitorRead: ReturnType<typeof setTimeout> | undefined;
   /** The header check of the last chosen file, so a mode change rechecks the same file. */
   private chosenFile: File | null = null;
   /** Each file choice invalidates the header check of the earlier one. */
@@ -2436,6 +2442,35 @@ export class DeviceExportImportStore {
     this.loading.set(false);
     this.reader.stop();
     this.stopFeed();
+    this.clearMonitorRead();
+  }
+
+  /**
+   * A monitor that waits for its file reads the job again after 5 s, the wait of a failed
+   * read. A lost `job-changed` message must not leave the running snapshot on screen after
+   * the job finished (design 8, live updates).
+   */
+  private armMonitorRead(): void {
+    this.clearMonitorRead();
+    if (!this.monitorWaiting()) return;
+    this.monitorRead = setTimeout(() => {
+      this.monitorRead = undefined;
+      void this.reader.request();
+    }, MONITOR_READ_MS);
+  }
+
+  private clearMonitorRead(): void {
+    if (this.monitorRead !== undefined) clearTimeout(this.monitorRead);
+    this.monitorRead = undefined;
+  }
+
+  /** The monitor step holds a job that has not published its file yet. */
+  private monitorWaiting(): boolean {
+    if (!this.open() || this.step() !== 'monitor') return false;
+    const job = this.job();
+    if (job === null || job.exportFile !== null) return false;
+    // A completed job without a file still prepares its Sheet, and its file follows.
+    return !finished(job) || job.status === 'completed';
   }
 
   /** The one shared feed of this tab. The dialog opens no connection of its own (finding 7). */
@@ -2658,6 +2693,8 @@ export class DeviceExportImportStore {
           }
         } else if (detail.data.action === 'export-devices') {
           this.step.set(detail.data.exportFile ? 'file' : 'monitor');
+          // The monitor reads the job again, so a lost message cannot hold a snapshot.
+          this.armMonitorRead();
         }
       }
       return [
@@ -2753,6 +2790,12 @@ function sameOpenPlan(
 
 /** The browser gives the upload the deadline of the edge path (design section 4). */
 const UPLOAD_TIMEOUT_MS = 30 * 60 * 1000;
+
+/**
+ * The wait before a monitor reads its job again. It matches the 5 s that a failed read waits
+ * and the 5 s that the publish relay holds a status change (finding 7).
+ */
+const MONITOR_READ_MS = 5000;
 
 /** The routes of one import (design section 1). */
 function importBase(displayId: string): string {
