@@ -63,9 +63,7 @@ const previewActions = [
 ] as const;
 /** The action of one sealed preview (IMP-2 addendum section 2.2). */
 export const jobBatchPreviewActionSchema = z.enum(previewActions);
-export type JobBatchPreviewAction = z.infer<
-  typeof jobBatchPreviewActionSchema
->;
+export type JobBatchPreviewAction = z.infer<typeof jobBatchPreviewActionSchema>;
 
 /**
  * The job actions (IMP-2 addendum section 2.2). `import-changes` names the one import job; the
