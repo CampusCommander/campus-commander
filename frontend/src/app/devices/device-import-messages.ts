@@ -678,46 +678,22 @@ export function executeConfirmTitle(changes: number, devices: number): string {
   }?`;
 }
 
-const NUMBER_WORDS = [
-  'zero',
-  'one',
-  'two',
-  'three',
-  'four',
-  'five',
-  'six',
-  'seven',
-] as const;
-
-/** The mockup spells the job counts below eight: "four jobs", "three status jobs". */
-function spellCount(value: number): string {
-  return NUMBER_WORDS[value] ?? value.toLocaleString('en-US');
-}
-
 /**
- * The jobs that Execute creates (state 16). The update job runs first, and the status jobs of an
- * import wait for it (design section 3). A plan with field changes only creates the update job, and
- * a plan with status changes only creates one job per action.
+ * The job that Execute creates (state 16, G3 A). One import job runs the field changes and the
+ * status changes side by side, so the line names the kinds that the plan holds. A plan with no
+ * change has no job and no approved sentence, so it answers no line.
  */
 export function executeJobsLine(
   fieldChanges: boolean,
-  statusJobs: number,
+  statusChanges: boolean,
 ): string {
-  if (fieldChanges && statusJobs > 1)
-    return `Execute creates ${spellCount(
-      statusJobs + 1,
-    )} jobs. The update job runs first. The ${spellCount(
-      statusJobs,
-    )} status jobs start after it ends.`;
-  if (fieldChanges && statusJobs === 1)
-    return 'Execute creates two jobs. The update job runs first. The status job starts after it ends.';
+  if (fieldChanges && statusChanges)
+    return 'Execute creates one job. It runs the field changes and the status changes side by side.';
   if (fieldChanges)
-    return 'Execute creates one job. The update job runs first.';
-  if (statusJobs === 1)
-    return 'Execute creates one job. It runs its own action.';
-  return `Execute creates ${spellCount(
-    statusJobs,
-  )} status jobs. Each one runs its own action.`;
+    return 'Execute creates one job. It runs the field changes.';
+  if (statusChanges)
+    return 'Execute creates one job. It runs the status changes.';
+  return '';
 }
 
 /** The line under the job sequence: the rejected rows of the plan stay out (state 16). */
@@ -930,30 +906,6 @@ export function importFailureView(job: JobDetail | null): ImportFailureView {
   };
 }
 
-/**
- * The cancel question of an import's update job (state 25, design section 9, behavior 10). XF3
- * wires it to the built cancel question; this card drafts the two sentences.
- */
-export function importWaitingJobLine(
-  importDisplayId: string,
-  waiting: readonly string[],
-): string {
-  return `Import ${importDisplayId} · ${listJobIds(waiting)} start after this job ends`;
-}
-
-export function importCancelQuestionLine(waiting: readonly string[]): string {
-  return `The waiting status ${waiting.length === 1 ? 'job' : 'jobs'} ${listJobIds(
-    waiting,
-  )} also end Cancelled and never start.`;
-}
-
-function listJobIds(ids: readonly string[]): string {
-  if (ids.length === 0) return 'no status job';
-  if (ids.length === 1) return ids[0];
-  if (ids.length === 2) return `${ids[0]} and ${ids[1]}`;
-  return `${ids.slice(0, -1).join(', ')}, and ${ids[ids.length - 1]}`;
-}
-
 /** A byte count in the mockup style: "7.8 KB". */
 export function formatBytes(sizeBytes: number): string {
   if (sizeBytes < 1024) return `${sizeBytes} bytes`;
@@ -1034,7 +986,7 @@ export const REVIEW_HELP_PLAN: readonly string[] = Object.freeze([
 export const REVIEW_HELP_EXECUTE_HEAD = 'Execute';
 export const REVIEW_HELP_EXECUTE: readonly string[] = Object.freeze([
   'Execute runs the valid rows only. Rejected rows never run.',
-  'Execute creates one update job for the field changes and one job for each status change. The status jobs start after the update job ends.',
+  'Execute creates one job for the valid rows. It runs the field changes and the status changes side by side.',
   'Deprovision needs the typed word DEPROVISION.',
 ]);
 export const REVIEW_HELP_REJECTED_HEAD = 'Rejected rows and warnings';

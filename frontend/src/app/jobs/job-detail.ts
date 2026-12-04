@@ -132,6 +132,11 @@ export class JobDetailPage implements OnChanges, OnDestroy {
     const job = this.store.job();
     return job ? canReconcile(this.auth, job) : false;
   });
+  /** The Reconcile grant of one unknown row. A row of an import job answers its own grant. */
+  protected readonly canReconcileRow = (operation: JobOperation): boolean => {
+    const job = this.store.job();
+    return job ? canReconcile(this.auth, job, operation) : false;
+  };
   protected readonly canOpenDevices = computed(() =>
     devicesReadable(this.auth),
   );
@@ -182,8 +187,7 @@ export class JobDetailPage implements OnChanges, OnDestroy {
     return job ? reasonLine(job) : null;
   });
   /**
-   * The import line of a plan job: its import, and the status jobs that wait for an update job
-   * (behavior 10, state 25).
+   * The import line of a plan job: its import (behavior 10, G7 A).
    */
   protected readonly importPlan = computed(() => {
     const job = this.store.job();

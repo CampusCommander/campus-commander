@@ -219,11 +219,27 @@ describe('progressLines', () => {
     ]);
   });
 
-  it('follows the held frame row', () => {
-    expect(progressLines(summary({ status: 'held' }))).toEqual([
-      'Waiting to start',
-      'Google backoff',
-    ]);
+  it('keeps the held row of an export and a refresh job', () => {
+    // A device write job never reaches held after card B10a (J12). The export and refresh
+    // branches keep their frame row.
+    expect(
+      progressLines(
+        summary({
+          action: 'export-devices',
+          displayId: 'EXP-001',
+          status: 'held',
+        }),
+      ),
+    ).toEqual(['Not started', 'Waiting for Google']);
+    expect(
+      progressLines(
+        summary({
+          action: 'refresh-inventory',
+          displayId: 'REF-001',
+          status: 'held',
+        }),
+      ),
+    ).toEqual(['Waiting to start', 'Google backoff']);
   });
 
   it('follows the queued frame row', () => {
@@ -543,6 +559,7 @@ it('lists every job action in the Actions filter', () => {
     'deprovision-devices',
     'export-devices',
     'validate-device-import',
+    'apply-device-import',
     'create-category',
     'edit-category',
     'delete-category',
@@ -554,6 +571,8 @@ it('lists every job action in the Actions filter', () => {
   // The two labels of state 26.
   expect(actionLabel('export-devices')).toBe('Export devices');
   expect(actionLabel('validate-device-import')).toBe('Validate device import');
+  // The import job follows the validation job (G13 A).
+  expect(actionLabel('apply-device-import')).toBe('Import changes');
 });
 
 it('shows a Powerwash job like a command job', () => {
@@ -715,16 +734,37 @@ describe('activity lines', () => {
     expect(runningLine(summary())).toBe('36 of 48 complete · Maya Chen');
   });
 
-  it('never promises a start time for a held job', () => {
-    const line = waitingLine(summary({ status: 'held' }));
-    expect(line).toBe('Held · Google backoff · Starts when Google allows');
-    expect(line).not.toMatch(/\d{1,2}:\d{2}/);
+  it('reads the queued line of a running job that awaits its first batch', () => {
+    // The server lists a pipeline job with a null start time as waiting (design 10.3).
+    const pipeline = summary({ status: 'running', startedAt: null });
+    expect(waitingLine(pipeline)).toBe(
+      'Queued — Will start automatically as soon as resources free up.',
+    );
+    // An import job is a pipeline job too (G15 A).
+    const importJob = summary({
+      action: 'apply-device-import',
+      displayId: 'CHG-001',
+      status: 'running',
+      startedAt: null,
+    });
+    expect(waitingLine(importJob)).toBe(
+      'Queued — Will start automatically as soon as resources free up.',
+    );
   });
 
-  it('names the waiting dispatch of a queued job', () => {
+  it('names the waiting dispatch of a queued user job', () => {
     expect(waitingLine(summary({ status: 'queued' }))).toBe(
       'Queued · Waiting for dispatch',
     );
+    expect(
+      waitingLine(
+        summary({
+          action: 'set-attributes',
+          entityType: 'user',
+          status: 'queued',
+        }),
+      ),
+    ).toBe('Queued · Waiting for dispatch');
   });
 
   it('reads an unknown outcome as needs review, never as success', () => {

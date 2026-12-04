@@ -55,8 +55,6 @@ const exportDetail = (overrides: Partial<JobDetail> = {}): JobDetail => ({
   importSource: null,
   plan: null,
   importDisplayId: null,
-  waitsForDisplayId: null,
-  waitingDisplayIds: null,
   planJobs: null,
   executionCounts: null,
   correlationId: 'dddddddd-dddd-4ddd-8ddd-dddddddddddd',
@@ -839,6 +837,12 @@ describe('DeviceExportImportDialog', () => {
     await render();
     expect(help?.textContent).toContain(
       'Reports writes the visible grid columns of the selected devices, in grid order.',
+    );
+    // The Review topic names the one job that Execute creates (string 6, G5 A).
+    toggles[3].click();
+    await render();
+    expect(help?.textContent).toContain(
+      'Execute creates one job for the valid rows. It runs the field changes and the status changes side by side.',
     );
     // The Drive topic of state 09 states the access rule last.
     toggles[4].click();

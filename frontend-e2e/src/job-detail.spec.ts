@@ -213,8 +213,6 @@ const reviewJob = {
   importSource: null,
   plan: null,
   importDisplayId: null,
-  waitsForDisplayId: null,
-  waitingDisplayIds: null,
   planJobs: null,
   executionCounts: null,
 };
@@ -254,8 +252,6 @@ const runningJob = {
   importSource: null,
   plan: null,
   importDisplayId: null,
-  waitsForDisplayId: null,
-  waitingDisplayIds: null,
   planJobs: null,
   executionCounts: null,
 };
@@ -305,8 +301,6 @@ const refreshJob = {
   importSource: null,
   plan: null,
   importDisplayId: null,
-  waitsForDisplayId: null,
-  waitingDisplayIds: null,
   planJobs: null,
   executionCounts: null,
 };
@@ -445,8 +439,6 @@ const png09Job = {
   importSource: null,
   plan: null,
   importDisplayId: null,
-  waitsForDisplayId: null,
-  waitingDisplayIds: null,
   planJobs: null,
   executionCounts: null,
 };
@@ -833,8 +825,6 @@ test('records the row range on the last attention page', async ({
         importSource: null,
         plan: null,
         importDisplayId: null,
-        waitsForDisplayId: null,
-        waitingDisplayIds: null,
         planJobs: null,
         executionCounts: null,
       },
@@ -913,8 +903,6 @@ test('shows refresh activity with failed device counts', async ({
         importSource: null,
         plan: null,
         importDisplayId: null,
-        waitsForDisplayId: null,
-        waitingDisplayIds: null,
         planJobs: null,
         executionCounts: null,
       },

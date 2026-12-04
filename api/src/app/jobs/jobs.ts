@@ -1203,10 +1203,6 @@ export class Jobs {
               changedAt: measuredAtOrNull(job['plan_changed_at']),
             },
       importDisplayId: job['import_display_id'] ?? null,
-      // The write jobs no longer wait for another job (card B10a). The contract keeps both fields
-      // until card F1 or a later card removes them with the client.
-      waitsForDisplayId: null,
-      waitingDisplayIds: null,
       planJobs:
         planJobs === null ? null : planJobs.map((row) => jobSummary(row, now)),
       executionCounts:

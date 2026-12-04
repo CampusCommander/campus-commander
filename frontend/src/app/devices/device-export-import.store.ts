@@ -290,17 +290,16 @@ export class DeviceExportImportStore {
    */
   readonly planDevices = computed(() => this.reportCounts()?.proposed ?? 0);
   /**
-   * The number of status jobs that Execute creates: one job for each nonempty action or
-   * reason group (section 7, step 8). The counts of a change summary are change counts, so
-   * each nonempty action adds one job (R2).
+   * Whether the plan holds a status change: a Disable, a Re-enable, or any Deprovision reason
+   * group (G3 A). Execute creates one job, so this flag names a kind, not a count.
    */
-  readonly planStatusJobs = computed(() => {
+  readonly hasStatusChanges = computed(() => {
     const changes = this.reportChanges();
-    if (!changes) return 0;
+    if (!changes) return false;
     return (
-      Number(changes.disable > 0) +
-      Number(changes.reenable > 0) +
-      changes.deprovision.length
+      changes.disable > 0 ||
+      changes.reenable > 0 ||
+      changes.deprovision.length > 0
     );
   });
   /** The views of the results table: All changes and Failed (design section 8, ruling 4). */

@@ -741,7 +741,7 @@ export class DeviceExportImportDialog {
   protected readonly phraseOk = computed(() =>
     phraseMatches('deprovision', this.store.typedPhrase()),
   );
-  /** The question, the jobs that Execute creates, and the rows that stay out (state 16). */
+  /** The question, the job that Execute creates, and the rows that stay out (state 16). */
   protected readonly confirmView = computed(() => {
     const changes = this.store.reportChanges();
     const counts = this.store.reportCounts();
@@ -750,7 +750,7 @@ export class DeviceExportImportDialog {
       title: executeConfirmTitle(this.executeCount(), this.planDeviceCount()),
       jobs: executeJobsLine(
         (changes?.fieldChanges ?? 0) > 0,
-        this.store.planStatusJobs(),
+        this.store.hasStatusChanges(),
       ),
       staysOut: rejected > 0 ? executeStaysOutLine(rejected) : '',
     };
@@ -843,11 +843,12 @@ export class DeviceExportImportDialog {
   protected readonly BACK_TO_REVIEW_LABEL = 'Back to review';
   protected readonly DEPROVISION_MANAGEMENT = DEPROVISION_MANAGEMENT;
   protected readonly DEPROVISION_LOCAL_DATA = DEPROVISION_LOCAL_DATA;
-  /** The one job that runs first: the update job of the field changes (design section 3). */
+  /** The field change lines of the one import job (G4 A). */
   protected readonly fieldChangeStep = computed(() => {
     const changes = this.store.reportChanges();
     if (!changes || changes.fieldChanges <= 0) return null;
     return {
+      key: 'field-changes',
       action: 'Update device annotations',
       line: `${thousands(changes.fieldChanges)} field ${
         changes.fieldChanges === 1 ? 'change' : 'changes'
@@ -855,7 +856,9 @@ export class DeviceExportImportDialog {
       scope: deviceCountText(changes.fieldChangeDevices),
     };
   });
-  /** The status jobs that start after the update job ends, one for each action (section 3). */
+  /**
+   * The status lines of the one import job, one for each action or reason group (G4 A).
+   */
   protected readonly statusJobs = computed(() => {
     const changes = this.store.reportChanges();
     if (!changes) return [];
@@ -883,6 +886,14 @@ export class DeviceExportImportDialog {
         scope: deviceCountText(entry.devices),
       });
     return jobs;
+  });
+  /**
+   * The lines of the one numbered step of state 16 (G4 A): the field change line and each status
+   * line, all inside the one import job that Execute creates.
+   */
+  protected readonly planJobLines = computed(() => {
+    const field = this.fieldChangeStep();
+    return [...(field ? [field] : []), ...this.statusJobs()];
   });
   /** The one-way warning of each Deprovision reason (state 16). */
   protected readonly oneWay = computed(() =>

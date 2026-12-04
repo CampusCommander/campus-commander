@@ -161,8 +161,6 @@ const importDetail = (overrides: Partial<JobDetail> = {}): JobDetail => ({
   },
   plan: openPlan,
   importDisplayId: null,
-  waitsForDisplayId: null,
-  waitingDisplayIds: null,
   planJobs: null,
   executionCounts: null,
   exportFile: null,
@@ -774,9 +772,9 @@ describe('Execute and its results', () => {
     // The question names the changes of the plan.
     expect(text()).toContain('Execute 4 changes on 4 devices?');
     expect(text()).toContain(
-      'Execute creates two jobs. The update job runs first. The status job starts after it ends.',
+      'Execute creates one job. It runs the field changes and the status changes side by side.',
     );
-    // The sequence: the update job of the field changes, then the Re-enable job.
+    // The sequence: one numbered step holds the field lines and the Re-enable line (G4 A).
     const steps = [...(panel()?.querySelectorAll('.seq-job') ?? [])].map(
       (job) => ({
         number: job
@@ -796,7 +794,7 @@ describe('Execute and its results', () => {
         scope: '3 devices',
       },
       {
-        number: '2',
+        number: '1',
         action: 'Re-enable devices',
         line: null,
         scope: '1 device',
@@ -806,8 +804,11 @@ describe('Execute and its results', () => {
       'The 2 rejected rows stay out. Nothing in them runs.',
     );
     expect(
-      panel()?.querySelector('ol[aria-label="Jobs that Execute creates"]'),
+      panel()?.querySelector('ol[aria-label="Job that Execute creates"]'),
     ).not.toBeNull();
+    expect(panel()?.querySelectorAll('ol.seq.plan > .seq-step')).toHaveLength(
+      1,
+    );
     expect(panel()?.querySelector('mat-form-field')).toBeNull();
   });
 
@@ -1439,9 +1440,9 @@ describe('Execute and its results', () => {
     // Seven change lines on four proposed rows. A field change and a Disable of one device
     // count once in the device total (R2).
     expect(text()).toContain('Execute 7 changes on 4 devices?');
-    // One status job for the Disable action, not one for each disabled device (R2).
+    // One job holds the field changes and the Disable change (G3 A).
     expect(text()).toContain(
-      'Execute creates two jobs. The update job runs first. The status job starts after it ends.',
+      'Execute creates one job. It runs the field changes and the status changes side by side.',
     );
     const actions = [...(panel()?.querySelectorAll('.seq-job') ?? [])]
       .map((job) =>
@@ -1449,6 +1450,10 @@ describe('Execute and its results', () => {
       )
       .filter((action) => action);
     expect(actions).toEqual(['Update device annotations', 'Disable devices']);
+    // The two lines sit in one numbered step.
+    expect(
+      [...(panel()?.querySelectorAll('ol.seq.plan > .seq-step') ?? [])].length,
+    ).toBe(1);
   });
 
   it('matches the API phrase comparison exactly', async () => {

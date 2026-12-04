@@ -22,7 +22,10 @@ const grants = [
   { action: 'devices:read', scope: { kind: 'district', customerId } },
   { action: 'devices:write', scope: { kind: 'district', customerId } },
   { action: 'devices:bulk-actions', scope: { kind: 'district', customerId } },
+  { action: 'devices:status', scope: { kind: 'district', customerId } },
+  { action: 'devices:deprovision', scope: { kind: 'district', customerId } },
   { action: 'devices:export', scope: { kind: 'district', customerId } },
+  { action: 'jobs:read', scope: { kind: 'district', customerId } },
   { action: 'connection:diagnose', scope: { kind: 'district', customerId } },
 ];
 const rows = Array.from({ length: 6 }, (_, index) => ({
@@ -196,8 +199,6 @@ const exportJob = (
   importSource: null,
   plan: null,
   importDisplayId: null,
-  waitsForDisplayId: null,
-  waitingDisplayIds: null,
   planJobs: null,
   executionCounts: null,
   correlationId: 'dddddddd-dddd-4ddd-8ddd-dddddddddddd',
@@ -623,8 +624,6 @@ const importDetail = (run: ImportRun) => ({
   },
   plan: run === 'open' ? openPlan : executedPlan,
   importDisplayId: null,
-  waitsForDisplayId: null,
-  waitingDisplayIds: null,
   planJobs: run === 'open' ? null : planJobs(run),
   executionCounts:
     run === 'open'
@@ -829,6 +828,78 @@ const executeAnswer = {
   excluded: 0,
 };
 
+/**
+ * The detail of the one import job after it finishes: field rows and status rows in one job
+ * (IMP-2 addendum sections 9 and 15). The Re-enable row failed with its Google reason.
+ */
+const changeJobDetail = () => {
+  const now = new Date();
+  return {
+    jobId: updJobId,
+    displayId: 'CHG-001',
+    revision: 6,
+    action: 'apply-device-import',
+    status: 'completed-with-errors',
+    entityType: 'device',
+    scope: { kind: 'devices', deviceCount: 9 },
+    requestedBy: person,
+    createdAt: new Date(now.getTime() - 600_000).toISOString(),
+    startedAt: new Date(now.getTime() - 540_000).toISOString(),
+    finishedAt: new Date(now.getTime() - 480_000).toISOString(),
+    progress: {
+      total: 13,
+      succeeded: 12,
+      failed: 1,
+      unknown: 0,
+      skipped: 0,
+      expired: 0,
+      cancelled: 0,
+      pending: 0,
+    },
+    phase: null,
+    exportSummary: null,
+    exportFile: null,
+    // The plan facts belong to the validation job (design section 1).
+    importSummary: null,
+    cancelRequest: null,
+    failure: null,
+    confirmedBy: null,
+    previewDisplayId: null,
+    changes: null,
+    commandType: null,
+    statusAction: null,
+    deprovisionReason: null,
+    targetOrgUnitPaths: null,
+    importSource: null,
+    plan: null,
+    importDisplayId: 'IMP-001',
+    planJobs: null,
+    // The plan jobs and the executed counts belong to the validation job's detail.
+    executionCounts: null,
+    correlationId: 'dddddddd-dddd-4ddd-8ddd-dddddddddddd',
+    latestActivity: {
+      at: now.toISOString(),
+      failed: {
+        count: 1,
+        operations: [
+          {
+            operationId: 'CHG-001-9',
+            deviceId: 'C0A1-0007',
+            serialNumber: '04XTBHJ',
+            outcomeReason: 'status-conflict',
+            googleStatus: 400,
+            googleReason:
+              'A device with status ACTIVE does not allow this action.',
+            statusAction: 'reenable',
+            updatedAt: now.toISOString(),
+          },
+        ],
+      },
+      unknown: { count: 0, operations: [] },
+    },
+  };
+};
+
 /** The Devices page needs the session, a published inventory, and the export routes. */
 async function signIn(page: Page, options: MockOptions = {}) {
   await installLiveStreams(page);
@@ -973,6 +1044,8 @@ async function signIn(page: Page, options: MockOptions = {}) {
       return route.fulfill({
         json: exportJob('EXP-002', 'report', 'completed'),
       });
+    if (path === '/api/jobs/CHG-001')
+      return route.fulfill({ json: changeJobDetail() });
     if (path === '/api/jobs/activity/seen')
       return route.fulfill({ json: { seenAt: new Date().toISOString() } });
     if (options.importRun) {
@@ -1519,8 +1592,10 @@ test.describe('Execute and the results', () => {
       panel.getByRole('heading', { name: 'Execute 12 changes on 8 devices?' }),
     ).toBeVisible();
     await expect(panel).toContainText(
-      'Execute creates four jobs. The update job runs first. The three status jobs start after it ends.',
+      'Execute creates one job. It runs the field changes and the status changes side by side.',
     );
+    // One numbered step holds every line (G4 A).
+    await expect(panel.locator('ol.seq.plan > .seq-step')).toHaveCount(1);
     const jobs = panel.locator('.seq-job');
     await expect(jobs).toHaveCount(4);
     await expect(jobs.nth(0)).toContainText('Update device annotations');
@@ -1899,5 +1974,57 @@ test.describe('Execute and the results', () => {
     expect(hold.counts).toEqual(beforeFailed);
     hold.release();
     await expect(panel).toContainText('No change failed.');
+  });
+});
+
+/**
+ * The one import job on its own page: the field rows and the status rows of the plan share one
+ * job, its identity line names the import, and each row keeps its own failure text
+ * (IMP-2 addendum sections 9 and 15, G7 A, G11 A, G12 A).
+ */
+test.describe('the import job page', () => {
+  test('holds the field rows and the status rows of one plan', async ({
+    page,
+  }, testInfo) => {
+    await signIn(page, { importRun: 'finished' });
+    await page.goto('/jobs/CHG-001');
+    await expect(
+      page.getByText('Job CHG-001 · Completed with errors'),
+    ).toBeVisible();
+    // The identity line names the import (G7 A).
+    await expect(page.getByText('Import IMP-001')).toBeVisible();
+    // The job counts changes, and the field changes and the status change are one each (G12 A).
+    const succeeded = page
+      .locator('.counter')
+      .filter({ has: page.locator('dt', { hasText: 'Succeeded' }) });
+    await expect(succeeded.locator('dd')).toHaveText('12');
+    // The first page holds field rows and the status rows of the same job.
+    const rows = page.locator('section.operations tbody tr');
+    await expect(rows).toHaveCount(12);
+    await expect(
+      page
+        .locator('section.operations')
+        .getByText('Re-enable', { exact: true }),
+    ).toHaveCount(1);
+    // The status row keeps Google's reason as its failure text (G11 A).
+    await expect(
+      page
+        .locator('section.operations')
+        .getByText('A device with status ACTIVE does not allow this action.'),
+    ).toBeVisible();
+    await expect(
+      page.getByText('The status change for 04XTBHJ failed.'),
+    ).toHaveCount(0);
+    await page.evaluate(() => document.fonts.ready);
+    await page.screenshot({
+      path: testInfo.outputPath('17c-import-job-page.png'),
+    });
+    // The Re-enable row sits below the fixed 480 px scroll, so capture it too.
+    await page.locator('.table-scroll').evaluate((element) => {
+      element.scrollTop = element.scrollHeight;
+    });
+    await page.screenshot({
+      path: testInfo.outputPath('17c-import-job-page-tail.png'),
+    });
   });
 });

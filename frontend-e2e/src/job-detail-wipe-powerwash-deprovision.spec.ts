@@ -188,8 +188,6 @@ const powerwashJob = {
   importSource: null,
   plan: null,
   importDisplayId: null,
-  waitsForDisplayId: null,
-  waitingDisplayIds: null,
   planJobs: null,
   executionCounts: null,
 };
@@ -371,8 +369,6 @@ const deprovisionJob = {
   importSource: null,
   plan: null,
   importDisplayId: null,
-  waitsForDisplayId: null,
-  waitingDisplayIds: null,
   planJobs: null,
   executionCounts: null,
 };
@@ -410,8 +406,6 @@ const wipeJob = {
   importSource: null,
   plan: null,
   importDisplayId: null,
-  waitsForDisplayId: null,
-  waitingDisplayIds: null,
   planJobs: null,
   executionCounts: null,
 };
@@ -699,8 +693,6 @@ test('shows every Powerwash command state, including a cancelled command', async
         importSource: null,
         plan: null,
         importDisplayId: null,
-        waitsForDisplayId: null,
-        waitingDisplayIds: null,
         planJobs: null,
         executionCounts: null,
       },

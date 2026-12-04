@@ -1397,14 +1397,13 @@ export async function qualifyJobsApi({ runtime, migrator, issuer }) {
             }),
           (error) => error.name === 'ZodError',
         );
-        // The detail of the same job answers null waits.
+        // The detail of a refresh job holds no import.
         const detail = await jobs.detail(
           auditorSession,
           customer,
           job.display_id,
         );
-        assert.equal(detail.waitsForDisplayId, null);
-        assert.equal(detail.waitingDisplayIds, null);
+        assert.equal(detail.importDisplayId, null);
       },
     );
 

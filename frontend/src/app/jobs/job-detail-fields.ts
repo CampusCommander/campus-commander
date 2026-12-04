@@ -221,7 +221,9 @@ export function operationLabel(operation: JobOperation): string {
 }
 
 /** A command row has no Reconcile action (record default 4). */
-export function isCommandOperation(operation: JobOperation): boolean {
+export function isCommandOperation(
+  operation: Pick<JobOperation, 'operation'>,
+): boolean {
   return (
     operation.operation === 'reboot' ||
     operation.operation === 'wipe-users' ||
@@ -344,27 +346,51 @@ export function operationNumber(operationId: string): string | null {
  * A value row writes user attributes, so its Reconcile needs jobs:read and users:write
  * (B section 11). A command row offers none, because the operations grid excludes it
  * (record default 4, D13).
+ * An import job holds both row types, so its grant follows the row: a status row needs the grant
+ * of its own action and a field row needs devices:write (IMP-2 addendum section 9).
  */
 export function canReconcile(
   auth: InstanceType<typeof AuthStore>,
   job: Pick<JobDetail, 'action' | 'statusAction'>,
+  operation: Pick<JobOperation, 'operation'> | null = null,
 ): boolean {
   if (auth.metadata()?.phase !== 3) return false;
   if (isCommandJob(job)) return false;
   const grants = auth.session()?.identity.grants ?? [];
-  const action =
-    job.action === 'set-attributes'
-      ? 'users:write'
-      : job.statusAction === 'deprovision'
-        ? 'devices:deprovision'
-        : job.statusAction
-          ? 'devices:status'
-          : 'devices:write';
+  const action = reconcileGrant(job, operation);
   return (
     grants.some(
       (grant) => grant.action === 'jobs:read' || grant.action === 'jobs:manage',
     ) && grants.some((grant) => grant.action === action)
   );
+}
+
+/** The one grant that Reconcile of a row needs. An import row names its own action. */
+function reconcileGrant(
+  job: Pick<JobDetail, 'action' | 'statusAction'>,
+  operation: Pick<JobOperation, 'operation'> | null,
+): string {
+  if (job.action === 'set-attributes') return 'users:write';
+  // A status row of an import job answers its own operation, and a field row answers none.
+  const statusAction =
+    job.action === 'apply-device-import'
+      ? importStatusAction(operation)
+      : job.statusAction;
+  if (statusAction === 'deprovision') return 'devices:deprovision';
+  if (statusAction) return 'devices:status';
+  return 'devices:write';
+}
+
+/** The status action of one import row, or null for a field row. */
+function importStatusAction(
+  operation: Pick<JobOperation, 'operation'> | null,
+): 'disable' | 'reenable' | 'deprovision' | null {
+  const action = operation?.operation;
+  return action === 'disable' ||
+    action === 'reenable' ||
+    action === 'deprovision'
+    ? action
+    : null;
 }
 
 /** The Deprovision reason of the identity card (record D12, Figma 106:203). */
@@ -487,7 +513,7 @@ function capitalized(value: string): string {
   return value.charAt(0).toUpperCase() + value.slice(1);
 }
 
-/** The confirmed noun of the running question (choice 5). */
+/** The confirmed noun of the running question (choice 5, G12 A). */
 function confirmedNoun(job: JobDetail): { one: string; many: string } {
   if (
     job.action === 'disable-devices' ||
@@ -501,61 +527,29 @@ function confirmedNoun(job: JobDetail): { one: string; many: string } {
     job.action === 'powerwash-devices'
   )
     return { one: 'command', many: 'commands' };
+  // An import job counts changes: a field change and a status change are one each.
+  if (job.action === 'apply-device-import')
+    return { one: 'change', many: 'changes' };
   return { one: 'update', many: 'updates' };
+}
+
+/**
+ * The identity line of a plan job: its import (behavior 10, G7 A). A job of another kind has no
+ * import and reads no line.
+ */
+export function importPlanLine(
+  job: Pick<JobDetail, 'importDisplayId'>,
+): string | null {
+  const importId = job.importDisplayId;
+  return importId ? `Import ${importId}` : null;
 }
 
 /**
  * The question of one cancel (choices 3 to 7, the O1 refresh ruling, and state 25).
  * A running job names the pending count and the work already sent.
  * A job that has not started names every operation and the untouched devices.
- * The update job of an import adds the sentence that names the status jobs which wait for it.
  */
 export function cancelQuestion(job: JobDetail): CancelQuestion {
-  const question = baseCancelQuestion(job);
-  const waiting =
-    job.action === 'update-device-annotations' ? waitingJobsSentence(job) : '';
-  if (waiting === '') return question;
-  return { ...question, paragraphs: [...question.paragraphs, waiting] };
-}
-
-/** "A", "A and B", "A, B, and C" (state 25). */
-function andList(values: readonly string[]): string {
-  if (values.length <= 1) return values.join('');
-  if (values.length === 2) return `${values[0]} and ${values[1]}`;
-  return `${values.slice(0, -1).join(', ')}, and ${values.at(-1)}`;
-}
-
-/**
- * The identity line of a plan job: its import, and the status jobs that wait for an update job
- * (behavior 10). A job of another kind has no import and reads no line.
- */
-export function importPlanLine(
-  job: Pick<JobDetail, 'importDisplayId' | 'waitingDisplayIds'>,
-): string | null {
-  const importId = job.importDisplayId;
-  if (!importId) return null;
-  const waiting = job.waitingDisplayIds ?? [];
-  if (waiting.length === 0) return `Import ${importId}`;
-  const verb = waiting.length === 1 ? 'starts' : 'start';
-  return `Import ${importId} · ${andList(waiting)} ${verb} after this job ends`;
-}
-
-/**
- * The sentence that names the status jobs which wait for an update job (state 25). Those jobs
- * never start when the update job ends Cancelled.
- */
-export function waitingJobsSentence(
-  job: Pick<JobDetail, 'waitingDisplayIds'>,
-): string {
-  const waiting = job.waitingDisplayIds ?? [];
-  if (waiting.length === 0) return '';
-  if (waiting.length === 1)
-    return `The waiting status job ${waiting[0]} also ends Cancelled and never starts.`;
-  return `The waiting status jobs ${andList(waiting)} also end Cancelled and never start.`;
-}
-
-/** The question of one cancel, without the sentence that state 25 adds. */
-function baseCancelQuestion(job: JobDetail): CancelQuestion {
   const title = `Cancel pending work on ${job.displayId}?`;
   const confirmLabel = 'Cancel pending work';
   const succeeded = job.progress.succeeded;
@@ -620,10 +614,8 @@ function baseCancelQuestion(job: JobDetail): CancelQuestion {
   }
   const total =
     job.progress.total ?? job.scope.deviceCount ?? job.progress.pending ?? 0;
-  const waiting =
-    job.status === 'accepted' ||
-    job.status === 'queued' ||
-    job.status === 'held';
+  // A user job that still waits in its write slot has started nothing.
+  const waiting = job.status === 'accepted' || job.status === 'queued';
   if (waiting)
     return {
       title,
@@ -729,6 +721,7 @@ function requestedNoun(subject: FailureSubject): string {
  * A 401 or 403 that is not a quota refusal reads as a permission failure.
  * A status job names its status change; the default subject keeps the update copy.
  * A command names its issue refusal. Only commandFailureSentence claims execution.
+ * A row that passed the quota wait limit names the limit, not the reason code (J14, G10 A).
  */
 export function failureSentence(
   operation: JobFailedActivityOperation,
@@ -745,6 +738,8 @@ export function failureSentence(
       return `${serial} was not found in Google Workspace.`;
     case 'quota':
       return `Google quota stopped the ${subject} for ${serial}.`;
+    case 'quota-time-limit':
+      return `The ${subject} for ${serial} passed the quota wait limit. Try again later.`;
     case 'value-differs':
       return `${serial} does not hold the requested ${requestedNoun(subject)}.`;
     case 'invalid-response':
@@ -779,6 +774,8 @@ export function commandFailureSentence(
  * read-back failure has no Google reason. A command or status row keeps the step 5 line, which
  * names the Google reason. A cancelled command carries no Google reason of its own.
  * The job action decides the row kind: an edit-list update job answers `changes: null`.
+ * An import job holds both row kinds, so its field rows take the update sentence and its status
+ * rows keep the Google reason (G11 A). A quota wait limit names its own sentence on every row.
  */
 export function rowFailureText(
   job: Pick<JobDetail, 'action'>,
@@ -790,8 +787,31 @@ export function rowFailureText(
     operation.outcomeReason === 'command-cancelled'
   )
     return 'Google cancelled the command.';
+  if (operation.outcomeReason === 'quota-time-limit')
+    return failureSentence(operation, failureSubject(job, operation));
+  if (job.action === 'apply-device-import')
+    return importStatusAction(operation) === null
+      ? failureSentence(operation, 'update')
+      : operation.googleReason;
   if (job.action !== 'update-device-annotations') return operation.googleReason;
   return failureSentence(operation, 'update');
+}
+
+/** The subject of one failed row: its command, its status change, or its update. */
+function failureSubject(
+  job: Pick<JobDetail, 'action'>,
+  operation: Pick<JobOperation, 'operation'>,
+): FailureSubject {
+  if (isCommandOperation(operation)) return 'command';
+  if (
+    job.action === 'disable-devices' ||
+    job.action === 'reenable-devices' ||
+    job.action === 'deprovision-devices'
+  )
+    return 'status change';
+  if (job.action === 'apply-device-import' && importStatusAction(operation))
+    return 'status change';
+  return 'update';
 }
 
 /**
@@ -844,20 +864,27 @@ function sampleTime(
 /**
  * The first sample of each device. An update job answers one row per device and field, so one
  * device can supply several samples. Latest activity names each device once (mockup note 23).
+ * An import job names one sample per operation, because one device can hold a field row and a
+ * status row (G9 A).
  */
-function sampleDevices<T extends { deviceId: string }>(
+function sampleDevices<T extends { deviceId: string; operationId: string }>(
   samples: readonly T[],
+  action: JobDetail['action'],
 ): T[] {
-  const devices = new Set<string>();
+  const seen = new Set<string>();
   return samples.filter((sample) => {
-    if (devices.has(sample.deviceId)) return false;
-    devices.add(sample.deviceId);
+    const key =
+      action === 'apply-device-import' ? sample.operationId : sample.deviceId;
+    if (seen.has(key)) return false;
+    seen.add(key);
     return true;
   });
 }
 
-/** The noun of the confirmed operations in a write job. */
+/** The noun of the confirmed operations in a write job (G12 A, string 11). */
 function writeSubject(job: JobDetail): { one: string; many: string } {
+  if (job.action === 'apply-device-import')
+    return { one: 'change', many: 'changes' };
   return job.action === 'disable-devices' ||
     job.action === 'reenable-devices' ||
     job.action === 'deprovision-devices'
@@ -1030,26 +1057,32 @@ function exportActivityLine(job: JobDetail): string {
  * operation of the whole job. Counters supply the time and totals when no sample exists.
  * A refresh job has no operations, so its counters always supply the line.
  * A cancelled job leads with its cancel sentence (choice 14).
+ * An import job names the subject of each sample: a status row is a status change (G9 A).
  */
 export function latestActivityLine(job: JobDetail): string {
   if (job.action === 'refresh-inventory') return refreshCounterLine(job);
   if (job.action === 'export-devices') return exportActivityLine(job);
   if (isCommandJob(job)) return commandCounterLine(job);
   const cancelled = job.status === 'cancelled';
-  const subject =
+  const jobSubject: FailureSubject =
     job.action === 'disable-devices' ||
     job.action === 'reenable-devices' ||
     job.action === 'deprovision-devices'
       ? 'status change'
       : 'update';
+  const subject = (operation: JobFailedActivityOperation): FailureSubject =>
+    job.action === 'apply-device-import' && operation.statusAction
+      ? 'status change'
+      : jobSubject;
   const { failed, unknown } = job.latestActivity;
   // Every row of one device carries the result of its one PATCH, so its samples repeat.
-  const failedSamples = sampleDevices(failed.operations);
-  const unknownSamples = sampleDevices(unknown.operations);
+  // An import device can hold a field row and a status row, so its two samples both stay.
+  const failedSamples = sampleDevices(failed.operations, job.action);
+  const unknownSamples = sampleDevices(unknown.operations, job.action);
   if (failedSamples.length || unknownSamples.length) {
     const sentences = [
       ...failedSamples.map((operation: JobFailedActivityOperation) =>
-        failureSentence(operation, subject),
+        failureSentence(operation, subject(operation)),
       ),
       ...unknownSamples.map(reconciliationSentence),
     ];
@@ -1086,8 +1119,11 @@ export function latestActivityLine(job: JobDetail): string {
  * shape. A selection update job with one frozen change answers one row per device, so its device
  * total is exact. Every other update job answers one row per device and field: an edit list holds
  * its own fields per device, so the header counts devices and the row count stays unknown.
+ * An import job counts items: a field item holds one row per changed field, so the item count is
+ * not the row count (G8 A, patterns JOB-04).
  */
 function rowTotal(job: JobDetail): string | null {
+  if (job.action === 'apply-device-import') return null;
   if (job.action === 'update-device-annotations' && job.changes?.length !== 1)
     return null;
   return operationTotal(job).toLocaleString('en-US');
