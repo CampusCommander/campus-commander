@@ -437,9 +437,12 @@ export function expandUserDrillThrough(
     const parent = orgUnits.rows.find((row) => row.path === entry.path);
     // A path without a row holds no population user.
     if (!parent) return null;
-    const subtree = orgUnits.rows.filter((row) =>
-      liesUnder(row.path, entry.path),
-    );
+    // The root path `/` prefixes every row, but `liesUnder` expects a `/` separator and the root
+    // carries none. The root subtree is the whole answer. Ordinary paths keep the shared helper.
+    const subtree =
+      entry.path === '/'
+        ? [...orgUnits.rows]
+        : orgUnits.rows.filter((row) => liesUnder(row.path, entry.path));
     // A truncated answer omits rows past the cut, so the own counts of the subtree add up to
     // less than the row's total. Only a complete subtree expands to the whole count.
     const own = subtree.reduce((total, row) => total + row.ownUsers, 0);

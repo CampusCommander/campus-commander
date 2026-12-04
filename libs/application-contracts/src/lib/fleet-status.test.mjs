@@ -982,6 +982,87 @@ test('the user landing expands within over the answer rows', () => {
   );
 });
 
+test('the user landing expands the accepted root within over every row', () => {
+  const rootEntry = withinEntry('/');
+  assert.deepEqual(
+    userDrillThroughSchema.parse([rootEntry]),
+    [rootEntry],
+    'The drill-through schema accepts within /.',
+  );
+  const allPaths = [
+    '/',
+    '/Staff',
+    '/Students',
+    '/Students/High School',
+    '/Students/Middle School',
+  ];
+  assert.deepEqual(
+    expandUserDrillThrough([rootEntry], userAnswer.orgUnits),
+    [{ field: 'orgUnitPath', operator: 'in', values: allPaths }],
+    'The root row holds itself and every answer row under it.',
+  );
+  assert.deepEqual(
+    expandUserDrillThrough([suspendedEntry, rootEntry], userAnswer.orgUnits),
+    [
+      suspendedEntry,
+      { field: 'orgUnitPath', operator: 'in', values: allPaths },
+    ],
+    'A status chip before the root keeps its place.',
+  );
+  // The generated root link stays empty: it equals the total and clears every chip.
+  assert.deepEqual(
+    userEntriesOf(
+      userFleetStatusLink(userAnswer, { section: 'orgUnits', path: '/' }),
+    ),
+    [],
+  );
+  const truncated = userOrgAnswer(
+    [
+      {
+        path: '/',
+        ownUsers: 0,
+        totalUsers: 5,
+        ownSuspended: 0,
+        totalSuspended: 0,
+      },
+      {
+        path: '/Kept',
+        ownUsers: 2,
+        totalUsers: 2,
+        ownSuspended: 0,
+        totalSuspended: 0,
+      },
+    ],
+    true,
+  );
+  assert.equal(
+    expandUserDrillThrough([rootEntry], truncated.orgUnits),
+    null,
+    'A truncated root subtree stays incomplete.',
+  );
+  const over = userOrgAnswer([
+    {
+      path: '/',
+      ownUsers: 0,
+      totalUsers: 1001,
+      ownSuspended: 0,
+      totalSuspended: 0,
+    },
+    ...Array.from({ length: 1001 }, (_, index) => ({
+      path: `/Root/Unit ${String(index).padStart(4, '0')}`,
+      ownUsers: 1,
+      totalUsers: 1,
+      ownSuspended: 0,
+      totalSuspended: 0,
+    })),
+  ]);
+  assert.equal(
+    expandUserDrillThrough([rootEntry], over.orgUnits),
+    null,
+    '1,001 root rows exceed the OU chip cap.',
+  );
+});
+
 test('a user within path without a row has no link and no expansion', () => {
   assert.equal(
     expandUserDrillThrough([withinEntry('/Missing')], userAnswer.orgUnits),
