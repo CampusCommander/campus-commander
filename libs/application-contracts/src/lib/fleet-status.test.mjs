@@ -5,8 +5,14 @@ import {
   deviceFleetStatusSchema,
   deviceFleetStatusLink,
   expandDeviceDrillThrough,
+  expandUserDrillThrough,
+  suspendedUnitRows,
+  userDrillThroughSchema,
+  userFleetStatusLink,
+  userFleetStatusSchema,
 } from './fleet-status.ts';
 import { devicePredicateSchema } from './devices.ts';
+import { userPredicateSchema } from './users.ts';
 
 const sync = {
   customerId: 'C0123456',
@@ -591,4 +597,784 @@ test('the landing keeps predicates that need no expansion', () => {
     },
   ];
   assert.deepEqual(expandDeviceDrillThrough(entries, null), entries);
+});
+
+const userSync = {
+  customerId: 'C0123456',
+  generation: 3,
+  status: 'ready',
+  observedAt: '2026-11-30T11:08:00.000Z',
+  userCount: 6240,
+  failure: null,
+  startedAt: '2026-11-30T11:05:00.000Z',
+  checkedAt: '2026-11-30T11:08:00.000Z',
+  stale: false,
+};
+
+/** The frame 01 user answer: notes line 145 with the ancestors of each unit. */
+const userAnswer = {
+  sync: userSync,
+  readAt: '2026-11-30T14:15:00.000Z',
+  users: { total: 6240, suspended: 112 },
+  orgUnits: {
+    rows: [
+      {
+        path: '/',
+        ownUsers: 0,
+        totalUsers: 6240,
+        ownSuspended: 0,
+        totalSuspended: 112,
+      },
+      {
+        path: '/Staff',
+        ownUsers: 850,
+        totalUsers: 850,
+        ownSuspended: 13,
+        totalSuspended: 13,
+      },
+      {
+        path: '/Students',
+        ownUsers: 0,
+        totalUsers: 5390,
+        ownSuspended: 0,
+        totalSuspended: 99,
+      },
+      {
+        path: '/Students/High School',
+        ownUsers: 2980,
+        totalUsers: 2980,
+        ownSuspended: 61,
+        totalSuspended: 61,
+      },
+      {
+        path: '/Students/Middle School',
+        ownUsers: 2410,
+        totalUsers: 2410,
+        ownSuspended: 38,
+        totalSuspended: 38,
+      },
+    ],
+    truncated: false,
+  },
+};
+
+const suspendedEntry = {
+  field: 'status',
+  operator: 'is',
+  values: ['suspended'],
+};
+
+/** A user answer whose OU tree holds these rows. */
+function userOrgAnswer(rows, truncated = false) {
+  return { ...userAnswer, orgUnits: { rows, truncated } };
+}
+
+/** The entries of a user link URL. */
+function userEntriesOf(link) {
+  assert.equal(typeof link, 'string');
+  assert.match(link, /^\/users\?filters=/);
+  const url = new URL(link, 'https://example.org');
+  const filters = url.searchParams.get('filters');
+  return userDrillThroughSchema.parse(JSON.parse(filters));
+}
+
+test('the user answer schema accepts the frame 01 answer', () => {
+  const parsed = userFleetStatusSchema.parse(userAnswer);
+  assert.equal(parsed.users.total, 6240);
+  assert.equal(parsed.users.suspended, 112);
+  assert.equal(parsed.orgUnits.rows.length, 5);
+  assert.equal(
+    parsed.orgUnits.rows.find((row) => row.path === '/Students').totalUsers,
+    5390,
+    'The ancestor adds its descendants.',
+  );
+  // A connection-less answer keeps every section absent.
+  assert.equal(
+    userFleetStatusSchema.safeParse({
+      sync: null,
+      readAt: userAnswer.readAt,
+      users: null,
+      orgUnits: null,
+    }).success,
+    true,
+  );
+});
+
+test('the user answer schema is strict and bounds the OU rows', () => {
+  assert.equal(
+    userFleetStatusSchema.safeParse({ ...userAnswer, extra: true }).success,
+    false,
+  );
+  assert.equal(
+    userFleetStatusSchema.safeParse({
+      ...userAnswer,
+      timeZone: 'America/New_York',
+    }).success,
+    false,
+    'The user route takes no time zone.',
+  );
+  assert.equal(
+    userFleetStatusSchema.safeParse({ ...userAnswer, cutoffs: null }).success,
+    false,
+    'The user answer takes no cutoffs.',
+  );
+  assert.equal(
+    userFleetStatusSchema.safeParse({
+      ...userAnswer,
+      readAt: '2026-11-30',
+    }).success,
+    false,
+    'readAt is an ISO timestamp.',
+  );
+  assert.equal(
+    userFleetStatusSchema.safeParse({ ...userAnswer, users: { total: 6240 } })
+      .success,
+    false,
+    'The users section holds both counts.',
+  );
+  assert.equal(
+    userFleetStatusSchema.safeParse({
+      ...userAnswer,
+      orgUnits: {
+        rows: Array.from({ length: 10_001 }, () => ({
+          ...userAnswer.orgUnits.rows[0],
+        })),
+        truncated: true,
+      },
+    }).success,
+    false,
+    'The answer holds at most 10,000 rows.',
+  );
+  assert.equal(
+    userFleetStatusSchema.safeParse({
+      ...userAnswer,
+      orgUnits: {
+        rows: [{ ...userAnswer.orgUnits.rows[0], extra: true }],
+        truncated: false,
+      },
+    }).success,
+    false,
+    'An OU row is strict.',
+  );
+});
+
+test('the user drill-through schema holds user predicates, within, and the empty link', () => {
+  assert.deepEqual(
+    userDrillThroughSchema.parse([]),
+    [],
+    'An empty link clears every chip.',
+  );
+  assert.deepEqual(userDrillThroughSchema.parse([withinEntry('/Students')]), [
+    withinEntry('/Students'),
+  ]);
+  const entries = [
+    suspendedEntry,
+    { field: 'orgUnitPath', operator: 'in', values: ['/Staff'] },
+  ];
+  assert.deepEqual(userDrillThroughSchema.parse(entries), entries);
+  assert.equal(
+    userDrillThroughSchema.safeParse(Array(21).fill(withinEntry('/Students')))
+      .success,
+    false,
+    'A link holds at most 20 entries.',
+  );
+  assert.equal(
+    userDrillThroughSchema.safeParse([suspendedEntry, suspendedEntry]).success,
+    false,
+    'Each field occurs once.',
+  );
+  assert.equal(
+    userDrillThroughSchema.safeParse([
+      { field: 'orgUnitPath', operator: 'within', path: 'Students' },
+    ]).success,
+    false,
+    'A within path starts at the root.',
+  );
+});
+
+test('each user count gives its entries in table order', () => {
+  assert.deepEqual(
+    userEntriesOf(
+      userFleetStatusLink(userAnswer, { section: 'users', key: 'total' }),
+    ),
+    [],
+  );
+  assert.deepEqual(
+    userEntriesOf(
+      userFleetStatusLink(userAnswer, { section: 'users', key: 'suspended' }),
+    ),
+    [suspendedEntry],
+  );
+  const rootLink = userFleetStatusLink(userAnswer, {
+    section: 'orgUnits',
+    path: '/',
+  });
+  assert.deepEqual(userEntriesOf(rootLink), []);
+  assert.equal(
+    rootLink,
+    userFleetStatusLink(userAnswer, { section: 'users', key: 'total' }),
+    'The root row equals the total link.',
+  );
+  assert.deepEqual(
+    userEntriesOf(
+      userFleetStatusLink(userAnswer, { section: 'orgUnits', path: '/Staff' }),
+    ),
+    [withinEntry('/Staff')],
+  );
+  assert.deepEqual(
+    userEntriesOf(
+      userFleetStatusLink(userAnswer, {
+        section: 'orgUnits',
+        path: '/Students',
+      }),
+    ),
+    [withinEntry('/Students')],
+    'An OU row counts every status, so it carries no status entry.',
+  );
+  assert.deepEqual(
+    userEntriesOf(
+      userFleetStatusLink(userAnswer, { section: 'suspended', path: '/Staff' }),
+    ),
+    [
+      suspendedEntry,
+      { field: 'orgUnitPath', operator: 'in', values: ['/Staff'] },
+    ],
+    'A Suspended row names its own unit after the status entry.',
+  );
+});
+
+test('the Suspended 112 link carries the single status chip', () => {
+  const link = userFleetStatusLink(userAnswer, {
+    section: 'users',
+    key: 'suspended',
+  });
+  assert.equal(typeof link, 'string');
+  const filters = new URL(link, 'https://example.org').searchParams.get(
+    'filters',
+  );
+  assert.deepEqual(JSON.parse(filters), [
+    { field: 'status', operator: 'is', values: ['suspended'] },
+  ]);
+});
+
+test('a zero, null, or connection-less user count has no link', () => {
+  const zero = { ...userAnswer, users: { total: 0, suspended: 0 } };
+  assert.equal(
+    userFleetStatusLink(zero, { section: 'users', key: 'total' }),
+    null,
+  );
+  assert.equal(
+    userFleetStatusLink(zero, { section: 'users', key: 'suspended' }),
+    null,
+  );
+  const noUsers = { ...userAnswer, users: null };
+  assert.equal(
+    userFleetStatusLink(noUsers, { section: 'users', key: 'total' }),
+    null,
+  );
+  assert.equal(
+    userFleetStatusLink(
+      { ...userAnswer, sync: null },
+      { section: 'users', key: 'total' },
+    ),
+    null,
+    'A null sync has no link.',
+  );
+  assert.equal(
+    userFleetStatusLink(
+      { ...userAnswer, sync: null },
+      { section: 'suspended', path: '/Staff' },
+    ),
+    null,
+  );
+  const zeroRows = userOrgAnswer([
+    {
+      path: '/',
+      ownUsers: 0,
+      totalUsers: 0,
+      ownSuspended: 0,
+      totalSuspended: 0,
+    },
+  ]);
+  assert.equal(
+    userFleetStatusLink(zeroRows, { section: 'orgUnits', path: '/' }),
+    null,
+    'A zero root row has no link.',
+  );
+  assert.equal(
+    userFleetStatusLink(zeroRows, { section: 'suspended', path: '/' }),
+    null,
+  );
+  const unsuspended = userOrgAnswer([
+    {
+      path: '/',
+      ownUsers: 10,
+      totalUsers: 10,
+      ownSuspended: 0,
+      totalSuspended: 0,
+    },
+    {
+      path: '/Staff',
+      ownUsers: 10,
+      totalUsers: 10,
+      ownSuspended: 0,
+      totalSuspended: 0,
+    },
+  ]);
+  assert.equal(
+    userFleetStatusLink(unsuspended, { section: 'suspended', path: '/Staff' }),
+    null,
+    'A row without own suspended users has no link.',
+  );
+  assert.ok(
+    userFleetStatusLink(unsuspended, { section: 'orgUnits', path: '/Staff' }),
+    'The same OU row keeps its user link.',
+  );
+  assert.equal(
+    userFleetStatusLink(
+      { ...userAnswer, orgUnits: null },
+      { section: 'orgUnits', path: '/Staff' },
+    ),
+    null,
+  );
+  assert.equal(
+    userFleetStatusLink(
+      { ...userAnswer, orgUnits: null },
+      { section: 'suspended', path: '/Staff' },
+    ),
+    null,
+  );
+  assert.equal(
+    userFleetStatusLink(userAnswer, { section: 'orgUnits', path: '/Missing' }),
+    null,
+  );
+  assert.equal(
+    userFleetStatusLink(userAnswer, { section: 'suspended', path: '/Missing' }),
+    null,
+  );
+});
+
+test('the user landing expands within over the answer rows', () => {
+  const expanded = expandUserDrillThrough(
+    [withinEntry('/Students')],
+    userAnswer.orgUnits,
+  );
+  assert.deepEqual(expanded, [
+    {
+      field: 'orgUnitPath',
+      operator: 'in',
+      values: ['/Students', '/Students/High School', '/Students/Middle School'],
+    },
+  ]);
+  // Every expanded predicate passes the user predicate schema.
+  for (const predicate of expanded)
+    assert.ok(userPredicateSchema.safeParse(predicate).success);
+  assert.deepEqual(
+    expandUserDrillThrough(
+      [suspendedEntry, withinEntry('/Staff')],
+      userAnswer.orgUnits,
+    ),
+    [
+      suspendedEntry,
+      { field: 'orgUnitPath', operator: 'in', values: ['/Staff'] },
+    ],
+    'Expansion keeps the entries in order.',
+  );
+});
+
+test('the user landing expands the accepted root within over every row', () => {
+  const rootEntry = withinEntry('/');
+  assert.deepEqual(
+    userDrillThroughSchema.parse([rootEntry]),
+    [rootEntry],
+    'The drill-through schema accepts within /.',
+  );
+  const allPaths = [
+    '/',
+    '/Staff',
+    '/Students',
+    '/Students/High School',
+    '/Students/Middle School',
+  ];
+  assert.deepEqual(
+    expandUserDrillThrough([rootEntry], userAnswer.orgUnits),
+    [{ field: 'orgUnitPath', operator: 'in', values: allPaths }],
+    'The root row holds itself and every answer row under it.',
+  );
+  assert.deepEqual(
+    expandUserDrillThrough([suspendedEntry, rootEntry], userAnswer.orgUnits),
+    [
+      suspendedEntry,
+      { field: 'orgUnitPath', operator: 'in', values: allPaths },
+    ],
+    'A status chip before the root keeps its place.',
+  );
+  // The generated root link stays empty: it equals the total and clears every chip.
+  assert.deepEqual(
+    userEntriesOf(
+      userFleetStatusLink(userAnswer, { section: 'orgUnits', path: '/' }),
+    ),
+    [],
+  );
+  const truncated = userOrgAnswer(
+    [
+      {
+        path: '/',
+        ownUsers: 0,
+        totalUsers: 5,
+        ownSuspended: 0,
+        totalSuspended: 0,
+      },
+      {
+        path: '/Kept',
+        ownUsers: 2,
+        totalUsers: 2,
+        ownSuspended: 0,
+        totalSuspended: 0,
+      },
+    ],
+    true,
+  );
+  assert.equal(
+    expandUserDrillThrough([rootEntry], truncated.orgUnits),
+    null,
+    'A truncated root subtree stays incomplete.',
+  );
+  const over = userOrgAnswer([
+    {
+      path: '/',
+      ownUsers: 0,
+      totalUsers: 1001,
+      ownSuspended: 0,
+      totalSuspended: 0,
+    },
+    ...Array.from({ length: 1001 }, (_, index) => ({
+      path: `/Root/Unit ${String(index).padStart(4, '0')}`,
+      ownUsers: 1,
+      totalUsers: 1,
+      ownSuspended: 0,
+      totalSuspended: 0,
+    })),
+  ]);
+  assert.equal(
+    expandUserDrillThrough([rootEntry], over.orgUnits),
+    null,
+    '1,001 root rows exceed the OU chip cap.',
+  );
+});
+
+test('a user within path without a row has no link and no expansion', () => {
+  assert.equal(
+    expandUserDrillThrough([withinEntry('/Missing')], userAnswer.orgUnits),
+    null,
+  );
+  assert.equal(
+    expandUserDrillThrough([withinEntry('/Students')], null),
+    null,
+    'No answer holds no path set.',
+  );
+  assert.deepEqual(
+    expandUserDrillThrough([suspendedEntry], null),
+    [suspendedEntry],
+    'A link without within lands without an answer.',
+  );
+});
+
+test('/Staff Room lies outside the user subtree of /Staff', () => {
+  const narrow = userOrgAnswer([
+    {
+      path: '/',
+      ownUsers: 0,
+      totalUsers: 1002,
+      ownSuspended: 1,
+      totalSuspended: 1,
+    },
+    {
+      path: '/Staff',
+      ownUsers: 1,
+      totalUsers: 1,
+      ownSuspended: 1,
+      totalSuspended: 1,
+    },
+    {
+      path: '/Staff Room',
+      ownUsers: 1000,
+      totalUsers: 1000,
+      ownSuspended: 0,
+      totalSuspended: 0,
+    },
+    {
+      path: '/Staff/Office',
+      ownUsers: 1,
+      totalUsers: 1,
+      ownSuspended: 0,
+      totalSuspended: 0,
+    },
+  ]);
+  const link = userFleetStatusLink(narrow, {
+    section: 'orgUnits',
+    path: '/Staff',
+  });
+  assert.deepEqual(userEntriesOf(link), [withinEntry('/Staff')]);
+  assert.deepEqual(
+    expandUserDrillThrough(userEntriesOf(link), narrow.orgUnits),
+    [
+      {
+        field: 'orgUnitPath',
+        operator: 'in',
+        values: ['/Staff', '/Staff/Office'],
+      },
+    ],
+  );
+  assert.deepEqual(
+    userEntriesOf(
+      userFleetStatusLink(narrow, { section: 'suspended', path: '/Staff' }),
+    ),
+    [
+      suspendedEntry,
+      { field: 'orgUnitPath', operator: 'in', values: ['/Staff'] },
+    ],
+    'The Suspended row link names the unit alone.',
+  );
+});
+
+test('a truncated user answer refuses an incomplete subtree', () => {
+  const truncated = userOrgAnswer(
+    [
+      {
+        path: '/',
+        ownUsers: 0,
+        totalUsers: 5,
+        ownSuspended: 0,
+        totalSuspended: 0,
+      },
+      {
+        path: '/Kept',
+        ownUsers: 2,
+        totalUsers: 2,
+        ownSuspended: 0,
+        totalSuspended: 0,
+      },
+      {
+        path: '/Cut',
+        ownUsers: 0,
+        totalUsers: 3,
+        ownSuspended: 0,
+        totalSuspended: 0,
+      },
+      {
+        path: '/Cut/A',
+        ownUsers: 1,
+        totalUsers: 1,
+        ownSuspended: 0,
+        totalSuspended: 0,
+      },
+    ],
+    true,
+  );
+  assert.equal(
+    expandUserDrillThrough([withinEntry('/Cut')], truncated.orgUnits),
+    null,
+    'The own users of the subtree add up to less than its total.',
+  );
+  assert.equal(
+    userFleetStatusLink(truncated, { section: 'orgUnits', path: '/Cut' }),
+    null,
+    'An incomplete subtree holds no link.',
+  );
+  assert.deepEqual(
+    expandUserDrillThrough([withinEntry('/Kept')], truncated.orgUnits),
+    [{ field: 'orgUnitPath', operator: 'in', values: ['/Kept'] }],
+  );
+  assert.ok(
+    userFleetStatusLink(truncated, { section: 'orgUnits', path: '/Kept' }),
+    'A complete subtree of a truncated answer keeps its link.',
+  );
+});
+
+test('a user OU row with more than 1,000 subtree rows has no link', () => {
+  const children = (count, own) =>
+    Array.from({ length: count }, (_, index) => ({
+      path: `/Big/Unit ${String(index).padStart(4, '0')}`,
+      ownUsers: own,
+      totalUsers: own,
+      ownSuspended: 0,
+      totalSuspended: 0,
+    }));
+  const atLimit = userOrgAnswer([
+    {
+      path: '/',
+      ownUsers: 0,
+      totalUsers: 1998,
+      ownSuspended: 0,
+      totalSuspended: 0,
+    },
+    {
+      path: '/Big',
+      ownUsers: 0,
+      totalUsers: 1998,
+      ownSuspended: 0,
+      totalSuspended: 0,
+    },
+    ...children(999, 2),
+  ]);
+  const link = userFleetStatusLink(atLimit, {
+    section: 'orgUnits',
+    path: '/Big',
+  });
+  assert.ok(link, '1,000 subtree rows stay inside the chip cap.');
+  const expanded = expandUserDrillThrough(
+    userEntriesOf(link),
+    atLimit.orgUnits,
+  );
+  assert.equal(expanded[0].values.length, 1000);
+
+  const over = userOrgAnswer([
+    {
+      path: '/',
+      ownUsers: 0,
+      totalUsers: 1000,
+      ownSuspended: 0,
+      totalSuspended: 0,
+    },
+    {
+      path: '/Big',
+      ownUsers: 0,
+      totalUsers: 1000,
+      ownSuspended: 0,
+      totalSuspended: 0,
+    },
+    ...children(1000, 1),
+  ]);
+  assert.equal(
+    userFleetStatusLink(over, { section: 'orgUnits', path: '/Big' }),
+    null,
+    '1,001 subtree rows exceed the OU chip cap (E8).',
+  );
+  assert.equal(
+    expandUserDrillThrough([withinEntry('/Big')], over.orgUnits),
+    null,
+  );
+});
+
+test('each user OU row links exactly when its subtree expands', () => {
+  const over = userOrgAnswer([
+    {
+      path: '/',
+      ownUsers: 0,
+      totalUsers: 1000,
+      ownSuspended: 0,
+      totalSuspended: 0,
+    },
+    {
+      path: '/Big',
+      ownUsers: 0,
+      totalUsers: 1000,
+      ownSuspended: 0,
+      totalSuspended: 0,
+    },
+    ...Array.from({ length: 1000 }, (_, index) => ({
+      path: `/Big/Unit ${String(index).padStart(4, '0')}`,
+      ownUsers: 1,
+      totalUsers: 1,
+      ownSuspended: 0,
+      totalSuspended: 0,
+    })),
+  ]);
+  const truncated = userOrgAnswer(
+    [
+      {
+        path: '/',
+        ownUsers: 0,
+        totalUsers: 5,
+        ownSuspended: 0,
+        totalSuspended: 0,
+      },
+      {
+        path: '/Kept',
+        ownUsers: 2,
+        totalUsers: 2,
+        ownSuspended: 0,
+        totalSuspended: 0,
+      },
+      {
+        path: '/Cut',
+        ownUsers: 0,
+        totalUsers: 3,
+        ownSuspended: 0,
+        totalSuspended: 0,
+      },
+      {
+        path: '/Cut/A',
+        ownUsers: 1,
+        totalUsers: 1,
+        ownSuspended: 0,
+        totalSuspended: 0,
+      },
+    ],
+    true,
+  );
+  for (const candidate of [userAnswer, over, truncated]) {
+    for (const row of candidate.orgUnits.rows) {
+      const link = userFleetStatusLink(candidate, {
+        section: 'orgUnits',
+        path: row.path,
+      });
+      const entries = link ? userEntriesOf(link) : [withinEntry(row.path)];
+      const expanded = expandUserDrillThrough(entries, candidate.orgUnits);
+      assert.equal(link === null, expanded === null, `${row.path} agrees.`);
+    }
+  }
+});
+
+test('the suspended unit rows list each unit with its own suspended users', () => {
+  const rows = suspendedUnitRows(userAnswer);
+  assert.deepEqual(rows, [
+    { path: '/Staff', count: 13 },
+    { path: '/Students/High School', count: 61 },
+    { path: '/Students/Middle School', count: 38 },
+  ]);
+  assert.equal(
+    rows.reduce((total, row) => total + row.count, 0),
+    userAnswer.users.suspended,
+  );
+  assert.deepEqual(suspendedUnitRows({ ...userAnswer, orgUnits: null }), []);
+  const ordered = userOrgAnswer([
+    {
+      path: '/',
+      ownUsers: 0,
+      totalUsers: 3,
+      ownSuspended: 0,
+      totalSuspended: 3,
+    },
+    {
+      path: '/Students',
+      ownUsers: 0,
+      totalUsers: 3,
+      ownSuspended: 0,
+      totalSuspended: 3,
+    },
+    {
+      path: '/Staff/Office',
+      ownUsers: 2,
+      totalUsers: 2,
+      ownSuspended: 2,
+      totalSuspended: 2,
+    },
+    {
+      path: '/Staff',
+      ownUsers: 1,
+      totalUsers: 1,
+      ownSuspended: 1,
+      totalSuspended: 1,
+    },
+  ]);
+  assert.deepEqual(
+    suspendedUnitRows(ordered),
+    [
+      { path: '/Staff', count: 1 },
+      { path: '/Staff/Office', count: 2 },
+    ],
+    'Rows follow path order, and an ancestor with no own suspended user is absent.',
+  );
 });

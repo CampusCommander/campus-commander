@@ -5,6 +5,11 @@ import {
   deviceSyncStateSchema,
   type DevicePredicate,
 } from './devices';
+import {
+  userPredicateSchema,
+  userSyncStateSchema,
+  type UserPredicate,
+} from './users';
 
 /** The local date of the expiration bands. */
 const calendarDate = z
@@ -296,4 +301,172 @@ export function expandDeviceDrillThrough(
     .max(20)
     .safeParse(expanded);
   return parsed.success ? parsed.data : null;
+}
+
+const userCountsSchema = z.strictObject({
+  total: count,
+  suspended: count,
+});
+
+const userOrgUnitRowSchema = z.strictObject({
+  path: z.string().min(1).max(4096).startsWith('/'),
+  /** The users whose own path equals this path. */
+  ownUsers: count,
+  /** The users at this path and under it. */
+  totalUsers: count,
+  /** The suspended users whose own path equals this path. */
+  ownSuspended: count,
+  /** The suspended users at this path and under it. */
+  totalSuspended: count,
+});
+
+const userOrgUnitsSchema = z.strictObject({
+  rows: z.array(userOrgUnitRowSchema).max(10_000),
+  truncated: z.boolean(),
+});
+
+/** The user answer of design section 8.2. The user route takes no zone and no cutoffs. */
+export const userFleetStatusSchema = z.strictObject({
+  /** Null means no Google connection, and every count is then absent. */
+  sync: userSyncStateSchema.nullable(),
+  /** The server time of the statement. */
+  readAt: z.iso.datetime({ offset: true }),
+  users: userCountsSchema.nullable(),
+  orgUnits: userOrgUnitsSchema.nullable(),
+});
+export type UserFleetStatus = z.infer<typeof userFleetStatusSchema>;
+export type UserFleetUsers = z.infer<typeof userCountsSchema>;
+export type UserFleetOrgUnitRow = z.infer<typeof userOrgUnitRowSchema>;
+
+/** The URL-only entry of a user drill-through link. The page expands it on arrival. */
+const userDrillThroughEntrySchema = z.union([
+  userPredicateSchema,
+  z.strictObject({
+    field: z.literal('orgUnitPath'),
+    operator: z.literal('within'),
+    path: z.string().min(1).max(4096).startsWith('/'),
+  }),
+]);
+export type UserDrillThroughEntry = z.infer<typeof userDrillThroughEntrySchema>;
+
+/** The `?filters=` JSON of a user drill-through link. One chip per field. */
+export const userDrillThroughSchema = z
+  .array(userDrillThroughEntrySchema)
+  .max(20)
+  .refine(
+    (entries) =>
+      new Set(entries.map((entry) => entry.field)).size === entries.length,
+    { message: 'Each field occurs once.' },
+  );
+export type UserDrillThrough = z.infer<typeof userDrillThroughSchema>;
+
+/** The count that a user link opens. */
+export type UserFleetCountKey =
+  | { section: 'users'; key: 'total' | 'suspended' }
+  | { section: 'orgUnits'; path: string }
+  | { section: 'suspended'; path: string };
+
+function suspendedUsers(): UserPredicate {
+  return { field: 'status', operator: 'is', values: ['suspended'] };
+}
+
+function userLink(entries: UserDrillThroughEntry[]): string | null {
+  const parsed = userDrillThroughSchema.safeParse(entries);
+  if (!parsed.success) return null;
+  return `/users?filters=${encodeURIComponent(JSON.stringify(parsed.data))}`;
+}
+
+/**
+ * The drill-through link of one count of the user answer, or null for a count without a link.
+ * Design section 8.4. A zero count, a null section, and a null sync have no link.
+ */
+export function userFleetStatusLink(
+  answer: UserFleetStatus,
+  countKey: UserFleetCountKey,
+): string | null {
+  if (!answer.sync) return null;
+  if (countKey.section === 'users') {
+    const users = answer.users;
+    if (!users || users[countKey.key] <= 0) return null;
+    return userLink(countKey.key === 'suspended' ? [suspendedUsers()] : []);
+  }
+  if (countKey.section === 'orgUnits') {
+    const orgUnits = answer.orgUnits;
+    if (!orgUnits) return null;
+    const row = orgUnits.rows.find(
+      (candidate) => candidate.path === countKey.path,
+    );
+    if (!row || row.totalUsers <= 0) return null;
+    // The root row equals the total link: an empty entry list clears every chip.
+    if (countKey.path === '/') return userLink([]);
+    const entries: UserDrillThroughEntry[] = [
+      { field: 'orgUnitPath', operator: 'within', path: countKey.path },
+    ];
+    // E8: the landing must honor this link. The expansion refuses more than 1,000 paths and a
+    // subtree that the answer truncates, so the link and the landing hold one path set.
+    if (!expandUserDrillThrough(entries, orgUnits)) return null;
+    return userLink(entries);
+  }
+  const orgUnits = answer.orgUnits;
+  if (!orgUnits) return null;
+  const row = orgUnits.rows.find(
+    (candidate) => candidate.path === countKey.path,
+  );
+  if (!row || row.ownSuspended <= 0) return null;
+  // The row counts the suspended users whose own path is P, so the chip names P alone.
+  return userLink([
+    suspendedUsers(),
+    { field: 'orgUnitPath', operator: 'in', values: [countKey.path] },
+  ]);
+}
+
+/**
+ * The landing of a user drill-through URL: `within` P becomes the `orgUnitPath` `in` predicate of
+ * P and each answer row under P, sorted. Returns null when the answer holds no row for P, when the
+ * subtree is incomplete because a truncated answer omitted rows, or when a result fails the user
+ * predicate schema, for example more than 1,000 paths.
+ */
+export function expandUserDrillThrough(
+  entries: readonly UserDrillThroughEntry[],
+  orgUnits: UserFleetStatus['orgUnits'],
+): UserPredicate[] | null {
+  const expanded = entries.map((entry): unknown => {
+    if (entry.field !== 'orgUnitPath' || entry.operator !== 'within')
+      return entry;
+    if (!orgUnits) return null;
+    const parent = orgUnits.rows.find((row) => row.path === entry.path);
+    // A path without a row holds no population user.
+    if (!parent) return null;
+    // The root path `/` prefixes every row, but `liesUnder` expects a `/` separator and the root
+    // carries none. The root subtree is the whole answer. Ordinary paths keep the shared helper.
+    const subtree =
+      entry.path === '/'
+        ? [...orgUnits.rows]
+        : orgUnits.rows.filter((row) => liesUnder(row.path, entry.path));
+    // A truncated answer omits rows past the cut, so the own counts of the subtree add up to
+    // less than the row's total. Only a complete subtree expands to the whole count.
+    const own = subtree.reduce((total, row) => total + row.ownUsers, 0);
+    if (own < parent.totalUsers) return null;
+    return {
+      field: 'orgUnitPath',
+      operator: 'in',
+      values: subtree.map((row) => row.path).sort(),
+    };
+  });
+  const parsed = z.array(userPredicateSchema).max(20).safeParse(expanded);
+  return parsed.success ? parsed.data : null;
+}
+
+/** The rows of the Suspended users section: each unit with its own suspended users, in path order. */
+export function suspendedUnitRows(
+  answer: UserFleetStatus,
+): { path: string; count: number }[] {
+  const orgUnits = answer.orgUnits;
+  if (!orgUnits) return [];
+  return orgUnits.rows
+    .filter((row) => row.ownSuspended > 0)
+    .map((row) => ({ path: row.path, count: row.ownSuspended }))
+    .sort((left, right) =>
+      left.path < right.path ? -1 : left.path > right.path ? 1 : 0,
+    );
 }
