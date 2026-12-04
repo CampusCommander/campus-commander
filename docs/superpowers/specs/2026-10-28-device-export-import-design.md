@@ -55,7 +55,7 @@ The approval rulings of this card, in its numbering:
 | Same schema                                                  | Adds `importSource` `{ name, sizeBytes, rowsRead, candidateRows, refusalText }` for states 12, 23, and 24.                                                                                              |
 | Same schema                                                  | Adds `plan` `{ planId, revision, state, expiresAt, changedBy, changedAt }` (`td:667`).                                                                                                                  |
 | Same schema                                                  | Adds `importDisplayId`, `waitsForDisplayId`, and `waitingDisplayIds`, so job pages link both ways (`td:738`). Since fan-out card B10a both wait fields answer `null`, and fan-out card F1 removes them. |
-| Same schema                                                  | Adds `planJobs` and `executionCounts` to an IMP job with an executed plan (section 8).                                                                                                                  |
+| Same schema                                                  | Adds `planJobs` and `executionCounts` to an IMP job with an executed plan (section 8). Since IMP-2 `planJobs` holds the one import job.                                                                 |
 | `operationsQuerySchema`, `api/jobs/jobs.controller.ts:62-70` | Adds `number`, a repeatable filter of at most 10 operation numbers (section 8).                                                                                                                         |
 | `actionSchema`, `ac/authorization.ts:3-24`                   | Adds `devices:export` at platform and district scope. Its row joins `017:4-8` in the same card.                                                                                                         |
 | New `ac/csv.ts`                                              | An incremental RFC 4180 reader and a record writer. The edit template module holds no I/O (`tpl:16`).                                                                                                   |
@@ -72,7 +72,7 @@ The approval rulings of this card, in its numbering:
 | `POST /api/devices/imports/{displayId}/revalidate` | An empty object                                                  | The receipt of a new IMP job from the stored file (state 19)                  |
 | `GET /api/devices/imports/{displayId}/report`      | `view` (`proposed`, `rejected`, `warnings`, `failed`) and `page` | Counts, refresh facts, the change line, 10 lines at most, the total, the plan |
 | `GET /api/devices/imports/{displayId}/rejected`    | Nothing                                                          | The rejected rows as a CSV attachment                                         |
-| `POST /api/devices/imports/{displayId}/execute`    | `{ planId, planRevision, typedPhrase }`                          | `{ plan, receipts, conflicts, excluded }`                                     |
+| `POST /api/devices/imports/{displayId}/execute`    | `{ planId, planRevision, typedPhrase }`                          | `{ plan, receipts, conflicts, excluded }`, with one receipt since IMP-2       |
 | `POST /api/devices/imports/{displayId}/cancel`     | `{ planId, planRevision }`                                       | `{ plan }`                                                                    |
 
 - `columns` lists the report field IDs in grid order. An edit export sends none. `sort` holds the grid sort (`td:341`). Each receipt keeps the shape of `ac/device-updates.ts:159-169`.
@@ -127,14 +127,14 @@ The import counts follow `td:663`, with the stale devices read and the oldest ob
 
 **Where the report and the plan live.** The three line tables hold them, not artifacts. This departs from `td:610` and `td:931`. The report pages 10 lines by key (ruling 2). The execution counts join each change with its operation (`017:222-281`). Execute reads the plan with current values in pages (section 7). `cc.purge_jobs` (`017:2856-2857`) keeps write jobs today. It gains a step that deletes these lines 30 days after the job ends. The header, the mode, and the plan state stay with the job (`td:932-933`).
 
-**Change to job and operation.** `cc.link_device_import_jobs` fills `job_id` and `operation_number` of each change row by device ID. A field change maps to the update job, the operation of its device, and the field row (`017:271-281`). The operation keeps the outcome (`017:270`, `uf:23`). A status change maps to its status job and its device operation (`017:222-261`). A change without an operation or a field row does not run. Its `not_run_reason` reads `changed-after-validation`, `no-change-needed`, `removed`, or a status exclusion (`api/devices/device-actions.ts:99-119`).
+**Change to job and operation.** `cc.link_device_import_jobs` fills `job_id` and `operation_number` of each change row by device ID. Since IMP-2 a field change maps to the import job, the operation of its device, and the field row. The operation keeps the outcome (`017:270`, `uf:23`). A status change maps to the status operation of its device in the same job. A change without an operation or a field row does not run. Its `not_run_reason` reads `changed-after-validation`, `no-change-needed`, `removed`, or a status exclusion (`api/devices/device-actions.ts:99-119`).
 
 **The wait.** `cc.device_update_jobs` (`017:172-205`) gains `import_job_id` and `wait_for_job_id`. Execute sets the wait on each status job of a plan with field changes. `cc.admit_device_update_job` (`017:699-757`) skips a candidate whose awaited job is not final, and that candidate takes `queued` (`017:750-752`). Final means a finished status, cancelled included. The terminal `job-changed` of the update job runs admission at once, and the tick repeats it (`api/jobs/job-service.ts:225-238`, `:169-184`). Fan-out cards B9 and B10e removed the wait (decision 7).
 
 **The cancel.** `cc.request_job_cancel` (`017:537-654`) gains two branches:
 
 - EXP and IMP end at once before the first claim (`cancel:297`). After it, the function stores the request, and the worker stops (`cancel:298`).
-- On an import's update job, it stores the same request on each waiting status job by display ID (`cancel:302-303`). Each ends at once with every operation Cancelled and one audit row. No status job waits after 2026-12-02, so this branch ends nothing (decision 7).
+- On an import's update job, it stores the same request on each waiting status job by display ID (`cancel:302-303`). Each ends at once with every operation Cancelled and one audit row. No status job waits after 2026-12-02, so this branch ends nothing (decision 7). Since IMP-2 the status changes sit in the one import job.
 
 **New functions.** Each runs as SECURITY DEFINER. Each joins the grant block (`deployment/postgres/index.mjs:273-311`) and the PUBLIC revoke list (`017:2982-3011`).
 
@@ -261,8 +261,8 @@ PR #165 removed HTTP/2 from the edge after this design. The edge serves HTTP/1.1
 8. **Status.** `actionTargets` builds the page of one preview per action and reason (`api/devices/device-actions.ts:121-155`, `td:717`). A read by device ID supplies its row columns (`api/devices/device-actions.ts:127-140`).
 9. **Fill.** `cc.add_device_update_preview_targets` stores each page. `cc.seal_device_update_preview` then writes the counts and the digest of each preview.
 10. **Manifests.** `cc.read_device_update_preview_manifest_page` returns 250 targets per call. The handler streams the document of `017:2683-2700` into a streamed stage.
-11. **Jobs.** Each preview runs `cc.confirm_device_update_preview` (`017:2707-2712`), with the phrase for Deprovision (`017:2762-2768`).
-12. `cc.link_device_import_jobs` writes the waits, links, and change rows. It marks the plan executed with one change and one audit row.
+11. **Jobs.** Each preview runs `cc.confirm_device_update_preview` (`017:2707-2712`), with the phrase for Deprovision (`017:2762-2768`). IMP-2 replaced steps 8 to 11. The planner creates one import job from every preview of the plan (single import job design, section 3).
+12. `cc.link_device_import_jobs` writes the waits, links, and change rows. It marks the plan executed with one change and one audit row. Since IMP-2 it links each change to the one import job and writes no wait.
 13. A refusal rolls back every job (`td:718`). After the commit the handler admits (`api/devices/device-updates.controller.ts:196`).
 
 - The 500-device cap lives in the route parser (`api/devices/device-updates.ts:429-439`, `ac/device-updates.ts:51-61`). The seal keeps the 100,000-target cap (`017:2463-2464`, `td:722-723`).
@@ -289,14 +289,14 @@ PR #165 removed HTTP/2 from the edge after this design. The edge serves HTTP/1.1
 - `editPreviewTargets` orders the devices by device ID (`api/devices/device-updates.ts:235-236`). Confirm numbers the operations in that order (`017:2826`).
 - The changes of one page therefore hold scattered operation numbers. The operations route pages by cursor only (`api/jobs/jobs.ts:656-708`, `:688`).
 - `operationsQuerySchema` (`api/jobs/jobs.controller.ts:62-70`) gains `number`, a repeatable filter of at most 10 values. It uses `many` (`api/jobs/jobs.controller.ts:34-47`).
-- For each job of the page, the dialog reads the operations of its changes in one call. A page needs at most seven calls (`td:755`).
+- For each job of the page, the dialog reads the operations of its changes in one call. A page needs at most seven calls (`td:755`). Since IMP-2 a page needs one call.
 - The rows keep the shapes of `ac/jobs.ts:185-221`. Dispatched and issued read pending (`api/jobs/jobs.ts:367-370`), with both reason fields (`:371-374`).
 
-**IMP detail.** After Execute the IMP job detail adds `planJobs` for the job band. It holds the summary of each plan job (`api/jobs/jobs.ts:215-278`). The detail also adds `executionCounts`, the changes by outcome. One aggregate query over the change rows and their operations fills it (`017:222-281`). The terms are Succeeded, Failed, Unknown, Skipped, Expired, Cancelled, Pending, and Not run. The dialog shows each term above 0 (notes "Execution results").
+**IMP detail.** After Execute the IMP job detail adds `planJobs` for the job band. Since IMP-2 it holds the summary of the one import job. The detail also adds `executionCounts`, the changes by outcome. One aggregate query over the change rows and their operations fills it (`017:222-281`). The terms are Succeeded, Failed, Unknown, Skipped, Expired, Cancelled, Pending, and Not run. The dialog shows each term above 0 (notes "Execution results").
 
 **Each change.** A field change shows the outcome of its device operation (`017:270`). A status change shows its own operation.
 
-- A waiting status change reads Pending with "Starts after UPD-001 ends" (state 17). A change with `notRun` shows a drafted Not run chip and reason. After 2026-12-02 no status job waits (decision 7). Fan-out card F1 changes this note.
+- A waiting status change reads Pending with "Starts after UPD-001 ends" (state 17). A change with `notRun` shows a drafted Not run chip and reason. After 2026-12-02 no status job waits (decision 7). Fan-out card F1 changes this note. Since IMP-2 one job holds every change, so no change waits for another job.
 - A cancelled update job shows Cancelled with "Not sent to Google" (`fe/jobs/job-detail-fields.ts:87`, notes question 6).
 - Google's refusal of a status change fails with Google's message (`libs/google-connection/src/lib/devices.ts:344-350`, notes question 5). `rowFailureText` shows it (`fe/jobs/job-detail-fields.ts:674-686`).
 
@@ -333,7 +333,7 @@ The owner answered "Unknown yes" on 2026-10-28, so the constant holds `failed` a
 | 13 to 15, 18 to 22 | `GET …/report` for each view and page                                                        | `GET …/rejected`, `POST …/cancel`, `POST …/revalidate` |
 | 16                 | The report counts and the plan                                                               | `POST …/execute`                                       |
 | 17, 17b            | The IMP detail, the proposed or failed view, the operations of each plan job, the job events | Nothing                                                |
-| 25                 | The update job detail (`importDisplayId`, `waitingDisplayIds`)                               | `POST /api/jobs/{displayId}/cancel`                    |
+| 25                 | The import job detail (`importDisplayId`) since IMP-2                                        | `POST /api/jobs/{displayId}/cancel`                    |
 | 26                 | `GET /api/jobs` with the summary blocks                                                      | Nothing                                                |
 
 Stop validation sends `POST /api/jobs/{displayId}/cancel`. The app holds Material 22 (`package.json:60`, `:65`). Tabs, progress bars, tooltips, and button toggles enter with this slice. The other treatments of the notes section use plain CSS with the app tokens.
@@ -363,7 +363,7 @@ Stop validation sends `POST /api/jobs/{displayId}/cancel`. The app holds Materia
 7. `progressLines` and `scopeLabel` (`fe/jobs/job-fields.ts:236-240`, `:114-119`) add the lines of state 26. A `rows` scope reads "30 rows", or a dash before the count.
 8. `cancelState` offers Cancel pending work on a running EXP or IMP job, as on a refresh (`fe/jobs/job-detail-fields.ts:402-414`).
 9. EXP and IMP job pages hide the counters and operations (`fe/jobs/job-detail.html:91-103`, `:106-342`). An EXP page adds the file card (notes version 2 answer 24).
-10. An import's update job page names its import and waiting jobs. Its cancel question adds the state 25 sentence (`fe/jobs/job-cancel-dialog.ts:24-28`). After 2026-12-02 no job waits. Fan-out card F1 changes the import line and the state 25 question.
+10. An import's update job page names its import and waiting jobs. Its cancel question adds the state 25 sentence (`fe/jobs/job-cancel-dialog.ts:24-28`). After 2026-12-02 no job waits. Fan-out card F1 changes the import line and the state 25 question. Since IMP-2 the import job page names its import only.
 11. `statusText` and `batteryText` (`fe/devices/device-fields.ts:241`, `:251`) move to `ac/device-export.ts`, so the grid and the report share one copy.
 
 ## 10. Tests
@@ -375,7 +375,7 @@ Stop validation sends `POST /api/jobs/{displayId}/cancel`. The app holds Materia
 | K3  | Same target: new `ac/device-import.test.mjs`, `ac/device-export.test.mjs`                         | Each route schema. Report cells match the grid text. Device contact writes ISO 8601.                                                      |
 | S1  | `deployment:postgres-integration`: new `deployment/postgres/device-export-import.integration.mjs` | Kind, display ID, and phase checks. Claim, renew, finish, and recovery. Cancels around the first claim. Lease fence.                      |
 | S2  | Same file, two sessions                                                                           | Lines page by key. The plan cancels, expires under the lock, and executes once. A repeat returns the jobs. Execute races the plan cancel. |
-| S3  | Same file, two sessions                                                                           | Status jobs wait for the update job. Its cancel ends them. A job cancel races Execute and admission without a deadlock.                   |
+| S3  | Same file, two sessions                                                                           | Replaced by IMP-2: Execute creates one job, and no job waits.                                                                             |
 | S4  | Same file                                                                                         | 50,000 short rows, then 50,000 distinct 4,096-unit paths, each execute in one transaction. No call passes two pages.                      |
 | S5  | Same file                                                                                         | The purge keeps write jobs and removes the import lines and the export targets after 30 days.                                             |
 | B1  | `deployment:storage-test`, `deployment:storage-integration`                                       | A streamed stage records size and digest. Over the cap it removes the file. The purge removes expired files.                              |
@@ -453,7 +453,7 @@ IDs are local to this design. A card that changes a contract updates every consu
 
 **XB9.** Scope: the upload, the report and its four views, the rejected rows, the plan cancel, and revalidate. It also owns the guard exception, the flow start, and the import rows of A1. Acceptance: those rows pass. The upload never buffers the whole file. The failed view lists only the outcomes of its constant.
 
-**XBA.** Scope: section 7 in new `api/devices/device-import-execute.ts`, the paged `manifestDigest`, the streamed manifests, the links and not-run reasons, and A2. Acceptance: A2 passes. No call of Execute passes more than one page. A conflict or an ineligible device never reaches a job. A repeated Execute creates no job.
+**XBA.** Scope: section 7 in new `api/devices/device-import-execute.ts`, the paged `manifestDigest`, the streamed manifests, the links and not-run reasons, and A2. Acceptance: A2 passes. No call of Execute passes more than one page. A conflict or an ineligible device never reaches a job. A repeated Execute creates no job. IMP-2 later replaced the per-kind jobs with one import job (cards IMP2a to IMP2c).
 
 **XBB.** Scope: `phase`, the summary and detail blocks, `planJobs`, and `executionCounts` in `api/jobs/jobs.ts:215-278`. It also owns the operations filter of section 8, the recovery step of the tick, and A3. Acceptance: A3 passes. It proves the data of each state 26 row and the counts of state 17b. The jobs list filters both new actions.
 
