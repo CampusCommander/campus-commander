@@ -734,9 +734,13 @@ describe('activity lines', () => {
     expect(runningLine(summary())).toBe('36 of 48 complete · Maya Chen');
   });
 
-  it('reads the queued line of a running job that awaits its first batch', () => {
-    // The server lists a pipeline job with a null start time as waiting (design 10.3).
-    const pipeline = summary({ status: 'running', startedAt: null });
+  it('reads the queued line of a device job that awaits its first batch', () => {
+    // The server answers a pipeline job with a null start time as queued (design 10.3, SO-2 A).
+    const pipeline = summary({
+      status: 'queued',
+      entityType: 'device',
+      startedAt: null,
+    });
     expect(waitingLine(pipeline)).toBe(
       'Queued — Will start automatically as soon as resources free up.',
     );
@@ -744,7 +748,8 @@ describe('activity lines', () => {
     const importJob = summary({
       action: 'apply-device-import',
       displayId: 'CHG-001',
-      status: 'running',
+      status: 'queued',
+      entityType: 'device',
       startedAt: null,
     });
     expect(waitingLine(importJob)).toBe(
@@ -753,9 +758,6 @@ describe('activity lines', () => {
   });
 
   it('names the waiting dispatch of a queued user job', () => {
-    expect(waitingLine(summary({ status: 'queued' }))).toBe(
-      'Queued · Waiting for dispatch',
-    );
     expect(
       waitingLine(
         summary({

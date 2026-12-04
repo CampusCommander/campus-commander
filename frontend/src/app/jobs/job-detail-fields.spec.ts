@@ -2060,6 +2060,58 @@ describe('cancel', () => {
     expect(question.dismissLabel).toBe('Keep job waiting');
   });
 
+  it('counts devices, not operations, in the waiting question of an import', () => {
+    const many = cancelQuestion(
+      job({
+        displayId: 'CHG-002',
+        action: 'apply-device-import',
+        status: 'queued',
+        changes: null,
+        scope: { kind: 'devices', deviceCount: 22 },
+        progress: progress({
+          total: 24,
+          succeeded: 0,
+          failed: 0,
+          unknown: 0,
+          pending: 24,
+        }),
+        startedAt: null,
+        finishedAt: null,
+        importDisplayId: 'IMP-002',
+      }),
+    );
+    expect(many.title).toBe('Cancel pending work on CHG-002?');
+    expect(many.paragraphs).toEqual([
+      'No operation has started. All 24 operations end Cancelled.',
+      'No request reaches Google. The 22 devices keep their current status.',
+    ]);
+    expect(many.dismissLabel).toBe('Keep job waiting');
+    // Two operations on one device keep the singular grammar of the device sentence.
+    const one = cancelQuestion(
+      job({
+        displayId: 'CHG-003',
+        action: 'apply-device-import',
+        status: 'queued',
+        changes: null,
+        scope: { kind: 'devices', deviceCount: 1 },
+        progress: progress({
+          total: 2,
+          succeeded: 0,
+          failed: 0,
+          unknown: 0,
+          pending: 2,
+        }),
+        startedAt: null,
+        finishedAt: null,
+        importDisplayId: 'IMP-003',
+      }),
+    );
+    expect(one.paragraphs).toEqual([
+      'No operation has started. All 2 operations end Cancelled.',
+      'No request reaches Google. The 1 device keeps its current status.',
+    ]);
+  });
+
   it('keeps two paragraphs when the job waits for no other job', () => {
     const question = cancelQuestion(
       job({

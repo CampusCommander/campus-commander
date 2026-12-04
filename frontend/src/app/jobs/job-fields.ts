@@ -518,12 +518,13 @@ export const QUEUED_WAITING_LINE =
   'Queued — Will start automatically as soon as resources free up.';
 
 /**
- * The one line of a Waiting row. The server lists the waiting jobs in its own order: a pipeline
- * job that has not claimed its first batch reads as queued, and a user job that waits for its
- * write slot keeps its dispatch line (design section 10.3, F1-2 B).
+ * The one line of a Waiting row. The server lists the waiting jobs in its own order. A device job
+ * that has not claimed its first batch reads as `queued`, and a user job that waits for its write
+ * slot keeps its dispatch line (design section 10.3, F1-2 B, SO-2 A).
  */
 export function waitingLine(job: JobSummary): string {
-  if (job.status === 'running') return QUEUED_WAITING_LINE;
+  if (job.status === 'queued' && job.entityType === 'device')
+    return QUEUED_WAITING_LINE;
   return `${JOB_STATUS_LABELS[job.status]} · Waiting for dispatch`;
 }
 

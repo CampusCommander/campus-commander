@@ -14,7 +14,9 @@ import {
   Jobs,
   operationCursor,
   operationCursorSchema,
+  PIPELINE_QUEUED_SQL,
   seesEveryJob,
+  shownStatus,
 } from './jobs.ts';
 
 const REQUESTER = '22222222-2222-4222-8222-222222222222';
@@ -170,6 +172,44 @@ test('a refresh summary reads the REF- action, its requester, and its counters',
   assert.equal(summary.cancelRequest, null);
   assert.equal(summary.scope.kind, 'devices');
   assert.equal(summary.revision, 4);
+});
+
+test('the shown status names a pipeline job before its first claim as queued', () => {
+  // SO-2 A and design decision 1: a job shows in Waiting while no batch of it has started.
+  // The stored status stays `running`, so a batch can claim the job.
+  const pipeline = (overrides = {}) => ({
+    status: 'running',
+    batch_count: 2,
+    started_at: null,
+    ...overrides,
+  });
+  // A not-started pipeline job reads as queued.
+  assert.equal(shownStatus(pipeline()), 'queued');
+  // The first batch claim stores the start, so the same job reads as running.
+  assert.equal(
+    shownStatus(pipeline({ started_at: new Date('2026-10-06T12:00:00.000Z') })),
+    'running',
+  );
+  // A finished job keeps its stored outcome whatever the start column holds.
+  assert.equal(shownStatus(pipeline({ status: 'completed' })), 'completed');
+  // An export job holds no batch count, so it keeps its stored running status (D4).
+  assert.equal(
+    shownStatus(pipeline({ status: 'running', batch_count: null })),
+    'running',
+  );
+  // A queued user job stores its status and keeps it.
+  assert.equal(
+    shownStatus(
+      pipeline({ status: 'queued', batch_count: null, started_at: null }),
+    ),
+    'queued',
+  );
+  // The summary and the SQL filter share the one rule.
+  assert.equal(
+    jobSummary(jobRow({ status: 'running', batch_count: 2, started_at: null }))
+      .status,
+    'queued',
+  );
 });
 
 test('a running full sync reports a null total and a null pending count', () => {
@@ -623,7 +663,12 @@ test('the list applies every filter, the keyset, and the page limit', async () =
   );
   const [counted] = db.calls;
   assert.ok(counted[0].includes('cc.job_visible($1,$2,$3,j.requested_by)'));
-  assert.ok(counted[0].includes('j.status=ANY($4::text[])'));
+  // The status filter compares the shown status, so a not-started pipeline job counts as queued.
+  assert.ok(
+    counted[0].includes(
+      `(CASE WHEN ${PIPELINE_QUEUED_SQL} THEN 'queued' ELSE j.status END)=ANY($4::text[])`,
+    ),
+  );
   assert.ok(counted[0].includes('j.kind=ANY($5::text[])'));
   assert.ok(counted[0].includes('j.requested_by=ANY($6::uuid[])'));
   assert.ok(counted[0].includes('j.created_at>=$7::timestamptz'));

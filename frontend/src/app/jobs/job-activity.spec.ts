@@ -216,7 +216,7 @@ it('opens the dialog, marks the activity seen, and lists the sections', async ()
           job({
             jobId: '1f1c2f0e-4c1e-4b8e-9a51-2b7f0f6d8a10',
             displayId: 'UPD-013',
-            status: 'running',
+            status: 'queued',
             scope: { kind: 'devices', deviceCount: 24 },
             startedAt: null,
             progress: {

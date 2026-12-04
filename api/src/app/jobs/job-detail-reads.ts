@@ -5,6 +5,7 @@ import {
   ACTIVITY_WAITING_ROWS,
   ACTIVITY_WINDOW,
   Jobs,
+  PIPELINE_QUEUED_SQL,
   counted,
   jobSummary,
   decodeOperationCursor,
@@ -324,7 +325,7 @@ export class JobDetailReads {
         `SELECT count(*)::int AS count FROM cc.jobs j
           WHERE ${visible}
             AND (j.status IN ('accepted','queued','held')
-              OR (j.status='running' AND j.batch_count IS NOT NULL AND j.started_at IS NULL))`,
+              OR (${PIPELINE_QUEUED_SQL}))`,
         [...actor, customerId],
       )
     )[0];
@@ -345,7 +346,7 @@ export class JobDetailReads {
         LEFT JOIN cc.device_import_jobs i ON i.job_id=j.job_id
         WHERE ${visible}
           AND (j.status IN ('accepted','queued','held')
-            OR (j.status='running' AND j.batch_count IS NOT NULL AND j.started_at IS NULL))
+            OR (${PIPELINE_QUEUED_SQL}))
         ORDER BY j.created_at ASC, j.display_id ASC
         LIMIT ${ACTIVITY_WAITING_ROWS}`,
       [...actor, customerId],
