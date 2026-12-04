@@ -166,7 +166,7 @@ On 2026-12-04 the owner signed off the build. Owner, in the main chat:
 Each answer chose the recommended option:
 
 - SO-1: the screens of the slice stay as built.
-- SO-2: a device job shows `Queued` on the Jobs page and the job page until its first batch starts. The activity panel already shows it in Waiting. A change card builds it.
+- SO-2: a device job shows `Queued` on the Jobs page and the job page until its first batch starts. The activity panel already shows it in Waiting. PR #344 built it.
 - SO-3: the counter line of an import job, `<time> · <n> changes confirmed.`, stays as built.
 
 The sign-off accepts the 11 drafted strings of card F1 as built.
@@ -209,9 +209,9 @@ This is the surface that stays unverified:
 
 These follow-ups stay open:
 
-- Card `t_ee0faef5`: the export dialog stays on `Write rows 0 of 30` after its job completes. Card Q1 found it on the HTTP/1.1 review stack.
+- Card `t_ee0faef5`: PR #343 merged the export dialog fix. The dialog stayed on `Write rows 0 of 30` after its job completed, and card Q1 found it on the HTTP/1.1 review stack.
   The download route returned the file.
-- The SO-2 change card. After it merges, a docs card updates design sections 2.1 and 10.3 for the shown status.
+- The SO-2 change card merged as PR #344. A docs card updates design sections 2.1 and 10.3 for the shown status.
 
 ### Fleet Status (slice FS1 signed off 2026-12-01)
 
