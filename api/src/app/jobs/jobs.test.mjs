@@ -210,6 +210,72 @@ test('an import apply summary reads the CHG- action whatever its detail row stor
   assert.equal(summary.action, 'apply-device-import');
 });
 
+test('an import job counts distinct devices in its heading and items in its progress', async () => {
+  const row = jobRow({
+    kind: 'device-import-apply',
+    display_id: 'CHG-003',
+    action: 'import-changes',
+    status: 'running',
+    // Ten field items and three status items on twelve devices (IMP-2 addendum section 7).
+    target_count: 13,
+    device_count: 12,
+  });
+  const db = database([
+    ['AS matching', [{ matching: 1, observed_at: new Date() }]],
+    ['ORDER BY j.created_at DESC', (values, text) => [headerRow(text, row)]],
+  ]);
+  const page = await new Jobs(db).list(
+    session(),
+    'C0123456',
+    {},
+    undefined,
+    50,
+  );
+  assert.equal(page.jobs[0].scope.deviceCount, 12);
+  assert.equal(page.jobs[0].progress.total, 13);
+  // The page query projects the distinct device count of the detail row.
+  assert.match(db.calls[1][0], /u\.device_count/);
+
+  const detailDb = database([
+    [
+      'LEFT JOIN cc.device_update_jobs u',
+      (values, text) => [headerRow(text, row)],
+    ],
+  ]);
+  const detail = await new Jobs(detailDb).detail(
+    session(),
+    'C0123456',
+    'CHG-003',
+  );
+  assert.equal(detail.scope.deviceCount, 12);
+  assert.equal(detail.progress.total, 13);
+  // The header query projects the same column.
+  assert.match(detailDb.calls[0][0], /u\.device_count/);
+});
+
+test('every other job keeps the item count as its heading', () => {
+  // A stray device_count never changes the heading of another kind of job.
+  const update = jobSummary(
+    jobRow({
+      kind: 'device-update',
+      action: 'annotated-location',
+      target_count: 6,
+      device_count: 99,
+    }),
+  );
+  assert.equal(update.scope.deviceCount, 6);
+  assert.equal(update.progress.total, 6);
+  const status = jobSummary(
+    jobRow({
+      kind: 'device-status',
+      action: 'disable',
+      target_count: 1,
+      device_count: 99,
+    }),
+  );
+  assert.equal(status.scope.deviceCount, 1);
+});
+
 test('a summary names the entity type that its scope counts', () => {
   // A device job counts devices.
   assert.equal(jobSummary(jobRow()).entityType, 'device');
@@ -1088,19 +1154,7 @@ test('the import detail and cancel answer carry both stored summary counts', asy
   assert.equal(headers.length, 2, 'Detail and cancel each read one header.');
 });
 
-test('the detail of an executed plan carries its jobs and the counts of state 17b', async () => {
-  const planJob = (overrides) =>
-    jobRow({
-      requested_by: REQUESTER,
-      requested_by_name: 'Ada Lovelace',
-      revision: 3,
-      scope_kind: 'devices',
-      failure: null,
-      cancel_requested_at: null,
-      cancel_requested_by: null,
-      cancel_requested_by_name: null,
-      ...overrides,
-    });
+test('the detail of an executed plan carries the one import job and the counts of state 17b', async () => {
   const db = database([
     [
       'LEFT JOIN cc.device_update_jobs u',
@@ -1110,7 +1164,7 @@ test('the detail of an executed plan carries its jobs and the counts of state 17
           display_id: 'IMP-001',
           scope_kind: 'rows',
           status: 'completed',
-          target_count: 48,
+          target_count: 13,
           phase: 'report',
           phase_done: 11,
           phase_total: 11,
@@ -1128,55 +1182,25 @@ test('the detail of an executed plan carries its jobs and the counts of state 17
           plan_changed_by: ACTOR,
           plan_changed_by_name: 'Review administrator',
           plan_changed_at: new Date(Date.now() - 3_600_000),
-          proposed: 7,
+          proposed: 11,
           rejected: 0,
         }),
       ],
     ],
-    ['WHERE job_id=$1 AND status=$2', []],
     [
       'FROM cc.device_update_jobs u',
       [
-        planJob({
+        jobRow({
           job_id: '88888888-8888-4888-8888-888888888881',
-          display_id: 'UPD-001',
-          kind: 'device-update',
-          action: 'annotated-location',
-          status: 'completed',
-          target_count: 6,
-          succeeded: 6,
-          finished_at: new Date('2026-10-28T14:44:00.000Z'),
-        }),
-        planJob({
-          job_id: '88888888-8888-4888-8888-888888888882',
-          display_id: 'STS-001',
-          kind: 'device-status',
-          action: 'disable',
-          status: 'completed',
-          target_count: 1,
-          succeeded: 1,
-          finished_at: new Date('2026-10-28T14:44:00.000Z'),
-        }),
-        planJob({
-          job_id: '88888888-8888-4888-8888-888888888883',
-          display_id: 'STS-002',
-          kind: 'device-status',
-          action: 'reenable',
-          status: 'failed',
-          target_count: 1,
+          display_id: 'CHG-001',
+          kind: 'device-import-apply',
+          action: 'import-changes',
+          status: 'running',
+          target_count: 13,
+          device_count: 12,
           succeeded: 0,
-          failed: 1,
-          finished_at: new Date('2026-10-28T14:44:00.000Z'),
-        }),
-        planJob({
-          job_id: '88888888-8888-4888-8888-888888888884',
-          display_id: 'STS-003',
-          kind: 'device-status',
-          action: 'deprovision',
-          status: 'completed',
-          target_count: 1,
-          succeeded: 1,
-          finished_at: new Date('2026-10-28T14:44:00.000Z'),
+          failed: 0,
+          finished_at: null,
         }),
       ],
     ],
@@ -1194,13 +1218,18 @@ test('the detail of an executed plan carries its jobs and the counts of state 17
   assert.equal(detail.plan.state, 'executed');
   assert.deepEqual(
     detail.planJobs.map((job) => [job.displayId, job.action, job.status]),
-    [
-      ['UPD-001', 'update-device-annotations', 'completed'],
-      ['STS-001', 'disable-devices', 'completed'],
-      ['STS-002', 'reenable-devices', 'failed'],
-      ['STS-003', 'deprovision-devices', 'completed'],
-    ],
+    [['CHG-001', 'apply-device-import', 'running']],
   );
+  // The heading of the import job counts devices, and its progress counts items.
+  assert.equal(detail.planJobs[0].scope.deviceCount, 12);
+  assert.equal(detail.planJobs[0].progress.total, 13);
+  // Plan jobs no longer put the update job first, and they read the one import job.
+  const [[planSql]] = db.calls.filter(([text]) =>
+    text.includes('FROM cc.device_update_jobs u'),
+  );
+  assert.ok(!planSql.includes('ORDER BY CASE WHEN j.kind'));
+  assert.match(planSql, /j\.kind='device-import-apply'/);
+  assert.match(planSql, /u\.device_count/);
   // Card B10a item 3: a linked change counts as pending, and the operation table is gone.
   assert.deepEqual(detail.executionCounts, {
     succeeded: 0,
@@ -1826,6 +1855,48 @@ test('Latest activity keeps the counters from the header, not from the samples',
   assert.equal(activity.unknown.count, 40);
   assert.equal(activity.failed.operations.length, 1);
   assert.equal(activity.unknown.operations.length, 0);
+});
+
+test('a failed status sample names its action, and a field or command sample names none', () => {
+  const row = (overrides) => ({
+    operation_number: 2,
+    device_id: 'd2',
+    serial_number: 'C0A1-0002',
+    outcome_reason: 'google-invalid-request',
+    google_status: 400,
+    google_reason: 'The request is invalid.',
+    updated_at: new Date('2026-10-06T12:00:00.000Z'),
+    ...overrides,
+  });
+  const activity = latestActivity(
+    jobRow({ failed: 3 }),
+    [
+      row({ requested_value: 'DISABLED' }),
+      row({ field: 'notes', requested_value: 'Room 2' }),
+      row({ requested_value: null }),
+    ],
+    [],
+    'CHG-003',
+  );
+  assert.deepEqual(
+    activity.failed.operations.map((operation) => operation.statusAction),
+    ['disable', null, null],
+  );
+  // The three status actions of an import job, and the command row of another job.
+  for (const [requested, action] of [
+    ['ACTIVE', 'reenable'],
+    ['DEPROVISIONED', 'deprovision'],
+  ])
+    assert.equal(
+      latestActivity(
+        jobRow({ failed: 1 }),
+        [row({ requested_value: requested })],
+        [],
+        'CHG-003',
+      ).failed.operations[0].statusAction,
+      action,
+      `${requested} names ${action}.`,
+    );
 });
 
 const CANCEL_AT = new Date('2026-10-26T12:06:00.000Z');

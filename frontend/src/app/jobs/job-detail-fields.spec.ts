@@ -1548,11 +1548,14 @@ describe('job detail fields', () => {
     });
   });
 
-  it('extracts the operation number from an update or status ID', () => {
+  it('extracts the operation number from an update, status, or import ID', () => {
     expect(operationNumber('UPD-006-12')).toBe('12');
     expect(operationNumber('UPD-1000-1')).toBe('1');
     expect(operationNumber('STS-002-3')).toBe('3');
     expect(operationNumber('STS-1000-12')).toBe('12');
+    // The one import job of an executed plan names its operations CHG (IMP-2 addendum section 9).
+    expect(operationNumber('CHG-001-1')).toBe('1');
+    expect(operationNumber('CHG-1000-12')).toBe('12');
     // An update row names its field, and the field never changes the number (addendum section 1).
     expect(operationNumber('UPD-006-12-annotatedLocation')).toBe('12');
     expect(operationNumber('UPD-006-1-annotatedUser')).toBe('1');
@@ -1560,6 +1563,7 @@ describe('job detail fields', () => {
     expect(operationNumber('UPD-006-3-orgUnitPath')).toBe('3');
     // Commands offer no reconciliation (record default 4), so their IDs stay invalid.
     expect(operationNumber('CMD-001-2')).toBeNull();
+    expect(operationNumber('IMP-001-1')).toBeNull();
     expect(operationNumber('UPD-006')).toBeNull();
     expect(operationNumber('UPD-006-1status')).toBeNull();
     expect(operationNumber('XPD-006-1')).toBeNull();

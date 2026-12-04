@@ -19,7 +19,6 @@ import { DeviceExportImportStore } from './device-export-import.store';
 
 const importJobId = '1a1c2f0e-4c1e-4b8e-9a51-2b7f0f6d8a11';
 const updateJobId = '2b1c2f0e-4c1e-4b8e-9a51-2b7f0f6d8a12';
-const statusJobId = '3c1c2f0e-4c1e-4b8e-9a51-2b7f0f6d8a13';
 const planId = '4d1c2f0e-4c1e-4b8e-9a51-2b7f0f6d8a14';
 const person = {
   id: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
@@ -78,15 +77,16 @@ const summary = (
   ...overrides,
 });
 
-/** State 17: the update job runs, and the status job waits for it. */
+/** State 17: the one import job of the executed plan runs its four changes. */
 const runningJobs: JobSummary[] = [
   summary({
     jobId: updateJobId,
-    displayId: 'UPD-001',
+    displayId: 'CHG-001',
+    action: 'apply-device-import',
     status: 'running',
     progress: {
-      total: 3,
-      succeeded: 1,
+      total: 4,
+      succeeded: 2,
       failed: 0,
       unknown: 0,
       skipped: 0,
@@ -95,53 +95,19 @@ const runningJobs: JobSummary[] = [
       pending: 2,
     },
   }),
-  summary({
-    jobId: statusJobId,
-    displayId: 'STS-002',
-    action: 'reenable-devices',
-    status: 'queued',
-    scope: { kind: 'devices', deviceCount: 1 },
-    progress: {
-      total: 1,
-      succeeded: 0,
-      failed: 0,
-      unknown: 0,
-      skipped: 0,
-      expired: 0,
-      cancelled: 0,
-      pending: 1,
-    },
-  }),
 ];
 
-/** State 17b: every job ended, and the Re-enable of 04XTBHJ failed. */
+/** State 17b: the one import job ended, and the Re-enable of 04XTBHJ failed. */
 const finishedJobs: JobSummary[] = [
   summary({
     jobId: updateJobId,
-    displayId: 'UPD-001',
-    status: 'completed',
-    finishedAt: at(180),
-    progress: {
-      total: 3,
-      succeeded: 3,
-      failed: 0,
-      unknown: 0,
-      skipped: 0,
-      expired: 0,
-      cancelled: 0,
-      pending: 0,
-    },
-  }),
-  summary({
-    jobId: statusJobId,
-    displayId: 'STS-002',
-    action: 'reenable-devices',
-    status: 'failed',
-    scope: { kind: 'devices', deviceCount: 1 },
+    displayId: 'CHG-001',
+    action: 'apply-device-import',
+    status: 'completed-with-errors',
     finishedAt: at(150),
     progress: {
-      total: 1,
-      succeeded: 0,
+      total: 4,
+      succeeded: 3,
       failed: 1,
       unknown: 0,
       skipped: 0,
@@ -262,7 +228,7 @@ const report = (
       submittedValue: null,
       reason: null,
       notRun: null,
-      jobDisplayId: 'UPD-001',
+      jobDisplayId: 'CHG-001',
       operationNumber: 1,
       outcome: 'succeeded',
     },
@@ -275,7 +241,7 @@ const report = (
       submittedValue: null,
       reason: null,
       notRun: null,
-      jobDisplayId: 'UPD-001',
+      jobDisplayId: 'CHG-001',
       operationNumber: 2,
       outcome: 'succeeded',
     },
@@ -288,7 +254,7 @@ const report = (
       submittedValue: null,
       reason: null,
       notRun: null,
-      jobDisplayId: 'UPD-001',
+      jobDisplayId: 'CHG-001',
       operationNumber: 3,
       outcome: 'pending',
     },
@@ -307,8 +273,8 @@ const report = (
       submittedValue: null,
       reason: null,
       notRun: null,
-      jobDisplayId: 'STS-002',
-      operationNumber: 1,
+      jobDisplayId: 'CHG-001',
+      operationNumber: 4,
       outcome: 'failed',
     },
   ],
@@ -397,7 +363,7 @@ function heldNextPage() {
     ...report().lines[0],
     row,
     deviceId: `C0A1-${String(row).padStart(4, '0')}`,
-    jobDisplayId: 'UPD-001',
+    jobDisplayId: 'CHG-001',
     operationNumber: row,
     outcome: 'succeeded' as const,
   });
@@ -446,7 +412,7 @@ function heldNextPage() {
           numbers
             .split(',')
             .filter(Boolean)
-            .map((number) => operation(`UPD-001-${number}`, 'succeeded')),
+            .map((number) => operation(`CHG-001-${number}`, 'succeeded')),
         ),
       );
     }
@@ -608,7 +574,7 @@ function heldDetail() {
     ...report().lines[0],
     row,
     deviceId: `C0A1-${String(row).padStart(4, '0')}`,
-    jobDisplayId: 'UPD-001',
+    jobDisplayId: 'CHG-001',
     operationNumber: row,
     outcome: 'succeeded' as const,
   });
@@ -654,7 +620,7 @@ function heldDetail() {
           numbers
             .split(',')
             .filter(Boolean)
-            .map((number) => operation(`UPD-001-${number}`, 'succeeded')),
+            .map((number) => operation(`CHG-001-${number}`, 'succeeded')),
         ),
       );
     }
@@ -748,7 +714,7 @@ async function expectHeldDetailQueues(
   // The invalidation starts the IMP detail read, and its answer stays held.
   fixture.hold();
   if (invalidation === 'event')
-    emit('job-changed', jobEvent(statusJobId, 'STS-002', 5));
+    emit('job-changed', jobEvent(updateJobId, 'CHG-001', 5));
   else emit('open', {});
   await new Promise((resolve) => setTimeout(resolve, 320));
   const held = fixture.state();
@@ -922,10 +888,10 @@ describe('Execute and its results', () => {
         proposed: () => report({ plan: executed ? executedPlan : openPlan }),
         failed: () => report({ view: 'failed', lines: [], total: 0 }),
         operations: () => [
-          operation('UPD-001-1', 'succeeded'),
-          operation('UPD-001-2', 'succeeded'),
-          operation('UPD-001-3', 'pending'),
-          operation('STS-002-1', 'pending', {
+          operation('CHG-001-1', 'succeeded'),
+          operation('CHG-001-2', 'succeeded'),
+          operation('CHG-001-3', 'pending'),
+          operation('CHG-001-4', 'pending', {
             operation: 'reenable',
             field: null,
             baselineValue: 'DISABLED',
@@ -1014,10 +980,10 @@ describe('Execute and its results', () => {
         }),
       failed: () => report({ view: 'failed', lines: [], total: 0 }),
       operations: () => [
-        operation('UPD-001-1', 'succeeded'),
-        operation('UPD-001-2', 'succeeded'),
-        operation('UPD-001-3', 'pending'),
-        operation('STS-002-1', 'pending', {
+        operation('CHG-001-1', 'succeeded'),
+        operation('CHG-001-2', 'succeeded'),
+        operation('CHG-001-3', 'pending'),
+        operation('CHG-001-4', 'pending', {
           operation: 'reenable',
           field: null,
           baselineValue: 'DISABLED',
@@ -1044,16 +1010,15 @@ describe('Execute and its results', () => {
     expect(text()).toContain('Updated live');
     expect(text()).not.toContain('Finished ');
 
-    // The jobs band: the running job with its bar, the waiting job with its own progress.
+    // The jobs band: the one import job of the plan, with its bar and its own progress.
     const jobs = [...(panel()?.querySelectorAll('.job-item') ?? [])].map(
       (job) => job.textContent?.replace(/\s+/g, ' ').trim(),
     );
-    expect(jobs[0]).toContain('UPD-001');
+    expect(jobs).toHaveLength(1);
+    expect(jobs[0]).toContain('CHG-001');
+    expect(jobs[0]).toContain('Import changes');
     expect(jobs[0]).toContain('Running');
-    expect(jobs[0]).toContain('1 of 3 complete · 2 pending');
-    expect(jobs[1]).toContain('STS-002');
-    expect(jobs[1]).toContain('Queued');
-    expect(jobs[1]).toContain('0 of 1 complete');
+    expect(jobs[0]).toContain('2 of 4 complete · 2 pending');
     expect(
       panel()?.querySelectorAll('.job-progress mat-progress-bar'),
     ).toHaveLength(1);
@@ -1073,12 +1038,7 @@ describe('Execute and its results', () => {
     const results = [...(panel()?.querySelectorAll('td.col-result') ?? [])].map(
       (cell) => cell.textContent?.replace(/\s+/g, ' ').trim(),
     );
-    expect(results).toEqual([
-      'Succeeded',
-      'Succeeded',
-      'Pending',
-      'Pending Starts after UPD-001 ends',
-    ]);
+    expect(results).toEqual(['Succeeded', 'Succeeded', 'Pending', 'Pending']);
     expect(text()).toContain('Rows 1–4 of 4 changes');
   });
 
@@ -1108,10 +1068,10 @@ describe('Execute and its results', () => {
           total: 1,
         }),
       operations: () => [
-        operation('UPD-001-1', 'succeeded'),
-        operation('UPD-001-2', 'succeeded'),
-        operation('UPD-001-3', 'succeeded'),
-        operation('STS-002-1', 'failed', {
+        operation('CHG-001-1', 'succeeded'),
+        operation('CHG-001-2', 'succeeded'),
+        operation('CHG-001-3', 'succeeded'),
+        operation('CHG-001-4', 'failed', {
           operation: 'reenable',
           field: null,
           baselineValue: 'DISABLED',
@@ -1187,7 +1147,7 @@ describe('Execute and its results', () => {
         }),
       failed: () =>
         report({ view: 'failed', plan: executedPlan, lines: [], total: 0 }),
-      operations: () => [operation('UPD-001-1', 'succeeded')],
+      operations: () => [operation('CHG-001-1', 'succeeded')],
     });
     const { store, render, text, panel } = setup(request);
     store.openJob('IMP-001');
@@ -1227,7 +1187,7 @@ describe('Execute and its results', () => {
           ...report().lines[0],
           row: 12,
           deviceId: '05ZZZZZ',
-          jobDisplayId: 'UPD-001',
+          jobDisplayId: 'CHG-001',
           operationNumber: 9,
           outcome: 'succeeded',
         },
@@ -1241,12 +1201,12 @@ describe('Execute and its results', () => {
         return response(
           operationsPage(
             numbers === '9'
-              ? [operation('UPD-001-9', 'succeeded', { deviceId: '05ZZZZZ' })]
+              ? [operation('CHG-001-9', 'succeeded', { deviceId: '05ZZZZZ' })]
               : [
-                  operation('UPD-001-1', 'succeeded'),
-                  operation('UPD-001-2', 'succeeded'),
-                  operation('UPD-001-3', 'succeeded'),
-                  operation('STS-002-1', 'succeeded', {
+                  operation('CHG-001-1', 'succeeded'),
+                  operation('CHG-001-2', 'succeeded'),
+                  operation('CHG-001-3', 'succeeded'),
+                  operation('CHG-001-4', 'succeeded', {
                     operation: 'reenable',
                     field: null,
                   }),
@@ -1314,7 +1274,7 @@ describe('Execute and its results', () => {
         }),
       proposed: () => report({ plan: executedPlan }),
       failed: () => report({ view: 'failed', lines: [], total: 0 }),
-      operations: () => [operation('UPD-001-1', 'succeeded')],
+      operations: () => [operation('CHG-001-1', 'succeeded')],
     });
     const { store, render, text, panel } = setup(request);
     // The Devices page opens the dialog at `/devices?job=IMP-001` (behavior 5).
@@ -1348,7 +1308,7 @@ describe('Execute and its results', () => {
         }),
       proposed: () => report({ plan: executedPlan }),
       failed: () => report({ view: 'failed', lines: [], total: 0 }),
-      operations: () => [operation('UPD-001-1', 'succeeded')],
+      operations: () => [operation('CHG-001-1', 'succeeded')],
     });
     const { store, render, sources } = setup(request);
     store.openJob('IMP-001');
@@ -1589,8 +1549,8 @@ describe('Execute and its results', () => {
         await gate;
         return response(
           operationsPage([
-            operation('UPD-001-1', 'succeeded'),
-            operation('STS-002-1', 'pending', {
+            operation('CHG-001-1', 'succeeded'),
+            operation('CHG-001-4', 'pending', {
               operation: 'reenable',
               field: null,
             }),
@@ -1635,20 +1595,20 @@ describe('Execute and its results', () => {
     await render();
     expect(detailReads).toBe(1);
     expect(reportReads).toBe(2);
-    expect(operationsReads).toBe(2);
+    expect(operationsReads).toBe(1);
 
     // Two newer plan-job events arrive while the first operations read is held.
-    emit('job-changed', jobEvent(statusJobId, 'STS-002', 5));
+    emit('job-changed', jobEvent(updateJobId, 'CHG-001', 5));
     await new Promise((resolve) => setTimeout(resolve, 300));
     impRevision = 9;
-    emit('job-changed', jobEvent(statusJobId, 'STS-002', 6));
+    emit('job-changed', jobEvent(updateJobId, 'CHG-001', 6));
     await new Promise((resolve) => setTimeout(resolve, 300));
 
     // The detail read waits for the whole cycle, so no second page or operations read starts
     // while the first one is held (R4).
     expect(detailReads).toBe(1);
     expect(reportReads).toBe(2);
-    expect(operationsReads).toBe(2);
+    expect(operationsReads).toBe(1);
     release();
     await render();
     await new Promise((resolve) => setTimeout(resolve, 0));
@@ -1657,7 +1617,7 @@ describe('Execute and its results', () => {
     // The events coalesce into one later complete cycle of the page and its operations (R4).
     expect(detailReads).toBe(2);
     expect(reportReads).toBe(4);
-    expect(operationsReads).toBe(4);
+    expect(operationsReads).toBe(2);
   });
 
   it('keeps the Failed tab chosen during a held next page when a job event arrives', async () => {
@@ -1686,7 +1646,7 @@ describe('Execute and its results', () => {
     // The person chooses Failed while that page still holds its operations, and a newer
     // plan-job event arrives. No detail read starts during the held navigation (R4).
     failed?.click();
-    emit('job-changed', jobEvent(statusJobId, 'STS-002', 5));
+    emit('job-changed', jobEvent(updateJobId, 'CHG-001', 5));
     await new Promise((resolve) => setTimeout(resolve, 350));
     expect(fixture.state()).toEqual(held);
     expect(store.reportView()).toBe('proposed');
@@ -1781,20 +1741,19 @@ describe('Execute and its results', () => {
     let status: 'running' | 'failed' = 'running';
     let outcome: 'pending' | 'failed' = 'pending';
     const jobs = (): JobSummary[] => [
-      runningJobs[0],
       {
-        ...runningJobs[1],
+        ...runningJobs[0],
         revision: childRevision,
         status,
         progress: {
-          total: 1,
-          succeeded: status === 'failed' ? 0 : 0,
-          failed: status === 'failed' ? 1 : 0,
+          total: 4,
+          succeeded: outcome === 'failed' ? 3 : 2,
+          failed: outcome === 'failed' ? 1 : 0,
           unknown: 0,
           skipped: 0,
           expired: 0,
           cancelled: 0,
-          pending: status === 'failed' ? 0 : 1,
+          pending: outcome === 'failed' ? 0 : 1,
         },
       },
     ];
@@ -1808,10 +1767,10 @@ describe('Execute and its results', () => {
       if (path.includes('/operations?')) {
         return response(
           operationsPage([
-            operation('UPD-001-1', 'succeeded'),
-            operation('UPD-001-2', 'succeeded'),
-            operation('UPD-001-3', 'succeeded'),
-            operation('STS-002-1', outcome, {
+            operation('CHG-001-1', 'succeeded'),
+            operation('CHG-001-2', 'succeeded'),
+            operation('CHG-001-3', 'succeeded'),
+            operation('CHG-001-4', outcome, {
               operation: 'reenable',
               field: null,
               baselineValue: 'DISABLED',
@@ -1866,7 +1825,7 @@ describe('Execute and its results', () => {
       [...(panel()?.querySelectorAll('td.col-result') ?? [])].map((cell) =>
         cell.textContent?.replace(/\s+/g, ' ').trim(),
       );
-    expect(resultCells()[3]).toBe('Pending Starts after UPD-001 ends');
+    expect(resultCells()[3]).toBe('Pending');
 
     // The dialog closes, the child job fails, and the IMP revision never changes.
     store.close();
@@ -1909,7 +1868,7 @@ describe('Execute and its results', () => {
         return response(executeAnswer());
       }
       if (path.includes('/operations?')) {
-        return response(operationsPage([operation('UPD-001-1', 'pending')]));
+        return response(operationsPage([operation('CHG-001-1', 'pending')]));
       }
       if (path.includes('/report?')) {
         const view = new URL(path, 'http://localhost').searchParams.get('view');
@@ -1975,30 +1934,15 @@ describe('Execute and its results', () => {
     expect(store.step()).toBe('results');
   });
 
-  it('drops the wait note once the update job has finished', async () => {
+  it('shows no wait note while the one import job runs', async () => {
     const jobs = (): JobSummary[] => [
       {
         ...runningJobs[0],
-        status: 'completed',
-        finishedAt: at(60),
-        progress: {
-          total: 3,
-          succeeded: 3,
-          failed: 0,
-          unknown: 0,
-          skipped: 0,
-          expired: 0,
-          cancelled: 0,
-          pending: 0,
-        },
-      },
-      {
-        ...runningJobs[1],
         revision: 5,
         status: 'running',
         progress: {
-          total: 1,
-          succeeded: 0,
+          total: 4,
+          succeeded: 3,
           failed: 0,
           unknown: 0,
           skipped: 0,
@@ -2037,10 +1981,10 @@ describe('Execute and its results', () => {
       failed: () =>
         report({ view: 'failed', plan: executedPlan, lines: [], total: 0 }),
       operations: () => [
-        operation('UPD-001-1', 'succeeded'),
-        operation('UPD-001-2', 'succeeded'),
-        operation('UPD-001-3', 'succeeded'),
-        operation('STS-002-1', 'pending', {
+        operation('CHG-001-1', 'succeeded'),
+        operation('CHG-001-2', 'succeeded'),
+        operation('CHG-001-3', 'succeeded'),
+        operation('CHG-001-4', 'pending', {
           operation: 'reenable',
           field: null,
           baselineValue: 'DISABLED',
@@ -2054,18 +1998,18 @@ describe('Execute and its results', () => {
     const cells = [...(panel()?.querySelectorAll('td.col-result') ?? [])].map(
       (cell) => cell.textContent?.replace(/\s+/g, ' ').trim(),
     );
-    // The update job ended, so its wait note is gone (R7).
+    // The one import job runs its pending status change, so no update job blocks it (R7).
     expect(cells[3]).toBe('Pending');
   });
 
-  it('shows no wait note for a status-only plan', async () => {
+  it('shows no wait note for a one-change import job', async () => {
     const request = api({
       detail: () =>
         importDetail({
           plan: executedPlan,
           planJobs: [
             {
-              ...runningJobs[1],
+              ...runningJobs[0],
               revision: 5,
               status: 'running',
               progress: {
@@ -2104,10 +2048,10 @@ describe('Execute and its results', () => {
       failed: () =>
         report({ view: 'failed', plan: executedPlan, lines: [], total: 0 }),
       operations: () => [
-        operation('UPD-001-1', 'succeeded'),
-        operation('UPD-001-2', 'succeeded'),
-        operation('UPD-001-3', 'succeeded'),
-        operation('STS-002-1', 'pending', {
+        operation('CHG-001-1', 'succeeded'),
+        operation('CHG-001-2', 'succeeded'),
+        operation('CHG-001-3', 'succeeded'),
+        operation('CHG-001-4', 'pending', {
           operation: 'reenable',
           field: null,
           baselineValue: 'DISABLED',
@@ -2121,7 +2065,7 @@ describe('Execute and its results', () => {
     const cells = [...(panel()?.querySelectorAll('td.col-result') ?? [])].map(
       (cell) => cell.textContent?.replace(/\s+/g, ' ').trim(),
     );
-    // A status-only plan has no update job to wait for (R7).
+    // The one import job has no update job to wait for (R7).
     expect(cells[3]).toBe('Pending');
   });
 });

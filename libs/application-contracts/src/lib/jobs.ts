@@ -474,6 +474,14 @@ export const jobFailedActivityOperationSchema = z.strictObject({
   outcomeReason: productCode.nullable(),
   googleStatus: z.number().int().min(100).max(599).nullable(),
   googleReason: z.string().min(1).max(256).nullable(),
+  /**
+   * The status action of a status row, or null for a field row and for a command row (IMP-2
+   * addendum section 9). The key stays optional, so a fixture that predates it parses unchanged.
+   */
+  statusAction: z
+    .enum(['disable', 'reenable', 'deprovision'])
+    .nullable()
+    .optional(),
   updatedAt: timestamp,
 });
 export type JobFailedActivityOperation = z.infer<
@@ -584,8 +592,8 @@ export const jobDetailSchema = jobSummarySchema
     waitsForDisplayId: jobDisplayIdSchema.nullable(),
     /** The status jobs that wait for this update job (design section 3). */
     waitingDisplayIds: z.array(jobDisplayIdSchema).max(6).nullable(),
-    /** The jobs of an executed plan (design section 8). */
-    planJobs: z.array(jobSummarySchema).max(7).nullable(),
+    /** The one import job of an executed plan (design section 8, IMP-2 addendum E9). */
+    planJobs: z.array(jobSummarySchema).max(1).nullable(),
     /** The changes of an executed plan by outcome (design section 8). */
     executionCounts: jobExecutionCountsSchema.nullable(),
     correlationId: z.uuid(),

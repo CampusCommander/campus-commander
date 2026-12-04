@@ -240,6 +240,89 @@ test('detail loads first, then answers the header with the samples of the table'
   assert.equal(detail.latestActivity.unknown.count, 1);
 });
 
+test('a failed status sample names its action, and a field or command sample names none', async () => {
+  const sample = (overrides) => ({
+    device_id: 'device-2',
+    serial_number: 'SN-2',
+    outcome_reason: 'google-invalid-request',
+    google_status: 400,
+    google_reason: 'The request is invalid.',
+    updated_at: new Date('2026-12-01T12:02:00.000Z'),
+    ...overrides,
+  });
+  const failed = [
+    sample({
+      operation_number: 3,
+      field_position: 0,
+      field: null,
+      requested_value: 'ACTIVE',
+    }),
+    sample({
+      operation_number: 4,
+      field_position: 1,
+      field: 'notes',
+      requested_value: 'Room 4',
+    }),
+    sample({
+      operation_number: 5,
+      field_position: 0,
+      field: null,
+      requested_value: null,
+    }),
+  ];
+  const header = jobRow({
+    kind: 'device-import-apply',
+    display_id: 'CHG-003',
+    action: 'import-changes',
+    target_count: 13,
+    device_count: 12,
+    failed: 3,
+  });
+  const db = database([
+    [
+      'j.batch_count,j.changed_at,j.failed,j.unknown',
+      [
+        pipelineRow({
+          kind: 'device-import-apply',
+          display_id: 'CHG-003',
+          action: 'import-changes',
+        }),
+      ],
+    ],
+    ...warmLoaderRoutes(),
+    [
+      'LEFT JOIN cc.device_update_jobs u',
+      (values, text) => [headerRow(text, header)],
+    ],
+    [
+      'FROM cc.job_detail_items i',
+      (values) => (values[1] === 'failed' ? failed : []),
+    ],
+  ]);
+  const reads = new JobDetailReads({ database: db, loader: loaderOf(db) });
+  const detail = await reads.detail(session(), CUSTOMER, 'CHG-003');
+  assert.deepEqual(
+    detail.latestActivity.failed.operations.map((operation) => [
+      operation.operationId,
+      operation.statusAction,
+    ]),
+    [
+      ['CHG-003-3', 'reenable'],
+      ['CHG-003-4', null],
+      ['CHG-003-5', null],
+    ],
+  );
+  // The detail heading of the import job counts devices, and its progress counts items.
+  assert.equal(detail.scope.deviceCount, 12);
+  assert.equal(detail.progress.total, 13);
+  // The samples statement reads the item type and the value that names a status action.
+  const [[sampleSql]] = db.calls.filter(([text]) =>
+    text.includes('FROM cc.job_detail_items i'),
+  );
+  assert.match(sampleSql, /i\.field/);
+  assert.match(sampleSql, /i\.requested_value/);
+});
+
 test('detail answers one header snapshot when the header moves during the load', async () => {
   // The visibility read sees a settled count of zero. The header moves while the load runs, and
   // the header that `Jobs.detail` reads after the load is the one snapshot of the answer.
@@ -581,9 +664,13 @@ test('a running pipeline job without a claim waits, and every waiting job shares
     target_count: 12,
   });
   const unclaimed = jobRow({
-    display_id: 'UPD-007',
+    display_id: 'CHG-001',
+    kind: 'device-import-apply',
+    action: 'import-changes',
     status: 'running',
     started_at: null,
+    target_count: 12,
+    device_count: 9,
   });
   const claimed = jobRow({
     display_id: 'UPD-008',
@@ -634,12 +721,24 @@ test('a running pipeline job without a claim waits, and every waiting job shares
     ['UPD-008'],
   );
   assert.equal(activity.running.count, 1);
-  // The unclaimed pipeline job sits in Waiting with the old job, in the statement order.
+  // The unclaimed pipeline job sits in Waiting with the old job, in the statement order. Its
+  // heading counts devices and its progress counts items (IMP-2 addendum section 7).
   assert.deepEqual(
     activity.waiting.jobs.map((job) => job.displayId),
-    ['REF-001', 'UPD-007'],
+    ['REF-001', 'CHG-001'],
   );
   assert.equal(activity.waiting.count, 2);
+  const importJob = activity.waiting.jobs.find(
+    (job) => job.displayId === 'CHG-001',
+  );
+  assert.equal(importJob.scope.deviceCount, 9);
+  assert.equal(importJob.progress.total, 12);
+  // Each activity list projects the distinct device count of the detail row.
+  const lists = statements(db).filter((text) =>
+    text.includes('LEFT JOIN cc.device_update_jobs u ON u.job_id=j.job_id'),
+  );
+  assert.equal(lists.length, 3);
+  for (const text of lists) assert.match(text, /u\.device_count/);
   const [runningCount] = db.calls.filter(([text]) =>
     text.includes("j.status IN ('running','awaiting-devices')"),
   );

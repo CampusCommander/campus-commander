@@ -481,6 +481,14 @@ export function jobSummary(
 ): JobSummary {
   const total =
     row['target_count'] == null ? null : Number(row['target_count']);
+  // The heading of an import job counts distinct devices, and one device can hold two items
+  // (IMP-2 addendum section 7 and E8). Every other job keeps the item count.
+  const deviceCount =
+    row['kind'] === 'device-import-apply'
+      ? row['device_count'] == null
+        ? null
+        : Number(row['device_count'])
+      : total;
   const succeeded = counted(row['succeeded']);
   const failed = counted(row['failed']);
   const unknown = counted(row['unknown']);
@@ -519,7 +527,7 @@ export function jobSummary(
     action: actionOf(row),
     status: row['status'],
     entityType: row['entity_type'],
-    scope: { kind: row['scope_kind'], deviceCount: total },
+    scope: { kind: row['scope_kind'], deviceCount },
     ...(category === undefined ? {} : { category }),
     requestedBy: {
       id: row['requested_by'],
@@ -794,6 +802,23 @@ export function jobOperation(
   };
 }
 
+/**
+ * The status action of one failed sample. A status row names its action by the requested value
+ * that the planner wrote (`job-planner.ts` `STATUS_REQUEST`). A field row and a command row name
+ * none (IMP-2 addendum section 9).
+ */
+function sampleStatusAction(
+  row: Record<string, unknown>,
+): JobFailedActivityOperation['statusAction'] {
+  if (row['field'] != null) return null;
+  const action = importStatusOperations[String(row['requested_value'])];
+  return action === 'disable' ||
+    action === 'reenable' ||
+    action === 'deprovision'
+    ? action
+    : null;
+}
+
 /** Latest activity of one job (section 2.5). Counts come from the job counters, never from the page. */
 export function latestActivity(
   job: Record<string, unknown>,
@@ -814,6 +839,7 @@ export function latestActivity(
           googleStatus:
             row['google_status'] == null ? null : Number(row['google_status']),
           googleReason: (row['google_reason'] as string | null) ?? null,
+          statusAction: sampleStatusAction(row),
           updatedAt: measuredAt(row['updated_at']),
         }),
       ),
@@ -958,7 +984,7 @@ export class Jobs {
     )[0];
     const pageQuery = build(true);
     const rows = await this.rows(
-      `SELECT j.*, u.action, p.display_name AS requested_by_name,
+      `SELECT j.*, u.action, u.device_count, p.display_name AS requested_by_name,
         cb.display_name AS cancel_requested_by_name,
         catp.action AS plan_action,
         COALESCE(catp.body->>'displayName', catp.phrase) AS plan_scope_name,
@@ -1001,7 +1027,7 @@ export class Jobs {
       await this.rows(
         `SELECT j.*, p.display_name AS requested_by_name,
           cb.display_name AS cancel_requested_by_name,
-          u.confirmed_by, u.action, c.changes, pr.deprovision_reason,
+          u.confirmed_by, u.action, u.device_count, c.changes, pr.deprovision_reason,
           catp.action AS plan_action,
           COALESCE(catp.body->>'displayName', catp.phrase) AS plan_scope_name,
           catp.body AS plan_body,
@@ -1062,19 +1088,18 @@ export class Jobs {
   }
 
   /**
-   * The jobs of an executed import plan (design section 8). The update job ran first, and the
-   * status jobs follow it. Each row holds the header fields of one summary.
+   * The one import job of an executed import plan (design section 8, IMP-2 addendum section 9).
+   * Each row holds the header fields of one summary.
    */
   private async planJobs(jobId: unknown): Promise<Record<string, unknown>[]> {
     return this.rows(
-      `SELECT j.*, u.action, p.display_name AS requested_by_name,
+      `SELECT j.*, u.action, u.device_count, p.display_name AS requested_by_name,
         cb.display_name AS cancel_requested_by_name
       FROM cc.device_update_jobs u
       JOIN cc.jobs j ON j.job_id=u.job_id
       JOIN cc.application_principals p ON p.id=j.requested_by
       LEFT JOIN cc.application_principals cb ON cb.id=j.cancel_requested_by
-      WHERE u.import_job_id=$1
-      ORDER BY CASE WHEN j.kind='device-update' THEN 0 ELSE 1 END, j.display_id`,
+      WHERE u.import_job_id=$1 AND j.kind='device-import-apply'`,
       [jobId],
     );
   }
