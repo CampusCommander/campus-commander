@@ -1,6 +1,6 @@
 # Fleet Status
 
-Status: slice FS1 signed off on 2026-12-01. Slices FS2 and FS3 have not started. Live check L2 stays open.
+Status: slice FS1 signed off on 2026-12-01. Slices FS2 and FS3 have not started. On 2026-12-04 the owner deferred live checks L1 to L3 (L2-1 A).
 
 On 2026-11-30 the owner approved the screens and answered every question. Owner, in the main chat: "I like the fleet status screens. I do not like the instructions added above the grids on the device and users pages. That is unnessicary."
 
@@ -109,6 +109,18 @@ Option A read "remove the box when the person has none of those permissions. But
 Owner, in the main chat: "fs-b) A".
 A change card builds it.
 
+## Live checks deferred — 2026-12-04
+
+The main chat ran one read-only device list call on the owner's domain. It answered HTTP 200 with 0 devices.
+With no device, live checks L1, L2, and L3 prove only the connection.
+
+The question was "L2-1. How should we handle the live check?"
+Option A read "skip it for now. Keep the design's safe handling, record both questions as open, and move on to the Users and support-date slices. We run the live checks once the domain has a Chromebook."
+Owner, in the main chat: "L2-1 A".
+
+Questions N1 to N5 of [design section 6](../research/fleet-status-technical-design.md#provider-behavior-not-verified) stay open. The design defaults E3, FS10 B, and E10 stay.
+Slice FS2 no longer waits for live check L1. Live checks L1 to L3 run when the domain holds a ChromeOS device.
+
 ## Accepted defaults
 
 The hand-off stated six defaults. The owner accepted them without objection:
@@ -129,7 +141,7 @@ Each slice ends in a demonstration and its own owner sign-off. The [technical de
 | Slice             | Content                                                                                                                                         | Starts after                                                |
 | ----------------- | ----------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------- |
 | FS1 Devices now   | The page, the freshness header, Devices by organization unit, No recent contact, Battery, the date operators, and the drill-through to Devices. | Met on 2026-11-30: the approval and the FS9 to FS11 answers |
-| FS2 Support dates | Auto-update expiration: the cached date, the optional grid column, the date filter, and the section.                                            | FS1, live check L1, and mock addition M1                    |
+| FS2 Support dates | Auto-update expiration: the cached date, the optional grid column, the date filter, and the section.                                            | FS1 and mock addition M1                                    |
 | FS3 Users         | Users by organization unit and Suspended users, with the drill-through to Users.                                                                | FS1                                                         |
 | FS4 Memberships   | Suspended users that keep group memberships.                                                                                                    | The Groups workflow (G21) and its cache                     |
 
@@ -145,8 +157,8 @@ The selection-note card (N1, N2) does not wait for a slice.
 
 Each slice completes when the owner sees it work on admin-sdk-mock. The section counts then come from the mock data, not from [baseline section 8](../research/fleet-status-planning-baseline.md#8-scenario-data).
 
-1. FS1: open Fleet Status from the item after Users. Select a battery count and see Devices open with the two chips and the same count. Select the No recent contact headline and see the chip "before or empty" and the same count, never-synced devices included. Select Refresh Devices and see the counts reload. Test groups T1 to T6, T9, and T10 pass. Live check L2 passes. The owner signed off FS1 on 2026-12-01. Live check L2 stays open.
-2. FS2: show the Auto-update expiration column, then select Expired and see the same count in the grid. Test group T8 and live checks L1 and L3 pass.
+1. FS1: open Fleet Status from the item after Users. Select a battery count and see Devices open with the two chips and the same count. Select the No recent contact headline and see the chip "before or empty" and the same count, never-synced devices included. Select Refresh Devices and see the counts reload. Test groups T1 to T6, T9, and T10 pass. Live check L2 passes. The owner signed off FS1 on 2026-12-01. Live check L2 waits for a ChromeOS device (L2-1 A).
+2. FS2: show the Auto-update expiration column, then select Expired and see the same count in the grid. Test group T8 passes. Live checks L1 and L3 run when the domain holds a ChromeOS device.
 3. FS3: select Suspended and see Users with the chip "Status · Suspended" and the same count. Live check L4 passes.
 4. Selection-note card: Devices and Users with nothing selected show no note box. The Bulk Actions items stay disabled without text. PR #299 built it. The FS1 sign-off covers it.
 

@@ -123,6 +123,14 @@ On 2026-12-04 the owner approved drafted string 11 of card F1 (SO-3). The questi
 
 Owner, in the main chat: "SO-1 A, SO-2 A, SO-3 A".
 
+On 2026-12-04 the owner deferred Fleet Status live checks L1 to L3 until his domain holds a ChromeOS device.
+A read-only device list call on his domain that day answered HTTP 200 with 0 devices.
+With no device, the three checks prove only the connection.
+
+The question was "L2-1. How should we handle the live check?"
+Option A read "skip it for now. Keep the design's safe handling, record both questions as open, and move on to the Users and support-date slices. We run the live checks once the domain has a Chromebook."
+Owner, in the main chat: "L2-1 A".
+
 On 2026-10-21 the owner authorized development order step 5 with device commands first.
 The owner chose the answer "Device commands (Reboot, Disable, Wipe, and others)" to "What should step 5 build first?".
 The owner chose the answer "Reboot, Disable, Re-enable first; Wipe, Powerwash, Deprovision next" to "If device commands come first: which commands go in the first build?".
@@ -263,7 +271,7 @@ Three runs support the sign-off. Each ran on admin-sdk-mock 0.4.0, tier `medium`
 
 This is the surface that stays unverified:
 
-- Live Google reads. Live check L2 of the record stays open.
+- Live Google reads. Live checks L1 to L3 wait for a ChromeOS device on the owner's domain (L2-1 A).
 - A stale state by age after a ready sync. The mock has no lever for it.
 - The failed count read with `Try again`, and the loading line.
 - The `Other status` row. The mock gives every device a known status.
@@ -273,6 +281,11 @@ This is the surface that stays unverified:
 - A screen reader, Firefox, and WebKit.
 
 The reviewer follow-ups of the slice FS1 cards wait in the `swe` board triage. The owner handles triage in his own session.
+
+On 2026-12-04 the owner deferred live checks L1 to L3 until his domain holds a ChromeOS device (L2-1 A).
+His answer moves the build to slice FS3 Users and slice FS2 Support dates.
+Slice FS2 no longer waits for live check L1. It still waits for mock addition M1 in a pinned admin-sdk-mock release.
+Questions N1 to N5 of design section 6 stay open with the design defaults E3, FS10 B, and E10.
 
 ### Google users slice S3 Attribute values (signed off 2026-11-28)
 
