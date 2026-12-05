@@ -341,10 +341,30 @@ it('applies a calendar date without a time zone shift', () => {
   ]);
 });
 
+it('applies calendar dates that a local clock skips or reads below year 100', () => {
+  // The ordinary date is the control: the same editor path accepts it too.
+  for (const value of ['2011-12-30', '0099-06-30', '2030-06-30']) {
+    const { fixture, element, applied, click, button, start, setDate } =
+      setup();
+    start('auto-update');
+    click(element.querySelectorAll('[role="option"]')[0]);
+    setDate(0, value);
+    expect(button('Apply').disabled).toBe(false);
+    click(button('Apply'));
+    expect(applied).toEqual([
+      { field: 'autoUpdateThrough', operator: 'before', value },
+    ]);
+    fixture.destroy();
+  }
+});
+
 it('reopens each Auto-update expiration chip with its operator and dates', () => {
   const cases: Extract<DevicePredicate, { field: 'autoUpdateThrough' }>[] = [
     { field: 'autoUpdateThrough', operator: 'before', value: '2030-06-30' },
     { field: 'autoUpdateThrough', operator: 'after', value: '2028-02-29' },
+    // A skipped local day and a year below 100 reopen and reapply unchanged.
+    { field: 'autoUpdateThrough', operator: 'before', value: '2011-12-30' },
+    { field: 'autoUpdateThrough', operator: 'before', value: '0099-06-30' },
     {
       field: 'autoUpdateThrough',
       operator: 'between',

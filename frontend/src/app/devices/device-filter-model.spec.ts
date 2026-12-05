@@ -137,6 +137,21 @@ it('round-trips the auto-update date types as calendar dates', () => {
   ).toEqual([cases[2]]);
 });
 
+it('round-trips calendar dates that a local clock skips or reads below year 100', () => {
+  const cases: DevicePredicate[] = [
+    // Pacific/Apia skipped this day when it moved across the date line.
+    { field: 'autoUpdateThrough', operator: 'before', value: '2011-12-30' },
+    // A Date constructor reads year 99 as 1999; the contract reads the string.
+    { field: 'autoUpdateThrough', operator: 'after', value: '0099-06-30' },
+    // Ordinary-date control.
+    { field: 'autoUpdateThrough', operator: 'before', value: '2030-06-30' },
+  ];
+  for (const predicate of cases)
+    expect(
+      predicatesFromFilterModel(filterModelFromPredicates([predicate])),
+    ).toEqual([predicate]);
+});
+
 it('treats an empty model as no filters and an empty set as no matches', () => {
   expect(predicatesFromFilterModel(null)).toEqual([]);
   expect(predicatesFromFilterModel({})).toEqual([]);

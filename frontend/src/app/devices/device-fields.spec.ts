@@ -192,6 +192,10 @@ describe('device fields', () => {
     expect(calendarDateText('2030-06-30')).toBe('Jun 30, 2030');
     expect(calendarDateText('2028-02-29')).toBe('Feb 29, 2028');
     expect(dateInputToCalendarDate('2030-06-30')).toBe('2030-06-30');
+    // Pacific/Apia skipped 2011-12-30 when it moved across the date line.
+    expect(dateInputToCalendarDate('2011-12-30')).toBe('2011-12-30');
+    // A Date constructor reads year 99 as 1999; the contract reads the string.
+    expect(dateInputToCalendarDate('0099-06-30')).toBe('0099-06-30');
     expect(dateInputToCalendarDate('2030-02-30')).toBeNull();
     expect(dateInputToCalendarDate('2030-06-30T00:00:00Z')).toBeNull();
     // A contact time keeps its local-midnight form.

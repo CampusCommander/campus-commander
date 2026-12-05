@@ -5,6 +5,7 @@ import {
   GOOGLE_CAPABILITIES,
   batteryFilterValueSchema,
   batteryText,
+  calendarDateSchema,
   deviceStatusFilterValueSchema,
   statusText,
   type DeviceGroupField,
@@ -315,15 +316,9 @@ export function dateInputToIso(value: string): string | null {
 
 /** A calendar date input stays the same calendar date. No time zone converts it. */
 export function dateInputToCalendarDate(value: string): string | null {
-  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(value);
-  if (!match) return null;
-  const [year, month, dayOfMonth] = match.slice(1).map(Number);
-  const date = new Date(year, month - 1, dayOfMonth);
-  return date.getFullYear() === year &&
-    date.getMonth() === month - 1 &&
-    date.getDate() === dayOfMonth
-    ? value
-    : null;
+  // The contract schema reads the string alone. A local Date constructor would reject a day
+  // that the local clock skipped (Pacific/Apia, 2011-12-30) and years below 100.
+  return calendarDateSchema.safeParse(value).success ? value : null;
 }
 
 const accessFailures = new Set<string>([
