@@ -332,6 +332,8 @@ export async function startAdminSdkMock({
               seed: MOCK_SEED,
               name: MOCK_DISTRICT_NAME,
               primaryDomain: MOCK_PRIMARY_DOMAIN,
+              // The Fleet Status shares: Never 27 and No data 59 of 4,812 devices.
+              rates: { noSupportDate: 0.012, neverSynced: 0.006 },
               customSchemas: true,
             },
             serviceAccounts: [{ out: keyFile, scopes: MOCK_SCOPES }],

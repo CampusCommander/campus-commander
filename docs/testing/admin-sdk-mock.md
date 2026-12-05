@@ -13,16 +13,23 @@ The [client review runbook](client-review.md#review-against-admin-sdk-mock) desc
 The root `package.json` pins the release tarball in `devDependencies`:
 
 ```text
-https://github.com/CampusCommander/admin-sdk-mock/releases/download/v0.4.0/campuscommander-admin-sdk-mock-0.4.0.tgz
+https://github.com/CampusCommander/admin-sdk-mock/releases/download/v0.5.0/campuscommander-admin-sdk-mock-0.5.0.tgz
 ```
 
-The `package-lock.json` records that URL, the version `0.4.0`, and this sha512 integrity hash:
+The `package-lock.json` records that URL, the version `0.5.0`, and this sha512 integrity hash:
 
 ```text
-sha512-HELCAD2VEW1rl+pGvAipUPftf+5xLZoiy5Uvf3evX2x7vyhnchFl1s02O9+7WrRQNtLawKjA6W3yEnsAbqDBCA==
+sha512-umdhjqztrrb5CI8MDbZCshrN9qmGVk8NSddNvOHgGEVGI5e1VGF7NWhhiC8jDh7SAnqQh+lsU83io3+Tx327HA==
 ```
 
 The package needs Node 24.11 or later. CI pins Node 24.19.0.
+
+Version 0.5.0 adds devices without a support date and devices that never synced.
+The opt-in seed rates `noSupportDate` and `neverSynced` take a share from 0 to 0.1, and each defaults to 0.
+The harness sets both rates from the Fleet Status counts of the mockup data.
+A device without a support date omits `autoUpdateExpiration` and `autoUpdateThrough`.
+A device that never synced omits `lastSync` and reports no telemetry.
+Both shares at 0 seed the data of 0.4.0 byte for byte.
 
 Version 0.4.0 adds the five Directory schema routes and the two userschema scopes.
 It serves `schemas.list`, `schemas.get`, `schemas.insert`, `schemas.update`, and `schemas.delete`.
@@ -217,6 +224,21 @@ Its ready event reported version `0.4.0`.
 `npm exec -- nx run api-e2e:admin-sdk-mock-fixture-test` passed six checks.
 The `schemas.list` answer held the three categories `DeviceProgram`, `StaffInfo`, and `StudentInfo`.
 `npm exec -- nx run api-e2e:client-review-mock` reached its ready banner with `admin-sdk-mock 0.4.0, tier medium, 7000 devices`.
+A `SIGINT` then removed every review container.
+
+## Verified on 2026-12-04
+
+`npm ci` installed the 0.5.0 pin on Node 24.19.0 and npm 11.19.1.
+The lockfile entry holds the tarball URL, the version `0.5.0`, and the integrity hash above.
+`npm exec -- admin-sdk-mock config validate admin-sdk-mock.json` printed `admin-sdk-mock.json is valid.`
+
+The review harness started the pinned package in a container.
+Its ready event reported version `0.5.0`.
+The harness domain held 8 devices without `autoUpdateThrough` and 3 devices without `lastSync` at the `small` tier.
+`npm exec -- nx run google-connection:test` passed 459 tests.
+`npm exec -- nx run api-e2e:admin-sdk-mock-integration` passed every check with the customer `C0mw85f16` and 600 devices.
+`npm exec -- nx run api-e2e:admin-sdk-mock-fixture-test` passed seven checks.
+`npm exec -- nx run api-e2e:client-review-mock` reached its ready banner with `admin-sdk-mock 0.5.0, tier medium, 7000 devices`.
 A `SIGINT` then removed every review container.
 
 ## Scale observation
