@@ -1639,6 +1639,26 @@ const statusLink = [{ field: 'status', operator: 'is', values: ['suspended'] }];
 const subtreeLink = [
   { field: 'orgUnitPath', operator: 'within', path: '/Students' },
 ];
+/** A valid answer that holds no row for /Students, so the expander returns null. */
+const staffOnlyOrgUnits = {
+  rows: [
+    {
+      path: '/',
+      ownUsers: 0,
+      totalUsers: 6240,
+      ownSuspended: 0,
+      totalSuspended: 112,
+    },
+    {
+      path: '/Staff',
+      ownUsers: 2825,
+      totalUsers: 2825,
+      ownSuspended: 52,
+      totalSuspended: 52,
+    },
+  ],
+  truncated: false,
+};
 
 function deferred<T>() {
   let resolve!: (value: T) => void;
@@ -1811,6 +1831,30 @@ describe('the Users Fleet Status landing (design section 8.4)', () => {
     await vi.waitFor(() => expect(landingLine(fixture)).toBeDefined());
     expect(store.setPredicates).not.toHaveBeenCalled();
     expect(router.url).toContain('filters=');
+  });
+
+  it('keeps the chips and parameter when a valid answer cannot expand the subtree', async () => {
+    const request = vi
+      .fn()
+      .mockResolvedValue(Response.json(userFleetAnswer(staffOnlyOrgUnits)));
+    const store = setup({
+      sync: ready(),
+      request,
+      predicates: statusLink as UserPredicate[],
+    });
+    const fixture = render();
+    const element = fixture.nativeElement as HTMLElement;
+    const router = TestBed.inject(Router);
+    const navigate = vi.spyOn(router, 'navigate');
+    await router.navigateByUrl(filtersUrl(subtreeLink));
+    await vi.waitFor(() => expect(landingLine(fixture)).toBeDefined());
+    // The expansion returned null: the chips, the line, and the parameter stay.
+    expect(store.setPredicates).not.toHaveBeenCalled();
+    expect(navigate).not.toHaveBeenCalled();
+    expect(router.url).toContain('filters=');
+    expect(element.querySelector('.chip-body')?.textContent).toContain(
+      'Suspended',
+    );
   });
 
   it('replaces the chips when a second link lands', async () => {

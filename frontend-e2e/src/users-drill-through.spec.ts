@@ -140,8 +140,8 @@ const fleetAnswer = {
 };
 
 interface SignInOptions {
-  /** One count answer read that the test may hold until the landing has set the chips. */
-  holdSync?: Promise<void>;
+  /** The count answer stays held until the test releases it, so the test can read the query order. */
+  holdCount?: Promise<void>;
 }
 
 async function signIn(page: Page, options: SignInOptions = {}) {
@@ -174,13 +174,13 @@ async function signIn(page: Page, options: SignInOptions = {}) {
         },
       });
     if (path === '/api/users/sync') {
-      // A landed page shows the grid after this read. Hold it until the count answer has
-      // set the chips, so the within test observes the one query of the landed filters.
-      await options.holdSync;
       return route.fulfill({ json: { sync } });
     }
-    if (path === '/api/users/fleet-status')
+    if (path === '/api/users/fleet-status') {
+      // The count answer answers after the status read, so the test checks the query order.
+      await options.holdCount;
       return route.fulfill({ json: fleetAnswer });
+    }
     if (path === '/api/users/attribute-categories')
       return route.fulfill({
         json: {
@@ -356,8 +356,8 @@ test('lands the Suspended 112 link with one chip, no note box, and no filters', 
 test('lands the /Students subtree after one count read with every answer path', async ({
   page,
 }) => {
-  let releaseSync!: () => void;
-  const holdSync = new Promise<void>((resolve) => (releaseSync = resolve));
+  let releaseCount!: () => void;
+  const holdCount = new Promise<void>((resolve) => (releaseCount = resolve));
   const countReads: string[] = [];
   page.on('request', (request) => {
     if (new URL(request.url()).pathname === '/api/users/fleet-status')
@@ -368,18 +368,24 @@ test('lands the /Students subtree after one count read with every answer path', 
     if (new URL(request.url()).pathname === '/api/users/query')
       queries.push(request.postDataJSON());
   });
-  await signIn(page, { holdSync });
+  await signIn(page, { holdCount });
   await page.setViewportSize({ width: 1440, height: 900 });
-  // Release the sync answer once the count answer has filled the landing.
-  page.on('response', (response) => {
-    if (new URL(response.url()).pathname === '/api/users/fleet-status')
-      setTimeout(releaseSync, 100);
-  });
+  const syncAnswer = page.waitForResponse(
+    (response) => new URL(response.url()).pathname === '/api/users/sync',
+  );
   await page.goto(
     filtersUrl([
       { field: 'orgUnitPath', operator: 'within', path: '/Students' },
     ]),
   );
+  // The status read answers while the count read stays held. The grid must not query the
+  // old chips before the subtree expands (acceptance 2).
+  await syncAnswer;
+  await expect(page.getByText('Loading users…', { exact: true })).toBeVisible();
+  await page.waitForTimeout(300);
+  expect(countReads).toHaveLength(1);
+  expect(queries).toHaveLength(0);
+  releaseCount();
   const chips = page.locator('.chip-body');
   await expect(chips).toHaveCount(1);
   await expect(chips.first()).toContainText(
