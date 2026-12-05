@@ -1,0 +1,495 @@
+/**
+ * Live read-only check L4 of the Fleet Status user counts.
+ * Run: node --import ./libs/application-contracts/test-register.mjs deployment/google-proof/fleet-status-users-live.mjs <key-file> <subject> <client-id> <customer-id>
+ *
+ * The check runs the built full user list of `GoogleUserReader.userPages`, tallies its pages in
+ * memory, and applies the status precedence of the user count statement. It sends one `users.list`
+ * GET per page with the one user read scope, and refuses every other request before the send.
+ * It writes sanitized evidence under deployment/evidence/ and holds no user value in the file.
+ */
+import { execFileSync } from 'node:child_process';
+import { readFile, writeFile } from 'node:fs/promises';
+import { pathToFileURL } from 'node:url';
+import { OAuth2Client } from 'google-auth-library';
+import {
+  GOOGLE_CAPABILITIES,
+  suspendedUnitRows,
+  userFleetStatusSchema,
+} from '@campus/application-contracts';
+import {
+  GoogleUserReader,
+  validateServiceAccount,
+} from '@campus/google-connection';
+import { userFleetOrgUnits } from '../../api/src/app/users/user-fleet-status.ts';
+
+export const usage =
+  'Usage: node --import ./libs/application-contracts/test-register.mjs deployment/google-proof/fleet-status-users-live.mjs <key-file> <subject> <client-id> <customer-id>';
+
+/** The one call of this check (design section 6). A different URL or method never leaves. */
+const listUrl = 'https://admin.googleapis.com/admin/directory/v1/users';
+/** The recorded answers bound the whole run, as gap 5 holds. */
+const runLimitMilliseconds = 10 * 60_000;
+
+/** The sanitized values of the evidence. No tenant value lives in this file. */
+export const CUSTOMER_PLACEHOLDER = 'C0123456';
+export const SUBJECT_PLACEHOLDER = 'admin@example.org';
+export const DOMAIN_PLACEHOLDER = 'example.org';
+export const CLIENT_ID_PLACEHOLDER = '123456789012345678901';
+
+/**
+ * The status precedence of `api/src/app/users/user-query.ts`: Archived over Suspended over Active.
+ * The unit test pins this text to the count statement and to the grid count.
+ */
+export const STATUS_CASE =
+  "CASE WHEN u.archived THEN 'archived' WHEN u.suspended THEN 'suspended' ELSE 'active' END";
+
+/** A request outside the one allowed list call. The send never runs. */
+export class RequestRefused extends Error {
+  constructor() {
+    super('request-refused');
+    this.name = 'RequestRefused';
+    this.code = 'request-refused';
+  }
+}
+
+function requestUrl(options) {
+  return typeof options?.url === 'string' ? options.url : '';
+}
+
+function requestMethod(options) {
+  return typeof options?.method === 'string'
+    ? options.method.toUpperCase()
+    : 'GET';
+}
+
+/** True only for a GET of the one list URL. A token call uses the transporter, so it stays out. */
+export function listRequestAllowed(options) {
+  try {
+    const url = new URL(requestUrl(options));
+    return (
+      requestMethod(options) === 'GET' &&
+      url.origin === 'https://admin.googleapis.com' &&
+      url.pathname === '/admin/directory/v1/users'
+    );
+  } catch {
+    return false;
+  }
+}
+
+/** The three list parameters that the evidence records. No customer and no page token. */
+function listParameters(params) {
+  return {
+    projection: params?.projection ?? null,
+    maxResults: params?.maxResults ?? null,
+    fields: params?.fields ?? null,
+  };
+}
+
+/**
+ * Refuse every request outside the one list call, and record the answer of each list request.
+ * The wrapper passes an answer through unchanged and rethrows every error unchanged. A retry is
+ * one more record, so `requests` counts every attempt.
+ */
+export function observeReaderRequests() {
+  const records = [];
+  const answers = [];
+  const original = OAuth2Client.prototype.request;
+  OAuth2Client.prototype.request = async function (options) {
+    if (!listRequestAllowed(options)) throw new RequestRefused();
+    try {
+      const response = await original.call(this, options);
+      records.push({
+        status: Number.isInteger(response?.status) ? response.status : null,
+        params: listParameters(options?.params),
+      });
+      answers.push(response?.data);
+      return response;
+    } catch (error) {
+      records.push({
+        status: Number.isInteger(error?.response?.status)
+          ? error.response.status
+          : null,
+        params: null,
+      });
+      throw error;
+    }
+  };
+  return {
+    records,
+    answers,
+    stop() {
+      OAuth2Client.prototype.request = original;
+    },
+  };
+}
+
+/** The status of one user, by the built precedence. */
+export function statusOf(user) {
+  if (user.archived) return 'archived';
+  if (user.suspended) return 'suspended';
+  return 'active';
+}
+
+/** Count the raw form of one optional boolean: true, false, or missing. */
+function flagCounts(values) {
+  const counts = { true: 0, false: 0, missing: 0 };
+  for (const value of values) {
+    if (value === true) counts.true += 1;
+    else if (value === false) counts.false += 1;
+    else counts.missing += 1;
+  }
+  return counts;
+}
+
+/**
+ * Tally the pages of one full user list.
+ * `pages` holds one entry per page: `raw` is the parsed list body that the transport answered, and
+ * `observations` are the mapped users of that same page. A user ID that two pages hold stays one
+ * distinct user, and the later page wins, as the upsert of a later page does.
+ */
+export function summarize(pages, customerId) {
+  const rawUsers = pages.flatMap((page) => page.raw?.users ?? []);
+  const byId = new Map();
+  let duplicateIds = 0;
+  for (const page of pages)
+    for (const observation of page.observations) {
+      if (byId.has(observation.userId)) duplicateIds += 1;
+      byId.set(observation.userId, observation);
+    }
+  const statuses = { active: 0, suspended: 0, archived: 0 };
+  let archivedAndSuspended = 0;
+  const groups = new Map();
+  for (const user of byId.values()) {
+    const status = statusOf(user);
+    statuses[status] += 1;
+    if (user.archived && user.suspended) archivedAndSuspended += 1;
+    const group = groups.get(user.orgUnitPath) ?? {
+      path: user.orgUnitPath,
+      ownUsers: 0,
+      ownSuspended: 0,
+    };
+    group.ownUsers += 1;
+    if (status === 'suspended') group.ownSuspended += 1;
+    groups.set(user.orgUnitPath, group);
+  }
+  const tree = userFleetOrgUnits([...groups.values()]);
+  const usersTotal = [...groups.values()].reduce(
+    (total, group) => total + group.ownUsers,
+    0,
+  );
+  const suspendedTotal = [...groups.values()].reduce(
+    (total, group) => total + group.ownSuspended,
+    0,
+  );
+  const root = tree.rows.find((row) => row.path === '/');
+  const counts = {
+    pages: pages.length,
+    usersListed: rawUsers.length,
+    distinctUserIds: byId.size,
+    duplicateIds,
+    statuses,
+    archivedAndSuspended,
+    rawSuspended: flagCounts(rawUsers.map((user) => user.suspended)),
+    rawArchived: flagCounts(rawUsers.map((user) => user.archived)),
+    treeRows: tree.rows.length,
+    treeTruncated: tree.truncated,
+    rootUsers: root?.totalUsers ?? 0,
+    rootSuspended: root?.totalSuspended ?? 0,
+    usersTotal,
+    suspendedTotal,
+  };
+  const equalities = {
+    total: {
+      usersTotal,
+      distinctUserIds: byId.size,
+      equal: usersTotal === byId.size,
+    },
+    suspended: {
+      suspendedTotal,
+      suspendedUsers: statuses.suspended,
+      equal: suspendedTotal === statuses.suspended,
+    },
+    root: {
+      rootUsers: counts.rootUsers,
+      rootSuspended: counts.rootSuspended,
+      usersTotal,
+      suspendedTotal,
+      equal:
+        counts.rootUsers === usersTotal &&
+        counts.rootSuspended === suspendedTotal,
+    },
+  };
+  // The answer that the API builds, with the counts of this run. It stays in memory.
+  const answer = userFleetStatusSchema.parse({
+    sync: {
+      customerId,
+      generation: 1,
+      status: 'ready',
+      observedAt: null,
+      userCount: byId.size,
+      failure: null,
+      startedAt: null,
+      checkedAt: null,
+      stale: false,
+    },
+    readAt: new Date().toISOString(),
+    users: { total: usersTotal, suspended: suspendedTotal },
+    orgUnits: tree,
+  });
+  const suspendedUnits = suspendedUnitRows(answer);
+  const findings = {
+    l4Total:
+      byId.size === 0
+        ? 'no-users'
+        : equalities.total.equal
+          ? 'equal'
+          : 'not-equal',
+    l4Suspended:
+      byId.size === 0
+        ? 'no-users'
+        : equalities.suspended.equal
+          ? 'equal'
+          : 'not-equal',
+    statusForms:
+      counts.rawSuspended.missing > 0 || counts.rawArchived.missing > 0
+        ? 'missing-flags-seen'
+        : 'every-flag-present',
+  };
+  return {
+    counts,
+    equalities,
+    findings,
+    suspendedUnits: suspendedUnits.length,
+    tree,
+  };
+}
+
+/** Every value of one run that the evidence must never hold. */
+export function userIdentifiers(observations) {
+  const values = [];
+  for (const user of observations) {
+    values.push(
+      user.userId,
+      user.primaryEmail,
+      user.givenName,
+      user.familyName,
+      user.fullName,
+      user.department,
+      user.title,
+      ...user.aliases,
+    );
+    if (user.orgUnitPath !== '/') values.push(user.orgUnitPath);
+  }
+  return values.filter(
+    (value) => typeof value === 'string' && value.length >= 4,
+  );
+}
+
+/** The identifier list of the leak guard. A value shorter than 4 characters is skipped. */
+export function identifiersOf(identifiers) {
+  return [
+    identifiers.customerId,
+    identifiers.subject,
+    identifiers.subjectDomain,
+    identifiers.clientId,
+    ...(identifiers.users ?? []),
+    ...(identifiers.extra ?? []),
+  ].filter((value) => typeof value === 'string' && value.length >= 4);
+}
+
+/** Replace every tenant value of the run with an example value. */
+export function sanitizeEvidence(evidence, identifiers) {
+  const pairs = [
+    [identifiers.subject, SUBJECT_PLACEHOLDER],
+    [identifiers.subjectDomain, DOMAIN_PLACEHOLDER],
+    [identifiers.customerId, CUSTOMER_PLACEHOLDER],
+    [identifiers.clientId, CLIENT_ID_PLACEHOLDER],
+  ]
+    .filter(([from]) => typeof from === 'string' && from.length > 0)
+    .sort(([left], [right]) => right.length - left.length);
+  const replace = (text) =>
+    pairs.reduce((result, [from, to]) => result.split(from).join(to), text);
+  const walk = (value) => {
+    if (typeof value === 'string') return replace(value);
+    if (Array.isArray(value)) return value.map(walk);
+    if (value !== null && typeof value === 'object')
+      return Object.fromEntries(
+        Object.entries(value).map(([key, entry]) => [key, walk(entry)]),
+      );
+    return value;
+  };
+  return walk(evidence);
+}
+
+/** Every identifier that survives in the serialized evidence. An empty list clears the write. */
+export function leakingIdentifiers(evidence, identifiers) {
+  const text = JSON.stringify(evidence);
+  return identifiersOf(identifiers).filter((identifier) =>
+    text.includes(identifier),
+  );
+}
+
+function failureCode(error) {
+  if (error && typeof error === 'object' && typeof error.code === 'string')
+    return error.code;
+  if (error instanceof Error) return error.name;
+  return 'unknown';
+}
+
+/** The issue paths and codes of a schema failure. It records no value. */
+function failureIssues(error) {
+  if (!Array.isArray(error?.issues)) return null;
+  return error.issues.map((issue) => ({
+    path: Array.isArray(issue?.path) ? issue.path.join('.') : '',
+    code: typeof issue?.code === 'string' ? issue.code : 'unknown',
+  }));
+}
+
+function gitValue(argumentsList) {
+  try {
+    return execFileSync('git', argumentsList, { encoding: 'utf8' }).trim();
+  } catch {
+    return null;
+  }
+}
+
+/** The commit of the script at the run. */
+export function revision() {
+  return gitValue(['rev-parse', 'HEAD']);
+}
+
+/** Whether the worktree held a change at the run. */
+export function sourceDirty() {
+  const status = gitValue(['status', '--porcelain']);
+  return status === null ? null : status.length > 0;
+}
+
+/** The scope of the capability that the list call carries. */
+export function userScope() {
+  const capability = GOOGLE_CAPABILITIES.find(
+    (item) => item.id === 'user-inventory',
+  );
+  if (!capability) throw new Error('The user inventory capability is missing.');
+  return capability.scope;
+}
+
+/**
+ * Run the built full user list, tally its pages, and write the evidence.
+ * `options.reader` and `options.output` exist for the regression test. A live run uses both
+ * defaults. A leak writes no file, and `leaked` names the hit.
+ */
+export async function runCheck(credential, customerId, options = {}) {
+  const reader = options.reader ?? new GoogleUserReader();
+  const signal = options.signal ?? AbortSignal.timeout(runLimitMilliseconds);
+  const recordedAt = new Date().toISOString();
+  const output =
+    options.output ??
+    `deployment/evidence/fleet-status-l4-${recordedAt.slice(0, 10)}.json`;
+  const started = Date.now();
+  const observer = observeReaderRequests();
+  const pages = [];
+  let failure = null;
+  try {
+    for await (const observations of reader.userPages(
+      credential,
+      customerId,
+      signal,
+    ))
+      pages.push({ raw: observer.answers.at(-1) ?? {}, observations });
+  } catch (error) {
+    failure = {
+      code: failureCode(error),
+      page: pages.length + 1,
+      ...(failureIssues(error) ? { issues: failureIssues(error) } : {}),
+    };
+  } finally {
+    observer.stop();
+  }
+  const durationMs = Date.now() - started;
+  const summary = summarize(pages, customerId);
+  const evidence = {
+    schemaVersion: 1,
+    check: 'fleet-status-l4',
+    status: failure ? 'failed' : 'passed',
+    recordedAt,
+    durationMs,
+    sourceRevision: revision(),
+    sourceDirty: sourceDirty(),
+    nodeVersion: process.version,
+    scope: userScope(),
+    command: usage.replace('Usage: ', ''),
+    listParameters: observer.records.find((record) => record.params)
+      ?.params ?? {
+      projection: null,
+      maxResults: null,
+      fields: null,
+    },
+    counts: {
+      ...summary.counts,
+      requests: observer.records.length,
+    },
+    http: { statuses: observer.records.map((record) => record.status) },
+    equalities: summary.equalities,
+    // A failed list answers no finding, so the evidence never claims `no-users` for it.
+    findings: failure
+      ? { l4Total: 'unknown', l4Suspended: 'unknown', statusForms: 'unknown' }
+      : summary.findings,
+    suspendedUnits: failure ? 0 : summary.suspendedUnits,
+    failure,
+  };
+  const identifiers = {
+    customerId,
+    subject: credential.subject,
+    subjectDomain: String(credential.subject ?? '').split('@')[1] ?? '',
+    clientId: credential.serviceAccount?.client_id ?? '',
+    users: userIdentifiers(pages.flatMap((page) => page.observations)),
+    extra: options.extraIdentifiers ?? [],
+  };
+  const sanitized = sanitizeEvidence(evidence, identifiers);
+  const leaked = leakingIdentifiers(sanitized, identifiers);
+  if (leaked.length === 0)
+    await writeFile(output, `${JSON.stringify(sanitized, null, 2)}\n`);
+  return { evidence: sanitized, leaked, output };
+}
+
+async function main() {
+  const [keyPath, subject, clientId, customerId] = process.argv.slice(2);
+  if (!keyPath || !subject || !clientId || !customerId) {
+    console.error(usage);
+    process.exit(2);
+  }
+  const credential = {
+    subject,
+    serviceAccount: validateServiceAccount(
+      JSON.parse(await readFile(keyPath, 'utf8')),
+      clientId,
+    ),
+  };
+  const result = await runCheck(credential, customerId);
+  const { evidence } = result;
+  console.log(
+    JSON.stringify(
+      {
+        status: evidence.status,
+        findings: evidence.findings,
+        equalities: evidence.equalities,
+        counts: evidence.counts,
+        failure: evidence.failure,
+      },
+      null,
+      2,
+    ),
+  );
+  if (result.leaked.length > 0) {
+    console.error(
+      `The leak guard found ${result.leaked.length} identifier or identifiers. No evidence file was written.`,
+    );
+    process.exitCode = 1;
+    return;
+  }
+  console.log(`Evidence written to ${result.output}`);
+  if (evidence.status === 'failed') process.exitCode = 1;
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href)
+  await main();
