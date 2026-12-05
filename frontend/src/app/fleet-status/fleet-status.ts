@@ -17,11 +17,14 @@ import {
   telemetryFailureText,
 } from '../devices/device-fields';
 import { formatTimestamp } from '../jobs/job-fields';
+import { userFreshnessBanner } from '../users/user-freshness';
 import {
   batteryRows,
   contactRows,
   fleetCount,
   orgUnitRows,
+  suspendedRows,
+  userOrgUnitRows,
   type FleetCountRow,
 } from './fleet-status-rows';
 import { FleetStatusStore } from './fleet-status.store';
@@ -48,6 +51,8 @@ export class FleetStatusPage implements OnInit, OnDestroy {
   protected readonly columns = ['label', 'count'];
   /** The organization units that are open. The root starts open, so one level shows. */
   protected readonly open = signal<ReadonlySet<string>>(new Set(['/']));
+  /** The user tree keeps its own open rows, so one tree opens alone (frame 02). */
+  protected readonly userOpen = signal<ReadonlySet<string>>(new Set(['/']));
 
   protected readonly sync = this.store.sync;
   protected readonly answer = this.store.answer;
@@ -87,6 +92,73 @@ export class FleetStatusPage implements OnInit, OnDestroy {
       : null,
   );
 
+  /** The user half of the header and the user sections (Scope 3 and 4). */
+  protected readonly userSync = this.store.userSync;
+  protected readonly userAnswer = this.store.userAnswer;
+  protected readonly userPublished = computed(
+    () => !!this.userSync()?.observedAt,
+  );
+  protected readonly userFailed = computed(
+    () => this.userSync()?.status === 'failed',
+  );
+  /** A failed user sync reads stale too, as its device twin does. */
+  protected readonly userStale = computed(
+    () => !!this.userSync()?.stale || this.userFailed(),
+  );
+  protected readonly userAge = computed(() =>
+    fleetAge(this.userSync()?.observedAt ?? null),
+  );
+  protected readonly userExact = computed(() => {
+    const observedAt = this.userSync()?.observedAt;
+    return observedAt ? formatTimestamp(observedAt) : '';
+  });
+  /** The built stale banner of the Users page, for a failed user full sync. */
+  protected readonly userBanner = computed(() =>
+    this.userFailed()
+      ? userFreshnessBanner({
+          stale: 0,
+          matching: 0,
+          refreshing: false,
+          jobFailure: '',
+          syncFailure: '',
+          syncFailed: true,
+        })
+      : null,
+  );
+
+  /** A readable half shows its line, its button, and its sections once an answer settles it. */
+  protected readonly deviceUsable = computed(
+    () => this.store.readable() && !this.store.denied() && this.store.loaded(),
+  );
+  protected readonly userUsable = computed(
+    () =>
+      this.store.userReadable() &&
+      !this.store.userDenied() &&
+      this.store.userLoaded(),
+  );
+  /** A half that answered, refused, or failed settles; the other half never waits on it. */
+  private readonly deviceSettled = computed(
+    () =>
+      !this.store.readable() ||
+      this.store.denied() ||
+      this.store.loaded() ||
+      !!this.store.error(),
+  );
+  private readonly userSettled = computed(
+    () =>
+      !this.store.userReadable() ||
+      this.store.userDenied() ||
+      this.store.userLoaded() ||
+      !!this.store.userError(),
+  );
+  /** The header and the sections wait for every readable half, so no section jumps in late. */
+  protected readonly showContent = computed(
+    () =>
+      this.deviceSettled() &&
+      this.userSettled() &&
+      (this.deviceUsable() || this.userUsable()),
+  );
+
   protected readonly ouRows = computed(() => {
     const answer = this.answer();
     return answer ? orgUnitRows(answer, this.open()) : [];
@@ -98,6 +170,14 @@ export class FleetStatusPage implements OnInit, OnDestroy {
   protected readonly batteryRows = computed(() => {
     const answer = this.answer();
     return answer ? batteryRows(answer) : [];
+  });
+  protected readonly userOuRows = computed(() => {
+    const answer = this.userAnswer();
+    return answer ? userOrgUnitRows(answer, this.userOpen()) : [];
+  });
+  protected readonly suspendedRows = computed(() => {
+    const answer = this.userAnswer();
+    return answer ? suspendedRows(answer) : [];
   });
   protected readonly ouMeta = computed(() =>
     this.meta(this.answer()?.devices?.population ?? 0, 0),
@@ -111,6 +191,12 @@ export class FleetStatusPage implements OnInit, OnDestroy {
       (this.answer()?.battery?.noReport ?? 0) +
         (this.answer()?.battery?.unavailable ?? 0),
     ),
+  );
+  protected readonly userOuMeta = computed(() =>
+    this.userMeta(this.userAnswer()?.users?.total ?? 0),
+  );
+  protected readonly suspendedMeta = computed(() =>
+    this.userMeta(this.userAnswer()?.users?.suspended ?? 0),
   );
 
   protected readonly count = fleetCount;
@@ -134,6 +220,7 @@ export class FleetStatusPage implements OnInit, OnDestroy {
 
   ngOnInit(): void {
     void this.store.init();
+    void this.store.initUsers();
   }
 
   ngOnDestroy(): void {
@@ -150,14 +237,34 @@ export class FleetStatusPage implements OnInit, OnDestroy {
     });
   }
 
+  /** The user tree toggles its own rows, apart from the device tree (frame 02). */
+  protected toggleUser(path: string): void {
+    this.userOpen.update((current: ReadonlySet<string>) => {
+      const next = new Set(current);
+      if (next.has(path)) next.delete(path);
+      else next.add(path);
+      return next;
+    });
+  }
+
   protected refresh(): void {
     // A disabled interactive button still fires its handler.
     if (this.store.refreshPending()) return;
     void this.store.refreshAll();
   }
 
+  /** Refresh Users keeps its focus and reads `Refreshing…` while the sync runs (UI-09). */
+  protected refreshUsers(): void {
+    if (this.store.userRefreshPending()) return;
+    void this.store.refreshUsers();
+  }
+
   protected retry(): void {
     this.store.retry();
+  }
+
+  protected retryUsers(): void {
+    this.store.retryUsers();
   }
 
   private meta(total: number, noData: number): SectionMeta {
@@ -167,6 +274,17 @@ export class FleetStatusPage implements OnInit, OnDestroy {
       observed: `Observed ${this.age()}`,
       exact: this.exact(),
       label: `Observed ${this.age()}. ${this.exact()}`,
+    };
+  }
+
+  private userMeta(total: number): SectionMeta {
+    return {
+      total: countLabel(total, 'user', 'users'),
+      // No user field is ever missing, so the No data count is the constant 0 (section 7.2).
+      noData: `No data ${fleetCount(0)}`,
+      observed: `Observed ${this.userAge()}`,
+      exact: this.userExact(),
+      label: `Observed ${this.userAge()}. ${this.userExact()}`,
     };
   }
 }

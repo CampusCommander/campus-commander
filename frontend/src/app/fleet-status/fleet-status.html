@@ -6,6 +6,9 @@
 
   @if (!store.loaded() && !store.error() && !store.denied()) {
   <p role="status">Loading device inventory…</p>
+  } @if (store.userReadable() && !store.userLoaded() && !store.userError() &&
+  !store.userDenied()) {
+  <p role="status">Loading user counts…</p>
   } @if (store.error(); as error) {
   <p class="error" role="alert">{{ error }}</p>
   <div>
@@ -13,16 +16,31 @@
       Try again
     </button>
   </div>
-  } @if (store.loaded() && store.readable() && !store.denied()) { @if (!sync())
-  {
+  } @if (store.userError(); as error) {
+  <p class="error" role="alert">{{ error }}</p>
+  <div>
+    <button
+      mat-stroked-button
+      type="button"
+      aria-label="Try again for the user counts"
+      (click)="retryUsers()"
+    >
+      Try again
+    </button>
+  </div>
+  } @if (showContent()) { @if (!sync() && !userSync()) {
   <section class="card" aria-labelledby="fleet-connect-title">
     <h2 id="fleet-connect-title">Connect Google Workspace</h2>
+    @if (store.readable()) {
     <p>Devices come from the connected Google Workspace customer.</p>
+    } @else {
+    <p>Users come from the connected Google Workspace customer.</p>
+    }
     <a mat-flat-button routerLink="/google-connection"
       >Open Google connection</a
     >
   </section>
-  } @else if (!published()) {
+  } @else if (!published() && !userPublished()) {
   <section
     class="card empty-card"
     aria-labelledby="fleet-first-title"
@@ -38,8 +56,11 @@
         ><mat-icon fontSet="material-symbols-outlined">info</mat-icon></a
       >
     </div>
-    @if (running()) {
+    @if (running() || store.userRefreshing()) { @if (running()) {
     <p>Reading devices from Google Workspace</p>
+    } @if (store.userRefreshing()) {
+    <p>Reading users from Google Workspace</p>
+    }
     <p>The inventory appears here when the refresh finishes.</p>
     } @else if (failed()) {
     <p>{{ failureText() }}</p>
@@ -47,6 +68,7 @@
     <p>Campus Commander has not read devices or users from Google Workspace.</p>
     }
     <div class="empty-actions">
+      @if (deviceUsable()) {
       <button
         mat-flat-button
         type="button"
@@ -56,16 +78,29 @@
       >
         {{ store.refreshing() ? 'Refreshing…' : 'Refresh Devices' }}
       </button>
+      } @if (userUsable()) {
+      <button
+        mat-stroked-button
+        type="button"
+        [disabled]="store.userRefreshPending()"
+        [disabledInteractive]="store.userRefreshPending()"
+        (click)="refreshUsers()"
+      >
+        {{ store.userRefreshing() ? 'Refreshing…' : 'Refresh Users' }}
+      </button>
+      }
     </div>
   </section>
   } @else {
   <div class="filter-row">
     <div class="freshness">
+      @if (deviceUsable()) {
       <p class="fresh">
         <mat-icon fontSet="material-symbols-outlined"
           >laptop_chromebook</mat-icon
         >
         <span class="what">Devices</span>
+        @if (published()) {
         <span
           class="time"
           tabindex="0"
@@ -75,15 +110,42 @@
           <span class="age">Last full sync {{ age() }}</span>
           <span class="exact" aria-hidden="true">{{ exact() }}</span>
         </span>
-        @if (failed()) {
+        } @else {
+        <span class="age">Not read yet</span>
+        } @if (failed()) {
         <span class="failed"
           ><mat-icon fontSet="material-symbols-outlined">error</mat-icon
           ><span>Failed</span></span
         >
         }
       </p>
+      } @if (userUsable()) {
+      <p class="fresh">
+        <mat-icon fontSet="material-symbols-outlined">group</mat-icon>
+        <span class="what">Users</span>
+        @if (userPublished()) {
+        <span
+          class="time"
+          tabindex="0"
+          [attr.title]="userExact()"
+          [attr.aria-label]="'Last full sync ' + userAge() + '. ' + userExact()"
+        >
+          <span class="age">Last full sync {{ userAge() }}</span>
+          <span class="exact" aria-hidden="true">{{ userExact() }}</span>
+        </span>
+        } @else {
+        <span class="age">Not read yet</span>
+        } @if (userFailed()) {
+        <span class="failed"
+          ><mat-icon fontSet="material-symbols-outlined">error</mat-icon
+          ><span>Failed</span></span
+        >
+        }
+      </p>
+      }
     </div>
     <div class="actions">
+      @if (deviceUsable()) {
       <button
         mat-stroked-button
         type="button"
@@ -93,6 +155,17 @@
       >
         {{ store.refreshing() ? 'Refreshing…' : 'Refresh Devices' }}
       </button>
+      } @if (userUsable()) {
+      <button
+        mat-stroked-button
+        type="button"
+        [disabled]="store.userRefreshPending()"
+        [disabledInteractive]="store.userRefreshPending()"
+        (click)="refreshUsers()"
+      >
+        {{ store.userRefreshing() ? 'Refreshing…' : 'Refresh Users' }}
+      </button>
+      }
       <a
         mat-icon-button
         routerLink="/account"
@@ -108,9 +181,15 @@
     <h2 id="fleet-stale-title">{{ banner.title }}</h2>
     <p>{{ banner.body }}</p>
   </section>
+  } @if (userBanner(); as banner) {
+  <section class="banner" aria-labelledby="fleet-user-stale-title">
+    <h2 id="fleet-user-stale-title">{{ banner.title }}</h2>
+    <p>{{ banner.body }}</p>
+  </section>
   }
 
   <div class="sections">
+    @if (deviceUsable() && published()) {
     <section class="sec" [class.is-stale]="stale()" aria-labelledby="sec-ou">
       <div class="sec-head">
         <h2 id="sec-ou">Devices by organization unit</h2>
@@ -380,6 +459,196 @@
         ></tr>
       </table>
     </section>
+    } @if (userUsable() && userPublished()) {
+    <section
+      class="sec"
+      [class.is-stale]="userStale()"
+      aria-labelledby="sec-users-ou"
+    >
+      <div class="sec-head">
+        <h2 id="sec-users-ou">Users by organization unit</h2>
+        @if (userStale()) {
+        <span class="stale"
+          ><mat-icon fontSet="material-symbols-outlined"
+            >history_toggle_off</mat-icon
+          ><span>Stale</span></span
+        >
+        }
+        <a
+          mat-icon-button
+          routerLink="/account"
+          fragment="application-help"
+          aria-label="Users by organization unit help"
+          ><mat-icon fontSet="material-symbols-outlined">info</mat-icon></a
+        >
+      </div>
+      <p class="sec-def">Users in each unit and the units inside it.</p>
+      <p class="sec-meta">
+        <span class="total">{{ userOuMeta().total }}</span
+        ><span aria-hidden="true">·</span><span>{{ userOuMeta().noData }}</span
+        ><span aria-hidden="true">·</span
+        ><span
+          class="time"
+          tabindex="0"
+          [attr.title]="userOuMeta().exact"
+          [attr.aria-label]="userOuMeta().label"
+          ><span>{{ userOuMeta().observed }}</span
+          ><span class="exact" aria-hidden="true"
+            >{{ userOuMeta().exact }}</span
+          ></span
+        >
+      </p>
+      <table
+        mat-table
+        class="count-table"
+        [dataSource]="userOuRows()"
+        [trackBy]="trackRow"
+        [fixedLayout]="true"
+        aria-label="Users by organization unit"
+      >
+        <ng-container matColumnDef="label">
+          <th mat-header-cell *matHeaderCellDef scope="col">
+            Organization unit
+          </th>
+          <td mat-cell *matCellDef="let row">
+            <span
+              class="tree-cell"
+              [style.padding-inline-start.px]="row.depth * 20"
+            >
+              @if (row.toggle) {
+              <button
+                type="button"
+                class="twist"
+                [attr.aria-label]="(row.open ? 'Collapse ' : 'Expand ') + row.key"
+                [attr.aria-expanded]="row.open"
+                (click)="toggleUser(row.key)"
+              >
+                <mat-icon fontSet="material-symbols-outlined"
+                  >{{ row.open ? 'expand_more' : 'chevron_right' }}</mat-icon
+                >
+              </button>
+              } @else {
+              <span class="twist" aria-hidden="true"></span>
+              }
+              <span class="tree-label">{{ row.label }}</span>
+            </span>
+          </td>
+        </ng-container>
+        <ng-container matColumnDef="count">
+          <th mat-header-cell *matHeaderCellDef scope="col" class="num">
+            Users
+          </th>
+          <td mat-cell *matCellDef="let row" class="num">
+            @if (row.link) {
+            <a
+              class="count-link"
+              [routerLink]="linkPath(row.link)"
+              [queryParams]="linkQuery(row.link)"
+              [attr.aria-label]="row.aria"
+              >{{ count(row.count) }}</a
+            >
+            } @else {
+            <span class="zero">{{ count(row.count) }}</span>
+            }
+          </td>
+        </ng-container>
+        <tr mat-header-row *matHeaderRowDef="columns"></tr>
+        <tr
+          mat-row
+          *matRowDef="let row; columns: columns"
+          [class.aside]="row.kind === 'aside'"
+          [class.attention]="row.kind === 'attention'"
+          [class.total]="row.kind === 'total'"
+          [class.group-start]="row.groupStart"
+        ></tr>
+      </table>
+    </section>
+
+    <section
+      class="sec"
+      [class.is-stale]="userStale()"
+      aria-labelledby="sec-suspended"
+    >
+      <div class="sec-head">
+        <h2 id="sec-suspended">Suspended users</h2>
+        @if (userStale()) {
+        <span class="stale"
+          ><mat-icon fontSet="material-symbols-outlined"
+            >history_toggle_off</mat-icon
+          ><span>Stale</span></span
+        >
+        }
+        <a
+          mat-icon-button
+          routerLink="/account"
+          fragment="application-help"
+          aria-label="Suspended users help"
+          ><mat-icon fontSet="material-symbols-outlined">info</mat-icon></a
+        >
+      </div>
+      <p class="sec-def">Google users in the Suspended state.</p>
+      <p class="sec-meta">
+        <span class="total">{{ suspendedMeta().total }}</span
+        ><span aria-hidden="true">·</span
+        ><span>{{ suspendedMeta().noData }}</span
+        ><span aria-hidden="true">·</span
+        ><span
+          class="time"
+          tabindex="0"
+          [attr.title]="suspendedMeta().exact"
+          [attr.aria-label]="suspendedMeta().label"
+          ><span>{{ suspendedMeta().observed }}</span
+          ><span class="exact" aria-hidden="true"
+            >{{ suspendedMeta().exact }}</span
+          ></span
+        >
+      </p>
+      <table
+        mat-table
+        class="count-table"
+        [dataSource]="suspendedRows()"
+        [trackBy]="trackRow"
+        [fixedLayout]="true"
+        aria-label="Suspended users"
+      >
+        <ng-container matColumnDef="label">
+          <th mat-header-cell *matHeaderCellDef scope="col">
+            Organization unit
+          </th>
+          <td mat-cell *matCellDef="let row">
+            <span>{{ row.label }}</span>
+          </td>
+        </ng-container>
+        <ng-container matColumnDef="count">
+          <th mat-header-cell *matHeaderCellDef scope="col" class="num">
+            Users
+          </th>
+          <td mat-cell *matCellDef="let row" class="num">
+            @if (row.link) {
+            <a
+              class="count-link"
+              [routerLink]="linkPath(row.link)"
+              [queryParams]="linkQuery(row.link)"
+              [attr.aria-label]="row.aria"
+              >{{ count(row.count) }}</a
+            >
+            } @else {
+            <span class="zero">{{ count(row.count) }}</span>
+            }
+          </td>
+        </ng-container>
+        <tr mat-header-row *matHeaderRowDef="columns"></tr>
+        <tr
+          mat-row
+          *matRowDef="let row; columns: columns"
+          [class.aside]="row.kind === 'aside'"
+          [class.attention]="row.kind === 'attention'"
+          [class.total]="row.kind === 'total'"
+          [class.group-start]="row.groupStart"
+        ></tr>
+      </table>
+    </section>
+    }
   </div>
   } }
 </div>
