@@ -389,7 +389,7 @@ test('lands the /Students subtree after one count read with every answer path', 
     page.getByRole('gridcell', { name: 'Adam Novak', exact: true }),
   ).toBeVisible();
   expect(countReads).toHaveLength(1);
-  expect(queries.length).toBeGreaterThan(0);
+  expect(queries).toHaveLength(1);
   const predicates = (
     queries[0] as {
       predicates?: {
