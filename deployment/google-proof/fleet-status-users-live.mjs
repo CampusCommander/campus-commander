@@ -87,8 +87,9 @@ function listParameters(params) {
 
 /**
  * Refuse every request outside the one list call, and record the answer of each list request.
- * The wrapper passes an answer through unchanged and rethrows every error unchanged. A retry is
- * one more record, so `requests` counts every attempt.
+ * The wrapper reads the three allowed parameters before the send, so a failed first request
+ * keeps them. It passes an answer through unchanged and rethrows every error unchanged. A retry
+ * is one more record, so `requests` counts every attempt.
  */
 export function observeReaderRequests() {
   const records = [];
@@ -96,21 +97,22 @@ export function observeReaderRequests() {
   const original = OAuth2Client.prototype.request;
   OAuth2Client.prototype.request = async function (options) {
     if (!listRequestAllowed(options)) throw new RequestRefused();
+    const record = {
+      status: null,
+      params: listParameters(options?.params),
+    };
+    records.push(record);
     try {
       const response = await original.call(this, options);
-      records.push({
-        status: Number.isInteger(response?.status) ? response.status : null,
-        params: listParameters(options?.params),
-      });
+      record.status = Number.isInteger(response?.status)
+        ? response.status
+        : null;
       answers.push(response?.data);
       return response;
     } catch (error) {
-      records.push({
-        status: Number.isInteger(error?.response?.status)
-          ? error.response.status
-          : null,
-        params: null,
-      });
+      record.status = Number.isInteger(error?.response?.status)
+        ? error.response.status
+        : null;
       throw error;
     }
   };
@@ -335,23 +337,37 @@ export function sanitizeEvidence(evidence, identifiers) {
   return walk(evidence);
 }
 
-/** Every path of the evidence that holds the text, a key path included. */
-function evidencePaths(value, needle, path = '', found = []) {
+/**
+ * Every occurrence of the text in the evidence: a key name, a string value, or a serialized
+ * scalar value. A number, a boolean, and null compare by their JSON text, so a count of 1000
+ * answers the identifier `1000`. Each occurrence names whether a key or a string value holds it.
+ */
+function evidenceOccurrences(value, needle, path = '', found = []) {
   if (typeof value === 'string') {
-    if (value.includes(needle)) found.push(path);
+    if (value.includes(needle)) found.push({ path, key: false, string: true });
+    return found;
+  }
+  if (
+    typeof value === 'number' ||
+    typeof value === 'boolean' ||
+    value === null
+  ) {
+    if (String(value).includes(needle))
+      found.push({ path, key: false, string: false });
     return found;
   }
   if (Array.isArray(value)) {
     value.forEach((entry, index) =>
-      evidencePaths(entry, needle, `${path}[${index}]`, found),
+      evidenceOccurrences(entry, needle, `${path}[${index}]`, found),
     );
     return found;
   }
-  if (value !== null && typeof value === 'object') {
+  if (typeof value === 'object') {
     for (const [key, entry] of Object.entries(value)) {
       const next = path === '' ? key : `${path}.${key}`;
-      if (key.includes(needle)) found.push(next);
-      evidencePaths(entry, needle, next, found);
+      if (key.includes(needle))
+        found.push({ path: next, key: true, string: false });
+      evidenceOccurrences(entry, needle, next, found);
     }
     return found;
   }
@@ -373,16 +389,21 @@ const mandatedTextPaths = new Set(MANDATED_TEXT_PATHS);
 
 /**
  * The identifier entries that survive in the serialized evidence.
- * A hit refuses the write unless every occurrence of the value sits inside one of the three
- * fixed strings of the card. The first path outside them names the hit, so a value that also
- * sits in a count, a name, a status, a path, or a key still refuses the write.
+ * A hit refuses the write unless every occurrence of the value sits inside the string value of
+ * one of the three fixed strings of the card. A key name, a count, a status, a path, and every
+ * other field still refuses the write. The first path outside the three names the hit.
  */
 export function leakingEntries(evidence, identifiers) {
   return identifierEntries(identifiers).flatMap((entry) => {
-    const path = evidencePaths(evidence, entry.value).find(
-      (candidate) => !mandatedTextPaths.has(candidate),
+    const occurrence = evidenceOccurrences(evidence, entry.value).find(
+      (candidate) =>
+        candidate.key ||
+        !candidate.string ||
+        !mandatedTextPaths.has(candidate.path),
     );
-    return path === undefined ? [] : [{ ...entry, path }];
+    return occurrence === undefined
+      ? []
+      : [{ ...entry, path: occurrence.path }];
   });
 }
 
@@ -413,6 +434,35 @@ function failureIssues(error) {
     path: Array.isArray(issue?.path) ? issue.path.join('.') : '',
     code: typeof issue?.code === 'string' ? issue.code : 'unknown',
   }));
+}
+
+/**
+ * Keep the issue paths and codes of a page schema failure.
+ * The built pager classifies a parsing error before the caller sees it (`users.ts:336-338`), so
+ * the one point that still holds the issues is the page load that parses the answer. The wrapper
+ * reads them there, records paths and codes only, and rethrows the error unchanged.
+ * It returns the function that restores the reader.
+ */
+function capturePageIssues(reader, issues) {
+  const pages = reader.pages;
+  const owned = Object.hasOwn(reader, 'pages');
+  reader.pages = function (...args) {
+    const load = args[4];
+    args[4] = async (...loadArgs) => {
+      try {
+        return await load(...loadArgs);
+      } catch (error) {
+        const found = failureIssues(error);
+        if (found) issues.push(...found);
+        throw error;
+      }
+    };
+    return pages.apply(this, args);
+  };
+  return () => {
+    if (owned) reader.pages = pages;
+    else delete reader.pages;
+  };
 }
 
 function gitValue(argumentsList) {
@@ -457,6 +507,8 @@ export async function runCheck(credential, customerId, options = {}) {
     `deployment/evidence/fleet-status-l4-${recordedAt.slice(0, 10)}.json`;
   const started = Date.now();
   const observer = observeReaderRequests();
+  const issues = [];
+  const restoreReader = capturePageIssues(reader, issues);
   const pages = [];
   let failure = null;
   try {
@@ -467,12 +519,14 @@ export async function runCheck(credential, customerId, options = {}) {
     ))
       pages.push({ raw: observer.answers.at(-1) ?? {}, observations });
   } catch (error) {
+    const found = failureIssues(error) ?? issues;
     failure = {
       code: failureCode(error),
       page: pages.length + 1,
-      ...(failureIssues(error) ? { issues: failureIssues(error) } : {}),
+      ...(found.length > 0 ? { issues: found } : {}),
     };
   } finally {
+    restoreReader();
     observer.stop();
   }
   const durationMs = Date.now() - started;
@@ -488,8 +542,8 @@ export async function runCheck(credential, customerId, options = {}) {
     nodeVersion: process.version,
     scope: userScope(),
     command: usage.replace('Usage: ', ''),
-    listParameters: observer.records.find((record) => record.params)
-      ?.params ?? {
+    // The first observed list request, so a failed first answer keeps its parameters.
+    listParameters: observer.records[0]?.params ?? {
       projection: null,
       maxResults: null,
       fields: null,

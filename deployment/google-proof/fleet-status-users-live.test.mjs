@@ -529,3 +529,179 @@ test('a family name in a fixed string writes the file, a data-field hit refuses 
     (error) => error.code === 'ENOENT',
   );
 });
+
+test('the guard covers serialized scalars and the evidence keys', () => {
+  const evidence = {
+    sourceDirty: false,
+    scope: 'https://www.googleapis.com/auth/admin.directory.user.readonly',
+    command:
+      'node --import ./libs/application-contracts/test-register.mjs deployment/google-proof/fleet-status-users-live.mjs <key-file> <subject> <client-id> <customer-id>',
+    listParameters: {
+      projection: 'full',
+      maxResults: 500,
+      fields:
+        'nextPageToken,users(id,primaryEmail,name(givenName,familyName,fullName),orgUnitPath,suspended,archived,title,department)',
+    },
+    counts: { listed: 1000, distinct: 1000, total: 1000, totalSuspended: 0 },
+    failure: null,
+    equalities: { total: { equal: true } },
+  };
+  const identifiersFor = (...values) => ({
+    customerId: 'C0FIXTURE01',
+    subject: 'operator@fixture.example',
+    subjectDomain: 'fixture.example',
+    clientId: '000000000000000000001',
+    users: values.map((value) => ({ kind: 'family-name', value })),
+    extra: [],
+  });
+
+  // A count of 1000 answers the identifier though the evidence holds it as a number.
+  assert.deepEqual(leakReport(evidence, identifiersFor('1000')), [
+    { kind: 'family-name', path: 'counts.listed' },
+  ]);
+  // A boolean and a null answer too.
+  assert.deepEqual(leakReport(evidence, identifiersFor('false')), [
+    { kind: 'family-name', path: 'sourceDirty' },
+  ]);
+  assert.deepEqual(leakReport(evidence, identifiersFor('null')), [
+    { kind: 'family-name', path: 'failure' },
+  ]);
+  // The three key names are hits, though each value at the path stays exempt.
+  assert.deepEqual(leakReport(evidence, identifiersFor('scope')), [
+    { kind: 'family-name', path: 'scope' },
+  ]);
+  assert.deepEqual(leakReport(evidence, identifiersFor('command')), [
+    { kind: 'family-name', path: 'command' },
+  ]);
+  assert.deepEqual(leakReport(evidence, identifiersFor('fields')), [
+    { kind: 'family-name', path: 'listParameters.fields' },
+  ]);
+  // A word that sits inside the three fixed string values alone still passes.
+  assert.deepEqual(
+    leakReport(evidence, identifiersFor('user', 'admin', 'title', 'live')),
+    [],
+  );
+});
+
+test('a numeric family name that matches a count refuses the write', async (t) => {
+  const pageOf = (from, to) =>
+    Array.from({ length: to - from }, (_, index) => {
+      const number = from + index;
+      return rawUser({
+        id: `user-${number}`,
+        primaryEmail: `member-${number}@example.org`,
+        name: {
+          givenName: 'Test',
+          familyName: number === 1 ? '1000' : `family-${number}`,
+        },
+        suspended: false,
+        archived: false,
+      });
+    });
+  const requests = transport(t, () => ({
+    status: 200,
+    data:
+      requests.length === 1
+        ? { users: pageOf(1, 501), nextPageToken: 'fixture-token-2' }
+        : { users: pageOf(501, 1001) },
+  }));
+  const { result, output } = await run(t);
+
+  // The evidence holds 1000 as a number and holds no other 1000 text but the identifier.
+  assert.ok(result.leaked.includes('1000'));
+  assert.equal(result.report.length, 1);
+  assert.equal(result.report[0].kind, 'family-name');
+  await assert.rejects(
+    readFile(output, 'utf8'),
+    (error) => error.code === 'ENOENT',
+  );
+});
+
+test('a family name that matches an evidence key refuses the write', async (t) => {
+  transport(t, () => ({
+    status: 200,
+    data: {
+      users: [
+        rawUser({
+          id: 'user-3001',
+          primaryEmail: 'sandbox@example.org',
+          name: { givenName: 'Test', familyName: 'scope' },
+          suspended: false,
+          archived: false,
+        }),
+      ],
+    },
+  }));
+  const { result, output } = await run(t);
+
+  // `scope` sits in the `scope` key name, which the fixed-string rule never exempts.
+  assert.deepEqual(result.leaked, ['scope']);
+  assert.deepEqual(result.report, [{ kind: 'family-name', path: 'scope' }]);
+  await assert.rejects(
+    readFile(output, 'utf8'),
+    (error) => error.code === 'ENOENT',
+  );
+});
+
+test('a schema failure records the issue path and code of the built page schema', async (t) => {
+  let page = 0;
+  transport(t, () => {
+    page += 1;
+    return page === 1
+      ? {
+          status: 200,
+          data: { users: pageOne.users, nextPageToken: 'fixture-token-2' },
+        }
+      : {
+          status: 200,
+          data: {
+            users: [
+              {
+                id: 'user-2001',
+                primaryEmail: 'not-an-email',
+                orgUnitPath: '/',
+              },
+            ],
+          },
+        };
+  });
+  const { result } = await run(t);
+
+  assert.equal(result.evidence.status, 'failed');
+  assert.deepEqual(result.evidence.failure, {
+    code: 'invalid-response',
+    page: 2,
+    issues: [{ path: 'users.0.primaryEmail', code: 'invalid_format' }],
+  });
+  // The evidence holds no value of the malformed page.
+  assert.equal(JSON.stringify(result.evidence).includes('not-an-email'), false);
+  assert.equal(result.evidence.counts.pages, 1);
+  assert.deepEqual(result.evidence.http, { statuses: [200, 200] });
+});
+
+test('a failed first list request keeps its observed list parameters', async (t) => {
+  const forbidden = Object.assign(new Error('forbidden'), {
+    response: {
+      status: 403,
+      data: { error: { errors: [{ reason: 'forbidden' }] } },
+    },
+  });
+  const requests = transport(t, () => {
+    throw forbidden;
+  });
+  const { result } = await run(t);
+
+  assert.equal(result.evidence.status, 'failed');
+  assert.deepEqual(result.evidence.failure, {
+    code: 'permission-denied',
+    page: 1,
+  });
+  assert.deepEqual(result.evidence.http, { statuses: [403] });
+  assert.deepEqual(result.evidence.listParameters, {
+    projection: 'full',
+    maxResults: 500,
+    fields: requests[0].params.fields,
+  });
+  assert.equal(result.evidence.counts.pages, 0);
+  assert.equal(result.evidence.counts.requests, 1);
+});
