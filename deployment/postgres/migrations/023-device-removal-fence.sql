@@ -29,11 +29,13 @@ BEGIN
     ORDER BY e.value->>'deviceId',e.position DESC
   ), upserted AS (
     INSERT INTO cc.devices(customer_id,device_id,serial_number,model,asset_tag,org_unit_path,last_contact,
-      annotated_location,annotated_user,notes,status,last_entity_sync,annotated_location_observed_at,
+      auto_update_through,annotated_location,annotated_user,notes,status,last_entity_sync,
+      annotated_location_observed_at,
       asset_tag_observed_at,annotated_user_observed_at,notes_observed_at,org_unit_path_observed_at,
       status_observed_at)
     SELECT p_customer,i.device_id,i.row_value->>'serialNumber',i.row_value->>'model',i.row_value->>'assetTag',
-      i.row_value->>'orgUnitPath',(i.row_value->>'lastContact')::timestamptz,i.row_value->>'annotatedLocation',
+      i.row_value->>'orgUnitPath',(i.row_value->>'lastContact')::timestamptz,
+      (i.row_value->>'autoUpdateThrough')::date,i.row_value->>'annotatedLocation',
       i.row_value->>'annotatedUser',i.row_value->>'notes',i.row_value->>'status',p_synced_at,
       -- A read observation stamps every field that it observes (section 5.8 rule 2).
       CASE WHEN p_observation='read' THEN p_synced_at END,
@@ -72,6 +74,12 @@ BEGIN
         ELSE cc.devices.org_unit_path_observed_at END,
       last_contact=CASE WHEN cc.devices.last_entity_sync<=EXCLUDED.last_entity_sync THEN EXCLUDED.last_contact
         ELSE cc.devices.last_contact END,
+      -- A support date comes only from a read observation, and only a newer read replaces it. A list
+      -- observation and an older read keep the stored day (design section 7.1).
+      auto_update_through=CASE
+        WHEN p_observation='read' AND cc.devices.last_entity_sync<=EXCLUDED.last_entity_sync
+          THEN EXCLUDED.auto_update_through
+        ELSE cc.devices.auto_update_through END,
       notes=CASE
         WHEN p_observation='read' AND (cc.devices.notes_observed_at IS NULL OR
           EXCLUDED.last_entity_sync>cc.devices.notes_observed_at) THEN EXCLUDED.notes

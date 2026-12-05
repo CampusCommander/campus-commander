@@ -1361,6 +1361,69 @@ export async function qualifyDeviceInventory({ runtime, migrator, issuer }) {
       },
     );
 
+    // FS2b: the support date of one device through a read and a write observation (section 7.1).
+    await check(
+      'a read stores the support date and a write observation keeps it',
+      async () => {
+        const id = 'fs2b-upsert';
+        const at = async () =>
+          (
+            await migrator.query(
+              "SELECT to_char(d.auto_update_through,'YYYY-MM-DD') AS day,pg_typeof(d.auto_update_through)::text AS kind,model FROM cc.devices d WHERE d.customer_id=$1 AND d.device_id=$2",
+              [customer, id],
+            )
+          ).rows[0];
+        const upsert = (observation, date, time, extra = {}) =>
+          result('SELECT cc.upsert_devices($1,$2,$3,$4) AS result', [
+            customer,
+            JSON.stringify([device(id, { autoUpdateThrough: date, ...extra })]),
+            time,
+            observation,
+          ]);
+        await migrator.query(
+          'DELETE FROM cc.devices WHERE customer_id=$1 AND device_id=$2',
+          [customer, id],
+        );
+        // A read observation stores the date that Google answered, as a date without a time (E10).
+        await upsert('read', '2030-06-30', '2026-10-01T10:00:00.000Z');
+        assert.deepEqual(await at(), {
+          day: '2030-06-30',
+          kind: 'date',
+          model: 'Lenovo 100e Gen 4',
+        });
+        // A write observation lands, and it keeps the stored date.
+        await upsert('list', '2031-01-01', '2026-10-02T10:00:00.000Z', {
+          model: 'Acer',
+        });
+        assert.deepEqual(await at(), {
+          day: '2030-06-30',
+          kind: 'date',
+          model: 'Acer',
+        });
+        // A newer read replaces the date.
+        await upsert('read', '2031-03-04', '2026-10-03T10:00:00.000Z');
+        assert.equal((await at()).day, '2031-03-04');
+        // A read older than the stored row keeps the date even when its observation takes effect.
+        await migrator.query(
+          'DELETE FROM cc.devices WHERE customer_id=$1 AND device_id=$2',
+          [customer, id],
+        );
+        await upsert('list', '2031-03-04', '2026-10-05T10:00:00.000Z');
+        await upsert('read', '2025-01-01', '2026-10-01T10:00:00.000Z', {
+          model: 'Acer',
+        });
+        assert.deepEqual(await at(), {
+          day: '2031-03-04',
+          kind: 'date',
+          model: 'Lenovo 100e Gen 4',
+        });
+        await migrator.query(
+          'DELETE FROM cc.devices WHERE customer_id=$1 AND device_id=$2',
+          [customer, id],
+        );
+      },
+    );
+
     // The fence checks leave no device behind, so a later module reads its own inventory only.
     const fenceIds = [
       'dfence-held',
