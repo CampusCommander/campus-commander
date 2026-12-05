@@ -37,13 +37,14 @@ export const deviceExportFormatSchema = jobExportFileFormatSchema;
 export type DeviceExportFormat = JobExportFileFormat;
 
 /**
- * The ten report field IDs, in the order of the device contract. A report request lists the IDs of
- * the visible grid columns in grid order (design section 5).
- * The list stays fixed when the grid sort widens. Card FS2b adds the Report column.
+ * The eleven report field IDs, in the order of the device contract. A report request lists the IDs
+ * of the visible grid columns in grid order (design section 5).
+ * The list stays fixed when the grid sort widens.
  */
 export const deviceReportFieldIdSchema = z.enum([
   'serialNumber',
   'model',
+  'autoUpdateThrough',
   'assetTag',
   'orgUnitPath',
   'status',
@@ -64,6 +65,7 @@ export const DEVICE_REPORT_FIELD_LABELS: Readonly<
   serialNumber: 'Serial',
   status: 'Status',
   model: 'Model',
+  autoUpdateThrough: 'Auto-update expiration',
   assetTag: 'Asset tag',
   annotatedUser: 'Annotated user',
   orgUnitPath: 'Organization unit',
@@ -130,6 +132,9 @@ export function deviceReportCellText(
       return statusText(row.status);
     case 'model':
       return row.model ?? '';
+    case 'autoUpdateThrough':
+      // A support date is a calendar date, so the cell holds the stored day or nothing.
+      return row.autoUpdateThrough ?? '';
     case 'assetTag':
       return row.assetTag ?? '';
     case 'annotatedUser':

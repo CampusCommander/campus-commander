@@ -1,5 +1,10 @@
 import assert from 'node:assert/strict';
 import { createHash, randomUUID } from 'node:crypto';
+import {
+  DEVICE_REPORT_FIELD_IDS,
+  createCsvReader,
+} from '@campus/application-contracts';
+import { DeviceExportJobs } from '../../worker/src/device-export.ts';
 
 // The S1 checks of the export and import schema (design card XB2). Each check reports its own name and
 // result. The module runs on the fresh database of `deployment/postgres/integration.mjs`, after the
@@ -574,6 +579,196 @@ export async function qualifyDeviceExportImport({
             devices: Array.from({ length: 50001 }, (_, i) => `D-${i}`),
           }),
           '22023',
+        );
+      },
+    );
+
+    // FS2b R2: the report admission admits the support date column and sort, with all eleven
+    // report fields, and still refuses a twelfth or unknown column.
+    await check(
+      'a report export admits the support date column, its sort, and eleven columns, and refuses a twelfth',
+      async () => {
+        const detailOf = async (jobId, columns) =>
+          (
+            await admin(
+              `SELECT ${columns} FROM cc.device_export_jobs WHERE job_id=$1`,
+              [jobId],
+            )
+          )[0];
+        const named = await createExport({
+          actor: exporter,
+          purpose: 'report',
+          columns: ['model', 'autoUpdateThrough'],
+        });
+        jobs.push(named.receipt.jobId);
+        assert.equal(named.outcome, 'created');
+        assert.deepEqual(
+          (await detailOf(named.receipt.jobId, 'report_columns'))
+            .report_columns,
+          ['model', 'autoUpdateThrough'],
+        );
+        const eleven = await createExport({
+          actor: exporter,
+          purpose: 'report',
+          columns: [...DEVICE_REPORT_FIELD_IDS],
+        });
+        jobs.push(eleven.receipt.jobId);
+        assert.equal(eleven.outcome, 'created');
+        assert.deepEqual(
+          (await detailOf(eleven.receipt.jobId, 'report_columns'))
+            .report_columns,
+          [...DEVICE_REPORT_FIELD_IDS],
+        );
+        const sorted = await createExport({
+          actor: exporter,
+          purpose: 'report',
+          columns: ['serialNumber'],
+          sort: { field: 'autoUpdateThrough', direction: 'desc' },
+        });
+        jobs.push(sorted.receipt.jobId);
+        assert.equal(sorted.outcome, 'created');
+        assert.deepEqual(
+          await detailOf(sorted.receipt.jobId, 'sort_field,sort_direction'),
+          { sort_field: 'autoUpdateThrough', sort_direction: 'desc' },
+        );
+        const sheet = await createExport({
+          actor: exporter,
+          purpose: 'edit',
+          format: 'sheet',
+          subject: 'editor@example.org',
+          sort: { field: 'autoUpdateThrough', direction: 'asc' },
+        });
+        jobs.push(sheet.receipt.jobId);
+        assert.equal(sheet.outcome, 'created');
+        assert.equal(
+          (await detailOf(sheet.receipt.jobId, 'sort_field')).sort_field,
+          'autoUpdateThrough',
+        );
+        await rejects(
+          createExport({
+            actor: exporter,
+            purpose: 'report',
+            columns: [...DEVICE_REPORT_FIELD_IDS, 'autoUpdateThrough'],
+          }),
+          '22023',
+        );
+        await rejects(
+          createExport({
+            actor: exporter,
+            purpose: 'report',
+            columns: ['unknownField'],
+          }),
+          '22023',
+        );
+      },
+    );
+
+    // FS2b acceptance 5: one real PostgreSQL report job runs the real worker and writes the
+    // support date header and cells from the stored rows.
+    await check(
+      'a real report export writes the support date header and cells from PostgreSQL rows',
+      async () => {
+        const ids = ['rpt-fs2b-dated', 'rpt-fs2b-empty'];
+        await result('SELECT cc.upsert_devices($1,$2,$3,$4) AS result', [
+          customer,
+          JSON.stringify([
+            {
+              deviceId: ids[0],
+              serialNumber: 'SN-rpt-dated',
+              model: 'Chromebook 300e',
+              assetTag: 'RPT-1',
+              orgUnitPath: '/School A',
+              lastContact: '2026-10-05T12:00:00.000Z',
+              autoUpdateThrough: '2030-06-30',
+              annotatedLocation: null,
+              notes: null,
+              status: 'ACTIVE',
+            },
+            {
+              deviceId: ids[1],
+              serialNumber: 'SN-rpt-empty',
+              model: 'Chromebook 300e',
+              assetTag: 'RPT-2',
+              orgUnitPath: '/School A',
+              lastContact: '2026-10-05T12:00:00.000Z',
+              annotatedLocation: null,
+              notes: null,
+              status: 'ACTIVE',
+            },
+          ]),
+          '2026-10-01T10:00:00.000Z',
+          'list',
+        ]);
+        const created = await createExport({
+          actor: exporter,
+          purpose: 'report',
+          columns: ['model', 'autoUpdateThrough', 'serialNumber'],
+          devices: ids,
+          sort: { field: 'autoUpdateThrough', direction: 'desc' },
+        });
+        jobs.push(created.receipt.jobId);
+        assert.equal(created.outcome, 'created');
+        // The store double keeps the staged file; the database, the claim, the row read, and the
+        // finish are the production PostgreSQL functions.
+        const staged = [];
+        const store = {
+          async stageStream(manifest, source) {
+            const chunks = [];
+            for await (const chunk of source) chunks.push(chunk);
+            staged.push(Buffer.concat(chunks));
+            return {
+              artifactId: randomUUID(),
+              attemptId: randomUUID(),
+              schemaVersion: manifest.schemaVersion,
+              sizeBytes: staged.at(-1).length,
+              sha256: 'e'.repeat(64),
+              expiresAt: '2026-12-06T00:00:00.000Z',
+            };
+          },
+          async publish() {
+            return undefined;
+          },
+          async remove() {
+            return true;
+          },
+          async close() {
+            return undefined;
+          },
+        };
+        const worker = new DeviceExportJobs(runtime, store, {
+          timers: { setInterval: () => 0, clearInterval: () => undefined },
+        });
+        const answer = await worker.run(
+          {
+            customerId: customer,
+            jobId: created.receipt.jobId,
+            leaseId: randomUUID(),
+            correlationId: randomUUID(),
+          },
+          new AbortController().signal,
+        );
+        assert.equal(answer.outcome, 'completed');
+        assert.equal(staged.length, 1);
+        const reader = createCsvReader();
+        const records = [
+          ...reader.push(staged[0].toString('utf8')),
+          ...reader.end(),
+        ];
+        assert.deepEqual(records[0].cells, [
+          'Model',
+          'Auto-update expiration',
+          'Serial',
+        ]);
+        assert.deepEqual(
+          records.slice(1).map((record) => record.cells),
+          [
+            ['Chromebook 300e', '2030-06-30', 'SN-rpt-dated'],
+            ['Chromebook 300e', '', 'SN-rpt-empty'],
+          ],
+        );
+        await admin(
+          'DELETE FROM cc.devices WHERE customer_id=$1 AND device_id=ANY($2::text[])',
+          [customer, ids],
         );
       },
     );

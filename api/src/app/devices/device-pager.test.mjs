@@ -91,6 +91,7 @@ function database({
   stale = ['d2'],
   known = ordered,
   versions = {},
+  support = {},
 } = {}) {
   const statements = [];
   const byIdRows = [];
@@ -113,7 +114,14 @@ function database({
           supplied[index] !== null &&
           String(supplied[index]) === String(current);
         const row = matches
-          ? { device_id: id, entry_version: current, serial_number: null }
+          ? {
+              device_id: id,
+              entry_version: current,
+              serial_number: null,
+              ...(support[id] === undefined
+                ? {}
+                : { auto_update_through: support[id] }),
+            }
           : {
               ...dbRow(id, stale.includes(id) ? { last_entity_sync: old } : {}),
               entry_version: current,
@@ -191,6 +199,23 @@ test('a hit pages the cached list, reads Redis first, and dispatches its stale r
     db.statements[0],
     /FROM cc\.device_sync_state s JOIN cc\.devices d ON d\.customer_id=s\.customer_id/,
   );
+});
+
+test('a cached record takes the stored support date from its row', async () => {
+  const cache = memoryCache();
+  const pager = new DevicePager(cache);
+  await pager.page(input(database().rows, { limit: 2 }));
+  cache.strings.set('cc:entity:device:C0123456:d1', entry('d1', 1));
+  const db = database({ support: { d1: '2030-06-30' } });
+  const read = await pager.page(input(db.rows, { offset: 1, limit: 1 }));
+  assert.equal(read.rows[0].deviceId, 'd1');
+  assert.equal(
+    read.rows[0].serialNumber,
+    'R-d1',
+    'The cached record still serves the row.',
+  );
+  // A cached record cannot hold the support date, so the row read supplies it (FS2).
+  assert.equal(read.rows[0].autoUpdateThrough, '2030-06-30');
 });
 
 test('the cache key covers the person, the connection, and the query shape but not paging', () => {

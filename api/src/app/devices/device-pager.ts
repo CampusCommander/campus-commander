@@ -152,10 +152,15 @@ export class DevicePager {
       )) {
         const id = String(row['device_id']);
         const entry = entries.get(id);
+        // A cached record cannot hold the support date, so the row supplies it (FS2).
+        const supportDate = row['auto_update_through'];
         // Only the current entry version serves its record. Every other ID takes its row.
         if (entry && String(entry.version) === String(row['entry_version']))
           found.set(id, {
             ...entry.record,
+            ...(typeof supportDate === 'string'
+              ? { autoUpdateThrough: supportDate }
+              : {}),
             stale: isStale('device', entry.record.lastEntitySync, now),
           });
         else found.set(id, deviceRow(row, cutoff));

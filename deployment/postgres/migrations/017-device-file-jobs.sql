@@ -24,10 +24,11 @@ CREATE TABLE cc.device_export_jobs (
   spreadsheet_id text CHECK(spreadsheet_id IS NULL OR spreadsheet_id ~ '^[A-Za-z0-9_-]{1,128}$'),
   -- The report field IDs in grid order. An edit export holds none.
   report_columns text[] NOT NULL DEFAULT '{}'
-    CHECK(cardinality(report_columns)<=10 AND report_columns <@ ARRAY['serialNumber','status','model',
-      'assetTag','annotatedUser','orgUnitPath','battery','lastContact','annotatedLocation','notes']::text[]),
+    CHECK(cardinality(report_columns)<=11 AND report_columns <@ ARRAY['serialNumber','status','model',
+      'assetTag','annotatedUser','orgUnitPath','battery','lastContact','annotatedLocation','notes',
+      'autoUpdateThrough']::text[]),
   sort_field text NOT NULL CHECK(sort_field IN ('serialNumber','status','model','assetTag','annotatedUser',
-    'orgUnitPath','battery','lastContact','annotatedLocation','notes')),
+    'orgUnitPath','battery','lastContact','annotatedLocation','notes','autoUpdateThrough')),
   sort_direction text NOT NULL CHECK(sort_direction IN ('asc','desc')),
   -- The lease of the one worker run (design sections 3 and 5). The claim stamps both lease columns and
   -- first_claimed_at; the cancel reads first_claimed_at under the header lock.
@@ -211,7 +212,7 @@ BEGIN
     p_format IS NULL OR p_format NOT IN ('csv','sheet') OR
     (p_drive_subject IS NOT NULL AND char_length(p_drive_subject) NOT BETWEEN 3 AND 254) OR
     p_sort_field IS NULL OR p_sort_field NOT IN ('serialNumber','status','model','assetTag','annotatedUser',
-      'orgUnitPath','battery','lastContact','annotatedLocation','notes') OR
+      'orgUnitPath','battery','lastContact','annotatedLocation','notes','autoUpdateThrough') OR
     p_sort_direction IS NULL OR p_sort_direction NOT IN ('asc','desc') OR
     p_devices IS NULL OR jsonb_typeof(p_devices)<>'array' OR jsonb_array_length(p_devices)>50000 THEN
     RAISE EXCEPTION 'The export request is invalid.' USING ERRCODE='22023';
@@ -226,7 +227,7 @@ BEGIN
     RAISE EXCEPTION 'The export request is invalid.' USING ERRCODE='22023';
   END IF;
   IF EXISTS(SELECT 1 FROM unnest(p_columns) c WHERE c NOT IN ('serialNumber','status','model','assetTag',
-      'annotatedUser','orgUnitPath','battery','lastContact','annotatedLocation','notes')) OR
+      'annotatedUser','orgUnitPath','battery','lastContact','annotatedLocation','notes','autoUpdateThrough')) OR
     (SELECT count(DISTINCT c) FROM unnest(p_columns) c)<>cardinality(p_columns) THEN
     RAISE EXCEPTION 'The export columns are invalid.' USING ERRCODE='22023';
   END IF;

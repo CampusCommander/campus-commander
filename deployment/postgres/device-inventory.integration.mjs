@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
+import { deviceObservation } from '../../libs/google-connection/src/lib/devices.ts';
 
 export async function qualifyDeviceInventory({ runtime, migrator, issuer }) {
   const connection = (
@@ -1357,6 +1358,71 @@ export async function qualifyDeviceInventory({ runtime, migrator, issuer }) {
           await overlay(),
           undefined,
           'The list converges the accepted write.',
+        );
+      },
+    );
+
+    // FS2b (review R1): a support date follows every newer observation, whether a full sync or a
+    // by-id read, and a full sync that omits the key clears it. The review's three-row table runs
+    // through the production parser and repeated `cc.stage_devices` calls.
+    await check(
+      'a full sync stores, replaces, and clears the support date, and an older observation keeps it',
+      async () => {
+        const id = 'fs2b-upsert';
+        const at = async () =>
+          (
+            await migrator.query(
+              "SELECT to_char(d.auto_update_through,'YYYY-MM-DD') AS day,pg_typeof(d.auto_update_through)::text AS kind FROM cc.devices d WHERE d.customer_id=$1 AND d.device_id=$2",
+              [customer, id],
+            )
+          ).rows[0];
+        // A Google answer as the page mask returns it, through the production parser (E10).
+        const answer = (autoUpdateThrough) =>
+          deviceObservation({
+            deviceId: id,
+            serialNumber: `SN-${id}`,
+            model: 'Lenovo 100e Gen 4',
+            annotatedAssetId: `HS-${id}`,
+            orgUnitPath: '/School A',
+            lastSync: '2026-10-05T12:00:00.000Z',
+            status: 'ACTIVE',
+            ...(autoUpdateThrough === undefined ? {} : { autoUpdateThrough }),
+          });
+        const sync = (autoUpdateThrough) =>
+          fullSync([answer(autoUpdateThrough)]);
+        await migrator.query(
+          'DELETE FROM cc.devices WHERE customer_id=$1 AND device_id=$2',
+          [customer, id],
+        );
+        // The first full sync stores the date that Google answered.
+        await sync('2030-06-30');
+        assert.deepEqual(await at(), { day: '2030-06-30', kind: 'date' });
+        // A later full sync with an RFC 3339 answer replaces it with the date part.
+        await sync('2031-07-31T00:00:00.000Z');
+        assert.equal((await at()).day, '2031-07-31');
+        // A later full sync that omits the key clears the stored date.
+        await sync(undefined);
+        assert.deepEqual(await at(), { day: null, kind: 'date' });
+        // A newer by-id read stores the date again.
+        await sync('2032-01-01');
+        assert.equal((await at()).day, '2032-01-01');
+        // An older observation never changes the stored date, even when its row update lands.
+        await upsertAt(
+          [answer('2020-01-01')],
+          '2026-10-01T10:00:00.000Z',
+          'list',
+        );
+        assert.equal((await at()).day, '2032-01-01');
+        // A newer by-id read replaces the stored date.
+        await upsertAt(
+          [answer('2035-05-05')],
+          new Date(Date.now() + 60_000).toISOString(),
+          'read',
+        );
+        assert.equal((await at()).day, '2035-05-05');
+        await migrator.query(
+          'DELETE FROM cc.devices WHERE customer_id=$1 AND device_id=$2',
+          [customer, id],
         );
       },
     );

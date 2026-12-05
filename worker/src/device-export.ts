@@ -3,6 +3,7 @@ import { GOOGLE_SHEET_TAB_TITLE } from '@campus/google-connection';
 import {
   DEVICE_EDIT_TEMPLATE_HEADERS,
   DEVICE_REPORT_FIELD_LABELS,
+  calendarDateSchema,
   createCsvReader,
   createCsvWriter,
   deviceEditEscapeCell,
@@ -152,7 +153,7 @@ const claimSchema = z.union([
     format: z.enum(['csv', 'sheet']).default('csv'),
     /** The person's Drive subject. A Sheet export carries one, and a CSV export none. */
     driveSubject: z.string().min(3).max(254).nullable().default(null),
-    columns: z.array(deviceReportFieldIdSchema).max(10),
+    columns: z.array(deviceReportFieldIdSchema).max(11),
     /** The connection credential, which a Sheet export mints its token with (design section 4). */
     generation: z.number().int().min(1).nullable().default(null),
     credentialId: z.uuid().nullable().default(null),
@@ -204,6 +205,8 @@ const targetRecordSchema = z.object({
   notes: z.string().max(4096).nullable(),
   org_unit_path: z.string().min(1).max(4096),
   last_contact: z.unknown(),
+  /** The support date as `YYYY-MM-DD` text, because the read formats it in SQL. */
+  auto_update_through: calendarDateSchema.nullable(),
   battery_status: z.enum(['reported', 'no-report', 'unavailable']),
   battery_health: z.enum(['normal', 'replace-soon', 'replace-now']).nullable(),
   battery_capacity_percent: z.number().int().nullable(),
@@ -224,6 +227,7 @@ interface ExportDeviceRecord {
   notes: string | null;
   orgUnitPath: string;
   lastContact: unknown;
+  autoUpdateThrough: string | null;
   batteryStatus: 'reported' | 'no-report' | 'unavailable';
   batteryHealth: 'normal' | 'replace-soon' | 'replace-now' | null;
   batteryCapacityPercent: number | null;
@@ -234,6 +238,7 @@ interface ExportDeviceRecord {
 /** The device read of one batch, in ordinal order (design section 5, item 2). */
 const TARGET_BATCH_SQL = `SELECT t.ordinal, d.device_id, d.serial_number, d.model, d.status,
     d.asset_tag, d.annotated_location, d.annotated_user, d.notes, d.org_unit_path, d.last_contact,
+    to_char(d.auto_update_through,'YYYY-MM-DD') AS auto_update_through,
     d.battery_status, d.battery_health, d.battery_capacity_percent, d.battery_reported_at,
     d.last_entity_sync
   FROM cc.device_export_targets t
@@ -441,6 +446,7 @@ function reportRow(record: ExportDeviceRecord, cutoff: Date): DeviceRow {
     assetTag: record.assetTag,
     orgUnitPath: record.orgUnitPath,
     lastContact: timestampText(record.lastContact),
+    autoUpdateThrough: record.autoUpdateThrough,
     annotatedLocation: record.annotatedLocation,
     annotatedUser: record.annotatedUser,
     notes: record.notes,
@@ -555,6 +561,7 @@ export class DeviceExportJobs {
         notes: value.notes,
         orgUnitPath: value.org_unit_path,
         lastContact: value.last_contact,
+        autoUpdateThrough: value.auto_update_through,
         batteryStatus: value.battery_status,
         batteryHealth: value.battery_health,
         batteryCapacityPercent: value.battery_capacity_percent,

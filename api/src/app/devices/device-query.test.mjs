@@ -386,6 +386,52 @@ test('rows map database values to the device contract', () => {
   assert.equal(detail.batteryReports.length, 1);
 });
 
+test('the row mapping carries the support date as its calendar text', () => {
+  const base = {
+    device_id: 'd1',
+    serial_number: 'C0A1-7F2D',
+    model: null,
+    asset_tag: null,
+    org_unit_path: '/',
+    last_contact: null,
+    auto_update_through: '2030-06-30',
+    annotated_location: null,
+    annotated_user: null,
+    notes: null,
+    status: 'ACTIVE',
+    battery_status: 'no-report',
+    battery_health: null,
+    battery_capacity_percent: null,
+    battery_reported_at: null,
+    last_entity_sync: new Date('2026-10-05T12:00:00Z'),
+  };
+  const cutoff = Date.parse('2026-10-05T00:00:00Z');
+  // The select list formats the date in SQL, so the pg driver never parses it into a shifted day.
+  assert.ok(
+    deviceColumns.includes(
+      "to_char(d.auto_update_through,'YYYY-MM-DD') AS auto_update_through",
+    ),
+  );
+  // The by-ids read always carries the date, because a cached record cannot hold it.
+  assert.ok(
+    deviceRowsByIdSql('C0123456', [
+      { deviceId: 'd1', version: null },
+    ]).text.includes(
+      "to_char(d.auto_update_through,'YYYY-MM-DD') AS auto_update_through",
+    ),
+  );
+  assert.equal(deviceRow(base, cutoff).autoUpdateThrough, '2030-06-30');
+  assert.equal(
+    deviceRow({ ...base, auto_update_through: null }, cutoff).autoUpdateThrough,
+    null,
+  );
+  assert.equal(
+    deviceDetail({ ...base, removed_at: null, battery_reports: [] }, cutoff)
+      .autoUpdateThrough,
+    '2030-06-30',
+  );
+});
+
 test('a failed telemetry read makes every battery unavailable at read time', () => {
   const effective =
     "CASE WHEN s.telemetry_failure IS NOT NULL THEN 'unavailable' ELSE d.battery_status END";
