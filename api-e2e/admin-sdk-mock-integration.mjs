@@ -502,10 +502,17 @@ async function runAdminSdkMockIntegration({
     ).page;
   // A device without the stored date has an empty cell and counts as No data.
   const noDate = await datePage({
-    predicates: [{ field: 'autoUpdateThrough', operator: 'isEmpty' }],
+    predicates: [
+      { field: 'status', operator: 'is', values: ['ACTIVE', 'DISABLED'] },
+      { field: 'autoUpdateThrough', operator: 'isEmpty' },
+    ],
     limit: queryLimit,
   });
-  assert.equal(noDate.matching, fleet.autoUpdate.noData);
+  assert.equal(
+    noDate.matching,
+    fleet.autoUpdate.noData,
+    'The grid count of the population without a date equals the No data count.',
+  );
   assert.ok(
     noDate.rows.length > 0,
     'A device without a support date is a row.',
