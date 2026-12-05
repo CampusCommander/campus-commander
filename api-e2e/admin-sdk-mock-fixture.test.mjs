@@ -153,6 +153,7 @@ test('the mock seeds the Easton Consulting district', async (t) => {
       seed: 'campus-commander-review',
       name: 'Easton Consulting',
       primaryDomain: 'easton-consulting.com',
+      rates: { noSupportDate: 0.012, neverSynced: 0.006 },
       customSchemas: true,
     });
     assert.match(mock.adminEmail, /@easton-consulting\.com$/);
