@@ -13,7 +13,7 @@ Base: `origin/main` at `6c84e30096913e255f1e8009d358a7122c9b2dc3` (`6c84e30`). E
 - `uf` is `frontend/src/app/users/user-fields.ts`, and `uc` is `frontend/src/app/users/user-columns.ts`.
 - `019`, `020`, and `026` name files in `deployment/postgres/migrations/`, for example `019-user-inventory.sql`.
 - `notes` is `docs/ui/designs/2026-12-05-fleet-status-v3-notes.md`, and `v3html` is `docs/ui/designs/2026-12-05-fleet-status-v3.html`. Frame NN is `docs/ui/designs/2026-12-05-fleet-status-v3-NN-<state>.png`.
-- The store card adds those three paths beside this card. A `notes` citation names a section. A `v3html` line number comes from the workspace copy `~/engineering-team/workspace/fleet-status-mockup-v3/`.
+- The store card adds those three paths beside this card. A `notes` citation names a section. A `v3html` line number comes from the workspace copy `~/engineering-team/workspace/fleet-status-mockup-v3/`. The stored copy at commit `e8c8861d` holds the same bytes.
 - `v2 notes` is `~/engineering-team/workspace/fleet-status-mockup-v2/notes.md`. `fs2c.head.md` is `~/engineering-team/workspace/eval-fan-out/cards/fs2c.head.md`. `mock` is tag `v0.6.0` of admin-sdk-mock, read in `~/projects/admin-sdk-mock`.
 - A section is one block of the Fleet Status page. The word "cards" in rulings 1 and 2 names sections. A build card is one item of the Card plan.
 - E1 to E15 are the engineering defaults of `design:564-580`. T4 is the drill-through equality test (`design:422`).
@@ -211,7 +211,11 @@ The bound is CSS in `frontend/src/app/fleet-status/fleet-status.css` on the two 
 - Frontend helper: `adminRoleValue(row)` in `uf` derives the value, as `twoStepValue` does (`uf:92-94`). `ADMIN_ROLE_LABELS` in `uf` labels it, as `TWO_STEP_LABELS` does (`uf:66-72`).
 - Field: `{ id: 'adminRole', label: 'Admin role', kind: 'adminRole', optional: true }`, right after Status in `USER_FIELDS` (`uf:40`, V3-5 A). An optional field starts hidden (`uf:26-27`).
 - The new kind widens `UserFieldKind` (`uf:12-17`). Build card fsv3b adds a branch to each switch over the kind. The switches include the editor (`frontend/src/app/users/user-filter.html:10-35`), `columnFilter` (`uc:94-155`), and the cell text (`uc:43-63`).
-- `UserColumnId` gains `adminRole` (`uf:20`), and `chipLabel` gains its branch (`uf:248-251`). The set filter maps to `is` with no change (`frontend/src/app/users/user-filter-model.ts:66-72`).
+- `UserColumnId` gains `adminRole` (`uf:20`). The set filter maps to `is` with no change (`frontend/src/app/users/user-filter-model.ts:66-72`).
+- Required consumer: after its set-valued branches, `chipLabel` reads `predicate.value` (`uf:248-267`). The `adminRole` entry has no `value`, so the frontend build fails at `uf:267` without a branch.
+- Build card fsv3a widens the predicate. It also adds `ADMIN_ROLE_LABELS` and the `adminRole` branch beside the `twoStep` branch (`uf:250-251`).
+- The branch takes its label from `fieldFor` (`uf:247`), which throws on an unknown field (`uf:101-107`). Build card fsv3b adds the field, so its unit test checks the chip text.
+- The `?filters=` schema accepts each predicate (`fs:379-380`), so it accepts `adminRole` after fsv3a. No page builds that entry before fsv3b merges: the editor lacks the field, and fsv3c merges after fsv3b.
 
 ## Decision 6: Google mask and reader
 
@@ -254,6 +258,7 @@ The bound is CSS in `frontend/src/app/fleet-status/fleet-status.css` on the two 
 | Same target, seeded cases                            | A user with both flags counts once in Admins and reads `super`. A suspended admin counts in no admin count. An archived and suspended user counts once, as Archived.                                  | fsv3a      |
 | API end to end, `api-e2e:admin-sdk-mock-integration` | After a full user sync on 0.6.0 with the opt-in scenario, both admin counts exceed 0. Each equals the grid `matching` of its link. The `adminRole` value `delegated` selects at least one user.       | fsv3a      |
 | Unit, `deployment:google-proof-test`                 | The L4 script still parses its answer with the widened `userCountsSchema`.                                                                                                                            | fsv3a      |
+| Build and unit, `frontend:build` and `frontend:test` | The widened `UserPredicate` compiles, because `chipLabel` handles `adminRole` (`uf:267`). The changed frontend fixtures pass.                                                                         | fsv3a      |
 | Unit, `frontend:test`                                | The field order, the chip `Admin role · Super admin, Delegated admin`, the editor values, the cell values, and no sort. The column starts hidden.                                                     | fsv3b      |
 | Browser, `frontend-e2e:e2e`                          | States 11 and 12 on mocked routes. A landing with the URL of `userFleetStatusLink` shows three chips in column order and no Admin role column.                                                        | fsv3b      |
 | Unit, `frontend:test`                                | The rows, links, and accessible names of Devices status, Users status, and Auto-update expiration. A zero count shows plain text.                                                                     | fsv3c      |
@@ -328,21 +333,24 @@ No owner answer sets these choices. Each row gives its reason.
 | The tree box: `max-height` 239 px, `overflow-y: auto`, and a sticky header.                 | `v2 notes`, Composition choices, item 2. V2-1 A sets only the 5.5 rows.                                                                      |
 | Build card fsv3c merges after fsv3b.                                                        | An Admins link lands on Users with an `adminRole` chip, and `fieldFor` throws on an unknown field (`uf:101-107`).                            |
 | Build card fsv3a keeps the L4 script parsing.                                               | The script parses an answer with `userFleetStatusSchema` (`deployment/google-proof/fleet-status-users-live.mjs:225-240`).                    |
+| Build card fsv3a adds the `adminRole` branch of `chipLabel` and `ADMIN_ROLE_LABELS`.        | The widened union breaks `chipLabel` at `uf:267`. A contract merges with each consumer edit that its widening requires.                      |
 
 ## Card plan
 
 Order: m2pin, then fsv3a, then fsv3b, fsv3c, and fsl5 in parallel, then fsv3d, then fsv3q. Build card fsv3c merges after fsv3b.
 
 Each merge keeps `main` working. No build card removes a field, a route, or a section that `main` still reads. No two parallel build cards edit the same file.
+A build card that widens a contract also edits each consumer that the widening breaks.
 
-Build card fsv3b owns `frontend/src/app/users/` and `frontend-e2e/src/users-drill-through.spec.ts`. Build card fsv3c owns `frontend/src/app/fleet-status/` and `frontend-e2e/src/fleet-status.spec.ts`.
+In the parallel step, build card fsv3b owns `frontend/src/app/users/` and `frontend-e2e/src/users-drill-through.spec.ts`. Build card fsv3c owns `frontend/src/app/fleet-status/` and `frontend-e2e/src/fleet-status.spec.ts`.
 Build card fsl5 owns the L4 script, its test, and a new evidence file.
 
 Every code build card runs the affected gate and `npm exec nx format:check`, and names what it did not verify.
 
 1. **fsv3a: admin flags and status counts** (`backend`). Starts after m2pin merges. About 1,600 added lines, tests included.
-   - Scope: Decisions 1, 5 (contracts and SQL), 6, and 7, and the device and link parts of Decision 2. It keeps every per-unit suspended field and the built page.
-   - Source files: `gu`, `cu`, `fs`, `019`, `020`, `026`, `uq`, `us`, `dq`, and `ds`. It also edits the L4 script (`deployment/google-proof/fleet-status-users-live.mjs:238`) and its test, so the answer parse keeps passing.
+   - Scope: Decisions 1, 5 (contracts and SQL), 6, and 7, and the device and link parts of Decision 2. It also adds the required `chipLabel` branch of Decision 5.
+     It keeps every per-unit suspended field and the built page.
+   - Source files: `gu`, `cu`, `fs`, `019`, `020`, `026`, `uq`, `us`, `dq`, `ds`, and `uf` (`ADMIN_ROLE_LABELS` and the `chipLabel` branch only). It also edits the L4 script (`deployment/google-proof/fleet-status-users-live.mjs:238`) and its test, so the answer parse keeps passing.
    - Fixtures that build a user record (`git grep -l twoStepEnrolled 6c84e30`, tests only): `api/src/app/users/user-pager.test.mjs`, `deployment/postgres/user-api-http.integration.mjs`, `deployment/postgres/user-category-jobs.integration.mjs`, and `deployment/postgres/user-inventory.integration.mjs`.
    - More user record fixtures: `frontend-e2e/src/` `fleet-status`, `grid-column-filter`, `user-attribute-categories`, `user-details`, `users-drill-through`, `users-grid-draft`, and `users-grid` (each `.spec.ts`).
    - More user record fixtures: `frontend/src/app/users/` `user-attribute-draft-cell`, `user-attribute-editor`, `user-attribute-grid-draft`, `user-datasource`, `user-detail`, `user-fields`, `user-grid-cells`, `user-row-refresh`, `users`, and `users.store` (each `.spec.ts`).
@@ -351,13 +359,17 @@ Every code build card runs the affected gate and `npm exec nx format:check`, and
    - More count answer fixtures: `deployment/postgres/fleet-status.integration.mjs`, `frontend/src/app/devices/device-fields.spec.ts`, `frontend/src/app/devices/devices.spec.ts`, the three specs of `frontend/src/app/fleet-status/`, and `libs/application-contracts/src/lib/fleet-status.test.mjs`.
    - Acceptance: `GET /api/users/fleet-status` answers the six user counts, and `GET /api/devices/fleet-status` answers `total`, `active`, and `disabled`. T4 passes for each new link.
    - Acceptance, more: a full user sync on 0.6.0 stores both flags. The Users filter accepts `adminRole` on the API. The built page still shows its five sections. Every row of Decision 9 marked fsv3a passes.
-   - Collides: with fsv3b, fsv3c, fsl5, and fsv3d on fixture files, in sequence. With fsv3d on `fs`, `us`, and the user count tests.
+   - Acceptance, frontend: `frontend:build` and `frontend:test` pass with the widened `UserPredicate`. The Users page offers no Admin role field yet.
+   - Collides: with fsv3b on `uf` and `frontend/src/app/users/user-fields.spec.ts`, in sequence. With fsv3b, fsv3c, fsl5, and fsv3d on fixture files, in sequence.
+     With fsv3d on `fs`, `us`, and the user count tests.
 2. **fsv3b: Admin role on Users** (`frontend`). Starts after fsv3a merges. About 700 added lines.
-   - Scope: the frontend parts of Decision 5, frames 11 and 12, and the `?filters=` landing with `adminRole`.
+   - Scope: the frontend parts of Decision 5 that fsv3a leaves: the field, its kind, `adminRoleValue`, the editor, and the column.
+     Frames 11 and 12, and the `?filters=` landing with `adminRole`.
    - Files: `uf`, `uc`, `frontend/src/app/users/user-filter.html`, `frontend/src/app/users/user-filter.ts`, their specs, `frontend/src/app/users/users.spec.ts`, and `frontend-e2e/src/users-drill-through.spec.ts`.
    - Acceptance: states 11 and 12 match frames 11 and 12 at 1440 px on mocked routes. The chips read Status, Admin role, 2-step verification.
    - Acceptance, more: the Columns panel lists Admin role unchecked. The Admin role header has no sort. The editor lists Super admin, Delegated admin, and Not an admin.
-   - Collides: with fsv3a and fsv3d on `frontend/src/app/users/users.spec.ts` and `frontend-e2e/src/users-drill-through.spec.ts`, in sequence. No file of fsv3c or fsl5.
+   - Collides: with fsv3a on `uf` and `frontend/src/app/users/user-fields.spec.ts`, in sequence.
+     With fsv3a and fsv3d on `frontend/src/app/users/users.spec.ts` and `frontend-e2e/src/users-drill-through.spec.ts`, in sequence. No file of fsv3c or fsl5.
 3. **fsv3c: Fleet Status version 3 composition** (`frontend`). Starts after fsv3a merges, and merges after fsv3b. About 1,800 added lines.
    - Scope: Devices status, Users status, Auto-update expiration, the section order, and the tree bound. It removes the Suspended users section. Frames 01, 02, and 05 to 10, and the links that open frames 03, 04, and 11.
    - Eng-lead ruling: card fs2c folds into this build card. Version 3 moves Auto-update expiration to row 2, column 2, and both cards edit the same page files.
@@ -377,7 +389,7 @@ Every code build card runs the affected gate and `npm exec nx format:check`, and
 5. **fsv3d: remove the per-unit suspended fields** (`backend`). Starts after fsv3b, fsv3c, and fsl5 merge. About 150 added lines, mostly removals.
    - Eng-lead ruling: a separate small build card, so `main` keeps working after each merge. fsv3c stops reading the fields first.
    - Scope: the rows of Decision 3 marked fsv3d. Files: the files of Decision 3 except the two unchanged records and `frontend/src/app/fleet-status/fleet-status-rows.ts`.
-   - Acceptance: the grep of Decision 3 lists only the L4 evidence and `design`. Users status still shows `users.suspended`. Every row of Decision 9 still passes.
+   - Acceptance: `git grep -l -E "ownSuspended|totalSuspended|suspendedUnitRows" -- ':!docs' ':!deployment/evidence'` prints nothing. Users status still shows `users.suspended`. Every row of Decision 9 still passes.
    - Collides: with fsv3a, fsv3b, fsv3c, and fsl5 on their test files. All of them merge first.
 6. **fsv3q: rehearsal of version 3 on the mock** (`qa`). Starts after fsv3b, fsv3c, and fsv3d merge. It commits nothing: 0 added lines.
    - Scope: walk the Completion step of `record` for version 3, as the store card records it, on admin-sdk-mock 0.6.0. The harness `api-e2e:client-review-mock` turns on the opt-in scenario (Decision 8).
