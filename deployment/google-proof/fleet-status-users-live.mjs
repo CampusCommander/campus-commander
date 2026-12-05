@@ -184,8 +184,8 @@ export function summarize(pages, customerId) {
   const root = tree.rows.find((row) => row.path === '/');
   const counts = {
     pages: pages.length,
-    usersListed: rawUsers.length,
-    distinctUserIds: byId.size,
+    listed: rawUsers.length,
+    distinct: byId.size,
     duplicateIds,
     statuses,
     archivedAndSuspended,
@@ -193,29 +193,29 @@ export function summarize(pages, customerId) {
     rawArchived: flagCounts(rawUsers.map((user) => user.archived)),
     treeRows: tree.rows.length,
     treeTruncated: tree.truncated,
-    rootUsers: root?.totalUsers ?? 0,
+    rootTotal: root?.totalUsers ?? 0,
     rootSuspended: root?.totalSuspended ?? 0,
-    usersTotal,
-    suspendedTotal,
+    total: usersTotal,
+    totalSuspended: suspendedTotal,
   };
   const equalities = {
     total: {
-      usersTotal,
-      distinctUserIds: byId.size,
+      total: usersTotal,
+      distinct: byId.size,
       equal: usersTotal === byId.size,
     },
     suspended: {
-      suspendedTotal,
-      suspendedUsers: statuses.suspended,
+      totalSuspended: suspendedTotal,
+      statusCount: statuses.suspended,
       equal: suspendedTotal === statuses.suspended,
     },
     root: {
-      rootUsers: counts.rootUsers,
+      rootTotal: counts.rootTotal,
       rootSuspended: counts.rootSuspended,
-      usersTotal,
-      suspendedTotal,
+      total: usersTotal,
+      totalSuspended: suspendedTotal,
       equal:
-        counts.rootUsers === usersTotal &&
+        counts.rootTotal === usersTotal &&
         counts.rootSuspended === suspendedTotal,
     },
   };
@@ -264,37 +264,51 @@ export function summarize(pages, customerId) {
   };
 }
 
-/** Every value of one run that the evidence must never hold. */
+/**
+ * Every value of one run that the evidence must never hold, with the field that holds it.
+ * The kind names the field, so a hit reports where it came from and never the value.
+ */
 export function userIdentifiers(observations) {
-  const values = [];
+  const entries = [];
   for (const user of observations) {
-    values.push(
-      user.userId,
-      user.primaryEmail,
-      user.givenName,
-      user.familyName,
-      user.fullName,
-      user.department,
-      user.title,
-      ...user.aliases,
+    entries.push(
+      { kind: 'user-id', value: user.userId },
+      { kind: 'primary-email', value: user.primaryEmail },
+      { kind: 'given-name', value: user.givenName },
+      { kind: 'family-name', value: user.familyName },
+      { kind: 'full-name', value: user.fullName },
+      { kind: 'department', value: user.department },
+      { kind: 'title', value: user.title },
+      ...user.aliases.map((alias) => ({ kind: 'alias', value: alias })),
     );
-    if (user.orgUnitPath !== '/') values.push(user.orgUnitPath);
+    if (user.orgUnitPath !== '/')
+      entries.push({ kind: 'org-unit-path', value: user.orgUnitPath });
   }
-  return values.filter(
-    (value) => typeof value === 'string' && value.length >= 4,
+  return entries.filter(
+    (entry) => typeof entry.value === 'string' && entry.value.length >= 4,
   );
 }
 
 /** The identifier list of the leak guard. A value shorter than 4 characters is skipped. */
-export function identifiersOf(identifiers) {
+export function identifierEntries(identifiers) {
   return [
-    identifiers.customerId,
-    identifiers.subject,
-    identifiers.subjectDomain,
-    identifiers.clientId,
+    { kind: 'customer-id', value: identifiers.customerId },
+    { kind: 'subject', value: identifiers.subject },
+    { kind: 'subject-domain', value: identifiers.subjectDomain },
+    { kind: 'client-id', value: identifiers.clientId },
     ...(identifiers.users ?? []),
-    ...(identifiers.extra ?? []),
-  ].filter((value) => typeof value === 'string' && value.length >= 4);
+    ...(identifiers.extra ?? []).map((value) => ({
+      kind: 'extra',
+      value,
+    })),
+  ].filter(
+    (entry) => typeof entry.value === 'string' && entry.value.length >= 4,
+  );
+}
+
+/** The values of the identifier list. */
+export function identifiersOf(identifiers) {
+  return identifierEntries(identifiers).map((entry) => entry.value);
 }
 
 /** Replace every tenant value of the run with an example value. */
@@ -321,12 +335,51 @@ export function sanitizeEvidence(evidence, identifiers) {
   return walk(evidence);
 }
 
-/** Every identifier that survives in the serialized evidence. An empty list clears the write. */
-export function leakingIdentifiers(evidence, identifiers) {
+/** Every path of the evidence that holds the text, a key path included. */
+function evidencePaths(value, needle, path = '', found = []) {
+  if (typeof value === 'string') {
+    if (value.includes(needle)) found.push(path);
+    return found;
+  }
+  if (Array.isArray(value)) {
+    value.forEach((entry, index) =>
+      evidencePaths(entry, needle, `${path}[${index}]`, found),
+    );
+    return found;
+  }
+  if (value !== null && typeof value === 'object') {
+    for (const [key, entry] of Object.entries(value)) {
+      const next = path === '' ? key : `${path}.${key}`;
+      if (key.includes(needle)) found.push(next);
+      evidencePaths(entry, needle, next, found);
+    }
+    return found;
+  }
+  return found;
+}
+
+/** The identifier entries that survive in the serialized evidence. */
+export function leakingEntries(evidence, identifiers) {
   const text = JSON.stringify(evidence);
-  return identifiersOf(identifiers).filter((identifier) =>
-    text.includes(identifier),
-  );
+  return identifierEntries(identifiers)
+    .filter((entry) => text.includes(entry.value))
+    .map((entry) => ({
+      ...entry,
+      path: evidencePaths(evidence, entry.value)[0] ?? 'serialized-text',
+    }));
+}
+
+/** The guard report: the kind and the evidence path of each hit, never the value. */
+export function leakReport(evidence, identifiers) {
+  return leakingEntries(evidence, identifiers).map(({ kind, path }) => ({
+    kind,
+    path,
+  }));
+}
+
+/** Every identifier value that survives in the serialized evidence. An empty list clears the write. */
+export function leakingIdentifiers(evidence, identifiers) {
+  return leakingEntries(evidence, identifiers).map((entry) => entry.value);
 }
 
 function failureCode(error) {
@@ -447,9 +500,10 @@ export async function runCheck(credential, customerId, options = {}) {
   };
   const sanitized = sanitizeEvidence(evidence, identifiers);
   const leaked = leakingIdentifiers(sanitized, identifiers);
+  const report = leakReport(sanitized, identifiers);
   if (leaked.length === 0)
     await writeFile(output, `${JSON.stringify(sanitized, null, 2)}\n`);
-  return { evidence: sanitized, leaked, output };
+  return { evidence: sanitized, leaked, report, output };
 }
 
 async function main() {
@@ -481,8 +535,11 @@ async function main() {
     ),
   );
   if (result.leaked.length > 0) {
+    const hits = result.report
+      .map((entry) => `${entry.kind} at ${entry.path}`)
+      .join(', ');
     console.error(
-      `The leak guard found ${result.leaked.length} identifier or identifiers. No evidence file was written.`,
+      `The leak guard refused the write. ${result.report.length} identifier or identifiers survived: ${hits}. No evidence file was written.`,
     );
     process.exitCode = 1;
     return;

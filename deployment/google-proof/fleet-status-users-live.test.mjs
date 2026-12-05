@@ -19,6 +19,7 @@ const {
   STATUS_CASE,
   SUBJECT_PLACEHOLDER,
   identifiersOf,
+  leakReport,
   leakingIdentifiers,
   listRequestAllowed,
   observeReaderRequests,
@@ -112,8 +113,8 @@ test('the tally counts each user once and applies the built precedence', () => {
   const tally = summarize(pages, customerId);
 
   assert.equal(tally.counts.pages, 2);
-  assert.equal(tally.counts.usersListed, 6);
-  assert.equal(tally.counts.distinctUserIds, 5);
+  assert.equal(tally.counts.listed, 6);
+  assert.equal(tally.counts.distinct, 5);
   assert.equal(tally.counts.duplicateIds, 1);
   assert.deepEqual(tally.counts.statuses, {
     active: 2,
@@ -130,26 +131,26 @@ test('the tally counts each user once and applies the built precedence', () => {
   assert.deepEqual(tally.counts.rawArchived, { true: 2, false: 3, missing: 1 });
   assert.equal(tally.counts.treeRows, 4);
   assert.equal(tally.counts.treeTruncated, false);
-  assert.equal(tally.counts.rootUsers, 5);
+  assert.equal(tally.counts.rootTotal, 5);
   assert.equal(tally.counts.rootSuspended, 1);
-  assert.equal(tally.counts.usersTotal, 5);
-  assert.equal(tally.counts.suspendedTotal, 1);
+  assert.equal(tally.counts.total, 5);
+  assert.equal(tally.counts.totalSuspended, 1);
 
   assert.deepEqual(tally.equalities.total, {
-    usersTotal: 5,
-    distinctUserIds: 5,
+    total: 5,
+    distinct: 5,
     equal: true,
   });
   assert.deepEqual(tally.equalities.suspended, {
-    suspendedTotal: 1,
-    suspendedUsers: 1,
+    totalSuspended: 1,
+    statusCount: 1,
     equal: true,
   });
   assert.deepEqual(tally.equalities.root, {
-    rootUsers: 5,
+    rootTotal: 5,
     rootSuspended: 1,
-    usersTotal: 5,
-    suspendedTotal: 1,
+    total: 5,
+    totalSuspended: 1,
     equal: true,
   });
 
@@ -174,10 +175,10 @@ test('the tally counts each user once and applies the built precedence', () => {
 test('an empty list answers no-users, and zero equals zero', () => {
   const tally = summarize([], customerId);
 
-  assert.equal(tally.counts.distinctUserIds, 0);
-  assert.equal(tally.counts.usersListed, 0);
+  assert.equal(tally.counts.distinct, 0);
+  assert.equal(tally.counts.listed, 0);
   assert.equal(tally.counts.treeRows, 0);
-  assert.equal(tally.counts.rootUsers, 0);
+  assert.equal(tally.counts.rootTotal, 0);
   assert.equal(tally.equalities.total.equal, true);
   assert.equal(tally.equalities.suspended.equal, true);
   assert.equal(tally.equalities.root.equal, true);
@@ -251,24 +252,24 @@ test('the evidence records the parameters of the built list call', async (t) => 
   assert.deepEqual(result.evidence.http, { statuses: [200, 200] });
   assert.equal(result.evidence.counts.pages, 2);
   assert.equal(result.evidence.counts.requests, 2);
-  assert.equal(result.evidence.counts.usersListed, 6);
-  assert.equal(result.evidence.counts.distinctUserIds, 5);
+  assert.equal(result.evidence.counts.listed, 6);
+  assert.equal(result.evidence.counts.distinct, 5);
   assert.deepEqual(Object.keys(result.evidence.counts).sort(), [
     'archivedAndSuspended',
-    'distinctUserIds',
+    'distinct',
     'duplicateIds',
+    'listed',
     'pages',
     'rawArchived',
     'rawSuspended',
     'requests',
     'rootSuspended',
-    'rootUsers',
+    'rootTotal',
     'statuses',
-    'suspendedTotal',
+    'total',
+    'totalSuspended',
     'treeRows',
     'treeTruncated',
-    'usersListed',
-    'usersTotal',
   ]);
   assert.deepEqual(result.evidence.findings, {
     l4Total: 'equal',
@@ -278,13 +279,13 @@ test('the evidence records the parameters of the built list call', async (t) => 
   assert.equal(result.evidence.suspendedUnits, 1);
   // The evidence holds no user value of the run.
   const text = JSON.stringify(result.evidence);
-  for (const value of userIdentifiers(
+  for (const entry of userIdentifiers(
     pages.flatMap((page) => page.observations),
   ))
     assert.equal(
-      text.includes(value),
+      text.includes(entry.value),
       false,
-      `the evidence holds ${value.length} characters of a user value`,
+      `the evidence holds ${entry.value.length} characters of a ${entry.kind}`,
     );
 });
 
@@ -366,13 +367,18 @@ test('the request guard refuses every call outside the one list read', async (t)
   assert.equal(sent, 1);
 });
 
-test('the sanitizer clears every identifier, and the leak guard blocks the write', async (t) => {
+test('the sanitizer clears every tenant value, and the guard names a hit', async (t) => {
   const identifiers = {
     customerId,
     subject: credential.subject,
     subjectDomain: 'fixture.example',
     clientId: credential.serviceAccount.client_id,
-    users: ['user-1001', 'ada@example.org', '/Staff', 'Ada Lovelace'],
+    users: [
+      { kind: 'user-id', value: 'user-1001' },
+      { kind: 'primary-email', value: 'ada@example.org' },
+      { kind: 'org-unit-path', value: '/Staff' },
+      { kind: 'full-name', value: 'Ada Lovelace' },
+    ],
     extra: [],
   };
   assert.deepEqual(identifiersOf(identifiers), [
@@ -415,12 +421,19 @@ test('the sanitizer clears every identifier, and the leak guard blocks the write
     identifiersOf({ customerId: 'C0A', subject: '', extra: ['abc'] }),
     [],
   );
-  // A user value that survives the write is a hit.
+  // A tenant value that survives the write is a hit.
   assert.deepEqual(leakingIdentifiers(sanitized, identifiers), [
     'user-1001',
     'ada@example.org',
     '/Staff',
     'Ada Lovelace',
+  ]);
+  // The guard report names the field and the evidence path, never the value.
+  assert.deepEqual(leakReport(sanitized, identifiers), [
+    { kind: 'user-id', path: 'values[4]' },
+    { kind: 'primary-email', path: 'values[5]' },
+    { kind: 'org-unit-path', path: 'values[6]' },
+    { kind: 'full-name', path: 'values[7]' },
   ]);
 
   transport(t, () => ({ status: 200, data: { users: pageOne.users } }));
@@ -438,8 +451,31 @@ test('the sanitizer clears every identifier, and the leak guard blocks the write
   // One identifier that survives the sanitizer stops the write.
   const forced = await run(t, { extraIdentifiers: ['fleet-status'] });
   assert.deepEqual(forced.result.leaked, ['fleet-status']);
+  assert.deepEqual(forced.result.report, [{ kind: 'extra', path: 'check' }]);
   await assert.rejects(
     readFile(forced.output, 'utf8'),
     (error) => error.code === 'ENOENT',
   );
+});
+
+test('a family name that matches a fixed evidence word still writes the file', async (t) => {
+  // The key names of the evidence hold no `user` word, so a name of `User` is no lead.
+  const named = [
+    {
+      id: 'user-2001',
+      primaryEmail: 'sandbox@example.org',
+      orgUnitPath: '/',
+      name: { givenName: 'Test', familyName: 'User' },
+      suspended: false,
+      archived: false,
+    },
+  ];
+  transport(t, () => ({ status: 200, data: { users: named } }));
+  const { result, output } = await run(t);
+  const written = JSON.parse(await readFile(output, 'utf8'));
+
+  assert.equal(result.leaked.length, 0);
+  assert.equal(result.evidence.status, 'passed');
+  assert.equal(result.evidence.counts.listed, 1);
+  assert.equal(written.counts.distinct, 1);
 });
