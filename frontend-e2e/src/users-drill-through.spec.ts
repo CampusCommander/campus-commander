@@ -1,6 +1,9 @@
 import { mkdirSync } from 'node:fs';
 import { expect, test, type Page } from '@playwright/test';
-import { userPageSchema } from '@campus/application-contracts';
+import {
+  GOOGLE_HEALTH_CAPABILITY_IDS,
+  userPageSchema,
+} from '@campus/application-contracts';
 import { installLiveStreams } from './live-streams';
 
 const customerId = 'C0123456';
@@ -12,12 +15,21 @@ const now = Date.now();
 const at = (hoursAgo: number) =>
   new Date(now - hoursAgo * 3_600_000).toISOString();
 const observedAt = at(2);
+/** A health check older than GOOGLE_HEALTH_FRESH_SECONDS, as frame 04 shows. */
+const staleCheckAt = at(48);
 
+/** The Platform Admin persona of the stored frames 01 to 08. */
 const grants = [
+  { action: 'devices:read', scope: { kind: 'district', customerId } },
   { action: 'users:read', scope: { kind: 'district', customerId } },
   { action: 'users:write', scope: { kind: 'district', customerId } },
   { action: 'users:bulk-actions', scope: { kind: 'district', customerId } },
-  { action: 'devices:read', scope: { kind: 'district', customerId } },
+  { action: 'jobs:read', scope: { kind: 'district', customerId } },
+  { action: 'connection:diagnose', scope: { kind: 'district', customerId } },
+  { action: 'connection:read', scope: { kind: 'platform' } },
+  { action: 'customer:read', scope: { kind: 'platform' } },
+  { action: 'schools:read', scope: { kind: 'district', customerId } },
+  { action: 'platform-users:read', scope: { kind: 'platform' } },
 ];
 
 const sync = {
@@ -153,7 +165,7 @@ async function signIn(page: Page, options: SignInOptions = {}) {
             id: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
             displayName: 'Review administrator',
             permissionVersion: 1,
-            permissions: [],
+            permissions: ['diagnostics:read'],
             grants,
             preferences: { theme: 'light', navigationCollapsed: false },
           },
@@ -227,12 +239,72 @@ async function signIn(page: Page, options: SignInOptions = {}) {
           },
         },
       });
+    // The grid's selection footer appears after its first resolve answer.
+    if (path === '/api/users/selection/resolve')
+      return route.fulfill({ json: { selected: {} } });
     if (path === '/api/customer')
-      return route.fulfill({ json: { customer: null } });
+      return route.fulfill({
+        json: {
+          customer: {
+            customerId,
+            primaryDomain: 'example.org',
+            settings: { displayName: 'example.org' },
+            revision: 1,
+            lastRequestId: null,
+            onboarding: {
+              customerConfirmedAt: observedAt,
+              settingsConfirmedAt: null,
+              lastGoogleObservationAt: observedAt,
+            },
+          },
+        },
+      });
     if (path === '/api/google-connection')
-      return route.fulfill({ json: { connection: null } });
+      return route.fulfill({
+        json: {
+          connection: {
+            customerId,
+            generation: 1,
+            observation: {
+              customerId,
+              primaryDomain: 'example.org',
+              domains: [
+                {
+                  name: 'example.org',
+                  primary: true,
+                  verified: true,
+                  aliases: [],
+                },
+              ],
+            },
+            observedAt,
+            confirmedAt: observedAt,
+            clientId: '100000000000000000001',
+            subject: 'admin@example.org',
+          },
+        },
+      });
     if (path === '/api/google-connection/health')
-      return route.fulfill({ json: { health: null } });
+      return route.fulfill({
+        json: {
+          health: {
+            connectionState: 'active',
+            customerId,
+            generation: 1,
+            observedAt,
+            backgroundFailure: null,
+            check: null,
+            capabilities: GOOGLE_HEALTH_CAPABILITY_IDS.map((capability) => ({
+              capability,
+              scopeVerified: true,
+              failure: null,
+              checkedAt: staleCheckAt,
+              lastSucceededAt: staleCheckAt,
+              correlationId: null,
+            })),
+          },
+        },
+      });
     if (path === '/api/jobs/activity')
       return route.fulfill({ json: { summary: null } });
     if (path === '/api/auth/preferences')
@@ -271,6 +343,8 @@ test('lands the Suspended 112 link with one chip, no note box, and no filters', 
   await expect(
     page.getByRole('gridcell', { name: 'Adam Novak', exact: true }),
   ).toBeVisible();
+  // The footer's selection controls arrive after the grid's selection read.
+  await expect(page.getByText('Selected on current page: 0')).toBeVisible();
   // N1 A and N2 A: the Users page shows no selection note box.
   await expect(
     page.getByText('Select one or more users to set attributes.'),
@@ -350,5 +424,6 @@ test('keeps the filters and shows the line for an invalid link', async ({
   ).toBeVisible();
   await expect(page).toHaveURL(/filters=not-json/);
   await expect(page.locator('.chip-body')).toHaveCount(0);
+  await expect(page.getByText('Selected on current page: 0')).toBeVisible();
   await shot(page, 'invalid-link');
 });
