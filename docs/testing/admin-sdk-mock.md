@@ -237,7 +237,7 @@ Its ready event reported version `0.5.0`.
 The harness domain held 8 devices without `autoUpdateThrough` and 3 devices without `lastSync` at the `small` tier.
 `npm exec -- nx run google-connection:test` passed 459 tests.
 `npm exec -- nx run api-e2e:admin-sdk-mock-integration` passed every check with the customer `C0mw85f16` and 600 devices.
-`npm exec -- nx run api-e2e:admin-sdk-mock-fixture-test` passed six checks.
+`npm exec -- nx run api-e2e:admin-sdk-mock-fixture-test` passed seven checks.
 `npm exec -- nx run api-e2e:client-review-mock` reached its ready banner with `admin-sdk-mock 0.5.0, tier medium, 7000 devices`.
 A `SIGINT` then removed every review container.
 
