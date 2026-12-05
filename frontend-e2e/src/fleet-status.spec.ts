@@ -46,6 +46,11 @@ const devicesOnlyGrants: Grant[] = [
   { action: 'devices:read', scope: { kind: 'district', customerId } },
   { action: 'jobs:read', scope: { kind: 'district', customerId } },
 ];
+/** The user-only person of Scope item 7: User Read and Job Read, without Device Read. */
+const usersOnlyGrants: Grant[] = [
+  { action: 'users:read', scope: { kind: 'district', customerId } },
+  { action: 'jobs:read', scope: { kind: 'district', customerId } },
+];
 
 const sync = (overrides: Record<string, unknown> = {}) => ({
   customerId,
@@ -106,7 +111,69 @@ const answer = (overrides: Record<string, unknown> = {}) => ({
   ...overrides,
 });
 
-/** The device rows that the grid answers after a drill-through. A full page, as the query answers. */
+/** The user half of the stored scenario: 6,240 users, 3 hours before the frozen instant. */
+const userObservedAt = '2026-11-30T11:08:00.000Z';
+
+const userSync = (overrides: Record<string, unknown> = {}) => ({
+  customerId,
+  generation: 1,
+  status: 'ready',
+  observedAt: userObservedAt,
+  userCount: 6240,
+  failure: null,
+  startedAt: null,
+  checkedAt: null,
+  stale: false,
+  ...overrides,
+});
+
+const userOrgUnits = [
+  {
+    path: '/',
+    ownUsers: 0,
+    totalUsers: 6240,
+    ownSuspended: 0,
+    totalSuspended: 112,
+  },
+  {
+    path: '/Staff',
+    ownUsers: 850,
+    totalUsers: 850,
+    ownSuspended: 13,
+    totalSuspended: 13,
+  },
+  {
+    path: '/Students',
+    ownUsers: 0,
+    totalUsers: 5390,
+    ownSuspended: 0,
+    totalSuspended: 99,
+  },
+  {
+    path: '/Students/High School',
+    ownUsers: 2980,
+    totalUsers: 2980,
+    ownSuspended: 61,
+    totalSuspended: 61,
+  },
+  {
+    path: '/Students/Middle School',
+    ownUsers: 2410,
+    totalUsers: 2410,
+    ownSuspended: 38,
+    totalSuspended: 38,
+  },
+];
+
+const userAnswer = (overrides: Record<string, unknown> = {}) => ({
+  sync: userSync(),
+  readAt,
+  users: { total: 6240, suspended: 112 },
+  orgUnits: { rows: userOrgUnits, truncated: false },
+  ...overrides,
+});
+
+/** The user rows that the Users grid answers after a drill-through. */
 const rows = Array.from({ length: 100 }, (_, index) => ({
   deviceId: `synthetic-device-${index + 1}`,
   serialNumber: `C0A1-${String(index + 1).padStart(4, '0')}`,
@@ -149,6 +216,12 @@ interface Options {
   orgUnitList?: { path: string; devices: number }[];
   /** The device-only persona of frame 09, without the Platform Admin shell data. */
   scoped?: boolean;
+  /** The answer of the user count route. A function answers per request. */
+  userFleet?: Record<string, unknown> | (() => Record<string, unknown>);
+  /** The status of the user count route. */
+  userFleetStatus?: number;
+  /** The body of the user full sync route. */
+  userSyncAnswer?: Record<string, unknown>;
 }
 
 /** The session, the count route, and every route that the Devices page needs. */
@@ -201,6 +274,28 @@ async function signIn(page: Page, options: Options = {}) {
     }
     if (path === '/api/devices/sync')
       return route.fulfill({ json: { sync: options.syncAnswer ?? sync() } });
+    if (path === '/api/users/fleet-status') {
+      if (options.userFleetStatus)
+        return route.fulfill({ status: options.userFleetStatus, json: {} });
+      const body =
+        typeof options.userFleet === 'function'
+          ? options.userFleet()
+          : options.userFleet;
+      return route.fulfill({ json: body ?? userAnswer() });
+    }
+    if (path === '/api/users/sync')
+      return route.fulfill({
+        status: 201,
+        json: {
+          sync:
+            options.userSyncAnswer ??
+            userSync({
+              status: 'running',
+              startedAt: readAt,
+              checkedAt: readAt,
+            }),
+        },
+      });
     if (path === '/api/devices/query')
       return route.fulfill({
         json: {
@@ -404,16 +499,39 @@ test('draws the overview and places the navigation item after Users', async ({
   await expect(
     page.getByRole('heading', { name: 'No recent contact' }),
   ).toBeVisible();
-  await expect(page.locator('section.sec')).toHaveCount(3);
+  await expect(page.locator('section.sec')).toHaveCount(5);
+  await expect(
+    page.getByRole('heading', { name: 'Users by organization unit' }),
+  ).toBeVisible();
+  await expect(
+    page.getByRole('heading', { name: 'Suspended users' }),
+  ).toBeVisible();
   await expect(
     page.getByRole('link', { name: '205 devices, battery Replace now' }),
   ).toBeVisible();
   await expect(
     page.getByRole('link', { name: '364 devices with no recent contact' }),
   ).toBeVisible();
-  await expect(page.getByText('Last full sync')).toBeVisible();
+  await expect(
+    page.getByRole('link', { name: '6,240 users in all organization units' }),
+  ).toBeVisible();
+  await expect(
+    page.getByRole('link', { name: '850 users in /Staff' }),
+  ).toBeVisible();
+  await expect(
+    page.getByRole('link', { name: '112 users, suspended' }),
+  ).toBeVisible();
+  // The Users line follows the Devices line, with its own full sync age.
+  await expect(page.locator('.fresh .what')).toHaveText(['Devices', 'Users']);
+  await expect(page.locator('.fresh .age')).toHaveText([
+    'Last full sync 2 hours ago',
+    'Last full sync 3 hours ago',
+  ]);
   await expect(
     page.getByRole('button', { name: 'Refresh Devices' }),
+  ).toBeVisible();
+  await expect(
+    page.getByRole('button', { name: 'Refresh Users' }),
   ).toBeVisible();
   // The filled app shell of the stored Platform Admin frames, not an empty district persona.
   await expect(page.locator('.customer-identity')).toContainText('example.org');
@@ -477,13 +595,22 @@ test('opens /Students from its toggle and keeps focus', async ({
 }, testInfo) => {
   await signIn(page);
   await openFleetStatus(page);
-  const toggle = page.getByRole('button', { name: 'Expand /Students' });
+  const tree = page.getByRole('table', {
+    name: 'Devices by organization unit',
+  });
+  const toggle = tree.getByRole('button', { name: 'Expand /Students' });
   await expect(toggle).toHaveAttribute('aria-expanded', 'false');
   await toggle.focus();
   await page.keyboard.press('Enter');
-  const open = page.getByRole('button', { name: 'Collapse /Students' });
+  const open = tree.getByRole('button', { name: 'Collapse /Students' });
   await expect(open).toHaveAttribute('aria-expanded', 'true');
   await expect(open).toBeFocused();
+  // The user tree keeps its own rows closed.
+  await expect(
+    page
+      .getByRole('table', { name: 'Users by organization unit' })
+      .getByRole('button', { name: 'Expand /Students' }),
+  ).toHaveAttribute('aria-expanded', 'false');
   // The children have no units inside them, so they show no toggle.
   await expect(
     page.getByRole('link', { name: '1,904 devices in /Students/High School' }),
@@ -786,6 +913,11 @@ test('shows the first-run card and starts a refresh', async ({
       contact: null,
       battery: null,
     }),
+    userFleet: userAnswer({
+      sync: userSync({ status: 'never', observedAt: null, userCount: 0 }),
+      users: null,
+      orgUnits: null,
+    }),
   });
   page.on('request', (request) => {
     if (new URL(request.url()).pathname === '/api/devices/sync') starts += 1;
@@ -803,6 +935,9 @@ test('shows the first-run card and starts a refresh', async ({
     page.getByRole('button', { name: 'Refresh Devices' }),
   ).toBeVisible();
   await expect(
+    page.getByRole('button', { name: 'Refresh Users' }),
+  ).toBeVisible();
+  await expect(
     page.getByRole('link', { name: 'Fleet Status help' }),
   ).toBeVisible();
   await expect(page.locator('section.sec')).toHaveCount(0);
@@ -816,6 +951,54 @@ test('shows the first-run card and starts a refresh', async ({
   expect(results.violations).toEqual([]);
   await page.getByRole('button', { name: 'Refresh Devices' }).click();
   await expect.poll(() => starts).toBeGreaterThan(0);
+});
+
+test('starts the user sync from the first-run card', async ({
+  page,
+}, testInfo) => {
+  let userStarts = 0;
+  await signIn(page, {
+    fleet: answer({
+      sync: sync({ status: 'never', observedAt: null, deviceCount: 0 }),
+      devices: null,
+      orgUnits: null,
+      contact: null,
+      battery: null,
+    }),
+    userFleet: userAnswer({
+      sync: userSync({ status: 'never', observedAt: null, userCount: 0 }),
+      users: null,
+      orgUnits: null,
+    }),
+    userSyncAnswer: userSync({
+      status: 'running',
+      observedAt: null,
+      userCount: 0,
+      startedAt: readAt,
+      checkedAt: readAt,
+    }),
+  });
+  page.on('request', (request) => {
+    if (new URL(request.url()).pathname === '/api/users/sync') userStarts += 1;
+  });
+  await page.goto('/fleet-status');
+  await expect(
+    page.getByRole('heading', { name: 'No inventory yet' }),
+  ).toBeVisible();
+  const refresh = page.getByRole('button', { name: 'Refresh Users' });
+  await refresh.focus();
+  await page.keyboard.press('Enter');
+  await expect.poll(() => userStarts).toBeGreaterThan(0);
+  // The first user sync runs, so the card stays and the button holds focus.
+  await expect(page.getByRole('button', { name: 'Refreshing…' })).toBeFocused();
+  await expect(
+    page.getByRole('heading', { name: 'No inventory yet' }),
+  ).toBeVisible();
+  await expect(
+    page.getByText('Reading users from Google Workspace'),
+  ).toBeVisible();
+  await expect(page.locator('section.sec')).toHaveCount(0);
+  await shot(page, testInfo, '07-first-run-users-running');
 });
 
 test('shows the battery telemetry state inside the battery section', async ({
@@ -855,7 +1038,7 @@ test('shows the exact age on hover and on keyboard focus', async ({
 }, testInfo) => {
   await signIn(page);
   await openFleetStatus(page);
-  const time = page.locator('.fresh .time');
+  const time = page.locator('.fresh').first().locator('.time');
   const exact = await time.getAttribute('title');
   expect(exact).toMatch(/\d/);
   await expect(time.locator('.exact')).toBeHidden();
@@ -871,9 +1054,14 @@ test('shows the exact age on hover and on keyboard focus', async ({
   await page.keyboard.press('Escape');
   await time.hover();
   await expect(time.locator('.exact')).toBeVisible();
+  // The Users line carries its own exact time.
+  const usersTime = page.locator('.fresh').nth(1).locator('.time');
+  await usersTime.focus();
+  await expect(usersTime.locator('.exact')).toBeVisible();
+  await expect(usersTime).not.toHaveAttribute('title', exact ?? '');
 });
 
-test('keeps the three sections readable in a narrow window', async ({
+test('keeps the five sections readable in a narrow window', async ({
   page,
 }, testInfo) => {
   await page.setViewportSize({ width: 320, height: 800 });
@@ -887,7 +1075,13 @@ test('keeps the three sections readable in a narrow window', async ({
   expect(overflow).toBeLessThanOrEqual(0);
   await expect(page.getByRole('heading', { name: 'Battery' })).toBeVisible();
   await expect(
-    page.getByRole('button', { name: 'Expand /Students' }),
+    page.getByRole('heading', { name: 'Suspended users' }),
+  ).toBeVisible();
+  await expect(page.locator('section.sec')).toHaveCount(5);
+  await expect(
+    page
+      .getByRole('table', { name: 'Devices by organization unit' })
+      .getByRole('button', { name: 'Expand /Students' }),
   ).toBeVisible();
   await shot(page, testInfo, '10-narrow-320');
   // A 200 percent zoom keeps the layout inside the viewport.
@@ -902,22 +1096,23 @@ test('keeps the three sections readable in a narrow window', async ({
     .toBe(true);
 });
 
-test('sends a person without devices:read to the account page', async ({
+test('sends a person with neither Device Read nor User Read to the account page', async ({
   page,
-}) => {
+}, testInfo) => {
   await signIn(page, {
-    grants: [{ action: 'users:read', scope: { kind: 'district', customerId } }],
+    grants: [{ action: 'jobs:read', scope: { kind: 'district', customerId } }],
   });
   await page.goto('/fleet-status');
   await expect(page).toHaveURL(/\/account/);
   await expect(
     page.getByRole('link', { name: 'Fleet Status', exact: true }),
   ).toHaveCount(0);
+  await shot(page, testInfo, '20-navigation-hidden');
 });
 
 test('shows the route failure without zero counts and retries', async ({
   page,
-}) => {
+}, testInfo) => {
   await signIn(page, {
     fleetStatus: 503,
   });
@@ -925,23 +1120,38 @@ test('shows the route failure without zero counts and retries', async ({
   await expect(page.getByText('The device counts did not load.')).toBeVisible();
   await expect(page.getByRole('button', { name: 'Try again' })).toBeVisible();
   await expect(page.getByRole('heading', { name: 'Battery' })).toHaveCount(0);
+  // The user half answers, so its line and both sections stay.
+  await expect(page.getByText('Last full sync 3 hours ago')).toBeVisible();
+  await expect(
+    page.getByRole('heading', { name: 'Users by organization unit' }),
+  ).toBeVisible();
+  await expect(
+    page.getByRole('heading', { name: 'Suspended users' }),
+  ).toBeVisible();
+  await shot(page, testInfo, '16-device-route-failure');
 });
 
 test('hides the device sections when the count route answers 403', async ({
   page,
-}) => {
+}, testInfo) => {
   await signIn(page, { fleetStatus: 403 });
   await page.goto('/fleet-status');
   await expect(
     page.getByRole('heading', { name: 'Fleet Status', exact: true }),
   ).toBeVisible();
-  await expect(page.locator('section.sec')).toHaveCount(0);
+  // The user half answers, so its two sections stay.
+  await expect(page.locator('section.sec')).toHaveCount(2);
+  await expect(
+    page.getByRole('heading', { name: 'Suspended users' }),
+  ).toBeVisible();
+  await expect(page.getByRole('heading', { name: 'Battery' })).toHaveCount(0);
   await expect(
     page.getByRole('button', { name: 'Refresh Devices' }),
   ).toHaveCount(0);
   await expect(page.getByText('The device counts did not load.')).toHaveCount(
     0,
   );
+  await shot(page, testInfo, '17-device-403');
 });
 
 test('drills Replace now to the grid with both chips and no note box', async ({
@@ -1113,14 +1323,14 @@ test('reloads the counts on a full-sync event', async ({ page }) => {
     fleet: () => answer({ sync: sync({ observedAt: observed }) }),
   });
   await openFleetStatus(page);
-  const time = page.locator('.fresh .time');
+  const time = page.locator('.fresh').first().locator('.time');
   const before = await time.getAttribute('title');
   observed = '2020-01-01T00:00:00.000Z';
   await liveStreams(page).send('/api/events', 'full-sync', {
     type: 'full-sync',
     sync: sync({ observedAt: observed }),
   });
-  await expect(page.locator('.fresh .age')).toHaveText(
+  await expect(page.locator('.fresh').first().locator('.age')).toHaveText(
     /Last full sync [\d,]+ days ago/,
   );
   await expect(time).not.toHaveAttribute('title', before ?? '');
@@ -1175,5 +1385,299 @@ test('shows Fleet Status to a person without User Read', async ({
   await expect(
     page.getByRole('heading', { name: 'Devices by organization unit' }),
   ).toBeVisible();
+  // No user part for this person (frame 09).
+  await expect(
+    page.getByRole('heading', { name: 'Users by organization unit' }),
+  ).toHaveCount(0);
+  await expect(
+    page.getByRole('heading', { name: 'Suspended users' }),
+  ).toHaveCount(0);
+  await expect(page.getByRole('button', { name: 'Refresh Users' })).toHaveCount(
+    0,
+  );
+  await expect(page.locator('.fresh .what')).toHaveText(['Devices']);
+  await expect(page.locator('section.sec')).toHaveCount(3);
   await shot(page, testInfo, '09-devices-only');
+  const results = await new AxeBuilder({ page }).analyze();
+  expect(results.violations).toEqual([]);
+});
+
+test('shows the user part alone to a person without Device Read', async ({
+  page,
+}, testInfo) => {
+  await signIn(page, {
+    grants: usersOnlyGrants,
+    displayName: 'Sam Ruiz',
+    scoped: true,
+  });
+  await page.goto('/fleet-status');
+  await expect(
+    page.getByRole('link', { name: 'Fleet Status', exact: true }),
+  ).toBeVisible();
+  const headings = page.locator('section.sec h2');
+  await expect(headings).toHaveText([
+    'Users by organization unit',
+    'Suspended users',
+  ]);
+  await expect(page.locator('.fresh .what')).toHaveText(['Users']);
+  await expect(
+    page.getByRole('button', { name: 'Refresh Users' }),
+  ).toBeVisible();
+  await expect(
+    page.getByRole('button', { name: 'Refresh Devices' }),
+  ).toHaveCount(0);
+  await expect(
+    page.getByRole('link', { name: '1,904 devices in /Students/High School' }),
+  ).toHaveCount(0);
+  await expect(
+    page.getByRole('link', { name: '5,390 users in /Students' }),
+  ).toBeVisible();
+  await shot(page, testInfo, '11-users-only');
+  const results = await new AxeBuilder({ page }).analyze();
+  expect(results.violations).toEqual([]);
+});
+
+test('keeps the device part in the mixed first run when users are not read', async ({
+  page,
+}, testInfo) => {
+  await signIn(page, {
+    userFleet: userAnswer({
+      sync: userSync({ status: 'never', observedAt: null, userCount: 0 }),
+      users: null,
+      orgUnits: null,
+    }),
+  });
+  await page.goto('/fleet-status');
+  // One entity has data and the other does not, so the card gives way to the header.
+  await expect(
+    page.getByRole('heading', { name: 'No inventory yet' }),
+  ).toHaveCount(0);
+  await expect(page.locator('.fresh .what')).toHaveText(['Devices', 'Users']);
+  await expect(page.locator('.fresh .age')).toHaveText([
+    'Last full sync 2 hours ago',
+    'Not read yet',
+  ]);
+  // The unread entity keeps its refresh button in the header.
+  await expect(
+    page.getByRole('button', { name: 'Refresh Devices' }),
+  ).toBeVisible();
+  await expect(
+    page.getByRole('button', { name: 'Refresh Users' }),
+  ).toBeVisible();
+  await expect(page.locator('section.sec h2')).toHaveText([
+    'Devices by organization unit',
+    'No recent contact',
+    'Battery',
+  ]);
+  await expect(
+    page.getByRole('heading', { name: 'Users by organization unit' }),
+  ).toHaveCount(0);
+  await expect(
+    page.getByRole('heading', { name: 'Suspended users' }),
+  ).toHaveCount(0);
+  await shot(page, testInfo, '14-mixed-first-run-devices');
+  const results = await new AxeBuilder({ page }).analyze();
+  expect(results.violations).toEqual([]);
+});
+
+test('keeps the user part in the mixed first run when devices are not read', async ({
+  page,
+}, testInfo) => {
+  await signIn(page, {
+    fleet: answer({
+      sync: sync({ status: 'never', observedAt: null, deviceCount: 0 }),
+      devices: null,
+      orgUnits: null,
+      contact: null,
+      battery: null,
+    }),
+  });
+  await page.goto('/fleet-status');
+  await expect(
+    page.getByRole('heading', { name: 'No inventory yet' }),
+  ).toHaveCount(0);
+  await expect(page.locator('.fresh .what')).toHaveText(['Devices', 'Users']);
+  await expect(page.locator('.fresh .age')).toHaveText([
+    'Not read yet',
+    'Last full sync 3 hours ago',
+  ]);
+  await expect(
+    page.getByRole('button', { name: 'Refresh Devices' }),
+  ).toBeVisible();
+  await expect(
+    page.getByRole('button', { name: 'Refresh Users' }),
+  ).toBeVisible();
+  await expect(page.locator('section.sec h2')).toHaveText([
+    'Users by organization unit',
+    'Suspended users',
+  ]);
+  await expect(
+    page.getByRole('heading', { name: 'Devices by organization unit' }),
+  ).toHaveCount(0);
+  await shot(page, testInfo, '15-mixed-first-run-users');
+  const results = await new AxeBuilder({ page }).analyze();
+  expect(results.violations).toEqual([]);
+});
+
+test('opens a user organization unit from its own toggle and keeps focus', async ({
+  page,
+}, testInfo) => {
+  await signIn(page);
+  await openFleetStatus(page);
+  const tree = page.getByRole('table', { name: 'Users by organization unit' });
+  const toggle = tree.getByRole('button', { name: 'Expand /Students' });
+  await expect(toggle).toHaveAttribute('aria-expanded', 'false');
+  await toggle.focus();
+  await page.keyboard.press('Enter');
+  const open = tree.getByRole('button', { name: 'Collapse /Students' });
+  await expect(open).toHaveAttribute('aria-expanded', 'true');
+  await expect(open).toBeFocused();
+  await expect(
+    tree.getByRole('link', { name: '2,980 users in /Students/High School' }),
+  ).toBeVisible();
+  await expect(
+    tree.getByRole('link', { name: '2,410 users in /Students/Middle School' }),
+  ).toBeVisible();
+  await shot(page, testInfo, '12-user-tree-expanded');
+  // The device tree stays closed.
+  await expect(
+    page
+      .getByRole('table', { name: 'Devices by organization unit' })
+      .getByRole('button', { name: 'Expand /Students' }),
+  ).toHaveAttribute('aria-expanded', 'false');
+});
+
+test('drills a user count to the Users page with the built filters', async ({
+  page,
+}) => {
+  await signIn(page);
+  await openFleetStatus(page);
+  await page.getByRole('link', { name: '850 users in /Staff' }).click();
+  await expect(page).toHaveURL(/\/users\?/);
+  const filters = new URL(page.url()).searchParams.get('filters');
+  expect(JSON.parse(filters ?? '[]')).toEqual([
+    { field: 'orgUnitPath', operator: 'within', path: '/Staff' },
+  ]);
+});
+
+test('shows the user route failure without zero counts and retries', async ({
+  page,
+}, testInfo) => {
+  let reads = 0;
+  await signIn(page, {
+    userFleetStatus: 503,
+  });
+  page.on('request', (request) => {
+    if (new URL(request.url()).pathname === '/api/users/fleet-status')
+      reads += 1;
+  });
+  await page.goto('/fleet-status');
+  await expect(page.getByText('The user counts did not load.')).toBeVisible();
+  // The device half answers, so its three sections stay.
+  await expect(page.locator('section.sec')).toHaveCount(3);
+  await expect(page.getByRole('heading', { name: 'Battery' })).toBeVisible();
+  await expect(
+    page.getByRole('heading', { name: 'Suspended users' }),
+  ).toHaveCount(0);
+  await page
+    .getByRole('button', { name: 'Try again for the user counts' })
+    .click();
+  await expect.poll(() => reads).toBeGreaterThan(1);
+  await shot(page, testInfo, '18-user-route-failure');
+});
+
+test('hides the user sections when the user count route answers 403', async ({
+  page,
+}, testInfo) => {
+  await signIn(page, { userFleetStatus: 403 });
+  await page.goto('/fleet-status');
+  await expect(
+    page.getByRole('heading', { name: 'Fleet Status', exact: true }),
+  ).toBeVisible();
+  await expect(page.locator('section.sec')).toHaveCount(3);
+  await expect(
+    page.getByRole('heading', { name: 'Users by organization unit' }),
+  ).toHaveCount(0);
+  await expect(page.getByRole('button', { name: 'Refresh Users' })).toHaveCount(
+    0,
+  );
+  await expect(page.getByText('The user counts did not load.')).toHaveCount(0);
+  await shot(page, testInfo, '19-user-403');
+});
+
+test('marks a failed user sync Failed and keeps the device sections', async ({
+  page,
+}, testInfo) => {
+  await signIn(page, {
+    userFleet: userAnswer({
+      sync: userSync({ status: 'failed', failure: 'quota', stale: true }),
+    }),
+  });
+  await openFleetStatus(page);
+  // One Failed mark, on the Users line: the device half is healthy.
+  await expect(page.getByText('Failed', { exact: true })).toHaveCount(1);
+  await expect(page.locator('.fresh').nth(1).locator('.failed')).toBeVisible();
+  await expect(
+    page.getByRole('heading', { name: 'Directory observation is stale' }),
+  ).toBeVisible();
+  await expect(page.locator('section.sec.is-stale')).toHaveCount(2);
+  await expect(page.locator('section.sec .stale')).toHaveCount(2);
+  // The device sections keep their counts and their freshness.
+  await expect(
+    page.getByRole('link', { name: '205 devices, battery Replace now' }),
+  ).toBeVisible();
+  await expect(page.locator('.fresh').first().locator('.failed')).toHaveCount(
+    0,
+  );
+  await shot(page, testInfo, '13-user-stale-failed');
+  const results = await new AxeBuilder({ page }).analyze();
+  expect(results.violations).toEqual([]);
+});
+
+test('reloads only the user counts on a user-full-sync event', async ({
+  page,
+}) => {
+  let deviceReads = 0;
+  let userReads = 0;
+  await signIn(page, {
+    fleet: () => {
+      deviceReads += 1;
+      return answer();
+    },
+    userFleet: () => {
+      userReads += 1;
+      return userAnswer();
+    },
+  });
+  await openFleetStatus(page);
+  await liveStreams(page).waitForOpen('/api/events');
+  expect(deviceReads).toBe(1);
+  expect(userReads).toBe(1);
+  await liveStreams(page).send('/api/events', 'user-full-sync', {
+    type: 'user-full-sync',
+    entityType: 'user',
+    sync: userSync({ observedAt: '2020-01-01T00:00:00.000Z' }),
+  });
+  await expect.poll(() => userReads).toBe(2);
+  expect(deviceReads).toBe(1);
+});
+
+test('keeps focus on Refresh Users after the sync starts', async ({ page }) => {
+  await signIn(page, {
+    userSyncAnswer: userSync({
+      status: 'running',
+      startedAt: readAt,
+      checkedAt: readAt,
+    }),
+  });
+  await openFleetStatus(page);
+  const refresh = page.getByRole('button', { name: 'Refresh Users' });
+  await refresh.focus();
+  await page.keyboard.press('Enter');
+  const running = page.getByRole('button', { name: 'Refreshing…' });
+  await expect(running).toBeFocused();
+  await expect(running).toHaveAttribute('aria-disabled', 'true');
+  await expect(
+    page.getByRole('link', { name: '112 users, suspended' }),
+  ).toBeVisible();
 });

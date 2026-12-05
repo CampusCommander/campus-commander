@@ -1,9 +1,15 @@
-import type { DeviceFleetStatus } from '@campus/application-contracts';
+import type {
+  DeviceFleetStatus,
+  UserFleetStatus,
+} from '@campus/application-contracts';
+import { userFleetStatusLink } from '@campus/application-contracts';
 import {
   batteryRows,
   contactRows,
   orgUnitLabel,
   orgUnitRows,
+  suspendedRows,
+  userOrgUnitRows,
 } from './fleet-status-rows';
 
 function answer(overrides: Partial<DeviceFleetStatus> = {}): DeviceFleetStatus {
@@ -405,4 +411,252 @@ describe('singular and plural count labels', () => {
       expect(rows[2].aria).toBe(`${count} ${noun}, battery Replace now`);
     },
   );
+});
+
+/** The user answer of the stored design: 6,240 users, 112 suspended in three units. */
+function userAnswer(overrides: Partial<UserFleetStatus> = {}): UserFleetStatus {
+  return {
+    sync: {
+      customerId: 'C0123456',
+      generation: 1,
+      status: 'ready',
+      observedAt: '2026-11-30T11:08:00.000Z',
+      userCount: 6240,
+      failure: null,
+      startedAt: null,
+      checkedAt: null,
+      stale: false,
+    },
+    readAt: '2026-11-30T14:15:00.000Z',
+    users: { total: 6240, suspended: 112 },
+    orgUnits: {
+      rows: [
+        {
+          path: '/',
+          ownUsers: 0,
+          totalUsers: 6240,
+          ownSuspended: 0,
+          totalSuspended: 112,
+        },
+        {
+          path: '/Staff',
+          ownUsers: 850,
+          totalUsers: 850,
+          ownSuspended: 13,
+          totalSuspended: 13,
+        },
+        {
+          path: '/Students',
+          ownUsers: 0,
+          totalUsers: 5390,
+          ownSuspended: 0,
+          totalSuspended: 99,
+        },
+        {
+          path: '/Students/High School',
+          ownUsers: 2980,
+          totalUsers: 2980,
+          ownSuspended: 61,
+          totalSuspended: 61,
+        },
+        {
+          path: '/Students/Middle School',
+          ownUsers: 2410,
+          totalUsers: 2410,
+          ownSuspended: 38,
+          totalSuspended: 38,
+        },
+      ],
+      truncated: false,
+    },
+    ...overrides,
+  };
+}
+
+const rootOnly = new Set(['/']);
+
+describe('userOrgUnitRows', () => {
+  it('draws the root and one level of its units', () => {
+    const rows = userOrgUnitRows(userAnswer(), rootOnly);
+    expect(rows.map((row) => [row.label, row.count])).toEqual([
+      ['All organization units', 6240],
+      ['Staff', 850],
+      ['Students', 5390],
+    ]);
+    expect(rows.map((row) => row.depth)).toEqual([0, 1, 1]);
+    expect(rows.map((row) => row.toggle)).toEqual([true, false, true]);
+    expect(rows[0].open).toBe(true);
+  });
+
+  it('shows the units inside an open row', () => {
+    const rows = userOrgUnitRows(userAnswer(), new Set(['/', '/Students']));
+    expect(rows.map((row) => [row.label, row.count])).toEqual([
+      ['All organization units', 6240],
+      ['Staff', 850],
+      ['Students', 5390],
+      ['High School', 2980],
+      ['Middle School', 2410],
+    ]);
+    expect(rows.map((row) => row.depth)).toEqual([0, 1, 1, 2, 2]);
+  });
+
+  it('builds every count link with the FS3a function', () => {
+    const answer = userAnswer();
+    const rows = userOrgUnitRows(answer, rootOnly);
+    expect(rows[0].link).toBe(
+      userFleetStatusLink(answer, { section: 'orgUnits', path: '/' }),
+    );
+    expect(rows[1].link).toBe(
+      userFleetStatusLink(answer, { section: 'orgUnits', path: '/Staff' }),
+    );
+    expect(rows[1].link).toContain(
+      encodeURIComponent(
+        JSON.stringify([
+          { field: 'orgUnitPath', operator: 'within', path: '/Staff' },
+        ]),
+      ),
+    );
+  });
+
+  it('writes the accessible name of each count link', () => {
+    const rows = userOrgUnitRows(userAnswer(), rootOnly);
+    expect(rows[0].aria).toBe('6,240 users in all organization units');
+    expect(rows[1].aria).toBe('850 users in /Staff');
+    expect(rows[2].aria).toBe('5,390 users in /Students');
+  });
+
+  it('roots the tree at the user total when the answer holds no root row', () => {
+    const answer = userAnswer({
+      orgUnits: {
+        rows: [
+          {
+            path: '/Staff',
+            ownUsers: 850,
+            totalUsers: 850,
+            ownSuspended: 13,
+            totalSuspended: 13,
+          },
+        ],
+        truncated: false,
+      },
+    });
+    const rows = userOrgUnitRows(answer, rootOnly);
+    expect(rows[0]).toMatchObject({
+      label: 'All organization units',
+      count: 6240,
+    });
+    expect(rows[1]).toMatchObject({ label: 'Staff', count: 850 });
+  });
+
+  it('shows no link for a zero count', () => {
+    const answer = userAnswer({
+      users: { total: 0, suspended: 0 },
+      orgUnits: { rows: [], truncated: false },
+    });
+    const rows = userOrgUnitRows(answer, rootOnly);
+    expect(rows[0].count).toBe(0);
+    expect(rows[0].link).toBeNull();
+    expect(rows[0].aria).toBe('0 users in all organization units');
+  });
+
+  it('shows nothing but the root without an organization unit answer', () => {
+    const rows = userOrgUnitRows(userAnswer({ orgUnits: null }), rootOnly);
+    expect(rows).toHaveLength(1);
+    expect(rows[0].label).toBe('All organization units');
+  });
+});
+
+describe('suspendedRows', () => {
+  it('draws one row for each unit with suspended users, in path order, then the total', () => {
+    const rows = suspendedRows(userAnswer());
+    expect(rows.map((row) => [row.label, row.count, row.kind])).toEqual([
+      ['/Staff', 13, 'row'],
+      ['/Students/High School', 61, 'row'],
+      ['/Students/Middle School', 38, 'row'],
+      ['Suspended', 112, 'total'],
+    ]);
+    expect(rows[3].groupStart).toBe(true);
+  });
+
+  it('builds every count link with the FS3a function', () => {
+    const answer = userAnswer();
+    const rows = suspendedRows(answer);
+    expect(rows[0].link).toBe(
+      userFleetStatusLink(answer, { section: 'suspended', path: '/Staff' }),
+    );
+    expect(rows[3].link).toBe(
+      userFleetStatusLink(answer, { section: 'users', key: 'suspended' }),
+    );
+    expect(rows[3].link).toContain(
+      encodeURIComponent(
+        JSON.stringify([
+          { field: 'status', operator: 'is', values: ['suspended'] },
+        ]),
+      ),
+    );
+  });
+
+  it('writes the accessible name of each count link', () => {
+    const rows = suspendedRows(userAnswer());
+    expect(rows[0].aria).toBe('13 users, suspended in /Staff');
+    expect(rows[3].aria).toBe('112 users, suspended');
+  });
+
+  it('leaves out a unit without suspended users', () => {
+    const answer = userAnswer({
+      orgUnits: {
+        rows: [
+          {
+            path: '/Staff',
+            ownUsers: 850,
+            totalUsers: 850,
+            ownSuspended: 0,
+            totalSuspended: 0,
+          },
+          {
+            path: '/Students',
+            ownUsers: 5390,
+            totalUsers: 5390,
+            ownSuspended: 5,
+            totalSuspended: 5,
+          },
+        ],
+        truncated: false,
+      },
+    });
+    expect(suspendedRows(answer).map((row) => row.label)).toEqual([
+      '/Students',
+      'Suspended',
+    ]);
+  });
+
+  it('draws no total row without a user count answer', () => {
+    const rows = suspendedRows(userAnswer({ users: null }));
+    expect(rows.map((row) => row.label)).toEqual([
+      '/Staff',
+      '/Students/High School',
+      '/Students/Middle School',
+    ]);
+  });
+
+  it('shows no link and no zero link for a null user count', () => {
+    const answer = userAnswer({
+      users: { total: 6240, suspended: 0 },
+      orgUnits: {
+        rows: [
+          {
+            path: '/Staff',
+            ownUsers: 850,
+            totalUsers: 850,
+            ownSuspended: 0,
+            totalSuspended: 0,
+          },
+        ],
+        truncated: false,
+      },
+    });
+    const rows = suspendedRows(answer);
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({ label: 'Suspended', count: 0, link: null });
+  });
 });
