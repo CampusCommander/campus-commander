@@ -10,6 +10,7 @@ import {
   GoogleUserReader,
   GoogleUserWriter,
   USER_VALUES_PART_ID,
+  userObservation,
   userValueWriteBodySchema,
 } from './users.ts';
 import { fakeGoogle } from './batch-fake.mjs';
@@ -113,6 +114,8 @@ test('user pages follow page tokens and map each Google field', async (t) => {
           suspensionReason: 'ADMIN',
           archived: true,
           isEnrolledIn2Sv: true,
+          isAdmin: true,
+          isDelegatedAdmin: true,
           aliases: ['a.lovelace@example.org'],
           organizations: [
             { department: 'Office', title: 'Clerk' },
@@ -154,6 +157,8 @@ test('user pages follow page tokens and map each Google field', async (t) => {
       suspensionReason: first.suspensionReason,
       archived: first.archived,
       twoStepEnrolled: first.twoStepEnrolled,
+      isAdmin: first.isAdmin,
+      isDelegatedAdmin: first.isDelegatedAdmin,
       department: first.department,
       title: first.title,
       aliases: first.aliases,
@@ -169,6 +174,8 @@ test('user pages follow page tokens and map each Google field', async (t) => {
       suspensionReason: 'ADMIN',
       archived: true,
       twoStepEnrolled: true,
+      isAdmin: true,
+      isDelegatedAdmin: true,
       department: 'Science',
       title: 'Teacher',
       aliases: ['a.lovelace@example.org'],
@@ -197,9 +204,28 @@ test('user pages follow page tokens and map each Google field', async (t) => {
     projection: 'full',
     maxResults: 500,
     fields:
-      'nextPageToken,users(id,primaryEmail,name(givenName,familyName,fullName),orgUnitPath,suspended,suspensionReason,archived,lastLoginTime,creationTime,isEnrolledIn2Sv,organizations(primary,department,title),aliases,customSchemas)',
+      'nextPageToken,users(id,primaryEmail,name(givenName,familyName,fullName),orgUnitPath,suspended,suspensionReason,archived,lastLoginTime,creationTime,isEnrolledIn2Sv,isAdmin,isDelegatedAdmin,organizations(primary,department,title),aliases,customSchemas)',
   });
   assert.equal(calls[1].params.pageToken, 'page-2');
+});
+
+test('a missing admin flag reads false and a user with both flags reads both', () => {
+  // The mask asks for both flags, and Google omits a false flag from the resource.
+  const plain = userObservation(resource('u4'));
+  assert.equal(plain.isAdmin, false);
+  assert.equal(plain.isDelegatedAdmin, false);
+  const delegated = userObservation(resource('u5', { isDelegatedAdmin: true }));
+  assert.equal(delegated.isAdmin, false);
+  assert.equal(delegated.isDelegatedAdmin, true);
+  const superAdmin = userObservation(resource('u6', { isAdmin: true }));
+  assert.equal(superAdmin.isAdmin, true);
+  assert.equal(superAdmin.isDelegatedAdmin, false);
+  // A user that holds both flags keeps both, so the role expression reads it as a super admin.
+  const both = userObservation(
+    resource('u7', { isAdmin: true, isDelegatedAdmin: true }),
+  );
+  assert.equal(both.isAdmin, true);
+  assert.equal(both.isDelegatedAdmin, true);
 });
 
 test('user pages keep legal own __proto__ category and field keys', async (t) => {
@@ -366,7 +392,7 @@ test('users surfaces a final denied part as the Google failure', async (t) => {
 });
 
 const expectFields = () =>
-  'id,primaryEmail,name(givenName,familyName,fullName),orgUnitPath,suspended,suspensionReason,archived,lastLoginTime,creationTime,isEnrolledIn2Sv,organizations(primary,department,title),aliases,customSchemas';
+  'id,primaryEmail,name(givenName,familyName,fullName),orgUnitPath,suspended,suspensionReason,archived,lastLoginTime,creationTime,isEnrolledIn2Sv,isAdmin,isDelegatedAdmin,organizations(primary,department,title),aliases,customSchemas';
 
 const category = (schemaName, extra = {}) => ({
   kind: 'admin#directory#schema',

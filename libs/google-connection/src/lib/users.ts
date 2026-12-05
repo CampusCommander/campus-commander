@@ -47,7 +47,7 @@ const neverSignedIn = Date.parse('1970-01-01T00:00:00.000Z');
 
 /** The user fields of A section 6, without the list wrapper. */
 const userFields =
-  'id,primaryEmail,name(givenName,familyName,fullName),orgUnitPath,suspended,suspensionReason,archived,lastLoginTime,creationTime,isEnrolledIn2Sv,organizations(primary,department,title),aliases,customSchemas';
+  'id,primaryEmail,name(givenName,familyName,fullName),orgUnitPath,suspended,suspensionReason,archived,lastLoginTime,creationTime,isEnrolledIn2Sv,isAdmin,isDelegatedAdmin,organizations(primary,department,title),aliases,customSchemas';
 const userListFields = `nextPageToken,users(${userFields})`;
 /** The category fields of B section 3, without the list wrapper. */
 const categoryFields =
@@ -70,6 +70,8 @@ const userResource = z.object({
   lastLoginTime: z.string().max(64).optional(),
   creationTime: z.string().max(64).optional(),
   isEnrolledIn2Sv: z.boolean().optional(),
+  isAdmin: z.boolean().optional(),
+  isDelegatedAdmin: z.boolean().optional(),
   aliases: z.array(z.email().max(254)).max(1000).optional(),
   organizations: z
     .array(
@@ -201,6 +203,9 @@ export function userObservation(user: DirectoryUser): UserObservation {
     lastLoginTime: lastLoginTime(user.lastLoginTime),
     creationTime: instant(user.creationTime),
     twoStepEnrolled: user.isEnrolledIn2Sv ?? false,
+    // A missing admin flag reads false, as a missing 2-step flag does.
+    isAdmin: user.isAdmin ?? false,
+    isDelegatedAdmin: user.isDelegatedAdmin ?? false,
     department: blank(organization?.department),
     title: blank(organization?.title),
     aliases: user.aliases ?? [],

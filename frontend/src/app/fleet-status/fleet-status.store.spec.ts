@@ -47,7 +47,14 @@ function answer(overrides: Partial<DeviceFleetStatus> = {}): DeviceFleetStatus {
       today: '2026-11-30',
       expirationLater: '2027-11-30',
     },
-    devices: { population: 4812, deprovisioned: 37, otherStatus: 0 },
+    devices: {
+      population: 4812,
+      total: 4849,
+      active: 4780,
+      disabled: 32,
+      deprovisioned: 37,
+      otherStatus: 0,
+    },
     orgUnits: { rows: [], truncated: false },
     contact: {
       days0to7: 3960,
@@ -601,7 +608,14 @@ function userAnswer(overrides: Partial<UserFleetStatus> = {}): UserFleetStatus {
       stale: false,
     },
     readAt: '2026-11-30T14:15:00.000Z',
-    users: { total: 6240, suspended: 112 },
+    users: {
+      total: 6240,
+      active: 5986,
+      suspended: 112,
+      archived: 142,
+      admins: 48,
+      adminsWithoutTwoStep: 9,
+    },
     orgUnits: {
       rows: [
         {

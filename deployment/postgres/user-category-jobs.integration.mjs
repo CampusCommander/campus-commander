@@ -290,6 +290,8 @@ export async function qualifyUserCategoryJobs({
           suspended: false,
           archived: false,
           twoStepEnrolled: false,
+          isAdmin: false,
+          isDelegatedAdmin: false,
           aliases: [],
           customSchemas,
         },

@@ -418,6 +418,9 @@ export function deviceFleetStatusSql(
     "s.telemetry_failure IS NULL AND d.battery_status='reported'";
   return {
     text: `SELECT d.org_unit_path,
+      count(*)::integer AS total,
+      ${count("d.status='ACTIVE'")} AS active,
+      ${count("d.status='DISABLED'")} AS disabled,
       ${count(population)} AS population,
       ${count("d.status='DEPROVISIONED'")} AS deprovisioned,
       ${count("d.status IS NULL OR d.status NOT IN ('ACTIVE','DISABLED','DEPROVISIONED')")} AS other_status,

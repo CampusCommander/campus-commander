@@ -58,6 +58,9 @@ const state = {
 /** One grouped row of the count statement: three active devices and one deprovisioned. */
 const group = {
   org_unit_path: '/Students',
+  total: 4,
+  active: 2,
+  disabled: 1,
   population: 3,
   deprovisioned: 1,
   other_status: 0,
@@ -298,6 +301,9 @@ test('a caller with devices:read reads the Fleet Status object itself', async ()
   );
   assert.deepEqual(answer.body.devices, {
     population: 3,
+    total: 4,
+    active: 2,
+    disabled: 1,
     deprovisioned: 1,
     otherStatus: 0,
   });
@@ -358,6 +364,10 @@ test('the count statement travels as one parameterized statement', async () => {
   }
   assert.match(count.text, /FROM cc\.device_sync_state s JOIN cc\.devices d/);
   assert.match(count.text, /d\.removed_at IS NULL/);
+  // The three new FILTER columns share the grid expressions of the status predicates.
+  assert.match(count.text, /count\(\*\)::integer AS total/);
+  assert.match(count.text, /d\.status='ACTIVE'\)::integer AS active/);
+  assert.match(count.text, /d\.status='DISABLED'\)::integer AS disabled/);
   assert.equal(count.text.includes('$$'), false, 'Every placeholder is a $n.');
   assert.equal(
     count.text.includes('LIMIT'),

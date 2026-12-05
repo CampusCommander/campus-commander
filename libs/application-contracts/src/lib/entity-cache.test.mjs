@@ -246,6 +246,8 @@ test('the user Redis entry keeps the raw customSchemas and the sync event carrie
     lastLoginTime: null,
     creationTime: '2026-08-01T12:00:00.000Z',
     twoStepEnrolled: true,
+    isAdmin: false,
+    isDelegatedAdmin: false,
     department: null,
     title: null,
     aliases: [],

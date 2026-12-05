@@ -78,6 +78,8 @@ const record = {
   lastLoginTime: at,
   creationTime: at,
   twoStepEnrolled: true,
+  isAdmin: false,
+  isDelegatedAdmin: false,
   department: null,
   title: null,
   aliases: ['robina@example.org'],
@@ -107,6 +109,20 @@ test('the C1 builder gives the column ID, the filter key, and the draft key', ()
 
 test('a user record carries the raw custom schemas and the last Google read', () => {
   assert.deepEqual(userRecordSchema.parse(record), record);
+  // Both admin flags are required, and a missing one is refused.
+  assert.equal(
+    userRecordSchema.safeParse({ ...record, isAdmin: undefined }).success,
+    false,
+  );
+  assert.equal(
+    userRecordSchema.safeParse({ ...record, isDelegatedAdmin: undefined })
+      .success,
+    false,
+  );
+  assert.equal(
+    userRecordSchema.safeParse({ ...record, isAdmin: 'true' }).success,
+    false,
+  );
   assert.equal(
     userRecordSchema.safeParse({ ...record, stale: false }).success,
     false,
@@ -229,6 +245,13 @@ test('each filter field offers its own operators', () => {
     { field: 'orgUnitPath', operator: 'in', values: ['/Students'] },
     { field: 'status', operator: 'is', values: ['active', 'archived'] },
     { field: 'twoStep', operator: 'is', values: ['not-enrolled'] },
+    { field: 'adminRole', operator: 'is', values: ['super', 'delegated'] },
+    { field: 'adminRole', operator: 'is', values: ['none'] },
+    {
+      field: 'adminRole',
+      operator: 'is',
+      values: ['super', 'delegated', 'none'],
+    },
     { field: 'lastLoginTime', operator: 'before', value: at },
     { field: 'creationTime', operator: 'after', value: at },
   ])
@@ -240,6 +263,13 @@ test('each filter field offers its own operators', () => {
     { field: 'aliases', operator: 'startsWith', value: 'x' },
     { field: 'status', operator: 'is', values: ['disabled'] },
     { field: 'twoStep', operator: 'is', values: ['yes'] },
+    { field: 'adminRole', operator: 'is', values: ['owner'] },
+    // At most 3 values: the schema has three of them.
+    {
+      field: 'adminRole',
+      operator: 'is',
+      values: ['super', 'delegated', 'none', 'super'],
+    },
     { field: 'lastLoginTime', operator: 'is', value: at },
     { field: 'orgUnitPath', operator: 'in', values: ['Students'] },
     { field: 'fullName', operator: 'contains', value: '' },

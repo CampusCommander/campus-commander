@@ -181,6 +181,8 @@ function rowOf(index: number, version = 1) {
     lastLoginTime: observedAt,
     creationTime: '2020-08-01T12:00:00.000Z',
     twoStepEnrolled: true,
+    isAdmin: false,
+    isDelegatedAdmin: false,
     department: null,
     title: null,
     aliases: [],

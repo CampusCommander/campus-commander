@@ -15,7 +15,12 @@ import {
 const count = z.number().int().min(0);
 
 const deviceCountsSchema = z.strictObject({
+  /** Active plus Disabled: the population chips of the built links. */
   population: count,
+  /** Every device of the district. */
+  total: count,
+  active: count,
+  disabled: count,
   deprovisioned: count,
   otherStatus: count,
 });
@@ -104,7 +109,6 @@ export type DeviceDrillThroughEntry = z.infer<
 /** The `?filters=` JSON of a drill-through link. One chip per field. */
 export const deviceDrillThroughSchema = z
   .array(deviceDrillThroughEntrySchema)
-  .min(1)
   .max(20)
   .refine(
     (entries) =>
@@ -138,6 +142,30 @@ const batteryFilterValues: Record<
 /** E14: every device link carries the population status chip. */
 function activeDevices(): DevicePredicate {
   return { field: 'status', operator: 'is', values: ['ACTIVE', 'DISABLED'] };
+}
+
+/**
+ * The entries of one Devices status count, in chip order. A status count carries its own single
+ * value (the E14 exception of Decision 2). Other status has no link (E3), and In district clears
+ * every chip, as the user total link does.
+ */
+function deviceCountEntries(
+  key: keyof DeviceFleetDevices,
+): DeviceDrillThroughEntry[] | null {
+  switch (key) {
+    case 'population':
+      return [activeDevices()];
+    case 'total':
+      return [];
+    case 'active':
+      return [{ field: 'status', operator: 'is', values: ['ACTIVE'] }];
+    case 'disabled':
+      return [{ field: 'status', operator: 'is', values: ['DISABLED'] }];
+    case 'deprovisioned':
+      return [{ field: 'status', operator: 'is', values: ['DEPROVISIONED'] }];
+    case 'otherStatus':
+      return null;
+  }
 }
 
 function contactEntries(
@@ -243,13 +271,9 @@ export function deviceFleetStatusLink(
   if (countKey.section === 'devices') {
     const devices = answer.devices;
     if (!devices || devices[countKey.key] <= 0) return null;
-    // Other status has no link (E3).
-    if (countKey.key === 'otherStatus') return null;
-    return deviceLink(
-      countKey.key === 'deprovisioned'
-        ? [{ field: 'status', operator: 'is', values: ['DEPROVISIONED'] }]
-        : [activeDevices()],
-    );
+    const entries = deviceCountEntries(countKey.key);
+    if (!entries) return null;
+    return deviceLink(entries);
   }
   if (countKey.section === 'orgUnits') {
     const orgUnits = answer.orgUnits;
@@ -332,17 +356,17 @@ export function expandDeviceDrillThrough(
       values: subtree.map((row) => row.path).sort(),
     };
   });
-  const parsed = z
-    .array(devicePredicateSchema)
-    .min(1)
-    .max(20)
-    .safeParse(expanded);
+  const parsed = z.array(devicePredicateSchema).max(20).safeParse(expanded);
   return parsed.success ? parsed.data : null;
 }
 
 const userCountsSchema = z.strictObject({
   total: count,
+  active: count,
   suspended: count,
+  archived: count,
+  admins: count,
+  adminsWithoutTwoStep: count,
 });
 
 const userOrgUnitRowSchema = z.strictObject({
@@ -399,12 +423,41 @@ export type UserDrillThrough = z.infer<typeof userDrillThroughSchema>;
 
 /** The count that a user link opens. */
 export type UserFleetCountKey =
-  | { section: 'users'; key: 'total' | 'suspended' }
+  | { section: 'users'; key: keyof UserFleetUsers }
   | { section: 'orgUnits'; path: string }
   | { section: 'suspended'; path: string };
 
 function suspendedUsers(): UserPredicate {
   return { field: 'status', operator: 'is', values: ['suspended'] };
+}
+
+/** The Admins entries of Decision 1: an active user with either admin flag. */
+function activeAdmins(): UserPredicate[] {
+  return [
+    { field: 'status', operator: 'is', values: ['active'] },
+    { field: 'adminRole', operator: 'is', values: ['super', 'delegated'] },
+  ];
+}
+
+/** The entries of one Users status count, in the chip order of V3-5 A. */
+function userCountEntries(key: keyof UserFleetUsers): UserDrillThroughEntry[] {
+  switch (key) {
+    case 'total':
+      return [];
+    case 'active':
+      return [{ field: 'status', operator: 'is', values: ['active'] }];
+    case 'suspended':
+      return [suspendedUsers()];
+    case 'archived':
+      return [{ field: 'status', operator: 'is', values: ['archived'] }];
+    case 'admins':
+      return activeAdmins();
+    case 'adminsWithoutTwoStep':
+      return [
+        ...activeAdmins(),
+        { field: 'twoStep', operator: 'is', values: ['not-enrolled'] },
+      ];
+  }
 }
 
 function userLink(entries: UserDrillThroughEntry[]): string | null {
@@ -425,7 +478,7 @@ export function userFleetStatusLink(
   if (countKey.section === 'users') {
     const users = answer.users;
     if (!users || users[countKey.key] <= 0) return null;
-    return userLink(countKey.key === 'suspended' ? [suspendedUsers()] : []);
+    return userLink(userCountEntries(countKey.key));
   }
   if (countKey.section === 'orgUnits') {
     const orgUnits = answer.orgUnits;

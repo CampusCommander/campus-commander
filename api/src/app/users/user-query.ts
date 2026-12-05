@@ -14,6 +14,9 @@ const status =
   "CASE WHEN u.archived THEN 'archived' WHEN u.suspended THEN 'suspended' ELSE 'active' END";
 const twoStep =
   "CASE WHEN u.two_step_enrolled THEN 'enrolled' ELSE 'not-enrolled' END";
+/** Ruling 4: a user with both flags reads `super`, a delegated admin reads `delegated`. */
+const adminRole =
+  "CASE WHEN u.is_admin THEN 'super' WHEN u.is_delegated_admin THEN 'delegated' ELSE 'none' END";
 
 const columns = {
   fullName: 'u.full_name',
@@ -37,7 +40,7 @@ const textColumns = {
 const from =
   'FROM cc.user_sync_state s JOIN cc.users u ON u.customer_id=s.customer_id';
 
-export const userColumns = `u.user_id,u.primary_email,u.org_unit_path,u.given_name,u.family_name,u.full_name,u.suspended,u.suspension_reason,u.archived,u.last_login_time,u.creation_time,u.two_step_enrolled,u.department,u.title,u.aliases,u.custom_schemas,u.last_entity_sync,u.removed_at,u.record_version`;
+export const userColumns = `u.user_id,u.primary_email,u.org_unit_path,u.given_name,u.family_name,u.full_name,u.suspended,u.suspension_reason,u.archived,u.last_login_time,u.creation_time,u.two_step_enrolled,u.is_admin,u.is_delegated_admin,u.department,u.title,u.aliases,u.custom_schemas,u.last_entity_sync,u.removed_at,u.record_version`;
 
 export interface SqlStatement {
   text: string;
@@ -103,6 +106,8 @@ function predicateClauses(
       clauses.push(`${status}=ANY(${add(predicate.values)}::text[])`);
     } else if (predicate.field === 'twoStep') {
       clauses.push(`${twoStep}=ANY(${add(predicate.values)}::text[])`);
+    } else if (predicate.field === 'adminRole') {
+      clauses.push(`${adminRole}=ANY(${add(predicate.values)}::text[])`);
     } else if (predicate.field === 'aliases') {
       if (predicate.operator === 'isEmpty')
         clauses.push('jsonb_array_length(u.aliases)=0');
@@ -257,6 +262,8 @@ export function userRowsByIdSql(
     ['u.last_login_time', 'last_login_time'],
     ['u.creation_time', 'creation_time'],
     ['u.two_step_enrolled', 'two_step_enrolled'],
+    ['u.is_admin', 'is_admin'],
+    ['u.is_delegated_admin', 'is_delegated_admin'],
     ['u.department', 'department'],
     ['u.title', 'title'],
     ['u.aliases', 'aliases'],
@@ -328,6 +335,8 @@ export function userRow(row: Record<string, unknown>, cutoff: number): UserRow {
     lastLoginTime: iso(row['last_login_time']),
     creationTime: iso(row['creation_time']),
     twoStepEnrolled: row['two_step_enrolled'],
+    isAdmin: row['is_admin'],
+    isDelegatedAdmin: row['is_delegated_admin'],
     department: row['department'],
     title: row['title'],
     aliases: row['aliases'] ?? [],
@@ -359,16 +368,26 @@ export function userOrgUnitsSql(customerId: string): SqlStatement {
 }
 
 /**
- * The one statement of the Fleet Status user counts (design sections 7.2 and 7.3). It groups the
- * rows of `userWhere([])` by `org_unit_path` and counts each group's users and its suspended
- * users. The built status expression keeps the precedence: an archived and suspended user counts
- * as archived. The statement has no row limit, so the API sums the groups for the section totals.
+ * The one statement of the Fleet Status user counts (design sections 7.2 and 7.3, Decision 1). It
+ * groups the rows of `userWhere([])` by `org_unit_path` and counts each group's users, its status
+ * rows, and its active admins. Each count filters on the same `status`, `adminRole`, and `twoStep`
+ * expressions that the grid clauses use, so a link count equals the grid `matching`. The built
+ * status expression keeps the precedence: an archived and suspended user counts as archived. The
+ * statement has no row limit, so the API sums the groups for the section totals.
  */
 export function userFleetStatusSql(customerId: string): SqlStatement {
   const values: unknown[] = [customerId];
   const where = userWhere([], values);
+  const count = (clause: string) =>
+    `count(*) FILTER (WHERE ${clause})::integer`;
   return {
-    text: `SELECT u.org_unit_path,count(*)::integer AS users,count(*) FILTER (WHERE ${status}='suspended')::integer AS suspended_users ${from} WHERE ${where} GROUP BY u.org_unit_path`,
+    text: `SELECT u.org_unit_path,count(*)::integer AS users,
+      ${count(`${status}='active'`)} AS active_users,
+      ${count(`${status}='suspended'`)} AS suspended_users,
+      ${count(`${status}='archived'`)} AS archived_users,
+      ${count(`${status}='active' AND ${adminRole} IN ('super','delegated')`)} AS admin_users,
+      ${count(`${status}='active' AND ${adminRole} IN ('super','delegated') AND ${twoStep}='not-enrolled'`)} AS admins_without_two_step
+      ${from} WHERE ${where} GROUP BY u.org_unit_path`,
     values,
   };
 }

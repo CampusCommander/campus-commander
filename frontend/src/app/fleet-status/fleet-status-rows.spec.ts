@@ -35,7 +35,14 @@ function answer(overrides: Partial<DeviceFleetStatus> = {}): DeviceFleetStatus {
       today: '2026-11-30',
       expirationLater: '2027-11-30',
     },
-    devices: { population: 4812, deprovisioned: 37, otherStatus: 0 },
+    devices: {
+      population: 4812,
+      total: 4849,
+      active: 4780,
+      disabled: 32,
+      deprovisioned: 37,
+      otherStatus: 0,
+    },
     orgUnits: {
       rows: [
         { path: '/', own: 0, total: 4812 },
@@ -211,7 +218,14 @@ describe('orgUnitRows', () => {
 
   it('shows Other status without a link only when it holds a device', () => {
     const answerWithOther = answer({
-      devices: { population: 4812, deprovisioned: 37, otherStatus: 4 },
+      devices: {
+        population: 4812,
+        total: 4853,
+        active: 4780,
+        disabled: 32,
+        deprovisioned: 37,
+        otherStatus: 4,
+      },
     });
     const rows = orgUnitRows(answerWithOther, new Set(['/']));
     expect(rows.at(-1)).toMatchObject({
@@ -232,7 +246,14 @@ describe('orgUnitRows', () => {
           ],
           truncated: false,
         },
-        devices: { population: 0, deprovisioned: 0, otherStatus: 0 },
+        devices: {
+          population: 0,
+          total: 0,
+          active: 0,
+          disabled: 0,
+          deprovisioned: 0,
+          otherStatus: 0,
+        },
       }),
       new Set(['/']),
     );
@@ -351,7 +372,14 @@ describe('batteryRows', () => {
 /** Every count of the answer set to `count`, so one test reads one noun. */
 function countedAnswer(count: number): DeviceFleetStatus {
   return answer({
-    devices: { population: count, deprovisioned: count, otherStatus: 0 },
+    devices: {
+      population: count,
+      total: count,
+      active: count,
+      disabled: 0,
+      deprovisioned: count,
+      otherStatus: 0,
+    },
     orgUnits: {
       rows: [
         { path: '/', own: 0, total: count },
@@ -447,7 +475,14 @@ function userAnswer(overrides: Partial<UserFleetStatus> = {}): UserFleetStatus {
       stale: false,
     },
     readAt: '2026-11-30T14:15:00.000Z',
-    users: { total: 6240, suspended: 112 },
+    users: {
+      total: 6240,
+      active: 5986,
+      suspended: 112,
+      archived: 142,
+      admins: 48,
+      adminsWithoutTwoStep: 9,
+    },
     orgUnits: {
       rows: [
         {
@@ -569,7 +604,14 @@ describe('userOrgUnitRows', () => {
 
   it('shows no link for a zero count', () => {
     const answer = userAnswer({
-      users: { total: 0, suspended: 0 },
+      users: {
+        total: 0,
+        active: 0,
+        suspended: 0,
+        archived: 0,
+        admins: 0,
+        adminsWithoutTwoStep: 0,
+      },
       orgUnits: { rows: [], truncated: false },
     });
     const rows = userOrgUnitRows(answer, rootOnly);
@@ -660,7 +702,14 @@ describe('suspendedRows', () => {
 
   it('shows no link and no zero link for a null user count', () => {
     const answer = userAnswer({
-      users: { total: 6240, suspended: 0 },
+      users: {
+        total: 6240,
+        active: 6240,
+        suspended: 0,
+        archived: 0,
+        admins: 48,
+        adminsWithoutTwoStep: 9,
+      },
       orgUnits: {
         rows: [
           {

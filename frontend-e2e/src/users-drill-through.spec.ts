@@ -71,6 +71,8 @@ function rowOf(name: string, orgUnitPath: string, index: number) {
     lastLoginTime: at(120 + index),
     creationTime: at(24 * 400),
     twoStepEnrolled: index % 3 === 0,
+    isAdmin: false,
+    isDelegatedAdmin: false,
     department: null,
     title: null,
     aliases: [],
@@ -96,7 +98,14 @@ const pageRows = Array.from({ length: 112 }, (_, index) => {
 const fleetAnswer = {
   sync,
   readAt: observedAt,
-  users: { total: 6240, suspended: 112 },
+  users: {
+    total: 6240,
+    active: 5986,
+    suspended: 112,
+    archived: 142,
+    admins: 48,
+    adminsWithoutTwoStep: 9,
+  },
   orgUnits: {
     rows: [
       {

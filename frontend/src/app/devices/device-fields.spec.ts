@@ -376,7 +376,14 @@ it('labels every Fleet Status link after the landing expansion', () => {
       today: '2026-11-30',
       expirationLater: '2027-11-30',
     },
-    devices: { population: 4812, deprovisioned: 37, otherStatus: 0 },
+    devices: {
+      population: 4812,
+      total: 4849,
+      active: 4780,
+      disabled: 32,
+      deprovisioned: 37,
+      otherStatus: 0,
+    },
     orgUnits: {
       rows: [
         { path: '/', own: 0, total: 4849 },

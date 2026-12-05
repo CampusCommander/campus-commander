@@ -2,6 +2,7 @@ import {
   GOOGLE_CAPABILITIES,
   userAttributeKey,
   type DeviceSyncFailure,
+  type UserAdminRole,
   type UserAttributeCategory,
   type UserAttributeField,
   type UserPredicate,
@@ -70,6 +71,14 @@ export const TWO_STEP_LABELS: Readonly<
   'not-enrolled': 'Not enrolled',
 };
 export type UserTwoStepValue = keyof typeof TWO_STEP_LABELS;
+
+/** The Admin role values of the filter and the count chips (V3-3 A, V3-5 A). */
+export const ADMIN_ROLE_LABELS: Readonly<Record<UserAdminRole, string>> = {
+  super: 'Super admin',
+  delegated: 'Delegated admin',
+  none: 'Not an admin',
+};
+export type UserAdminRoleValue = keyof typeof ADMIN_ROLE_LABELS;
 
 export const TEXT_OPERATORS = [
   { id: 'contains', label: 'Contains' },
@@ -249,6 +258,8 @@ export function chipLabel(
     return `${label} · ${setValuesText(predicate.values, STATUS_LABELS)}`;
   if (predicate.field === 'twoStep')
     return `${label} · ${setValuesText(predicate.values, TWO_STEP_LABELS)}`;
+  if (predicate.field === 'adminRole')
+    return `${label} · ${setValuesText(predicate.values, ADMIN_ROLE_LABELS)}`;
   if (predicate.field === 'orgUnitPath')
     return `${label} · ${
       predicate.values.length === 0

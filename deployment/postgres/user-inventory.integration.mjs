@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
+import { readFile } from 'node:fs/promises';
 
 /**
  * K5: the user inventory tables, the schema cache, and the typed read gate of the refresh path.
@@ -383,6 +384,8 @@ export async function qualifyUserInventory({
                 suspended: false,
                 archived: false,
                 twoStepEnrolled: true,
+                isAdmin: false,
+                isDelegatedAdmin: false,
               },
             ]),
             syncedAt,
@@ -675,6 +678,8 @@ export async function qualifyUserInventory({
                 lastLoginTime: null,
                 creationTime: null,
                 twoStepEnrolled: true,
+                isAdmin: false,
+                isDelegatedAdmin: false,
                 department: null,
                 title: null,
                 aliases: [],
@@ -721,6 +726,99 @@ export async function qualifyUserInventory({
           [customer, '', 1000],
         );
         assert.deepEqual(removed, ['107000000000000000002']);
+      },
+    );
+
+    await check(
+      'both user upserts write the admin flags, and an older observation never changes them',
+      async () => {
+        // The two migration files hold one `cc.upsert_users` body each. Both must write both flags.
+        for (const file of [
+          '020-user-sync.sql',
+          '026-user-category-jobs.sql',
+        ]) {
+          const sql = await readFile(
+            new URL(`./migrations/${file}`, import.meta.url),
+            'utf8',
+          );
+          assert.match(sql, /is_admin=EXCLUDED\.is_admin/);
+          assert.match(sql, /is_delegated_admin=EXCLUDED\.is_delegated_admin/);
+        }
+        const userId = `k5-admin-${randomUUID().slice(0, 8)}`;
+        const page = (flags) =>
+          JSON.stringify([
+            {
+              userId,
+              primaryEmail: `${userId}@example.org`,
+              orgUnitPath: '/Staff',
+              suspended: false,
+              archived: false,
+              twoStepEnrolled: true,
+              ...flags,
+            },
+          ]);
+        const at = (offsetSeconds) =>
+          new Date(Date.now() + offsetSeconds * 1000).toISOString();
+        const stored = () =>
+          adminRow(
+            'SELECT is_admin,is_delegated_admin,record_version FROM cc.users WHERE customer_id=$1 AND user_id=$2',
+            [customer, userId],
+          );
+        try {
+          assert.equal(
+            await result('SELECT cc.upsert_users($1,$2,$3) AS result', [
+              customer,
+              page({ isAdmin: true, isDelegatedAdmin: false }),
+              at(0),
+            ]),
+            1,
+            'The first observation stores the user.',
+          );
+          const created = await stored();
+          assert.equal(created.is_admin, true);
+          assert.equal(created.is_delegated_admin, false);
+          assert.equal(Number(created.record_version), 1);
+          // The Redis record carries both flags.
+          const [entry] = await result(
+            'SELECT cc.read_user_records($1,$2) AS result',
+            [customer, JSON.stringify([userId])],
+          );
+          assert.equal(entry.record.isAdmin, true);
+          assert.equal(entry.record.isDelegatedAdmin, false);
+          // A flag change raises the record version, with no trigger edit.
+          assert.equal(
+            await result('SELECT cc.upsert_users($1,$2,$3) AS result', [
+              customer,
+              page({ isAdmin: false, isDelegatedAdmin: true }),
+              at(60),
+            ]),
+            1,
+            'A newer observation replaces both flags.',
+          );
+          const changed = await stored();
+          assert.equal(changed.is_admin, false);
+          assert.equal(changed.is_delegated_admin, true);
+          assert.equal(Number(changed.record_version), 2);
+          // An older observation never changes a stored flag.
+          assert.equal(
+            await result('SELECT cc.upsert_users($1,$2,$3) AS result', [
+              customer,
+              page({ isAdmin: true, isDelegatedAdmin: true }),
+              at(-60),
+            ]),
+            0,
+            'An older observation writes no row.',
+          );
+          const kept = await stored();
+          assert.equal(kept.is_admin, false);
+          assert.equal(kept.is_delegated_admin, true);
+          assert.equal(Number(kept.record_version), 2);
+        } finally {
+          await migrator.query(
+            'DELETE FROM cc.users WHERE customer_id=$1 AND user_id=$2',
+            [customer, userId],
+          );
+        }
       },
     );
 
@@ -849,6 +947,8 @@ export async function qualifyUserInventory({
               lastLoginTime: null,
               creationTime: null,
               twoStepEnrolled: true,
+              isAdmin: false,
+              isDelegatedAdmin: false,
               department: null,
               title: null,
               aliases: [],

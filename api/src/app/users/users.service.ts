@@ -687,7 +687,11 @@ export class UsersService {
           readAt: readAt.toISOString(),
           users: {
             total: sum('users'),
+            active: sum('active_users'),
             suspended: sum('suspended_users'),
+            archived: sum('archived_users'),
+            admins: sum('admin_users'),
+            adminsWithoutTwoStep: sum('admins_without_two_step'),
           },
           orgUnits: userFleetOrgUnits(
             groups.map((row) => ({

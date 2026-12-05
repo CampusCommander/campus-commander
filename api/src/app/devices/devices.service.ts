@@ -377,6 +377,9 @@ export class DevicesService {
           cutoffs,
           devices: {
             population: sum('population'),
+            total: sum('total'),
+            active: sum('active'),
+            disabled: sum('disabled'),
             deprovisioned: sum('deprovisioned'),
             otherStatus: sum('other_status'),
           },

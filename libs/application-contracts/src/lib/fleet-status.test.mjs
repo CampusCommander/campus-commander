@@ -40,7 +40,14 @@ const answer = {
   readAt: '2026-11-30T14:15:00.000Z',
   timeZone: 'America/New_York',
   cutoffs,
-  devices: { population: 4812, deprovisioned: 37, otherStatus: 0 },
+  devices: {
+    population: 4812,
+    total: 4849,
+    active: 4780,
+    disabled: 32,
+    deprovisioned: 37,
+    otherStatus: 0,
+  },
   orgUnits: {
     rows: [
       { path: '/', own: 0, total: 4849 },
@@ -172,10 +179,10 @@ test('the drill-through schema holds device predicates and the within entry', ()
     { field: 'orgUnitPath', operator: 'within', path: '/Students' },
   ];
   assert.deepEqual(deviceDrillThroughSchema.parse(entries), entries);
-  assert.equal(
-    deviceDrillThroughSchema.safeParse([]).success,
-    false,
-    'A link holds at least one entry.',
+  assert.deepEqual(
+    deviceDrillThroughSchema.parse([]),
+    [],
+    'The In district link carries no entry and clears every chip.',
   );
   assert.equal(
     deviceDrillThroughSchema.safeParse(Array(21).fill(statusEntry)).success,
@@ -205,6 +212,26 @@ test('each devices count gives its entries in table order', () => {
       deviceFleetStatusLink(answer, { section: 'devices', key: 'population' }),
     ),
     [statusEntry],
+  );
+  assert.deepEqual(
+    entriesOf(
+      deviceFleetStatusLink(answer, { section: 'devices', key: 'total' }),
+    ),
+    [],
+    'In district clears every chip.',
+  );
+  assert.deepEqual(
+    entriesOf(
+      deviceFleetStatusLink(answer, { section: 'devices', key: 'active' }),
+    ),
+    [{ field: 'status', operator: 'is', values: ['ACTIVE'] }],
+    'A status row carries its own single value.',
+  );
+  assert.deepEqual(
+    entriesOf(
+      deviceFleetStatusLink(answer, { section: 'devices', key: 'disabled' }),
+    ),
+    [{ field: 'status', operator: 'is', values: ['DISABLED'] }],
   );
   assert.deepEqual(
     entriesOf(
@@ -669,7 +696,14 @@ const userSync = {
 const userAnswer = {
   sync: userSync,
   readAt: '2026-11-30T14:15:00.000Z',
-  users: { total: 6240, suspended: 112 },
+  users: {
+    total: 6240,
+    active: 5986,
+    suspended: 112,
+    archived: 142,
+    admins: 48,
+    adminsWithoutTwoStep: 9,
+  },
   orgUnits: {
     rows: [
       {
@@ -859,6 +893,42 @@ test('each user count gives its entries in table order', () => {
     ),
     [suspendedEntry],
   );
+  assert.deepEqual(
+    userEntriesOf(
+      userFleetStatusLink(userAnswer, { section: 'users', key: 'active' }),
+    ),
+    [{ field: 'status', operator: 'is', values: ['active'] }],
+  );
+  assert.deepEqual(
+    userEntriesOf(
+      userFleetStatusLink(userAnswer, { section: 'users', key: 'archived' }),
+    ),
+    [{ field: 'status', operator: 'is', values: ['archived'] }],
+  );
+  // Admins: the active status entry, then the Admin role entry (V3-5 A chip order).
+  assert.deepEqual(
+    userEntriesOf(
+      userFleetStatusLink(userAnswer, { section: 'users', key: 'admins' }),
+    ),
+    [
+      { field: 'status', operator: 'is', values: ['active'] },
+      { field: 'adminRole', operator: 'is', values: ['super', 'delegated'] },
+    ],
+  );
+  assert.deepEqual(
+    userEntriesOf(
+      userFleetStatusLink(userAnswer, {
+        section: 'users',
+        key: 'adminsWithoutTwoStep',
+      }),
+    ),
+    [
+      { field: 'status', operator: 'is', values: ['active'] },
+      { field: 'adminRole', operator: 'is', values: ['super', 'delegated'] },
+      { field: 'twoStep', operator: 'is', values: ['not-enrolled'] },
+    ],
+    'The 2-step entry follows the Admins entries.',
+  );
   const rootLink = userFleetStatusLink(userAnswer, {
     section: 'orgUnits',
     path: '/',
@@ -912,7 +982,17 @@ test('the Suspended 112 link carries the single status chip', () => {
 });
 
 test('a zero, null, or connection-less user count has no link', () => {
-  const zero = { ...userAnswer, users: { total: 0, suspended: 0 } };
+  const zero = {
+    ...userAnswer,
+    users: {
+      total: 0,
+      active: 0,
+      suspended: 0,
+      archived: 0,
+      admins: 0,
+      adminsWithoutTwoStep: 0,
+    },
+  };
   assert.equal(
     userFleetStatusLink(zero, { section: 'users', key: 'total' }),
     null,

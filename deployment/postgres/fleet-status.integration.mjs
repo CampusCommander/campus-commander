@@ -341,17 +341,23 @@ export async function qualifyFleetStatus({ runtime, migrator, issuer }) {
   const userRows = [
     // The /FS3b/Students branch: one active user and one suspended user at the parent, then a
     // child unit with one suspended user, one archived user, and one active user.
+    // This user holds both admin flags, so Admins counts it once and its role reads `super`.
     {
       id: 'fs3b-01',
       path: '/FS3b/Students',
       suspended: false,
       archived: false,
+      isAdmin: true,
+      isDelegatedAdmin: true,
+      twoStep: false,
     },
+    // A suspended admin counts in no admin count.
     {
       id: 'fs3b-02',
       path: '/FS3b/Students',
       suspended: true,
       archived: false,
+      isAdmin: true,
     },
     {
       id: 'fs3b-03',
@@ -365,14 +371,23 @@ export async function qualifyFleetStatus({ runtime, migrator, issuer }) {
       suspended: false,
       archived: true,
     },
+    // An active delegated admin that is enrolled in 2-step verification.
     {
       id: 'fs3b-08',
       path: '/FS3b/Students/Grade 1',
       suspended: false,
       archived: false,
+      isDelegatedAdmin: true,
+      twoStep: true,
     },
-    // An archived and suspended user counts as archived, not as suspended.
-    { id: 'fs3b-05', path: '/FS3b/Staff', suspended: true, archived: true },
+    // An archived and suspended user counts as archived, and it stays out of both admin counts.
+    {
+      id: 'fs3b-05',
+      path: '/FS3b/Staff',
+      suspended: true,
+      archived: true,
+      isDelegatedAdmin: true,
+    },
     // `/Staff Room` holds no `/Staff` prefix plus separator.
     {
       id: 'fs3b-06',
@@ -386,6 +401,7 @@ export async function qualifyFleetStatus({ runtime, migrator, issuer }) {
       path: '/FS3b/Removed',
       suspended: true,
       archived: false,
+      isAdmin: true,
       removed: true,
     },
   ];
@@ -486,8 +502,8 @@ export async function qualifyFleetStatus({ runtime, migrator, issuer }) {
     );
     for (const row of userRows)
       await fixture.migrator.query(
-        `INSERT INTO cc.users(customer_id,user_id,primary_email,org_unit_path,suspended,archived,two_step_enrolled,last_entity_sync,removed_at)
-         VALUES($1,$2,$3,$4,$5,$6,false,clock_timestamp(),$7)`,
+        `INSERT INTO cc.users(customer_id,user_id,primary_email,org_unit_path,suspended,archived,two_step_enrolled,is_admin,is_delegated_admin,last_entity_sync,removed_at)
+         VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,clock_timestamp(),$10)`,
         [
           userCustomer,
           row.id,
@@ -495,6 +511,9 @@ export async function qualifyFleetStatus({ runtime, migrator, issuer }) {
           row.path,
           row.suspended,
           row.archived,
+          row.twoStep === true,
+          row.isAdmin === true,
+          row.isDelegatedAdmin === true,
           row.removed ? new Date() : null,
         ],
       );
@@ -966,12 +985,97 @@ export async function qualifyFleetStatus({ runtime, migrator, issuer }) {
     );
 
     await check(
+      'T1 devices: the four status rows partition the district',
+      async () => {
+        const ids = ['fs3a-01', 'fs3a-02', 'fs3a-03', 'fs3a-04'];
+        const remove = () =>
+          migrator.query(
+            'DELETE FROM cc.devices WHERE customer_id=$1 AND device_id=ANY($2::text[])',
+            [customer, ids],
+          );
+        await remove();
+        const before = await answer();
+        const rows = [
+          { id: 'fs3a-01', status: 'ACTIVE', path: '/FS3a/Active' },
+          { id: 'fs3a-02', status: 'DISABLED', path: '/FS3a/Disabled' },
+          {
+            id: 'fs3a-03',
+            status: 'DEPROVISIONED',
+            path: '/FS3a/Deprovisioned',
+          },
+          // A device without a status counts as Other status.
+          { id: 'fs3a-04', status: null, path: '/FS3a/Other' },
+        ];
+        try {
+          for (const row of rows)
+            await migrator.query(
+              `INSERT INTO cc.devices(customer_id,device_id,serial_number,org_unit_path,status,
+                 last_contact,battery_status,last_entity_sync)
+               VALUES($1,$2,$3,$4,$5,$6,'no-report',clock_timestamp())`,
+              [
+                customer,
+                row.id,
+                `SN-${row.id}`,
+                row.path,
+                row.status,
+                cutoffs.contact7,
+              ],
+            );
+          const after = await answer();
+          const delta = (key) => after.devices[key] - before.devices[key];
+          assert.equal(
+            delta('total'),
+            4,
+            'Every status counts in In district.',
+          );
+          assert.equal(delta('active'), 1);
+          assert.equal(delta('disabled'), 1);
+          assert.equal(delta('deprovisioned'), 1);
+          assert.equal(
+            delta('otherStatus'),
+            1,
+            'A missing status is Other status.',
+          );
+          assert.equal(
+            delta('population'),
+            2,
+            'The population counts Active and Disabled only.',
+          );
+          assert.equal(
+            after.devices.active +
+              after.devices.disabled +
+              after.devices.deprovisioned +
+              after.devices.otherStatus,
+            after.devices.total,
+            'Active, Disabled, Deprovisioned, and Other status add up to In district.',
+          );
+        } finally {
+          await remove();
+        }
+      },
+    );
+
+    await check(
       'T4: every count with a link matches the grid count',
       async () => {
         addLink(
           'devices.population',
           { section: 'devices', key: 'population' },
           answerAtHand.devices.population,
+        );
+        for (const key of ['total', 'active', 'disabled'])
+          addLink(
+            `devices.${key}`,
+            { section: 'devices', key },
+            answerAtHand.devices[key],
+          );
+        assert.equal(
+          answerAtHand.devices.active +
+            answerAtHand.devices.disabled +
+            answerAtHand.devices.deprovisioned +
+            answerAtHand.devices.otherStatus,
+          answerAtHand.devices.total,
+          'The four status rows add up to In district.',
         );
         addLink(
           'devices.deprovisioned',
@@ -1463,9 +1567,18 @@ export async function qualifyFleetStatus({ runtime, migrator, issuer }) {
         assert.match(fixture.statements[1], /AS suspended_users/);
         assert.deepEqual(userFleetStatusSchema.parse(read), read);
         assert.deepEqual(read.users, {
-          total: userRows.filter((row) => !row.removed).length,
+          total: 7,
+          active: 3,
           suspended: 2,
+          archived: 2,
+          admins: 2,
+          adminsWithoutTwoStep: 1,
         });
+        assert.equal(
+          read.users.active + read.users.suspended + read.users.archived,
+          read.users.total,
+          'Active, Suspended, and Archived add up to In district.',
+        );
         assert.equal(read.sync.userCount, 7);
         // One archived and suspended user stays outside the suspended count.
         const archived = await fixture.runtime.query(
@@ -1486,6 +1599,54 @@ export async function qualifyFleetStatus({ runtime, migrator, issuer }) {
           ]),
           read.users.suspended,
           'The suspended count equals the grid status predicate.',
+        );
+        // The seeded admin cases of Decision 9. The role expression ignores status, so the
+        // suspended and the archived admin keep their role while they stay out of the counts.
+        const adminRole = (values) => [
+          { field: 'adminRole', operator: 'is', values },
+        ];
+        const matchingIds = async (predicates) => {
+          const sql = userPageSql(userCustomer, {
+            predicates,
+            sort: { field: 'fullName', direction: 'asc' },
+            offset: 0,
+            limit: 1000,
+          });
+          return (
+            await fixture.runtime.query(sql.rows.text, sql.rows.values)
+          ).rows.map((row) => row.user_id);
+        };
+        assert.deepEqual(
+          await matchingIds(adminRole(['super'])),
+          ['fs3b-01', 'fs3b-02'],
+          'The user with both flags reads super once, and the suspended admin keeps super.',
+        );
+        assert.deepEqual(
+          await matchingIds(adminRole(['delegated'])),
+          ['fs3b-05', 'fs3b-08'],
+          'The archived admin and the active delegated admin read delegated.',
+        );
+        assert.deepEqual(await matchingIds(adminRole(['none'])), [
+          'fs3b-03',
+          'fs3b-04',
+          'fs3b-06',
+        ]);
+        assert.equal(
+          await userMatching(fixture, [
+            { field: 'status', operator: 'is', values: ['active'] },
+            ...adminRole(['super', 'delegated']),
+          ]),
+          read.users.admins,
+          'Admins equals the grid count of its link entries.',
+        );
+        assert.equal(
+          await userMatching(fixture, [
+            { field: 'status', operator: 'is', values: ['active'] },
+            ...adminRole(['super', 'delegated']),
+            { field: 'twoStep', operator: 'is', values: ['not-enrolled'] },
+          ]),
+          read.users.adminsWithoutTwoStep,
+          'Admins without 2-step verification equals the grid count of its link entries.',
         );
       },
     );
@@ -1582,11 +1743,14 @@ export async function qualifyFleetStatus({ runtime, migrator, issuer }) {
           { section: 'users', key: 'total' },
           read.users.total,
         );
-        addLink(
-          'users.suspended',
-          { section: 'users', key: 'suspended' },
-          read.users.suspended,
-        );
+        for (const key of [
+          'active',
+          'suspended',
+          'archived',
+          'admins',
+          'adminsWithoutTwoStep',
+        ])
+          addLink(`users.${key}`, { section: 'users', key }, read.users[key]);
         for (const entry of read.orgUnits.rows)
           addLink(
             `orgUnits ${entry.path}`,

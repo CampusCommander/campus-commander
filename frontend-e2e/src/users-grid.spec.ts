@@ -123,6 +123,8 @@ const rows = people.map((person, index) => {
     lastLoginTime: person.lastLoginTime,
     creationTime: at(24 * 400),
     twoStepEnrolled: person.twoStep,
+    isAdmin: false,
+    isDelegatedAdmin: false,
     department: person.staff ? 'Administration' : null,
     title: person.staff ? 'Principal' : null,
     aliases: [],
