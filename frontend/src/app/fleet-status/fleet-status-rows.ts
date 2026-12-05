@@ -1,8 +1,8 @@
 import {
   BATTERY_LABELS,
   deviceFleetStatusLink,
-  suspendedUnitRows,
   userFleetStatusLink,
+  type DeviceFleetAutoUpdate,
   type DeviceFleetBattery,
   type DeviceFleetStatus,
   type UserFleetStatus,
@@ -227,6 +227,170 @@ export function orgUnitRows(
   return rows;
 }
 
+/** The three Google status rows of Devices status, each with one Status value (Decision 2). */
+const deviceStatusDefinitions = [
+  { key: 'active', label: 'Active' },
+  { key: 'disabled', label: 'Disabled' },
+  { key: 'deprovisioned', label: 'Deprovisioned' },
+] as const;
+
+/**
+ * The Devices status rows (composition choice 3): the three status counts, Other status above 0
+ * without a link (E3), and In district as the total row.
+ */
+export function deviceStatusRows(answer: DeviceFleetStatus): FleetCountRow[] {
+  const devices = answer.devices;
+  if (!devices) return [];
+  const rows = deviceStatusDefinitions.map(
+    (item): FleetCountRow => ({
+      key: item.key,
+      label: item.label,
+      depth: 0,
+      toggle: false,
+      open: false,
+      count: devices[item.key],
+      link: deviceFleetStatusLink(answer, {
+        section: 'devices',
+        key: item.key,
+      }),
+      aria: `${countLabel(devices[item.key], 'device', 'devices')}, ${item.label.toLowerCase()}`,
+      kind: 'row',
+      groupStart: false,
+    }),
+  );
+  // E3: another status has one count and no link. It shows only when it holds a device.
+  if (devices.otherStatus > 0)
+    rows.push({
+      key: 'otherStatus',
+      label: 'Other status',
+      depth: 0,
+      toggle: false,
+      open: false,
+      count: devices.otherStatus,
+      link: null,
+      aria: '',
+      kind: 'row',
+      groupStart: false,
+    });
+  rows.push({
+    key: 'total',
+    label: 'In district',
+    depth: 0,
+    toggle: false,
+    open: false,
+    count: devices.total,
+    link: deviceFleetStatusLink(answer, { section: 'devices', key: 'total' }),
+    aria: `${countLabel(devices.total, 'device', 'devices')} in district`,
+    kind: 'total',
+    groupStart: false,
+  });
+  return rows;
+}
+
+/** The four bands of FS5 A, in chip order. */
+const autoUpdateDefinitions: readonly {
+  key: keyof DeviceFleetAutoUpdate;
+  label: string;
+}[] = [
+  { key: 'expired', label: 'Expired' },
+  { key: 'within12Months', label: 'Within 12 months' },
+  { key: 'later', label: 'Later' },
+  { key: 'noData', label: 'No data' },
+];
+
+/** The Auto-update expiration rows. A null section answers no row, as batteryRows does. */
+export function autoUpdateRows(answer: DeviceFleetStatus): FleetCountRow[] {
+  const autoUpdate = answer.autoUpdate;
+  if (!autoUpdate) return [];
+  return autoUpdateDefinitions.map(
+    (item): FleetCountRow => ({
+      key: item.key,
+      label: item.label,
+      depth: 0,
+      toggle: false,
+      open: false,
+      count: autoUpdate[item.key],
+      link: deviceFleetStatusLink(answer, {
+        section: 'autoUpdate',
+        key: item.key,
+      }),
+      aria: `${countLabel(autoUpdate[item.key], 'device', 'devices')}, auto-update ${item.label}`,
+      kind: 'row',
+      groupStart: false,
+    }),
+  );
+}
+
+/** The three Google status rows of Users status (C1 A). */
+const userStatusDefinitions = [
+  { key: 'active', label: 'Active' },
+  { key: 'suspended', label: 'Suspended' },
+  { key: 'archived', label: 'Archived' },
+] as const;
+
+/**
+ * The Users status rows (composition choices 3 and 4): the three status counts, In district as the
+ * total row, and the two admin counts as aside rows outside the status sum (V3-1 A).
+ */
+export function userStatusRows(answer: UserFleetStatus): FleetCountRow[] {
+  const users = answer.users;
+  if (!users) return [];
+  const rows = userStatusDefinitions.map(
+    (item): FleetCountRow => ({
+      key: item.key,
+      label: item.label,
+      depth: 0,
+      toggle: false,
+      open: false,
+      count: users[item.key],
+      link: userFleetStatusLink(answer, { section: 'users', key: item.key }),
+      aria: `${countLabel(users[item.key], 'user', 'users')}, ${item.label.toLowerCase()}`,
+      kind: 'row',
+      groupStart: false,
+    }),
+  );
+  rows.push({
+    key: 'total',
+    label: 'In district',
+    depth: 0,
+    toggle: false,
+    open: false,
+    count: users.total,
+    link: userFleetStatusLink(answer, { section: 'users', key: 'total' }),
+    aria: `${countLabel(users.total, 'user', 'users')} in district`,
+    kind: 'total',
+    groupStart: false,
+  });
+  rows.push({
+    key: 'admins',
+    label: 'Admins',
+    depth: 0,
+    toggle: false,
+    open: false,
+    count: users.admins,
+    link: userFleetStatusLink(answer, { section: 'users', key: 'admins' }),
+    aria: `${countLabel(users.admins, 'user', 'users')}, admins`,
+    kind: 'aside',
+    groupStart: true,
+  });
+  rows.push({
+    key: 'adminsWithoutTwoStep',
+    label: 'Admins without 2-step verification',
+    depth: 0,
+    toggle: false,
+    open: false,
+    count: users.adminsWithoutTwoStep,
+    link: userFleetStatusLink(answer, {
+      section: 'users',
+      key: 'adminsWithoutTwoStep',
+    }),
+    aria: `${countLabel(users.adminsWithoutTwoStep, 'user', 'users')}, admins without 2-step verification`,
+    kind: 'aside',
+    groupStart: false,
+  });
+  return rows;
+}
+
 /** The five contact bands and the headline row (composition choice 8). */
 export function contactRows(answer: DeviceFleetStatus): FleetCountRow[] {
   const contact = answer.contact;
@@ -335,44 +499,4 @@ export function userOrgUnitRows(
       node.path === '/' ? 'all organization units' : node.path
     }`,
   }));
-}
-
-/**
- * The Suspended users rows (composition choice 7): one row for each unit that holds suspended
- * users, in path order, and the total row `Suspended` from `users.suspended`.
- */
-export function suspendedRows(answer: UserFleetStatus): FleetCountRow[] {
-  const rows = suspendedUnitRows(answer).map(
-    (unit): FleetCountRow => ({
-      key: `suspended:${unit.path}`,
-      // The full path is the label, so two units of the same name stay distinct.
-      label: unit.path,
-      depth: 0,
-      toggle: false,
-      open: false,
-      count: unit.count,
-      link: userFleetStatusLink(answer, {
-        section: 'suspended',
-        path: unit.path,
-      }),
-      aria: `${countLabel(unit.count, 'user', 'users')}, suspended in ${unit.path}`,
-      kind: 'row',
-      groupStart: false,
-    }),
-  );
-  const users = answer.users;
-  if (!users) return rows;
-  rows.push({
-    key: 'suspended',
-    label: 'Suspended',
-    depth: 0,
-    toggle: false,
-    open: false,
-    count: users.suspended,
-    link: userFleetStatusLink(answer, { section: 'users', key: 'suspended' }),
-    aria: `${countLabel(users.suspended, 'user', 'users')}, suspended`,
-    kind: 'total',
-    groupStart: true,
-  });
-  return rows;
 }
