@@ -1,12 +1,18 @@
 import { signal, type WritableSignal } from '@angular/core';
 import { TestBed } from '@angular/core/testing';
 import { vi } from 'vitest';
-import type { DeviceFleetStatus } from '@campus/application-contracts';
+import type {
+  DeviceFleetStatus,
+  UserFleetStatus,
+} from '@campus/application-contracts';
 import { AuthStore } from '../auth.store';
 import type { DeviceEventSource } from '../devices/devices.store';
 import { LiveFeeds } from '../jobs/live-feeds';
 import { FleetStatusStore } from './fleet-status.store';
-import { FLEET_STATUS_LOAD_FAILURE } from './fleet-status.store';
+import {
+  FLEET_STATUS_LOAD_FAILURE,
+  USER_FLEET_STATUS_LOAD_FAILURE,
+} from './fleet-status.store';
 
 const sessionFor = (id: string, grants = ['devices:read']) => ({
   identity: {
@@ -578,4 +584,380 @@ it('does not subscribe when the page leaves during a recovery read', async () =>
   await new Promise((resolve) => setTimeout(resolve, 10));
   expect(opened).toHaveLength(1);
   expect(store.answer()).toBeNull();
+});
+
+/** The user answer of the stored design: 6,240 users and 112 suspended of them. */
+function userAnswer(overrides: Partial<UserFleetStatus> = {}): UserFleetStatus {
+  return {
+    sync: {
+      customerId: 'C0123456',
+      generation: 1,
+      status: 'ready',
+      observedAt: '2026-11-30T11:08:00.000Z',
+      userCount: 6240,
+      failure: null,
+      startedAt: null,
+      checkedAt: null,
+      stale: false,
+    },
+    readAt: '2026-11-30T14:15:00.000Z',
+    users: { total: 6240, suspended: 112 },
+    orgUnits: {
+      rows: [
+        {
+          path: '/',
+          ownUsers: 0,
+          totalUsers: 6240,
+          ownSuspended: 0,
+          totalSuspended: 112,
+        },
+        {
+          path: '/Staff',
+          ownUsers: 850,
+          totalUsers: 850,
+          ownSuspended: 13,
+          totalSuspended: 13,
+        },
+        {
+          path: '/Students',
+          ownUsers: 0,
+          totalUsers: 5390,
+          ownSuspended: 0,
+          totalSuspended: 99,
+        },
+        {
+          path: '/Students/High School',
+          ownUsers: 2980,
+          totalUsers: 2980,
+          ownSuspended: 61,
+          totalSuspended: 61,
+        },
+        {
+          path: '/Students/Middle School',
+          ownUsers: 2410,
+          totalUsers: 2410,
+          ownSuspended: 38,
+          totalSuspended: 38,
+        },
+      ],
+      truncated: false,
+    },
+    ...overrides,
+  };
+}
+
+/** The two count reads of a person who holds both read permissions. */
+function both(request: ReturnType<typeof vi.fn>): void {
+  request.mockImplementation(async (path: string) =>
+    String(path).startsWith('/api/users/fleet-status')
+      ? Response.json(userAnswer())
+      : Response.json(answer()),
+  );
+}
+
+const bothReads = signal(sessionFor('actor', ['devices:read', 'users:read']));
+
+const userReadsOf = (request: ReturnType<typeof vi.fn>): number =>
+  request.mock.calls.filter(([path]) =>
+    String(path).startsWith('/api/users/fleet-status'),
+  ).length;
+
+const userFullSync = (observedAt: string) => ({
+  type: 'user-full-sync',
+  entityType: 'user',
+  sync: {
+    customerId: 'C0123456',
+    generation: 2,
+    status: 'ready',
+    observedAt,
+    userCount: 6240,
+    failure: null,
+    startedAt: null,
+    checkedAt: null,
+    stale: false,
+  },
+});
+
+it('reads both count routes in parallel', async () => {
+  let inFlight = 0;
+  let peak = 0;
+  const request = vi.fn(async (path: string) => {
+    inFlight += 1;
+    peak = Math.max(peak, inFlight);
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    inFlight -= 1;
+    return String(path).startsWith('/api/users/fleet-status')
+      ? Response.json(userAnswer())
+      : Response.json(answer());
+  });
+  const store = setup(
+    request,
+    signal(sessionFor('actor', ['devices:read', 'users:read'])),
+  );
+  await Promise.all([store.init(), store.initUsers()]);
+  expect(peak).toBe(2);
+  expect(countReads(request)).toBe(1);
+  expect(userReadsOf(request)).toBe(1);
+  expect(store.answer()?.devices?.population).toBe(4812);
+  expect(store.userAnswer()?.users?.total).toBe(6240);
+});
+
+it('reads no user counts without users:read', async () => {
+  const request = vi.fn().mockResolvedValue(ready());
+  const store = setup(request);
+  await store.init();
+  await store.initUsers();
+  expect(userReadsOf(request)).toBe(0);
+  expect(store.userReadable()).toBe(false);
+  expect(store.userAnswer()).toBeNull();
+});
+
+it('reads no device counts without devices:read', async () => {
+  const request = vi.fn().mockResolvedValue(Response.json(userAnswer()));
+  const store = setup(request, signal(sessionFor('actor', ['users:read'])));
+  await store.init();
+  await store.initUsers();
+  expect(countReads(request)).toBe(0);
+  expect(userReadsOf(request)).toBe(1);
+  expect(store.userAnswer()?.users?.suspended).toBe(112);
+});
+
+it('hides the user sections after a 403 and keeps the device sections', async () => {
+  const request = vi.fn(async (path: string) =>
+    String(path).startsWith('/api/users/fleet-status')
+      ? Response.json({ code: 'forbidden' }, { status: 403 })
+      : Response.json(answer()),
+  );
+  const store = setup(
+    request,
+    signal(sessionFor('actor', ['devices:read', 'users:read'])),
+  );
+  await Promise.all([store.init(), store.initUsers()]);
+  expect(store.userDenied()).toBe(true);
+  expect(store.userLoaded()).toBe(true);
+  expect(store.userAnswer()).toBeNull();
+  expect(store.userError()).toBe('');
+  // The device half is untouched.
+  expect(store.denied()).toBe(false);
+  expect(store.answer()?.devices?.population).toBe(4812);
+});
+
+it('hides the device sections after a 403 and keeps the user sections', async () => {
+  const request = vi.fn(async (path: string) =>
+    String(path).startsWith('/api/users/fleet-status')
+      ? Response.json(userAnswer())
+      : Response.json({ code: 'forbidden' }, { status: 403 }),
+  );
+  const store = setup(
+    request,
+    signal(sessionFor('actor', ['devices:read', 'users:read'])),
+  );
+  await Promise.all([store.init(), store.initUsers()]);
+  expect(store.denied()).toBe(true);
+  expect(store.answer()).toBeNull();
+  expect(store.userDenied()).toBe(false);
+  expect(store.userAnswer()?.users?.total).toBe(6240);
+});
+
+it('shows the user route failure and keeps the device counts', async () => {
+  const request = vi.fn(async (path: string) =>
+    String(path).startsWith('/api/users/fleet-status')
+      ? Response.json({}, { status: 503 })
+      : Response.json(answer()),
+  );
+  const store = setup(
+    request,
+    signal(sessionFor('actor', ['devices:read', 'users:read'])),
+  );
+  await Promise.all([store.init(), store.initUsers()]);
+  expect(store.userError()).toBe(USER_FLEET_STATUS_LOAD_FAILURE);
+  expect(store.userAnswer()).toBeNull();
+  expect(store.error()).toBe('');
+  expect(store.answer()?.devices?.population).toBe(4812);
+});
+
+it('keeps the last user counts when a user read fails', async () => {
+  const request = vi
+    .fn()
+    .mockResolvedValueOnce(Response.json(answer()))
+    .mockResolvedValueOnce(Response.json(userAnswer()))
+    .mockRejectedValueOnce(new TypeError('Failed to fetch'));
+  const store = setup(
+    request,
+    signal(sessionFor('actor', ['devices:read', 'users:read'])),
+  );
+  await Promise.all([store.init(), store.initUsers()]);
+  await store.loadUsers();
+  expect(store.userError()).toBe(USER_FLEET_STATUS_LOAD_FAILURE);
+  expect(store.userOffline()).toBe(true);
+  expect(store.userAnswer()?.users?.total).toBe(6240);
+});
+
+it('keeps the user counts when a user body fails its schema', async () => {
+  const request = vi
+    .fn()
+    .mockResolvedValueOnce(Response.json(userAnswer()))
+    .mockResolvedValueOnce(Response.json({ sync: null }));
+  const store = setup(request, signal(sessionFor('actor', ['users:read'])));
+  await store.initUsers();
+  await store.loadUsers();
+  expect(store.userError()).toBe(USER_FLEET_STATUS_LOAD_FAILURE);
+  expect(store.userAnswer()?.users?.total).toBe(6240);
+});
+
+it('reloads only the user counts on a user-full-sync event', async () => {
+  const request = vi.fn();
+  both(request);
+  const store = setup(request, bothReads);
+  const opened = streams(store);
+  await Promise.all([store.init(), store.initUsers()]);
+  expect(opened).toHaveLength(1);
+  const devices = countReads(request);
+  const users = userReadsOf(request);
+  opened[0].send('user-full-sync', userFullSync('2026-11-30T14:40:00.000Z'));
+  await vi.waitFor(() => expect(userReadsOf(request)).toBe(users + 1));
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  expect(countReads(request)).toBe(devices);
+});
+
+it('reloads only the device counts on a full-sync event', async () => {
+  const request = vi.fn();
+  both(request);
+  const store = setup(request, bothReads);
+  const opened = streams(store);
+  await Promise.all([store.init(), store.initUsers()]);
+  expect(opened).toHaveLength(1);
+  const devices = countReads(request);
+  const users = userReadsOf(request);
+  opened[0].send('full-sync', fullSync('2026-11-30T14:55:00.000Z'));
+  await vi.waitFor(() => expect(countReads(request)).toBe(devices + 1));
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  expect(userReadsOf(request)).toBe(users);
+});
+
+it('changes no count on an entity-batch event of either entity', async () => {
+  const request = vi.fn();
+  both(request);
+  const store = setup(request, bothReads);
+  const opened = streams(store);
+  await Promise.all([store.init(), store.initUsers()]);
+  opened[0].send('entity-batch', {
+    type: 'entity-batch',
+    entityType: 'user',
+    userIds: ['synthetic-user-1'],
+    removedIds: [],
+  });
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  expect(countReads(request)).toBe(1);
+  expect(userReadsOf(request)).toBe(1);
+});
+
+it('reloads both counts on a replaced connection', async () => {
+  const request = vi.fn();
+  both(request);
+  const store = setup(request, bothReads);
+  const opened = streams(store);
+  await Promise.all([store.init(), store.initUsers()]);
+  opened[0].open();
+  opened[0].fail(2);
+  await vi.waitFor(() => expect(opened).toHaveLength(2));
+  opened[1].open();
+  await vi.waitFor(() => expect(userReadsOf(request)).toBe(2));
+  expect(countReads(request)).toBe(2);
+});
+
+it('refreshes the user counts through the built user sync route', async () => {
+  const request = vi.fn(async (path: string) => {
+    if (path === '/api/users/sync')
+      return Response.json({
+        sync: {
+          customerId: 'C0123456',
+          generation: 2,
+          status: 'running',
+          observedAt: '2026-11-30T11:08:00.000Z',
+          userCount: 6240,
+          failure: null,
+          startedAt: '2026-11-30T14:20:00.000Z',
+          checkedAt: '2026-11-30T14:20:00.000Z',
+          stale: false,
+        },
+      });
+    return Response.json(userAnswer());
+  });
+  const store = setup(
+    request,
+    signal(sessionFor('actor', ['devices:read', 'users:read'])),
+  );
+  await store.initUsers();
+  await store.refreshUsers();
+  expect(request).toHaveBeenCalledWith('/api/users/sync', {});
+  expect(store.userRefreshing()).toBe(true);
+  // The user counts stay while the sync runs.
+  expect(store.userAnswer()?.users?.total).toBe(6240);
+});
+
+it('reads a 409 user-sync-running as running', async () => {
+  let userReads = 0;
+  const request = vi.fn(async (path: string) => {
+    if (path === '/api/users/sync')
+      return Response.json({ reason: 'user-sync-running' }, { status: 409 });
+    userReads += 1;
+    return Response.json(
+      userAnswer({
+        sync:
+          userReads === 1
+            ? userAnswer().sync
+            : {
+                customerId: 'C0123456',
+                generation: 2,
+                status: 'running',
+                observedAt: '2026-11-30T11:08:00.000Z',
+                userCount: 6240,
+                failure: null,
+                startedAt: '2026-11-30T14:20:00.000Z',
+                checkedAt: '2026-11-30T14:20:00.000Z',
+                stale: false,
+              },
+      }),
+    );
+  });
+  const store = setup(
+    request,
+    signal(sessionFor('actor', ['devices:read', 'users:read'])),
+  );
+  await store.initUsers();
+  await store.refreshUsers();
+  expect(store.userError()).toBe('');
+  // The reread answers the running sync that the POST reported.
+  expect(store.userRefreshing()).toBe(true);
+  expect(store.userRefreshPending()).toBe(true);
+  expect(userReadsOf(request)).toBe(2);
+});
+
+it('hides the user sections when Refresh Users answers 403', async () => {
+  const request = vi.fn(async (path: string) => {
+    if (path === '/api/users/sync')
+      return Response.json({ code: 'forbidden' }, { status: 403 });
+    return Response.json(userAnswer());
+  });
+  const store = setup(request, signal(sessionFor('actor', ['users:read'])));
+  await store.initUsers();
+  await store.refreshUsers();
+  expect(store.userDenied()).toBe(true);
+  expect(store.userAnswer()).toBeNull();
+  expect(store.userLoaded()).toBe(true);
+});
+
+it('keeps the device sections when the user half loses User Read', async () => {
+  const request = vi.fn();
+  both(request);
+  const session = signal(sessionFor('actor', ['devices:read', 'users:read']));
+  const store = setup(request, session);
+  await Promise.all([store.init(), store.initUsers()]);
+  expect(store.userAnswer()?.users?.total).toBe(6240);
+  session.set(sessionFor('actor', ['devices:read']));
+  TestBed.tick();
+  await vi.waitFor(() => expect(store.userAnswer()).toBeNull());
+  expect(store.userDenied()).toBe(true);
+  expect(store.answer()?.devices?.population).toBe(4812);
 });

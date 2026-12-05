@@ -61,8 +61,12 @@ it('allows Fleet Status with devices:read', () => {
   expect(guardResult(['devices:read'])).toBe(true);
 });
 
-it('sends a person without devices:read from Fleet Status to the account page', () => {
-  const result = guardResult(['users:read']);
+it('allows Fleet Status with users:read alone', () => {
+  expect(guardResult(['users:read'])).toBe(true);
+});
+
+it('sends a person without devices:read or users:read from Fleet Status to the account page', () => {
+  const result = guardResult(['jobs:read']);
   expect(result).toBeInstanceOf(UrlTree);
   expect(result instanceof UrlTree ? result.toString() : '').toBe('/account');
   expect(TestBed.inject(Router)).toBeDefined();

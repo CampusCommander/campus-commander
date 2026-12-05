@@ -1,8 +1,11 @@
 import {
   BATTERY_LABELS,
   deviceFleetStatusLink,
+  suspendedUnitRows,
+  userFleetStatusLink,
   type DeviceFleetBattery,
   type DeviceFleetStatus,
+  type UserFleetStatus,
 } from '@campus/application-contracts';
 import { countLabel } from '../count-label';
 
@@ -87,23 +90,35 @@ interface OrgUnitNode {
   children: string[];
 }
 
+/** One counted organization unit row: its path and the count at its path and under it. */
+interface UnitCount {
+  path: string;
+  total: number;
+}
+
 /**
- * The tree nodes of the answer, in path order. An ancestor without its own counted row keeps its
- * aggregated `total`, so `/Carts` holds the count of `/Carts/Library` (section 7.3).
+ * The tree nodes of a set of counted rows, in path order. An ancestor without its own counted
+ * row keeps its aggregated `total`, so `/Carts` holds the count of `/Carts/Library`
+ * (section 7.3). The tree always holds the root, which counts every row when no root row is
+ * answered. The device tree appends that fallback root after the counted rows, as it always
+ * has. The user tree leads with it, because its root is the first row of the frame.
  */
-function orgUnitNodes(answer: DeviceFleetStatus): Map<string, OrgUnitNode> {
+function unitNodes(
+  counted: readonly UnitCount[],
+  rootTotal: number,
+  rootLeads: boolean,
+): Map<string, OrgUnitNode> {
   const nodes = new Map<string, OrgUnitNode>();
-  for (const row of answer.orgUnits?.rows ?? []) {
+  const missingRoot = !counted.some((row) => row.path === '/' && row.total > 0);
+  if (missingRoot && rootLeads)
+    nodes.set('/', { path: '/', total: rootTotal, children: [] });
+  for (const row of counted) {
     if (row.total <= 0) continue;
     nodes.set(row.path, { path: row.path, total: row.total, children: [] });
   }
-  // The root always shows. An answer without it still roots the tree at the population.
-  if (!nodes.has('/'))
-    nodes.set('/', {
-      path: '/',
-      total: answer.devices?.population ?? 0,
-      children: [],
-    });
+  // The device tree keeps the base fallback: the root follows the counted rows.
+  if (missingRoot && !rootLeads)
+    nodes.set('/', { path: '/', total: rootTotal, children: [] });
   for (const path of [...nodes.keys()]) {
     if (path === '/') continue;
     let parent = parentOf(path);
@@ -114,6 +129,34 @@ function orgUnitNodes(answer: DeviceFleetStatus): Map<string, OrgUnitNode> {
   return nodes;
 }
 
+/** The visible tree rows of one answer, in the cells that `describe` fills (composition choice 7). */
+function unitRows(
+  nodes: Map<string, OrgUnitNode>,
+  open: ReadonlySet<string>,
+  describe: (node: OrgUnitNode) => { link: string | null; aria: string },
+): FleetCountRow[] {
+  const rows: FleetCountRow[] = [];
+  for (const node of nodes.values()) {
+    const depth = depthOf(node.path);
+    const visible = isRowVisible(node.path, nodes, open);
+    if (!visible) continue;
+    const { link, aria } = describe(node);
+    rows.push({
+      key: node.path,
+      label: orgUnitLabel(node.path),
+      depth,
+      toggle: node.children.length > 0,
+      open: open.has(node.path),
+      count: node.total,
+      link,
+      aria,
+      kind: 'row',
+      groupStart: false,
+    });
+  }
+  return rows;
+}
+
 /**
  * The visible organization unit rows (composition choice 7): the root, one level of its units,
  * and the units inside every open row. The root counts the population.
@@ -122,30 +165,26 @@ export function orgUnitRows(
   answer: DeviceFleetStatus,
   open: ReadonlySet<string>,
 ): FleetCountRow[] {
-  const nodes = orgUnitNodes(answer);
-  const rows: FleetCountRow[] = [];
-  for (const node of nodes.values()) {
-    const depth = depthOf(node.path);
-    const visible = isRowVisible(node.path, nodes, open);
-    if (!visible) continue;
-    rows.push({
-      key: node.path,
-      label: orgUnitLabel(node.path),
-      depth,
-      toggle: node.children.length > 0,
-      open: open.has(node.path),
-      count: node.total,
-      link: deviceFleetStatusLink(answer, {
-        section: 'orgUnits',
-        path: node.path,
+  const nodes = unitNodes(
+    (answer.orgUnits?.rows ?? []).map(
+      (row: { path: string; total: number }) => ({
+        path: row.path,
+        total: row.total,
       }),
-      aria: `${countLabel(node.total, 'device', 'devices')} in ${
-        node.path === '/' ? 'all organization units' : node.path
-      }`,
-      kind: 'row',
-      groupStart: false,
-    });
-  }
+    ),
+    answer.devices?.population ?? 0,
+    // The device tree keeps the base fallback order: the root follows the counted rows.
+    false,
+  );
+  const rows = unitRows(nodes, open, (node) => ({
+    link: deviceFleetStatusLink(answer, {
+      section: 'orgUnits',
+      path: node.path,
+    }),
+    aria: `${countLabel(node.total, 'device', 'devices')} in ${
+      node.path === '/' ? 'all organization units' : node.path
+    }`,
+  }));
   const devices = answer.devices;
   if (devices) {
     const aside: FleetCountRow[] = [
@@ -266,4 +305,74 @@ export function batteryRows(answer: DeviceFleetStatus): FleetCountRow[] {
       groupStart: false,
     };
   });
+}
+
+/**
+ * The visible user organization unit rows (composition choice 7): the root, one level of its
+ * units, and the units inside every open row. The root counts `users.total`.
+ */
+export function userOrgUnitRows(
+  answer: UserFleetStatus,
+  open: ReadonlySet<string>,
+): FleetCountRow[] {
+  const nodes = unitNodes(
+    (answer.orgUnits?.rows ?? []).map(
+      (row: { path: string; totalUsers: number }) => ({
+        path: row.path,
+        total: row.totalUsers,
+      }),
+    ),
+    answer.users?.total ?? 0,
+    // The user tree starts at its root (composition choice 7).
+    true,
+  );
+  return unitRows(nodes, open, (node) => ({
+    link: userFleetStatusLink(answer, {
+      section: 'orgUnits',
+      path: node.path,
+    }),
+    aria: `${countLabel(node.total, 'user', 'users')} in ${
+      node.path === '/' ? 'all organization units' : node.path
+    }`,
+  }));
+}
+
+/**
+ * The Suspended users rows (composition choice 7): one row for each unit that holds suspended
+ * users, in path order, and the total row `Suspended` from `users.suspended`.
+ */
+export function suspendedRows(answer: UserFleetStatus): FleetCountRow[] {
+  const rows = suspendedUnitRows(answer).map(
+    (unit): FleetCountRow => ({
+      key: `suspended:${unit.path}`,
+      // The full path is the label, so two units of the same name stay distinct.
+      label: unit.path,
+      depth: 0,
+      toggle: false,
+      open: false,
+      count: unit.count,
+      link: userFleetStatusLink(answer, {
+        section: 'suspended',
+        path: unit.path,
+      }),
+      aria: `${countLabel(unit.count, 'user', 'users')}, suspended in ${unit.path}`,
+      kind: 'row',
+      groupStart: false,
+    }),
+  );
+  const users = answer.users;
+  if (!users) return rows;
+  rows.push({
+    key: 'suspended',
+    label: 'Suspended',
+    depth: 0,
+    toggle: false,
+    open: false,
+    count: users.suspended,
+    link: userFleetStatusLink(answer, { section: 'users', key: 'suspended' }),
+    aria: `${countLabel(users.suspended, 'user', 'users')}, suspended`,
+    kind: 'total',
+    groupStart: true,
+  });
+  return rows;
 }

@@ -2,7 +2,11 @@ import { computed, signal } from '@angular/core';
 import { TestBed } from '@angular/core/testing';
 import { provideRouter } from '@angular/router';
 import { vi } from 'vitest';
-import type { DeviceFleetStatus } from '@campus/application-contracts';
+import type {
+  DeviceFleetStatus,
+  UserFleetStatus,
+} from '@campus/application-contracts';
+import { userFleetStatusLink } from '@campus/application-contracts';
 import { formatTimestamp } from '../jobs/job-fields';
 import { FleetStatusPage } from './fleet-status';
 import { FleetStatusStore } from './fleet-status.store';
@@ -71,12 +75,19 @@ function setup(
     denied?: boolean;
     readable?: boolean;
     error?: string;
+    userAnswer?: UserFleetStatus | null;
+    userReadable?: boolean;
+    userLoaded?: boolean;
+    userError?: string;
+    userDenied?: boolean;
   } = {},
 ) {
   const state = signal<DeviceFleetStatus | null>(
     options.answer === undefined ? answer() : options.answer,
   );
+  const userState = signal<UserFleetStatus | null>(options.userAnswer ?? null);
   const starting = signal(false);
+  const userStarting = signal(false);
   const store = {
     answer: state,
     sync: computed(() => state()?.sync ?? null),
@@ -91,10 +102,26 @@ function setup(
       () => starting() || state()?.sync?.status === 'running',
     ),
     readable: signal(options.readable ?? true),
+    userAnswer: userState,
+    userSync: computed(() => userState()?.sync ?? null),
+    userLoading: signal(false),
+    userLoaded: signal(options.userLoaded ?? true),
+    userDenied: signal(options.userDenied ?? false),
+    userError: signal(options.userError ?? ''),
+    userOffline: signal(false),
+    userStarting,
+    userRefreshing: computed(() => userState()?.sync?.status === 'running'),
+    userRefreshPending: computed(
+      () => userStarting() || userState()?.sync?.status === 'running',
+    ),
+    userReadable: signal(options.userReadable ?? false),
     init: vi.fn().mockResolvedValue(undefined),
+    initUsers: vi.fn().mockResolvedValue(undefined),
     leave: vi.fn(),
     retry: vi.fn(),
+    retryUsers: vi.fn(),
     refreshAll: vi.fn().mockResolvedValue(undefined),
+    refreshUsers: vi.fn().mockResolvedValue(undefined),
   };
   TestBed.configureTestingModule({
     providers: [
@@ -547,3 +574,455 @@ it.each(metaLines)(
     }
   },
 );
+
+/** The user answer of the stored design: 6,240 users and 112 suspended of them. */
+function userAnswer(overrides: Partial<UserFleetStatus> = {}): UserFleetStatus {
+  return {
+    sync: {
+      customerId: 'C0123456',
+      generation: 1,
+      status: 'ready',
+      observedAt: '2026-11-30T11:08:00.000Z',
+      userCount: 6240,
+      failure: null,
+      startedAt: null,
+      checkedAt: null,
+      stale: false,
+    },
+    readAt: '2026-11-30T14:15:00.000Z',
+    users: { total: 6240, suspended: 112 },
+    orgUnits: {
+      rows: [
+        {
+          path: '/',
+          ownUsers: 0,
+          totalUsers: 6240,
+          ownSuspended: 0,
+          totalSuspended: 112,
+        },
+        {
+          path: '/Staff',
+          ownUsers: 850,
+          totalUsers: 850,
+          ownSuspended: 13,
+          totalSuspended: 13,
+        },
+        {
+          path: '/Students',
+          ownUsers: 0,
+          totalUsers: 5390,
+          ownSuspended: 0,
+          totalSuspended: 99,
+        },
+        {
+          path: '/Students/High School',
+          ownUsers: 2980,
+          totalUsers: 2980,
+          ownSuspended: 61,
+          totalSuspended: 61,
+        },
+        {
+          path: '/Students/Middle School',
+          ownUsers: 2410,
+          totalUsers: 2410,
+          ownSuspended: 38,
+          totalSuspended: 38,
+        },
+      ],
+      truncated: false,
+    },
+    ...overrides,
+  };
+}
+
+/** A device answer from before the first full sync. */
+function neverAnswer(): DeviceFleetStatus {
+  return answer({
+    sync: {
+      customerId: 'C0123456',
+      generation: 1,
+      status: 'never',
+      observedAt: null,
+      deviceCount: 0,
+      failure: null,
+      telemetryFailure: null,
+      startedAt: null,
+      checkedAt: null,
+      stale: false,
+    },
+    devices: null,
+    orgUnits: null,
+    contact: null,
+    battery: null,
+  });
+}
+
+const withUsers = {
+  userReadable: true,
+  userAnswer: userAnswer(),
+};
+
+it('renders the Users line and the two user sections with their counts', () => {
+  const { section, element, text } = setup(withUsers);
+  const line = [...element.querySelectorAll<HTMLElement>('.fresh')].find(
+    (candidate) => candidate.querySelector('.what')?.textContent === 'Users',
+  );
+  expect(line).toBeDefined();
+  expect(line?.textContent).toContain('Last full sync');
+  expect(line?.querySelector('mat-icon')?.textContent?.trim()).toBe('group');
+
+  const users = section('Users by organization unit');
+  const suspended = section('Suspended users');
+  expect(users).toBeDefined();
+  expect(suspended).toBeDefined();
+  expect(users?.textContent?.replace(/\s+/g, ' ')).toContain(
+    'Users in each unit and the units inside it.',
+  );
+  expect(users?.textContent).toContain('6,240 users');
+  expect(users?.textContent).toContain('No data 0');
+  expect(users?.textContent).toContain('Observed');
+  const ouCells = [...(users?.querySelectorAll('td') ?? [])].map(
+    (cell) =>
+      cell.querySelector('.tree-label, a, span.num')?.textContent?.trim() ??
+      cell.textContent?.trim(),
+  );
+  expect(ouCells).toEqual([
+    'All organization units',
+    '6,240',
+    'Staff',
+    '850',
+    'Students',
+    '5,390',
+  ]);
+  expect(suspended?.textContent?.replace(/\s+/g, ' ')).toContain(
+    'Google users in the Suspended state.',
+  );
+  expect(suspended?.textContent).toContain('112 users');
+  const suspendedCells = [...(suspended?.querySelectorAll('td') ?? [])].map(
+    (cell) => cell.textContent?.trim(),
+  );
+  expect(suspendedCells).toEqual([
+    '/Staff',
+    '13',
+    '/Students/High School',
+    '61',
+    '/Students/Middle School',
+    '38',
+    'Suspended',
+    '112',
+  ]);
+  // The device sections keep their place before the user sections.
+  expect(text()).toContain('Devices by organization unit');
+  expect(
+    [...element.querySelectorAll('section.sec h2')].map((heading) =>
+      heading.textContent?.trim(),
+    ),
+  ).toEqual([
+    'Devices by organization unit',
+    'No recent contact',
+    'Battery',
+    'Users by organization unit',
+    'Suspended users',
+  ]);
+});
+
+it('builds every user count link with the FS3a function', () => {
+  const { countLink } = setup(withUsers);
+  const answer = userAnswer();
+  const filters = (href: string | null | undefined) =>
+    new URL(href ?? '', 'http://router').searchParams.get('filters');
+  for (const [name, key] of [
+    [
+      '6,240 users in all organization units',
+      { section: 'orgUnits', path: '/' },
+    ],
+    ['850 users in /Staff', { section: 'orgUnits', path: '/Staff' }],
+    ['13 users, suspended in /Staff', { section: 'suspended', path: '/Staff' }],
+    ['112 users, suspended', { section: 'users', key: 'suspended' }],
+  ] as const) {
+    const link = countLink(name);
+    expect(link, name).not.toBeNull();
+    expect(link?.getAttribute('href')?.split('?')[0]).toBe('/users');
+    expect(filters(link?.href)).toBe(
+      new URL(
+        userFleetStatusLink(answer, key) ?? '',
+        'http://router',
+      ).searchParams.get('filters'),
+    );
+  }
+  // The subtree reference is the only one that needs the expansion, so the link carries it.
+  expect(filters(countLink('850 users in /Staff')?.href)).toContain('within');
+  expect(filters(countLink('112 users, suspended')?.href)).toContain(
+    '"suspended"',
+  );
+});
+
+it('shows a zero user count as plain secondary text', () => {
+  const { section, countLink } = setup({
+    userReadable: true,
+    userAnswer: userAnswer({ users: { total: 6240, suspended: 0 } }),
+  });
+  expect(countLink('0 users, suspended')).toBeNull();
+  const suspended = section('Suspended users');
+  const zero = [...(suspended?.querySelectorAll('.zero') ?? [])].find(
+    (candidate) => candidate.textContent?.trim() === '0',
+  );
+  expect(zero).toBeDefined();
+  expect(zero?.closest('a')).toBeNull();
+});
+
+it('opens and closes a user organization unit from its own toggle', () => {
+  const { fixture, element, section } = setup(withUsers);
+  const users = section('Users by organization unit');
+  const toggle = users?.querySelector<HTMLButtonElement>(
+    'button[aria-label="Expand /Students"]',
+  );
+  expect(toggle?.getAttribute('aria-expanded')).toBe('false');
+  toggle?.focus();
+  toggle?.click();
+  fixture.detectChanges();
+  expect(toggle?.getAttribute('aria-expanded')).toBe('true');
+  expect(document.activeElement).toBe(toggle);
+  const text = users?.textContent?.replace(/\s+/g, ' ') ?? '';
+  expect(text).toContain('High School');
+  expect(text).toContain('2,980');
+  expect(text).toContain('Middle School');
+  expect(text).toContain('2,410');
+  // The device tree keeps its own closed rows (frame 02).
+  expect(
+    element.querySelector('[aria-label="Expand /Students"]'),
+  ).not.toBeNull();
+});
+
+it('shows the user route failure and keeps the device sections', () => {
+  const { section, text, button, store } = setup({
+    userReadable: true,
+    userError: 'The user counts did not load.',
+  });
+  expect(text()).toContain('The user counts did not load.');
+  expect(section('Battery')).toBeDefined();
+  expect(section('Users by organization unit')).toBeUndefined();
+  const retry = [...text().matchAll(/Try again/g)];
+  expect(retry).toHaveLength(1);
+  button('Try again')?.click();
+  expect(store.retryUsers).toHaveBeenCalled();
+});
+
+it('hides the user sections after a user 403 and keeps the device sections', () => {
+  const { section, text } = setup({ userReadable: true, userDenied: true });
+  expect(section('Battery')).toBeDefined();
+  expect(section('Users by organization unit')).toBeUndefined();
+  expect(section('Suspended users')).toBeUndefined();
+  expect(text()).not.toContain('Refresh Users');
+});
+
+it('marks a failed user sync Failed and shows the built user banner', () => {
+  const { text, element } = setup({
+    userReadable: true,
+    userAnswer: userAnswer({
+      sync: {
+        customerId: 'C0123456',
+        generation: 1,
+        status: 'failed',
+        observedAt: '2026-11-30T11:08:00.000Z',
+        userCount: 6240,
+        failure: 'quota',
+        startedAt: null,
+        checkedAt: null,
+        stale: true,
+      },
+    }),
+  });
+  const line = [...element.querySelectorAll<HTMLElement>('.fresh')].find(
+    (candidate) => candidate.querySelector('.what')?.textContent === 'Users',
+  );
+  expect(line?.querySelector('.failed')?.textContent).toContain('Failed');
+  expect(text()).toContain('Directory observation is stale');
+  // The built user failure text projects into the banner (design section 10.5, UI-08).
+  expect(text()).toContain('Google limited the requests. Refresh again later.');
+  expect(text()).toContain('Current data stays visible during refresh.');
+  // The device half stays as it was.
+  expect(element.querySelectorAll('section.sec.is-stale')).toHaveLength(2);
+  expect(text()).toContain('6,240 users');
+});
+
+/** A user answer whose first full sync failed before any data arrived. */
+function failedFirstUserAnswer(): UserFleetStatus {
+  return userAnswer({
+    sync: {
+      customerId: 'C0123456',
+      generation: 1,
+      status: 'failed',
+      observedAt: null,
+      userCount: 0,
+      failure: 'quota',
+      startedAt: null,
+      checkedAt: null,
+      stale: false,
+    },
+    users: null,
+    orgUnits: null,
+  });
+}
+
+it('shows the user failure text in the shared first-run card', () => {
+  const { text } = setup({
+    answer: neverAnswer(),
+    userReadable: true,
+    userAnswer: failedFirstUserAnswer(),
+  });
+  expect(text()).toContain('No inventory yet');
+  expect(text()).toContain('Google limited the requests. Refresh again later.');
+  expect(text()).not.toContain(
+    'Campus Commander has not read devices or users from Google Workspace.',
+  );
+});
+
+it('shows the user failure text in the user-only first-run card', () => {
+  const { text, section } = setup({
+    readable: false,
+    loaded: false,
+    answer: null,
+    userReadable: true,
+    userAnswer: failedFirstUserAnswer(),
+  });
+  expect(text()).toContain('No inventory yet');
+  expect(text()).toContain('Google limited the requests. Refresh again later.');
+  expect(text()).not.toContain('Reading devices from Google Workspace');
+  expect(section('Users by organization unit')).toBeUndefined();
+});
+
+it('renders the device part while the user read is pending', () => {
+  const { text, section, element } = setup({
+    userReadable: true,
+    userLoaded: false,
+    userAnswer: null,
+  });
+  // The published device half renders, and the user half still reports its read.
+  expect(text()).toContain('Loading user counts…');
+  expect(element.querySelectorAll('section.sec')).toHaveLength(3);
+  expect(section('Devices by organization unit')).toBeDefined();
+  expect(section('No recent contact')).toBeDefined();
+  expect(section('Battery')).toBeDefined();
+  expect(section('Users by organization unit')).toBeUndefined();
+  expect(element.querySelector('.fresh .what')?.textContent).toBe('Devices');
+});
+
+it('renders the user part while the device read is pending', () => {
+  const { text, section, element } = setup({
+    answer: null,
+    loaded: false,
+    userReadable: true,
+    userAnswer: userAnswer(),
+  });
+  expect(text()).toContain('Loading device inventory…');
+  expect(element.querySelectorAll('section.sec')).toHaveLength(2);
+  expect(section('Users by organization unit')).toBeDefined();
+  expect(section('Suspended users')).toBeDefined();
+  expect(section('Battery')).toBeUndefined();
+  expect(element.querySelector('.fresh .what')?.textContent).toBe('Users');
+});
+
+it('shows the user part alone to a person with User Read and without Device Read', () => {
+  const { text, element, button } = setup({
+    readable: false,
+    loaded: false,
+    answer: null,
+    ...withUsers,
+  });
+  const headings = [...element.querySelectorAll('section.sec h2')].map(
+    (heading) => heading.textContent?.trim(),
+  );
+  expect(headings).toEqual(['Users by organization unit', 'Suspended users']);
+  expect(text()).not.toContain('Devices by organization unit');
+  expect(text()).not.toContain('Refresh Devices');
+  expect(text()).not.toContain('Battery');
+  expect(button('Refresh Users')).toBeDefined();
+});
+
+it('writes Not read yet for a half without data in the mixed first run', () => {
+  const { text, section, button } = setup({
+    answer: neverAnswer(),
+    userReadable: true,
+    userAnswer: userAnswer(),
+  });
+  expect(text()).toContain('Not read yet');
+  expect(text()).toContain('Last full sync');
+  expect(section('Users by organization unit')).toBeDefined();
+  expect(section('Devices by organization unit')).toBeUndefined();
+  // The card waits until neither half has a sync.
+  expect(text()).not.toContain('No inventory yet');
+  expect(button('Refresh Devices')).toBeDefined();
+  expect(button('Refresh Users')).toBeDefined();
+});
+
+it('shows the user running line during the first user sync', () => {
+  const { text, section } = setup({
+    answer: neverAnswer(),
+    userReadable: true,
+    userAnswer: userAnswer({
+      sync: {
+        customerId: 'C0123456',
+        generation: 2,
+        status: 'running',
+        observedAt: null,
+        userCount: 0,
+        failure: null,
+        startedAt: '2026-11-30T14:20:00.000Z',
+        checkedAt: '2026-11-30T14:20:00.000Z',
+        stale: false,
+      },
+      users: null,
+      orgUnits: null,
+    }),
+  });
+  expect(text()).toContain('Reading users from Google Workspace');
+  expect(text()).toContain(
+    'The inventory appears here when the refresh finishes.',
+  );
+  expect(text()).toContain('No inventory yet');
+  expect(section('Users by organization unit')).toBeUndefined();
+});
+
+it('keeps focus on Refresh Users while it reads Refreshing…', () => {
+  const { text, element, store } = setup({
+    userReadable: true,
+    userAnswer: userAnswer({
+      sync: {
+        customerId: 'C0123456',
+        generation: 2,
+        status: 'running',
+        observedAt: '2026-11-30T11:08:00.000Z',
+        userCount: 6240,
+        failure: null,
+        startedAt: '2026-11-30T14:20:00.000Z',
+        checkedAt: '2026-11-30T14:20:00.000Z',
+        stale: false,
+      },
+    }),
+  });
+  expect(text()).toContain('Refreshing…');
+  const running = [...element.querySelectorAll('button')].find(
+    (candidate) => candidate.textContent?.trim() === 'Refreshing…',
+  ) as HTMLButtonElement;
+  expect(running).toBeDefined();
+  expect(running.disabled).toBe(false);
+  expect(running.getAttribute('aria-disabled')).toBe('true');
+  running.click();
+  expect(store.refreshUsers).not.toHaveBeenCalled();
+});
+
+it('links each user help button to the application help', () => {
+  const { element, section } = setup(withUsers);
+  for (const [title, label] of [
+    ['Users by organization unit', 'Users by organization unit help'],
+    ['Suspended users', 'Suspended users help'],
+  ]) {
+    const link = section(title)?.querySelector<HTMLAnchorElement>(
+      `a[aria-label="${label}"]`,
+    );
+    expect(link, label).not.toBeNull();
+    expect(link?.getAttribute('href')).toBe('/account#application-help');
+  }
+  expect(element.querySelectorAll('section.sec')).toHaveLength(5);
+});
