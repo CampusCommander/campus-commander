@@ -1,9 +1,12 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  calendarDateSchema,
   devicePredicateSchema,
   deviceQuerySchema,
   deviceRowSchema,
+  deviceRecordSchema,
+  deviceObservationSchema,
   deviceSyncStateSchema,
   deviceOrgUnitsSchema,
   deviceSelectionChangeSchema,
@@ -155,6 +158,176 @@ test('last contact takes the three new date operators', () => {
       after: '2026-11-02T00:00:00Z',
     }),
     false,
+  );
+});
+
+test('a calendar date is a real YYYY-MM-DD day', () => {
+  const ok = (value) => calendarDateSchema.safeParse(value).success;
+  assert.equal(ok('2026-11-30'), true);
+  assert.equal(ok('2028-02-29'), true);
+  assert.equal(ok('2030-06-30'), true);
+  assert.equal(ok('2026-02-29'), false, 'A non-leap February 29 is refused.');
+  assert.equal(ok('2026-02-30'), false);
+  assert.equal(ok('2026-13-01'), false);
+  assert.equal(ok('2026-1-1'), false);
+  assert.equal(ok('2026-11-30T00:00:00Z'), false, 'A timestamp is refused.');
+  assert.equal(ok(''), false);
+});
+
+test('auto update expiration takes its four date operators', () => {
+  const ok = (value) => devicePredicateSchema.safeParse(value).success;
+  for (const operator of ['before', 'after'])
+    assert.equal(
+      ok({
+        field: 'autoUpdateThrough',
+        operator,
+        value: '2030-06-30',
+      }),
+      true,
+      operator,
+    );
+  assert.equal(
+    ok({
+      field: 'autoUpdateThrough',
+      operator: 'before',
+      value: '2030-06-30T00:00:00Z',
+    }),
+    false,
+    'A timestamp is refused.',
+  );
+  assert.equal(
+    ok({
+      field: 'autoUpdateThrough',
+      operator: 'before',
+      value: '2030-02-30',
+    }),
+    false,
+    'An impossible date is refused.',
+  );
+  assert.equal(
+    ok({
+      field: 'autoUpdateThrough',
+      operator: 'between',
+      after: '2026-11-30',
+      before: '2028-02-29',
+    }),
+    true,
+  );
+  assert.equal(
+    ok({
+      field: 'autoUpdateThrough',
+      operator: 'between',
+      after: '2026-11-30',
+      before: '2026-11-30',
+    }),
+    false,
+    'An equal range is refused.',
+  );
+  assert.equal(
+    ok({
+      field: 'autoUpdateThrough',
+      operator: 'between',
+      after: '2026-12-01',
+      before: '2026-11-30',
+    }),
+    false,
+    'A reversed range is refused.',
+  );
+  assert.equal(
+    ok({
+      field: 'autoUpdateThrough',
+      operator: 'between',
+      after: '2026-11-30',
+    }),
+    false,
+  );
+  assert.equal(ok({ field: 'autoUpdateThrough', operator: 'isEmpty' }), true);
+  assert.equal(
+    ok({
+      field: 'autoUpdateThrough',
+      operator: 'isEmpty',
+      value: '2026-11-30',
+    }),
+    false,
+  );
+  assert.equal(
+    ok({
+      field: 'autoUpdateThrough',
+      operator: 'beforeOrEmpty',
+      value: '2026-11-30',
+    }),
+    false,
+    'Auto-update expiration holds no before-or-empty operator.',
+  );
+});
+
+test('the device shapes carry an optional auto update date and sort after notes', () => {
+  assert.deepEqual(deviceSortFieldSchema.options.slice(-2), [
+    'notes',
+    'autoUpdateThrough',
+  ]);
+  assert.equal(
+    deviceSortFieldSchema.safeParse('autoUpdateThrough').success,
+    true,
+  );
+  const observation = {
+    deviceId: 'd1',
+    serialNumber: 'C0A1-7F2D',
+    model: null,
+    assetTag: null,
+    orgUnitPath: '/',
+    lastContact: null,
+    annotatedLocation: null,
+    annotatedUser: null,
+    notes: null,
+    status: 'ACTIVE',
+  };
+  // Every existing fixture parses unchanged, because the key is optional.
+  assert.equal(deviceObservationSchema.safeParse(observation).success, true);
+  assert.equal(
+    deviceRecordSchema.safeParse({
+      ...observation,
+      battery: { status: 'no-report' },
+      lastEntitySync: '2026-10-05T12:00:00.000Z',
+    }).success,
+    true,
+  );
+  assert.equal(
+    deviceObservationSchema.parse({
+      ...observation,
+      autoUpdateThrough: '2030-06-30',
+    }).autoUpdateThrough,
+    '2030-06-30',
+  );
+  assert.equal(
+    deviceObservationSchema.parse({
+      ...observation,
+      autoUpdateThrough: null,
+    }).autoUpdateThrough,
+    null,
+  );
+  assert.equal(
+    deviceObservationSchema.safeParse({
+      ...observation,
+      autoUpdateThrough: '2030-06-30T00:00:00Z',
+    }).success,
+    false,
+  );
+  const row = deviceRowSchema.parse({
+    ...observation,
+    autoUpdateThrough: '2030-06-30',
+    battery: { status: 'no-report' },
+    lastEntitySync: '2026-10-05T12:00:00.000Z',
+    stale: false,
+  });
+  assert.equal(row.autoUpdateThrough, '2030-06-30');
+  assert.equal(
+    deviceDetailSchema.parse({
+      ...row,
+      removedAt: null,
+      batteryReports: [],
+    }).autoUpdateThrough,
+    '2030-06-30',
   );
 });
 

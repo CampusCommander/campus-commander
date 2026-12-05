@@ -91,6 +91,67 @@ it('round-trips the new contact date types through the grid filter model', () =>
   });
 });
 
+it('round-trips the auto-update date types as calendar dates', () => {
+  const cases: DevicePredicate[] = [
+    { field: 'autoUpdateThrough', operator: 'before', value: '2030-06-30' },
+    { field: 'autoUpdateThrough', operator: 'after', value: '2028-02-29' },
+    {
+      field: 'autoUpdateThrough',
+      operator: 'between',
+      after: '2026-11-30',
+      before: '2028-02-29',
+    },
+    { field: 'autoUpdateThrough', operator: 'isEmpty' },
+  ];
+  for (const predicate of cases)
+    expect(
+      predicatesFromFilterModel(filterModelFromPredicates([predicate])),
+    ).toEqual([predicate]);
+  // The grid model keeps the day. No time zone moves it to the day before.
+  expect(filterModelFromPredicates([cases[0]])['autoUpdateThrough']).toEqual({
+    filterType: 'date',
+    type: 'before',
+    dateFrom: '2030-06-30 00:00:00',
+    dateTo: null,
+  });
+  expect(filterModelFromPredicates([cases[2]])['autoUpdateThrough']).toEqual({
+    filterType: 'date',
+    type: 'inRange',
+    dateFrom: '2026-11-30 00:00:00',
+    dateTo: '2028-02-29 00:00:00',
+  });
+  expect(filterModelFromPredicates([cases[3]])['autoUpdateThrough']).toEqual({
+    filterType: 'date',
+    type: 'blank',
+  });
+  // The model that the grid sends back keeps the same four predicates.
+  expect(
+    predicatesFromFilterModel({
+      autoUpdateThrough: {
+        filterType: 'date',
+        type: 'inRange',
+        dateFrom: '2026-11-30 00:00:00',
+        dateTo: '2028-02-29 00:00:00',
+      },
+    }),
+  ).toEqual([cases[2]]);
+});
+
+it('round-trips calendar dates that a local clock skips or reads below year 100', () => {
+  const cases: DevicePredicate[] = [
+    // Pacific/Apia skipped this day when it moved across the date line.
+    { field: 'autoUpdateThrough', operator: 'before', value: '2011-12-30' },
+    // A Date constructor reads year 99 as 1999; the contract reads the string.
+    { field: 'autoUpdateThrough', operator: 'after', value: '0099-06-30' },
+    // Ordinary-date control.
+    { field: 'autoUpdateThrough', operator: 'before', value: '2030-06-30' },
+  ];
+  for (const predicate of cases)
+    expect(
+      predicatesFromFilterModel(filterModelFromPredicates([predicate])),
+    ).toEqual([predicate]);
+});
+
 it('treats an empty model as no filters and an empty set as no matches', () => {
   expect(predicatesFromFilterModel(null)).toEqual([]);
   expect(predicatesFromFilterModel({})).toEqual([]);

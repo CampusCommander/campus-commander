@@ -55,6 +55,7 @@ it('orders columns after the details icon and hides optional fields', () => {
     'serialNumber',
     'status',
     'model',
+    'autoUpdateThrough',
     'assetTag',
     'annotatedUser',
     'orgUnitPath',
@@ -68,7 +69,16 @@ it('orders columns after the details icon and hides optional fields', () => {
   expect(columns[0].lockPosition).toBe('left');
   expect(
     columns.filter((column) => column.hide).map((column) => column.colId),
-  ).toEqual(['status', 'annotatedUser', 'annotatedLocation', 'notes']);
+  ).toEqual([
+    'status',
+    'autoUpdateThrough',
+    'annotatedUser',
+    'annotatedLocation',
+    'notes',
+  ]);
+  expect(
+    columns.find((column) => column.colId === 'autoUpdateThrough')?.width,
+  ).toBe(230);
   const value = (id: string) =>
     (columns.find((column) => column.colId === id)!.valueGetter as Getter)({
       data: { ...row, annotatedUser: 'maya.chen@example.org' },

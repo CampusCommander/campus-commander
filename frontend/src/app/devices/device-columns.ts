@@ -17,6 +17,7 @@ import {
   DEVICE_FIELDS,
   DEVICE_STATUS_LABELS,
   batteryText,
+  calendarDateText,
   groupLabel,
   relativeTime,
   statusText,
@@ -50,6 +51,11 @@ function value(row: DeviceRow, field: DeviceSortField, now: number): string {
       return batteryText(row.battery);
     case 'lastContact':
       return relativeTime(row.lastContact, now);
+    case 'autoUpdateThrough':
+      // A calendar date reads without a time and without a zone shift (frame 05).
+      return row.autoUpdateThrough
+        ? calendarDateText(row.autoUpdateThrough)
+        : '';
     case 'annotatedLocation':
       return row.annotatedLocation ?? '';
     case 'annotatedUser':
@@ -143,6 +149,10 @@ const dateOptions: IFilterOptionDef[] = [
     numberOfInputs: 1,
   },
 ];
+/** Auto-update expiration offers the four date operators of design section 8.3. */
+const autoUpdateDateOptions = dateOptions.filter(
+  (option) => option.displayKey !== 'beforeOrEmpty',
+);
 
 function columnFilter(
   field: DeviceField,
@@ -163,7 +173,10 @@ function columnFilter(
       return {
         filter: 'agDateColumnFilter',
         filterParams: {
-          filterOptions: dateOptions,
+          filterOptions:
+            field.id === 'autoUpdateThrough'
+              ? autoUpdateDateOptions
+              : dateOptions,
           maxNumConditions: 1,
           ...filterButtons,
         },
@@ -407,6 +420,8 @@ export function deviceColumnDefs(
         sortable: true,
         ...columnFilter(field, orgUnits),
         hide: field.optional,
+        // Frame 05: 230 px wide. `flex: 0` keeps the width when the column shows.
+        ...(field.width ? { width: field.width, flex: 0 } : {}),
         cellClass: field.id === 'serialNumber' ? 'device-code' : undefined,
         ...(updateField && options.draft
           ? editableColumn(updateField, options.draft)

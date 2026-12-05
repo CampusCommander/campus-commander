@@ -177,6 +177,71 @@ test('the new contact operators keep their SQL text and parameters', () => {
   assert.deepEqual(beforeOrEmpty.rows.values[1], '2026-11-02T05:00:00.000Z');
 });
 
+test('the auto-update operators compare the date column with date parameters', () => {
+  const before = query({
+    predicates: [
+      { field: 'autoUpdateThrough', operator: 'before', value: '2026-11-30' },
+    ],
+  });
+  assert.ok(before.rows.text.includes('d.auto_update_through < $2::date'));
+  assert.equal(before.rows.text.includes('<= $2'), false);
+  assert.deepEqual(before.rows.values.slice(0, 2), ['C0123456', '2026-11-30']);
+  assert.equal(before.rows.text.includes('2026-11-30'), false);
+
+  const after = query({
+    predicates: [
+      { field: 'autoUpdateThrough', operator: 'after', value: '2028-02-29' },
+    ],
+  });
+  assert.ok(after.rows.text.includes('d.auto_update_through >= $2::date'));
+  assert.equal(after.rows.text.includes('<= $2'), false);
+  assert.equal(after.rows.values[1], '2028-02-29');
+
+  const between = query({
+    predicates: [
+      {
+        field: 'autoUpdateThrough',
+        operator: 'between',
+        after: '2026-11-30',
+        before: '2028-02-29',
+      },
+    ],
+  });
+  assert.ok(
+    between.rows.text.includes(
+      '(d.auto_update_through >= $2::date AND d.auto_update_through < $3::date)',
+    ),
+  );
+  assert.equal(between.rows.text.includes('<= $3'), false);
+  assert.deepEqual(between.rows.values.slice(1, 3), [
+    '2026-11-30',
+    '2028-02-29',
+  ]);
+
+  const empty = query({
+    predicates: [{ field: 'autoUpdateThrough', operator: 'isEmpty' }],
+  });
+  assert.ok(empty.rows.text.includes('d.auto_update_through IS NULL'));
+  assert.deepEqual(empty.rows.values.slice(1, 1), []);
+});
+
+test('the auto-update sort uses its column with the device tie-break', () => {
+  const asc = query({
+    sort: { field: 'autoUpdateThrough', direction: 'asc' },
+  });
+  assert.match(
+    asc.rows.text,
+    /ORDER BY d\.auto_update_through ASC NULLS LAST,d\.device_id ASC OFFSET/,
+  );
+  const desc = query({
+    sort: { field: 'autoUpdateThrough', direction: 'desc' },
+  });
+  assert.match(
+    desc.rows.text,
+    /ORDER BY d\.auto_update_through DESC NULLS LAST,d\.device_id DESC OFFSET/,
+  );
+});
+
 test('the annotated user filters, sorts, and reads from its own column', () => {
   const { rows } = query({
     predicates: [

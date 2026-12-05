@@ -5,6 +5,7 @@ import {
   GOOGLE_CAPABILITIES,
   batteryFilterValueSchema,
   batteryText,
+  calendarDateSchema,
   deviceStatusFilterValueSchema,
   statusText,
   type DeviceGroupField,
@@ -36,6 +37,8 @@ export interface DeviceField {
   kind: DeviceFieldKind;
   /** Optional columns start hidden in the grid. */
   optional: boolean;
+  /** A column width in pixels when the grid needs one that the header fits. */
+  width?: number;
 }
 
 export interface OrgUnitOption {
@@ -44,25 +47,36 @@ export interface OrgUnitOption {
   depth: number;
 }
 
-/** Grid column and filter order from the field contract, without the School column. The label of
- * each column is the report header of `DEVICE_REPORT_FIELD_LABELS`, so the grid and the export
- * share one copy. */
+/**
+ * The grid label of each field. A report field reuses its report header, so the grid and the
+ * export share one copy. Auto-update expiration adds its label until card FS2b joins the Report.
+ */
+const GRID_FIELD_LABELS: Readonly<Record<DeviceSortField, string>> = {
+  ...DEVICE_REPORT_FIELD_LABELS,
+  autoUpdateThrough: 'Auto-update expiration',
+};
+
 const gridField = (
   id: DeviceSortField,
   kind: DeviceFieldKind,
   optional: boolean,
+  width?: number,
 ): DeviceField => ({
   id,
-  label: DEVICE_REPORT_FIELD_LABELS[id],
+  label: GRID_FIELD_LABELS[id],
   kind,
   optional,
+  ...(width ? { width } : {}),
 });
 
+/** Grid column and filter order from the field contract, without the School column. */
 export const DEVICE_FIELDS: readonly DeviceField[] = [
   gridField('serialNumber', 'text', false),
   // The mockup puts Status directly after Serial (device-commands record, default 7).
   gridField('status', 'status', true),
   gridField('model', 'text', false),
+  // Frame 05: the optional Auto-update expiration column after Model, 230 px wide (choice 10).
+  gridField('autoUpdateThrough', 'date', true, 230),
   gridField('assetTag', 'text', false),
   // The approved mockup shows this optional column after Asset tag (notes line 105).
   gridField('annotatedUser', 'text', true),
@@ -86,6 +100,10 @@ export const DATE_OPERATORS = [
   { id: 'isEmpty', label: 'Is empty' },
   { id: 'beforeOrEmpty', label: 'Before or empty' },
 ] as const;
+/** Auto-update expiration offers the four date operators of design section 8.3. */
+export const AUTO_UPDATE_DATE_OPERATORS = DATE_OPERATORS.filter(
+  (operator) => operator.id !== 'beforeOrEmpty',
+);
 export function fieldFor(id: DeviceSortField): DeviceField {
   const field = DEVICE_FIELDS.find((candidate) => candidate.id === id);
   if (!field) throw new Error(`Unknown device field ${id}`);
@@ -98,6 +116,30 @@ function day(iso: string): string {
     day: 'numeric',
     year: 'numeric',
   });
+}
+
+const MONTHS = [
+  'Jan',
+  'Feb',
+  'Mar',
+  'Apr',
+  'May',
+  'Jun',
+  'Jul',
+  'Aug',
+  'Sep',
+  'Oct',
+  'Nov',
+  'Dec',
+] as const;
+
+/**
+ * A calendar date as the grid writes it: `Jun 30, 2026`. It reads the parts of the string,
+ * so no time zone shifts the day. The contract holds a real date.
+ */
+export function calendarDateText(date: string): string {
+  const [year, month, dayOfMonth] = date.split('-').map(Number);
+  return `${MONTHS[month - 1]} ${dayOfMonth}, ${year}`;
 }
 
 /** One readable value list for a set filter chip, such as "Disabled, Deprovisioned". */
@@ -124,6 +166,12 @@ export function chipLabel(predicate: DevicePredicate): string {
           ? predicate.values.join(', ')
           : `${predicate.values.length} units`
     }`;
+  if (predicate.field === 'autoUpdateThrough') {
+    if (predicate.operator === 'between')
+      return `${label} between: ${calendarDateText(predicate.after)} and ${calendarDateText(predicate.before)}`;
+    if (predicate.operator === 'isEmpty') return `${label} is empty`;
+    return `${label} ${predicate.operator === 'before' ? 'before' : 'on or after'}: ${calendarDateText(predicate.value)}`;
+  }
   if (predicate.field === 'lastContact') {
     if (predicate.operator === 'between')
       return `${label} between: ${day(predicate.after)} and ${day(predicate.before)}`;
@@ -264,6 +312,13 @@ export function dateInputToIso(value: string): string | null {
     date.getDate() === dayOfMonth
     ? date.toISOString()
     : null;
+}
+
+/** A calendar date input stays the same calendar date. No time zone converts it. */
+export function dateInputToCalendarDate(value: string): string | null {
+  // The contract schema reads the string alone. A local Date constructor would reject a day
+  // that the local clock skipped (Pacific/Apia, 2011-12-30) and years below 100.
+  return calendarDateSchema.safeParse(value).success ? value : null;
 }
 
 const accessFailures = new Set<string>([

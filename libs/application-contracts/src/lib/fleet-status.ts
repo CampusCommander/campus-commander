@@ -1,6 +1,7 @@
 import * as z from 'zod';
 import {
   batteryFilterValueSchema,
+  calendarDateSchema,
   devicePredicateSchema,
   deviceSyncStateSchema,
   type DevicePredicate,
@@ -10,14 +11,6 @@ import {
   userSyncStateSchema,
   type UserPredicate,
 } from './users';
-
-/** The local date of the expiration bands. */
-const calendarDate = z
-  .string()
-  .regex(/^\d{4}-\d{2}-\d{2}$/, 'Expected YYYY-MM-DD.')
-  .refine((value) => z.regexes.date.test(value), {
-    message: 'Expected a calendar date.',
-  });
 
 const count = z.number().int().min(0);
 
@@ -31,8 +24,8 @@ const cutoffsSchema = z.strictObject({
   contact7: z.iso.datetime({ offset: true }),
   contact28: z.iso.datetime({ offset: true }),
   contact90: z.iso.datetime({ offset: true }),
-  today: calendarDate,
-  expirationLater: calendarDate,
+  today: calendarDateSchema,
+  expirationLater: calendarDateSchema,
 });
 
 const orgUnitRowSchema = z.strictObject({
@@ -120,7 +113,7 @@ export const deviceDrillThroughSchema = z
   );
 export type DeviceDrillThrough = z.infer<typeof deviceDrillThroughSchema>;
 
-/** The count that a link opens. `autoUpdate` counts get their link in slice FS2. */
+/** The count that a link opens. */
 export type DeviceFleetCountKey =
   | { section: 'devices'; key: keyof DeviceFleetDevices }
   | { section: 'orgUnits'; path: string }
@@ -188,6 +181,42 @@ function contactEntries(
           value: cutoffs.contact28,
         },
       ];
+  }
+}
+
+/** The auto-update entry of each count (design sections 7.2 and 8.3). */
+function autoUpdateEntries(
+  key: keyof DeviceFleetAutoUpdate,
+  cutoffs: DeviceFleetCutoffs,
+): DevicePredicate[] {
+  switch (key) {
+    case 'expired':
+      return [
+        {
+          field: 'autoUpdateThrough',
+          operator: 'before',
+          value: cutoffs.today,
+        },
+      ];
+    case 'within12Months':
+      return [
+        {
+          field: 'autoUpdateThrough',
+          operator: 'between',
+          after: cutoffs.today,
+          before: cutoffs.expirationLater,
+        },
+      ];
+    case 'later':
+      return [
+        {
+          field: 'autoUpdateThrough',
+          operator: 'after',
+          value: cutoffs.expirationLater,
+        },
+      ];
+    case 'noData':
+      return [{ field: 'autoUpdateThrough', operator: 'isEmpty' }];
   }
 }
 
@@ -261,7 +290,15 @@ export function deviceFleetStatusLink(
       },
     ]);
   }
-  // Slice FS2 adds the auto-update links.
+  if (countKey.section === 'autoUpdate') {
+    const autoUpdate = answer.autoUpdate;
+    const cutoffs = answer.cutoffs;
+    if (!autoUpdate || !cutoffs || autoUpdate[countKey.key] <= 0) return null;
+    return deviceLink([
+      activeDevices(),
+      ...autoUpdateEntries(countKey.key, cutoffs),
+    ]);
+  }
   return null;
 }
 

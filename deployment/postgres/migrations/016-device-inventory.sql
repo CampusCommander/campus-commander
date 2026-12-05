@@ -39,6 +39,8 @@ CREATE TABLE cc.devices (
   asset_tag text CHECK(length(asset_tag)<=4096),
   org_unit_path text NOT NULL CHECK(left(org_unit_path,1)='/' AND length(org_unit_path)<=4096),
   last_contact timestamptz,
+  -- The date when Google stops auto-updates for the device. Null means Google sent none.
+  auto_update_through date,
   annotated_location text CHECK(length(annotated_location)<=4096),
   annotated_user text CHECK(length(annotated_user)<=4096),
   notes text CHECK(length(notes)<=4096),
@@ -68,6 +70,7 @@ CREATE INDEX devices_model ON cc.devices(customer_id,model,device_id);
 CREATE INDEX devices_asset ON cc.devices(customer_id,asset_tag,device_id);
 CREATE INDEX devices_org_unit ON cc.devices(customer_id,org_unit_path text_pattern_ops);
 CREATE INDEX devices_contact ON cc.devices(customer_id,last_contact,device_id);
+CREATE INDEX devices_auto_update ON cc.devices(customer_id,auto_update_through,device_id);
 CREATE INDEX devices_freshness ON cc.devices(customer_id,last_entity_sync);
 
 -- Every writer raises the record version. An update that changes no other column keeps it.
