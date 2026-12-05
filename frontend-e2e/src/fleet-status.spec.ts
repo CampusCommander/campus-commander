@@ -6,7 +6,10 @@ import {
   type Page,
   type TestInfo,
 } from '@playwright/test';
-import { GOOGLE_HEALTH_CAPABILITY_IDS } from '@campus/application-contracts';
+import {
+  GOOGLE_HEALTH_CAPABILITY_IDS,
+  userPageSchema,
+} from '@campus/application-contracts';
 import { installLiveStreams, liveStreams } from './live-streams';
 
 const customerId = 'C0123456';
@@ -1617,17 +1620,128 @@ test('opens a user organization unit from its own toggle and keeps focus', async
   ).toHaveAttribute('aria-expanded', 'false');
 });
 
+/** The 100 users of the first grid page behind the /Staff count. */
+const staffUsers = Array.from({ length: 100 }, (_, index) => ({
+  userId: `11000000000000${String(index + 1).padStart(6, '0')}`,
+  primaryEmail: `staff.member.${index + 1}@example.org`,
+  orgUnitPath: '/Staff',
+  givenName: 'Staff',
+  familyName: `Member ${index + 1}`,
+  fullName: `Staff Member ${index + 1}`,
+  suspended: false,
+  suspensionReason: null,
+  archived: false,
+  lastLoginTime: '2026-11-30T09:00:00.000Z',
+  creationTime: '2026-01-05T09:00:00.000Z',
+  twoStepEnrolled: true,
+  department: null,
+  title: null,
+  aliases: [],
+  customSchemas: {},
+  lastEntitySync: userObservedAt,
+  stale: false,
+  recordVersion: 1,
+}));
+
+/**
+ * The Users page routes that a settled drill-through reads: its rows, its counts, its
+ * selection, and the filter lists. Every other route falls back to the shared answer.
+ */
+async function mockUsersGrid(page: Page) {
+  await page.route('**/api/users/**', async (route) => {
+    const path = new URL(route.request().url()).pathname;
+    if (path === '/api/users/query')
+      return route.fulfill({
+        json: {
+          page: userPageSchema.parse({
+            rows: staffUsers,
+            matching: 850,
+            total: 6240,
+            observedAt: userObservedAt,
+            refreshJobId: null,
+          }),
+        },
+      });
+    if (path === '/api/users/freshness')
+      return route.fulfill({
+        json: { freshness: { stale: 0, refreshing: false } },
+      });
+    if (path === '/api/users/attribute-categories')
+      return route.fulfill({
+        json: {
+          categories: [],
+          limits: {
+            categories: 0,
+            categoryLimit: 100,
+            attributes: 0,
+            attributeLimit: 100,
+          },
+          observedAt: userObservedAt,
+        },
+      });
+    if (path === '/api/users/org-units')
+      return route.fulfill({
+        json: { orgUnits: [{ path: '/Staff', users: 850 }] },
+      });
+    if (path === '/api/users/selection')
+      return route.fulfill({
+        json: {
+          selection: {
+            terms: [],
+            added: 0,
+            excluded: 0,
+            selectedCount: 0,
+            expiredAt: null,
+          },
+        },
+      });
+    if (path === '/api/users/selection/resolve')
+      return route.fulfill({ json: { selected: {} } });
+    return route.fallback();
+  });
+}
+
 test('drills a user count to the Users page with the built filters', async ({
   page,
-}) => {
+}, testInfo) => {
   await signIn(page);
+  // The route event carries the built filters. The page then clears the parameter, so the
+  // test never reads the transient URL.
+  const landings: string[] = [];
+  page.on('framenavigated', (frame) => {
+    if (frame !== page.mainFrame()) return;
+    const url = new URL(frame.url());
+    if (url.pathname === '/users') landings.push(url.search);
+  });
+  // The landing reads the user count to expand /Staff. This read proves the filters arrived.
+  const countReads: string[] = [];
+  page.on('request', (request) => {
+    if (new URL(request.url()).pathname === '/api/users/fleet-status')
+      countReads.push(request.url());
+  });
+  await mockUsersGrid(page);
   await openFleetStatus(page);
+  const readsBefore = countReads.length;
   await page.getByRole('link', { name: '850 users in /Staff' }).click();
-  await expect(page).toHaveURL(/\/users\?/);
-  const filters = new URL(page.url()).searchParams.get('filters');
-  expect(JSON.parse(filters ?? '[]')).toEqual([
-    { field: 'orgUnitPath', operator: 'within', path: '/Staff' },
-  ]);
+  await expect.poll(() => countReads.length - readsBefore).toBe(1);
+  await expect
+    .poll(() => landings.find((search) => search.includes('filters=')) ?? '')
+    .toContain('filters=');
+  const landing = landings.find((search) => search.includes('filters=')) ?? '';
+  expect(
+    JSON.parse(new URLSearchParams(landing).get('filters') ?? '[]'),
+  ).toEqual([{ field: 'orgUnitPath', operator: 'within', path: '/Staff' }]);
+  // The settled state that the page promises: one chip, the counts, and the grid.
+  const chips = page.locator('.chip-body');
+  await expect(chips).toHaveCount(1);
+  await expect(chips.first()).toHaveText('Organization unit · /Staff');
+  await expect(
+    page.getByText('850 matching users · 6,240 in district'),
+  ).toBeVisible();
+  await expect(page.getByText('1 to 100 of 850. Page 1 of 9')).toBeVisible();
+  // The page applies the filters, then clears the parameter from the URL by design.
+  await expect(page).toHaveURL(/\/users$/);
+  await shot(page, testInfo, '20-user-drill');
 });
 
 test('shows the user route failure without zero counts and retries', async ({
