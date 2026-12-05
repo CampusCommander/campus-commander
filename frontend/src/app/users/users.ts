@@ -153,6 +153,8 @@ export class UsersPage implements OnInit, OnDestroy {
   protected readonly label = (predicate: UserPredicate) =>
     chipLabel(predicate, this.store.attributes());
   protected readonly load = (offset: number, limit: number, view: UserView) => {
+    // The first block marks the grid as started. A later landing then replaces chips in place.
+    this.gridStarted = true;
     this.store.setView(view);
     return this.store.rows(offset, limit);
   };
@@ -246,8 +248,12 @@ export class UsersPage implements OnInit, OnDestroy {
   private landedFilters: string | null = null;
   /** The landing that may still change the chips. A newer link, a removal, or a leave ends it. */
   private landingToken = 0;
+  /** The grid asked for its first block, so a later landing replaces chips in place. */
+  private gridStarted = false;
   /** A Fleet Status link that did not parse or could not land kept the chips (section 8.4). */
   protected readonly landingError = signal(false);
+  /** A pending subtree landing holds the grid's first query until its chips are ready. */
+  protected readonly landingPending = signal(false);
   /** The line that a failed Fleet Status landing shows. */
   protected readonly invalidLinkText = DRILL_THROUGH_INVALID_TEXT;
   private querySub: Subscription | undefined;
@@ -329,6 +335,14 @@ export class UsersPage implements OnInit, OnDestroy {
   }
 
   /**
+   * A pending subtree landing releases the held grid once it ends. A newer landing owns
+   * the gate, so an answer of an older landing never releases it.
+   */
+  private settleLanding(token: number, gated: boolean): void {
+    if (gated && token === this.landingToken) this.landingPending.set(false);
+  }
+
+  /**
    * A count link of Fleet Status lands here (design section 8.4). The filters parse, a subtree
    * expands through the count answer, and the chips become the result. The parameter then leaves
    * the URL. A link that does not parse, or an answer that cannot honor the subtree, keeps the
@@ -338,6 +352,7 @@ export class UsersPage implements OnInit, OnDestroy {
     if (value === null) {
       // Parameter removal ends a pending landing. Its answer must not replace later chips.
       this.landingToken += 1;
+      this.landingPending.set(false);
       this.landedFilters = null;
       this.landingError.set(false);
       return;
@@ -346,6 +361,8 @@ export class UsersPage implements OnInit, OnDestroy {
     if (value === this.landedFilters) return;
     this.landedFilters = value;
     this.landingToken += 1;
+    // A new landing decides the gate again: a subtree link sets it before its count read.
+    this.landingPending.set(false);
     this.landingError.set(false);
     void this.applyDrillThrough(value, this.landingToken, this.principal());
   }
@@ -376,9 +393,15 @@ export class UsersPage implements OnInit, OnDestroy {
     const subtree = entries.data.some(
       (entry) => entry.field === 'orgUnitPath' && entry.operator === 'within',
     );
+    // A fresh grid must not query the old chips while the subtree expands. A grid that
+    // already loaded keeps its rows and refreshes once the new chips land.
+    const gated = subtree && !this.gridStarted;
+    if (gated && this.ownsLanding(token, principal))
+      this.landingPending.set(true);
     let orgUnits: UserFleetStatus['orgUnits'] = null;
     if (subtree) {
       const answer = await this.readUserFleetStatus();
+      this.settleLanding(token, gated);
       if (!this.ownsLanding(token, principal)) return;
       orgUnits = answer?.orgUnits ?? null;
       if (!orgUnits) {

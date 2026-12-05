@@ -78,8 +78,8 @@
     <p class="error" role="alert">{{ store.error() }}</p>
     } @if (landingError()) {
     <p class="error" role="alert">{{ invalidLinkText }}</p>
-    } @if (!store.syncLoaded() && !store.statusError()) { @if (!store.offline())
-    {
+    } @if ((!store.syncLoaded() || landingPending()) && !store.statusError()) {
+    @if (!store.offline()) {
     <p role="status">Loading users…</p>
     } } @else if (!sync() && !store.statusError()) {
     <section class="card" aria-labelledby="users-connect-title">
@@ -114,7 +114,7 @@
       </button>
       }
     </section>
-    } @else if (published()) {
+    } @else if (published() && !landingPending()) {
     <div class="filter-row">
       <div class="filters">
         @for (predicate of store.predicates(); track $index) {
