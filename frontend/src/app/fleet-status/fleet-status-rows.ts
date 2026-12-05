@@ -100,21 +100,25 @@ interface UnitCount {
  * The tree nodes of a set of counted rows, in path order. An ancestor without its own counted
  * row keeps its aggregated `total`, so `/Carts` holds the count of `/Carts/Library`
  * (section 7.3). The tree always holds the root, which counts every row when no root row is
- * answered.
+ * answered. The device tree appends that fallback root after the counted rows, as it always
+ * has. The user tree leads with it, because its root is the first row of the frame.
  */
 function unitNodes(
   counted: readonly UnitCount[],
   rootTotal: number,
+  rootLeads: boolean,
 ): Map<string, OrgUnitNode> {
   const nodes = new Map<string, OrgUnitNode>();
-  // The root always shows and always leads the tree. An answer without a counted root row still
-  // roots the tree at the entity count.
-  if (!counted.some((row) => row.path === '/' && row.total > 0))
+  const missingRoot = !counted.some((row) => row.path === '/' && row.total > 0);
+  if (missingRoot && rootLeads)
     nodes.set('/', { path: '/', total: rootTotal, children: [] });
   for (const row of counted) {
     if (row.total <= 0) continue;
     nodes.set(row.path, { path: row.path, total: row.total, children: [] });
   }
+  // The device tree keeps the base fallback: the root follows the counted rows.
+  if (missingRoot && !rootLeads)
+    nodes.set('/', { path: '/', total: rootTotal, children: [] });
   for (const path of [...nodes.keys()]) {
     if (path === '/') continue;
     let parent = parentOf(path);
@@ -169,6 +173,8 @@ export function orgUnitRows(
       }),
     ),
     answer.devices?.population ?? 0,
+    // The device tree keeps the base fallback order: the root follows the counted rows.
+    false,
   );
   const rows = unitRows(nodes, open, (node) => ({
     link: deviceFleetStatusLink(answer, {
@@ -317,6 +323,8 @@ export function userOrgUnitRows(
       }),
     ),
     answer.users?.total ?? 0,
+    // The user tree starts at its root (composition choice 7).
+    true,
   );
   return unitRows(nodes, open, (node) => ({
     link: userFleetStatusLink(answer, {

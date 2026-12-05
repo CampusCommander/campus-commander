@@ -86,6 +86,25 @@ describe('orgUnitRows', () => {
     expect(rows[2]).toMatchObject({ depth: 1, toggle: false });
   });
 
+  it('keeps the base fallback order when the answer holds no counted root row', () => {
+    const rows = orgUnitRows(
+      answer({
+        orgUnits: {
+          rows: [{ path: '/Staff', own: 622, total: 622 }],
+          truncated: false,
+        },
+      }),
+      new Set(['/']),
+    );
+    // The device tree appends its fallback root after the counted rows, as the base does.
+    expect(rows.map((row) => row.key)).toEqual([
+      '/Staff',
+      '/',
+      'deprovisioned',
+    ]);
+    expect(rows.map((row) => row.count)).toEqual([622, 4812, 37]);
+  });
+
   it('shows the units inside an open unit', () => {
     const rows = orgUnitRows(answer(), new Set(['/', '/Students']));
     expect(rows.map((row) => row.label)).toEqual([
