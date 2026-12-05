@@ -234,17 +234,22 @@ async function showAutoUpdateColumn(page: Page) {
 }
 
 /**
- * The grid lays out a revealed column's neighbors from the state it had before the reveal.
- * A route change saves the grid state and builds the grid again, which is the layout that
- * frame 05 shows. The reveal path of the grid library is recorded in the hand-off.
+ * The grid slides the following columns into place after a reveal. Wait for the neighbor to
+ * touch the new column's right edge, so a measurement never catches the slide mid-way.
  */
 async function settleReveal(page: Page) {
-  await page.getByRole('link', { name: 'Your account', exact: true }).click();
-  await page.getByRole('link', { name: 'Devices', exact: true }).click();
-  await expect(
-    page.getByRole('gridcell', { name: 'C0A1-0001', exact: true }),
-  ).toBeVisible();
-  await expect(columnHeader(page, 'autoUpdateThrough')).toBeVisible();
+  const column = columnHeader(page, 'autoUpdateThrough');
+  await expect(column).toBeVisible();
+  await expect
+    .poll(async () => {
+      const [columnBox, assetBox] = await Promise.all([
+        column.boundingBox(),
+        columnHeader(page, 'assetTag').boundingBox(),
+      ]);
+      if (!columnBox || !assetBox) return null;
+      return Math.round(assetBox.x - (columnBox.x + columnBox.width));
+    })
+    .toBe(0);
 }
 
 async function screenshot(page: Page, name: string) {
