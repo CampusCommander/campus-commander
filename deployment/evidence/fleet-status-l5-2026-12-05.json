@@ -1,0 +1,122 @@
+{
+  "schemaVersion": 1,
+  "check": "fleet-status-l5",
+  "status": "passed",
+  "recordedAt": "2026-12-05T23:09:43.842Z",
+  "durationMs": 924,
+  "sourceRevision": "86c9711bd28c33c83381949a50c0fb4659998808",
+  "sourceDirty": false,
+  "nodeVersion": "v24.19.0",
+  "scope": "https://www.googleapis.com/auth/admin.directory.user.readonly",
+  "command": "node --import ./libs/application-contracts/test-register.mjs deployment/google-proof/fleet-status-users-live.mjs <key-file> <subject> <client-id> <customer-id>",
+  "listParameters": {
+    "projection": "full",
+    "maxResults": 500,
+    "fields": "nextPageToken,users(id,primaryEmail,name(givenName,familyName,fullName),orgUnitPath,suspended,suspensionReason,archived,lastLoginTime,creationTime,isEnrolledIn2Sv,isAdmin,isDelegatedAdmin,organizations(primary,department,title),aliases,customSchemas)"
+  },
+  "counts": {
+    "pages": 1,
+    "listed": 2,
+    "distinct": 2,
+    "duplicateIds": 0,
+    "statuses": {
+      "active": 2,
+      "suspended": 0,
+      "archived": 0
+    },
+    "roles": {
+      "super": 1,
+      "delegated": 0,
+      "none": 1
+    },
+    "bothAdminFlags": 0,
+    "archivedAndSuspended": 0,
+    "admins": 1,
+    "adminsWithoutTwoStep": 0,
+    "rawSuspended": {
+      "true": 0,
+      "false": 2,
+      "missing": 0
+    },
+    "rawArchived": {
+      "true": 0,
+      "false": 2,
+      "missing": 0
+    },
+    "rawIsAdmin": {
+      "true": 1,
+      "false": 1,
+      "missing": 0
+    },
+    "rawIsDelegatedAdmin": {
+      "true": 0,
+      "false": 2,
+      "missing": 0
+    },
+    "rawIsEnrolledIn2Sv": {
+      "true": 1,
+      "false": 1,
+      "missing": 0
+    },
+    "treeRows": 1,
+    "treeTruncated": false,
+    "rootTotal": 2,
+    "rootSuspended": 0,
+    "total": 2,
+    "totalSuspended": 0,
+    "requests": 1
+  },
+  "http": {
+    "statuses": [
+      200
+    ]
+  },
+  "equalities": {
+    "total": {
+      "total": 2,
+      "distinct": 2,
+      "equal": true
+    },
+    "suspended": {
+      "totalSuspended": 0,
+      "statusCount": 0,
+      "equal": true
+    },
+    "statusSum": {
+      "active": 2,
+      "suspended": 0,
+      "archived": 0,
+      "total": 2,
+      "equal": true
+    },
+    "root": {
+      "rootTotal": 2,
+      "rootSuspended": 0,
+      "total": 2,
+      "totalSuspended": 0,
+      "equal": true
+    },
+    "admins": {
+      "count": 1,
+      "selected": 1,
+      "equal": true
+    },
+    "adminsWithoutTwoStep": {
+      "count": 0,
+      "selected": 0,
+      "equal": true
+    }
+  },
+  "findings": {
+    "l4Total": "equal",
+    "l4Suspended": "equal",
+    "statusForms": "every-flag-present",
+    "adminMask": "flags-in-mask",
+    "adminFlagForms": "every-flag-present",
+    "l5Admins": "equal",
+    "l5AdminsWithoutTwoStep": "equal",
+    "adminsAtLeastOne": "yes"
+  },
+  "suspendedUnits": 0,
+  "failure": null
+}
