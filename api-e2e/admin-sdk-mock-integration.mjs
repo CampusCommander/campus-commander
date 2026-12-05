@@ -1937,6 +1937,7 @@ async function runAdminSdkMockIntegration({
     `Refresh all publishes ${state.deviceCount} devices in ${syncSeconds.toFixed(1)} seconds: pass`,
     `the published count equals the mock count and a device battery class matches the mock telemetry: pass`,
     `Refresh Users publishes ${usersState.userCount} users: pass`,
+    `the Fleet Status user total equals userCount, and every link's grid count equals its count: pass`,
     `Grade level filters ${gradePage.matching} users with the C1 attribute ID: pass`,
     `Refresh Selected starts one job, claims every user, and refreshes ${refreshed.selected} users: pass`,
     'a fully claimed Refresh Selected answers 200 and starts no job: pass',
