@@ -52,6 +52,8 @@ const devicePage = z.object({
         annotatedAssetId: z.string().max(4096).optional(),
         orgUnitPath: z.string().min(1).max(4096),
         lastSync: z.string().max(64).optional(),
+        /** The date after which Google stops updates. It arrives as a date or a timestamp (E10). */
+        autoUpdateThrough: z.string().max(64).optional(),
         annotatedLocation: z.string().max(4096).optional(),
         annotatedUser: z.string().max(4096).optional(),
         notes: z.string().max(4096).optional(),
@@ -97,7 +99,7 @@ type TelemetryDevice = NonNullable<
 const batchEndpoint = 'https://www.googleapis.com/batch/admin/directory_v1';
 const directoryPath = '/admin/directory/v1';
 const deviceFields =
-  'deviceId,serialNumber,model,annotatedAssetId,orgUnitPath,lastSync,annotatedLocation,annotatedUser,notes,status';
+  'deviceId,serialNumber,model,annotatedAssetId,orgUnitPath,lastSync,autoUpdateThrough,annotatedLocation,annotatedUser,notes,status';
 const batchLimit = 1000;
 /** 250 devices with full notes and locations stay under this. */
 const batchResponseLimit = 4 * 1024 * 1024;
@@ -490,6 +492,21 @@ function instant(value: string | undefined): string | null {
   return Number.isFinite(time) ? new Date(time).toISOString() : null;
 }
 
+/** A calendar date, or that date at the start of an RFC 3339 timestamp. */
+const calendarDatePattern =
+  /^(\d{4}-\d{2}-\d{2})(?:[Tt](?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d+)?(?:[Zz]|[+-](?:[01]\d|2[0-3]):[0-5]\d))?$/;
+
+/**
+ * The calendar date of a support date (E10). A date and an RFC 3339 timestamp both keep the date
+ * part as written, because no time zone applies to a support date. An absent, empty, or unparsable
+ * value gives null, as `instant` does for `lastSync`, and the value never reaches a log.
+ */
+function calendar(value: string | undefined): string | null {
+  const match = calendarDatePattern.exec(value?.trim() ?? '');
+  if (!match || !z.regexes.date.test(match[1])) return null;
+  return match[1];
+}
+
 export function deviceObservation(device: DirectoryDevice): DeviceObservation {
   return deviceObservationSchema.parse({
     deviceId: device.deviceId,
@@ -498,6 +515,7 @@ export function deviceObservation(device: DirectoryDevice): DeviceObservation {
     assetTag: blank(device.annotatedAssetId),
     orgUnitPath: device.orgUnitPath,
     lastContact: instant(device.lastSync),
+    autoUpdateThrough: calendar(device.autoUpdateThrough),
     annotatedLocation: blank(device.annotatedLocation),
     annotatedUser: blank(device.annotatedUser),
     notes: blank(device.notes),
@@ -692,7 +710,7 @@ export class GoogleDeviceReader {
                 maxResults: 300,
                 projection: 'FULL',
                 fields:
-                  'nextPageToken,chromeosdevices(deviceId,serialNumber,model,annotatedAssetId,orgUnitPath,lastSync,annotatedLocation,annotatedUser,notes,status)',
+                  'nextPageToken,chromeosdevices(deviceId,serialNumber,model,annotatedAssetId,orgUnitPath,lastSync,autoUpdateThrough,annotatedLocation,annotatedUser,notes,status)',
                 ...(pageToken ? { pageToken } : {}),
               },
             })

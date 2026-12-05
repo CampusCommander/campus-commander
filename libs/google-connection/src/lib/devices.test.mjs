@@ -2,7 +2,11 @@ import assert from 'node:assert/strict';
 import { generateKeyPairSync } from 'node:crypto';
 import test from 'node:test';
 import { JWT, OAuth2Client } from 'google-auth-library';
-import { GoogleDeviceReader, statusResults } from './devices.ts';
+import {
+  GoogleDeviceReader,
+  deviceObservation,
+  statusResults,
+} from './devices.ts';
 import { GoogleBatchService } from './batch.ts';
 import { fakeGoogle } from './batch-fake.mjs';
 
@@ -61,6 +65,7 @@ test('device pages follow page tokens and normalize fields', async (t) => {
           annotatedAssetId: 'HS-0417',
           orgUnitPath: '/School A',
           lastSync: '2026-09-05T14:28:12.345Z',
+          autoUpdateThrough: '2030-06-30',
           annotatedLocation: 'Science wing',
           annotatedUser: 'avery.chen@example.org',
           notes: '  ',
@@ -85,7 +90,11 @@ test('device pages follow page tokens and normalize fields', async (t) => {
   assert.equal(calls[0].params.maxResults, 300);
   assert.equal(calls[0].params.projection, 'FULL');
   assert.equal(calls[0].params.pageToken, undefined);
-  assert.match(calls[0].params.fields, /annotatedUser/);
+  // The list mask asks for the support date and for no other field (FS2).
+  assert.equal(
+    calls[0].params.fields,
+    'nextPageToken,chromeosdevices(deviceId,serialNumber,model,annotatedAssetId,orgUnitPath,lastSync,autoUpdateThrough,annotatedLocation,annotatedUser,notes,status)',
+  );
   assert.equal(calls[1].params.pageToken, 'page-2');
   assert.deepEqual(pages[0][0], {
     deviceId: 'd1',
@@ -94,6 +103,7 @@ test('device pages follow page tokens and normalize fields', async (t) => {
     assetTag: 'HS-0417',
     orgUnitPath: '/School A',
     lastContact: '2026-09-05T14:28:12.345Z',
+    autoUpdateThrough: '2030-06-30',
     annotatedLocation: 'Science wing',
     annotatedUser: 'avery.chen@example.org',
     notes: null,
@@ -106,11 +116,50 @@ test('device pages follow page tokens and normalize fields', async (t) => {
     assetTag: null,
     orgUnitPath: '/',
     lastContact: null,
+    autoUpdateThrough: null,
     annotatedLocation: null,
     annotatedUser: null,
     notes: null,
     status: null,
   });
+});
+
+test('a device answer maps the support date to its calendar date with no zone shift', () => {
+  const observation = (autoUpdateThrough) =>
+    deviceObservation({
+      deviceId: 'd1',
+      orgUnitPath: '/',
+      ...(autoUpdateThrough === undefined ? {} : { autoUpdateThrough }),
+    });
+  // A date and an RFC 3339 timestamp both keep the date part as written (E10).
+  assert.equal(observation('2030-06-30').autoUpdateThrough, '2030-06-30');
+  assert.equal(
+    observation('2030-06-30T00:00:00.000Z').autoUpdateThrough,
+    '2030-06-30',
+  );
+  // A timestamp near midnight in another offset keeps its own date, because no zone applies.
+  assert.equal(
+    observation('2030-06-30T23:30:00-05:00').autoUpdateThrough,
+    '2030-06-30',
+  );
+  assert.equal(
+    observation('2030-07-01T00:30:00+13:00').autoUpdateThrough,
+    '2030-07-01',
+  );
+  assert.equal(
+    observation('2032-02-29T12:00:00Z').autoUpdateThrough,
+    '2032-02-29',
+    'A leap day stays that day.',
+  );
+  // An absent, empty, or unparsable value has no date.
+  assert.equal(observation(undefined).autoUpdateThrough, null);
+  assert.equal(observation('').autoUpdateThrough, null);
+  assert.equal(observation('   ').autoUpdateThrough, null);
+  assert.equal(observation('June 2030').autoUpdateThrough, null);
+  assert.equal(observation('2030/06/30').autoUpdateThrough, null);
+  assert.equal(observation('2030-02-30').autoUpdateThrough, null);
+  assert.equal(observation('2030-06-30T25:00:00Z').autoUpdateThrough, null);
+  assert.equal(observation('2030-06-30T00:00:00').autoUpdateThrough, null);
 });
 
 test('device pages read every Asset tag that Google stores', async (t) => {
@@ -359,7 +408,20 @@ test('deviceBatch reads each device once and reports missing devices', async (t)
       ],
     ],
   );
-  assert.match(google.sent[0][0].query.fields, /^deviceId,serialNumber,/);
+  // The get mask asks for the support date and for no other field (FS2).
+  assert.deepEqual(google.sent[0][0].query.fields.split(','), [
+    'deviceId',
+    'serialNumber',
+    'model',
+    'annotatedAssetId',
+    'orgUnitPath',
+    'lastSync',
+    'autoUpdateThrough',
+    'annotatedLocation',
+    'annotatedUser',
+    'notes',
+    'status',
+  ]);
   assert.deepEqual(
     result.devices.map((device) => device.serialNumber),
     ['S-d1'],
