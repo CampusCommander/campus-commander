@@ -725,11 +725,15 @@ export async function qualifyDeviceExportImport({
               expiresAt: '2026-12-06T00:00:00.000Z',
             };
           },
-          async publish() {},
+          async publish() {
+            return undefined;
+          },
           async remove() {
             return true;
           },
-          async close() {},
+          async close() {
+            return undefined;
+          },
         };
         const worker = new DeviceExportJobs(runtime, store, {
           timers: { setInterval: () => 0, clearInterval: () => undefined },

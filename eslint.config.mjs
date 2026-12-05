@@ -34,7 +34,12 @@ export default [
           // exercise the users routes over HTTP against a disposable database.
           // The api project already imports the deployment configuration
           // parser, so the test-only harness imports close a project cycle.
-          ignoredCircularDependencies: [['api', 'deployment']],
+          // The same harness runs the real worker export job, and the worker
+          // imports the deployment configuration parser too.
+          ignoredCircularDependencies: [
+            ['api', 'deployment'],
+            ['worker', 'deployment'],
+          ],
           allow: ['^.*/eslint(\\.base)?\\.config\\.[cm]?[jt]s$'],
           depConstraints: [
             {
