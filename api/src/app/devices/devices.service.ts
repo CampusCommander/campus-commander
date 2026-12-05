@@ -401,8 +401,12 @@ export class DevicesService {
             noReport: sum('battery_no_report'),
             unavailable: sum('battery_unavailable'),
           },
-          // Slice FS2 fills the auto-update counts.
-          autoUpdate: null,
+          autoUpdate: {
+            expired: sum('expired'),
+            within12Months: sum('within_12_months'),
+            later: sum('later'),
+            noData: sum('no_data'),
+          },
         });
       },
       null,

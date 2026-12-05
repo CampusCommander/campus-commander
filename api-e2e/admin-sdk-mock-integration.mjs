@@ -474,6 +474,60 @@ async function runAdminSdkMockIntegration({
     fleet.devices.population,
     'The battery classes add up to the population.',
   );
+  // FS2b: the Auto-update expiration bands of section 7.2.
+  const autoUpdateKeys = ['expired', 'within12Months', 'later', 'noData'];
+  assert.equal(
+    autoUpdateKeys.reduce((total, key) => total + fleet.autoUpdate[key], 0),
+    fleet.devices.population,
+    'The support-date bands add up to the population.',
+  );
+  assert.ok(
+    fleet.autoUpdate.noData > 0,
+    'The harness domain holds a device without a support date (M1).',
+  );
+  // M2: the harness domain holds a device that never synced.
+  assert.ok(
+    fleet.contact.never > 0,
+    'The harness domain holds a device with no lastSync (M2).',
+  );
+  const datePage = async (body) =>
+    JSON.parse(
+      (
+        await call('/api/devices/query', {
+          method: 'POST',
+          headers: headers(),
+          body,
+        })
+      ).text,
+    ).page;
+  // A device without the stored date has an empty cell and counts as No data.
+  const noDate = await datePage({
+    predicates: [{ field: 'autoUpdateThrough', operator: 'isEmpty' }],
+    limit: queryLimit,
+  });
+  assert.equal(noDate.matching, fleet.autoUpdate.noData);
+  assert.ok(
+    noDate.rows.length > 0,
+    'A device without a support date is a row.',
+  );
+  assert.ok(
+    noDate.rows.every(
+      (row) =>
+        row.autoUpdateThrough === null || row.autoUpdateThrough === undefined,
+    ),
+    'A device without a support date holds an empty cell.',
+  );
+  // The grid carries the stored calendar date, with no time and no zone.
+  const dated = await datePage({
+    sort: { field: 'autoUpdateThrough', direction: 'desc' },
+    limit: 1,
+  });
+  assert.equal(dated.rows.length, 1);
+  assert.match(
+    dated.rows[0].autoUpdateThrough,
+    /^\d{4}-\d{2}-\d{2}$/,
+    `The grid carries a support date: ${JSON.stringify(dated.rows[0])}`,
+  );
   const fleetCounts = [
     [
       'devices.population',
@@ -493,6 +547,11 @@ async function runAdminSdkMockIntegration({
     ...Object.entries(fleet.battery).map(([key, value]) => [
       `battery.${key}`,
       { section: 'battery', key },
+      value,
+    ]),
+    ...Object.entries(fleet.autoUpdate).map(([key, value]) => [
+      `autoUpdate.${key}`,
+      { section: 'autoUpdate', key },
       value,
     ]),
     ...fleet.orgUnits.rows.map((row) => [

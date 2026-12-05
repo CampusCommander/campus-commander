@@ -167,6 +167,17 @@ export async function qualifyFleetStatus({ runtime, migrator, issuer }) {
     },
   ];
   const deviceIds = devices.map((device) => device.id);
+  /** The support-date fixture of FS2b. It holds its own subtree, so its counts stand apart. */
+  const expiryIds = [
+    'fs2b-01',
+    'fs2b-02',
+    'fs2b-03',
+    'fs2b-04',
+    'fs2b-05',
+    'fs2b-06',
+    'fs2b-07',
+    'fs2b-08',
+  ];
 
   const seedDevice = (device) =>
     migrator.query(
@@ -606,7 +617,7 @@ export async function qualifyFleetStatus({ runtime, migrator, issuer }) {
     // A leftover of a failed earlier run is not part of this fixture.
     await migrator.query(
       'DELETE FROM cc.devices WHERE customer_id=$1 AND device_id=ANY($2::text[])',
-      [customer, deviceIds],
+      [customer, [...deviceIds, ...expiryIds]],
     );
 
     baseline = await readGroups((text, values) => migrator.query(text, values));
@@ -701,7 +712,34 @@ export async function qualifyFleetStatus({ runtime, migrator, issuer }) {
           population,
           'The five battery classes add up to the population.',
         );
-        assert.equal(answerAtHand.autoUpdate, null);
+        assert.equal(
+          answerAtHand.autoUpdate.expired - sum(baseline, 'expired'),
+          0,
+          'No seeded row holds a date before today.',
+        );
+        assert.equal(
+          answerAtHand.autoUpdate.within12Months -
+            sum(baseline, 'within_12_months'),
+          0,
+        );
+        assert.equal(answerAtHand.autoUpdate.later - sum(baseline, 'later'), 0);
+        // Every seeded row holds no support date, so the No data band holds the population.
+        assert.equal(
+          answerAtHand.autoUpdate.noData - sum(baseline, 'no_data'),
+          population,
+        );
+        assert.equal(
+          answerAtHand.autoUpdate.expired +
+            answerAtHand.autoUpdate.within12Months +
+            answerAtHand.autoUpdate.later +
+            answerAtHand.autoUpdate.noData -
+            ['expired', 'within_12_months', 'later', 'no_data'].reduce(
+              (total, column) => total + sum(baseline, column),
+              0,
+            ),
+          population,
+          'The four support-date bands add up to the population.',
+        );
         assert.equal(answerAtHand.timeZone, timeZone);
         assert.equal(answerAtHand.readAt, readAt.toISOString());
         assert.deepEqual(answerAtHand.cutoffs, cutoffs);
@@ -818,6 +856,115 @@ export async function qualifyFleetStatus({ runtime, migrator, issuer }) {
       },
     );
 
+    // FS2b: the Auto-update expiration counts of section 7.2, on a subtree of their own. The four
+    // bands are measured as a delta, so a row that another suite leaves behind cannot move a count.
+    await check(
+      'T1: the four support-date bands at today, at 12 months, and around them',
+      async () => {
+        await migrator.query(
+          'DELETE FROM cc.devices WHERE customer_id=$1 AND device_id=ANY($2::text[])',
+          [customer, expiryIds],
+        );
+        const before = await readGroups((text, values) =>
+          migrator.query(text, values),
+        );
+        const expiry = [
+          // The day before today is Expired, and today itself is Within 12 months.
+          {
+            id: 'fs2b-01',
+            path: '/FS2b/Expired',
+            status: 'ACTIVE',
+            date: '2026-06-14',
+          },
+          {
+            id: 'fs2b-02',
+            path: '/FS2b/Within',
+            status: 'ACTIVE',
+            date: '2026-06-15',
+          },
+          // The day before the later cutoff is Within 12 months, and the cutoff is Later.
+          {
+            id: 'fs2b-03',
+            path: '/FS2b/Within',
+            status: 'DISABLED',
+            date: '2027-06-14',
+          },
+          {
+            id: 'fs2b-04',
+            path: '/FS2b/Later',
+            status: 'ACTIVE',
+            date: '2027-06-15',
+          },
+          {
+            id: 'fs2b-05',
+            path: '/FS2b/Later',
+            status: 'ACTIVE',
+            date: '2028-02-29',
+          },
+          // A device without a support date is No data.
+          { id: 'fs2b-06', path: '/FS2b/NoData', status: 'ACTIVE', date: null },
+          // A deprovisioned device is outside the population, whatever its date.
+          {
+            id: 'fs2b-07',
+            path: '/FS2b/Deprovisioned',
+            status: 'DEPROVISIONED',
+            date: '2026-06-14',
+          },
+          {
+            id: 'fs2b-08',
+            path: '/FS2b/Deprovisioned',
+            status: 'DEPROVISIONED',
+            date: null,
+          },
+        ];
+        for (const device of expiry)
+          await migrator.query(
+            `INSERT INTO cc.devices(customer_id,device_id,serial_number,org_unit_path,status,
+               last_contact,auto_update_through,battery_status,last_entity_sync)
+             VALUES($1,$2,$3,$4,$5,$6,$7::date,'no-report',clock_timestamp())`,
+            [
+              customer,
+              device.id,
+              `SN-${device.id}`,
+              device.path,
+              device.status,
+              cutoffs.contact7,
+              device.date,
+            ],
+          );
+        answerAtHand = await answer();
+        const band = (column, key) =>
+          answerAtHand.autoUpdate[key] - sum(before, column);
+        assert.equal(answerAtHand.cutoffs.today, '2026-06-15');
+        assert.equal(answerAtHand.cutoffs.expirationLater, '2027-06-15');
+        assert.equal(band('expired', 'expired'), 1, 'The day before today.');
+        assert.equal(
+          band('within_12_months', 'within12Months'),
+          2,
+          'Today and the day before the later cutoff.',
+        );
+        assert.equal(band('later', 'later'), 2, 'The cutoff and the leap day.');
+        assert.equal(
+          band('no_data', 'noData'),
+          1,
+          'One population device holds no date.',
+        );
+        assert.equal(
+          band('expired', 'expired') +
+            band('within_12_months', 'within12Months') +
+            band('later', 'later') +
+            band('no_data', 'noData'),
+          answerAtHand.devices.population - sum(before, 'population'),
+          'The four bands add up to the population.',
+        );
+        // The deprovisioned rows hold a date before today and none, and count in no band.
+        assert.equal(
+          answerAtHand.devices.deprovisioned - sum(before, 'deprovisioned'),
+          2,
+        );
+      },
+    );
+
     await check(
       'T4: every count with a link matches the grid count',
       async () => {
@@ -861,6 +1008,12 @@ export async function qualifyFleetStatus({ runtime, migrator, issuer }) {
             `battery.${key}`,
             { section: 'battery', key },
             answerAtHand.battery[key],
+          );
+        for (const key of ['expired', 'within12Months', 'later', 'noData'])
+          addLink(
+            `autoUpdate.${key}`,
+            { section: 'autoUpdate', key },
+            answerAtHand.autoUpdate[key],
           );
         for (const entry of answerAtHand.orgUnits.rows)
           addLink(
@@ -1515,9 +1668,14 @@ export async function qualifyFleetStatus({ runtime, migrator, issuer }) {
           });
           await fixture.migrator.query(
             `INSERT INTO cc.devices(customer_id,device_id,serial_number,org_unit_path,
-               status,last_contact,battery_status,last_entity_sync)
+               status,last_contact,auto_update_through,battery_status,last_entity_sync)
              SELECT $1,'fs3b-scale-d'||g,'SN-scale-'||g,'/Scale/Unit '||(g%1000),
-               'ACTIVE',clock_timestamp()-interval '10 days','no-report',clock_timestamp()
+               'ACTIVE',clock_timestamp()-interval '10 days',
+               -- A quarter holds no date, and the rest spread around the injected cutoff
+               -- date, so the statement compares every support-date band instead of reading a
+               -- null column.
+               CASE WHEN g%4=0 THEN NULL ELSE date '2026-06-15'+((g%800)-400) END,
+               'no-report',clock_timestamp()
              FROM generate_series(1,400000) g`,
             [scaleCustomer],
           );

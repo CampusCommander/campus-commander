@@ -72,6 +72,10 @@ const group = {
   battery_replace_now: 0,
   battery_no_report: 0,
   battery_unavailable: 0,
+  expired: 0,
+  within_12_months: 1,
+  later: 1,
+  no_data: 1,
 };
 
 let app;
@@ -312,7 +316,12 @@ test('a caller with devices:read reads the Fleet Status object itself', async ()
     noReport: 0,
     unavailable: 0,
   });
-  assert.equal(answer.body.autoUpdate, null);
+  assert.deepEqual(answer.body.autoUpdate, {
+    expired: 0,
+    within12Months: 1,
+    later: 1,
+    noData: 1,
+  });
   assert.deepEqual(answer.body.orgUnits, {
     rows: [
       { path: '/', own: 0, total: 3 },
