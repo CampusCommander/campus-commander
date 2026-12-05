@@ -13,16 +13,26 @@ The [client review runbook](client-review.md#review-against-admin-sdk-mock) desc
 The root `package.json` pins the release tarball in `devDependencies`:
 
 ```text
-https://github.com/CampusCommander/admin-sdk-mock/releases/download/v0.5.0/campuscommander-admin-sdk-mock-0.5.0.tgz
+https://github.com/CampusCommander/admin-sdk-mock/releases/download/v0.6.0/campuscommander-admin-sdk-mock-0.6.0.tgz
 ```
 
-The `package-lock.json` records that URL, the version `0.5.0`, and this sha512 integrity hash:
+The `package-lock.json` records that URL, the version `0.6.0`, and this sha512 integrity hash:
 
 ```text
-sha512-umdhjqztrrb5CI8MDbZCshrN9qmGVk8NSddNvOHgGEVGI5e1VGF7NWhhiC8jDh7SAnqQh+lsU83io3+Tx327HA==
+sha512-0x+COX77TPGsqowLTB8zZa28o/Ed4cFnSaQdY2EBRIqJxywLUh4nCb6vOYgqyyVXmfS/S3OfGSEO1gtuOTSRCg==
 ```
 
 The package needs Node 24.11 or later. CI pins Node 24.19.0.
+
+Version 0.6.0 adds the per-user flag `isDelegatedAdmin` and three seed rates for admins.
+The seed rate `superAdmins` takes a whole number from 0 to 20, and it defaults to 2.
+The seed rates `delegatedAdmins` and `adminsWithout2Sv` take a share from 0 to 0.05 and from 0 to 1.
+They default to 0.0075 and 0.1.
+Each generated tier seeds its super admins from the active staff.
+It seeds `round(users × 0.0075)` delegated admins.
+One user holds both flags, and at least one seeded admin is suspended.
+With `customSchemas`, a share of the active admins reads `isEnrolledIn2Sv: false`.
+The user count and each `suspended` value stay those of 0.5.0.
 
 Version 0.5.0 adds devices without a support date and devices that never synced.
 The opt-in seed rates `noSupportDate` and `neverSynced` take a share from 0 to 0.1, and each defaults to 0.
@@ -240,6 +250,29 @@ The harness domain held 8 devices without `autoUpdateThrough` and 3 devices with
 `npm exec -- nx run api-e2e:admin-sdk-mock-fixture-test` passed seven checks.
 `npm exec -- nx run api-e2e:client-review-mock` reached its ready banner with `admin-sdk-mock 0.5.0, tier medium, 7000 devices`.
 A `SIGINT` then removed every review container.
+
+## Verified on 2026-12-05
+
+`npm ci` installed the 0.6.0 pin on Node 24.19.0 and npm 11.19.1.
+The lockfile entry holds the tarball URL, the version `0.6.0`, and the integrity hash above.
+`npm exec -- admin-sdk-mock config validate admin-sdk-mock.json` printed `admin-sdk-mock.json is valid.`
+
+The review harness started the pinned package in a container.
+Its ready event reported version `0.6.0`.
+The harness domain at `small` held 563 users and 22 suspended users.
+It held 5 super admins and 4 delegated admins.
+Two of its users held both flags.
+It held 1 suspended admin and 1 active admin without two-step verification.
+The harness domain at `medium` held 6,703 users and 251 suspended users.
+It held 5 super admins and 50 delegated admins.
+One of its users held both flags.
+It held 3 suspended admins and 5 active admins without two-step verification.
+The `medium` tier held 248 suspended users outside the archived group.
+`npm exec -- nx run google-connection:test` passed 460 tests.
+`npm exec -- nx run api-e2e:admin-sdk-mock-integration` passed every check with the customer `C0mw85f16` and 600 devices.
+`npm exec -- nx run api-e2e:admin-sdk-mock-fixture-test` passed seven checks.
+`npm exec -- nx run api-e2e:client-review-mock` reached its ready banner with `admin-sdk-mock 0.6.0, tier medium, 7000 devices`.
+The stop removed every review container.
 
 ## Scale observation
 
