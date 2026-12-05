@@ -65,6 +65,9 @@ All scopes use the `https://www.googleapis.com/auth/` prefix.
 | Optional school OU references | [orgunits.list](https://developers.google.com/workspace/admin/directory/reference/rest/v1/orgunits/list)                               | `admin.directory.orgunit.readonly`         | HTTP 200                                |
 | ChromeOS device inventory     | [chromeosdevices.list](https://developers.google.com/workspace/admin/directory/reference/rest/v1/chromeosdevices/list)                 | `admin.directory.device.chromeos.readonly` | HTTP 200, empty collection (2026-10-16) |
 | ChromeOS battery telemetry    | [customers.telemetry.devices.list](https://developers.google.com/chrome/management/reference/rest/v1/customers.telemetry.devices/list) | `chrome.management.telemetry.readonly`     | HTTP 200, empty collection (2026-10-16) |
+| Google user inventory         | [users.list](https://developers.google.com/workspace/admin/directory/reference/rest/v1/users/list)                                     | `admin.directory.user.readonly`            | HTTP 200 (2026-12-05)                   |
+
+The user inventory row comes from live check L4 on 2026-12-05 ([evidence](../../deployment/evidence/fleet-status-l4-2026-12-05.json)).
 
 The controlled customer returned one primary domain, zero secondary domains, zero alias domains, and two OUs.
 Google returned exactly the three requested scopes.
