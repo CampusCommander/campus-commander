@@ -19,10 +19,12 @@ import {
   type DevicePredicate,
 } from '@campus/application-contracts';
 import {
+  AUTO_UPDATE_DATE_OPERATORS,
   BATTERY_LABELS,
   DATE_OPERATORS,
   DEVICE_STATUS_LABELS,
   TEXT_OPERATORS,
+  dateInputToCalendarDate,
   dateInputToIso,
   dateInputValue,
   fieldFor,
@@ -80,6 +82,7 @@ export class DeviceFilter {
   protected readonly unitSearch = signal('');
   protected readonly textOperators = TEXT_OPERATORS;
   protected readonly dateOperators = DATE_OPERATORS;
+  protected readonly autoUpdateDateOperators = AUTO_UPDATE_DATE_OPERATORS;
   protected readonly batteryOptions = Object.entries(BATTERY_LABELS) as [
     BatteryFilterValue,
     string,
@@ -152,13 +155,20 @@ export class DeviceFilter {
       : parsed.data;
   });
 
+  /** The predicate value of a date input: a calendar date or a local midnight timestamp. */
+  private dateValue(field: DeviceField, value: string): string | null {
+    return field.id === 'autoUpdateThrough'
+      ? dateInputToCalendarDate(value)
+      : dateInputToIso(value);
+  }
+
   private datePredicate(field: DeviceField): unknown {
     if (this.operator() === 'between')
       return {
         field: field.id,
         operator: 'between',
-        after: dateInputToIso(this.value()),
-        before: dateInputToIso(this.beforeValue()),
+        after: this.dateValue(field, this.value()),
+        before: this.dateValue(field, this.beforeValue()),
       };
     if (this.operator() === 'isEmpty')
       return { field: field.id, operator: 'isEmpty' };
@@ -166,12 +176,12 @@ export class DeviceFilter {
       return {
         field: field.id,
         operator: 'beforeOrEmpty',
-        value: dateInputToIso(this.value()),
+        value: this.dateValue(field, this.value()),
       };
     return {
       field: field.id,
       operator: this.operator(),
-      value: dateInputToIso(this.value()),
+      value: this.dateValue(field, this.value()),
     };
   }
 
@@ -261,12 +271,18 @@ export class DeviceFilter {
     else if (predicate.field === 'status') this.status.set(predicate.values);
     else if (predicate.field === 'orgUnitPath')
       this.unitValues.set(predicate.values);
-    else if (predicate.field === 'lastContact') {
+    else if (
+      predicate.field === 'lastContact' ||
+      predicate.field === 'autoUpdateThrough'
+    ) {
+      // A calendar date keeps its day. A contact time becomes the chosen local day.
+      const input = (value: string) =>
+        predicate.field === 'autoUpdateThrough' ? value : dateInputValue(value);
       if (predicate.operator === 'between') {
-        this.value.set(dateInputValue(predicate.after));
-        this.beforeValue.set(dateInputValue(predicate.before));
+        this.value.set(input(predicate.after));
+        this.beforeValue.set(input(predicate.before));
       } else if (predicate.operator !== 'isEmpty')
-        this.value.set(dateInputValue(predicate.value));
+        this.value.set(input(predicate.value));
     } else if ('value' in predicate) this.value.set(predicate.value);
   }
 

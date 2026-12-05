@@ -21,6 +21,7 @@ const columns = {
   annotatedLocation: 'd.annotated_location',
   annotatedUser: 'd.annotated_user',
   notes: 'd.notes',
+  autoUpdateThrough: 'd.auto_update_through',
 } as const;
 /** A failed telemetry read in the published sync makes every battery unavailable. */
 const batteryStatus =
@@ -104,6 +105,17 @@ function predicateClauses(
       else
         clauses.push(
           `d.last_contact ${predicate.operator === 'before' ? '<' : '>='} ${add(predicate.value)}::timestamptz`,
+        );
+    } else if (predicate.field === 'autoUpdateThrough') {
+      if (predicate.operator === 'between')
+        clauses.push(
+          `(d.auto_update_through >= ${add(predicate.after)}::date AND d.auto_update_through < ${add(predicate.before)}::date)`,
+        );
+      else if (predicate.operator === 'isEmpty')
+        clauses.push('d.auto_update_through IS NULL');
+      else
+        clauses.push(
+          `d.auto_update_through ${predicate.operator === 'before' ? '<' : '>='} ${add(predicate.value)}::date`,
         );
     } else {
       const column = columns[predicate.field];

@@ -186,6 +186,8 @@ function sortValue(
       return row.status;
     case 'lastContact':
       return row.lastContact;
+    case 'autoUpdateThrough':
+      return row.autoUpdateThrough ?? null;
     case 'annotatedLocation':
       return row.annotatedLocation;
     case 'annotatedUser':

@@ -47,13 +47,14 @@ import { SideBarModule } from '@libregrid/side-bar';
 import { ColumnsToolPanelModule } from '@libregrid/columns-tool-panel';
 import { FiltersToolPanelModule } from '@libregrid/filters-tool-panel';
 import { StatusBarModule } from '@libregrid/status-bar';
-import type {
-  DeviceOrgUnit,
-  DevicePage,
-  DevicePredicate,
-  DeviceReportFieldId,
-  DeviceRow,
-  DeviceUpdateField,
+import {
+  DEVICE_REPORT_FIELD_IDS,
+  type DeviceOrgUnit,
+  type DevicePage,
+  type DevicePredicate,
+  type DeviceReportFieldId,
+  type DeviceRow,
+  type DeviceUpdateField,
 } from '@campus/application-contracts';
 import {
   GRID_UPDATE_FIELDS,
@@ -494,14 +495,14 @@ export class DeviceGrid implements OnInit {
    * has not started yet answers the columns that its default state shows.
    */
   reportColumns(): DeviceReportFieldId[] {
-    const fields = new Set<string>(DEVICE_FIELDS.map((field) => field.id));
+    const reportFields = new Set<string>(DEVICE_REPORT_FIELD_IDS);
     const state = this.api?.getColumnState();
     if (!state)
-      return DEVICE_FIELDS.filter((field) => !field.optional).map(
-        (field) => field.id,
-      );
+      return DEVICE_FIELDS.filter(
+        (field) => !field.optional && reportFields.has(field.id),
+      ).map((field) => field.id as DeviceReportFieldId);
     return state
-      .filter((column) => !column.hide && fields.has(column.colId))
+      .filter((column) => !column.hide && reportFields.has(column.colId))
       .map((column) => column.colId as DeviceReportFieldId);
   }
 

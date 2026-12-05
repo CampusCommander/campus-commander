@@ -9,8 +9,11 @@ import {
   expandDeviceDrillThrough,
 } from '@campus/application-contracts';
 import {
+  AUTO_UPDATE_DATE_OPERATORS,
   batteryText,
+  calendarDateText,
   chipLabel,
+  dateInputToCalendarDate,
   dateInputToIso,
   dateInputValue,
   DEVICE_FIELDS,
@@ -95,6 +98,35 @@ describe('device fields', () => {
         },
         'Device contact before or empty: Nov 2, 2026',
       ],
+      [
+        {
+          field: 'autoUpdateThrough',
+          operator: 'before',
+          value: '2026-11-30',
+        },
+        'Auto-update expiration before: Nov 30, 2026',
+      ],
+      [
+        {
+          field: 'autoUpdateThrough',
+          operator: 'after',
+          value: '2027-11-30',
+        },
+        'Auto-update expiration on or after: Nov 30, 2027',
+      ],
+      [
+        {
+          field: 'autoUpdateThrough',
+          operator: 'between',
+          after: '2026-11-30',
+          before: '2028-02-29',
+        },
+        'Auto-update expiration between: Nov 30, 2026 and Feb 29, 2028',
+      ],
+      [
+        { field: 'autoUpdateThrough', operator: 'isEmpty' },
+        'Auto-update expiration is empty',
+      ],
     ];
     for (const [predicate, label] of cases)
       expect(chipLabel(predicate)).toBe(label);
@@ -108,7 +140,7 @@ describe('device fields', () => {
       'Serial contains "asset"',
     ]);
     const empty = suggestions('');
-    expect(empty.fields).toHaveLength(10);
+    expect(empty.fields).toHaveLength(11);
     expect(empty.shortcuts).toEqual([]);
   });
 
@@ -137,6 +169,34 @@ describe('device fields', () => {
     ).toBe('Annotated user contains: maya.chen@example.org');
     expect(chipLabel({ field: 'annotatedUser', operator: 'isEmpty' })).toBe(
       'Annotated user is empty',
+    );
+  });
+
+  it('offers Auto-update expiration directly after Model with its four operators', () => {
+    const ids = DEVICE_FIELDS.map((field) => field.id);
+    expect(ids.indexOf('autoUpdateThrough')).toBe(ids.indexOf('model') + 1);
+    expect(
+      DEVICE_FIELDS.find((field) => field.id === 'autoUpdateThrough'),
+    ).toMatchObject({
+      label: 'Auto-update expiration',
+      kind: 'date',
+      optional: true,
+      width: 230,
+    });
+    expect(
+      AUTO_UPDATE_DATE_OPERATORS.map((operator) => operator.label),
+    ).toEqual(['Before', 'On or after', 'Between', 'Is empty']);
+  });
+
+  it('writes a calendar date without a time zone shift', () => {
+    expect(calendarDateText('2030-06-30')).toBe('Jun 30, 2030');
+    expect(calendarDateText('2028-02-29')).toBe('Feb 29, 2028');
+    expect(dateInputToCalendarDate('2030-06-30')).toBe('2030-06-30');
+    expect(dateInputToCalendarDate('2030-02-30')).toBeNull();
+    expect(dateInputToCalendarDate('2030-06-30T00:00:00Z')).toBeNull();
+    // A contact time keeps its local-midnight form.
+    expect(dateInputToIso('2026-10-01')).toBe(
+      new Date(2026, 9, 1).toISOString(),
     );
   });
 
