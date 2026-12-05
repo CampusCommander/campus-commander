@@ -2,14 +2,19 @@ import type {
   DeviceFleetStatus,
   UserFleetStatus,
 } from '@campus/application-contracts';
-import { userFleetStatusLink } from '@campus/application-contracts';
 import {
+  deviceFleetStatusLink,
+  userFleetStatusLink,
+} from '@campus/application-contracts';
+import {
+  autoUpdateRows,
   batteryRows,
   contactRows,
+  deviceStatusRows,
   orgUnitLabel,
   orgUnitRows,
-  suspendedRows,
   userOrgUnitRows,
+  userStatusRows,
 } from './fleet-status-rows';
 
 function answer(overrides: Partial<DeviceFleetStatus> = {}): DeviceFleetStatus {
@@ -38,8 +43,8 @@ function answer(overrides: Partial<DeviceFleetStatus> = {}): DeviceFleetStatus {
     devices: {
       population: 4812,
       total: 4849,
-      active: 4780,
-      disabled: 32,
+      active: 4771,
+      disabled: 41,
       deprovisioned: 37,
       otherStatus: 0,
     },
@@ -70,7 +75,12 @@ function answer(overrides: Partial<DeviceFleetStatus> = {}): DeviceFleetStatus {
       noReport: 451,
       unavailable: 36,
     },
-    autoUpdate: null,
+    autoUpdate: {
+      expired: 312,
+      within12Months: 640,
+      later: 3801,
+      noData: 59,
+    },
     ...overrides,
   };
 }
@@ -369,6 +379,174 @@ describe('batteryRows', () => {
   });
 });
 
+describe('deviceStatusRows', () => {
+  it('lists the three status rows and In district in the drawn order', () => {
+    const rows = deviceStatusRows(answer());
+    expect(rows.map((row) => [row.label, row.count, row.kind])).toEqual([
+      ['Active', 4771, 'row'],
+      ['Disabled', 41, 'row'],
+      ['Deprovisioned', 37, 'row'],
+      ['In district', 4849, 'total'],
+    ]);
+    // The status rows partition the district count (Decision 1).
+    expect(rows.slice(0, 3).reduce((sum, row) => sum + row.count, 0)).toBe(
+      rows[3].count,
+    );
+  });
+
+  it('writes the accessible name of each count link', () => {
+    const rows = deviceStatusRows(answer());
+    expect(rows.map((row) => row.aria)).toEqual([
+      '4,771 devices, active',
+      '41 devices, disabled',
+      '37 devices, deprovisioned',
+      '4,849 devices in district',
+    ]);
+  });
+
+  it('builds every link with the FS1a function', () => {
+    const source = answer();
+    const rows = deviceStatusRows(source);
+    expect(rows[0].link).toBe(
+      deviceFleetStatusLink(source, { section: 'devices', key: 'active' }),
+    );
+    expect(rows[1].link).toBe(
+      deviceFleetStatusLink(source, { section: 'devices', key: 'disabled' }),
+    );
+    expect(rows[2].link).toBe(
+      deviceFleetStatusLink(source, {
+        section: 'devices',
+        key: 'deprovisioned',
+      }),
+    );
+    expect(rows[3].link).toBe(
+      deviceFleetStatusLink(source, { section: 'devices', key: 'total' }),
+    );
+    const filters = (href: string | null) =>
+      new URL(href ?? '', 'http://router').searchParams.get('filters');
+    // Each status link carries one Status value (Decision 2), and the total carries none.
+    expect(filters(rows[0].link)).toBe(
+      JSON.stringify([{ field: 'status', operator: 'is', values: ['ACTIVE'] }]),
+    );
+    expect(filters(rows[1].link)).toBe(
+      JSON.stringify([
+        { field: 'status', operator: 'is', values: ['DISABLED'] },
+      ]),
+    );
+    expect(filters(rows[3].link)).toBe('[]');
+  });
+
+  it('shows Other status above 0 without a link and keeps it out of the total row', () => {
+    const rows = deviceStatusRows(
+      answer({
+        devices: {
+          population: 4812,
+          total: 4853,
+          active: 4771,
+          disabled: 41,
+          deprovisioned: 37,
+          otherStatus: 4,
+        },
+      }),
+    );
+    expect(rows.map((row) => row.label)).toEqual([
+      'Active',
+      'Disabled',
+      'Deprovisioned',
+      'Other status',
+      'In district',
+    ]);
+    expect(rows[3]).toMatchObject({
+      count: 4,
+      link: null,
+      kind: 'row',
+    });
+  });
+
+  it('shows a zero count without a link', () => {
+    const rows = deviceStatusRows(
+      answer({
+        devices: {
+          population: 0,
+          total: 0,
+          active: 0,
+          disabled: 0,
+          deprovisioned: 0,
+          otherStatus: 0,
+        },
+      }),
+    );
+    expect(rows.map((row) => row.label)).toEqual([
+      'Active',
+      'Disabled',
+      'Deprovisioned',
+      'In district',
+    ]);
+    expect(rows.every((row) => row.link === null)).toBe(true);
+  });
+
+  it('has no rows without a device count answer', () => {
+    expect(deviceStatusRows(answer({ devices: null }))).toEqual([]);
+  });
+});
+
+describe('autoUpdateRows', () => {
+  it('lists the four bands of FS5 A', () => {
+    const rows = autoUpdateRows(answer());
+    expect(rows.map((row) => [row.label, row.count])).toEqual([
+      ['Expired', 312],
+      ['Within 12 months', 640],
+      ['Later', 3801],
+      ['No data', 59],
+    ]);
+    expect(rows.every((row) => row.kind === 'row')).toBe(true);
+  });
+
+  it('builds every link with the FS1a function and the drawn accessible names', () => {
+    const source = answer();
+    const rows = autoUpdateRows(source);
+    for (const [index, key] of (
+      ['expired', 'within12Months', 'later', 'noData'] as const
+    ).entries()) {
+      expect(rows[index].link).toBe(
+        deviceFleetStatusLink(source, { section: 'autoUpdate', key }),
+      );
+    }
+    expect(rows.map((row) => row.aria)).toEqual([
+      '312 devices, auto-update Expired',
+      '640 devices, auto-update Within 12 months',
+      '3,801 devices, auto-update Later',
+      '59 devices, auto-update No data',
+    ]);
+    const filters = new URL(
+      rows[0].link ?? '',
+      'http://router',
+    ).searchParams.get('filters');
+    expect(JSON.parse(filters ?? 'null')).toEqual([
+      { field: 'status', operator: 'is', values: ['ACTIVE', 'DISABLED'] },
+      { field: 'autoUpdateThrough', operator: 'before', value: '2026-11-30' },
+    ]);
+  });
+
+  it('shows a zero band without a link', () => {
+    const rows = autoUpdateRows(
+      answer({
+        autoUpdate: {
+          expired: 0,
+          within12Months: 0,
+          later: 0,
+          noData: 0,
+        },
+      }),
+    );
+    expect(rows.every((row) => row.link === null)).toBe(true);
+  });
+
+  it('has no rows without an auto-update answer', () => {
+    expect(autoUpdateRows(answer({ autoUpdate: null }))).toEqual([]);
+  });
+});
+
 /** Every count of the answer set to `count`, so one test reads one noun. */
 function countedAnswer(count: number): DeviceFleetStatus {
   return answer({
@@ -477,9 +655,9 @@ function userAnswer(overrides: Partial<UserFleetStatus> = {}): UserFleetStatus {
     readAt: '2026-11-30T14:15:00.000Z',
     users: {
       total: 6240,
-      active: 5986,
+      active: 6070,
       suspended: 112,
-      archived: 142,
+      archived: 58,
       admins: 48,
       adminsWithoutTwoStep: 9,
     },
@@ -627,104 +805,99 @@ describe('userOrgUnitRows', () => {
   });
 });
 
-describe('suspendedRows', () => {
-  it('draws one row for each unit with suspended users, in path order, then the total', () => {
-    const rows = suspendedRows(userAnswer());
+describe('userStatusRows', () => {
+  it('lists the status rows, In district, and the two admin aside rows', () => {
+    const rows = userStatusRows(userAnswer());
     expect(rows.map((row) => [row.label, row.count, row.kind])).toEqual([
-      ['/Staff', 13, 'row'],
-      ['/Students/High School', 61, 'row'],
-      ['/Students/Middle School', 38, 'row'],
-      ['Suspended', 112, 'total'],
+      ['Active', 6070, 'row'],
+      ['Suspended', 112, 'row'],
+      ['Archived', 58, 'row'],
+      ['In district', 6240, 'total'],
+      ['Admins', 48, 'aside'],
+      ['Admins without 2-step verification', 9, 'aside'],
     ]);
-    expect(rows[3].groupStart).toBe(true);
+    // The three status rows add up to In district. Both admin counts stay outside that sum.
+    expect(rows.slice(0, 3).reduce((sum, row) => sum + row.count, 0)).toBe(
+      rows[3].count,
+    );
+    // Admins starts the aside group, so the group border shows above it.
+    expect(rows[4].groupStart).toBe(true);
+    expect(rows[5].groupStart).toBe(false);
   });
 
-  it('builds every count link with the FS3a function', () => {
-    const answer = userAnswer();
-    const rows = suspendedRows(answer);
-    expect(rows[0].link).toBe(
-      userFleetStatusLink(answer, { section: 'suspended', path: '/Staff' }),
-    );
-    expect(rows[3].link).toBe(
-      userFleetStatusLink(answer, { section: 'users', key: 'suspended' }),
-    );
-    expect(rows[3].link).toContain(
-      encodeURIComponent(
-        JSON.stringify([
-          { field: 'status', operator: 'is', values: ['suspended'] },
-        ]),
-      ),
-    );
+  it('builds every link with the FS3a function', () => {
+    const source = userAnswer();
+    const rows = userStatusRows(source);
+    for (const [index, key] of (
+      [
+        'active',
+        'suspended',
+        'archived',
+        'total',
+        'admins',
+        'adminsWithoutTwoStep',
+      ] as const
+    ).entries()) {
+      expect(rows[index].link).toBe(
+        userFleetStatusLink(source, { section: 'users', key }),
+      );
+    }
   });
 
-  it('writes the accessible name of each count link', () => {
-    const rows = suspendedRows(userAnswer());
-    expect(rows[0].aria).toBe('13 users, suspended in /Staff');
-    expect(rows[3].aria).toBe('112 users, suspended');
-  });
-
-  it('leaves out a unit without suspended users', () => {
-    const answer = userAnswer({
-      orgUnits: {
-        rows: [
-          {
-            path: '/Staff',
-            ownUsers: 850,
-            totalUsers: 850,
-            ownSuspended: 0,
-            totalSuspended: 0,
-          },
-          {
-            path: '/Students',
-            ownUsers: 5390,
-            totalUsers: 5390,
-            ownSuspended: 5,
-            totalSuspended: 5,
-          },
-        ],
-        truncated: false,
-      },
-    });
-    expect(suspendedRows(answer).map((row) => row.label)).toEqual([
-      '/Students',
-      'Suspended',
+  it('writes the accessible name of every count link', () => {
+    const rows = userStatusRows(userAnswer());
+    expect(rows.map((row) => row.aria)).toEqual([
+      '6,070 users, active',
+      '112 users, suspended',
+      '58 users, archived',
+      '6,240 users in district',
+      '48 users, admins',
+      '9 users, admins without 2-step verification',
     ]);
   });
 
-  it('draws no total row without a user count answer', () => {
-    const rows = suspendedRows(userAnswer({ users: null }));
+  it('carries the two admin entries of Decision 1', () => {
+    const source = userAnswer();
+    const rows = userStatusRows(source);
+    const filters = (href: string | null) =>
+      new URL(href ?? '', 'http://router').searchParams.get('filters');
+    expect(JSON.parse(filters(rows[4].link) ?? 'null')).toEqual([
+      { field: 'status', operator: 'is', values: ['active'] },
+      { field: 'adminRole', operator: 'is', values: ['super', 'delegated'] },
+    ]);
+    expect(JSON.parse(filters(rows[5].link) ?? 'null')).toEqual([
+      { field: 'status', operator: 'is', values: ['active'] },
+      { field: 'adminRole', operator: 'is', values: ['super', 'delegated'] },
+      { field: 'twoStep', operator: 'is', values: ['not-enrolled'] },
+    ]);
+  });
+
+  it('shows a zero count without a link', () => {
+    const rows = userStatusRows(
+      userAnswer({
+        users: {
+          total: 0,
+          active: 0,
+          suspended: 0,
+          archived: 0,
+          admins: 0,
+          adminsWithoutTwoStep: 0,
+        },
+      }),
+    );
+    expect(rows.every((row) => row.link === null)).toBe(true);
+    // The admin rows always show, so the aside group keeps its shape.
     expect(rows.map((row) => row.label)).toEqual([
-      '/Staff',
-      '/Students/High School',
-      '/Students/Middle School',
+      'Active',
+      'Suspended',
+      'Archived',
+      'In district',
+      'Admins',
+      'Admins without 2-step verification',
     ]);
   });
 
-  it('shows no link and no zero link for a null user count', () => {
-    const answer = userAnswer({
-      users: {
-        total: 6240,
-        active: 6240,
-        suspended: 0,
-        archived: 0,
-        admins: 48,
-        adminsWithoutTwoStep: 9,
-      },
-      orgUnits: {
-        rows: [
-          {
-            path: '/Staff',
-            ownUsers: 850,
-            totalUsers: 850,
-            ownSuspended: 0,
-            totalSuspended: 0,
-          },
-        ],
-        truncated: false,
-      },
-    });
-    const rows = suspendedRows(answer);
-    expect(rows).toHaveLength(1);
-    expect(rows[0]).toMatchObject({ label: 'Suspended', count: 0, link: null });
+  it('has no rows without a user count answer', () => {
+    expect(userStatusRows(userAnswer({ users: null }))).toEqual([]);
   });
 });
