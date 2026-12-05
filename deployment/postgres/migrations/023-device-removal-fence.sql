@@ -74,11 +74,11 @@ BEGIN
         ELSE cc.devices.org_unit_path_observed_at END,
       last_contact=CASE WHEN cc.devices.last_entity_sync<=EXCLUDED.last_entity_sync THEN EXCLUDED.last_contact
         ELSE cc.devices.last_contact END,
-      -- A support date comes only from a read observation, and only a newer read replaces it. A list
-      -- observation and an older read keep the stored day (design section 7.1).
+      -- A support date follows the newest observation, whether a full list or a by-id read, and a
+      -- page that omits the key clears it. A device write carries no support date, so it keeps the
+      -- stored day, and so does an older observation (design section 7.1, review R1).
       auto_update_through=CASE
-        WHEN p_observation='read' AND cc.devices.last_entity_sync<=EXCLUDED.last_entity_sync
-          THEN EXCLUDED.auto_update_through
+        WHEN cc.devices.last_entity_sync<=EXCLUDED.last_entity_sync THEN EXCLUDED.auto_update_through
         ELSE cc.devices.auto_update_through END,
       notes=CASE
         WHEN p_observation='read' AND (cc.devices.notes_observed_at IS NULL OR

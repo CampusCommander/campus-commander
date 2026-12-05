@@ -544,6 +544,39 @@ export async function qualifyDeviceWriteJobs({
       },
     );
 
+    // FS2b (review R1): an actual device write settles the row and keeps the stored support date.
+    // The batch runner publishes the write result, and the support date is not part of the write,
+    // so the device keeps the day that the last Google observation stored.
+    await check(
+      'a device write settlement keeps the stored support date',
+      async () => {
+        const id = 'fs2b-write-date';
+        await upsert(
+          [device(id, { autoUpdateThrough: '2030-06-30' })],
+          '2026-10-01T10:00:00.000Z',
+          'list',
+        );
+        const write = await planJob({ devices: [id] });
+        await publishFinal(write.jobId, [
+          entity(1, id, new Date(), { annotatedLocation: 'Room 12' }),
+        ]);
+        const row = await adminRow(
+          "SELECT annotated_location,to_char(auto_update_through,'YYYY-MM-DD') AS day FROM cc.devices WHERE customer_id=$1 AND device_id=$2",
+          [customer, id],
+        );
+        assert.equal(row.annotated_location, 'Room 12');
+        assert.equal(row.day, '2030-06-30');
+        await admin(
+          'DELETE FROM cc.device_write_overlays WHERE customer_id=$1 AND device_id=$2',
+          [customer, id],
+        );
+        await admin(
+          'DELETE FROM cc.devices WHERE customer_id=$1 AND device_id=$2',
+          [customer, id],
+        );
+      },
+    );
+
     // An empty inventory finishes a full sync.
     await check(
       'a full sync without pages finishes completed with no targets',
