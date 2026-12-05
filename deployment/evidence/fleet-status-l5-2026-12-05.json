@@ -67,9 +67,7 @@
     "requests": 1
   },
   "http": {
-    "statuses": [
-      200
-    ]
+    "statuses": [200]
   },
   "equalities": {
     "total": {
