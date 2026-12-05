@@ -412,6 +412,14 @@ test('the row mapping carries the support date as its calendar text', () => {
       "to_char(d.auto_update_through,'YYYY-MM-DD') AS auto_update_through",
     ),
   );
+  // The by-ids read always carries the date, because a cached record cannot hold it.
+  assert.ok(
+    deviceRowsByIdSql('C0123456', [
+      { deviceId: 'd1', version: null },
+    ]).text.includes(
+      "to_char(d.auto_update_through,'YYYY-MM-DD') AS auto_update_through",
+    ),
+  );
   assert.equal(deviceRow(base, cutoff).autoUpdateThrough, '2030-06-30');
   assert.equal(
     deviceRow({ ...base, auto_update_through: null }, cutoff).autoUpdateThrough,

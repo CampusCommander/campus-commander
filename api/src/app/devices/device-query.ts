@@ -258,6 +258,7 @@ export interface DeviceEntryRef {
  * One row for every known device. Each row carries the current entry version.
  * The record columns stay null when the supplied entry version is current.
  * A removed device stays in the result, because a cached list holds it until it expires.
+ * The support date is always read, because a cached record cannot hold it (016 `cc.device_record`).
  */
 export function deviceRowsByIdSql(
   customerId: string,
@@ -272,7 +273,6 @@ export function deviceRowsByIdSql(
     ['d.asset_tag', 'asset_tag'],
     ['d.org_unit_path', 'org_unit_path'],
     ['d.last_contact', 'last_contact'],
-    ["to_char(d.auto_update_through,'YYYY-MM-DD')", 'auto_update_through'],
     ['d.annotated_location', 'annotated_location'],
     ['d.annotated_user', 'annotated_user'],
     ['d.notes', 'notes'],
@@ -287,7 +287,7 @@ export function deviceRowsByIdSql(
     .map(([expression, alias]) => conditional(expression, alias))
     .join(',');
   return {
-    text: `SELECT d.device_id AS device_id,${entryVersionSql} AS entry_version,${columns} ${from} JOIN unnest($2::text[],$3::bigint[]) AS requested(device_id,version) ON requested.device_id=d.device_id WHERE s.customer_id=$1`,
+    text: `SELECT d.device_id AS device_id,${entryVersionSql} AS entry_version,${columns},to_char(d.auto_update_through,'YYYY-MM-DD') AS auto_update_through ${from} JOIN unnest($2::text[],$3::bigint[]) AS requested(device_id,version) ON requested.device_id=d.device_id WHERE s.customer_id=$1`,
     values: [
       customerId,
       entries.map((entry) => entry.deviceId),
