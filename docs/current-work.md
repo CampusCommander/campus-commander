@@ -1,6 +1,6 @@
 # Current work
 
-Updated: 2026-12-04.
+Updated: 2026-12-05.
 
 ## Authorized now
 
@@ -224,7 +224,7 @@ These follow-ups stay open:
 ### Fleet Status (slice FS1 signed off 2026-12-01)
 
 The [record](workflows/fleet-status.md) defines the workflow. The [technical design](research/fleet-status-technical-design.md) holds the slices, the contracts, and the defaults.
-The approved [Fleet Status mockup](ui/designs/2026-11-30-fleet-status.html) sets states 01 to 09.
+The approved [Fleet Status mockup](ui/designs/2026-11-30-fleet-status.html) sets states 01 to 09. [Version 3](ui/designs/2026-12-05-fleet-status-v3.html) of 2026-12-05 revises it.
 
 PRs #297, #299, #300, #302, #304, and #306 hold the slice FS1 build.
 PR #297 stored the approved mockup, and PR #299 removed the selection notes (N1).
@@ -286,6 +286,15 @@ On 2026-12-04 the owner deferred live checks L1 to L3 until his domain holds a C
 His answer moves the build to slice FS3 Users and slice FS2 Support dates.
 Slice FS2 no longer waits for live check L1. It still waits for mock addition M1 in a pinned admin-sdk-mock release.
 Questions N1 to N5 of design section 6 stay open with the design defaults E3, FS10 B, and E10.
+
+On 2026-12-05 the owner directed a counts-only Fleet Status page and approved [mockup version 3](ui/designs/2026-12-05-fleet-status-v3.html), states 01 to 12. Owner, in the main chat: "V3-5 A, V3-6 A, approved".
+Version 3 replaces the Suspended users section with the Users status and Devices status cards. It bounds both trees and adds the Admin role filter on Users.
+The [record](workflows/fleet-status.md#status-cards-and-mockup-version-3--2026-12-05) quotes his directions and answers of that day. A design addendum plans the build.
+
+The card order is a default. Districts will rearrange the cards later (V2-3 A).
+
+Live check L4 passed on 2026-12-05 (PR #354). It read 2 users on the owner's domain, both active, and each compared total was equal.
+The read-only user scope `admin.directory.user.readonly` answered HTTP 200 on his domain that day. The [credential record](portfolio/phase-3-google-credentials.md#enabled-capabilities) lists it.
 
 ### Google users slice S3 Attribute values (signed off 2026-11-28)
 
