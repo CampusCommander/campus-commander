@@ -207,7 +207,7 @@ export interface DeviceFleetOrgUnits {
 }
 
 /** The path and each ancestor: `/A/B` answers `/A/B`, `/A`, and `/` (section 7.3). */
-function ancestorPaths(path: string): string[] {
+export function ancestorPaths(path: string): string[] {
   const paths = [path];
   let current = path;
   while (current !== '/') {

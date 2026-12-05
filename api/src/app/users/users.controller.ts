@@ -224,6 +224,16 @@ export class UsersController {
     return { orgUnits: await this.users.orgUnits(request.session) };
   }
 
+  /**
+   * The Fleet Status user counts (design section 8.1). The body is the UserFleetStatus object
+   * itself. The route takes no query parameter.
+   */
+  @Get('fleet-status')
+  async fleetStatus(@Req() request: AuthenticatedRequest) {
+    const sync = await this.current(request);
+    return this.users.fleetStatus(request.session, sync, new Date());
+  }
+
   /** The category read of B section 10 row 1, by the cache rules of B section 9. */
   @Get('attribute-categories')
   async attributeCategories(@Req() request: AuthenticatedRequest) {
