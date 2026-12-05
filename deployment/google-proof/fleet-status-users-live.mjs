@@ -358,15 +358,32 @@ function evidencePaths(value, needle, path = '', found = []) {
   return found;
 }
 
-/** The identifier entries that survive in the serialized evidence. */
+/**
+ * The three fixed strings that this card mandates in the evidence: the scope URL, the command,
+ * and the list mask. A hit inside them alone is a word of a built constant, not a value of a data
+ * field, so the guard skips it (eng-lead ruling, 2026-12-05).
+ */
+export const MANDATED_TEXT_PATHS = Object.freeze([
+  'scope',
+  'command',
+  'listParameters.fields',
+]);
+
+const mandatedTextPaths = new Set(MANDATED_TEXT_PATHS);
+
+/**
+ * The identifier entries that survive in the serialized evidence.
+ * A hit refuses the write unless every occurrence of the value sits inside one of the three
+ * fixed strings of the card. The first path outside them names the hit, so a value that also
+ * sits in a count, a name, a status, a path, or a key still refuses the write.
+ */
 export function leakingEntries(evidence, identifiers) {
-  const text = JSON.stringify(evidence);
-  return identifierEntries(identifiers)
-    .filter((entry) => text.includes(entry.value))
-    .map((entry) => ({
-      ...entry,
-      path: evidencePaths(evidence, entry.value)[0] ?? 'serialized-text',
-    }));
+  return identifierEntries(identifiers).flatMap((entry) => {
+    const path = evidencePaths(evidence, entry.value).find(
+      (candidate) => !mandatedTextPaths.has(candidate),
+    );
+    return path === undefined ? [] : [{ ...entry, path }];
+  });
 }
 
 /** The guard report: the kind and the evidence path of each hit, never the value. */

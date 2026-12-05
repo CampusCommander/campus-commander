@@ -458,24 +458,74 @@ test('the sanitizer clears every tenant value, and the guard names a hit', async
   );
 });
 
-test('a family name that matches a fixed evidence word still writes the file', async (t) => {
-  // The key names of the evidence hold no `user` word, so a name of `User` is no lead.
-  const named = [
-    {
-      id: 'user-2001',
-      primaryEmail: 'sandbox@example.org',
-      orgUnitPath: '/',
-      name: { givenName: 'Test', familyName: 'User' },
-      suspended: false,
-      archived: false,
+test('the guard skips only the three fixed strings of the card', () => {
+  const evidence = {
+    check: 'fleet-status-l4',
+    scope: 'https://www.googleapis.com/auth/admin.directory.user.readonly',
+    command:
+      'node --import ./libs/application-contracts/test-register.mjs deployment/google-proof/fleet-status-users-live.mjs <key-file> <subject> <client-id> <customer-id>',
+    listParameters: {
+      projection: 'full',
+      maxResults: 500,
+      fields:
+        'nextPageToken,users(id,primaryEmail,name(givenName,familyName,fullName),orgUnitPath,suspended,archived,title,department)',
     },
-  ];
-  transport(t, () => ({ status: 200, data: { users: named } }));
-  const { result, output } = await run(t);
-  const written = JSON.parse(await readFile(output, 'utf8'));
+  };
+  const identifiers = {
+    customerId: 'C0FIXTURE01',
+    subject: 'operator@fixture.example',
+    subjectDomain: 'fixture.example',
+    clientId: '000000000000000000001',
+    users: ['user', 'admin', 'title', 'live', 'fleet'].map((value) => ({
+      kind: 'family-name',
+      value,
+    })),
+    extra: [],
+  };
 
-  assert.equal(result.leaked.length, 0);
-  assert.equal(result.evidence.status, 'passed');
-  assert.equal(result.evidence.counts.listed, 1);
+  // `user`, `admin`, `title`, and `live` sit inside the scope, the command, or the mask alone.
+  // `fleet` sits in the command and in the `check` value, so that data field refuses the write.
+  assert.deepEqual(leakReport(evidence, identifiers), [
+    { kind: 'family-name', path: 'check' },
+  ]);
+  // Remove the one data-field occurrence, and every remaining hit sits in a fixed string.
+  assert.deepEqual(leakReport({ ...evidence, check: 'l4' }, identifiers), []);
+});
+
+test('a family name in a fixed string writes the file, a data-field hit refuses it', async (t) => {
+  let familyName = 'user';
+  transport(t, () => ({
+    status: 200,
+    data: {
+      users: [
+        rawUser({
+          id: `user-20${familyName === 'user' ? '01' : '02'}`,
+          primaryEmail: 'sandbox@example.org',
+          orgUnitPath: '/',
+          name: { givenName: 'Test', familyName },
+          suspended: false,
+          archived: false,
+        }),
+      ],
+    },
+  }));
+
+  // `user` sits in the scope, the command, and the mask, and in no count, name, status, or key.
+  const allowed = await run(t);
+  assert.deepEqual(allowed.result.leaked, []);
+  const written = JSON.parse(await readFile(allowed.output, 'utf8'));
+  assert.equal(allowed.result.evidence.status, 'passed');
   assert.equal(written.counts.distinct, 1);
+
+  // `fleet` sits in the command and in the `check` value of the evidence, a data field.
+  familyName = 'fleet';
+  const refused = await run(t);
+  assert.deepEqual(refused.result.leaked, ['fleet']);
+  assert.deepEqual(refused.result.report, [
+    { kind: 'family-name', path: 'check' },
+  ]);
+  await assert.rejects(
+    readFile(refused.output, 'utf8'),
+    (error) => error.code === 'ENOENT',
+  );
 });
