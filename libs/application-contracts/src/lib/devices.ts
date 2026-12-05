@@ -22,6 +22,19 @@ const minuteTimestamp = z
   });
 
 const timestamp = z.union([z.iso.datetime({ offset: true }), minuteTimestamp]);
+
+/**
+ * A calendar date: `YYYY-MM-DD` and a real day. It keeps the day in every time zone, so a
+ * browser never shifts it. Auto-update expiration stores this form (design E10).
+ */
+export const calendarDateSchema = z
+  .string()
+  .regex(/^\d{4}-\d{2}-\d{2}$/, 'Expected YYYY-MM-DD.')
+  .refine((value) => z.regexes.date.test(value), {
+    message: 'Expected a calendar date.',
+  });
+export type CalendarDate = z.infer<typeof calendarDateSchema>;
+
 const deviceId = z.string().min(1).max(128);
 const orgUnitPath = z.string().min(1).max(4096).startsWith('/');
 const percent = z.number().int().min(0).max(200);
@@ -63,6 +76,8 @@ export const deviceObservationSchema = z.strictObject({
   annotatedLocation: z.string().max(4096).nullable(),
   annotatedUser: z.string().max(4096).nullable(),
   notes: z.string().max(4096).nullable(),
+  /** The date when Google stops auto-updates, as a calendar date. FS2b fills it. */
+  autoUpdateThrough: calendarDateSchema.nullable().optional(),
   status: z.string().max(64).nullable(),
 });
 export type DeviceObservation = z.infer<typeof deviceObservationSchema>;
@@ -85,6 +100,8 @@ const recordShape = {
   annotatedLocation: z.string().max(4096).nullable(),
   annotatedUser: z.string().max(4096).nullable(),
   notes: z.string().max(4096).nullable(),
+  /** The date when Google stops auto-updates, as a calendar date. FS2b fills it. */
+  autoUpdateThrough: calendarDateSchema.nullable().optional(),
   /** Google's device status: ACTIVE, DISABLED, DEPROVISIONED, another value, or null. */
   status: z.string().max(64).nullable(),
   battery: deviceBatterySchema,
@@ -145,6 +162,7 @@ export const deviceSortFieldSchema = z.enum([
   'annotatedLocation',
   'annotatedUser',
   'notes',
+  'autoUpdateThrough',
 ]);
 export const batteryFilterValueSchema = z.enum([
   'normal',
@@ -216,6 +234,28 @@ export const devicePredicateSchema = z.union([
     field: z.literal('lastContact'),
     operator: z.enum(['before', 'after']),
     value: timestamp,
+  }),
+  z
+    .strictObject({
+      field: z.literal('autoUpdateThrough'),
+      operator: z.literal('between'),
+      /** The first day of the range. It includes devices that expire this day. */
+      after: calendarDateSchema,
+      /** The day after the range. It excludes devices that expire this day. */
+      before: calendarDateSchema,
+    })
+    .refine((predicate) => predicate.after < predicate.before, {
+      message: 'The after date must be earlier than the before date.',
+      path: ['after'],
+    }),
+  z.strictObject({
+    field: z.literal('autoUpdateThrough'),
+    operator: z.literal('isEmpty'),
+  }),
+  z.strictObject({
+    field: z.literal('autoUpdateThrough'),
+    operator: z.enum(['before', 'after']),
+    value: calendarDateSchema,
   }),
 ]);
 export type DevicePredicate = z.infer<typeof devicePredicateSchema>;

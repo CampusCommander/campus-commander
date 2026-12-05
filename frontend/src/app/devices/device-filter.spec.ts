@@ -315,6 +315,96 @@ it('applies a before-or-empty contact filter with its date', () => {
   ]);
 });
 
+it('offers four Auto-update expiration date operators', () => {
+  const { element, click, start } = setup();
+  start('auto-update');
+  click(element.querySelectorAll('[role="option"]')[0]);
+  expect(element.querySelector('h2')?.textContent?.trim()).toBe(
+    'Auto-update expiration',
+  );
+  expect(
+    [...element.querySelectorAll('select option')].map((option) =>
+      option.textContent?.trim(),
+    ),
+  ).toEqual(['Before', 'On or after', 'Between', 'Is empty']);
+});
+
+it('applies a calendar date without a time zone shift', () => {
+  const { element, applied, click, button, start, setDate } = setup();
+  start('auto-update');
+  click(element.querySelectorAll('[role="option"]')[0]);
+  setDate(0, '2030-06-30');
+  expect(button('Apply').disabled).toBe(false);
+  click(button('Apply'));
+  expect(applied).toEqual([
+    { field: 'autoUpdateThrough', operator: 'before', value: '2030-06-30' },
+  ]);
+});
+
+it('applies calendar dates that a local clock skips or reads below year 100', () => {
+  // The ordinary date is the control: the same editor path accepts it too.
+  for (const value of ['2011-12-30', '0099-06-30', '2030-06-30']) {
+    const { fixture, element, applied, click, button, start, setDate } =
+      setup();
+    start('auto-update');
+    click(element.querySelectorAll('[role="option"]')[0]);
+    setDate(0, value);
+    expect(button('Apply').disabled).toBe(false);
+    click(button('Apply'));
+    expect(applied).toEqual([
+      { field: 'autoUpdateThrough', operator: 'before', value },
+    ]);
+    fixture.destroy();
+  }
+});
+
+it('reopens each Auto-update expiration chip with its operator and dates', () => {
+  const cases: Extract<DevicePredicate, { field: 'autoUpdateThrough' }>[] = [
+    { field: 'autoUpdateThrough', operator: 'before', value: '2030-06-30' },
+    { field: 'autoUpdateThrough', operator: 'after', value: '2028-02-29' },
+    // A skipped local day and a year below 100 reopen and reapply unchanged.
+    { field: 'autoUpdateThrough', operator: 'before', value: '2011-12-30' },
+    { field: 'autoUpdateThrough', operator: 'before', value: '0099-06-30' },
+    {
+      field: 'autoUpdateThrough',
+      operator: 'between',
+      after: '2026-11-30',
+      before: '2028-02-29',
+    },
+    { field: 'autoUpdateThrough', operator: 'isEmpty' },
+  ];
+  for (const predicate of cases) {
+    const fixture = TestBed.createComponent(DeviceFilter);
+    fixture.componentRef.setInput('editing', predicate);
+    fixture.detectChanges();
+    fixture.detectChanges();
+    const element: HTMLElement = fixture.nativeElement;
+    const applied: DevicePredicate[] = [];
+    fixture.componentInstance.applied.subscribe((value) => applied.push(value));
+    expect(element.querySelector<HTMLSelectElement>('select')?.value).toBe(
+      predicate.operator,
+    );
+    const dates = [
+      ...element.querySelectorAll<HTMLInputElement>('input[type="date"]'),
+    ];
+    if (predicate.operator === 'between')
+      expect(dates.map((input) => input.value)).toEqual([
+        '2026-11-30',
+        '2028-02-29',
+      ]);
+    else if (predicate.operator === 'isEmpty') expect(dates).toHaveLength(0);
+    else expect(dates.map((input) => input.value)).toEqual([predicate.value]);
+    const apply = [...element.querySelectorAll('button')].find(
+      (candidate) => candidate.textContent?.trim() === 'Apply',
+    )!;
+    expect(apply.disabled).toBe(false);
+    apply.click();
+    fixture.detectChanges();
+    expect(applied).toEqual([predicate]);
+    fixture.destroy();
+  }
+});
+
 it('reopens each new contact chip with its operator and dates', () => {
   const cases: DevicePredicate[] = [
     {

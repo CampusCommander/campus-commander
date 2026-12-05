@@ -6,6 +6,7 @@ import {
 } from '@campus/application-contracts';
 import {
   DEVICE_FIELDS,
+  dateInputToCalendarDate,
   dateInputToIso,
   dateInputValue,
   type DeviceField,
@@ -36,14 +37,19 @@ function predicateFor(field: DeviceField, model: unknown): unknown {
   }
   if (field.kind === 'date') {
     const date = dateModel.parse(model);
-    const from = dateInputToIso((date.dateFrom ?? '').slice(0, 10));
+    // A calendar date keeps the day. A contact time starts at local midnight.
+    const input = (value: string | null | undefined) =>
+      field.id === 'autoUpdateThrough'
+        ? dateInputToCalendarDate((value ?? '').slice(0, 10))
+        : dateInputToIso((value ?? '').slice(0, 10));
+    const from = input(date.dateFrom);
     if (date.type === 'blank') return { field: field.id, operator: 'isEmpty' };
     if (date.type === 'inRange')
       return {
         field: field.id,
         operator: 'between',
         after: from,
-        before: dateInputToIso((date.dateTo ?? '').slice(0, 10)),
+        before: input(date.dateTo),
       };
     if (date.type === 'beforeOrEmpty')
       return { field: field.id, operator: 'beforeOrEmpty', value: from };
@@ -91,13 +97,19 @@ export function filterModelFromPredicates(
         filterType: 'set',
         values: [...predicate.values],
       };
-    else if (predicate.field === 'lastContact') {
+    else if (
+      predicate.field === 'lastContact' ||
+      predicate.field === 'autoUpdateThrough'
+    ) {
+      // A calendar date keeps the day. A contact time starts at local midnight.
+      const text = (value: string) =>
+        predicate.field === 'autoUpdateThrough' ? value : dateInputValue(value);
       if (predicate.operator === 'between')
         model[predicate.field] = {
           filterType: 'date',
           type: 'inRange',
-          dateFrom: `${dateInputValue(predicate.after)} 00:00:00`,
-          dateTo: `${dateInputValue(predicate.before)} 00:00:00`,
+          dateFrom: `${text(predicate.after)} 00:00:00`,
+          dateTo: `${text(predicate.before)} 00:00:00`,
         };
       else if (predicate.operator === 'isEmpty')
         model[predicate.field] = { filterType: 'date', type: 'blank' };
@@ -105,7 +117,7 @@ export function filterModelFromPredicates(
         model[predicate.field] = {
           filterType: 'date',
           type: predicate.operator,
-          dateFrom: `${dateInputValue(predicate.value)} 00:00:00`,
+          dateFrom: `${text(predicate.value)} 00:00:00`,
           dateTo: null,
         };
     } else if (predicate.operator === 'isEmpty')

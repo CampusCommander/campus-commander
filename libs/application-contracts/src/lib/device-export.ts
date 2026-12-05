@@ -39,11 +39,23 @@ export type DeviceExportFormat = JobExportFileFormat;
 /**
  * The ten report field IDs, in the order of the device contract. A report request lists the IDs of
  * the visible grid columns in grid order (design section 5).
+ * The list stays fixed when the grid sort widens. Card FS2b adds the Report column.
  */
-export const deviceReportFieldIdSchema = deviceSortFieldSchema;
+export const deviceReportFieldIdSchema = z.enum([
+  'serialNumber',
+  'model',
+  'assetTag',
+  'orgUnitPath',
+  'status',
+  'battery',
+  'lastContact',
+  'annotatedLocation',
+  'annotatedUser',
+  'notes',
+]);
 export type DeviceReportFieldId = z.infer<typeof deviceReportFieldIdSchema>;
 export const DEVICE_REPORT_FIELD_IDS: readonly DeviceReportFieldId[] =
-  deviceSortFieldSchema.options;
+  deviceReportFieldIdSchema.options;
 
 /** The header text of each report column. The grid shows the same words, so one copy serves both. */
 export const DEVICE_REPORT_FIELD_LABELS: Readonly<

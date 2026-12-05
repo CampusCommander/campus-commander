@@ -104,6 +104,59 @@ it('offers the optional Annotated user text column directly after Asset tag', ()
   expect(getter({ data: row(false), node: { group: false } })).toBe('');
 });
 
+it('offers the optional Auto-update expiration column directly after Model', () => {
+  const list = columns();
+  const ids = list.map((column) => column.colId);
+  expect(ids.indexOf('autoUpdateThrough')).toBe(ids.indexOf('model') + 1);
+  const column = list.find(
+    (candidate) => candidate.colId === 'autoUpdateThrough',
+  )!;
+  expect(column.headerName).toBe('Auto-update expiration');
+  expect(column.hide).toBe(true);
+  expect(column.width).toBe(230);
+  expect(column.sortable).toBe(true);
+  expect(column.filter).toBe('agDateColumnFilter');
+  const params = column.filterParams as {
+    filterOptions: { displayKey: string; displayName: string }[];
+    maxNumConditions: number;
+  };
+  expect(params.filterOptions.map((option) => option.displayName)).toEqual([
+    'Before',
+    'On or after',
+    'Between',
+    'Is empty',
+  ]);
+  expect(params.maxNumConditions).toBe(1);
+});
+
+it('writes an expiration date without a time and keeps a missing date empty', () => {
+  const column = columns().find(
+    (candidate) => candidate.colId === 'autoUpdateThrough',
+  )!;
+  const getter = column.valueGetter as (params: unknown) => string;
+  expect(
+    getter({
+      data: { ...row(false), autoUpdateThrough: '2030-06-30' },
+      node: { group: false },
+    }),
+  ).toBe('Jun 30, 2030');
+  expect(
+    getter({
+      data: { ...row(false), autoUpdateThrough: '2028-02-29' },
+      node: { group: false },
+    }),
+  ).toBe('Feb 29, 2028');
+  for (const autoUpdateThrough of [null, undefined])
+    expect(
+      getter({
+        data: { ...row(false), autoUpdateThrough },
+        node: { group: false },
+      }),
+    ).toBe('');
+  expect(getter({ data: undefined, node: { group: false } })).toBe('');
+  expect(getter({ data: row(false), node: { group: true } })).toBe('');
+});
+
 it('filters status with the three contract values in the record order', () => {
   const status = columns().find((column) => column.colId === 'status')!;
   expect(status.filter).toBe('agSetColumnFilter');

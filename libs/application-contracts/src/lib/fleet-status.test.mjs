@@ -464,12 +464,66 @@ test('each battery class links with its filter value', () => {
   );
 });
 
-test('the auto-update counts have no link in FS1', () => {
-  for (const key of ['expired', 'within12Months', 'later', 'noData'])
-    assert.equal(
-      deviceFleetStatusLink(answer, { section: 'autoUpdate', key }),
-      null,
+test('each auto-update count links after the status entry', () => {
+  // A leap day proves the calendar values stay calendar dates.
+  const leap = {
+    ...answer,
+    cutoffs: { ...cutoffs, today: '2027-02-28', expirationLater: '2028-02-29' },
+  };
+  const cases = [
+    [
+      'expired',
+      {
+        field: 'autoUpdateThrough',
+        operator: 'before',
+        value: '2027-02-28',
+      },
+    ],
+    [
+      'within12Months',
+      {
+        field: 'autoUpdateThrough',
+        operator: 'between',
+        after: '2027-02-28',
+        before: '2028-02-29',
+      },
+    ],
+    [
+      'later',
+      {
+        field: 'autoUpdateThrough',
+        operator: 'after',
+        value: '2028-02-29',
+      },
+    ],
+    ['noData', { field: 'autoUpdateThrough', operator: 'isEmpty' }],
+  ];
+  for (const [key, entry] of cases) {
+    assert.deepEqual(
+      entriesOf(deviceFleetStatusLink(leap, { section: 'autoUpdate', key })),
+      [statusEntry, entry],
       key,
+    );
+    assert.equal(
+      deviceFleetStatusLink(
+        { ...leap, autoUpdate: { ...leap.autoUpdate, [key]: 0 } },
+        { section: 'autoUpdate', key },
+      ),
+      null,
+      `${key} at zero has no link.`,
+    );
+  }
+  for (const missing of [
+    { ...leap, autoUpdate: null },
+    { ...leap, cutoffs: null },
+    { ...leap, sync: null },
+  ])
+    assert.equal(
+      deviceFleetStatusLink(missing, {
+        section: 'autoUpdate',
+        key: 'expired',
+      }),
+      null,
     );
 });
 

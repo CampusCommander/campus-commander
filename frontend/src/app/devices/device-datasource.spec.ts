@@ -172,6 +172,20 @@ it('sorts a missing value last in both directions and breaks ties by device ID',
   ]);
 });
 
+it('sorts auto-update expiration with a missing date last', () => {
+  const rows = [
+    row({ deviceId: 'd1', autoUpdateThrough: null }),
+    row({ deviceId: 'd2', autoUpdateThrough: '2030-06-30' }),
+    row({ deviceId: 'd3', autoUpdateThrough: '2028-02-29' }),
+  ];
+  const ids = (direction: 'asc' | 'desc') =>
+    sortPendingRows(rows, { field: 'autoUpdateThrough', direction }).map(
+      (item) => item.deviceId,
+    );
+  expect(ids('asc')).toEqual(['d3', 'd2', 'd1']);
+  expect(ids('desc')).toEqual(['d2', 'd3', 'd1']);
+});
+
 it('sorts batteries by the class order of the device query', () => {
   const rows = [
     row({ deviceId: 'd1', battery: { status: 'unavailable' } }),

@@ -64,7 +64,8 @@
       [value]="operator()"
       (change)="operator.set($any($event.target).value)"
     >
-      @for (item of dateOperators; track item.id) {
+      @for (item of current.id === 'autoUpdateThrough' ? autoUpdateDateOperators
+      : dateOperators; track item.id) {
       <option [value]="item.id" [selected]="item.id === operator()">
         {{ item.label }}
       </option>
