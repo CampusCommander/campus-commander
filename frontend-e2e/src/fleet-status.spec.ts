@@ -1662,7 +1662,9 @@ test('reloads only the user counts on a user-full-sync event', async ({
   expect(deviceReads).toBe(1);
 });
 
-test('keeps focus on Refresh Users after the sync starts', async ({ page }) => {
+test('keeps focus on Refresh Users after the sync starts', async ({
+  page,
+}, testInfo) => {
   await signIn(page, {
     userSyncAnswer: userSync({
       status: 'running',
@@ -1680,4 +1682,5 @@ test('keeps focus on Refresh Users after the sync starts', async ({ page }) => {
   await expect(
     page.getByRole('link', { name: '112 users, suspended' }),
   ).toBeVisible();
+  await shot(page, testInfo, '21-users-refreshing');
 });

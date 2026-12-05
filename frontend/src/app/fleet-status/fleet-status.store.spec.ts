@@ -897,10 +897,29 @@ it('refreshes the user counts through the built user sync route', async () => {
 });
 
 it('reads a 409 user-sync-running as running', async () => {
+  let userReads = 0;
   const request = vi.fn(async (path: string) => {
     if (path === '/api/users/sync')
       return Response.json({ reason: 'user-sync-running' }, { status: 409 });
-    return Response.json(userAnswer());
+    userReads += 1;
+    return Response.json(
+      userAnswer({
+        sync:
+          userReads === 1
+            ? userAnswer().sync
+            : {
+                customerId: 'C0123456',
+                generation: 2,
+                status: 'running',
+                observedAt: '2026-11-30T11:08:00.000Z',
+                userCount: 6240,
+                failure: null,
+                startedAt: '2026-11-30T14:20:00.000Z',
+                checkedAt: '2026-11-30T14:20:00.000Z',
+                stale: false,
+              },
+      }),
+    );
   });
   const store = setup(
     request,
@@ -909,7 +928,9 @@ it('reads a 409 user-sync-running as running', async () => {
   await store.initUsers();
   await store.refreshUsers();
   expect(store.userError()).toBe('');
-  expect(store.userRefreshPending()).toBe(false);
+  // The reread answers the running sync that the POST reported.
+  expect(store.userRefreshing()).toBe(true);
+  expect(store.userRefreshPending()).toBe(true);
   expect(userReadsOf(request)).toBe(2);
 });
 
