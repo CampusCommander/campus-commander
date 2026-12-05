@@ -719,6 +719,94 @@ async function runAdminSdkMockIntegration({
   const userCounts = await mock.counts();
   assert.equal(usersState.userCount, userCounts.users);
 
+  // FS3b: the Fleet Status user counts, and the T4 grid equality on the mock (L4).
+  const {
+    expandUserDrillThrough,
+    suspendedUnitRows,
+    userDrillThroughSchema,
+    userFleetStatusLink,
+    userFleetStatusSchema,
+  } = await fleetStatusContracts();
+  const userFleetResponse = await call('/api/users/fleet-status');
+  assert.equal(userFleetResponse.status, 200, userFleetResponse.text);
+  const userFleet = userFleetStatusSchema.parse(
+    JSON.parse(userFleetResponse.text),
+  );
+  assert.equal(userFleet.sync.status, 'ready', JSON.stringify(userFleet.sync));
+  assert.equal(
+    userFleet.users.total,
+    userCounts.users,
+    'The user total equals userCount.',
+  );
+  assert.equal(userFleet.sync.userCount, userFleet.users.total);
+  const userMatching = async (predicates) =>
+    JSON.parse(
+      (
+        await call('/api/users/query', {
+          method: 'POST',
+          headers: headers(),
+          body: { predicates, limit: 1 },
+        })
+      ).text,
+    ).page.matching;
+  assert.equal(
+    userFleet.users.suspended,
+    await userMatching([
+      { field: 'status', operator: 'is', values: ['suspended'] },
+    ]),
+    'The suspended total equals the grid status predicate.',
+  );
+  // Every count with a link answers the same matching count on the Users grid.
+  const userFleetCounts = [
+    ['users.total', { section: 'users', key: 'total' }, userFleet.users.total],
+    [
+      'users.suspended',
+      { section: 'users', key: 'suspended' },
+      userFleet.users.suspended,
+    ],
+    ...userFleet.orgUnits.rows.map((row) => [
+      `orgUnits ${row.path}`,
+      { section: 'orgUnits', path: row.path },
+      row.totalUsers,
+    ]),
+    ...suspendedUnitRows(userFleet).map((row) => [
+      `suspended ${row.path}`,
+      { section: 'suspended', path: row.path },
+      row.count,
+    ]),
+  ];
+  let userFleetLinks = 0;
+  for (const [label, countKey, count] of userFleetCounts) {
+    const link = userFleetStatusLink(userFleet, countKey);
+    if (count === 0) {
+      assert.equal(link, null, `${label} holds no link at zero.`);
+      continue;
+    }
+    assert.ok(link, `${label} holds a link.`);
+    userFleetLinks += 1;
+    const filters = new URL(link, 'http://localhost').searchParams.get(
+      'filters',
+    );
+    const predicates = expandUserDrillThrough(
+      userDrillThroughSchema.parse(JSON.parse(filters)),
+      userFleet.orgUnits,
+    );
+    assert.ok(predicates, `${label} expands over the answer.`);
+    assert.equal(
+      await userMatching(predicates),
+      count,
+      `${label} matches the grid count.`,
+    );
+  }
+  assert.ok(
+    userFleetLinks > 0,
+    'The user answer holds at least one drill-through link.',
+  );
+  assert.ok(
+    suspendedUnitRows(userFleet).length > 0,
+    'The mock users hold a suspended user.',
+  );
+
   const gradePage = JSON.parse(
     (
       await call('/api/users/query', {
@@ -1849,6 +1937,7 @@ async function runAdminSdkMockIntegration({
     `Refresh all publishes ${state.deviceCount} devices in ${syncSeconds.toFixed(1)} seconds: pass`,
     `the published count equals the mock count and a device battery class matches the mock telemetry: pass`,
     `Refresh Users publishes ${usersState.userCount} users: pass`,
+    `the Fleet Status user total equals userCount, and every link's grid count equals its count: pass`,
     `Grade level filters ${gradePage.matching} users with the C1 attribute ID: pass`,
     `Refresh Selected starts one job, claims every user, and refreshes ${refreshed.selected} users: pass`,
     'a fully claimed Refresh Selected answers 200 and starts no job: pass',

@@ -1,11 +1,12 @@
 import { Component, computed, input, output, signal } from '@angular/core';
 import { TestBed } from '@angular/core/testing';
 import { By } from '@angular/platform-browser';
-import { provideRouter } from '@angular/router';
+import { Router, provideRouter } from '@angular/router';
 import { vi } from 'vitest';
 import type {
   UserAttributeCategory,
   UserAttributeField,
+  UserFleetStatus,
   UserPredicate,
   UserRow,
   UserSelectionSpec,
@@ -112,8 +113,12 @@ function setup(options: {
   const emptyFilter = signal(options.emptyFilter ?? false);
   const actions = new Set(options.actions ?? ['users:read']);
   /** The signed-in person. A spec may change it to model a sign-in. */
-  const authSession = signal<{ identity: { id: string } } | null>(
-    options.principal ? { identity: { id: options.principal } } : null,
+  const authSession = signal<{
+    identity: { id: string; permissionVersion: number };
+  } | null>(
+    options.principal
+      ? { identity: { id: options.principal, permissionVersion: 1 } }
+      : null,
   );
   const store = {
     session: authSession,
@@ -198,7 +203,7 @@ function setup(options: {
   };
   TestBed.configureTestingModule({
     providers: [
-      provideRouter([]),
+      provideRouter([{ path: 'users', children: [] }]),
       { provide: UsersStore, useValue: store },
       { provide: UserGrid, useClass: GridStub },
       {
@@ -1056,7 +1061,7 @@ describe('the in-grid attribute draft (design K26)', () => {
     );
     // The page navigates away before the answer arrives, and another person signs in.
     fixture.destroy();
-    session.set({ identity: { id: second } });
+    session.set({ identity: { id: second, permissionVersion: 1 } });
     const confirmations = TestBed.inject(UserAttributeConfirmationStore);
     confirmations.restore();
     return { release, confirmations, scope };
@@ -1577,5 +1582,329 @@ describe('the in-grid attribute draft (design K26)', () => {
     expect(
       TestBed.inject(UserAttributeConfirmationStore).editsFor(previewId),
     ).toEqual([]);
+  });
+});
+
+const INVALID_LINK_TEXT =
+  'This Fleet Status link is not valid. The filters did not change.';
+
+const filtersUrl = (entries: unknown[]) =>
+  '/users?filters=' + encodeURIComponent(JSON.stringify(entries));
+
+/** The count answer that a subtree landing expands. */
+const userFleetAnswer = (
+  orgUnits: UserFleetStatus['orgUnits'],
+): UserFleetStatus => ({
+  sync: ready(),
+  readAt: '2026-11-30T14:15:00.000Z',
+  users: { total: 6240, suspended: 112 },
+  orgUnits,
+});
+
+const studentsOrgUnits = {
+  rows: [
+    {
+      path: '/',
+      ownUsers: 0,
+      totalUsers: 6240,
+      ownSuspended: 0,
+      totalSuspended: 112,
+    },
+    {
+      path: '/Students',
+      ownUsers: 0,
+      totalUsers: 3415,
+      ownSuspended: 0,
+      totalSuspended: 60,
+    },
+    {
+      path: '/Students/High School',
+      ownUsers: 1904,
+      totalUsers: 1904,
+      ownSuspended: 34,
+      totalSuspended: 34,
+    },
+    {
+      path: '/Students/Middle School',
+      ownUsers: 1511,
+      totalUsers: 1511,
+      ownSuspended: 26,
+      totalSuspended: 26,
+    },
+  ],
+  truncated: false,
+};
+
+const statusLink = [{ field: 'status', operator: 'is', values: ['suspended'] }];
+const subtreeLink = [
+  { field: 'orgUnitPath', operator: 'within', path: '/Students' },
+];
+/** A valid answer that holds no row for /Students, so the expander returns null. */
+const staffOnlyOrgUnits = {
+  rows: [
+    {
+      path: '/',
+      ownUsers: 0,
+      totalUsers: 6240,
+      ownSuspended: 0,
+      totalSuspended: 112,
+    },
+    {
+      path: '/Staff',
+      ownUsers: 2825,
+      totalUsers: 2825,
+      ownSuspended: 52,
+      totalSuspended: 52,
+    },
+  ],
+  truncated: false,
+};
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((accept) => {
+    resolve = accept;
+  });
+  return { promise, resolve };
+}
+
+/** The red line of a failed landing, with the role and class of the built error. */
+const landingLine = (fixture: ReturnType<typeof render>) =>
+  [
+    ...(fixture.nativeElement as HTMLElement).querySelectorAll(
+      'p.error[role="alert"]',
+    ),
+  ].find((line) => line.textContent?.includes(INVALID_LINK_TEXT));
+
+describe('the Users Fleet Status landing (design section 8.4)', () => {
+  it('lands the frame 04 status link as one chip and drops the parameter', async () => {
+    const request = vi.fn();
+    const store = setup({ sync: ready(), request });
+    const fixture = render();
+    const router = TestBed.inject(Router);
+    await router.navigateByUrl(filtersUrl(statusLink));
+    fixture.detectChanges();
+    const chips = (fixture.nativeElement as HTMLElement).querySelectorAll(
+      '.chip-body',
+    );
+    expect(chips).toHaveLength(1);
+    expect(chips[0].textContent?.trim()).toBe('Status · Suspended');
+    expect(store.setPredicates).toHaveBeenCalledTimes(1);
+    expect(store.setPredicates).toHaveBeenCalledWith(statusLink);
+    expect(request).not.toHaveBeenCalled();
+    await vi.waitFor(() => expect(router.url).not.toContain('filters='));
+  });
+
+  it('keeps every other parameter when the landing drops filters', async () => {
+    const store = setup({ sync: ready() });
+    render();
+    const router = TestBed.inject(Router);
+    await router.navigateByUrl(`${filtersUrl(statusLink)}&job=JOB-1042`);
+    await vi.waitFor(() => expect(router.url).not.toContain('filters='));
+    expect(store.setPredicates).toHaveBeenCalledWith(statusLink);
+    expect(router.url).toContain('job=JOB-1042');
+  });
+
+  it('lands a within link after one count read with every answer path', async () => {
+    const request = vi
+      .fn()
+      .mockResolvedValue(Response.json(userFleetAnswer(studentsOrgUnits)));
+    const store = setup({ sync: ready(), request });
+    render();
+    const router = TestBed.inject(Router);
+    await router.navigateByUrl(filtersUrl(subtreeLink));
+    await vi.waitFor(() => expect(store.setPredicates).toHaveBeenCalled());
+    expect(request).toHaveBeenCalledTimes(1);
+    expect(request).toHaveBeenCalledWith('/api/users/fleet-status');
+    expect(store.setPredicates).toHaveBeenCalledWith([
+      {
+        field: 'orgUnitPath',
+        operator: 'in',
+        values: [
+          '/Students',
+          '/Students/High School',
+          '/Students/Middle School',
+        ],
+      },
+    ]);
+    await vi.waitFor(() => expect(router.url).not.toContain('filters='));
+  });
+
+  it('lands a /Staff users row link without reading the count route', async () => {
+    const request = vi.fn();
+    const store = setup({ sync: ready(), request });
+    render();
+    const router = TestBed.inject(Router);
+    const link = [
+      { field: 'status', operator: 'is', values: ['suspended'] },
+      { field: 'orgUnitPath', operator: 'in', values: ['/Staff'] },
+    ];
+    await router.navigateByUrl(filtersUrl(link));
+    expect(request).not.toHaveBeenCalled();
+    expect(store.setPredicates).toHaveBeenCalledWith(link);
+    await vi.waitFor(() => expect(router.url).not.toContain('filters='));
+  });
+
+  it('clears every chip for the root link', async () => {
+    const request = vi.fn();
+    const store = setup({
+      sync: ready(),
+      request,
+      predicates: statusLink as UserPredicate[],
+    });
+    const fixture = render();
+    const element = fixture.nativeElement as HTMLElement;
+    expect(element.querySelector('.chip-body')).not.toBeNull();
+    const router = TestBed.inject(Router);
+    await router.navigateByUrl(filtersUrl([]));
+    fixture.detectChanges();
+    expect(store.setPredicates).toHaveBeenCalledWith([]);
+    expect(element.querySelector('.chip-body')).toBeNull();
+    expect(request).not.toHaveBeenCalled();
+    await vi.waitFor(() => expect(router.url).not.toContain('filters='));
+  });
+
+  it('keeps the chips and the parameter when the filters do not parse', async () => {
+    const store = setup({
+      sync: ready(),
+      predicates: statusLink as UserPredicate[],
+    });
+    const fixture = render();
+    const router = TestBed.inject(Router);
+    await router.navigateByUrl('/users?filters=not-json');
+    fixture.detectChanges();
+    expect(landingLine(fixture)).toBeDefined();
+    expect(store.setPredicates).not.toHaveBeenCalled();
+    expect(router.url).toContain('filters=not-json');
+    expect(
+      (fixture.nativeElement as HTMLElement).querySelector('.chip-body')
+        ?.textContent,
+    ).toContain('Suspended');
+  });
+
+  it('keeps the chips and parameter when the count read fails', async () => {
+    const request = vi
+      .fn()
+      .mockResolvedValue(
+        Response.json({ code: 'unavailable' }, { status: 503 }),
+      );
+    const store = setup({
+      sync: ready(),
+      request,
+      predicates: statusLink as UserPredicate[],
+    });
+    const fixture = render();
+    const router = TestBed.inject(Router);
+    await router.navigateByUrl(filtersUrl(subtreeLink));
+    await vi.waitFor(() => expect(landingLine(fixture)).toBeDefined());
+    expect(store.setPredicates).not.toHaveBeenCalled();
+    expect(router.url).toContain('filters=');
+  });
+
+  it('keeps the chips and parameter when the answer does not parse', async () => {
+    const request = vi.fn().mockResolvedValue(Response.json({}));
+    const store = setup({
+      sync: ready(),
+      request,
+      predicates: statusLink as UserPredicate[],
+    });
+    const fixture = render();
+    const router = TestBed.inject(Router);
+    await router.navigateByUrl(filtersUrl(subtreeLink));
+    await vi.waitFor(() => expect(landingLine(fixture)).toBeDefined());
+    expect(store.setPredicates).not.toHaveBeenCalled();
+    expect(router.url).toContain('filters=');
+  });
+
+  it('keeps the chips and parameter when the answer holds no OU tree', async () => {
+    const request = vi
+      .fn()
+      .mockResolvedValue(Response.json(userFleetAnswer(null)));
+    const store = setup({
+      sync: ready(),
+      request,
+      predicates: statusLink as UserPredicate[],
+    });
+    const fixture = render();
+    const router = TestBed.inject(Router);
+    await router.navigateByUrl(filtersUrl(subtreeLink));
+    await vi.waitFor(() => expect(landingLine(fixture)).toBeDefined());
+    expect(store.setPredicates).not.toHaveBeenCalled();
+    expect(router.url).toContain('filters=');
+  });
+
+  it('keeps the chips and parameter when a valid answer cannot expand the subtree', async () => {
+    const request = vi
+      .fn()
+      .mockResolvedValue(Response.json(userFleetAnswer(staffOnlyOrgUnits)));
+    const store = setup({
+      sync: ready(),
+      request,
+      predicates: statusLink as UserPredicate[],
+    });
+    const fixture = render();
+    const element = fixture.nativeElement as HTMLElement;
+    const router = TestBed.inject(Router);
+    const navigate = vi.spyOn(router, 'navigate');
+    await router.navigateByUrl(filtersUrl(subtreeLink));
+    await vi.waitFor(() => expect(landingLine(fixture)).toBeDefined());
+    // The expansion returned null: the chips, the line, and the parameter stay.
+    expect(store.setPredicates).not.toHaveBeenCalled();
+    expect(navigate).not.toHaveBeenCalled();
+    expect(router.url).toContain('filters=');
+    expect(element.querySelector('.chip-body')?.textContent).toContain(
+      'Suspended',
+    );
+  });
+
+  it('replaces the chips when a second link lands', async () => {
+    const store = setup({ sync: ready() });
+    render();
+    const router = TestBed.inject(Router);
+    await router.navigateByUrl(filtersUrl(statusLink));
+    await vi.waitFor(() => expect(router.url).not.toContain('filters='));
+    const second = [
+      { field: 'orgUnitPath', operator: 'in', values: ['/Staff'] },
+    ];
+    await router.navigateByUrl(filtersUrl(second));
+    expect(store.setPredicates).toHaveBeenCalledTimes(2);
+    expect(store.setPredicates).toHaveBeenLastCalledWith(second);
+    await vi.waitFor(() => expect(router.url).not.toContain('filters='));
+  });
+
+  it('keeps the newest landing when an older count read answers last', async () => {
+    const gate = deferred<Response>();
+    const request = vi.fn().mockReturnValueOnce(gate.promise);
+    const store = setup({ sync: ready(), request });
+    render();
+    const router = TestBed.inject(Router);
+    await router.navigateByUrl(filtersUrl(subtreeLink));
+    expect(request).toHaveBeenCalledTimes(1);
+    const navigate = vi.spyOn(router, 'navigate');
+    await router.navigateByUrl(filtersUrl(statusLink));
+    expect(store.setPredicates).toHaveBeenCalledTimes(1);
+    gate.resolve(Response.json(userFleetAnswer(studentsOrgUnits)));
+    await flush();
+    expect(store.setPredicates).toHaveBeenCalledTimes(1);
+    expect(store.setPredicates).toHaveBeenCalledWith(statusLink);
+    expect(navigate).toHaveBeenCalledTimes(1);
+  });
+
+  it('applies nothing when the person signs out before the count answers', async () => {
+    const gate = deferred<Response>();
+    const request = vi.fn().mockReturnValueOnce(gate.promise);
+    const store = setup({
+      sync: ready(),
+      request,
+      principal: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
+    });
+    render();
+    const router = TestBed.inject(Router);
+    await router.navigateByUrl(filtersUrl(subtreeLink));
+    store.session.set(null);
+    gate.resolve(Response.json(userFleetAnswer(studentsOrgUnits)));
+    await flush();
+    expect(store.setPredicates).not.toHaveBeenCalled();
+    expect(router.url).toContain('filters=');
   });
 });

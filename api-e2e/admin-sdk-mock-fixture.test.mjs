@@ -153,6 +153,7 @@ test('the mock seeds the Easton Consulting district', async (t) => {
       seed: 'campus-commander-review',
       name: 'Easton Consulting',
       primaryDomain: 'easton-consulting.com',
+      rates: { noSupportDate: 0.012, neverSynced: 0.006 },
       customSchemas: true,
     });
     assert.match(mock.adminEmail, /@easton-consulting\.com$/);
@@ -185,6 +186,61 @@ test('the harness domain answers schemas.list with three categories', async (t) 
       .map((schema) => schema.schemaName)
       .sort();
     assert.deepEqual(names, ['DeviceProgram', 'StaffInfo', 'StudentInfo']);
+  } finally {
+    mock.watch.stop();
+  }
+});
+
+test('the harness domain seeds a device without a support date and a device that never synced', async (t) => {
+  const start = await mockProbe(t);
+  const mock = await start();
+  try {
+    // The Fleet Status shares of the mockup data: 59 devices without a support
+    // date and 27 without a sync of 4,812. The small harness domain keeps a
+    // share of each, so every mock-stack target reaches both kinds of device.
+    const token = await mockToken(
+      mock,
+      'https://www.googleapis.com/auth/admin.directory.device.chromeos.readonly',
+    );
+    const fields = encodeURIComponent(
+      'nextPageToken,chromeosdevices(deviceId,lastSync,autoUpdateThrough)',
+    );
+    const devices = [];
+    let pageToken = '';
+    for (;;) {
+      const response = await mockGoogle({
+        mock,
+        host: 'admin.googleapis.com',
+        path: `/admin/directory/v1/customer/${mock.customerId}/devices/chromeos?maxResults=50&projection=FULL&fields=${fields}${
+          pageToken ? `&pageToken=${encodeURIComponent(pageToken)}` : ''
+        }`,
+        token,
+      });
+      assert.equal(
+        response.status,
+        200,
+        `The mock device list answered ${response.status}: ${response.text}`,
+      );
+      const body = JSON.parse(response.text);
+      devices.push(...(body.chromeosdevices ?? []));
+      if (!body.nextPageToken) break;
+      pageToken = body.nextPageToken;
+    }
+    assert.equal(devices.length, mock.deviceCount);
+    const withoutSupport = devices.filter(
+      (device) => device.autoUpdateThrough === undefined,
+    );
+    const withoutSync = devices.filter(
+      (device) => device.lastSync === undefined,
+    );
+    assert.ok(
+      withoutSupport.length > 0,
+      'The harness domain holds a device without a support date.',
+    );
+    assert.ok(
+      withoutSync.length > 0,
+      'The harness domain holds a device that never synced.',
+    );
   } finally {
     mock.watch.stop();
   }

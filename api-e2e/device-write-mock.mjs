@@ -746,11 +746,13 @@ export async function qualifyDeviceWritesOnMock({
   // B6 acceptance 2: with a short commandExpirySeconds, the offline device reaches expired and the
   // job ends failed (no success, no unknown).
   {
+    // A device that never synced holds no last contact, so this pick keeps a
+    // device with a stale contact: the offline case, not the never-synced one.
     const offline = (
       await migrator.query(
         `SELECT device_id FROM cc.devices
           WHERE customer_id=$1 AND removed_at IS NULL AND status='ACTIVE'
-            AND (last_contact IS NULL OR last_contact <= now() - interval '30 hours')
+            AND last_contact IS NOT NULL AND last_contact <= now() - interval '30 hours'
           ORDER BY device_id LIMIT 1`,
         [customer],
       )
@@ -940,11 +942,13 @@ export async function qualifyDeviceWritesOnMock({
   // B5 acceptance 6 (design section 7): with a commandExpirySeconds of 120, an offline Powerwash
   // reaches expired and the job ends failed.
   {
+    // A device that never synced holds no last contact, so this pick keeps a
+    // device with a stale contact: the offline case, not the never-synced one.
     const offline = (
       await migrator.query(
         `SELECT device_id FROM cc.devices
           WHERE customer_id=$1 AND removed_at IS NULL AND status='ACTIVE'
-            AND (last_contact IS NULL OR last_contact <= now() - interval '30 hours')
+            AND last_contact IS NOT NULL AND last_contact <= now() - interval '30 hours'
           ORDER BY device_id LIMIT 1`,
         [customer],
       )
