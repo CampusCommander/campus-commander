@@ -358,6 +358,21 @@ export function userOrgUnitsSql(customerId: string): SqlStatement {
   };
 }
 
+/**
+ * The one statement of the Fleet Status user counts (design sections 7.2 and 7.3). It groups the
+ * rows of `userWhere([])` by `org_unit_path` and counts each group's users and its suspended
+ * users. The built status expression keeps the precedence: an archived and suspended user counts
+ * as archived. The statement has no row limit, so the API sums the groups for the section totals.
+ */
+export function userFleetStatusSql(customerId: string): SqlStatement {
+  const values: unknown[] = [customerId];
+  const where = userWhere([], values);
+  return {
+    text: `SELECT u.org_unit_path,count(*)::integer AS users,count(*) FILTER (WHERE ${status}='suspended')::integer AS suspended_users ${from} WHERE ${where} GROUP BY u.org_unit_path`,
+    values,
+  };
+}
+
 export function selectionCountSql(
   customerId: string,
   selection: UserSelectionState,

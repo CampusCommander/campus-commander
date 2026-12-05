@@ -13,6 +13,7 @@ import {
   freshnessCutoff,
   userAttributeCategoriesSchema,
   userCustomSchemasSchema,
+  userFleetStatusSchema,
   userFreshnessSchema,
   userOrgUnitsSchema,
   userPageSchema,
@@ -31,6 +32,7 @@ import {
   type UserAttributePreviewRequestShape,
   type UserAttributeTargetsPage,
   type UserDetail,
+  type UserFleetStatus,
   type UserFreshness,
   type UserOrgUnit,
   type UserPage,
@@ -71,9 +73,11 @@ import {
   staleCountSql,
   userDetail,
   userDetailSql,
+  userFleetStatusSql,
   userOrgUnitsSql,
   refreshingSql,
 } from './user-query';
+import { userFleetOrgUnits } from './user-fleet-status';
 import { UserRefresh } from './user-refresh';
 import {
   UserSelectionBusyError,
@@ -651,6 +655,53 @@ export class UsersService {
       },
       [],
     );
+  }
+
+  /**
+   * The user counts of design section 7.2. The gate and the one statement run in one transaction.
+   * A null sync answers the read time and null for every other key.
+   */
+  async fleetStatus(
+    session: SessionResponse,
+    sync: UserSyncState | null,
+    readAt: Date,
+  ): Promise<UserFleetStatus> {
+    const unanswered = (state: UserSyncState | null): UserFleetStatus =>
+      userFleetStatusSchema.parse({
+        sync: state,
+        readAt: readAt.toISOString(),
+        users: null,
+        orgUnits: null,
+      });
+    // No Google connection answers no counts (design section 11).
+    if (!sync) return unanswered(null);
+    const answer = await this.read(
+      session,
+      async (client, customerId) => {
+        const sql = userFleetStatusSql(customerId);
+        const groups = (await client.query(sql.text, sql.values)).rows;
+        const sum = (column: string) =>
+          groups.reduce((total, row) => total + Number(row[column] ?? 0), 0);
+        return userFleetStatusSchema.parse({
+          sync,
+          readAt: readAt.toISOString(),
+          users: {
+            total: sum('users'),
+            suspended: sum('suspended_users'),
+          },
+          orgUnits: userFleetOrgUnits(
+            groups.map((row) => ({
+              path: String(row['org_unit_path']),
+              ownUsers: Number(row['users'] ?? 0),
+              ownSuspended: Number(row['suspended_users'] ?? 0),
+            })),
+          ),
+        });
+      },
+      null,
+    );
+    // A connection that closes between the gate and the statement answers the null state.
+    return answer ?? unanswered(null);
   }
 
   async user(session: SessionResponse, userId: string): Promise<UserDetail> {
