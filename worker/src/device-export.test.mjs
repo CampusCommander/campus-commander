@@ -48,6 +48,7 @@ function deviceRow(ordinal, overrides = {}) {
     notes: 'note',
     org_unit_path: '/Schools/North',
     last_contact: new Date('2026-10-01T10:00:00.000Z'),
+    auto_update_through: null,
     battery_status: 'reported',
     battery_health: 'normal',
     battery_capacity_percent: 88,
@@ -591,6 +592,30 @@ test('a report writes the stored columns, the grid text, and an ISO 8601 contact
   );
   assert.equal(database.calls.finish[0].file.columns, 4);
   assert.equal(database.calls.finish[0].file.name, 'device-report-EXP-002.csv');
+});
+
+test('a report holds the support date column and an empty cell for a device without one', async () => {
+  const { run, store, database } = harness({
+    purpose: 'report',
+    columns: ['model', 'autoUpdateThrough', 'serialNumber'],
+    devices: [
+      deviceRow(0, { auto_update_through: '2030-06-30' }),
+      deviceRow(1, { auto_update_through: null }),
+    ],
+  });
+  const answer = await run();
+
+  assert.equal(answer.outcome, 'completed');
+  const [header, ...data] = recordsOf(store.staged);
+  assert.deepEqual(header.cells, ['Model', 'Auto-update expiration', 'Serial']);
+  // The cell holds the stored calendar date as written, with no time and no zone.
+  assert.deepEqual(data[0].cells, [
+    'Chromebook 300e',
+    '2030-06-30',
+    'serial-0',
+  ]);
+  assert.deepEqual(data[1].cells, ['Chromebook 300e', '', 'serial-1']);
+  assert.equal(database.calls.finish[0].file.columns, 3);
 });
 
 test('a cancel at a batch boundary removes the staged file and ends Cancelled', async () => {

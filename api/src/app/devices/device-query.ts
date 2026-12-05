@@ -45,7 +45,12 @@ const groupOrder: Record<DeviceGroupField, string> = {
 const from =
   'FROM cc.device_sync_state s JOIN cc.devices d ON d.customer_id=s.customer_id';
 
-export const deviceColumns = `d.device_id,d.serial_number,d.model,d.asset_tag,d.org_unit_path,d.last_contact,d.annotated_location,d.annotated_user,d.notes,d.status,${batteryStatus} AS battery_status,d.battery_health,d.battery_capacity_percent,d.battery_reported_at,d.last_entity_sync`;
+/**
+ * The grid select list. A support date travels as its `YYYY-MM-DD` text, because the `pg` driver
+ * parses a `date` column into a local-midnight `Date` and that instant shifts the day in a zone
+ * east of UTC.
+ */
+export const deviceColumns = `d.device_id,d.serial_number,d.model,d.asset_tag,d.org_unit_path,d.last_contact,to_char(d.auto_update_through,'YYYY-MM-DD') AS auto_update_through,d.annotated_location,d.annotated_user,d.notes,d.status,${batteryStatus} AS battery_status,d.battery_health,d.battery_capacity_percent,d.battery_reported_at,d.last_entity_sync`;
 
 export interface SqlStatement {
   text: string;
@@ -267,6 +272,7 @@ export function deviceRowsByIdSql(
     ['d.asset_tag', 'asset_tag'],
     ['d.org_unit_path', 'org_unit_path'],
     ['d.last_contact', 'last_contact'],
+    ["to_char(d.auto_update_through,'YYYY-MM-DD')", 'auto_update_through'],
     ['d.annotated_location', 'annotated_location'],
     ['d.annotated_user', 'annotated_user'],
     ['d.notes', 'notes'],
@@ -339,6 +345,7 @@ export function deviceRow(
     assetTag: row['asset_tag'],
     orgUnitPath: row['org_unit_path'],
     lastContact: iso(row['last_contact']),
+    autoUpdateThrough: row['auto_update_through'],
     annotatedLocation: row['annotated_location'],
     annotatedUser: row['annotated_user'],
     notes: row['notes'],
@@ -385,7 +392,10 @@ export function deviceOrgUnitsSql(customerId: string): SqlStatement {
  */
 export function deviceFleetStatusSql(
   customerId: string,
-  cutoffs: Pick<DeviceFleetCutoffs, 'contact7' | 'contact28' | 'contact90'>,
+  cutoffs: Pick<
+    DeviceFleetCutoffs,
+    'contact7' | 'contact28' | 'contact90' | 'today' | 'expirationLater'
+  >,
 ): SqlStatement {
   const values: unknown[] = [customerId];
   const where = deviceWhere([], values);
@@ -393,6 +403,8 @@ export function deviceFleetStatusSql(
   const contact7 = add(cutoffs.contact7);
   const contact28 = add(cutoffs.contact28);
   const contact90 = add(cutoffs.contact90);
+  const today = add(cutoffs.today);
+  const expirationLater = add(cutoffs.expirationLater);
   const population = "d.status IN ('ACTIVE','DISABLED')";
   const count = (clause: string) =>
     `count(*) FILTER (WHERE ${clause})::integer`;
@@ -400,6 +412,8 @@ export function deviceFleetStatusSql(
   const contact7Param = `${contact7}::timestamptz`;
   const contact28Param = `${contact28}::timestamptz`;
   const contact90Param = `${contact90}::timestamptz`;
+  const todayParam = `${today}::date`;
+  const expirationLaterParam = `${expirationLater}::date`;
   const reported =
     "s.telemetry_failure IS NULL AND d.battery_status='reported'";
   return {
@@ -417,7 +431,11 @@ export function deviceFleetStatusSql(
       ${counted(`${reported} AND d.battery_health='replace-soon'`)} AS battery_replace_soon,
       ${counted(`${reported} AND d.battery_health='replace-now'`)} AS battery_replace_now,
       ${counted(`${batteryStatus}='no-report'`)} AS battery_no_report,
-      ${counted(`${batteryStatus}='unavailable'`)} AS battery_unavailable
+      ${counted(`${batteryStatus}='unavailable'`)} AS battery_unavailable,
+      ${counted(`d.auto_update_through<${todayParam}`)} AS expired,
+      ${counted(`d.auto_update_through>=${todayParam} AND d.auto_update_through<${expirationLaterParam}`)} AS within_12_months,
+      ${counted(`d.auto_update_through>=${expirationLaterParam}`)} AS later,
+      ${counted('d.auto_update_through IS NULL')} AS no_data
       ${from} WHERE ${where} GROUP BY d.org_unit_path`,
     values,
   };

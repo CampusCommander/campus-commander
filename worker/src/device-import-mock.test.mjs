@@ -565,6 +565,7 @@ function exportRow(ordinal, device, overrides = {}) {
     notes: device.notes,
     org_unit_path: device.orgUnitPath,
     last_contact: time,
+    auto_update_through: null,
     battery_status: 'reported',
     battery_health: 'normal',
     battery_capacity_percent: 88,

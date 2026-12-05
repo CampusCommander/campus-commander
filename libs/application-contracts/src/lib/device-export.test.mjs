@@ -22,6 +22,7 @@ const row = deviceRowSchema.parse({
   assetTag: 'CB970992',
   orgUnitPath: '/Chrome Devices/Lowell Academy/Grade 9',
   lastContact: '2026-10-28T10:31:00-04:00',
+  autoUpdateThrough: '2030-06-30',
   annotatedLocation: 'Room 12',
   annotatedUser: 'jmorales14@example.org',
   notes: null,
@@ -77,6 +78,15 @@ test('an edit export names no column and a report export names its grid columns'
       .success,
     false,
   );
+  // A report names every report field, the support date included.
+  assert.equal(
+    deviceExportRequestSchema.safeParse({
+      ...report,
+      columns: [...DEVICE_REPORT_FIELD_IDS],
+    }).success,
+    true,
+    'A report names all eleven fields.',
+  );
   assert.equal(
     deviceExportRequestSchema.safeParse({ ...request, format: 'sheet' })
       .success,
@@ -128,10 +138,11 @@ test('the export receipt carries the job, its display ID, and the row count', ()
   );
 });
 
-test('the report field IDs are the ten grid fields with their grid labels', () => {
+test('the report field IDs are the eleven grid fields with their grid labels', () => {
   assert.deepEqual(DEVICE_REPORT_FIELD_IDS, [
     'serialNumber',
     'model',
+    'autoUpdateThrough',
     'assetTag',
     'orgUnitPath',
     'status',
@@ -145,6 +156,7 @@ test('the report field IDs are the ten grid fields with their grid labels', () =
     serialNumber: 'Serial',
     status: 'Status',
     model: 'Model',
+    autoUpdateThrough: 'Auto-update expiration',
     assetTag: 'Asset tag',
     annotatedUser: 'Annotated user',
     orgUnitPath: 'Organization unit',
@@ -167,6 +179,7 @@ test('a report cell holds the grid text and an ISO 8601 device contact', () => {
     [
       'C0A1-7F2D',
       'Chromebook 3100',
+      '2030-06-30',
       'CB970992',
       '/Chrome Devices/Lowell Academy/Grade 9',
       'Disabled',
@@ -181,6 +194,7 @@ test('a report cell holds the grid text and an ISO 8601 device contact', () => {
   const empty = {
     ...row,
     model: null,
+    autoUpdateThrough: null,
     assetTag: null,
     annotatedUser: null,
     annotatedLocation: null,
@@ -189,6 +203,7 @@ test('a report cell holds the grid text and an ISO 8601 device contact', () => {
     lastContact: null,
   };
   assert.equal(deviceReportCellText('model', empty), '');
+  assert.equal(deviceReportCellText('autoUpdateThrough', empty), '');
   assert.equal(deviceReportCellText('status', empty), '');
   assert.equal(deviceReportCellText('lastContact', empty), '');
   // The battery and status cells read the grid text, so a report and the grid never differ.
