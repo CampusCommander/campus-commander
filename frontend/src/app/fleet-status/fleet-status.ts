@@ -18,6 +18,7 @@ import {
 } from '../devices/device-fields';
 import { formatTimestamp } from '../jobs/job-fields';
 import { userFreshnessBanner } from '../users/user-freshness';
+import { syncFailureText as userSyncFailureText } from '../users/user-fields';
 import {
   batteryRows,
   contactRows,
@@ -112,6 +113,10 @@ export class FleetStatusPage implements OnInit, OnDestroy {
     const observedAt = this.userSync()?.observedAt;
     return observedAt ? formatTimestamp(observedAt) : '';
   });
+  /** The built user failure text of the Users page, for a failed user full sync. */
+  protected readonly userFailureText = computed(() =>
+    userSyncFailureText(this.userSync()?.failure ?? null),
+  );
   /** The built stale banner of the Users page, for a failed user full sync. */
   protected readonly userBanner = computed(() =>
     this.userFailed()
@@ -120,7 +125,7 @@ export class FleetStatusPage implements OnInit, OnDestroy {
           matching: 0,
           refreshing: false,
           jobFailure: '',
-          syncFailure: '',
+          syncFailure: this.userFailureText(),
           syncFailed: true,
         })
       : null,
@@ -151,12 +156,25 @@ export class FleetStatusPage implements OnInit, OnDestroy {
       this.store.userLoaded() ||
       !!this.store.userError(),
   );
-  /** The header and the sections wait for every readable half, so no section jumps in late. */
+  /**
+   * A published half renders at once, even while the other half still reads (Scope 2). The page
+   * waits only for the first-run decision, which needs every readable answer.
+   */
   protected readonly showContent = computed(
+    () =>
+      (this.deviceUsable() && this.published()) ||
+      (this.userUsable() && this.userPublished()) ||
+      (this.deviceSettled() &&
+        this.userSettled() &&
+        (this.deviceUsable() || this.userUsable())),
+  );
+  /** No readable entity holds data: the first-run card answers for the page. */
+  protected readonly firstRun = computed(
     () =>
       this.deviceSettled() &&
       this.userSettled() &&
-      (this.deviceUsable() || this.userUsable()),
+      !this.published() &&
+      !this.userPublished(),
   );
 
   protected readonly ouRows = computed(() => {

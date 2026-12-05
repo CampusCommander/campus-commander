@@ -40,7 +40,7 @@
       >Open Google connection</a
     >
   </section>
-  } @else if (!published() && !userPublished()) {
+  } @else if (firstRun()) {
   <section
     class="card empty-card"
     aria-labelledby="fleet-first-title"
@@ -60,11 +60,17 @@
     <p>Reading devices from Google Workspace</p>
     } @if (store.userRefreshing()) {
     <p>Reading users from Google Workspace</p>
+    } @if (failed()) {
+    <p>{{ failureText() }}</p>
+    } @if (userFailed()) {
+    <p>{{ userFailureText() }}</p>
     }
     <p>The inventory appears here when the refresh finishes.</p>
-    } @else if (failed()) {
+    } @else if (failed() || userFailed()) { @if (failed()) {
     <p>{{ failureText() }}</p>
-    } @else {
+    } @if (userFailed()) {
+    <p>{{ userFailureText() }}</p>
+    } } @else {
     <p>Campus Commander has not read devices or users from Google Workspace.</p>
     }
     <div class="empty-actions">

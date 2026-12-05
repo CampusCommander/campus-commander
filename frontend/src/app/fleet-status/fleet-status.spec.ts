@@ -838,10 +838,89 @@ it('marks a failed user sync Failed and shows the built user banner', () => {
   );
   expect(line?.querySelector('.failed')?.textContent).toContain('Failed');
   expect(text()).toContain('Directory observation is stale');
+  // The built user failure text projects into the banner (design section 10.5, UI-08).
+  expect(text()).toContain('Google limited the requests. Refresh again later.');
   expect(text()).toContain('Current data stays visible during refresh.');
   // The device half stays as it was.
   expect(element.querySelectorAll('section.sec.is-stale')).toHaveLength(2);
   expect(text()).toContain('6,240 users');
+});
+
+/** A user answer whose first full sync failed before any data arrived. */
+function failedFirstUserAnswer(): UserFleetStatus {
+  return userAnswer({
+    sync: {
+      customerId: 'C0123456',
+      generation: 1,
+      status: 'failed',
+      observedAt: null,
+      userCount: 0,
+      failure: 'quota',
+      startedAt: null,
+      checkedAt: null,
+      stale: false,
+    },
+    users: null,
+    orgUnits: null,
+  });
+}
+
+it('shows the user failure text in the shared first-run card', () => {
+  const { text } = setup({
+    answer: neverAnswer(),
+    userReadable: true,
+    userAnswer: failedFirstUserAnswer(),
+  });
+  expect(text()).toContain('No inventory yet');
+  expect(text()).toContain('Google limited the requests. Refresh again later.');
+  expect(text()).not.toContain(
+    'Campus Commander has not read devices or users from Google Workspace.',
+  );
+});
+
+it('shows the user failure text in the user-only first-run card', () => {
+  const { text, section } = setup({
+    readable: false,
+    loaded: false,
+    answer: null,
+    userReadable: true,
+    userAnswer: failedFirstUserAnswer(),
+  });
+  expect(text()).toContain('No inventory yet');
+  expect(text()).toContain('Google limited the requests. Refresh again later.');
+  expect(text()).not.toContain('Reading devices from Google Workspace');
+  expect(section('Users by organization unit')).toBeUndefined();
+});
+
+it('renders the device part while the user read is pending', () => {
+  const { text, section, element } = setup({
+    userReadable: true,
+    userLoaded: false,
+    userAnswer: null,
+  });
+  // The published device half renders, and the user half still reports its read.
+  expect(text()).toContain('Loading user counts…');
+  expect(element.querySelectorAll('section.sec')).toHaveLength(3);
+  expect(section('Devices by organization unit')).toBeDefined();
+  expect(section('No recent contact')).toBeDefined();
+  expect(section('Battery')).toBeDefined();
+  expect(section('Users by organization unit')).toBeUndefined();
+  expect(element.querySelector('.fresh .what')?.textContent).toBe('Devices');
+});
+
+it('renders the user part while the device read is pending', () => {
+  const { text, section, element } = setup({
+    answer: null,
+    loaded: false,
+    userReadable: true,
+    userAnswer: userAnswer(),
+  });
+  expect(text()).toContain('Loading device inventory…');
+  expect(element.querySelectorAll('section.sec')).toHaveLength(2);
+  expect(section('Users by organization unit')).toBeDefined();
+  expect(section('Suspended users')).toBeDefined();
+  expect(section('Battery')).toBeUndefined();
+  expect(element.querySelector('.fresh .what')?.textContent).toBe('Users');
 });
 
 it('shows the user part alone to a person with User Read and without Device Read', () => {

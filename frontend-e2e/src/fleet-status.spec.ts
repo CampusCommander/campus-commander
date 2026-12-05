@@ -218,6 +218,8 @@ interface Options {
   scoped?: boolean;
   /** The answer of the user count route. A function answers per request. */
   userFleet?: Record<string, unknown> | (() => Record<string, unknown>);
+  /** Holds one user count read until the test releases it. The argument is the read number. */
+  userFleetWait?: (read: number) => Promise<void> | void;
   /** The status of the user count route. */
   userFleetStatus?: number;
   /** The body of the user full sync route. */
@@ -231,6 +233,7 @@ async function signIn(page: Page, options: Options = {}) {
   await page.clock.setFixedTime(new Date(frozenNow));
   await installLiveStreams(page);
   let fleetReads = 0;
+  let userFleetReads = 0;
   await page.route('**/api/**', async (route) => {
     const request = route.request();
     const path = new URL(request.url()).pathname;
@@ -277,6 +280,8 @@ async function signIn(page: Page, options: Options = {}) {
     if (path === '/api/users/fleet-status') {
       if (options.userFleetStatus)
         return route.fulfill({ status: options.userFleetStatus, json: {} });
+      const read = ++userFleetReads;
+      await options.userFleetWait?.(read);
       const body =
         typeof options.userFleet === 'function'
           ? options.userFleet()
@@ -864,6 +869,71 @@ test('keeps following full syncs after an obsolete landing read answers', async 
     sync: sync(),
   });
   await expect.poll(() => reads.length).toBe(4);
+});
+
+test('renders the device part while the user count read is held', async ({
+  page,
+}, testInfo) => {
+  const held = heldGate();
+  await signIn(page, {
+    userFleetWait: async () => held.promise,
+  });
+  await page.goto('/fleet-status');
+  // The device answer settled first: its header and all three sections render at once.
+  await expect(
+    page.getByRole('heading', { name: 'Devices by organization unit' }),
+  ).toBeVisible();
+  await expect(
+    page.getByRole('heading', { name: 'No recent contact' }),
+  ).toBeVisible();
+  await expect(page.getByRole('heading', { name: 'Battery' })).toBeVisible();
+  await expect(page.locator('.fresh .what')).toHaveText(['Devices']);
+  await expect(page.getByText('Loading user counts…')).toBeVisible();
+  await expect(
+    page.getByRole('heading', { name: 'Users by organization unit' }),
+  ).toHaveCount(0);
+  await expect(
+    page.getByRole('heading', { name: 'No inventory yet' }),
+  ).toHaveCount(0);
+  await shot(page, testInfo, '22-device-ready-user-held');
+  held.open();
+  await expect(
+    page.getByRole('heading', { name: 'Users by organization unit' }),
+  ).toBeVisible();
+  await expect(page.getByText('Loading user counts…')).toHaveCount(0);
+  await expect(page.locator('.fresh .what')).toHaveText(['Devices', 'Users']);
+});
+
+test('renders the user part while the device count read is held', async ({
+  page,
+}, testInfo) => {
+  const held = heldGate();
+  await signIn(page, {
+    fleetWait: async () => held.promise,
+  });
+  await page.goto('/fleet-status');
+  // The user answer settled first: the Users line and both user sections render at once.
+  await expect(
+    page.getByRole('heading', { name: 'Users by organization unit' }),
+  ).toBeVisible();
+  await expect(
+    page.getByRole('heading', { name: 'Suspended users' }),
+  ).toBeVisible();
+  await expect(page.locator('.fresh .what')).toHaveText(['Users']);
+  await expect(page.getByText('Loading device inventory…')).toBeVisible();
+  await expect(
+    page.getByRole('heading', { name: 'Devices by organization unit' }),
+  ).toHaveCount(0);
+  await expect(
+    page.getByRole('heading', { name: 'No inventory yet' }),
+  ).toHaveCount(0);
+  await shot(page, testInfo, '23-user-ready-device-held');
+  held.open();
+  await expect(
+    page.getByRole('heading', { name: 'Devices by organization unit' }),
+  ).toBeVisible();
+  await expect(page.getByText('Loading device inventory…')).toHaveCount(0);
+  await expect(page.locator('.fresh .what')).toHaveText(['Devices', 'Users']);
 });
 
 test('shows the failed sync with the stale banner and Stale sections', async ({
@@ -1620,6 +1690,12 @@ test('marks a failed user sync Failed and keeps the device sections', async ({
   await expect(
     page.getByRole('heading', { name: 'Directory observation is stale' }),
   ).toBeVisible();
+  // The built user failure text projects into the banner (design section 10.5, UI-08).
+  await expect(
+    page.getByText(
+      'Google limited the requests. Refresh again later. Current data stays visible during refresh.',
+    ),
+  ).toBeVisible();
   await expect(page.locator('section.sec.is-stale')).toHaveCount(2);
   await expect(page.locator('section.sec .stale')).toHaveCount(2);
   // The device sections keep their counts and their freshness.
@@ -1630,6 +1706,90 @@ test('marks a failed user sync Failed and keeps the device sections', async ({
     0,
   );
   await shot(page, testInfo, '13-user-stale-failed');
+  const results = await new AxeBuilder({ page }).analyze();
+  expect(results.violations).toEqual([]);
+});
+
+test('shows the user failure in the shared first-run card', async ({
+  page,
+}, testInfo) => {
+  await signIn(page, {
+    fleet: answer({
+      sync: sync({ status: 'never', observedAt: null, deviceCount: 0 }),
+      devices: null,
+      orgUnits: null,
+      contact: null,
+      battery: null,
+    }),
+    userFleet: userAnswer({
+      sync: userSync({
+        status: 'failed',
+        failure: 'quota',
+        observedAt: null,
+        userCount: 0,
+      }),
+      users: null,
+      orgUnits: null,
+    }),
+  });
+  await page.goto('/fleet-status');
+  await expect(
+    page.getByRole('heading', { name: 'No inventory yet' }),
+  ).toBeVisible();
+  // The card reports the failed user sync and its built reason (UI-05, UI-08).
+  await expect(
+    page.getByText('Google limited the requests. Refresh again later.'),
+  ).toBeVisible();
+  await expect(
+    page.getByText(
+      'Campus Commander has not read devices or users from Google Workspace.',
+    ),
+  ).toHaveCount(0);
+  await expect(
+    page.getByRole('button', { name: 'Refresh Devices' }),
+  ).toBeVisible();
+  await expect(
+    page.getByRole('button', { name: 'Refresh Users' }),
+  ).toBeVisible();
+  await expect(page.locator('section.sec')).toHaveCount(0);
+  await shot(page, testInfo, '24-first-run-user-failure');
+  const results = await new AxeBuilder({ page }).analyze();
+  expect(results.violations).toEqual([]);
+});
+
+test('shows the user failure in the user-only first-run card', async ({
+  page,
+}, testInfo) => {
+  await signIn(page, {
+    grants: usersOnlyGrants,
+    displayName: 'Sam Ruiz',
+    scoped: true,
+    userFleet: userAnswer({
+      sync: userSync({
+        status: 'failed',
+        failure: 'quota',
+        observedAt: null,
+        userCount: 0,
+      }),
+      users: null,
+      orgUnits: null,
+    }),
+  });
+  await page.goto('/fleet-status');
+  await expect(
+    page.getByRole('heading', { name: 'No inventory yet' }),
+  ).toBeVisible();
+  await expect(
+    page.getByText('Google limited the requests. Refresh again later.'),
+  ).toBeVisible();
+  await expect(
+    page.getByRole('button', { name: 'Refresh Users' }),
+  ).toBeVisible();
+  await expect(
+    page.getByRole('button', { name: 'Refresh Devices' }),
+  ).toHaveCount(0);
+  await expect(page.locator('section.sec')).toHaveCount(0);
+  await shot(page, testInfo, '25-users-only-first-run-failure');
   const results = await new AxeBuilder({ page }).analyze();
   expect(results.violations).toEqual([]);
 });
