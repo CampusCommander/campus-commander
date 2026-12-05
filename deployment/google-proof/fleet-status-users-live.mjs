@@ -167,9 +167,19 @@ function adminMaskFinding(fields) {
     : 'flags-missing';
 }
 
+/** True when the entry holds one supported field and the `is` operator. */
+function supportedEntry(entry) {
+  return (
+    entry?.operator === 'is' &&
+    (entry.field === 'status' ||
+      entry.field === 'adminRole' ||
+      entry.field === 'twoStep')
+  );
+}
+
 /** True when one drill-through entry selects the user. A null answer is an unsupported entry. */
 function matchesEntry(user, entry) {
-  if (entry.operator !== 'is') return null;
+  if (!supportedEntry(entry)) return null;
   if (entry.field === 'status') return entry.values.includes(statusOf(user));
   if (entry.field === 'adminRole')
     return entry.values.includes(adminRoleOf(user));
@@ -179,10 +189,13 @@ function matchesEntry(user, entry) {
 
 /**
  * The distinct users that match every entry of a drill-through link.
- * A null entry list, or one unsupported field or operator, answers null, so the equality fails.
+ * Every entry is validated before any user is counted, so an empty user list or an earlier
+ * nonmatch cannot skip the refusal. A null entry list, or one unsupported field or operator,
+ * answers null, so the equality fails.
  */
 export function selectedByEntries(users, entries) {
   if (!Array.isArray(entries)) return null;
+  if (!entries.every(supportedEntry)) return null;
   let selected = 0;
   for (const user of users) {
     let matches = true;
@@ -197,6 +210,11 @@ export function selectedByEntries(users, entries) {
     if (matches) selected += 1;
   }
   return selected;
+}
+
+/** The two counts and the boolean of one link equality. A null selection never equals a count. */
+export function equalityOf(count, selected) {
+  return { count, selected, equal: selected !== null && selected === count };
 }
 
 /** The parsed entries of one user count link. A copy with a count of 1 keeps a zero count linked. */
@@ -223,7 +241,7 @@ function linkEntries(answer, key) {
 function linkEquality(answer, key, users) {
   const selected = selectedByEntries(users, linkEntries(answer, key));
   const count = answer.users?.[key] ?? 0;
-  return { count, selected, equal: selected !== null && selected === count };
+  return equalityOf(count, selected);
 }
 
 /** Count the raw form of one optional boolean: true, false, or missing. */

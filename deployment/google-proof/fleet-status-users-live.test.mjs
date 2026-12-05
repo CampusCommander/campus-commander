@@ -21,6 +21,7 @@ const {
   SUBJECT_PLACEHOLDER,
   TWO_STEP_CASE,
   adminRoleOf,
+  equalityOf,
   evidencePath,
   identifiersOf,
   leakReport,
@@ -442,6 +443,53 @@ test('the admin tally counts each role, status, flag form, and link selection', 
     null,
   );
   assert.equal(selectedByEntries(users, null), null);
+});
+
+test('an unsupported link entry refuses the side before any user is counted', () => {
+  const activeOnly = [{ field: 'status', operator: 'is', values: ['active'] }];
+  const unsupported = {
+    field: 'orgUnitPath',
+    operator: 'within',
+    path: '/',
+  };
+  // The drill-through schema accepts the trailing entry, so only the selection helper refuses it.
+  assert.equal(
+    userDrillThroughSchema.parse([...activeOnly, unsupported]).length,
+    2,
+  );
+
+  const suspended = userObservation(
+    rawUser({
+      id: 'admin-3001',
+      primaryEmail: 'suspended@example.org',
+      suspended: true,
+    }),
+  );
+  // The first entry fails, so a data-dependent check would stop before the trailing entry.
+  assert.equal(selectedByEntries([suspended], activeOnly), 0);
+  assert.equal(
+    selectedByEntries([suspended], [...activeOnly, unsupported]),
+    null,
+  );
+  assert.deepEqual(
+    equalityOf(0, selectedByEntries([suspended], [...activeOnly, unsupported])),
+    { count: 0, selected: null, equal: false },
+  );
+
+  // An empty collection never enters the user loop, so validation must not depend on users.
+  assert.equal(selectedByEntries([], activeOnly), 0);
+  assert.equal(selectedByEntries([], [...activeOnly, unsupported]), null);
+  assert.deepEqual(
+    equalityOf(0, selectedByEntries([], [...activeOnly, unsupported])),
+    { count: 0, selected: null, equal: false },
+  );
+
+  // The supported link controls keep their equal answer.
+  assert.deepEqual(equalityOf(0, selectedByEntries([], activeOnly)), {
+    count: 0,
+    selected: 0,
+    equal: true,
+  });
 });
 
 /** Answer every list call from one table. The table records the parameters that it received. */
