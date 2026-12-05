@@ -184,6 +184,7 @@ test('application routes require Phase 3 and exact methods and paths', async () 
       ['POST', '/api/users/domain/refresh', 'api'],
       ['GET', '/api/users/synthetic-user-1', 'api'],
       ['GET', '/api/users/org-units', 'api'],
+      ['GET', '/api/users/fleet-status', 'api'],
       ['GET', '/api/users/attribute-categories', 'api'],
       ['POST', '/api/users/attribute-categories/refresh', 'api'],
       // Card K15 stores one category plan, reads it, and confirms it.
@@ -307,6 +308,7 @@ test('application routes require Phase 3 and exact methods and paths', async () 
       ['POST', '/api/devices/synthetic-device-1', 405],
       ['POST', '/api/devices/fleet-status', 405],
       ['POST', '/api/users/synthetic-user-1', 405],
+      ['POST', '/api/users/fleet-status', 405],
       ['GET', '/api/users/a/b', 404],
       ['GET', `/api/users/${'x'.repeat(129)}`, 404],
       // The plan paths take one UUID plan ID, no extra segment, and one method each.

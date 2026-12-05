@@ -11,6 +11,11 @@ import {
   deviceFleetStatusLink,
   deviceFleetStatusSchema,
   expandDeviceDrillThrough,
+  expandUserDrillThrough,
+  suspendedUnitRows,
+  userDrillThroughSchema,
+  userFleetStatusLink,
+  userFleetStatusSchema,
 } from '../../libs/application-contracts/src/lib/fleet-status.ts';
 import { deviceFleetCutoffs } from '../../api/src/app/devices/device-fleet-status.ts';
 import {
@@ -18,6 +23,10 @@ import {
   deviceOrgUnitsSql,
   devicePageSql,
 } from '../../api/src/app/devices/device-query.ts';
+import {
+  userFleetStatusSql,
+  userPageSql,
+} from '../../api/src/app/users/user-query.ts';
 import { migrate } from './index.mjs';
 
 const require = createRequire(import.meta.url);
@@ -285,6 +294,9 @@ export async function qualifyFleetStatus({ runtime, migrator, issuer }) {
   let baselineBeforeOrEmpty = 0;
   /** The scratch database and HTTP app of the isolated T4 fixtures. */
   let scratch = null;
+  /** The scratch database of the user part, and its seeded fixture. */
+  let userScratch = null;
+  let userFixture = null;
 
   /**
    * The shared database holds one Google connection, and earlier suites reference it. The T4
@@ -306,8 +318,235 @@ export async function qualifyFleetStatus({ runtime, migrator, issuer }) {
     }
   };
 
+  /**
+   * The user part of sections 7.2, 7.3, and 12.1. The shared database holds one Google connection,
+   * so these fixtures run in their own migrated database under a customer of their own. No device
+   * check reads a user row, and no user check reads a device row of the shared customer.
+   */
+  const userCustomer = 'CFS3B001';
+  const scaleCustomer = 'CFS3BSCALE';
+  const userReader = randomUUID();
+  const userOutsider = randomUUID();
+  const userRows = [
+    // The /FS3b/Students branch: one active user and one suspended user at the parent, then a
+    // child unit with one suspended user, one archived user, and one active user.
+    {
+      id: 'fs3b-01',
+      path: '/FS3b/Students',
+      suspended: false,
+      archived: false,
+    },
+    {
+      id: 'fs3b-02',
+      path: '/FS3b/Students',
+      suspended: true,
+      archived: false,
+    },
+    {
+      id: 'fs3b-03',
+      path: '/FS3b/Students/Grade 1',
+      suspended: true,
+      archived: false,
+    },
+    {
+      id: 'fs3b-04',
+      path: '/FS3b/Students/Grade 1',
+      suspended: false,
+      archived: true,
+    },
+    {
+      id: 'fs3b-08',
+      path: '/FS3b/Students/Grade 1',
+      suspended: false,
+      archived: false,
+    },
+    // An archived and suspended user counts as archived, not as suspended.
+    { id: 'fs3b-05', path: '/FS3b/Staff', suspended: true, archived: true },
+    // `/Staff Room` holds no `/Staff` prefix plus separator.
+    {
+      id: 'fs3b-06',
+      path: '/FS3b/Staff Room',
+      suspended: false,
+      archived: false,
+    },
+    // A removed user counts nowhere.
+    {
+      id: 'fs3b-07',
+      path: '/FS3b/Removed',
+      suspended: true,
+      archived: false,
+      removed: true,
+    },
+  ];
+
+  const closeUserScratch = async () => {
+    if (!userScratch) return;
+    const current = userScratch;
+    userScratch = null;
+    userFixture = null;
+    await current.runtime?.end().catch(() => undefined);
+    await current.migrator?.end().catch(() => undefined);
+    if (current.admin) {
+      await current.admin
+        .query(`DROP DATABASE IF EXISTS "${current.name}" WITH (FORCE)`)
+        .catch(() => undefined);
+      await current.admin.end().catch(() => undefined);
+    }
+  };
+  const openUserScratch = async (prefix) => {
+    const parameters = migrator.connectionParameters;
+    assert.ok(
+      parameters.password,
+      'The integration harness holds the database password.',
+    );
+    const clientOptions = (user, database) => ({
+      host: parameters.host,
+      port: parameters.port,
+      user,
+      database,
+      password: parameters.password,
+      connectionTimeoutMillis: 5000,
+    });
+    const name = `${prefix}-${randomUUID()}`;
+    const admin = new pg.Client(clientOptions('postgres', 'postgres'));
+    await admin.connect();
+    userScratch = { admin, name };
+    await admin.query(
+      `CREATE DATABASE "${name}" OWNER "cc-migrator" ENCODING 'UTF8' TEMPLATE template0`,
+    );
+    await admin.query(`GRANT CONNECT ON DATABASE "${name}" TO "cc-app"`);
+    const scratchMigrator = new pg.Client(clientOptions('cc-migrator', name));
+    await scratchMigrator.connect();
+    userScratch.migrator = scratchMigrator;
+    await migrate(scratchMigrator, { runtimeRole: 'cc-app' });
+    const scratchRuntime = new pg.Client(clientOptions('cc-app', name));
+    await scratchRuntime.connect();
+    userScratch.runtime = scratchRuntime;
+    return userScratch;
+  };
+  /** The one Google connection of a scratch database, and its user and device sync state. */
+  const seedScratchCustomer = async (fixture, id, { users = 0 } = {}) => {
+    const credential = randomUUID();
+    const observation = {
+      customerId: id,
+      primaryDomain: 'example.org',
+      domains: [
+        { name: 'example.org', primary: true, verified: true, aliases: [] },
+      ],
+    };
+    await fixture.migrator.query(
+      'INSERT INTO cc.application_principals(id,issuer,subject,display_name) VALUES($1,$2,$3,$4) ON CONFLICT(id) DO NOTHING',
+      [userReader, issuer, `fs3b-${userReader}`, `FS3b ${userReader}`],
+    );
+    await fixture.migrator.query(
+      'INSERT INTO cc.google_credentials(id,generation,customer_id,envelope,client_id,delegated_subject) VALUES($1,1,$2,NULL,$3,$4)',
+      [credential, id, '123456', 'admin@example.org'],
+    );
+    await fixture.migrator.query(
+      'INSERT INTO cc.google_connection(customer_id,credential_id,generation,observation,observed_at,confirmed_by,encryption_key_id) VALUES($1,$2,1,$3,clock_timestamp(),$4,$5)',
+      [id, credential, observation, userReader, 'fixture-key'],
+    );
+    await fixture.migrator.query(
+      'INSERT INTO cc.device_sync_state(customer_id,generation,observed_at) VALUES($1,1,clock_timestamp())',
+      [id],
+    );
+    await fixture.migrator.query(
+      'INSERT INTO cc.user_sync_state(customer_id,generation,observed_at,user_count) VALUES($1,1,clock_timestamp(),$2)',
+      [id, users],
+    );
+  };
+  /** The user fixture database, seeded once and shared by the checks of T1, T3, T4, and T5. */
+  const userDatabase = async () => {
+    if (userFixture) return userFixture;
+    const fixture = await openUserScratch('cc-fs3b-users');
+    await seedScratchCustomer(fixture, userCustomer, { users: 7 });
+    for (const principal of [userOutsider])
+      await fixture.migrator.query(
+        'INSERT INTO cc.application_principals(id,issuer,subject,display_name) VALUES($1,$2,$3,$4)',
+        [principal, issuer, `fs3b-${principal}`, `FS3b ${principal}`],
+      );
+    await fixture.migrator.query(
+      'INSERT INTO cc.application_grants(principal_id,action,scope) VALUES($1,$2,$3)',
+      [
+        userReader,
+        'users:read',
+        JSON.stringify({ kind: 'district', customerId: userCustomer }),
+      ],
+    );
+    for (const row of userRows)
+      await fixture.migrator.query(
+        `INSERT INTO cc.users(customer_id,user_id,primary_email,org_unit_path,suspended,archived,two_step_enrolled,last_entity_sync,removed_at)
+         VALUES($1,$2,$3,$4,$5,$6,false,clock_timestamp(),$7)`,
+        [
+          userCustomer,
+          row.id,
+          `${row.id}@example.org`,
+          row.path,
+          row.suspended,
+          row.archived,
+          row.removed ? new Date() : null,
+        ],
+      );
+    const { UsersService } = await import(
+      pathToFileURL(
+        resolve(process.cwd(), 'api/src/app/users/users.service.ts'),
+      ).href
+    );
+    const statements = [];
+    const recordingClient = {
+      query: (text, values) => {
+        statements.push(text);
+        return fixture.runtime.query(text, values);
+      },
+    };
+    const database = {
+      connection: {
+        query: (text, values) => fixture.runtime.query(text, values),
+      },
+      async transaction(run) {
+        await fixture.runtime.query('BEGIN');
+        try {
+          const value = await run(recordingClient);
+          await fixture.runtime.query('COMMIT');
+          return value;
+        } catch (error) {
+          await fixture.runtime.query('ROLLBACK').catch(() => undefined);
+          throw error;
+        }
+      },
+    };
+    fixture.service = new UsersService(database, {}, {}, {}, {});
+    fixture.statements = statements;
+    fixture.syncAs = async (actor) =>
+      (
+        await fixture.runtime.query(
+          'SELECT cc.read_user_sync($1,$2) AS result',
+          [actor, 1],
+        )
+      ).rows[0].result;
+    fixture.readAnswer = async () =>
+      fixture.service.fleetStatus(
+        sessionFor(userReader),
+        await fixture.syncAs(userReader),
+        readAt,
+      );
+    userFixture = fixture;
+    return fixture;
+  };
+  const userMatching = async (fixture, predicates) => {
+    const sql = userPageSql(userCustomer, {
+      predicates,
+      sort: { field: 'fullName', direction: 'asc' },
+      offset: 0,
+      limit: 1,
+    });
+    return (await fixture.runtime.query(sql.count.text, sql.count.values))
+      .rows[0].matching;
+  };
+
   const cleanup = async () => {
     await closeScratch();
+    await closeUserScratch();
     await migrator.query(
       'DELETE FROM cc.devices WHERE customer_id=$1 AND device_id=ANY($2::text[])',
       [customer, deviceIds],
@@ -1054,6 +1293,269 @@ export async function qualifyFleetStatus({ runtime, migrator, issuer }) {
         );
       },
     );
+
+    // The user part of sections 7.2, 7.3, and 12.1: T1, T3, T4, and T5 on the user customer.
+    await check(
+      'T1 users: the total and the suspended count follow the built precedence',
+      async () => {
+        const fixture = await userDatabase();
+        fixture.statements.length = 0;
+        const read = await fixture.readAnswer();
+        assert.equal(
+          fixture.statements.length,
+          2,
+          'The gate and one statement ran.',
+        );
+        assert.match(fixture.statements[0], /cc\.user_reader/);
+        assert.match(fixture.statements[1], /AS suspended_users/);
+        assert.deepEqual(userFleetStatusSchema.parse(read), read);
+        assert.deepEqual(read.users, {
+          total: userRows.filter((row) => !row.removed).length,
+          suspended: 2,
+        });
+        assert.equal(read.sync.userCount, 7);
+        // One archived and suspended user stays outside the suspended count.
+        const archived = await fixture.runtime.query(
+          'SELECT count(*)::integer AS n FROM cc.users WHERE customer_id=$1 AND archived AND suspended AND removed_at IS NULL',
+          [userCustomer],
+        );
+        assert.equal(archived.rows[0].n, 1);
+        // A removed user counts nowhere, so the grid base equals the total.
+        const removed = await fixture.runtime.query(
+          'SELECT count(*)::integer AS n FROM cc.users WHERE customer_id=$1 AND removed_at IS NOT NULL',
+          [userCustomer],
+        );
+        assert.equal(removed.rows[0].n, 1);
+        assert.equal(await userMatching(fixture, []), read.users.total);
+        assert.equal(
+          await userMatching(fixture, [
+            { field: 'status', operator: 'is', values: ['suspended'] },
+          ]),
+          read.users.suspended,
+          'The suspended count equals the grid status predicate.',
+        );
+      },
+    );
+
+    await check(
+      'T3 users: the tree holds own and total counts, the root, and the Staff Room boundary',
+      async () => {
+        const fixture = await userDatabase();
+        const read = await fixture.readAnswer();
+        const row = (path) =>
+          read.orgUnits.rows.find((candidate) => candidate.path === path);
+        assert.deepEqual(row('/'), {
+          path: '/',
+          ownUsers: 0,
+          totalUsers: 7,
+          ownSuspended: 0,
+          totalSuspended: 2,
+        });
+        assert.deepEqual(row('/FS3b'), {
+          path: '/FS3b',
+          ownUsers: 0,
+          totalUsers: 7,
+          ownSuspended: 0,
+          totalSuspended: 2,
+        });
+        assert.deepEqual(row('/FS3b/Students'), {
+          path: '/FS3b/Students',
+          ownUsers: 2,
+          totalUsers: 5,
+          ownSuspended: 1,
+          totalSuspended: 2,
+        });
+        assert.deepEqual(row('/FS3b/Students/Grade 1'), {
+          path: '/FS3b/Students/Grade 1',
+          ownUsers: 3,
+          totalUsers: 3,
+          ownSuspended: 1,
+          totalSuspended: 1,
+        });
+        assert.deepEqual(row('/FS3b/Staff'), {
+          path: '/FS3b/Staff',
+          ownUsers: 1,
+          totalUsers: 1,
+          ownSuspended: 0,
+          totalSuspended: 0,
+        });
+        // `/Staff Room` is outside `/Staff`, so neither row counts the other.
+        assert.deepEqual(row('/FS3b/Staff Room'), {
+          path: '/FS3b/Staff Room',
+          ownUsers: 1,
+          totalUsers: 1,
+          ownSuspended: 0,
+          totalSuspended: 0,
+        });
+        assert.equal(
+          row('/FS3b/Removed'),
+          undefined,
+          'A removed user holds no tree row.',
+        );
+        assert.equal(read.orgUnits.truncated, false);
+        const paths = read.orgUnits.rows.map((entry) => entry.path);
+        assert.deepEqual(
+          paths,
+          [...paths].sort((left, right) =>
+            left < right ? -1 : left > right ? 1 : 0,
+          ),
+        );
+      },
+    );
+
+    await check(
+      'T4 users: every count with a link matches the grid count',
+      async () => {
+        const fixture = await userDatabase();
+        const read = await fixture.readAnswer();
+        const linkPredicates = [];
+        const addLink = (label, countKey, count) => {
+          const link = userFleetStatusLink(read, countKey);
+          if (count === 0) {
+            assert.equal(link, null, `${label} holds no link at zero.`);
+            return;
+          }
+          assert.ok(link, `${label} holds a link.`);
+          const url = new URL(link, 'http://localhost');
+          const entries = userDrillThroughSchema.parse(
+            JSON.parse(url.searchParams.get('filters')),
+          );
+          const predicates = expandUserDrillThrough(entries, read.orgUnits);
+          assert.ok(predicates, `${label} expands over the answer.`);
+          linkPredicates.push({ label, count, predicates });
+        };
+        addLink(
+          'users.total',
+          { section: 'users', key: 'total' },
+          read.users.total,
+        );
+        addLink(
+          'users.suspended',
+          { section: 'users', key: 'suspended' },
+          read.users.suspended,
+        );
+        for (const entry of read.orgUnits.rows)
+          addLink(
+            `orgUnits ${entry.path}`,
+            { section: 'orgUnits', path: entry.path },
+            entry.totalUsers,
+          );
+        const suspended = suspendedUnitRows(read);
+        for (const entry of suspended)
+          addLink(
+            `suspended ${entry.path}`,
+            { section: 'suspended', path: entry.path },
+            entry.count,
+          );
+        // The parent unit counts its own suspended users apart from a suspended user in its child.
+        const students = read.orgUnits.rows.find(
+          (entry) => entry.path === '/FS3b/Students',
+        );
+        assert.equal(students.ownSuspended, 1);
+        assert.equal(students.totalSuspended, 2);
+        assert.ok(
+          suspended.some((entry) => entry.path === '/FS3b/Students'),
+          'The parent unit holds a Suspended users row.',
+        );
+        assert.ok(
+          suspended.some((entry) => entry.path === '/FS3b/Students/Grade 1'),
+          'The child unit holds a Suspended users row.',
+        );
+        assert.equal(
+          suspended.reduce((total, entry) => total + entry.count, 0),
+          read.users.suspended,
+          'The Suspended users rows add up to the section count.',
+        );
+        for (const entry of linkPredicates)
+          assert.equal(
+            await userMatching(fixture, entry.predicates),
+            entry.count,
+            `${entry.label} counts ${entry.count}.`,
+          );
+      },
+    );
+
+    await check(
+      'T5 users: a person without users:read answers 403 and reads no count',
+      async () => {
+        const fixture = await userDatabase();
+        fixture.statements.length = 0;
+        const sync = await fixture.syncAs(userReader);
+        const refused = await fixture.service
+          .fleetStatus(sessionFor(userOutsider), sync, readAt)
+          .then(
+            () => null,
+            (error) => error,
+          );
+        assert.ok(refused instanceof ForbiddenException, String(refused));
+        assert.equal(refused.getStatus(), 403);
+        assert.deepEqual(refused.getResponse(), { reason: 'forbidden' });
+        assert.equal(fixture.statements.length, 1, 'Only the gate ran.');
+        assert.match(fixture.statements[0], /cc\.user_reader/);
+        assert.equal(
+          fixture.statements.some((text) =>
+            text.includes('AS suspended_users'),
+          ),
+          false,
+          'A refused caller reads no user row.',
+        );
+      },
+    );
+
+    await closeUserScratch();
+
+    // T7: the scale case of section 12.1. It runs only on request, because it seeds 765,000 rows.
+    if (process.env.CC_FLEET_STATUS_SCALE === '1')
+      await check(
+        'T7: the scale case times both count statements',
+        async () => {
+          const fixture = await openUserScratch('cc-fs3b-scale');
+          await seedScratchCustomer(fixture, scaleCustomer, {
+            users: 365_000,
+          });
+          await fixture.migrator.query(
+            `INSERT INTO cc.devices(customer_id,device_id,serial_number,org_unit_path,
+               status,last_contact,battery_status,last_entity_sync)
+             SELECT $1,'fs3b-scale-d'||g,'SN-scale-'||g,'/Scale/Unit '||(g%1000),
+               'ACTIVE',clock_timestamp()-interval '10 days','no-report',clock_timestamp()
+             FROM generate_series(1,400000) g`,
+            [scaleCustomer],
+          );
+          await fixture.migrator.query(
+            `INSERT INTO cc.users(customer_id,user_id,primary_email,org_unit_path,
+               suspended,archived,two_step_enrolled,last_entity_sync)
+             SELECT $1,'fs3b-scale-u'||g,'user'||g||'@example.org','/Scale/Unit '||(g%1000),
+               (g%10=0),(g%97=0),false,clock_timestamp()
+             FROM generate_series(1,365000) g`,
+            [scaleCustomer],
+          );
+          const statements = [
+            ['devices', deviceFleetStatusSql(scaleCustomer, cutoffs)],
+            ['users', userFleetStatusSql(scaleCustomer)],
+          ];
+          for (const [label, statement] of statements) {
+            for (let run = 1; run <= 3; run += 1) {
+              const startedAt = process.hrtime.bigint();
+              const rows = (
+                await fixture.runtime.query(statement.text, statement.values)
+              ).rows;
+              const milliseconds =
+                Number(process.hrtime.bigint() - startedAt) / 1e6;
+              assert.ok(rows.length > 0, `${label} groups at least one path.`);
+              const line = `T7 ${label} run ${run}: ${milliseconds.toFixed(0)} ms`;
+              results.push(line);
+              process.stderr.write(`check ${line}\n`);
+            }
+          }
+          await closeUserScratch();
+        },
+      );
+    else {
+      const line =
+        'T7: skipped (set CC_FLEET_STATUS_SCALE=1 to run the scale case)';
+      results.push(line);
+      process.stderr.write(`check ${line}\n`);
+    }
 
     if (failures.length)
       throw new Error(`Fleet Status checks failed: ${failures.join(' | ')}`);
