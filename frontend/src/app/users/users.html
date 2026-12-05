@@ -76,6 +76,8 @@
     </section>
     } @if (store.error() && !store.statusError()) {
     <p class="error" role="alert">{{ store.error() }}</p>
+    } @if (landingError()) {
+    <p class="error" role="alert">{{ invalidLinkText }}</p>
     } @if (!store.syncLoaded() && !store.statusError()) { @if (!store.offline())
     {
     <p role="status">Loading users…</p>

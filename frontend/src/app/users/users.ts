@@ -16,15 +16,23 @@ import {
 import { MatButtonModule } from '@angular/material/button';
 import { MatMenuModule } from '@angular/material/menu';
 import { MatTabsModule } from '@angular/material/tabs';
-import { Router, RouterLink } from '@angular/router';
+import { ActivatedRoute, Router, RouterLink } from '@angular/router';
+import type { Subscription } from 'rxjs';
 import type {
   Action,
   UserAttributeEdit,
   UserAttributePreview,
+  UserFleetStatus,
   UserPredicate,
   UserRow,
   UserSelectionKey,
 } from '@campus/application-contracts';
+import {
+  expandUserDrillThrough,
+  userDrillThroughSchema,
+  userFleetStatusSchema,
+} from '@campus/application-contracts';
+import { DRILL_THROUGH_INVALID_TEXT } from '../devices/devices';
 import type { GridState } from 'ag-grid-community';
 import { AuthStore } from '../auth.store';
 import {
@@ -83,6 +91,7 @@ export class UsersPage implements OnInit, OnDestroy {
   protected readonly store = inject(UsersStore);
   private readonly auth = inject(AuthStore);
   private readonly router = inject(Router);
+  private readonly route = inject(ActivatedRoute);
   private readonly injector = inject(Injector);
   /** The grid draft holds the pending attribute cells (design K26). */
   protected readonly draft = inject(UserAttributeGridDraft);
@@ -233,6 +242,15 @@ export class UsersPage implements OnInit, OnDestroy {
   );
   /** The page ended. A late job answer must not touch the draft (R1-C). */
   private destroyed = false;
+  /** The ?filters= value that this page expanded, so a repeat does not replace the chips again. */
+  private landedFilters: string | null = null;
+  /** The landing that may still change the chips. A newer link, a removal, or a leave ends it. */
+  private landingToken = 0;
+  /** A Fleet Status link that did not parse or could not land kept the chips (section 8.4). */
+  protected readonly landingError = signal(false);
+  /** The line that a failed Fleet Status landing shows. */
+  protected readonly invalidLinkText = DRILL_THROUGH_INVALID_TEXT;
+  private querySub: Subscription | undefined;
   /** The jobs that this page already observes, so one job has one reader. */
   private readonly observing = new Set<string>();
   /** The accepted job that this page already settled into the draft. */
@@ -270,10 +288,16 @@ export class UsersPage implements OnInit, OnDestroy {
 
   ngOnInit(): void {
     void this.store.init();
+    // A Fleet Status count links here with ?filters= (design section 8.4).
+    this.querySub = this.route.queryParamMap.subscribe((params) => {
+      this.landDrillThrough(params.get('filters'));
+    });
   }
 
   ngOnDestroy(): void {
     this.destroyed = true;
+    this.landingToken += 1;
+    this.querySub?.unsubscribe();
     // A preview that no confirmation owns dies with the page, so its list is released (R3-B).
     this.releasePrepared();
     this.store.leave();
@@ -285,6 +309,112 @@ export class UsersPage implements OnInit, OnDestroy {
     return (
       !!customerId && this.auth.can(action, { kind: 'district', customerId })
     );
+  }
+
+  /** The identity and permission version that a pending landing belongs to. */
+  private principal(): string {
+    const session = this.auth.session();
+    return session
+      ? `${session.identity.id}:${session.identity.permissionVersion}`
+      : '';
+  }
+
+  /** The landing may change state only while it is current, mounted, and owned by this person. */
+  private ownsLanding(token: number, principal: string): boolean {
+    return (
+      !this.destroyed &&
+      token === this.landingToken &&
+      principal === this.principal()
+    );
+  }
+
+  /**
+   * A count link of Fleet Status lands here (design section 8.4). The filters parse, a subtree
+   * expands through the count answer, and the chips become the result. The parameter then leaves
+   * the URL. A link that does not parse, or an answer that cannot honor the subtree, keeps the
+   * chips and shows its line.
+   */
+  private landDrillThrough(value: string | null): void {
+    if (value === null) {
+      // Parameter removal ends a pending landing. Its answer must not replace later chips.
+      this.landingToken += 1;
+      this.landedFilters = null;
+      this.landingError.set(false);
+      return;
+    }
+    // The subscription repeats for the same parameter. One landing owns it.
+    if (value === this.landedFilters) return;
+    this.landedFilters = value;
+    this.landingToken += 1;
+    this.landingError.set(false);
+    void this.applyDrillThrough(value, this.landingToken, this.principal());
+  }
+
+  /**
+   * The answer of a pending subtree link. Only a `within` entry needs it, so the other links
+   * land without that read. A failed read, a failed parse, or an answer without an OU tree
+   * keeps the chips and the parameter.
+   */
+  private async applyDrillThrough(
+    value: string,
+    token: number,
+    principal: string,
+  ): Promise<void> {
+    let body: unknown;
+    try {
+      body = JSON.parse(value);
+    } catch {
+      if (this.ownsLanding(token, principal)) this.landingError.set(true);
+      return;
+    }
+    const entries = userDrillThroughSchema.safeParse(body);
+    if (!entries.success) {
+      if (this.ownsLanding(token, principal)) this.landingError.set(true);
+      return;
+    }
+    // Only a subtree link needs the count answer. Other links land without that read.
+    const subtree = entries.data.some(
+      (entry) => entry.field === 'orgUnitPath' && entry.operator === 'within',
+    );
+    let orgUnits: UserFleetStatus['orgUnits'] = null;
+    if (subtree) {
+      const answer = await this.readUserFleetStatus();
+      if (!this.ownsLanding(token, principal)) return;
+      orgUnits = answer?.orgUnits ?? null;
+      if (!orgUnits) {
+        // No answer, or an answer without an OU tree, keeps the chips and the parameter.
+        this.landingError.set(true);
+        return;
+      }
+    }
+    if (!this.ownsLanding(token, principal)) return;
+    const predicates = expandUserDrillThrough(entries.data, orgUnits);
+    if (!predicates) {
+      this.landingError.set(true);
+      return;
+    }
+    this.store.setPredicates(predicates);
+    // The landing parameter is spent. A later chip edit stays.
+    void this.router.navigate([], {
+      relativeTo: this.route,
+      queryParams: { filters: null },
+      queryParamsHandling: 'merge',
+      replaceUrl: true,
+    });
+  }
+
+  /**
+   * The count answer that a `within` landing expands. This page reads
+   * `GET /api/users/fleet-status` once, as design section 8.4, step 2 allows.
+   */
+  private async readUserFleetStatus(): Promise<UserFleetStatus | null> {
+    try {
+      const response = await this.auth.request('/api/users/fleet-status');
+      if (!response?.ok) return null;
+      return userFleetStatusSchema.parse(await response.json());
+    } catch {
+      return null;
+    }
   }
 
   protected refresh(): void {
