@@ -662,6 +662,8 @@ function userRow(extra: Partial<UserRow> = {}): UserRow {
     lastLoginTime: null,
     creationTime: '2026-09-01T00:00:00.000Z',
     twoStepEnrolled: true,
+    isAdmin: false,
+    isDelegatedAdmin: false,
     department: null,
     title: null,
     aliases: [],
@@ -1597,7 +1599,14 @@ const userFleetAnswer = (
 ): UserFleetStatus => ({
   sync: ready(),
   readAt: '2026-11-30T14:15:00.000Z',
-  users: { total: 6240, suspended: 112 },
+  users: {
+    total: 6240,
+    active: 5986,
+    suspended: 112,
+    archived: 142,
+    admins: 48,
+    adminsWithoutTwoStep: 9,
+  },
   orgUnits,
 });
 

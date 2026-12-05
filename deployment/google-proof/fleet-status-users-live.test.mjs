@@ -255,6 +255,8 @@ test('the evidence records the parameters of the built list call', async (t) => 
   assert.equal(result.evidence.counts.listed, 6);
   assert.equal(result.evidence.counts.distinct, 5);
   assert.deepEqual(Object.keys(result.evidence.counts).sort(), [
+    'admins',
+    'adminsWithoutTwoStep',
     'archivedAndSuspended',
     'distinct',
     'duplicateIds',

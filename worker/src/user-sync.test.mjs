@@ -36,6 +36,8 @@ const user = (userId) => ({
   lastLoginTime: null,
   creationTime: null,
   twoStepEnrolled: true,
+  isAdmin: false,
+  isDelegatedAdmin: false,
   department: null,
   title: null,
   aliases: [],

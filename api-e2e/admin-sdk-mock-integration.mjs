@@ -449,6 +449,25 @@ async function runAdminSdkMockIntegration({
     counts.devices,
     'Population plus Deprovisioned plus Other status equals deviceCount.',
   );
+  // V3: the Device status section counts the whole district, and its rows partition it.
+  assert.equal(
+    fleet.devices.total,
+    counts.devices,
+    'The device total equals deviceCount.',
+  );
+  assert.equal(
+    fleet.devices.active +
+      fleet.devices.disabled +
+      fleet.devices.deprovisioned +
+      fleet.devices.otherStatus,
+    fleet.devices.total,
+    'Active, Disabled, Deprovisioned, and Other status add up to In district.',
+  );
+  assert.equal(
+    fleet.devices.active + fleet.devices.disabled,
+    fleet.devices.population,
+    'Active and Disabled add up to the built population.',
+  );
   const contactKeys = [
     'days0to7',
     'days8to28',
@@ -540,6 +559,21 @@ async function runAdminSdkMockIntegration({
       'devices.population',
       { section: 'devices', key: 'population' },
       fleet.devices.population,
+    ],
+    [
+      'devices.total',
+      { section: 'devices', key: 'total' },
+      fleet.devices.total,
+    ],
+    [
+      'devices.active',
+      { section: 'devices', key: 'active' },
+      fleet.devices.active,
+    ],
+    [
+      'devices.disabled',
+      { section: 'devices', key: 'disabled' },
+      fleet.devices.disabled,
     ],
     [
       'devices.deprovisioned',
@@ -822,14 +856,59 @@ async function runAdminSdkMockIntegration({
     ]),
     'The suspended total equals the grid status predicate.',
   );
+  // V3: the status rows partition the district, and the admin counts cover active admins.
+  assert.equal(
+    userFleet.users.active +
+      userFleet.users.suspended +
+      userFleet.users.archived,
+    userFleet.users.total,
+    'Active, Suspended, and Archived add up to In district.',
+  );
+  assert.ok(
+    userFleet.users.admins > 0,
+    'The mock seeds an active admin (V3-4 A).',
+  );
+  assert.ok(
+    userFleet.users.adminsWithoutTwoStep > 0,
+    'The mock seeds an active admin without 2-step verification.',
+  );
+  assert.equal(
+    await userMatching([
+      { field: 'status', operator: 'is', values: ['active'] },
+      { field: 'adminRole', operator: 'is', values: ['super', 'delegated'] },
+    ]),
+    userFleet.users.admins,
+    'Admins equals the grid count of its link entries.',
+  );
+  assert.equal(
+    await userMatching([
+      { field: 'status', operator: 'is', values: ['active'] },
+      { field: 'adminRole', operator: 'is', values: ['super', 'delegated'] },
+      { field: 'twoStep', operator: 'is', values: ['not-enrolled'] },
+    ]),
+    userFleet.users.adminsWithoutTwoStep,
+    'Admins without 2-step verification equals the grid count of its link entries.',
+  );
+  assert.ok(
+    (await userMatching([
+      { field: 'adminRole', operator: 'is', values: ['delegated'] },
+    ])) > 0,
+    'The mock seeds a delegated admin, so the role value selects a user.',
+  );
   // Every count with a link answers the same matching count on the Users grid.
   const userFleetCounts = [
     ['users.total', { section: 'users', key: 'total' }, userFleet.users.total],
-    [
-      'users.suspended',
-      { section: 'users', key: 'suspended' },
-      userFleet.users.suspended,
-    ],
+    ...[
+      'active',
+      'suspended',
+      'archived',
+      'admins',
+      'adminsWithoutTwoStep',
+    ].map((key) => [
+      `users.${key}`,
+      { section: 'users', key },
+      userFleet.users[key],
+    ]),
     ...userFleet.orgUnits.rows.map((row) => [
       `orgUnits ${row.path}`,
       { section: 'orgUnits', path: row.path },

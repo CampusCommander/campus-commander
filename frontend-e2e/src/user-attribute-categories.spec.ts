@@ -171,6 +171,8 @@ const rows = [
     lastLoginTime: at(1),
     creationTime: at(24 * 400),
     twoStepEnrolled: true,
+    isAdmin: false,
+    isDelegatedAdmin: false,
     department: null,
     title: null,
     aliases: [],

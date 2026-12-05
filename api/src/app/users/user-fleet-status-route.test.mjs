@@ -53,11 +53,35 @@ const state = {
   stale: false,
 };
 
-/** Three grouped rows of the count statement: six users, three of them suspended. */
+/** Three grouped rows of the count statement: six users, one active admin without 2-step. */
 const groups = [
-  { org_unit_path: '/Students', users: 3, suspended_users: 1 },
-  { org_unit_path: '/Students/Grade 1', users: 2, suspended_users: 2 },
-  { org_unit_path: '/Staff Room', users: 1, suspended_users: 0 },
+  {
+    org_unit_path: '/Students',
+    users: 3,
+    active_users: 2,
+    suspended_users: 1,
+    archived_users: 0,
+    admin_users: 1,
+    admins_without_two_step: 1,
+  },
+  {
+    org_unit_path: '/Students/Grade 1',
+    users: 2,
+    active_users: 0,
+    suspended_users: 2,
+    archived_users: 0,
+    admin_users: 0,
+    admins_without_two_step: 0,
+  },
+  {
+    org_unit_path: '/Staff Room',
+    users: 1,
+    active_users: 0,
+    suspended_users: 0,
+    archived_users: 1,
+    admin_users: 0,
+    admins_without_two_step: 0,
+  },
 ];
 
 let app;
@@ -218,7 +242,14 @@ test('a caller with users:read reads the Fleet Status object itself', async () =
       Date.parse(answer.body.readAt) <= endedAt + 1000,
     `readAt ${answer.body.readAt} is the request time.`,
   );
-  assert.deepEqual(answer.body.users, { total: 6, suspended: 3 });
+  assert.deepEqual(answer.body.users, {
+    total: 6,
+    active: 2,
+    suspended: 3,
+    archived: 1,
+    admins: 1,
+    adminsWithoutTwoStep: 1,
+  });
   assert.deepEqual(answer.body.orgUnits, {
     rows: [
       {
@@ -269,6 +300,11 @@ test('the count statement travels as one parameterized statement', async () => {
   assert.match(count.text, /u\.removed_at IS NULL/);
   assert.match(count.text, /GROUP BY u\.org_unit_path/);
   assert.match(count.text, /CASE WHEN u\.archived THEN 'archived'/);
+  assert.match(count.text, /AS active_users/);
+  assert.match(count.text, /AS archived_users/);
+  assert.match(count.text, /AS admin_users/);
+  assert.match(count.text, /AS admins_without_two_step/);
+  assert.match(count.text, /CASE WHEN u\.is_admin THEN 'super'/);
   assert.equal(count.text.includes('$$'), false, 'Every placeholder is a $n.');
   assert.equal(
     count.text.includes('LIMIT'),

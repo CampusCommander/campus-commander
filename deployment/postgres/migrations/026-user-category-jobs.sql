@@ -549,13 +549,14 @@ BEGIN
     ORDER BY e.value->>'userId',e.position DESC
   ), upserted AS (
     INSERT INTO cc.users(customer_id,user_id,primary_email,org_unit_path,given_name,family_name,full_name,
-      suspended,suspension_reason,archived,last_login_time,creation_time,two_step_enrolled,department,title,
+      suspended,suspension_reason,archived,last_login_time,creation_time,two_step_enrolled,is_admin,is_delegated_admin,department,title,
       aliases,custom_schemas,last_entity_sync)
     SELECT p_customer,i.user_id,i.row_value->>'primaryEmail',i.row_value->>'orgUnitPath',
       i.row_value->>'givenName',i.row_value->>'familyName',i.row_value->>'fullName',
       COALESCE((i.row_value->>'suspended')::boolean,false),i.row_value->>'suspensionReason',
       COALESCE((i.row_value->>'archived')::boolean,false),(i.row_value->>'lastLoginTime')::timestamptz,
       (i.row_value->>'creationTime')::timestamptz,COALESCE((i.row_value->>'twoStepEnrolled')::boolean,false),
+      COALESCE((i.row_value->>'isAdmin')::boolean,false),COALESCE((i.row_value->>'isDelegatedAdmin')::boolean,false),
       i.row_value->>'department',i.row_value->>'title',COALESCE(i.row_value->'aliases','[]'::jsonb),
       COALESCE(i.row_value->'customSchemas','{}'::jsonb),p_synced_at
     FROM incoming i
@@ -565,6 +566,7 @@ BEGIN
       suspended=EXCLUDED.suspended,suspension_reason=EXCLUDED.suspension_reason,
       archived=EXCLUDED.archived,last_login_time=EXCLUDED.last_login_time,
       creation_time=EXCLUDED.creation_time,two_step_enrolled=EXCLUDED.two_step_enrolled,
+      is_admin=EXCLUDED.is_admin,is_delegated_admin=EXCLUDED.is_delegated_admin,
       department=EXCLUDED.department,title=EXCLUDED.title,aliases=EXCLUDED.aliases,
       -- R7: an observation older than the newest local category transition keeps the local value.
       custom_schemas=CASE WHEN cc.users.custom_schemas_changed_at IS NULL OR

@@ -93,7 +93,14 @@ const answer = (overrides: Record<string, unknown> = {}) => ({
   readAt,
   timeZone: 'America/New_York',
   cutoffs,
-  devices: { population: 4812, deprovisioned: 37, otherStatus: 0 },
+  devices: {
+    population: 4812,
+    total: 4849,
+    active: 4780,
+    disabled: 32,
+    deprovisioned: 37,
+    otherStatus: 0,
+  },
   orgUnits: { rows: orgUnits, truncated: false },
   contact: {
     days0to7: 3960,
@@ -171,7 +178,14 @@ const userOrgUnits = [
 const userAnswer = (overrides: Record<string, unknown> = {}) => ({
   sync: userSync(),
   readAt,
-  users: { total: 6240, suspended: 112 },
+  users: {
+    total: 6240,
+    active: 5986,
+    suspended: 112,
+    archived: 142,
+    admins: 48,
+    adminsWithoutTwoStep: 9,
+  },
   orgUnits: { rows: userOrgUnits, truncated: false },
   ...overrides,
 });
@@ -1634,6 +1648,8 @@ const staffUsers = Array.from({ length: 100 }, (_, index) => ({
   lastLoginTime: '2026-11-30T09:00:00.000Z',
   creationTime: '2026-01-05T09:00:00.000Z',
   twoStepEnrolled: true,
+  isAdmin: false,
+  isDelegatedAdmin: false,
   department: null,
   title: null,
   aliases: [],

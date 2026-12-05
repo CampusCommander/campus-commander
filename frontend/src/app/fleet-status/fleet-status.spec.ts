@@ -34,7 +34,14 @@ function answer(overrides: Partial<DeviceFleetStatus> = {}): DeviceFleetStatus {
       today: '2026-11-30',
       expirationLater: '2027-11-30',
     },
-    devices: { population: 4812, deprovisioned: 37, otherStatus: 0 },
+    devices: {
+      population: 4812,
+      total: 4849,
+      active: 4780,
+      disabled: 32,
+      deprovisioned: 37,
+      otherStatus: 0,
+    },
     orgUnits: {
       rows: [
         { path: '/', own: 0, total: 4812 },
@@ -320,7 +327,14 @@ it('builds every count link with the FS1a function', () => {
 it('shows a zero count as plain secondary text', () => {
   const { section, countLink } = setup({
     answer: answer({
-      devices: { population: 4812, deprovisioned: 0, otherStatus: 0 },
+      devices: {
+        population: 4812,
+        total: 4812,
+        active: 4812,
+        disabled: 0,
+        deprovisioned: 0,
+        otherStatus: 0,
+      },
     }),
   });
   const ou = section('Devices by organization unit');
@@ -541,7 +555,14 @@ it.each(metaLines)(
   (population, line) => {
     const { section } = setup({
       answer: answer({
-        devices: { population, deprovisioned: 0, otherStatus: 0 },
+        devices: {
+          population,
+          total: population,
+          active: population,
+          disabled: 0,
+          deprovisioned: 0,
+          otherStatus: 0,
+        },
         orgUnits: {
           rows: [{ path: '/', own: 0, total: population }],
           truncated: false,
@@ -590,7 +611,14 @@ function userAnswer(overrides: Partial<UserFleetStatus> = {}): UserFleetStatus {
       stale: false,
     },
     readAt: '2026-11-30T14:15:00.000Z',
-    users: { total: 6240, suspended: 112 },
+    users: {
+      total: 6240,
+      active: 5986,
+      suspended: 112,
+      archived: 142,
+      admins: 48,
+      adminsWithoutTwoStep: 9,
+    },
     orgUnits: {
       rows: [
         {
@@ -760,7 +788,16 @@ it('builds every user count link with the FS3a function', () => {
 it('shows a zero user count as plain secondary text', () => {
   const { section, countLink } = setup({
     userReadable: true,
-    userAnswer: userAnswer({ users: { total: 6240, suspended: 0 } }),
+    userAnswer: userAnswer({
+      users: {
+        total: 6240,
+        active: 6240,
+        suspended: 0,
+        archived: 0,
+        admins: 48,
+        adminsWithoutTwoStep: 9,
+      },
+    }),
   });
   expect(countLink('0 users, suspended')).toBeNull();
   const suspended = section('Suspended users');

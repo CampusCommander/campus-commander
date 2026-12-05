@@ -157,6 +157,8 @@ function toRow(person: FixtureUser) {
     lastLoginTime: at(person.lastLoginHoursAgo),
     creationTime: '2023-08-14T16:00:00.000Z',
     twoStepEnrolled: person.twoStep,
+    isAdmin: false,
+    isDelegatedAdmin: false,
     department: person.grade === null ? 'Administration' : null,
     title: person.grade === null ? 'Principal' : null,
     aliases: [],

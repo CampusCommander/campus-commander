@@ -126,6 +126,8 @@ const userRows = people.map((person, index) => ({
   lastLoginTime: person.lastLoginTime,
   creationTime: at(24 * 400),
   twoStepEnrolled: person.twoStep,
+  isAdmin: false,
+  isDelegatedAdmin: false,
   department: null,
   title: null,
   aliases: [],

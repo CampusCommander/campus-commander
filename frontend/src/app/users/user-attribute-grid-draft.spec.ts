@@ -66,6 +66,8 @@ function row(overrides: Partial<UserRow> = {}): UserRow {
     lastLoginTime: null,
     creationTime: '2026-09-01T00:00:00.000Z',
     twoStepEnrolled: true,
+    isAdmin: false,
+    isDelegatedAdmin: false,
     department: null,
     title: null,
     aliases: [],

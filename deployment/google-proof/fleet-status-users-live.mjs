@@ -160,11 +160,18 @@ export function summarize(pages, customerId) {
     }
   const statuses = { active: 0, suspended: 0, archived: 0 };
   let archivedAndSuspended = 0;
+  // The admin counts of Decision 1: active users only, and either flag counts once.
+  let admins = 0;
+  let adminsWithoutTwoStep = 0;
   const groups = new Map();
   for (const user of byId.values()) {
     const status = statusOf(user);
     statuses[status] += 1;
     if (user.archived && user.suspended) archivedAndSuspended += 1;
+    if (status === 'active' && (user.isAdmin || user.isDelegatedAdmin)) {
+      admins += 1;
+      if (!user.twoStepEnrolled) adminsWithoutTwoStep += 1;
+    }
     const group = groups.get(user.orgUnitPath) ?? {
       path: user.orgUnitPath,
       ownUsers: 0,
@@ -191,6 +198,8 @@ export function summarize(pages, customerId) {
     duplicateIds,
     statuses,
     archivedAndSuspended,
+    admins,
+    adminsWithoutTwoStep,
     rawSuspended: flagCounts(rawUsers.map((user) => user.suspended)),
     rawArchived: flagCounts(rawUsers.map((user) => user.archived)),
     treeRows: tree.rows.length,
@@ -235,7 +244,14 @@ export function summarize(pages, customerId) {
       stale: false,
     },
     readAt: new Date().toISOString(),
-    users: { total: usersTotal, suspended: suspendedTotal },
+    users: {
+      total: usersTotal,
+      active: statuses.active,
+      suspended: suspendedTotal,
+      archived: statuses.archived,
+      admins,
+      adminsWithoutTwoStep,
+    },
     orgUnits: tree,
   });
   const suspendedUnits = suspendedUnitRows(answer);

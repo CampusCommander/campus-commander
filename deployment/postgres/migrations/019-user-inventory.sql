@@ -41,6 +41,9 @@ CREATE TABLE cc.users (
   last_login_time timestamptz,
   creation_time timestamptz,
   two_step_enrolled boolean NOT NULL,
+  -- The Google admin flags. A user with both flags reads `super` in the count expressions.
+  is_admin boolean NOT NULL DEFAULT false,
+  is_delegated_admin boolean NOT NULL DEFAULT false,
   department text CHECK(length(department)<=4096),
   title text CHECK(length(title)<=4096),
   aliases jsonb NOT NULL DEFAULT '[]'::jsonb

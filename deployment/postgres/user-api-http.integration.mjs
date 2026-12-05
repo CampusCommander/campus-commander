@@ -108,6 +108,8 @@ export async function qualifyUserApiHttp({
     lastLoginTime: iso(row.last_login_time),
     creationTime: iso(row.creation_time),
     twoStepEnrolled: row.two_step_enrolled,
+    isAdmin: row.is_admin,
+    isDelegatedAdmin: row.is_delegated_admin,
     department: row.department,
     title: row.title,
     aliases: row.aliases,

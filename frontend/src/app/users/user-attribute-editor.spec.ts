@@ -116,6 +116,8 @@ const user: UserDetail = {
   lastLoginTime: '2026-11-01T12:51:00.000Z',
   creationTime: '2023-08-14T12:00:00.000Z',
   twoStepEnrolled: true,
+  isAdmin: false,
+  isDelegatedAdmin: false,
   department: null,
   title: null,
   aliases: [],

@@ -99,6 +99,8 @@ const recordShape = {
   lastLoginTime: timestamp.nullable(),
   creationTime: timestamp.nullable(),
   twoStepEnrolled: z.boolean(),
+  isAdmin: z.boolean(),
+  isDelegatedAdmin: z.boolean(),
   department: z.string().max(4096).nullable(),
   title: z.string().max(4096).nullable(),
   aliases: z.array(z.email().max(254)).max(1000),
@@ -141,6 +143,9 @@ export const userStatusSchema = z.enum(['active', 'suspended', 'archived']);
 export type UserStatus = z.infer<typeof userStatusSchema>;
 export const userTwoStepSchema = z.enum(['enrolled', 'not-enrolled']);
 export type UserTwoStep = z.infer<typeof userTwoStepSchema>;
+/** Ruling 4: a super admin reads `super`, a delegated admin reads `delegated`, and any other user reads `none`. */
+export const userAdminRoleSchema = z.enum(['super', 'delegated', 'none']);
+export type UserAdminRole = z.infer<typeof userAdminRoleSchema>;
 export const userSortFieldSchema = z.enum([
   'fullName',
   'primaryEmail',
@@ -241,6 +246,11 @@ export const userPredicateSchema = z.union([
     field: z.literal('twoStep'),
     operator: z.literal('is'),
     values: z.array(userTwoStepSchema).max(2),
+  }),
+  z.strictObject({
+    field: z.literal('adminRole'),
+    operator: z.literal('is'),
+    values: z.array(userAdminRoleSchema).max(3),
   }),
   z.strictObject({
     field: z.literal('lastLoginTime'),

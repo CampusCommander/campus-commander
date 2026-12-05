@@ -67,6 +67,8 @@ const row = (id) => ({
   last_login_time: null,
   creation_time: observedAt,
   two_step_enrolled: true,
+  is_admin: false,
+  is_delegated_admin: false,
   department: null,
   title: null,
   aliases: [],

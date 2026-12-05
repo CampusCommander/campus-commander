@@ -19,6 +19,8 @@ const row = (extra: Partial<UserRow> = {}): UserRow => ({
   lastLoginTime: null,
   creationTime: null,
   twoStepEnrolled: false,
+  isAdmin: false,
+  isDelegatedAdmin: false,
   department: null,
   title: null,
   aliases: [],

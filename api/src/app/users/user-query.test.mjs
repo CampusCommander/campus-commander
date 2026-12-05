@@ -392,6 +392,8 @@ test('one row maps the stored user and its staleness', () => {
       last_login_time: null,
       creation_time: new Date(synced),
       two_step_enrolled: true,
+      is_admin: false,
+      is_delegated_admin: false,
       department: null,
       title: null,
       aliases: ['r.avery@example.org'],
