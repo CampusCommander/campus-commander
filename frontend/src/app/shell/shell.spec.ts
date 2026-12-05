@@ -229,6 +229,29 @@ describe('Shell navigation', () => {
     expect(nav(fixture, 'Devices')).toBeNull();
   });
 
+  it('shows Fleet Status to a users:read holder without devices:read, after Users', async () => {
+    configure({
+      grants: [{ action: 'users:read' }, { action: 'jobs:read' }],
+      users: true,
+    });
+    const fixture = await renderAt('/account');
+    expect(nav(fixture, 'Fleet Status')).not.toBeNull();
+    const labels = [
+      ...(fixture.nativeElement as HTMLElement).querySelectorAll(
+        'nav a[aria-label]',
+      ),
+    ].map((link) => link.getAttribute('aria-label'));
+    expect(labels.indexOf('Fleet Status')).toBe(labels.indexOf('Users') + 1);
+    expect(labels.indexOf('Jobs')).toBe(labels.indexOf('Fleet Status') + 1);
+  });
+
+  it('hides Fleet Status without devices:read and users:read', async () => {
+    configure({ grants: [{ action: 'jobs:read' }] });
+    const fixture = await renderAt('/account');
+    expect(nav(fixture, 'Fleet Status')).toBeNull();
+    expect(nav(fixture, 'Jobs')).not.toBeNull();
+  });
+
   it('puts Users below Devices', async () => {
     configure({
       grants: [{ action: 'devices:read' }, { action: 'users:read' }],

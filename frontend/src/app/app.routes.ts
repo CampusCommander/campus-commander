@@ -80,6 +80,7 @@ export const routes: Routes = [
         canActivate: [
           () =>
             devicesReadable(inject(AuthStore)) ||
+            usersReadable(inject(AuthStore)) ||
             inject(Router).parseUrl('/account'),
         ],
         loadComponent: () =>

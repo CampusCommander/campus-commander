@@ -47,7 +47,7 @@
       <mat-icon fontSet="material-symbols-outlined">group</mat-icon
       ><span class="nav-label">Users</span>
     </a>
-    } @if (devices.readable()) {
+    } @if (devices.readable() || users.readable()) {
     <a
       routerLink="/fleet-status"
       routerLinkActive="active"
