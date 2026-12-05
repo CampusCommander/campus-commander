@@ -1,11 +1,13 @@
 /**
- * Live read-only check L4 of the Fleet Status user counts.
+ * Live read-only checks L4 and L5 of the Fleet Status user counts.
  * Run: node --import ./libs/application-contracts/test-register.mjs deployment/google-proof/fleet-status-users-live.mjs <key-file> <subject> <client-id> <customer-id>
  *
  * The check runs the built full user list of `GoogleUserReader.userPages`, tallies its pages in
- * memory, and applies the status precedence of the user count statement. It sends one `users.list`
- * GET per page with the one user read scope, and refuses every other request before the send.
- * It writes sanitized evidence under deployment/evidence/ and holds no user value in the file.
+ * memory, and applies the status precedence of the user count statement. L5 adds the raw admin
+ * flag forms, the role counts of Decision 5, the two admin counts of Decision 1, and the equality
+ * of each admin link. It sends one `users.list` GET per page with the one user read scope, and
+ * refuses every other request before the send. It writes sanitized evidence under
+ * deployment/evidence/ and holds no user value in the file.
  */
 import { execFileSync } from 'node:child_process';
 import { readFile, writeFile } from 'node:fs/promises';
@@ -14,6 +16,8 @@ import { OAuth2Client } from 'google-auth-library';
 import {
   GOOGLE_CAPABILITIES,
   suspendedUnitRows,
+  userDrillThroughSchema,
+  userFleetStatusLink,
   userFleetStatusSchema,
 } from '@campus/application-contracts';
 import {
@@ -42,6 +46,17 @@ export const CLIENT_ID_PLACEHOLDER = '123456789012345678901';
  */
 export const STATUS_CASE =
   "CASE WHEN u.archived THEN 'archived' WHEN u.suspended THEN 'suspended' ELSE 'active' END";
+
+/**
+ * The role precedence of Decision 5 and of `api/src/app/users/user-query.ts`: a user with both
+ * flags reads `super`. The unit test pins this text to the count statement and to the grid count.
+ */
+export const ADMIN_ROLE_CASE =
+  "CASE WHEN u.is_admin THEN 'super' WHEN u.is_delegated_admin THEN 'delegated' ELSE 'none' END";
+
+/** The 2-step expression of Decision 1 and of `api/src/app/users/user-query.ts`. */
+export const TWO_STEP_CASE =
+  "CASE WHEN u.two_step_enrolled THEN 'enrolled' ELSE 'not-enrolled' END";
 
 /** A request outside the one allowed list call. The send never runs. */
 export class RequestRefused extends Error {
@@ -132,6 +147,85 @@ export function statusOf(user) {
   return 'active';
 }
 
+/** The role of one mapped user by Decision 5: a user with both flags reads `super`. */
+export function adminRoleOf(user) {
+  if (user.isAdmin) return 'super';
+  if (user.isDelegatedAdmin) return 'delegated';
+  return 'none';
+}
+
+/** The 2-step value of one mapped user, as the built `twoStep` expression reads it. */
+export function twoStepOf(user) {
+  return user.twoStepEnrolled ? 'enrolled' : 'not-enrolled';
+}
+
+/** The mask finding of Decision 6: both admin flag names in the observed list fields. */
+function adminMaskFinding(fields) {
+  if (typeof fields !== 'string') return 'unknown';
+  return fields.includes('isAdmin') && fields.includes('isDelegatedAdmin')
+    ? 'flags-in-mask'
+    : 'flags-missing';
+}
+
+/** True when one drill-through entry selects the user. A null answer is an unsupported entry. */
+function matchesEntry(user, entry) {
+  if (entry.operator !== 'is') return null;
+  if (entry.field === 'status') return entry.values.includes(statusOf(user));
+  if (entry.field === 'adminRole')
+    return entry.values.includes(adminRoleOf(user));
+  if (entry.field === 'twoStep') return entry.values.includes(twoStepOf(user));
+  return null;
+}
+
+/**
+ * The distinct users that match every entry of a drill-through link.
+ * A null entry list, or one unsupported field or operator, answers null, so the equality fails.
+ */
+export function selectedByEntries(users, entries) {
+  if (!Array.isArray(entries)) return null;
+  let selected = 0;
+  for (const user of users) {
+    let matches = true;
+    for (const entry of entries) {
+      const result = matchesEntry(user, entry);
+      if (result === null) return null;
+      if (!result) {
+        matches = false;
+        break;
+      }
+    }
+    if (matches) selected += 1;
+  }
+  return selected;
+}
+
+/** The parsed entries of one user count link. A copy with a count of 1 keeps a zero count linked. */
+function linkEntries(answer, key) {
+  if (!answer.users) return null;
+  const copy = {
+    ...answer,
+    users: { ...answer.users, [key]: Math.max(1, answer.users[key]) },
+  };
+  const link = userFleetStatusLink(copy, { section: 'users', key });
+  if (!link) return null;
+  try {
+    const filters = new URL(link, 'https://example.invalid').searchParams.get(
+      'filters',
+    );
+    if (filters === null) return null;
+    return userDrillThroughSchema.parse(JSON.parse(filters));
+  } catch {
+    return null;
+  }
+}
+
+/** The two counts and the boolean of one link equality. The entries never leave memory. */
+function linkEquality(answer, key, users) {
+  const selected = selectedByEntries(users, linkEntries(answer, key));
+  const count = answer.users?.[key] ?? 0;
+  return { count, selected, equal: selected !== null && selected === count };
+}
+
 /** Count the raw form of one optional boolean: true, false, or missing. */
 function flagCounts(values) {
   const counts = { true: 0, false: 0, missing: 0 };
@@ -149,7 +243,7 @@ function flagCounts(values) {
  * `observations` are the mapped users of that same page. A user ID that two pages hold stays one
  * distinct user, and the later page wins, as the upsert of a later page does.
  */
-export function summarize(pages, customerId) {
+export function summarize(pages, customerId, listMask = null) {
   const rawUsers = pages.flatMap((page) => page.raw?.users ?? []);
   const byId = new Map();
   let duplicateIds = 0;
@@ -159,16 +253,21 @@ export function summarize(pages, customerId) {
       byId.set(observation.userId, observation);
     }
   const statuses = { active: 0, suspended: 0, archived: 0 };
+  const roles = { super: 0, delegated: 0, none: 0 };
   let archivedAndSuspended = 0;
+  let bothAdminFlags = 0;
   // The admin counts of Decision 1: active users only, and either flag counts once.
   let admins = 0;
   let adminsWithoutTwoStep = 0;
   const groups = new Map();
   for (const user of byId.values()) {
     const status = statusOf(user);
+    const role = adminRoleOf(user);
     statuses[status] += 1;
+    roles[role] += 1;
     if (user.archived && user.suspended) archivedAndSuspended += 1;
-    if (status === 'active' && (user.isAdmin || user.isDelegatedAdmin)) {
+    if (user.isAdmin && user.isDelegatedAdmin) bothAdminFlags += 1;
+    if (status === 'active' && role !== 'none') {
       admins += 1;
       if (!user.twoStepEnrolled) adminsWithoutTwoStep += 1;
     }
@@ -197,11 +296,20 @@ export function summarize(pages, customerId) {
     distinct: byId.size,
     duplicateIds,
     statuses,
+    roles,
+    bothAdminFlags,
     archivedAndSuspended,
     admins,
     adminsWithoutTwoStep,
     rawSuspended: flagCounts(rawUsers.map((user) => user.suspended)),
     rawArchived: flagCounts(rawUsers.map((user) => user.archived)),
+    rawIsAdmin: flagCounts(rawUsers.map((user) => user.isAdmin)),
+    rawIsDelegatedAdmin: flagCounts(
+      rawUsers.map((user) => user.isDelegatedAdmin),
+    ),
+    rawIsEnrolledIn2Sv: flagCounts(
+      rawUsers.map((user) => user.isEnrolledIn2Sv),
+    ),
     treeRows: tree.rows.length,
     treeTruncated: tree.truncated,
     rootTotal: root?.totalUsers ?? 0,
@@ -219,6 +327,14 @@ export function summarize(pages, customerId) {
       totalSuspended: suspendedTotal,
       statusCount: statuses.suspended,
       equal: suspendedTotal === statuses.suspended,
+    },
+    statusSum: {
+      active: statuses.active,
+      suspended: statuses.suspended,
+      archived: statuses.archived,
+      total: byId.size,
+      equal:
+        statuses.active + statuses.suspended + statuses.archived === byId.size,
     },
     root: {
       rootTotal: counts.rootTotal,
@@ -254,6 +370,14 @@ export function summarize(pages, customerId) {
     },
     orgUnits: tree,
   });
+  const distinctUsers = [...byId.values()];
+  // The link equality of each admin count, over the users in memory.
+  equalities.admins = linkEquality(answer, 'admins', distinctUsers);
+  equalities.adminsWithoutTwoStep = linkEquality(
+    answer,
+    'adminsWithoutTwoStep',
+    distinctUsers,
+  );
   const suspendedUnits = suspendedUnitRows(answer);
   const findings = {
     l4Total:
@@ -272,6 +396,24 @@ export function summarize(pages, customerId) {
       counts.rawSuspended.missing > 0 || counts.rawArchived.missing > 0
         ? 'missing-flags-seen'
         : 'every-flag-present',
+    adminMask: adminMaskFinding(listMask),
+    adminFlagForms:
+      counts.rawIsAdmin.missing > 0 || counts.rawIsDelegatedAdmin.missing > 0
+        ? 'missing-flags-seen'
+        : 'every-flag-present',
+    l5Admins:
+      byId.size === 0
+        ? 'no-users'
+        : equalities.admins.equal
+          ? 'equal'
+          : 'not-equal',
+    l5AdminsWithoutTwoStep:
+      byId.size === 0
+        ? 'no-users'
+        : equalities.adminsWithoutTwoStep.equal
+          ? 'equal'
+          : 'not-equal',
+    adminsAtLeastOne: admins >= 1 ? 'yes' : 'no',
   };
   return {
     counts,
@@ -509,6 +651,11 @@ export function userScope() {
   return capability.scope;
 }
 
+/** The evidence file of a run, named by the UTC date of the run. */
+export function evidencePath(recordedAt) {
+  return `deployment/evidence/fleet-status-l5-${recordedAt.slice(0, 10)}.json`;
+}
+
 /**
  * Run the built full user list, tally its pages, and write the evidence.
  * `options.reader` and `options.output` exist for the regression test. A live run uses both
@@ -518,9 +665,7 @@ export async function runCheck(credential, customerId, options = {}) {
   const reader = options.reader ?? new GoogleUserReader();
   const signal = options.signal ?? AbortSignal.timeout(runLimitMilliseconds);
   const recordedAt = new Date().toISOString();
-  const output =
-    options.output ??
-    `deployment/evidence/fleet-status-l4-${recordedAt.slice(0, 10)}.json`;
+  const output = options.output ?? evidencePath(recordedAt);
   const started = Date.now();
   const observer = observeReaderRequests();
   const issues = [];
@@ -546,10 +691,14 @@ export async function runCheck(credential, customerId, options = {}) {
     observer.stop();
   }
   const durationMs = Date.now() - started;
-  const summary = summarize(pages, customerId);
+  const summary = summarize(
+    pages,
+    customerId,
+    observer.records[0]?.params.fields ?? null,
+  );
   const evidence = {
     schemaVersion: 1,
-    check: 'fleet-status-l4',
+    check: 'fleet-status-l5',
     status: failure ? 'failed' : 'passed',
     recordedAt,
     durationMs,
@@ -572,7 +721,9 @@ export async function runCheck(credential, customerId, options = {}) {
     equalities: summary.equalities,
     // A failed list answers no finding, so the evidence never claims `no-users` for it.
     findings: failure
-      ? { l4Total: 'unknown', l4Suspended: 'unknown', statusForms: 'unknown' }
+      ? Object.fromEntries(
+          Object.keys(summary.findings).map((key) => [key, 'unknown']),
+        )
       : summary.findings,
     suspendedUnits: failure ? 0 : summary.suspendedUnits,
     failure,
