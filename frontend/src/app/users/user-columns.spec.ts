@@ -92,6 +92,46 @@ describe('the users grid columns', () => {
     );
   });
 
+  it('starts the Admin role column hidden, at the default width, with no sort', () => {
+    const column = flat().find((item) => item.colId === 'adminRole');
+    expect(column?.headerName).toBe('Admin role');
+    // An optional field starts hidden, and the Columns panel lists it unchecked.
+    expect(column?.hide).toBe(true);
+    expect(column?.sortable).toBe(false);
+    // No WIDTHS entry: the column takes the built default width (Decision 11).
+    expect(column?.width).toBe(165);
+  });
+
+  it('filters the Admin role column over its three values', () => {
+    const column = flat().find((item) => item.colId === 'adminRole');
+    expect(column?.filter).toBe('agSetColumnFilter');
+    const params = column?.filterParams as {
+      values: string[];
+      valueFormatter: (params: { value: string }) => string;
+    };
+    expect(params.values).toEqual(['super', 'delegated', 'none']);
+    expect(params.valueFormatter({ value: 'delegated' })).toBe(
+      'Delegated admin',
+    );
+  });
+
+  it('shows the Admin role label in the cell', () => {
+    const column = flat().find((item) => item.colId === 'adminRole');
+    const getter = column?.valueGetter as unknown as (params: {
+      data: Record<string, unknown>;
+    }) => string;
+    expect(getter({ data: { isAdmin: false, isDelegatedAdmin: false } })).toBe(
+      'Not an admin',
+    );
+    expect(getter({ data: { isAdmin: false, isDelegatedAdmin: true } })).toBe(
+      'Delegated admin',
+    );
+    // A row with both flags reads Super admin (V3-3 A).
+    expect(getter({ data: { isAdmin: true, isDelegatedAdmin: true } })).toBe(
+      'Super admin',
+    );
+  });
+
   it('groups the attribute columns under their category, hidden by default', () => {
     const group = columns().find(
       (column): column is ColGroupDef<never> => 'children' in column,
