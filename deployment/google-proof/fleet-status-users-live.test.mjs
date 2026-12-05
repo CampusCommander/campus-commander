@@ -186,6 +186,14 @@ const adminTwo = {
       suspended: false,
       archived: false,
     }),
+    // A delegated admin with no 2-step value maps to false and counts as without 2-step.
+    rawUser({
+      id: 'admin-2008',
+      primaryEmail: 'unknown2sv@example.org',
+      isDelegatedAdmin: true,
+      suspended: false,
+      archived: false,
+    }),
   ],
 };
 
@@ -360,49 +368,49 @@ test('the admin tally counts each role, status, flag form, and link selection', 
   const tally = summarize(adminPages, customerId, listFields);
   const text = JSON.stringify(tally);
 
-  assert.equal(tally.counts.distinct, 7);
+  assert.equal(tally.counts.distinct, 8);
   assert.deepEqual(tally.counts.statuses, {
-    active: 5,
+    active: 6,
     suspended: 1,
     archived: 1,
   });
   assert.deepEqual(tally.counts.roles, {
     super: 3,
-    delegated: 2,
+    delegated: 3,
     none: 2,
   });
   assert.equal(tally.counts.bothAdminFlags, 1);
-  assert.equal(tally.counts.admins, 3);
-  assert.equal(tally.counts.adminsWithoutTwoStep, 2);
-  // Each raw flag keeps its three forms over the seven listed users.
-  assert.deepEqual(tally.counts.rawIsAdmin, { true: 3, false: 1, missing: 3 });
+  assert.equal(tally.counts.admins, 4);
+  assert.equal(tally.counts.adminsWithoutTwoStep, 3);
+  // Each raw flag keeps its three forms over the eight listed users.
+  assert.deepEqual(tally.counts.rawIsAdmin, { true: 3, false: 1, missing: 4 });
   assert.deepEqual(tally.counts.rawIsDelegatedAdmin, {
-    true: 3,
+    true: 4,
     false: 1,
     missing: 3,
   });
   assert.deepEqual(tally.counts.rawIsEnrolledIn2Sv, {
     true: 4,
     false: 2,
-    missing: 1,
+    missing: 2,
   });
   assert.deepEqual(tally.equalities.statusSum, {
-    active: 5,
+    active: 6,
     suspended: 1,
     archived: 1,
-    total: 7,
+    total: 8,
     equal: true,
   });
   // The link entries select the active super and delegated users, and the second link drops the
   // enrolled ones. A suspended or archived admin falls outside both counts.
   assert.deepEqual(tally.equalities.admins, {
-    count: 3,
-    selected: 3,
+    count: 4,
+    selected: 4,
     equal: true,
   });
   assert.deepEqual(tally.equalities.adminsWithoutTwoStep, {
-    count: 2,
-    selected: 2,
+    count: 3,
+    selected: 3,
     equal: true,
   });
   assert.deepEqual(tally.findings, {
