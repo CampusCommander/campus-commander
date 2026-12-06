@@ -6,7 +6,6 @@ import {
   deviceFleetStatusLink,
   expandDeviceDrillThrough,
   expandUserDrillThrough,
-  suspendedUnitRows,
   userDrillThroughSchema,
   userFleetStatusLink,
   userFleetStatusSchema,
@@ -710,36 +709,26 @@ const userAnswer = {
         path: '/',
         ownUsers: 0,
         totalUsers: 6240,
-        ownSuspended: 0,
-        totalSuspended: 112,
       },
       {
         path: '/Staff',
         ownUsers: 850,
         totalUsers: 850,
-        ownSuspended: 13,
-        totalSuspended: 13,
       },
       {
         path: '/Students',
         ownUsers: 0,
         totalUsers: 5390,
-        ownSuspended: 0,
-        totalSuspended: 99,
       },
       {
         path: '/Students/High School',
         ownUsers: 2980,
         totalUsers: 2980,
-        ownSuspended: 61,
-        totalSuspended: 61,
       },
       {
         path: '/Students/Middle School',
         ownUsers: 2410,
         totalUsers: 2410,
-        ownSuspended: 38,
-        totalSuspended: 38,
       },
     ],
     truncated: false,
@@ -955,16 +944,6 @@ test('each user count gives its entries in table order', () => {
     [withinEntry('/Students')],
     'An OU row counts every status, so it carries no status entry.',
   );
-  assert.deepEqual(
-    userEntriesOf(
-      userFleetStatusLink(userAnswer, { section: 'suspended', path: '/Staff' }),
-    ),
-    [
-      suspendedEntry,
-      { field: 'orgUnitPath', operator: 'in', values: ['/Staff'] },
-    ],
-    'A Suspended row names its own unit after the status entry.',
-  );
 });
 
 test('the Suspended 112 link carries the single status chip', () => {
@@ -1014,55 +993,17 @@ test('a zero, null, or connection-less user count has no link', () => {
     null,
     'A null sync has no link.',
   );
-  assert.equal(
-    userFleetStatusLink(
-      { ...userAnswer, sync: null },
-      { section: 'suspended', path: '/Staff' },
-    ),
-    null,
-  );
   const zeroRows = userOrgAnswer([
     {
       path: '/',
       ownUsers: 0,
       totalUsers: 0,
-      ownSuspended: 0,
-      totalSuspended: 0,
     },
   ]);
   assert.equal(
     userFleetStatusLink(zeroRows, { section: 'orgUnits', path: '/' }),
     null,
     'A zero root row has no link.',
-  );
-  assert.equal(
-    userFleetStatusLink(zeroRows, { section: 'suspended', path: '/' }),
-    null,
-  );
-  const unsuspended = userOrgAnswer([
-    {
-      path: '/',
-      ownUsers: 10,
-      totalUsers: 10,
-      ownSuspended: 0,
-      totalSuspended: 0,
-    },
-    {
-      path: '/Staff',
-      ownUsers: 10,
-      totalUsers: 10,
-      ownSuspended: 0,
-      totalSuspended: 0,
-    },
-  ]);
-  assert.equal(
-    userFleetStatusLink(unsuspended, { section: 'suspended', path: '/Staff' }),
-    null,
-    'A row without own suspended users has no link.',
-  );
-  assert.ok(
-    userFleetStatusLink(unsuspended, { section: 'orgUnits', path: '/Staff' }),
-    'The same OU row keeps its user link.',
   );
   assert.equal(
     userFleetStatusLink(
@@ -1072,18 +1013,7 @@ test('a zero, null, or connection-less user count has no link', () => {
     null,
   );
   assert.equal(
-    userFleetStatusLink(
-      { ...userAnswer, orgUnits: null },
-      { section: 'suspended', path: '/Staff' },
-    ),
-    null,
-  );
-  assert.equal(
     userFleetStatusLink(userAnswer, { section: 'orgUnits', path: '/Missing' }),
-    null,
-  );
-  assert.equal(
-    userFleetStatusLink(userAnswer, { section: 'suspended', path: '/Missing' }),
     null,
   );
 });
@@ -1156,15 +1086,11 @@ test('the user landing expands the accepted root within over every row', () => {
         path: '/',
         ownUsers: 0,
         totalUsers: 5,
-        ownSuspended: 0,
-        totalSuspended: 0,
       },
       {
         path: '/Kept',
         ownUsers: 2,
         totalUsers: 2,
-        ownSuspended: 0,
-        totalSuspended: 0,
       },
     ],
     true,
@@ -1179,15 +1105,11 @@ test('the user landing expands the accepted root within over every row', () => {
       path: '/',
       ownUsers: 0,
       totalUsers: 1001,
-      ownSuspended: 0,
-      totalSuspended: 0,
     },
     ...Array.from({ length: 1001 }, (_, index) => ({
       path: `/Root/Unit ${String(index).padStart(4, '0')}`,
       ownUsers: 1,
       totalUsers: 1,
-      ownSuspended: 0,
-      totalSuspended: 0,
     })),
   ]);
   assert.equal(
@@ -1220,29 +1142,21 @@ test('/Staff Room lies outside the user subtree of /Staff', () => {
       path: '/',
       ownUsers: 0,
       totalUsers: 1002,
-      ownSuspended: 1,
-      totalSuspended: 1,
     },
     {
       path: '/Staff',
       ownUsers: 1,
       totalUsers: 1,
-      ownSuspended: 1,
-      totalSuspended: 1,
     },
     {
       path: '/Staff Room',
       ownUsers: 1000,
       totalUsers: 1000,
-      ownSuspended: 0,
-      totalSuspended: 0,
     },
     {
       path: '/Staff/Office',
       ownUsers: 1,
       totalUsers: 1,
-      ownSuspended: 0,
-      totalSuspended: 0,
     },
   ]);
   const link = userFleetStatusLink(narrow, {
@@ -1260,16 +1174,6 @@ test('/Staff Room lies outside the user subtree of /Staff', () => {
       },
     ],
   );
-  assert.deepEqual(
-    userEntriesOf(
-      userFleetStatusLink(narrow, { section: 'suspended', path: '/Staff' }),
-    ),
-    [
-      suspendedEntry,
-      { field: 'orgUnitPath', operator: 'in', values: ['/Staff'] },
-    ],
-    'The Suspended row link names the unit alone.',
-  );
 });
 
 test('a truncated user answer refuses an incomplete subtree', () => {
@@ -1279,29 +1183,21 @@ test('a truncated user answer refuses an incomplete subtree', () => {
         path: '/',
         ownUsers: 0,
         totalUsers: 5,
-        ownSuspended: 0,
-        totalSuspended: 0,
       },
       {
         path: '/Kept',
         ownUsers: 2,
         totalUsers: 2,
-        ownSuspended: 0,
-        totalSuspended: 0,
       },
       {
         path: '/Cut',
         ownUsers: 0,
         totalUsers: 3,
-        ownSuspended: 0,
-        totalSuspended: 0,
       },
       {
         path: '/Cut/A',
         ownUsers: 1,
         totalUsers: 1,
-        ownSuspended: 0,
-        totalSuspended: 0,
       },
     ],
     true,
@@ -1332,23 +1228,17 @@ test('a user OU row with more than 1,000 subtree rows has no link', () => {
       path: `/Big/Unit ${String(index).padStart(4, '0')}`,
       ownUsers: own,
       totalUsers: own,
-      ownSuspended: 0,
-      totalSuspended: 0,
     }));
   const atLimit = userOrgAnswer([
     {
       path: '/',
       ownUsers: 0,
       totalUsers: 1998,
-      ownSuspended: 0,
-      totalSuspended: 0,
     },
     {
       path: '/Big',
       ownUsers: 0,
       totalUsers: 1998,
-      ownSuspended: 0,
-      totalSuspended: 0,
     },
     ...children(999, 2),
   ]);
@@ -1368,15 +1258,11 @@ test('a user OU row with more than 1,000 subtree rows has no link', () => {
       path: '/',
       ownUsers: 0,
       totalUsers: 1000,
-      ownSuspended: 0,
-      totalSuspended: 0,
     },
     {
       path: '/Big',
       ownUsers: 0,
       totalUsers: 1000,
-      ownSuspended: 0,
-      totalSuspended: 0,
     },
     ...children(1000, 1),
   ]);
@@ -1397,22 +1283,16 @@ test('each user OU row links exactly when its subtree expands', () => {
       path: '/',
       ownUsers: 0,
       totalUsers: 1000,
-      ownSuspended: 0,
-      totalSuspended: 0,
     },
     {
       path: '/Big',
       ownUsers: 0,
       totalUsers: 1000,
-      ownSuspended: 0,
-      totalSuspended: 0,
     },
     ...Array.from({ length: 1000 }, (_, index) => ({
       path: `/Big/Unit ${String(index).padStart(4, '0')}`,
       ownUsers: 1,
       totalUsers: 1,
-      ownSuspended: 0,
-      totalSuspended: 0,
     })),
   ]);
   const truncated = userOrgAnswer(
@@ -1421,29 +1301,21 @@ test('each user OU row links exactly when its subtree expands', () => {
         path: '/',
         ownUsers: 0,
         totalUsers: 5,
-        ownSuspended: 0,
-        totalSuspended: 0,
       },
       {
         path: '/Kept',
         ownUsers: 2,
         totalUsers: 2,
-        ownSuspended: 0,
-        totalSuspended: 0,
       },
       {
         path: '/Cut',
         ownUsers: 0,
         totalUsers: 3,
-        ownSuspended: 0,
-        totalSuspended: 0,
       },
       {
         path: '/Cut/A',
         ownUsers: 1,
         totalUsers: 1,
-        ownSuspended: 0,
-        totalSuspended: 0,
       },
     ],
     true,
@@ -1459,56 +1331,4 @@ test('each user OU row links exactly when its subtree expands', () => {
       assert.equal(link === null, expanded === null, `${row.path} agrees.`);
     }
   }
-});
-
-test('the suspended unit rows list each unit with its own suspended users', () => {
-  const rows = suspendedUnitRows(userAnswer);
-  assert.deepEqual(rows, [
-    { path: '/Staff', count: 13 },
-    { path: '/Students/High School', count: 61 },
-    { path: '/Students/Middle School', count: 38 },
-  ]);
-  assert.equal(
-    rows.reduce((total, row) => total + row.count, 0),
-    userAnswer.users.suspended,
-  );
-  assert.deepEqual(suspendedUnitRows({ ...userAnswer, orgUnits: null }), []);
-  const ordered = userOrgAnswer([
-    {
-      path: '/',
-      ownUsers: 0,
-      totalUsers: 3,
-      ownSuspended: 0,
-      totalSuspended: 3,
-    },
-    {
-      path: '/Students',
-      ownUsers: 0,
-      totalUsers: 3,
-      ownSuspended: 0,
-      totalSuspended: 3,
-    },
-    {
-      path: '/Staff/Office',
-      ownUsers: 2,
-      totalUsers: 2,
-      ownSuspended: 2,
-      totalSuspended: 2,
-    },
-    {
-      path: '/Staff',
-      ownUsers: 1,
-      totalUsers: 1,
-      ownSuspended: 1,
-      totalSuspended: 1,
-    },
-  ]);
-  assert.deepEqual(
-    suspendedUnitRows(ordered),
-    [
-      { path: '/Staff', count: 1 },
-      { path: '/Staff/Office', count: 2 },
-    ],
-    'Rows follow path order, and an ancestor with no own suspended user is absent.',
-  );
 });

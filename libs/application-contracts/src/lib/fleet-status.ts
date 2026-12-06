@@ -375,10 +375,6 @@ const userOrgUnitRowSchema = z.strictObject({
   ownUsers: count,
   /** The users at this path and under it. */
   totalUsers: count,
-  /** The suspended users whose own path equals this path. */
-  ownSuspended: count,
-  /** The suspended users at this path and under it. */
-  totalSuspended: count,
 });
 
 const userOrgUnitsSchema = z.strictObject({
@@ -424,8 +420,7 @@ export type UserDrillThrough = z.infer<typeof userDrillThroughSchema>;
 /** The count that a user link opens. */
 export type UserFleetCountKey =
   | { section: 'users'; key: keyof UserFleetUsers }
-  | { section: 'orgUnits'; path: string }
-  | { section: 'suspended'; path: string };
+  | { section: 'orgUnits'; path: string };
 
 function suspendedUsers(): UserPredicate {
   return { field: 'status', operator: 'is', values: ['suspended'] };
@@ -497,17 +492,7 @@ export function userFleetStatusLink(
     if (!expandUserDrillThrough(entries, orgUnits)) return null;
     return userLink(entries);
   }
-  const orgUnits = answer.orgUnits;
-  if (!orgUnits) return null;
-  const row = orgUnits.rows.find(
-    (candidate) => candidate.path === countKey.path,
-  );
-  if (!row || row.ownSuspended <= 0) return null;
-  // The row counts the suspended users whose own path is P, so the chip names P alone.
-  return userLink([
-    suspendedUsers(),
-    { field: 'orgUnitPath', operator: 'in', values: [countKey.path] },
-  ]);
+  return null;
 }
 
 /**
@@ -545,18 +530,4 @@ export function expandUserDrillThrough(
   });
   const parsed = z.array(userPredicateSchema).max(20).safeParse(expanded);
   return parsed.success ? parsed.data : null;
-}
-
-/** The rows of the Suspended users section: each unit with its own suspended users, in path order. */
-export function suspendedUnitRows(
-  answer: UserFleetStatus,
-): { path: string; count: number }[] {
-  const orgUnits = answer.orgUnits;
-  if (!orgUnits) return [];
-  return orgUnits.rows
-    .filter((row) => row.ownSuspended > 0)
-    .map((row) => ({ path: row.path, count: row.ownSuspended }))
-    .sort((left, right) =>
-      left.path < right.path ? -1 : left.path > right.path ? 1 : 0,
-    );
 }
