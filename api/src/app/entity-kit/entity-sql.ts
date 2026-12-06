@@ -40,7 +40,11 @@ function aliasOf(descriptor: { readonly idColumn: string }): string {
 }
 
 /** The row key of the descriptor ID, taken from its ID column. */
-export function idKeyOf(descriptor: { readonly idColumn: string }): string {
+export function idKeyOf(
+  descriptor: { readonly idColumn: string },
+  scope: ReadScope,
+): string {
+  requireScope(scope);
   const [, column] = descriptor.idColumn.split('.');
   return column;
 }
@@ -245,7 +249,7 @@ export function entityRowsByIdSql<P, S>(
     entries.map((entry) => entry.id),
     entries.map((entry) => entry.version),
   ];
-  const joinId = idKeyOf(descriptor);
+  const joinId = idKeyOf(descriptor, scope);
   const rowsById = descriptor.rowsById;
   const changed = `requested.version IS NULL OR requested.version IS DISTINCT FROM ${rowsById.entryVersion}`;
   const conditional = (expression: string, alias: string) =>

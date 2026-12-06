@@ -63,7 +63,11 @@ import {
   entitySelectedInSql,
   entitySelectionCountSql,
 } from '../entity-kit/entity-sql';
-import { EntityBrowse, inventory } from '../entity-kit/entity-browse';
+import {
+  EntityBrowse,
+  EntityNotFoundError,
+  inventory,
+} from '../entity-kit/entity-browse';
 import { EntityPager } from '../entity-kit/entity-pager';
 import { DeviceRefresh } from './device-refresh';
 import { DeviceSelectionRefresh } from './device-selection-refresh';
@@ -405,8 +409,16 @@ export class DevicesService {
   ): Promise<DeviceDetail> {
     const found = await this.read<DeviceDetail | null>(
       session,
-      async (client, customerId, _generation, scope) =>
-        this.browse.detail(scope, client, customerId, deviceId),
+      async (client, customerId, _generation, scope) => {
+        try {
+          return await this.browse.detail(scope, client, customerId, deviceId);
+        } catch (error) {
+          // The base read committed when no row came back: catch only the kit not-found,
+          // and let a genuine SQL error keep the rollback path.
+          if (error instanceof EntityNotFoundError) return null;
+          throw error;
+        }
+      },
       null,
     );
     // A closed gate answers no row, so this read answers the same built reason as the kit.

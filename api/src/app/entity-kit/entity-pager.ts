@@ -199,7 +199,7 @@ export class EntityPager<P, S, Row extends EntityRowState, Detail> {
           })),
         ),
       )) {
-        const id = String(row[idKeyOf(this.descriptor)]);
+        const id = String(row[idKeyOf(this.descriptor, scope)]);
         const entry = entries.get(id);
         // Only the current entry version serves its record. Every other ID takes its row.
         if (entry && String(entry.version) === String(row['entry_version']))
@@ -254,7 +254,7 @@ export class EntityPager<P, S, Row extends EntityRowState, Detail> {
     );
     const matching = Number((await rows(sql.count))[0]?.['matching'] ?? 0);
     const cutoff = this.descriptor.freshness(now);
-    const idKey = idKeyOf(this.descriptor);
+    const idKey = idKeyOf(this.descriptor, scope);
     const stale = (
       await rows(
         entityStaleIdsSql(

@@ -32,6 +32,17 @@ export interface EntityInventoryRead {
   readonly observedAt: string | null;
 }
 
+/**
+ * The not-found answer of a detail read (N3). A service callback catches this class alone,
+ * answers null, and raises its own 404 after the read commits, as the base service did. A
+ * genuine SQL error is not this class and keeps the rollback path.
+ */
+export class EntityNotFoundError extends NotFoundException {
+  constructor(reason: string) {
+    super({ reason });
+  }
+}
+
 /** One gated page read. */
 export interface BrowsePageInput<P, S> {
   readonly client: ReadClient;
@@ -152,14 +163,18 @@ export class EntityBrowse<P, S, Row extends EntityRowState, Detail> {
       .rows;
   }
 
-  /** Stale rows in a result set, and whether a refresh job runs (D11). */
+  /**
+   * Stale rows in a result set, and whether a refresh job runs (D11). The stored selection
+   * resolves first, so the default clock samples the freshness boundary after it, as the
+   * base service did.
+   */
   async freshness(
     scope: ReadScope,
     input: BrowseFreshnessInput<P, S>,
   ): Promise<BrowseFreshness> {
     requireScope(scope);
-    const now = input.now ?? Date.now();
     const selection = await input.selection();
+    const now = input.now ?? Date.now();
     const rows = rowsOf(input.client);
     const [counted] = await rows(
       entityStaleCountSql(
@@ -190,7 +205,7 @@ export class EntityBrowse<P, S, Row extends EntityRowState, Detail> {
     requireScope(scope);
     const sql = entityDetailSql(this.descriptor, scope, customerId, id);
     const row = (await client.query(sql.text, sql.values)).rows[0];
-    if (!row) throw new NotFoundException({ reason: this.descriptor.notFound });
+    if (!row) throw new EntityNotFoundError(this.descriptor.notFound);
     return this.descriptor.detail(row, this.descriptor.freshness(Date.now()));
   }
 
