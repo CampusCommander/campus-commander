@@ -1,0 +1,507 @@
+/**
+ * The shared statement builders of the entity read path (design section 5, first Query row).
+ *
+ * Every builder takes the descriptor first and the scope as a required argument. A missing
+ * scope throws, so a forgotten argument fails closed (section 6, rule 3).
+ */
+import type {
+  Add,
+  EntityDescriptor,
+  EntityEntryRef,
+  EntityGrouping,
+  EntityQuery,
+  EntitySelection,
+} from './entity-descriptor';
+import { requireScope, scopeClause } from './entity-scope';
+import type { ReadScope } from './entity-scope';
+
+export interface SqlStatement {
+  text: string;
+  values: unknown[];
+}
+
+export function escapeLike(value: string): string {
+  return value.replace(/[\\%_]/g, (character) => `\\${character}`);
+}
+
+/** The value adder of one statement: it appends a value and answers its placeholder. */
+export function adder(values: unknown[]): Add {
+  return (value) => {
+    values.push(value);
+    return `$${values.length}`;
+  };
+}
+
+/** The table alias of the descriptor, taken from its ID column. */
+function aliasOf(descriptor: { readonly idColumn: string }): string {
+  const [alias] = descriptor.idColumn.split('.');
+  return alias;
+}
+
+/** The bare column name of the descriptor ID, taken from its ID column. */
+function columnOf(descriptor: { readonly idColumn: string }): string {
+  const [, column] = descriptor.idColumn.split('.');
+  return column;
+}
+
+/** The grouping of a grouped entity. Any other entity refuses a grouped read. */
+function groupingOf<P, S>(
+  descriptor: EntityDescriptor<P, S>,
+): NonNullable<EntityDescriptor<P, S>['grouping']> {
+  const grouping = descriptor.grouping;
+  if (!grouping) throw new TypeError('This entity has no grouping.');
+  return grouping;
+}
+
+/**
+ * The selection clause of the page, count, and group statements. Terms, groups, and
+ * additions select rows. Exceptions remove them. An empty selection selects none.
+ */
+export function selectionClause<P, S>(
+  descriptor: EntityDescriptor<P, S>,
+  selection: EntitySelection<P>,
+  add: Add,
+): string {
+  const all = (clauses: string[]) =>
+    clauses.length ? `(${clauses.join(' AND ')})` : 'TRUE';
+  const parts = [
+    ...selection.terms.map((term) =>
+      all(descriptor.predicateClauses(term, add)),
+    ),
+    ...(selection.groups ?? []).map((group) =>
+      all([
+        ...descriptor.predicateClauses(group.predicates, add),
+        ...groupingOf(descriptor).clauses(group.by, group.route, add),
+      ]),
+    ),
+  ];
+  if (selection.additions.length)
+    parts.push(
+      `${descriptor.idColumn}=ANY(${add(selection.additions)}::text[])`,
+    );
+  if (!parts.length) return 'FALSE';
+  const chosen = `(${parts.join(' OR ')})`;
+  return selection.exceptions.length
+    ? `(${chosen} AND NOT ${descriptor.idColumn}=ANY(${add(selection.exceptions)}::text[]))`
+    : chosen;
+}
+
+/**
+ * The selection clause of the selection IDs statement. The statement names the base table,
+ * so the predicate and group clauses carry it here.
+ */
+export function selectionRowsClause<P, S>(
+  descriptor: EntityDescriptor<P, S>,
+  selection: EntitySelection<P>,
+  add: Add,
+): string {
+  const all = (clauses: string[]) =>
+    clauses.length ? `(${clauses.join(' AND ')})` : 'TRUE';
+  const alias = aliasOf(descriptor);
+  const base = [`${alias}.removed_at IS NULL`];
+  const parts = [
+    ...selection.terms.map((term) =>
+      all([...base, ...descriptor.predicateClauses(term, add)]),
+    ),
+    ...(selection.groups ?? []).map((group) =>
+      all([
+        ...base,
+        ...descriptor.predicateClauses(group.predicates, add),
+        ...groupingOf(descriptor).clauses(group.by, group.route, add),
+      ]),
+    ),
+  ];
+  if (selection.additions.length)
+    parts.push(
+      `${descriptor.idColumn}=ANY(${add(selection.additions)}::text[])`,
+    );
+  if (!parts.length) return 'FALSE';
+  const chosen = `(${parts.join(' OR ')})`;
+  return selection.exceptions.length
+    ? `(${chosen} AND NOT ${descriptor.idColumn}=ANY(${add(selection.exceptions)}::text[]))`
+    : chosen;
+}
+
+/**
+ * The WHERE body of one query. It calls scopeClause once (design N1). FULL_ACCESS adds no
+ * clause and no parameter, so the text and the values equal the pre-kit statement.
+ */
+export function entityWhere<P, S>(
+  descriptor: EntityDescriptor<P, S>,
+  scope: ReadScope,
+  predicates: readonly P[],
+  values: unknown[],
+  selection: EntitySelection<P> | null = null,
+  group: EntityGrouping | null = null,
+): string {
+  requireScope(scope);
+  const add = adder(values);
+  const alias = aliasOf(descriptor);
+  const clauses = [
+    's.customer_id=$1',
+    `${alias}.removed_at IS NULL`,
+    ...descriptor.predicateClauses(predicates, add),
+    ...(group ? groupingOf(descriptor).clauses(group.by, group.keys, add) : []),
+  ];
+  const scoped = scopeClause(descriptor, scope);
+  if (scoped) clauses.push(scoped);
+  if (selection) clauses.push(selectionClause(descriptor, selection, add));
+  return clauses.join(' AND ');
+}
+
+/** The page of rows and the matching count: the two statements of one grid read. */
+export function entityPageSql<P, S>(
+  descriptor: EntityDescriptor<P, S>,
+  scope: ReadScope,
+  customerId: string,
+  query: EntityQuery<P, S>,
+  selection: EntitySelection<P> | null = null,
+): { rows: SqlStatement; count: SqlStatement } {
+  requireScope(scope);
+  const values: unknown[] = [customerId];
+  const where = entityWhere(
+    descriptor,
+    scope,
+    query.predicates,
+    values,
+    selection,
+    query.group ?? null,
+  );
+  return {
+    rows: {
+      text: `SELECT ${descriptor.selectColumns} ${descriptor.from} WHERE ${where} ${descriptor.orderBy(query.sort)} OFFSET $${values.length + 1} LIMIT $${values.length + 2}`,
+      values: [...values, query.offset, query.limit],
+    },
+    count: {
+      text: `SELECT count(*)::integer AS matching ${descriptor.from} WHERE ${where}`,
+      values: [...values],
+    },
+  };
+}
+
+/** The IDs of the rows that have a stale cache entry, for a refresh of one query. */
+export function entityStaleIdsSql<P, S>(
+  descriptor: EntityDescriptor<P, S>,
+  scope: ReadScope,
+  customerId: string,
+  query: EntityQuery<P, S>,
+  selection: EntitySelection<P> | null,
+  cutoff: Date,
+): SqlStatement {
+  requireScope(scope);
+  const values: unknown[] = [customerId];
+  const where = entityWhere(
+    descriptor,
+    scope,
+    query.predicates,
+    values,
+    selection,
+    query.group ?? null,
+  );
+  values.push(cutoff.toISOString());
+  return {
+    text: `SELECT ${descriptor.idColumn} ${descriptor.from} WHERE ${where} AND ${aliasOf(descriptor)}.last_entity_sync<$${values.length}::timestamptz ORDER BY ${descriptor.idColumn} LIMIT 100000`,
+    values,
+  };
+}
+
+/** Every ID of one query, up to a caller limit. The export and selection reads use it. */
+export function entityIdsSql<P, S>(
+  descriptor: EntityDescriptor<P, S>,
+  scope: ReadScope,
+  customerId: string,
+  query: EntityQuery<P, S>,
+  limit: number,
+): SqlStatement {
+  requireScope(scope);
+  const values: unknown[] = [customerId];
+  const where = entityWhere(
+    descriptor,
+    scope,
+    query.predicates,
+    values,
+    null,
+    query.group ?? null,
+  );
+  values.push(limit);
+  return {
+    text: `SELECT ${descriptor.idColumn} ${descriptor.from} WHERE ${where} ${descriptor.orderBy(query.sort)} LIMIT $${values.length}`,
+    values,
+  };
+}
+
+/** The rows of the requested IDs, with a whole entry where its version still matches. */
+export function entityRowsByIdSql<P, S>(
+  descriptor: EntityDescriptor<P, S>,
+  scope: ReadScope,
+  customerId: string,
+  entries: readonly EntityEntryRef[],
+): SqlStatement {
+  requireScope(scope);
+  const values: unknown[] = [
+    customerId,
+    entries.map((entry) => entry.id),
+    entries.map((entry) => entry.version),
+  ];
+  const joinId = columnOf(descriptor);
+  const rowsById = descriptor.rowsById;
+  const changed = `requested.version IS NULL OR requested.version IS DISTINCT FROM ${rowsById.entryVersion}`;
+  const conditional = (expression: string, alias: string) =>
+    `CASE WHEN ${changed} THEN ${expression} END AS ${alias}`;
+  const columns = rowsById.columns
+    .map(([expression, alias]) => conditional(expression, alias))
+    .join(',');
+  const record = rowsById.recordVersion
+    ? `${rowsById.recordVersion} AS record_version,`
+    : '';
+  const extra = rowsById.extraSelect ? `,${rowsById.extraSelect}` : '';
+  const scoped = scopeClause(descriptor, scope);
+  return {
+    text: `SELECT ${descriptor.idColumn} AS ${joinId},${rowsById.entryVersion} AS entry_version,${record}${columns}${extra} ${descriptor.from} JOIN unnest($2::text[],$3::bigint[]) AS requested(${joinId},version) ON requested.${joinId}=${descriptor.idColumn} WHERE s.customer_id=$1${scoped ? ` AND ${scoped}` : ''}`,
+    values,
+  };
+}
+
+/** The count of the rows that have a stale cache entry. */
+export function entityStaleCountSql<P, S>(
+  descriptor: EntityDescriptor<P, S>,
+  scope: ReadScope,
+  customerId: string,
+  query: EntityQuery<P, S>,
+  selection: EntitySelection<P> | null,
+  cutoff: Date,
+): SqlStatement {
+  requireScope(scope);
+  const values: unknown[] = [customerId];
+  const where = entityWhere(
+    descriptor,
+    scope,
+    query.predicates,
+    values,
+    selection,
+    query.group ?? null,
+  );
+  values.push(cutoff.toISOString());
+  return {
+    text: `SELECT count(*)::integer AS stale ${descriptor.from} WHERE ${where} AND ${aliasOf(descriptor)}.last_entity_sync<$${values.length}::timestamptz`,
+    values,
+  };
+}
+
+/** The refresh state of the entity, for the banner of the grid. */
+export function entityRefreshingSql(
+  descriptor: { readonly refreshingFilter?: string },
+  scope: ReadScope,
+  customerId: string,
+): SqlStatement {
+  requireScope(scope);
+  const filter = descriptor.refreshingFilter
+    ? ` AND ${descriptor.refreshingFilter}`
+    : '';
+  return {
+    text: `SELECT EXISTS(SELECT 1 FROM cc.entity_sync_jobs WHERE customer_id=$1${filter} AND finished_at IS NULL AND created_at>clock_timestamp()-interval '2 hours') AS refreshing`,
+    values: [customerId],
+  };
+}
+
+/** One row for the detail drawer, with the columns that the grid does not carry. */
+export function entityDetailSql<P, S>(
+  descriptor: EntityDescriptor<P, S>,
+  scope: ReadScope,
+  customerId: string,
+  id: string,
+): SqlStatement {
+  requireScope(scope);
+  const scoped = scopeClause(descriptor, scope);
+  const extra = descriptor.detailColumns ? `,${descriptor.detailColumns}` : '';
+  return {
+    text: `SELECT ${descriptor.selectColumns}${extra} ${descriptor.from} WHERE s.customer_id=$1 AND ${descriptor.idColumn}=$2${scoped ? ` AND ${scoped}` : ''}`,
+    values: [customerId, id],
+  };
+}
+
+/** The OrgUnit paths of the customer, with the row count of each path. */
+export function entityOrgUnitsSql<P, S>(
+  descriptor: EntityDescriptor<P, S>,
+  scope: ReadScope,
+  customerId: string,
+): SqlStatement {
+  requireScope(scope);
+  const alias = aliasOf(descriptor);
+  const path = `${alias}.org_unit_path`;
+  const scoped = scopeClause(descriptor, scope);
+  return {
+    text: `SELECT ${path},count(*)::integer AS ${descriptor.countAlias} ${descriptor.from} WHERE s.customer_id=$1 AND ${alias}.removed_at IS NULL${scoped ? ` AND ${scoped}` : ''} GROUP BY ${path} ORDER BY ${path} LIMIT 10000`,
+    values: [customerId],
+  };
+}
+
+/** The group list of one grouped query, and the count of its groups and rows. */
+export function entityGroupsSql<P, S>(
+  descriptor: EntityDescriptor<P, S>,
+  scope: ReadScope,
+  customerId: string,
+  query: EntityQuery<P, S> & { readonly group: EntityGrouping },
+  selection: EntitySelection<P> | null = null,
+): { groups: SqlStatement; count: SqlStatement } {
+  requireScope(scope);
+  const grouping = groupingOf(descriptor);
+  const values: unknown[] = [customerId];
+  const where = entityWhere(
+    descriptor,
+    scope,
+    query.predicates,
+    values,
+    selection,
+    query.group,
+  );
+  const field = query.group.by[query.group.keys.length];
+  const key = grouping.keys[field];
+  return {
+    groups: {
+      text: `SELECT ${key} AS key,count(*)::integer AS ${descriptor.countAlias} ${descriptor.from} WHERE ${where} GROUP BY 1 ORDER BY ${grouping.order[field]} OFFSET $${values.length + 1} LIMIT $${values.length + 2}`,
+      values: [...values, query.offset, query.limit],
+    },
+    count: {
+      text: `SELECT count(DISTINCT ${key})::integer AS groups,count(*)::integer AS matching ${descriptor.from} WHERE ${where}`,
+      values: [...values],
+    },
+  };
+}
+
+/** The count of the selected rows. */
+export function entitySelectionCountSql<P, S>(
+  descriptor: EntityDescriptor<P, S>,
+  scope: ReadScope,
+  customerId: string,
+  selection: EntitySelection<P>,
+): SqlStatement {
+  requireScope(scope);
+  const values: unknown[] = [customerId];
+  const where = entityWhere(descriptor, scope, [], values, selection);
+  return {
+    text: `SELECT count(*)::integer AS selected ${descriptor.from} WHERE ${where}`,
+    values,
+  };
+}
+
+/** The selected IDs in query order, for the export of a selection. */
+export function entitySelectionOrderedIdsSql<P, S>(
+  descriptor: EntityDescriptor<P, S>,
+  scope: ReadScope,
+  customerId: string,
+  selection: EntitySelection<P>,
+  sort: S,
+  limit: number,
+): SqlStatement {
+  requireScope(scope);
+  const values: unknown[] = [customerId];
+  const where = entityWhere(descriptor, scope, [], values, selection);
+  values.push(limit);
+  return {
+    text: `SELECT ${descriptor.idColumn} ${descriptor.from} WHERE ${where} ${descriptor.orderBy(sort)} LIMIT $${values.length}`,
+    values,
+  };
+}
+
+/** The IDs of the selected rows, bounded one above the selection cap. */
+export function entitySelectionIdsSql<P, S>(
+  descriptor: EntityDescriptor<P, S>,
+  scope: ReadScope,
+  customerId: string,
+  selection: EntitySelection<P>,
+  limit = 100_001,
+): SqlStatement {
+  requireScope(scope);
+  const values: unknown[] = [customerId];
+  const add = adder(values);
+  const chosen = selectionRowsClause(descriptor, selection, add);
+  const scoped = scopeClause(descriptor, scope);
+  values.push(limit);
+  return {
+    text: `SELECT ${descriptor.selectionSelect} ${descriptor.from} WHERE s.customer_id=$1${scoped ? ` AND ${scoped}` : ''} AND ${chosen} ORDER BY ${descriptor.idColumn} LIMIT $${values.length}`,
+    values,
+  };
+}
+
+/** Which of the requested rows the selection holds. */
+export function entitySelectedAmongSql<P, S>(
+  descriptor: EntityDescriptor<P, S>,
+  scope: ReadScope,
+  customerId: string,
+  selection: EntitySelection<P>,
+  ids: readonly string[],
+): SqlStatement {
+  requireScope(scope);
+  const values: unknown[] = [customerId];
+  const add = adder(values);
+  const selected = selectionClause(descriptor, selection, add);
+  values.push(ids);
+  return {
+    text: `SELECT ${descriptor.idColumn} AS id,${selected} AS selected ${descriptor.from} WHERE s.customer_id=$1 AND ${descriptor.idColumn}=ANY($${values.length}::text[])`,
+    values,
+  };
+}
+
+/** Which of the requested rows match the predicates and the open group. */
+export function entityMatchingAmongSql<P, S>(
+  descriptor: EntityDescriptor<P, S>,
+  scope: ReadScope,
+  customerId: string,
+  predicates: readonly P[],
+  ids: readonly string[],
+  group: EntityGrouping | null = null,
+): SqlStatement {
+  requireScope(scope);
+  const values: unknown[] = [customerId];
+  const where = entityWhere(descriptor, scope, predicates, values, null, group);
+  values.push(ids);
+  return {
+    text: `SELECT ${descriptor.idColumn} AS id,true AS matching ${descriptor.from} WHERE ${where} AND ${descriptor.idColumn}=ANY($${values.length}::text[])`,
+    values,
+  };
+}
+
+/** The selected rows of one open group, for the group checkbox of the grid. */
+export function entitySelectedInSql<P, S>(
+  descriptor: EntityDescriptor<P, S>,
+  scope: ReadScope,
+  customerId: string,
+  selection: EntitySelection<P>,
+  predicates: readonly P[],
+  group: EntityGrouping,
+): SqlStatement {
+  requireScope(scope);
+  const values: unknown[] = [customerId];
+  const where = entityWhere(descriptor, scope, predicates, values, null, group);
+  const add = adder(values);
+  const selected = selectionClause(descriptor, selection, add);
+  return {
+    text: `SELECT ${descriptor.idColumn},${selected} AS selected ${descriptor.from} WHERE ${where}`,
+    values,
+  };
+}
+
+/** The selection state of each visible group key. */
+export function entityGroupSelectionSql<P, S>(
+  descriptor: EntityDescriptor<P, S>,
+  scope: ReadScope,
+  customerId: string,
+  selection: EntitySelection<P>,
+  predicates: readonly P[],
+  by: readonly string[],
+  routes: readonly string[],
+): SqlStatement {
+  requireScope(scope);
+  const grouping = groupingOf(descriptor);
+  const values: unknown[] = [customerId, routes];
+  const where = entityWhere(descriptor, scope, predicates, values);
+  const add = adder(values);
+  const selected = selectionClause(descriptor, selection, add);
+  const keys = by.map((field) => grouping.keys[field]).join(',');
+  const route = `concat_ws('|',${keys})`;
+  return {
+    text: `SELECT ${route} AS route,bool_and(${selected}) AS selected ${descriptor.from} WHERE ${where} GROUP BY ${keys} HAVING ${route}=ANY($2::text[])`,
+    values,
+  };
+}
