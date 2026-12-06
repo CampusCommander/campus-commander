@@ -16,6 +16,7 @@ import {
   userFreshnessSchema,
   userOrgUnitsSchema,
   userPageSchema,
+  userSelectionSpecSchema,
   userSyncStateSchema,
   type SessionResponse,
   type UserAttributeCategories,
@@ -62,7 +63,6 @@ import {
   userCategoryPlanBaseSchema,
   type UserCategoryPlanBase,
 } from './user-category-plans';
-import { UserDomainRefresh } from './user-domain-refresh';
 import {
   selectionTargetsSql,
   userDescriptor,
@@ -71,29 +71,22 @@ import {
 import { FULL_ACCESS } from '../entity-kit/entity-scope';
 import type { ReadScope } from '../entity-kit/entity-scope';
 import { entityRead } from '../entity-kit/entity-read';
-import {
-  entityMatchingAmongSql,
-  entitySelectedAmongSql,
-  entitySelectionCountSql,
-} from '../entity-kit/entity-sql';
 import { EntityBrowse, EntityNotFoundError } from '../entity-kit/entity-browse';
 import { EntityPager } from '../entity-kit/entity-pager';
-import { userFleetOrgUnits } from './user-fleet-status';
-import { UserRefresh } from './user-refresh';
+import { EntityDomainRefresh } from '../entity-kit/entity-domain-refresh';
+import { EntityRefresh } from '../entity-kit/entity-refresh';
 import {
-  UserSelectionBusyError,
-  UserSelectionTooLargeError,
-  applyUserSelectionOps,
-  changeUserSelection,
-  emptyUserSelection,
-  parseUserSelection,
-  userSelectionSpec,
-  userSelectionStorageKey,
-  type ParsedUserSelection,
-  type UserSelectionState,
-} from './user-selection';
-import { UserSelectionRefresh } from './user-selection-refresh';
-import type { UserSelectionRefreshAnswer } from './user-selection-refresh';
+  EntitySelectionRefresh,
+  type SelectionRefreshAnswer,
+} from '../entity-kit/entity-selection-refresh';
+import {
+  emptySelection,
+  readSelection,
+  selectionSpec,
+  type EntitySelectionState,
+  type ParsedEntitySelection,
+} from '../entity-kit/entity-selection';
+import { userFleetOrgUnits } from './user-fleet-status';
 
 const conflicts = [
   'user-sync-running',
@@ -130,8 +123,11 @@ const previewMeasuredAt = (value: unknown): string | null =>
 @Injectable()
 export class UsersService {
   private readonly reader = new GoogleUserReader();
-  private readonly refresh: UserRefresh;
-  private readonly selectionRefresh: UserSelectionRefresh;
+  private readonly refresh: EntityRefresh;
+  private readonly selectionRefresh: EntitySelectionRefresh<
+    UserPredicate,
+    UserQuery['sort']
+  >;
   private readonly categoriesRoute: UserAttributeCategoriesRoute;
   private readonly categoryPlans: UserCategoryPlans;
   private readonly previews: UserAttributePreviews;
@@ -147,7 +143,7 @@ export class UsersService {
     UserRow,
     UserDetail
   >;
-  readonly domainRefresh: UserDomainRefresh;
+  readonly domainRefresh: EntityDomainRefresh<UserSyncState>;
 
   constructor(
     private readonly database: DatabaseService,
@@ -156,16 +152,20 @@ export class UsersService {
     private readonly auth: AuthService,
     private readonly connection: GoogleConnectionService,
   ) {
-    this.refresh = new UserRefresh(cache, orchestration, (sql, values) =>
-      this.result(sql, values),
+    this.refresh = new EntityRefresh(
+      userDescriptor,
+      cache,
+      orchestration,
+      (sql, values) => this.result(sql, values),
     );
-    this.selectionRefresh = new UserSelectionRefresh(
+    this.selectionRefresh = new EntitySelectionRefresh(
+      userDescriptor,
       database,
       cache,
       this.refresh,
     );
     this.pager = new EntityPager(userDescriptor, cache);
-    this.browse = new EntityBrowse(userDescriptor, this.pager);
+    this.browse = new EntityBrowse(userDescriptor, this.pager, cache);
     this.categoriesRoute = new UserAttributeCategoriesRoute({
       connection: (session) =>
         this.read(
@@ -184,29 +184,32 @@ export class UsersService {
       store: (session, customerId, categories, readAt) =>
         this.storeCategories(session, customerId, categories, readAt),
     });
-    this.domainRefresh = new UserDomainRefresh({
-      authorize: (session, customerId, correlationId) =>
-        this.auth.authorize(
+    this.domainRefresh = new EntityDomainRefresh<UserSyncState>(
+      userDescriptor,
+      {
+        authorize: (session, customerId, correlationId) =>
+          this.auth.authorize(
+            session,
+            'connection:diagnose',
+            { kind: 'district', customerId },
+            correlationId,
+          ),
+        requestSync: (session, current, correlationId) =>
+          this.requestSync(session, current, correlationId),
+        checkHealth: (
           session,
-          'connection:diagnose',
-          { kind: 'district', customerId },
+          customerId,
+          generation,
+          capabilities,
           correlationId,
-        ),
-      requestSync: (session, current, correlationId) =>
-        this.requestSync(session, current, correlationId),
-      checkHealth: (
-        session,
-        customerId,
-        generation,
-        capabilities,
-        correlationId,
-      ) =>
-        this.connection.checkHealth(
-          session,
-          { customerId, generation, capabilities },
-          correlationId,
-        ),
-    });
+        ) =>
+          this.connection.checkHealth(
+            session,
+            { customerId, generation, capabilities },
+            correlationId,
+          ),
+      },
+    );
     this.categoryPlans = new UserCategoryPlans({
       base: (session) => this.categoryPlanBase(session),
       authorize: (session, customerId, correlationId) =>
@@ -428,7 +431,7 @@ export class UsersService {
   /** The selected users with the cached values that a selection preview freezes. */
   private async previewSelectionUsers(
     session: SessionResponse,
-    state: UserSelectionState,
+    state: EntitySelectionState<UserPredicate>,
   ): Promise<{
     customerId: string;
     generation: number;
@@ -547,8 +550,9 @@ export class UsersService {
     customerId: string,
     key: UserSelectionKey,
     correlationId: string,
-  ): Promise<UserSelectionRefreshAnswer> {
+  ): Promise<SelectionRefreshAnswer> {
     return this.selectionRefresh.request(
+      FULL_ACCESS,
       session,
       customerId,
       key,
@@ -742,43 +746,15 @@ export class UsersService {
   private async parsedSelection(
     session: SessionResponse,
     key: UserSelectionKey,
-  ): Promise<ParsedUserSelection> {
-    return parseUserSelection(
-      await this.cache.get(userSelectionStorageKey(session.identity.id, key)),
-    );
+  ): Promise<ParsedEntitySelection<UserPredicate>> {
+    return readSelection(userDescriptor, this.cache, session.identity.id, key);
   }
 
   private async storedSelection(
     session: SessionResponse,
     key: UserSelectionKey,
-  ): Promise<UserSelectionState> {
+  ): Promise<EntitySelectionState<UserPredicate>> {
     return (await this.parsedSelection(session, key)).state;
-  }
-
-  private async selectedCount(
-    client: PoolClient,
-    scope: ReadScope,
-    customerId: string,
-    state: UserSelectionState,
-  ): Promise<number> {
-    const sql = entitySelectionCountSql(
-      userDescriptor,
-      scope,
-      customerId,
-      state,
-    );
-    return (
-      (await client.query(sql.text, sql.values)).rows[0]?.['selected'] ?? 0
-    );
-  }
-
-  private async userIds(
-    client: PoolClient,
-    sql: { text: string; values: unknown[] },
-  ) {
-    return (await client.query(sql.text, sql.values)).rows.map((row) =>
-      String(row['user_id']),
-    );
   }
 
   async selection(
@@ -787,15 +763,17 @@ export class UsersService {
   ): Promise<UserSelectionSpec> {
     return this.read(
       session,
-      async (client, customerId, _generation, scope) => {
-        const { state, expiredAt } = await this.parsedSelection(session, key);
-        return userSelectionSpec(
-          state,
-          await this.selectedCount(client, scope, customerId, state),
-          expiredAt,
-        );
-      },
-      userSelectionSpec(emptyUserSelection(), 0, null),
+      async (client, customerId, _generation, scope) =>
+        userSelectionSpecSchema.parse(
+          await this.browse.selection(scope, {
+            client,
+            customerId,
+            selection: await this.parsedSelection(session, key),
+          }),
+        ),
+      userSelectionSpecSchema.parse(
+        selectionSpec(userDescriptor, emptySelection(userDescriptor), 0, null),
+      ),
     );
   }
 
@@ -806,38 +784,19 @@ export class UsersService {
   ): Promise<UserSelectionSpec> {
     return this.read(
       session,
-      async (client, customerId, _generation, scope) => {
-        const matching = (predicates: UserPredicate[], ids: string[]) =>
-          this.userIds(
+      async (client, customerId, _generation, scope) =>
+        userSelectionSpecSchema.parse(
+          await this.browse.changeSelection(scope, {
             client,
-            entityMatchingAmongSql(
-              userDescriptor,
-              scope,
-              customerId,
-              predicates,
-              ids,
-            ),
-          );
-        let state: UserSelectionState;
-        try {
-          state = await changeUserSelection(
-            this.cache,
-            userSelectionStorageKey(session.identity.id, key),
-            (current) => applyUserSelectionOps(current, ops, matching),
-          );
-        } catch (error) {
-          if (error instanceof UserSelectionTooLargeError)
-            throw new ConflictException({ reason: 'selection-too-large' });
-          if (error instanceof UserSelectionBusyError)
-            throw new ConflictException({ reason: 'selection-busy' });
-          throw error;
-        }
-        return userSelectionSpec(
-          state,
-          await this.selectedCount(client, scope, customerId, state),
-        );
-      },
-      userSelectionSpec(emptyUserSelection(), 0),
+            customerId,
+            identityId: session.identity.id,
+            key,
+            ops,
+          }),
+        ),
+      userSelectionSpecSchema.parse(
+        selectionSpec(userDescriptor, emptySelection(userDescriptor), 0),
+      ),
     );
   }
 
@@ -849,22 +808,14 @@ export class UsersService {
   ): Promise<Record<string, boolean>> {
     return this.read(
       session,
-      async (client, customerId, _generation, scope) => {
-        const state = await this.storedSelection(session, key);
-        const chosen = new Set(
-          await this.userIds(
-            client,
-            entitySelectedAmongSql(
-              userDescriptor,
-              scope,
-              customerId,
-              state,
-              rowIds,
-            ),
-          ),
-        );
-        return Object.fromEntries(rowIds.map((id) => [id, chosen.has(id)]));
-      },
+      async (client, customerId, _generation, scope) =>
+        this.browse.resolveSelection(scope, {
+          client,
+          customerId,
+          identityId: session.identity.id,
+          key,
+          rowIds,
+        }),
       {},
     );
   }

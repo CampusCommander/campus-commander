@@ -13,6 +13,7 @@ import {
   deviceFreshnessSchema,
   deviceFleetStatusSchema,
   deviceGroupPageSchema,
+  deviceSelectionSpecSchema,
   deviceSyncFailureSchema,
   deviceOrgUnitsSchema,
   devicePageSchema,
@@ -22,7 +23,6 @@ import {
   type DeviceFreshness,
   type DeviceGroupField,
   type DeviceGroupPage,
-  type DeviceGrouping,
   type DeviceOrgUnit,
   type DevicePage,
   type DevicePredicate,
@@ -36,42 +36,33 @@ import {
   type SessionResponse,
 } from '@campus/application-contracts';
 import { CacheService } from '../cache/cache.service';
-import {
-  SelectionBusyError,
-  SelectionTooLargeError,
-  applySelectionOps,
-  changeSelection,
-  emptySelection,
-  parseSelection,
-  selectionSpec,
-  selectionStorageKey,
-  type SelectionState,
-  type ParsedSelection,
-} from './device-selection';
 import { DatabaseService } from '../database/database.service';
 import { jobReadable } from '../jobs/jobs';
 import { OrchestrationService } from '../orchestration/orchestration.service';
 import { deviceFleetCutoffs, deviceFleetOrgUnits } from './device-fleet-status';
 import { deviceDescriptor, deviceFleetStatusSql } from './device-query';
+import { FULL_ACCESS } from '../entity-kit/entity-scope';
 import type { ReadScope } from '../entity-kit/entity-scope';
 import { entityRead } from '../entity-kit/entity-read';
-import {
-  entityGroupSelectionSql,
-  entityGroupsSql,
-  entityMatchingAmongSql,
-  entitySelectedAmongSql,
-  entitySelectedInSql,
-  entitySelectionCountSql,
-} from '../entity-kit/entity-sql';
+import { entityGroupsSql } from '../entity-kit/entity-sql';
 import {
   EntityBrowse,
   EntityNotFoundError,
   inventory,
 } from '../entity-kit/entity-browse';
 import { EntityPager } from '../entity-kit/entity-pager';
-import { DeviceRefresh } from './device-refresh';
-import { DeviceSelectionRefresh } from './device-selection-refresh';
-import type { SelectionRefreshAnswer } from './device-selection-refresh';
+import { EntityRefresh } from '../entity-kit/entity-refresh';
+import {
+  EntitySelectionRefresh,
+  type SelectionRefreshAnswer,
+} from '../entity-kit/entity-selection-refresh';
+import {
+  emptySelection,
+  readSelection,
+  selectionSpec,
+  type EntitySelectionState,
+  type ParsedEntitySelection,
+} from '../entity-kit/entity-selection';
 
 const conflicts = ['device-sync-running', 'connection-changed'];
 
@@ -93,8 +84,11 @@ function translate(error: unknown): never {
 
 @Injectable()
 export class DevicesService {
-  private readonly refresh: DeviceRefresh;
-  private readonly selectionRefresh: DeviceSelectionRefresh;
+  private readonly refresh: EntityRefresh;
+  private readonly selectionRefresh: EntitySelectionRefresh<
+    DevicePredicate,
+    DeviceQuery['sort']
+  >;
   private readonly browse: EntityBrowse<
     DevicePredicate,
     DeviceQuery['sort'],
@@ -113,16 +107,20 @@ export class DevicesService {
     private readonly orchestration: OrchestrationService,
     private readonly cache: CacheService,
   ) {
-    this.refresh = new DeviceRefresh(cache, orchestration, (sql, values) =>
-      this.result(sql, values),
+    this.refresh = new EntityRefresh(
+      deviceDescriptor,
+      cache,
+      orchestration,
+      (sql, values) => this.result(sql, values),
     );
-    this.selectionRefresh = new DeviceSelectionRefresh(
+    this.selectionRefresh = new EntitySelectionRefresh(
+      deviceDescriptor,
       database,
       cache,
       this.refresh,
     );
     this.pager = new EntityPager(deviceDescriptor, cache);
-    this.browse = new EntityBrowse(deviceDescriptor, this.pager);
+    this.browse = new EntityBrowse(deviceDescriptor, this.pager, cache);
   }
 
   private actor(session: SessionResponse): [string, number] {
@@ -199,6 +197,7 @@ export class DevicesService {
     correlationId: string,
   ): Promise<SelectionRefreshAnswer> {
     return this.selectionRefresh.request(
+      FULL_ACCESS,
       session,
       customerId,
       key,
@@ -466,43 +465,20 @@ export class DevicesService {
   private async parsedSelection(
     session: SessionResponse,
     key: DeviceSelectionKey,
-  ): Promise<ParsedSelection> {
-    return parseSelection(
-      await this.cache.get(selectionStorageKey(session.identity.id, key)),
+  ): Promise<ParsedEntitySelection<DevicePredicate>> {
+    return readSelection(
+      deviceDescriptor,
+      this.cache,
+      session.identity.id,
+      key,
     );
   }
 
   private async storedSelection(
     session: SessionResponse,
     key: DeviceSelectionKey,
-  ): Promise<SelectionState> {
+  ): Promise<EntitySelectionState<DevicePredicate>> {
     return (await this.parsedSelection(session, key)).state;
-  }
-
-  private async selectedCount(
-    client: PoolClient,
-    scope: ReadScope,
-    customerId: string,
-    state: SelectionState,
-  ): Promise<number> {
-    const sql = entitySelectionCountSql(
-      deviceDescriptor,
-      scope,
-      customerId,
-      state,
-    );
-    return (
-      (await client.query(sql.text, sql.values)).rows[0]?.['selected'] ?? 0
-    );
-  }
-
-  private async deviceIds(
-    client: PoolClient,
-    sql: { text: string; values: unknown[] },
-  ) {
-    return (await client.query(sql.text, sql.values)).rows.map((row) =>
-      String(row['device_id']),
-    );
   }
 
   async selection(
@@ -511,15 +487,22 @@ export class DevicesService {
   ): Promise<DeviceSelectionSpec> {
     return this.read(
       session,
-      async (client, customerId, _generation, scope) => {
-        const { state, expiredAt } = await this.parsedSelection(session, key);
-        return selectionSpec(
-          state,
-          await this.selectedCount(client, scope, customerId, state),
-          expiredAt,
-        );
-      },
-      selectionSpec(emptySelection(), 0, null),
+      async (client, customerId, _generation, scope) =>
+        deviceSelectionSpecSchema.parse(
+          await this.browse.selection(scope, {
+            client,
+            customerId,
+            selection: await this.parsedSelection(session, key),
+          }),
+        ),
+      deviceSelectionSpecSchema.parse(
+        selectionSpec(
+          deviceDescriptor,
+          emptySelection(deviceDescriptor),
+          0,
+          null,
+        ),
+      ),
     );
   }
 
@@ -530,59 +513,19 @@ export class DevicesService {
   ): Promise<DeviceSelectionSpec> {
     return this.read(
       session,
-      async (client, customerId, _generation, scope) => {
-        const matching = (
-          predicates: DevicePredicate[],
-          ids: string[],
-          group?: DeviceGrouping,
-        ) =>
-          this.deviceIds(
+      async (client, customerId, _generation, scope) =>
+        deviceSelectionSpecSchema.parse(
+          await this.browse.changeSelection(scope, {
             client,
-            entityMatchingAmongSql(
-              deviceDescriptor,
-              scope,
-              customerId,
-              predicates,
-              ids,
-              group ?? null,
-            ),
-          );
-        const selectedIn = (
-          state: SelectionState,
-          predicates: DevicePredicate[],
-          group: DeviceGrouping,
-        ) =>
-          this.deviceIds(
-            client,
-            entitySelectedInSql(
-              deviceDescriptor,
-              scope,
-              customerId,
-              state,
-              predicates,
-              group,
-            ),
-          );
-        let state: SelectionState;
-        try {
-          state = await changeSelection(
-            this.cache,
-            selectionStorageKey(session.identity.id, key),
-            (current) => applySelectionOps(current, ops, matching, selectedIn),
-          );
-        } catch (error) {
-          if (error instanceof SelectionTooLargeError)
-            throw new ConflictException({ reason: 'selection-too-large' });
-          if (error instanceof SelectionBusyError)
-            throw new ConflictException({ reason: 'selection-busy' });
-          throw error;
-        }
-        return selectionSpec(
-          state,
-          await this.selectedCount(client, scope, customerId, state),
-        );
-      },
-      selectionSpec(emptySelection(), 0),
+            customerId,
+            identityId: session.identity.id,
+            key,
+            ops,
+          }),
+        ),
+      deviceSelectionSpecSchema.parse(
+        selectionSpec(deviceDescriptor, emptySelection(deviceDescriptor), 0),
+      ),
     );
   }
 
@@ -597,41 +540,17 @@ export class DevicesService {
   ): Promise<Record<string, boolean>> {
     return this.read(
       session,
-      async (client, customerId, _generation, scope) => {
-        const state = await this.storedSelection(session, key);
-        const chosen = new Set(
-          await this.deviceIds(
-            client,
-            entitySelectedAmongSql(
-              deviceDescriptor,
-              scope,
-              customerId,
-              state,
-              rowIds,
-            ),
-          ),
-        );
-        const selected: Record<string, boolean> = Object.fromEntries(
-          rowIds.map((id) => [id, chosen.has(id)]),
-        );
-        for (const route of groupRoutes) selected[route] = false;
-        if (groupRoutes.length)
-          for (let depth = 1; depth <= by.length; depth++) {
-            const sql = entityGroupSelectionSql(
-              deviceDescriptor,
-              scope,
-              customerId,
-              state,
-              predicates,
-              by.slice(0, depth),
-              groupRoutes,
-            );
-            for (const row of (await client.query(sql.text, sql.values)).rows)
-              if (row['selected'] === true)
-                selected[String(row['route'])] = true;
-          }
-        return selected;
-      },
+      async (client, customerId, _generation, scope) =>
+        this.browse.resolveSelection(scope, {
+          client,
+          customerId,
+          identityId: session.identity.id,
+          key,
+          rowIds,
+          groupRoutes,
+          predicates,
+          by,
+        }),
       {},
     );
   }

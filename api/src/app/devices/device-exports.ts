@@ -28,7 +28,7 @@ import {
   hasSelection,
   parseSelection,
   selectionStorageKey,
-} from './device-selection';
+} from '../entity-kit/entity-selection';
 import { measuredAt } from './device-updates';
 import { logSwallowedError } from '../error-log';
 
@@ -170,7 +170,10 @@ export class DeviceExports {
 
   private async selection(session: SessionResponse, key: DeviceSelectionKey) {
     return parseSelection(
-      await this.cache.get(selectionStorageKey(session.identity.id, key)),
+      deviceDescriptor,
+      await this.cache.get(
+        selectionStorageKey(deviceDescriptor, session.identity.id, key),
+      ),
     );
   }
 
@@ -192,7 +195,7 @@ export class DeviceExports {
     });
     if (expiredAt)
       throw new ConflictException({ reason: 'selection-expired', expiredAt });
-    if (!hasSelection(state))
+    if (!hasSelection(deviceDescriptor, state))
       throw new UnprocessableEntityException({ reason: 'nothing-selected' });
     // A Sheet export runs the exchange of section 4 before it writes. The job stores the subject,
     // and the route keeps no token (design section 6).

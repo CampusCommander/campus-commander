@@ -6,7 +6,9 @@ import {
   HttpException,
   ServiceUnavailableException,
 } from '@nestjs/common';
-import { DeviceDomainRefresh } from './device-domain-refresh.ts';
+import { EntityDomainRefresh } from '../entity-kit/entity-domain-refresh.ts';
+import { deviceDescriptor } from './device-query.ts';
+import { FULL_ACCESS } from '../entity-kit/entity-scope.ts';
 
 const customerId = 'C0123456';
 const correlationId = '22222222-2222-4222-8222-222222222222';
@@ -99,7 +101,7 @@ function fakes({ authorize, requestSync, checkHealth } = {}) {
       return health();
     },
   };
-  return { calls, refresh: new DeviceDomainRefresh(port) };
+  return { calls, refresh: new EntityDomainRefresh(deviceDescriptor, port) };
 }
 
 test('a caller without connection:diagnose answers 403 and starts neither read', async () => {
@@ -109,7 +111,7 @@ test('a caller without connection:diagnose answers 403 and starts neither read',
     ),
   });
   const answer = await settle(() =>
-    refresh.request(session, current, correlationId),
+    refresh.request(FULL_ACCESS, session, current, correlationId),
   );
   assert.ok(answer.error instanceof ForbiddenException);
   assert.equal(answer.error.getStatus(), 403);
@@ -123,7 +125,7 @@ test('a running sync answers 409 and runs no check', async () => {
     requestSync: new ConflictException({ reason: 'device-sync-running' }),
   });
   const answer = await settle(() =>
-    refresh.request(session, current, correlationId),
+    refresh.request(FULL_ACCESS, session, current, correlationId),
   );
   assert.ok(answer.error instanceof ConflictException);
   assert.equal(answer.error.getStatus(), 409);
@@ -141,7 +143,7 @@ test('a start failure answers 503 and runs no check', async () => {
     }),
   });
   const answer = await settle(() =>
-    refresh.request(session, current, correlationId),
+    refresh.request(FULL_ACCESS, session, current, correlationId),
   );
   assert.ok(answer.error instanceof ServiceUnavailableException);
   assert.equal(answer.error.getStatus(), 503);
@@ -151,7 +153,7 @@ test('a start failure answers 503 and runs no check', async () => {
 test('two passing checks answer refreshed with no reason', async () => {
   const { calls, refresh } = fakes();
   const answer = await settle(() =>
-    refresh.request(session, current, correlationId),
+    refresh.request(FULL_ACCESS, session, current, correlationId),
   );
   assert.equal(answer.error, undefined, `The request answers: ${answer.error}`);
   assert.deepEqual(answer.value, {
@@ -174,7 +176,7 @@ test('a failed check answers its own code', async () => {
     [['permission-denied', null], 'permission-denied'],
     [['scope-mismatch', 'scope-mismatch'], 'scope-mismatch'],
   ]) {
-    const failing = new DeviceDomainRefresh({
+    const failing = new EntityDomainRefresh(deviceDescriptor, {
       authorize: async () => undefined,
       async requestSync() {
         return started;
@@ -184,7 +186,7 @@ test('a failed check answers its own code', async () => {
       },
     });
     const answer = await settle(() =>
-      failing.request(session, current, correlationId),
+      failing.request(FULL_ACCESS, session, current, correlationId),
     );
     assert.equal(
       answer.error,
@@ -196,7 +198,7 @@ test('a failed check answers its own code', async () => {
 });
 
 test('a failure outside the refreshed capabilities does not fail the domain refresh', async () => {
-  const refresh = new DeviceDomainRefresh({
+  const refresh = new EntityDomainRefresh(deviceDescriptor, {
     authorize: async () => undefined,
     async requestSync() {
       return started;
@@ -214,14 +216,14 @@ test('a failure outside the refreshed capabilities does not fail the domain refr
     },
   });
   const answer = await settle(() =>
-    refresh.request(session, current, correlationId),
+    refresh.request(FULL_ACCESS, session, current, correlationId),
   );
   assert.equal(answer.error, undefined, `The request answers: ${answer.error}`);
   assert.deepEqual(answer.value.domain, { status: 'refreshed', reason: null });
 });
 
 test('a 429 answers busy and a lease failure leaves the sync running', async () => {
-  const busy = new DeviceDomainRefresh({
+  const busy = new EntityDomainRefresh(deviceDescriptor, {
     authorize: async () => undefined,
     async requestSync() {
       return started;
@@ -231,7 +233,7 @@ test('a 429 answers busy and a lease failure leaves the sync running', async () 
     },
   });
   const answer = await settle(() =>
-    busy.request(session, current, correlationId),
+    busy.request(FULL_ACCESS, session, current, correlationId),
   );
   assert.equal(answer.error, undefined, `The request answers: ${answer.error}`);
   assert.deepEqual(answer.value, {
@@ -241,7 +243,7 @@ test('a 429 answers busy and a lease failure leaves the sync running', async () 
 });
 
 test('any other check failure answers unavailable', async () => {
-  const unavailable = new DeviceDomainRefresh({
+  const unavailable = new EntityDomainRefresh(deviceDescriptor, {
     authorize: async () => undefined,
     async requestSync() {
       return started;
@@ -251,7 +253,7 @@ test('any other check failure answers unavailable', async () => {
     },
   });
   const answer = await settle(() =>
-    unavailable.request(session, current, correlationId),
+    unavailable.request(FULL_ACCESS, session, current, correlationId),
   );
   assert.equal(answer.error, undefined, `The request answers: ${answer.error}`);
   assert.deepEqual(answer.value, {

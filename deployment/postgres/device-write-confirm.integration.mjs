@@ -47,6 +47,7 @@ export async function qualifyDeviceWriteConfirm({
     { DeviceUpdates },
     { DeviceActions },
     { selectionStorageKey },
+    { deviceDescriptor },
     { DeviceWriteConfirm },
     { JobPlanner },
     { JobService },
@@ -55,7 +56,8 @@ export async function qualifyDeviceWriteConfirm({
   ] = await Promise.all([
     load('api/src/app/devices/device-updates.ts'),
     load('api/src/app/devices/device-actions.ts'),
-    load('api/src/app/devices/device-selection.ts'),
+    load('api/src/app/entity-kit/entity-selection.ts'),
+    load('api/src/app/devices/device-query.ts'),
     load('api/src/app/devices/device-write-confirm.ts'),
     load('api/src/app/jobs/job-planner.ts'),
     load('api/src/app/jobs/job-service.ts'),
@@ -70,7 +72,7 @@ export async function qualifyDeviceWriteConfirm({
   const wasActive = connection.active;
   const actor = randomUUID();
   const key = { gridId: 'devices', tabId: 'b9c' };
-  const selectionKey = selectionStorageKey(actor, key);
+  const selectionKey = selectionStorageKey(deviceDescriptor, actor, key);
   const selections = new Map();
   const cache = { get: async (name) => selections.get(name) ?? null };
   const { check, finish } = createChecks(

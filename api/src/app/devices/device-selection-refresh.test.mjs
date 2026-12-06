@@ -5,8 +5,10 @@ import {
   ServiceUnavailableException,
   UnprocessableEntityException,
 } from '@nestjs/common';
-import { DeviceSelectionRefresh } from './device-selection-refresh.ts';
-import { selectionRefreshStatus } from './device-selection-refresh.ts';
+import { EntitySelectionRefresh } from '../entity-kit/entity-selection-refresh.ts';
+import { selectionRefreshStatus } from '../entity-kit/entity-selection-refresh.ts';
+import { deviceDescriptor } from './device-query.ts';
+import { FULL_ACCESS } from '../entity-kit/entity-scope.ts';
 
 const actor = '11111111-1111-4111-8111-111111111111';
 const customerId = 'C0123456';
@@ -56,7 +58,12 @@ function fakes({ raw = null, rows = [], getFails = false, jobId } = {}) {
   };
   return {
     calls,
-    refresh: new DeviceSelectionRefresh(database, cache, refresh),
+    refresh: new EntitySelectionRefresh(
+      deviceDescriptor,
+      database,
+      cache,
+      refresh,
+    ),
   };
 }
 
@@ -75,7 +82,7 @@ test('an expired selection answers 409 with its expiry and starts no job', async
     }),
   });
   const answer = await settle(() =>
-    refresh.request(session, customerId, key, correlationId),
+    refresh.request(FULL_ACCESS, session, customerId, key, correlationId),
   );
   assert.ok(answer.error instanceof ConflictException);
   assert.equal(answer.error.getStatus(), 409);
@@ -94,7 +101,7 @@ test('an expired selection answers 409 with its expiry and starts no job', async
 test('an empty selection answers 422 nothing-selected and starts no job', async () => {
   const { calls, refresh } = fakes({});
   const answer = await settle(() =>
-    refresh.request(session, customerId, key, correlationId),
+    refresh.request(FULL_ACCESS, session, customerId, key, correlationId),
   );
   assert.ok(answer.error instanceof UnprocessableEntityException);
   assert.equal(answer.error.getStatus(), 422);
@@ -113,7 +120,7 @@ test('a selection of only exceptions answers 422 nothing-selected', async () => 
     }),
   });
   const answer = await settle(() =>
-    refresh.request(session, customerId, key, correlationId),
+    refresh.request(FULL_ACCESS, session, customerId, key, correlationId),
   );
   assert.ok(answer.error instanceof UnprocessableEntityException);
   assert.deepEqual(answer.error.getResponse(), { reason: 'nothing-selected' });
@@ -136,7 +143,7 @@ test('a 100,001-row selection answers 422 selection-too-large and starts no job'
     rows,
   });
   const answer = await settle(() =>
-    refresh.request(session, customerId, key, correlationId),
+    refresh.request(FULL_ACCESS, session, customerId, key, correlationId),
   );
   assert.ok(answer.error instanceof UnprocessableEntityException);
   assert.equal(answer.error.getStatus(), 422);
@@ -164,7 +171,7 @@ test('removed devices and non-plain IDs stay out of the job', async () => {
     rows,
   });
   const answer = await settle(() =>
-    refresh.request(session, customerId, key, correlationId),
+    refresh.request(FULL_ACCESS, session, customerId, key, correlationId),
   );
   assert.equal(answer.error, undefined, `The request answers: ${answer.error}`);
   assert.deepEqual(answer.value, {
@@ -197,7 +204,7 @@ test('a removed-only selection answers 422 nothing-selected and starts no job', 
     rows: [{ device_id: 'd2', removed_at: new Date() }],
   });
   const answer = await settle(() =>
-    refresh.request(session, customerId, key, correlationId),
+    refresh.request(FULL_ACCESS, session, customerId, key, correlationId),
   );
   assert.ok(answer.error instanceof UnprocessableEntityException);
   assert.deepEqual(answer.error.getResponse(), { reason: 'nothing-selected' });
@@ -207,7 +214,7 @@ test('a removed-only selection answers 422 nothing-selected and starts no job', 
 test('a Redis failure answers 503 device-store-unavailable', async () => {
   const { calls, refresh } = fakes({ getFails: true });
   const answer = await settle(() =>
-    refresh.request(session, customerId, key, correlationId),
+    refresh.request(FULL_ACCESS, session, customerId, key, correlationId),
   );
   assert.ok(answer.error instanceof ServiceUnavailableException);
   assert.equal(answer.error.getStatus(), 503);
@@ -235,14 +242,19 @@ test('a store failure answers 503 device-store-unavailable', async () => {
     },
   };
   const calls = [];
-  const refresh = new DeviceSelectionRefresh(database, cache, {
-    async request(...args) {
-      calls.push(args);
-      return null;
+  const refresh = new EntitySelectionRefresh(
+    deviceDescriptor,
+    database,
+    cache,
+    {
+      async request(...args) {
+        calls.push(args);
+        return null;
+      },
     },
-  });
+  );
   const answer = await settle(() =>
-    refresh.request(session, customerId, key, correlationId),
+    refresh.request(FULL_ACCESS, session, customerId, key, correlationId),
   );
   assert.ok(answer.error instanceof ServiceUnavailableException);
   assert.equal(answer.error.getStatus(), 503);
@@ -264,7 +276,7 @@ test('every ID in flight answers a null job with the selected count', async () =
     jobId: null,
   });
   const answer = await settle(() =>
-    refresh.request(session, customerId, key, correlationId),
+    refresh.request(FULL_ACCESS, session, customerId, key, correlationId),
   );
   assert.equal(answer.error, undefined, `The request answers: ${answer.error}`);
   assert.deepEqual(answer.value, { jobId: null, selected: 1 });

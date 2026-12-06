@@ -26,14 +26,17 @@ import {
   entityEventSchema,
   entityEventsChannel,
   type EntityEvent,
+  type DeviceSyncState,
   type SessionResponse,
 } from '@campus/application-contracts';
 import { AuthGuard, type AuthenticatedRequest } from '../auth/auth.guard';
 import { AuthService } from '../auth/auth.service';
 import { GoogleConnectionService } from '../auth/google-connection.service';
 import { deviceFleetTimeZoneSchema } from './device-fleet-status';
-import { DeviceDomainRefresh } from './device-domain-refresh';
-import { selectionRefreshStatus } from './device-selection-refresh';
+import { deviceDescriptor } from './device-query';
+import { EntityDomainRefresh } from '../entity-kit/entity-domain-refresh';
+import { selectionRefreshStatus } from '../entity-kit/entity-selection-refresh';
+import { FULL_ACCESS } from '../entity-kit/entity-scope';
 import { DevicesService } from './devices.service';
 
 const deviceIdSchema = z.string().min(1).max(128);
@@ -54,36 +57,39 @@ export const entityListener = {
 @Controller('api/devices')
 @UseGuards(AuthGuard)
 export class DevicesController {
-  private readonly domainRefresh: DeviceDomainRefresh;
+  private readonly domainRefresh: EntityDomainRefresh<DeviceSyncState>;
 
   constructor(
     private readonly devices: DevicesService,
     private readonly auth: AuthService,
     connection: GoogleConnectionService,
   ) {
-    this.domainRefresh = new DeviceDomainRefresh({
-      authorize: (session, customerId, correlationId) =>
-        this.auth.authorize(
+    this.domainRefresh = new EntityDomainRefresh<DeviceSyncState>(
+      deviceDescriptor,
+      {
+        authorize: (session, customerId, correlationId) =>
+          this.auth.authorize(
+            session,
+            'connection:diagnose',
+            { kind: 'district', customerId },
+            correlationId,
+          ),
+        requestSync: (session, current, correlationId) =>
+          this.devices.requestSync(session, current, correlationId),
+        checkHealth: (
           session,
-          'connection:diagnose',
-          { kind: 'district', customerId },
+          customerId,
+          generation,
+          capabilities,
           correlationId,
-        ),
-      requestSync: (session, current, correlationId) =>
-        this.devices.requestSync(session, current, correlationId),
-      checkHealth: (
-        session,
-        customerId,
-        generation,
-        capabilities,
-        correlationId,
-      ) =>
-        connection.checkHealth(
-          session,
-          { customerId, generation, capabilities },
-          correlationId,
-        ),
-    });
+        ) =>
+          connection.checkHealth(
+            session,
+            { customerId, generation, capabilities },
+            correlationId,
+          ),
+      },
+    );
   }
 
   /** Resolve the connected customer, then require devices:read for it. */
@@ -243,6 +249,7 @@ export class DevicesController {
     return {
       refresh: deviceDomainRefreshSchema.parse(
         await this.domainRefresh.request(
+          FULL_ACCESS,
           request.session,
           current,
           request.correlationId,

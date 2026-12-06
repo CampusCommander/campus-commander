@@ -1,13 +1,15 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { ServiceUnavailableException } from '@nestjs/common';
-import { UserRefresh } from './user-refresh.ts';
+import { EntityRefresh } from '../entity-kit/entity-refresh.ts';
 import {
-  MAX_REFRESH_USERS,
-  UserSelectionRefresh,
-  userSelectionRefreshStatus,
-} from './user-selection-refresh.ts';
-import { userSelectionStorageKey } from './user-selection.ts';
+  MAX_SELECTION_REFRESH,
+  EntitySelectionRefresh,
+  selectionRefreshStatus,
+} from '../entity-kit/entity-selection-refresh.ts';
+import { selectionStorageKey } from '../entity-kit/entity-selection.ts';
+import { FULL_ACCESS } from '../entity-kit/entity-scope.ts';
+import { userDescriptor } from './user-query.ts';
 
 const customer = 'C0123456';
 const actor = ['p1', 1];
@@ -75,7 +77,7 @@ test('an empty refresh starts no job and claims nothing', async () => {
   const { store, calls } = fakeJobStore();
   const claims = fakeClaims();
   const flow = fakeOrchestration();
-  const refresh = new UserRefresh(claims, flow, store);
+  const refresh = new EntityRefresh(userDescriptor, claims, flow, store);
   assert.equal(await refresh.request(actor, customer, [], correlationId), null);
   assert.equal(calls.length, 0);
   assert.equal(claims.calls.add.length, 0);
@@ -85,7 +87,7 @@ test('a refresh claims the users and starts one job', async () => {
   const { store, calls } = fakeJobStore();
   const claims = fakeClaims();
   const flow = fakeOrchestration();
-  const refresh = new UserRefresh(claims, flow, store);
+  const refresh = new EntityRefresh(userDescriptor, claims, flow, store);
   const started = await refresh.request(
     actor,
     customer,
@@ -113,7 +115,7 @@ test('a fully claimed set starts no job', async () => {
   const { store, calls } = fakeJobStore();
   const claims = fakeClaims({ fresh: () => [] });
   const flow = fakeOrchestration();
-  const refresh = new UserRefresh(claims, flow, store);
+  const refresh = new EntityRefresh(userDescriptor, claims, flow, store);
   assert.equal(
     await refresh.request(actor, customer, ['u1'], correlationId),
     null,
@@ -128,7 +130,12 @@ test('a fully claimed set starts no job', async () => {
 test('a failed claim answers user-store-unavailable', async () => {
   const { store } = fakeJobStore();
   const claims = fakeClaims({ claimFails: true });
-  const refresh = new UserRefresh(claims, fakeOrchestration(), store);
+  const refresh = new EntityRefresh(
+    userDescriptor,
+    claims,
+    fakeOrchestration(),
+    store,
+  );
   await assert.rejects(
     refresh.request(actor, customer, ['u1'], correlationId),
     (error) => {
@@ -144,7 +151,12 @@ test('a failed claim answers user-store-unavailable', async () => {
 test('a failed job creation releases the claims', async () => {
   const { store } = fakeJobStore({ createFails: true });
   const claims = fakeClaims();
-  const refresh = new UserRefresh(claims, fakeOrchestration(), store);
+  const refresh = new EntityRefresh(
+    userDescriptor,
+    claims,
+    fakeOrchestration(),
+    store,
+  );
   await assert.rejects(
     refresh.request(actor, customer, ['u1', 'u2'], correlationId),
     (error) => {
@@ -161,7 +173,8 @@ test('a failed job creation releases the claims', async () => {
 test('a failed flow start abandons the job and releases the claims', async () => {
   const { store, calls } = fakeJobStore();
   const claims = fakeClaims();
-  const refresh = new UserRefresh(
+  const refresh = new EntityRefresh(
+    userDescriptor,
     claims,
     fakeOrchestration({ fails: true }),
     store,
@@ -185,7 +198,12 @@ test('a failed flow start abandons the job and releases the claims', async () =>
 
 test('a page dispatch hides a refresh failure', async () => {
   const { store } = fakeJobStore({ createFails: true });
-  const refresh = new UserRefresh(fakeClaims(), fakeOrchestration(), store);
+  const refresh = new EntityRefresh(
+    userDescriptor,
+    fakeClaims(),
+    fakeOrchestration(),
+    store,
+  );
   assert.equal(
     await refresh.dispatch(actor, customer, ['u1'], correlationId),
     null,
@@ -230,7 +248,8 @@ test('an expired selection answers the conflict with its expiry', async () => {
     [],
     new Date(Date.now() - 13 * 3_600_000).toISOString(),
   );
-  const refresh = new UserSelectionRefresh(
+  const refresh = new EntitySelectionRefresh(
+    userDescriptor,
     fakeSelectionDatabase([]),
     fakeSelectionCache(raw),
     {
@@ -241,6 +260,7 @@ test('an expired selection answers the conflict with its expiry', async () => {
   );
   await assert.rejects(
     refresh.request(
+      FULL_ACCESS,
       session,
       customer,
       { gridId: 'users', tabId: 'tab' },
@@ -256,7 +276,8 @@ test('an expired selection answers the conflict with its expiry', async () => {
 });
 
 test('an empty selection answers nothing-selected', async () => {
-  const refresh = new UserSelectionRefresh(
+  const refresh = new EntitySelectionRefresh(
+    userDescriptor,
     fakeSelectionDatabase([]),
     fakeSelectionCache(null),
     {
@@ -267,6 +288,7 @@ test('an empty selection answers nothing-selected', async () => {
   );
   await assert.rejects(
     refresh.request(
+      FULL_ACCESS,
       session,
       customer,
       { gridId: 'users', tabId: 'tab' },
@@ -287,7 +309,8 @@ test('the job carries plain user IDs and leaves a removed user out', async () =>
     { user_id: 'bad id', removed_at: null },
   ];
   const asked = [];
-  const refresh = new UserSelectionRefresh(
+  const refresh = new EntitySelectionRefresh(
+    userDescriptor,
     fakeSelectionDatabase(rows),
     fakeSelectionCache(selectionRaw(rows)),
     {
@@ -298,6 +321,7 @@ test('the job carries plain user IDs and leaves a removed user out', async () =>
     },
   );
   const answer = await refresh.request(
+    FULL_ACCESS,
     session,
     customer,
     { gridId: 'users', tabId: 'tab' },
@@ -306,12 +330,13 @@ test('the job carries plain user IDs and leaves a removed user out', async () =>
   assert.deepEqual(asked, [['u1']]);
   assert.equal(answer.selected, 1);
   assert.equal(answer.jobId, jobId);
-  assert.equal(userSelectionRefreshStatus(answer), 201);
+  assert.equal(selectionRefreshStatus(answer), 201);
 });
 
 test('a selection whose users are all claimed answers 200', async () => {
   const rows = [{ user_id: 'u1', removed_at: null }];
-  const refresh = new UserSelectionRefresh(
+  const refresh = new EntitySelectionRefresh(
+    userDescriptor,
     fakeSelectionDatabase(rows),
     fakeSelectionCache(selectionRaw(rows)),
     {
@@ -321,21 +346,26 @@ test('a selection whose users are all claimed answers 200', async () => {
     },
   );
   const answer = await refresh.request(
+    FULL_ACCESS,
     session,
     customer,
     { gridId: 'users', tabId: 'tab' },
     correlationId,
   );
   assert.equal(answer.jobId, null);
-  assert.equal(userSelectionRefreshStatus(answer), 200);
+  assert.equal(selectionRefreshStatus(answer), 200);
 });
 
 test('a selection over the refresh bound is refused', async () => {
-  const rows = Array.from({ length: MAX_REFRESH_USERS + 1 }, (_, index) => ({
-    user_id: `u${index}`,
-    removed_at: null,
-  }));
-  const refresh = new UserSelectionRefresh(
+  const rows = Array.from(
+    { length: MAX_SELECTION_REFRESH + 1 },
+    (_, index) => ({
+      user_id: `u${index}`,
+      removed_at: null,
+    }),
+  );
+  const refresh = new EntitySelectionRefresh(
+    userDescriptor,
     fakeSelectionDatabase(rows),
     fakeSelectionCache(selectionRaw(rows)),
     {
@@ -346,6 +376,7 @@ test('a selection over the refresh bound is refused', async () => {
   );
   await assert.rejects(
     refresh.request(
+      FULL_ACCESS,
       session,
       customer,
       { gridId: 'users', tabId: 'tab' },
@@ -360,7 +391,8 @@ test('a selection over the refresh bound is refused', async () => {
 });
 
 test('a selection store fault answers user-store-unavailable', async () => {
-  const refresh = new UserSelectionRefresh(
+  const refresh = new EntitySelectionRefresh(
+    userDescriptor,
     fakeSelectionDatabase([]),
     {
       async get() {
@@ -375,6 +407,7 @@ test('a selection store fault answers user-store-unavailable', async () => {
   );
   await assert.rejects(
     refresh.request(
+      FULL_ACCESS,
       session,
       customer,
       { gridId: 'users', tabId: 'tab' },
@@ -392,13 +425,19 @@ test('a selection store fault answers user-store-unavailable', async () => {
 
 test('the selection read uses the stored key of this person and tab', async () => {
   const cache = fakeSelectionCache(null);
-  const refresh = new UserSelectionRefresh(fakeSelectionDatabase([]), cache, {
-    async request() {
-      return null;
+  const refresh = new EntitySelectionRefresh(
+    userDescriptor,
+    fakeSelectionDatabase([]),
+    cache,
+    {
+      async request() {
+        return null;
+      },
     },
-  });
+  );
   await assert.rejects(
     refresh.request(
+      FULL_ACCESS,
       session,
       customer,
       { gridId: 'users', tabId: 'tab' },
@@ -406,6 +445,9 @@ test('the selection read uses the stored key of this person and tab', async () =
     ),
   );
   assert.deepEqual(cache.calls, [
-    userSelectionStorageKey('p1', { gridId: 'users', tabId: 'tab' }),
+    selectionStorageKey(userDescriptor, 'p1', {
+      gridId: 'users',
+      tabId: 'tab',
+    }),
   ]);
 });

@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { ServiceUnavailableException } from '@nestjs/common';
-import { DeviceRefresh } from './device-refresh.ts';
+import { EntityRefresh } from '../entity-kit/entity-refresh.ts';
+import { deviceDescriptor } from './device-query.ts';
 
 const actor = ['11111111-1111-4111-8111-111111111111', 1];
 const correlation = '22222222-2222-4222-8222-222222222222';
@@ -52,7 +53,10 @@ function fakes({
     if (name === 'create_entity_sync_job') return job(JSON.parse(values[4]));
     return job([]);
   };
-  return { calls, refresh: new DeviceRefresh(cache, orchestration, store) };
+  return {
+    calls,
+    refresh: new EntityRefresh(deviceDescriptor, cache, orchestration, store),
+  };
 }
 
 /** Settle a call into a value or an error so a wrong answer reads as an assertion. */
