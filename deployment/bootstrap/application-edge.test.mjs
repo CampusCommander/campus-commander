@@ -503,6 +503,23 @@ test('application routes require Phase 3 and exact methods and paths', async () 
         status,
         `by-ids ${size} bytes`,
       );
+    // The Users grid refreshes up to 500 held rows in one by-ids request, and a query body
+    // carries the same ID batches and set filters.
+    for (const path of ['/api/users/by-ids', '/api/users/query'])
+      for (const [size, status] of [
+        [65536, 200],
+        [98305, 413],
+      ])
+        assert.equal(
+          (
+            await fetch(`${origin(edge)}${path}`, {
+              method: 'POST',
+              body: 'x'.repeat(size),
+            })
+          ).status,
+          status,
+          `${path} ${size} bytes`,
+        );
     // The edit route accepts an edit list of 98,304 bytes and refuses one byte more.
     for (const [size, status] of [
       [98304, 200],
