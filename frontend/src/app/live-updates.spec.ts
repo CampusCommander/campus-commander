@@ -190,6 +190,7 @@ it('carries the job feed and the device feed on one connection through a reopen'
   const revision = devices.revision();
   sources[0].send('full-sync', {
     type: 'full-sync',
+    entityType: 'device',
     sync: syncState(new Date(now - 30_000).toISOString()),
   });
   expect(devices.revision()).toBe(revision + 1);
@@ -316,7 +317,11 @@ it('keeps the device store stopped when a newer denial follows a held admission'
   release();
   await vi.advanceTimersByTimeAsync(0);
   const revision = devices.revision();
-  live.send('full-sync', { type: 'full-sync', sync: syncState() });
+  live.send('full-sync', {
+    type: 'full-sync',
+    entityType: 'device',
+    sync: syncState(),
+  });
   expect(devices.revision()).toBe(revision);
   expect(devices.sync()).toBeNull();
   expect(sources.filter((source) => source.readyState !== 2)).toHaveLength(1);
@@ -388,7 +393,11 @@ it('does not restart a stopped device store when the person before answers', asy
   await vi.advanceTimersByTimeAsync(60_000);
   expect(count('/api/devices/sync')).toBe(2);
   const revision = devices.revision();
-  live.send('full-sync', { type: 'full-sync', sync: syncState() });
+  live.send('full-sync', {
+    type: 'full-sync',
+    entityType: 'device',
+    sync: syncState(),
+  });
   expect(devices.revision()).toBe(revision);
   expect(devices.sync()).toBeNull();
 
@@ -470,6 +479,7 @@ it('recovers the stopped device store on an explicit init after the person befor
   const revision = devices.revision();
   live.send('full-sync', {
     type: 'full-sync',
+    entityType: 'device',
     sync: syncState(new Date(now - 30_000).toISOString()),
   });
   expect(devices.revision()).toBe(revision + 1);

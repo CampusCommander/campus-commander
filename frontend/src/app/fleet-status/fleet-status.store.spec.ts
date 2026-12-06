@@ -145,6 +145,7 @@ function streams(store: FleetStatusStore): FakeStream[] {
 
 const fullSync = (observedAt: string) => ({
   type: 'full-sync',
+  entityType: 'device',
   sync: {
     customerId: 'C0123456',
     generation: 2,
@@ -286,7 +287,7 @@ it('changes nothing on an entity-batch event', async () => {
   opened[0].send('entity-batch', {
     type: 'entity-batch',
     entityType: 'device',
-    deviceIds: ['synthetic-device-1'],
+    ids: ['synthetic-device-1'],
     removedIds: [],
   });
   opened[0].send('job-finished', { type: 'job-finished', failure: null });
@@ -667,7 +668,7 @@ const userReadsOf = (request: ReturnType<typeof vi.fn>): number =>
   ).length;
 
 const userFullSync = (observedAt: string) => ({
-  type: 'user-full-sync',
+  type: 'full-sync',
   entityType: 'user',
   sync: {
     customerId: 'C0123456',
@@ -809,7 +810,7 @@ it('keeps the user counts when a user body fails its schema', async () => {
   expect(store.userAnswer()?.users?.total).toBe(6240);
 });
 
-it('reloads only the user counts on a user-full-sync event', async () => {
+it('reloads only the user counts on a user full sync event', async () => {
   const request = vi.fn();
   both(request);
   const store = setup(request, bothReads);
@@ -818,7 +819,7 @@ it('reloads only the user counts on a user-full-sync event', async () => {
   expect(opened).toHaveLength(1);
   const devices = countReads(request);
   const users = userReadsOf(request);
-  opened[0].send('user-full-sync', userFullSync('2026-11-30T14:40:00.000Z'));
+  opened[0].send('full-sync', userFullSync('2026-11-30T14:40:00.000Z'));
   await vi.waitFor(() => expect(userReadsOf(request)).toBe(users + 1));
   await new Promise((resolve) => setTimeout(resolve, 10));
   expect(countReads(request)).toBe(devices);
@@ -848,7 +849,7 @@ it('changes no count on an entity-batch event of either entity', async () => {
   opened[0].send('entity-batch', {
     type: 'entity-batch',
     entityType: 'user',
-    userIds: ['synthetic-user-1'],
+    ids: ['synthetic-user-1'],
     removedIds: [],
   });
   await new Promise((resolve) => setTimeout(resolve, 10));

@@ -11,7 +11,6 @@ const STREAM_EVENTS = [
   'entity-batch',
   'job-finished',
   'full-sync',
-  'user-full-sync',
   'schema-change',
 ] as const;
 

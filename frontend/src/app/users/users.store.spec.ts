@@ -365,8 +365,8 @@ describe('the users store', () => {
     const revision = store.revision();
     const stream = opened[0];
     stream.open();
-    stream.send('user-full-sync', {
-      type: 'user-full-sync',
+    stream.send('full-sync', {
+      type: 'full-sync',
       entityType: 'user',
       sync: sync('ready', { observedAt: '2026-11-16T13:00:00.000Z' }),
     });
@@ -507,8 +507,8 @@ describe('the users store', () => {
     await store.init();
     opened[0].open();
     const refreshing = store.refreshAll();
-    opened[0].send('user-full-sync', {
-      type: 'user-full-sync',
+    opened[0].send('full-sync', {
+      type: 'full-sync',
       entityType: 'user',
       sync: answerLater,
     });
@@ -613,7 +613,7 @@ describe('the users store', () => {
     opened[0].send('entity-batch', {
       type: 'entity-batch',
       entityType: 'user',
-      userIds: [],
+      ids: [],
       removedIds: [row.userId],
     });
     expect(store.revision()).toBeGreaterThan(revision);
@@ -921,8 +921,8 @@ describe('the users store', () => {
     const opened = streams(store);
     await store.init();
     opened[0].open();
-    opened[0].send('user-full-sync', {
-      type: 'user-full-sync',
+    opened[0].send('full-sync', {
+      type: 'full-sync',
       entityType: 'user',
       sync: older,
     });
@@ -949,8 +949,8 @@ describe('the users store', () => {
     const opened = streams(store);
     await store.init();
     opened[0].open();
-    opened[0].send('user-full-sync', {
-      type: 'user-full-sync',
+    opened[0].send('full-sync', {
+      type: 'full-sync',
       entityType: 'user',
       sync: older,
     });
@@ -972,8 +972,8 @@ describe('the users store', () => {
     const opened = streams(store);
     await store.init();
     opened[0].open();
-    opened[0].send('user-full-sync', {
-      type: 'user-full-sync',
+    opened[0].send('full-sync', {
+      type: 'full-sync',
       entityType: 'user',
       sync: undated,
     });
@@ -1092,7 +1092,7 @@ describe('the users store', () => {
     opened[0].send('entity-batch', {
       type: 'entity-batch',
       entityType: 'user',
-      userIds: [],
+      ids: [],
       removedIds: [],
     });
     await new Promise((resolve) => setTimeout(resolve, 20));
