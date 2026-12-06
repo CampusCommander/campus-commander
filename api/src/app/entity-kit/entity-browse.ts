@@ -1,15 +1,17 @@
 /**
  * The shared browse reads: the page total, the grid page, the row reads, the freshness state,
- * the detail row, and the OrgUnit list (design section 5, the second Pager row).
+ * the detail row, the OrgUnit list, and the selection (design section 5, the Pager and Refresh
+ * rows).
  *
  * Every function and method takes the descriptor first and the scope as a required argument.
  * A missing scope throws, so a forgotten argument fails closed (section 6, rule 3). The gated
- * read, the stored selection, and the refresh dispatch stay in each service. They reach this
- * class as arguments.
+ * read and the refresh dispatch stay in each service. They reach this class as arguments.
  */
-import { NotFoundException } from '@nestjs/common';
+import { ConflictException, NotFoundException } from '@nestjs/common';
+import type { CacheService } from '../cache/cache.service';
 import type {
   EntityDescriptor,
+  EntityGrouping,
   EntityInventory,
   EntityQuery,
   EntitySelection,
@@ -19,11 +21,32 @@ import type { EntityPager, EntityRowState, Rows } from './entity-pager';
 import { requireScope } from './entity-scope';
 import type { ReadScope } from './entity-scope';
 import {
+  applySelectionOps,
+  changeSelection,
+  readSelection,
+  selectionSpec,
+  selectionStorageKey,
+  SelectionBusyError,
+  SelectionTooLargeError,
+  type EntitySelectionKey,
+  type EntitySelectionOp,
+  type EntitySelectionSpec,
+  type EntitySelectionState,
+  type ParsedEntitySelection,
+} from './entity-selection';
+import {
   entityDetailSql,
+  entityGroupSelectionSql,
   entityInventorySql,
+  entityMatchingAmongSql,
   entityOrgUnitsSql,
   entityRefreshingSql,
+  entitySelectedAmongSql,
+  entitySelectedInSql,
+  entitySelectionCountSql,
   entityStaleCountSql,
+  idKeyOf,
+  type SqlStatement,
 } from './entity-sql';
 
 /** The published inventory of the entity: its total and the time of the observation. */
@@ -78,6 +101,40 @@ export interface BrowseFreshness {
   readonly refreshing: boolean;
 }
 
+/** One gated selection read. */
+export interface BrowseSelectionInput<P> {
+  readonly client: ReadClient;
+  readonly customerId: string;
+  /** The parsed stored selection of the request, read before the count. */
+  readonly selection: ParsedEntitySelection<P>;
+}
+
+/** One gated selection change. */
+export interface BrowseSelectionChangeInput<P> {
+  readonly client: ReadClient;
+  readonly customerId: string;
+  /** The person whose selection this is. */
+  readonly identityId: string;
+  /** The browser tab's grid and tab. */
+  readonly key: EntitySelectionKey;
+  readonly ops: readonly EntitySelectionOp<P>[];
+}
+
+/** One gated selection resolve. */
+export interface BrowseSelectionResolveInput<P> {
+  readonly client: ReadClient;
+  readonly customerId: string;
+  /** The person whose selection this is. */
+  readonly identityId: string;
+  /** The browser tab's grid and tab. */
+  readonly key: EntitySelectionKey;
+  readonly rowIds: readonly string[];
+  /** A visible group row, resolved by its joined route. Absent when the entity has no groups. */
+  readonly groupRoutes?: readonly string[];
+  readonly predicates?: readonly P[];
+  readonly by?: readonly string[];
+}
+
 /** Run statements on one read client. */
 const rowsOf =
   (client: ReadClient): Rows =>
@@ -113,13 +170,53 @@ export async function inventory(
 export class EntityBrowse<P, S, Row extends EntityRowState, Detail> {
   private readonly descriptor: EntityDescriptor<P, S, Row, Detail>;
   private readonly pager: EntityPager<P, S, Row, Detail>;
+  /** The selection cache of the entity. A browse read that needs it answers a 500 without it. */
+  private readonly cache?: Pick<CacheService, 'get' | 'swap'>;
 
   constructor(
     descriptor: EntityDescriptor<P, S, Row, Detail>,
     pager: EntityPager<P, S, Row, Detail>,
+    cache?: Pick<CacheService, 'get' | 'swap'>,
   ) {
     this.descriptor = descriptor;
     this.pager = pager;
+    this.cache = cache;
+  }
+
+  /** The selection cache, or the request that left it out fails closed. */
+  private selectionCache(): Pick<CacheService, 'get' | 'swap'> {
+    if (!this.cache)
+      throw new TypeError('The selection methods need a selection cache.');
+    return this.cache;
+  }
+
+  /** The row IDs of one statement, keyed by the ID column of the descriptor. */
+  private async ids(
+    scope: ReadScope,
+    client: ReadClient,
+    sql: SqlStatement,
+  ): Promise<string[]> {
+    const key = idKeyOf(this.descriptor, scope);
+    return (await client.query(sql.text, sql.values)).rows.map((row) =>
+      String(row[key]),
+    );
+  }
+
+  /** The count of the selected rows, inside the read transaction of the request. */
+  private async selectedCount(
+    scope: ReadScope,
+    client: ReadClient,
+    customerId: string,
+    state: EntitySelectionState<P>,
+  ): Promise<number> {
+    const sql = entitySelectionCountSql(
+      this.descriptor,
+      scope,
+      customerId,
+      state,
+    );
+    const row = (await client.query(sql.text, sql.values)).rows[0];
+    return Number(row?.['selected'] ?? 0);
   }
 
   /** The page total, the stored selection, and the grid page of one request, in that order. */
@@ -222,5 +319,155 @@ export class EntityBrowse<P, S, Row extends EntityRowState, Detail> {
       path: row['org_unit_path'],
       [this.descriptor.countAlias]: row[this.descriptor.countAlias],
     }));
+  }
+
+  /**
+   * One stored selection with the count of the rows it selects. The stored value resolved
+   * before this call, so the count is the only statement of the read (section 5, Refresh row).
+   */
+  async selection(
+    scope: ReadScope,
+    input: BrowseSelectionInput<P>,
+  ): Promise<EntitySelectionSpec<P>> {
+    requireScope(scope);
+    return selectionSpec(
+      this.descriptor,
+      input.selection.state,
+      await this.selectedCount(
+        scope,
+        input.client,
+        input.customerId,
+        input.selection.state,
+      ),
+      input.selection.expiredAt,
+    );
+  }
+
+  /**
+   * Apply one batch of selection operations and answer the new selection. The Redis read, the
+   * matching statements, and the count keep their order inside the read transaction.
+   */
+  async changeSelection(
+    scope: ReadScope,
+    input: BrowseSelectionChangeInput<P>,
+  ): Promise<EntitySelectionSpec<P>> {
+    requireScope(scope);
+    const cache = this.selectionCache();
+    const matching = (
+      predicates: readonly P[],
+      ids: readonly string[],
+      group?: EntityGrouping,
+    ) =>
+      this.ids(
+        scope,
+        input.client,
+        entityMatchingAmongSql(
+          this.descriptor,
+          scope,
+          input.customerId,
+          predicates,
+          ids,
+          group ?? null,
+        ),
+      );
+    // The group terms of a grouped entity, and nothing for an entity without groups.
+    const selectedIn = this.descriptor.selection.group
+      ? (
+          state: EntitySelectionState<P>,
+          predicates: readonly P[],
+          group: EntityGrouping,
+        ) =>
+          this.ids(
+            scope,
+            input.client,
+            entitySelectedInSql(
+              this.descriptor,
+              scope,
+              input.customerId,
+              state,
+              predicates,
+              group,
+            ),
+          )
+      : undefined;
+    let state: EntitySelectionState<P>;
+    try {
+      state = await changeSelection(
+        this.descriptor,
+        cache,
+        selectionStorageKey(this.descriptor, input.identityId, input.key),
+        (current) =>
+          applySelectionOps(
+            this.descriptor,
+            current,
+            input.ops,
+            matching,
+            selectedIn,
+          ),
+      );
+    } catch (error) {
+      if (error instanceof SelectionTooLargeError)
+        throw new ConflictException({ reason: 'selection-too-large' });
+      if (error instanceof SelectionBusyError)
+        throw new ConflictException({ reason: 'selection-busy' });
+      throw error;
+    }
+    return selectionSpec(
+      this.descriptor,
+      state,
+      await this.selectedCount(scope, input.client, input.customerId, state),
+    );
+  }
+
+  /**
+   * Whether each requested row is selected. Rows resolve by ID. A group row of a grouped
+   * entity resolves by its joined route under the grid's filters, one depth at a time.
+   */
+  async resolveSelection(
+    scope: ReadScope,
+    input: BrowseSelectionResolveInput<P>,
+  ): Promise<Record<string, boolean>> {
+    requireScope(scope);
+    const state = (
+      await readSelection(
+        this.descriptor,
+        this.selectionCache(),
+        input.identityId,
+        input.key,
+      )
+    ).state;
+    const chosen = new Set(
+      await this.ids(
+        scope,
+        input.client,
+        entitySelectedAmongSql(
+          this.descriptor,
+          scope,
+          input.customerId,
+          state,
+          input.rowIds,
+        ),
+      ),
+    );
+    const selected: Record<string, boolean> = Object.fromEntries(
+      input.rowIds.map((id) => [id, chosen.has(id)]),
+    );
+    const routes = input.groupRoutes ?? [];
+    for (const route of routes) selected[route] = false;
+    if (routes.length && this.descriptor.selection.group)
+      for (let depth = 1; depth <= (input.by ?? []).length; depth++) {
+        const sql = entityGroupSelectionSql(
+          this.descriptor,
+          scope,
+          input.customerId,
+          state,
+          input.predicates ?? [],
+          (input.by ?? []).slice(0, depth),
+          routes,
+        );
+        for (const row of (await input.client.query(sql.text, sql.values)).rows)
+          if (row['selected'] === true) selected[String(row['route'])] = true;
+      }
+    return selected;
   }
 }

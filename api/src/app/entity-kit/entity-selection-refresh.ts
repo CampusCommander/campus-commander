@@ -1,27 +1,34 @@
+/**
+ * The shared Refresh Selected: resolve the stored selection to row IDs, then start one
+ * refresh job (design section 5, the fourth EK-B3 Refresh row, and section 6, N6).
+ *
+ * The class takes the descriptor first, as every kit class does (section 4). The descriptor
+ * supplies the selection rules, the removed marker column, and the two 503 reasons. The
+ * method reads rows, so it takes the scope as a required argument (rule 3).
+ */
 import {
   ConflictException,
   HttpException,
   ServiceUnavailableException,
   UnprocessableEntityException,
 } from '@nestjs/common';
-import type {
-  DeviceSelectionKey,
-  SessionResponse,
-} from '@campus/application-contracts';
-import { deviceDescriptor } from './device-query';
-import { FULL_ACCESS } from '../entity-kit/entity-scope';
-import { entitySelectionIdsSql } from '../entity-kit/entity-sql';
+import type { SessionResponse } from '@campus/application-contracts';
+import type { EntityDescriptor } from './entity-descriptor';
+import { requireScope } from './entity-scope';
+import type { ReadScope } from './entity-scope';
+import { entitySelectionIdsSql, idKeyOf } from './entity-sql';
 import {
   hasSelection,
   parseSelection,
   selectionStorageKey,
-  type SelectionState,
-} from './device-selection';
+  type EntitySelectionKey,
+  type EntitySelectionState,
+} from './entity-selection';
 
-/** The preview and cc.create_entity_sync_job both bound one selection at 100,000 devices. */
-export const MAX_REFRESH_DEVICES = 100_000;
-/** Device IDs travel into Google request paths. Only plain identifiers enter a job. */
-const plainDeviceId = /^[A-Za-z0-9_-]{1,128}$/;
+/** The preview and cc.create_entity_sync_job both bound one selection at 100,000 rows. */
+export const MAX_SELECTION_REFRESH = 100_000;
+/** IDs travel into Google request paths. Only plain identifiers enter a job. */
+const plainId = /^[A-Za-z0-9_-]{1,128}$/;
 
 interface QueryResult {
   rows: Record<string, unknown>[];
@@ -49,7 +56,7 @@ export interface SelectionRefreshAnswer {
   selected: number;
 }
 
-/** A new job answers 201. A selection whose devices are all claimed answers 200. */
+/** A new job answers 201. A selection whose rows are all claimed answers 200. */
 export function selectionRefreshStatus(
   answer: SelectionRefreshAnswer,
 ): 200 | 201 {
@@ -57,40 +64,50 @@ export function selectionRefreshStatus(
 }
 
 /**
- * Refresh Selected: resolve the stored selection to device IDs, then start one refresh job.
- * Removed devices and non-plain IDs stay out of the job, the same rule the preview applies.
+ * Refresh Selected: resolve the stored selection to row IDs, then start one refresh job.
+ * Removed rows and non-plain IDs stay out of the job, the same rule the preview applies.
  */
-export class DeviceSelectionRefresh {
+export class EntitySelectionRefresh<P, S> {
+  private readonly descriptor: EntityDescriptor<P, S>;
   private readonly database: SelectionRefreshDatabase;
   private readonly cache: SelectionRefreshCache;
   private readonly refresh: SelectionRefreshDispatch;
 
   constructor(
+    descriptor: EntityDescriptor<P, S>,
     database: SelectionRefreshDatabase,
     cache: SelectionRefreshCache,
     refresh: SelectionRefreshDispatch,
   ) {
+    this.descriptor = descriptor;
     this.database = database;
     this.cache = cache;
     this.refresh = refresh;
   }
 
-  private async stored(session: SessionResponse, key: DeviceSelectionKey) {
+  private async stored(
+    session: SessionResponse,
+    key: EntitySelectionKey,
+  ): Promise<string | null> {
     try {
       return await this.cache.get(
-        selectionStorageKey(session.identity.id, key),
+        selectionStorageKey(this.descriptor, session.identity.id, key),
       );
     } catch {
       throw new ServiceUnavailableException({
-        reason: 'device-store-unavailable',
+        reason: this.descriptor.storeUnavailable,
       });
     }
   }
 
-  private async selectedRows(customerId: string, state: SelectionState) {
+  private async selectedRows(
+    scope: ReadScope,
+    customerId: string,
+    state: EntitySelectionState<P>,
+  ) {
     const sql = entitySelectionIdsSql(
-      deviceDescriptor,
-      FULL_ACCESS,
+      this.descriptor,
+      scope,
       customerId,
       state,
     );
@@ -101,35 +118,37 @@ export class DeviceSelectionRefresh {
     } catch (error) {
       if (error instanceof HttpException) throw error;
       throw new ServiceUnavailableException({
-        reason: 'device-store-unavailable',
+        reason: this.descriptor.storeUnavailable,
       });
     }
   }
 
   async request(
+    scope: ReadScope,
     session: SessionResponse,
     customerId: string,
-    key: DeviceSelectionKey,
+    key: EntitySelectionKey,
     correlationId: string,
   ): Promise<SelectionRefreshAnswer> {
+    requireScope(scope);
     const { state, expiredAt } = parseSelection(
+      this.descriptor,
       await this.stored(session, key),
     );
     if (expiredAt)
       throw new ConflictException({ reason: 'selection-expired', expiredAt });
-    if (!hasSelection(state))
+    if (!hasSelection(this.descriptor, state))
       throw new UnprocessableEntityException({ reason: 'nothing-selected' });
-    const rows = await this.selectedRows(customerId, state);
-    if (rows.length > MAX_REFRESH_DEVICES)
+    const rows = await this.selectedRows(scope, customerId, state);
+    if (rows.length > MAX_SELECTION_REFRESH)
       throw new UnprocessableEntityException({
         reason: 'selection-too-large',
       });
+    const removed = this.descriptor.selection.removedColumn;
+    const idKey = idKeyOf(this.descriptor, scope);
     const ids = rows
-      .filter(
-        (row) =>
-          !row['removed_at'] && plainDeviceId.test(String(row['device_id'])),
-      )
-      .map((row) => String(row['device_id']));
+      .filter((row) => !row[removed] && plainId.test(String(row[idKey])))
+      .map((row) => String(row[idKey]));
     if (ids.length === 0)
       throw new UnprocessableEntityException({ reason: 'nothing-selected' });
     const jobId = await this.refresh.request(
