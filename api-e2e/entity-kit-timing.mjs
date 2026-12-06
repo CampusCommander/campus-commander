@@ -1,0 +1,583 @@
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
+import { mkdir, writeFile } from 'node:fs/promises';
+import https from 'node:https';
+import os from 'node:os';
+import { join } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
+
+/**
+ * The EK-Q0 timing tool of design section 8 of
+ * `docs/research/shared-entity-kit-technical-design.md`. It follows
+ * `api-e2e/p3-page-benchmark.mjs`: warm-up rounds, `process.hrtime.bigint()`, and
+ * the nearest-rank p95.
+ *
+ * The tool times the seven operations of both entity grids on the review stack of
+ * `api-e2e/auth.test.mjs`. EK-Q0 runs it before the kit and EK-Q1 runs it after
+ * the kit, so every request body and the channel event shape come from the
+ * contracts of the commit under test. The tool copies no schema.
+ */
+export const WARMUPS = 10;
+export const SAMPLES = 200;
+export const PAGE_LIMIT = 100;
+export const ROW_LIMIT = 500;
+export const STREAM_LIMIT = 100;
+export const STREAM_READERS = 20;
+export const OPERATIONS = [
+  'grid-page-miss',
+  'grid-page-hit',
+  'row-reads',
+  'selection-change',
+  'selection-resolve',
+  'stream-1',
+  'stream-20',
+];
+export const ENTITIES = ['device', 'user'];
+const PLURAL = { device: 'devices', user: 'users' };
+const ID_FIELD = { device: 'deviceId', user: 'userId' };
+const DEFAULT_OUTPUT = 'dist/client-review';
+const STREAM_TIMEOUT_MS = 10_000;
+const SYNC_TIMEOUT_SECONDS = Number(
+  process.env.CC_MOCK_SYNC_TIMEOUT_SECONDS ?? 3600,
+);
+
+const round = (value) => Number(value.toFixed(2));
+
+/** The nearest-rank p95, the median, the minimum, and the maximum of one set. */
+export function summarize(samples) {
+  assert.ok(samples.length > 0, 'A summary needs at least one sample.');
+  const sorted = [...samples].sort((left, right) => left - right);
+  // Design section 8: the p95 is sample 190 of 200 (nearest rank).
+  const p95 = sorted[Math.ceil(sorted.length * 0.95) - 1];
+  // The median of 200 samples is the mean of samples 100 and 101.
+  const lower = Math.floor((sorted.length - 1) / 2);
+  const upper = Math.ceil((sorted.length - 1) / 2);
+  return {
+    p95Ms: round(p95),
+    medianMs: round((sorted[lower] + sorted[upper]) / 2),
+    minMs: round(sorted[0]),
+    maxMs: round(sorted.at(-1)),
+  };
+}
+
+/**
+ * The channel batch event in the shape that the schema of the commit under test
+ * accepts. Card EK-E1 renames `deviceIds` to `ids`, so the tool offers the `ids`
+ * shape first and the `deviceIds` shape second (design section 8, last
+ * paragraph).
+ */
+export function eventShape(schema, { jobId, entityType, ids }) {
+  const base = {
+    type: 'entity-batch',
+    jobId,
+    entityType,
+    batch: 0,
+    batchCount: 1,
+    removedIds: [],
+  };
+  for (const candidate of [
+    { ...base, ids },
+    { ...base, deviceIds: ids },
+  ])
+    if (schema.safeParse(candidate).success) return candidate;
+  throw new Error(
+    `entityEventSchema refused the ids and deviceIds shapes of ${entityType}.`,
+  );
+}
+
+/**
+ * The IDs of one stream frame. The channel names them `ids` after card EK-E1 and
+ * `deviceIds` before it. The users feed names them `userIds` until EK-E1.
+ */
+export function frameIds(event) {
+  for (const key of ['ids', 'deviceIds', 'userIds']) {
+    const value = event?.[key];
+    if (Array.isArray(value)) return value.map(String);
+  }
+  return null;
+}
+
+/**
+ * The record holds no customer ID, domain, email address, URL, cookie, token, or
+ * path (card acceptance item 5). The guard names no value it refuses.
+ */
+export function cleanRecord(record, customer) {
+  const text = JSON.stringify(record);
+  if (text.includes(customer))
+    throw new Error('The timing record names the customer.');
+  if (/@|:\/\/|\/home\/|C0[0-9A-Za-z]{5,}/.test(text))
+    throw new Error('The timing record holds a forbidden value.');
+  return record;
+}
+
+/** The contracts of the commit under test, loaded as a harness file loads them. */
+async function contractsOfTheCommit() {
+  await import('../libs/application-contracts/test-register.mjs');
+  const [cache, devices, users] = await Promise.all([
+    import('../libs/application-contracts/src/lib/entity-cache.ts'),
+    import('../libs/application-contracts/src/lib/devices.ts'),
+    import('../libs/application-contracts/src/lib/users.ts'),
+  ]);
+  return {
+    entityEventSchema: cache.entityEventSchema,
+    entityEventsChannel: cache.entityEventsChannel,
+    queryGenerationKey: cache.queryGenerationKey,
+    device: {
+      query: devices.deviceQuerySchema,
+      byIds: devices.deviceByIdsSchema,
+      selectionChange: devices.deviceSelectionChangeSchema,
+      selectionResolve: devices.deviceSelectionResolveSchema,
+    },
+    user: {
+      query: users.userQuerySchema,
+      byIds: users.userByIdsSchema,
+      selectionChange: users.userSelectionChangeSchema,
+      selectionResolve: users.userSelectionResolveSchema,
+    },
+  };
+}
+
+/** One HTTP frame parser over one open event stream. */
+function openEventStream({ ca, publicOrigin, cookie, expected }) {
+  const state = {
+    matched: { device: 0, user: 0 },
+    waiters: [],
+    status: null,
+    error: null,
+  };
+  const target = new URL(`${publicOrigin}/api/events`);
+  const stream = https.request(
+    {
+      hostname: target.hostname,
+      port: target.port,
+      path: `${target.pathname}${target.search}`,
+      method: 'GET',
+      ca,
+      headers: { cookie, accept: 'text/event-stream' },
+    },
+    (response) => {
+      state.status = response.statusCode;
+      let buffer = '';
+      response.setEncoding('utf8');
+      response.on('data', (chunk) => {
+        buffer += chunk;
+        for (;;) {
+          const end = buffer.indexOf('\n\n');
+          if (end < 0) break;
+          const block = buffer.slice(0, end);
+          buffer = buffer.slice(end + 2);
+          if (/^event: entity-batch$/m.test(block) === false) continue;
+          const data = /^data: (.+)$/m.exec(block)?.[1];
+          if (data === undefined) continue;
+          let event;
+          try {
+            event = JSON.parse(data);
+          } catch {
+            continue;
+          }
+          const entityType = event?.entityType;
+          if (entityType !== 'device' && entityType !== 'user') continue;
+          const ids = frameIds(event);
+          if (ids === null || ids.length !== expected[entityType].length)
+            continue;
+          if (!ids.every((id, index) => id === expected[entityType][index]))
+            continue;
+          state.matched[entityType] += 1;
+          for (const notify of [...state.waiters]) notify();
+        }
+      });
+      response.on('error', (error) => {
+        state.error = error;
+      });
+    },
+  );
+  stream.on('error', (error) => {
+    state.error = error;
+  });
+  stream.end();
+  state.stream = stream;
+  return state;
+}
+
+/** Resolve when the stream holds one more matching frame of the entity type. */
+function waitForBatch(state, entityType, target, timeoutMs) {
+  if (state.matched[entityType] >= target) return Promise.resolve();
+  return new Promise((resolve, reject) => {
+    const finish = () => {
+      clearTimeout(timer);
+      const index = state.waiters.indexOf(settle);
+      if (index >= 0) state.waiters.splice(index, 1);
+    };
+    const settle = () => {
+      if (state.matched[entityType] < target) return;
+      finish();
+      resolve();
+    };
+    const timer = setTimeout(() => {
+      finish();
+      reject(
+        new Error(
+          `The ${entityType} frame did not arrive within ${timeoutMs} ms.`,
+        ),
+      );
+    }, timeoutMs);
+    state.waiters.push(settle);
+  });
+}
+
+/**
+ * Time the seven operations of both entities on a connected review stack, and
+ * return the record of design section 8.
+ *
+ * Every body parses through its request schema of the commit under test. Every
+ * answer is checked, and a failed check ends the run with no record. A 401 answer
+ * signs in again outside the timed span and repeats its sample.
+ */
+export async function measureEntityKitTiming({
+  request,
+  ca,
+  publicOrigin,
+  redis,
+  mock,
+}) {
+  const contracts = await contractsOfTheCommit();
+  const customer = mock.customerId;
+  const session = { cookie: null, csrfToken: null };
+
+  /** Sign in as the review administrator through the simulated provider. */
+  const signIn = async () => {
+    const start = await request(`${publicOrigin}/api/auth/login`, { ca });
+    assert.equal(start.status, 303, start.text);
+    const cookie = start.headers['set-cookie'][0].split(';')[0];
+    const authorize = new URL(start.headers.location);
+    authorize.searchParams.set('review_identity', 'administrator');
+    const granted = await request(authorize, { ca });
+    assert.equal(granted.status, 303, granted.text);
+    const finish = await request(new URL(granted.headers.location), {
+      ca,
+      cookie,
+    });
+    assert.equal(finish.status, 303, finish.text);
+    const sessionCookie = finish.headers['set-cookie']
+      ?.find((entry) => entry.startsWith('__Host-cc-session='))
+      ?.split(';')[0];
+    assert.ok(sessionCookie, 'The review sign-in returned no session.');
+    const active = JSON.parse(
+      (
+        await request(`${publicOrigin}/api/auth/session`, {
+          ca,
+          cookie: sessionCookie,
+        })
+      ).text,
+    );
+    session.cookie = sessionCookie;
+    session.csrfToken = active.csrfToken;
+  };
+  const headers = () => ({
+    origin: publicOrigin,
+    'x-csrf-token': session.csrfToken,
+  });
+  const call = (path, options = {}) =>
+    request(`${publicOrigin}${path}`, {
+      ca,
+      cookie: session.cookie,
+      ...options,
+      headers: { ...headers(), ...options.headers },
+    });
+  /** One call that repeats its sample after a 401 answer, outside the timed span. */
+  const callWithSignIn = async (path, options) => {
+    for (;;) {
+      const answer = await call(path, options);
+      if (answer.status !== 401) return answer;
+      await signIn();
+    }
+  };
+
+  await signIn();
+
+  // Setup, outside every timed span: connect the mock credential as the
+  // integration flow does, then run both full syncs and wait for each one.
+  const staged = await callWithSignIn('/api/google-connection/candidates', {
+    method: 'POST',
+    body: {
+      id: randomUUID(),
+      clientId: mock.key.client_id,
+      subject: mock.adminEmail,
+      serviceAccount: mock.key,
+    },
+  });
+  assert.equal(staged.status, 201, staged.text);
+  const confirmed = await callWithSignIn(
+    `/api/google-connection/candidates/${JSON.parse(staged.text).id}/confirm`,
+    {
+      method: 'POST',
+      body: { customerId: mock.customerId, confirmed: true },
+    },
+  );
+  assert.ok([200, 201].includes(confirmed.status), confirmed.text);
+
+  const waitForSync = async (entity) => {
+    const path = `/api/${PLURAL[entity]}/sync`;
+    const started = await callWithSignIn(path, { method: 'POST', body: {} });
+    assert.ok([200, 201].includes(started.status), started.text);
+    const deadline = Date.now() + SYNC_TIMEOUT_SECONDS * 1000;
+    for (;;) {
+      const answer = await callWithSignIn(path);
+      assert.equal(answer.status, 200, answer.text);
+      const state = JSON.parse(answer.text).sync;
+      if (state.status !== 'running') {
+        assert.equal(state.status, 'ready', JSON.stringify(state));
+        assert.equal(state.failure, null, JSON.stringify(state));
+        return state;
+      }
+      assert.ok(
+        Date.now() < deadline,
+        `The ${entity} sync did not settle within ${SYNC_TIMEOUT_SECONDS} s.`,
+      );
+      await delay(2000);
+    }
+  };
+  await waitForSync('device');
+  await waitForSync('user');
+
+  const pageOf = async (entity, body) => {
+    const answer = await callWithSignIn(`/api/${PLURAL[entity]}/query`, {
+      method: 'POST',
+      body,
+    });
+    assert.equal(answer.status, 200, answer.text);
+    return JSON.parse(answer.text).page;
+  };
+  const counts = {};
+  const rowIds = {};
+  for (const entity of ENTITIES) {
+    const pageBody = contracts[entity].query.parse({ limit: PAGE_LIMIT });
+    const limitBody = contracts[entity].query.parse({ limit: ROW_LIMIT });
+    counts[entity] = (await pageOf(entity, pageBody)).matching;
+    const rows = (await pageOf(entity, limitBody)).rows;
+    assert.equal(
+      rows.length,
+      ROW_LIMIT,
+      `The ${PLURAL[entity]} page names ${rows.length} rows, not ${ROW_LIMIT}.`,
+    );
+    rowIds[entity] = rows.map((row) => String(row[ID_FIELD[entity]]));
+  }
+
+  const tabIds = { device: randomUUID(), user: randomUUID() };
+  const queryBody = (entity) =>
+    contracts[entity].query.parse({ limit: PAGE_LIMIT });
+  const byIdsBody = (entity) =>
+    contracts[entity].byIds.parse(
+      entity === 'device'
+        ? { deviceIds: rowIds.device }
+        : { userIds: rowIds.user },
+    );
+  const selectionChangeBody = (entity) =>
+    contracts[entity].selectionChange.parse({
+      gridId: PLURAL[entity],
+      tabId: tabIds[entity],
+      ops: [{ op: 'selectAll', predicates: [] }],
+    });
+  const selectionResolveBody = (entity) =>
+    contracts[entity].selectionResolve.parse({
+      gridId: PLURAL[entity],
+      tabId: tabIds[entity],
+      rowIds: rowIds[entity].slice(0, STREAM_LIMIT),
+      ...(entity === 'device' ? { groupRoutes: [] } : {}),
+    });
+
+  const verifyPage = (answer, entity) => {
+    assert.equal(answer.status, 200, answer.text);
+    const { page } = JSON.parse(answer.text);
+    assert.equal(page.matching, counts[entity], `${PLURAL[entity]} matching`);
+    assert.equal(page.rows.length, Math.min(PAGE_LIMIT, counts[entity]));
+  };
+  const verifyRows = (answer, entity) => {
+    assert.equal(answer.status, 200, answer.text);
+    const { rows } = JSON.parse(answer.text);
+    assert.equal(rows.length, rowIds[entity].length, `${PLURAL[entity]} rows`);
+    const returned = new Set(rows.map((row) => String(row[ID_FIELD[entity]])));
+    for (const id of rowIds[entity])
+      assert.ok(
+        returned.has(id),
+        `A ${entity} row is missing from the answer.`,
+      );
+  };
+  const verifySelection = (answer, entity) => {
+    assert.equal(answer.status, 200, answer.text);
+    const { selection } = JSON.parse(answer.text);
+    assert.equal(selection.selectedCount, counts[entity]);
+  };
+  const verifyResolve = (answer, entity) => {
+    assert.equal(answer.status, 200, answer.text);
+    const { selected } = JSON.parse(answer.text);
+    const ids = rowIds[entity].slice(0, STREAM_LIMIT);
+    assert.equal(Object.keys(selected).length, ids.length);
+    for (const id of ids)
+      assert.equal(selected[id], true, `A ${entity} row is not selected.`);
+  };
+
+  // The streams open before the timed rounds, and every later publish waits for
+  // its frame at every stream, so no frame of an earlier sample can satisfy a
+  // later one.
+  const expected = {
+    device: rowIds.device.slice(0, STREAM_LIMIT),
+    user: rowIds.user.slice(0, STREAM_LIMIT),
+  };
+  const streams = [];
+  for (let index = 0; index < STREAM_READERS; index++)
+    streams.push(
+      openEventStream({
+        ca,
+        publicOrigin,
+        cookie: session.cookie,
+        expected,
+      }),
+    );
+  const openDeadline = Date.now() + 30_000;
+
+  /** Publish one batch, and time it to the first or to the last of the streams. */
+  const timeStream = async (entity, readers) => {
+    const event = eventShape(contracts.entityEventSchema, {
+      jobId: randomUUID(),
+      entityType: entity,
+      ids: expected[entity],
+    });
+    const message = JSON.stringify(event);
+    const targets = streams.map((state) => state.matched[entity] + 1);
+    const waiting = streams.map((state, index) =>
+      waitForBatch(state, entity, targets[index], STREAM_TIMEOUT_MS),
+    );
+    const everyFrame = Promise.all(waiting);
+    everyFrame.catch(() => undefined);
+    const started = process.hrtime.bigint();
+    await redis.publish(contracts.entityEventsChannel(customer), message);
+    await (readers === 1 ? waiting[0] : everyFrame);
+    const elapsed = Number(process.hrtime.bigint() - started) / 1e6;
+    await everyFrame;
+    return elapsed;
+  };
+
+  const plan = {
+    'grid-page-miss': (entity) => ({
+      prepare: () => redis.incr(contracts.queryGenerationKey(entity, customer)),
+      path: `/api/${PLURAL[entity]}/query`,
+      body: queryBody(entity),
+      verify: (answer) => verifyPage(answer, entity),
+    }),
+    'grid-page-hit': (entity) => ({
+      path: `/api/${PLURAL[entity]}/query`,
+      body: queryBody(entity),
+      verify: (answer) => verifyPage(answer, entity),
+    }),
+    'row-reads': (entity) => ({
+      path: `/api/${PLURAL[entity]}/by-ids`,
+      body: byIdsBody(entity),
+      verify: (answer) => verifyRows(answer, entity),
+    }),
+    'selection-change': (entity) => ({
+      path: `/api/${PLURAL[entity]}/selection/ops`,
+      body: selectionChangeBody(entity),
+      verify: (answer) => verifySelection(answer, entity),
+    }),
+    'selection-resolve': (entity) => ({
+      path: `/api/${PLURAL[entity]}/selection/resolve`,
+      body: selectionResolveBody(entity),
+      verify: (answer) => verifyResolve(answer, entity),
+    }),
+  };
+
+  /** One timed sample of a request operation. */
+  const timeRequest = async (operation, entity) => {
+    const step = plan[operation](entity);
+    for (;;) {
+      if (step.prepare) await step.prepare();
+      const started = process.hrtime.bigint();
+      const answer = await call(step.path, { method: 'POST', body: step.body });
+      const elapsed = Number(process.hrtime.bigint() - started) / 1e6;
+      if (answer.status === 401) {
+        await signIn();
+        continue;
+      }
+      step.verify(answer);
+      return elapsed;
+    }
+  };
+  const sample = (operation, entity) => {
+    if (operation === 'stream-1') return timeStream(entity, 1);
+    if (operation === 'stream-20') return timeStream(entity, STREAM_READERS);
+    return timeRequest(operation, entity);
+  };
+
+  const rows = [];
+  try {
+    while (streams.some((state) => state.status === null)) {
+      assert.ok(
+        Date.now() < openDeadline,
+        'An open event stream did not answer within 30 s.',
+      );
+      await delay(50);
+    }
+    for (const state of streams) assert.equal(state.status, 200);
+    for (const operation of OPERATIONS) {
+      if (operation === 'grid-page-hit')
+        for (const entity of ENTITIES)
+          verifyPage(
+            await callWithSignIn(`/api/${PLURAL[entity]}/query`, {
+              method: 'POST',
+              body: queryBody(entity),
+            }),
+            entity,
+          );
+      const taken = { device: [], user: [] };
+      const warmupRounds = WARMUPS * ENTITIES.length;
+      const sampleRounds = SAMPLES * ENTITIES.length;
+      for (let index = 0; index < warmupRounds + sampleRounds; index++) {
+        const entity = ENTITIES[index % ENTITIES.length];
+        const elapsed = await sample(operation, entity);
+        if (index >= warmupRounds) taken[entity].push(elapsed);
+      }
+      for (const entity of ENTITIES) {
+        assert.equal(taken[entity].length, SAMPLES);
+        rows.push({
+          operation,
+          entity: PLURAL[entity],
+          samples: taken[entity].length,
+          warmups: WARMUPS,
+          ...summarize(taken[entity]),
+        });
+      }
+      process.stdout.write(
+        `entity kit timing: ${operation} done, ${rows.length} rows\n`,
+      );
+    }
+  } finally {
+    for (const state of streams) state.stream.destroy();
+  }
+
+  const record = cleanRecord(
+    {
+      commit: execFileSync('git', ['rev-parse', 'HEAD'], {
+        encoding: 'utf8',
+      }).trim(),
+      date: new Date().toISOString(),
+      nodeVersion: process.version,
+      cpuModel: os.cpus()[0].model,
+      cpuCount: os.cpus().length,
+      mockVersion: mock.version,
+      tier: mock.tier,
+      entities: { devices: counts.device, users: counts.user },
+      operations: rows,
+    },
+    customer,
+  );
+  const folder = process.env.CC_ENTITY_KIT_TIMING_OUTPUT ?? DEFAULT_OUTPUT;
+  await mkdir(folder, { recursive: true });
+  await writeFile(
+    join(folder, 'entity-kit-timing.json'),
+    `${JSON.stringify(record, null, 2)}\n`,
+    { mode: 0o600 },
+  );
+  return record;
+}
