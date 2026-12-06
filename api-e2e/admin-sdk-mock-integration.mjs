@@ -819,6 +819,37 @@ async function runAdminSdkMockIntegration({
   const userCounts = await mock.counts();
   assert.equal(usersState.userCount, userCounts.users);
 
+  // D7: a Users grid refresh reads up to 500 held rows in one by-ids request. The mock
+  // holds more than 500 users, so this body exceeds the 4,096-byte edge default and
+  // proves the batch crosses the edge.
+  const heldUsers = JSON.parse(
+    (
+      await call('/api/users/query', {
+        method: 'POST',
+        headers: headers(),
+        body: { limit: 1000 },
+      })
+    ).text,
+  ).page.rows;
+  assert.ok(
+    heldUsers.length >= 500,
+    `The mock sync holds ${heldUsers.length} users, fewer than the 500 a grid refresh sends.`,
+  );
+  const byIdsBody = {
+    userIds: heldUsers.slice(0, 500).map((row) => row.userId),
+  };
+  assert.ok(
+    Buffer.byteLength(JSON.stringify(byIdsBody)) > 4096,
+    'The by-ids body exceeds the 4,096-byte edge default.',
+  );
+  const byIds = await call('/api/users/by-ids', {
+    method: 'POST',
+    headers: headers(),
+    body: byIdsBody,
+  });
+  assert.equal(byIds.status, 200, byIds.text);
+  assert.equal(JSON.parse(byIds.text).rows.length, 500);
+
   // FS3b: the Fleet Status user counts, and the T4 grid equality on the mock (L4).
   const {
     expandUserDrillThrough,
