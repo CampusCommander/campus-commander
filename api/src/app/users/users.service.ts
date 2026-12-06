@@ -697,7 +697,6 @@ export class UsersService {
             groups.map((row) => ({
               path: String(row['org_unit_path']),
               ownUsers: Number(row['users'] ?? 0),
-              ownSuspended: Number(row['suspended_users'] ?? 0),
             })),
           ),
         });
