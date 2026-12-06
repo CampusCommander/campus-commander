@@ -20,6 +20,19 @@
     >
     }
   </fieldset>
+  } @case ('adminRole') {
+  <fieldset>
+    <legend>{{ current.label }}</legend>
+    @for (option of adminRoleOptions; track option[0]) {
+    <label class="check"
+      ><input
+        type="checkbox"
+        [checked]="adminRole().includes(option[0])"
+        (change)="toggleAdminRole(option[0], $any($event.target).checked)"
+      />{{ option[1] }}</label
+    >
+    }
+  </fieldset>
   } @case ('boolean') {
   <fieldset>
     <legend>{{ current.label }}</legend>

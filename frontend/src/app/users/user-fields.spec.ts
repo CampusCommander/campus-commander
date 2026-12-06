@@ -5,9 +5,11 @@ import type {
 } from '@campus/application-contracts';
 import {
   USER_FIELDS,
+  adminRoleValue,
   attributeColumns,
   attributeText,
   chipLabel,
+  fieldFor,
   orgUnitOptions,
   statusValue,
   suggestions,
@@ -69,12 +71,13 @@ const category = (
 });
 
 describe('the static user columns', () => {
-  it('keeps the approved order and marks Created, Department, and Title optional', () => {
+  it('keeps the approved order and marks Admin role, Created, Department, and Title optional', () => {
     expect(USER_FIELDS.map((field) => field.id)).toEqual([
       'fullName',
       'primaryEmail',
       'orgUnitPath',
       'status',
+      'adminRole',
       'lastLoginTime',
       'twoStep',
       'creationTime',
@@ -83,7 +86,12 @@ describe('the static user columns', () => {
     ]);
     expect(
       USER_FIELDS.filter((field) => field.optional).map((field) => field.id),
-    ).toEqual(['creationTime', 'department', 'title']);
+    ).toEqual(['adminRole', 'creationTime', 'department', 'title']);
+    // The Admin role field sits right after Status (V3-5 A).
+    expect(fieldFor('adminRole')).toMatchObject({
+      label: 'Admin role',
+      kind: 'adminRole',
+    });
   });
 
   it('derives the status with Archived over Suspended over Active', () => {
@@ -91,6 +99,15 @@ describe('the static user columns', () => {
     expect(statusValue(row({ suspended: true }))).toBe('suspended');
     expect(statusValue(row({ suspended: true, archived: true }))).toBe(
       'archived',
+    );
+  });
+
+  it('derives the admin role, and a user with both flags reads Super admin', () => {
+    expect(adminRoleValue(row())).toBe('none');
+    expect(adminRoleValue(row({ isDelegatedAdmin: true }))).toBe('delegated');
+    expect(adminRoleValue(row({ isAdmin: true }))).toBe('super');
+    expect(adminRoleValue(row({ isAdmin: true, isDelegatedAdmin: true }))).toBe(
+      'super',
     );
   });
 });
@@ -189,6 +206,13 @@ describe('the chip text', () => {
         values: ['/Students/High School'],
       }),
     ).toBe('Organization unit · /Students/High School');
+    expect(
+      chipLabel({
+        field: 'adminRole',
+        operator: 'is',
+        values: ['super', 'delegated'],
+      }),
+    ).toBe('Admin role · Super admin, Delegated admin');
   });
 
   it('names a text operator and an empty date', () => {

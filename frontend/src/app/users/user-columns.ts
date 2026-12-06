@@ -10,9 +10,11 @@ import type { UserAttributeDraftEntry } from './user-attribute-grid-draft';
 import { UserDetailsCell } from './user-details-cell';
 import { UserNameCell } from './user-name-cell';
 import {
+  ADMIN_ROLE_LABELS,
   STATUS_LABELS,
   TWO_STEP_LABELS,
   USER_FIELDS,
+  adminRoleValue,
   attributeText,
   statusValue,
   twoStepValue,
@@ -50,6 +52,8 @@ function text(row: UserRow, id: string): string {
       return row.orgUnitPath;
     case 'status':
       return STATUS_LABELS[statusValue(row)];
+    case 'adminRole':
+      return ADMIN_ROLE_LABELS[adminRoleValue(row)];
     case 'lastLoginTime':
       return row.lastLoginTime
         ? new Date(row.lastLoginTime).toLocaleString('en-US', {
@@ -148,6 +152,17 @@ function columnFilter(
           suppressSorting: true,
           valueFormatter: ({ value }: { value: string }) =>
             TWO_STEP_LABELS[value as keyof typeof TWO_STEP_LABELS] ?? value,
+          ...filterButtons,
+        },
+      };
+    case 'adminRole':
+      return {
+        filter: 'agSetColumnFilter',
+        filterParams: {
+          values: Object.keys(ADMIN_ROLE_LABELS),
+          suppressSorting: true,
+          valueFormatter: ({ value }: { value: string }) =>
+            ADMIN_ROLE_LABELS[value as keyof typeof ADMIN_ROLE_LABELS] ?? value,
           ...filterButtons,
         },
       };
@@ -404,7 +419,7 @@ export function userColumnDefs(
       suppressFiltersToolPanel: true,
     },
     ...USER_FIELDS.map((field): ColDef<UserRow> => {
-      const sortable = field.id !== 'twoStep';
+      const sortable = field.id !== 'twoStep' && field.id !== 'adminRole';
       return {
         colId: field.id,
         headerName: field.label,

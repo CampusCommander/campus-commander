@@ -14,11 +14,12 @@ export type UserFieldKind =
   | 'text'
   | 'orgUnit'
   | 'status'
+  | 'adminRole'
   | 'boolean'
   | 'dateTime';
 
-/** The ID of a static grid column. 2-step verification has no server sort field. */
-export type UserColumnId = UserSortField | 'twoStep';
+/** The ID of a static grid column. 2-step verification and Admin role have no server sort field. */
+export type UserColumnId = UserSortField | 'twoStep' | 'adminRole';
 
 export interface UserField {
   id: string;
@@ -39,6 +40,12 @@ export const USER_FIELDS: readonly UserField[] = [
     optional: false,
   },
   { id: 'status', label: 'Status', kind: 'status', optional: false },
+  {
+    id: 'adminRole',
+    label: 'Admin role',
+    kind: 'adminRole',
+    optional: true,
+  },
   {
     id: 'lastLoginTime',
     label: 'Last sign-in',
@@ -100,6 +107,13 @@ export function statusValue(row: UserRow): UserStatusValue {
 
 export function twoStepValue(row: UserRow): UserTwoStepValue {
   return row.twoStepEnrolled ? 'enrolled' : 'not-enrolled';
+}
+
+/** A user with both flags reads Super admin (V3-3 A, Decision 5). */
+export function adminRoleValue(row: UserRow): UserAdminRoleValue {
+  if (row.isAdmin) return 'super';
+  if (row.isDelegatedAdmin) return 'delegated';
+  return 'none';
 }
 
 /** Alias filters but shows no column (A section 15.4). */
