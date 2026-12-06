@@ -1,15 +1,28 @@
+/**
+ * The device entity: its columns, its predicates, its sort, its groups, and its rows.
+ * Its statements come from the entity kit (design section 5, ruling EC3).
+ */
 import {
   deviceDetailSchema,
   deviceRowSchema,
+  entityEntrySchema,
+  freshnessCutoff,
+  isStale,
   type DeviceDetail,
   type DeviceFleetCutoffs,
-  type DeviceGroupField,
-  type DeviceGrouping,
   type DevicePredicate,
   type DeviceQuery,
+  type DeviceRecord,
   type DeviceRow,
 } from '@campus/application-contracts';
-import type { SelectionState } from './device-selection';
+import type { Add, EntityDescriptor } from '../entity-kit/entity-descriptor';
+import type { ReadScope } from '../entity-kit/entity-scope';
+import {
+  adder,
+  entityWhere,
+  escapeLike,
+  type SqlStatement,
+} from '../entity-kit/entity-sql';
 
 const columns = {
   serialNumber: 'd.serial_number',
@@ -30,13 +43,13 @@ const batteryOrder =
   "CASE WHEN s.telemetry_failure IS NOT NULL THEN 4 WHEN d.battery_status='reported' THEN CASE d.battery_health WHEN 'replace-now' THEN 0 WHEN 'replace-soon' THEN 1 ELSE 2 END WHEN d.battery_status='no-report' THEN 3 ELSE 4 END";
 const healthValues = new Set(['normal', 'replace-soon', 'replace-now']);
 /** Group keys equal the filter values, so a group converts to filters exactly. */
-const groupKeys: Record<DeviceGroupField, string> = {
+const groupKeys: Record<string, string> = {
   orgUnitPath: 'd.org_unit_path',
   model: "coalesce(d.model,'')",
   battery:
     "CASE WHEN s.telemetry_failure IS NOT NULL THEN 'unavailable' WHEN d.battery_status='reported' THEN d.battery_health ELSE d.battery_status END",
 };
-const groupOrder: Record<DeviceGroupField, string> = {
+const groupOrder: Record<string, string> = {
   orgUnitPath: 'key ASC',
   model: 'key ASC',
   // PostgreSQL rejects an output alias inside an ORDER BY expression.
@@ -51,24 +64,6 @@ const from =
  * east of UTC.
  */
 export const deviceColumns = `d.device_id,d.serial_number,d.model,d.asset_tag,d.org_unit_path,d.last_contact,to_char(d.auto_update_through,'YYYY-MM-DD') AS auto_update_through,d.annotated_location,d.annotated_user,d.notes,d.status,${batteryStatus} AS battery_status,d.battery_health,d.battery_capacity_percent,d.battery_reported_at,d.last_entity_sync`;
-
-export interface SqlStatement {
-  text: string;
-  values: unknown[];
-}
-
-export function escapeLike(value: string): string {
-  return value.replace(/[\\%_]/g, (character) => `\\${character}`);
-}
-
-type Add = (value: unknown) => string;
-
-function adder(values: unknown[]): Add {
-  return (value) => {
-    values.push(value);
-    return `$${values.length}`;
-  };
-}
 
 /** Field names map to fixed columns. Values travel only as parameters. */
 function predicateClauses(
@@ -143,50 +138,11 @@ function predicateClauses(
 
 /** Devices inside an open group: each grouped level equals its key. */
 function groupClauses(
-  by: readonly DeviceGroupField[],
+  by: readonly string[],
   keys: readonly string[],
   add: Add,
 ): string[] {
   return keys.map((key, level) => `${groupKeys[by[level]]}=${add(key)}`);
-}
-
-/** Selected devices: any filter term, group term, or explicit addition, minus exceptions. */
-function selectedClause(state: SelectionState, add: Add): string {
-  const all = (clauses: string[]) =>
-    clauses.length ? `(${clauses.join(' AND ')})` : 'TRUE';
-  const parts = [
-    ...state.terms.map((term) => all(predicateClauses(term, add))),
-    ...state.groups.map((group) =>
-      all([
-        ...predicateClauses(group.predicates, add),
-        ...groupClauses(group.by, group.route, add),
-      ]),
-    ),
-  ];
-  if (state.additions.length)
-    parts.push(`d.device_id=ANY(${add(state.additions)}::text[])`);
-  if (!parts.length) return 'FALSE';
-  const chosen = `(${parts.join(' OR ')})`;
-  return state.exceptions.length
-    ? `(${chosen} AND NOT d.device_id=ANY(${add(state.exceptions)}::text[]))`
-    : chosen;
-}
-
-function deviceWhere(
-  predicates: readonly DevicePredicate[],
-  values: unknown[],
-  selection: SelectionState | null = null,
-  group: DeviceGrouping | null = null,
-): string {
-  const add = adder(values);
-  const clauses = [
-    's.customer_id=$1',
-    'd.removed_at IS NULL',
-    ...predicateClauses(predicates, add),
-    ...(group ? groupClauses(group.by, group.keys, add) : []),
-  ];
-  if (selection) clauses.push(selectedClause(selection, add));
-  return clauses.join(' AND ');
 }
 
 /** The grid order: the sort column with nulls last, then the device ID in the same direction. */
@@ -196,139 +152,72 @@ function orderBy(sort: DeviceQuery['sort']): string {
   return `ORDER BY ${order} ${direction} NULLS LAST,d.device_id ${direction}`;
 }
 
-export function devicePageSql(
-  customerId: string,
-  query: DeviceQuery,
-  selection: SelectionState | null = null,
-): { rows: SqlStatement; count: SqlStatement } {
-  const values: unknown[] = [customerId];
-  const where = deviceWhere(query.predicates, values, selection, query.group);
-  return {
-    rows: {
-      text: `SELECT ${deviceColumns} ${from} WHERE ${where} ${orderBy(query.sort)} OFFSET $${values.length + 1} LIMIT $${values.length + 2}`,
-      values: [...values, query.offset, query.limit],
-    },
-    count: {
-      text: `SELECT count(*)::integer AS matching ${from} WHERE ${where}`,
-      values: [...values],
-    },
-  };
-}
-
-/** Every stale device in the result set, not only the page. The API refreshes them all. */
-export function staleIdsSql(
-  customerId: string,
-  query: DeviceQuery,
-  selection: SelectionState | null,
-  cutoff: Date,
-): SqlStatement {
-  const values: unknown[] = [customerId];
-  const where = deviceWhere(query.predicates, values, selection, query.group);
-  values.push(cutoff.toISOString());
-  return {
-    text: `SELECT d.device_id ${from} WHERE ${where} AND d.last_entity_sync<$${values.length}::timestamptz ORDER BY d.device_id LIMIT 100000`,
-    values,
-  };
-}
-
-/** Every device ID of a result set in grid order. The query cache stores this list (D2). */
-export function deviceIdsSql(
-  customerId: string,
-  query: DeviceQuery,
-  limit: number,
-): SqlStatement {
-  const values: unknown[] = [customerId];
-  const where = deviceWhere(query.predicates, values, null, query.group);
-  values.push(limit);
-  return {
-    text: `SELECT d.device_id ${from} WHERE ${where} ${orderBy(query.sort)} LIMIT $${values.length}`,
-    values,
-  };
-}
-
-/** The current entry version of one device: its record version plus the customer telemetry version. */
-const entryVersionSql = 'd.record_version+COALESCE(s.telemetry_version,1)';
-
-export interface DeviceEntryRef {
-  deviceId: string;
-  version: number | null;
-}
-
-/**
- * One row for every known device. Each row carries the current entry version.
- * The record columns stay null when the supplied entry version is current.
- * A removed device stays in the result, because a cached list holds it until it expires.
- * The support date is always read, because a cached record cannot hold it (016 `cc.device_record`).
- */
-export function deviceRowsByIdSql(
-  customerId: string,
-  entries: readonly DeviceEntryRef[],
-): SqlStatement {
-  const changed = `requested.version IS NULL OR requested.version IS DISTINCT FROM ${entryVersionSql}`;
-  const conditional = (expression: string, alias: string) =>
-    `CASE WHEN ${changed} THEN ${expression} END AS ${alias}`;
-  const columns = [
-    ['d.serial_number', 'serial_number'],
-    ['d.model', 'model'],
-    ['d.asset_tag', 'asset_tag'],
-    ['d.org_unit_path', 'org_unit_path'],
-    ['d.last_contact', 'last_contact'],
-    ['d.annotated_location', 'annotated_location'],
-    ['d.annotated_user', 'annotated_user'],
-    ['d.notes', 'notes'],
-    ['d.status', 'status'],
-    [batteryStatus, 'battery_status'],
-    ['d.battery_health', 'battery_health'],
-    ['d.battery_capacity_percent', 'battery_capacity_percent'],
-    ['d.battery_reported_at', 'battery_reported_at'],
-    ['d.last_entity_sync', 'last_entity_sync'],
-    ['d.removed_at', 'removed_at'],
-  ]
-    .map(([expression, alias]) => conditional(expression, alias))
-    .join(',');
-  return {
-    text: `SELECT d.device_id AS device_id,${entryVersionSql} AS entry_version,${columns},to_char(d.auto_update_through,'YYYY-MM-DD') AS auto_update_through ${from} JOIN unnest($2::text[],$3::bigint[]) AS requested(device_id,version) ON requested.device_id=d.device_id WHERE s.customer_id=$1`,
-    values: [
-      customerId,
-      entries.map((entry) => entry.deviceId),
-      entries.map((entry) => entry.version),
+export const deviceDescriptor: EntityDescriptor<
+  DevicePredicate,
+  DeviceQuery['sort'],
+  DeviceRow,
+  DeviceDetail
+> = {
+  type: 'device',
+  from,
+  customerColumn: 's.customer_id',
+  idColumn: 'd.device_id',
+  selectColumns: deviceColumns,
+  predicateClauses,
+  orderBy,
+  grouping: { keys: groupKeys, order: groupOrder, clauses: groupClauses },
+  scopeColumn: 'd.org_unit_path',
+  rowsById: {
+    entryVersion: 'd.record_version+COALESCE(s.telemetry_version,1)',
+    columns: [
+      ['d.serial_number', 'serial_number'],
+      ['d.model', 'model'],
+      ['d.asset_tag', 'asset_tag'],
+      ['d.org_unit_path', 'org_unit_path'],
+      ['d.last_contact', 'last_contact'],
+      ['d.annotated_location', 'annotated_location'],
+      ['d.annotated_user', 'annotated_user'],
+      ['d.notes', 'notes'],
+      ['d.status', 'status'],
+      [batteryStatus, 'battery_status'],
+      ['d.battery_health', 'battery_health'],
+      ['d.battery_capacity_percent', 'battery_capacity_percent'],
+      ['d.battery_reported_at', 'battery_reported_at'],
+      ['d.last_entity_sync', 'last_entity_sync'],
+      ['d.removed_at', 'removed_at'],
     ],
-  };
-}
-
-/** The number of stale devices in a result set. The banner reports it (D11). */
-export function staleCountSql(
-  customerId: string,
-  query: DeviceQuery,
-  selection: SelectionState | null,
-  cutoff: Date,
-): SqlStatement {
-  const values: unknown[] = [customerId];
-  const where = deviceWhere(query.predicates, values, selection, query.group);
-  values.push(cutoff.toISOString());
-  return {
-    text: `SELECT count(*)::integer AS stale ${from} WHERE ${where} AND d.last_entity_sync<$${values.length}::timestamptz`,
-    values,
-  };
-}
-
-/** Whether a refresh job runs for the customer. The job reaper interrupts jobs after two hours. */
-export function refreshingSql(customerId: string): SqlStatement {
-  return {
-    text: "SELECT EXISTS(SELECT 1 FROM cc.entity_sync_jobs WHERE customer_id=$1 AND finished_at IS NULL AND created_at>clock_timestamp()-interval '2 hours') AS refreshing",
-    values: [customerId],
-  };
-}
-
-export function deviceDetailSql(
-  customerId: string,
-  deviceId: string,
-): SqlStatement {
-  return {
-    text: `SELECT ${deviceColumns},CASE WHEN s.telemetry_failure IS NOT NULL THEN '[]'::jsonb ELSE d.battery_reports END AS battery_reports,d.removed_at ${from} WHERE s.customer_id=$1 AND d.device_id=$2`,
-    values: [customerId, deviceId],
-  };
-}
+    extraSelect:
+      "to_char(d.auto_update_through,'YYYY-MM-DD') AS auto_update_through",
+  },
+  row: deviceRow,
+  detail: deviceDetail,
+  gateSql: 'SELECT r.customer_id,r.generation FROM cc.device_reader($1,$2) r',
+  selectionSelect:
+    'd.device_id,d.serial_number,d.org_unit_path,d.annotated_location,d.annotated_user,d.notes,d.status,d.status_observed_at,d.last_entity_sync,d.removed_at',
+  detailColumns:
+    "CASE WHEN s.telemetry_failure IS NOT NULL THEN '[]'::jsonb ELSE d.battery_reports END AS battery_reports,d.removed_at",
+  countAlias: 'devices',
+  inventory: { table: 'cc.device_sync_state', countColumn: 'device_count' },
+  entry: {
+    schema: entityEntrySchema,
+    overlay: (entry, row, now) => {
+      const record = entry.record as DeviceRecord;
+      // A cached record cannot hold the support date, so the row supplies it (FS2).
+      const supportDate = row['auto_update_through'];
+      return {
+        ...record,
+        ...(typeof supportDate === 'string'
+          ? { autoUpdateThrough: supportDate }
+          : {}),
+        stale: isStale('device', record.lastEntitySync, now),
+      };
+    },
+  },
+  freshness: (now) => freshnessCutoff('device', now).getTime(),
+  cacheKeyParts: (query) => [query.predicates, query.sort, query.group],
+  recordIdField: 'deviceId',
+  notFound: 'device-not-found',
+};
 
 const iso = (value: unknown) =>
   value instanceof Date ? value.toISOString() : (value ?? null);
@@ -378,19 +267,13 @@ export function deviceDetail(
   });
 }
 
-export function deviceOrgUnitsSql(customerId: string): SqlStatement {
-  return {
-    text: `SELECT d.org_unit_path,count(*)::integer AS devices ${from} WHERE s.customer_id=$1 AND d.removed_at IS NULL GROUP BY d.org_unit_path ORDER BY d.org_unit_path LIMIT 10000`,
-    values: [customerId],
-  };
-}
-
 /**
  * One row per organization unit path, with every device count of design section 7.2 (E2).
  * The WHERE base is the grid's, so an OU scope clause covers the counts and the grid together.
  * The statement has no row limit. The API sums the groups for every section total.
  */
 export function deviceFleetStatusSql(
+  scope: ReadScope,
   customerId: string,
   cutoffs: Pick<
     DeviceFleetCutoffs,
@@ -398,7 +281,7 @@ export function deviceFleetStatusSql(
   >,
 ): SqlStatement {
   const values: unknown[] = [customerId];
-  const where = deviceWhere([], values);
+  const where = entityWhere(deviceDescriptor, scope, [], values);
   const add = adder(values);
   const contact7 = add(cutoffs.contact7);
   const contact28 = add(cutoffs.contact28);
@@ -440,161 +323,6 @@ export function deviceFleetStatusSql(
       ${counted(`d.auto_update_through>=${expirationLaterParam}`)} AS later,
       ${counted('d.auto_update_through IS NULL')} AS no_data
       ${from} WHERE ${where} GROUP BY d.org_unit_path`,
-    values,
-  };
-}
-
-export function selectionCountSql(
-  customerId: string,
-  selection: SelectionState,
-): SqlStatement {
-  const values: unknown[] = [customerId];
-  const where = deviceWhere([], values, selection);
-  return {
-    text: `SELECT count(*)::integer AS selected ${from} WHERE ${where}`,
-    values,
-  };
-}
-
-/**
- * Every selected device in grid order, with the device ID as the tie (design section 5). The export
- * freezes this list, so the caller asks for one row above its limit and refuses the scope without a
- * second query.
- */
-export function selectionOrderedIdsSql(
-  customerId: string,
-  selection: SelectionState,
-  sort: DeviceQuery['sort'],
-  limit: number,
-): SqlStatement {
-  const values: unknown[] = [customerId];
-  const where = deviceWhere([], values, selection);
-  values.push(limit);
-  return {
-    text: `SELECT d.device_id ${from} WHERE ${where} ${orderBy(sort)} LIMIT $${values.length}`,
-    values,
-  };
-}
-
-/**
- * Every selected device with the value and stamp of a preview. Filter and group terms skip removed
- * devices. An explicit addition keeps a removed device, so the preview can exclude it with a reason.
- */
-export function selectionIdsSql(
-  customerId: string,
-  selection: SelectionState,
-  limit = 100_001,
-): SqlStatement {
-  const values: unknown[] = [customerId];
-  const add = adder(values);
-  const all = (clauses: string[]) =>
-    clauses.length ? `(${clauses.join(' AND ')})` : 'TRUE';
-  const parts = [
-    ...selection.terms.map((term) =>
-      all(['d.removed_at IS NULL', ...predicateClauses(term, add)]),
-    ),
-    ...selection.groups.map((group) =>
-      all([
-        'd.removed_at IS NULL',
-        ...predicateClauses(group.predicates, add),
-        ...groupClauses(group.by, group.route, add),
-      ]),
-    ),
-  ];
-  if (selection.additions.length)
-    parts.push(`d.device_id=ANY(${add(selection.additions)}::text[])`);
-  const chosen = parts.length ? `(${parts.join(' OR ')})` : 'FALSE';
-  const exceptions = selection.exceptions.length
-    ? ` AND NOT d.device_id=ANY(${add(selection.exceptions)}::text[])`
-    : '';
-  values.push(limit);
-  return {
-    text: `SELECT d.device_id,d.serial_number,d.org_unit_path,d.annotated_location,d.annotated_user,d.notes,d.status,d.status_observed_at,d.last_entity_sync,d.removed_at ${from} WHERE s.customer_id=$1 AND ${chosen}${exceptions} ORDER BY d.device_id LIMIT $${values.length}`,
-    values,
-  };
-}
-
-/** Which of the given devices the selection holds. */
-export function selectedAmongSql(
-  customerId: string,
-  selection: SelectionState,
-  ids: readonly string[],
-): SqlStatement {
-  const values: unknown[] = [customerId, ids];
-  const where = deviceWhere([], values, selection);
-  return {
-    text: `SELECT d.device_id ${from} WHERE ${where} AND d.device_id=ANY($2::text[])`,
-    values,
-  };
-}
-
-/** Which of the given devices match a filter, inside a group when one is given. */
-export function matchingAmongSql(
-  customerId: string,
-  predicates: readonly DevicePredicate[],
-  ids: readonly string[],
-  group: DeviceGrouping | null = null,
-): SqlStatement {
-  const values: unknown[] = [customerId, ids];
-  const where = deviceWhere(predicates, values, null, group);
-  return {
-    text: `SELECT d.device_id ${from} WHERE ${where} AND d.device_id=ANY($2::text[])`,
-    values,
-  };
-}
-
-/** One grouped level: each key with its device count, plus the number of keys and devices. */
-export function deviceGroupsSql(
-  customerId: string,
-  query: DeviceQuery,
-  selection: SelectionState | null = null,
-): { groups: SqlStatement; count: SqlStatement } {
-  const values: unknown[] = [customerId];
-  const where = deviceWhere(query.predicates, values, selection, query.group);
-  const field = query.group.by[query.group.keys.length];
-  const key = groupKeys[field];
-  return {
-    groups: {
-      text: `SELECT ${key} AS key,count(*)::integer AS devices ${from} WHERE ${where} GROUP BY 1 ORDER BY ${groupOrder[field]} OFFSET $${values.length + 1} LIMIT $${values.length + 2}`,
-      values: [...values, query.offset, query.limit],
-    },
-    count: {
-      text: `SELECT count(DISTINCT ${key})::integer AS groups,count(*)::integer AS matching ${from} WHERE ${where}`,
-      values: [...values],
-    },
-  };
-}
-
-/** The selected devices inside a filtered group. Deselecting the group excepts them. */
-export function selectedInSql(
-  customerId: string,
-  selection: SelectionState,
-  predicates: readonly DevicePredicate[],
-  group: DeviceGrouping,
-): SqlStatement {
-  const values: unknown[] = [customerId];
-  const where = deviceWhere(predicates, values, selection, group);
-  return { text: `SELECT d.device_id ${from} WHERE ${where}`, values };
-}
-
-/**
- * Whether each listed group is fully selected. LibreGrid joins routes with `|`,
- * so the statement compares the joined keys instead of splitting the text.
- */
-export function groupSelectionSql(
-  customerId: string,
-  selection: SelectionState,
-  predicates: readonly DevicePredicate[],
-  by: readonly DeviceGroupField[],
-  routes: readonly string[],
-): SqlStatement {
-  const values: unknown[] = [customerId, routes];
-  const where = deviceWhere(predicates, values);
-  const selected = selectedClause(selection, adder(values));
-  const keys = by.map((field) => groupKeys[field]).join(',');
-  const route = `concat_ws('|',${keys})`;
-  return {
-    text: `SELECT ${route} AS route,bool_and(${selected}) AS selected ${from} WHERE ${where} GROUP BY ${keys} HAVING ${route}=ANY($2::text[])`,
     values,
   };
 }

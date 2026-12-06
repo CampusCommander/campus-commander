@@ -1,0 +1,963 @@
+{
+  "device.page.default.rows": {
+    "text": "SELECT d.device_id,d.serial_number,d.model,d.asset_tag,d.org_unit_path,d.last_contact,to_char(d.auto_update_through,'YYYY-MM-DD') AS auto_update_through,d.annotated_location,d.annotated_user,d.notes,d.status,CASE WHEN s.telemetry_failure IS NOT NULL THEN 'unavailable' ELSE d.battery_status END AS battery_status,d.battery_health,d.battery_capacity_percent,d.battery_reported_at,d.last_entity_sync FROM cc.device_sync_state s JOIN cc.devices d ON d.customer_id=s.customer_id WHERE s.customer_id=$1 AND d.removed_at IS NULL ORDER BY d.serial_number ASC NULLS LAST,d.device_id ASC OFFSET $2 LIMIT $3",
+    "values": ["C0123456", 0, 100]
+  },
+  "device.page.default.count": {
+    "text": "SELECT count(*)::integer AS matching FROM cc.device_sync_state s JOIN cc.devices d ON d.customer_id=s.customer_id WHERE s.customer_id=$1 AND d.removed_at IS NULL",
+    "values": ["C0123456"]
+  },
+  "device.page.asset-tag-prefix.rows": {
+    "text": "SELECT d.device_id,d.serial_number,d.model,d.asset_tag,d.org_unit_path,d.last_contact,to_char(d.auto_update_through,'YYYY-MM-DD') AS auto_update_through,d.annotated_location,d.annotated_user,d.notes,d.status,CASE WHEN s.telemetry_failure IS NOT NULL THEN 'unavailable' ELSE d.battery_status END AS battery_status,d.battery_health,d.battery_capacity_percent,d.battery_reported_at,d.last_entity_sync FROM cc.device_sync_state s JOIN cc.devices d ON d.customer_id=s.customer_id WHERE s.customer_id=$1 AND d.removed_at IS NULL AND d.asset_tag ILIKE $2 ORDER BY d.serial_number ASC NULLS LAST,d.device_id ASC OFFSET $3 LIMIT $4",
+    "values": ["C0123456", "HS\\_04\\%%", 0, 100]
+  },
+  "device.page.asset-tag-prefix.count": {
+    "text": "SELECT count(*)::integer AS matching FROM cc.device_sync_state s JOIN cc.devices d ON d.customer_id=s.customer_id WHERE s.customer_id=$1 AND d.removed_at IS NULL AND d.asset_tag ILIKE $2",
+    "values": ["C0123456", "HS\\_04\\%%"]
+  },
+  "device.page.contains.rows": {
+    "text": "SELECT d.device_id,d.serial_number,d.model,d.asset_tag,d.org_unit_path,d.last_contact,to_char(d.auto_update_through,'YYYY-MM-DD') AS auto_update_through,d.annotated_location,d.annotated_user,d.notes,d.status,CASE WHEN s.telemetry_failure IS NOT NULL THEN 'unavailable' ELSE d.battery_status END AS battery_status,d.battery_health,d.battery_capacity_percent,d.battery_reported_at,d.last_entity_sync FROM cc.device_sync_state s JOIN cc.devices d ON d.customer_id=s.customer_id WHERE s.customer_id=$1 AND d.removed_at IS NULL AND d.notes ILIKE $2 ORDER BY d.serial_number ASC NULLS LAST,d.device_id ASC OFFSET $3 LIMIT $4",
+    "values": ["C0123456", "%a\\_b%", 0, 100]
+  },
+  "device.page.contains.count": {
+    "text": "SELECT count(*)::integer AS matching FROM cc.device_sync_state s JOIN cc.devices d ON d.customer_id=s.customer_id WHERE s.customer_id=$1 AND d.removed_at IS NULL AND d.notes ILIKE $2",
+    "values": ["C0123456", "%a\\_b%"]
+  },
+  "device.page.hostile.rows": {
+    "text": "SELECT d.device_id,d.serial_number,d.model,d.asset_tag,d.org_unit_path,d.last_contact,to_char(d.auto_update_through,'YYYY-MM-DD') AS auto_update_through,d.annotated_location,d.annotated_user,d.notes,d.status,CASE WHEN s.telemetry_failure IS NOT NULL THEN 'unavailable' ELSE d.battery_status END AS battery_status,d.battery_health,d.battery_capacity_percent,d.battery_reported_at,d.last_entity_sync FROM cc.device_sync_state s JOIN cc.devices d ON d.customer_id=s.customer_id WHERE s.customer_id=$1 AND d.removed_at IS NULL AND lower(d.serial_number)=lower($2) AND d.org_unit_path=ANY($3::text[]) ORDER BY d.serial_number ASC NULLS LAST,d.device_id ASC OFFSET $4 LIMIT $5",
+    "values": [
+      "C0123456",
+      "x'; DROP TABLE cc.devices; --",
+      ["/x'; DROP TABLE cc.devices; --"],
+      0,
+      100
+    ]
+  },
+  "device.page.hostile.count": {
+    "text": "SELECT count(*)::integer AS matching FROM cc.device_sync_state s JOIN cc.devices d ON d.customer_id=s.customer_id WHERE s.customer_id=$1 AND d.removed_at IS NULL AND lower(d.serial_number)=lower($2) AND d.org_unit_path=ANY($3::text[])",
+    "values": [
+      "C0123456",
+      "x'; DROP TABLE cc.devices; --",
+      ["/x'; DROP TABLE cc.devices; --"]
+    ]
+  },
+  "device.page.org-unit.rows": {
+    "text": "SELECT d.device_id,d.serial_number,d.model,d.asset_tag,d.org_unit_path,d.last_contact,to_char(d.auto_update_through,'YYYY-MM-DD') AS auto_update_through,d.annotated_location,d.annotated_user,d.notes,d.status,CASE WHEN s.telemetry_failure IS NOT NULL THEN 'unavailable' ELSE d.battery_status END AS battery_status,d.battery_health,d.battery_capacity_percent,d.battery_reported_at,d.last_entity_sync FROM cc.device_sync_state s JOIN cc.devices d ON d.customer_id=s.customer_id WHERE s.customer_id=$1 AND d.removed_at IS NULL AND d.org_unit_path=ANY($2::text[]) ORDER BY d.serial_number ASC NULLS LAST,d.device_id ASC OFFSET $3 LIMIT $4",
+    "values": ["C0123456", ["/School A", "/"], 0, 100]
+  },
+  "device.page.org-unit.count": {
+    "text": "SELECT count(*)::integer AS matching FROM cc.device_sync_state s JOIN cc.devices d ON d.customer_id=s.customer_id WHERE s.customer_id=$1 AND d.removed_at IS NULL AND d.org_unit_path=ANY($2::text[])",
+    "values": ["C0123456", ["/School A", "/"]]
+  },
+  "device.page.org-unit-empty.rows": {
+    "text": "SELECT d.device_id,d.serial_number,d.model,d.asset_tag,d.org_unit_path,d.last_contact,to_char(d.auto_update_through,'YYYY-MM-DD') AS auto_update_through,d.annotated_location,d.annotated_user,d.notes,d.status,CASE WHEN s.telemetry_failure IS NOT NULL THEN 'unavailable' ELSE d.battery_status END AS battery_status,d.battery_health,d.battery_capacity_percent,d.battery_reported_at,d.last_entity_sync FROM cc.device_sync_state s JOIN cc.devices d ON d.customer_id=s.customer_id WHERE s.customer_id=$1 AND d.removed_at IS NULL AND d.org_unit_path=ANY($2::text[]) ORDER BY d.serial_number ASC NULLS LAST,d.device_id ASC OFFSET $3 LIMIT $4",
+    "values": ["C0123456", [], 0, 100]
+  },
+  "device.page.org-unit-empty.count": {
+    "text": "SELECT count(*)::integer AS matching FROM cc.device_sync_state s JOIN cc.devices d ON d.customer_id=s.customer_id WHERE s.customer_id=$1 AND d.removed_at IS NULL AND d.org_unit_path=ANY($2::text[])",
+    "values": ["C0123456", []]
+  },
+  "device.page.battery-empty.rows": {
+    "text": "SELECT d.device_id,d.serial_number,d.model,d.asset_tag,d.org_unit_path,d.last_contact,to_char(d.auto_update_through,'YYYY-MM-DD') AS auto_update_through,d.annotated_location,d.annotated_user,d.notes,d.status,CASE WHEN s.telemetry_failure IS NOT NULL THEN 'unavailable' ELSE d.battery_status END AS battery_status,d.battery_health,d.battery_capacity_percent,d.battery_reported_at,d.last_entity_sync FROM cc.device_sync_state s JOIN cc.devices d ON d.customer_id=s.customer_id WHERE s.customer_id=$1 AND d.removed_at IS NULL AND FALSE ORDER BY d.serial_number ASC NULLS LAST,d.device_id ASC OFFSET $2 LIMIT $3",
+    "values": ["C0123456", 0, 100]
+  },
+  "device.page.battery-empty.count": {
+    "text": "SELECT count(*)::integer AS matching FROM cc.device_sync_state s JOIN cc.devices d ON d.customer_id=s.customer_id WHERE s.customer_id=$1 AND d.removed_at IS NULL AND FALSE",
+    "values": ["C0123456"]
+  },
+  "device.page.battery-mixed.rows": {
+    "text": "SELECT d.device_id,d.serial_number,d.model,d.asset_tag,d.org_unit_path,d.last_contact,to_char(d.auto_update_through,'YYYY-MM-DD') AS auto_update_through,d.annotated_location,d.annotated_user,d.notes,d.status,CASE WHEN s.telemetry_failure IS NOT NULL THEN 'unavailable' ELSE d.battery_status END AS battery_status,d.battery_health,d.battery_capacity_percent,d.battery_reported_at,d.last_entity_sync FROM cc.device_sync_state s JOIN cc.devices d ON d.customer_id=s.customer_id WHERE s.customer_id=$1 AND d.removed_at IS NULL AND ((s.telemetry_failure IS NULL AND d.battery_status='reported' AND d.battery_health=ANY($2::text[])) OR CASE WHEN s.telemetry_failure IS NOT NULL THEN 'unavailable' ELSE d.battery_status END=ANY($3::text[])) ORDER BY d.serial_number ASC NULLS LAST,d.device_id ASC OFFSET $4 LIMIT $5",
+    "values": ["C0123456", ["replace-soon"], ["no-report"], 0, 100]
+  },
+  "device.page.battery-mixed.count": {
+    "text": "SELECT count(*)::integer AS matching FROM cc.device_sync_state s JOIN cc.devices d ON d.customer_id=s.customer_id WHERE s.customer_id=$1 AND d.removed_at IS NULL AND ((s.telemetry_failure IS NULL AND d.battery_status='reported' AND d.battery_health=ANY($2::text[])) OR CASE WHEN s.telemetry_failure IS NOT NULL THEN 'unavailable' ELSE d.battery_status END=ANY($3::text[]))",
+    "values": ["C0123456", ["replace-soon"], ["no-report"]]
+  },
+  "device.page.telemetry-unavailable.rows": {
+    "text": "SELECT d.device_id,d.serial_number,d.model,d.asset_tag,d.org_unit_path,d.last_contact,to_char(d.auto_update_through,'YYYY-MM-DD') AS auto_update_through,d.annotated_location,d.annotated_user,d.notes,d.status,CASE WHEN s.telemetry_failure IS NOT NULL THEN 'unavailable' ELSE d.battery_status END AS battery_status,d.battery_health,d.battery_capacity_percent,d.battery_reported_at,d.last_entity_sync FROM cc.device_sync_state s JOIN cc.devices d ON d.customer_id=s.customer_id WHERE s.customer_id=$1 AND d.removed_at IS NULL AND ((s.telemetry_failure IS NULL AND d.battery_status='reported' AND d.battery_health=ANY($2::text[])) OR CASE WHEN s.telemetry_failure IS NOT NULL THEN 'unavailable' ELSE d.battery_status END=ANY($3::text[])) ORDER BY d.serial_number ASC NULLS LAST,d.device_id ASC OFFSET $4 LIMIT $5",
+    "values": ["C0123456", ["replace-soon"], ["unavailable"], 0, 100]
+  },
+  "device.page.telemetry-unavailable.count": {
+    "text": "SELECT count(*)::integer AS matching FROM cc.device_sync_state s JOIN cc.devices d ON d.customer_id=s.customer_id WHERE s.customer_id=$1 AND d.removed_at IS NULL AND ((s.telemetry_failure IS NULL AND d.battery_status='reported' AND d.battery_health=ANY($2::text[])) OR CASE WHEN s.telemetry_failure IS NOT NULL THEN 'unavailable' ELSE d.battery_status END=ANY($3::text[]))",
+    "values": ["C0123456", ["replace-soon"], ["unavailable"]]
+  },
+  "device.page.text-empty.rows": {
+    "text": "SELECT d.device_id,d.serial_number,d.model,d.asset_tag,d.org_unit_path,d.last_contact,to_char(d.auto_update_through,'YYYY-MM-DD') AS auto_update_through,d.annotated_location,d.annotated_user,d.notes,d.status,CASE WHEN s.telemetry_failure IS NOT NULL THEN 'unavailable' ELSE d.battery_status END AS battery_status,d.battery_health,d.battery_capacity_percent,d.battery_reported_at,d.last_entity_sync FROM cc.device_sync_state s JOIN cc.devices d ON d.customer_id=s.customer_id WHERE s.customer_id=$1 AND d.removed_at IS NULL AND (d.asset_tag IS NULL OR d.asset_tag='') ORDER BY d.serial_number ASC NULLS LAST,d.device_id ASC OFFSET $2 LIMIT $3",
+    "values": ["C0123456", 0, 100]
+  },
+  "device.page.text-empty.count": {
+    "text": "SELECT count(*)::integer AS matching FROM cc.device_sync_state s JOIN cc.devices d ON d.customer_id=s.customer_id WHERE s.customer_id=$1 AND d.removed_at IS NULL AND (d.asset_tag IS NULL OR d.asset_tag='')",
+    "values": ["C0123456"]
+  },
+  "device.page.last-contact-before.rows": {
+    "text": "SELECT d.device_id,d.serial_number,d.model,d.asset_tag,d.org_unit_path,d.last_contact,to_char(d.auto_update_through,'YYYY-MM-DD') AS auto_update_through,d.annotated_location,d.annotated_user,d.notes,d.status,CASE WHEN s.telemetry_failure IS NOT NULL THEN 'unavailable' ELSE d.battery_status END AS battery_status,d.battery_health,d.battery_capacity_percent,d.battery_reported_at,d.last_entity_sync FROM cc.device_sync_state s JOIN cc.devices d ON d.customer_id=s.customer_id WHERE s.customer_id=$1 AND d.removed_at IS NULL AND d.last_contact < $2::timestamptz ORDER BY d.serial_number ASC NULLS LAST,d.device_id ASC OFFSET $3 LIMIT $4",
+    "values": ["C0123456", "2026-10-01T00:00:00Z", 0, 100]
+  },
+  "device.page.last-contact-before.count": {
+    "text": "SELECT count(*)::integer AS matching FROM cc.device_sync_state s JOIN cc.devices d ON d.customer_id=s.customer_id WHERE s.customer_id=$1 AND d.removed_at IS NULL AND d.last_contact < $2::timestamptz",
+    "values": ["C0123456", "2026-10-01T00:00:00Z"]
+  },
+  "device.page.last-contact-between.rows": {
+    "text": "SELECT d.device_id,d.serial_number,d.model,d.asset_tag,d.org_unit_path,d.last_contact,to_char(d.auto_update_through,'YYYY-MM-DD') AS auto_update_through,d.annotated_location,d.annotated_user,d.notes,d.status,CASE WHEN s.telemetry_failure IS NOT NULL THEN 'unavailable' ELSE d.battery_status END AS battery_status,d.battery_health,d.battery_capacity_percent,d.battery_reported_at,d.last_entity_sync FROM cc.device_sync_state s JOIN cc.devices d ON d.customer_id=s.customer_id WHERE s.customer_id=$1 AND d.removed_at IS NULL AND (d.last_contact >= $2::timestamptz AND d.last_contact < $3::timestamptz) ORDER BY d.serial_number ASC NULLS LAST,d.device_id ASC OFFSET $4 LIMIT $5",
+    "values": [
+      "C0123456",
+      "2026-11-02T05:00:00.000Z",
+      "2026-11-09T05:00:00.000Z",
+      0,
+      100
+    ]
+  },
+  "device.page.last-contact-between.count": {
+    "text": "SELECT count(*)::integer AS matching FROM cc.device_sync_state s JOIN cc.devices d ON d.customer_id=s.customer_id WHERE s.customer_id=$1 AND d.removed_at IS NULL AND (d.last_contact >= $2::timestamptz AND d.last_contact < $3::timestamptz)",
+    "values": [
+      "C0123456",
+      "2026-11-02T05:00:00.000Z",
+      "2026-11-09T05:00:00.000Z"
+    ]
+  },
+  "device.page.last-contact-empty.rows": {
+    "text": "SELECT d.device_id,d.serial_number,d.model,d.asset_tag,d.org_unit_path,d.last_contact,to_char(d.auto_update_through,'YYYY-MM-DD') AS auto_update_through,d.annotated_location,d.annotated_user,d.notes,d.status,CASE WHEN s.telemetry_failure IS NOT NULL THEN 'unavailable' ELSE d.battery_status END AS battery_status,d.battery_health,d.battery_capacity_percent,d.battery_reported_at,d.last_entity_sync FROM cc.device_sync_state s JOIN cc.devices d ON d.customer_id=s.customer_id WHERE s.customer_id=$1 AND d.removed_at IS NULL AND d.last_contact IS NULL ORDER BY d.serial_number ASC NULLS LAST,d.device_id ASC OFFSET $2 LIMIT $3",
+    "values": ["C0123456", 0, 100]
+  },
+  "device.page.last-contact-empty.count": {
+    "text": "SELECT count(*)::integer AS matching FROM cc.device_sync_state s JOIN cc.devices d ON d.customer_id=s.customer_id WHERE s.customer_id=$1 AND d.removed_at IS NULL AND d.last_contact IS NULL",
+    "values": ["C0123456"]
+  },
+  "device.page.last-contact-before-or-empty.rows": {
+    "text": "SELECT d.device_id,d.serial_number,d.model,d.asset_tag,d.org_unit_path,d.last_contact,to_char(d.auto_update_through,'YYYY-MM-DD') AS auto_update_through,d.annotated_location,d.annotated_user,d.notes,d.status,CASE WHEN s.telemetry_failure IS NOT NULL THEN 'unavailable' ELSE d.battery_status END AS battery_status,d.battery_health,d.battery_capacity_percent,d.battery_reported_at,d.last_entity_sync FROM cc.device_sync_state s JOIN cc.devices d ON d.customer_id=s.customer_id WHERE s.customer_id=$1 AND d.removed_at IS NULL AND (d.last_contact < $2::timestamptz OR d.last_contact IS NULL) ORDER BY d.serial_number ASC NULLS LAST,d.device_id ASC OFFSET $3 LIMIT $4",
+    "values": ["C0123456", "2026-11-02T05:00:00.000Z", 0, 100]
+  },
+  "device.page.last-contact-before-or-empty.count": {
+    "text": "SELECT count(*)::integer AS matching FROM cc.device_sync_state s JOIN cc.devices d ON d.customer_id=s.customer_id WHERE s.customer_id=$1 AND d.removed_at IS NULL AND (d.last_contact < $2::timestamptz OR d.last_contact IS NULL)",
+    "values": ["C0123456", "2026-11-02T05:00:00.000Z"]
+  },
+  "device.page.auto-update-before.rows": {
+    "text": "SELECT d.device_id,d.serial_number,d.model,d.asset_tag,d.org_unit_path,d.last_contact,to_char(d.auto_update_through,'YYYY-MM-DD') AS auto_update_through,d.annotated_location,d.annotated_user,d.notes,d.status,CASE WHEN s.telemetry_failure IS NOT NULL THEN 'unavailable' ELSE d.battery_status END AS battery_status,d.battery_health,d.battery_capacity_percent,d.battery_reported_at,d.last_entity_sync FROM cc.device_sync_state s JOIN cc.devices d ON d.customer_id=s.customer_id WHERE s.customer_id=$1 AND d.removed_at IS NULL AND d.auto_update_through < $2::date ORDER BY d.serial_number ASC NULLS LAST,d.device_id ASC OFFSET $3 LIMIT $4",
+    "values": ["C0123456", "2026-11-30", 0, 100]
+  },
+  "device.page.auto-update-before.count": {
+    "text": "SELECT count(*)::integer AS matching FROM cc.device_sync_state s JOIN cc.devices d ON d.customer_id=s.customer_id WHERE s.customer_id=$1 AND d.removed_at IS NULL AND d.auto_update_through < $2::date",
+    "values": ["C0123456", "2026-11-30"]
+  },
+  "device.page.auto-update-after.rows": {
+    "text": "SELECT d.device_id,d.serial_number,d.model,d.asset_tag,d.org_unit_path,d.last_contact,to_char(d.auto_update_through,'YYYY-MM-DD') AS auto_update_through,d.annotated_location,d.annotated_user,d.notes,d.status,CASE WHEN s.telemetry_failure IS NOT NULL THEN 'unavailable' ELSE d.battery_status END AS battery_status,d.battery_health,d.battery_capacity_percent,d.battery_reported_at,d.last_entity_sync FROM cc.device_sync_state s JOIN cc.devices d ON d.customer_id=s.customer_id WHERE s.customer_id=$1 AND d.removed_at IS NULL AND d.auto_update_through >= $2::date ORDER BY d.serial_number ASC NULLS LAST,d.device_id ASC OFFSET $3 LIMIT $4",
+    "values": ["C0123456", "2028-02-29", 0, 100]
+  },
+  "device.page.auto-update-after.count": {
+    "text": "SELECT count(*)::integer AS matching FROM cc.device_sync_state s JOIN cc.devices d ON d.customer_id=s.customer_id WHERE s.customer_id=$1 AND d.removed_at IS NULL AND d.auto_update_through >= $2::date",
+    "values": ["C0123456", "2028-02-29"]
+  },
+  "device.page.auto-update-between.rows": {
+    "text": "SELECT d.device_id,d.serial_number,d.model,d.asset_tag,d.org_unit_path,d.last_contact,to_char(d.auto_update_through,'YYYY-MM-DD') AS auto_update_through,d.annotated_location,d.annotated_user,d.notes,d.status,CASE WHEN s.telemetry_failure IS NOT NULL THEN 'unavailable' ELSE d.battery_status END AS battery_status,d.battery_health,d.battery_capacity_percent,d.battery_reported_at,d.last_entity_sync FROM cc.device_sync_state s JOIN cc.devices d ON d.customer_id=s.customer_id WHERE s.customer_id=$1 AND d.removed_at IS NULL AND (d.auto_update_through >= $2::date AND d.auto_update_through < $3::date) ORDER BY d.serial_number ASC NULLS LAST,d.device_id ASC OFFSET $4 LIMIT $5",
+    "values": ["C0123456", "2026-11-30", "2028-02-29", 0, 100]
+  },
+  "device.page.auto-update-between.count": {
+    "text": "SELECT count(*)::integer AS matching FROM cc.device_sync_state s JOIN cc.devices d ON d.customer_id=s.customer_id WHERE s.customer_id=$1 AND d.removed_at IS NULL AND (d.auto_update_through >= $2::date AND d.auto_update_through < $3::date)",
+    "values": ["C0123456", "2026-11-30", "2028-02-29"]
+  },
+  "device.page.auto-update-empty.rows": {
+    "text": "SELECT d.device_id,d.serial_number,d.model,d.asset_tag,d.org_unit_path,d.last_contact,to_char(d.auto_update_through,'YYYY-MM-DD') AS auto_update_through,d.annotated_location,d.annotated_user,d.notes,d.status,CASE WHEN s.telemetry_failure IS NOT NULL THEN 'unavailable' ELSE d.battery_status END AS battery_status,d.battery_health,d.battery_capacity_percent,d.battery_reported_at,d.last_entity_sync FROM cc.device_sync_state s JOIN cc.devices d ON d.customer_id=s.customer_id WHERE s.customer_id=$1 AND d.removed_at IS NULL AND d.auto_update_through IS NULL ORDER BY d.serial_number ASC NULLS LAST,d.device_id ASC OFFSET $2 LIMIT $3",
+    "values": ["C0123456", 0, 100]
+  },
+  "device.page.auto-update-empty.count": {
+    "text": "SELECT count(*)::integer AS matching FROM cc.device_sync_state s JOIN cc.devices d ON d.customer_id=s.customer_id WHERE s.customer_id=$1 AND d.removed_at IS NULL AND d.auto_update_through IS NULL",
+    "values": ["C0123456"]
+  },
+  "device.page.annotated-user.rows": {
+    "text": "SELECT d.device_id,d.serial_number,d.model,d.asset_tag,d.org_unit_path,d.last_contact,to_char(d.auto_update_through,'YYYY-MM-DD') AS auto_update_through,d.annotated_location,d.annotated_user,d.notes,d.status,CASE WHEN s.telemetry_failure IS NOT NULL THEN 'unavailable' ELSE d.battery_status END AS battery_status,d.battery_health,d.battery_capacity_percent,d.battery_reported_at,d.last_entity_sync FROM cc.device_sync_state s JOIN cc.devices d ON d.customer_id=s.customer_id WHERE s.customer_id=$1 AND d.removed_at IS NULL AND d.annotated_user ILIKE $2 ORDER BY d.annotated_user DESC NULLS LAST,d.device_id DESC OFFSET $3 LIMIT $4",
+    "values": ["C0123456", "%avery%", 0, 100]
+  },
+  "device.page.annotated-user.count": {
+    "text": "SELECT count(*)::integer AS matching FROM cc.device_sync_state s JOIN cc.devices d ON d.customer_id=s.customer_id WHERE s.customer_id=$1 AND d.removed_at IS NULL AND d.annotated_user ILIKE $2",
+    "values": ["C0123456", "%avery%"]
+  },
+  "device.page.status.rows": {
+    "text": "SELECT d.device_id,d.serial_number,d.model,d.asset_tag,d.org_unit_path,d.last_contact,to_char(d.auto_update_through,'YYYY-MM-DD') AS auto_update_through,d.annotated_location,d.annotated_user,d.notes,d.status,CASE WHEN s.telemetry_failure IS NOT NULL THEN 'unavailable' ELSE d.battery_status END AS battery_status,d.battery_health,d.battery_capacity_percent,d.battery_reported_at,d.last_entity_sync FROM cc.device_sync_state s JOIN cc.devices d ON d.customer_id=s.customer_id WHERE s.customer_id=$1 AND d.removed_at IS NULL AND d.status=ANY($2::text[]) ORDER BY d.serial_number ASC NULLS LAST,d.device_id ASC OFFSET $3 LIMIT $4",
+    "values": ["C0123456", ["DISABLED"], 0, 100]
+  },
+  "device.page.status.count": {
+    "text": "SELECT count(*)::integer AS matching FROM cc.device_sync_state s JOIN cc.devices d ON d.customer_id=s.customer_id WHERE s.customer_id=$1 AND d.removed_at IS NULL AND d.status=ANY($2::text[])",
+    "values": ["C0123456", ["DISABLED"]]
+  },
+  "device.page.paging.rows": {
+    "text": "SELECT d.device_id,d.serial_number,d.model,d.asset_tag,d.org_unit_path,d.last_contact,to_char(d.auto_update_through,'YYYY-MM-DD') AS auto_update_through,d.annotated_location,d.annotated_user,d.notes,d.status,CASE WHEN s.telemetry_failure IS NOT NULL THEN 'unavailable' ELSE d.battery_status END AS battery_status,d.battery_health,d.battery_capacity_percent,d.battery_reported_at,d.last_entity_sync FROM cc.device_sync_state s JOIN cc.devices d ON d.customer_id=s.customer_id WHERE s.customer_id=$1 AND d.removed_at IS NULL ORDER BY d.status DESC NULLS LAST,d.device_id DESC OFFSET $2 LIMIT $3",
+    "values": ["C0123456", 200, 250]
+  },
+  "device.page.paging.count": {
+    "text": "SELECT count(*)::integer AS matching FROM cc.device_sync_state s JOIN cc.devices d ON d.customer_id=s.customer_id WHERE s.customer_id=$1 AND d.removed_at IS NULL",
+    "values": ["C0123456"]
+  },
+  "device.page.group-battery-model.rows": {
+    "text": "SELECT d.device_id,d.serial_number,d.model,d.asset_tag,d.org_unit_path,d.last_contact,to_char(d.auto_update_through,'YYYY-MM-DD') AS auto_update_through,d.annotated_location,d.annotated_user,d.notes,d.status,CASE WHEN s.telemetry_failure IS NOT NULL THEN 'unavailable' ELSE d.battery_status END AS battery_status,d.battery_health,d.battery_capacity_percent,d.battery_reported_at,d.last_entity_sync FROM cc.device_sync_state s JOIN cc.devices d ON d.customer_id=s.customer_id WHERE s.customer_id=$1 AND d.removed_at IS NULL AND CASE WHEN s.telemetry_failure IS NOT NULL THEN 'unavailable' WHEN d.battery_status='reported' THEN d.battery_health ELSE d.battery_status END=$2 AND coalesce(d.model,'')=$3 ORDER BY d.serial_number ASC NULLS LAST,d.device_id ASC OFFSET $4 LIMIT $5",
+    "values": ["C0123456", "replace-soon", "", 0, 100]
+  },
+  "device.page.group-battery-model.count": {
+    "text": "SELECT count(*)::integer AS matching FROM cc.device_sync_state s JOIN cc.devices d ON d.customer_id=s.customer_id WHERE s.customer_id=$1 AND d.removed_at IS NULL AND CASE WHEN s.telemetry_failure IS NOT NULL THEN 'unavailable' WHEN d.battery_status='reported' THEN d.battery_health ELSE d.battery_status END=$2 AND coalesce(d.model,'')=$3",
+    "values": ["C0123456", "replace-soon", ""]
+  },
+  "device.page.group-model.rows": {
+    "text": "SELECT d.device_id,d.serial_number,d.model,d.asset_tag,d.org_unit_path,d.last_contact,to_char(d.auto_update_through,'YYYY-MM-DD') AS auto_update_through,d.annotated_location,d.annotated_user,d.notes,d.status,CASE WHEN s.telemetry_failure IS NOT NULL THEN 'unavailable' ELSE d.battery_status END AS battery_status,d.battery_health,d.battery_capacity_percent,d.battery_reported_at,d.last_entity_sync FROM cc.device_sync_state s JOIN cc.devices d ON d.customer_id=s.customer_id WHERE s.customer_id=$1 AND d.removed_at IS NULL AND coalesce(d.model,'')=$2 ORDER BY d.serial_number ASC NULLS LAST,d.device_id ASC OFFSET $3 LIMIT $4",
+    "values": ["C0123456", "Lenovo 100e", 0, 100]
+  },
+  "device.page.group-model.count": {
+    "text": "SELECT count(*)::integer AS matching FROM cc.device_sync_state s JOIN cc.devices d ON d.customer_id=s.customer_id WHERE s.customer_id=$1 AND d.removed_at IS NULL AND coalesce(d.model,'')=$2",
+    "values": ["C0123456", "Lenovo 100e"]
+  },
+  "device.page.selection.rows": {
+    "text": "SELECT d.device_id,d.serial_number,d.model,d.asset_tag,d.org_unit_path,d.last_contact,to_char(d.auto_update_through,'YYYY-MM-DD') AS auto_update_through,d.annotated_location,d.annotated_user,d.notes,d.status,CASE WHEN s.telemetry_failure IS NOT NULL THEN 'unavailable' ELSE d.battery_status END AS battery_status,d.battery_health,d.battery_capacity_percent,d.battery_reported_at,d.last_entity_sync FROM cc.device_sync_state s JOIN cc.devices d ON d.customer_id=s.customer_id WHERE s.customer_id=$1 AND d.removed_at IS NULL AND d.model ILIKE $2 AND (((d.asset_tag ILIKE $3) OR d.device_id=ANY($4::text[])) AND NOT d.device_id=ANY($5::text[])) ORDER BY d.serial_number ASC NULLS LAST,d.device_id ASC OFFSET $6 LIMIT $7",
+    "values": ["C0123456", "%Lenovo%", "HS-04%", ["d9"], ["d1"], 0, 100]
+  },
+  "device.page.selection.count": {
+    "text": "SELECT count(*)::integer AS matching FROM cc.device_sync_state s JOIN cc.devices d ON d.customer_id=s.customer_id WHERE s.customer_id=$1 AND d.removed_at IS NULL AND d.model ILIKE $2 AND (((d.asset_tag ILIKE $3) OR d.device_id=ANY($4::text[])) AND NOT d.device_id=ANY($5::text[]))",
+    "values": ["C0123456", "%Lenovo%", "HS-04%", ["d9"], ["d1"]]
+  },
+  "device.page.sort.serialNumber.asc.rows": {
+    "text": "SELECT d.device_id,d.serial_number,d.model,d.asset_tag,d.org_unit_path,d.last_contact,to_char(d.auto_update_through,'YYYY-MM-DD') AS auto_update_through,d.annotated_location,d.annotated_user,d.notes,d.status,CASE WHEN s.telemetry_failure IS NOT NULL THEN 'unavailable' ELSE d.battery_status END AS battery_status,d.battery_health,d.battery_capacity_percent,d.battery_reported_at,d.last_entity_sync FROM cc.device_sync_state s JOIN cc.devices d ON d.customer_id=s.customer_id WHERE s.customer_id=$1 AND d.removed_at IS NULL ORDER BY d.serial_number ASC NULLS LAST,d.device_id ASC OFFSET $2 LIMIT $3",
+    "values": ["C0123456", 0, 100]
+  },
+  "device.page.sort.serialNumber.asc.count": {
+    "text": "SELECT count(*)::integer AS matching FROM cc.device_sync_state s JOIN cc.devices d ON d.customer_id=s.customer_id WHERE s.customer_id=$1 AND d.removed_at IS NULL",
+    "values": ["C0123456"]
+  },
+  "device.page.sort.serialNumber.desc.rows": {
+    "text": "SELECT d.device_id,d.serial_number,d.model,d.asset_tag,d.org_unit_path,d.last_contact,to_char(d.auto_update_through,'YYYY-MM-DD') AS auto_update_through,d.annotated_location,d.annotated_user,d.notes,d.status,CASE WHEN s.telemetry_failure IS NOT NULL THEN 'unavailable' ELSE d.battery_status END AS battery_status,d.battery_health,d.battery_capacity_percent,d.battery_reported_at,d.last_entity_sync FROM cc.device_sync_state s JOIN cc.devices d ON d.customer_id=s.customer_id WHERE s.customer_id=$1 AND d.removed_at IS NULL ORDER BY d.serial_number DESC NULLS LAST,d.device_id DESC OFFSET $2 LIMIT $3",
+    "values": ["C0123456", 0, 100]
+  },
+  "device.page.sort.serialNumber.desc.count": {
+    "text": "SELECT count(*)::integer AS matching FROM cc.device_sync_state s JOIN cc.devices d ON d.customer_id=s.customer_id WHERE s.customer_id=$1 AND d.removed_at IS NULL",
+    "values": ["C0123456"]
+  },
+  "device.page.sort.model.asc.rows": {
+    "text": "SELECT d.device_id,d.serial_number,d.model,d.asset_tag,d.org_unit_path,d.last_contact,to_char(d.auto_update_through,'YYYY-MM-DD') AS auto_update_through,d.annotated_location,d.annotated_user,d.notes,d.status,CASE WHEN s.telemetry_failure IS NOT NULL THEN 'unavailable' ELSE d.battery_status END AS battery_status,d.battery_health,d.battery_capacity_percent,d.battery_reported_at,d.last_entity_sync FROM cc.device_sync_state s JOIN cc.devices d ON d.customer_id=s.customer_id WHERE s.customer_id=$1 AND d.removed_at IS NULL ORDER BY d.model ASC NULLS LAST,d.device_id ASC OFFSET $2 LIMIT $3",
+    "values": ["C0123456", 0, 100]
+  },
+  "device.page.sort.model.asc.count": {
+    "text": "SELECT count(*)::integer AS matching FROM cc.device_sync_state s JOIN cc.devices d ON d.customer_id=s.customer_id WHERE s.customer_id=$1 AND d.removed_at IS NULL",
+    "values": ["C0123456"]
+  },
+  "device.page.sort.model.desc.rows": {
+    "text": "SELECT d.device_id,d.serial_number,d.model,d.asset_tag,d.org_unit_path,d.last_contact,to_char(d.auto_update_through,'YYYY-MM-DD') AS auto_update_through,d.annotated_location,d.annotated_user,d.notes,d.status,CASE WHEN s.telemetry_failure IS NOT NULL THEN 'unavailable' ELSE d.battery_status END AS battery_status,d.battery_health,d.battery_capacity_percent,d.battery_reported_at,d.last_entity_sync FROM cc.device_sync_state s JOIN cc.devices d ON d.customer_id=s.customer_id WHERE s.customer_id=$1 AND d.removed_at IS NULL ORDER BY d.model DESC NULLS LAST,d.device_id DESC OFFSET $2 LIMIT $3",
+    "values": ["C0123456", 0, 100]
+  },
+  "device.page.sort.model.desc.count": {
+    "text": "SELECT count(*)::integer AS matching FROM cc.device_sync_state s JOIN cc.devices d ON d.customer_id=s.customer_id WHERE s.customer_id=$1 AND d.removed_at IS NULL",
+    "values": ["C0123456"]
+  },
+  "device.page.sort.assetTag.asc.rows": {
+    "text": "SELECT d.device_id,d.serial_number,d.model,d.asset_tag,d.org_unit_path,d.last_contact,to_char(d.auto_update_through,'YYYY-MM-DD') AS auto_update_through,d.annotated_location,d.annotated_user,d.notes,d.status,CASE WHEN s.telemetry_failure IS NOT NULL THEN 'unavailable' ELSE d.battery_status END AS battery_status,d.battery_health,d.battery_capacity_percent,d.battery_reported_at,d.last_entity_sync FROM cc.device_sync_state s JOIN cc.devices d ON d.customer_id=s.customer_id WHERE s.customer_id=$1 AND d.removed_at IS NULL ORDER BY d.asset_tag ASC NULLS LAST,d.device_id ASC OFFSET $2 LIMIT $3",
+    "values": ["C0123456", 0, 100]
+  },
+  "device.page.sort.assetTag.asc.count": {
+    "text": "SELECT count(*)::integer AS matching FROM cc.device_sync_state s JOIN cc.devices d ON d.customer_id=s.customer_id WHERE s.customer_id=$1 AND d.removed_at IS NULL",
+    "values": ["C0123456"]
+  },
+  "device.page.sort.assetTag.desc.rows": {
+    "text": "SELECT d.device_id,d.serial_number,d.model,d.asset_tag,d.org_unit_path,d.last_contact,to_char(d.auto_update_through,'YYYY-MM-DD') AS auto_update_through,d.annotated_location,d.annotated_user,d.notes,d.status,CASE WHEN s.telemetry_failure IS NOT NULL THEN 'unavailable' ELSE d.battery_status END AS battery_status,d.battery_health,d.battery_capacity_percent,d.battery_reported_at,d.last_entity_sync FROM cc.device_sync_state s JOIN cc.devices d ON d.customer_id=s.customer_id WHERE s.customer_id=$1 AND d.removed_at IS NULL ORDER BY d.asset_tag DESC NULLS LAST,d.device_id DESC OFFSET $2 LIMIT $3",
+    "values": ["C0123456", 0, 100]
+  },
+  "device.page.sort.assetTag.desc.count": {
+    "text": "SELECT count(*)::integer AS matching FROM cc.device_sync_state s JOIN cc.devices d ON d.customer_id=s.customer_id WHERE s.customer_id=$1 AND d.removed_at IS NULL",
+    "values": ["C0123456"]
+  },
+  "device.page.sort.orgUnitPath.asc.rows": {
+    "text": "SELECT d.device_id,d.serial_number,d.model,d.asset_tag,d.org_unit_path,d.last_contact,to_char(d.auto_update_through,'YYYY-MM-DD') AS auto_update_through,d.annotated_location,d.annotated_user,d.notes,d.status,CASE WHEN s.telemetry_failure IS NOT NULL THEN 'unavailable' ELSE d.battery_status END AS battery_status,d.battery_health,d.battery_capacity_percent,d.battery_reported_at,d.last_entity_sync FROM cc.device_sync_state s JOIN cc.devices d ON d.customer_id=s.customer_id WHERE s.customer_id=$1 AND d.removed_at IS NULL ORDER BY d.org_unit_path ASC NULLS LAST,d.device_id ASC OFFSET $2 LIMIT $3",
+    "values": ["C0123456", 0, 100]
+  },
+  "device.page.sort.orgUnitPath.asc.count": {
+    "text": "SELECT count(*)::integer AS matching FROM cc.device_sync_state s JOIN cc.devices d ON d.customer_id=s.customer_id WHERE s.customer_id=$1 AND d.removed_at IS NULL",
+    "values": ["C0123456"]
+  },
+  "device.page.sort.orgUnitPath.desc.rows": {
+    "text": "SELECT d.device_id,d.serial_number,d.model,d.asset_tag,d.org_unit_path,d.last_contact,to_char(d.auto_update_through,'YYYY-MM-DD') AS auto_update_through,d.annotated_location,d.annotated_user,d.notes,d.status,CASE WHEN s.telemetry_failure IS NOT NULL THEN 'unavailable' ELSE d.battery_status END AS battery_status,d.battery_health,d.battery_capacity_percent,d.battery_reported_at,d.last_entity_sync FROM cc.device_sync_state s JOIN cc.devices d ON d.customer_id=s.customer_id WHERE s.customer_id=$1 AND d.removed_at IS NULL ORDER BY d.org_unit_path DESC NULLS LAST,d.device_id DESC OFFSET $2 LIMIT $3",
+    "values": ["C0123456", 0, 100]
+  },
+  "device.page.sort.orgUnitPath.desc.count": {
+    "text": "SELECT count(*)::integer AS matching FROM cc.device_sync_state s JOIN cc.devices d ON d.customer_id=s.customer_id WHERE s.customer_id=$1 AND d.removed_at IS NULL",
+    "values": ["C0123456"]
+  },
+  "device.page.sort.status.asc.rows": {
+    "text": "SELECT d.device_id,d.serial_number,d.model,d.asset_tag,d.org_unit_path,d.last_contact,to_char(d.auto_update_through,'YYYY-MM-DD') AS auto_update_through,d.annotated_location,d.annotated_user,d.notes,d.status,CASE WHEN s.telemetry_failure IS NOT NULL THEN 'unavailable' ELSE d.battery_status END AS battery_status,d.battery_health,d.battery_capacity_percent,d.battery_reported_at,d.last_entity_sync FROM cc.device_sync_state s JOIN cc.devices d ON d.customer_id=s.customer_id WHERE s.customer_id=$1 AND d.removed_at IS NULL ORDER BY d.status ASC NULLS LAST,d.device_id ASC OFFSET $2 LIMIT $3",
+    "values": ["C0123456", 0, 100]
+  },
+  "device.page.sort.status.asc.count": {
+    "text": "SELECT count(*)::integer AS matching FROM cc.device_sync_state s JOIN cc.devices d ON d.customer_id=s.customer_id WHERE s.customer_id=$1 AND d.removed_at IS NULL",
+    "values": ["C0123456"]
+  },
+  "device.page.sort.status.desc.rows": {
+    "text": "SELECT d.device_id,d.serial_number,d.model,d.asset_tag,d.org_unit_path,d.last_contact,to_char(d.auto_update_through,'YYYY-MM-DD') AS auto_update_through,d.annotated_location,d.annotated_user,d.notes,d.status,CASE WHEN s.telemetry_failure IS NOT NULL THEN 'unavailable' ELSE d.battery_status END AS battery_status,d.battery_health,d.battery_capacity_percent,d.battery_reported_at,d.last_entity_sync FROM cc.device_sync_state s JOIN cc.devices d ON d.customer_id=s.customer_id WHERE s.customer_id=$1 AND d.removed_at IS NULL ORDER BY d.status DESC NULLS LAST,d.device_id DESC OFFSET $2 LIMIT $3",
+    "values": ["C0123456", 0, 100]
+  },
+  "device.page.sort.status.desc.count": {
+    "text": "SELECT count(*)::integer AS matching FROM cc.device_sync_state s JOIN cc.devices d ON d.customer_id=s.customer_id WHERE s.customer_id=$1 AND d.removed_at IS NULL",
+    "values": ["C0123456"]
+  },
+  "device.page.sort.battery.asc.rows": {
+    "text": "SELECT d.device_id,d.serial_number,d.model,d.asset_tag,d.org_unit_path,d.last_contact,to_char(d.auto_update_through,'YYYY-MM-DD') AS auto_update_through,d.annotated_location,d.annotated_user,d.notes,d.status,CASE WHEN s.telemetry_failure IS NOT NULL THEN 'unavailable' ELSE d.battery_status END AS battery_status,d.battery_health,d.battery_capacity_percent,d.battery_reported_at,d.last_entity_sync FROM cc.device_sync_state s JOIN cc.devices d ON d.customer_id=s.customer_id WHERE s.customer_id=$1 AND d.removed_at IS NULL ORDER BY CASE WHEN s.telemetry_failure IS NOT NULL THEN 4 WHEN d.battery_status='reported' THEN CASE d.battery_health WHEN 'replace-now' THEN 0 WHEN 'replace-soon' THEN 1 ELSE 2 END WHEN d.battery_status='no-report' THEN 3 ELSE 4 END ASC NULLS LAST,d.device_id ASC OFFSET $2 LIMIT $3",
+    "values": ["C0123456", 0, 100]
+  },
+  "device.page.sort.battery.asc.count": {
+    "text": "SELECT count(*)::integer AS matching FROM cc.device_sync_state s JOIN cc.devices d ON d.customer_id=s.customer_id WHERE s.customer_id=$1 AND d.removed_at IS NULL",
+    "values": ["C0123456"]
+  },
+  "device.page.sort.battery.desc.rows": {
+    "text": "SELECT d.device_id,d.serial_number,d.model,d.asset_tag,d.org_unit_path,d.last_contact,to_char(d.auto_update_through,'YYYY-MM-DD') AS auto_update_through,d.annotated_location,d.annotated_user,d.notes,d.status,CASE WHEN s.telemetry_failure IS NOT NULL THEN 'unavailable' ELSE d.battery_status END AS battery_status,d.battery_health,d.battery_capacity_percent,d.battery_reported_at,d.last_entity_sync FROM cc.device_sync_state s JOIN cc.devices d ON d.customer_id=s.customer_id WHERE s.customer_id=$1 AND d.removed_at IS NULL ORDER BY CASE WHEN s.telemetry_failure IS NOT NULL THEN 4 WHEN d.battery_status='reported' THEN CASE d.battery_health WHEN 'replace-now' THEN 0 WHEN 'replace-soon' THEN 1 ELSE 2 END WHEN d.battery_status='no-report' THEN 3 ELSE 4 END DESC NULLS LAST,d.device_id DESC OFFSET $2 LIMIT $3",
+    "values": ["C0123456", 0, 100]
+  },
+  "device.page.sort.battery.desc.count": {
+    "text": "SELECT count(*)::integer AS matching FROM cc.device_sync_state s JOIN cc.devices d ON d.customer_id=s.customer_id WHERE s.customer_id=$1 AND d.removed_at IS NULL",
+    "values": ["C0123456"]
+  },
+  "device.page.sort.lastContact.asc.rows": {
+    "text": "SELECT d.device_id,d.serial_number,d.model,d.asset_tag,d.org_unit_path,d.last_contact,to_char(d.auto_update_through,'YYYY-MM-DD') AS auto_update_through,d.annotated_location,d.annotated_user,d.notes,d.status,CASE WHEN s.telemetry_failure IS NOT NULL THEN 'unavailable' ELSE d.battery_status END AS battery_status,d.battery_health,d.battery_capacity_percent,d.battery_reported_at,d.last_entity_sync FROM cc.device_sync_state s JOIN cc.devices d ON d.customer_id=s.customer_id WHERE s.customer_id=$1 AND d.removed_at IS NULL ORDER BY d.last_contact ASC NULLS LAST,d.device_id ASC OFFSET $2 LIMIT $3",
+    "values": ["C0123456", 0, 100]
+  },
+  "device.page.sort.lastContact.asc.count": {
+    "text": "SELECT count(*)::integer AS matching FROM cc.device_sync_state s JOIN cc.devices d ON d.customer_id=s.customer_id WHERE s.customer_id=$1 AND d.removed_at IS NULL",
+    "values": ["C0123456"]
+  },
+  "device.page.sort.lastContact.desc.rows": {
+    "text": "SELECT d.device_id,d.serial_number,d.model,d.asset_tag,d.org_unit_path,d.last_contact,to_char(d.auto_update_through,'YYYY-MM-DD') AS auto_update_through,d.annotated_location,d.annotated_user,d.notes,d.status,CASE WHEN s.telemetry_failure IS NOT NULL THEN 'unavailable' ELSE d.battery_status END AS battery_status,d.battery_health,d.battery_capacity_percent,d.battery_reported_at,d.last_entity_sync FROM cc.device_sync_state s JOIN cc.devices d ON d.customer_id=s.customer_id WHERE s.customer_id=$1 AND d.removed_at IS NULL ORDER BY d.last_contact DESC NULLS LAST,d.device_id DESC OFFSET $2 LIMIT $3",
+    "values": ["C0123456", 0, 100]
+  },
+  "device.page.sort.lastContact.desc.count": {
+    "text": "SELECT count(*)::integer AS matching FROM cc.device_sync_state s JOIN cc.devices d ON d.customer_id=s.customer_id WHERE s.customer_id=$1 AND d.removed_at IS NULL",
+    "values": ["C0123456"]
+  },
+  "device.page.sort.annotatedLocation.asc.rows": {
+    "text": "SELECT d.device_id,d.serial_number,d.model,d.asset_tag,d.org_unit_path,d.last_contact,to_char(d.auto_update_through,'YYYY-MM-DD') AS auto_update_through,d.annotated_location,d.annotated_user,d.notes,d.status,CASE WHEN s.telemetry_failure IS NOT NULL THEN 'unavailable' ELSE d.battery_status END AS battery_status,d.battery_health,d.battery_capacity_percent,d.battery_reported_at,d.last_entity_sync FROM cc.device_sync_state s JOIN cc.devices d ON d.customer_id=s.customer_id WHERE s.customer_id=$1 AND d.removed_at IS NULL ORDER BY d.annotated_location ASC NULLS LAST,d.device_id ASC OFFSET $2 LIMIT $3",
+    "values": ["C0123456", 0, 100]
+  },
+  "device.page.sort.annotatedLocation.asc.count": {
+    "text": "SELECT count(*)::integer AS matching FROM cc.device_sync_state s JOIN cc.devices d ON d.customer_id=s.customer_id WHERE s.customer_id=$1 AND d.removed_at IS NULL",
+    "values": ["C0123456"]
+  },
+  "device.page.sort.annotatedLocation.desc.rows": {
+    "text": "SELECT d.device_id,d.serial_number,d.model,d.asset_tag,d.org_unit_path,d.last_contact,to_char(d.auto_update_through,'YYYY-MM-DD') AS auto_update_through,d.annotated_location,d.annotated_user,d.notes,d.status,CASE WHEN s.telemetry_failure IS NOT NULL THEN 'unavailable' ELSE d.battery_status END AS battery_status,d.battery_health,d.battery_capacity_percent,d.battery_reported_at,d.last_entity_sync FROM cc.device_sync_state s JOIN cc.devices d ON d.customer_id=s.customer_id WHERE s.customer_id=$1 AND d.removed_at IS NULL ORDER BY d.annotated_location DESC NULLS LAST,d.device_id DESC OFFSET $2 LIMIT $3",
+    "values": ["C0123456", 0, 100]
+  },
+  "device.page.sort.annotatedLocation.desc.count": {
+    "text": "SELECT count(*)::integer AS matching FROM cc.device_sync_state s JOIN cc.devices d ON d.customer_id=s.customer_id WHERE s.customer_id=$1 AND d.removed_at IS NULL",
+    "values": ["C0123456"]
+  },
+  "device.page.sort.annotatedUser.asc.rows": {
+    "text": "SELECT d.device_id,d.serial_number,d.model,d.asset_tag,d.org_unit_path,d.last_contact,to_char(d.auto_update_through,'YYYY-MM-DD') AS auto_update_through,d.annotated_location,d.annotated_user,d.notes,d.status,CASE WHEN s.telemetry_failure IS NOT NULL THEN 'unavailable' ELSE d.battery_status END AS battery_status,d.battery_health,d.battery_capacity_percent,d.battery_reported_at,d.last_entity_sync FROM cc.device_sync_state s JOIN cc.devices d ON d.customer_id=s.customer_id WHERE s.customer_id=$1 AND d.removed_at IS NULL ORDER BY d.annotated_user ASC NULLS LAST,d.device_id ASC OFFSET $2 LIMIT $3",
+    "values": ["C0123456", 0, 100]
+  },
+  "device.page.sort.annotatedUser.asc.count": {
+    "text": "SELECT count(*)::integer AS matching FROM cc.device_sync_state s JOIN cc.devices d ON d.customer_id=s.customer_id WHERE s.customer_id=$1 AND d.removed_at IS NULL",
+    "values": ["C0123456"]
+  },
+  "device.page.sort.annotatedUser.desc.rows": {
+    "text": "SELECT d.device_id,d.serial_number,d.model,d.asset_tag,d.org_unit_path,d.last_contact,to_char(d.auto_update_through,'YYYY-MM-DD') AS auto_update_through,d.annotated_location,d.annotated_user,d.notes,d.status,CASE WHEN s.telemetry_failure IS NOT NULL THEN 'unavailable' ELSE d.battery_status END AS battery_status,d.battery_health,d.battery_capacity_percent,d.battery_reported_at,d.last_entity_sync FROM cc.device_sync_state s JOIN cc.devices d ON d.customer_id=s.customer_id WHERE s.customer_id=$1 AND d.removed_at IS NULL ORDER BY d.annotated_user DESC NULLS LAST,d.device_id DESC OFFSET $2 LIMIT $3",
+    "values": ["C0123456", 0, 100]
+  },
+  "device.page.sort.annotatedUser.desc.count": {
+    "text": "SELECT count(*)::integer AS matching FROM cc.device_sync_state s JOIN cc.devices d ON d.customer_id=s.customer_id WHERE s.customer_id=$1 AND d.removed_at IS NULL",
+    "values": ["C0123456"]
+  },
+  "device.page.sort.notes.asc.rows": {
+    "text": "SELECT d.device_id,d.serial_number,d.model,d.asset_tag,d.org_unit_path,d.last_contact,to_char(d.auto_update_through,'YYYY-MM-DD') AS auto_update_through,d.annotated_location,d.annotated_user,d.notes,d.status,CASE WHEN s.telemetry_failure IS NOT NULL THEN 'unavailable' ELSE d.battery_status END AS battery_status,d.battery_health,d.battery_capacity_percent,d.battery_reported_at,d.last_entity_sync FROM cc.device_sync_state s JOIN cc.devices d ON d.customer_id=s.customer_id WHERE s.customer_id=$1 AND d.removed_at IS NULL ORDER BY d.notes ASC NULLS LAST,d.device_id ASC OFFSET $2 LIMIT $3",
+    "values": ["C0123456", 0, 100]
+  },
+  "device.page.sort.notes.asc.count": {
+    "text": "SELECT count(*)::integer AS matching FROM cc.device_sync_state s JOIN cc.devices d ON d.customer_id=s.customer_id WHERE s.customer_id=$1 AND d.removed_at IS NULL",
+    "values": ["C0123456"]
+  },
+  "device.page.sort.notes.desc.rows": {
+    "text": "SELECT d.device_id,d.serial_number,d.model,d.asset_tag,d.org_unit_path,d.last_contact,to_char(d.auto_update_through,'YYYY-MM-DD') AS auto_update_through,d.annotated_location,d.annotated_user,d.notes,d.status,CASE WHEN s.telemetry_failure IS NOT NULL THEN 'unavailable' ELSE d.battery_status END AS battery_status,d.battery_health,d.battery_capacity_percent,d.battery_reported_at,d.last_entity_sync FROM cc.device_sync_state s JOIN cc.devices d ON d.customer_id=s.customer_id WHERE s.customer_id=$1 AND d.removed_at IS NULL ORDER BY d.notes DESC NULLS LAST,d.device_id DESC OFFSET $2 LIMIT $3",
+    "values": ["C0123456", 0, 100]
+  },
+  "device.page.sort.notes.desc.count": {
+    "text": "SELECT count(*)::integer AS matching FROM cc.device_sync_state s JOIN cc.devices d ON d.customer_id=s.customer_id WHERE s.customer_id=$1 AND d.removed_at IS NULL",
+    "values": ["C0123456"]
+  },
+  "device.page.sort.autoUpdateThrough.asc.rows": {
+    "text": "SELECT d.device_id,d.serial_number,d.model,d.asset_tag,d.org_unit_path,d.last_contact,to_char(d.auto_update_through,'YYYY-MM-DD') AS auto_update_through,d.annotated_location,d.annotated_user,d.notes,d.status,CASE WHEN s.telemetry_failure IS NOT NULL THEN 'unavailable' ELSE d.battery_status END AS battery_status,d.battery_health,d.battery_capacity_percent,d.battery_reported_at,d.last_entity_sync FROM cc.device_sync_state s JOIN cc.devices d ON d.customer_id=s.customer_id WHERE s.customer_id=$1 AND d.removed_at IS NULL ORDER BY d.auto_update_through ASC NULLS LAST,d.device_id ASC OFFSET $2 LIMIT $3",
+    "values": ["C0123456", 0, 100]
+  },
+  "device.page.sort.autoUpdateThrough.asc.count": {
+    "text": "SELECT count(*)::integer AS matching FROM cc.device_sync_state s JOIN cc.devices d ON d.customer_id=s.customer_id WHERE s.customer_id=$1 AND d.removed_at IS NULL",
+    "values": ["C0123456"]
+  },
+  "device.page.sort.autoUpdateThrough.desc.rows": {
+    "text": "SELECT d.device_id,d.serial_number,d.model,d.asset_tag,d.org_unit_path,d.last_contact,to_char(d.auto_update_through,'YYYY-MM-DD') AS auto_update_through,d.annotated_location,d.annotated_user,d.notes,d.status,CASE WHEN s.telemetry_failure IS NOT NULL THEN 'unavailable' ELSE d.battery_status END AS battery_status,d.battery_health,d.battery_capacity_percent,d.battery_reported_at,d.last_entity_sync FROM cc.device_sync_state s JOIN cc.devices d ON d.customer_id=s.customer_id WHERE s.customer_id=$1 AND d.removed_at IS NULL ORDER BY d.auto_update_through DESC NULLS LAST,d.device_id DESC OFFSET $2 LIMIT $3",
+    "values": ["C0123456", 0, 100]
+  },
+  "device.page.sort.autoUpdateThrough.desc.count": {
+    "text": "SELECT count(*)::integer AS matching FROM cc.device_sync_state s JOIN cc.devices d ON d.customer_id=s.customer_id WHERE s.customer_id=$1 AND d.removed_at IS NULL",
+    "values": ["C0123456"]
+  },
+  "device.stale-ids": {
+    "text": "SELECT d.device_id FROM cc.device_sync_state s JOIN cc.devices d ON d.customer_id=s.customer_id WHERE s.customer_id=$1 AND d.removed_at IS NULL AND d.asset_tag ILIKE $2 AND d.last_entity_sync<$3::timestamptz ORDER BY d.device_id LIMIT 100000",
+    "values": ["C0123456", "HS-04%", "2026-10-05T12:00:00.000Z"]
+  },
+  "device.stale-ids.selection": {
+    "text": "SELECT d.device_id FROM cc.device_sync_state s JOIN cc.devices d ON d.customer_id=s.customer_id WHERE s.customer_id=$1 AND d.removed_at IS NULL AND (((d.asset_tag ILIKE $2) OR d.device_id=ANY($3::text[])) AND NOT d.device_id=ANY($4::text[])) AND d.last_entity_sync<$5::timestamptz ORDER BY d.device_id LIMIT 100000",
+    "values": ["C0123456", "HS-04%", ["d9"], ["d1"], "2026-10-05T12:00:00.000Z"]
+  },
+  "device.ids": {
+    "text": "SELECT d.device_id FROM cc.device_sync_state s JOIN cc.devices d ON d.customer_id=s.customer_id WHERE s.customer_id=$1 AND d.removed_at IS NULL AND d.asset_tag ILIKE $2 ORDER BY CASE WHEN s.telemetry_failure IS NOT NULL THEN 4 WHEN d.battery_status='reported' THEN CASE d.battery_health WHEN 'replace-now' THEN 0 WHEN 'replace-soon' THEN 1 ELSE 2 END WHEN d.battery_status='no-report' THEN 3 ELSE 4 END DESC NULLS LAST,d.device_id DESC LIMIT $3",
+    "values": ["C0123456", "HS-04%", 100000]
+  },
+  "device.ids.group": {
+    "text": "SELECT d.device_id FROM cc.device_sync_state s JOIN cc.devices d ON d.customer_id=s.customer_id WHERE s.customer_id=$1 AND d.removed_at IS NULL AND coalesce(d.model,'')=$2 ORDER BY d.serial_number ASC NULLS LAST,d.device_id ASC LIMIT $3",
+    "values": ["C0123456", "Lenovo 100e", 10]
+  },
+  "device.rows-by-id": {
+    "text": "SELECT d.device_id AS device_id,d.record_version+COALESCE(s.telemetry_version,1) AS entry_version,CASE WHEN requested.version IS NULL OR requested.version IS DISTINCT FROM d.record_version+COALESCE(s.telemetry_version,1) THEN d.serial_number END AS serial_number,CASE WHEN requested.version IS NULL OR requested.version IS DISTINCT FROM d.record_version+COALESCE(s.telemetry_version,1) THEN d.model END AS model,CASE WHEN requested.version IS NULL OR requested.version IS DISTINCT FROM d.record_version+COALESCE(s.telemetry_version,1) THEN d.asset_tag END AS asset_tag,CASE WHEN requested.version IS NULL OR requested.version IS DISTINCT FROM d.record_version+COALESCE(s.telemetry_version,1) THEN d.org_unit_path END AS org_unit_path,CASE WHEN requested.version IS NULL OR requested.version IS DISTINCT FROM d.record_version+COALESCE(s.telemetry_version,1) THEN d.last_contact END AS last_contact,CASE WHEN requested.version IS NULL OR requested.version IS DISTINCT FROM d.record_version+COALESCE(s.telemetry_version,1) THEN d.annotated_location END AS annotated_location,CASE WHEN requested.version IS NULL OR requested.version IS DISTINCT FROM d.record_version+COALESCE(s.telemetry_version,1) THEN d.annotated_user END AS annotated_user,CASE WHEN requested.version IS NULL OR requested.version IS DISTINCT FROM d.record_version+COALESCE(s.telemetry_version,1) THEN d.notes END AS notes,CASE WHEN requested.version IS NULL OR requested.version IS DISTINCT FROM d.record_version+COALESCE(s.telemetry_version,1) THEN d.status END AS status,CASE WHEN requested.version IS NULL OR requested.version IS DISTINCT FROM d.record_version+COALESCE(s.telemetry_version,1) THEN CASE WHEN s.telemetry_failure IS NOT NULL THEN 'unavailable' ELSE d.battery_status END END AS battery_status,CASE WHEN requested.version IS NULL OR requested.version IS DISTINCT FROM d.record_version+COALESCE(s.telemetry_version,1) THEN d.battery_health END AS battery_health,CASE WHEN requested.version IS NULL OR requested.version IS DISTINCT FROM d.record_version+COALESCE(s.telemetry_version,1) THEN d.battery_capacity_percent END AS battery_capacity_percent,CASE WHEN requested.version IS NULL OR requested.version IS DISTINCT FROM d.record_version+COALESCE(s.telemetry_version,1) THEN d.battery_reported_at END AS battery_reported_at,CASE WHEN requested.version IS NULL OR requested.version IS DISTINCT FROM d.record_version+COALESCE(s.telemetry_version,1) THEN d.last_entity_sync END AS last_entity_sync,CASE WHEN requested.version IS NULL OR requested.version IS DISTINCT FROM d.record_version+COALESCE(s.telemetry_version,1) THEN d.removed_at END AS removed_at,to_char(d.auto_update_through,'YYYY-MM-DD') AS auto_update_through FROM cc.device_sync_state s JOIN cc.devices d ON d.customer_id=s.customer_id JOIN unnest($2::text[],$3::bigint[]) AS requested(device_id,version) ON requested.device_id=d.device_id WHERE s.customer_id=$1",
+    "values": ["C0123456", ["d2", "d1"], [null, 9]]
+  },
+  "device.stale-count": {
+    "text": "SELECT count(*)::integer AS stale FROM cc.device_sync_state s JOIN cc.devices d ON d.customer_id=s.customer_id WHERE s.customer_id=$1 AND d.removed_at IS NULL AND d.asset_tag ILIKE $2 AND d.last_entity_sync<$3::timestamptz",
+    "values": ["C0123456", "HS-04%", "2026-10-05T12:00:00.000Z"]
+  },
+  "device.refreshing": {
+    "text": "SELECT EXISTS(SELECT 1 FROM cc.entity_sync_jobs WHERE customer_id=$1 AND finished_at IS NULL AND created_at>clock_timestamp()-interval '2 hours') AS refreshing",
+    "values": ["C0123456"]
+  },
+  "device.detail": {
+    "text": "SELECT d.device_id,d.serial_number,d.model,d.asset_tag,d.org_unit_path,d.last_contact,to_char(d.auto_update_through,'YYYY-MM-DD') AS auto_update_through,d.annotated_location,d.annotated_user,d.notes,d.status,CASE WHEN s.telemetry_failure IS NOT NULL THEN 'unavailable' ELSE d.battery_status END AS battery_status,d.battery_health,d.battery_capacity_percent,d.battery_reported_at,d.last_entity_sync,CASE WHEN s.telemetry_failure IS NOT NULL THEN '[]'::jsonb ELSE d.battery_reports END AS battery_reports,d.removed_at FROM cc.device_sync_state s JOIN cc.devices d ON d.customer_id=s.customer_id WHERE s.customer_id=$1 AND d.device_id=$2",
+    "values": ["C0123456", "d1"]
+  },
+  "device.org-units": {
+    "text": "SELECT d.org_unit_path,count(*)::integer AS devices FROM cc.device_sync_state s JOIN cc.devices d ON d.customer_id=s.customer_id WHERE s.customer_id=$1 AND d.removed_at IS NULL GROUP BY d.org_unit_path ORDER BY d.org_unit_path LIMIT 10000",
+    "values": ["C0123456"]
+  },
+  "device.fleet-status": {
+    "text": "SELECT d.org_unit_path,\n      count(*)::integer AS total,\n      count(*) FILTER (WHERE d.status='ACTIVE')::integer AS active,\n      count(*) FILTER (WHERE d.status='DISABLED')::integer AS disabled,\n      count(*) FILTER (WHERE d.status IN ('ACTIVE','DISABLED'))::integer AS population,\n      count(*) FILTER (WHERE d.status='DEPROVISIONED')::integer AS deprovisioned,\n      count(*) FILTER (WHERE d.status IS NULL OR d.status NOT IN ('ACTIVE','DISABLED','DEPROVISIONED'))::integer AS other_status,\n      count(*) FILTER (WHERE d.status IN ('ACTIVE','DISABLED') AND (d.last_contact>=$2::timestamptz))::integer AS days_0_7,\n      count(*) FILTER (WHERE d.status IN ('ACTIVE','DISABLED') AND (d.last_contact>=$3::timestamptz AND d.last_contact<$2::timestamptz))::integer AS days_8_28,\n      count(*) FILTER (WHERE d.status IN ('ACTIVE','DISABLED') AND (d.last_contact>=$4::timestamptz AND d.last_contact<$3::timestamptz))::integer AS days_29_90,\n      count(*) FILTER (WHERE d.status IN ('ACTIVE','DISABLED') AND (d.last_contact<$4::timestamptz))::integer AS over_90,\n      count(*) FILTER (WHERE d.status IN ('ACTIVE','DISABLED') AND (d.last_contact IS NULL))::integer AS never,\n      count(*) FILTER (WHERE d.status IN ('ACTIVE','DISABLED') AND (d.last_contact<$3::timestamptz OR d.last_contact IS NULL))::integer AS no_recent_contact,\n      count(*) FILTER (WHERE d.status IN ('ACTIVE','DISABLED') AND (s.telemetry_failure IS NULL AND d.battery_status='reported' AND d.battery_health='normal'))::integer AS battery_normal,\n      count(*) FILTER (WHERE d.status IN ('ACTIVE','DISABLED') AND (s.telemetry_failure IS NULL AND d.battery_status='reported' AND d.battery_health='replace-soon'))::integer AS battery_replace_soon,\n      count(*) FILTER (WHERE d.status IN ('ACTIVE','DISABLED') AND (s.telemetry_failure IS NULL AND d.battery_status='reported' AND d.battery_health='replace-now'))::integer AS battery_replace_now,\n      count(*) FILTER (WHERE d.status IN ('ACTIVE','DISABLED') AND (CASE WHEN s.telemetry_failure IS NOT NULL THEN 'unavailable' ELSE d.battery_status END='no-report'))::integer AS battery_no_report,\n      count(*) FILTER (WHERE d.status IN ('ACTIVE','DISABLED') AND (CASE WHEN s.telemetry_failure IS NOT NULL THEN 'unavailable' ELSE d.battery_status END='unavailable'))::integer AS battery_unavailable,\n      count(*) FILTER (WHERE d.status IN ('ACTIVE','DISABLED') AND (d.auto_update_through<$5::date))::integer AS expired,\n      count(*) FILTER (WHERE d.status IN ('ACTIVE','DISABLED') AND (d.auto_update_through>=$5::date AND d.auto_update_through<$6::date))::integer AS within_12_months,\n      count(*) FILTER (WHERE d.status IN ('ACTIVE','DISABLED') AND (d.auto_update_through>=$6::date))::integer AS later,\n      count(*) FILTER (WHERE d.status IN ('ACTIVE','DISABLED') AND (d.auto_update_through IS NULL))::integer AS no_data\n      FROM cc.device_sync_state s JOIN cc.devices d ON d.customer_id=s.customer_id WHERE s.customer_id=$1 AND d.removed_at IS NULL GROUP BY d.org_unit_path",
+    "values": [
+      "C0123456",
+      "2026-11-29T12:00:00.000Z",
+      "2026-10-08T12:00:00.000Z",
+      "2026-08-07T12:00:00.000Z",
+      "2026-12-06",
+      "2027-12-06"
+    ]
+  },
+  "device.selection-count": {
+    "text": "SELECT count(*)::integer AS selected FROM cc.device_sync_state s JOIN cc.devices d ON d.customer_id=s.customer_id WHERE s.customer_id=$1 AND d.removed_at IS NULL AND (((d.asset_tag ILIKE $2) OR d.device_id=ANY($3::text[])) AND NOT d.device_id=ANY($4::text[]))",
+    "values": ["C0123456", "HS-04%", ["d9"], ["d1"]]
+  },
+  "device.selection-count.empty": {
+    "text": "SELECT count(*)::integer AS selected FROM cc.device_sync_state s JOIN cc.devices d ON d.customer_id=s.customer_id WHERE s.customer_id=$1 AND d.removed_at IS NULL AND FALSE",
+    "values": ["C0123456"]
+  },
+  "device.selection-count.term-empty": {
+    "text": "SELECT count(*)::integer AS selected FROM cc.device_sync_state s JOIN cc.devices d ON d.customer_id=s.customer_id WHERE s.customer_id=$1 AND d.removed_at IS NULL AND (TRUE)",
+    "values": ["C0123456"]
+  },
+  "device.selection-count.group": {
+    "text": "SELECT count(*)::integer AS selected FROM cc.device_sync_state s JOIN cc.devices d ON d.customer_id=s.customer_id WHERE s.customer_id=$1 AND d.removed_at IS NULL AND ((d.asset_tag ILIKE $2 AND CASE WHEN s.telemetry_failure IS NOT NULL THEN 'unavailable' WHEN d.battery_status='reported' THEN d.battery_health ELSE d.battery_status END=$3))",
+    "values": ["C0123456", "HS-04%", "replace-soon"]
+  },
+  "device.selection-ordered-ids": {
+    "text": "SELECT d.device_id FROM cc.device_sync_state s JOIN cc.devices d ON d.customer_id=s.customer_id WHERE s.customer_id=$1 AND d.removed_at IS NULL AND (((d.asset_tag ILIKE $2) OR d.device_id=ANY($3::text[])) AND NOT d.device_id=ANY($4::text[])) ORDER BY d.serial_number ASC NULLS LAST,d.device_id ASC LIMIT $5",
+    "values": ["C0123456", "HS-04%", ["d9"], ["d1"], 100001]
+  },
+  "device.selection-ids": {
+    "text": "SELECT d.device_id,d.serial_number,d.org_unit_path,d.annotated_location,d.annotated_user,d.notes,d.status,d.status_observed_at,d.last_entity_sync,d.removed_at FROM cc.device_sync_state s JOIN cc.devices d ON d.customer_id=s.customer_id WHERE s.customer_id=$1 AND ((d.removed_at IS NULL AND d.asset_tag ILIKE $2) OR d.device_id=ANY($3::text[])) AND NOT d.device_id=ANY($4::text[]) ORDER BY d.device_id LIMIT $5",
+    "values": ["C0123456", "HS-04%", ["d9"], ["d1"], 100001]
+  },
+  "device.selection-ids.additions": {
+    "text": "SELECT d.device_id,d.serial_number,d.org_unit_path,d.annotated_location,d.annotated_user,d.notes,d.status,d.status_observed_at,d.last_entity_sync,d.removed_at FROM cc.device_sync_state s JOIN cc.devices d ON d.customer_id=s.customer_id WHERE s.customer_id=$1 AND (d.device_id=ANY($2::text[])) ORDER BY d.device_id LIMIT $3",
+    "values": ["C0123456", ["d9"], 100001]
+  },
+  "device.selection-ids.empty": {
+    "text": "SELECT d.device_id,d.serial_number,d.org_unit_path,d.annotated_location,d.annotated_user,d.notes,d.status,d.status_observed_at,d.last_entity_sync,d.removed_at FROM cc.device_sync_state s JOIN cc.devices d ON d.customer_id=s.customer_id WHERE s.customer_id=$1 AND FALSE ORDER BY d.device_id LIMIT $2",
+    "values": ["C0123456", 100001]
+  },
+  "device.selection-ids.group": {
+    "text": "SELECT d.device_id,d.serial_number,d.org_unit_path,d.annotated_location,d.annotated_user,d.notes,d.status,d.status_observed_at,d.last_entity_sync,d.removed_at FROM cc.device_sync_state s JOIN cc.devices d ON d.customer_id=s.customer_id WHERE s.customer_id=$1 AND ((d.removed_at IS NULL AND d.asset_tag ILIKE $2 AND CASE WHEN s.telemetry_failure IS NOT NULL THEN 'unavailable' WHEN d.battery_status='reported' THEN d.battery_health ELSE d.battery_status END=$3)) ORDER BY d.device_id LIMIT $4",
+    "values": ["C0123456", "HS-04%", "replace-soon", 100001]
+  },
+  "device.selected-among": {
+    "text": "SELECT d.device_id FROM cc.device_sync_state s JOIN cc.devices d ON d.customer_id=s.customer_id WHERE s.customer_id=$1 AND d.removed_at IS NULL AND (((d.asset_tag ILIKE $3) OR d.device_id=ANY($4::text[])) AND NOT d.device_id=ANY($5::text[])) AND d.device_id=ANY($2::text[])",
+    "values": ["C0123456", ["d1", "d2"], "HS-04%", ["d9"], ["d1"]]
+  },
+  "device.matching-among": {
+    "text": "SELECT d.device_id FROM cc.device_sync_state s JOIN cc.devices d ON d.customer_id=s.customer_id WHERE s.customer_id=$1 AND d.removed_at IS NULL AND d.model ILIKE $3 AND d.device_id=ANY($2::text[])",
+    "values": ["C0123456", ["d1"], "%Lenovo%"]
+  },
+  "device.matching-among.group": {
+    "text": "SELECT d.device_id FROM cc.device_sync_state s JOIN cc.devices d ON d.customer_id=s.customer_id WHERE s.customer_id=$1 AND d.removed_at IS NULL AND d.org_unit_path=$3 AND d.device_id=ANY($2::text[])",
+    "values": ["C0123456", ["d1"], "/School A"]
+  },
+  "device.groups.by-org-unit.groups": {
+    "text": "SELECT d.org_unit_path AS key,count(*)::integer AS devices FROM cc.device_sync_state s JOIN cc.devices d ON d.customer_id=s.customer_id WHERE s.customer_id=$1 AND d.removed_at IS NULL GROUP BY 1 ORDER BY key ASC OFFSET $2 LIMIT $3",
+    "values": ["C0123456", 0, 100]
+  },
+  "device.groups.by-org-unit.count": {
+    "text": "SELECT count(DISTINCT d.org_unit_path)::integer AS groups,count(*)::integer AS matching FROM cc.device_sync_state s JOIN cc.devices d ON d.customer_id=s.customer_id WHERE s.customer_id=$1 AND d.removed_at IS NULL",
+    "values": ["C0123456"]
+  },
+  "device.groups.by-model.groups": {
+    "text": "SELECT coalesce(d.model,'') AS key,count(*)::integer AS devices FROM cc.device_sync_state s JOIN cc.devices d ON d.customer_id=s.customer_id WHERE s.customer_id=$1 AND d.removed_at IS NULL GROUP BY 1 ORDER BY key ASC OFFSET $2 LIMIT $3",
+    "values": ["C0123456", 0, 100]
+  },
+  "device.groups.by-model.count": {
+    "text": "SELECT count(DISTINCT coalesce(d.model,''))::integer AS groups,count(*)::integer AS matching FROM cc.device_sync_state s JOIN cc.devices d ON d.customer_id=s.customer_id WHERE s.customer_id=$1 AND d.removed_at IS NULL",
+    "values": ["C0123456"]
+  },
+  "device.groups.by-battery.groups": {
+    "text": "SELECT CASE WHEN s.telemetry_failure IS NOT NULL THEN 'unavailable' WHEN d.battery_status='reported' THEN d.battery_health ELSE d.battery_status END AS key,count(*)::integer AS devices FROM cc.device_sync_state s JOIN cc.devices d ON d.customer_id=s.customer_id WHERE s.customer_id=$1 AND d.removed_at IS NULL GROUP BY 1 ORDER BY array_position(ARRAY['normal','replace-soon','replace-now','no-report','unavailable']::text[],CASE WHEN s.telemetry_failure IS NOT NULL THEN 'unavailable' WHEN d.battery_status='reported' THEN d.battery_health ELSE d.battery_status END) OFFSET $2 LIMIT $3",
+    "values": ["C0123456", 0, 100]
+  },
+  "device.groups.by-battery.count": {
+    "text": "SELECT count(DISTINCT CASE WHEN s.telemetry_failure IS NOT NULL THEN 'unavailable' WHEN d.battery_status='reported' THEN d.battery_health ELSE d.battery_status END)::integer AS groups,count(*)::integer AS matching FROM cc.device_sync_state s JOIN cc.devices d ON d.customer_id=s.customer_id WHERE s.customer_id=$1 AND d.removed_at IS NULL",
+    "values": ["C0123456"]
+  },
+  "device.groups.depth-2.groups": {
+    "text": "SELECT coalesce(d.model,'') AS key,count(*)::integer AS devices FROM cc.device_sync_state s JOIN cc.devices d ON d.customer_id=s.customer_id WHERE s.customer_id=$1 AND d.removed_at IS NULL AND (d.notes IS NULL OR d.notes='') AND d.org_unit_path=$2 GROUP BY 1 ORDER BY key ASC OFFSET $3 LIMIT $4",
+    "values": ["C0123456", "/School A", 0, 1000]
+  },
+  "device.groups.depth-2.count": {
+    "text": "SELECT count(DISTINCT coalesce(d.model,''))::integer AS groups,count(*)::integer AS matching FROM cc.device_sync_state s JOIN cc.devices d ON d.customer_id=s.customer_id WHERE s.customer_id=$1 AND d.removed_at IS NULL AND (d.notes IS NULL OR d.notes='') AND d.org_unit_path=$2",
+    "values": ["C0123456", "/School A"]
+  },
+  "device.groups.depth-3.groups": {
+    "text": "SELECT d.org_unit_path AS key,count(*)::integer AS devices FROM cc.device_sync_state s JOIN cc.devices d ON d.customer_id=s.customer_id WHERE s.customer_id=$1 AND d.removed_at IS NULL AND CASE WHEN s.telemetry_failure IS NOT NULL THEN 'unavailable' WHEN d.battery_status='reported' THEN d.battery_health ELSE d.battery_status END=$2 AND coalesce(d.model,'')=$3 GROUP BY 1 ORDER BY key ASC OFFSET $4 LIMIT $5",
+    "values": ["C0123456", "replace-soon", "", 0, 100]
+  },
+  "device.groups.depth-3.count": {
+    "text": "SELECT count(DISTINCT d.org_unit_path)::integer AS groups,count(*)::integer AS matching FROM cc.device_sync_state s JOIN cc.devices d ON d.customer_id=s.customer_id WHERE s.customer_id=$1 AND d.removed_at IS NULL AND CASE WHEN s.telemetry_failure IS NOT NULL THEN 'unavailable' WHEN d.battery_status='reported' THEN d.battery_health ELSE d.battery_status END=$2 AND coalesce(d.model,'')=$3",
+    "values": ["C0123456", "replace-soon", ""]
+  },
+  "device.selected-in": {
+    "text": "SELECT d.device_id FROM cc.device_sync_state s JOIN cc.devices d ON d.customer_id=s.customer_id WHERE s.customer_id=$1 AND d.removed_at IS NULL AND d.org_unit_path=$2 AND (TRUE)",
+    "values": ["C0123456", "/School A"]
+  },
+  "device.group-selection": {
+    "text": "SELECT concat_ws('|',CASE WHEN s.telemetry_failure IS NOT NULL THEN 'unavailable' WHEN d.battery_status='reported' THEN d.battery_health ELSE d.battery_status END,coalesce(d.model,'')) AS route,bool_and((d.device_id=ANY($3::text[]))) AS selected FROM cc.device_sync_state s JOIN cc.devices d ON d.customer_id=s.customer_id WHERE s.customer_id=$1 AND d.removed_at IS NULL GROUP BY CASE WHEN s.telemetry_failure IS NOT NULL THEN 'unavailable' WHEN d.battery_status='reported' THEN d.battery_health ELSE d.battery_status END,coalesce(d.model,'') HAVING concat_ws('|',CASE WHEN s.telemetry_failure IS NOT NULL THEN 'unavailable' WHEN d.battery_status='reported' THEN d.battery_health ELSE d.battery_status END,coalesce(d.model,''))=ANY($2::text[])",
+    "values": ["C0123456", ["replace-soon|Lenovo | 100e"], ["d9"]]
+  },
+  "device.group-selection.selection": {
+    "text": "SELECT concat_ws('|',d.org_unit_path,coalesce(d.model,'')) AS route,bool_and((((d.asset_tag ILIKE $3) OR d.device_id=ANY($4::text[])) AND NOT d.device_id=ANY($5::text[]))) AS selected FROM cc.device_sync_state s JOIN cc.devices d ON d.customer_id=s.customer_id WHERE s.customer_id=$1 AND d.removed_at IS NULL AND (d.notes IS NULL OR d.notes='') GROUP BY d.org_unit_path,coalesce(d.model,'') HAVING concat_ws('|',d.org_unit_path,coalesce(d.model,''))=ANY($2::text[])",
+    "values": ["C0123456", ["/School A|"], "HS-04%", ["d9"], ["d1"]]
+  },
+  "user.page.default.rows": {
+    "text": "SELECT u.user_id,u.primary_email,u.org_unit_path,u.given_name,u.family_name,u.full_name,u.suspended,u.suspension_reason,u.archived,u.last_login_time,u.creation_time,u.two_step_enrolled,u.is_admin,u.is_delegated_admin,u.department,u.title,u.aliases,u.custom_schemas,u.last_entity_sync,u.removed_at,u.record_version FROM cc.user_sync_state s JOIN cc.users u ON u.customer_id=s.customer_id WHERE s.customer_id=$1 AND u.removed_at IS NULL ORDER BY u.full_name ASC NULLS LAST,u.user_id ASC OFFSET $2 LIMIT $3",
+    "values": ["C0123456", 0, 100]
+  },
+  "user.page.default.count": {
+    "text": "SELECT count(*)::integer AS matching FROM cc.user_sync_state s JOIN cc.users u ON u.customer_id=s.customer_id WHERE s.customer_id=$1 AND u.removed_at IS NULL",
+    "values": ["C0123456"]
+  },
+  "user.page.paging.rows": {
+    "text": "SELECT u.user_id,u.primary_email,u.org_unit_path,u.given_name,u.family_name,u.full_name,u.suspended,u.suspension_reason,u.archived,u.last_login_time,u.creation_time,u.two_step_enrolled,u.is_admin,u.is_delegated_admin,u.department,u.title,u.aliases,u.custom_schemas,u.last_entity_sync,u.removed_at,u.record_version FROM cc.user_sync_state s JOIN cc.users u ON u.customer_id=s.customer_id WHERE s.customer_id=$1 AND u.removed_at IS NULL ORDER BY CASE WHEN u.archived THEN 'archived' WHEN u.suspended THEN 'suspended' ELSE 'active' END DESC NULLS LAST,u.user_id DESC OFFSET $2 LIMIT $3",
+    "values": ["C0123456", 200, 250]
+  },
+  "user.page.paging.count": {
+    "text": "SELECT count(*)::integer AS matching FROM cc.user_sync_state s JOIN cc.users u ON u.customer_id=s.customer_id WHERE s.customer_id=$1 AND u.removed_at IS NULL",
+    "values": ["C0123456"]
+  },
+  "user.page.escape-like.rows": {
+    "text": "SELECT u.user_id,u.primary_email,u.org_unit_path,u.given_name,u.family_name,u.full_name,u.suspended,u.suspension_reason,u.archived,u.last_login_time,u.creation_time,u.two_step_enrolled,u.is_admin,u.is_delegated_admin,u.department,u.title,u.aliases,u.custom_schemas,u.last_entity_sync,u.removed_at,u.record_version FROM cc.user_sync_state s JOIN cc.users u ON u.customer_id=s.customer_id WHERE s.customer_id=$1 AND u.removed_at IS NULL AND u.full_name ILIKE $2 ORDER BY u.full_name ASC NULLS LAST,u.user_id ASC OFFSET $3 LIMIT $4",
+    "values": ["C0123456", "%a\\_b%", 0, 100]
+  },
+  "user.page.escape-like.count": {
+    "text": "SELECT count(*)::integer AS matching FROM cc.user_sync_state s JOIN cc.users u ON u.customer_id=s.customer_id WHERE s.customer_id=$1 AND u.removed_at IS NULL AND u.full_name ILIKE $2",
+    "values": ["C0123456", "%a\\_b%"]
+  },
+  "user.page.hostile.rows": {
+    "text": "SELECT u.user_id,u.primary_email,u.org_unit_path,u.given_name,u.family_name,u.full_name,u.suspended,u.suspension_reason,u.archived,u.last_login_time,u.creation_time,u.two_step_enrolled,u.is_admin,u.is_delegated_admin,u.department,u.title,u.aliases,u.custom_schemas,u.last_entity_sync,u.removed_at,u.record_version FROM cc.user_sync_state s JOIN cc.users u ON u.customer_id=s.customer_id WHERE s.customer_id=$1 AND u.removed_at IS NULL AND lower(u.primary_email)=lower($2) AND u.org_unit_path=ANY($3::text[]) AND EXISTS(SELECT 1 FROM unnest(cc.user_attribute_values(u.custom_schemas #> $4::text[])) v WHERE v ILIKE $5) ORDER BY u.full_name ASC NULLS LAST,u.user_id ASC OFFSET $6 LIMIT $7",
+    "values": [
+      "C0123456",
+      "x'; DROP TABLE cc.users; --",
+      ["/x'; DROP TABLE cc.users; --"],
+      ["StudentInfo", "Homeroom"],
+      "%x'; DROP TABLE cc.users; --%",
+      0,
+      100
+    ]
+  },
+  "user.page.hostile.count": {
+    "text": "SELECT count(*)::integer AS matching FROM cc.user_sync_state s JOIN cc.users u ON u.customer_id=s.customer_id WHERE s.customer_id=$1 AND u.removed_at IS NULL AND lower(u.primary_email)=lower($2) AND u.org_unit_path=ANY($3::text[]) AND EXISTS(SELECT 1 FROM unnest(cc.user_attribute_values(u.custom_schemas #> $4::text[])) v WHERE v ILIKE $5)",
+    "values": [
+      "C0123456",
+      "x'; DROP TABLE cc.users; --",
+      ["/x'; DROP TABLE cc.users; --"],
+      ["StudentInfo", "Homeroom"],
+      "%x'; DROP TABLE cc.users; --%"
+    ]
+  },
+  "user.page.text-contains.rows": {
+    "text": "SELECT u.user_id,u.primary_email,u.org_unit_path,u.given_name,u.family_name,u.full_name,u.suspended,u.suspension_reason,u.archived,u.last_login_time,u.creation_time,u.two_step_enrolled,u.is_admin,u.is_delegated_admin,u.department,u.title,u.aliases,u.custom_schemas,u.last_entity_sync,u.removed_at,u.record_version FROM cc.user_sync_state s JOIN cc.users u ON u.customer_id=s.customer_id WHERE s.customer_id=$1 AND u.removed_at IS NULL AND u.department ILIKE $2 ORDER BY u.full_name ASC NULLS LAST,u.user_id ASC OFFSET $3 LIMIT $4",
+    "values": ["C0123456", "%Math%", 0, 100]
+  },
+  "user.page.text-contains.count": {
+    "text": "SELECT count(*)::integer AS matching FROM cc.user_sync_state s JOIN cc.users u ON u.customer_id=s.customer_id WHERE s.customer_id=$1 AND u.removed_at IS NULL AND u.department ILIKE $2",
+    "values": ["C0123456", "%Math%"]
+  },
+  "user.page.text-starts-with.rows": {
+    "text": "SELECT u.user_id,u.primary_email,u.org_unit_path,u.given_name,u.family_name,u.full_name,u.suspended,u.suspension_reason,u.archived,u.last_login_time,u.creation_time,u.two_step_enrolled,u.is_admin,u.is_delegated_admin,u.department,u.title,u.aliases,u.custom_schemas,u.last_entity_sync,u.removed_at,u.record_version FROM cc.user_sync_state s JOIN cc.users u ON u.customer_id=s.customer_id WHERE s.customer_id=$1 AND u.removed_at IS NULL AND u.title ILIKE $2 ORDER BY u.full_name ASC NULLS LAST,u.user_id ASC OFFSET $3 LIMIT $4",
+    "values": ["C0123456", "Coun%", 0, 100]
+  },
+  "user.page.text-starts-with.count": {
+    "text": "SELECT count(*)::integer AS matching FROM cc.user_sync_state s JOIN cc.users u ON u.customer_id=s.customer_id WHERE s.customer_id=$1 AND u.removed_at IS NULL AND u.title ILIKE $2",
+    "values": ["C0123456", "Coun%"]
+  },
+  "user.page.text-equals.rows": {
+    "text": "SELECT u.user_id,u.primary_email,u.org_unit_path,u.given_name,u.family_name,u.full_name,u.suspended,u.suspension_reason,u.archived,u.last_login_time,u.creation_time,u.two_step_enrolled,u.is_admin,u.is_delegated_admin,u.department,u.title,u.aliases,u.custom_schemas,u.last_entity_sync,u.removed_at,u.record_version FROM cc.user_sync_state s JOIN cc.users u ON u.customer_id=s.customer_id WHERE s.customer_id=$1 AND u.removed_at IS NULL AND lower(u.primary_email)=lower($2) ORDER BY u.full_name ASC NULLS LAST,u.user_id ASC OFFSET $3 LIMIT $4",
+    "values": ["C0123456", "a@example.org", 0, 100]
+  },
+  "user.page.text-equals.count": {
+    "text": "SELECT count(*)::integer AS matching FROM cc.user_sync_state s JOIN cc.users u ON u.customer_id=s.customer_id WHERE s.customer_id=$1 AND u.removed_at IS NULL AND lower(u.primary_email)=lower($2)",
+    "values": ["C0123456", "a@example.org"]
+  },
+  "user.page.text-empty.rows": {
+    "text": "SELECT u.user_id,u.primary_email,u.org_unit_path,u.given_name,u.family_name,u.full_name,u.suspended,u.suspension_reason,u.archived,u.last_login_time,u.creation_time,u.two_step_enrolled,u.is_admin,u.is_delegated_admin,u.department,u.title,u.aliases,u.custom_schemas,u.last_entity_sync,u.removed_at,u.record_version FROM cc.user_sync_state s JOIN cc.users u ON u.customer_id=s.customer_id WHERE s.customer_id=$1 AND u.removed_at IS NULL AND (u.title IS NULL OR u.title='') ORDER BY u.full_name ASC NULLS LAST,u.user_id ASC OFFSET $2 LIMIT $3",
+    "values": ["C0123456", 0, 100]
+  },
+  "user.page.text-empty.count": {
+    "text": "SELECT count(*)::integer AS matching FROM cc.user_sync_state s JOIN cc.users u ON u.customer_id=s.customer_id WHERE s.customer_id=$1 AND u.removed_at IS NULL AND (u.title IS NULL OR u.title='')",
+    "values": ["C0123456"]
+  },
+  "user.page.alias-contains.rows": {
+    "text": "SELECT u.user_id,u.primary_email,u.org_unit_path,u.given_name,u.family_name,u.full_name,u.suspended,u.suspension_reason,u.archived,u.last_login_time,u.creation_time,u.two_step_enrolled,u.is_admin,u.is_delegated_admin,u.department,u.title,u.aliases,u.custom_schemas,u.last_entity_sync,u.removed_at,u.record_version FROM cc.user_sync_state s JOIN cc.users u ON u.customer_id=s.customer_id WHERE s.customer_id=$1 AND u.removed_at IS NULL AND EXISTS(SELECT 1 FROM jsonb_array_elements_text(u.aliases) a WHERE a ILIKE $2) ORDER BY u.full_name ASC NULLS LAST,u.user_id ASC OFFSET $3 LIMIT $4",
+    "values": ["C0123456", "%avery%", 0, 100]
+  },
+  "user.page.alias-contains.count": {
+    "text": "SELECT count(*)::integer AS matching FROM cc.user_sync_state s JOIN cc.users u ON u.customer_id=s.customer_id WHERE s.customer_id=$1 AND u.removed_at IS NULL AND EXISTS(SELECT 1 FROM jsonb_array_elements_text(u.aliases) a WHERE a ILIKE $2)",
+    "values": ["C0123456", "%avery%"]
+  },
+  "user.page.alias-equals.rows": {
+    "text": "SELECT u.user_id,u.primary_email,u.org_unit_path,u.given_name,u.family_name,u.full_name,u.suspended,u.suspension_reason,u.archived,u.last_login_time,u.creation_time,u.two_step_enrolled,u.is_admin,u.is_delegated_admin,u.department,u.title,u.aliases,u.custom_schemas,u.last_entity_sync,u.removed_at,u.record_version FROM cc.user_sync_state s JOIN cc.users u ON u.customer_id=s.customer_id WHERE s.customer_id=$1 AND u.removed_at IS NULL AND EXISTS(SELECT 1 FROM jsonb_array_elements_text(u.aliases) a WHERE lower(a)=lower($2)) ORDER BY u.full_name ASC NULLS LAST,u.user_id ASC OFFSET $3 LIMIT $4",
+    "values": ["C0123456", "a@example.org", 0, 100]
+  },
+  "user.page.alias-equals.count": {
+    "text": "SELECT count(*)::integer AS matching FROM cc.user_sync_state s JOIN cc.users u ON u.customer_id=s.customer_id WHERE s.customer_id=$1 AND u.removed_at IS NULL AND EXISTS(SELECT 1 FROM jsonb_array_elements_text(u.aliases) a WHERE lower(a)=lower($2))",
+    "values": ["C0123456", "a@example.org"]
+  },
+  "user.page.alias-empty.rows": {
+    "text": "SELECT u.user_id,u.primary_email,u.org_unit_path,u.given_name,u.family_name,u.full_name,u.suspended,u.suspension_reason,u.archived,u.last_login_time,u.creation_time,u.two_step_enrolled,u.is_admin,u.is_delegated_admin,u.department,u.title,u.aliases,u.custom_schemas,u.last_entity_sync,u.removed_at,u.record_version FROM cc.user_sync_state s JOIN cc.users u ON u.customer_id=s.customer_id WHERE s.customer_id=$1 AND u.removed_at IS NULL AND jsonb_array_length(u.aliases)=0 ORDER BY u.full_name ASC NULLS LAST,u.user_id ASC OFFSET $2 LIMIT $3",
+    "values": ["C0123456", 0, 100]
+  },
+  "user.page.alias-empty.count": {
+    "text": "SELECT count(*)::integer AS matching FROM cc.user_sync_state s JOIN cc.users u ON u.customer_id=s.customer_id WHERE s.customer_id=$1 AND u.removed_at IS NULL AND jsonb_array_length(u.aliases)=0",
+    "values": ["C0123456"]
+  },
+  "user.page.org-unit.rows": {
+    "text": "SELECT u.user_id,u.primary_email,u.org_unit_path,u.given_name,u.family_name,u.full_name,u.suspended,u.suspension_reason,u.archived,u.last_login_time,u.creation_time,u.two_step_enrolled,u.is_admin,u.is_delegated_admin,u.department,u.title,u.aliases,u.custom_schemas,u.last_entity_sync,u.removed_at,u.record_version FROM cc.user_sync_state s JOIN cc.users u ON u.customer_id=s.customer_id WHERE s.customer_id=$1 AND u.removed_at IS NULL AND u.org_unit_path=ANY($2::text[]) ORDER BY u.full_name ASC NULLS LAST,u.user_id ASC OFFSET $3 LIMIT $4",
+    "values": ["C0123456", ["/Students", "/"], 0, 100]
+  },
+  "user.page.org-unit.count": {
+    "text": "SELECT count(*)::integer AS matching FROM cc.user_sync_state s JOIN cc.users u ON u.customer_id=s.customer_id WHERE s.customer_id=$1 AND u.removed_at IS NULL AND u.org_unit_path=ANY($2::text[])",
+    "values": ["C0123456", ["/Students", "/"]]
+  },
+  "user.page.status.rows": {
+    "text": "SELECT u.user_id,u.primary_email,u.org_unit_path,u.given_name,u.family_name,u.full_name,u.suspended,u.suspension_reason,u.archived,u.last_login_time,u.creation_time,u.two_step_enrolled,u.is_admin,u.is_delegated_admin,u.department,u.title,u.aliases,u.custom_schemas,u.last_entity_sync,u.removed_at,u.record_version FROM cc.user_sync_state s JOIN cc.users u ON u.customer_id=s.customer_id WHERE s.customer_id=$1 AND u.removed_at IS NULL AND CASE WHEN u.archived THEN 'archived' WHEN u.suspended THEN 'suspended' ELSE 'active' END=ANY($2::text[]) ORDER BY u.full_name ASC NULLS LAST,u.user_id ASC OFFSET $3 LIMIT $4",
+    "values": ["C0123456", ["active", "archived"], 0, 100]
+  },
+  "user.page.status.count": {
+    "text": "SELECT count(*)::integer AS matching FROM cc.user_sync_state s JOIN cc.users u ON u.customer_id=s.customer_id WHERE s.customer_id=$1 AND u.removed_at IS NULL AND CASE WHEN u.archived THEN 'archived' WHEN u.suspended THEN 'suspended' ELSE 'active' END=ANY($2::text[])",
+    "values": ["C0123456", ["active", "archived"]]
+  },
+  "user.page.two-step.rows": {
+    "text": "SELECT u.user_id,u.primary_email,u.org_unit_path,u.given_name,u.family_name,u.full_name,u.suspended,u.suspension_reason,u.archived,u.last_login_time,u.creation_time,u.two_step_enrolled,u.is_admin,u.is_delegated_admin,u.department,u.title,u.aliases,u.custom_schemas,u.last_entity_sync,u.removed_at,u.record_version FROM cc.user_sync_state s JOIN cc.users u ON u.customer_id=s.customer_id WHERE s.customer_id=$1 AND u.removed_at IS NULL AND CASE WHEN u.two_step_enrolled THEN 'enrolled' ELSE 'not-enrolled' END=ANY($2::text[]) ORDER BY u.full_name ASC NULLS LAST,u.user_id ASC OFFSET $3 LIMIT $4",
+    "values": ["C0123456", ["not-enrolled"], 0, 100]
+  },
+  "user.page.two-step.count": {
+    "text": "SELECT count(*)::integer AS matching FROM cc.user_sync_state s JOIN cc.users u ON u.customer_id=s.customer_id WHERE s.customer_id=$1 AND u.removed_at IS NULL AND CASE WHEN u.two_step_enrolled THEN 'enrolled' ELSE 'not-enrolled' END=ANY($2::text[])",
+    "values": ["C0123456", ["not-enrolled"]]
+  },
+  "user.page.admin-role.rows": {
+    "text": "SELECT u.user_id,u.primary_email,u.org_unit_path,u.given_name,u.family_name,u.full_name,u.suspended,u.suspension_reason,u.archived,u.last_login_time,u.creation_time,u.two_step_enrolled,u.is_admin,u.is_delegated_admin,u.department,u.title,u.aliases,u.custom_schemas,u.last_entity_sync,u.removed_at,u.record_version FROM cc.user_sync_state s JOIN cc.users u ON u.customer_id=s.customer_id WHERE s.customer_id=$1 AND u.removed_at IS NULL AND CASE WHEN u.is_admin THEN 'super' WHEN u.is_delegated_admin THEN 'delegated' ELSE 'none' END=ANY($2::text[]) ORDER BY u.full_name ASC NULLS LAST,u.user_id ASC OFFSET $3 LIMIT $4",
+    "values": ["C0123456", ["super", "delegated"], 0, 100]
+  },
+  "user.page.admin-role.count": {
+    "text": "SELECT count(*)::integer AS matching FROM cc.user_sync_state s JOIN cc.users u ON u.customer_id=s.customer_id WHERE s.customer_id=$1 AND u.removed_at IS NULL AND CASE WHEN u.is_admin THEN 'super' WHEN u.is_delegated_admin THEN 'delegated' ELSE 'none' END=ANY($2::text[])",
+    "values": ["C0123456", ["super", "delegated"]]
+  },
+  "user.page.last-login-before.rows": {
+    "text": "SELECT u.user_id,u.primary_email,u.org_unit_path,u.given_name,u.family_name,u.full_name,u.suspended,u.suspension_reason,u.archived,u.last_login_time,u.creation_time,u.two_step_enrolled,u.is_admin,u.is_delegated_admin,u.department,u.title,u.aliases,u.custom_schemas,u.last_entity_sync,u.removed_at,u.record_version FROM cc.user_sync_state s JOIN cc.users u ON u.customer_id=s.customer_id WHERE s.customer_id=$1 AND u.removed_at IS NULL AND u.last_login_time < $2::timestamptz ORDER BY u.full_name ASC NULLS LAST,u.user_id ASC OFFSET $3 LIMIT $4",
+    "values": ["C0123456", "2026-01-01T00:00:00.000Z", 0, 100]
+  },
+  "user.page.last-login-before.count": {
+    "text": "SELECT count(*)::integer AS matching FROM cc.user_sync_state s JOIN cc.users u ON u.customer_id=s.customer_id WHERE s.customer_id=$1 AND u.removed_at IS NULL AND u.last_login_time < $2::timestamptz",
+    "values": ["C0123456", "2026-01-01T00:00:00.000Z"]
+  },
+  "user.page.creation-after.rows": {
+    "text": "SELECT u.user_id,u.primary_email,u.org_unit_path,u.given_name,u.family_name,u.full_name,u.suspended,u.suspension_reason,u.archived,u.last_login_time,u.creation_time,u.two_step_enrolled,u.is_admin,u.is_delegated_admin,u.department,u.title,u.aliases,u.custom_schemas,u.last_entity_sync,u.removed_at,u.record_version FROM cc.user_sync_state s JOIN cc.users u ON u.customer_id=s.customer_id WHERE s.customer_id=$1 AND u.removed_at IS NULL AND u.creation_time >= $2::timestamptz ORDER BY u.full_name ASC NULLS LAST,u.user_id ASC OFFSET $3 LIMIT $4",
+    "values": ["C0123456", "2026-01-01T00:00:00.000Z", 0, 100]
+  },
+  "user.page.creation-after.count": {
+    "text": "SELECT count(*)::integer AS matching FROM cc.user_sync_state s JOIN cc.users u ON u.customer_id=s.customer_id WHERE s.customer_id=$1 AND u.removed_at IS NULL AND u.creation_time >= $2::timestamptz",
+    "values": ["C0123456", "2026-01-01T00:00:00.000Z"]
+  },
+  "user.page.attribute-contains.rows": {
+    "text": "SELECT u.user_id,u.primary_email,u.org_unit_path,u.given_name,u.family_name,u.full_name,u.suspended,u.suspension_reason,u.archived,u.last_login_time,u.creation_time,u.two_step_enrolled,u.is_admin,u.is_delegated_admin,u.department,u.title,u.aliases,u.custom_schemas,u.last_entity_sync,u.removed_at,u.record_version FROM cc.user_sync_state s JOIN cc.users u ON u.customer_id=s.customer_id WHERE s.customer_id=$1 AND u.removed_at IS NULL AND EXISTS(SELECT 1 FROM unnest(cc.user_attribute_values(u.custom_schemas #> $2::text[])) v WHERE v ILIKE $3) ORDER BY u.full_name ASC NULLS LAST,u.user_id ASC OFFSET $4 LIMIT $5",
+    "values": ["C0123456", ["StudentInfo", "Homeroom"], "%B12%", 0, 100]
+  },
+  "user.page.attribute-contains.count": {
+    "text": "SELECT count(*)::integer AS matching FROM cc.user_sync_state s JOIN cc.users u ON u.customer_id=s.customer_id WHERE s.customer_id=$1 AND u.removed_at IS NULL AND EXISTS(SELECT 1 FROM unnest(cc.user_attribute_values(u.custom_schemas #> $2::text[])) v WHERE v ILIKE $3)",
+    "values": ["C0123456", ["StudentInfo", "Homeroom"], "%B12%"]
+  },
+  "user.page.attribute-number-range.rows": {
+    "text": "SELECT u.user_id,u.primary_email,u.org_unit_path,u.given_name,u.family_name,u.full_name,u.suspended,u.suspension_reason,u.archived,u.last_login_time,u.creation_time,u.two_step_enrolled,u.is_admin,u.is_delegated_admin,u.department,u.title,u.aliases,u.custom_schemas,u.last_entity_sync,u.removed_at,u.record_version FROM cc.user_sync_state s JOIN cc.users u ON u.customer_id=s.customer_id WHERE s.customer_id=$1 AND u.removed_at IS NULL AND EXISTS(SELECT 1 FROM unnest(cc.user_attribute_numbers(u.custom_schemas #> $2::text[])) n WHERE n BETWEEN cc.user_attribute_number($3) AND cc.user_attribute_number($4)) ORDER BY u.full_name ASC NULLS LAST,u.user_id ASC OFFSET $5 LIMIT $6",
+    "values": ["C0123456", ["StudentInfo", "GradeLevel"], "6", "8", 0, 100]
+  },
+  "user.page.attribute-number-range.count": {
+    "text": "SELECT count(*)::integer AS matching FROM cc.user_sync_state s JOIN cc.users u ON u.customer_id=s.customer_id WHERE s.customer_id=$1 AND u.removed_at IS NULL AND EXISTS(SELECT 1 FROM unnest(cc.user_attribute_numbers(u.custom_schemas #> $2::text[])) n WHERE n BETWEEN cc.user_attribute_number($3) AND cc.user_attribute_number($4))",
+    "values": ["C0123456", ["StudentInfo", "GradeLevel"], "6", "8"]
+  },
+  "user.page.attribute-date-range.rows": {
+    "text": "SELECT u.user_id,u.primary_email,u.org_unit_path,u.given_name,u.family_name,u.full_name,u.suspended,u.suspension_reason,u.archived,u.last_login_time,u.creation_time,u.two_step_enrolled,u.is_admin,u.is_delegated_admin,u.department,u.title,u.aliases,u.custom_schemas,u.last_entity_sync,u.removed_at,u.record_version FROM cc.user_sync_state s JOIN cc.users u ON u.customer_id=s.customer_id WHERE s.customer_id=$1 AND u.removed_at IS NULL AND EXISTS(SELECT 1 FROM unnest(cc.user_attribute_values(u.custom_schemas #> $2::text[])) v WHERE v ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}$' AND v BETWEEN $3 AND $4) ORDER BY u.full_name ASC NULLS LAST,u.user_id ASC OFFSET $5 LIMIT $6",
+    "values": [
+      "C0123456",
+      ["StaffInfo", "HireDate"],
+      "2024-01-01",
+      "2024-12-31",
+      0,
+      100
+    ]
+  },
+  "user.page.attribute-date-range.count": {
+    "text": "SELECT count(*)::integer AS matching FROM cc.user_sync_state s JOIN cc.users u ON u.customer_id=s.customer_id WHERE s.customer_id=$1 AND u.removed_at IS NULL AND EXISTS(SELECT 1 FROM unnest(cc.user_attribute_values(u.custom_schemas #> $2::text[])) v WHERE v ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}$' AND v BETWEEN $3 AND $4)",
+    "values": [
+      "C0123456",
+      ["StaffInfo", "HireDate"],
+      "2024-01-01",
+      "2024-12-31"
+    ]
+  },
+  "user.page.attribute-is.rows": {
+    "text": "SELECT u.user_id,u.primary_email,u.org_unit_path,u.given_name,u.family_name,u.full_name,u.suspended,u.suspension_reason,u.archived,u.last_login_time,u.creation_time,u.two_step_enrolled,u.is_admin,u.is_delegated_admin,u.department,u.title,u.aliases,u.custom_schemas,u.last_entity_sync,u.removed_at,u.record_version FROM cc.user_sync_state s JOIN cc.users u ON u.customer_id=s.customer_id WHERE s.customer_id=$1 AND u.removed_at IS NULL AND EXISTS(SELECT 1 FROM unnest(cc.user_attribute_values(u.custom_schemas #> $2::text[])) v WHERE lower(v)=$3) ORDER BY u.full_name ASC NULLS LAST,u.user_id ASC OFFSET $4 LIMIT $5",
+    "values": [
+      "C0123456",
+      ["DeviceProgram", "TakeHomeApproved"],
+      "false",
+      0,
+      100
+    ]
+  },
+  "user.page.attribute-is.count": {
+    "text": "SELECT count(*)::integer AS matching FROM cc.user_sync_state s JOIN cc.users u ON u.customer_id=s.customer_id WHERE s.customer_id=$1 AND u.removed_at IS NULL AND EXISTS(SELECT 1 FROM unnest(cc.user_attribute_values(u.custom_schemas #> $2::text[])) v WHERE lower(v)=$3)",
+    "values": ["C0123456", ["DeviceProgram", "TakeHomeApproved"], "false"]
+  },
+  "user.page.attribute-has-value.rows": {
+    "text": "SELECT u.user_id,u.primary_email,u.org_unit_path,u.given_name,u.family_name,u.full_name,u.suspended,u.suspension_reason,u.archived,u.last_login_time,u.creation_time,u.two_step_enrolled,u.is_admin,u.is_delegated_admin,u.department,u.title,u.aliases,u.custom_schemas,u.last_entity_sync,u.removed_at,u.record_version FROM cc.user_sync_state s JOIN cc.users u ON u.customer_id=s.customer_id WHERE s.customer_id=$1 AND u.removed_at IS NULL AND cc.user_attribute_has_value(u.custom_schemas #> $2::text[]) ORDER BY u.full_name ASC NULLS LAST,u.user_id ASC OFFSET $3 LIMIT $4",
+    "values": ["C0123456", ["StudentInfo", "Programs"], 0, 100]
+  },
+  "user.page.attribute-has-value.count": {
+    "text": "SELECT count(*)::integer AS matching FROM cc.user_sync_state s JOIN cc.users u ON u.customer_id=s.customer_id WHERE s.customer_id=$1 AND u.removed_at IS NULL AND cc.user_attribute_has_value(u.custom_schemas #> $2::text[])",
+    "values": ["C0123456", ["StudentInfo", "Programs"]]
+  },
+  "user.page.selection.rows": {
+    "text": "SELECT u.user_id,u.primary_email,u.org_unit_path,u.given_name,u.family_name,u.full_name,u.suspended,u.suspension_reason,u.archived,u.last_login_time,u.creation_time,u.two_step_enrolled,u.is_admin,u.is_delegated_admin,u.department,u.title,u.aliases,u.custom_schemas,u.last_entity_sync,u.removed_at,u.record_version FROM cc.user_sync_state s JOIN cc.users u ON u.customer_id=s.customer_id WHERE s.customer_id=$1 AND u.removed_at IS NULL AND (((CASE WHEN u.archived THEN 'archived' WHEN u.suspended THEN 'suspended' ELSE 'active' END=ANY($2::text[])) OR u.user_id=ANY($3::text[])) AND NOT u.user_id=ANY($4::text[])) ORDER BY u.full_name ASC NULLS LAST,u.user_id ASC OFFSET $5 LIMIT $6",
+    "values": ["C0123456", ["active"], ["u2"], ["u3"], 0, 100]
+  },
+  "user.page.selection.count": {
+    "text": "SELECT count(*)::integer AS matching FROM cc.user_sync_state s JOIN cc.users u ON u.customer_id=s.customer_id WHERE s.customer_id=$1 AND u.removed_at IS NULL AND (((CASE WHEN u.archived THEN 'archived' WHEN u.suspended THEN 'suspended' ELSE 'active' END=ANY($2::text[])) OR u.user_id=ANY($3::text[])) AND NOT u.user_id=ANY($4::text[]))",
+    "values": ["C0123456", ["active"], ["u2"], ["u3"]]
+  },
+  "user.page.sort.fullName.asc.rows": {
+    "text": "SELECT u.user_id,u.primary_email,u.org_unit_path,u.given_name,u.family_name,u.full_name,u.suspended,u.suspension_reason,u.archived,u.last_login_time,u.creation_time,u.two_step_enrolled,u.is_admin,u.is_delegated_admin,u.department,u.title,u.aliases,u.custom_schemas,u.last_entity_sync,u.removed_at,u.record_version FROM cc.user_sync_state s JOIN cc.users u ON u.customer_id=s.customer_id WHERE s.customer_id=$1 AND u.removed_at IS NULL ORDER BY u.full_name ASC NULLS LAST,u.user_id ASC OFFSET $2 LIMIT $3",
+    "values": ["C0123456", 0, 100]
+  },
+  "user.page.sort.fullName.asc.count": {
+    "text": "SELECT count(*)::integer AS matching FROM cc.user_sync_state s JOIN cc.users u ON u.customer_id=s.customer_id WHERE s.customer_id=$1 AND u.removed_at IS NULL",
+    "values": ["C0123456"]
+  },
+  "user.page.sort.fullName.desc.rows": {
+    "text": "SELECT u.user_id,u.primary_email,u.org_unit_path,u.given_name,u.family_name,u.full_name,u.suspended,u.suspension_reason,u.archived,u.last_login_time,u.creation_time,u.two_step_enrolled,u.is_admin,u.is_delegated_admin,u.department,u.title,u.aliases,u.custom_schemas,u.last_entity_sync,u.removed_at,u.record_version FROM cc.user_sync_state s JOIN cc.users u ON u.customer_id=s.customer_id WHERE s.customer_id=$1 AND u.removed_at IS NULL ORDER BY u.full_name DESC NULLS LAST,u.user_id DESC OFFSET $2 LIMIT $3",
+    "values": ["C0123456", 0, 100]
+  },
+  "user.page.sort.fullName.desc.count": {
+    "text": "SELECT count(*)::integer AS matching FROM cc.user_sync_state s JOIN cc.users u ON u.customer_id=s.customer_id WHERE s.customer_id=$1 AND u.removed_at IS NULL",
+    "values": ["C0123456"]
+  },
+  "user.page.sort.primaryEmail.asc.rows": {
+    "text": "SELECT u.user_id,u.primary_email,u.org_unit_path,u.given_name,u.family_name,u.full_name,u.suspended,u.suspension_reason,u.archived,u.last_login_time,u.creation_time,u.two_step_enrolled,u.is_admin,u.is_delegated_admin,u.department,u.title,u.aliases,u.custom_schemas,u.last_entity_sync,u.removed_at,u.record_version FROM cc.user_sync_state s JOIN cc.users u ON u.customer_id=s.customer_id WHERE s.customer_id=$1 AND u.removed_at IS NULL ORDER BY u.primary_email ASC NULLS LAST,u.user_id ASC OFFSET $2 LIMIT $3",
+    "values": ["C0123456", 0, 100]
+  },
+  "user.page.sort.primaryEmail.asc.count": {
+    "text": "SELECT count(*)::integer AS matching FROM cc.user_sync_state s JOIN cc.users u ON u.customer_id=s.customer_id WHERE s.customer_id=$1 AND u.removed_at IS NULL",
+    "values": ["C0123456"]
+  },
+  "user.page.sort.primaryEmail.desc.rows": {
+    "text": "SELECT u.user_id,u.primary_email,u.org_unit_path,u.given_name,u.family_name,u.full_name,u.suspended,u.suspension_reason,u.archived,u.last_login_time,u.creation_time,u.two_step_enrolled,u.is_admin,u.is_delegated_admin,u.department,u.title,u.aliases,u.custom_schemas,u.last_entity_sync,u.removed_at,u.record_version FROM cc.user_sync_state s JOIN cc.users u ON u.customer_id=s.customer_id WHERE s.customer_id=$1 AND u.removed_at IS NULL ORDER BY u.primary_email DESC NULLS LAST,u.user_id DESC OFFSET $2 LIMIT $3",
+    "values": ["C0123456", 0, 100]
+  },
+  "user.page.sort.primaryEmail.desc.count": {
+    "text": "SELECT count(*)::integer AS matching FROM cc.user_sync_state s JOIN cc.users u ON u.customer_id=s.customer_id WHERE s.customer_id=$1 AND u.removed_at IS NULL",
+    "values": ["C0123456"]
+  },
+  "user.page.sort.orgUnitPath.asc.rows": {
+    "text": "SELECT u.user_id,u.primary_email,u.org_unit_path,u.given_name,u.family_name,u.full_name,u.suspended,u.suspension_reason,u.archived,u.last_login_time,u.creation_time,u.two_step_enrolled,u.is_admin,u.is_delegated_admin,u.department,u.title,u.aliases,u.custom_schemas,u.last_entity_sync,u.removed_at,u.record_version FROM cc.user_sync_state s JOIN cc.users u ON u.customer_id=s.customer_id WHERE s.customer_id=$1 AND u.removed_at IS NULL ORDER BY u.org_unit_path ASC NULLS LAST,u.user_id ASC OFFSET $2 LIMIT $3",
+    "values": ["C0123456", 0, 100]
+  },
+  "user.page.sort.orgUnitPath.asc.count": {
+    "text": "SELECT count(*)::integer AS matching FROM cc.user_sync_state s JOIN cc.users u ON u.customer_id=s.customer_id WHERE s.customer_id=$1 AND u.removed_at IS NULL",
+    "values": ["C0123456"]
+  },
+  "user.page.sort.orgUnitPath.desc.rows": {
+    "text": "SELECT u.user_id,u.primary_email,u.org_unit_path,u.given_name,u.family_name,u.full_name,u.suspended,u.suspension_reason,u.archived,u.last_login_time,u.creation_time,u.two_step_enrolled,u.is_admin,u.is_delegated_admin,u.department,u.title,u.aliases,u.custom_schemas,u.last_entity_sync,u.removed_at,u.record_version FROM cc.user_sync_state s JOIN cc.users u ON u.customer_id=s.customer_id WHERE s.customer_id=$1 AND u.removed_at IS NULL ORDER BY u.org_unit_path DESC NULLS LAST,u.user_id DESC OFFSET $2 LIMIT $3",
+    "values": ["C0123456", 0, 100]
+  },
+  "user.page.sort.orgUnitPath.desc.count": {
+    "text": "SELECT count(*)::integer AS matching FROM cc.user_sync_state s JOIN cc.users u ON u.customer_id=s.customer_id WHERE s.customer_id=$1 AND u.removed_at IS NULL",
+    "values": ["C0123456"]
+  },
+  "user.page.sort.status.asc.rows": {
+    "text": "SELECT u.user_id,u.primary_email,u.org_unit_path,u.given_name,u.family_name,u.full_name,u.suspended,u.suspension_reason,u.archived,u.last_login_time,u.creation_time,u.two_step_enrolled,u.is_admin,u.is_delegated_admin,u.department,u.title,u.aliases,u.custom_schemas,u.last_entity_sync,u.removed_at,u.record_version FROM cc.user_sync_state s JOIN cc.users u ON u.customer_id=s.customer_id WHERE s.customer_id=$1 AND u.removed_at IS NULL ORDER BY CASE WHEN u.archived THEN 'archived' WHEN u.suspended THEN 'suspended' ELSE 'active' END ASC NULLS LAST,u.user_id ASC OFFSET $2 LIMIT $3",
+    "values": ["C0123456", 0, 100]
+  },
+  "user.page.sort.status.asc.count": {
+    "text": "SELECT count(*)::integer AS matching FROM cc.user_sync_state s JOIN cc.users u ON u.customer_id=s.customer_id WHERE s.customer_id=$1 AND u.removed_at IS NULL",
+    "values": ["C0123456"]
+  },
+  "user.page.sort.status.desc.rows": {
+    "text": "SELECT u.user_id,u.primary_email,u.org_unit_path,u.given_name,u.family_name,u.full_name,u.suspended,u.suspension_reason,u.archived,u.last_login_time,u.creation_time,u.two_step_enrolled,u.is_admin,u.is_delegated_admin,u.department,u.title,u.aliases,u.custom_schemas,u.last_entity_sync,u.removed_at,u.record_version FROM cc.user_sync_state s JOIN cc.users u ON u.customer_id=s.customer_id WHERE s.customer_id=$1 AND u.removed_at IS NULL ORDER BY CASE WHEN u.archived THEN 'archived' WHEN u.suspended THEN 'suspended' ELSE 'active' END DESC NULLS LAST,u.user_id DESC OFFSET $2 LIMIT $3",
+    "values": ["C0123456", 0, 100]
+  },
+  "user.page.sort.status.desc.count": {
+    "text": "SELECT count(*)::integer AS matching FROM cc.user_sync_state s JOIN cc.users u ON u.customer_id=s.customer_id WHERE s.customer_id=$1 AND u.removed_at IS NULL",
+    "values": ["C0123456"]
+  },
+  "user.page.sort.lastLoginTime.asc.rows": {
+    "text": "SELECT u.user_id,u.primary_email,u.org_unit_path,u.given_name,u.family_name,u.full_name,u.suspended,u.suspension_reason,u.archived,u.last_login_time,u.creation_time,u.two_step_enrolled,u.is_admin,u.is_delegated_admin,u.department,u.title,u.aliases,u.custom_schemas,u.last_entity_sync,u.removed_at,u.record_version FROM cc.user_sync_state s JOIN cc.users u ON u.customer_id=s.customer_id WHERE s.customer_id=$1 AND u.removed_at IS NULL ORDER BY u.last_login_time ASC NULLS LAST,u.user_id ASC OFFSET $2 LIMIT $3",
+    "values": ["C0123456", 0, 100]
+  },
+  "user.page.sort.lastLoginTime.asc.count": {
+    "text": "SELECT count(*)::integer AS matching FROM cc.user_sync_state s JOIN cc.users u ON u.customer_id=s.customer_id WHERE s.customer_id=$1 AND u.removed_at IS NULL",
+    "values": ["C0123456"]
+  },
+  "user.page.sort.lastLoginTime.desc.rows": {
+    "text": "SELECT u.user_id,u.primary_email,u.org_unit_path,u.given_name,u.family_name,u.full_name,u.suspended,u.suspension_reason,u.archived,u.last_login_time,u.creation_time,u.two_step_enrolled,u.is_admin,u.is_delegated_admin,u.department,u.title,u.aliases,u.custom_schemas,u.last_entity_sync,u.removed_at,u.record_version FROM cc.user_sync_state s JOIN cc.users u ON u.customer_id=s.customer_id WHERE s.customer_id=$1 AND u.removed_at IS NULL ORDER BY u.last_login_time DESC NULLS LAST,u.user_id DESC OFFSET $2 LIMIT $3",
+    "values": ["C0123456", 0, 100]
+  },
+  "user.page.sort.lastLoginTime.desc.count": {
+    "text": "SELECT count(*)::integer AS matching FROM cc.user_sync_state s JOIN cc.users u ON u.customer_id=s.customer_id WHERE s.customer_id=$1 AND u.removed_at IS NULL",
+    "values": ["C0123456"]
+  },
+  "user.page.sort.creationTime.asc.rows": {
+    "text": "SELECT u.user_id,u.primary_email,u.org_unit_path,u.given_name,u.family_name,u.full_name,u.suspended,u.suspension_reason,u.archived,u.last_login_time,u.creation_time,u.two_step_enrolled,u.is_admin,u.is_delegated_admin,u.department,u.title,u.aliases,u.custom_schemas,u.last_entity_sync,u.removed_at,u.record_version FROM cc.user_sync_state s JOIN cc.users u ON u.customer_id=s.customer_id WHERE s.customer_id=$1 AND u.removed_at IS NULL ORDER BY u.creation_time ASC NULLS LAST,u.user_id ASC OFFSET $2 LIMIT $3",
+    "values": ["C0123456", 0, 100]
+  },
+  "user.page.sort.creationTime.asc.count": {
+    "text": "SELECT count(*)::integer AS matching FROM cc.user_sync_state s JOIN cc.users u ON u.customer_id=s.customer_id WHERE s.customer_id=$1 AND u.removed_at IS NULL",
+    "values": ["C0123456"]
+  },
+  "user.page.sort.creationTime.desc.rows": {
+    "text": "SELECT u.user_id,u.primary_email,u.org_unit_path,u.given_name,u.family_name,u.full_name,u.suspended,u.suspension_reason,u.archived,u.last_login_time,u.creation_time,u.two_step_enrolled,u.is_admin,u.is_delegated_admin,u.department,u.title,u.aliases,u.custom_schemas,u.last_entity_sync,u.removed_at,u.record_version FROM cc.user_sync_state s JOIN cc.users u ON u.customer_id=s.customer_id WHERE s.customer_id=$1 AND u.removed_at IS NULL ORDER BY u.creation_time DESC NULLS LAST,u.user_id DESC OFFSET $2 LIMIT $3",
+    "values": ["C0123456", 0, 100]
+  },
+  "user.page.sort.creationTime.desc.count": {
+    "text": "SELECT count(*)::integer AS matching FROM cc.user_sync_state s JOIN cc.users u ON u.customer_id=s.customer_id WHERE s.customer_id=$1 AND u.removed_at IS NULL",
+    "values": ["C0123456"]
+  },
+  "user.page.sort.department.asc.rows": {
+    "text": "SELECT u.user_id,u.primary_email,u.org_unit_path,u.given_name,u.family_name,u.full_name,u.suspended,u.suspension_reason,u.archived,u.last_login_time,u.creation_time,u.two_step_enrolled,u.is_admin,u.is_delegated_admin,u.department,u.title,u.aliases,u.custom_schemas,u.last_entity_sync,u.removed_at,u.record_version FROM cc.user_sync_state s JOIN cc.users u ON u.customer_id=s.customer_id WHERE s.customer_id=$1 AND u.removed_at IS NULL ORDER BY u.department ASC NULLS LAST,u.user_id ASC OFFSET $2 LIMIT $3",
+    "values": ["C0123456", 0, 100]
+  },
+  "user.page.sort.department.asc.count": {
+    "text": "SELECT count(*)::integer AS matching FROM cc.user_sync_state s JOIN cc.users u ON u.customer_id=s.customer_id WHERE s.customer_id=$1 AND u.removed_at IS NULL",
+    "values": ["C0123456"]
+  },
+  "user.page.sort.department.desc.rows": {
+    "text": "SELECT u.user_id,u.primary_email,u.org_unit_path,u.given_name,u.family_name,u.full_name,u.suspended,u.suspension_reason,u.archived,u.last_login_time,u.creation_time,u.two_step_enrolled,u.is_admin,u.is_delegated_admin,u.department,u.title,u.aliases,u.custom_schemas,u.last_entity_sync,u.removed_at,u.record_version FROM cc.user_sync_state s JOIN cc.users u ON u.customer_id=s.customer_id WHERE s.customer_id=$1 AND u.removed_at IS NULL ORDER BY u.department DESC NULLS LAST,u.user_id DESC OFFSET $2 LIMIT $3",
+    "values": ["C0123456", 0, 100]
+  },
+  "user.page.sort.department.desc.count": {
+    "text": "SELECT count(*)::integer AS matching FROM cc.user_sync_state s JOIN cc.users u ON u.customer_id=s.customer_id WHERE s.customer_id=$1 AND u.removed_at IS NULL",
+    "values": ["C0123456"]
+  },
+  "user.page.sort.title.asc.rows": {
+    "text": "SELECT u.user_id,u.primary_email,u.org_unit_path,u.given_name,u.family_name,u.full_name,u.suspended,u.suspension_reason,u.archived,u.last_login_time,u.creation_time,u.two_step_enrolled,u.is_admin,u.is_delegated_admin,u.department,u.title,u.aliases,u.custom_schemas,u.last_entity_sync,u.removed_at,u.record_version FROM cc.user_sync_state s JOIN cc.users u ON u.customer_id=s.customer_id WHERE s.customer_id=$1 AND u.removed_at IS NULL ORDER BY u.title ASC NULLS LAST,u.user_id ASC OFFSET $2 LIMIT $3",
+    "values": ["C0123456", 0, 100]
+  },
+  "user.page.sort.title.asc.count": {
+    "text": "SELECT count(*)::integer AS matching FROM cc.user_sync_state s JOIN cc.users u ON u.customer_id=s.customer_id WHERE s.customer_id=$1 AND u.removed_at IS NULL",
+    "values": ["C0123456"]
+  },
+  "user.page.sort.title.desc.rows": {
+    "text": "SELECT u.user_id,u.primary_email,u.org_unit_path,u.given_name,u.family_name,u.full_name,u.suspended,u.suspension_reason,u.archived,u.last_login_time,u.creation_time,u.two_step_enrolled,u.is_admin,u.is_delegated_admin,u.department,u.title,u.aliases,u.custom_schemas,u.last_entity_sync,u.removed_at,u.record_version FROM cc.user_sync_state s JOIN cc.users u ON u.customer_id=s.customer_id WHERE s.customer_id=$1 AND u.removed_at IS NULL ORDER BY u.title DESC NULLS LAST,u.user_id DESC OFFSET $2 LIMIT $3",
+    "values": ["C0123456", 0, 100]
+  },
+  "user.page.sort.title.desc.count": {
+    "text": "SELECT count(*)::integer AS matching FROM cc.user_sync_state s JOIN cc.users u ON u.customer_id=s.customer_id WHERE s.customer_id=$1 AND u.removed_at IS NULL",
+    "values": ["C0123456"]
+  },
+  "user.stale-ids": {
+    "text": "SELECT u.user_id FROM cc.user_sync_state s JOIN cc.users u ON u.customer_id=s.customer_id WHERE s.customer_id=$1 AND u.removed_at IS NULL AND u.last_entity_sync<$2::timestamptz ORDER BY u.user_id LIMIT 100000",
+    "values": ["C0123456", "2026-11-16T00:00:00.000Z"]
+  },
+  "user.stale-ids.selection": {
+    "text": "SELECT u.user_id FROM cc.user_sync_state s JOIN cc.users u ON u.customer_id=s.customer_id WHERE s.customer_id=$1 AND u.removed_at IS NULL AND (((CASE WHEN u.archived THEN 'archived' WHEN u.suspended THEN 'suspended' ELSE 'active' END=ANY($2::text[])) OR u.user_id=ANY($3::text[])) AND NOT u.user_id=ANY($4::text[])) AND u.last_entity_sync<$5::timestamptz ORDER BY u.user_id LIMIT 100000",
+    "values": [
+      "C0123456",
+      ["active"],
+      ["u2"],
+      ["u3"],
+      "2026-11-16T00:00:00.000Z"
+    ]
+  },
+  "user.ids": {
+    "text": "SELECT u.user_id FROM cc.user_sync_state s JOIN cc.users u ON u.customer_id=s.customer_id WHERE s.customer_id=$1 AND u.removed_at IS NULL ORDER BY u.full_name ASC NULLS LAST,u.user_id ASC LIMIT $2",
+    "values": ["C0123456", 100000]
+  },
+  "user.rows-by-id": {
+    "text": "SELECT u.user_id AS user_id,u.record_version AS entry_version,u.record_version AS record_version,CASE WHEN requested.version IS NULL OR requested.version IS DISTINCT FROM u.record_version THEN u.primary_email END AS primary_email,CASE WHEN requested.version IS NULL OR requested.version IS DISTINCT FROM u.record_version THEN u.org_unit_path END AS org_unit_path,CASE WHEN requested.version IS NULL OR requested.version IS DISTINCT FROM u.record_version THEN u.given_name END AS given_name,CASE WHEN requested.version IS NULL OR requested.version IS DISTINCT FROM u.record_version THEN u.family_name END AS family_name,CASE WHEN requested.version IS NULL OR requested.version IS DISTINCT FROM u.record_version THEN u.full_name END AS full_name,CASE WHEN requested.version IS NULL OR requested.version IS DISTINCT FROM u.record_version THEN u.suspended END AS suspended,CASE WHEN requested.version IS NULL OR requested.version IS DISTINCT FROM u.record_version THEN u.suspension_reason END AS suspension_reason,CASE WHEN requested.version IS NULL OR requested.version IS DISTINCT FROM u.record_version THEN u.archived END AS archived,CASE WHEN requested.version IS NULL OR requested.version IS DISTINCT FROM u.record_version THEN u.last_login_time END AS last_login_time,CASE WHEN requested.version IS NULL OR requested.version IS DISTINCT FROM u.record_version THEN u.creation_time END AS creation_time,CASE WHEN requested.version IS NULL OR requested.version IS DISTINCT FROM u.record_version THEN u.two_step_enrolled END AS two_step_enrolled,CASE WHEN requested.version IS NULL OR requested.version IS DISTINCT FROM u.record_version THEN u.is_admin END AS is_admin,CASE WHEN requested.version IS NULL OR requested.version IS DISTINCT FROM u.record_version THEN u.is_delegated_admin END AS is_delegated_admin,CASE WHEN requested.version IS NULL OR requested.version IS DISTINCT FROM u.record_version THEN u.department END AS department,CASE WHEN requested.version IS NULL OR requested.version IS DISTINCT FROM u.record_version THEN u.title END AS title,CASE WHEN requested.version IS NULL OR requested.version IS DISTINCT FROM u.record_version THEN u.aliases END AS aliases,CASE WHEN requested.version IS NULL OR requested.version IS DISTINCT FROM u.record_version THEN u.custom_schemas END AS custom_schemas,CASE WHEN requested.version IS NULL OR requested.version IS DISTINCT FROM u.record_version THEN u.last_entity_sync END AS last_entity_sync,CASE WHEN requested.version IS NULL OR requested.version IS DISTINCT FROM u.record_version THEN u.removed_at END AS removed_at FROM cc.user_sync_state s JOIN cc.users u ON u.customer_id=s.customer_id JOIN unnest($2::text[],$3::bigint[]) AS requested(user_id,version) ON requested.user_id=u.user_id WHERE s.customer_id=$1",
+    "values": ["C0123456", ["u1", "u2"], [3, null]]
+  },
+  "user.stale-count": {
+    "text": "SELECT count(*)::integer AS stale FROM cc.user_sync_state s JOIN cc.users u ON u.customer_id=s.customer_id WHERE s.customer_id=$1 AND u.removed_at IS NULL AND u.last_entity_sync<$2::timestamptz",
+    "values": ["C0123456", "2026-11-16T00:00:00.000Z"]
+  },
+  "user.refreshing": {
+    "text": "SELECT EXISTS(SELECT 1 FROM cc.entity_sync_jobs WHERE customer_id=$1 AND entity_type='user' AND finished_at IS NULL AND created_at>clock_timestamp()-interval '2 hours') AS refreshing",
+    "values": ["C0123456"]
+  },
+  "user.detail": {
+    "text": "SELECT u.user_id,u.primary_email,u.org_unit_path,u.given_name,u.family_name,u.full_name,u.suspended,u.suspension_reason,u.archived,u.last_login_time,u.creation_time,u.two_step_enrolled,u.is_admin,u.is_delegated_admin,u.department,u.title,u.aliases,u.custom_schemas,u.last_entity_sync,u.removed_at,u.record_version FROM cc.user_sync_state s JOIN cc.users u ON u.customer_id=s.customer_id WHERE s.customer_id=$1 AND u.user_id=$2",
+    "values": ["C0123456", "u1"]
+  },
+  "user.org-units": {
+    "text": "SELECT u.org_unit_path,count(*)::integer AS users FROM cc.user_sync_state s JOIN cc.users u ON u.customer_id=s.customer_id WHERE s.customer_id=$1 AND u.removed_at IS NULL GROUP BY u.org_unit_path ORDER BY u.org_unit_path LIMIT 10000",
+    "values": ["C0123456"]
+  },
+  "user.fleet-status": {
+    "text": "SELECT u.org_unit_path,count(*)::integer AS users,\n      count(*) FILTER (WHERE CASE WHEN u.archived THEN 'archived' WHEN u.suspended THEN 'suspended' ELSE 'active' END='active')::integer AS active_users,\n      count(*) FILTER (WHERE CASE WHEN u.archived THEN 'archived' WHEN u.suspended THEN 'suspended' ELSE 'active' END='suspended')::integer AS suspended_users,\n      count(*) FILTER (WHERE CASE WHEN u.archived THEN 'archived' WHEN u.suspended THEN 'suspended' ELSE 'active' END='archived')::integer AS archived_users,\n      count(*) FILTER (WHERE CASE WHEN u.archived THEN 'archived' WHEN u.suspended THEN 'suspended' ELSE 'active' END='active' AND CASE WHEN u.is_admin THEN 'super' WHEN u.is_delegated_admin THEN 'delegated' ELSE 'none' END IN ('super','delegated'))::integer AS admin_users,\n      count(*) FILTER (WHERE CASE WHEN u.archived THEN 'archived' WHEN u.suspended THEN 'suspended' ELSE 'active' END='active' AND CASE WHEN u.is_admin THEN 'super' WHEN u.is_delegated_admin THEN 'delegated' ELSE 'none' END IN ('super','delegated') AND CASE WHEN u.two_step_enrolled THEN 'enrolled' ELSE 'not-enrolled' END='not-enrolled')::integer AS admins_without_two_step\n      FROM cc.user_sync_state s JOIN cc.users u ON u.customer_id=s.customer_id WHERE s.customer_id=$1 AND u.removed_at IS NULL GROUP BY u.org_unit_path",
+    "values": ["C0123456"]
+  },
+  "user.selection-count": {
+    "text": "SELECT count(*)::integer AS selected FROM cc.user_sync_state s JOIN cc.users u ON u.customer_id=s.customer_id WHERE s.customer_id=$1 AND u.removed_at IS NULL AND (((CASE WHEN u.archived THEN 'archived' WHEN u.suspended THEN 'suspended' ELSE 'active' END=ANY($2::text[])) OR u.user_id=ANY($3::text[])) AND NOT u.user_id=ANY($4::text[]))",
+    "values": ["C0123456", ["active"], ["u2"], ["u3"]]
+  },
+  "user.selection-count.empty": {
+    "text": "SELECT count(*)::integer AS selected FROM cc.user_sync_state s JOIN cc.users u ON u.customer_id=s.customer_id WHERE s.customer_id=$1 AND u.removed_at IS NULL AND FALSE",
+    "values": ["C0123456"]
+  },
+  "user.selection-ids": {
+    "text": "SELECT u.user_id,u.removed_at FROM cc.user_sync_state s JOIN cc.users u ON u.customer_id=s.customer_id WHERE s.customer_id=$1 AND ((u.removed_at IS NULL AND CASE WHEN u.archived THEN 'archived' WHEN u.suspended THEN 'suspended' ELSE 'active' END=ANY($2::text[])) OR u.user_id=ANY($3::text[])) AND NOT u.user_id=ANY($4::text[]) ORDER BY u.user_id LIMIT $5",
+    "values": ["C0123456", ["active"], ["u2"], ["u3"], 100001]
+  },
+  "user.selection-ids.additions": {
+    "text": "SELECT u.user_id,u.removed_at FROM cc.user_sync_state s JOIN cc.users u ON u.customer_id=s.customer_id WHERE s.customer_id=$1 AND (u.user_id=ANY($2::text[])) ORDER BY u.user_id LIMIT $3",
+    "values": ["C0123456", ["u1"], 100001]
+  },
+  "user.selection-ids.empty": {
+    "text": "SELECT u.user_id,u.removed_at FROM cc.user_sync_state s JOIN cc.users u ON u.customer_id=s.customer_id WHERE s.customer_id=$1 AND FALSE ORDER BY u.user_id LIMIT $2",
+    "values": ["C0123456", 100001]
+  },
+  "user.selection-targets": {
+    "text": "SELECT u.user_id,u.primary_email,u.custom_schemas,u.last_entity_sync FROM cc.user_sync_state s JOIN cc.users u ON u.customer_id=s.customer_id\n      WHERE s.customer_id=$1 AND ((u.removed_at IS NULL AND CASE WHEN u.archived THEN 'archived' WHEN u.suspended THEN 'suspended' ELSE 'active' END=ANY($2::text[])) OR u.user_id=ANY($3::text[])) AND NOT u.user_id=ANY($4::text[]) AND u.removed_at IS NULL\n      ORDER BY u.user_id LIMIT $5",
+    "values": ["C0123456", ["active"], ["u2"], ["u3"], 100001]
+  },
+  "user.selection-targets.bounded": {
+    "text": "SELECT u.user_id,u.primary_email,u.custom_schemas,u.last_entity_sync FROM cc.user_sync_state s JOIN cc.users u ON u.customer_id=s.customer_id\n      WHERE s.customer_id=$1 AND ((u.removed_at IS NULL AND CASE WHEN u.archived THEN 'archived' WHEN u.suspended THEN 'suspended' ELSE 'active' END=ANY($2::text[])) OR u.user_id=ANY($3::text[])) AND NOT u.user_id=ANY($4::text[]) AND u.removed_at IS NULL\n      ORDER BY u.user_id LIMIT $5",
+    "values": ["C0123456", ["active"], ["u2"], ["u3"], 1]
+  },
+  "user.selection-targets.empty": {
+    "text": "SELECT u.user_id,u.primary_email,u.custom_schemas,u.last_entity_sync FROM cc.user_sync_state s JOIN cc.users u ON u.customer_id=s.customer_id\n      WHERE s.customer_id=$1 AND FALSE AND u.removed_at IS NULL\n      ORDER BY u.user_id LIMIT $2",
+    "values": ["C0123456", 100001]
+  },
+  "user.matching-among": {
+    "text": "SELECT u.user_id FROM cc.user_sync_state s JOIN cc.users u ON u.customer_id=s.customer_id WHERE s.customer_id=$1 AND u.removed_at IS NULL AND lower(u.title)=lower($3) AND u.user_id=ANY($2::text[])",
+    "values": ["C0123456", ["u1", "u2"], "Teacher"]
+  },
+  "user.selected-among": {
+    "text": "SELECT u.user_id FROM cc.user_sync_state s JOIN cc.users u ON u.customer_id=s.customer_id WHERE s.customer_id=$1 AND u.removed_at IS NULL AND (((CASE WHEN u.archived THEN 'archived' WHEN u.suspended THEN 'suspended' ELSE 'active' END=ANY($3::text[])) OR u.user_id=ANY($4::text[])) AND NOT u.user_id=ANY($5::text[])) AND u.user_id=ANY($2::text[])",
+    "values": ["C0123456", ["u1", "u2"], ["active"], ["u2"], ["u3"]]
+  }
+}

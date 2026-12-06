@@ -1,12 +1,30 @@
+/**
+ * The user entity: its columns, its predicates, its sort, its rows, and the attribute filters.
+ * Its statements come from the entity kit (design section 5, ruling EC3).
+ */
 import {
+  freshnessCutoff,
+  isStale,
   userAttributeKey,
   userDetailSchema,
+  userEntrySchema,
   userRowSchema,
   type UserDetail,
   type UserPredicate,
   type UserQuery,
+  type UserRecord,
   type UserRow,
 } from '@campus/application-contracts';
+import type { Add, EntityDescriptor } from '../entity-kit/entity-descriptor';
+import { scopeClause } from '../entity-kit/entity-scope';
+import type { ReadScope } from '../entity-kit/entity-scope';
+import {
+  adder,
+  entityWhere,
+  escapeLike,
+  selectionRowsClause,
+  type SqlStatement,
+} from '../entity-kit/entity-sql';
 import type { UserSelectionState } from './user-selection';
 
 /** The status precedence of A section 15.4: Archived over Suspended over Active. */
@@ -41,24 +59,6 @@ const from =
   'FROM cc.user_sync_state s JOIN cc.users u ON u.customer_id=s.customer_id';
 
 export const userColumns = `u.user_id,u.primary_email,u.org_unit_path,u.given_name,u.family_name,u.full_name,u.suspended,u.suspension_reason,u.archived,u.last_login_time,u.creation_time,u.two_step_enrolled,u.is_admin,u.is_delegated_admin,u.department,u.title,u.aliases,u.custom_schemas,u.last_entity_sync,u.removed_at,u.record_version`;
-
-export interface SqlStatement {
-  text: string;
-  values: unknown[];
-}
-
-export function escapeLike(value: string): string {
-  return value.replace(/[\\%_]/g, (character) => `\\${character}`);
-}
-
-type Add = (value: unknown) => string;
-
-function adder(values: unknown[]): Add {
-  return (value) => {
-    values.push(value);
-    return `$${values.length}`;
-  };
-}
 
 /**
  * The JSON path of one attribute predicate. C1 gives one ID for one attribute, and the one
@@ -145,177 +145,74 @@ function predicateClauses(
   return clauses;
 }
 
-/** Selected users: any filter term or explicit addition, minus exceptions. */
-function selectedClause(state: UserSelectionState, add: Add): string {
-  const all = (clauses: string[]) =>
-    clauses.length ? `(${clauses.join(' AND ')})` : 'TRUE';
-  const parts = [
-    ...state.terms.map((term) => all(predicateClauses(term, add))),
-  ];
-  if (state.additions.length)
-    parts.push(`u.user_id=ANY(${add(state.additions)}::text[])`);
-  if (!parts.length) return 'FALSE';
-  const chosen = `(${parts.join(' OR ')})`;
-  return state.exceptions.length
-    ? `(${chosen} AND NOT u.user_id=ANY(${add(state.exceptions)}::text[]))`
-    : chosen;
-}
-
-function userWhere(
-  predicates: readonly UserPredicate[],
-  values: unknown[],
-  selection: UserSelectionState | null = null,
-): string {
-  const add = adder(values);
-  const clauses = [
-    's.customer_id=$1',
-    'u.removed_at IS NULL',
-    ...predicateClauses(predicates, add),
-  ];
-  if (selection) clauses.push(selectedClause(selection, add));
-  return clauses.join(' AND ');
-}
-
 /** The grid order: the sort column with nulls last, then the user ID in the same direction. */
 function orderBy(sort: UserQuery['sort']): string {
   const direction = sort.direction === 'desc' ? 'DESC' : 'ASC';
   return `ORDER BY ${columns[sort.field]} ${direction} NULLS LAST,u.user_id ${direction}`;
 }
 
-export function userPageSql(
-  customerId: string,
-  query: UserQuery,
-  selection: UserSelectionState | null = null,
-): { rows: SqlStatement; count: SqlStatement } {
-  const values: unknown[] = [customerId];
-  const where = userWhere(query.predicates, values, selection);
-  return {
-    rows: {
-      text: `SELECT ${userColumns} ${from} WHERE ${where} ${orderBy(query.sort)} OFFSET $${values.length + 1} LIMIT $${values.length + 2}`,
-      values: [...values, query.offset, query.limit],
-    },
-    count: {
-      text: `SELECT count(*)::integer AS matching ${from} WHERE ${where}`,
-      values: [...values],
-    },
-  };
-}
-
-/** Every stale user in the result set, not only the page. The API refreshes them all. */
-export function staleIdsSql(
-  customerId: string,
-  query: UserQuery,
-  selection: UserSelectionState | null,
-  cutoff: Date,
-): SqlStatement {
-  const values: unknown[] = [customerId];
-  const where = userWhere(query.predicates, values, selection);
-  values.push(cutoff.toISOString());
-  return {
-    text: `SELECT u.user_id ${from} WHERE ${where} AND u.last_entity_sync<$${values.length}::timestamptz ORDER BY u.user_id LIMIT 100000`,
-    values,
-  };
-}
-
-/** Every user ID of a result set in grid order. The query cache stores this list (D2). */
-export function userIdsSql(
-  customerId: string,
-  query: UserQuery,
-  limit: number,
-): SqlStatement {
-  const values: unknown[] = [customerId];
-  const where = userWhere(query.predicates, values);
-  values.push(limit);
-  return {
-    text: `SELECT u.user_id ${from} WHERE ${where} ${orderBy(query.sort)} LIMIT $${values.length}`,
-    values,
-  };
-}
-
-export interface UserEntryRef {
-  userId: string;
-  version: number | null;
-}
-
-/**
- * One row for every known user. Each row carries the current entry version.
- * The record columns stay null when the supplied entry version is current.
- * A removed user stays in the result, because a cached list holds it until it expires.
- */
-export function userRowsByIdSql(
-  customerId: string,
-  entries: readonly UserEntryRef[],
-): SqlStatement {
-  const changed =
-    'requested.version IS NULL OR requested.version IS DISTINCT FROM u.record_version';
-  const conditional = (expression: string, alias: string) =>
-    `CASE WHEN ${changed} THEN ${expression} END AS ${alias}`;
-  const list = [
-    ['u.primary_email', 'primary_email'],
-    ['u.org_unit_path', 'org_unit_path'],
-    ['u.given_name', 'given_name'],
-    ['u.family_name', 'family_name'],
-    ['u.full_name', 'full_name'],
-    ['u.suspended', 'suspended'],
-    ['u.suspension_reason', 'suspension_reason'],
-    ['u.archived', 'archived'],
-    ['u.last_login_time', 'last_login_time'],
-    ['u.creation_time', 'creation_time'],
-    ['u.two_step_enrolled', 'two_step_enrolled'],
-    ['u.is_admin', 'is_admin'],
-    ['u.is_delegated_admin', 'is_delegated_admin'],
-    ['u.department', 'department'],
-    ['u.title', 'title'],
-    ['u.aliases', 'aliases'],
-    ['u.custom_schemas', 'custom_schemas'],
-    ['u.last_entity_sync', 'last_entity_sync'],
-    ['u.removed_at', 'removed_at'],
-  ]
-    .map(([expression, alias]) => conditional(expression, alias))
-    .join(',');
-  return {
-    text: `SELECT u.user_id AS user_id,u.record_version AS entry_version,u.record_version AS record_version,${list} ${from} JOIN unnest($2::text[],$3::bigint[]) AS requested(user_id,version) ON requested.user_id=u.user_id WHERE s.customer_id=$1`,
-    values: [
-      customerId,
-      entries.map((entry) => entry.userId),
-      entries.map((entry) => entry.version),
+export const userDescriptor: EntityDescriptor<
+  UserPredicate,
+  UserQuery['sort'],
+  UserRow,
+  UserDetail
+> = {
+  type: 'user',
+  from,
+  customerColumn: 's.customer_id',
+  idColumn: 'u.user_id',
+  selectColumns: userColumns,
+  predicateClauses,
+  orderBy,
+  scopeColumn: 'u.org_unit_path',
+  rowsById: {
+    entryVersion: 'u.record_version',
+    recordVersion: 'u.record_version',
+    columns: [
+      ['u.primary_email', 'primary_email'],
+      ['u.org_unit_path', 'org_unit_path'],
+      ['u.given_name', 'given_name'],
+      ['u.family_name', 'family_name'],
+      ['u.full_name', 'full_name'],
+      ['u.suspended', 'suspended'],
+      ['u.suspension_reason', 'suspension_reason'],
+      ['u.archived', 'archived'],
+      ['u.last_login_time', 'last_login_time'],
+      ['u.creation_time', 'creation_time'],
+      ['u.two_step_enrolled', 'two_step_enrolled'],
+      ['u.is_admin', 'is_admin'],
+      ['u.is_delegated_admin', 'is_delegated_admin'],
+      ['u.department', 'department'],
+      ['u.title', 'title'],
+      ['u.aliases', 'aliases'],
+      ['u.custom_schemas', 'custom_schemas'],
+      ['u.last_entity_sync', 'last_entity_sync'],
+      ['u.removed_at', 'removed_at'],
     ],
-  };
-}
-
-/** The number of stale users in a result set. The banner reports it (D11). */
-export function staleCountSql(
-  customerId: string,
-  query: UserQuery,
-  selection: UserSelectionState | null,
-  cutoff: Date,
-): SqlStatement {
-  const values: unknown[] = [customerId];
-  const where = userWhere(query.predicates, values, selection);
-  values.push(cutoff.toISOString());
-  return {
-    text: `SELECT count(*)::integer AS stale ${from} WHERE ${where} AND u.last_entity_sync<$${values.length}::timestamptz`,
-    values,
-  };
-}
-
-/** Whether a user refresh job runs for the customer. The job reaper interrupts jobs after two hours. */
-export function refreshingSql(customerId: string): SqlStatement {
-  return {
-    text: "SELECT EXISTS(SELECT 1 FROM cc.entity_sync_jobs WHERE customer_id=$1 AND entity_type='user' AND finished_at IS NULL AND created_at>clock_timestamp()-interval '2 hours') AS refreshing",
-    values: [customerId],
-  };
-}
-
-export function userDetailSql(
-  customerId: string,
-  userId: string,
-): SqlStatement {
-  return {
-    text: `SELECT ${userColumns} ${from} WHERE s.customer_id=$1 AND u.user_id=$2`,
-    values: [customerId, userId],
-  };
-}
+  },
+  row: userRow,
+  detail: userDetail,
+  refreshingFilter: "entity_type='user'",
+  gateSql: 'SELECT r.customer_id,r.generation FROM cc.user_reader($1,$2) r',
+  selectionSelect: 'u.user_id,u.removed_at',
+  countAlias: 'users',
+  inventory: { table: 'cc.user_sync_state', countColumn: 'user_count' },
+  entry: {
+    schema: userEntrySchema,
+    overlay: (entry, _row, now) => {
+      const record = entry.record as UserRecord;
+      return {
+        ...record,
+        stale: isStale('user', record.lastEntitySync, now),
+        recordVersion: entry.version,
+      };
+    },
+  },
+  freshness: (now) => freshnessCutoff('user', now).getTime(),
+  cacheKeyParts: (query) => [query.predicates, query.sort],
+  recordIdField: 'userId',
+  notFound: 'user-not-found',
+};
 
 const iso = (value: unknown) =>
   value instanceof Date ? value.toISOString() : (value ?? null);
@@ -360,24 +257,20 @@ export function userDetail(
   });
 }
 
-export function userOrgUnitsSql(customerId: string): SqlStatement {
-  return {
-    text: `SELECT u.org_unit_path,count(*)::integer AS users ${from} WHERE s.customer_id=$1 AND u.removed_at IS NULL GROUP BY u.org_unit_path ORDER BY u.org_unit_path LIMIT 10000`,
-    values: [customerId],
-  };
-}
-
 /**
  * The one statement of the Fleet Status user counts (design sections 7.2 and 7.3, Decision 1). It
- * groups the rows of `userWhere([])` by `org_unit_path` and counts each group's users, its status
+ * groups the rows of the grid base by `org_unit_path` and counts each group's users, its status
  * rows, and its active admins. Each count filters on the same `status`, `adminRole`, and `twoStep`
  * expressions that the grid clauses use, so a link count equals the grid `matching`. The built
  * status expression keeps the precedence: an archived and suspended user counts as archived. The
  * statement has no row limit, so the API sums the groups for the section totals.
  */
-export function userFleetStatusSql(customerId: string): SqlStatement {
+export function userFleetStatusSql(
+  scope: ReadScope,
+  customerId: string,
+): SqlStatement {
   const values: unknown[] = [customerId];
-  const where = userWhere([], values);
+  const where = entityWhere(userDescriptor, scope, [], values);
   const count = (clause: string) =>
     `count(*) FILTER (WHERE ${clause})::integer`;
   return {
@@ -392,107 +285,26 @@ export function userFleetStatusSql(customerId: string): SqlStatement {
   };
 }
 
-export function selectionCountSql(
-  customerId: string,
-  selection: UserSelectionState,
-): SqlStatement {
-  const values: unknown[] = [customerId];
-  const where = userWhere([], values, selection);
-  return {
-    text: `SELECT count(*)::integer AS selected ${from} WHERE ${where}`,
-    values,
-  };
-}
-
-/**
- * Every selected user with the stamp of a refresh. Filter terms skip removed users. An explicit
- * addition keeps a removed user, so Refresh Selected can leave it out of the job.
- */
-export function selectionIdsSql(
-  customerId: string,
-  selection: UserSelectionState,
-  limit = 100_001,
-): SqlStatement {
-  const values: unknown[] = [customerId];
-  const add = adder(values);
-  const all = (clauses: string[]) =>
-    clauses.length ? `(${clauses.join(' AND ')})` : 'TRUE';
-  const parts = [
-    ...selection.terms.map((term) =>
-      all(['u.removed_at IS NULL', ...predicateClauses(term, add)]),
-    ),
-  ];
-  if (selection.additions.length)
-    parts.push(`u.user_id=ANY(${add(selection.additions)}::text[])`);
-  const chosen = parts.length ? `(${parts.join(' OR ')})` : 'FALSE';
-  const exceptions = selection.exceptions.length
-    ? ` AND NOT u.user_id=ANY(${add(selection.exceptions)}::text[])`
-    : '';
-  values.push(limit);
-  return {
-    text: `SELECT u.user_id,u.removed_at ${from} WHERE s.customer_id=$1 AND ${chosen}${exceptions} ORDER BY u.user_id LIMIT $${values.length}`,
-    values,
-  };
-}
-
 /**
  * The selected users with the cached values that a selection preview freezes. A removed user never
  * enters the preview: Google refuses a write to it, and the preview counts only the rows that its
  * confirm writes. An explicit addition of a removed user is therefore left out.
  */
 export function selectionTargetsSql(
+  scope: ReadScope,
   customerId: string,
   selection: UserSelectionState,
   limit = 100_001,
 ): SqlStatement {
   const values: unknown[] = [customerId];
   const add = adder(values);
-  const all = (clauses: string[]) =>
-    clauses.length ? `(${clauses.join(' AND ')})` : 'TRUE';
-  const parts = [
-    ...selection.terms.map((term) =>
-      all(['u.removed_at IS NULL', ...predicateClauses(term, add)]),
-    ),
-  ];
-  if (selection.additions.length)
-    parts.push(`u.user_id=ANY(${add(selection.additions)}::text[])`);
-  const chosen = parts.length ? `(${parts.join(' OR ')})` : 'FALSE';
-  const exceptions = selection.exceptions.length
-    ? ` AND NOT u.user_id=ANY(${add(selection.exceptions)}::text[])`
-    : '';
+  const chosen = selectionRowsClause(userDescriptor, selection, add);
   values.push(limit);
+  const scoped = scopeClause(userDescriptor, scope);
   return {
     text: `SELECT u.user_id,u.primary_email,u.custom_schemas,u.last_entity_sync ${from}
-      WHERE s.customer_id=$1 AND ${chosen}${exceptions} AND u.removed_at IS NULL
+      WHERE s.customer_id=$1${scoped ? ` AND ${scoped}` : ''} AND ${chosen} AND u.removed_at IS NULL
       ORDER BY u.user_id LIMIT $${values.length}`,
-    values,
-  };
-}
-
-/** Which of the given users match a filter. */
-export function matchingAmongSql(
-  customerId: string,
-  predicates: readonly UserPredicate[],
-  ids: readonly string[],
-): SqlStatement {
-  const values: unknown[] = [customerId, ids];
-  const where = userWhere(predicates, values);
-  return {
-    text: `SELECT u.user_id ${from} WHERE ${where} AND u.user_id=ANY($2::text[])`,
-    values,
-  };
-}
-
-/** Which of the given users the selection holds. */
-export function selectedAmongSql(
-  customerId: string,
-  selection: UserSelectionState,
-  ids: readonly string[],
-): SqlStatement {
-  const values: unknown[] = [customerId, ids];
-  const where = userWhere([], values, selection);
-  return {
-    text: `SELECT u.user_id ${from} WHERE ${where} AND u.user_id=ANY($2::text[])`,
     values,
   };
 }

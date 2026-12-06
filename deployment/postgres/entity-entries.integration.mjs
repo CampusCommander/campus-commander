@@ -17,8 +17,15 @@ const load = (path) => import(pathToFileURL(resolve(workspace, path)).href);
 // The P3 checks of design section 8.3: entry versions, both writers, and the read check.
 // Every check runs against a real Redis and the integration PostgreSQL instance.
 export async function qualifyEntityEntries({ runtime, migrator, issuer }) {
-  const [{ DevicePager }, { EntitySyncBatch }] = await Promise.all([
-    load('api/src/app/devices/device-pager.ts'),
+  const [
+    { EntityPager },
+    { deviceDescriptor },
+    { FULL_ACCESS },
+    { EntitySyncBatch },
+  ] = await Promise.all([
+    load('api/src/app/entity-kit/entity-pager.ts'),
+    load('api/src/app/devices/device-query.ts'),
+    load('api/src/app/entity-kit/entity-scope.ts'),
     load('worker/src/entity-sync.ts'),
   ]);
   const connection = (
@@ -248,7 +255,8 @@ export async function qualifyEntityEntries({ runtime, migrator, issuer }) {
         tracked.push(page);
         return page;
       };
-      const read = await new DevicePager(pagerCache).hydrate(
+      const read = await new EntityPager(deviceDescriptor, pagerCache).hydrate(
+        FULL_ACCESS,
         customer,
         ids,
         rows,

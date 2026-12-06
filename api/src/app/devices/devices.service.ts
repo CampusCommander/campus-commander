@@ -14,7 +14,6 @@ import {
   deviceFleetStatusSchema,
   deviceGroupPageSchema,
   deviceSyncFailureSchema,
-  freshnessCutoff,
   deviceOrgUnitsSchema,
   devicePageSchema,
   deviceSyncStateSchema,
@@ -53,21 +52,23 @@ import { DatabaseService } from '../database/database.service';
 import { jobReadable } from '../jobs/jobs';
 import { OrchestrationService } from '../orchestration/orchestration.service';
 import { deviceFleetCutoffs, deviceFleetOrgUnits } from './device-fleet-status';
+import { deviceDescriptor, deviceFleetStatusSql } from './device-query';
+import type { ReadScope } from '../entity-kit/entity-scope';
+import { entityRead } from '../entity-kit/entity-read';
 import {
-  deviceDetail,
-  deviceDetailSql,
-  deviceFleetStatusSql,
-  deviceGroupsSql,
-  groupSelectionSql,
-  deviceOrgUnitsSql,
-  matchingAmongSql,
-  refreshingSql,
-  selectedAmongSql,
-  selectedInSql,
-  selectionCountSql,
-  staleCountSql,
-} from './device-query';
-import { DevicePager, type Rows } from './device-pager';
+  entityGroupSelectionSql,
+  entityGroupsSql,
+  entityMatchingAmongSql,
+  entitySelectedAmongSql,
+  entitySelectedInSql,
+  entitySelectionCountSql,
+} from '../entity-kit/entity-sql';
+import {
+  EntityBrowse,
+  EntityNotFoundError,
+  inventory,
+} from '../entity-kit/entity-browse';
+import { EntityPager } from '../entity-kit/entity-pager';
 import { DeviceRefresh } from './device-refresh';
 import { DeviceSelectionRefresh } from './device-selection-refresh';
 import type { SelectionRefreshAnswer } from './device-selection-refresh';
@@ -90,17 +91,22 @@ function translate(error: unknown): never {
   throw new ServiceUnavailableException({ reason: 'device-store-unavailable' });
 }
 
-/** Run statements on one transaction's client. */
-const rowsOf =
-  (client: PoolClient): Rows =>
-  async (statement) =>
-    (await client.query(statement.text, statement.values)).rows;
-
 @Injectable()
 export class DevicesService {
   private readonly refresh: DeviceRefresh;
   private readonly selectionRefresh: DeviceSelectionRefresh;
-  readonly pager: DevicePager;
+  private readonly browse: EntityBrowse<
+    DevicePredicate,
+    DeviceQuery['sort'],
+    DeviceRow,
+    DeviceDetail
+  >;
+  readonly pager: EntityPager<
+    DevicePredicate,
+    DeviceQuery['sort'],
+    DeviceRow,
+    DeviceDetail
+  >;
 
   constructor(
     private readonly database: DatabaseService,
@@ -115,7 +121,8 @@ export class DevicesService {
       cache,
       this.refresh,
     );
-    this.pager = new DevicePager(cache);
+    this.pager = new EntityPager(deviceDescriptor, cache);
+    this.browse = new EntityBrowse(deviceDescriptor, this.pager);
   }
 
   private actor(session: SessionResponse): [string, number] {
@@ -206,42 +213,17 @@ export class DevicesService {
       client: PoolClient,
       customerId: string,
       connectionGeneration: number,
+      scope: ReadScope,
     ) => Promise<T>,
     empty: T,
   ): Promise<T> {
     try {
-      return await this.database.transaction(async (client) => {
-        const reader = (
-          await client.query(
-            'SELECT r.customer_id,r.generation FROM cc.device_reader($1,$2) r',
-            this.actor(session),
-          )
-        ).rows[0];
-        const customerId = reader?.['customer_id'];
-        return typeof customerId === 'string'
-          ? run(client, customerId, Number(reader['generation']))
-          : empty;
-      });
+      return await this.database.transaction(async (client) =>
+        entityRead(deviceDescriptor, client, this.actor(session), run, empty),
+      );
     } catch (error) {
       translate(error);
     }
-  }
-
-  /** The district total and observation time of the published inventory. */
-  private async inventory(client: PoolClient, customerId: string) {
-    const state = (
-      await client.query(
-        'SELECT device_count,observed_at FROM cc.device_sync_state WHERE customer_id=$1',
-        [customerId],
-      )
-    ).rows[0];
-    return {
-      total: state?.['device_count'] ?? 0,
-      observedAt:
-        state?.['observed_at'] instanceof Date
-          ? state['observed_at'].toISOString()
-          : null,
-    };
   }
 
   async page(
@@ -251,21 +233,18 @@ export class DevicesService {
   ): Promise<DevicePage> {
     const read = await this.read(
       session,
-      async (client, customerId, connectionGeneration) => {
-        const inventory = await this.inventory(client, customerId);
-        const selection = query.selection
-          ? await this.storedSelection(session, query.selection)
-          : null;
-        const page = await this.pager.page({
+      async (client, customerId, connectionGeneration, scope) =>
+        this.browse.page(scope, {
+          client,
           customerId,
           connectionGeneration,
           actor: this.actor(session),
           query,
-          selection,
-          rows: rowsOf(client),
-        });
-        return { customerId, inventory, page };
-      },
+          selection: () =>
+            query.selection
+              ? this.storedSelection(session, query.selection)
+              : Promise.resolve(null),
+        }),
       null,
     );
     if (!read)
@@ -280,13 +259,14 @@ export class DevicesService {
     const refreshJobId = await this.refresh.dispatch(
       this.actor(session),
       read.customerId,
-      read.page.stale,
+      read.stale,
       correlationId,
     );
     return devicePageSchema.parse({
-      rows: read.page.rows,
-      matching: read.page.matching,
-      ...read.inventory,
+      rows: read.rows,
+      matching: read.matching,
+      total: read.total,
+      observedAt: read.observedAt,
       refreshJobId,
     });
   }
@@ -297,12 +277,23 @@ export class DevicesService {
   ): Promise<DeviceGroupPage> {
     return this.read(
       session,
-      async (client, customerId) => {
-        const inventory = await this.inventory(client, customerId);
+      async (client, customerId, _generation, scope) => {
+        const totals = await inventory(
+          deviceDescriptor,
+          scope,
+          client,
+          customerId,
+        );
         const selection = query.selection
           ? await this.storedSelection(session, query.selection)
           : null;
-        const sql = deviceGroupsSql(customerId, query, selection);
+        const sql = entityGroupsSql(
+          deviceDescriptor,
+          scope,
+          customerId,
+          query,
+          selection,
+        );
         const counts = (await client.query(sql.count.text, sql.count.values))
           .rows[0];
         const rows = (await client.query(sql.groups.text, sql.groups.values))
@@ -314,7 +305,7 @@ export class DevicesService {
           })),
           groupCount: counts?.['groups'] ?? 0,
           matching: counts?.['matching'] ?? 0,
-          ...inventory,
+          ...totals,
         });
       },
       { groups: [], groupCount: 0, matching: 0, total: 0, observedAt: null },
@@ -324,16 +315,10 @@ export class DevicesService {
   async orgUnits(session: SessionResponse): Promise<DeviceOrgUnit[]> {
     return this.read(
       session,
-      async (client, customerId) => {
-        const sql = deviceOrgUnitsSql(customerId);
-        const rows = (await client.query(sql.text, sql.values)).rows;
-        return deviceOrgUnitsSchema.parse(
-          rows.map((row) => ({
-            path: row['org_unit_path'],
-            devices: row['devices'],
-          })),
-        );
-      },
+      async (client, customerId, _generation, scope) =>
+        deviceOrgUnitsSchema.parse(
+          await this.browse.orgUnits(scope, client, customerId),
+        ),
       [],
     );
   }
@@ -365,8 +350,8 @@ export class DevicesService {
     if (!sync) return unanswered(null);
     const answer = await this.read(
       session,
-      async (client, customerId) => {
-        const sql = deviceFleetStatusSql(customerId, cutoffs);
+      async (client, customerId, _generation, scope) => {
+        const sql = deviceFleetStatusSql(scope, customerId, cutoffs);
         const groups = (await client.query(sql.text, sql.values)).rows;
         const sum = (column: string) =>
           groups.reduce((total, row) => total + Number(row[column] ?? 0), 0);
@@ -422,18 +407,23 @@ export class DevicesService {
     session: SessionResponse,
     deviceId: string,
   ): Promise<DeviceDetail> {
-    const found = await this.read(
+    const found = await this.read<DeviceDetail | null>(
       session,
-      async (client, customerId) => {
-        const sql = deviceDetailSql(customerId, deviceId);
-        const row = (await client.query(sql.text, sql.values)).rows[0];
-        return row
-          ? deviceDetail(row, freshnessCutoff('device').getTime())
-          : null;
+      async (client, customerId, _generation, scope) => {
+        try {
+          return await this.browse.detail(scope, client, customerId, deviceId);
+        } catch (error) {
+          // The base read committed when no row came back: catch only the kit not-found,
+          // and let a genuine SQL error keep the rollback path.
+          if (error instanceof EntityNotFoundError) return null;
+          throw error;
+        }
       },
       null,
     );
-    if (!found) throw new NotFoundException({ reason: 'device-not-found' });
+    // A closed gate answers no row, so this read answers the same built reason as the kit.
+    if (!found)
+      throw new NotFoundException({ reason: deviceDescriptor.notFound });
     return found;
   }
 
@@ -444,8 +434,8 @@ export class DevicesService {
   ): Promise<DeviceRow[]> {
     return this.read(
       session,
-      async (client, customerId) =>
-        (await this.pager.hydrate(customerId, deviceIds, rowsOf(client))).rows,
+      async (client, customerId, _generation, scope) =>
+        this.browse.rowsById(scope, client, customerId, deviceIds),
       [],
     );
   }
@@ -457,24 +447,18 @@ export class DevicesService {
   ): Promise<DeviceFreshness> {
     return this.read(
       session,
-      async (client, customerId) => {
-        const selection = query.selection
-          ? await this.storedSelection(session, query.selection)
-          : null;
-        const [counted] = await rowsOf(client)(
-          staleCountSql(
+      async (client, customerId, _generation, scope) =>
+        deviceFreshnessSchema.parse(
+          await this.browse.freshness(scope, {
+            client,
             customerId,
             query,
-            selection,
-            freshnessCutoff('device'),
-          ),
-        );
-        const [running] = await rowsOf(client)(refreshingSql(customerId));
-        return deviceFreshnessSchema.parse({
-          stale: counted?.['stale'] ?? 0,
-          refreshing: running?.['refreshing'] === true,
-        });
-      },
+            selection: () =>
+              query.selection
+                ? this.storedSelection(session, query.selection)
+                : Promise.resolve(null),
+          }),
+        ),
       { stale: 0, refreshing: false },
     );
   }
@@ -497,10 +481,16 @@ export class DevicesService {
 
   private async selectedCount(
     client: PoolClient,
+    scope: ReadScope,
     customerId: string,
     state: SelectionState,
   ): Promise<number> {
-    const sql = selectionCountSql(customerId, state);
+    const sql = entitySelectionCountSql(
+      deviceDescriptor,
+      scope,
+      customerId,
+      state,
+    );
     return (
       (await client.query(sql.text, sql.values)).rows[0]?.['selected'] ?? 0
     );
@@ -521,11 +511,11 @@ export class DevicesService {
   ): Promise<DeviceSelectionSpec> {
     return this.read(
       session,
-      async (client, customerId) => {
+      async (client, customerId, _generation, scope) => {
         const { state, expiredAt } = await this.parsedSelection(session, key);
         return selectionSpec(
           state,
-          await this.selectedCount(client, customerId, state),
+          await this.selectedCount(client, scope, customerId, state),
           expiredAt,
         );
       },
@@ -540,7 +530,7 @@ export class DevicesService {
   ): Promise<DeviceSelectionSpec> {
     return this.read(
       session,
-      async (client, customerId) => {
+      async (client, customerId, _generation, scope) => {
         const matching = (
           predicates: DevicePredicate[],
           ids: string[],
@@ -548,7 +538,14 @@ export class DevicesService {
         ) =>
           this.deviceIds(
             client,
-            matchingAmongSql(customerId, predicates, ids, group ?? null),
+            entityMatchingAmongSql(
+              deviceDescriptor,
+              scope,
+              customerId,
+              predicates,
+              ids,
+              group ?? null,
+            ),
           );
         const selectedIn = (
           state: SelectionState,
@@ -557,7 +554,14 @@ export class DevicesService {
         ) =>
           this.deviceIds(
             client,
-            selectedInSql(customerId, state, predicates, group),
+            entitySelectedInSql(
+              deviceDescriptor,
+              scope,
+              customerId,
+              state,
+              predicates,
+              group,
+            ),
           );
         let state: SelectionState;
         try {
@@ -575,7 +579,7 @@ export class DevicesService {
         }
         return selectionSpec(
           state,
-          await this.selectedCount(client, customerId, state),
+          await this.selectedCount(client, scope, customerId, state),
         );
       },
       selectionSpec(emptySelection(), 0),
@@ -593,12 +597,18 @@ export class DevicesService {
   ): Promise<Record<string, boolean>> {
     return this.read(
       session,
-      async (client, customerId) => {
+      async (client, customerId, _generation, scope) => {
         const state = await this.storedSelection(session, key);
         const chosen = new Set(
           await this.deviceIds(
             client,
-            selectedAmongSql(customerId, state, rowIds),
+            entitySelectedAmongSql(
+              deviceDescriptor,
+              scope,
+              customerId,
+              state,
+              rowIds,
+            ),
           ),
         );
         const selected: Record<string, boolean> = Object.fromEntries(
@@ -607,7 +617,9 @@ export class DevicesService {
         for (const route of groupRoutes) selected[route] = false;
         if (groupRoutes.length)
           for (let depth = 1; depth <= by.length; depth++) {
-            const sql = groupSelectionSql(
+            const sql = entityGroupSelectionSql(
+              deviceDescriptor,
+              scope,
               customerId,
               state,
               predicates,

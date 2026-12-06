@@ -42,8 +42,14 @@ const { GoogleUserReader, userObservation } = await import(
 const { userDrillThroughSchema, userFleetStatusLink } = await import(
   '@campus/application-contracts'
 );
-const { userFleetStatusSql, userPageSql } = await import(
+const { userDescriptor, userFleetStatusSql } = await import(
   '../../api/src/app/users/user-query.ts'
+);
+const { FULL_ACCESS } = await import(
+  '../../api/src/app/entity-kit/entity-scope.ts'
+);
+const { entityPageSql } = await import(
+  '../../api/src/app/entity-kit/entity-sql.ts'
 );
 
 const listUrl = 'https://admin.googleapis.com/admin/directory/v1/users';
@@ -620,9 +626,19 @@ test('the count statements carry the precedence text', () => {
     limit: 100,
   };
   const plain = { ...suspended, predicates: [] };
-  const fleet = userFleetStatusSql(customerId);
-  const grid = userPageSql(customerId, suspended).count;
-  const unfiltered = userPageSql(customerId, plain).count;
+  const fleet = userFleetStatusSql(FULL_ACCESS, customerId);
+  const grid = entityPageSql(
+    userDescriptor,
+    FULL_ACCESS,
+    customerId,
+    suspended,
+  ).count;
+  const unfiltered = entityPageSql(
+    userDescriptor,
+    FULL_ACCESS,
+    customerId,
+    plain,
+  ).count;
 
   assert.ok(fleet.text.includes(STATUS_CASE), fleet.text);
   assert.ok(
@@ -636,7 +652,7 @@ test('the count statements carry the precedence text', () => {
 });
 
 test('the count statement and both admin link counts use the same admin expressions', () => {
-  const fleet = userFleetStatusSql(customerId);
+  const fleet = userFleetStatusSql(FULL_ACCESS, customerId);
   // The count statement holds the exact role and 2-step expressions that the script names.
   assert.ok(fleet.text.includes(ADMIN_ROLE_CASE), fleet.text);
   assert.ok(fleet.text.includes(TWO_STEP_CASE), fleet.text);
@@ -664,7 +680,7 @@ test('the count statement and both admin link counts use the same admin expressi
     return userDrillThroughSchema.parse(JSON.parse(filters));
   };
   const countFor = (predicates) =>
-    userPageSql(customerId, {
+    entityPageSql(userDescriptor, FULL_ACCESS, customerId, {
       predicates,
       sort: { field: 'status', direction: 'asc' },
       offset: 0,

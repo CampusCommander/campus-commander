@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { selectionTargetsSql } from '../../api/src/app/users/user-query.ts';
+import { FULL_ACCESS } from '../../api/src/app/entity-kit/entity-scope.ts';
 
 /**
  * K23: the value preview routes of document B section 10. The functions run as the restricted
@@ -311,7 +312,7 @@ export async function qualifyUserAttributePreviewRoutes({
           exceptions: [],
           changedAt: new Date().toISOString(),
         };
-        const sql = selectionTargetsSql(customer, state);
+        const sql = selectionTargetsSql(FULL_ACCESS, customer, state);
         const rows = (await migrator.query(sql.text, sql.values)).rows;
         assert.deepEqual(
           rows.map((row) => row.user_id),
@@ -321,7 +322,7 @@ export async function qualifyUserAttributePreviewRoutes({
           StudentInfo: { Homeroom: 'B11' },
         });
         assert.ok(rows[0].last_entity_sync instanceof Date);
-        const bounded = selectionTargetsSql(customer, state, 1);
+        const bounded = selectionTargetsSql(FULL_ACCESS, customer, state, 1);
         const one = (await migrator.query(bounded.text, bounded.values)).rows;
         assert.equal(one.length, 1);
         await migrator.query(

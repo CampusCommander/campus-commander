@@ -32,7 +32,12 @@ import {
   parseSelection,
   selectionStorageKey,
 } from './device-selection';
-import { selectionIdsSql, type SqlStatement } from './device-query';
+import { deviceDescriptor } from './device-query';
+import { FULL_ACCESS } from '../entity-kit/entity-scope';
+import {
+  entitySelectionIdsSql,
+  type SqlStatement,
+} from '../entity-kit/entity-sql';
 
 /** A command or status preview expires 15 minutes after its preparation. */
 const PREVIEW_MINUTES = 15;
@@ -269,7 +274,12 @@ export class DeviceActions {
       throw new ConflictException({ reason: 'selection-expired', expiredAt });
     if (!hasSelection(state))
       throw new UnprocessableEntityException({ reason: 'nothing-selected' });
-    const sql = selectionIdsSql(current.customerId, state);
+    const sql = entitySelectionIdsSql(
+      deviceDescriptor,
+      FULL_ACCESS,
+      current.customerId,
+      state,
+    );
     const rows = (await this.database.connection.query(sql.text, sql.values))
       .rows;
     if (rows.length === 0)

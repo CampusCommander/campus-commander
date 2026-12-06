@@ -18,14 +18,18 @@ import {
 } from '../../libs/application-contracts/src/lib/fleet-status.ts';
 import { deviceFleetCutoffs } from '../../api/src/app/devices/device-fleet-status.ts';
 import {
+  deviceDescriptor,
   deviceFleetStatusSql,
-  deviceOrgUnitsSql,
-  devicePageSql,
 } from '../../api/src/app/devices/device-query.ts';
 import {
+  userDescriptor,
   userFleetStatusSql,
-  userPageSql,
 } from '../../api/src/app/users/user-query.ts';
+import { FULL_ACCESS } from '../../api/src/app/entity-kit/entity-scope.ts';
+import {
+  entityOrgUnitsSql,
+  entityPageSql,
+} from '../../api/src/app/entity-kit/entity-sql.ts';
 import { migrate } from './index.mjs';
 
 const require = createRequire(import.meta.url);
@@ -199,7 +203,7 @@ export async function qualifyFleetStatus({ runtime, migrator, issuer }) {
       ],
     );
 
-  const statement = deviceFleetStatusSql(customer, cutoffs);
+  const statement = deviceFleetStatusSql(FULL_ACCESS, customer, cutoffs);
   const readGroups = async (query) =>
     (await query(statement.text, statement.values)).rows;
   const sum = (rows, column) =>
@@ -276,7 +280,7 @@ export async function qualifyFleetStatus({ runtime, migrator, issuer }) {
     linkPredicates.push({ label, count, predicates });
   };
   const matching = async (predicates) => {
-    const sql = devicePageSql(customer, {
+    const sql = entityPageSql(deviceDescriptor, FULL_ACCESS, customer, {
       predicates,
       sort: { field: 'serialNumber', direction: 'asc' },
       offset: 0,
@@ -563,7 +567,7 @@ export async function qualifyFleetStatus({ runtime, migrator, issuer }) {
     return fixture;
   };
   const userMatching = async (fixture, predicates) => {
-    const sql = userPageSql(userCustomer, {
+    const sql = entityPageSql(userDescriptor, FULL_ACCESS, userCustomer, {
       predicates,
       sort: { field: 'fullName', direction: 'asc' },
       offset: 0,
@@ -1411,7 +1415,7 @@ export async function qualifyFleetStatus({ runtime, migrator, issuer }) {
           );
         };
         const gridMatching = async (id, predicates) => {
-          const sql = devicePageSql(id, {
+          const sql = entityPageSql(deviceDescriptor, FULL_ACCESS, id, {
             predicates,
             sort: { field: 'serialNumber', direction: 'asc' },
             offset: 0,
@@ -1472,7 +1476,7 @@ export async function qualifyFleetStatus({ runtime, migrator, issuer }) {
           ['/Z', '/Z/Leaf'],
         );
         assert.equal(await gridMatching(one, zExpanded), 1);
-        const built = deviceOrgUnitsSql(one);
+        const built = entityOrgUnitsSql(deviceDescriptor, FULL_ACCESS, one);
         const builtPaths = (
           await scratchRuntime.query(built.text, built.values)
         ).rows.map((row) => row.org_unit_path);
@@ -1605,7 +1609,7 @@ export async function qualifyFleetStatus({ runtime, migrator, issuer }) {
           { field: 'adminRole', operator: 'is', values },
         ];
         const matchingIds = async (predicates) => {
-          const sql = userPageSql(userCustomer, {
+          const sql = entityPageSql(userDescriptor, FULL_ACCESS, userCustomer, {
             predicates,
             sort: { field: 'fullName', direction: 'asc' },
             offset: 0,
@@ -1813,8 +1817,11 @@ export async function qualifyFleetStatus({ runtime, migrator, issuer }) {
             [scaleCustomer],
           );
           const statements = [
-            ['devices', deviceFleetStatusSql(scaleCustomer, cutoffs)],
-            ['users', userFleetStatusSql(scaleCustomer)],
+            [
+              'devices',
+              deviceFleetStatusSql(FULL_ACCESS, scaleCustomer, cutoffs),
+            ],
+            ['users', userFleetStatusSql(FULL_ACCESS, scaleCustomer)],
           ];
           for (const [label, statement] of statements) {
             for (let run = 1; run <= 3; run += 1) {
