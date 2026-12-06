@@ -89,15 +89,17 @@ test('the record guard refuses a customer ID, an email address, a URL, and a pat
     cpuModel: 'AMD Ryzen 9 9950X3D 16-Core Processor',
     operations: [{ operation: 'row-reads', entity: 'devices', p95Ms: 12.5 }],
   };
-  assert.equal(cleanRecord(clean, 'C01zcarnq'), clean);
-  assert.throws(() => cleanRecord({ clean, id: 'C01zcarnq' }, 'C01zcarnq'));
+  assert.equal(cleanRecord(clean, 'C0exampletenant'), clean);
   assert.throws(() =>
-    cleanRecord({ clean, user: 'person@example.org' }, 'C01zcarnq'),
+    cleanRecord({ clean, id: 'C0exampletenant' }, 'C0exampletenant'),
   );
   assert.throws(() =>
-    cleanRecord({ clean, url: 'https://example.test' }, 'C01zcarnq'),
+    cleanRecord({ clean, user: 'person@example.org' }, 'C0exampletenant'),
   );
   assert.throws(() =>
-    cleanRecord({ clean, path: '/home/reviewer/out' }, 'C01zcarnq'),
+    cleanRecord({ clean, url: 'https://example.test' }, 'C0exampletenant'),
+  );
+  assert.throws(() =>
+    cleanRecord({ clean, path: '/home/reviewer/out' }, 'C0exampletenant'),
   );
 });
