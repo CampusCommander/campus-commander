@@ -42,37 +42,55 @@ export class EntityFeed<
   TEvent extends EntityStreamEvent = EntityStreamEvent,
 > {
   private subscription: LiveFeedSubscription | null = null;
-  private readonly handlers: LiveFeedHandlers;
+  /**
+   * The subscription whose callbacks may reach the store. A later follow, or a close,
+   * retires the handler object of the subscription it replaced.
+   */
+  private generation = 0;
 
   constructor(
     private readonly descriptor: EntityDescriptor<TRow, TEvent>,
     private readonly input: EntityFeedInput<TEvent>,
-  ) {
-    this.handlers = {
-      open: () => input.open(),
-      events: descriptor.events,
-      opened: (replaced) => input.opened(replaced),
-      changed: (data) => {
-        if (input.frame) input.frame(data);
-        else this.receive(data);
-      },
-      closed: () => input.closed?.(),
-    };
-  }
+  ) {}
 
   /** Joins the tab's connection. A store that already follows keeps its connection. */
   follow(): void {
     if (this.subscription) return;
+    const generation = ++this.generation;
     this.subscription = this.input.feeds.subscribe(
       '/api/events',
-      this.handlers,
+      this.handlersFor(generation),
     );
   }
 
   /** Leaves the connection. The tab keeps it for every other store. */
   close(): void {
+    this.generation += 1;
     this.subscription?.close();
     this.subscription = null;
+  }
+
+  /**
+   * The handlers of one subscription. A callback of a retired subscription reaches no store
+   * handler, so an event, open, or close of an earlier person cannot land on the current one.
+   */
+  private handlersFor(generation: number): LiveFeedHandlers {
+    const current = () => generation === this.generation;
+    return {
+      open: () => this.input.open(),
+      events: this.descriptor.events,
+      opened: (replaced) => {
+        if (current()) this.input.opened(replaced);
+      },
+      changed: (data) => {
+        if (!current()) return;
+        if (this.input.frame) this.input.frame(data);
+        else this.receive(data);
+      },
+      closed: () => {
+        if (current()) this.input.closed?.();
+      },
+    };
   }
 
   /** Replaces the connection, as a new person needs a new session cookie. */

@@ -221,6 +221,56 @@ describe('the feed of one entity', () => {
     expect(feed.following).toBe(true);
   });
 
+  it('retires the callbacks of a subscription that a later follow replaced', () => {
+    const handlers: LiveFeedHandlers[] = [];
+    const events: TestEntityEvent[] = [];
+    const opened: boolean[] = [];
+    const closed = vi.fn();
+    const subscription = {
+      active: true,
+      close: vi.fn(),
+      restart: vi.fn(),
+      resume: vi.fn(),
+    } as unknown as LiveFeedSubscription;
+    const feed = new EntityFeed(testEntityDescriptor, {
+      feeds: {
+        subscribe: (_url, next) => {
+          handlers.push(next);
+          return subscription;
+        },
+      },
+      open: () => ({}) as JobEventSource,
+      opened: (replaced) => opened.push(replaced),
+      event: (event) => events.push(event),
+      closed,
+    });
+
+    feed.follow();
+    feed.close();
+    feed.follow();
+
+    const first = handlers[0];
+    const second = handlers[1];
+    if (!first || !second) throw new Error('the feed did not subscribe twice');
+    expect(first).not.toBe(second);
+
+    // A callback of the earlier subscription lands nowhere, even with the current person.
+    first.changed(JSON.stringify(batch('item')));
+    first.opened(true);
+    first.closed?.();
+    expect(events).toEqual([]);
+    expect(opened).toEqual([]);
+    expect(closed).not.toHaveBeenCalled();
+
+    // The same callbacks of the current subscription still reach the store handlers.
+    second.changed(JSON.stringify(batch('item')));
+    second.opened(false);
+    second.closed?.();
+    expect(events).toEqual([batch('item')]);
+    expect(opened).toEqual([false]);
+    expect(closed).toHaveBeenCalledTimes(1);
+  });
+
   it('replaces the connection and resumes it on demand', () => {
     const { feed, source } = feedOf();
 
