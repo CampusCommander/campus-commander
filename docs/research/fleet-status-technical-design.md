@@ -71,6 +71,8 @@ The answers fix the slices of section 15. The approval covers the 9 screens. Nei
 
 ## 2. Outcome and scope
 
+> **Superseded by version 3.** The [counts addendum](fleet-status-counts-addendum.md) replaces the per-unit Suspended users row of this section with the status counts.
+
 An admin opens Fleet Status and reads the state of the fleet in counts, with each count's definition and age.
 Each count opens Devices or Users with editable chips. The grid then shows the same number of rows.
 The bulk actions of the grid act on those rows. Fleet Status itself writes nothing to Google.
@@ -107,6 +109,8 @@ The vocabulary of [baseline section 5](fleet-status-planning-baseline.md#5-vocab
 | Last full sync    | `observedAt` of the sync projection. It is the observation age of each section of that entity type.              |
 
 ## 4. User workflows
+
+> **Superseded by version 3.** The [counts addendum](fleet-status-counts-addendum.md) replaces the version 1 Suspended users statements of this section.
 
 1. **Assess.** The admin selects Fleet Status in the main navigation. The page reads the cache and shows each section.
 2. **Drill through.** The admin selects "Replace now 205". Devices opens with two chips: "Status · Active, Disabled" and "Battery · Replace now".
@@ -184,6 +188,8 @@ FS1 adds no index. Each route reads the customer's rows in one statement. Test g
 
 ### 7.2 Count definitions
 
+> **Superseded by version 3.** The [counts addendum](fleet-status-counts-addendum.md) replaces the `Suspended in P` and `Suspended users` rows of this table.
+
 Every count reads rows with `removed_at IS NULL` (default 2). Each count names the chips of its drill-through.
 `cN` is the start of the local day N days before today in the request time zone. `today` is the local date.
 
@@ -244,6 +250,8 @@ The page also calls these built routes: `POST /api/devices/sync`, `POST /api/use
 Each route declaration sits before the `:deviceId` and `:userId` routes, as `org-units` does (E15).
 
 ### 8.2 Answers
+
+> **Superseded by version 3.** The [counts addendum](fleet-status-counts-addendum.md) replaces the per-unit suspended fields of `UserFleetStatus`.
 
 ```ts
 // The sync projection of the caller. Null means no Google connection, and every count is then absent.
@@ -593,6 +601,8 @@ Baseline defaults 1 to 15 apply as written. The defaults below belong to this do
 
 ## 15. Delivery plan
 
+> **Superseded by version 3.** The [counts addendum](fleet-status-counts-addendum.md) replaces the Suspended users content of the FS3 row.
+
 No card plan. Each slice ends with a demonstration and its own owner sign-off.
 
 | Slice             | Content                                                                                            | Starts after                                                | Done when                                                                                                         |
@@ -607,6 +617,8 @@ The store of the approved mockup adds the workflow record `fleet-status.md` in `
 N1 and N2 run as a separate frontend card on Devices and Users (section 9.1). That card does not wait for FS1.
 
 ## 16. Summary for the Figma start frame
+
+> **Superseded by version 3.** The [counts addendum](fleet-status-counts-addendum.md) replaces the Suspended users part of item 11.
 
 1. Fleet Status is a new main navigation item after Users.
 2. Sign-in still lands on Account.
