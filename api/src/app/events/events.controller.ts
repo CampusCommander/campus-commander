@@ -111,6 +111,8 @@ export class EventsController {
           if (event.type === 'job-changed') return null;
           if (event.type === 'entity-batch' && event.entityType !== 'device')
             return null;
+          if (event.type === 'full-sync' && event.entityType !== 'device')
+            return null;
           if (
             event.type === 'job-finished' &&
             event.job.entityType !== 'device'
@@ -128,6 +130,8 @@ export class EventsController {
         forward: (event, failed) => {
           if (event.type === 'job-changed') return null;
           if (event.type === 'entity-batch' && event.entityType !== 'user')
+            return null;
+          if (event.type === 'full-sync' && event.entityType !== 'user')
             return null;
           if (event.type === 'job-finished' && event.job.entityType !== 'user')
             return null;

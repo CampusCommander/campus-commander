@@ -79,7 +79,7 @@ const entityBatch = {
   entityType: 'device',
   batch: 0,
   batchCount: 1,
-  deviceIds: ['device-1'],
+  ids: ['device-1'],
   removedIds: [],
 };
 
@@ -105,7 +105,7 @@ const userBatch = {
   entityType: 'user',
   batch: 0,
   batchCount: 1,
-  deviceIds: ['user-1'],
+  ids: ['user-1'],
   removedIds: [],
 };
 const userFinishedJob = {
@@ -456,7 +456,7 @@ test('one stream carries the job feed and the device feed of a caller with devic
     data: {
       type: 'entity-batch',
       entityType: 'device',
-      deviceIds: ['device-1'],
+      ids: ['device-1'],
       removedIds: [],
     },
   });
@@ -468,17 +468,22 @@ test('one stream carries the job feed and the device feed of a caller with devic
   });
 
   const sync = syncState();
-  fanout.publish(entityEventsChannel(CUSTOMER), { type: 'full-sync', sync });
+  fanout.publish(entityEventsChannel(CUSTOMER), {
+    type: 'full-sync',
+    entityType: 'device',
+    sync,
+  });
   assert.deepEqual(await stream.next(), {
     type: 'full-sync',
-    data: { type: 'full-sync', sync },
+    data: { type: 'full-sync', entityType: 'device', sync },
   });
 
   // A user refresh shares the channel, and the Devices feed drops its events.
   fanout.publish(entityEventsChannel(CUSTOMER), userBatch);
   fanout.publish(entityEventsChannel(CUSTOMER), userFinishedJob);
   fanout.publish(entityEventsChannel(CUSTOMER), {
-    type: 'user-full-sync',
+    type: 'full-sync',
+    entityType: 'user',
     sync: userSyncState,
   });
   fanout.publish(entityEventsChannel(CUSTOMER), entityBatch);
@@ -489,7 +494,7 @@ test('one stream carries the job feed and the device feed of a caller with devic
       data: {
         type: 'entity-batch',
         entityType: 'device',
-        deviceIds: ['device-1'],
+        ids: ['device-1'],
         removedIds: [],
       },
     },
@@ -735,7 +740,8 @@ test('a caller without users:read receives no user event', async () => {
   fanout.publish(entityEventsChannel(CUSTOMER), userBatch);
   fanout.publish(entityEventsChannel(CUSTOMER), userFinishedJob);
   fanout.publish(entityEventsChannel(CUSTOMER), {
-    type: 'user-full-sync',
+    type: 'full-sync',
+    entityType: 'user',
     sync: userSyncState,
   });
   // The device event after them still arrives.
@@ -747,7 +753,7 @@ test('a caller without users:read receives no user event', async () => {
       data: {
         type: 'entity-batch',
         entityType: 'device',
-        deviceIds: ['device-1'],
+        ids: ['device-1'],
         removedIds: [],
       },
     },
@@ -786,7 +792,7 @@ test('a caller with users:read receives the users feed and no device event', asy
       data: {
         type: 'entity-batch',
         entityType: 'user',
-        userIds: ['user-1'],
+        ids: ['user-1'],
         removedIds: [],
       },
     },
@@ -800,13 +806,14 @@ test('a caller with users:read receives the users feed and no device event', asy
   });
 
   fanout.publish(entityEventsChannel(CUSTOMER), {
-    type: 'user-full-sync',
+    type: 'full-sync',
+    entityType: 'user',
     sync: userSyncState,
   });
   assert.deepEqual(await stream.next(), {
-    type: 'user-full-sync',
+    type: 'full-sync',
     data: {
-      type: 'user-full-sync',
+      type: 'full-sync',
       entityType: 'user',
       sync: userSyncState,
     },
@@ -820,7 +827,7 @@ test('a caller with users:read receives the users feed and no device event', asy
     data: {
       type: 'entity-batch',
       entityType: 'user',
-      userIds: ['user-1'],
+      ids: ['user-1'],
       removedIds: [],
     },
   });
@@ -860,7 +867,7 @@ test('one stream carries both feeds and each forwards its own entity type', asyn
     data: {
       type: 'entity-batch',
       entityType: 'user',
-      userIds: ['user-1'],
+      ids: ['user-1'],
       removedIds: [],
     },
   });
@@ -869,7 +876,7 @@ test('one stream carries both feeds and each forwards its own entity type', asyn
     data: {
       type: 'entity-batch',
       entityType: 'device',
-      deviceIds: ['device-1'],
+      ids: ['device-1'],
       removedIds: [],
     },
   });
