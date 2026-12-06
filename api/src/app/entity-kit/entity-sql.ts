@@ -9,6 +9,7 @@ import type {
   EntityDescriptor,
   EntityEntryRef,
   EntityGrouping,
+  EntityInventory,
   EntityQuery,
   EntitySelection,
 } from './entity-descriptor';
@@ -38,8 +39,12 @@ function aliasOf(descriptor: { readonly idColumn: string }): string {
   return alias;
 }
 
-/** The bare column name of the descriptor ID, taken from its ID column. */
-function columnOf(descriptor: { readonly idColumn: string }): string {
+/** The row key of the descriptor ID, taken from its ID column. */
+export function idKeyOf(
+  descriptor: { readonly idColumn: string },
+  scope: ReadScope,
+): string {
+  requireScope(scope);
   const [, column] = descriptor.idColumn.split('.');
   return column;
 }
@@ -244,7 +249,7 @@ export function entityRowsByIdSql<P, S>(
     entries.map((entry) => entry.id),
     entries.map((entry) => entry.version),
   ];
-  const joinId = columnOf(descriptor);
+  const joinId = idKeyOf(descriptor, scope);
   const rowsById = descriptor.rowsById;
   const changed = `requested.version IS NULL OR requested.version IS DISTINCT FROM ${rowsById.entryVersion}`;
   const conditional = (expression: string, alias: string) =>
@@ -333,6 +338,28 @@ export function entityOrgUnitsSql<P, S>(
   const scoped = scopeClause(descriptor, scope);
   return {
     text: `SELECT ${path},count(*)::integer AS ${descriptor.countAlias} ${descriptor.from} WHERE ${descriptor.customerColumn}=$1 AND ${alias}.removed_at IS NULL${scoped ? ` AND ${scoped}` : ''} GROUP BY ${path} ORDER BY ${path} LIMIT 10000`,
+    values: [customerId],
+  };
+}
+
+/**
+ * The sync state row of the entity: its published count and the time of the observation
+ * (design section 6.2, N2). FULL_ACCESS adds no clause, so the text equals the statement of
+ * the service at the base commit. The scope slot changes nothing today. OU slice S1 supplies
+ * the scoped count.
+ */
+export function entityInventorySql(
+  descriptor: {
+    readonly inventory: EntityInventory;
+    readonly scopeColumn?: string;
+  },
+  scope: ReadScope,
+  customerId: string,
+): SqlStatement {
+  requireScope(scope);
+  const scoped = scopeClause(descriptor, scope);
+  return {
+    text: `SELECT ${descriptor.inventory.countColumn},observed_at FROM ${descriptor.inventory.table} WHERE customer_id=$1${scoped ? ` AND ${scoped}` : ''}`,
     values: [customerId],
   };
 }
