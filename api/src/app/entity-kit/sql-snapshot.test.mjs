@@ -17,77 +17,198 @@ import {
   userQuerySchema,
 } from '@campus/application-contracts';
 import {
-  deviceDetailSql,
+  deviceDescriptor,
   deviceFleetStatusSql,
-  deviceGroupsSql,
-  deviceIdsSql,
-  deviceOrgUnitsSql,
-  devicePageSql,
-  deviceRowsByIdSql,
-  groupSelectionSql,
-  matchingAmongSql as deviceMatchingAmongSql,
-  refreshingSql as deviceRefreshingSql,
-  selectedAmongSql as deviceSelectedAmongSql,
-  selectedInSql,
-  selectionCountSql as deviceSelectionCountSql,
-  selectionIdsSql as deviceSelectionIdsSql,
-  selectionOrderedIdsSql,
-  staleCountSql as deviceStaleCountSql,
-  staleIdsSql as deviceStaleIdsSql,
 } from '../devices/device-query.ts';
 import {
-  matchingAmongSql as userMatchingAmongSql,
-  refreshingSql as userRefreshingSql,
-  selectedAmongSql as userSelectedAmongSql,
-  selectionCountSql as userSelectionCountSql,
-  selectionIdsSql as userSelectionIdsSql,
   selectionTargetsSql,
-  staleCountSql as userStaleCountSql,
-  staleIdsSql as userStaleIdsSql,
-  userDetailSql,
+  userDescriptor,
   userFleetStatusSql,
-  userIdsSql,
-  userOrgUnitsSql,
-  userPageSql,
-  userRowsByIdSql,
 } from '../users/user-query.ts';
+import { FULL_ACCESS } from './entity-scope.ts';
+import {
+  entityDetailSql,
+  entityGroupSelectionSql,
+  entityGroupsSql,
+  entityIdsSql,
+  entityMatchingAmongSql,
+  entityOrgUnitsSql,
+  entityPageSql,
+  entityRefreshingSql,
+  entityRowsByIdSql,
+  entitySelectedAmongSql,
+  entitySelectedInSql,
+  entitySelectionCountSql,
+  entitySelectionIdsSql,
+  entitySelectionOrderedIdsSql,
+  entityStaleCountSql,
+  entityStaleIdsSql,
+} from './entity-sql.ts';
 
 /** The slice builders under their call shapes at the first commit of the card. */
 const device = {
-  page: devicePageSql,
-  staleIds: deviceStaleIdsSql,
-  ids: deviceIdsSql,
-  rowsById: deviceRowsByIdSql,
-  staleCount: deviceStaleCountSql,
-  refreshing: deviceRefreshingSql,
-  detail: deviceDetailSql,
-  orgUnits: deviceOrgUnitsSql,
-  fleetStatus: deviceFleetStatusSql,
-  selectionCount: deviceSelectionCountSql,
-  selectionOrderedIds: selectionOrderedIdsSql,
-  selectionIds: deviceSelectionIdsSql,
-  selectedAmong: deviceSelectedAmongSql,
-  matchingAmong: deviceMatchingAmongSql,
-  groups: deviceGroupsSql,
-  selectedIn: selectedInSql,
-  groupSelection: groupSelectionSql,
+  page: (customerId, query, selection) =>
+    entityPageSql(deviceDescriptor, FULL_ACCESS, customerId, query, selection),
+  staleIds: (customerId, query, selection, cutoff) =>
+    entityStaleIdsSql(
+      deviceDescriptor,
+      FULL_ACCESS,
+      customerId,
+      query,
+      selection,
+      cutoff,
+    ),
+  ids: (customerId, query, limit) =>
+    entityIdsSql(deviceDescriptor, FULL_ACCESS, customerId, query, limit),
+  rowsById: (customerId, entries) =>
+    entityRowsByIdSql(deviceDescriptor, FULL_ACCESS, customerId, entries),
+  staleCount: (customerId, query, selection, cutoff) =>
+    entityStaleCountSql(
+      deviceDescriptor,
+      FULL_ACCESS,
+      customerId,
+      query,
+      selection,
+      cutoff,
+    ),
+  refreshing: (customerId) =>
+    entityRefreshingSql(deviceDescriptor, FULL_ACCESS, customerId),
+  detail: (customerId, id) =>
+    entityDetailSql(deviceDescriptor, FULL_ACCESS, customerId, id),
+  orgUnits: (customerId) =>
+    entityOrgUnitsSql(deviceDescriptor, FULL_ACCESS, customerId),
+  fleetStatus: (customerId, cutoffs) =>
+    deviceFleetStatusSql(FULL_ACCESS, customerId, cutoffs),
+  selectionCount: (customerId, selection) =>
+    entitySelectionCountSql(
+      deviceDescriptor,
+      FULL_ACCESS,
+      customerId,
+      selection,
+    ),
+  selectionOrderedIds: (customerId, selection, sort, limit) =>
+    entitySelectionOrderedIdsSql(
+      deviceDescriptor,
+      FULL_ACCESS,
+      customerId,
+      selection,
+      sort,
+      limit,
+    ),
+  selectionIds: (customerId, selection, limit) =>
+    entitySelectionIdsSql(
+      deviceDescriptor,
+      FULL_ACCESS,
+      customerId,
+      selection,
+      limit,
+    ),
+  selectedAmong: (customerId, selection, ids) =>
+    entitySelectedAmongSql(
+      deviceDescriptor,
+      FULL_ACCESS,
+      customerId,
+      selection,
+      ids,
+    ),
+  matchingAmong: (customerId, predicates, ids, group) =>
+    entityMatchingAmongSql(
+      deviceDescriptor,
+      FULL_ACCESS,
+      customerId,
+      predicates,
+      ids,
+      group,
+    ),
+  groups: (customerId, query, selection) =>
+    entityGroupsSql(
+      deviceDescriptor,
+      FULL_ACCESS,
+      customerId,
+      query,
+      selection,
+    ),
+  selectedIn: (customerId, selection, predicates, group) =>
+    entitySelectedInSql(
+      deviceDescriptor,
+      FULL_ACCESS,
+      customerId,
+      selection,
+      predicates,
+      group,
+    ),
+  groupSelection: (customerId, selection, predicates, by, routes) =>
+    entityGroupSelectionSql(
+      deviceDescriptor,
+      FULL_ACCESS,
+      customerId,
+      selection,
+      predicates,
+      by,
+      routes,
+    ),
 };
 
 const user = {
-  page: userPageSql,
-  staleIds: userStaleIdsSql,
-  ids: userIdsSql,
-  rowsById: userRowsByIdSql,
-  staleCount: userStaleCountSql,
-  refreshing: userRefreshingSql,
-  detail: userDetailSql,
-  orgUnits: userOrgUnitsSql,
-  fleetStatus: userFleetStatusSql,
-  selectionCount: userSelectionCountSql,
-  selectionIds: userSelectionIdsSql,
-  selectionTargets: selectionTargetsSql,
-  selectedAmong: userSelectedAmongSql,
-  matchingAmong: userMatchingAmongSql,
+  page: (customerId, query, selection) =>
+    entityPageSql(userDescriptor, FULL_ACCESS, customerId, query, selection),
+  staleIds: (customerId, query, selection, cutoff) =>
+    entityStaleIdsSql(
+      userDescriptor,
+      FULL_ACCESS,
+      customerId,
+      query,
+      selection,
+      cutoff,
+    ),
+  ids: (customerId, query, limit) =>
+    entityIdsSql(userDescriptor, FULL_ACCESS, customerId, query, limit),
+  rowsById: (customerId, entries) =>
+    entityRowsByIdSql(userDescriptor, FULL_ACCESS, customerId, entries),
+  staleCount: (customerId, query, selection, cutoff) =>
+    entityStaleCountSql(
+      userDescriptor,
+      FULL_ACCESS,
+      customerId,
+      query,
+      selection,
+      cutoff,
+    ),
+  refreshing: (customerId) =>
+    entityRefreshingSql(userDescriptor, FULL_ACCESS, customerId),
+  detail: (customerId, id) =>
+    entityDetailSql(userDescriptor, FULL_ACCESS, customerId, id),
+  orgUnits: (customerId) =>
+    entityOrgUnitsSql(userDescriptor, FULL_ACCESS, customerId),
+  fleetStatus: (customerId) => userFleetStatusSql(FULL_ACCESS, customerId),
+  selectionCount: (customerId, selection) =>
+    entitySelectionCountSql(userDescriptor, FULL_ACCESS, customerId, selection),
+  selectionIds: (customerId, selection, limit) =>
+    entitySelectionIdsSql(
+      userDescriptor,
+      FULL_ACCESS,
+      customerId,
+      selection,
+      limit,
+    ),
+  selectionTargets: (customerId, selection, limit) =>
+    selectionTargetsSql(FULL_ACCESS, customerId, selection, limit),
+  selectedAmong: (customerId, selection, ids) =>
+    entitySelectedAmongSql(
+      userDescriptor,
+      FULL_ACCESS,
+      customerId,
+      selection,
+      ids,
+    ),
+  matchingAmong: (customerId, predicates, ids) =>
+    entityMatchingAmongSql(
+      userDescriptor,
+      FULL_ACCESS,
+      customerId,
+      predicates,
+      ids,
+    ),
 };
 
 const customer = 'C0123456';
@@ -512,8 +633,8 @@ function statements() {
   put(
     'device.rows-by-id',
     device.rowsById(customer, [
-      { deviceId: 'd2', version: null },
-      { deviceId: 'd1', version: 9 },
+      { id: 'd2', version: null },
+      { id: 'd1', version: 9 },
     ]),
   );
   put(
@@ -649,8 +770,8 @@ function statements() {
   put(
     'user.rows-by-id',
     user.rowsById(customer, [
-      { userId: 'u1', version: 3 },
-      { userId: 'u2', version: null },
+      { id: 'u1', version: 3 },
+      { id: 'u2', version: null },
     ]),
   );
   put(

@@ -54,19 +54,24 @@ import { jobReadable } from '../jobs/jobs';
 import { OrchestrationService } from '../orchestration/orchestration.service';
 import { deviceFleetCutoffs, deviceFleetOrgUnits } from './device-fleet-status';
 import {
+  deviceDescriptor,
   deviceDetail,
-  deviceDetailSql,
   deviceFleetStatusSql,
-  deviceGroupsSql,
-  groupSelectionSql,
-  deviceOrgUnitsSql,
-  matchingAmongSql,
-  refreshingSql,
-  selectedAmongSql,
-  selectedInSql,
-  selectionCountSql,
-  staleCountSql,
 } from './device-query';
+import type { ReadScope } from '../entity-kit/entity-scope';
+import { entityRead } from '../entity-kit/entity-read';
+import {
+  entityDetailSql,
+  entityGroupSelectionSql,
+  entityGroupsSql,
+  entityMatchingAmongSql,
+  entityOrgUnitsSql,
+  entityRefreshingSql,
+  entitySelectedAmongSql,
+  entitySelectedInSql,
+  entitySelectionCountSql,
+  entityStaleCountSql,
+} from '../entity-kit/entity-sql';
 import { DevicePager, type Rows } from './device-pager';
 import { DeviceRefresh } from './device-refresh';
 import { DeviceSelectionRefresh } from './device-selection-refresh';
@@ -206,22 +211,20 @@ export class DevicesService {
       client: PoolClient,
       customerId: string,
       connectionGeneration: number,
+      scope: ReadScope,
     ) => Promise<T>,
     empty: T,
   ): Promise<T> {
     try {
-      return await this.database.transaction(async (client) => {
-        const reader = (
-          await client.query(
-            'SELECT r.customer_id,r.generation FROM cc.device_reader($1,$2) r',
-            this.actor(session),
-          )
-        ).rows[0];
-        const customerId = reader?.['customer_id'];
-        return typeof customerId === 'string'
-          ? run(client, customerId, Number(reader['generation']))
-          : empty;
-      });
+      return await this.database.transaction(async (client) =>
+        entityRead(
+          client,
+          deviceDescriptor.gateSql,
+          this.actor(session),
+          run,
+          empty,
+        ),
+      );
     } catch (error) {
       translate(error);
     }
@@ -297,12 +300,18 @@ export class DevicesService {
   ): Promise<DeviceGroupPage> {
     return this.read(
       session,
-      async (client, customerId) => {
+      async (client, customerId, _generation, scope) => {
         const inventory = await this.inventory(client, customerId);
         const selection = query.selection
           ? await this.storedSelection(session, query.selection)
           : null;
-        const sql = deviceGroupsSql(customerId, query, selection);
+        const sql = entityGroupsSql(
+          deviceDescriptor,
+          scope,
+          customerId,
+          query,
+          selection,
+        );
         const counts = (await client.query(sql.count.text, sql.count.values))
           .rows[0];
         const rows = (await client.query(sql.groups.text, sql.groups.values))
@@ -324,8 +333,8 @@ export class DevicesService {
   async orgUnits(session: SessionResponse): Promise<DeviceOrgUnit[]> {
     return this.read(
       session,
-      async (client, customerId) => {
-        const sql = deviceOrgUnitsSql(customerId);
+      async (client, customerId, _generation, scope) => {
+        const sql = entityOrgUnitsSql(deviceDescriptor, scope, customerId);
         const rows = (await client.query(sql.text, sql.values)).rows;
         return deviceOrgUnitsSchema.parse(
           rows.map((row) => ({
@@ -365,8 +374,8 @@ export class DevicesService {
     if (!sync) return unanswered(null);
     const answer = await this.read(
       session,
-      async (client, customerId) => {
-        const sql = deviceFleetStatusSql(customerId, cutoffs);
+      async (client, customerId, _generation, scope) => {
+        const sql = deviceFleetStatusSql(scope, customerId, cutoffs);
         const groups = (await client.query(sql.text, sql.values)).rows;
         const sum = (column: string) =>
           groups.reduce((total, row) => total + Number(row[column] ?? 0), 0);
@@ -424,8 +433,13 @@ export class DevicesService {
   ): Promise<DeviceDetail> {
     const found = await this.read(
       session,
-      async (client, customerId) => {
-        const sql = deviceDetailSql(customerId, deviceId);
+      async (client, customerId, _generation, scope) => {
+        const sql = entityDetailSql(
+          deviceDescriptor,
+          scope,
+          customerId,
+          deviceId,
+        );
         const row = (await client.query(sql.text, sql.values)).rows[0];
         return row
           ? deviceDetail(row, freshnessCutoff('device').getTime())
@@ -457,19 +471,23 @@ export class DevicesService {
   ): Promise<DeviceFreshness> {
     return this.read(
       session,
-      async (client, customerId) => {
+      async (client, customerId, _generation, scope) => {
         const selection = query.selection
           ? await this.storedSelection(session, query.selection)
           : null;
         const [counted] = await rowsOf(client)(
-          staleCountSql(
+          entityStaleCountSql(
+            deviceDescriptor,
+            scope,
             customerId,
             query,
             selection,
             freshnessCutoff('device'),
           ),
         );
-        const [running] = await rowsOf(client)(refreshingSql(customerId));
+        const [running] = await rowsOf(client)(
+          entityRefreshingSql(deviceDescriptor, scope, customerId),
+        );
         return deviceFreshnessSchema.parse({
           stale: counted?.['stale'] ?? 0,
           refreshing: running?.['refreshing'] === true,
@@ -497,10 +515,16 @@ export class DevicesService {
 
   private async selectedCount(
     client: PoolClient,
+    scope: ReadScope,
     customerId: string,
     state: SelectionState,
   ): Promise<number> {
-    const sql = selectionCountSql(customerId, state);
+    const sql = entitySelectionCountSql(
+      deviceDescriptor,
+      scope,
+      customerId,
+      state,
+    );
     return (
       (await client.query(sql.text, sql.values)).rows[0]?.['selected'] ?? 0
     );
@@ -521,11 +545,11 @@ export class DevicesService {
   ): Promise<DeviceSelectionSpec> {
     return this.read(
       session,
-      async (client, customerId) => {
+      async (client, customerId, _generation, scope) => {
         const { state, expiredAt } = await this.parsedSelection(session, key);
         return selectionSpec(
           state,
-          await this.selectedCount(client, customerId, state),
+          await this.selectedCount(client, scope, customerId, state),
           expiredAt,
         );
       },
@@ -540,7 +564,7 @@ export class DevicesService {
   ): Promise<DeviceSelectionSpec> {
     return this.read(
       session,
-      async (client, customerId) => {
+      async (client, customerId, _generation, scope) => {
         const matching = (
           predicates: DevicePredicate[],
           ids: string[],
@@ -548,7 +572,14 @@ export class DevicesService {
         ) =>
           this.deviceIds(
             client,
-            matchingAmongSql(customerId, predicates, ids, group ?? null),
+            entityMatchingAmongSql(
+              deviceDescriptor,
+              scope,
+              customerId,
+              predicates,
+              ids,
+              group ?? null,
+            ),
           );
         const selectedIn = (
           state: SelectionState,
@@ -557,7 +588,14 @@ export class DevicesService {
         ) =>
           this.deviceIds(
             client,
-            selectedInSql(customerId, state, predicates, group),
+            entitySelectedInSql(
+              deviceDescriptor,
+              scope,
+              customerId,
+              state,
+              predicates,
+              group,
+            ),
           );
         let state: SelectionState;
         try {
@@ -575,7 +613,7 @@ export class DevicesService {
         }
         return selectionSpec(
           state,
-          await this.selectedCount(client, customerId, state),
+          await this.selectedCount(client, scope, customerId, state),
         );
       },
       selectionSpec(emptySelection(), 0),
@@ -593,12 +631,18 @@ export class DevicesService {
   ): Promise<Record<string, boolean>> {
     return this.read(
       session,
-      async (client, customerId) => {
+      async (client, customerId, _generation, scope) => {
         const state = await this.storedSelection(session, key);
         const chosen = new Set(
           await this.deviceIds(
             client,
-            selectedAmongSql(customerId, state, rowIds),
+            entitySelectedAmongSql(
+              deviceDescriptor,
+              scope,
+              customerId,
+              state,
+              rowIds,
+            ),
           ),
         );
         const selected: Record<string, boolean> = Object.fromEntries(
@@ -607,7 +651,9 @@ export class DevicesService {
         for (const route of groupRoutes) selected[route] = false;
         if (groupRoutes.length)
           for (let depth = 1; depth <= by.length; depth++) {
-            const sql = groupSelectionSql(
+            const sql = entityGroupSelectionSql(
+              deviceDescriptor,
+              scope,
               customerId,
               state,
               predicates,

@@ -88,7 +88,8 @@ export function selectionClause<P, S>(
 
 /**
  * The selection clause of the selection IDs statement. The statement names the base table,
- * so the predicate and group clauses carry it here.
+ * so the predicate and group clauses carry it here. The exceptions stay a trailing clause,
+ * because the statement appends them after the chosen rows.
  */
 export function selectionRowsClause<P, S>(
   descriptor: EntityDescriptor<P, S>,
@@ -115,11 +116,11 @@ export function selectionRowsClause<P, S>(
     parts.push(
       `${descriptor.idColumn}=ANY(${add(selection.additions)}::text[])`,
     );
-  if (!parts.length) return 'FALSE';
-  const chosen = `(${parts.join(' OR ')})`;
-  return selection.exceptions.length
-    ? `(${chosen} AND NOT ${descriptor.idColumn}=ANY(${add(selection.exceptions)}::text[]))`
-    : chosen;
+  const chosen = parts.length ? `(${parts.join(' OR ')})` : 'FALSE';
+  const exceptions = selection.exceptions.length
+    ? ` AND NOT ${descriptor.idColumn}=ANY(${add(selection.exceptions)}::text[])`
+    : '';
+  return `${chosen}${exceptions}`;
 }
 
 /**
@@ -424,7 +425,7 @@ export function entitySelectionIdsSql<P, S>(
   };
 }
 
-/** Which of the requested rows the selection holds. */
+/** The rows of the requested IDs that the selection holds. */
 export function entitySelectedAmongSql<P, S>(
   descriptor: EntityDescriptor<P, S>,
   scope: ReadScope,
@@ -433,17 +434,15 @@ export function entitySelectedAmongSql<P, S>(
   ids: readonly string[],
 ): SqlStatement {
   requireScope(scope);
-  const values: unknown[] = [customerId];
-  const add = adder(values);
-  const selected = selectionClause(descriptor, selection, add);
-  values.push(ids);
+  const values: unknown[] = [customerId, ids];
+  const where = entityWhere(descriptor, scope, [], values, selection);
   return {
-    text: `SELECT ${descriptor.idColumn} AS id,${selected} AS selected ${descriptor.from} WHERE s.customer_id=$1 AND ${descriptor.idColumn}=ANY($${values.length}::text[])`,
+    text: `SELECT ${descriptor.idColumn} ${descriptor.from} WHERE ${where} AND ${descriptor.idColumn}=ANY($2::text[])`,
     values,
   };
 }
 
-/** Which of the requested rows match the predicates and the open group. */
+/** The rows of the requested IDs that match the predicates and the open group. */
 export function entityMatchingAmongSql<P, S>(
   descriptor: EntityDescriptor<P, S>,
   scope: ReadScope,
@@ -453,11 +452,10 @@ export function entityMatchingAmongSql<P, S>(
   group: EntityGrouping | null = null,
 ): SqlStatement {
   requireScope(scope);
-  const values: unknown[] = [customerId];
+  const values: unknown[] = [customerId, ids];
   const where = entityWhere(descriptor, scope, predicates, values, null, group);
-  values.push(ids);
   return {
-    text: `SELECT ${descriptor.idColumn} AS id,true AS matching ${descriptor.from} WHERE ${where} AND ${descriptor.idColumn}=ANY($${values.length}::text[])`,
+    text: `SELECT ${descriptor.idColumn} ${descriptor.from} WHERE ${where} AND ${descriptor.idColumn}=ANY($2::text[])`,
     values,
   };
 }
@@ -473,11 +471,16 @@ export function entitySelectedInSql<P, S>(
 ): SqlStatement {
   requireScope(scope);
   const values: unknown[] = [customerId];
-  const where = entityWhere(descriptor, scope, predicates, values, null, group);
-  const add = adder(values);
-  const selected = selectionClause(descriptor, selection, add);
+  const where = entityWhere(
+    descriptor,
+    scope,
+    predicates,
+    values,
+    selection,
+    group,
+  );
   return {
-    text: `SELECT ${descriptor.idColumn},${selected} AS selected ${descriptor.from} WHERE ${where}`,
+    text: `SELECT ${descriptor.idColumn} ${descriptor.from} WHERE ${where}`,
     values,
   };
 }

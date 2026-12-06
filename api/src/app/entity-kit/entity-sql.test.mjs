@@ -259,9 +259,9 @@ test('the among, group, and ordered reads keep their value order', () => {
   );
   assert.equal(
     among.text,
-    'SELECT i.item_id AS id,(i.item_id=ANY($2::text[])) AS selected FROM cc.test_items i WHERE s.customer_id=$1 AND i.item_id=ANY($3::text[])',
+    'SELECT i.item_id FROM cc.test_items i WHERE s.customer_id=$1 AND i.removed_at IS NULL AND (i.item_id=ANY($3::text[])) AND i.item_id=ANY($2::text[])',
   );
-  assert.deepEqual(among.values, ['C1', ['i9'], ['i1', 'i9']]);
+  assert.deepEqual(among.values, ['C1', ['i1', 'i9'], ['i9']]);
 
   const matching = entityMatchingAmongSql(
     testEntity,
@@ -272,9 +272,9 @@ test('the among, group, and ordered reads keep their value order', () => {
   );
   assert.equal(
     matching.text,
-    'SELECT i.item_id AS id,true AS matching FROM cc.test_items i WHERE s.customer_id=$1 AND i.removed_at IS NULL AND i.name=$2 AND i.item_id=ANY($3::text[])',
+    'SELECT i.item_id FROM cc.test_items i WHERE s.customer_id=$1 AND i.removed_at IS NULL AND i.name=$3 AND i.item_id=ANY($2::text[])',
   );
-  assert.deepEqual(matching.values, ['C1', 'a', ['i1']]);
+  assert.deepEqual(matching.values, ['C1', ['i1'], 'a']);
 
   const selectedIn = entitySelectedInSql(
     scopedEntity,
@@ -286,7 +286,7 @@ test('the among, group, and ordered reads keep their value order', () => {
   );
   assert.equal(
     selectedIn.text,
-    'SELECT i.item_id,(i.item_id=ANY($3::text[])) AS selected FROM cc.test_items i WHERE s.customer_id=$1 AND i.removed_at IS NULL AND i.name=$2',
+    'SELECT i.item_id FROM cc.test_items i WHERE s.customer_id=$1 AND i.removed_at IS NULL AND i.name=$2 AND (i.item_id=ANY($3::text[]))',
   );
   assert.deepEqual(selectedIn.values, ['C1', 'a', ['i9']]);
 });

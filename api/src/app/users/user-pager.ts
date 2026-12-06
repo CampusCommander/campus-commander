@@ -15,14 +15,15 @@ import {
 import type { CacheService } from '../cache/cache.service';
 import { logSwallowedError } from '../error-log';
 import type { UserSelectionState } from './user-selection';
+import { userDescriptor, userRow } from './user-query';
+import { FULL_ACCESS } from '../entity-kit/entity-scope';
 import {
-  userIdsSql,
-  userPageSql,
-  userRow,
-  userRowsByIdSql,
-  staleIdsSql,
+  entityIdsSql,
+  entityPageSql,
+  entityRowsByIdSql,
+  entityStaleIdsSql,
   type SqlStatement,
-} from './user-query';
+} from '../entity-kit/entity-sql';
 
 export type Rows = (
   statement: SqlStatement,
@@ -138,10 +139,12 @@ export class UserPager {
     if (unique.length) {
       const cutoff = freshnessCutoff('user', now).getTime();
       for (const row of await rows(
-        userRowsByIdSql(
+        entityRowsByIdSql(
+          userDescriptor,
+          FULL_ACCESS,
           customerId,
           unique.map((id) => ({
-            userId: id,
+            id,
             version: entries.get(id)?.version ?? null,
           })),
         ),
@@ -183,11 +186,24 @@ export class UserPager {
       const hit = await this.cached(cache, customerId, key, query, rows, now);
       if (hit) return hit;
     }
-    const sql = userPageSql(customerId, query, selection);
+    const sql = entityPageSql(
+      userDescriptor,
+      FULL_ACCESS,
+      customerId,
+      query,
+      selection,
+    );
     const matching = Number((await rows(sql.count))[0]?.['matching'] ?? 0);
     const stale = (
       await rows(
-        staleIdsSql(customerId, query, selection, freshnessCutoff('user', now)),
+        entityStaleIdsSql(
+          userDescriptor,
+          FULL_ACCESS,
+          customerId,
+          query,
+          selection,
+          freshnessCutoff('user', now),
+        ),
       )
     ).map((row) => String(row['user_id']));
     if (!key || matching > QUERY_CACHE_MAX_IDS) {
@@ -199,7 +215,15 @@ export class UserPager {
       };
     }
     const ids = (
-      await rows(userIdsSql(customerId, query, QUERY_CACHE_MAX_IDS))
+      await rows(
+        entityIdsSql(
+          userDescriptor,
+          FULL_ACCESS,
+          customerId,
+          query,
+          QUERY_CACHE_MAX_IDS,
+        ),
+      )
     ).map((row) => String(row['user_id']));
     if (ids.length)
       await cache

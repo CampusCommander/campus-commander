@@ -16,12 +16,12 @@ export interface ReadClient {
 }
 
 /** One gated read. It answers `empty` when the gate holds no row. */
-export async function entityRead<T>(
-  client: ReadClient,
+export async function entityRead<C extends ReadClient, T>(
+  client: C,
   gateSql: string,
   actor: readonly unknown[],
   run: (
-    client: ReadClient,
+    client: C,
     customerId: string,
     connectionGeneration: number,
     scope: ReadScope,
