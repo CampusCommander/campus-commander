@@ -66,6 +66,7 @@ import {
 } from './admin-sdk-mock-fixture.mjs';
 import { qualifyAdminSdkMockIntegration } from './admin-sdk-mock-integration.mjs';
 import { measureP3PageLatency } from './p3-page-benchmark.mjs';
+import { measureEntityKitTiming } from './entity-kit-timing.mjs';
 import { chromium, expect } from '@playwright/test';
 import { auditAccessibility as auditPageAccessibility } from './accessibility.mjs';
 import { qualifyInvitationBrowser } from './invitations-browser.mjs';
@@ -150,6 +151,17 @@ const mockIntegration = process.env.CC_MOCK_INTEGRATION === '1';
 assert.ok(
   !mockIntegration || mockReview,
   'CC_MOCK_INTEGRATION=1 requires CC_CLIENT_REVIEW_GOOGLE=admin-sdk-mock.',
+);
+// The EK-Q0 timing run needs the mock review stack and the branch that returns
+// after the integration checks, so it refuses a full integration run.
+const entityKitTiming = process.env.CC_ENTITY_KIT_TIMING === '1';
+assert.ok(
+  !entityKitTiming || mockReview,
+  'CC_ENTITY_KIT_TIMING=1 requires CC_CLIENT_REVIEW_GOOGLE=admin-sdk-mock.',
+);
+assert.ok(
+  !entityKitTiming || !mockIntegration,
+  'CC_ENTITY_KIT_TIMING=1 refuses CC_MOCK_INTEGRATION=1.',
 );
 const applicationPhase = Number(process.env.CC_AUTH_PHASE ?? 2);
 assert.ok([2, 3].includes(applicationPhase));
@@ -1054,6 +1066,21 @@ test(
               `p3 page benchmark record: ${JSON.stringify(record)}\n`,
             );
           }
+          return;
+        }
+        // The EK-Q0 timing run of the shared entity kit. It records the seven
+        // operations of both entity grids, then ends the run.
+        if (entityKitTiming) {
+          const record = await measureEntityKitTiming({
+            request,
+            ca,
+            publicOrigin,
+            redis,
+            mock,
+          });
+          process.stdout.write(
+            `entity kit timing record: ${JSON.stringify(record)}\n`,
+          );
           return;
         }
         // A task runner can end this process without its teardown. The
