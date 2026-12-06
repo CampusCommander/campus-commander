@@ -6,6 +6,9 @@
  * card records the output of the builders at that commit. Later commits call the kit
  * builders with FULL_ACCESS, and this file may change its calls. The snapshot never changes.
  *
+ * The supplemental JSON holds the two base inputs that the first commit omitted. A second
+ * test builds them through the kit and asserts the same text and value lists.
+ *
  * No builder reads the clock. Every cutoff is a fixed literal.
  */
 import assert from 'node:assert/strict';
@@ -823,6 +826,11 @@ function statements() {
 
 const file = new URL('./sql-snapshot.json', import.meta.url);
 const snapshot = JSON.parse(readFileSync(file, 'utf8'));
+const supplementFile = new URL(
+  './sql-snapshot-supplement.json',
+  import.meta.url,
+);
+const supplement = JSON.parse(readFileSync(supplementFile, 'utf8'));
 
 test('every query builder emits its snapshotted text and values', () => {
   const built = statements();
@@ -832,5 +840,22 @@ test('every query builder emits its snapshotted text and values', () => {
   }
   assert.deepEqual(Object.keys(built).sort(), Object.keys(snapshot).sort());
   for (const [key, expected] of Object.entries(snapshot))
+    assert.deepEqual(built[key], expected, key);
+});
+
+test('the kit builders reproduce the supplemental base snapshot', () => {
+  const built = {
+    'device.rows-by-id.singleton': device.rowsById(customer, [
+      { id: 'd1', version: null },
+    ]),
+    'device.selected-in.exception': device.selectedIn(
+      customer,
+      { terms: [[]], groups: [], additions: [], exceptions: ['d1'] },
+      [],
+      { by: ['orgUnitPath'], keys: ['/School A'] },
+    ),
+  };
+  assert.deepEqual(Object.keys(built).sort(), Object.keys(supplement).sort());
+  for (const [key, expected] of Object.entries(supplement))
     assert.deepEqual(built[key], expected, key);
 });
