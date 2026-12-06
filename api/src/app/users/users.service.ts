@@ -569,8 +569,8 @@ export class UsersService {
     try {
       return await this.database.transaction(async (client) =>
         entityRead(
+          userDescriptor,
           client,
-          userDescriptor.gateSql,
           this.actor(session),
           run,
           empty,

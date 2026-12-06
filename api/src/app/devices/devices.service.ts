@@ -218,8 +218,8 @@ export class DevicesService {
     try {
       return await this.database.transaction(async (client) =>
         entityRead(
+          deviceDescriptor,
           client,
-          deviceDescriptor.gateSql,
           this.actor(session),
           run,
           empty,
