@@ -22,7 +22,9 @@
       }
     },
     "prune-lockfile": {
-      "dependsOn": ["build"],
+      "dependsOn": [
+        "build"
+      ],
       "cache": true,
       "executor": "@nx/js:prune-lockfile",
       "outputs": [
@@ -34,23 +36,32 @@
       }
     },
     "copy-workspace-modules": {
-      "dependsOn": ["build"],
+      "dependsOn": [
+        "build"
+      ],
       "cache": true,
-      "outputs": ["{workspaceRoot}/dist/api/workspace_modules"],
+      "outputs": [
+        "{workspaceRoot}/dist/api/workspace_modules"
+      ],
       "executor": "@nx/js:copy-workspace-modules",
       "options": {
         "buildTarget": "build"
       }
     },
     "prune": {
-      "dependsOn": ["prune-lockfile", "copy-workspace-modules"],
+      "dependsOn": [
+        "prune-lockfile",
+        "copy-workspace-modules"
+      ],
       "executor": "nx:noop"
     },
     "serve": {
       "continuous": true,
       "executor": "@nx/js:node",
       "defaultConfiguration": "development",
-      "dependsOn": ["build"],
+      "dependsOn": [
+        "build"
+      ],
       "options": {
         "buildTarget": "api:build",
         "runBuildTargetDependencies": false
@@ -75,9 +86,11 @@
       "executor": "nx:run-commands",
       "cache": true,
       "options": {
-        "command": "node --import ./libs/application-contracts/test-register.mjs --test api/src/app/*.test.mjs api/src/app/devices/*.test.mjs api/src/app/users/*.test.mjs api/src/app/drive/*.test.mjs api/src/app/events/*.test.mjs api/src/app/jobs/*.test.mjs api/src/app/cache/*.test.mjs api/src/app/auth/*.test.mjs api/src/app/orchestration/*.test.mjs api/src/app/storage/*.test.mjs"
+        "command": "node --import ./libs/application-contracts/test-register.mjs --test api/src/app/*.test.mjs api/src/app/devices/*.test.mjs api/src/app/users/*.test.mjs api/src/app/drive/*.test.mjs api/src/app/events/*.test.mjs api/src/app/jobs/*.test.mjs api/src/app/cache/*.test.mjs api/src/app/auth/*.test.mjs api/src/app/orchestration/*.test.mjs api/src/app/storage/*.test.mjs api/src/app/entity-kit/*.test.mjs"
       }
     }
   },
-  "tags": ["scope:api"]
+  "tags": [
+    "scope:api"
+  ]
 }
