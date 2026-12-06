@@ -433,7 +433,7 @@ export class EntitySyncBatch {
         entityType: batch.entityType,
         batch: input.batch,
         batchCount: batch.batchCount,
-        deviceIds: updated,
+        ids: updated,
         removedIds: removed,
       });
     const job = entitySyncJobSchema.parse(

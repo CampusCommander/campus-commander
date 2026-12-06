@@ -455,7 +455,7 @@ test('`all` reads every unknown item back and publishes the settled version', as
     entityType: 'device',
     batch,
     batchCount: 2,
-    deviceIds: ['device-1'],
+    ids: ['device-1'],
     removedIds: [],
   });
   assert.equal(cache.events[1].message.type, 'job-changed');
