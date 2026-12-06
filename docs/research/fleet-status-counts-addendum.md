@@ -375,7 +375,7 @@ Every code build card runs the affected gate and `npm exec nx format:check`, and
    - Eng-lead ruling: card fs2c folds into this build card. Version 3 moves Auto-update expiration to row 2, column 2, and both cards edit the same page files.
    - This build card builds scope items 1 to 4 of `fs2c.head.md:40-49` at the version 3 position. No fs2c card exists.
    - Files: `frontend/src/app/fleet-status/` (`fleet-status.html`, `fleet-status.css`, `fleet-status.ts`, `fleet-status-rows.ts`, and their specs) and `frontend-e2e/src/fleet-status.spec.ts`.
-   - Acceptance: frames 01, 02, and 05 to 10 match at 1440 px on mocked routes. Two exceptions stay accepted: the review build header (`notes`, Review build header) and the failed-run time (`record:131`).
+   - Acceptance: frames 01, 02, and 05 to 10 match at 1440 px on mocked routes. Two exceptions stay accepted: the review build header (`notes`, Review build header) and the failed-run time (`record:221`).
    - Acceptance, more: every row of Decision 9 marked fsv3c passes.
    - Collides: with fsv3a and fsv3d on the specs of its folder and `frontend-e2e/src/fleet-status.spec.ts`, in sequence. No file of fsv3b or fsl5.
 4. **fsl5: live check L5 of the admin counts** (`qa`). Starts after fsv3a merges. Runs beside fsv3b and fsv3c. About 400 added lines.
