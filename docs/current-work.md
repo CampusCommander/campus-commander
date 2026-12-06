@@ -1,6 +1,6 @@
 # Current work
 
-Updated: 2026-12-05.
+Updated: 2026-12-06.
 
 ## Authorized now
 
@@ -221,7 +221,7 @@ These follow-ups stay open:
   The download route returned the file.
 - The SO-2 change card merged as PR #344. A docs card updates design sections 2.1 and 10.3 for the shown status.
 
-### Fleet Status (slice FS1 signed off 2026-12-01)
+### Fleet Status (version 3 signed off 2026-12-06)
 
 The [record](workflows/fleet-status.md) defines the workflow. The [technical design](research/fleet-status-technical-design.md) holds the slices, the contracts, and the defaults.
 The approved [Fleet Status mockup](ui/designs/2026-11-30-fleet-status.html) sets states 01 to 09. [Version 3](ui/designs/2026-12-05-fleet-status-v3.html) of 2026-12-05 revises it.
@@ -288,10 +288,10 @@ Slice FS2 no longer waits for live check L1. It still waits for mock addition M1
 Questions N1 to N5 of design section 6 stay open with the design defaults E3, FS10 B, and E10.
 
 On 2026-12-05 the owner directed a counts-only Fleet Status page and approved [mockup version 3](ui/designs/2026-12-05-fleet-status-v3.html), states 01 to 12. Owner, in the main chat: "V3-5 A, V3-6 A, approved".
-Version 3 replaces the Suspended users section with the Users status and Devices status cards. It bounds both trees and adds the Admin role filter on Users.
-The [record](workflows/fleet-status.md#status-cards-and-mockup-version-3--2026-12-05) quotes his directions and answers of that day. A design addendum plans the build.
+Version 3 replaces the Suspended users section with the Users status and Devices status cards. It bounds both trees and adds the Admin role filter on Users. The card order stays the drawn default, and districts will rearrange the cards later (V2-3 A).
+On 2026-12-06 the owner signed off version 3 as built. The build merged in PRs #356 to #363. Owner, in the main chat: "All A, Create a backlog ticket to add remembering column settings in all grids." The [record](workflows/fleet-status.md#version-3-sign-off--2026-12-06) quotes the three answers.
 
-The card order is a default. Districts will rearrange the cards later (V2-3 A).
+The shared entity kit is the active build after this sign-off. Its [technical design](research/shared-entity-kit-technical-design.md) holds the plan.
 
 Live check L4 passed on 2026-12-05 (PR #354). It read 2 users on the owner's domain, both active, and each compared total was equal.
 The read-only user scope `admin.directory.user.readonly` answered HTTP 200 on his domain that day. The [credential record](portfolio/phase-3-google-credentials.md#enabled-capabilities) lists it.
@@ -705,8 +705,8 @@ Implementation of platform access is not authorized.
 On 2026-11-30 the owner approved the screens of [OrgUnit-scoped resource access](workflows/ou-scoped-access.md) (gap G03) and answered its questions. Owner, in the main chat: "approve, all A for everything".
 The build waits for the shared entity kit (OU6). No build card is authorized.
 
-On 2026-11-30 the owner approved the screens of [Fleet Status](workflows/fleet-status.md) (gap G22) and answered its questions. Owner, in the main chat: "I like the fleet status screens."
-On 2026-11-30 the owner started the build ("A", FB1). The [Fleet Status section](#fleet-status-slice-fs1-signed-off-2026-12-01) records slice FS1. PR #299 removed the selection notes (N1).
+Saved column layouts in all grids are recorded, not active. The owner asked for a backlog item on 2026-12-06.
+The Fleet Status sign-off records the request. A reload or a new session still turns an optional Users column off.
 
 On 2026-10-05, the owner warned against designing "curtains for a dog house."
 Ask the owner only about decisions that are expensive to change or that block the next buildable step.

@@ -297,9 +297,11 @@ export async function proxyApplication(
         : phase === 3 &&
             (principalWrite.test(pathname) ||
               deviceWrite.test(pathname) ||
+              userWrite.test(pathname) ||
               deviceUpdateEdit.test(pathname))
-          ? // Device bodies carry ID batches, group routes, and set filters. An edit list
-            // carries up to 2,500 edits.
+          ? // Device and user bodies carry ID batches and set filters. A user ID batch carries
+            // up to 500 user IDs (about 12 KB), and a user filter names many organization units.
+            // An edit list carries up to 2,500 edits.
             98304
           : phase === 3 &&
               [
