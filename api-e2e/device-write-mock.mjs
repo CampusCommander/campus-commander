@@ -1097,8 +1097,7 @@ export async function qualifyDeviceWritesOnMock({
       );
       const published = events.find(
         (event) =>
-          event.type === 'entity-batch' &&
-          event.deviceIds?.includes(deviceIds[0]),
+          event.type === 'entity-batch' && event.ids?.includes(deviceIds[0]),
       );
       assert.ok(
         published,
@@ -1106,7 +1105,7 @@ export async function qualifyDeviceWritesOnMock({
       );
       assert.equal(published.type, 'entity-batch');
       assert.equal(published.jobId, receipt.jobId);
-      assert.deepEqual(published.deviceIds, [deviceIds[0]]);
+      assert.deepEqual(published.ids, [deviceIds[0]]);
       assert.equal(published.batch, 0);
       assert.equal(published.batchCount, 1);
       const device = (await byIds([deviceIds[0]]))[0];
@@ -1198,14 +1197,13 @@ export async function qualifyDeviceWritesOnMock({
       );
       const published = events.find(
         (event) =>
-          event.type === 'entity-batch' &&
-          event.deviceIds?.includes(deviceIds[0]),
+          event.type === 'entity-batch' && event.ids?.includes(deviceIds[0]),
       );
       assert.ok(
         published,
         `The read-back published entity-batch: ${JSON.stringify(events)}`,
       );
-      assert.deepEqual(published.deviceIds, [deviceIds[0]]);
+      assert.deepEqual(published.ids, [deviceIds[0]]);
       const device = (await byIds([deviceIds[0]]))[0];
       assert.equal(device.annotatedUser, 'Ada Lovelace');
       assert.equal(device.notes, 'Front desk');

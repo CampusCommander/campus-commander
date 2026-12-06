@@ -37,8 +37,8 @@ export const USER_FLEET_STATUS_LOAD_FAILURE = 'The user counts did not load.';
  * The counts of the Fleet Status page. One read of `GET /api/devices/fleet-status` answers the
  * header and the three device sections, and one read of `GET /api/users/fleet-status` answers
  * the Users line and the two user sections. The built full sync routes start a refresh of their
- * own entity. A `full-sync` event, a `user-full-sync` event, and a replaced connection reload
- * the answers they name (E9).
+ * own entity. A `full-sync` event of either entity and a replaced connection reload the answers
+ * they name (E9).
  */
 @Injectable({ providedIn: 'root' })
 export class FleetStatusStore {
@@ -455,7 +455,7 @@ export class FleetStatusStore {
         return;
       }
       this.userError.set('');
-      // The user counts stay while the sync runs. The user-full-sync event reloads them.
+      // The user counts stay while the sync runs. The user full sync event reloads them.
       this.userAnswer.update((answer: UserFleetStatus | null) =>
         answer ? { ...answer, sync: started.data } : answer,
       );
@@ -471,7 +471,7 @@ export class FleetStatusStore {
     if (this.feed) return;
     this.feed = this.feeds.subscribe('/api/events', {
       open: () => this.eventSource('/api/events'),
-      events: ['full-sync', 'user-full-sync'],
+      events: ['full-sync'],
       opened: (replaced) => {
         // A replaced connection missed events, so it reads the counts of both entities again.
         if (!replaced) return;
@@ -496,12 +496,20 @@ export class FleetStatusStore {
       return;
     }
     const device = deviceStreamEventSchema.safeParse(parsed);
-    if (device.success && device.data.type === 'full-sync') {
+    if (
+      device.success &&
+      device.data.type === 'full-sync' &&
+      device.data.entityType === 'device'
+    ) {
       void this.load();
       return;
     }
     const user = userStreamEventSchema.safeParse(parsed);
-    if (user.success && user.data.type === 'user-full-sync')
+    if (
+      user.success &&
+      user.data.type === 'full-sync' &&
+      user.data.entityType === 'user'
+    )
       void this.loadUsers();
   }
 }

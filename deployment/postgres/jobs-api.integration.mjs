@@ -2008,7 +2008,7 @@ export async function qualifyJobsApi({ runtime, migrator, issuer }) {
             entityType: 'device',
             batch: 0,
             batchCount: 1,
-            deviceIds: ['device-1'],
+            ids: ['device-1'],
             removedIds: [],
           });
           await publish(entityEventsChannel(customer), jobFrame(mine));
@@ -2165,6 +2165,7 @@ export async function qualifyJobsApi({ runtime, migrator, issuer }) {
           ).sync;
           await publish(entityEventsChannel(customer), {
             type: 'full-sync',
+            entityType: 'device',
             sync: stepOne,
           });
           await until(
@@ -2188,7 +2189,7 @@ export async function qualifyJobsApi({ runtime, migrator, issuer }) {
             entityType: 'device',
             batch: 0,
             batchCount: 1,
-            deviceIds: ['device-alpha', 'device-beta'],
+            ids: ['device-alpha', 'device-beta'],
             removedIds: ['device-gone'],
           });
           await until(
@@ -2201,12 +2202,12 @@ export async function qualifyJobsApi({ runtime, migrator, issuer }) {
           assert.deepEqual(aBatch.data, {
             type: 'entity-batch',
             entityType: 'device',
-            deviceIds: ['device-alpha', 'device-beta'],
+            ids: ['device-alpha', 'device-beta'],
             removedIds: ['device-gone'],
           });
           assert.deepEqual(Object.keys(aBatch.data).sort(), [
-            'deviceIds',
             'entityType',
+            'ids',
             'removedIds',
             'type',
           ]);
@@ -2224,6 +2225,7 @@ export async function qualifyJobsApi({ runtime, migrator, issuer }) {
           ).sync;
           await publish(entityEventsChannel(customer), {
             type: 'full-sync',
+            entityType: 'device',
             sync: stepThree,
           });
           await until(

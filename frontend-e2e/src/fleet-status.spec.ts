@@ -1478,6 +1478,7 @@ test('keeps following full syncs after an obsolete landing read answers', async 
   // A full sync reloads the current counts.
   await liveStreams(page).send('/api/events', 'full-sync', {
     type: 'full-sync',
+    entityType: 'device',
     sync: sync(),
   });
   await expect.poll(() => reads.length).toBe(3);
@@ -1487,6 +1488,7 @@ test('keeps following full syncs after an obsolete landing read answers', async 
   // The current page still follows its stream, so a second full sync reads again.
   await liveStreams(page).send('/api/events', 'full-sync', {
     type: 'full-sync',
+    entityType: 'device',
     sync: sync(),
   });
   await expect.poll(() => reads.length).toBe(4);
@@ -2095,7 +2097,7 @@ test('sends no count read on an entity-batch event', async ({ page }) => {
   await liveStreams(page).send('/api/events', 'entity-batch', {
     type: 'entity-batch',
     entityType: 'device',
-    deviceIds: ['synthetic-device-1'],
+    ids: ['synthetic-device-1'],
     removedIds: [],
   });
   await page.waitForTimeout(750);
@@ -2113,6 +2115,7 @@ test('reloads the counts on a full-sync event', async ({ page }) => {
   observed = '2020-01-01T00:00:00.000Z';
   await liveStreams(page).send('/api/events', 'full-sync', {
     type: 'full-sync',
+    entityType: 'device',
     sync: sync({ observedAt: observed }),
   });
   await expect(page.locator('.fresh').first().locator('.age')).toHaveText(
@@ -2703,7 +2706,7 @@ test('shows the user failure in the user-only first-run card', async ({
   expect(results.violations).toEqual([]);
 });
 
-test('reloads only the user counts on a user-full-sync event', async ({
+test('reloads only the user counts on a user full sync event', async ({
   page,
 }) => {
   let deviceReads = 0;
@@ -2722,8 +2725,8 @@ test('reloads only the user counts on a user-full-sync event', async ({
   await liveStreams(page).waitForOpen('/api/events');
   expect(deviceReads).toBe(1);
   expect(userReads).toBe(1);
-  await liveStreams(page).send('/api/events', 'user-full-sync', {
-    type: 'user-full-sync',
+  await liveStreams(page).send('/api/events', 'full-sync', {
+    type: 'full-sync',
     entityType: 'user',
     sync: userSync({ observedAt: '2020-01-01T00:00:00.000Z' }),
   });

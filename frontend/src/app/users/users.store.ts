@@ -431,12 +431,7 @@ export class UsersStore {
     const owns = () => this.owns(epoch);
     this.feed = this.feeds.subscribe('/api/events', {
       open: () => this.eventSource('/api/events'),
-      events: [
-        'entity-batch',
-        'job-finished',
-        'user-full-sync',
-        'schema-change',
-      ],
+      events: ['entity-batch', 'job-finished', 'full-sync', 'schema-change'],
       opened: (replaced) => {
         if (owns()) void this.onStreamOpen(replaced);
       },
@@ -854,7 +849,7 @@ export class UsersStore {
       // A removed user is not an updated user. The by-ids answer can repeat the
       // retained record, so a removal requeries the rows and the counts (R7).
       if (event.removedIds.length) this.revision.update((value) => value + 1);
-      if (event.userIds.length) void this.refreshRows(event.userIds);
+      if (event.ids.length) void this.refreshRows(event.ids);
       this.scheduleRecount();
     } else if (event.type === 'job-finished') {
       if (event.failure) this.jobFailure.set(event.failure);
@@ -872,6 +867,7 @@ export class UsersStore {
       this.revision.update((value) => value + 1);
       void this.loadCategories();
     } else {
+      if (event.entityType !== 'user') return;
       this.setSync(event.sync);
       if (event.sync.status !== 'running')
         this.revision.update((value) => value + 1);

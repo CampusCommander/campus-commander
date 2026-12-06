@@ -203,7 +203,11 @@ export class UserSync {
         try {
           await this.cache.publish(
             entityEventsChannel(input.customerId),
-            JSON.stringify({ type: 'user-full-sync', sync: state }),
+            JSON.stringify({
+              type: 'full-sync',
+              entityType: 'user',
+              sync: state,
+            }),
           );
         } catch {
           // The client still polls the sync state.

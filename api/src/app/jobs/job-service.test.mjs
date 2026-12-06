@@ -374,7 +374,7 @@ test('the relay increments once per row with devices and publishes one job-chang
     entityType: 'device',
     batch: 0,
     batchCount: 2,
-    deviceIds: ['device-1'],
+    ids: ['device-1'],
     removedIds: ['device-2'],
   });
   const job = published.find(([channel]) => channel.includes('job-events'));

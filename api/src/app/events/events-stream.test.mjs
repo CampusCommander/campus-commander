@@ -269,7 +269,7 @@ const batch = {
   entityType: 'device',
   batch: 0,
   batchCount: 1,
-  deviceIds: ['device-1'],
+  ids: ['device-1'],
   removedIds: [],
 };
 

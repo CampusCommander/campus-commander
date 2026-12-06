@@ -312,6 +312,7 @@ test('stages every page, publishes, fills Redis, and bumps the query generation'
   assert.deepEqual(redis.calls[1].args, ['cc:query-gen:device:C0123456']);
   assert.deepEqual(JSON.parse(redis.calls[2].args[1]), {
     type: 'full-sync',
+    entityType: 'device',
     sync: state,
   });
 });

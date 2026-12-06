@@ -31,15 +31,18 @@ export function deviceForward(
   reads: DeviceStreamReads,
 ): (event: EntityEvent, failed: boolean) => Promise<Forwarded | null> {
   return async (event, failed) => {
-    if (event.type === 'entity-batch')
+    if (event.type === 'entity-batch') {
+      // The Users feed shares the channel. The Devices feed forwards device batches alone.
+      if (event.entityType !== 'device') return null;
       return {
         event: deviceStreamEventSchema.parse({
           type: 'entity-batch',
           entityType: event.entityType,
-          deviceIds: event.deviceIds,
+          ids: event.ids,
           removedIds: event.removedIds,
         }),
       };
+    }
     if (event.type === 'job-finished') {
       if (failed)
         return { event: { type: 'job-finished', failure: null }, end: true };
@@ -51,15 +54,21 @@ export function deviceForward(
       };
     }
     if (event.type === 'full-sync') {
+      if (event.entityType !== 'device') return null;
       if (failed)
         return {
-          event: { type: 'full-sync', sync: withoutFailures(event.sync) },
+          event: {
+            type: 'full-sync',
+            entityType: 'device',
+            sync: withoutFailures(event.sync),
+          },
           end: true,
         };
       if (seesEveryJob)
         return {
           event: deviceStreamEventSchema.parse({
             type: 'full-sync',
+            entityType: 'device',
             sync: event.sync,
           }),
         };
@@ -68,6 +77,7 @@ export function deviceForward(
       return {
         event: deviceStreamEventSchema.parse({
           type: 'full-sync',
+          entityType: 'device',
           sync: sync ?? withoutFailures(event.sync),
         }),
       };

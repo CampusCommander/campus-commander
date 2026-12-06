@@ -729,7 +729,7 @@ test(
     );
     assert.equal(events.length, 1);
     assert.deepEqual(
-      events[0].payload.deviceIds,
+      events[0].payload.ids,
       [first.deviceId, second.deviceId].sort(),
     );
     assert.deepEqual(events[0].payload.removedIds, [missing]);

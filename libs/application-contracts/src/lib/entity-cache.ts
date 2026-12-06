@@ -112,18 +112,22 @@ export const entityEventSchema = z.discriminatedUnion('type', [
     entityType: entityTypeSchema,
     batch: count,
     batchCount: z.number().int().min(1),
-    // The IDs of the batch. A user refresh names its user IDs here, because the shape is shared
-    // (document A section 8).
-    deviceIds: z.array(deviceId).max(1000),
+    ids: z.array(deviceId).max(1000),
     removedIds: z.array(deviceId).max(1000),
   }),
   z.strictObject({ type: z.literal('job-finished'), job: entitySyncJobSchema }),
-  z.strictObject({ type: z.literal('full-sync'), sync: deviceSyncStateSchema }),
-  // The user sync state carries no telemetry, so it has its own event (document A section 8).
-  z.strictObject({
-    type: z.literal('user-full-sync'),
-    sync: userSyncStateSchema,
-  }),
+  z.discriminatedUnion('entityType', [
+    z.strictObject({
+      type: z.literal('full-sync'),
+      entityType: z.literal('device'),
+      sync: deviceSyncStateSchema,
+    }),
+    z.strictObject({
+      type: z.literal('full-sync'),
+      entityType: z.literal('user'),
+      sync: userSyncStateSchema,
+    }),
+  ]),
   // A category job publishes the schema change after its settlement commits (B section 9). The
   // users feed forwards it; the Devices feed drops it.
   z.strictObject({
@@ -141,13 +145,17 @@ export const deviceStreamEventSchema = z.discriminatedUnion('type', [
   z.strictObject({
     type: z.literal('entity-batch'),
     entityType: entityTypeSchema,
-    deviceIds: z.array(deviceId).max(1000),
+    ids: z.array(deviceId).max(1000),
     removedIds: z.array(deviceId).max(1000),
   }),
   z.strictObject({
     type: z.literal('job-finished'),
     failure: deviceSyncFailureSchema.nullable(),
   }),
-  z.strictObject({ type: z.literal('full-sync'), sync: deviceSyncStateSchema }),
+  z.strictObject({
+    type: z.literal('full-sync'),
+    entityType: z.literal('device'),
+    sync: deviceSyncStateSchema,
+  }),
 ]);
 export type DeviceStreamEvent = z.infer<typeof deviceStreamEventSchema>;

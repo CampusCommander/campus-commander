@@ -609,11 +609,11 @@ test('an older 404 read that a newer presence read precedes reports no removal a
     (event) => event.type === 'entity-batch',
   );
   assert.deepEqual(olderEvent.removedIds, []);
-  assert.deepEqual(olderEvent.deviceIds, []);
+  assert.deepEqual(olderEvent.ids, []);
   const newerEvent = newerCache.calls.publish.find(
     (event) => event.type === 'entity-batch',
   );
-  assert.deepEqual(newerEvent.deviceIds, [userId]);
+  assert.deepEqual(newerEvent.ids, [userId]);
   assert.deepEqual(newerEvent.removedIds, []);
 });
 

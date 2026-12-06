@@ -38,7 +38,7 @@ export function userForward(
         event: userStreamEventSchema.parse({
           type: 'entity-batch',
           entityType: 'user',
-          userIds: event.deviceIds,
+          ids: event.ids,
           removedIds: event.removedIds,
         }),
       };
@@ -65,11 +65,12 @@ export function userForward(
         }),
       };
     }
-    if (event.type === 'user-full-sync') {
+    if (event.type === 'full-sync') {
+      if (event.entityType !== 'user') return null;
       if (failed)
         return {
           event: userStreamEventSchema.parse({
-            type: 'user-full-sync',
+            type: 'full-sync',
             entityType: 'user',
             sync: userWithoutFailures(event.sync),
           }),
@@ -78,7 +79,7 @@ export function userForward(
       if (seesEveryJob)
         return {
           event: userStreamEventSchema.parse({
-            type: 'user-full-sync',
+            type: 'full-sync',
             entityType: 'user',
             sync: event.sync,
           }),
@@ -87,7 +88,7 @@ export function userForward(
       const sync = await reads.sync();
       return {
         event: userStreamEventSchema.parse({
-          type: 'user-full-sync',
+          type: 'full-sync',
           entityType: 'user',
           sync: sync ?? userWithoutFailures(event.sync),
         }),

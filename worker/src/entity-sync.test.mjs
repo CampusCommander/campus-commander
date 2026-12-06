@@ -294,7 +294,7 @@ test('a batch upserts, caches, removes in-flight IDs, and publishes one event', 
     entityType: 'device',
     batch: 0,
     batchCount: 2,
-    deviceIds: ['d1', 'd3'],
+    ids: ['d1', 'd3'],
     removedIds: ['d2'],
   });
   assert.deepEqual(result, {
@@ -339,7 +339,7 @@ test('the refresh batch publishes entity-batch before the batch finish', async (
   assert.equal(parsed.entityType, 'device');
   assert.equal(parsed.batch, 0);
   assert.ok(parsed.batchCount > 0, 'The event carries a positive batch count.');
-  assert.deepEqual(parsed.deviceIds, ['d1']);
+  assert.deepEqual(parsed.ids, ['d1']);
   assert.deepEqual(parsed.removedIds, ['d2']);
   assert.ok(
     order.indexOf('publish') < order.indexOf('finish_entity_sync_batch'),
@@ -914,7 +914,7 @@ test('a user batch upserts users, caches them, removes the missing ones, and pub
     entityType: 'user',
     batch: 0,
     batchCount: 2,
-    deviceIds: ['u1', 'u3'],
+    ids: ['u1', 'u3'],
     removedIds: ['u2'],
   });
   assert.deepEqual(result.updated, ['u1', 'u3']);
@@ -959,7 +959,7 @@ test('a user batch reports and caches only the removals the store accepted', asy
     entityType: 'user',
     batch: 0,
     batchCount: 2,
-    deviceIds: ['u1'],
+    ids: ['u1'],
     removedIds: [],
   });
 });

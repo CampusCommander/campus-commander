@@ -681,7 +681,7 @@ export class JobService {
               entityType: 'device',
               batch: Number(element.batch),
               batchCount: Number(element.batchCount),
-              deviceIds,
+              ids: deviceIds,
               removedIds,
             }),
           ),

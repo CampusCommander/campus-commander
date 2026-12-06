@@ -34,7 +34,7 @@ const batch = (entityType = 'user') => ({
   entityType,
   batch: 0,
   batchCount: 1,
-  deviceIds: ['user-1', 'user-2'],
+  ids: ['user-1', 'user-2'],
   removedIds: ['user-3'],
 });
 
@@ -81,7 +81,7 @@ test('the users feed forwards a user batch with its entity type and user IDs', a
     event: {
       type: 'entity-batch',
       entityType: 'user',
-      userIds: ['user-1', 'user-2'],
+      ids: ['user-1', 'user-2'],
       removedIds: ['user-3'],
     },
   });
@@ -89,7 +89,14 @@ test('the users feed forwards a user batch with its entity type and user IDs', a
   assert.equal(await forward(batch('device'), false), null);
   assert.equal(await forward(finished('device'), false), null);
   assert.equal(
-    await forward({ type: 'full-sync', sync: { customerId: CUSTOMER } }, false),
+    await forward(
+      {
+        type: 'full-sync',
+        entityType: 'device',
+        sync: { customerId: CUSTOMER },
+      },
+      false,
+    ),
     null,
   );
 });
@@ -125,16 +132,19 @@ test('a job-finished user event carries the failure that the caller may see', as
   });
 });
 
-test('a user-full-sync event carries the sync state of the caller', async () => {
+test('a full-sync event carries the sync state of the caller', async () => {
   const state = syncState(CUSTOMER, 'quota');
   const everyJob = userForward(true, {
     jobFailure: async () => null,
     sync: async () => null,
   });
   assert.deepEqual(
-    await everyJob({ type: 'user-full-sync', sync: state }, false),
+    await everyJob(
+      { type: 'full-sync', entityType: 'user', sync: state },
+      false,
+    ),
     {
-      event: { type: 'user-full-sync', entityType: 'user', sync: state },
+      event: { type: 'full-sync', entityType: 'user', sync: state },
     },
   );
 
@@ -144,9 +154,12 @@ test('a user-full-sync event carries the sync state of the caller', async () => 
     sync: async () => projected,
   });
   assert.deepEqual(
-    await forward({ type: 'user-full-sync', sync: state }, false),
+    await forward(
+      { type: 'full-sync', entityType: 'user', sync: state },
+      false,
+    ),
     {
-      event: { type: 'user-full-sync', entityType: 'user', sync: projected },
+      event: { type: 'full-sync', entityType: 'user', sync: projected },
     },
   );
 
@@ -158,10 +171,10 @@ test('a user-full-sync event carries the sync state of the caller', async () => 
     },
   });
   assert.deepEqual(
-    await failed({ type: 'user-full-sync', sync: state }, true),
+    await failed({ type: 'full-sync', entityType: 'user', sync: state }, true),
     {
       event: {
-        type: 'user-full-sync',
+        type: 'full-sync',
         entityType: 'user',
         sync: { ...state, failure: null },
       },
