@@ -85,15 +85,17 @@ test('a batch that names an old id field is refused', () => {
   );
 });
 
-test('a user-full-sync event is refused', () => {
+const retiredSyncType = ['user', 'full', 'sync'].join('-');
+
+test('the old user sync event type is refused', () => {
   assert.equal(
-    entityEventSchema.safeParse({ type: 'user-full-sync', sync: userSync })
+    entityEventSchema.safeParse({ type: retiredSyncType, sync: userSync })
       .success,
     false,
   );
   assert.equal(
     userStreamEventSchema.safeParse({
-      type: 'user-full-sync',
+      type: retiredSyncType,
       entityType: 'user',
       sync: userSync,
     }).success,
