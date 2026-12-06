@@ -12,7 +12,7 @@ import {
 } from '@campus/application-contracts';
 import { AuthStore } from '../auth.store';
 import type { DeviceActionFamily } from './device-action-messages';
-import { DEVICE_GRID_ID } from './device-selection';
+import { DEVICE_GRID_ID } from './device-descriptor';
 import { flowAnswer, flowExpiry, type FlowRead } from './device-update-flow';
 import { DevicesStore } from './devices.store';
 

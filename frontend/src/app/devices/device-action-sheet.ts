@@ -96,7 +96,7 @@ import {
 } from './device-update-flow';
 import { DeviceUpdateProblem } from './device-update-problem';
 import { DevicesStore } from './devices.store';
-import { DEVICE_GRID_ID } from './device-selection';
+import { DEVICE_GRID_ID } from './device-descriptor';
 
 export type ActionSheetStep = 'choose' | 'review' | 'confirm' | 'done';
 

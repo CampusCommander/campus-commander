@@ -14,7 +14,7 @@ import type {
 import { ColumnsToolPanel } from '@libregrid/columns-tool-panel';
 import type { UserRow } from '@campus/application-contracts';
 import { columnMenuItems, focusOpenedFilter } from '../grid-column-menu';
-import { USER_GRID_ID } from './user-selection';
+import { USER_GRID_ID } from './user-descriptor';
 
 /**
  * Shows an element that the grid owns in the status bar.

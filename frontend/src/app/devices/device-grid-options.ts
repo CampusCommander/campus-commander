@@ -14,7 +14,7 @@ import { getSsrmRoute } from '@libregrid/server-side-row-model';
 import type { DeviceRow } from '@campus/application-contracts';
 import { columnMenuItems, focusOpenedFilter } from '../grid-column-menu';
 import { deviceGroupColumn } from './device-columns';
-import { DEVICE_GRID_ID } from './device-selection';
+import { DEVICE_GRID_ID } from './device-descriptor';
 
 /**
  * Shows an element that the grid owns in the status bar.

@@ -3,7 +3,8 @@ import { DatePipe } from '@angular/common';
 import { RouterLink } from '@angular/router';
 import { countLabel } from '../count-label';
 import { UsersStore } from './users.store';
-import { selectionScope } from './user-selection';
+import { entitySelectionScope } from '../entity-kit/entity-selection';
+import { userDescriptor } from './user-descriptor';
 
 /** Counts, freshness, and selection scope in the grid status bar (GRID-01, SELECT-01). */
 @Component({
@@ -64,7 +65,11 @@ import { selectionScope } from './user-selection';
 export class UserStatusPanel {
   protected readonly store = inject(UsersStore);
   protected readonly scope = computed(() =>
-    selectionScope(this.store.selection.spec(), this.store.attributes()),
+    entitySelectionScope(
+      userDescriptor,
+      this.store.selection.spec(),
+      this.store.attributes(),
+    ),
   );
 
   protected readonly countLabel = countLabel;

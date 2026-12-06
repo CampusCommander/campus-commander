@@ -24,7 +24,7 @@ import { AuthStore } from '../auth.store';
 import { ConnectionStore } from '../google-connection/connection.store';
 import { formatTimestamp } from '../jobs/job-fields';
 import { DeviceUpdateDraftStore } from './device-update-draft.store';
-import { DEVICE_GRID_ID } from './device-selection';
+import { DEVICE_GRID_ID } from './device-descriptor';
 import {
   DEVICE_UPDATE_PERMISSION_MESSAGE,
   deviceCountText,

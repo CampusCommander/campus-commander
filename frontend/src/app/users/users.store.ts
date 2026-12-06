@@ -32,11 +32,7 @@ import { z } from 'zod';
 import type { GridState } from 'ag-grid-community';
 import { AuthStore } from '../auth.store';
 import { CustomerStore } from '../customer-settings/customer.store';
-import {
-  entityRequest,
-  refreshHeldRows,
-  relativeToRoute,
-} from '../entity-kit/entity-api';
+import { entityRequest, refreshHeldRows } from '../entity-kit/entity-api';
 import { EntityFeed } from '../entity-kit/entity-feed';
 import {
   DOMAIN_REFRESHED_TEXT,
@@ -49,16 +45,14 @@ import {
   selectionTooLargeText,
 } from '../entity-kit/entity-messages';
 import { EntityRowRefresh } from '../entity-kit/entity-row-refresh';
+import {
+  EntitySelectionProvider,
+  entitySelectionTab,
+} from '../entity-kit/entity-selection';
 import { ConnectionStore } from '../google-connection/connection.store';
 import { LiveFeeds } from '../jobs/live-feeds';
-import type { UserView } from './user-datasource';
-import { userDescriptor } from './user-descriptor';
+import { USER_GRID_ID, userDescriptor, type UserView } from './user-descriptor';
 import { samePredicates } from './user-filter-model';
-import {
-  USER_GRID_ID,
-  UserSelectionProvider,
-  userSelectionTab,
-} from './user-selection';
 import {
   attributeColumns,
   categoryFailureText,
@@ -269,12 +263,14 @@ export class UsersStore {
   readonly rowRefresh = new EntityRowRefresh(userDescriptor);
 
   /** The filters and attributes that the selection provider reads. */
-  readonly selection = new UserSelectionProvider(
-    (path, body, owns) =>
-      this.call(relativeToRoute(userDescriptor, path), body, owns),
-    () => ({ predicates: this.predicates(), attributes: this.attributes() }),
-  );
-  readonly selectionTab = userSelectionTab();
+  readonly selection = new EntitySelectionProvider(userDescriptor, {
+    call: (path, body, owns) => this.call(path, body, owns),
+    context: () => ({
+      predicates: this.predicates(),
+      attributes: this.attributes(),
+    }),
+  });
+  readonly selectionTab = entitySelectionTab(userDescriptor);
 
   /** This store's place on the tab's shared connection. The last store to leave closes it. */
   private readonly feed = new EntityFeed(userDescriptor, {
