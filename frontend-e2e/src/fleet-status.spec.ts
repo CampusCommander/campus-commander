@@ -8,7 +8,11 @@ import {
 } from '@playwright/test';
 import {
   GOOGLE_HEALTH_CAPABILITY_IDS,
+  deviceFleetStatusLink,
+  userFleetStatusLink,
   userPageSchema,
+  type DeviceFleetStatus,
+  type UserFleetStatus,
 } from '@campus/application-contracts';
 import { installLiveStreams, liveStreams } from './live-streams';
 
@@ -38,6 +42,7 @@ const grants: Grant[] = [
   },
   { action: 'users:read', scope: { kind: 'district', customerId } },
   { action: 'jobs:read', scope: { kind: 'district', customerId } },
+  { action: 'job-settings:read', scope: { kind: 'platform' } },
   { action: 'connection:diagnose', scope: { kind: 'district', customerId } },
   { action: 'connection:read', scope: { kind: 'platform' } },
   { action: 'customer:read', scope: { kind: 'platform' } },
@@ -49,10 +54,9 @@ const devicesOnlyGrants: Grant[] = [
   { action: 'devices:read', scope: { kind: 'district', customerId } },
   { action: 'jobs:read', scope: { kind: 'district', customerId } },
 ];
-/** The user-only person of Scope item 7: User Read and Job Read, without Device Read. */
+/** The user-only person of frame 06: User Read without Device Read or Job Read. */
 const usersOnlyGrants: Grant[] = [
   { action: 'users:read', scope: { kind: 'district', customerId } },
-  { action: 'jobs:read', scope: { kind: 'district', customerId } },
 ];
 
 const sync = (overrides: Record<string, unknown> = {}) => ({
@@ -484,6 +488,9 @@ async function shot(
     });
     return;
   }
+  // A full-page capture paints fixed shell elements at the current scroll offset. Start at the
+  // top, so the hidden skip link and the fixed shell chrome stay outside the frame.
+  await page.evaluate(() => window.scrollTo(0, 0));
   await page.screenshot({ path: shotPath(testInfo, name), fullPage: true });
 }
 
@@ -616,6 +623,7 @@ test('draws the overview and places the navigation item after Users', async ({
     'Jobs',
     'Google connection',
     'Customer settings',
+    'Job settings',
     'Your account',
     'Diagnostics',
     'Schools',
@@ -629,8 +637,10 @@ test('draws the overview and places the navigation item after Users', async ({
     page.locator('footer a', { hasText: 'Google results are out of date' }),
   ).toBeVisible();
   // Ordinary Contact and Battery rows align with their column headings: no tree-toggle spacer.
-  for (const index of [1, 2]) {
-    const section = page.locator('section.sec').nth(index);
+  for (const name of ['No recent contact', 'Battery']) {
+    const section = page.locator('section.sec').filter({
+      has: page.getByRole('heading', { name, exact: true }),
+    });
     const headingX = await section
       .locator('th.mat-mdc-header-cell')
       .first()
@@ -739,6 +749,520 @@ test('bounds an open tree at 5.5 rows without growing the page', async ({
   await shot(page, testInfo, '05-tree-bound-keyboard');
   const results = await new AxeBuilder({ page }).analyze();
   expect(results.violations).toEqual([]);
+});
+
+test('keeps the page height when the users tree opens', async ({
+  page,
+}, testInfo) => {
+  await signIn(page);
+  await openFleetStatus(page);
+  const section = page.locator('section.sec').filter({
+    has: page.getByRole('heading', {
+      name: 'Users by organization unit',
+      exact: true,
+    }),
+  });
+  const box = section.locator('.tree-scroll');
+  const before = await page.evaluate(
+    () => document.documentElement.scrollHeight,
+  );
+  const boxBefore = await box.boundingBox();
+  await section.getByRole('button', { name: 'Expand /Students' }).click();
+  await expect(
+    section.getByRole('link', { name: '2,980 users in /Students/High School' }),
+  ).toBeVisible();
+  // The open rows scroll inside the box; the box and the document keep their height.
+  const boxAfter = await box.boundingBox();
+  expect(
+    Math.abs((boxAfter?.height ?? 0) - (boxBefore?.height ?? 0)),
+  ).toBeLessThanOrEqual(1);
+  const metrics = await box.evaluate((element) => ({
+    client: element.clientHeight,
+    scroll: element.scrollHeight,
+  }));
+  expect(metrics.scroll).toBeGreaterThan(metrics.client);
+  expect(await page.evaluate(() => document.documentElement.scrollHeight)).toBe(
+    before,
+  );
+  // The box keeps its keyboard path and its sticky header while it scrolls.
+  await box.focus();
+  await expect(box).toBeFocused();
+  await page.keyboard.press('End');
+  await expect
+    .poll(() => box.evaluate((element) => element.scrollTop))
+    .toBeGreaterThan(0);
+  const header = await section.getByRole('columnheader').first().boundingBox();
+  const frame = await box.boundingBox();
+  expect(Math.abs((header?.y ?? 0) - (frame?.y ?? 0))).toBeLessThanOrEqual(2);
+  await shot(page, testInfo, '25-users-tree-stable');
+});
+
+test('keeps the page height when either tree opens in one column', async ({
+  page,
+}, testInfo) => {
+  await page.setViewportSize({ width: 700, height: 900 });
+  await signIn(page);
+  await openFleetStatus(page);
+  const section = (name: string) =>
+    page.locator('section.sec').filter({
+      has: page.getByRole('heading', { name, exact: true }),
+    });
+  const devices = section('Devices by organization unit');
+  const users = section('Users by organization unit');
+  const deviceBox = devices.locator('.tree-scroll');
+  const userBox = users.locator('.tree-scroll');
+  const before = await page.evaluate(
+    () => document.documentElement.scrollHeight,
+  );
+  const deviceBefore = await deviceBox.boundingBox();
+  const userBefore = await userBox.boundingBox();
+  await devices.getByRole('button', { name: 'Expand /Carts' }).click();
+  await devices.getByRole('button', { name: 'Expand /Students' }).click();
+  await users.getByRole('button', { name: 'Expand /Students' }).click();
+  await expect(
+    devices.getByRole('link', {
+      name: '1,904 devices in /Students/High School',
+    }),
+  ).toBeVisible();
+  await expect(
+    users.getByRole('link', { name: '2,980 users in /Students/High School' }),
+  ).toBeVisible();
+  for (const [box, height] of [
+    [deviceBox, deviceBefore?.height ?? 0],
+    [userBox, userBefore?.height ?? 0],
+  ] as const) {
+    const frame = await box.boundingBox();
+    expect(Math.abs((frame?.height ?? 0) - height)).toBeLessThanOrEqual(1);
+    const metrics = await box.evaluate((element) => ({
+      client: element.clientHeight,
+      scroll: element.scrollHeight,
+    }));
+    expect(metrics.scroll).toBeGreaterThan(metrics.client);
+  }
+  expect(await page.evaluate(() => document.documentElement.scrollHeight)).toBe(
+    before,
+  );
+  // The single-column device tree keeps its sticky header while the box scrolls.
+  await deviceBox.focus();
+  await page.keyboard.press('End');
+  await expect
+    .poll(() => deviceBox.evaluate((element) => element.scrollTop))
+    .toBeGreaterThan(0);
+  const header = await devices.getByRole('columnheader').first().boundingBox();
+  const frame = await deviceBox.boundingBox();
+  expect(Math.abs((header?.y ?? 0) - (frame?.y ?? 0))).toBeLessThanOrEqual(2);
+  await shot(page, testInfo, '26-tree-stable-one-column');
+});
+
+/** Compares a rendered count link with its builder output by pathname and decoded filters. */
+async function expectLinkTarget(
+  link: Locator,
+  expected: string | null,
+  name: string,
+) {
+  expect(expected, name).not.toBeNull();
+  const rendered = new URL(
+    (await link.getAttribute('href')) ?? '',
+    'http://rendered',
+  );
+  const built = new URL(expected ?? '', 'http://built');
+  expect(rendered.pathname, name).toBe(built.pathname);
+  // URLSearchParams decodes the JSON value, so equivalent percent encoding still matches.
+  expect(rendered.searchParams.get('filters'), name).toBe(
+    built.searchParams.get('filters'),
+  );
+}
+
+interface RenderedLinkCheck {
+  section: string;
+  name: string;
+  link: string | null;
+}
+
+test('renders every count link from its link function', async ({ page }) => {
+  await signIn(page);
+  await openFleetStatus(page);
+  const device = answer() as unknown as DeviceFleetStatus;
+  const user = userAnswer() as unknown as UserFleetStatus;
+  const checks: RenderedLinkCheck[] = [
+    {
+      section: 'Devices status',
+      name: '4,771 devices, active',
+      link: deviceFleetStatusLink(device, {
+        section: 'devices',
+        key: 'active',
+      }),
+    },
+    {
+      section: 'Devices status',
+      name: '41 devices, disabled',
+      link: deviceFleetStatusLink(device, {
+        section: 'devices',
+        key: 'disabled',
+      }),
+    },
+    {
+      section: 'Devices status',
+      name: '37 devices, deprovisioned',
+      link: deviceFleetStatusLink(device, {
+        section: 'devices',
+        key: 'deprovisioned',
+      }),
+    },
+    {
+      section: 'Devices status',
+      name: '4,849 devices in district',
+      link: deviceFleetStatusLink(device, { section: 'devices', key: 'total' }),
+    },
+    {
+      section: 'Devices by organization unit',
+      name: '4,812 devices in all organization units',
+      link: deviceFleetStatusLink(device, { section: 'orgUnits', path: '/' }),
+    },
+    {
+      section: 'Devices by organization unit',
+      name: '775 devices in /Carts',
+      link: deviceFleetStatusLink(device, {
+        section: 'orgUnits',
+        path: '/Carts',
+      }),
+    },
+    {
+      section: 'Devices by organization unit',
+      name: '622 devices in /Staff',
+      link: deviceFleetStatusLink(device, {
+        section: 'orgUnits',
+        path: '/Staff',
+      }),
+    },
+    {
+      section: 'Devices by organization unit',
+      name: '3,415 devices in /Students',
+      link: deviceFleetStatusLink(device, {
+        section: 'orgUnits',
+        path: '/Students',
+      }),
+    },
+    {
+      section: 'Devices by organization unit',
+      name: '37 deprovisioned devices',
+      link: deviceFleetStatusLink(device, {
+        section: 'devices',
+        key: 'deprovisioned',
+      }),
+    },
+    {
+      section: 'No recent contact',
+      name: '3,960 devices, last contact 0 to 7 days',
+      link: deviceFleetStatusLink(device, {
+        section: 'contact',
+        key: 'days0to7',
+      }),
+    },
+    {
+      section: 'No recent contact',
+      name: '488 devices, last contact 8 to 28 days',
+      link: deviceFleetStatusLink(device, {
+        section: 'contact',
+        key: 'days8to28',
+      }),
+    },
+    {
+      section: 'No recent contact',
+      name: '241 devices, last contact 29 to 90 days',
+      link: deviceFleetStatusLink(device, {
+        section: 'contact',
+        key: 'days29to90',
+      }),
+    },
+    {
+      section: 'No recent contact',
+      name: '96 devices, last contact Over 90 days',
+      link: deviceFleetStatusLink(device, {
+        section: 'contact',
+        key: 'over90',
+      }),
+    },
+    {
+      section: 'No recent contact',
+      name: '27 devices, last contact Never',
+      link: deviceFleetStatusLink(device, {
+        section: 'contact',
+        key: 'never',
+      }),
+    },
+    {
+      section: 'No recent contact',
+      name: '364 devices with no recent contact',
+      link: deviceFleetStatusLink(device, {
+        section: 'contact',
+        key: 'noRecentContact',
+      }),
+    },
+    {
+      section: 'Battery',
+      name: '3,702 devices, battery Normal',
+      link: deviceFleetStatusLink(device, {
+        section: 'battery',
+        key: 'normal',
+      }),
+    },
+    {
+      section: 'Battery',
+      name: '418 devices, battery Replace soon',
+      link: deviceFleetStatusLink(device, {
+        section: 'battery',
+        key: 'replaceSoon',
+      }),
+    },
+    {
+      section: 'Battery',
+      name: '205 devices, battery Replace now',
+      link: deviceFleetStatusLink(device, {
+        section: 'battery',
+        key: 'replaceNow',
+      }),
+    },
+    {
+      section: 'Battery',
+      name: '451 devices, battery No battery report',
+      link: deviceFleetStatusLink(device, {
+        section: 'battery',
+        key: 'noReport',
+      }),
+    },
+    {
+      section: 'Battery',
+      name: '36 devices, battery Unavailable',
+      link: deviceFleetStatusLink(device, {
+        section: 'battery',
+        key: 'unavailable',
+      }),
+    },
+    {
+      section: 'Auto-update expiration',
+      name: '312 devices, auto-update Expired',
+      link: deviceFleetStatusLink(device, {
+        section: 'autoUpdate',
+        key: 'expired',
+      }),
+    },
+    {
+      section: 'Auto-update expiration',
+      name: '640 devices, auto-update Within 12 months',
+      link: deviceFleetStatusLink(device, {
+        section: 'autoUpdate',
+        key: 'within12Months',
+      }),
+    },
+    {
+      section: 'Auto-update expiration',
+      name: '3,801 devices, auto-update Later',
+      link: deviceFleetStatusLink(device, {
+        section: 'autoUpdate',
+        key: 'later',
+      }),
+    },
+    {
+      section: 'Auto-update expiration',
+      name: '59 devices, auto-update No data',
+      link: deviceFleetStatusLink(device, {
+        section: 'autoUpdate',
+        key: 'noData',
+      }),
+    },
+    {
+      section: 'Users status',
+      name: '6,070 users, active',
+      link: userFleetStatusLink(user, { section: 'users', key: 'active' }),
+    },
+    {
+      section: 'Users status',
+      name: '112 users, suspended',
+      link: userFleetStatusLink(user, { section: 'users', key: 'suspended' }),
+    },
+    {
+      section: 'Users status',
+      name: '58 users, archived',
+      link: userFleetStatusLink(user, { section: 'users', key: 'archived' }),
+    },
+    {
+      section: 'Users status',
+      name: '6,240 users in district',
+      link: userFleetStatusLink(user, { section: 'users', key: 'total' }),
+    },
+    {
+      section: 'Users status',
+      name: '48 users, admins',
+      link: userFleetStatusLink(user, { section: 'users', key: 'admins' }),
+    },
+    {
+      section: 'Users status',
+      name: '9 users, admins without 2-step verification',
+      link: userFleetStatusLink(user, {
+        section: 'users',
+        key: 'adminsWithoutTwoStep',
+      }),
+    },
+    {
+      section: 'Users by organization unit',
+      name: '6,240 users in all organization units',
+      link: userFleetStatusLink(user, { section: 'orgUnits', path: '/' }),
+    },
+    {
+      section: 'Users by organization unit',
+      name: '850 users in /Staff',
+      link: userFleetStatusLink(user, { section: 'orgUnits', path: '/Staff' }),
+    },
+    {
+      section: 'Users by organization unit',
+      name: '5,390 users in /Students',
+      link: userFleetStatusLink(user, {
+        section: 'orgUnits',
+        path: '/Students',
+      }),
+    },
+  ];
+  const compare = async (group: RenderedLinkCheck[]) => {
+    for (const check of group) {
+      const section = page.locator('section.sec').filter({
+        has: page.getByRole('heading', {
+          name: check.section,
+          exact: true,
+        }),
+      });
+      const link = section.getByRole('link', {
+        name: check.name,
+        exact: true,
+      });
+      await expect(link, check.name).toHaveCount(1);
+      await expectLinkTarget(link, check.link, check.name);
+    }
+  };
+  await compare(checks);
+  // The reachable child rows of both trees also keep their builder targets.
+  const deviceTree = page.getByRole('table', {
+    name: 'Devices by organization unit',
+  });
+  await deviceTree.getByRole('button', { name: 'Expand /Carts' }).click();
+  await deviceTree.getByRole('button', { name: 'Expand /Students' }).click();
+  const userTree = page.getByRole('table', {
+    name: 'Users by organization unit',
+  });
+  await userTree.getByRole('button', { name: 'Expand /Students' }).click();
+  await compare([
+    {
+      section: 'Devices by organization unit',
+      name: '775 devices in /Carts/Library',
+      link: deviceFleetStatusLink(device, {
+        section: 'orgUnits',
+        path: '/Carts/Library',
+      }),
+    },
+    {
+      section: 'Devices by organization unit',
+      name: '1,904 devices in /Students/High School',
+      link: deviceFleetStatusLink(device, {
+        section: 'orgUnits',
+        path: '/Students/High School',
+      }),
+    },
+    {
+      section: 'Devices by organization unit',
+      name: '1,511 devices in /Students/Middle School',
+      link: deviceFleetStatusLink(device, {
+        section: 'orgUnits',
+        path: '/Students/Middle School',
+      }),
+    },
+    {
+      section: 'Users by organization unit',
+      name: '2,980 users in /Students/High School',
+      link: userFleetStatusLink(user, {
+        section: 'orgUnits',
+        path: '/Students/High School',
+      }),
+    },
+    {
+      section: 'Users by organization unit',
+      name: '2,410 users in /Students/Middle School',
+      link: userFleetStatusLink(user, {
+        section: 'orgUnits',
+        path: '/Students/Middle School',
+      }),
+    },
+  ]);
+  // The two admin links are asserted by URL only; fsv3b owns their landing.
+});
+
+test('renders a zero count and Other status as plain text', async ({
+  page,
+}) => {
+  await signIn(page, {
+    fleet: answer({
+      devices: {
+        population: 4812,
+        total: 4849,
+        active: 4771,
+        disabled: 41,
+        deprovisioned: 37,
+        otherStatus: 3,
+      },
+    }),
+    userFleet: userAnswer({
+      users: {
+        total: 6240,
+        active: 6070,
+        suspended: 112,
+        archived: 0,
+        admins: 48,
+        adminsWithoutTwoStep: 9,
+      },
+    }),
+  });
+  await openFleetStatus(page);
+  const otherRow = page
+    .locator('section.sec')
+    .filter({
+      has: page.getByRole('heading', { name: 'Devices status', exact: true }),
+    })
+    .locator('tr')
+    .filter({ hasText: 'Other status' });
+  await expect(otherRow.locator('.zero')).toHaveText('3');
+  await expect(otherRow.locator('a.count-link')).toHaveCount(0);
+  const archivedRow = page
+    .locator('section.sec')
+    .filter({
+      has: page.getByRole('heading', { name: 'Users status', exact: true }),
+    })
+    .locator('tr')
+    .filter({ hasText: 'Archived' });
+  await expect(archivedRow.locator('.zero')).toHaveText('0');
+  await expect(archivedRow.locator('a.count-link')).toHaveCount(0);
+  // The builder agrees: neither count has a target.
+  const device = answer() as unknown as DeviceFleetStatus;
+  const user = userAnswer() as unknown as UserFleetStatus;
+  expect(
+    deviceFleetStatusLink(device, { section: 'devices', key: 'otherStatus' }),
+  ).toBeNull();
+  expect(
+    userFleetStatusLink(user, { section: 'users', key: 'archived' }),
+  ).not.toBeNull();
+  expect(
+    userFleetStatusLink(
+      userAnswer({
+        users: {
+          total: 6240,
+          active: 6070,
+          suspended: 112,
+          archived: 0,
+          admins: 48,
+          adminsWithoutTwoStep: 9,
+        },
+      }) as unknown as UserFleetStatus,
+      { section: 'users', key: 'archived' },
+    ),
+  ).toBeNull();
 });
 
 test('lands the Devices page with the count filters and drops the parameter', async ({
@@ -1653,6 +2177,18 @@ test('shows Fleet Status to a person without User Read', async ({
   await expect(
     page.getByRole('link', { name: 'Users', exact: true }),
   ).toHaveCount(0);
+  // Frame 07: the Device Read only navigation keeps Devices, Fleet Status, and Jobs.
+  const navLabels = await page
+    .locator('nav a[aria-label]')
+    .evaluateAll((links) =>
+      links.map((link) => link.getAttribute('aria-label')),
+    );
+  expect(navLabels).toEqual([
+    'Devices',
+    'Fleet Status',
+    'Jobs',
+    'Your account',
+  ]);
   await expect(
     page.getByRole('heading', { name: 'Devices by organization unit' }),
   ).toBeVisible();
@@ -1692,6 +2228,13 @@ test('shows the user part alone to a person without Device Read', async ({
   await expect(
     page.getByRole('link', { name: 'Fleet Status', exact: true }),
   ).toBeVisible();
+  // Frame 06: User Read alone keeps Users, Fleet Status, and Your account.
+  const navLabels = await page
+    .locator('nav a[aria-label]')
+    .evaluateAll((links) =>
+      links.map((link) => link.getAttribute('aria-label')),
+    );
+  expect(navLabels).toEqual(['Users', 'Fleet Status', 'Your account']);
   const headings = page.locator('section.sec h2');
   await expect(headings).toHaveText([
     'Users status',
