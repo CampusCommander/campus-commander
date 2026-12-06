@@ -817,6 +817,28 @@ it('gives each tree box keyboard access and a text label', () => {
   }
 });
 
+it('keeps each tree box at its closed-frame height while a unit opens', () => {
+  const { fixture, element } = setup(withUsers);
+  const regions = [...element.querySelectorAll<HTMLElement>('.tree-scroll')];
+  // Five closed device rows and three closed user rows, each above the 1 px border.
+  expect(
+    regions.map((region) =>
+      region.style.getPropertyValue('--tree-closed-height'),
+    ),
+  ).toEqual(['221px', '149px']);
+  const toggle = regions[0].querySelector<HTMLButtonElement>(
+    'button[aria-label="Expand /Students"]',
+  );
+  toggle?.click();
+  fixture.detectChanges();
+  // The open rows scroll inside the box; they do not change its height.
+  expect(
+    regions.map((region) =>
+      region.style.getPropertyValue('--tree-closed-height'),
+    ),
+  ).toEqual(['221px', '149px']);
+});
+
 it('builds every user count link with the FS3a function', () => {
   const { countLink } = setup(withUsers);
   const answer = userAnswer();

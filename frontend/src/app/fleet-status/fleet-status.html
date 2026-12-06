@@ -318,6 +318,7 @@
         tabindex="0"
         role="region"
         aria-label="Devices by organization unit rows"
+        [style.--tree-closed-height]="ouTreeHeight() + 'px'"
       >
         <table
           mat-table
@@ -721,7 +722,7 @@
     </section>
 
     <section
-      class="sec"
+      class="sec sec-users-ou"
       [class.is-stale]="userStale()"
       aria-labelledby="sec-users-ou"
     >
@@ -763,6 +764,7 @@
         tabindex="0"
         role="region"
         aria-label="Users by organization unit rows"
+        [style.--tree-closed-height]="userOuTreeHeight() + 'px'"
       >
         <table
           mat-table

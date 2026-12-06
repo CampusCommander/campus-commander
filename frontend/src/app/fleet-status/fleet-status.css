@@ -205,6 +205,18 @@
   scrollbar-width: thin;
   scrollbar-color: var(--cc-border-control) transparent;
 }
+/* The users tree closes the page, so an open unit scrolls inside the approved row-3 geometry.
+   The component supplies the closed-frame height: one border, the header, and one 36 px row per
+   closed row. */
+.sec-users-ou .tree-scroll {
+  height: var(--tree-closed-height);
+}
+/* Two columns and one column have no taller neighbor to absorb a device tree opening. */
+@media (max-width: 1100px) {
+  .tree-scroll {
+    height: var(--tree-closed-height);
+  }
+}
 
 /* UI-09 and UI-10: the bounded box takes keyboard focus, so every row is reachable. */
 .tree-scroll:focus-visible {
