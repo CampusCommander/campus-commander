@@ -1685,7 +1685,7 @@ test('shows the user part alone to a person without Device Read', async ({
 }, testInfo) => {
   await signIn(page, {
     grants: usersOnlyGrants,
-    displayName: 'Sam Ruiz',
+    displayName: 'Dana Park',
     scoped: true,
   });
   await page.goto('/fleet-status');
