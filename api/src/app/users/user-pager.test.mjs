@@ -6,7 +6,9 @@ import {
   queryGenerationKey,
   entityKey,
 } from '@campus/application-contracts';
-import { UserPager, userQueryHash } from './user-pager.ts';
+import { EntityPager, queryCacheHash } from '../entity-kit/entity-pager.ts';
+import { FULL_ACCESS } from '../entity-kit/entity-scope.ts';
+import { userDescriptor } from './user-query.ts';
 
 const customer = 'C0123456';
 const now = Date.parse('2026-11-17T12:00:00.000Z');
@@ -148,8 +150,8 @@ test('a cache miss reads the count, the stale set, and the ordered ID list', asy
   const users = [user('u1'), user('u2'), user('u3')];
   const cache = fakeCache();
   const { rows, issued } = fakeRows(users);
-  const pager = new UserPager(cache);
-  const read = await pager.page({
+  const pager = new EntityPager(userDescriptor, cache);
+  const read = await pager.page(FULL_ACCESS, {
     customerId: customer,
     connectionGeneration: 2,
     actor: ['p1', 1],
@@ -181,7 +183,7 @@ test('a later page turns without reading the count again', async () => {
     'user',
     customer,
     '7',
-    userQueryHash({
+    queryCacheHash(userDescriptor, FULL_ACCESS, {
       actor: ['p1', 1],
       connectionGeneration: 2,
       query: query(),
@@ -189,8 +191,8 @@ test('a later page turns without reading the count again', async () => {
   );
   cache.lists.set(key, ['u1', 'u2', 'u3']);
   const { rows, issued } = fakeRows(users);
-  const pager = new UserPager(cache);
-  const read = await pager.page({
+  const pager = new EntityPager(userDescriptor, cache);
+  const read = await pager.page(FULL_ACCESS, {
     customerId: customer,
     connectionGeneration: 2,
     actor: ['p1', 1],
@@ -213,23 +215,37 @@ test('a later page turns without reading the count again', async () => {
 test('paging is not part of the query hash', () => {
   const base = { actor: ['p1', 1], connectionGeneration: 2 };
   assert.equal(
-    userQueryHash({ ...base, query: query({ offset: 0, limit: 100 }) }),
-    userQueryHash({ ...base, query: query({ offset: 500, limit: 50 }) }),
+    queryCacheHash(userDescriptor, FULL_ACCESS, {
+      ...base,
+      query: query({ offset: 0, limit: 100 }),
+    }),
+    queryCacheHash(userDescriptor, FULL_ACCESS, {
+      ...base,
+      query: query({ offset: 500, limit: 50 }),
+    }),
   );
   assert.notEqual(
-    userQueryHash({ ...base, query: query() }),
-    userQueryHash({
+    queryCacheHash(userDescriptor, FULL_ACCESS, { ...base, query: query() }),
+    queryCacheHash(userDescriptor, FULL_ACCESS, {
       ...base,
       query: query({ predicates: [{ field: 'title', operator: 'isEmpty' }] }),
     }),
   );
   assert.notEqual(
-    userQueryHash({ ...base, query: query() }),
-    userQueryHash({ ...base, connectionGeneration: 3, query: query() }),
+    queryCacheHash(userDescriptor, FULL_ACCESS, { ...base, query: query() }),
+    queryCacheHash(userDescriptor, FULL_ACCESS, {
+      ...base,
+      connectionGeneration: 3,
+      query: query(),
+    }),
   );
   assert.notEqual(
-    userQueryHash({ ...base, query: query() }),
-    userQueryHash({ ...base, actor: ['p2', 1], query: query() }),
+    queryCacheHash(userDescriptor, FULL_ACCESS, { ...base, query: query() }),
+    queryCacheHash(userDescriptor, FULL_ACCESS, {
+      ...base,
+      actor: ['p2', 1],
+      query: query(),
+    }),
   );
 });
 
@@ -264,8 +280,14 @@ test('a current entry serves its record and a stale version does not', async () 
     ),
   });
   const { rows } = fakeRows(users, { versions: { u1: 4, u2: 5 } });
-  const pager = new UserPager(cache);
-  const read = await pager.hydrate(customer, ['u1', 'u2'], rows, now);
+  const pager = new EntityPager(userDescriptor, cache);
+  const read = await pager.hydrate(
+    FULL_ACCESS,
+    customer,
+    ['u1', 'u2'],
+    rows,
+    now,
+  );
   assert.deepEqual(
     read.rows.map((row) => [row.userId, row.fullName, row.recordVersion]),
     [
@@ -306,7 +328,8 @@ test('a missing or outdated entry hydrates the current row', async () => {
     [entityKey('user', customer, 'u2')]: entry(record, 2),
   });
   const { rows } = fakeRows(users, { versions: { u1: 3, u2: 7 } });
-  const read = await new UserPager(cache).hydrate(
+  const read = await new EntityPager(userDescriptor, cache).hydrate(
+    FULL_ACCESS,
     customer,
     ['u1', 'u2'],
     rows,
@@ -337,8 +360,8 @@ test('a Redis fault reads the page from Postgres and stops asking Redis', async 
     remove: fault,
   };
   const { rows } = fakeRows(users);
-  const pager = new UserPager(cache);
-  const read = await pager.page({
+  const pager = new EntityPager(userDescriptor, cache);
+  const read = await pager.page(FULL_ACCESS, {
     customerId: customer,
     connectionGeneration: 1,
     actor: ['p1', 1],
@@ -370,7 +393,8 @@ test('a Redis fault while hydrating reads every row from Postgres', async () => 
     remove: fault,
   };
   const { rows } = fakeRows(users);
-  const read = await new UserPager(cache).hydrate(
+  const read = await new EntityPager(userDescriptor, cache).hydrate(
+    FULL_ACCESS,
     customer,
     ['u1', 'u2'],
     rows,
@@ -392,7 +416,7 @@ test('a cached list that names an unknown user is dropped and re-read', async ()
     'user',
     customer,
     '1',
-    userQueryHash({
+    queryCacheHash(userDescriptor, FULL_ACCESS, {
       actor: ['p1', 1],
       connectionGeneration: 1,
       query: query(),
@@ -400,8 +424,8 @@ test('a cached list that names an unknown user is dropped and re-read', async ()
   );
   cache.lists.set(key, ['u1', 'gone']);
   const { rows, issued } = fakeRows(users);
-  const pager = new UserPager(cache);
-  const read = await pager.page({
+  const pager = new EntityPager(userDescriptor, cache);
+  const read = await pager.page(FULL_ACCESS, {
     customerId: customer,
     connectionGeneration: 1,
     actor: ['p1', 1],
@@ -425,8 +449,8 @@ test('a result set over the cache bound reads rows without a stored list', async
   const users = [user('u1'), user('u2')];
   const cache = fakeCache();
   const { rows } = fakeRows(users, { matching: 200_000 });
-  const pager = new UserPager(cache);
-  const read = await pager.page({
+  const pager = new EntityPager(userDescriptor, cache);
+  const read = await pager.page(FULL_ACCESS, {
     customerId: customer,
     connectionGeneration: 1,
     actor: ['p1', 1],
@@ -444,8 +468,8 @@ test('a selection page never reads or writes the query cache', async () => {
   const users = [user('u1')];
   const cache = fakeCache();
   const { rows } = fakeRows(users);
-  const pager = new UserPager(cache);
-  await pager.page({
+  const pager = new EntityPager(userDescriptor, cache);
+  await pager.page(FULL_ACCESS, {
     customerId: customer,
     connectionGeneration: 1,
     actor: ['p1', 1],
@@ -468,8 +492,8 @@ test('a miss refreshes the whole result set and a hit refreshes the page', async
     [queryGenerationKey('user', customer)]: '1',
   });
   const { rows } = fakeRows(users, { staleIds: ['u1', 'u3'] });
-  const pager = new UserPager(cache);
-  const miss = await pager.page({
+  const pager = new EntityPager(userDescriptor, cache);
+  const miss = await pager.page(FULL_ACCESS, {
     customerId: customer,
     connectionGeneration: 1,
     actor: ['p1', 1],
@@ -479,7 +503,7 @@ test('a miss refreshes the whole result set and a hit refreshes the page', async
     now,
   });
   assert.deepEqual(miss.stale, ['u1', 'u3']);
-  const hit = await pager.page({
+  const hit = await pager.page(FULL_ACCESS, {
     customerId: customer,
     connectionGeneration: 1,
     actor: ['p1', 1],

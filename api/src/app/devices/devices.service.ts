@@ -14,7 +14,6 @@ import {
   deviceFleetStatusSchema,
   deviceGroupPageSchema,
   deviceSyncFailureSchema,
-  freshnessCutoff,
   deviceOrgUnitsSchema,
   devicePageSchema,
   deviceSyncStateSchema,
@@ -53,26 +52,19 @@ import { DatabaseService } from '../database/database.service';
 import { jobReadable } from '../jobs/jobs';
 import { OrchestrationService } from '../orchestration/orchestration.service';
 import { deviceFleetCutoffs, deviceFleetOrgUnits } from './device-fleet-status';
-import {
-  deviceDescriptor,
-  deviceDetail,
-  deviceFleetStatusSql,
-} from './device-query';
+import { deviceDescriptor, deviceFleetStatusSql } from './device-query';
 import type { ReadScope } from '../entity-kit/entity-scope';
 import { entityRead } from '../entity-kit/entity-read';
 import {
-  entityDetailSql,
   entityGroupSelectionSql,
   entityGroupsSql,
   entityMatchingAmongSql,
-  entityOrgUnitsSql,
-  entityRefreshingSql,
   entitySelectedAmongSql,
   entitySelectedInSql,
   entitySelectionCountSql,
-  entityStaleCountSql,
 } from '../entity-kit/entity-sql';
-import { DevicePager, type Rows } from './device-pager';
+import { EntityBrowse, inventory } from '../entity-kit/entity-browse';
+import { EntityPager } from '../entity-kit/entity-pager';
 import { DeviceRefresh } from './device-refresh';
 import { DeviceSelectionRefresh } from './device-selection-refresh';
 import type { SelectionRefreshAnswer } from './device-selection-refresh';
@@ -95,17 +87,22 @@ function translate(error: unknown): never {
   throw new ServiceUnavailableException({ reason: 'device-store-unavailable' });
 }
 
-/** Run statements on one transaction's client. */
-const rowsOf =
-  (client: PoolClient): Rows =>
-  async (statement) =>
-    (await client.query(statement.text, statement.values)).rows;
-
 @Injectable()
 export class DevicesService {
   private readonly refresh: DeviceRefresh;
   private readonly selectionRefresh: DeviceSelectionRefresh;
-  readonly pager: DevicePager;
+  private readonly browse: EntityBrowse<
+    DevicePredicate,
+    DeviceQuery['sort'],
+    DeviceRow,
+    DeviceDetail
+  >;
+  readonly pager: EntityPager<
+    DevicePredicate,
+    DeviceQuery['sort'],
+    DeviceRow,
+    DeviceDetail
+  >;
 
   constructor(
     private readonly database: DatabaseService,
@@ -120,7 +117,8 @@ export class DevicesService {
       cache,
       this.refresh,
     );
-    this.pager = new DevicePager(cache);
+    this.pager = new EntityPager(deviceDescriptor, cache);
+    this.browse = new EntityBrowse(deviceDescriptor, this.pager);
   }
 
   private actor(session: SessionResponse): [string, number] {
@@ -224,23 +222,6 @@ export class DevicesService {
     }
   }
 
-  /** The district total and observation time of the published inventory. */
-  private async inventory(client: PoolClient, customerId: string) {
-    const state = (
-      await client.query(
-        'SELECT device_count,observed_at FROM cc.device_sync_state WHERE customer_id=$1',
-        [customerId],
-      )
-    ).rows[0];
-    return {
-      total: state?.['device_count'] ?? 0,
-      observedAt:
-        state?.['observed_at'] instanceof Date
-          ? state['observed_at'].toISOString()
-          : null,
-    };
-  }
-
   async page(
     session: SessionResponse,
     query: DeviceQuery,
@@ -248,21 +229,18 @@ export class DevicesService {
   ): Promise<DevicePage> {
     const read = await this.read(
       session,
-      async (client, customerId, connectionGeneration) => {
-        const inventory = await this.inventory(client, customerId);
-        const selection = query.selection
-          ? await this.storedSelection(session, query.selection)
-          : null;
-        const page = await this.pager.page({
+      async (client, customerId, connectionGeneration, scope) =>
+        this.browse.page(scope, {
+          client,
           customerId,
           connectionGeneration,
           actor: this.actor(session),
           query,
-          selection,
-          rows: rowsOf(client),
-        });
-        return { customerId, inventory, page };
-      },
+          selection: () =>
+            query.selection
+              ? this.storedSelection(session, query.selection)
+              : Promise.resolve(null),
+        }),
       null,
     );
     if (!read)
@@ -277,13 +255,14 @@ export class DevicesService {
     const refreshJobId = await this.refresh.dispatch(
       this.actor(session),
       read.customerId,
-      read.page.stale,
+      read.stale,
       correlationId,
     );
     return devicePageSchema.parse({
-      rows: read.page.rows,
-      matching: read.page.matching,
-      ...read.inventory,
+      rows: read.rows,
+      matching: read.matching,
+      total: read.total,
+      observedAt: read.observedAt,
       refreshJobId,
     });
   }
@@ -295,7 +274,12 @@ export class DevicesService {
     return this.read(
       session,
       async (client, customerId, _generation, scope) => {
-        const inventory = await this.inventory(client, customerId);
+        const totals = await inventory(
+          deviceDescriptor,
+          scope,
+          client,
+          customerId,
+        );
         const selection = query.selection
           ? await this.storedSelection(session, query.selection)
           : null;
@@ -317,7 +301,7 @@ export class DevicesService {
           })),
           groupCount: counts?.['groups'] ?? 0,
           matching: counts?.['matching'] ?? 0,
-          ...inventory,
+          ...totals,
         });
       },
       { groups: [], groupCount: 0, matching: 0, total: 0, observedAt: null },
@@ -327,16 +311,10 @@ export class DevicesService {
   async orgUnits(session: SessionResponse): Promise<DeviceOrgUnit[]> {
     return this.read(
       session,
-      async (client, customerId, _generation, scope) => {
-        const sql = entityOrgUnitsSql(deviceDescriptor, scope, customerId);
-        const rows = (await client.query(sql.text, sql.values)).rows;
-        return deviceOrgUnitsSchema.parse(
-          rows.map((row) => ({
-            path: row['org_unit_path'],
-            devices: row['devices'],
-          })),
-        );
-      },
+      async (client, customerId, _generation, scope) =>
+        deviceOrgUnitsSchema.parse(
+          await this.browse.orgUnits(scope, client, customerId),
+        ),
       [],
     );
   }
@@ -425,23 +403,15 @@ export class DevicesService {
     session: SessionResponse,
     deviceId: string,
   ): Promise<DeviceDetail> {
-    const found = await this.read(
+    const found = await this.read<DeviceDetail | null>(
       session,
-      async (client, customerId, _generation, scope) => {
-        const sql = entityDetailSql(
-          deviceDescriptor,
-          scope,
-          customerId,
-          deviceId,
-        );
-        const row = (await client.query(sql.text, sql.values)).rows[0];
-        return row
-          ? deviceDetail(row, freshnessCutoff('device').getTime())
-          : null;
-      },
+      async (client, customerId, _generation, scope) =>
+        this.browse.detail(scope, client, customerId, deviceId),
       null,
     );
-    if (!found) throw new NotFoundException({ reason: 'device-not-found' });
+    // A closed gate answers no row, so this read answers the same built reason as the kit.
+    if (!found)
+      throw new NotFoundException({ reason: deviceDescriptor.notFound });
     return found;
   }
 
@@ -452,8 +422,8 @@ export class DevicesService {
   ): Promise<DeviceRow[]> {
     return this.read(
       session,
-      async (client, customerId) =>
-        (await this.pager.hydrate(customerId, deviceIds, rowsOf(client))).rows,
+      async (client, customerId, _generation, scope) =>
+        this.browse.rowsById(scope, client, customerId, deviceIds),
       [],
     );
   }
@@ -465,28 +435,18 @@ export class DevicesService {
   ): Promise<DeviceFreshness> {
     return this.read(
       session,
-      async (client, customerId, _generation, scope) => {
-        const selection = query.selection
-          ? await this.storedSelection(session, query.selection)
-          : null;
-        const [counted] = await rowsOf(client)(
-          entityStaleCountSql(
-            deviceDescriptor,
-            scope,
+      async (client, customerId, _generation, scope) =>
+        deviceFreshnessSchema.parse(
+          await this.browse.freshness(scope, {
+            client,
             customerId,
             query,
-            selection,
-            freshnessCutoff('device'),
-          ),
-        );
-        const [running] = await rowsOf(client)(
-          entityRefreshingSql(deviceDescriptor, scope, customerId),
-        );
-        return deviceFreshnessSchema.parse({
-          stale: counted?.['stale'] ?? 0,
-          refreshing: running?.['refreshing'] === true,
-        });
-      },
+            selection: () =>
+              query.selection
+                ? this.storedSelection(session, query.selection)
+                : Promise.resolve(null),
+          }),
+        ),
       { stale: 0, refreshing: false },
     );
   }

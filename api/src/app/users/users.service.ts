@@ -10,7 +10,6 @@ import { randomUUID } from 'node:crypto';
 import type { PoolClient } from 'pg';
 import { z } from 'zod';
 import {
-  freshnessCutoff,
   userAttributeCategoriesSchema,
   userCustomSchemasSchema,
   userFleetStatusSchema,
@@ -64,25 +63,21 @@ import {
   type UserCategoryPlanBase,
 } from './user-category-plans';
 import { UserDomainRefresh } from './user-domain-refresh';
-import { UserPager, type Rows } from './user-pager';
 import {
   selectionTargetsSql,
   userDescriptor,
-  userDetail,
   userFleetStatusSql,
 } from './user-query';
 import { FULL_ACCESS } from '../entity-kit/entity-scope';
 import type { ReadScope } from '../entity-kit/entity-scope';
 import { entityRead } from '../entity-kit/entity-read';
 import {
-  entityDetailSql,
   entityMatchingAmongSql,
-  entityOrgUnitsSql,
-  entityRefreshingSql,
   entitySelectedAmongSql,
   entitySelectionCountSql,
-  entityStaleCountSql,
 } from '../entity-kit/entity-sql';
+import { EntityBrowse } from '../entity-kit/entity-browse';
+import { EntityPager } from '../entity-kit/entity-pager';
 import { userFleetOrgUnits } from './user-fleet-status';
 import { UserRefresh } from './user-refresh';
 import {
@@ -124,12 +119,6 @@ function translate(error: unknown): never {
   throw new ServiceUnavailableException({ reason: 'user-store-unavailable' });
 }
 
-/** Run statements on one transaction's client. */
-const rowsOf =
-  (client: PoolClient): Rows =>
-  async (statement) =>
-    (await client.query(statement.text, statement.values)).rows;
-
 /** One stored timestamp, as the preview contract reads it. */
 const previewMeasuredAt = (value: unknown): string | null =>
   value instanceof Date
@@ -146,7 +135,18 @@ export class UsersService {
   private readonly categoriesRoute: UserAttributeCategoriesRoute;
   private readonly categoryPlans: UserCategoryPlans;
   private readonly previews: UserAttributePreviews;
-  readonly pager: UserPager;
+  private readonly browse: EntityBrowse<
+    UserPredicate,
+    UserQuery['sort'],
+    UserRow,
+    UserDetail
+  >;
+  readonly pager: EntityPager<
+    UserPredicate,
+    UserQuery['sort'],
+    UserRow,
+    UserDetail
+  >;
   readonly domainRefresh: UserDomainRefresh;
 
   constructor(
@@ -164,7 +164,8 @@ export class UsersService {
       cache,
       this.refresh,
     );
-    this.pager = new UserPager(cache);
+    this.pager = new EntityPager(userDescriptor, cache);
+    this.browse = new EntityBrowse(userDescriptor, this.pager);
     this.categoriesRoute = new UserAttributeCategoriesRoute({
       connection: (session) =>
         this.read(
@@ -575,23 +576,6 @@ export class UsersService {
     }
   }
 
-  /** The district total and observation time of the published inventory. */
-  private async inventory(client: PoolClient, customerId: string) {
-    const state = (
-      await client.query(
-        'SELECT user_count,observed_at FROM cc.user_sync_state WHERE customer_id=$1',
-        [customerId],
-      )
-    ).rows[0];
-    return {
-      total: state?.['user_count'] ?? 0,
-      observedAt:
-        state?.['observed_at'] instanceof Date
-          ? state['observed_at'].toISOString()
-          : null,
-    };
-  }
-
   async page(
     session: SessionResponse,
     query: UserQuery,
@@ -599,21 +583,18 @@ export class UsersService {
   ): Promise<UserPage> {
     const read = await this.read(
       session,
-      async (client, customerId, connectionGeneration) => {
-        const inventory = await this.inventory(client, customerId);
-        const selection = query.selection
-          ? await this.storedSelection(session, query.selection)
-          : null;
-        const page = await this.pager.page({
+      async (client, customerId, connectionGeneration, scope) =>
+        this.browse.page(scope, {
+          client,
           customerId,
           connectionGeneration,
           actor: this.actor(session),
           query,
-          selection,
-          rows: rowsOf(client),
-        });
-        return { customerId, inventory, page };
-      },
+          selection: () =>
+            query.selection
+              ? this.storedSelection(session, query.selection)
+              : Promise.resolve(null),
+        }),
       null,
     );
     if (!read)
@@ -628,13 +609,14 @@ export class UsersService {
     const refreshJobId = await this.refresh.dispatch(
       this.actor(session),
       read.customerId,
-      read.page.stale,
+      read.stale,
       correlationId,
     );
     return userPageSchema.parse({
-      rows: read.page.rows,
-      matching: read.page.matching,
-      ...read.inventory,
+      rows: read.rows,
+      matching: read.matching,
+      total: read.total,
+      observedAt: read.observedAt,
       refreshJobId,
     });
   }
@@ -642,16 +624,10 @@ export class UsersService {
   async orgUnits(session: SessionResponse): Promise<UserOrgUnit[]> {
     return this.read(
       session,
-      async (client, customerId, _generation, scope) => {
-        const sql = entityOrgUnitsSql(userDescriptor, scope, customerId);
-        const rows = (await client.query(sql.text, sql.values)).rows;
-        return userOrgUnitsSchema.parse(
-          rows.map((row) => ({
-            path: row['org_unit_path'],
-            users: row['users'],
-          })),
-        );
-      },
+      async (client, customerId, _generation, scope) =>
+        userOrgUnitsSchema.parse(
+          await this.browse.orgUnits(scope, client, customerId),
+        ),
       [],
     );
   }
@@ -707,16 +683,15 @@ export class UsersService {
   }
 
   async user(session: SessionResponse, userId: string): Promise<UserDetail> {
-    const found = await this.read(
+    const found = await this.read<UserDetail | null>(
       session,
-      async (client, customerId, _generation, scope) => {
-        const sql = entityDetailSql(userDescriptor, scope, customerId, userId);
-        const row = (await client.query(sql.text, sql.values)).rows[0];
-        return row ? userDetail(row, freshnessCutoff('user').getTime()) : null;
-      },
+      async (client, customerId, _generation, scope) =>
+        this.browse.detail(scope, client, customerId, userId),
       null,
     );
-    if (!found) throw new NotFoundException({ reason: 'user-not-found' });
+    // A closed gate answers no row, so this read answers the same built reason as the kit.
+    if (!found)
+      throw new NotFoundException({ reason: userDescriptor.notFound });
     return found;
   }
 
@@ -727,8 +702,8 @@ export class UsersService {
   ): Promise<UserRow[]> {
     return this.read(
       session,
-      async (client, customerId) =>
-        (await this.pager.hydrate(customerId, userIds, rowsOf(client))).rows,
+      async (client, customerId, _generation, scope) =>
+        this.browse.rowsById(scope, client, customerId, userIds),
       [],
     );
   }
@@ -740,28 +715,18 @@ export class UsersService {
   ): Promise<UserFreshness> {
     return this.read(
       session,
-      async (client, customerId, _generation, scope) => {
-        const selection = query.selection
-          ? await this.storedSelection(session, query.selection)
-          : null;
-        const [counted] = await rowsOf(client)(
-          entityStaleCountSql(
-            userDescriptor,
-            scope,
+      async (client, customerId, _generation, scope) =>
+        userFreshnessSchema.parse(
+          await this.browse.freshness(scope, {
+            client,
             customerId,
             query,
-            selection,
-            freshnessCutoff('user'),
-          ),
-        );
-        const [running] = await rowsOf(client)(
-          entityRefreshingSql(userDescriptor, scope, customerId),
-        );
-        return userFreshnessSchema.parse({
-          stale: counted?.['stale'] ?? 0,
-          refreshing: running?.['refreshing'] === true,
-        });
-      },
+            selection: () =>
+              query.selection
+                ? this.storedSelection(session, query.selection)
+                : Promise.resolve(null),
+          }),
+        ),
       { stale: 0, refreshing: false },
     );
   }

@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { deviceQuerySchema } from '@campus/application-contracts';
-import { DevicePager, queryHash } from './device-pager.ts';
+import { deviceDescriptor } from './device-query.ts';
+import { EntityPager, queryCacheHash } from '../entity-kit/entity-pager.ts';
+import { FULL_ACCESS } from '../entity-kit/entity-scope.ts';
 
 const customerId = 'C0123456';
 const now = Date.parse('2026-10-06T12:00:00.000Z');
@@ -156,7 +158,8 @@ const input = (rows, value = {}, extra = {}) => ({
 
 test('a miss stores the whole ordered list for five minutes and pages from it', async () => {
   const cache = memoryCache();
-  const read = await new DevicePager(cache).page(
+  const read = await new EntityPager(deviceDescriptor, cache).page(
+    FULL_ACCESS,
     input(database().rows, { limit: 2 }),
   );
   assert.deepEqual(
@@ -172,11 +175,14 @@ test('a miss stores the whole ordered list for five minutes and pages from it', 
 
 test('a hit pages the cached list, reads Redis first, and dispatches its stale rows', async () => {
   const cache = memoryCache();
-  const pager = new DevicePager(cache);
-  await pager.page(input(database().rows, { limit: 2 }));
+  const pager = new EntityPager(deviceDescriptor, cache);
+  await pager.page(FULL_ACCESS, input(database().rows, { limit: 2 }));
   cache.strings.set('cc:entity:device:C0123456:d1', entry('d1', 1));
   const db = database();
-  const read = await pager.page(input(db.rows, { offset: 1, limit: 2 }));
+  const read = await pager.page(
+    FULL_ACCESS,
+    input(db.rows, { offset: 1, limit: 2 }),
+  );
   assert.deepEqual(
     read.rows.map((row) => [row.deviceId, row.serialNumber, row.stale]),
     [
@@ -203,11 +209,14 @@ test('a hit pages the cached list, reads Redis first, and dispatches its stale r
 
 test('a cached record takes the stored support date from its row', async () => {
   const cache = memoryCache();
-  const pager = new DevicePager(cache);
-  await pager.page(input(database().rows, { limit: 2 }));
+  const pager = new EntityPager(deviceDescriptor, cache);
+  await pager.page(FULL_ACCESS, input(database().rows, { limit: 2 }));
   cache.strings.set('cc:entity:device:C0123456:d1', entry('d1', 1));
   const db = database({ support: { d1: '2030-06-30' } });
-  const read = await pager.page(input(db.rows, { offset: 1, limit: 1 }));
+  const read = await pager.page(
+    FULL_ACCESS,
+    input(db.rows, { offset: 1, limit: 1 }),
+  );
   assert.equal(read.rows[0].deviceId, 'd1');
   assert.equal(
     read.rows[0].serialNumber,
@@ -220,9 +229,12 @@ test('a cached record takes the stored support date from its row', async () => {
 
 test('the cache key covers the person, the connection, and the query shape but not paging', () => {
   const base = { actor, connectionGeneration: 4, query: query({ limit: 100 }) };
-  const hash = queryHash(base);
+  const hash = queryCacheHash(deviceDescriptor, FULL_ACCESS, base);
   assert.equal(
-    queryHash({ ...base, query: query({ offset: 500, limit: 50 }) }),
+    queryCacheHash(deviceDescriptor, FULL_ACCESS, {
+      ...base,
+      query: query({ offset: 500, limit: 50 }),
+    }),
     hash,
   );
   for (const changed of [
@@ -236,16 +248,19 @@ test('the cache key covers the person, the connection, and the query shape but n
     },
     { ...base, query: query({ group: { by: ['model'], keys: ['X'] } }) },
   ])
-    assert.notEqual(queryHash(changed), hash);
+    assert.notEqual(
+      queryCacheHash(deviceDescriptor, FULL_ACCESS, changed),
+      hash,
+    );
 });
 
 test('a new query generation makes earlier lists unreachable', async () => {
   const cache = memoryCache();
-  const pager = new DevicePager(cache);
-  await pager.page(input(database().rows));
+  const pager = new EntityPager(deviceDescriptor, cache);
+  await pager.page(FULL_ACCESS, input(database().rows));
   cache.strings.set('cc:query-gen:device:C0123456', '1');
   const db = database();
-  await pager.page(input(db.rows));
+  await pager.page(FULL_ACCESS, input(db.rows));
   assert.ok(db.statements.some((text) => text.includes('AS matching')));
   assert.deepEqual(
     [...cache.lists.keys()].map((key) => key.split(':')[4]),
@@ -262,7 +277,8 @@ test('Show All Selected pages through Postgres without the cache', async () => {
     additions: ['d1'],
     exceptions: [],
   };
-  const read = await new DevicePager(cache).page(
+  const read = await new EntityPager(deviceDescriptor, cache).page(
+    FULL_ACCESS,
     input(db.rows, { limit: 2 }, { selection }),
   );
   assert.deepEqual(
@@ -277,7 +293,8 @@ test('Show All Selected pages through Postgres without the cache', async () => {
 test('results over 100,000 devices page through Postgres without the cache', async () => {
   const cache = memoryCache();
   const ordered = Array.from({ length: 100_001 }, (_, index) => `d${index}`);
-  const read = await new DevicePager(cache).page(
+  const read = await new EntityPager(deviceDescriptor, cache).page(
+    FULL_ACCESS,
     input(database({ ordered, stale: [] }).rows, { limit: 100 }),
   );
   assert.equal(read.matching, 100_001);
@@ -287,10 +304,11 @@ test('results over 100,000 devices page through Postgres without the cache', asy
 
 test('a cached list that names an unknown device is dropped and the page reads Postgres', async () => {
   const cache = memoryCache();
-  const pager = new DevicePager(cache);
-  await pager.page(input(database().rows));
+  const pager = new EntityPager(deviceDescriptor, cache);
+  await pager.page(FULL_ACCESS, input(database().rows));
   const [key] = cache.lists.keys();
   const read = await pager.page(
+    FULL_ACCESS,
     input(database({ ordered: ['d1', 'd2'], stale: [] }).rows),
   );
   assert.ok(cache.calls.includes('remove'));
@@ -304,9 +322,10 @@ test('a cached list that names an unknown device is dropped and the page reads P
 
 test('a Redis fault pages through Postgres', async () => {
   const db = database();
-  const read = await new DevicePager(
+  const read = await new EntityPager(
+    deviceDescriptor,
     memoryCache({ fail: new Set(['get']) }),
-  ).page(input(db.rows, { limit: 2 }));
+  ).page(FULL_ACCESS, input(db.rows, { limit: 2 }));
   assert.deepEqual(
     read.rows.map((row) => row.deviceId),
     ['d3', 'd1'],
@@ -320,7 +339,8 @@ test('hydration keeps the requested order and treats unreadable records as misse
   cache.strings.set('cc:entity:device:C0123456:d1', '{not json');
   cache.strings.set('cc:entity:device:C0123456:d2', entry('other', 1));
   cache.strings.set('cc:entity:device:C0123456:d3', entry('d3', 1));
-  const read = await new DevicePager(cache).hydrate(
+  const read = await new EntityPager(deviceDescriptor, cache).hydrate(
+    FULL_ACCESS,
     customerId,
     ['d2', 'd3', 'd1', 'd9'],
     database().rows,
@@ -336,15 +356,17 @@ test('hydration keeps the requested order and treats unreadable records as misse
 });
 
 test('a Redis fault during hydration reads every device from Postgres', async () => {
-  const read = await new DevicePager(
+  const read = await new EntityPager(
+    deviceDescriptor,
     memoryCache({ fail: new Set(['getMany']) }),
-  ).hydrate(customerId, ['d1'], database().rows, now);
+  ).hydrate(FULL_ACCESS, customerId, ['d1'], database().rows, now);
   assert.equal(read.rows[0].serialNumber, 'S-d1');
 });
 
 test('after a listSlice fault the request never calls replaceList or getMany', async () => {
   const cache = memoryCache({ fail: new Set(['listSlice']) });
-  const read = await new DevicePager(cache).page(
+  const read = await new EntityPager(deviceDescriptor, cache).page(
+    FULL_ACCESS,
     input(database().rows, { limit: 2 }),
   );
   assert.deepEqual(
@@ -357,7 +379,8 @@ test('after a listSlice fault the request never calls replaceList or getMany', a
 
 test('a replaceList fault skips getMany and still returns Postgres rows', async () => {
   const cache = memoryCache({ fail: new Set(['replaceList']) });
-  const read = await new DevicePager(cache).page(
+  const read = await new EntityPager(deviceDescriptor, cache).page(
+    FULL_ACCESS,
     input(database().rows, { limit: 2 }),
   );
   assert.deepEqual(
@@ -370,10 +393,10 @@ test('a replaceList fault skips getMany and still returns Postgres rows', async 
 
 test('the fault guard is per request', async () => {
   const cache = memoryCache({ fail: new Set(['listSlice']) });
-  const pager = new DevicePager(cache);
-  await pager.page(input(database().rows));
+  const pager = new EntityPager(deviceDescriptor, cache);
+  await pager.page(FULL_ACCESS, input(database().rows));
   const before = cache.calls.filter((name) => name === 'get').length;
-  await pager.page(input(database().rows));
+  await pager.page(FULL_ACCESS, input(database().rows));
   assert.equal(cache.calls.filter((name) => name === 'get').length, before + 1);
 });
 
@@ -382,7 +405,8 @@ test('an entry at the current version serves its record and the statement return
   const version = 4;
   cache.strings.set('cc:entity:device:C0123456:d1', entry('d1', version));
   const db = database({ versions: { d1: version } });
-  const read = await new DevicePager(cache).hydrate(
+  const read = await new EntityPager(deviceDescriptor, cache).hydrate(
+    FULL_ACCESS,
     customerId,
     ['d1'],
     db.rows,
@@ -406,7 +430,8 @@ test('a current entry past its freshness reads stale true from the entry', async
     entry('d1', version, { lastEntitySync: '2026-10-01T00:00:00.000Z' }),
   );
   const db = database({ versions: { d1: version } });
-  const read = await new DevicePager(cache).hydrate(
+  const read = await new EntityPager(deviceDescriptor, cache).hydrate(
+    FULL_ACCESS,
     customerId,
     ['d1'],
     db.rows,
@@ -427,7 +452,8 @@ test('an unreadable entry, an entry of another device, and an entry without a ve
     'cc:entity:device:C0123456:d3',
     JSON.stringify({ record: recordObject('d3') }),
   );
-  const read = await new DevicePager(cache).hydrate(
+  const read = await new EntityPager(deviceDescriptor, cache).hydrate(
+    FULL_ACCESS,
     customerId,
     ['d1', 'd2', 'd3'],
     database({ versions: { d1: 1, d2: 1, d3: 1 } }).rows,
