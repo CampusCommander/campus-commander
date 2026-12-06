@@ -19,12 +19,14 @@ import {
   type UserSyncState,
 } from '@campus/application-contracts';
 import { AuthStore } from '../auth.store';
-import { refreshStartFailureText } from '../devices/device-refresh-messages';
+import { refreshStartFailureText } from '../entity-kit/entity-messages';
+import { deviceDescriptor } from '../devices/device-descriptor';
 import {
   devicesReadable,
   type DeviceEventSource,
 } from '../devices/devices.store';
 import { LiveFeeds, type LiveFeedSubscription } from '../jobs/live-feeds';
+import { userDescriptor } from '../users/user-descriptor';
 import { usersReadable } from '../users/users.store';
 
 /** The route failure of the count read (Scope 6). */
@@ -381,7 +383,7 @@ export class FleetStatusStore {
       const response = await this.call('/api/devices/sync', {});
       if (token !== this.refreshToken) return;
       if (!response) {
-        this.error.set(refreshStartFailureText(null));
+        this.error.set(refreshStartFailureText(deviceDescriptor, null));
         return;
       }
       const body = await response.json().catch(() => null);
@@ -399,12 +401,12 @@ export class FleetStatusStore {
           this.loaded.set(true);
           return;
         }
-        this.error.set(refreshStartFailureText(body?.reason));
+        this.error.set(refreshStartFailureText(deviceDescriptor, body?.reason));
         return;
       }
       const started = deviceSyncStateSchema.safeParse(body?.sync);
       if (!started.success) {
-        this.error.set(refreshStartFailureText(null));
+        this.error.set(refreshStartFailureText(deviceDescriptor, null));
         return;
       }
       this.error.set('');
@@ -428,7 +430,7 @@ export class FleetStatusStore {
       const response = await this.userCall('/api/users/sync', {});
       if (token !== this.userRefreshToken) return;
       if (!response) {
-        this.userError.set(refreshStartFailureText(null));
+        this.userError.set(refreshStartFailureText(userDescriptor, null));
         return;
       }
       const body = await response.json().catch(() => null);
@@ -446,12 +448,14 @@ export class FleetStatusStore {
           this.userLoaded.set(true);
           return;
         }
-        this.userError.set(refreshStartFailureText(body?.reason));
+        this.userError.set(
+          refreshStartFailureText(userDescriptor, body?.reason),
+        );
         return;
       }
       const started = userSyncStateSchema.safeParse(body?.sync);
       if (!started.success) {
-        this.userError.set(refreshStartFailureText(null));
+        this.userError.set(refreshStartFailureText(userDescriptor, null));
         return;
       }
       this.userError.set('');

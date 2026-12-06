@@ -7,7 +7,6 @@ import {
   untracked,
 } from '@angular/core';
 import {
-  DEVICE_BY_IDS_LIMIT,
   deviceDetailSchema,
   deviceDomainRefreshSchema,
   deviceFreshnessSchema,
@@ -17,7 +16,6 @@ import {
   deviceRowsSchema,
   deviceSelectionRefreshSchema,
   deviceSyncStateSchema,
-  deviceStreamEventSchema,
   type DeviceDetail,
   type DeviceFreshness,
   type DeviceOrgUnit,
@@ -26,27 +24,35 @@ import {
   type DevicePredicate,
   type DeviceRow,
   type DeviceSelectionKey,
+  type DeviceStreamEvent,
   type DeviceSyncFailure,
   type DeviceSyncState,
 } from '@campus/application-contracts';
 import type { GridState } from 'ag-grid-community';
 import { AuthStore } from '../auth.store';
 import { CustomerStore } from '../customer-settings/customer.store';
-import { ConnectionStore } from '../google-connection/connection.store';
-import { LiveFeeds, type LiveFeedSubscription } from '../jobs/live-feeds';
-import { GROUP_LIMIT, type DeviceView } from './device-datasource';
-import { samePredicates } from './device-filter-model';
+import {
+  entityRequest,
+  refreshHeldRows,
+  relativeToRoute,
+} from '../entity-kit/entity-api';
+import { EntityFeed } from '../entity-kit/entity-feed';
 import {
   DOMAIN_REFRESHED_TEXT,
-  NOTHING_SELECTED_TEXT,
-  SELECTION_EXPIRED_TEXT,
-  SELECTION_TOO_LARGE_TEXT,
   domainFailureText,
+  nothingSelectedText,
   refreshAlreadyReadingText,
   refreshStartFailureText,
   refreshStartedText,
-} from './device-refresh-messages';
-import { DeviceRowRefresh } from './device-row-refresh';
+  selectionExpiredText,
+  selectionTooLargeText,
+} from '../entity-kit/entity-messages';
+import { EntityRowRefresh } from '../entity-kit/entity-row-refresh';
+import { ConnectionStore } from '../google-connection/connection.store';
+import { LiveFeeds } from '../jobs/live-feeds';
+import { deviceDescriptor } from './device-descriptor';
+import { GROUP_LIMIT, type DeviceView } from './device-datasource';
+import { samePredicates } from './device-filter-model';
 import {
   DEVICE_GRID_ID,
   DeviceSelectionProvider,
@@ -200,7 +206,7 @@ export class DevicesStore {
   /** Show All Selected was on when the grid closed. Back to devices reopens it. */
   readonly selectedView = signal(false);
   readonly selection = new DeviceSelectionProvider(
-    (path, body) => this.call(path, body),
+    (path, body) => this.call(relativeToRoute(deviceDescriptor, path), body),
     () => ({
       predicates: this.view().predicates,
       by: this.view().group?.by ?? [],
@@ -224,7 +230,7 @@ export class DevicesStore {
   /** The cause of the last refresh job that failed. A new refresh job clears it. */
   readonly jobFailure = signal<DeviceSyncFailure | null>(null);
   /** The device rows that the grid holds. The grid attaches itself when ready. */
-  readonly gridRows = new DeviceRowRefresh();
+  readonly gridRows = new EntityRowRefresh(deviceDescriptor);
   /** True when an open group or a grouped level holds more than the grid lists. */
   readonly groupLimit = signal(false);
   /** The outermost query whose counts the status bar shows. */
@@ -258,8 +264,17 @@ export class DevicesStore {
   /** The next refresh request replaces the answer of an earlier one. */
   private refreshSequence = 0;
   readonly readable = computed(() => devicesReadable(this.auth));
-  /** The tab's shared connection. The last store to leave closes it. */
-  private feed: LiveFeedSubscription | null = null;
+  /** This store's place on the tab's shared connection. The last store to leave closes it. */
+  private readonly feed = new EntityFeed(deviceDescriptor, {
+    feeds: this.feeds,
+    open: () => this.eventSource('/api/events'),
+    opened: (replaced) => this.onStreamOpen(replaced),
+    event: (event) => this.applyEvent(event),
+    frame: (data) => this.onEvent(data),
+    closed: () => {
+      this.dropped ??= { state: this.sync() };
+    },
+  });
   /** Devices is mounted. */
   private streamWanted = false;
   /** The status read before the store follows the device events, while it runs. */
@@ -273,7 +288,7 @@ export class DevicesStore {
   private streamOpened = false;
   /** The status from before the stream dropped. The reconcile after the next open compares against it. */
   private dropped: { state: DeviceSyncState | null } | null = null;
-  /** Device events of an open that waits for its status read. */
+  /** Device frames of an open that waits for its status read. */
   private held: string[] = [];
   /** An open waits for its status read before it follows the device events. */
   private holding = false;
@@ -354,7 +369,7 @@ export class DevicesStore {
     }
     // Device events wait for the new person's status. Only this store waits.
     this.holding = true;
-    if (this.feed) {
+    if (this.feed.following) {
       // The stream carries the session cookie. A new person needs a new stream.
       this.feed.restart();
       // The new person's stream is a first stream. Its open recovers nothing.
@@ -369,15 +384,15 @@ export class DevicesStore {
     void this.connect();
   }
 
-  private async call(path: string, body?: unknown): Promise<Response | null> {
-    try {
-      const response = await this.auth.request(path, body);
-      this.offline.set(false);
-      return response;
-    } catch {
-      this.offline.set(true);
-      return null;
-    }
+  /** The session and the offline flag of every request of this store. */
+  private readonly request = {
+    auth: this.auth,
+    offline: (offline: boolean) => this.offline.set(offline),
+  };
+
+  /** One request. The descriptor route prefixes the caller's path. */
+  private call(path: string, body?: unknown): Promise<Response | null> {
+    return entityRequest(deviceDescriptor, this.request, path, body);
   }
 
   /** Devices mounted: read the status, then follow the device events (D12). */
@@ -446,23 +461,15 @@ export class DevicesStore {
     this.clearStatusRetry();
     this.releaseHeld();
     // A store that a denial or a missing sync stopped follows again for this person.
-    if (!this.feed) this.follow();
+    if (!this.feed.following) this.follow();
   }
 
   /** Subscribes to the tab's one connection. Other stores keep it while this store follows. */
   private follow(): void {
-    if (this.feed) return;
+    if (this.feed.following) return;
     this.streamOpened = false;
     this.dropped = null;
-    this.feed = this.feeds.subscribe('/api/events', {
-      open: () => this.eventSource('/api/events'),
-      events: ['entity-batch', 'job-finished', 'full-sync'],
-      opened: (replaced) => this.onStreamOpen(replaced),
-      changed: (data) => this.onEvent(data),
-      closed: () => {
-        this.dropped ??= { state: this.sync() };
-      },
-    });
+    this.feed.follow();
   }
 
   /** Stops this store's subscription. The tab's connection stays for every other store. */
@@ -473,8 +480,7 @@ export class DevicesStore {
     this.admissionEpoch = this.epoch;
     // A recovery request from before this stop has no demand left.
     this.recoveryEpoch = null;
-    this.feed?.close();
-    this.feed = null;
+    this.feed.close();
     this.dropped = null;
   }
 
@@ -539,7 +545,7 @@ export class DevicesStore {
   ): Promise<'read' | 'denied' | 'failed' | 'superseded'> {
     // Another person signed in while this read was in flight. Its answer belongs to the old person.
     const epoch = this.epoch;
-    const response = await this.call('/api/devices/sync');
+    const response = await this.call('/sync');
     if (epoch !== this.epoch || !current()) return 'superseded';
     if (!response) return 'failed';
     if (!response.ok) {
@@ -593,14 +599,14 @@ export class DevicesStore {
   async refreshAll(): Promise<void> {
     const attempt = this.beginRefresh();
     try {
-      const response = await this.call('/api/devices/sync', {});
+      const response = await this.call('/sync', {});
       if (!attempt.current() || !response) return;
       const body = await response.json().catch(() => null);
       if (!attempt.current()) return;
       if (response.status === 409 && body?.reason === 'device-sync-running') {
         await this.loadSync();
       } else if (!response.ok) {
-        this.error.set(refreshStartFailureText(body?.reason));
+        this.error.set(refreshStartFailureText(deviceDescriptor, body?.reason));
       } else {
         const started = deviceSyncStateSchema.safeParse(body?.sync);
         if (!started.success) {
@@ -620,7 +626,7 @@ export class DevicesStore {
   async refreshSelection(): Promise<void> {
     const attempt = this.beginRefresh();
     try {
-      const response = await this.call('/api/devices/selection/refresh', {
+      const response = await this.call('/selection/refresh', {
         gridId: DEVICE_GRID_ID,
         tabId: this.selectionTab,
       });
@@ -636,8 +642,8 @@ export class DevicesStore {
         this.error.set('');
         this.refreshStatus.set(
           refresh.data.jobId === null
-            ? refreshAlreadyReadingText(refresh.data.selected)
-            : refreshStartedText(refresh.data.selected),
+            ? refreshAlreadyReadingText(deviceDescriptor, refresh.data.selected)
+            : refreshStartedText(deviceDescriptor, refresh.data.selected),
         );
         return;
       }
@@ -645,16 +651,16 @@ export class DevicesStore {
       // A 403 answer is an ordinary failure like every other status.
       if (response.status === 401) return;
       if (response.status === 409 && body?.reason === 'selection-expired')
-        this.refreshStatus.set(SELECTION_EXPIRED_TEXT);
+        this.refreshStatus.set(selectionExpiredText(deviceDescriptor));
       else if (response.status === 422 && body?.reason === 'nothing-selected')
-        this.refreshStatus.set(NOTHING_SELECTED_TEXT);
+        this.refreshStatus.set(nothingSelectedText(deviceDescriptor));
       else if (
         response.status === 422 &&
         body?.reason === 'selection-too-large'
       )
-        this.refreshStatus.set(SELECTION_TOO_LARGE_TEXT);
+        this.refreshStatus.set(selectionTooLargeText(deviceDescriptor));
       else {
-        this.error.set(refreshStartFailureText(body?.reason));
+        this.error.set(refreshStartFailureText(deviceDescriptor, body?.reason));
         return;
       }
       this.error.set('');
@@ -667,7 +673,7 @@ export class DevicesStore {
   async refreshDomain(): Promise<void> {
     const attempt = this.beginRefresh();
     try {
-      const response = await this.call('/api/devices/domain/refresh', {});
+      const response = await this.call('/domain/refresh', {});
       if (!attempt.current() || !response) return;
       const body = await response.json().catch(() => null);
       if (!attempt.current()) return;
@@ -678,7 +684,7 @@ export class DevicesStore {
       if (!response.ok) {
         // A 401 answer ends the session. The shell reports it, and no status line stays.
         if (response.status === 401) return;
-        this.error.set(refreshStartFailureText(body?.reason));
+        this.error.set(refreshStartFailureText(deviceDescriptor, body?.reason));
         return;
       }
       const answer = deviceDomainRefreshSchema.safeParse(body?.refresh);
@@ -695,7 +701,9 @@ export class DevicesStore {
         void this.customer.refresh();
         void this.connection.refresh();
       } else {
-        this.refreshStatus.set(domainFailureText(answer.data.domain.reason));
+        this.refreshStatus.set(
+          domainFailureText(deviceDescriptor, answer.data.domain.reason),
+        );
       }
     } finally {
       attempt.end();
@@ -726,7 +734,7 @@ export class DevicesStore {
     if (!(await this.loadSync())) return;
     this.revision.update((value) => value + 1);
     if (!this.streamWanted) return;
-    if (!this.feed) {
+    if (!this.feed.following) {
       void this.connect();
       return;
     }
@@ -738,7 +746,7 @@ export class DevicesStore {
     this.clearPending();
     const view = this.view();
     const revision = this.revision();
-    const response = await this.call('/api/devices/query', {
+    const response = await this.call('/query', {
       ...view,
       offset,
       limit,
@@ -785,7 +793,7 @@ export class DevicesStore {
       this.pendingMatching.set(0);
       return [];
     }
-    const response = await this.call('/api/devices/by-ids', {
+    const response = await this.call('/by-ids', {
       deviceIds: [...ids],
     });
     if (!response?.ok) {
@@ -809,7 +817,7 @@ export class DevicesStore {
     // A grouped root is the person's query too. Its count replaces the pending view's.
     this.clearPending();
     const revision = this.revision();
-    const response = await this.call('/api/devices/groups', {
+    const response = await this.call('/groups', {
       ...view,
       offset: 0,
       limit: GROUP_LIMIT,
@@ -847,10 +855,7 @@ export class DevicesStore {
   async recount(): Promise<void> {
     const counted = this.counted;
     const epoch = this.epoch;
-    const response = await this.call(
-      '/api/devices/freshness',
-      this.countedQuery,
-    );
+    const response = await this.call('/freshness', this.countedQuery);
     let freshness: DeviceFreshness | null = null;
     try {
       if (response?.ok)
@@ -928,7 +933,7 @@ export class DevicesStore {
 
   /** True while this open still follows the stream and owns its status read. */
   private ownsOpen(generation: number): boolean {
-    return generation === this.openGeneration && this.feed !== null;
+    return generation === this.openGeneration && this.feed.following;
   }
 
   /** Retries the status read of one open. The device events wait until it answers. */
@@ -960,7 +965,7 @@ export class DevicesStore {
   /** Follows the device events that an open held for its status read. */
   private releaseHeld(): void {
     this.holding = false;
-    for (const data of this.held.splice(0)) this.applyEvent(data);
+    for (const data of this.held.splice(0)) this.feed.receive(data);
   }
 
   /** Drops the device events of a stopped store. They belong to no followed feed. */
@@ -974,38 +979,28 @@ export class DevicesStore {
     // The grid retries the blocks whose loads failed while the session was interrupted (S5).
     this.resumeRevision.update((value) => value + 1);
     if (!this.streamWanted) return;
-    if (!this.feed) {
+    if (!this.feed.following) {
       void this.connect();
       return;
     }
     this.feed.resume();
   }
 
+  /** One frame of this entity. A status read holds the frame before the feed parses it. */
   private onEvent(data: string): void {
-    // A status read comes before this store follows the device events of an open.
     if (this.holding) this.held.push(data);
-    else this.applyEvent(data);
+    else this.feed.receive(data);
   }
 
-  private applyEvent(data: string): void {
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(data);
-    } catch {
-      return;
-    }
-    const result = deviceStreamEventSchema.safeParse(parsed);
-    if (!result.success) return;
-    const event = result.data;
+  /** One event of this entity. The feed drops every event of another entity type. */
+  private applyEvent(event: DeviceStreamEvent): void {
     if (event.type === 'entity-batch') {
-      if (event.entityType !== 'device') return;
       void this.refreshRows([...event.ids, ...event.removedIds]);
       this.scheduleRecount();
     } else if (event.type === 'job-finished') {
       if (event.failure) this.jobFailure.set(event.failure);
       this.scheduleRecount();
     } else {
-      if (event.entityType !== 'device') return;
       // An older event reports a sync that the current status already passed. It changes nothing.
       if (this.isOlder(event.sync)) return;
       this.sync.set(event.sync);
@@ -1052,18 +1047,13 @@ export class DevicesStore {
 
   /** Refetch the held rows among `ids`, or every held row (D7, D12). */
   private async refreshRows(ids: readonly string[] | 'all'): Promise<void> {
-    const wanted = new Set(ids === 'all' ? [] : ids);
-    const held = this.gridRows.held((row) =>
-      ids === 'all' ? true : wanted.has(row.deviceId),
-    );
     const epoch = this.epoch;
-    for (let start = 0; start < held.length; start += DEVICE_BY_IDS_LIMIT) {
-      const response = await this.call('/api/devices/by-ids', {
-        deviceIds: held.slice(start, start + DEVICE_BY_IDS_LIMIT),
-      });
-      if (!response?.ok || epoch !== this.epoch) return;
-      this.gridRows.apply(deviceRowsSchema.parse((await response.json()).rows));
-    }
+    await refreshHeldRows(deviceDescriptor, {
+      request: (path, body) => this.call(path, body),
+      rows: this.gridRows,
+      ids,
+      current: () => epoch === this.epoch,
+    });
   }
 
   async neighbor(index: number): Promise<DeviceRow | null> {
@@ -1072,7 +1062,7 @@ export class DevicesStore {
   }
 
   async device(id: string): Promise<DeviceDetail | null> {
-    const response = await this.call(`/api/devices/${encodeURIComponent(id)}`);
+    const response = await this.call(`/${encodeURIComponent(id)}`);
     if (!response?.ok) return null;
     return deviceDetailSchema.parse((await response.json()).device);
   }
@@ -1082,7 +1072,7 @@ export class DevicesStore {
    * expanding from an empty or cached path list.
    */
   async loadOrgUnits(): Promise<boolean> {
-    const response = await this.call('/api/devices/org-units');
+    const response = await this.call('/org-units');
     if (!response?.ok) return false;
     try {
       this.orgUnits.set(

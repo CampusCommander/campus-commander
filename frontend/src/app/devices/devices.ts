@@ -51,7 +51,8 @@ import { expiryClock } from '../expiry-clock';
 import { DEVICE_GRID_ID } from './device-selection';
 import { DeviceOrgUnitTreeStore } from './device-org-unit-tree.store';
 import { deviceActionNote } from './device-action-messages';
-import { freshnessBanner } from './device-freshness';
+import { deviceDescriptor } from './device-descriptor';
+import { entityFreshnessBanner } from '../entity-kit/entity-freshness';
 import type { DeviceView } from './device-datasource';
 import type { GridState } from 'ag-grid-community';
 import {
@@ -68,19 +69,16 @@ import {
   type UpdateDeviceNoteAction,
 } from './device-update-messages';
 import {
+  DRILL_THROUGH_INVALID_TEXT,
   REFRESH_DOMAIN_SUPPORT,
-  REFRESH_SELECTED_SUPPORT,
-} from './device-refresh-messages';
+  refreshSelectedSupportText,
+} from '../entity-kit/entity-messages';
 import { DeviceWriteAccessStore } from './device-write-access.store';
 import { GoogleHealthStore } from '../google-connection/health.store';
 
 /** The panel's second line while the pending view is on (mockup state 04). */
 export const PENDING_VIEW_LINE =
   'Showing only devices with pending changes. Show all devices returns to your filters.';
-
-/** The line that a Fleet Status link shows when its filters did not parse (design section 8.4). */
-export const DRILL_THROUGH_INVALID_TEXT =
-  'This Fleet Status link is not valid. The filters did not change.';
 
 /** The three Bulk Actions entries of the owner mockup of 2026-10-21, and the three of
  * 2026-10-28 below their divider (states 01). */
@@ -224,7 +222,7 @@ export class DevicesPage implements OnInit, OnDestroy {
     const freshness = this.store.freshness();
     const sync = this.sync();
     const failed = sync?.status === 'failed';
-    return freshnessBanner({
+    return entityFreshnessBanner(deviceDescriptor, {
       stale: freshness?.stale ?? 0,
       matching: this.store.page()?.matching ?? 0,
       refreshing: !!freshness?.refreshing || this.store.refreshing(),
@@ -330,7 +328,8 @@ export class DevicesPage implements OnInit, OnDestroy {
   protected readonly selectedCount = computed(
     () => this.store.selection.spec()?.selectedCount ?? 0,
   );
-  protected readonly refreshSelectedSupport = REFRESH_SELECTED_SUPPORT;
+  protected readonly refreshSelectedSupport =
+    refreshSelectedSupportText(deviceDescriptor);
   protected readonly refreshDomainSupport = REFRESH_DOMAIN_SUPPORT;
   /** The Google write-access state that every device write action reads. */
   private readonly accessState = computed(() => ({

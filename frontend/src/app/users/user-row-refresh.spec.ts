@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import type { UserRow } from '@campus/application-contracts';
-import { UserRowRefresh } from './user-row-refresh';
+import { EntityRowRefresh } from '../entity-kit/entity-row-refresh';
+import { userDescriptor } from './user-descriptor';
 
 const row = (recordVersion: number, fullName = 'Aaliyah Brooks'): UserRow => ({
   userId: '110000000000000000001',
@@ -37,14 +38,14 @@ function grid(initial: UserRow) {
   const api = {
     forEachNode: (callback: (item: typeof node) => void) => callback(node),
     getRowNode: (id: string) => (id === initial.userId ? node : undefined),
-  } as unknown as Parameters<UserRowRefresh['attach']>[0];
+  } as unknown as Parameters<EntityRowRefresh<UserRow>['attach']>[0];
   return { node, api };
 }
 
 describe('the row refresh', () => {
   it('rejects an answer older than the held record (R8)', () => {
     const { node, api } = grid(row(3));
-    const refresh = new UserRowRefresh();
+    const refresh = new EntityRowRefresh(userDescriptor);
     refresh.attach(api);
     refresh.apply([row(2, 'Old name')]);
     expect(node.updateData).not.toHaveBeenCalled();
@@ -58,7 +59,7 @@ describe('the row refresh', () => {
   it('drops the answer of a grid that a replacement replaced (R8)', () => {
     const first = grid(row(1));
     const second = grid(row(1));
-    const refresh = new UserRowRefresh();
+    const refresh = new EntityRowRefresh(userDescriptor);
     refresh.attach(first.api);
     const attachment = refresh.current();
     refresh.detach(first.api);
@@ -72,7 +73,7 @@ describe('the row refresh', () => {
 
   it('notifies only the rows that pass the freshness fence (R1-I)', () => {
     const { api } = grid(row(3));
-    const refresh = new UserRowRefresh();
+    const refresh = new EntityRowRefresh(userDescriptor);
     refresh.attach(api);
     const seen = vi.fn();
     refresh.onApply(seen);
@@ -85,7 +86,7 @@ describe('the row refresh', () => {
 
   it('lists the held IDs that pass a test', () => {
     const { api } = grid(row(1));
-    const refresh = new UserRowRefresh();
+    const refresh = new EntityRowRefresh(userDescriptor);
     refresh.attach(api);
     expect(refresh.held()).toEqual(['110000000000000000001']);
     expect(refresh.held((candidate) => candidate.stale)).toEqual([]);
@@ -93,7 +94,7 @@ describe('the row refresh', () => {
 
   it('updates nothing after the grid leaves', () => {
     const { node, api } = grid(row(1));
-    const refresh = new UserRowRefresh();
+    const refresh = new EntityRowRefresh(userDescriptor);
     refresh.attach(api);
     refresh.detach(api);
     refresh.apply([row(2)]);

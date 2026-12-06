@@ -32,7 +32,11 @@ import {
   userDrillThroughSchema,
   userFleetStatusSchema,
 } from '@campus/application-contracts';
-import { DRILL_THROUGH_INVALID_TEXT } from '../devices/devices';
+import {
+  DRILL_THROUGH_INVALID_TEXT,
+  REFRESH_DOMAIN_SUPPORT,
+  refreshSelectedSupportText,
+} from '../entity-kit/entity-messages';
 import type { GridState } from 'ag-grid-community';
 import { AuthStore } from '../auth.store';
 import {
@@ -62,14 +66,11 @@ import {
   needsGoogleConnection,
   syncFailureText,
 } from './user-fields';
-import { userFreshnessBanner } from './user-freshness';
+import { entityFreshnessBanner } from '../entity-kit/entity-freshness';
 import { UserGrid } from './user-grid';
 import type { UserView } from './user-datasource';
 import { predicateFieldKey } from './user-filter-model';
-import {
-  REFRESH_DOMAIN_SUPPORT,
-  REFRESH_SELECTED_SUPPORT,
-} from './user-refresh-messages';
+import { userDescriptor } from './user-descriptor';
 import { UsersStore } from './users.store';
 
 @Component({
@@ -141,7 +142,7 @@ export class UsersPage implements OnInit, OnDestroy {
     const freshness = this.store.freshness();
     const sync = this.sync();
     const failed = sync?.status === 'failed';
-    return userFreshnessBanner({
+    return entityFreshnessBanner(userDescriptor, {
       stale: freshness?.stale ?? 0,
       matching: this.store.page()?.matching ?? 0,
       refreshing: !!freshness?.refreshing || this.store.refreshing(),
@@ -189,7 +190,8 @@ export class UsersPage implements OnInit, OnDestroy {
   protected readonly canDiagnose = computed(() =>
     this.authorized('connection:diagnose'),
   );
-  protected readonly refreshSelectedSupport = REFRESH_SELECTED_SUPPORT;
+  protected readonly refreshSelectedSupport =
+    refreshSelectedSupportText(userDescriptor);
   protected readonly refreshDomainSupport = REFRESH_DOMAIN_SUPPORT;
 
   /**
