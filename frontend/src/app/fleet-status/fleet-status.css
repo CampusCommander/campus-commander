@@ -197,6 +197,45 @@
 .count-table .mat-column-count {
   width: 104px;
 }
+/* Composition choice 2 and Decision 4: a tree sits in a box of 5.5 rows under a fixed header. */
+.tree-scroll {
+  max-height: 239px;
+  overflow-y: auto;
+  border-block-start: 1px solid var(--cc-border);
+  scrollbar-width: thin;
+  scrollbar-color: var(--cc-border-control) transparent;
+}
+/* The users tree closes the page, so an open unit scrolls inside the approved row-3 geometry.
+   The component supplies the closed-frame height: one border, the header, and one 36 px row per
+   closed row. */
+.sec-users-ou .tree-scroll {
+  height: var(--tree-closed-height);
+}
+/* Two columns and one column have no taller neighbor to absorb a device tree opening. */
+@media (max-width: 1100px) {
+  .tree-scroll {
+    height: var(--tree-closed-height);
+  }
+}
+
+/* UI-09 and UI-10: the bounded box takes keyboard focus, so every row is reachable. */
+.tree-scroll:focus-visible {
+  outline: 2px solid var(--cc-text-link);
+  outline-offset: -2px;
+}
+.tree-scroll .count-table {
+  border-block-start: 0;
+}
+/* The Material sticky header row keeps the card surface, so no row shows through it. */
+.tree-scroll .mat-mdc-header-row,
+.tree-scroll .mat-mdc-header-cell {
+  background: var(--cc-surface-card);
+}
+/* UI-09: a focused toggle or count link scrolls into view below the sticky header. */
+.tree-scroll .twist,
+.tree-scroll .count-link {
+  scroll-margin-block: 44px 4px;
+}
 .count-table .mat-mdc-cell,
 .count-table .mat-mdc-header-cell {
   white-space: nowrap;

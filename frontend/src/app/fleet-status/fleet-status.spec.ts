@@ -37,8 +37,8 @@ function answer(overrides: Partial<DeviceFleetStatus> = {}): DeviceFleetStatus {
     devices: {
       population: 4812,
       total: 4849,
-      active: 4780,
-      disabled: 32,
+      active: 4771,
+      disabled: 41,
       deprovisioned: 37,
       otherStatus: 0,
     },
@@ -69,7 +69,12 @@ function answer(overrides: Partial<DeviceFleetStatus> = {}): DeviceFleetStatus {
       noReport: 451,
       unavailable: 36,
     },
-    autoUpdate: null,
+    autoUpdate: {
+      expired: 312,
+      within12Months: 640,
+      later: 3801,
+      noData: 59,
+    },
     ...overrides,
   };
 }
@@ -278,33 +283,57 @@ it('shows the failure text when the first sync failed', () => {
   expect(text()).toContain('Google limited the requests. Refresh again later.');
 });
 
-it('renders the three device sections with their counts and meta lines', () => {
+it('renders the five device sections with their counts and meta lines', () => {
   const { section, text } = setup();
+  const status = section('Devices status');
   const ou = section('Devices by organization unit');
   const contact = section('No recent contact');
   const battery = section('Battery');
+  const aue = section('Auto-update expiration');
+  expect(status).toBeDefined();
   expect(ou).toBeDefined();
   expect(contact).toBeDefined();
   expect(battery).toBeDefined();
-  expect(ou?.textContent?.replace(/\s+/g, ' ')).toContain(
-    'Devices in each unit and the units inside it.',
+  expect(aue).toBeDefined();
+  expect(status?.textContent?.replace(/\s+/g, ' ')).toContain(
+    'Google status of each device.',
   );
-  for (const meta of [ou, contact, battery]) {
+  expect(aue?.textContent?.replace(/\s+/g, ' ')).toContain(
+    'Date when Chrome updates stop for each device.',
+  );
+  for (const meta of [status, ou, contact, battery, aue]) {
     expect(meta?.textContent).toContain('No data');
     expect(meta?.textContent).toContain('Observed');
   }
+  expect(status?.textContent).toContain('4,849 devices');
+  expect(status?.textContent).toContain('4,771');
+  expect(status?.textContent).toContain('41');
   expect(ou?.textContent).toContain('4,812 devices');
   expect(contact?.textContent).toContain('364 devices');
   expect(battery?.textContent).toContain('No data 487');
+  expect(aue?.textContent).toContain('4,812 devices');
+  expect(aue?.textContent).toContain('No data 59');
   expect(text()).toContain('Normal');
   expect(text()).toContain('No battery report');
   expect(text()).toContain('Deprovisioned');
+  expect(text()).toContain('Expired');
+  expect(text()).toContain('Within 12 months');
 });
 
 it('builds every count link with the FS1a function', () => {
   const { countLink } = setup();
   const filters = (href: string | null | undefined) =>
     new URL(href ?? '', 'http://router').searchParams.get('filters');
+  expect(filters(countLink('4,771 devices, active')?.href)).toBe(
+    JSON.stringify([{ field: 'status', operator: 'is', values: ['ACTIVE'] }]),
+  );
+  expect(filters(countLink('41 devices, disabled')?.href)).toContain(
+    'DISABLED',
+  );
+  expect(filters(countLink('4,849 devices in district')?.href)).toBe('[]');
+  expect(
+    filters(countLink('312 devices, auto-update Expired')?.href),
+  ).toContain('autoUpdateThrough');
   expect(filters(countLink('205 devices, battery Replace now')?.href)).toBe(
     JSON.stringify([
       { field: 'status', operator: 'is', values: ['ACTIVE', 'DISABLED'] },
@@ -391,7 +420,7 @@ it('marks a failed sync Failed and shows the built stale banner', () => {
   expect(
     element.querySelector('.fresh .failed')?.textContent?.replace(/\s+/g, ' '),
   ).toContain('Failed');
-  expect(element.querySelectorAll('section.sec.is-stale')).toHaveLength(3);
+  expect(element.querySelectorAll('section.sec.is-stale')).toHaveLength(5);
   expect(text()).toContain('4,812 devices');
 });
 
@@ -413,12 +442,12 @@ it('keeps the counts and marks each section stale', () => {
     }),
   });
   expect(text()).not.toContain('Inventory observation is stale');
-  expect(element.querySelectorAll('section.sec.is-stale')).toHaveLength(3);
+  expect(element.querySelectorAll('section.sec.is-stale')).toHaveLength(5);
   expect(
     [...element.querySelectorAll('.sec-head .stale')].map((marker) =>
       marker.textContent?.replace('history_toggle_off', '').trim(),
     ),
-  ).toEqual(['Stale', 'Stale', 'Stale']);
+  ).toEqual(['Stale', 'Stale', 'Stale', 'Stale', 'Stale']);
 });
 
 it('shows the telemetry state inside the battery section only', () => {
@@ -495,7 +524,7 @@ it('reads Refreshing… and disables Refresh Devices while a sync runs', () => {
   expect(text()).toContain('4,812 devices');
   refresh.click();
   expect(store.refreshAll).not.toHaveBeenCalled();
-  expect(element.querySelectorAll('section.sec')).toHaveLength(3);
+  expect(element.querySelectorAll('section.sec')).toHaveLength(5);
 });
 
 it('shows the exact time on hover and on keyboard focus', () => {
@@ -585,9 +614,11 @@ it.each(metaLines)(
       }),
     });
     for (const title of [
+      'Devices status',
       'Devices by organization unit',
       'No recent contact',
       'Battery',
+      'Auto-update expiration',
     ]) {
       expect(
         section(title)?.querySelector('.sec-meta .total')?.textContent,
@@ -613,9 +644,9 @@ function userAnswer(overrides: Partial<UserFleetStatus> = {}): UserFleetStatus {
     readAt: '2026-11-30T14:15:00.000Z',
     users: {
       total: 6240,
-      active: 5986,
+      active: 6070,
       suspended: 112,
-      archived: 142,
+      archived: 58,
       admins: 48,
       adminsWithoutTwoStep: 9,
     },
@@ -699,10 +730,43 @@ it('renders the Users line and the two user sections with their counts', () => {
   expect(line?.textContent).toContain('Last full sync');
   expect(line?.querySelector('mat-icon')?.textContent?.trim()).toBe('group');
 
+  const status = section('Users status');
   const users = section('Users by organization unit');
-  const suspended = section('Suspended users');
+  expect(status).toBeDefined();
   expect(users).toBeDefined();
-  expect(suspended).toBeDefined();
+  expect(status?.textContent?.replace(/\s+/g, ' ')).toContain(
+    'Google status of each user.',
+  );
+  expect(status?.textContent).toContain('6,240 users');
+  expect(status?.textContent).toContain('No data 0');
+  expect(status?.textContent).toContain('Observed');
+  const statusCells = [...(status?.querySelectorAll('td') ?? [])].map((cell) =>
+    cell.textContent?.trim(),
+  );
+  expect(statusCells).toEqual([
+    'Active',
+    '6,070',
+    'Suspended',
+    '112',
+    'Archived',
+    '58',
+    'In district',
+    '6,240',
+    'Admins',
+    '48',
+    'Admins without 2-step verification',
+    '9',
+  ]);
+  // The two admin counts sit in one aside group after In district.
+  const asideRows = [...(status?.querySelectorAll('tr.aside') ?? [])];
+  expect(asideRows).toHaveLength(2);
+  expect(asideRows[0].classList).toContain('group-start');
+  expect(
+    [...(status?.querySelectorAll('tr.total') ?? [])].map((row) => [
+      row.querySelector('td')?.textContent?.trim(),
+      row.querySelector('td:last-child')?.textContent?.trim(),
+    ]),
+  ).toEqual([['In district', '6,240']]);
   expect(users?.textContent?.replace(/\s+/g, ' ')).toContain(
     'Users in each unit and the units inside it.',
   );
@@ -722,36 +786,57 @@ it('renders the Users line and the two user sections with their counts', () => {
     'Students',
     '5,390',
   ]);
-  expect(suspended?.textContent?.replace(/\s+/g, ' ')).toContain(
-    'Google users in the Suspended state.',
-  );
-  expect(suspended?.textContent).toContain('112 users');
-  const suspendedCells = [...(suspended?.querySelectorAll('td') ?? [])].map(
-    (cell) => cell.textContent?.trim(),
-  );
-  expect(suspendedCells).toEqual([
-    '/Staff',
-    '13',
-    '/Students/High School',
-    '61',
-    '/Students/Middle School',
-    '38',
-    'Suspended',
-    '112',
-  ]);
-  // The device sections keep their place before the user sections.
-  expect(text()).toContain('Devices by organization unit');
+  // The sections keep the order of frame 01.
+  expect(text()).toContain('Devices status');
   expect(
     [...element.querySelectorAll('section.sec h2')].map((heading) =>
       heading.textContent?.trim(),
     ),
   ).toEqual([
+    'Devices status',
     'Devices by organization unit',
     'No recent contact',
     'Battery',
+    'Auto-update expiration',
+    'Users status',
     'Users by organization unit',
-    'Suspended users',
   ]);
+});
+
+it('gives each tree box keyboard access and a text label', () => {
+  const { element } = setup(withUsers);
+  const regions = [...element.querySelectorAll<HTMLElement>('.tree-scroll')];
+  expect(regions).toHaveLength(2);
+  expect(regions.map((region) => region.getAttribute('aria-label'))).toEqual([
+    'Devices by organization unit rows',
+    'Users by organization unit rows',
+  ]);
+  for (const region of regions) {
+    expect(region.getAttribute('tabindex')).toBe('0');
+    expect(region.getAttribute('role')).toBe('region');
+  }
+});
+
+it('keeps each tree box at its closed-frame height while a unit opens', () => {
+  const { fixture, element } = setup(withUsers);
+  const regions = [...element.querySelectorAll<HTMLElement>('.tree-scroll')];
+  // Five closed device rows and three closed user rows, each above the 1 px border.
+  expect(
+    regions.map((region) =>
+      region.style.getPropertyValue('--tree-closed-height'),
+    ),
+  ).toEqual(['221px', '149px']);
+  const toggle = regions[0].querySelector<HTMLButtonElement>(
+    'button[aria-label="Expand /Students"]',
+  );
+  toggle?.click();
+  fixture.detectChanges();
+  // The open rows scroll inside the box; they do not change its height.
+  expect(
+    regions.map((region) =>
+      region.style.getPropertyValue('--tree-closed-height'),
+    ),
+  ).toEqual(['221px', '149px']);
 });
 
 it('builds every user count link with the FS3a function', () => {
@@ -765,8 +850,15 @@ it('builds every user count link with the FS3a function', () => {
       { section: 'orgUnits', path: '/' },
     ],
     ['850 users in /Staff', { section: 'orgUnits', path: '/Staff' }],
-    ['13 users, suspended in /Staff', { section: 'suspended', path: '/Staff' }],
+    ['6,070 users, active', { section: 'users', key: 'active' }],
     ['112 users, suspended', { section: 'users', key: 'suspended' }],
+    ['58 users, archived', { section: 'users', key: 'archived' }],
+    ['6,240 users in district', { section: 'users', key: 'total' }],
+    ['48 users, admins', { section: 'users', key: 'admins' }],
+    [
+      '9 users, admins without 2-step verification',
+      { section: 'users', key: 'adminsWithoutTwoStep' },
+    ],
   ] as const) {
     const link = countLink(name);
     expect(link, name).not.toBeNull();
@@ -783,6 +875,11 @@ it('builds every user count link with the FS3a function', () => {
   expect(filters(countLink('112 users, suspended')?.href)).toContain(
     '"suspended"',
   );
+  // The admin links carry the Admin role entries of Decision 1.
+  expect(filters(countLink('48 users, admins')?.href)).toContain('adminRole');
+  expect(
+    filters(countLink('9 users, admins without 2-step verification')?.href),
+  ).toContain('not-enrolled');
 });
 
 it('shows a zero user count as plain secondary text', () => {
@@ -800,12 +897,13 @@ it('shows a zero user count as plain secondary text', () => {
     }),
   });
   expect(countLink('0 users, suspended')).toBeNull();
-  const suspended = section('Suspended users');
-  const zero = [...(suspended?.querySelectorAll('.zero') ?? [])].find(
+  const status = section('Users status');
+  const zero = [...(status?.querySelectorAll('.zero') ?? [])].find(
     (candidate) => candidate.textContent?.trim() === '0',
   );
   expect(zero).toBeDefined();
   expect(zero?.closest('a')).toBeNull();
+  expect(status?.textContent).not.toContain('Suspended users');
 });
 
 it('opens and closes a user organization unit from its own toggle', () => {
@@ -838,6 +936,7 @@ it('shows the user route failure and keeps the device sections', () => {
   });
   expect(text()).toContain('The user counts did not load.');
   expect(section('Battery')).toBeDefined();
+  expect(section('Users status')).toBeUndefined();
   expect(section('Users by organization unit')).toBeUndefined();
   const retry = [...text().matchAll(/Try again/g)];
   expect(retry).toHaveLength(1);
@@ -848,8 +947,8 @@ it('shows the user route failure and keeps the device sections', () => {
 it('hides the user sections after a user 403 and keeps the device sections', () => {
   const { section, text } = setup({ userReadable: true, userDenied: true });
   expect(section('Battery')).toBeDefined();
+  expect(section('Users status')).toBeUndefined();
   expect(section('Users by organization unit')).toBeUndefined();
-  expect(section('Suspended users')).toBeUndefined();
   expect(text()).not.toContain('Refresh Users');
 });
 
@@ -937,10 +1036,13 @@ it('renders the device part while the user read is pending', () => {
   });
   // The published device half renders, and the user half still reports its read.
   expect(text()).toContain('Loading user counts…');
-  expect(element.querySelectorAll('section.sec')).toHaveLength(3);
+  expect(element.querySelectorAll('section.sec')).toHaveLength(5);
+  expect(section('Devices status')).toBeDefined();
   expect(section('Devices by organization unit')).toBeDefined();
   expect(section('No recent contact')).toBeDefined();
   expect(section('Battery')).toBeDefined();
+  expect(section('Auto-update expiration')).toBeDefined();
+  expect(section('Users status')).toBeUndefined();
   expect(section('Users by organization unit')).toBeUndefined();
   expect(element.querySelector('.fresh .what')?.textContent).toBe('Devices');
 });
@@ -954,8 +1056,9 @@ it('renders the user part while the device read is pending', () => {
   });
   expect(text()).toContain('Loading device inventory…');
   expect(element.querySelectorAll('section.sec')).toHaveLength(2);
+  expect(section('Users status')).toBeDefined();
   expect(section('Users by organization unit')).toBeDefined();
-  expect(section('Suspended users')).toBeDefined();
+  expect(section('Devices status')).toBeUndefined();
   expect(section('Battery')).toBeUndefined();
   expect(element.querySelector('.fresh .what')?.textContent).toBe('Users');
 });
@@ -970,7 +1073,7 @@ it('shows the user part alone to a person with User Read and without Device Read
   const headings = [...element.querySelectorAll('section.sec h2')].map(
     (heading) => heading.textContent?.trim(),
   );
-  expect(headings).toEqual(['Users by organization unit', 'Suspended users']);
+  expect(headings).toEqual(['Users status', 'Users by organization unit']);
   expect(text()).not.toContain('Devices by organization unit');
   expect(text()).not.toContain('Refresh Devices');
   expect(text()).not.toContain('Battery');
@@ -1049,11 +1152,16 @@ it('keeps focus on Refresh Users while it reads Refreshing…', () => {
   expect(store.refreshUsers).not.toHaveBeenCalled();
 });
 
-it('links each user help button to the application help', () => {
+it('links each section help button to the application help', () => {
   const { element, section } = setup(withUsers);
   for (const [title, label] of [
+    ['Devices status', 'Devices status help'],
+    ['Devices by organization unit', 'Devices by organization unit help'],
+    ['No recent contact', 'No recent contact help'],
+    ['Battery', 'Battery help'],
+    ['Auto-update expiration', 'Auto-update expiration help'],
+    ['Users status', 'Users status help'],
     ['Users by organization unit', 'Users by organization unit help'],
-    ['Suspended users', 'Suspended users help'],
   ]) {
     const link = section(title)?.querySelector<HTMLAnchorElement>(
       `a[aria-label="${label}"]`,
@@ -1061,5 +1169,5 @@ it('links each user help button to the application help', () => {
     expect(link, label).not.toBeNull();
     expect(link?.getAttribute('href')).toBe('/account#application-help');
   }
-  expect(element.querySelectorAll('section.sec')).toHaveLength(5);
+  expect(element.querySelectorAll('section.sec')).toHaveLength(7);
 });

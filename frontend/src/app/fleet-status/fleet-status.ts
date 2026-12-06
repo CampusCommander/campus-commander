@@ -20,12 +20,14 @@ import { formatTimestamp } from '../jobs/job-fields';
 import { userFreshnessBanner } from '../users/user-freshness';
 import { syncFailureText as userSyncFailureText } from '../users/user-fields';
 import {
+  autoUpdateRows,
   batteryRows,
   contactRows,
+  deviceStatusRows,
   fleetCount,
   orgUnitRows,
-  suspendedRows,
   userOrgUnitRows,
+  userStatusRows,
   type FleetCountRow,
 } from './fleet-status-rows';
 import { FleetStatusStore } from './fleet-status.store';
@@ -38,6 +40,18 @@ interface SectionMeta {
   observed: string;
   exact: string;
   label: string;
+}
+
+/** The open set of the closed frame: the root alone, so one level of units shows. */
+const CLOSED_TREE_OPEN: ReadonlySet<string> = new Set(['/']);
+
+/**
+ * The box height of the closed tree: the 1 px top border, the 40 px header, and one 36 px row
+ * per closed row, capped at the 5.5-row bound (239 px). The box never grows past this height
+ * where growth would lengthen the document.
+ */
+function closedTreeHeight(rows: readonly FleetCountRow[]): number {
+  return Math.min(239, 41 + 36 * rows.length);
 }
 
 @Component({
@@ -177,9 +191,18 @@ export class FleetStatusPage implements OnInit, OnDestroy {
       !this.userPublished(),
   );
 
+  protected readonly deviceStatusRows = computed(() => {
+    const answer = this.answer();
+    return answer ? deviceStatusRows(answer) : [];
+  });
   protected readonly ouRows = computed(() => {
     const answer = this.answer();
     return answer ? orgUnitRows(answer, this.open()) : [];
+  });
+  /** The closed-frame device tree height, so an open unit scrolls instead of growing the page. */
+  protected readonly ouTreeHeight = computed(() => {
+    const answer = this.answer();
+    return answer ? closedTreeHeight(orgUnitRows(answer, CLOSED_TREE_OPEN)) : 0;
   });
   protected readonly contactRows = computed(() => {
     const answer = this.answer();
@@ -189,14 +212,28 @@ export class FleetStatusPage implements OnInit, OnDestroy {
     const answer = this.answer();
     return answer ? batteryRows(answer) : [];
   });
+  protected readonly autoUpdateRows = computed(() => {
+    const answer = this.answer();
+    return answer ? autoUpdateRows(answer) : [];
+  });
+  protected readonly userStatusRows = computed(() => {
+    const answer = this.userAnswer();
+    return answer ? userStatusRows(answer) : [];
+  });
   protected readonly userOuRows = computed(() => {
     const answer = this.userAnswer();
     return answer ? userOrgUnitRows(answer, this.userOpen()) : [];
   });
-  protected readonly suspendedRows = computed(() => {
+  /** The closed-frame user tree height, so an open unit scrolls inside the last page row. */
+  protected readonly userOuTreeHeight = computed(() => {
     const answer = this.userAnswer();
-    return answer ? suspendedRows(answer) : [];
+    return answer
+      ? closedTreeHeight(userOrgUnitRows(answer, CLOSED_TREE_OPEN))
+      : 0;
   });
+  protected readonly deviceStatusMeta = computed(() =>
+    this.meta(this.answer()?.devices?.total ?? 0, 0),
+  );
   protected readonly ouMeta = computed(() =>
     this.meta(this.answer()?.devices?.population ?? 0, 0),
   );
@@ -210,11 +247,17 @@ export class FleetStatusPage implements OnInit, OnDestroy {
         (this.answer()?.battery?.unavailable ?? 0),
     ),
   );
-  protected readonly userOuMeta = computed(() =>
+  protected readonly autoUpdateMeta = computed(() =>
+    this.meta(
+      this.answer()?.devices?.population ?? 0,
+      this.answer()?.autoUpdate?.noData ?? 0,
+    ),
+  );
+  protected readonly userStatusMeta = computed(() =>
     this.userMeta(this.userAnswer()?.users?.total ?? 0),
   );
-  protected readonly suspendedMeta = computed(() =>
-    this.userMeta(this.userAnswer()?.users?.suspended ?? 0),
+  protected readonly userOuMeta = computed(() =>
+    this.userMeta(this.userAnswer()?.users?.total ?? 0),
   );
 
   protected readonly count = fleetCount;
