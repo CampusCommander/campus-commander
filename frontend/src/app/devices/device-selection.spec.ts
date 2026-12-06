@@ -1,10 +1,25 @@
 import { vi } from 'vitest';
 import type { DeviceSelectionSpec } from '@campus/application-contracts';
 import {
-  DeviceSelectionProvider,
-  deviceSelectionTab,
-  selectionScope,
-} from './device-selection';
+  EntitySelectionProvider,
+  entitySelectionScope,
+  entitySelectionTab,
+} from '../entity-kit/entity-selection';
+import {
+  deviceDescriptor,
+  type DeviceSelectionContext,
+} from './device-descriptor';
+
+/** The store adds the descriptor route to each selection path, as `entityRequest` does. */
+function providerFor(
+  call: (path: string, body: unknown) => Promise<Response | null>,
+  context: () => DeviceSelectionContext = () => ({ predicates: [], by: [] }),
+) {
+  return new EntitySelectionProvider(deviceDescriptor, {
+    call: (path, body) => call(`/api/devices${path}`, body),
+    context,
+  });
+}
 
 const tabId = '6f1c2f0e-4c1e-4b8e-9a51-2b7f0f6d8a10';
 const spec: DeviceSelectionSpec = {
@@ -25,7 +40,7 @@ const spec: DeviceSelectionSpec = {
 
 it('sends Select All with the grid filters as device predicates', async () => {
   const call = vi.fn().mockResolvedValue(Response.json({ selection: spec }));
-  const provider = new DeviceSelectionProvider(call);
+  const provider = providerFor(call);
   await provider.applyOps({
     gridId: 'devices',
     tabId,
@@ -52,7 +67,7 @@ it('sends Select All with the grid filters as device predicates', async () => {
 
 it('selects exactly the pending rows while the pending view is on', async () => {
   const call = vi.fn().mockResolvedValue(Response.json({ selection: spec }));
-  const provider = new DeviceSelectionProvider(call);
+  const provider = providerFor(call);
   // The pending view lists rows outside the person's filters, so an unrestricted
   // Select All would capture the whole inventory (SELECT-01).
   provider.pendingScope.set(['d1', 'd4']);
@@ -68,7 +83,7 @@ it('selects exactly the pending rows while the pending view is on', async () => 
 
 it('returns Select All to the person filters after the pending view', async () => {
   const call = vi.fn().mockResolvedValue(Response.json({ selection: spec }));
-  const provider = new DeviceSelectionProvider(call);
+  const provider = providerFor(call);
   provider.pendingScope.set(['d1', 'd4']);
   provider.pendingScope.set(null);
   await provider.applyOps({
@@ -92,7 +107,7 @@ it('counts applied selection changes, not reads', async () => {
   const call = vi
     .fn()
     .mockImplementation(async () => Response.json({ selection: spec }));
-  const provider = new DeviceSelectionProvider(call);
+  const provider = providerFor(call);
   expect(provider.revision()).toBe(0);
   await provider.getSpec({ gridId: 'devices', tabId });
   expect(provider.revision()).toBe(0);
@@ -111,7 +126,7 @@ it('counts applied selection changes, not reads', async () => {
 });
 
 it('reports the selection in the grid filter form', async () => {
-  const provider = new DeviceSelectionProvider(
+  const provider = providerFor(
     vi.fn().mockResolvedValue(Response.json({ selection: spec })),
   );
   expect(await provider.getSpec({ gridId: 'devices', tabId })).toEqual({
@@ -132,7 +147,7 @@ it('resolves loaded rows and fails when the API is unreachable', async () => {
     .fn()
     .mockResolvedValueOnce(Response.json({ selected: { d1: true, d2: false } }))
     .mockResolvedValueOnce(null);
-  const provider = new DeviceSelectionProvider(call);
+  const provider = providerFor(call);
   expect(
     await provider.resolveSelected({
       gridId: 'devices',
@@ -148,7 +163,7 @@ it('resolves loaded rows and fails when the API is unreachable', async () => {
 
 it('splits large row batches to the API limit', async () => {
   const call = vi.fn().mockResolvedValue(Response.json({ selection: spec }));
-  const provider = new DeviceSelectionProvider(call);
+  const provider = providerFor(call);
   const ids = Array.from({ length: 2500 }, (_, index) => `d${index}`);
   await provider.applyOps({
     gridId: 'devices',
@@ -166,24 +181,26 @@ it('keeps one selection tab per browser tab', () => {
     getItem: (name: string) => values.get(name) ?? null,
     setItem: (name: string, value: string) => void values.set(name, value),
   };
-  const first = deviceSelectionTab(storage);
-  expect(deviceSelectionTab(storage)).toBe(first);
+  const first = entitySelectionTab(deviceDescriptor, storage);
+  expect(entitySelectionTab(deviceDescriptor, storage)).toBe(first);
   const blocked = {
     getItem: (): string | null => {
       throw new Error('blocked');
     },
     setItem: () => undefined,
   };
-  expect(deviceSelectionTab(blocked)).toMatch(/^[0-9a-f-]{36}$/);
+  expect(entitySelectionTab(deviceDescriptor, blocked)).toMatch(
+    /^[0-9a-f-]{36}$/,
+  );
 });
 
 it('describes what Select All captured', () => {
-  expect(selectionScope(null)).toBe('');
-  expect(selectionScope(spec)).toBe(
+  expect(entitySelectionScope(deviceDescriptor, null)).toBe('');
+  expect(entitySelectionScope(deviceDescriptor, spec)).toBe(
     'Selected by filter: Asset tag starts with: HS-04 · 1 excluded',
   );
   expect(
-    selectionScope({
+    entitySelectionScope(deviceDescriptor, {
       terms: [{ type: 'all', predicates: [] }],
       groups: [],
       added: 2,
@@ -201,7 +218,7 @@ const context = () => ({
 
 it('sends group selections with the grid filters and grouped fields', async () => {
   const call = vi.fn().mockResolvedValue(Response.json({ selection: spec }));
-  const provider = new DeviceSelectionProvider(call, context);
+  const provider = providerFor(call, context);
   await provider.applyOps({
     gridId: 'devices',
     tabId,
@@ -221,7 +238,7 @@ it('resolves group rows even when no device rows are loaded', async () => {
   const call = vi
     .fn()
     .mockResolvedValue(Response.json({ selected: { 'replace-soon': true } }));
-  const provider = new DeviceSelectionProvider(call, context);
+  const provider = providerFor(call, context);
   expect(
     await provider.resolveSelected({
       gridId: 'devices',
@@ -248,13 +265,13 @@ it('reports selected groups to LibreGrid and the status bar', async () => {
     selectedCount: 12,
     expiredAt: null,
   };
-  const provider = new DeviceSelectionProvider(
+  const provider = providerFor(
     vi.fn().mockResolvedValue(Response.json({ selection: grouped })),
   );
   expect((await provider.getSpec({ gridId: 'devices', tabId })).terms).toEqual([
     { type: 'group', route: ['/School A', 'replace-soon'] },
   ]);
-  expect(selectionScope(grouped)).toBe(
+  expect(entitySelectionScope(deviceDescriptor, grouped)).toBe(
     'Selected groups: /School A › Replace soon',
   );
 });
@@ -274,7 +291,7 @@ it('keeps each selection change inside the edge body limit', async () => {
   const call = vi
     .fn()
     .mockImplementation(async () => Response.json({ selection: spec }));
-  const provider = new DeviceSelectionProvider(call);
+  const provider = providerFor(call);
   const ids = deviceIds(2500);
   await provider.applyOps({
     gridId: 'devices',
@@ -293,7 +310,7 @@ it('keeps each resolve request inside the edge body limit', async () => {
   const call = vi
     .fn()
     .mockImplementation(async () => Response.json({ selected: {} }));
-  const provider = new DeviceSelectionProvider(call, context);
+  const provider = providerFor(call, context);
   const rowIds = deviceIds(2000);
   const groupRoutes = Array.from(
     { length: 1500 },

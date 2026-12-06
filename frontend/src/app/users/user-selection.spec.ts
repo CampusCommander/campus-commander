@@ -1,11 +1,30 @@
 import { describe, expect, it, vi } from 'vitest';
 import type { UserSelectionSpec } from '@campus/application-contracts';
 import {
-  UserSelectionProvider,
-  selectionScope,
-  userSelectionTab,
-} from './user-selection';
+  EntitySelectionProvider,
+  entitySelectionScope,
+  entitySelectionTab,
+} from '../entity-kit/entity-selection';
+import { userDescriptor, type UserSelectionContext } from './user-descriptor';
 import type { UserAttributeColumn } from './user-fields';
+
+/** The store adds the descriptor route to each selection path, as `entityRequest` does. */
+function providerFor(
+  call: (
+    path: string,
+    body: unknown,
+    owns?: () => boolean,
+  ) => Promise<Response | null>,
+  context: () => UserSelectionContext = () => ({
+    predicates: [],
+    attributes: [],
+  }),
+) {
+  return new EntitySelectionProvider(userDescriptor, {
+    call: (path, body, owns) => call(`/api/users${path}`, body, owns),
+    context,
+  });
+}
 
 const takeHome: UserAttributeColumn = {
   id: 'attr:Device.take_home',
@@ -61,10 +80,10 @@ describe('the selection tab', () => {
       getItem: (key: string) => saved.get(key) ?? null,
       setItem: (key: string, value: string) => saved.set(key, value),
     };
-    const first = userSelectionTab(storage);
-    expect(userSelectionTab(storage)).toBe(first);
+    const first = entitySelectionTab(userDescriptor, storage);
+    expect(entitySelectionTab(userDescriptor, storage)).toBe(first);
     saved.set('cc.users.selection-tab', 'not-a-uuid');
-    expect(userSelectionTab(storage)).not.toBe('not-a-uuid');
+    expect(entitySelectionTab(userDescriptor, storage)).not.toBe('not-a-uuid');
   });
 });
 
@@ -85,7 +104,7 @@ describe('the user selection provider', () => {
         }),
       ),
     );
-    const provider = new UserSelectionProvider(call);
+    const provider = providerFor(call);
     const answer = await provider.getSpec({ gridId: 'users', tabId });
     expect(call).toHaveBeenCalledWith(
       '/api/users/selection',
@@ -109,7 +128,7 @@ describe('the user selection provider', () => {
 
   it('captures the filters of Select All as predicates', async () => {
     const call = vi.fn().mockResolvedValue(selection(spec()));
-    const provider = new UserSelectionProvider(call);
+    const provider = providerFor(call);
     await provider.applyOps({
       gridId: 'users',
       tabId,
@@ -143,7 +162,7 @@ describe('the user selection provider', () => {
 
   it('keeps an alias filter in the Select All predicates (R4)', async () => {
     const call = vi.fn().mockResolvedValue(selection(spec()));
-    const provider = new UserSelectionProvider(call, () => ({
+    const provider = providerFor(call, () => ({
       predicates: [
         { field: 'aliases', operator: 'contains', value: 'a.brooks' },
         { field: 'status', operator: 'is', values: ['active'] },
@@ -171,7 +190,7 @@ describe('the user selection provider', () => {
 
   it('names the pending users for Select All in the pending view (R1-A)', async () => {
     const call = vi.fn().mockResolvedValue(selection(spec()));
-    const provider = new UserSelectionProvider(call);
+    const provider = providerFor(call);
     const pending = ['1100000000000000001', '1100000000000000002'];
     provider.setPending(pending);
     await provider.applyOps({
@@ -188,7 +207,7 @@ describe('the user selection provider', () => {
 
   it('splits a long ID list into batches the endpoint accepts', async () => {
     const call = vi.fn().mockResolvedValue(selection(spec()));
-    const provider = new UserSelectionProvider(call);
+    const provider = providerFor(call);
     const ids = Array.from({ length: 2001 }, (_, index) => `1${index}`);
     await provider.applyOps({
       gridId: 'users',
@@ -204,7 +223,7 @@ describe('the user selection provider', () => {
 
   it('sends nothing for a set filter with no values (R6)', async () => {
     const call = vi.fn().mockResolvedValue(selection(spec()));
-    const provider = new UserSelectionProvider(call, () => ({
+    const provider = providerFor(call, () => ({
       predicates: [],
       attributes,
     }));
@@ -230,7 +249,7 @@ describe('the user selection provider', () => {
       .fn()
       .mockResolvedValueOnce(first.promise)
       .mockResolvedValue(selection(spec({ selectedCount: 3 })));
-    const provider = new UserSelectionProvider(call);
+    const provider = providerFor(call);
     // Twenty-character IDs split the list into two request bodies.
     const ids = Array.from(
       { length: 1800 },
@@ -254,7 +273,7 @@ describe('the user selection provider', () => {
       .fn()
       .mockReturnValueOnce(old.promise)
       .mockResolvedValue(selection(spec({ selectedCount: 1 })));
-    const provider = new UserSelectionProvider(call);
+    const provider = providerFor(call);
     const reading = provider.getSpec({ gridId: 'users', tabId });
     await provider.applyOps({
       gridId: 'users',
@@ -272,7 +291,7 @@ describe('the user selection provider', () => {
       .fn()
       .mockResolvedValueOnce(decoding(() => old.promise))
       .mockResolvedValueOnce(selection(spec({ selectedCount: 0 })));
-    const provider = new UserSelectionProvider(call);
+    const provider = providerFor(call);
     const reading = provider.getSpec({ gridId: 'users', tabId });
     // A newer, expired read replaces the older count before the older read answers.
     const newer = await provider.getSpec({ gridId: 'users', tabId });
@@ -286,7 +305,7 @@ describe('the user selection provider', () => {
   it('drops a read that a reset reached while the body decoded (R1)', async () => {
     const body = held<unknown>();
     const call = vi.fn().mockResolvedValue(decoding(() => body.promise));
-    const provider = new UserSelectionProvider(call);
+    const provider = providerFor(call);
     const reading = provider.getSpec({ gridId: 'users', tabId });
     // The request answered; only the body is still decoding.
     await vi.waitFor(() => expect(call).toHaveBeenCalled());
@@ -308,7 +327,7 @@ describe('the user selection provider', () => {
         })),
       )
       .mockResolvedValueOnce(decoding(() => second.promise));
-    const provider = new UserSelectionProvider(call);
+    const provider = providerFor(call);
     // Twenty-character IDs split the list into two request bodies.
     const ids = Array.from(
       { length: 1800 },
@@ -329,7 +348,7 @@ describe('the user selection provider', () => {
   });
 
   it('shows the selection as empty after the API ended it (R10)', () => {
-    const provider = new UserSelectionProvider(vi.fn());
+    const provider = providerFor(vi.fn());
     provider.spec.set(spec({ selectedCount: 41 }));
     provider.clear();
     expect(provider.spec()?.selectedCount).toBe(0);
@@ -342,7 +361,7 @@ describe('the user selection provider', () => {
       .mockResolvedValue(
         Response.json({ selected: { '110000000000000000001': true } }),
       );
-    const provider = new UserSelectionProvider(call, () => ({
+    const provider = providerFor(call, () => ({
       predicates: [{ field: 'twoStep', operator: 'is', values: ['enrolled'] }],
       attributes: [],
     }));
@@ -371,7 +390,8 @@ describe('the user selection provider', () => {
 describe('the selection scope line', () => {
   it('names the filter, the added rows, and the excluded rows', () => {
     expect(
-      selectionScope(
+      entitySelectionScope(
+        userDescriptor,
         spec({
           terms: [
             {
@@ -389,6 +409,8 @@ describe('the selection scope line', () => {
   });
 
   it('names a selection without a filter', () => {
-    expect(selectionScope(spec())).toBe('Selected by filter: All users');
+    expect(entitySelectionScope(userDescriptor, spec())).toBe(
+      'Selected by filter: All users',
+    );
   });
 });

@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { entityRequest, refreshHeldRows, relativeToRoute } from './entity-api';
+import { entityRequest, refreshHeldRows } from './entity-api';
 import { EntityRowRefresh } from './entity-row-refresh';
 import {
   testEntityDescriptor,
@@ -42,24 +42,6 @@ const answer = (rows: unknown[]) =>
   ({ ok: true, json: async () => ({ rows }) }) as unknown as Response;
 
 const sessionOf = (request = vi.fn()) => ({ request });
-
-describe('the path of a caller that builds it from the route', () => {
-  it('removes the route once', () => {
-    expect(relativeToRoute(testEntityDescriptor, '/api/items/selection')).toBe(
-      '/selection',
-    );
-    expect(relativeToRoute(testEntityDescriptor, '/api/items')).toBe('');
-    expect(relativeToRoute(testEntityDescriptor, '/selection')).toBe(
-      '/selection',
-    );
-  });
-
-  it('keeps a path of another route', () => {
-    expect(relativeToRoute(testEntityDescriptor, '/api/other/sync')).toBe(
-      '/api/other/sync',
-    );
-  });
-});
 
 describe('one request of an entity store', () => {
   it('sends the route and the rest of the path unchanged', async () => {

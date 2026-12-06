@@ -43,20 +43,6 @@ export async function entityRequest<TRow>(
   }
 }
 
-/**
- * The rest of a path that the caller built from the descriptor route itself. The selection
- * providers of both entities hold the full route until card EK-F2 moves them to the kit.
- */
-export function relativeToRoute<TRow>(
-  descriptor: EntityDescriptor<TRow>,
-  path: string,
-): string {
-  if (path === descriptor.route) return '';
-  return path.startsWith(`${descriptor.route}/`)
-    ? path.slice(descriptor.route.length)
-    : path;
-}
-
 /** What the held-row read needs from the store that asks for it. */
 export interface EntityHeldRowsInput<TRow> {
   /** Sends one request. The path is relative to the descriptor route. */
