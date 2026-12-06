@@ -1,5 +1,5 @@
 /**
- * Unit tests of the live check L4 of the Fleet Status user counts.
+ * Unit tests of the live check L4 and L5 of the Fleet Status user counts.
  * The tally, the request guard, the sanitizer, and the leak guard run without network.
  * A stubbed transport drives the production list reader for the wiring check.
  */
@@ -12,12 +12,17 @@ import { JWT, OAuth2Client } from 'google-auth-library';
 import '../../libs/application-contracts/test-register.mjs';
 
 const {
+  ADMIN_ROLE_CASE,
   CLIENT_ID_PLACEHOLDER,
   CUSTOMER_PLACEHOLDER,
   DOMAIN_PLACEHOLDER,
   RequestRefused,
   STATUS_CASE,
   SUBJECT_PLACEHOLDER,
+  TWO_STEP_CASE,
+  adminRoleOf,
+  equalityOf,
+  evidencePath,
   identifiersOf,
   leakReport,
   leakingIdentifiers,
@@ -25,12 +30,17 @@ const {
   observeReaderRequests,
   runCheck,
   sanitizeEvidence,
+  selectedByEntries,
   statusOf,
   summarize,
+  twoStepOf,
   userIdentifiers,
 } = await import('./fleet-status-users-live.mjs');
 const { GoogleUserReader, userObservation } = await import(
   '@campus/google-connection'
+);
+const { userDrillThroughSchema, userFleetStatusLink } = await import(
+  '@campus/application-contracts'
 );
 const { userFleetStatusSql, userPageSql } = await import(
   '../../api/src/app/users/user-query.ts'
@@ -38,6 +48,12 @@ const { userFleetStatusSql, userPageSql } = await import(
 
 const listUrl = 'https://admin.googleapis.com/admin/directory/v1/users';
 const customerId = 'C0FIXTURE01';
+/**
+ * The list mask that the built reader sends. The test holds the copy, so the script holds none.
+ * A live run proves the copy against the parameters that the transport received.
+ */
+const listFields =
+  'nextPageToken,users(id,primaryEmail,name(givenName,familyName,fullName),orgUnitPath,suspended,suspensionReason,archived,lastLoginTime,creationTime,isEnrolledIn2Sv,isAdmin,isDelegatedAdmin,organizations(primary,department,title),aliases,customSchemas)';
 /**
  * The fixture credential holds no key material. The stubbed token answers mean the check never
  * signs an assertion, so the fixture needs an address and an ID only.
@@ -104,13 +120,96 @@ const pages = [pageOne, pageTwo].map((raw) => ({
   observations: (raw.users ?? []).map(userObservation),
 }));
 
+/**
+ * The admin cases of Decision 1 and Decision 5. One user holds each flag alone, one holds both,
+ * one is a suspended admin, one is an archived admin, one active admin has no 2-step value, one
+ * user has no flag, and one is not an admin.
+ */
+const adminOne = {
+  users: [
+    rawUser({
+      id: 'admin-2001',
+      primaryEmail: 'super@example.org',
+      isAdmin: true,
+      isEnrolledIn2Sv: true,
+      suspended: false,
+      archived: false,
+    }),
+    rawUser({
+      id: 'admin-2002',
+      primaryEmail: 'delegated@example.org',
+      isDelegatedAdmin: true,
+      isEnrolledIn2Sv: false,
+      suspended: false,
+      archived: false,
+    }),
+    rawUser({
+      id: 'admin-2003',
+      primaryEmail: 'both@example.org',
+      isAdmin: true,
+      isDelegatedAdmin: true,
+      isEnrolledIn2Sv: false,
+      suspended: false,
+      archived: false,
+    }),
+    rawUser({
+      id: 'admin-2004',
+      primaryEmail: 'suspended@example.org',
+      isAdmin: true,
+      isEnrolledIn2Sv: true,
+      suspended: true,
+      archived: false,
+    }),
+  ],
+};
+const adminTwo = {
+  users: [
+    rawUser({
+      id: 'admin-2005',
+      primaryEmail: 'archived@example.org',
+      isDelegatedAdmin: true,
+      isEnrolledIn2Sv: true,
+      suspended: false,
+      archived: true,
+    }),
+    rawUser({
+      id: 'admin-2006',
+      primaryEmail: 'noflags@example.org',
+      suspended: false,
+      archived: false,
+    }),
+    rawUser({
+      id: 'admin-2007',
+      primaryEmail: 'plain@example.org',
+      isAdmin: false,
+      isDelegatedAdmin: false,
+      isEnrolledIn2Sv: true,
+      suspended: false,
+      archived: false,
+    }),
+    // A delegated admin with no 2-step value maps to false and counts as without 2-step.
+    rawUser({
+      id: 'admin-2008',
+      primaryEmail: 'unknown2sv@example.org',
+      isDelegatedAdmin: true,
+      suspended: false,
+      archived: false,
+    }),
+  ],
+};
+
+const adminPages = [adminOne, adminTwo].map((raw) => ({
+  raw,
+  observations: (raw.users ?? []).map(userObservation),
+}));
+
 test('the tally counts each user once and applies the built precedence', () => {
   assert.equal(statusOf({ suspended: true, archived: false }), 'suspended');
   assert.equal(statusOf({ suspended: false, archived: true }), 'archived');
   assert.equal(statusOf({ suspended: true, archived: true }), 'archived');
   assert.equal(statusOf({ suspended: false, archived: false }), 'active');
 
-  const tally = summarize(pages, customerId);
+  const tally = summarize(pages, customerId, listFields);
 
   assert.equal(tally.counts.pages, 2);
   assert.equal(tally.counts.listed, 6);
@@ -120,6 +219,20 @@ test('the tally counts each user once and applies the built precedence', () => {
     active: 2,
     suspended: 1,
     archived: 2,
+  });
+  // No fixture user carries an admin flag.
+  assert.deepEqual(tally.counts.roles, { super: 0, delegated: 0, none: 5 });
+  assert.equal(tally.counts.bothAdminFlags, 0);
+  assert.deepEqual(tally.counts.rawIsAdmin, { true: 0, false: 0, missing: 6 });
+  assert.deepEqual(tally.counts.rawIsDelegatedAdmin, {
+    true: 0,
+    false: 0,
+    missing: 6,
+  });
+  assert.deepEqual(tally.counts.rawIsEnrolledIn2Sv, {
+    true: 0,
+    false: 0,
+    missing: 6,
   });
   // The archived and suspended user counts as archived, so it is no suspended user.
   assert.equal(tally.counts.archivedAndSuspended, 1);
@@ -153,6 +266,24 @@ test('the tally counts each user once and applies the built precedence', () => {
     totalSuspended: 1,
     equal: true,
   });
+  assert.deepEqual(tally.equalities.statusSum, {
+    active: 2,
+    suspended: 1,
+    archived: 2,
+    total: 5,
+    equal: true,
+  });
+  // A zero count has no link, and the copy with a count of 1 answers no selected user.
+  assert.deepEqual(tally.equalities.admins, {
+    count: 0,
+    selected: 0,
+    equal: true,
+  });
+  assert.deepEqual(tally.equalities.adminsWithoutTwoStep, {
+    count: 0,
+    selected: 0,
+    equal: true,
+  });
 
   // `/Staff/Office` adds to `/Staff`, and `/Staff Room` stays outside it.
   const totals = Object.fromEntries(
@@ -169,11 +300,16 @@ test('the tally counts each user once and applies the built precedence', () => {
     l4Total: 'equal',
     l4Suspended: 'equal',
     statusForms: 'missing-flags-seen',
+    adminMask: 'flags-in-mask',
+    adminFlagForms: 'missing-flags-seen',
+    l5Admins: 'equal',
+    l5AdminsWithoutTwoStep: 'equal',
+    adminsAtLeastOne: 'no',
   });
 });
 
 test('an empty list answers no-users, and zero equals zero', () => {
-  const tally = summarize([], customerId);
+  const tally = summarize([], customerId, listFields);
 
   assert.equal(tally.counts.distinct, 0);
   assert.equal(tally.counts.listed, 0);
@@ -182,11 +318,177 @@ test('an empty list answers no-users, and zero equals zero', () => {
   assert.equal(tally.equalities.total.equal, true);
   assert.equal(tally.equalities.suspended.equal, true);
   assert.equal(tally.equalities.root.equal, true);
+  assert.deepEqual(tally.equalities.statusSum, {
+    active: 0,
+    suspended: 0,
+    archived: 0,
+    total: 0,
+    equal: true,
+  });
+  assert.deepEqual(tally.equalities.admins, {
+    count: 0,
+    selected: 0,
+    equal: true,
+  });
+  assert.deepEqual(tally.equalities.adminsWithoutTwoStep, {
+    count: 0,
+    selected: 0,
+    equal: true,
+  });
   assert.equal(tally.suspendedUnits, 0);
   assert.deepEqual(tally.findings, {
     l4Total: 'no-users',
     l4Suspended: 'no-users',
     statusForms: 'every-flag-present',
+    adminMask: 'flags-in-mask',
+    adminFlagForms: 'every-flag-present',
+    l5Admins: 'no-users',
+    l5AdminsWithoutTwoStep: 'no-users',
+    adminsAtLeastOne: 'no',
+  });
+});
+
+test('the admin tally counts each role, status, flag form, and link selection', () => {
+  // Decision 5: both flags read super, a single flag reads its own role, no flag reads none.
+  assert.equal(adminRoleOf({ isAdmin: true, isDelegatedAdmin: true }), 'super');
+  assert.equal(
+    adminRoleOf({ isAdmin: true, isDelegatedAdmin: false }),
+    'super',
+  );
+  assert.equal(
+    adminRoleOf({ isAdmin: false, isDelegatedAdmin: true }),
+    'delegated',
+  );
+  assert.equal(
+    adminRoleOf({ isAdmin: false, isDelegatedAdmin: false }),
+    'none',
+  );
+  assert.equal(twoStepOf({ twoStepEnrolled: true }), 'enrolled');
+  assert.equal(twoStepOf({ twoStepEnrolled: false }), 'not-enrolled');
+
+  const tally = summarize(adminPages, customerId, listFields);
+  const text = JSON.stringify(tally);
+
+  assert.equal(tally.counts.distinct, 8);
+  assert.deepEqual(tally.counts.statuses, {
+    active: 6,
+    suspended: 1,
+    archived: 1,
+  });
+  assert.deepEqual(tally.counts.roles, {
+    super: 3,
+    delegated: 3,
+    none: 2,
+  });
+  assert.equal(tally.counts.bothAdminFlags, 1);
+  assert.equal(tally.counts.admins, 4);
+  assert.equal(tally.counts.adminsWithoutTwoStep, 3);
+  // Each raw flag keeps its three forms over the eight listed users.
+  assert.deepEqual(tally.counts.rawIsAdmin, { true: 3, false: 1, missing: 4 });
+  assert.deepEqual(tally.counts.rawIsDelegatedAdmin, {
+    true: 4,
+    false: 1,
+    missing: 3,
+  });
+  assert.deepEqual(tally.counts.rawIsEnrolledIn2Sv, {
+    true: 4,
+    false: 2,
+    missing: 2,
+  });
+  assert.deepEqual(tally.equalities.statusSum, {
+    active: 6,
+    suspended: 1,
+    archived: 1,
+    total: 8,
+    equal: true,
+  });
+  // The link entries select the active super and delegated users, and the second link drops the
+  // enrolled ones. A suspended or archived admin falls outside both counts.
+  assert.deepEqual(tally.equalities.admins, {
+    count: 4,
+    selected: 4,
+    equal: true,
+  });
+  assert.deepEqual(tally.equalities.adminsWithoutTwoStep, {
+    count: 3,
+    selected: 3,
+    equal: true,
+  });
+  assert.deepEqual(tally.findings, {
+    l4Total: 'equal',
+    l4Suspended: 'equal',
+    statusForms: 'every-flag-present',
+    adminMask: 'flags-in-mask',
+    adminFlagForms: 'missing-flags-seen',
+    l5Admins: 'equal',
+    l5AdminsWithoutTwoStep: 'equal',
+    adminsAtLeastOne: 'yes',
+  });
+  // The entry text and the user values stay out of the tally that the evidence serializes.
+  assert.equal(text.includes('adminRole'), false);
+  assert.equal(text.includes('super@example.org'), false);
+
+  // An unsupported entry, an unsupported operator, and no entry list make the side null.
+  const users = [...adminPages.flatMap((page) => page.observations)];
+  assert.equal(
+    selectedByEntries(users, [
+      { field: 'department', operator: 'is', values: ['x'] },
+    ]),
+    null,
+  );
+  assert.equal(
+    selectedByEntries(users, [
+      { field: 'status', operator: 'within', path: '/' },
+    ]),
+    null,
+  );
+  assert.equal(selectedByEntries(users, null), null);
+});
+
+test('an unsupported link entry refuses the side before any user is counted', () => {
+  const activeOnly = [{ field: 'status', operator: 'is', values: ['active'] }];
+  const unsupported = {
+    field: 'orgUnitPath',
+    operator: 'within',
+    path: '/',
+  };
+  // The drill-through schema accepts the trailing entry, so only the selection helper refuses it.
+  assert.equal(
+    userDrillThroughSchema.parse([...activeOnly, unsupported]).length,
+    2,
+  );
+
+  const suspended = userObservation(
+    rawUser({
+      id: 'admin-3001',
+      primaryEmail: 'suspended@example.org',
+      suspended: true,
+    }),
+  );
+  // The first entry fails, so a data-dependent check would stop before the trailing entry.
+  assert.equal(selectedByEntries([suspended], activeOnly), 0);
+  assert.equal(
+    selectedByEntries([suspended], [...activeOnly, unsupported]),
+    null,
+  );
+  assert.deepEqual(
+    equalityOf(0, selectedByEntries([suspended], [...activeOnly, unsupported])),
+    { count: 0, selected: null, equal: false },
+  );
+
+  // An empty collection never enters the user loop, so validation must not depend on users.
+  assert.equal(selectedByEntries([], activeOnly), 0);
+  assert.equal(selectedByEntries([], [...activeOnly, unsupported]), null);
+  assert.deepEqual(
+    equalityOf(0, selectedByEntries([], [...activeOnly, unsupported])),
+    { count: 0, selected: null, equal: false },
+  );
+
+  // The supported link controls keep their equal answer.
+  assert.deepEqual(equalityOf(0, selectedByEntries([], activeOnly)), {
+    count: 0,
+    selected: 0,
+    equal: true,
   });
 });
 
@@ -207,7 +509,7 @@ function transport(t, answer) {
 }
 
 async function run(t, options = {}) {
-  const dir = await mkdtemp(join(tmpdir(), 'cc-fleet-l4-'));
+  const dir = await mkdtemp(join(tmpdir(), 'cc-fleet-l5-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const output = join(dir, 'evidence.json');
   const result = await runCheck(credential, customerId, {
@@ -236,6 +538,7 @@ test('the evidence records the parameters of the built list call', async (t) => 
   assert.equal(result.leaked.length, 0);
   assert.equal(result.evidence.status, 'passed');
   assert.equal(result.evidence.failure, null);
+  assert.equal(result.evidence.check, 'fleet-status-l5');
   assert.equal(requests.length, 2);
   // The evidence repeats the three list parameters of the first request and no other parameter.
   assert.equal(result.evidence.listParameters.projection, 'full');
@@ -244,6 +547,11 @@ test('the evidence records the parameters of the built list call', async (t) => 
     result.evidence.listParameters.fields,
     requests[0].params.fields,
   );
+  assert.equal(listFields.includes('isAdmin'), true);
+  assert.equal(listFields.includes('isDelegatedAdmin'), true);
+  assert.equal(requests[0].params.fields.includes('isAdmin'), true);
+  assert.equal(requests[0].params.fields.includes('isDelegatedAdmin'), true);
+  assert.equal(result.evidence.findings.adminMask, 'flags-in-mask');
   assert.equal(requests[0].params.projection, 'full');
   assert.equal(requests[0].params.maxResults, 500);
   assert.equal(requests[0].params.customer, customerId);
@@ -258,13 +566,18 @@ test('the evidence records the parameters of the built list call', async (t) => 
     'admins',
     'adminsWithoutTwoStep',
     'archivedAndSuspended',
+    'bothAdminFlags',
     'distinct',
     'duplicateIds',
     'listed',
     'pages',
     'rawArchived',
+    'rawIsAdmin',
+    'rawIsDelegatedAdmin',
+    'rawIsEnrolledIn2Sv',
     'rawSuspended',
     'requests',
+    'roles',
     'rootSuspended',
     'rootTotal',
     'statuses',
@@ -277,10 +590,17 @@ test('the evidence records the parameters of the built list call', async (t) => 
     l4Total: 'equal',
     l4Suspended: 'equal',
     statusForms: 'missing-flags-seen',
+    adminMask: 'flags-in-mask',
+    adminFlagForms: 'missing-flags-seen',
+    l5Admins: 'equal',
+    l5AdminsWithoutTwoStep: 'equal',
+    adminsAtLeastOne: 'no',
   });
   assert.equal(result.evidence.suspendedUnits, 1);
-  // The evidence holds no user value of the run.
+  // The evidence holds no link and no entry text of the drill-through.
   const text = JSON.stringify(result.evidence);
+  assert.equal(text.includes('filters'), false);
+  assert.equal(text.includes('/users?'), false);
   for (const entry of userIdentifiers(
     pages.flatMap((page) => page.observations),
   ))
@@ -320,6 +640,63 @@ test('the count statements carry the precedence text', () => {
   // Both statements keep the same base filter of the rows that the sync did not remove.
   for (const statement of [fleet, grid, unfiltered])
     assert.ok(statement.text.includes('u.removed_at IS NULL'), statement.text);
+});
+
+test('the count statement and both admin link counts use the same admin expressions', () => {
+  const fleet = userFleetStatusSql(customerId);
+  // The count statement holds the exact role and 2-step expressions that the script names.
+  assert.ok(fleet.text.includes(ADMIN_ROLE_CASE), fleet.text);
+  assert.ok(fleet.text.includes(TWO_STEP_CASE), fleet.text);
+  assert.ok(
+    fleet.text.includes(
+      `FILTER (WHERE ${STATUS_CASE}='active' AND ${ADMIN_ROLE_CASE} IN ('super','delegated'))`,
+    ),
+    fleet.text,
+  );
+  assert.ok(
+    fleet.text.includes(
+      `FILTER (WHERE ${STATUS_CASE}='active' AND ${ADMIN_ROLE_CASE} IN ('super','delegated') AND ${TWO_STEP_CASE}='not-enrolled')`,
+    ),
+    fleet.text,
+  );
+
+  // The entries come from the built link function, not a copy of the entry list.
+  const linked = { sync: {}, users: { admins: 1, adminsWithoutTwoStep: 1 } };
+  const entriesOf = (key) => {
+    const link = userFleetStatusLink(linked, { section: 'users', key });
+    assert.equal(typeof link, 'string');
+    const filters = new URL(link, 'https://example.invalid').searchParams.get(
+      'filters',
+    );
+    return userDrillThroughSchema.parse(JSON.parse(filters));
+  };
+  const countFor = (predicates) =>
+    userPageSql(customerId, {
+      predicates,
+      sort: { field: 'status', direction: 'asc' },
+      offset: 0,
+      limit: 100,
+    }).count.text;
+
+  const admins = countFor(entriesOf('admins'));
+  assert.ok(admins.includes(`${STATUS_CASE}=ANY(`), admins);
+  assert.ok(admins.includes(`${ADMIN_ROLE_CASE}=ANY(`), admins);
+
+  const withoutTwoStep = countFor(entriesOf('adminsWithoutTwoStep'));
+  assert.ok(withoutTwoStep.includes(`${STATUS_CASE}=ANY(`), withoutTwoStep);
+  assert.ok(withoutTwoStep.includes(`${ADMIN_ROLE_CASE}=ANY(`), withoutTwoStep);
+  assert.ok(withoutTwoStep.includes(`${TWO_STEP_CASE}=ANY(`), withoutTwoStep);
+});
+
+test('the evidence path carries the check and the UTC date of the run', () => {
+  assert.equal(
+    evidencePath('2026-12-05T23:59:59.000Z'),
+    'deployment/evidence/fleet-status-l5-2026-12-05.json',
+  );
+  assert.equal(
+    evidencePath('2026-12-06T00:00:00.000Z'),
+    'deployment/evidence/fleet-status-l5-2026-12-06.json',
+  );
 });
 
 test('the request guard refuses every call outside the one list read', async (t) => {
@@ -462,7 +839,7 @@ test('the sanitizer clears every tenant value, and the guard names a hit', async
 
 test('the guard skips only the three fixed strings of the card', () => {
   const evidence = {
-    check: 'fleet-status-l4',
+    check: 'fleet-status-l5',
     scope: 'https://www.googleapis.com/auth/admin.directory.user.readonly',
     command:
       'node --import ./libs/application-contracts/test-register.mjs deployment/google-proof/fleet-status-users-live.mjs <key-file> <subject> <client-id> <customer-id>',
@@ -491,7 +868,7 @@ test('the guard skips only the three fixed strings of the card', () => {
     { kind: 'family-name', path: 'check' },
   ]);
   // Remove the one data-field occurrence, and every remaining hit sits in a fixed string.
-  assert.deepEqual(leakReport({ ...evidence, check: 'l4' }, identifiers), []);
+  assert.deepEqual(leakReport({ ...evidence, check: 'l5' }, identifiers), []);
 });
 
 test('a family name in a fixed string writes the file, a data-field hit refuses it', async (t) => {
@@ -675,6 +1052,11 @@ test('a schema failure records the issue path and code of the built page schema'
     page: 2,
     issues: [{ path: 'users.0.primaryEmail', code: 'invalid_format' }],
   });
+  // A failed list answers unknown for every finding, the new ones included.
+  assert.deepEqual(
+    Object.values(result.evidence.findings),
+    Array(8).fill('unknown'),
+  );
   // The evidence holds no value of the malformed page.
   assert.equal(JSON.stringify(result.evidence).includes('not-an-email'), false);
   assert.equal(result.evidence.counts.pages, 1);
@@ -698,6 +1080,10 @@ test('a failed first list request keeps its observed list parameters', async (t)
     code: 'permission-denied',
     page: 1,
   });
+  assert.deepEqual(
+    Object.values(result.evidence.findings),
+    Array(8).fill('unknown'),
+  );
   assert.deepEqual(result.evidence.http, { statuses: [403] });
   assert.deepEqual(result.evidence.listParameters, {
     projection: 'full',
