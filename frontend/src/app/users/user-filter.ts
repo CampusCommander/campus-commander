@@ -19,6 +19,7 @@ import {
   type UserPredicate,
 } from '@campus/application-contracts';
 import {
+  ADMIN_ROLE_LABELS,
   DATE_OPERATORS,
   STATUS_LABELS,
   TEXT_OPERATORS,
@@ -31,6 +32,7 @@ import {
   suggestions,
   unitCheck,
   withUnit,
+  type UserAdminRoleValue,
   type UserAttributeColumn,
   type UserField,
   type UserStatusValue,
@@ -80,6 +82,7 @@ export class UserFilter {
   protected readonly to = signal('');
   protected readonly booleanValue = signal(true);
   protected readonly status = signal<readonly UserStatusValue[]>([]);
+  protected readonly adminRole = signal<readonly UserAdminRoleValue[]>([]);
   protected readonly twoStep = signal<readonly UserTwoStepValue[]>([]);
   protected readonly unitValues = signal<readonly string[]>([]);
   protected readonly unitSearch = signal('');
@@ -87,6 +90,10 @@ export class UserFilter {
   protected readonly dateOperators = DATE_OPERATORS;
   protected readonly statusOptions = Object.entries(STATUS_LABELS) as [
     UserStatusValue,
+    string,
+  ][];
+  protected readonly adminRoleOptions = Object.entries(ADMIN_ROLE_LABELS) as [
+    UserAdminRoleValue,
     string,
   ][];
   protected readonly twoStepOptions = Object.entries(TWO_STEP_LABELS) as [
@@ -164,6 +171,8 @@ export class UserFilter {
     if ('kind' in field) {
       if (field.kind === 'status')
         return { field: field.id, operator: 'is', values: this.status() };
+      if (field.kind === 'adminRole')
+        return { field: field.id, operator: 'is', values: this.adminRole() };
       if (field.kind === 'boolean')
         return { field: field.id, operator: 'is', values: this.twoStep() };
       if (field.kind === 'orgUnit')
@@ -285,6 +294,7 @@ export class UserFilter {
     this.to.set('');
     this.booleanValue.set(true);
     this.status.set([]);
+    this.adminRole.set([]);
     this.twoStep.set([]);
     this.unitValues.set([]);
     this.unitSearch.set('');
@@ -323,6 +333,8 @@ export class UserFilter {
     // Reopening a chip keeps its operator. Only the operator control shows it (R5).
     this.operator.set(predicate.operator);
     if (predicate.field === 'status') this.status.set(predicate.values);
+    else if (predicate.field === 'adminRole')
+      this.adminRole.set(predicate.values);
     else if (predicate.field === 'twoStep') this.twoStep.set(predicate.values);
     else if (predicate.field === 'orgUnitPath')
       this.unitValues.set(predicate.values);
@@ -336,6 +348,14 @@ export class UserFilter {
 
   protected toggleStatus(value: UserStatusValue, checked: boolean): void {
     this.status.update((values) =>
+      checked
+        ? [...values.filter((item) => item !== value), value]
+        : values.filter((item) => item !== value),
+    );
+  }
+
+  protected toggleAdminRole(value: UserAdminRoleValue, checked: boolean): void {
+    this.adminRole.update((values) =>
       checked
         ? [...values.filter((item) => item !== value), value]
         : values.filter((item) => item !== value),

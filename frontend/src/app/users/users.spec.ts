@@ -418,6 +418,30 @@ describe('the Users page', () => {
     expect(store.setPredicates).toHaveBeenCalledWith([]);
   });
 
+  it('names the Admin role chip and its remove button', () => {
+    setup({
+      sync: ready(),
+      predicates: [
+        { field: 'adminRole', operator: 'is', values: ['super', 'delegated'] },
+      ],
+      page: { matching: 9, total: 6240, observedAt: null },
+    });
+    const fixture = render();
+    const chips = (fixture.nativeElement as HTMLElement).querySelectorAll(
+      '.chip-body',
+    );
+    expect(chips).toHaveLength(1);
+    expect(chips[0].textContent?.trim()).toBe(
+      'Admin role · Super admin, Delegated admin',
+    );
+    const remove = (fixture.nativeElement as HTMLElement).querySelector(
+      '.chip-remove',
+    );
+    expect(remove?.getAttribute('aria-label')).toBe(
+      'Remove filter Admin role · Super admin, Delegated admin',
+    );
+  });
+
   it('announces a stale directory with the stale user count', () => {
     setup({
       sync: ready(),

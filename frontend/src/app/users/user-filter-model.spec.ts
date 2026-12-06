@@ -1,5 +1,8 @@
 import { describe, expect, it } from 'vitest';
-import type { UserAttributeCategory } from '@campus/application-contracts';
+import type {
+  UserAttributeCategory,
+  UserPredicate,
+} from '@campus/application-contracts';
 import {
   canonicalPredicates,
   filterModelFromPredicates,
@@ -295,6 +298,22 @@ describe('the filter model that shows the chips', () => {
     };
     expect(canonicalPredicates([hasValue], attributes)).toEqual([hasValue]);
     expect(samePredicates([hasValue], [], attributes)).toBe(false);
+  });
+
+  it('orders the Admin role chip between Status and 2-step verification (V3-5 A)', () => {
+    // A landing passes the entries in link order. The chips follow column order.
+    const predicates: UserPredicate[] = [
+      { field: 'twoStep', operator: 'is', values: ['not-enrolled'] },
+      {
+        field: 'adminRole',
+        operator: 'is',
+        values: ['super', 'delegated'],
+      },
+      { field: 'status', operator: 'is', values: ['active'] },
+    ];
+    expect(
+      canonicalPredicates(predicates).map((predicate) => predicate.field),
+    ).toEqual(['status', 'adminRole', 'twoStep']);
   });
 
   it('merges a kept filter after the grid filters and lets a grid filter win its field (R4)', () => {

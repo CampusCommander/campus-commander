@@ -314,4 +314,96 @@ describe('UserFilter', () => {
       operator: 'isEmpty',
     } satisfies UserPredicate);
   });
+
+  it('opens the Admin role editor with its three values in order', async () => {
+    const fixture = setup();
+    button(fixture, 'Add a filter').click();
+    await settle(fixture);
+    type(fixture, 'admin');
+    press(fixture, 'Enter');
+    await settle(fixture);
+    const dialog = adminRoleDialog(fixture);
+    // The heading names the dialog and the fieldset legend repeats the field label.
+    expect(dialog.querySelector('h2')?.textContent?.trim()).toBe('Admin role');
+    expect(dialog.querySelector('legend')?.textContent?.trim()).toBe(
+      'Admin role',
+    );
+    const options = optionsOf(dialog);
+    expect(options.map((input) => labelOf(input))).toEqual([
+      'Super admin',
+      'Delegated admin',
+      'Not an admin',
+    ]);
+    // No value is chosen yet, so Apply stays disabled as the built set editor has it.
+    expect(options.some((input) => input.checked)).toBe(false);
+    expect(button(fixture, 'Apply').disabled).toBe(true);
+  });
+
+  it('applies both checked Admin role values', async () => {
+    const fixture = setup();
+    const applied = vi.fn();
+    fixture.componentInstance.applied.subscribe(applied);
+    button(fixture, 'Add a filter').click();
+    await settle(fixture);
+    type(fixture, 'admin');
+    press(fixture, 'Enter');
+    await settle(fixture);
+    choose(adminRoleDialog(fixture), 'Super admin');
+    choose(adminRoleDialog(fixture), 'Delegated admin');
+    fixture.detectChanges();
+    button(fixture, 'Apply').click();
+    expect(applied).toHaveBeenCalledWith({
+      field: 'adminRole',
+      operator: 'is',
+      values: ['super', 'delegated'],
+    } satisfies UserPredicate);
+  });
+
+  it('reopens an Admin role chip with its checked values', async () => {
+    const fixture = TestBed.createComponent(UserFilter);
+    const applied = vi.fn();
+    fixture.componentInstance.applied.subscribe(applied);
+    fixture.componentRef.setInput('attributes', [grade]);
+    fixture.componentRef.setInput('editing', {
+      field: 'adminRole',
+      operator: 'is',
+      values: ['super', 'delegated'],
+    } satisfies UserPredicate);
+    fixture.detectChanges();
+    document.body.append(root(fixture));
+    await settle(fixture);
+    const options = optionsOf(adminRoleDialog(fixture));
+    expect(options.map((input) => input.checked)).toEqual([true, true, false]);
+    button(fixture, 'Apply').click();
+    expect(applied).toHaveBeenCalledWith({
+      field: 'adminRole',
+      operator: 'is',
+      values: ['super', 'delegated'],
+    } satisfies UserPredicate);
+  });
 });
+
+/** The Admin role editor of the open filter. */
+function adminRoleDialog(fixture: ComponentFixture<UserFilter>): HTMLElement {
+  const dialog = root(fixture).querySelector<HTMLElement>('[role="dialog"]');
+  if (!dialog) throw new Error('No dialog');
+  return dialog;
+}
+
+function optionsOf(dialog: HTMLElement): HTMLInputElement[] {
+  return Array.from(
+    dialog.querySelectorAll<HTMLInputElement>('input[type="checkbox"]'),
+  );
+}
+
+function labelOf(input: HTMLInputElement): string {
+  return input.parentElement?.textContent?.trim() ?? '';
+}
+
+/** Check one Admin role option as a person does with the pointer. */
+function choose(dialog: HTMLElement, label: string): void {
+  const input = optionsOf(dialog).find((option) => labelOf(option) === label);
+  if (!input) throw new Error(`No option ${label}`);
+  input.checked = true;
+  input.dispatchEvent(new Event('change'));
+}

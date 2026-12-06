@@ -1,7 +1,10 @@
 import { mkdirSync } from 'node:fs';
-import { expect, test, type Page } from '@playwright/test';
+import AxeBuilder from '@axe-core/playwright';
+import { expect, test, type Locator, type Page } from '@playwright/test';
 import {
   GOOGLE_HEALTH_CAPABILITY_IDS,
+  userFleetStatusLink,
+  userFleetStatusSchema,
   userPageSchema,
 } from '@campus/application-contracts';
 import { installLiveStreams } from './live-streams';
@@ -30,6 +33,26 @@ const grants = [
   { action: 'customer:read', scope: { kind: 'platform' } },
   { action: 'schools:read', scope: { kind: 'district', customerId } },
   { action: 'platform-users:read', scope: { kind: 'platform' } },
+  { action: 'job-settings:read', scope: { kind: 'platform' } },
+];
+
+/**
+ * The Platform Admin navigation of stored frames 01 to 08, in order. Job settings
+ * sits between Customer settings and Your account (frames 11 and 12).
+ */
+const approvedNavigation = [
+  'Devices',
+  'Users',
+  'Fleet Status',
+  'Jobs',
+  'Google connection',
+  'Customer settings',
+  'Job settings',
+  'Your account',
+  'Diagnostics',
+  'Schools',
+  'Platform access',
+  'Platform invitations',
 ];
 
 const sync = {
@@ -56,7 +79,19 @@ const people = [
   ['Grace Kim', '/Students/High School'],
 ];
 
-function rowOf(name: string, orgUnitPath: string, index: number) {
+function rowOf(
+  name: string,
+  orgUnitPath: string,
+  index: number,
+  /** The admin rows of frames 11 and 12 differ from the suspended rows in these facts. */
+  overrides: {
+    suspended?: boolean;
+    suspensionReason?: string | null;
+    twoStepEnrolled?: boolean;
+    isAdmin?: boolean;
+    isDelegatedAdmin?: boolean;
+  } = {},
+) {
   const [givenName, familyName] = name.split(' ');
   return {
     userId: `1100000000000000${String(index + 1).padStart(4, '0')}`,
@@ -80,6 +115,7 @@ function rowOf(name: string, orgUnitPath: string, index: number) {
     lastEntitySync: observedAt,
     stale: false,
     recordVersion: 1,
+    ...overrides,
   };
 }
 
@@ -93,6 +129,30 @@ const pageRows = Array.from({ length: 112 }, (_, index) => {
     index,
   );
 });
+
+/**
+ * The nine admins of frames 11 and 12: one Super admin and eight Delegated admins in `/Staff`,
+ * all active, and none enrolled in 2-step verification (notes, Scenario and data).
+ */
+const adminRows = [
+  'Andrea Walsh',
+  'Ben Okafor',
+  'Chris Delgado',
+  'Diane Foster',
+  'Eric Lindqvist',
+  'Hannah Cole',
+  'Marcus Reid',
+  'Priya Nair',
+  'Tom Becker',
+].map((name, index) =>
+  rowOf(name, '/Staff', index, {
+    suspended: false,
+    suspensionReason: null,
+    twoStepEnrolled: false,
+    isAdmin: name === 'Chris Delgado',
+    isDelegatedAdmin: name !== 'Chris Delgado',
+  }),
+);
 
 /** The user count answer that a `/Students` landing expands. */
 const fleetAnswer = {
@@ -151,6 +211,10 @@ const fleetAnswer = {
 interface SignInOptions {
   /** The count answer stays held until the test releases it, so the test can read the query order. */
   holdCount?: Promise<void>;
+  /** The rows that the users query answers. The default is the 112 suspended users. */
+  rows?: readonly unknown[];
+  /** The count of matching users in the query answer. */
+  matching?: number;
 }
 
 async function signIn(page: Page, options: SignInOptions = {}) {
@@ -223,8 +287,8 @@ async function signIn(page: Page, options: SignInOptions = {}) {
       return route.fulfill({
         json: {
           page: userPageSchema.parse({
-            rows: pageRows.slice(offset, offset + limit),
-            matching: 112,
+            rows: (options.rows ?? pageRows).slice(offset, offset + limit),
+            matching: options.matching ?? 112,
             total: 6240,
             observedAt,
             refreshJobId: null,
@@ -316,6 +380,16 @@ async function signIn(page: Page, options: SignInOptions = {}) {
       });
     if (path === '/api/jobs/activity')
       return route.fulfill({ json: { summary: null } });
+    // The review build header of the frames shows Services ready for a Platform Admin. The
+    // footer reads an observation older than 60 s as unavailable, so this one stays fresh.
+    if (path === '/api/diagnostics')
+      return route.fulfill({
+        json: {
+          status: 'ready',
+          observedAt: new Date().toISOString(),
+          checks: [],
+        },
+      });
     if (path === '/api/auth/preferences')
       return route.fulfill({ json: request.postDataJSON() });
     return route.fulfill({ status: 404, json: {} });
@@ -326,10 +400,61 @@ async function signIn(page: Page, options: SignInOptions = {}) {
 const filtersUrl = (entries: unknown[]) =>
   '/users?filters=' + encodeURIComponent(JSON.stringify(entries));
 
-async function shot(page: Page, name: string) {
+async function shot(page: Page, name: string, fullPage = false) {
   await page.evaluate(() => window.scrollTo(0, 0));
   await page.evaluate(() => document.fonts.ready);
-  await page.screenshot({ path: `${scratch}/${name}.png` });
+  await page.screenshot({ path: `${scratch}/${name}.png`, fullPage });
+}
+
+/** The approved frames are light. The dark run proves the tokens hold (acceptance 6). */
+async function setTheme(page: Page, theme: 'light' | 'dark') {
+  await page.evaluate((value) => {
+    document.documentElement.dataset['theme'] = value;
+  }, theme);
+}
+
+/**
+ * The state 11 and 12 landing: the Admins without 2-step verification link of the count answer,
+ * as the Fleet Status page builds it (V3-6 A).
+ */
+function adminsWithoutTwoStepLink(): string {
+  const link = userFleetStatusLink(userFleetStatusSchema.parse(fleetAnswer), {
+    section: 'users',
+    key: 'adminsWithoutTwoStep',
+  });
+  if (!link) throw new Error('The count answer builds no admin link');
+  return link;
+}
+
+/** Press Tab until the control holds focus, as a keyboard user reaches it (UI-09). */
+async function tabTo(page: Page, target: Locator, limit = 80): Promise<void> {
+  for (let index = 0; index < limit; index++) {
+    if (await target.evaluate((element) => element === document.activeElement))
+      return;
+    await page.keyboard.press('Tab');
+  }
+  throw new Error('Tab did not reach the control');
+}
+
+/** UI-09: the page has no axe violation in either state. */
+async function axe(page: Page): Promise<void> {
+  // A Material ripple shades its button while it runs. Let it settle before the contrast check.
+  await page.waitForTimeout(500);
+  expect((await new AxeBuilder({ page }).analyze()).violations).toEqual([]);
+}
+
+/**
+ * The frame persona keeps every Platform Admin navigation row. Job settings is the
+ * row between Customer settings and Your account (frames 11 and 12).
+ */
+async function expectApprovedNavigation(page: Page): Promise<void> {
+  const labels = await page
+    .getByRole('navigation')
+    .getByRole('link')
+    .evaluateAll((links) =>
+      links.map((link) => link.getAttribute('aria-label')),
+    );
+  expect(labels).toEqual(approvedNavigation);
 }
 
 test('lands the Suspended 112 link with one chip, no note box, and no filters', async ({
@@ -441,4 +566,229 @@ test('keeps the filters and shows the line for an invalid link', async ({
   await expect(page.locator('.chip-body')).toHaveCount(0);
   await expect(page.getByText('Selected on current page: 0')).toBeVisible();
   await shot(page, 'invalid-link');
+});
+
+test('lands the Admins without 2-step verification link without the Admin role column', async ({
+  page,
+}) => {
+  const queries: {
+    predicates?: { field?: string; operator?: string; values?: string[] }[];
+  }[] = [];
+  page.on('request', (request) => {
+    if (new URL(request.url()).pathname === '/api/users/query')
+      queries.push(request.postDataJSON());
+  });
+  await signIn(page, { rows: adminRows, matching: 9 });
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.goto(adminsWithoutTwoStepLink());
+  await expect(
+    page.getByRole('heading', { name: 'Users', exact: true }),
+  ).toBeVisible();
+  await expectApprovedNavigation(page);
+  // V3-5 A: the chips follow column order, Status, Admin role, 2-step verification.
+  const chips = page.locator('.chip-body');
+  await expect(chips).toHaveCount(3);
+  await expect(chips.nth(0)).toHaveText('Status · Active');
+  await expect(chips.nth(1)).toHaveText(
+    'Admin role · Super admin, Delegated admin',
+  );
+  await expect(chips.nth(2)).toHaveText('2-step verification · Not enrolled');
+  // The drill-through count equals the card count, and the grid holds 9 rows.
+  await expect(
+    page.getByText('9 matching users · 6,240 in district'),
+  ).toBeVisible();
+  await expect(
+    page.getByRole('gridcell', { name: 'Chris Delgado', exact: true }),
+  ).toBeVisible();
+  // V3-6 A: a count link sets filters only and never shows the Admin role column.
+  await expect(
+    page.getByRole('columnheader', { name: 'Admin role', exact: true }),
+  ).toHaveCount(0);
+  await expect(page).not.toHaveURL(/filters=/);
+  // The link's three predicates reach the users query in chip order.
+  const landed = queries.filter((query) => query.predicates?.length === 3);
+  expect(landed.length).toBeGreaterThan(0);
+  expect(
+    landed[0].predicates?.map((predicate) => [
+      predicate.field,
+      predicate.operator,
+      predicate.values,
+    ]),
+  ).toEqual([
+    ['status', 'is', ['active']],
+    ['adminRole', 'is', ['super', 'delegated']],
+    ['twoStep', 'is', ['not-enrolled']],
+  ]);
+  await shot(page, '11-landing-admin-link-no-column', true);
+});
+
+test('reproduces states 11 and 12: the Admin role column and its chip editor by keyboard', async ({
+  page,
+}) => {
+  await signIn(page, { rows: adminRows, matching: 9 });
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.goto(adminsWithoutTwoStepLink());
+  await expect(page.locator('.chip-body')).toHaveCount(3);
+  await expect(
+    page.getByRole('gridcell', { name: 'Chris Delgado', exact: true }),
+  ).toBeVisible();
+
+  // State 11: the person shows the Admin role column in the Columns panel, by keyboard.
+  const columnsTab = page.getByRole('tab', { name: 'Columns', exact: true });
+  await columnsTab.focus();
+  await page.keyboard.press('Enter');
+  const panel = page.locator('.lgr-columns-tool-panel');
+  await expect(panel).toBeVisible();
+  const show = page.locator(
+    '.lgr-columns-tool-panel .lgr-columns-row[data-column-id="adminRole"] input[type="checkbox"]',
+  );
+  // The column starts hidden, so the panel lists Admin role unchecked.
+  await expect(show).not.toBeChecked();
+  await tabTo(page, show);
+  await page.keyboard.press('Space');
+  await expect(show).toBeChecked();
+  // The picker lists Admin role right after Status (V3-5 A).
+  const picked = await page
+    .locator('.lgr-columns-row')
+    .evaluateAll((list) =>
+      list.map((row) => row.getAttribute('data-column-id')),
+    );
+  expect(picked[picked.indexOf('status') + 1]).toBe('adminRole');
+  // The Columns tab closes the panel again, by keyboard.
+  await columnsTab.focus();
+  await page.keyboard.press('Enter');
+  await expect(panel).toBeHidden();
+
+  // The column sits beside Status, shows the role as text, and offers no sort.
+  const header = page.locator('.ag-header-cell[col-id="adminRole"]').first();
+  await expect(header).toBeVisible();
+  await expect(header.getByText('Admin role', { exact: true })).toBeVisible();
+  const columnIndex = async (id: string) =>
+    Number(
+      await page
+        .locator(`.ag-header-cell[col-id="${id}"]`)
+        .first()
+        .getAttribute('aria-colindex'),
+    );
+  expect(await columnIndex('adminRole')).toBe(
+    (await columnIndex('status')) + 1,
+  );
+  await expect(header).not.toHaveAttribute('aria-sort', /./);
+  // The rows read Super admin for the user with the admin flag, and Delegated admin otherwise.
+  await expect(
+    page.getByRole('gridcell', { name: 'Super admin', exact: true }),
+  ).toHaveCount(1);
+  await expect(
+    page.getByRole('gridcell', { name: 'Delegated admin', exact: true }),
+  ).toHaveCount(8);
+  // The grid settles the column run after the panel closes: Admin role takes its
+  // 165 px default and the next column starts after it, with no overlap.
+  const headerLeft = (id: string) =>
+    page
+      .locator(`.ag-header-cell[col-id="${id}"]`)
+      .first()
+      .evaluate((element) => element.getBoundingClientRect().left);
+  await expect
+    .poll(async () =>
+      Math.round(
+        (await headerLeft('lastLoginTime')) - (await headerLeft('adminRole')),
+      ),
+    )
+    .toBe(165);
+
+  // R2: the approved footer draws a 48 px paging panel. The horizontal scrollbar
+  // sits below the ninth row, so Tom Becker's name and selection checkbox stay
+  // readable and clickable. The bar keeps its horizontal control and overflow.
+  await expectApprovedNavigation(page);
+  const footer = await page.evaluate(() => {
+    const round = (value: number) => Math.round(value * 100) / 100;
+    const paging = document.querySelector('.ag-paging-panel');
+    const scroll = document.querySelector('.ag-body-horizontal-scroll');
+    const scrollViewport = document.querySelector(
+      '.ag-body-horizontal-scroll-viewport',
+    );
+    const lastRow = document.querySelector('[row-index="8"]');
+    const name = lastRow?.querySelector('[col-id="fullName"] a');
+    const checkbox = lastRow?.querySelector('input[type="checkbox"]');
+    const nameRect = name?.getBoundingClientRect();
+    const checkboxRect = checkbox?.getBoundingClientRect();
+    const scrollRect = scroll?.getBoundingClientRect();
+    const nameHit =
+      nameRect === undefined
+        ? null
+        : document.elementFromPoint(nameRect.left + 8, nameRect.bottom - 2);
+    const scrollHit =
+      scrollRect === undefined
+        ? null
+        : document.elementFromPoint(
+            scrollRect.left + 8,
+            scrollRect.top + scrollRect.height / 2,
+          );
+    return {
+      pagingHeight: paging ? round(paging.getBoundingClientRect().height) : 0,
+      nameBottom: nameRect ? round(nameRect.bottom) : Number.POSITIVE_INFINITY,
+      checkboxBottom: checkboxRect
+        ? round(checkboxRect.bottom)
+        : Number.POSITIVE_INFINITY,
+      scrollTop: scrollRect ? round(scrollRect.top) : 0,
+      nameHit: nameHit?.closest('[col-id="fullName"]') ? 'name' : null,
+      scrollHit: scrollHit?.closest('.ag-body-horizontal-scroll')
+        ? true
+        : false,
+      scrollWidth: scrollViewport?.scrollWidth ?? 0,
+      clientWidth: scrollViewport?.clientWidth ?? 0,
+    };
+  });
+  expect(footer.pagingHeight).toBe(48);
+  expect(footer.nameBottom).toBeLessThanOrEqual(footer.scrollTop);
+  expect(footer.checkboxBottom).toBeLessThanOrEqual(footer.scrollTop);
+  expect(footer.nameHit).toBe('name');
+  expect(footer.scrollHit).toBe(true);
+  expect(footer.scrollWidth).toBeGreaterThan(footer.clientWidth);
+
+  await shot(page, '11-drill-users-admins-no-2sv', true);
+  await axe(page);
+  await setTheme(page, 'dark');
+  await shot(page, '11-drill-users-admins-no-2sv-dark', true);
+  await axe(page);
+  await setTheme(page, 'light');
+
+  // State 12: the Admin role chip opens its editor after the chips, by keyboard.
+  const chip = page.getByRole('button', {
+    name: 'Admin role · Super admin, Delegated admin',
+    exact: true,
+  });
+  await chip.focus();
+  await page.keyboard.press('Enter');
+  const dialog = page.getByRole('dialog');
+  await expect(dialog).toBeVisible();
+  await expect(
+    dialog.getByRole('heading', { name: 'Admin role', exact: true }),
+  ).toBeVisible();
+  await expect(dialog.locator('legend')).toHaveText('Admin role');
+  const labels = dialog.locator('label.check');
+  await expect(labels).toHaveCount(3);
+  expect((await labels.allTextContents()).map((text) => text.trim())).toEqual([
+    'Super admin',
+    'Delegated admin',
+    'Not an admin',
+  ]);
+  const options = dialog.locator('input[type="checkbox"]');
+  await expect(options.nth(0)).toBeChecked();
+  await expect(options.nth(1)).toBeChecked();
+  await expect(options.nth(2)).not.toBeChecked();
+  await shot(page, '12-users-admin-role-filter', true);
+  await axe(page);
+  await setTheme(page, 'dark');
+  await shot(page, '12-users-admin-role-filter-dark', true);
+  await axe(page);
+  await setTheme(page, 'light');
+
+  // Cancel keeps the chip and returns focus to it (UI-09).
+  const cancel = dialog.getByRole('button', { name: 'Cancel', exact: true });
+  await tabTo(page, cancel);
+  await page.keyboard.press('Enter');
+  await expect(dialog).toBeHidden();
+  await expect(chip).toBeFocused();
+  await expect(page.locator('.chip-body')).toHaveCount(3);
 });
