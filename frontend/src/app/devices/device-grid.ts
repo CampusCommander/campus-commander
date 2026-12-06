@@ -93,7 +93,7 @@ import {
   DeviceOrgUnitTreeStore,
   type OrgUnitTreeRow,
 } from './device-org-unit-tree.store';
-import type { DeviceRowRefresh } from './device-row-refresh';
+import type { EntityRowRefresh } from '../entity-kit/entity-row-refresh';
 import { DEVICE_GRID_ID } from './device-selection';
 import { DeviceStatusPanel } from './device-status-panel';
 import { DEVICE_FIELDS, type DeviceSortField } from './device-fields';
@@ -268,7 +268,7 @@ export class DeviceGrid implements OnInit {
     pendingScope?: (ids: readonly string[] | null) => void;
   }>();
   /** Refresh signals update the rows this grid holds. */
-  readonly rowRefresh = input<DeviceRowRefresh | null>(null);
+  readonly rowRefresh = input<EntityRowRefresh<DeviceRow> | null>(null);
   /** The selection footer lives in the status bar. LibreGrid fills it on ready. */
   private readonly footer = document.createElement('div');
   /** Counts and freshness render here, inside the status bar (GRID-01). */

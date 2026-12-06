@@ -16,7 +16,6 @@ import {
   userPageSchema,
   userRowSchema,
   userSelectionRefreshSchema,
-  userStreamEventSchema,
   userSyncStateSchema,
   type DeviceSyncFailure,
   type UserAttributeCategories,
@@ -26,15 +25,34 @@ import {
   type UserPage,
   type UserPredicate,
   type UserRow,
+  type UserStreamEvent,
   type UserSyncState,
 } from '@campus/application-contracts';
 import { z } from 'zod';
 import type { GridState } from 'ag-grid-community';
 import { AuthStore } from '../auth.store';
 import { CustomerStore } from '../customer-settings/customer.store';
+import {
+  entityRequest,
+  refreshHeldRows,
+  relativeToRoute,
+} from '../entity-kit/entity-api';
+import { EntityFeed } from '../entity-kit/entity-feed';
+import {
+  DOMAIN_REFRESHED_TEXT,
+  domainFailureText,
+  nothingSelectedText,
+  refreshAlreadyReadingText,
+  refreshStartFailureText,
+  refreshStartedText,
+  selectionExpiredText,
+  selectionTooLargeText,
+} from '../entity-kit/entity-messages';
+import { EntityRowRefresh } from '../entity-kit/entity-row-refresh';
 import { ConnectionStore } from '../google-connection/connection.store';
-import { LiveFeeds, type LiveFeedSubscription } from '../jobs/live-feeds';
+import { LiveFeeds } from '../jobs/live-feeds';
 import type { UserView } from './user-datasource';
+import { userDescriptor } from './user-descriptor';
 import { samePredicates } from './user-filter-model';
 import {
   USER_GRID_ID,
@@ -47,17 +65,6 @@ import {
   categoryNeedsConnection,
   type UserAttributeColumn,
 } from './user-fields';
-import { UserRowRefresh } from './user-row-refresh';
-import {
-  DOMAIN_REFRESHED_TEXT,
-  NOTHING_SELECTED_TEXT,
-  SELECTION_EXPIRED_TEXT,
-  SELECTION_TOO_LARGE_TEXT,
-  domainFailureText,
-  refreshAlreadyReadingText,
-  refreshStartFailureText,
-  refreshStartedText,
-} from './user-refresh-messages';
 
 export function usersReadable(auth: InstanceType<typeof AuthStore>): boolean {
   return (
@@ -259,19 +266,35 @@ export class UsersStore {
   readonly revision = signal(0);
   /** Bumps when the API says the selection ended. The grid re-resolves its rows. */
   readonly selectionRevision = signal(0);
-  readonly rowRefresh = new UserRowRefresh();
+  readonly rowRefresh = new EntityRowRefresh(userDescriptor);
 
   /** The filters and attributes that the selection provider reads. */
   readonly selection = new UserSelectionProvider(
-    (path, body, owns) => this.call(path, body, owns),
+    (path, body, owns) =>
+      this.call(relativeToRoute(userDescriptor, path), body, owns),
     () => ({ predicates: this.predicates(), attributes: this.attributes() }),
   );
   readonly selectionTab = userSelectionTab();
 
-  private feed: LiveFeedSubscription | null = null;
+  /** This store's place on the tab's shared connection. The last store to leave closes it. */
+  private readonly feed = new EntityFeed(userDescriptor, {
+    feeds: this.feeds,
+    open: () => this.eventSource('/api/events'),
+    opened: (replaced) => {
+      if (this.follows()) void this.onStreamOpen(replaced);
+    },
+    event: (event) => {
+      if (this.follows()) this.onEvent(event);
+    },
+    closed: () => {
+      if (this.follows()) this.streamInterrupted = true;
+    },
+  });
   private streamWanted = false;
   private streamOpened = false;
   private streamInterrupted = false;
+  /** The person whose stream this store follows. A callback of an earlier person lands nowhere. */
+  private followEpoch = -1;
   /** Bumps when another person signs in. Answers of the earlier person never publish. */
   private epoch = 0;
   private readonly requests = new Set<number>();
@@ -315,6 +338,11 @@ export class UsersStore {
     return epoch === this.epoch;
   }
 
+  /** True while the followed stream still belongs to the current person. */
+  private follows(): boolean {
+    return this.owns(this.followEpoch);
+  }
+
   /** Another person signed in. Browsing state belongs to one person. */
   private reset(): void {
     this.epoch++;
@@ -356,25 +384,26 @@ export class UsersStore {
     clearTimeout(this.recountTimer);
     this.recountTimer = undefined;
     this.revision.update((value) => value + 1);
-    this.feed?.close();
-    this.feed = null;
+    this.feed.close();
     if (this.streamWanted) void this.connect();
   }
 
   /** One request. Only the person who started it may change the offline state. */
-  private async call(
+  private call(
     path: string,
     body?: unknown,
     owns: () => boolean = () => true,
   ): Promise<Response | null> {
-    try {
-      const response = await this.auth.request(path, body);
-      if (owns()) this.offline.set(false);
-      return response;
-    } catch {
-      if (owns()) this.offline.set(true);
-      return null;
-    }
+    return entityRequest(
+      userDescriptor,
+      {
+        auth: this.auth,
+        offline: (offline) => this.offline.set(offline),
+        owns,
+      },
+      path,
+      body,
+    );
   }
 
   /** Users mounted: read the status and the categories, then follow the users feed. */
@@ -390,8 +419,7 @@ export class UsersStore {
   /** Users left: close the subscription and drop pending timers. */
   leave(): void {
     this.streamWanted = false;
-    this.feed?.close();
-    this.feed = null;
+    this.feed.close();
     this.refreshSequence++;
     this.refreshStatus.set('');
     clearTimeout(this.recountTimer);
@@ -401,7 +429,7 @@ export class UsersStore {
   private resume(): void {
     this.revision.update((value) => value + 1);
     if (!this.streamWanted) return;
-    if (this.feed) this.feed.resume();
+    if (this.feed.following) this.feed.resume();
     else void this.connect();
   }
 
@@ -419,29 +447,16 @@ export class UsersStore {
   }
 
   private closeFeed(): void {
-    this.feed?.close();
-    this.feed = null;
+    this.feed.close();
   }
 
   /** Subscribes to the tab's one connection. Other stores keep it while this store follows. */
   private follow(epoch: number): void {
-    if (this.feed) return;
+    if (this.feed.following) return;
     this.streamOpened = false;
     this.streamInterrupted = false;
-    const owns = () => this.owns(epoch);
-    this.feed = this.feeds.subscribe('/api/events', {
-      open: () => this.eventSource('/api/events'),
-      events: ['entity-batch', 'job-finished', 'full-sync', 'schema-change'],
-      opened: (replaced) => {
-        if (owns()) void this.onStreamOpen(replaced);
-      },
-      changed: (data) => {
-        if (owns()) this.onEvent(data);
-      },
-      closed: () => {
-        if (owns()) this.streamInterrupted = true;
-      },
-    });
+    this.followEpoch = epoch;
+    this.feed.follow();
   }
 
   /** The browser's EventSource. A test replaces this method. */
@@ -467,7 +482,7 @@ export class UsersStore {
 
   private async readSync(epoch: number): Promise<'read' | 'denied' | 'failed'> {
     const owns = () => this.owns(epoch);
-    const response = await this.call('/api/users/sync', undefined, owns);
+    const response = await this.call('/sync', undefined, owns);
     if (!this.owns(epoch)) return 'failed';
     if (!response) {
       this.failStatus('User directory status is unavailable.', true);
@@ -514,16 +529,14 @@ export class UsersStore {
     const epoch = this.epoch;
     const attempt = this.beginRefresh();
     try {
-      const response = await this.call('/api/users/sync', {}, () =>
-        this.owns(epoch),
-      );
+      const response = await this.call('/sync', {}, () => this.owns(epoch));
       if (!this.owns(epoch) || !attempt.current() || !response) return;
       const body = await response.json().catch(() => null);
       if (!this.owns(epoch) || !attempt.current()) return;
       if (response.status === 409 && body?.reason === 'user-sync-running') {
         await this.loadSync();
       } else if (!response.ok) {
-        this.error.set(refreshStartFailureText(body?.reason));
+        this.error.set(refreshStartFailureText(userDescriptor, body?.reason));
       } else {
         const started = userSyncStateSchema.safeParse(body?.sync);
         if (!started.success) {
@@ -544,7 +557,7 @@ export class UsersStore {
     const attempt = this.beginRefresh();
     try {
       const response = await this.call(
-        '/api/users/selection/refresh',
+        '/selection/refresh',
         {
           gridId: USER_GRID_ID,
           tabId: this.selectionTab,
@@ -563,8 +576,8 @@ export class UsersStore {
         this.error.set('');
         this.refreshStatus.set(
           refresh.data.jobId === null
-            ? refreshAlreadyReadingText(refresh.data.selected)
-            : refreshStartedText(refresh.data.selected),
+            ? refreshAlreadyReadingText(userDescriptor, refresh.data.selected)
+            : refreshStartedText(userDescriptor, refresh.data.selected),
         );
         return;
       }
@@ -572,20 +585,20 @@ export class UsersStore {
       if (response.status === 409 && body?.reason === 'selection-expired') {
         // A section 11: an expired selection shows as empty (R10).
         this.selectionEnded();
-        this.refreshStatus.set(SELECTION_EXPIRED_TEXT);
+        this.refreshStatus.set(selectionExpiredText(userDescriptor));
       } else if (
         response.status === 422 &&
         body?.reason === 'nothing-selected'
       ) {
         this.selectionEnded();
-        this.refreshStatus.set(NOTHING_SELECTED_TEXT);
+        this.refreshStatus.set(nothingSelectedText(userDescriptor));
       } else if (
         response.status === 422 &&
         body?.reason === 'selection-too-large'
       )
-        this.refreshStatus.set(SELECTION_TOO_LARGE_TEXT);
+        this.refreshStatus.set(selectionTooLargeText(userDescriptor));
       else {
-        this.error.set(refreshStartFailureText(body?.reason));
+        this.error.set(refreshStartFailureText(userDescriptor, body?.reason));
         return;
       }
       this.error.set('');
@@ -605,7 +618,7 @@ export class UsersStore {
     const epoch = this.epoch;
     const attempt = this.beginRefresh();
     try {
-      const response = await this.call('/api/users/domain/refresh', {}, () =>
+      const response = await this.call('/domain/refresh', {}, () =>
         this.owns(epoch),
       );
       if (!this.owns(epoch) || !attempt.current() || !response) return;
@@ -617,7 +630,7 @@ export class UsersStore {
       }
       if (!response.ok) {
         if (response.status === 401) return;
-        this.error.set(refreshStartFailureText(body?.reason));
+        this.error.set(refreshStartFailureText(userDescriptor, body?.reason));
         return;
       }
       const answer = userDomainRefreshSchema.safeParse(body?.refresh);
@@ -632,7 +645,9 @@ export class UsersStore {
         void this.customer.refresh();
         void this.connection.refresh();
       } else {
-        this.refreshStatus.set(domainFailureText(answer.data.domain.reason));
+        this.refreshStatus.set(
+          domainFailureText(userDescriptor, answer.data.domain.reason),
+        );
       }
     } finally {
       attempt.end();
@@ -658,7 +673,7 @@ export class UsersStore {
     if (!(await this.loadSync())) return;
     this.revision.update((value) => value + 1);
     if (!this.streamWanted) return;
-    if (!this.feed) {
+    if (!this.feed.following) {
       void this.connect();
       return;
     }
@@ -671,7 +686,7 @@ export class UsersStore {
     const revision = this.revision();
     const emptyEpoch = this.emptyEpoch;
     const response = await this.call(
-      '/api/users/query',
+      '/query',
       {
         ...view,
         offset,
@@ -707,7 +722,7 @@ export class UsersStore {
   async user(id: string): Promise<UserRead> {
     const epoch = this.epoch;
     const response = await this.call(
-      `/api/users/${encodeURIComponent(id)}`,
+      `/${encodeURIComponent(id)}`,
       undefined,
       () => this.owns(epoch),
     );
@@ -757,7 +772,7 @@ export class UsersStore {
     const emptyEpoch = this.emptyEpoch;
     const view = this.view();
     const response = await this.call(
-      '/api/users/freshness',
+      '/freshness',
       {
         predicates: view.predicates,
         selection: view.selection,
@@ -835,16 +850,8 @@ export class UsersStore {
     await this.recount();
   }
 
-  private onEvent(data: string): void {
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(data);
-    } catch {
-      return;
-    }
-    const result = userStreamEventSchema.safeParse(parsed);
-    if (!result.success) return;
-    const event = result.data;
+  /** One event of this entity. The feed drops every event of another entity type. */
+  private onEvent(event: UserStreamEvent): void {
     if (event.type === 'entity-batch') {
       // A removed user is not an updated user. The by-ids answer can repeat the
       // retained record, so a removal requeries the rows and the counts (R7).
@@ -867,7 +874,6 @@ export class UsersStore {
       this.revision.update((value) => value + 1);
       void this.loadCategories();
     } else {
-      if (event.entityType !== 'user') return;
       this.setSync(event.sync);
       if (event.sync.status !== 'running')
         this.revision.update((value) => value + 1);
@@ -897,10 +903,8 @@ export class UsersStore {
     if (!wanted.length) return [];
     const epoch = this.epoch;
     try {
-      const response = await this.call(
-        '/api/users/by-ids',
-        { userIds: wanted },
-        () => this.owns(epoch),
+      const response = await this.call('/by-ids', { userIds: wanted }, () =>
+        this.owns(epoch),
       );
       if (!this.owns(epoch) || !response?.ok) return null;
       const body: unknown = await response.json();
@@ -916,30 +920,16 @@ export class UsersStore {
   /** Refetch the held rows among `ids`, or every held row (D7). */
   private async refreshRows(ids: readonly string[] | 'all'): Promise<void> {
     const epoch = this.epoch;
-    const wanted = new Set(ids === 'all' ? [] : ids);
-    const held = this.rowRefresh.held((row) =>
-      ids === 'all' ? true : wanted.has(row.userId),
-    );
-    if (!held.length) return;
-    // An answer belongs to the grid that asked. A replacement grid ignores it.
-    const attachment = this.rowRefresh.current();
-    for (let start = 0; start < held.length; start += USER_BY_IDS_LIMIT) {
-      const response = await this.call(
-        '/api/users/by-ids',
-        {
-          userIds: held.slice(start, start + USER_BY_IDS_LIMIT),
-        },
-        () => this.owns(epoch),
-      );
-      if (!this.owns(epoch) || !response?.ok) return;
-      const rows = z.array(userRowSchema).parse((await response.json()).rows);
-      if (!this.owns(epoch)) return;
-      this.rowRefresh.apply(rows, attachment);
-    }
+    await refreshHeldRows(userDescriptor, {
+      request: (path, body) => this.call(path, body, () => this.owns(epoch)),
+      rows: this.rowRefresh,
+      ids,
+      current: () => this.owns(epoch),
+    });
   }
 
   async loadCategories(): Promise<void> {
-    await this.readCategories('/api/users/attribute-categories', undefined);
+    await this.readCategories('/attribute-categories', undefined);
   }
 
   /**
@@ -948,11 +938,7 @@ export class UsersStore {
    */
   async refreshCategories(): Promise<void> {
     if (this.categoriesRefreshing()) return;
-    await this.readCategories(
-      '/api/users/attribute-categories/refresh',
-      {},
-      true,
-    );
+    await this.readCategories('/attribute-categories/refresh', {}, true);
   }
 
   /**
@@ -1025,7 +1011,7 @@ export class UsersStore {
 
   async loadOrgUnits(): Promise<void> {
     const epoch = this.epoch;
-    const response = await this.call('/api/users/org-units', undefined, () =>
+    const response = await this.call('/org-units', undefined, () =>
       this.owns(epoch),
     );
     if (!this.owns(epoch) || !response?.ok) return;

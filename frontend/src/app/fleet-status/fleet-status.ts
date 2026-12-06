@@ -11,13 +11,14 @@ import { MatIconModule } from '@angular/material/icon';
 import { MatTableModule } from '@angular/material/table';
 import { RouterLink } from '@angular/router';
 import { countLabel } from '../count-label';
-import { freshnessBanner } from '../devices/device-freshness';
+import { deviceDescriptor } from '../devices/device-descriptor';
 import {
   syncFailureText,
   telemetryFailureText,
 } from '../devices/device-fields';
+import { entityFreshnessBanner } from '../entity-kit/entity-freshness';
 import { formatTimestamp } from '../jobs/job-fields';
-import { userFreshnessBanner } from '../users/user-freshness';
+import { userDescriptor } from '../users/user-descriptor';
 import { syncFailureText as userSyncFailureText } from '../users/user-fields';
 import {
   autoUpdateRows,
@@ -96,7 +97,7 @@ export class FleetStatusPage implements OnInit, OnDestroy {
   /** The built stale banner of the Devices page, for a failed full sync. */
   protected readonly banner = computed(() =>
     this.failed()
-      ? freshnessBanner({
+      ? entityFreshnessBanner(deviceDescriptor, {
           stale: 0,
           matching: 0,
           refreshing: false,
@@ -134,7 +135,7 @@ export class FleetStatusPage implements OnInit, OnDestroy {
   /** The built stale banner of the Users page, for a failed user full sync. */
   protected readonly userBanner = computed(() =>
     this.userFailed()
-      ? userFreshnessBanner({
+      ? entityFreshnessBanner(userDescriptor, {
           stale: 0,
           matching: 0,
           refreshing: false,

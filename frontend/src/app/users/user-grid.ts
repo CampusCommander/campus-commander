@@ -82,7 +82,7 @@ import {
   showRow,
 } from './user-grid-options';
 import { USER_GRID_ID, UserSelectionProvider } from './user-selection';
-import type { UserRowRefresh } from './user-row-refresh';
+import type { EntityRowRefresh } from '../entity-kit/entity-row-refresh';
 import { attributeFor, type UserAttributeColumn } from './user-fields';
 import {
   UserAttributeGridDraft,
@@ -271,7 +271,7 @@ export class UserGrid implements OnInit {
     tabId: string;
   }>();
   /** Refresh signals update the rows this grid holds. */
-  readonly rowRefresh = input<UserRowRefresh | null>(null);
+  readonly rowRefresh = input<EntityRowRefresh<UserRow> | null>(null);
   /** The cells are editable: users:write at the district, and the page is online (B section 12). */
   readonly editable = input(false);
   /** The draft's user IDs while Show pending changes is on (DRAFT-02). */
