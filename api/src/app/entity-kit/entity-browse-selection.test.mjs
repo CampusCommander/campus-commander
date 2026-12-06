@@ -256,8 +256,8 @@ test('a user resolve answers the row IDs after one statement', async () => {
     predicates: [{ field: 'department', operator: 'equals', value: 'Science' }],
     by: ['department'],
   });
-  // A route still answers false, so the grid shows it unselected. No group statement runs.
-  assert.deepEqual(answer, { u1: true, u2: false, '/A': false });
+  // A route answers only for a grouped entity, so the user resolve names its row IDs alone.
+  assert.deepEqual(answer, { u1: true, u2: false });
   assert.equal(rows.statements.length, 1);
 });
 

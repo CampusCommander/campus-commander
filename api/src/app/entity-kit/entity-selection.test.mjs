@@ -34,13 +34,16 @@ const matching = async (_predicates, ids) =>
   ids.filter((id) => Number(id.slice(-1)) % 2 === 0);
 const selectedIn = async () => ['d2'];
 
-/** One cache per change, seeded with the starting state. */
+/** One cache per change, seeded with the starting state. It records each stored value. */
 function seeded(state) {
   const store = new Map([['cc:seed', JSON.stringify(state)]]);
+  const swaps = [];
   return {
+    swaps,
     get: async (key) => store.get(key) ?? null,
     swap: async (key, expected, value) => {
       if ((store.get(key) ?? null) !== expected) return false;
+      swaps.push(value);
       store.set(key, value);
       return true;
     },
@@ -502,13 +505,18 @@ test('a device batch equals the base answer, store, and answer text', async (t) 
       ),
       BASE.device.apply[index],
     );
+    const cache = seeded(BASE.device.state);
     const stored = await changeSelection(
       deviceDescriptor,
-      seeded(BASE.device.state),
+      cache,
       'cc:seed',
       async () => BASE.device.apply[index],
     );
     assert.deepEqual(stored, BASE.device.store[index]);
+    // G1: the swap text keeps the device shape, its empty group list included.
+    assert.equal(cache.swaps.length, 1);
+    assert.equal(cache.swaps[0], JSON.stringify(BASE.device.store[index]));
+    assert.deepEqual(JSON.parse(cache.swaps[0]), BASE.device.store[index]);
     assert.deepEqual(
       selectionSpec(deviceDescriptor, BASE.device.apply[index], 7),
       BASE.device.spec[index],
@@ -528,20 +536,57 @@ test('a user batch equals the base answer, store, and answer text', async (t) =>
     );
     assert.deepEqual(answer, BASE.user.apply[index]);
     assert.equal('groups' in answer, false);
+    const cache = seeded(BASE.user.state);
     const stored = await changeSelection(
       userDescriptor,
-      seeded(BASE.user.state),
+      cache,
       'cc:seed',
       async () => answer,
     );
     assert.deepEqual(stored, BASE.user.store[index]);
     assert.equal('groups' in stored, false);
+    // G1: the swap text equals the base value and holds no group key.
+    assert.equal(cache.swaps.length, 1);
+    assert.equal(cache.swaps[0], JSON.stringify(BASE.user.store[index]));
+    assert.deepEqual(JSON.parse(cache.swaps[0]), BASE.user.store[index]);
+    assert.equal('groups' in JSON.parse(cache.swaps[0]), false);
     const spec = selectionSpec(userDescriptor, answer, 7);
     assert.deepEqual(spec, BASE.user.spec[index]);
     // G2: the answer text passes the user contract, and it names no group key.
     assert.equal('groups' in spec, false);
     assert.deepEqual(userSelectionSpecSchema.parse(spec), spec);
   }
+});
+
+test('a device value without a group list reads an empty one', () => {
+  const raw = JSON.stringify({
+    terms: [[{ field: 'model', operator: 'contains', value: 'Latitude' }]],
+    additions: ['d1'],
+    exceptions: [],
+    changedAt: '2026-12-06T11:00:00.000Z',
+  });
+  const parsed = parseSelection(deviceDescriptor, raw, PINNED);
+  assert.deepEqual(parsed.state, {
+    terms: [[{ field: 'model', operator: 'contains', value: 'Latitude' }]],
+    groups: [],
+    additions: ['d1'],
+    exceptions: [],
+    changedAt: '2026-12-06T11:00:00.000Z',
+  });
+  assert.equal(parsed.expiredAt, null);
+});
+
+test('a nonempty user value with a group list reads as empty', () => {
+  const raw = JSON.stringify({
+    terms: [[{ field: 'department', operator: 'equals', value: 'Science' }]],
+    groups: [],
+    additions: ['u1'],
+    exceptions: [],
+    changedAt: '2026-12-06T11:00:00.000Z',
+  });
+  const parsed = parseSelection(userDescriptor, raw, PINNED);
+  assert.deepEqual(parsed.state, emptySelection(userDescriptor));
+  assert.equal(parsed.expiredAt, null);
 });
 
 test('a group alone is a starting selection', () => {

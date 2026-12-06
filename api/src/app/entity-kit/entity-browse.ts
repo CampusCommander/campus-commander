@@ -452,9 +452,11 @@ export class EntityBrowse<P, S, Row extends EntityRowState, Detail> {
     const selected: Record<string, boolean> = Object.fromEntries(
       input.rowIds.map((id) => [id, chosen.has(id)]),
     );
+    // Only a grouped entity has group rows. An ungrouped one answers its row IDs alone.
+    if (!this.descriptor.selection.group) return selected;
     const routes = input.groupRoutes ?? [];
     for (const route of routes) selected[route] = false;
-    if (routes.length && this.descriptor.selection.group)
+    if (routes.length)
       for (let depth = 1; depth <= (input.by ?? []).length; depth++) {
         const sql = entityGroupSelectionSql(
           this.descriptor,
