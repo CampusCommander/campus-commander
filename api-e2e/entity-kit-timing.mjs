@@ -393,8 +393,17 @@ export async function measureEntityKitTiming({
     assert.equal(page.matching, counts[entity], `${PLURAL[entity]} matching`);
     assert.equal(page.rows.length, Math.min(PAGE_LIMIT, counts[entity]));
   };
+  const bodyBytes = {
+    device: Buffer.byteLength(JSON.stringify(byIdsBody('device'))),
+    user: Buffer.byteLength(JSON.stringify(byIdsBody('user'))),
+  };
   const verifyRows = (answer, entity) => {
-    assert.equal(answer.status, 200, answer.text);
+    assert.equal(
+      answer.status,
+      200,
+      `${PLURAL[entity]} by-ids answered ${answer.status} for a ` +
+        `${bodyBytes[entity]}-byte body: ${answer.text}`,
+    );
     const { rows } = JSON.parse(answer.text);
     assert.equal(rows.length, rowIds[entity].length, `${PLURAL[entity]} rows`);
     const returned = new Set(rows.map((row) => String(row[ID_FIELD[entity]])));
