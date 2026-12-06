@@ -232,6 +232,59 @@ test('freshness reads the stored selection, the stale count, and the refresh sta
   assert.match(calls[2].text, /AS refreshing/);
 });
 
+test('freshness samples its default clock after the stored selection resolves', async () => {
+  const start = Date.parse('2030-01-10T12:00:00.000Z');
+  const realNow = Date.now;
+  let clock = start;
+  Date.now = () => clock;
+  try {
+    const calls = [];
+    const client = {
+      async query(text, values) {
+        calls.push({ text, values });
+        if (text.includes('AS stale')) return { rows: [{ stale: 0 }] };
+        return { rows: [{ refreshing: false }] };
+      },
+    };
+    // The test entity keeps no freshness window, so this copy passes the clock through.
+    const descriptor = { ...testEntity, freshness: (now) => now };
+    const browse = browseOf(descriptor);
+    await browse.freshness(FULL_ACCESS, {
+      client,
+      customerId,
+      query,
+      selection: async () => {
+        clock += 1_000;
+        return null;
+      },
+    });
+    assert.equal(
+      calls[0].values.at(-1),
+      '2030-01-10T12:00:01.000Z',
+      'The default clock samples after the stored selection resolves.',
+    );
+    calls.length = 0;
+    clock = start;
+    await browse.freshness(FULL_ACCESS, {
+      client,
+      customerId,
+      query,
+      now: start,
+      selection: async () => {
+        clock += 1_000;
+        return null;
+      },
+    });
+    assert.equal(
+      calls[0].values.at(-1),
+      '2030-01-10T12:00:00.000Z',
+      'An explicit clock keeps its value.',
+    );
+  } finally {
+    Date.now = realNow;
+  }
+});
+
 test('detail answers the built 404 reason when no row comes back', async () => {
   const browse = browseOf(testEntity);
   const empty = { query: async () => ({ rows: [] }) };
