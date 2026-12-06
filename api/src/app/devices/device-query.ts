@@ -5,10 +5,14 @@
 import {
   deviceDetailSchema,
   deviceRowSchema,
+  entityEntrySchema,
+  freshnessCutoff,
+  isStale,
   type DeviceDetail,
   type DeviceFleetCutoffs,
   type DevicePredicate,
   type DeviceQuery,
+  type DeviceRecord,
   type DeviceRow,
 } from '@campus/application-contracts';
 import type { Add, EntityDescriptor } from '../entity-kit/entity-descriptor';
@@ -193,6 +197,26 @@ export const deviceDescriptor: EntityDescriptor<
   detailColumns:
     "CASE WHEN s.telemetry_failure IS NOT NULL THEN '[]'::jsonb ELSE d.battery_reports END AS battery_reports,d.removed_at",
   countAlias: 'devices',
+  inventory: { table: 'cc.device_sync_state', countColumn: 'device_count' },
+  entry: {
+    schema: entityEntrySchema,
+    overlay: (entry, row, now) => {
+      const record = entry.record as DeviceRecord;
+      // A cached record cannot hold the support date, so the row supplies it (FS2).
+      const supportDate = row['auto_update_through'];
+      return {
+        ...record,
+        ...(typeof supportDate === 'string'
+          ? { autoUpdateThrough: supportDate }
+          : {}),
+        stale: isStale('device', record.lastEntitySync, now),
+      };
+    },
+  },
+  freshness: (now) => freshnessCutoff('device', now).getTime(),
+  cacheKeyParts: (query) => [query.predicates, query.sort, query.group],
+  recordIdField: 'deviceId',
+  notFound: 'device-not-found',
 };
 
 const iso = (value: unknown) =>

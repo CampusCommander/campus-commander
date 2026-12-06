@@ -3,12 +3,16 @@
  * Its statements come from the entity kit (design section 5, ruling EC3).
  */
 import {
+  freshnessCutoff,
+  isStale,
   userAttributeKey,
   userDetailSchema,
+  userEntrySchema,
   userRowSchema,
   type UserDetail,
   type UserPredicate,
   type UserQuery,
+  type UserRecord,
   type UserRow,
 } from '@campus/application-contracts';
 import type { Add, EntityDescriptor } from '../entity-kit/entity-descriptor';
@@ -192,6 +196,22 @@ export const userDescriptor: EntityDescriptor<
   gateSql: 'SELECT r.customer_id,r.generation FROM cc.user_reader($1,$2) r',
   selectionSelect: 'u.user_id,u.removed_at',
   countAlias: 'users',
+  inventory: { table: 'cc.user_sync_state', countColumn: 'user_count' },
+  entry: {
+    schema: userEntrySchema,
+    overlay: (entry, _row, now) => {
+      const record = entry.record as UserRecord;
+      return {
+        ...record,
+        stale: isStale('user', record.lastEntitySync, now),
+        recordVersion: entry.version,
+      };
+    },
+  },
+  freshness: (now) => freshnessCutoff('user', now).getTime(),
+  cacheKeyParts: (query) => [query.predicates, query.sort],
+  recordIdField: 'userId',
+  notFound: 'user-not-found',
 };
 
 const iso = (value: unknown) =>

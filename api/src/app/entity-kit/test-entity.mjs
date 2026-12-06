@@ -2,11 +2,26 @@
  * The test entity (design section 4, default D8).
  *
  * Type `item` over `cc.test_items i`, with two text columns and one text predicate. It has
- * no grouping, no scope column, no overlay, and no extra stream event. Only tests import it,
- * which the ESLint file pattern in api/eslint.config.mjs allows.
+ * no grouping, no scope column, no overlay, and no freshness window, so it proves the kit
+ * branches that neither real entity covers. Only tests import it, which the ESLint file
+ * pattern in api/eslint.config.mjs allows.
  */
 
 export const testColumns = 'i.item_id,i.name,i.label';
+
+/** The entry schema of the test entity. A value holds a version and a record. */
+const testEntrySchema = {
+  parse(value) {
+    if (typeof value !== 'object' || value === null)
+      throw new TypeError('An item entry is an object.');
+    const { version, record } = value;
+    if (!Number.isInteger(version) || version < 1)
+      throw new TypeError('An item entry names a version.');
+    if (typeof record !== 'object' || record === null)
+      throw new TypeError('An item entry names a record.');
+    return { version, record };
+  },
+};
 
 export const testEntity = {
   type: 'item',
@@ -27,9 +42,15 @@ export const testEntity = {
     entryVersion: 'i.record_version',
     columns: [['i.name', 'name']],
   },
-  row: (row) => ({ id: row['item_id'], name: row['name'] }),
+  row: (row) => ({ id: row['item_id'], name: row['name'], stale: false }),
   detail: (row) => ({ id: row['item_id'], label: row['label'] }),
   gateSql: 'SELECT customer_id,generation FROM cc.item_reader($1,$2)',
   selectionSelect: 'i.item_id',
   countAlias: 'items',
+  inventory: { table: 'cc.test_sync_state', countColumn: 'item_count' },
+  entry: { schema: testEntrySchema },
+  freshness: () => 0,
+  cacheKeyParts: (query) => [query.predicates, query.sort],
+  recordIdField: 'id',
+  notFound: 'item-not-found',
 };
