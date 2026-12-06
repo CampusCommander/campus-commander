@@ -1,6 +1,6 @@
 # Fleet Status
 
-Status: slice FS1 signed off on 2026-12-01. PRs #347 to #349 and #351 built slice FS3. PRs #353 and #355 built the FS2 grid column and counts. On 2026-12-04 the owner deferred live checks L1 to L3 (L2-1 A). On 2026-12-05 the owner approved mockup version 3, which replaces the Suspended users section. Live check L4 passed the same day.
+Status: version 3 signed off on 2026-12-06 ([sign-off](#version-3-sign-off--2026-12-06)). Slice FS1 signed off on 2026-12-01. PRs #347 to #349 and #351 built slice FS3. PRs #353 and #355 built the FS2 grid column and counts. On 2026-12-04 the owner deferred live checks L1 to L3 (L2-1 A). On 2026-12-05 the owner approved mockup version 3, which replaces the Suspended users section. Live check L4 passed the same day.
 
 On 2026-11-30 the owner approved the screens and answered every question. Owner, in the main chat: "I like the fleet status screens. I do not like the instructions added above the grids on the device and users pages. That is unnessicary."
 
@@ -210,6 +210,24 @@ Live check L4 passed on 2026-12-05 (PR #354). One built full user sync read 2 us
 The users total equaled the distinct users listed. The Suspended count and the root row equaled their status counts.
 The [evidence](../../deployment/evidence/fleet-status-l4-2026-12-05.json) records counts only. The run used the read-only scope `admin.directory.user.readonly`.
 A read-only probe of the main chat with that scope answered HTTP 200 on the owner's domain the same day.
+
+## Version 3 sign-off — 2026-12-06
+
+The owner signed off Fleet Status version 3 on 2026-12-06 as built.
+The sign-off covers the page, the Users Admin role filter and column, and the Auto-update expiration section.
+It also covers the wording file of the 2026-12-06 sign-off package.
+Slice FS2 is the Auto-update expiration section. The FS3 Users slice is signed off as rebuilt to version 3.
+Owner, in the main chat: "All A, Create a backlog ticket to add remembering column settings in all grids."
+
+The main chat asked three questions. Each answer chose option A:
+
+1. "Do you sign off Fleet Status version 3?" Option A: "sign off as built."
+2. "Should the Users grid remember a column you turn on, even after a page reload?" Option A: "keep it as built. Saving column layouts across reloads, for Users and Devices, becomes its own change later, if you want it."
+3. Screen-reader names for the Auto-update links. Option A: "keep the built form "4 devices, auto-update Expired", which matches the battery links."
+
+The column behavior stays as built. An optional Users column stays on during in-app navigation. A reload or a new session turns it off.
+Saved column layouts in all grids are a backlog item, not active. The owner asked for it on 2026-12-06. It sits on the board as a triage card.
+The Auto-update links keep the built screen-reader form, for example "4 devices, auto-update Expired".
 
 ## Accepted defaults
 
