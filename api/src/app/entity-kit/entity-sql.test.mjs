@@ -373,6 +373,53 @@ test('every builder refuses a missing scope before it builds', () => {
     assert.throws(build, TypeError, name);
 });
 
+test('an entity without grouping and without a scope column builds its statements', () => {
+  const page = entityPageSql(testEntity, FULL_ACCESS, 'C1', query);
+  assert.doesNotMatch(page.rows.text, /GROUP BY/);
+  assert.doesNotMatch(page.rows.text, /i\.label=/);
+  const built = [
+    page,
+    entityStaleIdsSql(
+      testEntity,
+      FULL_ACCESS,
+      'C1',
+      query,
+      null,
+      new Date('2026-12-01T00:00:00.000Z'),
+    ),
+    entityIdsSql(testEntity, FULL_ACCESS, 'C1', query, 1),
+    entityRowsByIdSql(testEntity, FULL_ACCESS, 'C1', [
+      { id: 'i1', version: null },
+    ]),
+    entityStaleCountSql(
+      testEntity,
+      FULL_ACCESS,
+      'C1',
+      query,
+      null,
+      new Date('2026-12-01T00:00:00.000Z'),
+    ),
+    entityRefreshingSql(testEntity, FULL_ACCESS, 'C1'),
+    entityDetailSql(testEntity, FULL_ACCESS, 'C1', 'i1'),
+    entityOrgUnitsSql(testEntity, FULL_ACCESS, 'C1'),
+    entitySelectionCountSql(testEntity, FULL_ACCESS, 'C1', selection),
+    entitySelectionOrderedIdsSql(
+      testEntity,
+      FULL_ACCESS,
+      'C1',
+      selection,
+      query.sort,
+      1,
+    ),
+    entitySelectionIdsSql(testEntity, FULL_ACCESS, 'C1', selection),
+    entitySelectedAmongSql(testEntity, FULL_ACCESS, 'C1', selection, []),
+    entityMatchingAmongSql(testEntity, FULL_ACCESS, 'C1', [], []),
+  ];
+  for (const statement of built)
+    for (const part of [statement.rows, statement.count].filter(Boolean))
+      assert.ok(part.text.startsWith('SELECT '), part.text);
+});
+
 test('escapeLike and adder keep the value order', () => {
   assert.equal(escapeLike('a_b%c\\d'), 'a\\_b\\%c\\\\d');
   const values = [];
