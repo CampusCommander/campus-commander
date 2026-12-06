@@ -21,7 +21,9 @@ import {
   type JobExportPurpose,
   type SessionResponse,
 } from '@campus/application-contracts';
-import { selectionOrderedIdsSql } from './device-query';
+import { deviceDescriptor } from './device-query';
+import { FULL_ACCESS } from '../entity-kit/entity-scope';
+import { entitySelectionOrderedIdsSql } from '../entity-kit/entity-sql';
 import {
   hasSelection,
   parseSelection,
@@ -199,7 +201,9 @@ export class DeviceExports {
         ? await this.drive.sheetExportSubject(session, cookie, current)
         : null;
     // One query asks for one row above the limit, so a scope above it is refused without a count.
-    const sql = selectionOrderedIdsSql(
+    const sql = entitySelectionOrderedIdsSql(
+      deviceDescriptor,
+      FULL_ACCESS,
       current.customerId,
       state,
       input.sort,

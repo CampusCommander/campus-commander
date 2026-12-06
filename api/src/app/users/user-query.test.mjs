@@ -1,24 +1,31 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { userQuerySchema } from '@campus/application-contracts';
+import { userDescriptor, userRow } from './user-query.ts';
+import { FULL_ACCESS } from '../entity-kit/entity-scope.ts';
 import {
+  entityDetailSql,
+  entityIdsSql,
+  entityMatchingAmongSql,
+  entityOrgUnitsSql,
+  entityPageSql,
+  entityRefreshingSql,
+  entityRowsByIdSql,
+  entitySelectionCountSql,
+  entitySelectionIdsSql,
+  entityStaleCountSql,
+  entityStaleIdsSql,
   escapeLike,
-  matchingAmongSql,
-  refreshingSql,
-  selectionCountSql,
-  selectionIdsSql,
-  staleCountSql,
-  staleIdsSql,
-  userDetailSql,
-  userIdsSql,
-  userOrgUnitsSql,
-  userPageSql,
-  userRow,
-  userRowsByIdSql,
-} from './user-query.ts';
+} from '../entity-kit/entity-sql.ts';
 
 const customer = 'C0123456';
-const query = (value) => userPageSql(customer, userQuerySchema.parse(value));
+const query = (value) =>
+  entityPageSql(
+    userDescriptor,
+    FULL_ACCESS,
+    customer,
+    userQuerySchema.parse(value),
+  );
 
 test('the default page sorts by full name with a stable tie-break', () => {
   const { rows, count } = query({});
@@ -275,13 +282,22 @@ test('the contract refuses an attribute name that is not a C1 name', () => {
 
 test('the stale set and the stale count use the freshness cutoff', () => {
   const cutoff = new Date('2026-11-16T00:00:00.000Z');
-  const stale = staleIdsSql(customer, userQuerySchema.parse({}), null, cutoff);
+  const stale = entityStaleIdsSql(
+    userDescriptor,
+    FULL_ACCESS,
+    customer,
+    userQuerySchema.parse({}),
+    null,
+    cutoff,
+  );
   assert.match(
     stale.text,
     /AND u\.last_entity_sync<\$2::timestamptz ORDER BY u\.user_id LIMIT 100000$/,
   );
   assert.equal(stale.values[1], cutoff.toISOString());
-  const count = staleCountSql(
+  const count = entityStaleCountSql(
+    userDescriptor,
+    FULL_ACCESS,
     customer,
     userQuerySchema.parse({}),
     null,
@@ -291,7 +307,13 @@ test('the stale set and the stale count use the freshness cutoff', () => {
 });
 
 test('the cached ID list carries the grid order and the cutoff', () => {
-  const statement = userIdsSql(customer, userQuerySchema.parse({}), 100_000);
+  const statement = entityIdsSql(
+    userDescriptor,
+    FULL_ACCESS,
+    customer,
+    userQuerySchema.parse({}),
+    100_000,
+  );
   assert.match(
     statement.text,
     /ORDER BY u\.full_name ASC NULLS LAST,u\.user_id ASC LIMIT \$2$/,
@@ -300,7 +322,7 @@ test('the cached ID list carries the grid order and the cutoff', () => {
 });
 
 test('the refresh state reads only a user job', () => {
-  const statement = refreshingSql(customer);
+  const statement = entityRefreshingSql(userDescriptor, FULL_ACCESS, customer);
   assert.match(statement.text, /entity_type='user'/);
   assert.deepEqual(statement.values, [customer]);
 });
@@ -311,23 +333,38 @@ test('the selection clause joins terms, additions, and exceptions', () => {
     additions: ['u2'],
     exceptions: ['u3'],
   };
-  const statement = selectionCountSql(customer, selection);
+  const statement = entitySelectionCountSql(
+    userDescriptor,
+    FULL_ACCESS,
+    customer,
+    selection,
+  );
   assert.match(
     statement.text,
     /\(CASE WHEN u\.archived THEN 'archived' WHEN u\.suspended THEN 'suspended' ELSE 'active' END=ANY\(\$2::text\[\]\)\)/,
   );
   assert.match(statement.text, /u\.user_id=ANY\(\$3::text\[\]\)/);
   assert.match(statement.text, /NOT u\.user_id=ANY\(\$4::text\[\]\)/);
-  const ids = selectionIdsSql(customer, selection);
+  const ids = entitySelectionIdsSql(
+    userDescriptor,
+    FULL_ACCESS,
+    customer,
+    selection,
+  );
   assert.match(ids.text, /ORDER BY u\.user_id LIMIT \$5$/);
 });
 
 test('the selected refresh leaves a removed user in the result', () => {
-  const statement = selectionIdsSql(customer, {
-    terms: [],
-    additions: ['u1'],
-    exceptions: [],
-  });
+  const statement = entitySelectionIdsSql(
+    userDescriptor,
+    FULL_ACCESS,
+    customer,
+    {
+      terms: [],
+      additions: ['u1'],
+      exceptions: [],
+    },
+  );
   assert.match(statement.text, /u\.user_id=ANY\(\$2::text\[\]\)/);
   assert.equal(
     statement.text.includes('u.removed_at IS NULL AND u.user_id'),
@@ -336,7 +373,9 @@ test('the selected refresh leaves a removed user in the result', () => {
 });
 
 test('matching among IDs reads the same filter clauses', () => {
-  const statement = matchingAmongSql(
+  const statement = entityMatchingAmongSql(
+    userDescriptor,
+    FULL_ACCESS,
     customer,
     [{ field: 'title', operator: 'equals', value: 'Teacher' }],
     ['u1', 'u2'],
@@ -346,13 +385,18 @@ test('matching among IDs reads the same filter clauses', () => {
 });
 
 test('the detail statement reads one scoped user', () => {
-  const statement = userDetailSql(customer, 'u1');
+  const statement = entityDetailSql(
+    userDescriptor,
+    FULL_ACCESS,
+    customer,
+    'u1',
+  );
   assert.match(statement.text, /WHERE s\.customer_id=\$1 AND u\.user_id=\$2$/);
   assert.deepEqual(statement.values, [customer, 'u1']);
 });
 
 test('the organization unit list counts the present users', () => {
-  const statement = userOrgUnitsSql(customer);
+  const statement = entityOrgUnitsSql(userDescriptor, FULL_ACCESS, customer);
   assert.match(
     statement.text,
     /WHERE s\.customer_id=\$1 AND u\.removed_at IS NULL GROUP BY u\.org_unit_path/,
@@ -360,9 +404,9 @@ test('the organization unit list counts the present users', () => {
 });
 
 test('by-ids serves a record only when its entry version is current', () => {
-  const statement = userRowsByIdSql(customer, [
-    { userId: 'u1', version: 3 },
-    { userId: 'u2', version: null },
+  const statement = entityRowsByIdSql(userDescriptor, FULL_ACCESS, customer, [
+    { id: 'u1', version: 3 },
+    { id: 'u2', version: null },
   ]);
   assert.match(
     statement.text,

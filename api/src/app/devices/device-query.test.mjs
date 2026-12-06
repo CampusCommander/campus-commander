@@ -6,26 +6,35 @@ import {
 } from '@campus/application-contracts';
 import {
   deviceColumns,
+  deviceDescriptor,
   deviceDetail,
-  devicePageSql,
-  staleIdsSql,
   deviceRow,
-  escapeLike,
-  deviceGroupsSql,
-  groupSelectionSql,
-  deviceOrgUnitsSql,
-  matchingAmongSql,
-  selectedAmongSql,
-  selectionCountSql,
-  selectedInSql,
-  deviceIdsSql,
-  deviceRowsByIdSql,
-  refreshingSql,
-  staleCountSql,
 } from './device-query.ts';
+import { FULL_ACCESS } from '../entity-kit/entity-scope.ts';
+import {
+  entityGroupsSql,
+  entityGroupSelectionSql,
+  entityIdsSql,
+  entityMatchingAmongSql,
+  entityOrgUnitsSql,
+  entityPageSql,
+  entityRefreshingSql,
+  entityRowsByIdSql,
+  entitySelectedAmongSql,
+  entitySelectedInSql,
+  entitySelectionCountSql,
+  entityStaleCountSql,
+  entityStaleIdsSql,
+  escapeLike,
+} from '../entity-kit/entity-sql.ts';
 
 const query = (value) =>
-  devicePageSql('C0123456', deviceQuerySchema.parse(value));
+  entityPageSql(
+    deviceDescriptor,
+    FULL_ACCESS,
+    'C0123456',
+    deviceQuerySchema.parse(value),
+  );
 
 const batteryKey =
   "CASE WHEN s.telemetry_failure IS NOT NULL THEN 'unavailable' WHEN d.battery_status='reported' THEN d.battery_health ELSE d.battery_status END";
@@ -256,7 +265,9 @@ test('the annotated user filters, sorts, and reads from its own column', () => {
   );
   assert.ok(deviceColumns.includes('d.annotated_user'));
   assert.match(
-    deviceRowsByIdSql('C0123456', [{ deviceId: 'd1', version: null }]).text,
+    entityRowsByIdSql(deviceDescriptor, FULL_ACCESS, 'C0123456', [
+      { id: 'd1', version: null },
+    ]).text,
     /d\.annotated_user/,
   );
   const row = deviceRow(
@@ -291,8 +302,8 @@ test('a status filter binds the chosen Google values as text', () => {
   assert.deepEqual(count.values, ['C0123456', ['DISABLED']]);
   assert.ok(deviceColumns.includes('d.status'));
   assert.ok(
-    deviceRowsByIdSql('C0123456', [
-      { deviceId: 'd1', version: null },
+    entityRowsByIdSql(deviceDescriptor, FULL_ACCESS, 'C0123456', [
+      { id: 'd1', version: null },
     ]).text.includes('THEN d.status END AS status'),
   );
 });
@@ -414,8 +425,8 @@ test('the row mapping carries the support date as its calendar text', () => {
   );
   // The by-ids read always carries the date, because a cached record cannot hold it.
   assert.ok(
-    deviceRowsByIdSql('C0123456', [
-      { deviceId: 'd1', version: null },
+    entityRowsByIdSql(deviceDescriptor, FULL_ACCESS, 'C0123456', [
+      { id: 'd1', version: null },
     ]).text.includes(
       "to_char(d.auto_update_through,'YYYY-MM-DD') AS auto_update_through",
     ),
@@ -459,7 +470,7 @@ test('a failed telemetry read makes every battery unavailable at read time', () 
 });
 
 test('organization units come from the published inventory in path order', () => {
-  const sql = deviceOrgUnitsSql('C0123456');
+  const sql = entityOrgUnitsSql(deviceDescriptor, FULL_ACCESS, 'C0123456');
   assert.match(
     sql.text,
     /FROM cc\.device_sync_state s JOIN cc\.devices d ON d\.customer_id=s\.customer_id/,
@@ -479,7 +490,12 @@ const selection = {
 };
 
 test('a selection holds its filter terms and additions minus exceptions', () => {
-  const sql = selectionCountSql('C0123456', selection);
+  const sql = entitySelectionCountSql(
+    deviceDescriptor,
+    FULL_ACCESS,
+    'C0123456',
+    selection,
+  );
   assert.ok(sql.text.startsWith('SELECT count(*)::integer AS selected FROM'));
   assert.ok(
     sql.text.endsWith(
@@ -491,15 +507,24 @@ test('a selection holds its filter terms and additions minus exceptions', () => 
 
 test('an empty selection holds nothing and an unfiltered term holds everything', () => {
   const empty = { terms: [], groups: [], additions: [], exceptions: [] };
-  assert.match(selectionCountSql('C0123456', empty).text, /AND FALSE$/);
   assert.match(
-    selectionCountSql('C0123456', { ...empty, terms: [[]] }).text,
+    entitySelectionCountSql(deviceDescriptor, FULL_ACCESS, 'C0123456', empty)
+      .text,
+    /AND FALSE$/,
+  );
+  assert.match(
+    entitySelectionCountSql(deviceDescriptor, FULL_ACCESS, 'C0123456', {
+      ...empty,
+      terms: [[]],
+    }).text,
     /AND \(TRUE\)$/,
   );
 });
 
 test('the selected view intersects the selection with the active filters', () => {
-  const { count } = devicePageSql(
+  const { count } = entityPageSql(
+    deviceDescriptor,
+    FULL_ACCESS,
     'C0123456',
     deviceQuerySchema.parse({
       predicates: [{ field: 'model', operator: 'contains', value: 'Lenovo' }],
@@ -521,13 +546,21 @@ test('the selected view intersects the selection with the active filters', () =>
 });
 
 test('membership checks bind the device IDs after the customer', () => {
-  const among = selectedAmongSql('C0123456', selection, ['d1', 'd2']);
+  const among = entitySelectedAmongSql(
+    deviceDescriptor,
+    FULL_ACCESS,
+    'C0123456',
+    selection,
+    ['d1', 'd2'],
+  );
   assert.ok(
     among.text.startsWith('SELECT d.device_id FROM cc.device_sync_state s'),
   );
   assert.ok(among.text.endsWith('AND d.device_id=ANY($2::text[])'));
   assert.deepEqual(among.values.slice(0, 2), ['C0123456', ['d1', 'd2']]);
-  const matching = matchingAmongSql(
+  const matching = entityMatchingAmongSql(
+    deviceDescriptor,
+    FULL_ACCESS,
     'C0123456',
     [{ field: 'model', operator: 'contains', value: 'Lenovo' }],
     ['d1'],
@@ -554,7 +587,9 @@ test('open groups narrow the device rows with exact keys', () => {
 });
 
 test('a group level lists its keys with device counts', () => {
-  const { groups, count } = deviceGroupsSql(
+  const { groups, count } = entityGroupsSql(
+    deviceDescriptor,
+    FULL_ACCESS,
     'C0123456',
     deviceGroupQuerySchema.parse({
       predicates: [{ field: 'notes', operator: 'isEmpty' }],
@@ -576,7 +611,9 @@ test('a group level lists its keys with device counts', () => {
 });
 
 test('battery groups follow the battery filter order', () => {
-  const { groups } = deviceGroupsSql(
+  const { groups } = entityGroupsSql(
+    deviceDescriptor,
+    FULL_ACCESS,
     'C0123456',
     deviceGroupQuerySchema.parse({ group: { by: ['battery'], keys: [] } }),
   );
@@ -588,14 +625,19 @@ test('battery groups follow the battery filter order', () => {
 });
 
 test('a selected group holds its filtered devices inside the group', () => {
-  const sql = selectionCountSql('C0123456', {
-    terms: [],
-    groups: [
-      { predicates: hs04Selection, by: ['battery'], route: ['replace-soon'] },
-    ],
-    additions: [],
-    exceptions: [],
-  });
+  const sql = entitySelectionCountSql(
+    deviceDescriptor,
+    FULL_ACCESS,
+    'C0123456',
+    {
+      terms: [],
+      groups: [
+        { predicates: hs04Selection, by: ['battery'], route: ['replace-soon'] },
+      ],
+      additions: [],
+      exceptions: [],
+    },
+  );
   assert.ok(
     sql.text.endsWith(
       `WHERE s.customer_id=$1 AND d.removed_at IS NULL AND ((d.asset_tag ILIKE $2 AND ${batteryKey}=$3))`,
@@ -605,16 +647,25 @@ test('a selected group holds its filtered devices inside the group', () => {
 });
 
 test('group lookups bind the group after the filters', () => {
-  const matching = matchingAmongSql('C0123456', [], ['d1'], {
-    by: ['orgUnitPath'],
-    keys: ['/School A'],
-  });
+  const matching = entityMatchingAmongSql(
+    deviceDescriptor,
+    FULL_ACCESS,
+    'C0123456',
+    [],
+    ['d1'],
+    {
+      by: ['orgUnitPath'],
+      keys: ['/School A'],
+    },
+  );
   assert.ok(
     matching.text.endsWith(
       'WHERE s.customer_id=$1 AND d.removed_at IS NULL AND d.org_unit_path=$3 AND d.device_id=ANY($2::text[])',
     ),
   );
-  const selected = selectedInSql(
+  const selected = entitySelectedInSql(
+    deviceDescriptor,
+    FULL_ACCESS,
     'C0123456',
     { terms: [[]], groups: [], additions: [], exceptions: ['d1'] },
     [],
@@ -628,7 +679,9 @@ test('group lookups bind the group after the filters', () => {
 });
 
 test('group selection matches the joined route text instead of splitting it', () => {
-  const sql = groupSelectionSql(
+  const sql = entityGroupSelectionSql(
+    deviceDescriptor,
+    FULL_ACCESS,
     'C0123456',
     { terms: [], groups: [], additions: ['d9'], exceptions: [] },
     [],
@@ -649,7 +702,9 @@ test('group selection matches the joined route text instead of splitting it', ()
 
 test('stale IDs cover the whole result set below the cutoff', () => {
   const cutoff = new Date('2026-10-05T12:00:00.000Z');
-  const sql = staleIdsSql(
+  const sql = entityStaleIdsSql(
+    deviceDescriptor,
+    FULL_ACCESS,
     'C0123456',
     deviceQuerySchema.parse({
       predicates: hs04Selection,
@@ -711,7 +766,9 @@ test('rows report freshness against the cutoff and details report removal', () =
 });
 
 test('the cached ID list follows the grid order and binds the limit last', () => {
-  const sql = deviceIdsSql(
+  const sql = entityIdsSql(
+    deviceDescriptor,
+    FULL_ACCESS,
     'C0123456',
     deviceQuerySchema.parse({
       predicates: hs04Selection,
@@ -730,7 +787,9 @@ test('the cached ID list follows the grid order and binds the limit last', () =>
 });
 
 test('an open group narrows the cached ID list', () => {
-  const sql = deviceIdsSql(
+  const sql = entityIdsSql(
+    deviceDescriptor,
+    FULL_ACCESS,
     'C0123456',
     deviceQuerySchema.parse({
       group: { by: ['model'], keys: ['Lenovo 100e'] },
@@ -745,9 +804,9 @@ test('an open group narrows the cached ID list', () => {
 });
 
 test('rows by ID carry the entry version and add row columns only for a missing or older entry', () => {
-  const sql = deviceRowsByIdSql('C0123456', [
-    { deviceId: 'd2', version: null },
-    { deviceId: 'd1', version: 9 },
+  const sql = entityRowsByIdSql(deviceDescriptor, FULL_ACCESS, 'C0123456', [
+    { id: 'd2', version: null },
+    { id: 'd1', version: 9 },
   ]);
   assert.match(
     sql.text,
@@ -773,7 +832,9 @@ test('rows by ID carry the entry version and add row columns only for a missing 
 
 test('the stale count covers the whole result set below the cutoff', () => {
   const cutoff = new Date('2026-10-05T12:00:00.000Z');
-  const sql = staleCountSql(
+  const sql = entityStaleCountSql(
+    deviceDescriptor,
+    FULL_ACCESS,
     'C0123456',
     deviceQuerySchema.parse({ predicates: hs04Selection, offset: 300 }),
     null,
@@ -787,7 +848,7 @@ test('the stale count covers the whole result set below the cutoff', () => {
 });
 
 test('a refresh counts as running until it finishes or turns two hours old', () => {
-  const sql = refreshingSql('C0123456');
+  const sql = entityRefreshingSql(deviceDescriptor, FULL_ACCESS, 'C0123456');
   assert.match(
     sql.text,
     /^SELECT EXISTS\(SELECT 1 FROM cc\.entity_sync_jobs WHERE customer_id=\$1 AND finished_at IS NULL AND created_at>clock_timestamp\(\)-interval '2 hours'\) AS refreshing$/,

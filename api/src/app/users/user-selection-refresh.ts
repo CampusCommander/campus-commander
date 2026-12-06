@@ -8,7 +8,9 @@ import type {
   SessionResponse,
   UserSelectionKey,
 } from '@campus/application-contracts';
-import { selectionIdsSql } from './user-query';
+import { userDescriptor } from './user-query';
+import { FULL_ACCESS } from '../entity-kit/entity-scope';
+import { entitySelectionIdsSql } from '../entity-kit/entity-sql';
 import {
   hasUserSelection,
   parseUserSelection,
@@ -86,7 +88,12 @@ export class UserSelectionRefresh {
   }
 
   private async selectedRows(customerId: string, state: UserSelectionState) {
-    const sql = selectionIdsSql(customerId, state);
+    const sql = entitySelectionIdsSql(
+      userDescriptor,
+      FULL_ACCESS,
+      customerId,
+      state,
+    );
     try {
       return await this.database.transaction(
         async (client) => (await client.query(sql.text, sql.values)).rows,

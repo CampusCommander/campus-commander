@@ -15,14 +15,15 @@ import {
 import type { CacheService } from '../cache/cache.service';
 import { logSwallowedError } from '../error-log';
 import type { SelectionState } from './device-selection';
+import { deviceDescriptor, deviceRow } from './device-query';
+import { FULL_ACCESS } from '../entity-kit/entity-scope';
 import {
-  deviceIdsSql,
-  devicePageSql,
-  deviceRow,
-  deviceRowsByIdSql,
-  staleIdsSql,
+  entityIdsSql,
+  entityPageSql,
+  entityRowsByIdSql,
+  entityStaleIdsSql,
   type SqlStatement,
-} from './device-query';
+} from '../entity-kit/entity-sql';
 
 export type Rows = (
   statement: SqlStatement,
@@ -142,10 +143,12 @@ export class DevicePager {
     if (unique.length) {
       const cutoff = freshnessCutoff('device', now).getTime();
       for (const row of await rows(
-        deviceRowsByIdSql(
+        entityRowsByIdSql(
+          deviceDescriptor,
+          FULL_ACCESS,
           customerId,
           unique.map((id) => ({
-            deviceId: id,
+            id,
             version: entries.get(id)?.version ?? null,
           })),
         ),
@@ -191,11 +194,19 @@ export class DevicePager {
       const hit = await this.cached(cache, customerId, key, query, rows, now);
       if (hit) return hit;
     }
-    const sql = devicePageSql(customerId, query, selection);
+    const sql = entityPageSql(
+      deviceDescriptor,
+      FULL_ACCESS,
+      customerId,
+      query,
+      selection,
+    );
     const matching = Number((await rows(sql.count))[0]?.['matching'] ?? 0);
     const stale = (
       await rows(
-        staleIdsSql(
+        entityStaleIdsSql(
+          deviceDescriptor,
+          FULL_ACCESS,
           customerId,
           query,
           selection,
@@ -212,7 +223,15 @@ export class DevicePager {
       };
     }
     const ids = (
-      await rows(deviceIdsSql(customerId, query, QUERY_CACHE_MAX_IDS))
+      await rows(
+        entityIdsSql(
+          deviceDescriptor,
+          FULL_ACCESS,
+          customerId,
+          query,
+          QUERY_CACHE_MAX_IDS,
+        ),
+      )
     ).map((row) => String(row['device_id']));
     if (ids.length)
       await cache

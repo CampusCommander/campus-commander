@@ -66,17 +66,23 @@ import {
 import { UserDomainRefresh } from './user-domain-refresh';
 import { UserPager, type Rows } from './user-pager';
 import {
-  matchingAmongSql,
-  selectedAmongSql,
-  selectionCountSql,
   selectionTargetsSql,
-  staleCountSql,
+  userDescriptor,
   userDetail,
-  userDetailSql,
   userFleetStatusSql,
-  userOrgUnitsSql,
-  refreshingSql,
 } from './user-query';
+import { FULL_ACCESS } from '../entity-kit/entity-scope';
+import type { ReadScope } from '../entity-kit/entity-scope';
+import { entityRead } from '../entity-kit/entity-read';
+import {
+  entityDetailSql,
+  entityMatchingAmongSql,
+  entityOrgUnitsSql,
+  entityRefreshingSql,
+  entitySelectedAmongSql,
+  entitySelectionCountSql,
+  entityStaleCountSql,
+} from '../entity-kit/entity-sql';
 import { userFleetOrgUnits } from './user-fleet-status';
 import { UserRefresh } from './user-refresh';
 import {
@@ -435,6 +441,7 @@ export class UsersService {
     return this.writeGate(session, async (client, customerId, generation) => {
       // One extra row tells the route that the selection exceeds the 100,000-user bound (E17).
       const sql = selectionTargetsSql(
+        FULL_ACCESS,
         customerId,
         state,
         USER_ATTRIBUTE_PREVIEW_USERS_LIMIT + 1,
@@ -555,22 +562,14 @@ export class UsersService {
       client: PoolClient,
       customerId: string,
       connectionGeneration: number,
+      scope: ReadScope,
     ) => Promise<T>,
     empty: T,
   ): Promise<T> {
     try {
-      return await this.database.transaction(async (client) => {
-        const reader = (
-          await client.query(
-            'SELECT r.customer_id,r.generation FROM cc.user_reader($1,$2) r',
-            this.actor(session),
-          )
-        ).rows[0];
-        const customerId = reader?.['customer_id'];
-        return typeof customerId === 'string'
-          ? run(client, customerId, Number(reader['generation']))
-          : empty;
-      });
+      return await this.database.transaction(async (client) =>
+        entityRead(userDescriptor, client, this.actor(session), run, empty),
+      );
     } catch (error) {
       translate(error);
     }
@@ -643,8 +642,8 @@ export class UsersService {
   async orgUnits(session: SessionResponse): Promise<UserOrgUnit[]> {
     return this.read(
       session,
-      async (client, customerId) => {
-        const sql = userOrgUnitsSql(customerId);
+      async (client, customerId, _generation, scope) => {
+        const sql = entityOrgUnitsSql(userDescriptor, scope, customerId);
         const rows = (await client.query(sql.text, sql.values)).rows;
         return userOrgUnitsSchema.parse(
           rows.map((row) => ({
@@ -677,8 +676,8 @@ export class UsersService {
     if (!sync) return unanswered(null);
     const answer = await this.read(
       session,
-      async (client, customerId) => {
-        const sql = userFleetStatusSql(customerId);
+      async (client, customerId, _generation, scope) => {
+        const sql = userFleetStatusSql(scope, customerId);
         const groups = (await client.query(sql.text, sql.values)).rows;
         const sum = (column: string) =>
           groups.reduce((total, row) => total + Number(row[column] ?? 0), 0);
@@ -710,8 +709,8 @@ export class UsersService {
   async user(session: SessionResponse, userId: string): Promise<UserDetail> {
     const found = await this.read(
       session,
-      async (client, customerId) => {
-        const sql = userDetailSql(customerId, userId);
+      async (client, customerId, _generation, scope) => {
+        const sql = entityDetailSql(userDescriptor, scope, customerId, userId);
         const row = (await client.query(sql.text, sql.values)).rows[0];
         return row ? userDetail(row, freshnessCutoff('user').getTime()) : null;
       },
@@ -741,14 +740,23 @@ export class UsersService {
   ): Promise<UserFreshness> {
     return this.read(
       session,
-      async (client, customerId) => {
+      async (client, customerId, _generation, scope) => {
         const selection = query.selection
           ? await this.storedSelection(session, query.selection)
           : null;
         const [counted] = await rowsOf(client)(
-          staleCountSql(customerId, query, selection, freshnessCutoff('user')),
+          entityStaleCountSql(
+            userDescriptor,
+            scope,
+            customerId,
+            query,
+            selection,
+            freshnessCutoff('user'),
+          ),
         );
-        const [running] = await rowsOf(client)(refreshingSql(customerId));
+        const [running] = await rowsOf(client)(
+          entityRefreshingSql(userDescriptor, scope, customerId),
+        );
         return userFreshnessSchema.parse({
           stale: counted?.['stale'] ?? 0,
           refreshing: running?.['refreshing'] === true,
@@ -776,10 +784,16 @@ export class UsersService {
 
   private async selectedCount(
     client: PoolClient,
+    scope: ReadScope,
     customerId: string,
     state: UserSelectionState,
   ): Promise<number> {
-    const sql = selectionCountSql(customerId, state);
+    const sql = entitySelectionCountSql(
+      userDescriptor,
+      scope,
+      customerId,
+      state,
+    );
     return (
       (await client.query(sql.text, sql.values)).rows[0]?.['selected'] ?? 0
     );
@@ -800,11 +814,11 @@ export class UsersService {
   ): Promise<UserSelectionSpec> {
     return this.read(
       session,
-      async (client, customerId) => {
+      async (client, customerId, _generation, scope) => {
         const { state, expiredAt } = await this.parsedSelection(session, key);
         return userSelectionSpec(
           state,
-          await this.selectedCount(client, customerId, state),
+          await this.selectedCount(client, scope, customerId, state),
           expiredAt,
         );
       },
@@ -819,9 +833,18 @@ export class UsersService {
   ): Promise<UserSelectionSpec> {
     return this.read(
       session,
-      async (client, customerId) => {
+      async (client, customerId, _generation, scope) => {
         const matching = (predicates: UserPredicate[], ids: string[]) =>
-          this.userIds(client, matchingAmongSql(customerId, predicates, ids));
+          this.userIds(
+            client,
+            entityMatchingAmongSql(
+              userDescriptor,
+              scope,
+              customerId,
+              predicates,
+              ids,
+            ),
+          );
         let state: UserSelectionState;
         try {
           state = await changeUserSelection(
@@ -838,7 +861,7 @@ export class UsersService {
         }
         return userSelectionSpec(
           state,
-          await this.selectedCount(client, customerId, state),
+          await this.selectedCount(client, scope, customerId, state),
         );
       },
       userSelectionSpec(emptyUserSelection(), 0),
@@ -853,12 +876,18 @@ export class UsersService {
   ): Promise<Record<string, boolean>> {
     return this.read(
       session,
-      async (client, customerId) => {
+      async (client, customerId, _generation, scope) => {
         const state = await this.storedSelection(session, key);
         const chosen = new Set(
           await this.userIds(
             client,
-            selectedAmongSql(customerId, state, rowIds),
+            entitySelectedAmongSql(
+              userDescriptor,
+              scope,
+              customerId,
+              state,
+              rowIds,
+            ),
           ),
         );
         return Object.fromEntries(rowIds.map((id) => [id, chosen.has(id)]));
