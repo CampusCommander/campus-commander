@@ -386,6 +386,13 @@ async function shot(page: Page, name: string, fullPage = false) {
   await page.screenshot({ path: `${scratch}/${name}.png`, fullPage });
 }
 
+/** The approved frames are light. The dark run proves the tokens hold (acceptance 6). */
+async function setTheme(page: Page, theme: 'light' | 'dark') {
+  await page.evaluate((value) => {
+    document.documentElement.dataset['theme'] = value;
+  }, theme);
+}
+
 /**
  * The state 11 and 12 landing: the Admins without 2-step verification link of the count answer,
  * as the Fleet Status page builds it (V3-6 A).
@@ -655,6 +662,10 @@ test('reproduces states 11 and 12: the Admin role column and its chip editor by 
     .toBe(165);
   await shot(page, '11-drill-users-admins-no-2sv', true);
   await axe(page);
+  await setTheme(page, 'dark');
+  await shot(page, '11-drill-users-admins-no-2sv-dark', true);
+  await axe(page);
+  await setTheme(page, 'light');
 
   // State 12: the Admin role chip opens its editor after the chips, by keyboard.
   const chip = page.getByRole('button', {
@@ -682,6 +693,10 @@ test('reproduces states 11 and 12: the Admin role column and its chip editor by 
   await expect(options.nth(2)).not.toBeChecked();
   await shot(page, '12-users-admin-role-filter', true);
   await axe(page);
+  await setTheme(page, 'dark');
+  await shot(page, '12-users-admin-role-filter-dark', true);
+  await axe(page);
+  await setTheme(page, 'light');
 
   // Cancel keeps the chip and returns focus to it (UI-09).
   const cancel = dialog.getByRole('button', { name: 'Cancel', exact: true });
