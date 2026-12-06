@@ -15,7 +15,6 @@ import { pathToFileURL } from 'node:url';
 import { OAuth2Client } from 'google-auth-library';
 import {
   GOOGLE_CAPABILITIES,
-  suspendedUnitRows,
   userDrillThroughSchema,
   userFleetStatusLink,
   userFleetStatusSchema,
@@ -292,19 +291,21 @@ export function summarize(pages, customerId, listMask = null) {
     const group = groups.get(user.orgUnitPath) ?? {
       path: user.orgUnitPath,
       ownUsers: 0,
-      ownSuspended: 0,
+      suspended: 0,
     };
     group.ownUsers += 1;
-    if (status === 'suspended') group.ownSuspended += 1;
+    if (status === 'suspended') group.suspended += 1;
     groups.set(user.orgUnitPath, group);
   }
-  const tree = userFleetOrgUnits([...groups.values()]);
+  const tree = userFleetOrgUnits(
+    [...groups.values()].map(({ path, ownUsers }) => ({ path, ownUsers })),
+  );
   const usersTotal = [...groups.values()].reduce(
     (total, group) => total + group.ownUsers,
     0,
   );
   const suspendedTotal = [...groups.values()].reduce(
-    (total, group) => total + group.ownSuspended,
+    (total, group) => total + group.suspended,
     0,
   );
   const root = tree.rows.find((row) => row.path === '/');
@@ -331,9 +332,8 @@ export function summarize(pages, customerId, listMask = null) {
     treeRows: tree.rows.length,
     treeTruncated: tree.truncated,
     rootTotal: root?.totalUsers ?? 0,
-    rootSuspended: root?.totalSuspended ?? 0,
     total: usersTotal,
-    totalSuspended: suspendedTotal,
+    suspendedSum: suspendedTotal,
   };
   const equalities = {
     total: {
@@ -342,7 +342,7 @@ export function summarize(pages, customerId, listMask = null) {
       equal: usersTotal === byId.size,
     },
     suspended: {
-      totalSuspended: suspendedTotal,
+      suspendedSum: suspendedTotal,
       statusCount: statuses.suspended,
       equal: suspendedTotal === statuses.suspended,
     },
@@ -356,12 +356,8 @@ export function summarize(pages, customerId, listMask = null) {
     },
     root: {
       rootTotal: counts.rootTotal,
-      rootSuspended: counts.rootSuspended,
       total: usersTotal,
-      totalSuspended: suspendedTotal,
-      equal:
-        counts.rootTotal === usersTotal &&
-        counts.rootSuspended === suspendedTotal,
+      equal: counts.rootTotal === usersTotal,
     },
   };
   // The answer that the API builds, with the counts of this run. It stays in memory.
@@ -396,7 +392,6 @@ export function summarize(pages, customerId, listMask = null) {
     'adminsWithoutTwoStep',
     distinctUsers,
   );
-  const suspendedUnits = suspendedUnitRows(answer);
   const findings = {
     l4Total:
       byId.size === 0
@@ -437,7 +432,6 @@ export function summarize(pages, customerId, listMask = null) {
     counts,
     equalities,
     findings,
-    suspendedUnits: suspendedUnits.length,
     tree,
   };
 }
@@ -743,7 +737,6 @@ export async function runCheck(credential, customerId, options = {}) {
           Object.keys(summary.findings).map((key) => [key, 'unknown']),
         )
       : summary.findings,
-    suspendedUnits: failure ? 0 : summary.suspendedUnits,
     failure,
   };
   const identifiers = {

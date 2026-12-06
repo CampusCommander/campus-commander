@@ -245,9 +245,8 @@ test('the tally counts each user once and applies the built precedence', () => {
   assert.equal(tally.counts.treeRows, 4);
   assert.equal(tally.counts.treeTruncated, false);
   assert.equal(tally.counts.rootTotal, 5);
-  assert.equal(tally.counts.rootSuspended, 1);
   assert.equal(tally.counts.total, 5);
-  assert.equal(tally.counts.totalSuspended, 1);
+  assert.equal(tally.counts.suspendedSum, 1);
 
   assert.deepEqual(tally.equalities.total, {
     total: 5,
@@ -255,15 +254,13 @@ test('the tally counts each user once and applies the built precedence', () => {
     equal: true,
   });
   assert.deepEqual(tally.equalities.suspended, {
-    totalSuspended: 1,
+    suspendedSum: 1,
     statusCount: 1,
     equal: true,
   });
   assert.deepEqual(tally.equalities.root, {
     rootTotal: 5,
-    rootSuspended: 1,
     total: 5,
-    totalSuspended: 1,
     equal: true,
   });
   assert.deepEqual(tally.equalities.statusSum, {
@@ -295,7 +292,6 @@ test('the tally counts each user once and applies the built precedence', () => {
     '/Staff/Office': 1,
     '/Staff Room': 1,
   });
-  assert.equal(tally.suspendedUnits, 1);
   assert.deepEqual(tally.findings, {
     l4Total: 'equal',
     l4Suspended: 'equal',
@@ -335,7 +331,6 @@ test('an empty list answers no-users, and zero equals zero', () => {
     selected: 0,
     equal: true,
   });
-  assert.equal(tally.suspendedUnits, 0);
   assert.deepEqual(tally.findings, {
     l4Total: 'no-users',
     l4Suspended: 'no-users',
@@ -578,11 +573,10 @@ test('the evidence records the parameters of the built list call', async (t) => 
     'rawSuspended',
     'requests',
     'roles',
-    'rootSuspended',
     'rootTotal',
     'statuses',
+    'suspendedSum',
     'total',
-    'totalSuspended',
     'treeRows',
     'treeTruncated',
   ]);
@@ -596,7 +590,6 @@ test('the evidence records the parameters of the built list call', async (t) => 
     l5AdminsWithoutTwoStep: 'equal',
     adminsAtLeastOne: 'no',
   });
-  assert.equal(result.evidence.suspendedUnits, 1);
   // The evidence holds no link and no entry text of the drill-through.
   const text = JSON.stringify(result.evidence);
   assert.equal(text.includes('filters'), false);
@@ -921,7 +914,12 @@ test('the guard covers serialized scalars and the evidence keys', () => {
       fields:
         'nextPageToken,users(id,primaryEmail,name(givenName,familyName,fullName),orgUnitPath,suspended,archived,title,department)',
     },
-    counts: { listed: 1000, distinct: 1000, total: 1000, totalSuspended: 0 },
+    counts: {
+      listed: 1000,
+      distinct: 1000,
+      total: 1000,
+      suspendedSum: 0,
+    },
     failure: null,
     equalities: { total: { equal: true } },
   };

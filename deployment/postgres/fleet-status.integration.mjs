@@ -12,7 +12,6 @@ import {
   deviceFleetStatusSchema,
   expandDeviceDrillThrough,
   expandUserDrillThrough,
-  suspendedUnitRows,
   userDrillThroughSchema,
   userFleetStatusLink,
   userFleetStatusSchema,
@@ -1662,44 +1661,32 @@ export async function qualifyFleetStatus({ runtime, migrator, issuer }) {
           path: '/',
           ownUsers: 0,
           totalUsers: 7,
-          ownSuspended: 0,
-          totalSuspended: 2,
         });
         assert.deepEqual(row('/FS3b'), {
           path: '/FS3b',
           ownUsers: 0,
           totalUsers: 7,
-          ownSuspended: 0,
-          totalSuspended: 2,
         });
         assert.deepEqual(row('/FS3b/Students'), {
           path: '/FS3b/Students',
           ownUsers: 2,
           totalUsers: 5,
-          ownSuspended: 1,
-          totalSuspended: 2,
         });
         assert.deepEqual(row('/FS3b/Students/Grade 1'), {
           path: '/FS3b/Students/Grade 1',
           ownUsers: 3,
           totalUsers: 3,
-          ownSuspended: 1,
-          totalSuspended: 1,
         });
         assert.deepEqual(row('/FS3b/Staff'), {
           path: '/FS3b/Staff',
           ownUsers: 1,
           totalUsers: 1,
-          ownSuspended: 0,
-          totalSuspended: 0,
         });
         // `/Staff Room` is outside `/Staff`, so neither row counts the other.
         assert.deepEqual(row('/FS3b/Staff Room'), {
           path: '/FS3b/Staff Room',
           ownUsers: 1,
           totalUsers: 1,
-          ownSuspended: 0,
-          totalSuspended: 0,
         });
         assert.equal(
           row('/FS3b/Removed'),
@@ -1757,32 +1744,6 @@ export async function qualifyFleetStatus({ runtime, migrator, issuer }) {
             { section: 'orgUnits', path: entry.path },
             entry.totalUsers,
           );
-        const suspended = suspendedUnitRows(read);
-        for (const entry of suspended)
-          addLink(
-            `suspended ${entry.path}`,
-            { section: 'suspended', path: entry.path },
-            entry.count,
-          );
-        // The parent unit counts its own suspended users apart from a suspended user in its child.
-        const students = read.orgUnits.rows.find(
-          (entry) => entry.path === '/FS3b/Students',
-        );
-        assert.equal(students.ownSuspended, 1);
-        assert.equal(students.totalSuspended, 2);
-        assert.ok(
-          suspended.some((entry) => entry.path === '/FS3b/Students'),
-          'The parent unit holds a Suspended users row.',
-        );
-        assert.ok(
-          suspended.some((entry) => entry.path === '/FS3b/Students/Grade 1'),
-          'The child unit holds a Suspended users row.',
-        );
-        assert.equal(
-          suspended.reduce((total, entry) => total + entry.count, 0),
-          read.users.suspended,
-          'The Suspended users rows add up to the section count.',
-        );
         for (const entry of linkPredicates)
           assert.equal(
             await userMatching(fixture, entry.predicates),

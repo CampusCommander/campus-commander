@@ -822,7 +822,6 @@ async function runAdminSdkMockIntegration({
   // FS3b: the Fleet Status user counts, and the T4 grid equality on the mock (L4).
   const {
     expandUserDrillThrough,
-    suspendedUnitRows,
     userDrillThroughSchema,
     userFleetStatusLink,
     userFleetStatusSchema,
@@ -914,11 +913,6 @@ async function runAdminSdkMockIntegration({
       { section: 'orgUnits', path: row.path },
       row.totalUsers,
     ]),
-    ...suspendedUnitRows(userFleet).map((row) => [
-      `suspended ${row.path}`,
-      { section: 'suspended', path: row.path },
-      row.count,
-    ]),
   ];
   let userFleetLinks = 0;
   for (const [label, countKey, count] of userFleetCounts) {
@@ -948,7 +942,7 @@ async function runAdminSdkMockIntegration({
     'The user answer holds at least one drill-through link.',
   );
   assert.ok(
-    suspendedUnitRows(userFleet).length > 0,
+    userFleet.users.suspended > 0,
     'The mock users hold a suspended user.',
   );
 
