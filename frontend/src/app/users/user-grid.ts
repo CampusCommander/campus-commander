@@ -138,6 +138,28 @@ ModuleRegistry.registerModules([
       display: block;
       height: 100%;
     }
+    /* The approved grid keeps the ninth row clear of the horizontal scrollbar and
+       ends the paging panel at 48 px. In a browser with overlay scrollbars AG Grid
+       draws the bar as an absolute overlay at the body edge, over the row text.
+       Move that bar 16 px down into the status bar's top padding, and keep its
+       surfaces transparent, so the last row reads as frame 11 draws it.
+       The bar stays hit-testable, so the pointer keeps a horizontal control. */
+    :host ::ng-deep .ag-body-horizontal-scroll.ag-scrollbar-invisible {
+      transform: translateY(16px);
+    }
+    :host ::ng-deep .ag-root-wrapper,
+    :host ::ng-deep .ag-root-wrapper-body,
+    :host ::ng-deep .ag-root {
+      overflow: visible;
+    }
+    :host ::ng-deep .ag-body-horizontal-scroll-viewport,
+    :host ::ng-deep .ag-body-horizontal-scroll-container {
+      background: transparent;
+    }
+    :host ::ng-deep .lgr-status-bar {
+      position: relative;
+      z-index: 0;
+    }
     /* A stale row shows its name muted until the refresh lands (A section 15.4). */
     :host ::ng-deep .user-stale {
       color: var(--cc-text-secondary);
@@ -452,6 +474,8 @@ export class UserGrid implements OnInit {
         headerBackgroundColor: 'var(--cc-surface-app)',
         borderColor: 'var(--cc-border)',
         foregroundColor: 'var(--cc-text-primary)',
+        // The approved grid footer draws a 48 px paging panel (frame 11).
+        paginationPanelHeight: 48,
       }),
       columnDefs: this.columnDefs(),
       // The users grid keeps one header row. A category still groups its columns in the panel.

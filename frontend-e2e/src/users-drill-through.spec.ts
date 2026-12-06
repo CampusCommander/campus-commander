@@ -33,6 +33,26 @@ const grants = [
   { action: 'customer:read', scope: { kind: 'platform' } },
   { action: 'schools:read', scope: { kind: 'district', customerId } },
   { action: 'platform-users:read', scope: { kind: 'platform' } },
+  { action: 'job-settings:read', scope: { kind: 'platform' } },
+];
+
+/**
+ * The Platform Admin navigation of stored frames 01 to 08, in order. Job settings
+ * sits between Customer settings and Your account (frames 11 and 12).
+ */
+const approvedNavigation = [
+  'Devices',
+  'Users',
+  'Fleet Status',
+  'Jobs',
+  'Google connection',
+  'Customer settings',
+  'Job settings',
+  'Your account',
+  'Diagnostics',
+  'Schools',
+  'Platform access',
+  'Platform invitations',
 ];
 
 const sync = {
@@ -423,6 +443,20 @@ async function axe(page: Page): Promise<void> {
   expect((await new AxeBuilder({ page }).analyze()).violations).toEqual([]);
 }
 
+/**
+ * The frame persona keeps every Platform Admin navigation row. Job settings is the
+ * row between Customer settings and Your account (frames 11 and 12).
+ */
+async function expectApprovedNavigation(page: Page): Promise<void> {
+  const labels = await page
+    .getByRole('navigation')
+    .getByRole('link')
+    .evaluateAll((links) =>
+      links.map((link) => link.getAttribute('aria-label')),
+    );
+  expect(labels).toEqual(approvedNavigation);
+}
+
 test('lands the Suspended 112 link with one chip, no note box, and no filters', async ({
   page,
 }) => {
@@ -550,6 +584,7 @@ test('lands the Admins without 2-step verification link without the Admin role c
   await expect(
     page.getByRole('heading', { name: 'Users', exact: true }),
   ).toBeVisible();
+  await expectApprovedNavigation(page);
   // V3-5 A: the chips follow column order, Status, Admin role, 2-step verification.
   const chips = page.locator('.chip-body');
   await expect(chips).toHaveCount(3);
@@ -660,6 +695,57 @@ test('reproduces states 11 and 12: the Admin role column and its chip editor by 
       ),
     )
     .toBe(165);
+
+  // R2: the approved footer draws a 48 px paging panel. The horizontal scrollbar
+  // sits below the ninth row, so Tom Becker's name and selection checkbox stay
+  // readable and clickable. The bar keeps its horizontal control and overflow.
+  await expectApprovedNavigation(page);
+  const footer = await page.evaluate(() => {
+    const round = (value: number) => Math.round(value * 100) / 100;
+    const paging = document.querySelector('.ag-paging-panel');
+    const scroll = document.querySelector('.ag-body-horizontal-scroll');
+    const scrollViewport = document.querySelector(
+      '.ag-body-horizontal-scroll-viewport',
+    );
+    const lastRow = document.querySelector('[row-index="8"]');
+    const name = lastRow?.querySelector('[col-id="fullName"] a');
+    const checkbox = lastRow?.querySelector('input[type="checkbox"]');
+    const nameRect = name?.getBoundingClientRect();
+    const checkboxRect = checkbox?.getBoundingClientRect();
+    const scrollRect = scroll?.getBoundingClientRect();
+    const nameHit =
+      nameRect === undefined
+        ? null
+        : document.elementFromPoint(nameRect.left + 8, nameRect.bottom - 2);
+    const scrollHit =
+      scrollRect === undefined
+        ? null
+        : document.elementFromPoint(
+            scrollRect.left + 8,
+            scrollRect.top + scrollRect.height / 2,
+          );
+    return {
+      pagingHeight: paging ? round(paging.getBoundingClientRect().height) : 0,
+      nameBottom: nameRect ? round(nameRect.bottom) : Number.POSITIVE_INFINITY,
+      checkboxBottom: checkboxRect
+        ? round(checkboxRect.bottom)
+        : Number.POSITIVE_INFINITY,
+      scrollTop: scrollRect ? round(scrollRect.top) : 0,
+      nameHit: nameHit?.closest('[col-id="fullName"]') ? 'name' : null,
+      scrollHit: scrollHit?.closest('.ag-body-horizontal-scroll')
+        ? true
+        : false,
+      scrollWidth: scrollViewport?.scrollWidth ?? 0,
+      clientWidth: scrollViewport?.clientWidth ?? 0,
+    };
+  });
+  expect(footer.pagingHeight).toBe(48);
+  expect(footer.nameBottom).toBeLessThanOrEqual(footer.scrollTop);
+  expect(footer.checkboxBottom).toBeLessThanOrEqual(footer.scrollTop);
+  expect(footer.nameHit).toBe('name');
+  expect(footer.scrollHit).toBe(true);
+  expect(footer.scrollWidth).toBeGreaterThan(footer.clientWidth);
+
   await shot(page, '11-drill-users-admins-no-2sv', true);
   await axe(page);
   await setTheme(page, 'dark');
