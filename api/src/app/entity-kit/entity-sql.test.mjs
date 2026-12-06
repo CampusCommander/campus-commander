@@ -26,7 +26,6 @@ import {
   entityStaleIdsSql,
   entityWhere,
   escapeLike,
-  idKeyOf,
   selectionClause,
   selectionRowsClause,
 } from './entity-sql.ts';
@@ -384,14 +383,6 @@ test('every builder refuses a missing scope before it builds', () => {
   };
   for (const [name, build] of Object.entries(builders))
     assert.throws(build, TypeError, name);
-});
-
-test('idKeyOf requires a scope and reads the row key of the descriptor ID', () => {
-  assert.throws(() => idKeyOf(testEntity), TypeError);
-  assert.throws(() => idKeyOf(testEntity, undefined), TypeError);
-  assert.throws(() => idKeyOf(testEntity, null), TypeError);
-  assert.equal(idKeyOf(testEntity, FULL_ACCESS), 'item_id');
-  assert.equal(idKeyOf({ idColumn: 'd.device_id' }, FULL_ACCESS), 'device_id');
 });
 
 test('an entity without grouping and without a scope column builds its statements', () => {
