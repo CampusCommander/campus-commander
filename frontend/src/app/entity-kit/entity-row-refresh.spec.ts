@@ -164,6 +164,21 @@ describe('the held rows of an entity with the record-version fence', () => {
     expect(first.nodes[0].data?.label).toBe('held');
   });
 
+  it('applies nothing after its grid leaves', () => {
+    const refresh = new EntityRowRefresh(versioned);
+    const grid = gridOf(row('a', 1, 'held'));
+    refresh.attach(grid.api);
+    const attachment = refresh.current();
+    const listener = vi.fn();
+    refresh.onApply(listener);
+
+    refresh.detach(grid.api);
+    refresh.apply([row('a', 2, 'answered')], attachment);
+
+    expect(grid.nodes[0].data?.label).toBe('held');
+    expect(listener).not.toHaveBeenCalled();
+  });
+
   it('bumps the attachment when a grid attaches or detaches', () => {
     const refresh = new EntityRowRefresh(versioned);
     const grid = gridOf(row('a'));

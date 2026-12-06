@@ -167,6 +167,28 @@ describe('the feed of one entity', () => {
     expect(events).toEqual([{ type: 'job-finished', failure: null }]);
   });
 
+  it('delivers a frame to the store handler before the parse', () => {
+    const source = connectionOf();
+    const frames: string[] = [];
+    const events: TestEntityEvent[] = [];
+    const feed = new EntityFeed(testEntityDescriptor, {
+      feeds: { subscribe: source.feeds.subscribe },
+      open: () => ({}) as JobEventSource,
+      opened: () => undefined,
+      event: (event) => events.push(event),
+      frame: (data) => {
+        frames.push(data);
+        feed.receive(data);
+      },
+    });
+
+    feed.follow();
+    source.handlers().changed(JSON.stringify(batch('item')));
+
+    expect(frames).toEqual([JSON.stringify(batch('item'))]);
+    expect(events).toEqual([batch('item')]);
+  });
+
   it('reaches the reload entry point on every open, with the replaced flag', () => {
     const { feed, source, opened } = feedOf();
 

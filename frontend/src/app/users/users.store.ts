@@ -284,7 +284,7 @@ export class UsersStore {
       if (this.follows()) void this.onStreamOpen(replaced);
     },
     event: (event) => {
-      if (this.follows()) this.onEvent(event);
+      if (this.follows()) this.applyEvent(event);
     },
     closed: () => {
       if (this.follows()) this.streamInterrupted = true;
@@ -851,7 +851,7 @@ export class UsersStore {
   }
 
   /** One event of this entity. The feed drops every event of another entity type. */
-  private onEvent(event: UserStreamEvent): void {
+  private applyEvent(event: UserStreamEvent): void {
     if (event.type === 'entity-batch') {
       // A removed user is not an updated user. The by-ids answer can repeat the
       // retained record, so a removal requeries the rows and the counts (R7).

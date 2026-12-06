@@ -269,7 +269,8 @@ export class DevicesStore {
     feeds: this.feeds,
     open: () => this.eventSource('/api/events'),
     opened: (replaced) => this.onStreamOpen(replaced),
-    event: (event) => this.onEvent(event),
+    event: (event) => this.applyEvent(event),
+    frame: (data) => this.onEvent(data),
     closed: () => {
       this.dropped ??= { state: this.sync() };
     },
@@ -287,8 +288,8 @@ export class DevicesStore {
   private streamOpened = false;
   /** The status from before the stream dropped. The reconcile after the next open compares against it. */
   private dropped: { state: DeviceSyncState | null } | null = null;
-  /** Device events of an open that waits for its status read. */
-  private held: DeviceStreamEvent[] = [];
+  /** Device frames of an open that waits for its status read. */
+  private held: string[] = [];
   /** An open waits for its status read before it follows the device events. */
   private holding = false;
   /** Invalidates a status read whose open a stop replaced. */
@@ -964,7 +965,7 @@ export class DevicesStore {
   /** Follows the device events that an open held for its status read. */
   private releaseHeld(): void {
     this.holding = false;
-    for (const event of this.held.splice(0)) this.applyEvent(event);
+    for (const data of this.held.splice(0)) this.feed.receive(data);
   }
 
   /** Drops the device events of a stopped store. They belong to no followed feed. */
@@ -985,10 +986,10 @@ export class DevicesStore {
     this.feed.resume();
   }
 
-  private onEvent(event: DeviceStreamEvent): void {
-    // A status read comes before this store follows the device events of an open.
-    if (this.holding) this.held.push(event);
-    else this.applyEvent(event);
+  /** One frame of this entity. A status read holds the frame before the feed parses it. */
+  private onEvent(data: string): void {
+    if (this.holding) this.held.push(data);
+    else this.feed.receive(data);
   }
 
   /** One event of this entity. The feed drops every event of another entity type. */

@@ -20,6 +20,11 @@ export interface EntityFeedInput<TEvent extends EntityStreamEvent> {
   readonly opened: (replaced: boolean) => void;
   /** One event of this entity, parsed with the descriptor schema. */
   readonly event: (event: TEvent) => void;
+  /**
+   * One frame of an event name, before the descriptor parses it. A store that holds frames
+   * during a status read supplies it, and passes each frame to `receive` when it lets go.
+   */
+  readonly frame?: (data: string) => void;
   /** Every close or lost connection. */
   readonly closed?: () => void;
 }
@@ -47,7 +52,10 @@ export class EntityFeed<
       open: () => input.open(),
       events: descriptor.events,
       opened: (replaced) => input.opened(replaced),
-      changed: (data) => this.receive(data),
+      changed: (data) => {
+        if (input.frame) input.frame(data);
+        else this.receive(data);
+      },
       closed: () => input.closed?.(),
     };
   }
@@ -87,8 +95,8 @@ export class EntityFeed<
     return this.subscription?.active ?? false;
   }
 
-  /** One frame of a followed event name. */
-  private receive(data: string): void {
+  /** One frame of a followed event name: parse it and report the event of this entity. */
+  receive(data: string): void {
     let parsed: unknown;
     try {
       parsed = JSON.parse(data);
