@@ -172,9 +172,9 @@ test('a device group alone starts a job', async () => {
 
 test('the stored selection read uses the key of its entity', async () => {
   for (const [descriptor, prefix] of [
-    [deviceDescriptor, 'cc:device-selection'],
-    [userDescriptor, 'cc:user-selection'],
-    [testEntity, 'cc:item-selection'],
+    [deviceDescriptor, 'cc:device-selection:'],
+    [userDescriptor, 'cc:user-selection:'],
+    [testEntity, 'cc:item-selection:'],
   ]) {
     const { calls, refresh } = fakes(descriptor, { raw: null });
     await settle(

@@ -2,8 +2,8 @@
  * The shared selection functions (design section 5, the EK-B3 Refresh rows, and section 9.4).
  *
  * The literals of `BASE` come from a detached worktree at 1871825e, which ran the old
- * `device-selection.ts` and `user-selection.ts` twins with a pinned clock. The command is in
- * the hand-off. They pin the behaviour that a person sees: no change (owner answer Q3).
+ * per-entity selection modules with a pinned clock. The command is in the hand-off. They pin
+ * the behaviour that a person sees: no change (owner answer Q3).
  */
 import assert from 'node:assert/strict';
 import test from 'node:test';

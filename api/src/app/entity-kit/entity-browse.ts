@@ -203,7 +203,7 @@ export class EntityBrowse<P, S, Row extends EntityRowState, Detail> {
   }
 
   /** The count of the selected rows, inside the read transaction of the request. */
-  private async selectedCount(
+  private async selectedTotal(
     scope: ReadScope,
     client: ReadClient,
     customerId: string,
@@ -333,7 +333,7 @@ export class EntityBrowse<P, S, Row extends EntityRowState, Detail> {
     return selectionSpec(
       this.descriptor,
       input.selection.state,
-      await this.selectedCount(
+      await this.selectedTotal(
         scope,
         input.client,
         input.customerId,
@@ -415,7 +415,7 @@ export class EntityBrowse<P, S, Row extends EntityRowState, Detail> {
     return selectionSpec(
       this.descriptor,
       state,
-      await this.selectedCount(scope, input.client, input.customerId, state),
+      await this.selectedTotal(scope, input.client, input.customerId, state),
     );
   }
 
