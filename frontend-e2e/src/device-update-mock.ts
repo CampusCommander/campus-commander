@@ -212,7 +212,7 @@ export async function mockApi(
       await streams.send('/api/events', 'entity-batch', {
         type: 'entity-batch',
         entityType: 'device',
-        deviceIds: changed,
+        ids: changed,
         removedIds: [],
       });
     },

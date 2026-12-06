@@ -851,7 +851,7 @@ export class UserAttributeUpdateJobs {
             entityType: 'user',
             batch,
             batchCount: 1,
-            deviceIds: changed,
+            ids: changed,
             removedIds: removed,
           }),
         ),

@@ -36,7 +36,7 @@ const batch = {
   entityType: 'device',
   batch: 0,
   batchCount: 1,
-  deviceIds: ['d1'],
+  ids: ['d1'],
   removedIds: ['d2'],
 };
 const reads = (overrides = {}) => ({
@@ -51,7 +51,7 @@ test('an entity batch loses the job ID and the batch counters', async () => {
     event: {
       type: 'entity-batch',
       entityType: 'device',
-      deviceIds: ['d1'],
+      ids: ['d1'],
       removedIds: ['d2'],
     },
   });
@@ -129,9 +129,10 @@ test('a full sync of a caller without jobs:read reads its own projection', async
     reads({
       sync: async () => ({ ...sync, failure: null, telemetryFailure: null }),
     }),
-  )({ type: 'full-sync', sync }, false);
+  )({ type: 'full-sync', entityType: 'device', sync }, false);
   assert.deepEqual(forwarded?.event, {
     type: 'full-sync',
+    entityType: 'device',
     sync: { ...sync, failure: null, telemetryFailure: null },
   });
 });
@@ -140,12 +141,14 @@ test('a missing projection drops the failures of the event', async () => {
   const forwarded = await deviceForward(false, reads())(
     {
       type: 'full-sync',
+      entityType: 'device',
       sync,
     },
     false,
   );
   assert.deepEqual(forwarded?.event, {
     type: 'full-sync',
+    entityType: 'device',
     sync: withoutFailures(sync),
   });
 });
@@ -154,23 +157,33 @@ test('a holder of jobs:read receives the sync unchanged', async () => {
   const forwarded = await deviceForward(true, reads())(
     {
       type: 'full-sync',
+      entityType: 'device',
       sync,
     },
     false,
   );
-  assert.deepEqual(forwarded?.event, { type: 'full-sync', sync });
+  assert.deepEqual(forwarded?.event, {
+    type: 'full-sync',
+    entityType: 'device',
+    sync,
+  });
 });
 
 test('a failed full-sync read sends null failures and ends the stream', async () => {
   const forwarded = await deviceForward(false, reads())(
     {
       type: 'full-sync',
+      entityType: 'device',
       sync,
     },
     true,
   );
   assert.deepEqual(forwarded, {
-    event: { type: 'full-sync', sync: withoutFailures(sync) },
+    event: {
+      type: 'full-sync',
+      entityType: 'device',
+      sync: withoutFailures(sync),
+    },
     end: true,
   });
 });

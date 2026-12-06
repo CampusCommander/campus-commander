@@ -598,7 +598,7 @@ async function emitDevices(page: Page, ids: string[]): Promise<void> {
   await liveStreams(page).send('/api/events', 'entity-batch', {
     type: 'entity-batch',
     entityType: 'device',
-    deviceIds: ids,
+    ids,
     removedIds: [],
   });
 }

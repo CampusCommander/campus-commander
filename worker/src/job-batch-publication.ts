@@ -76,7 +76,7 @@ export async function publishPublication(
           entityType: 'device',
           batch: element.batch ?? 0,
           batchCount: element.batchCount,
-          deviceIds: present,
+          ids: present,
           removedIds: removed,
         }),
       );

@@ -297,7 +297,8 @@ test('stages every page, publishes the sync, and fills Redis with user records',
   );
   assert.deepEqual(redis.calls[1].args, ['cc:query-gen:user:C0123456']);
   assert.deepEqual(JSON.parse(redis.calls[2].args[1]), {
-    type: 'user-full-sync',
+    type: 'full-sync',
+    entityType: 'user',
     sync: state,
   });
 });

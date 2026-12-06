@@ -384,6 +384,7 @@ async function fullSync(page: Page, observedAt: string): Promise<void> {
     component.store.onEvent(
       JSON.stringify({
         type: 'full-sync',
+        entityType: 'device',
         sync: {
           customerId: 'C0123456',
           generation: 1,
@@ -402,7 +403,7 @@ async function fullSync(page: Page, observedAt: string): Promise<void> {
 }
 
 /** Deliver an entity-batch stream event through the production store handler. */
-async function entityBatch(page: Page, deviceIds: string[]): Promise<void> {
+async function entityBatch(page: Page, ids: string[]): Promise<void> {
   await productionStore(page);
   await page.evaluate((ids) => {
     const component = (
@@ -412,11 +413,11 @@ async function entityBatch(page: Page, deviceIds: string[]): Promise<void> {
       JSON.stringify({
         type: 'entity-batch',
         entityType: 'device',
-        deviceIds: ids,
+        ids,
         removedIds: [],
       }),
     );
-  }, deviceIds);
+  }, ids);
 }
 
 test('step 2: the pending view lists changed rows outside the filter and returns to the query', async ({

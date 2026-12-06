@@ -83,9 +83,9 @@ test('events are a discriminated union', () => {
       entityType: 'device',
       batch: 0,
       batchCount: 2,
-      deviceIds: ['d1'],
+      ids: ['d1'],
       removedIds: [],
-    }).deviceIds[0],
+    }).ids[0],
     'd1',
   );
   assert.equal(entityEventSchema.safeParse({ type: 'other' }).success, false);
@@ -224,7 +224,7 @@ test('a user refresh job carries the entity type user', async () => {
       entityType: 'user',
       batch: 0,
       batchCount: 1,
-      deviceIds: [],
+      ids: [],
       removedIds: [],
     }).entityType,
     'user',
@@ -275,10 +275,14 @@ test('the user Redis entry keeps the raw customSchemas and the sync event carrie
     checkedAt: '2026-10-06T12:00:00.000Z',
     stale: false,
   };
-  assert.deepEqual(entityEventSchema.parse({ type: 'user-full-sync', sync }), {
-    type: 'user-full-sync',
-    sync,
-  });
+  assert.deepEqual(
+    entityEventSchema.parse({ type: 'full-sync', entityType: 'user', sync }),
+    {
+      type: 'full-sync',
+      entityType: 'user',
+      sync,
+    },
+  );
 });
 
 test('the Devices stream schema drops job IDs, batch counters, and the job record', async () => {
@@ -286,7 +290,7 @@ test('the Devices stream schema drops job IDs, batch counters, and the job recor
   const batch = {
     type: 'entity-batch',
     entityType: 'device',
-    deviceIds: ['d1'],
+    ids: ['d1'],
     removedIds: [],
   };
   assert.deepEqual(deviceStreamEventSchema.parse(batch), batch);

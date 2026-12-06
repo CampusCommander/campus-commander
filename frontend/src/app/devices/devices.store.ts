@@ -998,12 +998,14 @@ export class DevicesStore {
     if (!result.success) return;
     const event = result.data;
     if (event.type === 'entity-batch') {
-      void this.refreshRows([...event.deviceIds, ...event.removedIds]);
+      if (event.entityType !== 'device') return;
+      void this.refreshRows([...event.ids, ...event.removedIds]);
       this.scheduleRecount();
     } else if (event.type === 'job-finished') {
       if (event.failure) this.jobFailure.set(event.failure);
       this.scheduleRecount();
     } else {
+      if (event.entityType !== 'device') return;
       // An older event reports a sync that the current status already passed. It changes nothing.
       if (this.isOlder(event.sync)) return;
       this.sync.set(event.sync);

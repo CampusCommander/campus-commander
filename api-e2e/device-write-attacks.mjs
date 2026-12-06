@@ -2107,7 +2107,7 @@ async function runCatalog(context) {
             (one) =>
               one.channel === 'entity' &&
               one.event.type === 'entity-batch' &&
-              (one.event.deviceIds ?? []).includes(deviceId),
+              (one.event.ids ?? []).includes(deviceId),
           );
           const job = seen.find(
             (one) =>
@@ -2615,9 +2615,7 @@ async function runCatalog(context) {
         }
         rec.check(
           'No entity-batch of job R names D after the Reconcile',
-          rEvents.every(
-            (one) => !(one.event.deviceIds ?? []).includes(deviceId),
-          ),
+          rEvents.every((one) => !(one.event.ids ?? []).includes(deviceId)),
           rEvents.map((one) => one.event),
         );
       },

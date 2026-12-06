@@ -468,13 +468,13 @@ test('every users feed event names the user entity type', () => {
     userStreamEventSchema.parse({
       type: 'entity-batch',
       entityType: 'user',
-      userIds: ['107000000000000000001'],
+      ids: ['107000000000000000001'],
       removedIds: [],
     }),
     {
       type: 'entity-batch',
       entityType: 'user',
-      userIds: ['107000000000000000001'],
+      ids: ['107000000000000000001'],
       removedIds: [],
     },
   );
@@ -488,18 +488,18 @@ test('every users feed event names the user entity type', () => {
   );
   assert.deepEqual(
     userStreamEventSchema.parse({
-      type: 'user-full-sync',
+      type: 'full-sync',
       entityType: 'user',
       sync,
     }),
-    { type: 'user-full-sync', entityType: 'user', sync },
+    { type: 'full-sync', entityType: 'user', sync },
   );
   // A device event and an event without the entity type are refused.
   assert.equal(
     userStreamEventSchema.safeParse({
       type: 'entity-batch',
       entityType: 'device',
-      userIds: [],
+      ids: [],
       removedIds: [],
     }).success,
     false,
@@ -522,7 +522,7 @@ test('every users feed event names the user entity type', () => {
       type: 'entity-batch',
       entityType: 'user',
       jobId: '33333333-3333-4333-8333-333333333333',
-      userIds: [],
+      ids: [],
       removedIds: [],
     }).success,
     false,

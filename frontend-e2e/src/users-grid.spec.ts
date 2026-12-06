@@ -1316,7 +1316,7 @@ test('removes a user when the feed reports a removal (R7)', async ({
   await streams.send('/api/events', 'entity-batch', {
     type: 'entity-batch',
     entityType: 'user',
-    userIds: [],
+    ids: [],
     removedIds: [target.userId],
   });
   // The removed identity leaves without navigation or a full-sync event.
@@ -1653,7 +1653,7 @@ test('keeps the empty result when an event recounts the previous query (R6)', as
   await streams.send('/api/events', 'entity-batch', {
     type: 'entity-batch',
     entityType: 'user',
-    userIds: [],
+    ids: [],
     removedIds: [],
   });
   await quiet;

@@ -387,7 +387,7 @@ export const userStreamEventSchema = z.discriminatedUnion('type', [
   z.strictObject({
     type: z.literal('entity-batch'),
     entityType: z.literal('user'),
-    userIds: z.array(userId).max(1000),
+    ids: z.array(userId).max(1000),
     removedIds: z.array(userId).max(1000),
   }),
   z.strictObject({
@@ -396,7 +396,7 @@ export const userStreamEventSchema = z.discriminatedUnion('type', [
     failure: deviceSyncFailureSchema.nullable(),
   }),
   z.strictObject({
-    type: z.literal('user-full-sync'),
+    type: z.literal('full-sync'),
     entityType: z.literal('user'),
     sync: userSyncStateSchema,
   }),

@@ -458,6 +458,7 @@ describe('an admission answer that a newer open replaced', () => {
       const before = admission.store.revision();
       admission.opened[2].send('full-sync', {
         type: 'full-sync',
+        entityType: 'device',
         sync: state('ready', { observedAt: LATER }),
       });
       expect(admission.store.revision()).toBe(before);
@@ -763,6 +764,7 @@ describe('an admission of the person before a stop', () => {
       const revision = person.store.revision();
       person.opened[2].send('full-sync', {
         type: 'full-sync',
+        entityType: 'device',
         sync: state('ready', { observedAt: LATER }),
       });
       expect(person.store.revision()).toBe(revision + 1);
@@ -854,10 +856,10 @@ it('does not report the group limit for Next device inside a group', async () =>
 });
 
 const JOB = '33333333-3333-4333-8333-333333333333';
-const batchEvent = (deviceIds: string[], removedIds: string[] = []) => ({
+const batchEvent = (ids: string[], removedIds: string[] = []) => ({
   type: 'entity-batch',
   entityType: 'device',
-  deviceIds,
+  ids,
   removedIds,
 });
 
@@ -987,7 +989,11 @@ it('follows Refresh all through the event stream instead of polling', async () =
   await store.refreshAll();
   expect(store.sync()?.status).toBe('running');
   const before = store.revision();
-  opened[0].send('full-sync', { type: 'full-sync', sync: state('ready') });
+  opened[0].send('full-sync', {
+    type: 'full-sync',
+    entityType: 'device',
+    sync: state('ready'),
+  });
   expect(store.sync()?.status).toBe('ready');
   expect(store.revision()).toBe(before + 1);
   expect(statusReads(request)).toBe(1);
@@ -1017,7 +1023,11 @@ it('opens one stream while Devices is mounted and ignores it after leave', async
   expect(opened).toHaveLength(1);
   store.leave();
   expect(opened[0].closed).toBe(true);
-  opened[0].send('full-sync', { type: 'full-sync', sync: state('running') });
+  opened[0].send('full-sync', {
+    type: 'full-sync',
+    entityType: 'device',
+    sync: state('running'),
+  });
   expect(store.sync()?.status).toBe('ready');
 });
 
@@ -1258,7 +1268,11 @@ it('reopens a closed stream after a status read and stays closed after the sessi
   opened[0].fail(2);
   await vi.waitFor(() => expect(opened).toHaveLength(2));
   expect(opened[0].closed).toBe(true);
-  opened[0].send('full-sync', { type: 'full-sync', sync: state('running') });
+  opened[0].send('full-sync', {
+    type: 'full-sync',
+    entityType: 'device',
+    sync: state('running'),
+  });
   expect(store.sync()?.status).toBe('ready');
   // The replacement reads the status before it follows the device events.
   opened[1].open();
@@ -1359,7 +1373,11 @@ describe('reconcile after the stream closed', () => {
     await store.init();
     opened[0].open();
     current = state('running');
-    opened[0].send('full-sync', { type: 'full-sync', sync: current });
+    opened[0].send('full-sync', {
+      type: 'full-sync',
+      entityType: 'device',
+      sync: current,
+    });
     opened[0].fail(2);
     await vi.waitFor(() => expect(opened).toHaveLength(2));
     // The full sync ends before the new subscription is active, so its event is lost.
@@ -1520,6 +1538,7 @@ describe('reopen after a failed status read', () => {
       const revision = store.revision();
       opened[2].send('full-sync', {
         type: 'full-sync',
+        entityType: 'device',
         sync: state('ready', { observedAt: LATER }),
       });
       await vi.advanceTimersByTimeAsync(3999);
@@ -1948,6 +1967,7 @@ describe('the order of status answers', () => {
     const before = store.revision();
     opened[0].send('full-sync', {
       type: 'full-sync',
+      entityType: 'device',
       sync: state('ready', { observedAt: LATER, startedAt: EARLIER }),
     });
     expect(store.sync()).toEqual(current);
@@ -1966,7 +1986,11 @@ describe('the order of status answers', () => {
     await store.init();
     opened[0].open();
     const before = store.revision();
-    opened[0].send('full-sync', { type: 'full-sync', sync: answer });
+    opened[0].send('full-sync', {
+      type: 'full-sync',
+      entityType: 'device',
+      sync: answer,
+    });
     return { store, before };
   }
 
@@ -2155,7 +2179,11 @@ describe('a post-open status read', () => {
     const opened = streams(store);
     await store.init();
     opened[0].open();
-    opened[0].send('full-sync', { type: 'full-sync', sync: running(null) });
+    opened[0].send('full-sync', {
+      type: 'full-sync',
+      entityType: 'device',
+      sync: running(null),
+    });
     const before = store.revision();
     opened[0].fail(2);
     await vi.waitFor(() => expect(opened).toHaveLength(2));

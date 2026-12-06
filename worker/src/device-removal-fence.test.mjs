@@ -440,7 +440,7 @@ test('a held older refresh answer cannot clear a removal that a newer full sync 
   const event = olderCache.calls.publish.find(
     (message) => message.type === 'entity-batch',
   );
-  assert.deepEqual(event.deviceIds, []);
+  assert.deepEqual(event.ids, []);
   assert.deepEqual(event.removedIds, []);
 
   // An ordinary later presence observation restores the device.

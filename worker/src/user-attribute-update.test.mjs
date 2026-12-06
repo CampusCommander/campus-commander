@@ -316,7 +316,7 @@ test('a write answer that holds the values settles Succeeded `write-response`', 
       entityType: 'user',
       batch: 0,
       batchCount: 1,
-      deviceIds: ['u1'],
+      ids: ['u1'],
       removedIds: [],
     },
   );

@@ -17,13 +17,13 @@ import {
   streamEvents,
 } from './device-events.ts';
 
-const batch = (deviceIds = ['d1']) => ({
+const batch = (ids = ['d1']) => ({
   type: 'entity-batch',
   jobId: '33333333-3333-4333-8333-333333333333',
   entityType: 'device',
   batch: 0,
   batchCount: 1,
-  deviceIds,
+  ids,
   removedIds: [],
 });
 const ping = 'event: ping\ndata: {}\n\n';
@@ -457,7 +457,7 @@ test('forward maps one channel event to one stream event or to none', async (t) 
                 event: {
                   type: 'entity-batch',
                   entityType: event.entityType,
-                  deviceIds: event.deviceIds,
+                  ids: event.ids,
                   removedIds: event.removedIds,
                 },
               }
@@ -473,7 +473,7 @@ test('forward maps one channel event to one stream event or to none', async (t) 
     frame('entity-batch', {
       type: 'entity-batch',
       entityType: 'device',
-      deviceIds: ['d1'],
+      ids: ['d1'],
       removedIds: [],
     }),
   );
@@ -574,6 +574,7 @@ test('a slow read delays only the later events of the stream', async (t) => {
   });
   listeners[0].listener.event({
     type: 'full-sync',
+    entityType: 'device',
     sync: {
       customerId: 'C0123456',
       generation: 1,

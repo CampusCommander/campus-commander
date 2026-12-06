@@ -903,7 +903,7 @@ test('saves one pending change in one step and shows the written value', async (
   await streams.send('/api/events', 'entity-batch', {
     type: 'entity-batch',
     entityType: 'user',
-    userIds: [userIdOf(12)],
+    ids: [userIdOf(12)],
     removedIds: [],
   });
   await expect
@@ -919,7 +919,7 @@ test('saves one pending change in one step and shows the written value', async (
   await streams.send('/api/events', 'entity-batch', {
     type: 'entity-batch',
     entityType: 'user',
-    userIds: [userIdOf(12)],
+    ids: [userIdOf(12)],
     removedIds: [],
   });
   await expect(grade).toHaveText('12');
@@ -962,7 +962,7 @@ test('opens the Set attributes dialog at Review for two changes', async ({
   await streams.send('/api/events', 'entity-batch', {
     type: 'entity-batch',
     entityType: 'user',
-    userIds: [userIdOf(8), userIdOf(10)],
+    ids: [userIdOf(8), userIdOf(10)],
     removedIds: [],
   });
   await expect
