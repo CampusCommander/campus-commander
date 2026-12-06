@@ -155,6 +155,7 @@ export const userDescriptor: EntityDescriptor<
 > = {
   type: 'user',
   from,
+  customerColumn: 's.customer_id',
   idColumn: 'u.user_id',
   selectColumns: userColumns,
   predicateClauses,

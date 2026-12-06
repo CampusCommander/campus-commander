@@ -56,6 +56,8 @@ export interface EntityRowsByIdConfig {
 export interface EntityDescriptor<P, S, Row = unknown, Detail = unknown> {
   readonly type: string;
   readonly from: string;
+  /** The customer ID column of the source, qualified by its alias. */
+  readonly customerColumn: string;
   readonly idColumn: string;
   readonly selectColumns: string;
   readonly predicateClauses: (predicates: readonly P[], add: Add) => string[];

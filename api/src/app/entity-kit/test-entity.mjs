@@ -11,6 +11,7 @@ export const testColumns = 'i.item_id,i.name,i.label';
 export const testEntity = {
   type: 'item',
   from: 'FROM cc.test_items i',
+  customerColumn: 'i.customer_id',
   idColumn: 'i.item_id',
   selectColumns: testColumns,
   predicateClauses: (predicates, add) =>

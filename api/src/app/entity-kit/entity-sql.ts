@@ -139,7 +139,7 @@ export function entityWhere<P, S>(
   const add = adder(values);
   const alias = aliasOf(descriptor);
   const clauses = [
-    's.customer_id=$1',
+    `${descriptor.customerColumn}=$1`,
     `${alias}.removed_at IS NULL`,
     ...descriptor.predicateClauses(predicates, add),
     ...(group ? groupingOf(descriptor).clauses(group.by, group.keys, add) : []),
@@ -258,7 +258,7 @@ export function entityRowsByIdSql<P, S>(
   const extra = rowsById.extraSelect ? `,${rowsById.extraSelect}` : '';
   const scoped = scopeClause(descriptor, scope);
   return {
-    text: `SELECT ${descriptor.idColumn} AS ${joinId},${rowsById.entryVersion} AS entry_version,${record}${columns}${extra} ${descriptor.from} JOIN unnest($2::text[],$3::bigint[]) AS requested(${joinId},version) ON requested.${joinId}=${descriptor.idColumn} WHERE s.customer_id=$1${scoped ? ` AND ${scoped}` : ''}`,
+    text: `SELECT ${descriptor.idColumn} AS ${joinId},${rowsById.entryVersion} AS entry_version,${record}${columns}${extra} ${descriptor.from} JOIN unnest($2::text[],$3::bigint[]) AS requested(${joinId},version) ON requested.${joinId}=${descriptor.idColumn} WHERE ${descriptor.customerColumn}=$1${scoped ? ` AND ${scoped}` : ''}`,
     values,
   };
 }
@@ -316,7 +316,7 @@ export function entityDetailSql<P, S>(
   const scoped = scopeClause(descriptor, scope);
   const extra = descriptor.detailColumns ? `,${descriptor.detailColumns}` : '';
   return {
-    text: `SELECT ${descriptor.selectColumns}${extra} ${descriptor.from} WHERE s.customer_id=$1 AND ${descriptor.idColumn}=$2${scoped ? ` AND ${scoped}` : ''}`,
+    text: `SELECT ${descriptor.selectColumns}${extra} ${descriptor.from} WHERE ${descriptor.customerColumn}=$1 AND ${descriptor.idColumn}=$2${scoped ? ` AND ${scoped}` : ''}`,
     values: [customerId, id],
   };
 }
@@ -332,7 +332,7 @@ export function entityOrgUnitsSql<P, S>(
   const path = `${alias}.org_unit_path`;
   const scoped = scopeClause(descriptor, scope);
   return {
-    text: `SELECT ${path},count(*)::integer AS ${descriptor.countAlias} ${descriptor.from} WHERE s.customer_id=$1 AND ${alias}.removed_at IS NULL${scoped ? ` AND ${scoped}` : ''} GROUP BY ${path} ORDER BY ${path} LIMIT 10000`,
+    text: `SELECT ${path},count(*)::integer AS ${descriptor.countAlias} ${descriptor.from} WHERE ${descriptor.customerColumn}=$1 AND ${alias}.removed_at IS NULL${scoped ? ` AND ${scoped}` : ''} GROUP BY ${path} ORDER BY ${path} LIMIT 10000`,
     values: [customerId],
   };
 }
@@ -420,7 +420,7 @@ export function entitySelectionIdsSql<P, S>(
   const scoped = scopeClause(descriptor, scope);
   values.push(limit);
   return {
-    text: `SELECT ${descriptor.selectionSelect} ${descriptor.from} WHERE s.customer_id=$1${scoped ? ` AND ${scoped}` : ''} AND ${chosen} ORDER BY ${descriptor.idColumn} LIMIT $${values.length}`,
+    text: `SELECT ${descriptor.selectionSelect} ${descriptor.from} WHERE ${descriptor.customerColumn}=$1${scoped ? ` AND ${scoped}` : ''} AND ${chosen} ORDER BY ${descriptor.idColumn} LIMIT $${values.length}`,
     values,
   };
 }

@@ -156,6 +156,7 @@ export const deviceDescriptor: EntityDescriptor<
 > = {
   type: 'device',
   from,
+  customerColumn: 's.customer_id',
   idColumn: 'd.device_id',
   selectColumns: deviceColumns,
   predicateClauses,

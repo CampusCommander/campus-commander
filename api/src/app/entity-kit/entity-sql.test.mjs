@@ -60,14 +60,26 @@ test('entityPageSql builds the page and the count from one WHERE body', () => {
   const built = entityPageSql(testEntity, FULL_ACCESS, 'C1', query);
   assert.equal(
     built.rows.text,
-    'SELECT i.item_id,i.name,i.label FROM cc.test_items i WHERE s.customer_id=$1 AND i.removed_at IS NULL ORDER BY i.name ASC,i.item_id OFFSET $2 LIMIT $3',
+    'SELECT i.item_id,i.name,i.label FROM cc.test_items i WHERE i.customer_id=$1 AND i.removed_at IS NULL ORDER BY i.name ASC,i.item_id OFFSET $2 LIMIT $3',
   );
   assert.deepEqual(built.rows.values, ['C1', 0, 100]);
   assert.equal(
     built.count.text,
-    'SELECT count(*)::integer AS matching FROM cc.test_items i WHERE s.customer_id=$1 AND i.removed_at IS NULL',
+    'SELECT count(*)::integer AS matching FROM cc.test_items i WHERE i.customer_id=$1 AND i.removed_at IS NULL',
   );
   assert.deepEqual(built.count.values, ['C1']);
+});
+
+test('every statement takes the customer column from the descriptor', () => {
+  const aliased = { ...testEntity, customerColumn: 'i.customer_ref' };
+  const detail = entityDetailSql(aliased, FULL_ACCESS, 'C1', 'i1');
+  assert.equal(
+    detail.text,
+    'SELECT i.item_id,i.name,i.label FROM cc.test_items i WHERE i.customer_ref=$1 AND i.item_id=$2',
+  );
+  const page = entityPageSql(aliased, FULL_ACCESS, 'C1', query);
+  assert.match(page.rows.text, /WHERE i\.customer_ref=\$1/);
+  assert.match(page.count.text, /WHERE i\.customer_ref=\$1/);
 });
 
 test('entityPageSql adds the open group clauses and the selection clause', () => {
@@ -103,7 +115,7 @@ test('entityStaleIdsSql and entityStaleCountSql compare the fixed cutoff', () =>
   );
   assert.equal(
     ids.text,
-    'SELECT i.item_id FROM cc.test_items i WHERE s.customer_id=$1 AND i.removed_at IS NULL AND i.last_entity_sync<$2::timestamptz ORDER BY i.item_id LIMIT 100000',
+    'SELECT i.item_id FROM cc.test_items i WHERE i.customer_id=$1 AND i.removed_at IS NULL AND i.last_entity_sync<$2::timestamptz ORDER BY i.item_id LIMIT 100000',
   );
   assert.deepEqual(ids.values, ['C1', '2026-12-01T00:00:00.000Z']);
   const count = entityStaleCountSql(
@@ -131,7 +143,7 @@ test('entityRowsByIdSql joins the requested IDs and their versions', () => {
   ]);
   assert.equal(
     built.text,
-    'SELECT i.item_id AS item_id,i.record_version AS entry_version,CASE WHEN requested.version IS NULL OR requested.version IS DISTINCT FROM i.record_version THEN i.name END AS name FROM cc.test_items i JOIN unnest($2::text[],$3::bigint[]) AS requested(item_id,version) ON requested.item_id=i.item_id WHERE s.customer_id=$1',
+    'SELECT i.item_id AS item_id,i.record_version AS entry_version,CASE WHEN requested.version IS NULL OR requested.version IS DISTINCT FROM i.record_version THEN i.name END AS name FROM cc.test_items i JOIN unnest($2::text[],$3::bigint[]) AS requested(item_id,version) ON requested.item_id=i.item_id WHERE i.customer_id=$1',
   );
   assert.deepEqual(built.values, ['C1', ['i1', 'i2'], [null, 4]]);
 });
@@ -157,13 +169,13 @@ test('entityDetailSql and entityOrgUnitsSql carry the customer and the path', ()
   const detail = entityDetailSql(testEntity, FULL_ACCESS, 'C1', 'i1');
   assert.equal(
     detail.text,
-    'SELECT i.item_id,i.name,i.label FROM cc.test_items i WHERE s.customer_id=$1 AND i.item_id=$2',
+    'SELECT i.item_id,i.name,i.label FROM cc.test_items i WHERE i.customer_id=$1 AND i.item_id=$2',
   );
   assert.deepEqual(detail.values, ['C1', 'i1']);
   const ous = entityOrgUnitsSql(scopedEntity, FULL_ACCESS, 'C1');
   assert.equal(
     ous.text,
-    'SELECT i.org_unit_path,count(*)::integer AS items FROM cc.test_items i WHERE s.customer_id=$1 AND i.removed_at IS NULL GROUP BY i.org_unit_path ORDER BY i.org_unit_path LIMIT 10000',
+    'SELECT i.org_unit_path,count(*)::integer AS items FROM cc.test_items i WHERE i.customer_id=$1 AND i.removed_at IS NULL GROUP BY i.org_unit_path ORDER BY i.org_unit_path LIMIT 10000',
   );
   assert.deepEqual(ous.values, ['C1']);
 });
@@ -175,12 +187,12 @@ test('entityGroupsSql walks one grouping level and counts groups and rows', () =
   });
   assert.equal(
     built.groups.text,
-    'SELECT i.label AS key,count(*)::integer AS items FROM cc.test_items i WHERE s.customer_id=$1 AND i.removed_at IS NULL AND i.name=$2 GROUP BY 1 ORDER BY i.label OFFSET $3 LIMIT $4',
+    'SELECT i.label AS key,count(*)::integer AS items FROM cc.test_items i WHERE i.customer_id=$1 AND i.removed_at IS NULL AND i.name=$2 GROUP BY 1 ORDER BY i.label OFFSET $3 LIMIT $4',
   );
   assert.deepEqual(built.groups.values, ['C1', 'a', 0, 100]);
   assert.equal(
     built.count.text,
-    'SELECT count(DISTINCT i.label)::integer AS groups,count(*)::integer AS matching FROM cc.test_items i WHERE s.customer_id=$1 AND i.removed_at IS NULL AND i.name=$2',
+    'SELECT count(DISTINCT i.label)::integer AS groups,count(*)::integer AS matching FROM cc.test_items i WHERE i.customer_id=$1 AND i.removed_at IS NULL AND i.name=$2',
   );
 });
 
@@ -199,7 +211,7 @@ test('the selection statements carry the selection predicate', () => {
   });
   assert.equal(
     count.text,
-    'SELECT count(*)::integer AS selected FROM cc.test_items i WHERE s.customer_id=$1 AND i.removed_at IS NULL AND (i.item_id=ANY($2::text[]))',
+    'SELECT count(*)::integer AS selected FROM cc.test_items i WHERE i.customer_id=$1 AND i.removed_at IS NULL AND (i.item_id=ANY($2::text[]))',
   );
   assert.deepEqual(count.values, ['C1', ['i9']]);
 
@@ -214,7 +226,7 @@ test('the selection statements carry the selection predicate', () => {
   const ids = entitySelectionIdsSql(testEntity, FULL_ACCESS, 'C1', selection);
   assert.equal(
     ids.text,
-    'SELECT i.item_id FROM cc.test_items i WHERE s.customer_id=$1 AND FALSE ORDER BY i.item_id LIMIT $2',
+    'SELECT i.item_id FROM cc.test_items i WHERE i.customer_id=$1 AND FALSE ORDER BY i.item_id LIMIT $2',
   );
   assert.deepEqual(ids.values, ['C1', 100001]);
 });
@@ -259,7 +271,7 @@ test('the among, group, and ordered reads keep their value order', () => {
   );
   assert.equal(
     among.text,
-    'SELECT i.item_id FROM cc.test_items i WHERE s.customer_id=$1 AND i.removed_at IS NULL AND (i.item_id=ANY($3::text[])) AND i.item_id=ANY($2::text[])',
+    'SELECT i.item_id FROM cc.test_items i WHERE i.customer_id=$1 AND i.removed_at IS NULL AND (i.item_id=ANY($3::text[])) AND i.item_id=ANY($2::text[])',
   );
   assert.deepEqual(among.values, ['C1', ['i1', 'i9'], ['i9']]);
 
@@ -272,7 +284,7 @@ test('the among, group, and ordered reads keep their value order', () => {
   );
   assert.equal(
     matching.text,
-    'SELECT i.item_id FROM cc.test_items i WHERE s.customer_id=$1 AND i.removed_at IS NULL AND i.name=$3 AND i.item_id=ANY($2::text[])',
+    'SELECT i.item_id FROM cc.test_items i WHERE i.customer_id=$1 AND i.removed_at IS NULL AND i.name=$3 AND i.item_id=ANY($2::text[])',
   );
   assert.deepEqual(matching.values, ['C1', ['i1'], 'a']);
 
@@ -286,7 +298,7 @@ test('the among, group, and ordered reads keep their value order', () => {
   );
   assert.equal(
     selectedIn.text,
-    'SELECT i.item_id FROM cc.test_items i WHERE s.customer_id=$1 AND i.removed_at IS NULL AND i.name=$2 AND (i.item_id=ANY($3::text[]))',
+    'SELECT i.item_id FROM cc.test_items i WHERE i.customer_id=$1 AND i.removed_at IS NULL AND i.name=$2 AND (i.item_id=ANY($3::text[]))',
   );
   assert.deepEqual(selectedIn.values, ['C1', 'a', ['i9']]);
 });
@@ -303,7 +315,7 @@ test('entityGroupSelectionSql groups by the route of each visible key', () => {
   );
   assert.equal(
     built.text,
-    "SELECT concat_ws('|',i.name) AS route,bool_and((i.item_id=ANY($3::text[]))) AS selected FROM cc.test_items i WHERE s.customer_id=$1 AND i.removed_at IS NULL GROUP BY i.name HAVING concat_ws('|',i.name)=ANY($2::text[])",
+    "SELECT concat_ws('|',i.name) AS route,bool_and((i.item_id=ANY($3::text[]))) AS selected FROM cc.test_items i WHERE i.customer_id=$1 AND i.removed_at IS NULL GROUP BY i.name HAVING concat_ws('|',i.name)=ANY($2::text[])",
   );
   assert.deepEqual(built.values, ['C1', ['a'], ['i9']]);
 });
@@ -320,7 +332,7 @@ test('entityWhere keeps customer, removal, predicates, group, and selection in o
   );
   assert.equal(
     where,
-    's.customer_id=$1 AND i.removed_at IS NULL AND i.name=$2 AND i.name=$3 AND (i.item_id=ANY($4::text[]))',
+    'i.customer_id=$1 AND i.removed_at IS NULL AND i.name=$2 AND i.name=$3 AND (i.item_id=ANY($4::text[]))',
   );
   assert.deepEqual(values, ['C1', 'a', 'a', ['i9']]);
 });
@@ -416,7 +428,11 @@ test('an entity without grouping and without a scope column builds its statement
     entityMatchingAmongSql(testEntity, FULL_ACCESS, 'C1', [], []),
   ];
   for (const statement of built)
-    for (const part of [statement.rows, statement.count].filter(Boolean))
+    for (const part of [
+      ...(statement.text ? [statement] : []),
+      statement.rows,
+      statement.count,
+    ].filter(Boolean))
       assert.ok(part.text.startsWith('SELECT '), part.text);
 });
 
