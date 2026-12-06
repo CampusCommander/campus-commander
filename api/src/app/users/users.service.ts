@@ -568,13 +568,7 @@ export class UsersService {
   ): Promise<T> {
     try {
       return await this.database.transaction(async (client) =>
-        entityRead(
-          userDescriptor,
-          client,
-          this.actor(session),
-          run,
-          empty,
-        ),
+        entityRead(userDescriptor, client, this.actor(session), run, empty),
       );
     } catch (error) {
       translate(error);

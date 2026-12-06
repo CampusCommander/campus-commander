@@ -217,13 +217,7 @@ export class DevicesService {
   ): Promise<T> {
     try {
       return await this.database.transaction(async (client) =>
-        entityRead(
-          deviceDescriptor,
-          client,
-          this.actor(session),
-          run,
-          empty,
-        ),
+        entityRead(deviceDescriptor, client, this.actor(session), run, empty),
       );
     } catch (error) {
       translate(error);
