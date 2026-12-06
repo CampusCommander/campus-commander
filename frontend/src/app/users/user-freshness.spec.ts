@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
-import { userFreshnessBanner } from './user-freshness';
+import { entityFreshnessBanner } from '../entity-kit/entity-freshness';
+import { userDescriptor } from './user-descriptor';
 
 const base = {
   stale: 0,
@@ -12,11 +13,19 @@ const base = {
 
 describe('the stale directory banner', () => {
   it('stays absent while the directory is fresh', () => {
-    expect(userFreshnessBanner({ ...base, matching: 450 })).toBeNull();
+    expect(
+      entityFreshnessBanner(userDescriptor, { ...base, matching: 450 }),
+    ).toBeNull();
   });
 
   it('counts the stale users of the result set', () => {
-    expect(userFreshnessBanner({ ...base, stale: 3, matching: 450 })).toEqual({
+    expect(
+      entityFreshnessBanner(userDescriptor, {
+        ...base,
+        stale: 3,
+        matching: 450,
+      }),
+    ).toEqual({
       refreshing: false,
       title: 'Directory observation is stale',
       body: '3 of 450 users were last read from Google more than 24 hours ago. Current data stays visible during refresh.',
@@ -24,13 +33,17 @@ describe('the stale directory banner', () => {
   });
 
   it('names one stale user in the singular', () => {
-    const banner = userFreshnessBanner({ ...base, stale: 1, matching: 1 });
+    const banner = entityFreshnessBanner(userDescriptor, {
+      ...base,
+      stale: 1,
+      matching: 1,
+    });
     expect(banner?.body).toContain('1 of 1 user was last read');
   });
 
   it('reports the refresh progress instead of asking for one', () => {
     expect(
-      userFreshnessBanner({
+      entityFreshnessBanner(userDescriptor, {
         ...base,
         stale: 12,
         matching: 450,
@@ -44,7 +57,7 @@ describe('the stale directory banner', () => {
   });
 
   it('names the cause of a failed sync when no row is stale yet', () => {
-    const banner = userFreshnessBanner({
+    const banner = entityFreshnessBanner(userDescriptor, {
       ...base,
       matching: 450,
       syncFailed: true,

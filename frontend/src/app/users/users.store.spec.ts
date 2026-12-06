@@ -18,7 +18,8 @@ import { UsersStore, usersSchemaManageable } from './users.store';
 import type { UserEventSource } from './users.store';
 import type { UserView } from './user-datasource';
 import { userSelectionTab } from './user-selection';
-import { SELECTION_EXPIRED_TEXT } from './user-refresh-messages';
+import { selectionExpiredText } from '../entity-kit/entity-messages';
+import { userDescriptor } from './user-descriptor';
 
 const sync = (
   status: string,
@@ -639,7 +640,7 @@ describe('the users store', () => {
     await store.refreshSelection();
     expect(store.selectedCount()).toBe(0);
     expect(store.selectionRevision()).toBeGreaterThan(revision);
-    expect(store.refreshStatus()).toBe(SELECTION_EXPIRED_TEXT);
+    expect(store.refreshStatus()).toBe(selectionExpiredText(userDescriptor));
   });
 
   it('offers recovery when the status read fails (R11)', async () => {
