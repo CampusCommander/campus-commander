@@ -227,6 +227,81 @@ function waitForBatch(state, entityType, target, timeoutMs) {
 }
 
 /**
+ * Time one publish to the matching frame at every reader of the group. The
+ * caller opens the group before the timed rounds, so the readers stay outside
+ * the measured span.
+ */
+export async function timeStreamSample({
+  group,
+  entity,
+  event,
+  publish,
+  timeoutMs = STREAM_TIMEOUT_MS,
+}) {
+  const targets = group.map((state) => state.matched[entity] + 1);
+  const waiting = group.map((state, index) =>
+    waitForBatch(state, entity, targets[index], timeoutMs),
+  );
+  const everyFrame = Promise.all(waiting);
+  everyFrame.catch(() => undefined);
+  const started = process.hrtime.bigint();
+  await publish(event, entity);
+  await everyFrame;
+  return Number(process.hrtime.bigint() - started) / 1e6;
+}
+
+/**
+ * Run the warm-up rounds and the samples of one stream operation, with the
+ * entities alternating. `stream-1` opens exactly one reader and `stream-20`
+ * exactly `STREAM_READERS`. The group opens before the first round and closes
+ * after the last one, outside every timed span.
+ *
+ * `openStream`, `closeStream`, `makeEvent`, and `publish` are injected so the
+ * unit test runs this whole operation without a network or Redis.
+ */
+export async function timeStreamOperation({
+  operation,
+  openStream,
+  closeStream,
+  makeEvent,
+  publish,
+  entityOf = (index) => ENTITIES[index % ENTITIES.length],
+  warmups = WARMUPS,
+  samples = SAMPLES,
+  timeoutMs = STREAM_TIMEOUT_MS,
+}) {
+  const readers =
+    operation === 'stream-1'
+      ? 1
+      : operation === 'stream-20'
+        ? STREAM_READERS
+        : null;
+  assert.ok(readers !== null, `Unknown stream operation ${operation}.`);
+  const group = [];
+  const taken = { device: [], user: [] };
+  try {
+    for (let index = 0; index < readers; index += 1)
+      group.push(await openStream(index));
+    const warmupRounds = warmups * ENTITIES.length;
+    const sampleRounds = samples * ENTITIES.length;
+    for (let index = 0; index < warmupRounds + sampleRounds; index += 1) {
+      const entity = entityOf(index);
+      const elapsed = await timeStreamSample({
+        group,
+        entity,
+        event: makeEvent(entity),
+        publish,
+        timeoutMs,
+      });
+      if (index >= warmupRounds) taken[entity].push(elapsed);
+    }
+    return taken;
+  } finally {
+    for (const state of group) closeStream(state);
+  }
+}
+
+/**
  * Time the seven operations of both entities on a connected review stack, and
  * return the record of design section 8.
  *
@@ -427,45 +502,48 @@ export async function measureEntityKitTiming({
       assert.equal(selected[id], true, `A ${entity} row is not selected.`);
   };
 
-  // The streams open before the timed rounds, and every later publish waits for
-  // its frame at every stream, so no frame of an earlier sample can satisfy a
-  // later one.
+  // Every stream operation opens its own readers outside every timed span and
+  // closes them after its last round, so stream-1 runs with one reader and
+  // stream-20 with `STREAM_READERS` (design section 8, operation table).
   const expected = {
     device: rowIds.device.slice(0, STREAM_LIMIT),
     user: rowIds.user.slice(0, STREAM_LIMIT),
   };
-  const streams = [];
-  for (let index = 0; index < STREAM_READERS; index++)
-    streams.push(
-      openEventStream({
-        ca,
-        publicOrigin,
-        cookie: session.cookie,
-        expected,
-      }),
-    );
-  const openDeadline = Date.now() + 30_000;
-
-  /** Publish one batch, and time it to the first or to the last of the streams. */
-  const timeStream = async (entity, readers) => {
-    const event = eventShape(contracts.entityEventSchema, {
+  const openReadyStream = async () => {
+    const state = openEventStream({
+      ca,
+      publicOrigin,
+      cookie: session.cookie,
+      expected,
+    });
+    try {
+      const deadline = Date.now() + 30_000;
+      while (state.status === null) {
+        assert.ok(
+          Date.now() < deadline,
+          'An open event stream did not answer within 30 s.',
+        );
+        await delay(50);
+      }
+      assert.equal(state.status, 200);
+      return state;
+    } catch (error) {
+      state.stream.destroy();
+      throw error;
+    }
+  };
+  const closeStream = (state) => state.stream.destroy();
+  const makeStreamEvent = (entity) =>
+    eventShape(contracts.entityEventSchema, {
       jobId: randomUUID(),
       entityType: entity,
       ids: expected[entity],
     });
-    const message = JSON.stringify(event);
-    const targets = streams.map((state) => state.matched[entity] + 1);
-    const waiting = streams.map((state, index) =>
-      waitForBatch(state, entity, targets[index], STREAM_TIMEOUT_MS),
+  const publishEvent = async (event) => {
+    await redis.publish(
+      contracts.entityEventsChannel(customer),
+      JSON.stringify(event),
     );
-    const everyFrame = Promise.all(waiting);
-    everyFrame.catch(() => undefined);
-    const started = process.hrtime.bigint();
-    await redis.publish(contracts.entityEventsChannel(customer), message);
-    await (readers === 1 ? waiting[0] : everyFrame);
-    const elapsed = Number(process.hrtime.bigint() - started) / 1e6;
-    await everyFrame;
-    return elapsed;
   };
 
   const plan = {
@@ -513,56 +591,49 @@ export async function measureEntityKitTiming({
       return elapsed;
     }
   };
-  const sample = (operation, entity) => {
-    if (operation === 'stream-1') return timeStream(entity, 1);
-    if (operation === 'stream-20') return timeStream(entity, STREAM_READERS);
-    return timeRequest(operation, entity);
-  };
-
   const rows = [];
-  try {
-    while (streams.some((state) => state.status === null)) {
-      assert.ok(
-        Date.now() < openDeadline,
-        'An open event stream did not answer within 30 s.',
-      );
-      await delay(50);
-    }
-    for (const state of streams) assert.equal(state.status, 200);
-    for (const operation of OPERATIONS) {
-      if (operation === 'grid-page-hit')
-        for (const entity of ENTITIES)
-          verifyPage(
-            await callWithSignIn(`/api/${PLURAL[entity]}/query`, {
-              method: 'POST',
-              body: queryBody(entity),
-            }),
-            entity,
-          );
-      const taken = { device: [], user: [] };
+  for (const operation of OPERATIONS) {
+    if (operation === 'grid-page-hit')
+      for (const entity of ENTITIES)
+        verifyPage(
+          await callWithSignIn(`/api/${PLURAL[entity]}/query`, {
+            method: 'POST',
+            body: queryBody(entity),
+          }),
+          entity,
+        );
+    let taken;
+    if (operation === 'stream-1' || operation === 'stream-20')
+      taken = await timeStreamOperation({
+        operation,
+        openStream: openReadyStream,
+        closeStream,
+        makeEvent: makeStreamEvent,
+        publish: publishEvent,
+      });
+    else {
+      taken = { device: [], user: [] };
       const warmupRounds = WARMUPS * ENTITIES.length;
       const sampleRounds = SAMPLES * ENTITIES.length;
       for (let index = 0; index < warmupRounds + sampleRounds; index++) {
         const entity = ENTITIES[index % ENTITIES.length];
-        const elapsed = await sample(operation, entity);
+        const elapsed = await timeRequest(operation, entity);
         if (index >= warmupRounds) taken[entity].push(elapsed);
       }
-      for (const entity of ENTITIES) {
-        assert.equal(taken[entity].length, SAMPLES);
-        rows.push({
-          operation,
-          entity: PLURAL[entity],
-          samples: taken[entity].length,
-          warmups: WARMUPS,
-          ...summarize(taken[entity]),
-        });
-      }
-      process.stdout.write(
-        `entity kit timing: ${operation} done, ${rows.length} rows\n`,
-      );
     }
-  } finally {
-    for (const state of streams) state.stream.destroy();
+    for (const entity of ENTITIES) {
+      assert.equal(taken[entity].length, SAMPLES);
+      rows.push({
+        operation,
+        entity: PLURAL[entity],
+        samples: taken[entity].length,
+        warmups: WARMUPS,
+        ...summarize(taken[entity]),
+      });
+    }
+    process.stdout.write(
+      `entity kit timing: ${operation} done, ${rows.length} rows\n`,
+    );
   }
 
   const record = cleanRecord(

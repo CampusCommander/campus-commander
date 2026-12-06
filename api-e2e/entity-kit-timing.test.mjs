@@ -5,6 +5,7 @@ import {
   eventShape,
   frameIds,
   summarize,
+  timeStreamOperation,
 } from './entity-kit-timing.mjs';
 
 test('the p95 is sample 190 of 200, with the median, the minimum, and the maximum', () => {
@@ -81,6 +82,61 @@ test('the frame ID read names ids, deviceIds, and userIds', () => {
   assert.deepEqual(frameIds({ type: 'entity-batch', userIds: ['d'] }), ['d']);
   assert.deepEqual(frameIds({ type: 'entity-batch', ids: [1, 2] }), ['1', '2']);
   assert.equal(frameIds({ type: 'entity-batch' }), null);
+});
+
+/**
+ * Run one stream operation against fake readers. The fake publish counts the
+ * open readers at the moment of publication, then delivers the frame to each
+ * one. The count is the number of active streams, not the number the timing
+ * waits on.
+ */
+async function readersAtPublication(operation) {
+  const active = [];
+  const counts = { device: [], user: [] };
+  const taken = await timeStreamOperation({
+    operation,
+    warmups: 1,
+    samples: 2,
+    openStream: async () => {
+      const state = { matched: { device: 0, user: 0 }, waiters: [] };
+      active.push(state);
+      return state;
+    },
+    closeStream: (state) => {
+      active.splice(active.indexOf(state), 1);
+    },
+    makeEvent: (entity) => ({
+      type: 'entity-batch',
+      entityType: entity,
+      ids: ['row-1'],
+    }),
+    publish: async (event) => {
+      counts[event.entityType].push(active.length);
+      for (const state of active) {
+        state.matched[event.entityType] += 1;
+        for (const notify of [...state.waiters]) notify();
+      }
+    },
+  });
+  return { active: active.length, counts, taken };
+}
+
+test('stream-1 publishes to one open reader and stream-20 to twenty', async () => {
+  // One warm-up round and two sample rounds per entity: three publications each.
+  const one = await readersAtPublication('stream-1');
+  assert.deepEqual(one.counts, { device: [1, 1, 1], user: [1, 1, 1] });
+  assert.equal(one.taken.device.length, 2);
+  assert.equal(one.taken.user.length, 2);
+  assert.equal(one.active, 0);
+
+  const twenty = await readersAtPublication('stream-20');
+  assert.deepEqual(twenty.counts, {
+    device: [20, 20, 20],
+    user: [20, 20, 20],
+  });
+  assert.equal(twenty.taken.device.length, 2);
+  assert.equal(twenty.taken.user.length, 2);
+  assert.equal(twenty.active, 0);
 });
 
 test('the record guard refuses a customer ID, an email address, a URL, and a path', () => {
