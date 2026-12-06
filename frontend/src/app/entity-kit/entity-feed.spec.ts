@@ -108,24 +108,20 @@ describe('the feed of one entity', () => {
     const { feed, source, events } = feedOf();
 
     feed.follow();
-    source
-      .handlers()
-      .changed(
-        JSON.stringify({
-          type: 'full-sync',
-          entityType: 'device',
-          sync: { status: 'running' },
-        }),
-      );
-    source
-      .handlers()
-      .changed(
-        JSON.stringify({
-          type: 'full-sync',
-          entityType: 'item',
-          sync: { status: 'running' },
-        }),
-      );
+    source.handlers().changed(
+      JSON.stringify({
+        type: 'full-sync',
+        entityType: 'device',
+        sync: { status: 'running' },
+      }),
+    );
+    source.handlers().changed(
+      JSON.stringify({
+        type: 'full-sync',
+        entityType: 'item',
+        sync: { status: 'running' },
+      }),
+    );
 
     expect(events).toEqual([
       { type: 'full-sync', entityType: 'item', sync: { status: 'running' } },
