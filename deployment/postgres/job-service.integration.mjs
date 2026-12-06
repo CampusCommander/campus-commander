@@ -456,7 +456,7 @@ export async function qualifyJobService({ runtime, migrator, issuer }) {
           entityType: 'device',
           batch: 0,
           batchCount: 1,
-          deviceIds: ['b10a-q1'],
+          ids: ['b10a-q1'],
           removedIds: ['b10a-q2'],
         });
         assert.equal((await publications(jobId)).length, 0);

@@ -1928,7 +1928,7 @@ async function runAdminSdkMockIntegration({
         );
         await delay(500);
       }
-      assert.deepEqual([...batch.deviceIds].sort(), [...chosen].sort());
+      assert.deepEqual([...batch.ids].sort(), [...chosen].sort());
       let job;
       const jobDeadline = Date.now() + 60_000;
       for (;;) {
