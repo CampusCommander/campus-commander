@@ -28,6 +28,8 @@ const tokenBodyPaths = new Set([
 // response is recorded, so an overwritten or immediately expired cookie cannot
 // hide behind the browser store.
 const fontResponsePattern = /\.(?:woff2?|ttf|otf|eot)(?:[?#]|$)/i;
+const redirectStatuses = new Set([301, 302, 303, 307, 308]);
+const maximumFontRedirects = 10;
 // Every protected value registered in this process, in the forms that the
 // evidence scan rejects. A failure record redacts free text, which has no
 // delimiter or length rule that identifies a credential, so it reads the
@@ -69,27 +71,75 @@ export class EvidenceSecurity {
   async newContext(browser, options) {
     const context = await browser.newContext(options);
     // Capture each font response's own Set-Cookie values and deliver that
-    // same response to the page. One fetch plus one fulfill is one response,
-    // so the page cannot receive a second reply with different headers.
+    // same response to the page. A redirect chain is followed here, one
+    // fetched response per hop. route.fetch() would follow a redirect
+    // internally and apply that response's cookies without a browser response
+    // event, so each hop is fetched with maxRedirects 0. Every hop's
+    // Set-Cookie values are registered, and only the final response is
+    // fulfilled to the page.
     const fontCaptures = new Map();
     this.#fontResponseCaptures.set(context, fontCaptures);
     if (typeof context.route === 'function') {
       await context.route(fontResponsePattern, async (route) => {
         const request = route.request();
         try {
-          const response = await route.fetch();
-          const headers = await response.headersArray();
-          const capture = {
-            setCookie: headers
+          let response = await route.fetch({ maxRedirects: 0 });
+          let method = request.method();
+          let headers = { ...request.headers() };
+          // Let the context cookie jar supply each hop's Cookie header.
+          delete headers.cookie;
+          delete headers.host;
+          delete headers['content-length'];
+          const setCookie = [];
+          let redirects = 0;
+          for (;;) {
+            const responseHeaders = await response.headersArray();
+            const hopCookies = responseHeaders
               .filter(({ name }) => name.toLowerCase() === 'set-cookie')
-              .map(({ value }) => value),
-            delivered: false,
-          };
+              .map(({ value }) => value);
+            // Register every hop before delivery. A redirect response applies
+            // its cookies inside route.fetch, where no browser response event
+            // can observe them.
+            this.observeResponse({ 'set-cookie': hopCookies }, '');
+            setCookie.push(...hopCookies);
+            const location = responseHeaders.find(
+              ({ name }) => name.toLowerCase() === 'location',
+            )?.value;
+            if (!redirectStatuses.has(response.status()) || !location) break;
+            if (++redirects > maximumFontRedirects)
+              throw new Error('The font redirect chain exceeded its bound.');
+            const nextUrl = new URL(location, response.url()).toString();
+            if (new URL(nextUrl).origin !== new URL(response.url()).origin)
+              delete headers.authorization;
+            if (
+              response.status() === 303 ||
+              ((response.status() === 301 || response.status() === 302) &&
+                method !== 'GET' &&
+                method !== 'HEAD')
+            ) {
+              method = 'GET';
+              headers = { ...headers };
+              for (const name of [
+                'content-encoding',
+                'content-language',
+                'content-length',
+                'content-location',
+                'content-type',
+              ])
+                delete headers[name];
+            }
+            response = await route.fetch({
+              url: nextUrl,
+              method,
+              headers,
+              maxRedirects: 0,
+              ...(method === 'GET' || method === 'HEAD'
+                ? { data: Buffer.alloc(0) }
+                : {}),
+            });
+          }
+          const capture = { setCookie, delivered: false };
           fontCaptures.set(request, capture);
-          // Register every value before delivery. Fulfill below is the only
-          // path that delivers this response, so these are the cookie values
-          // the browser applies even when its header read loses the close race.
-          this.observeResponse({ 'set-cookie': capture.setCookie }, '');
           // The response event can fire before fulfill resolves. Mark the
           // capture first; a failed fulfill removes it again.
           capture.delivered = true;
@@ -98,6 +148,11 @@ export class EvidenceSecurity {
           // Without a delivered response the scan must refuse a closed font
           // header observation instead of trusting a prefetched reply.
           fontCaptures.delete(request);
+          try {
+            await route.abort?.('failed');
+          } catch {
+            // The page or context can close before the abort arrives.
+          }
         }
       });
     }

@@ -31,6 +31,7 @@ const openPage = () => pageState(false);
 const fontRequest = (url, page = closedPage()) => ({
   url: () => url,
   method: () => 'GET',
+  headers: () => ({ accept: '*/*' }),
   frame: () => ({ page: () => page }),
   resourceType: () => 'font',
 });
@@ -46,6 +47,19 @@ const fontResponse = ({
   headersArray: async () => {
     throw closedError();
   },
+});
+
+/**
+ * Build a fetched response for one redirect hop. The fake route returns it
+ * from `fetch`; the final one is the response that `fulfill` must deliver.
+ */
+const redirectResponse = (hop) => ({
+  url: () => hop.url,
+  status: () => hop.status ?? 200,
+  headersArray: async () => [
+    ...(hop.setCookie ?? []).map((value) => ({ name: 'set-cookie', value })),
+    ...(hop.location ? [{ name: 'location', value: hop.location }] : []),
+  ],
 });
 
 /**
@@ -78,6 +92,8 @@ const observedContext = async (
     // A scan without the font route cannot capture anything.
     if (!handler) return result;
     const response = {
+      url: () => request.url(),
+      status: () => 200,
       headersArray: async () =>
         setCookie.map((value) => ({ name: 'set-cookie', value })),
     };
@@ -99,6 +115,53 @@ const observedContext = async (
         );
         result.fulfilled = true;
         result.deliveredSetCookie = setCookie;
+      },
+    });
+    return result;
+  };
+  /**
+   * Run the real font route over a redirect chain. At the fix each hop is
+   * fetched with `maxRedirects: 0` and only the final response is fulfilled.
+   * At the predecessor `fetch()` had no bound, so Playwright followed the
+   * chain internally and returned only the final response.
+   */
+  context.captureRedirects = async (
+    request,
+    hops,
+    { fulfillFails = false } = {},
+  ) => {
+    const result = {
+      fetches: [],
+      fulfilled: false,
+      deliveredStatus: null,
+      deliveredSameResponse: false,
+      abandoned: false,
+    };
+    if (!handler) return result;
+    let index = 0;
+    let lastResponse;
+    await handler({
+      request: () => request,
+      fetch: async (options = {}) => {
+        const followedInternally = options.maxRedirects !== 0;
+        const hop = followedInternally ? hops.at(-1) : hops[index];
+        if (!followedInternally) index += 1;
+        result.fetches.push({
+          url: options.url ?? request.url(),
+          maxRedirects: options.maxRedirects ?? null,
+          status: hop.status ?? 200,
+        });
+        lastResponse = redirectResponse(hop);
+        return lastResponse;
+      },
+      fulfill: async ({ response: delivered }) => {
+        if (fulfillFails) throw closedError();
+        result.fulfilled = true;
+        result.deliveredStatus = delivered.status();
+        result.deliveredSameResponse = delivered === lastResponse;
+      },
+      abort: async () => {
+        result.abandoned = true;
       },
     });
     return result;
@@ -225,6 +288,181 @@ test('a font route fulfills the captured response instead of continuing a second
   assert.equal(result.continued, false);
   assert.equal(result.fulfilled, true);
   assert.deepEqual(result.deliveredSetCookie, ['proof=fetched-value; Path=/']);
+});
+
+test('a redirect font response protects every hop cookie before the final response is delivered', async () => {
+  const security = new EvidenceSecurity();
+  const context = await observedContext(security);
+  const request = fontRequest(
+    'https://fixture.invalid/assets/entry.woff2',
+    openPage(),
+  );
+  // The redirect response carries a cookie. Playwright would apply it while
+  // following the redirect inside fetch(), where no browser response event
+  // observes it. The page only sees the final response.
+  const result = await context.captureRedirects(request, [
+    {
+      url: 'https://fixture.invalid/assets/entry.woff2',
+      status: 302,
+      location: '/assets/final.woff2',
+      setCookie: ['redirect=redirect-example-value; Path=/'],
+    },
+    {
+      url: 'https://fixture.invalid/assets/final.woff2',
+      status: 200,
+    },
+  ]);
+  assert.throws(
+    () => security.assertSafe('redirect-example-value', 'report'),
+    /protected browser-cookie/,
+  );
+  assert.equal(result.fulfilled, true);
+  assert.equal(result.deliveredStatus, 200);
+  assert.equal(result.deliveredSameResponse, true);
+  assert.deepEqual(
+    result.fetches.map(({ maxRedirects }) => maxRedirects),
+    [0, 0],
+    'each redirect hop must be fetched without internal following',
+  );
+  assert.deepEqual(
+    result.fetches.map(({ url }) => url),
+    [
+      'https://fixture.invalid/assets/entry.woff2',
+      'https://fixture.invalid/assets/final.woff2',
+    ],
+  );
+});
+
+test('a closed final font response still protects a redirect cookie', async () => {
+  const security = new EvidenceSecurity();
+  const context = await observedContext(security);
+  const request = fontRequest('https://fixture.invalid/assets/entry.woff2');
+  const result = await context.captureRedirects(request, [
+    {
+      url: 'https://fixture.invalid/assets/entry.woff2',
+      status: 302,
+      location: '/assets/final.woff2',
+      setCookie: ['redirect=redirect-example-value; Path=/'],
+    },
+    {
+      url: 'https://fixture.invalid/assets/final.woff2',
+      status: 200,
+    },
+  ]);
+  assert.equal(result.fulfilled, true);
+  context.emit('response', fontResponse({ page: closedPage(), request }));
+  await security.observePendingResponses();
+  const directory = await mkdtemp(join(tmpdir(), 'cc-redirect-font-'));
+  try {
+    await writeFile(
+      join(directory, 'evidence.json'),
+      JSON.stringify({ cookie: 'redirect-example-value' }),
+    );
+    await assert.rejects(
+      security.scan(directory),
+      /Evidence redaction failed: .*protected browser-cookie/,
+    );
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test('a redirect font response that expired a cookie protects the expiry value', async () => {
+  const security = new EvidenceSecurity();
+  const context = await observedContext(security);
+  const request = fontRequest(
+    'https://fixture.invalid/assets/entry.woff2',
+    openPage(),
+  );
+  // An immediately expired cookie leaves the browser store empty. The
+  // response value still requires protection.
+  const result = await context.captureRedirects(request, [
+    {
+      url: 'https://fixture.invalid/assets/entry.woff2',
+      status: 302,
+      location: '/assets/final.woff2',
+      setCookie: ['redirect=redirect-expired-example; Max-Age=0; Path=/'],
+    },
+    {
+      url: 'https://fixture.invalid/assets/final.woff2',
+      status: 200,
+    },
+  ]);
+  assert.equal(result.fulfilled, true);
+  assert.equal((await context.cookies()).length, 0);
+  assert.throws(
+    () => security.assertSafe('redirect-expired-example', 'report'),
+    /protected browser-cookie/,
+  );
+});
+
+test('a cookie-free redirect font response keeps the closed-font recovery', async () => {
+  const security = new EvidenceSecurity();
+  const context = await observedContext(security);
+  const request = fontRequest('https://fixture.invalid/assets/entry.woff2');
+  await context.captureRedirects(request, [
+    {
+      url: 'https://fixture.invalid/assets/entry.woff2',
+      status: 302,
+      location: '/assets/final.woff2',
+    },
+    {
+      url: 'https://fixture.invalid/assets/final.woff2',
+      status: 200,
+    },
+  ]);
+  context.emit('response', fontResponse({ page: closedPage(), request }));
+  await security.observePendingResponses();
+  const directory = await mkdtemp(join(tmpdir(), 'cc-redirect-font-free-'));
+  try {
+    const report = await security.scan(directory);
+    assert.equal(report.status, 'passed');
+    assert.equal(report.skippedClosedFontResponses, 1);
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test('a multiple redirect font chain protects every hop cookie', async () => {
+  const security = new EvidenceSecurity();
+  const context = await observedContext(security);
+  const request = fontRequest(
+    'https://fixture.invalid/assets/entry.woff2',
+    openPage(),
+  );
+  const result = await context.captureRedirects(request, [
+    {
+      url: 'https://fixture.invalid/assets/entry.woff2',
+      status: 302,
+      location: '/assets/middle.woff2',
+      setCookie: ['first=first-example-value; Path=/'],
+    },
+    {
+      url: 'https://fixture.invalid/assets/middle.woff2',
+      status: 307,
+      location: '/assets/final.woff2',
+      setCookie: ['second=second-example-value; Max-Age=0; Path=/'],
+    },
+    {
+      url: 'https://fixture.invalid/assets/final.woff2',
+      status: 200,
+      setCookie: ['third=third-example-value; Path=/'],
+    },
+  ]);
+  for (const value of [
+    'first-example-value',
+    'second-example-value',
+    'third-example-value',
+  ])
+    assert.throws(
+      () => security.assertSafe(value, 'report'),
+      /protected browser-cookie/,
+    );
+  assert.equal(result.deliveredStatus, 200);
+  assert.deepEqual(
+    result.fetches.map(({ maxRedirects }) => maxRedirects),
+    [0, 0, 0],
+  );
 });
 
 test('a closed font response refuses the scan when the captured response was not delivered', async () => {
