@@ -46,6 +46,33 @@ const runFixture = (fixturePath = fixture, nodeFlags = []) => {
 };
 
 /**
+ * Wait for a fixture child with a parent-owned watchdog. The fixture keeps a
+ * live handle, so a suppressed exit guard leaves the child running. The
+ * watchdog ends that child and the caller asserts a bounded failure instead
+ * of waiting for the suite limit.
+ */
+const exitWithin = async (child, output, deadlineMs) => {
+  const startedAt = Date.now();
+  let timedOut = false;
+  const timer = setTimeout(() => {
+    timedOut = true;
+    child.kill('SIGKILL');
+  }, deadlineMs);
+  try {
+    const [code, signal] = await once(child, 'exit');
+    return {
+      code,
+      signal,
+      elapsedMs: Date.now() - startedAt,
+      timedOut,
+      text: output(),
+    };
+  } finally {
+    clearTimeout(timer);
+  }
+};
+
+/**
  * The node flags of an integration target. The timeout test launches the
  * fixture with these flags, so a flag that ends the process before the
  * teardown fails the test.
@@ -117,21 +144,33 @@ test('a run that fails early exits nonzero after its teardown despite a live han
   assert.match(text, /fixture failure teardown continued/);
 });
 
-test('a limit that arrives while the finally block awaits the teardown still ends the process', async () => {
-  const startedAt = Date.now();
-  const { child, output } = runFixture(finallyLimitFixture);
-  const [code] = await once(child, 'exit');
-  const elapsedMs = Date.now() - startedAt;
-  assert.equal(code, 1, output());
-  assert.ok(elapsedMs < 20000, `the process ran ${elapsedMs} ms`);
-  const text = output();
-  assert.match(
-    text,
-    /failure at step "fixture-finally-check": the 500 ms test limit expired/,
-  );
-  assert.match(text, /browser close exceeded its 1500 ms bound; continuing\./);
-  assert.match(text, /fixture finally teardown continued/);
-});
+test(
+  'a limit that arrives while the finally block awaits the teardown still ends the process',
+  { timeout: 30000 },
+  async () => {
+    const { child, output } = runFixture(finallyLimitFixture);
+    const result = await exitWithin(child, output, 8000);
+    assert.equal(
+      result.timedOut,
+      false,
+      `the process stayed alive ${result.elapsedMs} ms with a live handle: ${result.text}`,
+    );
+    assert.equal(result.code, 1, result.text);
+    assert.ok(
+      result.elapsedMs < 8000,
+      `the process ran ${result.elapsedMs} ms`,
+    );
+    assert.match(
+      result.text,
+      /failure at step "fixture-finally-check": the 500 ms test limit expired/,
+    );
+    assert.match(
+      result.text,
+      /browser close exceeded its 1500 ms bound; continuing\./,
+    );
+    assert.match(result.text, /fixture finally teardown continued/);
+  },
+);
 
 test('a run that finishes on its own ends with the code of its test, not a forced failure', async () => {
   const { child, output } = runFixture(normalFixture);
