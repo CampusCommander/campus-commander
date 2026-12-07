@@ -231,6 +231,7 @@ test.describe('Devices walk', () => {
     const env = environment();
     await signedInPage(page, context, env);
     await openDevices(page);
+    const before = await statusCounts(page, 'devices');
     const popup = await openFilterFromHeader(page, 'serialNumber');
     await chooseOperator(page, 'Contains');
     await popup.getByRole('textbox').first().fill('C');
@@ -238,6 +239,13 @@ test.describe('Devices walk', () => {
     await expect
       .poll(async () => (await chips(page)).length, { timeout: 60_000 })
       .toBe(1);
+    // The chip appears before the filtered query lands. Wait for the count to change, so the
+    // baseline is the filtered count and not the unfiltered count of the previous query.
+    await expect
+      .poll(async () => (await statusCounts(page, 'devices')).matching, {
+        timeout: 120_000,
+      })
+      .not.toBe(before.matching);
     const filtered = await statusCounts(page, 'devices');
     const serial = await openDetails(page, 'devices', 0);
     await expect(
