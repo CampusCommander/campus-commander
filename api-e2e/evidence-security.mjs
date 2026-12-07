@@ -20,13 +20,26 @@ const tokenBodyPaths = new Set([
   '/pair',
   '/api/auth/invitations',
 ]);
+// The body of a token response carries a secret. The response handler and the
+// font route below use this rule, so a token response that a font redirect
+// fetches cannot skip body observation. A 301, 302, or 303 can change the
+// method to GET before the final hop.
+const isTokenBodyResponse = (route, status, method, contentType) =>
+  tokenBodyPaths.has(route) &&
+  typeof contentType === 'string' &&
+  contentType.includes('application/json') &&
+  ((route === '/api/auth/session' && status === 200) ||
+    (route === '/pair' && status === 200) ||
+    (route === '/api/auth/invitations' && status === 201 && method === 'POST'));
 // A font response's header read can lose its race with the page or context
 // that closed. The route below fetches the response and fulfills the page with
 // that same response. The fetched response and the delivered response are one
 // response: the page never receives a separately continued reply whose headers
 // could differ from the captured ones. Every Set-Cookie value of the delivered
 // response is recorded, so an overwritten or immediately expired cookie cannot
-// hide behind the browser store.
+// hide behind the browser store. Every fetched hop keeps the direct token-body
+// rule, so a redirect to a token route cannot hide its body behind the font
+// URL.
 const fontResponsePattern = /\.(?:woff2?|ttf|otf|eot)(?:[?#]|$)/i;
 const redirectStatuses = new Set([301, 302, 303, 307, 308]);
 const maximumFontRedirects = 10;
@@ -102,6 +115,41 @@ export class EvidenceSecurity {
             // can observe them.
             this.observeResponse({ 'set-cookie': hopCookies }, '');
             setCookie.push(...hopCookies);
+            // The browser sees the original font URL, so its body filter
+            // cannot name a token route behind a redirect. Inspect every
+            // fetched response with the same token rule as a direct one.
+            const hopRoute = new URL(response.url()).pathname;
+            const contentType = responseHeaders.find(
+              ({ name }) => name.toLowerCase() === 'content-type',
+            )?.value;
+            if (
+              isTokenBodyResponse(
+                hopRoute,
+                response.status(),
+                method,
+                contentType,
+              )
+            ) {
+              try {
+                this.observeResponse({}, await response.text());
+              } catch (error) {
+                // An unread token body leaves the scan without complete
+                // observation. Record the failure, then abort the delivery.
+                this.#responseFailures++;
+                this.#failureStages.body++;
+                if (this.#failedResponses.length < 32)
+                  this.#failedResponses.push({
+                    stage: 'body',
+                    route: hopRoute,
+                    status: response.status(),
+                    resourceType: 'font',
+                    reason: /closed/i.test(error?.message ?? '')
+                      ? 'target-closed'
+                      : 'token-body-unavailable',
+                  });
+                throw error;
+              }
+            }
             const location = responseHeaders.find(
               ({ name }) => name.toLowerCase() === 'location',
             )?.value;
@@ -349,15 +397,13 @@ export class EvidenceSecurity {
         async () => {
           const response = await request.response();
           if (response) Object.assign(state, stateFor(response, 'body'));
-          const tokenResponse =
-            (state.route === '/api/auth/session' && state.status === 200) ||
-            (state.route === '/pair' && state.status === 200) ||
-            (state.route === '/api/auth/invitations' &&
-              state.status === 201 &&
-              request.method() === 'POST');
           if (
-            tokenResponse &&
-            response.headers()['content-type']?.includes('application/json')
+            isTokenBodyResponse(
+              state.route,
+              state.status,
+              typeof request.method === 'function' ? request.method() : null,
+              response.headers()['content-type'],
+            )
           )
             this.observeResponse({}, await response.text());
         },
@@ -674,7 +720,7 @@ export class EvidenceSecurity {
         'This report covers registered complete fixture secrets in the listed files and supplied logs. Partial secrets require separate review.',
         'Screenshot checks inspect surrounding document content and bind the result to exact image bytes. They do not perform image recognition.',
         'Browser JSON token observation covers successful session, invitation creation, and setup pairing responses. All browser responses retain cookie observation.',
-        'A font response whose page or context closed before its headers could be read through the browser is skipped only after the same response was fetched and fulfilled to the page, with every Set-Cookie value recorded from that delivered response. The page never receives a separately continued reply, so the capture and the delivered headers are the same response. A font response without that complete capture refuses the scan. Every token route and every completed response keeps the check.',
+        'A font response whose page or context closed before its headers could be read through the browser is skipped only after the same response was fetched and fulfilled to the page, with every Set-Cookie value recorded from that delivered response. The page never receives a separately continued reply, so the capture and the delivered headers are the same response. A font response without that complete capture refuses the scan. Every token route, including a final route behind a font redirect, and every completed response keeps the method, status, and content-type body check.',
         'Failed runs, release bundles, and live district data require separate review.',
       ],
     };

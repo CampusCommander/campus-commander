@@ -28,9 +28,9 @@ const pageState = (isClosed) => ({
 const closedPage = () => pageState(true);
 const openPage = () => pageState(false);
 
-const fontRequest = (url, page = closedPage()) => ({
+const fontRequest = (url, page = closedPage(), method = 'GET') => ({
   url: () => url,
-  method: () => 'GET',
+  method: () => method,
   headers: () => ({ accept: '*/*' }),
   frame: () => ({ page: () => page }),
   resourceType: () => 'font',
@@ -59,7 +59,14 @@ const redirectResponse = (hop) => ({
   headersArray: async () => [
     ...(hop.setCookie ?? []).map((value) => ({ name: 'set-cookie', value })),
     ...(hop.location ? [{ name: 'location', value: hop.location }] : []),
+    ...(hop.contentType
+      ? [{ name: 'content-type', value: hop.contentType }]
+      : []),
   ],
+  text: async () => {
+    if (hop.bodyFails) throw closedError();
+    return hop.body ?? '';
+  },
 });
 
 /**
@@ -462,6 +469,136 @@ test('a multiple redirect font chain protects every hop cookie', async () => {
   assert.deepEqual(
     result.fetches.map(({ maxRedirects }) => maxRedirects),
     [0, 0, 0],
+  );
+});
+
+test('a font redirect to the session token route protects its response body', async () => {
+  const security = new EvidenceSecurity();
+  const context = await observedContext(security);
+  const request = fontRequest(
+    'https://fixture.invalid/assets/entry.woff2',
+    openPage(),
+  );
+  // The browser names this request by the font URL. The final response is the
+  // session route, so the token-body rule must follow the fetched final URL.
+  const result = await context.captureRedirects(request, [
+    {
+      url: 'https://fixture.invalid/assets/entry.woff2',
+      status: 307,
+      location: '/api/auth/session',
+    },
+    {
+      url: 'https://fixture.invalid/api/auth/session',
+      status: 200,
+      contentType: 'application/json; charset=utf-8',
+      body: JSON.stringify({ csrfToken: 'session-redirect-example' }),
+    },
+  ]);
+  assert.equal(result.fulfilled, true);
+  assert.equal(result.deliveredStatus, 200);
+  assert.throws(
+    () => security.assertSafe('session-redirect-example', 'report'),
+    /protected response-secret/,
+  );
+});
+
+test('a font redirect to the pair token route protects its response body', async () => {
+  const security = new EvidenceSecurity();
+  const context = await observedContext(security);
+  const request = fontRequest(
+    'https://fixture.invalid/assets/entry.woff2',
+    openPage(),
+  );
+  const result = await context.captureRedirects(request, [
+    {
+      url: 'https://fixture.invalid/assets/entry.woff2',
+      status: 307,
+      location: '/pair',
+    },
+    {
+      url: 'https://fixture.invalid/pair',
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({ csrfToken: 'pair-redirect-example' }),
+    },
+  ]);
+  assert.equal(result.fulfilled, true);
+  assert.throws(
+    () => security.assertSafe('pair-redirect-example', 'report'),
+    /protected response-secret/,
+  );
+});
+
+test('a font redirect to the invitation token route protects its response body', async () => {
+  const security = new EvidenceSecurity();
+  const context = await observedContext(security);
+  const request = fontRequest(
+    'https://fixture.invalid/assets/entry.woff2',
+    openPage(),
+    'POST',
+  );
+  // A 307 keeps the POST method. The invitation route requires both the 201
+  // status and the POST method, as the direct request rule does.
+  const result = await context.captureRedirects(request, [
+    {
+      url: 'https://fixture.invalid/assets/entry.woff2',
+      status: 307,
+      location: '/api/auth/invitations',
+    },
+    {
+      url: 'https://fixture.invalid/api/auth/invitations',
+      status: 201,
+      contentType: 'application/json',
+      body: JSON.stringify({ token: 'invitation-redirect-example' }),
+    },
+  ]);
+  assert.equal(result.fulfilled, true);
+  assert.equal(result.deliveredStatus, 201);
+  assert.deepEqual(result.fetches, [
+    {
+      url: 'https://fixture.invalid/assets/entry.woff2',
+      maxRedirects: 0,
+      status: 307,
+    },
+    {
+      url: 'https://fixture.invalid/api/auth/invitations',
+      maxRedirects: 0,
+      status: 201,
+    },
+  ]);
+  assert.throws(
+    () => security.assertSafe('invitation-redirect-example', 'report'),
+    /protected response-secret/,
+  );
+});
+
+test('a font redirect to a token route refuses the scan when its body cannot be read', async () => {
+  const security = new EvidenceSecurity();
+  const context = await observedContext(security);
+  const request = fontRequest(
+    'https://fixture.invalid/assets/entry.woff2',
+    openPage(),
+  );
+  // The final route is a token route, but its body is unavailable. The scan
+  // must refuse the observation instead of delivering an unchecked body.
+  const result = await context.captureRedirects(request, [
+    {
+      url: 'https://fixture.invalid/assets/entry.woff2',
+      status: 307,
+      location: '/api/auth/session',
+    },
+    {
+      url: 'https://fixture.invalid/api/auth/session',
+      status: 200,
+      contentType: 'application/json',
+      bodyFails: true,
+    },
+  ]);
+  assert.equal(result.fulfilled, false);
+  assert.equal(result.abandoned, true);
+  await assert.rejects(
+    security.observePendingResponses(),
+    /Browser response secret registration did not complete\./,
   );
 });
 
