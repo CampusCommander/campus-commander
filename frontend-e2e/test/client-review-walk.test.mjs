@@ -1,0 +1,178 @@
+/**
+ * Unit tests of the review walk: the two guards, the arguments, and the report.
+ *
+ * The tests reach no stack. The mock helpers run the port guard before any network call, so a
+ * stubbed `fetch` records no call.
+ */
+import assert from 'node:assert/strict';
+import test from 'node:test';
+
+import {
+  exitCode,
+  formatReport,
+  parseArguments,
+  readEnvironment,
+  stepRows,
+  summary,
+} from '../client-review-walk.mjs';
+import {
+  addFault,
+  clearFaults,
+  listFaults,
+  readDomain,
+  readHealth,
+  removeEntity,
+  restoreEntity,
+} from '../walks/lib/mock-control.ts';
+
+/** A stubbed `fetch` that records each address it receives. */
+function stubFetch(body = '[]') {
+  const calls = [];
+  const impl = async (address) => {
+    calls.push(String(address));
+    return {
+      status: 200,
+      text: async () => body,
+    };
+  };
+  return { calls, impl };
+}
+
+// A shell that holds the stack variables must not hide a missing port from the guard.
+const savedPort = process.env.CC_MOCK_CONTROL_PORT;
+delete process.env.CC_MOCK_CONTROL_PORT;
+test.after(() => {
+  if (savedPort !== undefined) process.env.CC_MOCK_CONTROL_PORT = savedPort;
+});
+
+/** The helpers that send a control call, in the order of the module. */
+const HELPERS = [
+  ['readDomain', (options) => readDomain(options)],
+  ['readHealth', (options) => readHealth(options)],
+  ['listFaults', (options) => listFaults(options)],
+  ['addFault', (options) => addFault(options, { kind: 'status', method: 'x', status: 500 })],
+  ['clearFaults', (options) => clearFaults(options)],
+  ['removeEntity', (options) => removeEntity(options, 'entity-1')],
+  ['restoreEntity', (options) => restoreEntity(options)],
+];
+
+for (const [name, call] of HELPERS) {
+  test(`the port guard stops ${name} with no call`, async () => {
+    for (const port of [undefined, '', '  ', '12a', '0', '70000']) {
+      const stub = stubFetch();
+      await assert.rejects(
+        () => call({ port, fetchImpl: stub.impl }),
+        /CC_MOCK_CONTROL_PORT/,
+        `${name} accepted the port ${String(port)}.`,
+      );
+      assert.equal(stub.calls.length, 0, `${name} sent a call with the port ${String(port)}.`);
+    }
+  });
+}
+
+test('a valid port gives the control address and nothing else', async () => {
+  const stub = stubFetch(
+    JSON.stringify([{ customerId: 'C0123456', counts: { devices: 1 }, spec: { tier: 'medium' } }]),
+  );
+  await readDomain({ port: '41000', fetchImpl: stub.impl });
+  assert.equal(stub.calls.length, 1);
+  assert.equal(stub.calls[0], 'http://127.0.0.1:41000/domains');
+});
+
+test('the URL guard refuses http, another host, and an empty value', () => {
+  const refused = [
+    'http://127.0.0.1:4000',
+    'https://example.org',
+    'https://10.0.0.5:4000',
+    '',
+  ];
+  for (const url of refused) {
+    const environment = readEnvironment({
+      CC_REVIEW_URL: url,
+      CC_MOCK_CONTROL_PORT: '41000',
+      CC_MOCK_KEY_FILE: 'key.json',
+      CC_MOCK_ADMIN_EMAIL: 'admin@example.org',
+    });
+    assert.notEqual(environment.errors.length, 0, `The URL guard accepted ${url}.`);
+  }
+});
+
+test('the URL guard accepts a loopback https address', () => {
+  const environment = readEnvironment({
+    CC_REVIEW_URL: 'https://127.0.0.1:4443',
+    CC_MOCK_CONTROL_PORT: '41000',
+    CC_MOCK_KEY_FILE: 'key.json',
+    CC_MOCK_ADMIN_EMAIL: 'admin@example.org',
+  });
+  assert.deepEqual(environment.errors, []);
+  assert.equal(environment.origin, 'https://127.0.0.1:4443');
+});
+
+test('the runner refuses a retry count', () => {
+  assert.throws(() => parseArguments(['--retries', '2']), /retry/);
+  assert.throws(() => parseArguments(['--retries=2']), /retry/);
+});
+
+test('the step rows read each result of a report', () => {
+  const report = {
+    suites: [
+      {
+        title: 'Fleet Status walk',
+        specs: [
+          { title: 'FS-01 first run', tests: [{ results: [{ status: 'passed', duration: 1500 }] }] },
+          {
+            title: 'FS-02 users first',
+            tests: [{ results: [{ status: 'failed', duration: 2500, errors: [{ message: 'boom\ntrace' }] }] }],
+          },
+          { title: 'FS-03 overview', tests: [{ results: [{ status: 'timedOut', duration: 3000 }] }] },
+          { title: 'FS-04 trees', tests: [{ results: [{ status: 'interrupted', duration: 500 }] }] },
+          { title: 'FS-05 links', tests: [{ results: [] }] },
+        ],
+        suites: [],
+      },
+    ],
+  };
+  const rows = stepRows(report);
+  assert.deepEqual(
+    rows.map((row) => [row.id, row.result]),
+    [
+      ['FS-01', 'PASS'],
+      ['FS-02', 'FAIL'],
+      ['FS-03', 'FAIL'],
+      ['FS-04', 'FAIL'],
+      ['FS-05', 'NOT RUN'],
+    ],
+  );
+  assert.equal(rows[1].error, 'boom');
+  const totals = summary(rows);
+  assert.equal(totals.text, 'FAIL');
+  assert.equal(totals.passed, 1);
+  assert.equal(exitCode(totals), 1);
+});
+
+test('an empty selection is not a pass', () => {
+  const totals = summary([]);
+  assert.equal(totals.ok, false);
+  assert.equal(exitCode(totals), 1);
+});
+
+test('a report of passing steps reads PASS and exits 0', () => {
+  const rows = [
+    { id: 'FS-01', title: 'first run', result: 'PASS', seconds: 12.5, shots: ['FS-01-a.png'] },
+  ];
+  const totals = summary(rows);
+  assert.equal(totals.text, 'PASS');
+  assert.equal(exitCode(totals), 0);
+  const text = formatReport({
+    rows,
+    summary: totals,
+    head: 'abc1234',
+    startedAt: '2026-01-01T00:00:00.000Z',
+    endedAt: '2026-01-01T00:01:00.000Z',
+    wallSeconds: 60,
+    mock: 'admin-sdk-mock 0.0.1, tier medium',
+  });
+  assert.match(text, /Result: PASS/);
+  assert.match(text, /FS-01/);
+  assert.match(text, /FS-01-a\.png/);
+});

@@ -178,3 +178,15 @@ The running application also passed school creation through reference selection,
 The administrator assigned a school-viewer grant through Platform access. The access change invalidated the recipient's previous session.
 After sign-in, the recipient saw only the approved school. The second school's API returned HTTP 404, and management controls stayed hidden.
 A focused browser check verified keyboard selection in the organizational-unit picker.
+
+## Scripted walks
+
+A committed library drives the review stack in a browser.
+Start the stack, export the four values of its banner, and run the walk.
+
+    npm exec -- nx run frontend-e2e:client-review-walk
+
+The runner writes `REPORT.md` and one screenshot per step to `CC_WALK_SHOTS`.
+One step runs alone with `-- --grep <ID>`.
+The library holds the port guard that keeps a mock control call off the real Google.
+The steps and the rules live in `frontend-e2e/walks/README.md`.

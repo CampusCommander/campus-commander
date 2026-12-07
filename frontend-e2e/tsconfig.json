@@ -2,6 +2,8 @@
   "extends": "../tsconfig.base.json",
   "compilerOptions": {
     "allowJs": true,
+    "allowImportingTsExtensions": true,
+    "noEmit": true,
     "outDir": "../dist/out-tsc",
     "sourceMap": false,
     "module": "commonjs",
@@ -13,8 +15,10 @@
   },
   "include": [
     "**/*.ts",
+    "**/*.mts",
     "**/*.js",
     "playwright.config.mts",
+    "playwright.walk.config.mts",
     "src/**/*.spec.ts",
     "src/**/*.spec.js",
     "src/**/*.test.ts",
