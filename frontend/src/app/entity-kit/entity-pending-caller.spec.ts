@@ -109,7 +109,9 @@ function mounted(
       (value): value is { getRows: (params: unknown) => void } =>
         typeof (value as { update?: unknown })?.update === 'function',
     )
-    .at(-1)!;
+    .at(-1);
+  if (!datasource)
+    throw new Error('The pending datasource did not install on the grid.');
   const block = () => {
     const success = vi.fn();
     const fail = vi.fn();
