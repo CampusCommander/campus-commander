@@ -31,11 +31,7 @@ import {
 import type { GridState } from 'ag-grid-community';
 import { AuthStore } from '../auth.store';
 import { CustomerStore } from '../customer-settings/customer.store';
-import {
-  entityRequest,
-  refreshHeldRows,
-  relativeToRoute,
-} from '../entity-kit/entity-api';
+import { entityRequest, refreshHeldRows } from '../entity-kit/entity-api';
 import { EntityFeed } from '../entity-kit/entity-feed';
 import {
   DOMAIN_REFRESHED_TEXT,
@@ -48,16 +44,19 @@ import {
   selectionTooLargeText,
 } from '../entity-kit/entity-messages';
 import { EntityRowRefresh } from '../entity-kit/entity-row-refresh';
+import {
+  EntitySelectionProvider,
+  entitySelectionTab,
+} from '../entity-kit/entity-selection';
 import { ConnectionStore } from '../google-connection/connection.store';
 import { LiveFeeds } from '../jobs/live-feeds';
-import { deviceDescriptor } from './device-descriptor';
-import { GROUP_LIMIT, type DeviceView } from './device-datasource';
-import { samePredicates } from './device-filter-model';
 import {
   DEVICE_GRID_ID,
-  DeviceSelectionProvider,
-  deviceSelectionTab,
-} from './device-selection';
+  GROUP_LIMIT,
+  deviceDescriptor,
+  type DeviceView,
+} from './device-descriptor';
+import { samePredicates } from './device-filter-model';
 
 export function devicesReadable(auth: InstanceType<typeof AuthStore>): boolean {
   return (
@@ -205,14 +204,14 @@ export class DevicesStore {
   readonly gridState = signal<GridState | null>(null);
   /** Show All Selected was on when the grid closed. Back to devices reopens it. */
   readonly selectedView = signal(false);
-  readonly selection = new DeviceSelectionProvider(
-    (path, body) => this.call(relativeToRoute(deviceDescriptor, path), body),
-    () => ({
+  readonly selection = new EntitySelectionProvider(deviceDescriptor, {
+    call: (path, body) => this.call(path, body),
+    context: () => ({
       predicates: this.view().predicates,
       by: this.view().group?.by ?? [],
     }),
-  );
-  readonly selectionTab = deviceSelectionTab();
+  });
+  readonly selectionTab = entitySelectionTab(deviceDescriptor);
   readonly page = signal<Omit<DevicePage, 'rows' | 'refreshJobId'> | null>(
     null,
   );

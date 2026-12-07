@@ -57,7 +57,7 @@ import {
   ATTRIBUTE_CREATING_JOB_TEXT,
   ATTRIBUTE_UNSETTLED_TEXT,
 } from './user-attribute-edit-messages';
-import { USER_GRID_ID } from './user-selection';
+import { USER_GRID_ID } from './user-descriptor';
 import { CUSTOM_ATTRIBUTES_LABEL } from './user-attribute-messages';
 import { UserAttributeCategories } from './user-attribute-categories';
 import { UserFilter } from './user-filter';
@@ -68,7 +68,7 @@ import {
 } from './user-fields';
 import { entityFreshnessBanner } from '../entity-kit/entity-freshness';
 import { UserGrid } from './user-grid';
-import type { UserView } from './user-datasource';
+import type { UserView } from './user-descriptor';
 import { predicateFieldKey } from './user-filter-model';
 import { userDescriptor } from './user-descriptor';
 import { UsersStore } from './users.store';

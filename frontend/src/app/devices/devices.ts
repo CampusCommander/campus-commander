@@ -48,12 +48,12 @@ import {
 } from './device-import-messages';
 import { formatTimestamp } from '../jobs/job-fields';
 import { expiryClock } from '../expiry-clock';
-import { DEVICE_GRID_ID } from './device-selection';
+import { DEVICE_GRID_ID } from './device-descriptor';
 import { DeviceOrgUnitTreeStore } from './device-org-unit-tree.store';
 import { deviceActionNote } from './device-action-messages';
 import { deviceDescriptor } from './device-descriptor';
 import { entityFreshnessBanner } from '../entity-kit/entity-freshness';
-import type { DeviceView } from './device-datasource';
+import type { DeviceView } from './device-descriptor';
 import type { GridState } from 'ag-grid-community';
 import {
   chipLabel,

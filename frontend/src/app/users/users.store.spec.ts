@@ -16,8 +16,8 @@ import { ConnectionStore } from '../google-connection/connection.store';
 import { LiveFeeds } from '../jobs/live-feeds';
 import { UsersStore, usersSchemaManageable } from './users.store';
 import type { UserEventSource } from './users.store';
-import type { UserView } from './user-datasource';
-import { userSelectionTab } from './user-selection';
+import type { UserView } from './user-descriptor';
+import { entitySelectionTab } from '../entity-kit/entity-selection';
 import { selectionExpiredText } from '../entity-kit/entity-messages';
 import { userDescriptor } from './user-descriptor';
 
@@ -455,7 +455,7 @@ describe('the users store', () => {
 
   it('keeps a selection tab per browser tab', () => {
     const store = setup(answer());
-    expect(store.selectionTab).toBe(userSelectionTab());
+    expect(store.selectionTab).toBe(entitySelectionTab(userDescriptor));
   });
 
   it('drops the status answer of a person who signed out (R1)', async () => {

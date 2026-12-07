@@ -61,13 +61,11 @@ import {
   ATTRIBUTE_BOOL_CLEAR,
 } from './user-columns';
 import {
-  defaultGridState,
-  pendingUserDatasource,
-  savedGridState,
-  userDatasource,
-  type UserLoader,
-  type UserPendingDatasource,
-} from './user-datasource';
+  entityDatasource,
+  entityDefaultGridState,
+  entityPendingDatasource,
+  entitySavedGridState,
+} from '../entity-kit/entity-datasource';
 import {
   EmptySetFilterError,
   filterModelUpdate,
@@ -81,7 +79,13 @@ import {
   detailsKeyHandler,
   showRow,
 } from './user-grid-options';
-import { USER_GRID_ID, UserSelectionProvider } from './user-selection';
+import { EntitySelectionProvider } from '../entity-kit/entity-selection';
+import {
+  USER_GRID_ID,
+  userDescriptor,
+  type UserLoader,
+  type UserPendingDatasource,
+} from './user-descriptor';
 import type { EntityRowRefresh } from '../entity-kit/entity-row-refresh';
 import { attributeFor, type UserAttributeColumn } from './user-fields';
 import {
@@ -480,7 +484,7 @@ export class UserGrid implements OnInit {
       columnDefs: this.columnDefs(),
       // The users grid keeps one header row. A category still groups its columns in the panel.
       groupHeaderHeight: 0,
-      initialState: this.state() ?? defaultGridState(),
+      initialState: this.state() ?? entityDefaultGridState(userDescriptor),
       onFilterChanged: () => this.filtersChanged(),
       onToolPanelVisibleChanged: (event) => this.panelToggled(event),
       // DRAFT-02: an edit stages in the draft and never writes the row data.
@@ -498,7 +502,7 @@ export class UserGrid implements OnInit {
       onDisplayedColumnsChanged: () => this.scheduleGroupHeader(),
       onGridPreDestroyed: ({ state, api }) => {
         this.saveState()(
-          savedGridState(state),
+          entitySavedGridState(userDescriptor, state),
           api.getGridOption('ssrmSelectionViewActive') === true,
         );
       },
@@ -790,11 +794,12 @@ export class UserGrid implements OnInit {
     this.pendingViewIds = ids;
     // Select All of the pending view names these users, never the directory (R1-A).
     const provider = this.selection().provider;
-    if (provider instanceof UserSelectionProvider) provider.setPending(ids);
+    if (provider instanceof EntitySelectionProvider) provider.setPending(ids);
     const load = this.loadPending();
     if (!load) return;
+    // Show All Selected narrows the pending rows to this tab's selection (R1-A).
     const key = { gridId: USER_GRID_ID, tabId: this.selection().tabId };
-    const source = pendingUserDatasource(load, {
+    const source = entityPendingDatasource(userDescriptor, load, {
       key,
       resolve: (rowIds) =>
         this.selection().provider.resolveSelected({
@@ -816,7 +821,7 @@ export class UserGrid implements OnInit {
     this.switching = false;
     // The query keeps the tab's selection, so its counts read again (R1-A).
     const provider = this.selection().provider;
-    if (provider instanceof UserSelectionProvider) provider.setPending(null);
+    if (provider instanceof EntitySelectionProvider) provider.setPending(null);
     this.applyPredicates(this.predicates());
     this.reload();
   }
@@ -879,16 +884,19 @@ export class UserGrid implements OnInit {
     }
     this.api?.setGridOption(
       'serverSideDatasource',
-      userDatasource(
-        (offset, limit, view) => this.load()(offset, limit, view),
-        (page) => this.restore(page),
-        { gridId: 'users', tabId: this.selection().tabId },
-        () => this.attributes(),
+      entityDatasource(userDescriptor, {
+        load: (offset, limit, view) => this.load()(offset, limit, view),
+        onLoaded: (page) => this.restore(page),
+        selection: userDescriptor.selection.key({
+          gridId: USER_GRID_ID,
+          tabId: this.selection().tabId,
+        }),
+        columns: () => this.attributes(),
         // Alias and has-a-value chips have no column filter. The query keeps them.
-        () => this.keptPredicates,
+        kept: () => this.keptPredicates,
         // The page shows the empty result and its recovery (R6).
-        () => this.emptyFilter.emit(true),
-      ),
+        unmatchable: () => this.emptyFilter.emit(true),
+      }),
     );
   }
 

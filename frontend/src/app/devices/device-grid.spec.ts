@@ -17,12 +17,12 @@ import { detailsTarget } from './device-grid-options';
 import { DevicesStore } from './devices.store';
 import { AuthStore } from '../auth.store';
 import {
-  GROUP_LIMIT,
-  defaultGridState,
-  deviceDatasource,
-  savedGridState,
-  sortFromModel,
-} from './device-datasource';
+  entityDatasource,
+  entityDefaultGridState,
+  entitySavedGridState,
+  entitySortFromModel,
+} from '../entity-kit/entity-datasource';
+import { GROUP_LIMIT, deviceDescriptor } from './device-descriptor';
 
 const row: DeviceRow = {
   deviceId: 'synthetic-device-1',
@@ -99,7 +99,7 @@ it('loads grid blocks with the column filters and the header sort', async () => 
   });
   const success = vi.fn();
   const fail = vi.fn();
-  deviceDatasource(load).getRows({
+  entityDatasource(deviceDescriptor, { load }).getRows({
     request: {
       startRow: 100,
       endRow: 200,
@@ -124,7 +124,7 @@ it('loads grid blocks with the column filters and the header sort', async () => 
 it('fails the block for a filter the device query cannot express', () => {
   const load = vi.fn();
   const fail = vi.fn();
-  deviceDatasource(load).getRows({
+  entityDatasource(deviceDescriptor, { load }).getRows({
     request: {
       startRow: 0,
       endRow: 100,
@@ -142,7 +142,9 @@ it('fails the block for a filter the device query cannot express', () => {
 
 it('fails the block when the query fails', async () => {
   const fail = vi.fn();
-  deviceDatasource(vi.fn().mockResolvedValue(null)).getRows({
+  entityDatasource(deviceDescriptor, {
+    load: vi.fn().mockResolvedValue(null),
+  }).getRows({
     request: { startRow: 0, endRow: 100, sortModel: [] },
     success: vi.fn(),
     fail,
@@ -151,11 +153,13 @@ it('fails the block when the query fails', async () => {
 });
 
 it('falls back to serial order for columns without a query field', () => {
-  expect(sortFromModel([{ colId: 'details', sort: 'asc' }])).toEqual({
+  expect(
+    entitySortFromModel(deviceDescriptor, [{ colId: 'details', sort: 'asc' }]),
+  ).toEqual({
     field: 'serialNumber',
     direction: 'asc',
   });
-  expect(sortFromModel(undefined)).toEqual({
+  expect(entitySortFromModel(deviceDescriptor, undefined)).toEqual({
     field: 'serialNumber',
     direction: 'asc',
   });
@@ -163,7 +167,7 @@ it('falls back to serial order for columns without a query field', () => {
 
 it('starts in serial order and saves grid state without row selection', () => {
   // Partial state keeps the column definitions' hidden and pinned columns.
-  expect(defaultGridState()).toEqual({
+  expect(entityDefaultGridState(deviceDescriptor)).toEqual({
     sort: { sortModel: [{ colId: 'serialNumber', sort: 'asc' }] },
     partialColumnState: true,
   });
@@ -172,7 +176,7 @@ it('starts in serial order and saves grid state without row selection', () => {
     filterModel: { notes: { filterType: 'text', type: 'blank' } },
   };
   expect(
-    savedGridState({
+    entitySavedGridState(deviceDescriptor, {
       sort,
       filter,
       rowSelection: ['d1'],
@@ -183,16 +187,16 @@ it('starts in serial order and saves grid state without row selection', () => {
 
 it('reports each loaded page after the grid receives its rows', async () => {
   const order: string[] = [];
-  deviceDatasource(
-    vi.fn().mockResolvedValue({
+  entityDatasource(deviceDescriptor, {
+    load: vi.fn().mockResolvedValue({
       rows: [row],
       matching: 96,
       total: 450,
       observedAt: null,
       refreshJobId: null,
     }),
-    (page) => order.push(`loaded ${page.matching}`),
-  ).getRows({
+    onLoaded: (page) => order.push(`loaded ${page.matching}`),
+  }).getRows({
     request: { startRow: 0, endRow: 100, sortModel: [] },
     success: () => order.push('success'),
     fail: vi.fn(),
@@ -282,7 +286,7 @@ it('limits the query to the selection while Show All Selected is on', async () =
     gridId: 'devices' as const,
     tabId: '6f1c2f0e-4c1e-4b8e-9a51-2b7f0f6d8a10',
   };
-  deviceDatasource(load, undefined, key).getRows({
+  entityDatasource(deviceDescriptor, { load, selection: key }).getRows({
     request: { startRow: 0, endRow: 100, sortModel: [], filterModel: {} },
     api: {
       getGridOption: (name: string) => name === 'ssrmSelectionViewActive',
@@ -309,7 +313,7 @@ it('loads one grouped level with its device counts', async () => {
   const load = vi.fn();
   const loadGroups = vi.fn().mockResolvedValue(groupPage);
   const success = vi.fn();
-  deviceDatasource(load, undefined, undefined, loadGroups).getRows({
+  entityDatasource(deviceDescriptor, { load, loadGroups }).getRows({
     request: {
       sortModel: [],
       filterModel: {},
@@ -342,7 +346,7 @@ it('loads an open group in one request up to the group limit', async () => {
     observedAt: null,
     refreshJobId: null,
   });
-  deviceDatasource(load, undefined, undefined, vi.fn()).getRows({
+  entityDatasource(deviceDescriptor, { load, loadGroups: vi.fn() }).getRows({
     request: {
       sortModel: [],
       filterModel: {},
@@ -363,7 +367,10 @@ it('loads an open group in one request up to the group limit', async () => {
 
 it('fails a grouped level that the device query cannot group', () => {
   const fail = vi.fn();
-  deviceDatasource(vi.fn(), undefined, undefined, vi.fn()).getRows({
+  entityDatasource(deviceDescriptor, {
+    load: vi.fn(),
+    loadGroups: vi.fn(),
+  }).getRows({
     request: {
       sortModel: [],
       filterModel: {},
