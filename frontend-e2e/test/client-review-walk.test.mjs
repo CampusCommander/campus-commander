@@ -24,6 +24,7 @@ import {
   removeEntity,
   restoreEntity,
 } from '../walks/lib/mock-control.ts';
+import { displayOrder } from '../walks/lib/order.ts';
 
 /** A stubbed `fetch` that records each address it receives. */
 function stubFetch(body = '[]') {
@@ -106,6 +107,30 @@ test('the URL guard accepts a loopback https address', () => {
   });
   assert.deepEqual(environment.errors, []);
   assert.equal(environment.origin, 'https://127.0.0.1:4443');
+});
+
+test('the header order follows the screen, not the DOM', () => {
+  // The DOM draws Last sign-in before Admin role. The screen draws Admin role after Status.
+  const cells = [
+    { colId: 'status', ariaColIndex: 6, left: 500, domIndex: 0 },
+    { colId: 'lastLoginTime', ariaColIndex: 8, left: 800, domIndex: 1 },
+    { colId: 'adminRole', ariaColIndex: 7, left: 700, domIndex: 2 },
+  ];
+  assert.deepEqual(
+    displayOrder(cells).map((cell) => cell.colId),
+    ['status', 'adminRole', 'lastLoginTime'],
+  );
+});
+
+test('the header order falls back to the left edge without an index', () => {
+  const cells = [
+    { colId: 'adminRole', ariaColIndex: null, left: 700, domIndex: 0 },
+    { colId: 'status', ariaColIndex: null, left: 500, domIndex: 1 },
+  ];
+  assert.deepEqual(
+    displayOrder(cells).map((cell) => cell.colId),
+    ['status', 'adminRole'],
+  );
 });
 
 test('the runner refuses a retry count', () => {

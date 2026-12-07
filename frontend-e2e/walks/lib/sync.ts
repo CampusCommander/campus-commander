@@ -59,15 +59,20 @@ export async function waitForSync(
     .poll(
       async () => {
         last = await readSync(page, entity);
-        if (!last || !FINISHED.includes(last.status ?? '')) return 'running';
+        if (!last) return 'missing';
+        if (!FINISHED.includes(last.status ?? '')) return 'running';
         if (after && last.checkedAt === after) return 'unchanged';
         return 'finished';
       },
       { timeout: timeoutMs, intervals: [1000, 2000, 3000] },
     )
-    .not.toBe('running');
-  const state = await readSync(page, entity);
+    .toBe('finished');
+  const state = last as SyncState | null;
   if (!state) throw new Error(`The ${entity} sync projection did not answer.`);
+  if (!FINISHED.includes(state.status ?? ''))
+    throw new Error(`The ${entity} sync did not finish: ${state.status}.`);
+  if (after && state.checkedAt === after)
+    throw new Error(`The ${entity} sync kept the earlier observation.`);
   return state;
 }
 

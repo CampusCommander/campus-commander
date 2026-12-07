@@ -66,8 +66,11 @@ export async function sections(page: Page): Promise<FleetSection[]> {
         rows: [...section.querySelectorAll('tr.mat-mdc-row')].map((row) => {
           const cells = [...row.querySelectorAll('td')];
           const link = row.querySelector('a.count-link');
+          const rawLabel = text(cells[0]);
           return {
-            label: text(cells[0]),
+            label: rawLabel
+              .replace(/^(expand_more|chevron_right|chevron_left|Expand|Collapse)\s*/, '')
+              .trim(),
             count: Number(text(cells[1]).replace(/[^0-9]/g, '')),
             aria: link?.getAttribute('aria-label') ?? '',
             href: link?.getAttribute('href') ?? null,
@@ -198,6 +201,19 @@ export async function openFleetStatus(page: Page): Promise<void> {
   ).toBeVisible();
 }
 
+/** Find one row of a section by its label, its path label, or its name. */
+function findRow(
+  found: { rows: { label: string; count: number; aria: string; href: string | null }[] },
+  label: string,
+) {
+  return found.rows.find(
+    (item) =>
+      item.label === label ||
+      item.label === `/${label}` ||
+      item.label.endsWith(` ${label}`),
+  );
+}
+
 /** The count of one row of one section, read from the page. */
 export async function countOf(
   page: Page,
@@ -205,7 +221,7 @@ export async function countOf(
   label: string,
 ): Promise<number> {
   const found = await section(page, heading);
-  const row = found.rows.find((item) => item.label === label);
+  const row = findRow(found, label);
   if (!row)
     throw new Error(`The section ${heading} holds no row named ${label}.`);
   return row.count;
@@ -218,8 +234,26 @@ export async function linkOf(
   label: string,
 ): Promise<string> {
   const found = await section(page, heading);
-  const row = found.rows.find((item) => item.label === label);
+  const row = findRow(found, label);
   if (!row?.href)
     throw new Error(`The row ${label} of ${heading} carries no link.`);
   return row.href;
+}
+
+/** Land on one drill-through and answer the count of its link. */
+export async function land(
+  page: Page,
+  sectionName: string,
+  label: string,
+): Promise<number> {
+  const found = await section(page, sectionName);
+  const row = findRow(found, label);
+  if (!row?.href || !row.aria)
+    throw new Error(`The row ${label} of ${sectionName} carries no link.`);
+  const target = row.href.split('?')[0]!;
+  await page.getByRole('link', { name: row.aria, exact: true }).first().click();
+  await expect
+    .poll(async () => new URL(page.url()).pathname, { timeout: 120_000 })
+    .toBe(target);
+  return row.count;
 }

@@ -258,14 +258,32 @@ export async function checkStack(environment) {
     failures.push(`GET /api/application failed: ${error?.message ?? error}`);
   }
   let mock = '';
+  const control = `http://127.0.0.1:${environment.controlPort}`;
   try {
-    const health = await readJson(`http://127.0.0.1:${environment.controlPort}/health`, 10_000);
+    const health = await readJson(`${control}/health`, 10_000);
     if (health.status !== 200 || health.body?.status !== 'ok')
       failures.push(`The control API health answered ${health.status} with ${health.body?.status}.`);
     else {
       const parts = [];
-      if (health.body.version) parts.push(String(health.body.version));
-      if (health.body.tier) parts.push(`tier ${health.body.tier}`);
+      let version = health.body?.version ? String(health.body.version) : '';
+      let tier = health.body?.tier ? String(health.body.tier) : '';
+      try {
+        const info = await readJson(`${control}/info`, 10_000);
+        if (info.status === 200 && info.body?.version)
+          version = String(info.body.version);
+      } catch {
+        // The control API does not answer /info. The health answer stands.
+      }
+      try {
+        const domains = await readJson(`${control}/domains`, 10_000);
+        const found = Array.isArray(domains.body) ? domains.body[0] : null;
+        const reported = found?.spec?.tier;
+        if (reported) tier = String(reported);
+      } catch {
+        // The control API does not answer /domains. The health answer stands.
+      }
+      if (version) parts.push(version);
+      if (tier) parts.push(`tier ${tier}`);
       mock = parts.join(', ');
     }
   } catch (error) {

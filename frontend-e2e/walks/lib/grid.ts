@@ -7,9 +7,15 @@
  * `frontend-e2e/src/device-grid-review.spec.ts`.
  */
 import { expect, type Locator, type Page } from '@playwright/test';
+import { displayOrder } from './order';
 
 /** The entity of one grid. */
 export type Entity = 'devices' | 'users';
+
+/** The identity column of one entity. */
+export function identityColumn(entity: Entity): 'serialNumber' | 'primaryEmail' {
+  return entity === 'devices' ? 'serialNumber' : 'primaryEmail';
+}
 
 /** One count line of the status bar. */
 export interface StatusCounts {
@@ -25,13 +31,32 @@ export function toNumber(text: string): number {
 
 /** The grid row of one entity. A pinned row carries no identity cell. */
 export function rows(page: Page, entity: Entity): Locator {
-  const identity = entity === 'devices' ? 'serialNumber' : 'primaryEmail';
-  return page.locator(`.ag-row:has([col-id="${identity}"])`);
+  return page.locator(
+    `.ag-row:has([col-id="${identityColumn(entity)}"]):not(.ag-row-group-expanded):not(.ag-row-group-contracted)`,
+  );
 }
 
 /** The first data row of the grid, once the grid answers. */
 export async function waitForRows(page: Page, entity: Entity): Promise<void> {
   await expect(rows(page, entity).first()).toBeVisible({ timeout: 300_000 });
+}
+
+/**
+ * Answer the `row-index` of one data row.
+ *
+ * A grid with pinned columns draws one row element for each viewport. The cell of a column
+ * exists in one of those elements, so a cell lookup starts from this stable index.
+ */
+async function rowIndexOf(
+  page: Page,
+  entity: Entity,
+  rowIndex: number,
+): Promise<string> {
+  const row = rows(page, entity).nth(rowIndex);
+  const value = await row.getAttribute('row-index');
+  if (value === null)
+    throw new Error(`The ${entity} grid holds no row at index ${rowIndex}.`);
+  return value;
 }
 
 /** The text of one cell of one row. */
@@ -41,28 +66,61 @@ export async function cellText(
   rowIndex: number,
   colId: string,
 ): Promise<string> {
-  const row = rows(page, entity).nth(rowIndex);
-  const cell = row.locator(`.ag-cell[col-id="${colId}"]`);
+  const index = await rowIndexOf(page, entity, rowIndex);
+  const cell = page
+    .locator(`.ag-row[row-index="${index}"] .ag-cell[col-id="${colId}"]`)
+    .first();
+  if (!(await cell.count())) return '';
   const value = cell.locator('.device-cell-value');
   if (await value.count()) return (await value.innerText()).trim();
   return (await cell.innerText()).trim();
 }
 
-/** The headers of the grid, in draw order. */
+/** The number of grid rows whose identity cell reads one value. */
+export async function identityRows(
+  page: Page,
+  entity: Entity,
+  value: string,
+): Promise<number> {
+  return page
+    .locator(`.ag-row .ag-cell[col-id="${identityColumn(entity)}"]`)
+    .evaluateAll(
+      (cells, expected) =>
+        cells.filter(
+          (cell) =>
+            (cell.textContent ?? '').replace(/\s+/g, ' ').trim() === expected,
+        ).length,
+      value,
+    );
+}
+
+/**
+ * The headers of the grid, in displayed order.
+ *
+ * The DOM order of a header cell can differ from the order on the screen, so each cell carries
+ * its `aria-colindex` and its left edge. The displayed order decides every assertion.
+ */
 export async function headers(
   page: Page,
 ): Promise<{ colId: string; text: string }[]> {
-  return page.evaluate(() =>
-    [...document.querySelectorAll('.ag-header-cell')].map((header) => ({
-      colId: header.getAttribute('col-id') ?? '',
-      text: (header.querySelector('.ag-header-cell-text')?.textContent ?? '')
-        .replace(/\s+/g, ' ')
-        .trim(),
-    })),
+  const cells = await page.evaluate(() =>
+    [...document.querySelectorAll('.ag-header-cell')].map((header, domIndex) => {
+      const index = header.getAttribute('aria-colindex');
+      return {
+        colId: header.getAttribute('col-id') ?? '',
+        text: (header.querySelector('.ag-header-cell-text')?.textContent ?? '')
+          .replace(/\s+/g, ' ')
+          .trim(),
+        ariaColIndex: index === null ? null : Number(index),
+        left: Math.round(header.getBoundingClientRect().left),
+        domIndex,
+      };
+    }),
   );
+  return displayOrder(cells).map(({ colId, text }) => ({ colId, text }));
 }
 
-/** Answer the column IDs of the grid, in draw order. */
+/** Answer the column IDs of the grid, in displayed order. */
 export async function headerIds(page: Page): Promise<string[]> {
   return (await headers(page)).map((header) => header.colId);
 }
@@ -197,7 +255,6 @@ export async function applyFilterPopup(page: Page): Promise<void> {
 export async function resetFilterPopup(page: Page): Promise<void> {
   const popup = filterPopup(page);
   await popup.getByRole('button', { name: 'Reset' }).click();
-  await page.waitForTimeout(0);
   if (await popup.isVisible().catch(() => false)) {
     await page.keyboard.press('Escape');
   }
@@ -270,7 +327,7 @@ export async function cancelEditor(page: Page): Promise<void> {
 
 /** Clear every filter of the grid. */
 export async function clearFilters(page: Page): Promise<void> {
-  await page.getByRole('button', { name: 'Clear filters' }).click();
+  await page.getByRole('button', { name: 'Clear filters' }).first().click();
   await expect.poll(async () => (await chips(page)).length).toBe(0);
 }
 
@@ -282,6 +339,7 @@ export async function statusCounts(
   const noun = entity === 'devices' ? 'devices?' : 'users?';
   const line = page
     .getByText(new RegExp(`matching ${noun} · [\\d,]+ in district`))
+    .filter({ visible: true })
     .first();
   await expect(line).toBeVisible({ timeout: 120_000 });
   const text = (await line.innerText()).replace(/\s+/g, ' ').trim();
@@ -293,19 +351,21 @@ export async function statusCounts(
 
 /** Select every row of the current query with the Select All button. */
 export async function selectAll(page: Page): Promise<number> {
-  const button = page.getByRole('button', { name: /^Select All \(\d+\)$/ });
+  const button = page.getByRole('button', { name: /^Select All \([\d,]+\)$/ });
   const name = (await button.getAttribute('aria-label')) ?? (await button.innerText());
   const count = toNumber(name);
   await button.click();
-  await expect(
-    page.getByText(new RegExp(`Total Selected: ${count.toLocaleString('en-US')}`)),
-  ).toBeVisible({ timeout: 120_000 });
+  const panel = page.getByText(/Total Selected: [\d,]+/).filter({ visible: true }).first();
+  await expect(panel).toBeVisible({ timeout: 120_000 });
+  await expect
+    .poll(async () => toNumber(await panel.innerText()), { timeout: 120_000 })
+    .toBe(count);
   return count;
 }
 
 /** Show only the selected rows, and wait for the query to narrow. */
 export async function showAllSelected(page: Page): Promise<void> {
-  await page.getByRole('button', { name: /^Show All Selected \(\d+\)$/ }).click();
+  await page.getByRole('button', { name: /^Show All Selected \([\d,]+\)$/ }).click();
 }
 
 /** Turn Show All Selected off. */
@@ -316,10 +376,7 @@ export async function showAllRows(page: Page): Promise<void> {
 
 /** Move the grid to the next page. */
 export async function nextPage(page: Page): Promise<void> {
-  await page
-    .locator('button[aria-label="Next Page"], .lgr-paging-button[aria-label="Next Page"]')
-    .first()
-    .click();
+  await page.getByRole('button', { name: 'Next Page', exact: true }).first().click();
 }
 
 /** Answer the page number of the grid, such as `1 of 70`. */
@@ -335,10 +392,15 @@ export async function openDetails(
   entity: Entity,
   rowIndex = 0,
 ): Promise<string> {
-  const row = rows(page, entity).nth(rowIndex);
-  const button = row.getByRole('button', { name: /^Open details for / });
+  const index = await rowIndexOf(page, entity, rowIndex);
+  const button = page
+    .locator(`.ag-row[row-index="${index}"] button[aria-label^="Open details for "]`)
+    .first();
   const label = (await button.getAttribute('aria-label')) ?? '';
   await button.click();
+  await expect
+    .poll(async () => new URL(page.url()).pathname, { timeout: 60_000 })
+    .toMatch(new RegExp(`^/${entity}/[^/]+$`));
   return label.replace('Open details for ', '');
 }
 

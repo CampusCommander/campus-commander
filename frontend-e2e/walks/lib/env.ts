@@ -1,8 +1,8 @@
 /**
  * The environment of the review walk, and its guards.
  *
- * The walk reads five variables and nothing else. It never reads a container name, `docker ps`,
- * or `dist/client-review/runtime.json`. Every value comes from the start banner of
+ * The walk reads five variables and nothing else. It never reads a container name or a
+ * runtime record. Every value comes from the start banner of
  * `api-e2e:client-review-mock`, so a walk can run against that stack alone.
  *
  * This module stays free of `@playwright/test` and of TypeScript-only syntax, so the Node unit

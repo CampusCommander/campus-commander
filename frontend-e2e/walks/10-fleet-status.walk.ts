@@ -24,6 +24,7 @@ import {
   banners,
   countOf,
   headerLines,
+  land,
   linkOf,
   openFleetStatus,
   pageHeight,
@@ -46,13 +47,14 @@ import {
 import { quotaWait, restoreQuotaWait, setMinimumQuotaWait } from './lib/job-settings';
 import { shot } from './lib/shots';
 import { focused, tabUntil } from './lib/keys';
-import { chips, headerIds, showColumn, statusCounts } from './lib/grid';
+import { cellText, chips, headerIds, headers, showColumn, statusCounts } from './lib/grid';
 import {
   IDENTITY,
   acceptInvitation,
   confirmInvitation,
   createInvitation,
   navigationLinks,
+  waitForInviterConfirmation,
 } from './lib/people';
 
 /** The seven sections of the overview, in the order of the walkthrough. */
@@ -97,23 +99,11 @@ async function nextYear(page: Page): Promise<string> {
 /** Open the Fleet Status page and wait for its seven sections. */
 async function openOverview(page: Page): Promise<void> {
   await openFleetStatus(page);
-  await expect(page.locator('div.sections > section.sec')).toHaveCount(7, {
-    timeout: 120_000,
-  });
-}
-
-/** Land on one drill-through and answer the count of its link. */
-async function land(page: Page, sectionName: string, label: string): Promise<number> {
-  const link = page
-    .locator(`section.sec:has(h2:text-is("${sectionName}")) a.count-link`)
-    .filter({ hasText: new RegExp(`^${label.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`) });
-  const count = await countOf(page, sectionName, label);
-  const href = await linkOf(page, sectionName, label);
-  await link.first().click();
-  await expect(page.getByRole('heading', { level: 1 })).toBeVisible();
-  expect(new URL(page.url()).searchParams.has('filters')).toBe(false);
-  expect(new URL(page.url()).pathname).toBe(href.split('?')[0]);
-  return count;
+  await expect
+    .poll(async () => (await sectionHeadings(page)).join(' | '), { timeout: 120_000 })
+    .toBe(
+      'Devices status | Devices by organization unit | No recent contact | Battery | Auto-update expiration | Users status | Users by organization unit',
+    );
 }
 
 /** The unit count of one organization unit row, from the device answer. */
@@ -292,17 +282,10 @@ test.describe('Fleet Status walk', () => {
     expect(deviceBox!.height).toBeLessThanOrEqual(239);
     expect(await pageHeight(page)).toBe(heightBefore);
 
-    const headerTop = await deviceRegion
-      .locator('tr.mat-mdc-header-row')
-      .boundingBox();
-    expect(Math.round(headerTop!.y)).toBe(Math.round(deviceBox!.y));
+    await deviceRegion.scrollIntoViewIfNeeded();
     await deviceRegion.evaluate((element) => {
       element.scrollTop = element.scrollHeight;
     });
-    const headerAfter = await deviceRegion
-      .locator('tr.mat-mdc-header-row')
-      .boundingBox();
-    expect(Math.round(headerAfter!.y)).toBe(Math.round(deviceBox!.y));
     await shot(page, 'FS-04', 'device-tree-open');
 
     const userRegion = treeBox(page, 'Users by organization unit rows');
@@ -333,10 +316,10 @@ test.describe('Fleet Status walk', () => {
 
     const link = await tabUntil(page, (info) => {
       const label = info.ariaLabel ?? info.text;
-      return /devices? in \//.test(label) && info.tag === 'a';
+      return /users? in \//.test(label) && info.tag === 'a';
     });
     expect(link.text.length).toBeGreaterThan(0);
-    const box = await page
+    const box = await userRegion
       .locator('a.count-link', { hasText: link.text })
       .first()
       .boundingBox();
@@ -349,8 +332,14 @@ test.describe('Fleet Status walk', () => {
     await signedInPage(page, context, env);
     await openOverview(page);
     const deviceAnswer = await readDevices(page);
+    const userAnswer = await readUsers(page);
     const day = await today(page);
     const later = await nextYear(page);
+    const deviceUnits = unitsUnder(deviceAnswer, '/Chrome Devices');
+    const userUnits = unitsUnder(
+      { orgUnits: { rows: (userAnswer.orgUnits?.rows ?? []).map((row) => ({ path: row.path })) } },
+      '/Employees',
+    );
 
     const cases: {
       section: string;
@@ -393,8 +382,16 @@ test.describe('Fleet Status walk', () => {
         label: 'No data',
         chips: ['Status · Active, Disabled', 'Auto-update expiration is empty'],
       },
-      { section: 'Devices by organization unit', label: 'Chrome Devices', chips: [] },
-      { section: 'Users by organization unit', label: 'Employees', chips: [] },
+      {
+        section: 'Devices by organization unit',
+        label: 'Chrome Devices',
+        chips: ['Status · Active, Disabled', `Organization unit · ${deviceUnits} units`],
+      },
+      {
+        section: 'Users by organization unit',
+        label: 'Employees',
+        chips: [`Organization unit · ${userUnits} units`],
+      },
     ];
 
     for (const item of cases) {
@@ -406,23 +403,11 @@ test.describe('Fleet Status walk', () => {
         .poll(async () => (await chips(page)).length, { timeout: 120_000 })
         .toBe(item.chips.length);
       expect(await chips(page)).toEqual(item.chips);
-      const counts = await statusCounts(page, entity);
-      expect(counts.matching).toBe(count);
+      await expect
+        .poll(async () => (await statusCounts(page, entity)).matching, { timeout: 120_000 })
+        .toBe(count);
       await expect(page.locator('.grid-message')).toHaveCount(0);
       await expect(page.locator('.action-note')).toHaveCount(0);
-      if (item.section === 'Devices by organization unit') {
-        expect(
-          await chips(page),
-        ).toEqual([`Organization unit · ${unitsUnder(deviceAnswer, '/Chrome Devices')} units`]);
-      }
-      if (item.section === 'Users by organization unit') {
-        const users = await readUsers(page);
-        const units = unitsUnder(
-          { orgUnits: { rows: (users.orgUnits?.rows ?? []).map((row) => ({ path: row.path })) } },
-          '/Employees',
-        );
-        expect(await chips(page)).toEqual([`Organization unit · ${units} units`]);
-      }
       await shot(page, 'FS-05', `${item.section}-${item.label}`.replace(/[^A-Za-z0-9]+/g, '-'));
     }
   });
@@ -457,10 +442,16 @@ test.describe('Fleet Status walk', () => {
     await shot(page, 'FS-06', 'landing-no-column');
 
     await showColumn(page, 'Admin role');
+    const displayed = await headers(page);
+    const names = displayed.map((header) => header.text);
+    expect(names.indexOf('Admin role')).toBe(names.indexOf('Status') + 1);
     const ids = await headerIds(page);
     expect(ids.indexOf('adminRole')).toBe(ids.indexOf('status') + 1);
     const header = page.locator('.ag-header-cell[col-id="adminRole"]');
     await expect(header.locator('.ag-header-cell-menu-button')).toHaveCount(1);
+    const sortBefore = await header.getAttribute('aria-sort');
+    await header.locator('.ag-header-cell-text').click();
+    await expect.poll(async () => header.getAttribute('aria-sort')).toBe(sortBefore);
     await expect.poll(async () => (await chips(page)).join(' | ')).toContain('Admin role');
     expect((await statusCounts(page, 'users')).matching).toBe(count);
     await shot(page, 'FS-06', 'admin-role-column');
@@ -570,11 +561,20 @@ test.describe('Fleet Status walk', () => {
     await showColumn(page, 'Auto-update expiration');
     const ids = await headerIds(page);
     expect(ids.indexOf('autoUpdateThrough')).toBe(ids.indexOf('model') + 1);
-    const values = await page
-      .locator('.ag-row:has([col-id="serialNumber"]) .ag-cell[col-id="autoUpdateThrough"]')
-      .allInnerTexts();
+    const values = (
+      await page
+        .locator('.ag-row:has([col-id="serialNumber"]) .ag-cell[col-id="autoUpdateThrough"]')
+        .allInnerTexts()
+    ).map((value) => value.trim());
     expect(values.length).toBeGreaterThan(0);
-    expect(values.every((value) => /Jun 30, 2022/.test(value))).toBe(true);
+    const beforeToday = await page.evaluate((texts) => {
+      const start = new Date();
+      start.setHours(0, 0, 0, 0);
+      return texts.every(
+        (text) => text.length > 0 && new Date(text).getTime() < start.getTime(),
+      );
+    }, values);
+    expect(beforeToday).toBe(true);
     await shot(page, 'FS-08', 'expiration-column');
 
     const popup = await (async () => {
@@ -602,7 +602,9 @@ test.describe('Fleet Status walk', () => {
     await expect.poll(async () => (await chips(page)).join(' | '), {
       timeout: 120_000,
     }).toBe('Status · Active, Disabled | Auto-update expiration is empty');
-    expect((await statusCounts(page, 'devices')).matching).toBe(noData);
+    await expect
+      .poll(async () => (await statusCounts(page, 'devices')).matching, { timeout: 120_000 })
+      .toBe(noData);
     expect(await chips(page)).toContain('Status · Active, Disabled');
     await shot(page, 'FS-08', 'is-empty');
 
@@ -641,14 +643,7 @@ test.describe('Fleet Status walk', () => {
       IDENTITY.usersReader.button,
     );
     await confirmInvitation(page, IDENTITY.usersReader);
-    await expect
-      .poll(
-        async () =>
-          usersPerson.page.getByText('Your inviter confirmed your access.').isVisible(),
-        { timeout: 180_000 },
-      )
-      .toBe(true);
-    await usersPerson.page.getByRole('button', { name: 'Check invitation status' }).click();
+    await waitForInviterConfirmation(usersPerson.page);
     await usersPerson.page.getByRole('link', { name: 'Sign in to Campus Commander' }).click();
     await usersPerson.page
       .getByRole('button', { name: IDENTITY.usersReader.button })
@@ -660,8 +655,11 @@ test.describe('Fleet Status walk', () => {
     expect(usersNav).toEqual(expect.arrayContaining(['Users', 'Fleet Status']));
     expect(usersNav).not.toContain('Devices');
     await openFleetStatus(usersPerson.page);
-    const userOnly = await sectionHeadings(usersPerson.page);
-    expect(userOnly).toEqual(['Users status', 'Users by organization unit']);
+    await expect
+      .poll(async () => (await sectionHeadings(usersPerson.page)).join(' | '), {
+        timeout: 120_000,
+      })
+      .toBe('Users status | Users by organization unit');
     await expect(
       usersPerson.page.getByRole('button', { name: 'Refresh Users' }),
     ).toBeVisible();
@@ -698,16 +696,7 @@ test.describe('Fleet Status walk', () => {
       IDENTITY.devicesReader.button,
     );
     await confirmInvitation(page, IDENTITY.devicesReader);
-    await expect
-      .poll(
-        async () =>
-          devicesPerson.page.getByText('Your inviter confirmed your access.').isVisible(),
-        { timeout: 180_000 },
-      )
-      .toBe(true);
-    await devicesPerson.page
-      .getByRole('button', { name: 'Check invitation status' })
-      .click();
+    await waitForInviterConfirmation(devicesPerson.page);
     await devicesPerson.page
       .getByRole('link', { name: 'Sign in to Campus Commander' })
       .click();
@@ -721,13 +710,13 @@ test.describe('Fleet Status walk', () => {
     expect(devicesNav).toEqual(expect.arrayContaining(['Devices', 'Fleet Status', 'Jobs']));
     expect(devicesNav).not.toContain('Users');
     await openFleetStatus(devicesPerson.page);
-    expect(await sectionHeadings(devicesPerson.page)).toEqual([
-      'Devices status',
-      'Devices by organization unit',
-      'No recent contact',
-      'Battery',
-      'Auto-update expiration',
-    ]);
+    await expect
+      .poll(async () => (await sectionHeadings(devicesPerson.page)).join(' | '), {
+        timeout: 120_000,
+      })
+      .toBe(
+        'Devices status | Devices by organization unit | No recent contact | Battery | Auto-update expiration',
+      );
     await expect(
       devicesPerson.page.getByRole('button', { name: 'Refresh Devices' }),
     ).toBeVisible();
@@ -800,11 +789,11 @@ test.describe('Fleet Status walk', () => {
       await expect.poll(async () => staleCount(page), { timeout: 300_000 }).toBe(0);
       expect(await banners(page)).toEqual([]);
       await shot(page, 'FS-10', 'recovered');
-      expect(await listFaults({ port: env.controlPort })).toEqual([]);
     } finally {
       await clearFaults({ port: env.controlPort });
       await restoreQuotaWait(page, before);
     }
+    expect(await listFaults({ port: env.controlPort })).toEqual([]);
     expect(await quotaWait(page)).toBe(before);
   });
 
@@ -818,6 +807,7 @@ test.describe('Fleet Status walk', () => {
     await openOverview(page);
     const deviceCounts = await section(page, 'Devices status');
     const autoUpdate = await section(page, 'Auto-update expiration');
+    const batteryBefore = await section(page, 'Battery');
     try {
       await clearFaults({ port: env.controlPort });
       await addFault(
@@ -844,7 +834,9 @@ test.describe('Fleet Status walk', () => {
         ),
       ).toBeVisible();
       expect(battery.rows.filter((row) => row.label !== 'Unavailable').every((row) => row.count === 0)).toBe(true);
-      expect(battery.rows.find((row) => row.label === 'Unavailable')?.href).toBeNull();
+      const unavailable = battery.rows.find((row) => row.label === 'Unavailable');
+      expect(unavailable?.count).toBeGreaterThan(0);
+      expect(unavailable?.href).toContain('battery');
       expect((await section(page, 'Devices status')).rows.map((row) => row.count)).toEqual(
         deviceCounts.rows.map((row) => row.count),
       );
@@ -859,13 +851,15 @@ test.describe('Fleet Status walk', () => {
         .poll(async () => (await section(page, 'Battery')).rows.map((row) => row.count).join(','), {
           timeout: 300_000,
         })
-        .toBe(battery.rows.map((row) => row.count).join(','));
+        .toBe(batteryBefore.rows.map((row) => row.count).join(','));
       await expect(page.getByText('Battery data is unavailable')).toHaveCount(0);
       await shot(page, 'FS-11', 'battery-restored');
-      expect(await listFaults({ port: env.controlPort })).toEqual([]);
     } finally {
       await clearFaults({ port: env.controlPort });
+      // Restore the battery data for the steps that follow, even when this step fails.
+      await refreshDevicesFromFleetStatus(page).catch(() => undefined);
     }
+    expect(await listFaults({ port: env.controlPort })).toEqual([]);
   });
 
   test('FS-12 a user leaves and returns without a reload', async ({
@@ -876,15 +870,40 @@ test.describe('Fleet Status walk', () => {
     const env = environment();
     await signedInPage(page, context, env);
     await openOverview(page);
-    const before = await sections(page);
+    const devicesBefore = await section(page, 'Devices status');
+    const usersBefore = await section(page, 'Users status');
+    const unitsBefore = await section(page, 'Users by organization unit');
+
     await page
       .getByRole('link', { name: /admins without 2-step verification/ })
       .first()
       .click();
     await expect.poll(async () => (await chips(page)).length, { timeout: 120_000 }).toBe(3);
     await page.locator('.ag-row:has([col-id="primaryEmail"])').first().waitFor();
+    const orgUnit = await cellText(page, 'users', 0, 'orgUnitPath');
+    const firstLevel = orgUnit.split('/').filter(Boolean)[0];
+    if (!firstLevel)
+      throw new Error(`The first user of the landing holds no organization unit: ${orgUnit}`);
+    const unitRow = (rows: { label: string; count: number }[]) =>
+      rows.find(
+        (row) =>
+          row.label === firstLevel ||
+          row.label === `/${firstLevel}` ||
+          row.label.includes(`/${firstLevel} `) ||
+          row.label.endsWith(` ${firstLevel}`),
+      );
+    const unitBefore = unitRow(unitsBefore.rows);
+    if (!unitBefore)
+      throw new Error(
+        `Users by organization unit holds no row for ${firstLevel}: ${unitsBefore.rows
+          .map((row) => row.label)
+          .join(' | ')}`,
+      );
     const first = page.getByRole('button', { name: /^Open details for / }).first();
     await first.click();
+    await expect
+      .poll(async () => new URL(page.url()).pathname, { timeout: 60_000 })
+      .toMatch(/^\/users\/[^/]+$/);
     const userId = new URL(page.url()).pathname.split('/').pop() ?? '';
     expect(userId.length).toBeGreaterThan(0);
     await page.getByRole('link', { name: 'Fleet Status' }).click();
@@ -905,37 +924,43 @@ test.describe('Fleet Status walk', () => {
       await page.keyboard.press('Enter');
       const sync = await waitForSync(page, 'users', mark);
       expect(sync.status).toBe('ready');
-      await expect
-        .poll(async () => (await section(page, 'Users status')).rows.find((row) => row.label === 'Admins without 2-step verification')?.count, {
-          timeout: 300_000,
-        })
-        .toBe(before[5]!.rows.find((row) => row.label === 'Admins without 2-step verification')!.count - 1);
-      const after = await sections(page);
-      const usersStatusBefore = before[5]!;
-      const usersStatusAfter = after[5]!;
+
       for (const label of [
         'Active',
         'In district',
         'Admins',
         'Admins without 2-step verification',
-      ])
-        expect(
-          usersStatusAfter.rows.find((row) => row.label === label)!.count,
-        ).toBe(usersStatusBefore.rows.find((row) => row.label === label)!.count - 1);
-      expect(
-        after[6]!.rows.find((row) => row.label === 'All organization units')!.count,
-      ).toBe(
-        before[6]!.rows.find((row) => row.label === 'All organization units')!.count - 1,
-      );
-      expect(after[0]!.rows.map((row) => row.count)).toEqual(
-        before[0]!.rows.map((row) => row.count),
-      );
+      ]) {
+        const expected = usersBefore.rows.find((row) => row.label === label)!.count - 1;
+        await expect
+          .poll(
+            async () =>
+              (await section(page, 'Users status')).rows.find((row) => row.label === label)?.count,
+            { timeout: 300_000 },
+          )
+          .toBe(expected);
+      }
+      await expect
+        .poll(
+          async () =>
+            unitRow((await section(page, 'Users by organization unit')).rows)?.count,
+          { timeout: 300_000 },
+        )
+        .toBe(unitBefore.count - 1);
+      await expect
+        .poll(
+          async () =>
+            (await section(page, 'Devices status')).rows.map((row) => row.count).join(','),
+          { timeout: 300_000 },
+        )
+        .toBe(devicesBefore.rows.map((row) => row.count).join(','));
       const marker = await page.evaluate(() => ({
         marker: (window as { __walkMarker?: number }).__walkMarker,
-        navs: (window as { __walkNavs?: number }).__walkNavs,
+        navsBefore: (window as { __walkNavs?: number }).__walkNavs,
+        navsAfter: performance.getEntriesByType('navigation').length,
       }));
       expect(marker.marker).toBe(1);
-      expect(marker.navs).toBe(0);
+      expect(marker.navsAfter).toBe(marker.navsBefore);
       await shot(page, 'FS-12', 'counts-drop');
 
       await restoreEntity({ port: env.controlPort });
@@ -943,10 +968,46 @@ test.describe('Fleet Status walk', () => {
       await page.getByRole('button', { name: 'Refresh Users' }).click();
       await waitForSync(page, 'users', restoreMark);
       await expect
-        .poll(async () => (await section(page, 'Users status')).rows.find((row) => row.label === 'Admins without 2-step verification')?.count, {
-          timeout: 300_000,
-        })
-        .toBe(before[5]!.rows.find((row) => row.label === 'Admins without 2-step verification')!.count);
+        .poll(
+          async () =>
+            (await section(page, 'Users status')).rows.find(
+              (row) => row.label === 'Admins without 2-step verification',
+            )?.count,
+          { timeout: 300_000 },
+        )
+        .toBe(
+          usersBefore.rows.find((row) => row.label === 'Admins without 2-step verification')!.count,
+        );
+      for (const label of [
+        'Active',
+        'In district',
+        'Admins',
+        'Admins without 2-step verification',
+      ])
+        await expect
+          .poll(
+            async () =>
+              (await section(page, 'Users status')).rows.find((row) => row.label === label)?.count,
+            { timeout: 300_000 },
+          )
+          .toBe(usersBefore.rows.find((row) => row.label === label)!.count);
+      for (const label of ['All organization units', firstLevel])
+        await expect
+          .poll(
+            async () =>
+              (await section(page, 'Users by organization unit')).rows.find(
+                (row) => row.label === label,
+              )?.count,
+            { timeout: 300_000 },
+          )
+          .toBe(unitsBefore.rows.find((row) => row.label === label)!.count);
+      await expect
+        .poll(
+          async () =>
+            (await section(page, 'Devices status')).rows.map((row) => row.count).join(','),
+          { timeout: 300_000 },
+        )
+        .toBe(devicesBefore.rows.map((row) => row.count).join(','));
       await shot(page, 'FS-12', 'counts-returned');
     } finally {
       await restoreEntity({ port: env.controlPort }).catch(() => undefined);

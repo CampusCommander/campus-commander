@@ -54,9 +54,13 @@ async function reviewedCustomerId(page: Page): Promise<string | null> {
   const heading = page.getByRole('heading', { name: 'Review Google customer' });
   if (!(await heading.isVisible().catch(() => false))) return null;
   const term = page.locator('dt', { hasText: 'Google customer ID' }).first();
-  if (!(await term.isVisible().catch(() => false))) return null;
   const value = term.locator('xpath=following-sibling::dd[1]');
-  if (!(await value.isVisible().catch(() => false))) return null;
+  try {
+    // The review heading appears before the credential check finishes. Wait for the answer.
+    await expect(value).toBeVisible({ timeout: 180_000 });
+  } catch {
+    return null;
+  }
   return (await value.innerText()).trim();
 }
 

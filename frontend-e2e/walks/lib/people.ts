@@ -110,13 +110,33 @@ export async function confirmInvitation(
   ).toBeVisible({ timeout: 120_000 });
 }
 
+/** Wait on the invitee page for the inviter's confirmation. */
+export async function waitForInviterConfirmation(page: Page): Promise<void> {
+  const message = page.getByText('Your inviter confirmed your access.');
+  const button = page.getByRole('button', { name: 'Check invitation status' });
+  await expect
+    .poll(
+      async () => {
+        if (await message.isVisible()) return true;
+        await button.click();
+        return message.isVisible();
+      },
+      { timeout: 180_000, intervals: [5_000] },
+    )
+    .toBe(true);
+}
+
 /** Answer the navigation links of one page, in draw order. */
 export async function navigationLinks(page: Page): Promise<string[]> {
   return page.evaluate(() => {
     const navigation = document.querySelector('nav');
     if (!navigation) return [];
     return [...navigation.querySelectorAll('a')]
-      .map((link) => (link.textContent ?? '').replace(/\s+/g, ' ').trim())
+      .map((link) => {
+        const label = link.getAttribute('aria-label');
+        const text = link.querySelector('.nav-label')?.textContent ?? '';
+        return (label ?? text).replace(/\s+/g, ' ').trim();
+      })
       .filter(Boolean);
   });
 }

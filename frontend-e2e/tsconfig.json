@@ -18,7 +18,6 @@
     "**/*.mts",
     "**/*.js",
     "playwright.config.mts",
-    "playwright.walk.config.mts",
     "src/**/*.spec.ts",
     "src/**/*.spec.js",
     "src/**/*.test.ts",

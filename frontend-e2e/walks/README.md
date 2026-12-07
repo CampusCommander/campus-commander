@@ -29,8 +29,8 @@ To run one step, add the ID: `npm exec -- nx run frontend-e2e:client-review-walk
 The runner exits 0 when every selected step passed. It exits 1 when a step failed or did not run,
 or when no step matched. It exits 2 when a check before the run failed.
 
-The full walk needs a fresh stack, because FS-01 reads the empty first run. A `--grep` run takes a
-running stack with an inventory.
+The full walk needs a fresh stack, because FS-01 reads the empty first run and FS-09 creates
+each invitation once. A `--grep` run takes a running stack with an inventory.
 
 ## The port guard
 
@@ -49,7 +49,8 @@ real installation changes a real customer.
 | --- | --- |
 | `10-fleet-status.walk.ts` | FS-01 to FS-13: the overview, the trees, the count links, one Read permission each, the failure states, and the direct loads |
 | `20-devices.walk.ts` | DV-01 to DV-08: columns, filters, details, battery classes, the designed states, selection, paging, and grouping |
-| `30-users.walk.ts` | US-01 and US-02: the user grid, the attribute column, and its filter |
+| `30-users.walk.ts` | US-01: the user grid, an attribute column, its filter, selection, refresh, and details |
+| `40-live-rows.walk.ts` | LR-01 and LR-02: a removed device and a removed user leave their grid during a refresh |
 
 ## Add a step
 
@@ -58,7 +59,8 @@ real installation changes a real customer.
    rules, and sets the Job settings it reads.
 3. Use the helpers of `walks/lib/`. Use a role or a label first. Use a class selector only where
    no role exists, such as `.ag-row` or `[col-id]`.
-4. Take one screenshot with `shot(page, 'FS-14', 'name')`.
+4. Take one or more screenshots with `shot(page, 'FS-14', 'name')`. Each name starts with the
+   step ID.
 5. Restore what the step changed in `finally`, then assert that the fault list is empty.
 6. Read each count at run time. Read each date from the browser in the zone of the config.
 7. Wait on a web-first assertion or on `expect.poll` of an application read. Never wait a fixed
@@ -86,14 +88,15 @@ answers the state of a screen.
 | `mock-control.ts` | The fault rules, the entity removal and restore, the domain counts, and the one `fetch` call site |
 | `sync.ts` | Refresh Devices and Refresh Users, and a bounded wait for the finished sync |
 | `grid.ts` | The columns side bar, the column menu, the filter editors, the chips, the selection, the paging, and the details |
+| `order.ts` | The displayed column order, from the column index or the left edge |
 | `fleet-status.ts` | The sections, their rows, the count links, the sync lines, the banners, and the trees |
 | `job-settings.ts` | Read the settings, set the Quota wait limit, and restore the value |
 | `people.ts` | An invitation with one permission, accepted in a second context |
-| `shots.ts` | One screenshot per step, named `<step id>-<name>.png` |
+| `shots.ts` | The screenshots of a step, named `<step id>-<name>.png` |
 | `keys.ts` | Tab movement, and the control that takes focus |
 
 ## Unit tests
 
 `npm exec -- nx run frontend-e2e:test` runs the tests of the port guard, the URL guard, the
-argument check, and the report. The tests reach no stack. A stubbed `fetch` records the calls of
-each guard case.
+argument check, the report, and the displayed column order. The tests reach no stack. A stubbed
+`fetch` records the calls of each guard case.

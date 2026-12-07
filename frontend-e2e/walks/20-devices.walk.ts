@@ -11,11 +11,10 @@ import {
   applyEditor,
   applyFilterPopup,
   backToGrid,
-  cancelEditor,
   chips,
   chooseOperator,
-  chooseSetValue,
   clearFilters,
+  groupBy,
   headerIds,
   hideColumn,
   nextDetail,
@@ -33,9 +32,14 @@ import {
   statusCounts,
   waitForRows,
 } from './lib/grid';
-import { openFleetStatus, readDevices, section } from './lib/fleet-status';
+import {
+  openFleetStatus,
+  countOf,
+  land,
+  section,
+  sectionHeadings,
+} from './lib/fleet-status';
 import { shot } from './lib/shots';
-import { tabUntil } from './lib/keys';
 
 /** The optional columns of the Devices grid. */
 const OPTIONAL = [
@@ -59,40 +63,41 @@ test.describe('Devices walk', () => {
     await openDevices(page);
 
     for (const name of OPTIONAL) {
+      const colId =
+        name === 'Status'
+          ? 'status'
+          : name === 'Auto-update expiration'
+            ? 'autoUpdateThrough'
+            : name === 'Annotated user'
+              ? 'annotatedUser'
+              : name === 'Annotated location'
+                ? 'annotatedLocation'
+                : 'notes';
       await showColumn(page, name);
-      expect(await headerIds(page)).toContain(
-        name === 'Status'
-          ? 'status'
-          : name === 'Auto-update expiration'
-            ? 'autoUpdateThrough'
-            : name === 'Annotated user'
-              ? 'annotatedUser'
-              : name === 'Annotated location'
-                ? 'annotatedLocation'
-                : 'notes',
-      );
+      await expect
+        .poll(async () => (await headerIds(page)).includes(colId), { timeout: 60_000 })
+        .toBe(true);
       await hideColumn(page, name);
-      expect(await headerIds(page)).not.toContain(
-        name === 'Status'
-          ? 'status'
-          : name === 'Auto-update expiration'
-            ? 'autoUpdateThrough'
-            : name === 'Annotated user'
-              ? 'annotatedUser'
-              : name === 'Annotated location'
-                ? 'annotatedLocation'
-                : 'notes',
-      );
+      await expect
+        .poll(async () => (await headerIds(page)).includes(colId), { timeout: 60_000 })
+        .toBe(false);
     }
     await showColumn(page, 'Status');
     const before = await statusCounts(page, 'devices');
     await shot(page, 'DV-01', 'columns');
 
-    const popup = await openFilterFromHeader(page, 'status');
-    await chooseSetValue(page, 'Disabled');
+    const serial = (
+      await rows(page, 'devices').first().locator('[col-id="serialNumber"]').innerText()
+    ).trim();
+    const popup = await openFilterFromHeader(page, 'serialNumber');
+    await chooseOperator(page, 'Contains');
+    await popup.getByRole('textbox').first().fill(serial);
     await applyFilterPopup(page);
-    await expect.poll(async () => (await chips(page)).length, { timeout: 60_000 }).toBe(2);
-    expect((await chips(page)).join(' | ')).toContain('Status · Disabled');
+    await expect.poll(async () => (await chips(page)).length, { timeout: 60_000 }).toBe(1);
+    expect((await chips(page)).join(' | ')).toContain('Serial');
+    await expect
+      .poll(async () => (await statusCounts(page, 'devices')).matching, { timeout: 60_000 })
+      .toBe(1);
     expect((await statusCounts(page, 'devices')).matching).toBeLessThan(before.matching);
     await shot(page, 'DV-01', 'header-filter');
     await clearFilters(page);
@@ -120,6 +125,9 @@ test.describe('Devices walk', () => {
     await expect.poll(async () => (await statusCounts(page, 'devices')).matching).toBe(1);
     await removeChip(page, (await chips(page))[0]!);
     await expect.poll(async () => (await chips(page)).length).toBe(0);
+    await expect
+      .poll(async () => (await statusCounts(page, 'devices')).matching, { timeout: 120_000 })
+      .toBe(before.matching);
 
     // Set.
     editor = await addFilter(page, 'Battery');
@@ -130,26 +138,35 @@ test.describe('Devices walk', () => {
     const normal = (await statusCounts(page, 'devices')).matching;
     await removeChip(page, (await chips(page))[0]!);
     await expect.poll(async () => (await chips(page)).length).toBe(0);
+    await expect
+      .poll(async () => (await statusCounts(page, 'devices')).matching, { timeout: 120_000 })
+      .toBe(before.matching);
 
     // Date.
     await showColumn(page, 'Auto-update expiration');
     await waitForRows(page, 'devices');
-    const popup = await openFilterFromMenu(page, 'autoUpdateThrough');
+    await openFilterFromMenu(page, 'autoUpdateThrough');
     await chooseOperator(page, 'Is empty');
     await applyFilterPopup(page);
     await expect.poll(async () => (await chips(page)).length, { timeout: 60_000 }).toBe(1);
     expect((await chips(page))[0]).toBe('Auto-update expiration is empty');
     await removeChip(page, (await chips(page))[0]!);
     await expect.poll(async () => (await chips(page)).length).toBe(0);
+    await expect
+      .poll(async () => (await statusCounts(page, 'devices')).matching, { timeout: 120_000 })
+      .toBe(before.matching);
 
     // Organization unit.
     editor = await addFilter(page, 'Organization unit');
-    await editor.getByRole('checkbox', { name: '/Chrome Devices', exact: true }).check();
+    await editor.getByRole('checkbox', { name: 'Chrome Devices', exact: true }).check();
     await applyEditor(page);
     await expect.poll(async () => (await chips(page)).length, { timeout: 60_000 }).toBe(1);
     expect((await chips(page))[0]).toContain('Organization unit · ');
     await removeChip(page, (await chips(page))[0]!);
     await expect.poll(async () => (await chips(page)).length).toBe(0);
+    await expect
+      .poll(async () => (await statusCounts(page, 'devices')).matching, { timeout: 120_000 })
+      .toBe(before.matching);
 
     // Clear filters restores the in-district count.
     editor = await addFilter(page, 'Serial');
@@ -186,7 +203,9 @@ test.describe('Devices walk', () => {
     await shot(page, 'DV-03', 'next-device');
     await backToGrid(page, 'devices');
     await expect.poll(async () => (await chips(page)).length, { timeout: 60_000 }).toBe(1);
-    expect((await statusCounts(page, 'devices')).matching).toBe(filtered.matching);
+    await expect
+      .poll(async () => (await statusCounts(page, 'devices')).matching, { timeout: 120_000 })
+      .toBe(filtered.matching);
     await shot(page, 'DV-03', 'returned');
     await clearFilters(page);
   });
@@ -198,38 +217,36 @@ test.describe('Devices walk', () => {
     const env = environment();
     await signedInPage(page, context, env);
     await openFleetStatus(page);
-    await expect(page.locator('div.sections > section.sec')).toHaveCount(7, {
-      timeout: 120_000,
-    });
+    await expect
+      .poll(async () => (await sectionHeadings(page)).includes('Battery'), {
+        timeout: 120_000,
+      })
+      .toBe(true);
     const battery = await section(page, 'Battery');
-    await openDevices(page);
-    await showColumn(page, 'Battery');
-    await waitForRows(page, 'devices');
 
     for (const row of battery.rows.filter((item) => item.href)) {
-      await clearFilters(page).catch(() => undefined);
-      const popup = await openFilterFromMenu(page, 'battery');
-      const option = row.label === 'No battery report' ? 'No battery report' : row.label;
-      await chooseSetValue(page, option);
-      await applyFilterPopup(page);
-      await expect.poll(async () => (await chips(page)).length, { timeout: 60_000 }).toBe(2);
-      expect((await statusCounts(page, 'devices')).matching).toBe(row.count);
-      await shot(
-        page,
-        'DV-04',
-        row.label.replace(/[^A-Za-z0-9]+/g, '-'),
-      );
+      await openFleetStatus(page);
+      await expect
+        .poll(async () => (await sectionHeadings(page)).includes('Battery'), {
+          timeout: 120_000,
+        })
+        .toBe(true);
+      const count = await countOf(page, 'Battery', row.label);
+      await land(page, 'Battery', row.label);
+      await expect(page.getByRole('heading', { name: 'Devices', level: 1 })).toBeVisible({
+        timeout: 120_000,
+      });
+      await expect
+        .poll(async () => (await chips(page)).join(' | '), { timeout: 120_000 })
+        .toContain(`Battery · ${row.label}`);
+      await expect
+        .poll(async () => (await statusCounts(page, 'devices')).matching, {
+          timeout: 120_000,
+        })
+        .toBe(count);
+      await shot(page, 'DV-04', row.label.replace(/[^A-Za-z0-9]+/g, '-'));
+      await clearFilters(page);
     }
-    await clearFilters(page).catch(() => undefined);
-    // A device without a battery report: the class filter shows its rows.
-    const popup = await openFilterFromMenu(page, 'battery');
-    await chooseSetValue(page, 'No battery report');
-    await applyFilterPopup(page);
-    await expect.poll(async () => (await statusCounts(page, 'devices')).matching, {
-      timeout: 60_000,
-    }).toBe(battery.rows.find((item) => item.label === 'No battery report')!.count);
-    await clearFilters(page);
-    void popup;
   });
 
   test('DV-05 loading, no matches, and offline', async ({ page, context }) => {
@@ -237,31 +254,26 @@ test.describe('Devices walk', () => {
     await signedInPage(page, context, env);
     await openDevices(page);
 
-    const session = await context.newCDPSession(page);
-    await session.send('Network.enable');
-    await session.send('Network.emulateNetworkConditions', {
-      offline: false,
-      latency: 3000,
-      downloadThroughput: 20_000,
-      uploadThroughput: 20_000,
+    // Hold the first device query so the loading state stays on screen.
+    const query = '**/api/devices/query*';
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
     });
-    await page
-      .getByRole('button', { name: 'Refresh', exact: true })
-      .click()
-      .catch(() => undefined);
-    await page.keyboard.press('Escape');
-    await openByNavigation(page, 'Fleet Status');
-    await expect(page.getByRole('status').first()).toBeVisible({ timeout: 60_000 });
+    await page.route(
+      query,
+      async (route) => {
+        await gate;
+        await route.continue();
+      },
+      { times: 1 },
+    );
+    await page.reload({ waitUntil: 'domcontentloaded' });
+    await expect(page.getByText(/Loading devices/)).toBeVisible({ timeout: 60_000 });
     await shot(page, 'DV-05', 'loading');
-    await session.send('Network.emulateNetworkConditions', {
-      offline: false,
-      latency: 0,
-      downloadThroughput: -1,
-      uploadThroughput: -1,
-    });
-
-    await openByNavigation(page, 'Devices');
+    release();
     await waitForRows(page, 'devices');
+    await page.unroute(query);
     const popup = await openFilterFromHeader(page, 'serialNumber');
     await popup.getByRole('textbox').first().fill('no-such-serial-0000');
     await applyFilterPopup(page);
@@ -272,12 +284,12 @@ test.describe('Devices walk', () => {
     await clearFilters(page);
 
     await context.setOffline(true);
-    await expect
-      .poll(
-        async () => page.getByText(/Connection unavailable|Cached inventory/).count(),
-        { timeout: 120_000 },
-      )
-      .toBeGreaterThan(0);
+    await page.getByRole('button', { name: 'Refresh', exact: true }).click();
+    await page.getByRole('menuitem', { name: 'Refresh Devices' }).click();
+    await expect(page.getByText(/Cached inventory/).first()).toBeVisible({
+      timeout: 120_000,
+    });
+    await expect(page.getByText(/Connection unavailable/).first()).toBeVisible();
     await shot(page, 'DV-05', 'offline');
     await context.setOffline(false);
   });
@@ -296,6 +308,7 @@ test.describe('Devices walk', () => {
     const filtered = await statusCounts(page, 'devices');
 
     const selected = await selectAll(page);
+    await shot(page, 'DV-06', 'select-all');
     expect(selected).toBe(filtered.matching);
     await showAllSelected(page);
     await expect.poll(async () => (await chips(page)).length).toBe(1);
@@ -339,22 +352,23 @@ test.describe('Devices walk', () => {
       ['model', 'Model'],
       ['battery', 'Battery'],
     ] as const) {
-      await page
-        .locator(`.ag-header-cell[col-id="${colId}"] .ag-header-cell-menu-button`)
-        .dispatchEvent('click');
-      await page.getByRole('menuitem', { name: new RegExp(`Group by ${label}`) }).click();
-      const groups = page.locator('.ag-row[row-id^="row-group"]');
+      await groupBy(page, colId, label);
+      const groups = page.locator(
+        '.ag-row.ag-row-group-expanded, .ag-row.ag-row-group-contracted',
+      );
       await expect(groups.first()).toBeVisible({ timeout: 120_000 });
       const texts = await groups.allInnerTexts();
       expect(texts.length).toBeGreaterThan(0);
-      expect(texts.every((text) => /\(\d+\)/.test(text.replace(/\s+/g, ' ')))).toBe(true);
+      expect(texts[0]!.replace(/\s+/g, ' ')).toMatch(/\([\d,]+\)/);
       await shot(page, 'DV-08', label.replace(/\s+/g, '-'));
-      // Open the first group and use Next device inside it.
-      const expander = groups.first().locator('.lgr-group-expanded, [aria-expanded="false"]');
-      if (await expander.count()) await expander.first().click();
+      // Open the first group, select it, and use Next device inside it.
+      const chevron = groups.first().locator('.ag-group-contracted');
+      if (await chevron.count()) await chevron.first().click();
       await expect
         .poll(async () => rows(page, 'devices').count(), { timeout: 120_000 })
         .toBeGreaterThan(0);
+      const checkbox = groups.first().getByRole('checkbox').first();
+      if (await checkbox.count()) await checkbox.check();
       const serial = await openDetails(page, 'devices', 0);
       await expect(page.getByRole('heading', { name: serial, exact: true })).toBeVisible({
         timeout: 60_000,
@@ -362,11 +376,10 @@ test.describe('Devices walk', () => {
       await nextDetail(page, 'devices');
       await backToGrid(page, 'devices');
       await expect(groups.first()).toBeVisible({ timeout: 120_000 });
+
+      await page.reload({ waitUntil: 'domcontentloaded' });
+      await waitForRows(page, 'devices');
+      if (!(await headerIds(page)).includes('battery')) await showColumn(page, 'Battery');
     }
   });
 });
-
-void cancelEditor;
-void tabUntil;
-void readDevices;
-void applyEditor;

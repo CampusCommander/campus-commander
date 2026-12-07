@@ -186,7 +186,7 @@ Start the stack, export the four values of its banner, and run the walk.
 
     npm exec -- nx run frontend-e2e:client-review-walk
 
-The runner writes `REPORT.md` and one screenshot per step to `CC_WALK_SHOTS`.
+The runner writes `REPORT.md` and one or more screenshots per step to `CC_WALK_SHOTS`.
 One step runs alone with `-- --grep <ID>`.
 The library holds the port guard that keeps a mock control call off the real Google.
-The steps and the rules live in `frontend-e2e/walks/README.md`.
+The steps and the rules live in [the walk README](../../frontend-e2e/walks/README.md).
