@@ -356,7 +356,7 @@ test('a selection that matched no step is a failure with a report', () => {
 
 test('the report removes the tenant values of the running stack', () => {
   const message =
-    'The customer C01zcarnq and admin@example.org were read from 127.0.0.1.';
+    'The customer C0fixture and admin@example.org were read from 127.0.0.1.';
   const text = formatReport({
     folder: '/tmp/x',
     rows: [
@@ -385,13 +385,13 @@ test('the report removes the tenant values of the running stack', () => {
     endedAt: '2026-01-02T00:00:01.000Z',
     wallSeconds: 1,
     mock: '',
-    redactions: ['C01zcarnq', 'admin@example.org', 'example.org'],
+    redactions: ['C0fixture', 'admin@example.org', 'example.org'],
   });
-  assert.doesNotMatch(text, /C01zcarnq/);
+  assert.doesNotMatch(text, /C0fixture/);
   assert.doesNotMatch(text, /admin@example\.org/);
   assert.match(text, /\[tenant\]/);
   assert.equal(
-    redactDiagnostics('C01zcarnq /home/seaston/x', ['C01zcarnq']),
+    redactDiagnostics('C0fixture /home/seaston/x', ['C0fixture']),
     '[tenant] [path]',
   );
 });
