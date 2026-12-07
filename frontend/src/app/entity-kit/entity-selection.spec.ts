@@ -403,18 +403,47 @@ describe('the guards of the devices and the users', () => {
     expect(provider.revision()).toBe(0);
   });
 
-  it('keeps two providers of one entity apart (G9)', async () => {
+  it('keeps an in-flight read when another provider resets (G9)', async () => {
+    const answer = held<Response>();
     const call = vi
       .fn()
+      .mockReturnValueOnce(answer.promise)
       .mockResolvedValue(selectionOf(userSpec({ selectedCount: 2 })));
     const first = userProvider(call);
     const second = userProvider(call);
 
-    await first.getSpec({ gridId: 'users', tabId });
+    const reading = first.getSpec({ gridId: 'users', tabId });
+    // The other provider's reset must not fence this provider's started read.
     second.reset();
+    answer.release(selectionOf(userSpec({ selectedCount: 7 })));
 
-    expect(first.spec()?.selectedCount).toBe(2);
+    expect((await reading).selectedCount).toBe(7);
+    expect(first.spec()?.selectedCount).toBe(7);
     expect(second.spec()).toBeNull();
+  });
+
+  it('ignores an old read after a reset and a later read (G9)', async () => {
+    const old = held<Response>();
+    const later = held<Response>();
+    const call = vi
+      .fn()
+      .mockReturnValueOnce(old.promise)
+      .mockReturnValueOnce(later.promise);
+    const provider = userProvider(call);
+
+    // The old request starts, the reset lands, and a later request starts.
+    const before = provider.getSpec({ gridId: 'users', tabId });
+    provider.reset();
+    const after = provider.getSpec({ gridId: 'users', tabId });
+
+    // The old answer arrives while the later request is still open.
+    old.release(selectionOf(userSpec({ selectedCount: 9 })));
+    expect((await before).selectedCount).toBe(0);
+    expect(provider.spec()).toBeNull();
+
+    later.release(selectionOf(userSpec({ selectedCount: 5 })));
+    expect((await after).selectedCount).toBe(5);
+    expect(provider.spec()?.selectedCount).toBe(5);
   });
 
   it('rejects an unreadable device spec (G10)', async () => {
