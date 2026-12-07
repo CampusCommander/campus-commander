@@ -1,7 +1,7 @@
 # OrgUnit-scoped resource access
 
 Status: on 2026-11-30 the owner approved the screens and answered every question. Owner, in the main chat: "approve, all A for everything".
-This record authorizes no build card. Slice S1 starts after the shared entity kit (OU6).
+This record authorizes no build card. The shared entity kit merged on 2026-12-06, and the S1 design addendum comes next (OU6).
 
 Source: the owner's direction of 2026-11-29 and his answers of 2026-11-30, quoted below.
 Design: the approved [OrgUnit-scoped access mockup](../ui/designs/2026-11-30-ou-access.html), states 01 to 12, and its [notes](../ui/designs/2026-11-30-ou-access-notes.md). The screens outrank this record on composition.
@@ -70,6 +70,7 @@ The other defaults are baseline section 7 and the engineering defaults of the te
 ## Slices
 
 Each slice starts after the shared entity kit (OU6). A design addendum and its card plan come before the first build card.
+Design section 11 maps each S1 need to a kit symbol and lists the S1 gaps ([S1 gaps](../research/shared-entity-kit-technical-design.md#11-gaps-for-the-s1-addendum)).
 
 | Slice | Content                                                                                                                                    | Starts after                                   |
 | ----- | ------------------------------------------------------------------------------------------------------------------------------------------ | ---------------------------------------------- |

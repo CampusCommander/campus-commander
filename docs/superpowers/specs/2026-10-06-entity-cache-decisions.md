@@ -1,6 +1,6 @@
 # Entity cache decision record
 
-Status: owner-confirmed. Implementation authorized 2026-10-06 as infrastructure under [device browsing](../../workflows/device-browsing.md). The owner confirmed six amendments on 2026-10-17 (see [Amendments](#amendments-of-2026-10-17)).
+Status: owner-confirmed. Implementation authorized 2026-10-06 as infrastructure under [device browsing](../../workflows/device-browsing.md). The owner confirmed six amendments on 2026-10-17 (see [Amendments](#amendments-of-2026-10-17)). The amendment of 2026-12-06 records the shared entity kit.
 Source: owner interview with Claude on 2026-10-06, questions Q1 through Q17
 Branch: `codex/entity-cache`
 Design: existing stale frames in [device browsing](../../workflows/device-browsing.md#design), to be re-inspected before Q11 implementation
@@ -127,7 +127,7 @@ The worker gains a Redis client, a deployment service binding in all three modes
 Generic now: `cc.entity_sync_jobs(job_id, customer_id, entity_type, ids, batch_size, ...)` with `entity_type` constrained to `'device'`,
 Redis key and channel names keyed by type, `entityType` in event payloads, the threshold map.
 Device-specific now: routes (`/api/devices/...`, permission `devices:read`), fetchers, upsert, projection, grid store.
-No abstract base classes, generic repository, or plugin registry.
+No abstract base classes, generic repository, or plugin registry. The amendment of 2026-12-06 adds the shared entity kit (see [Amendment of 2026-12-06](#amendment-of-2026-12-06-the-shared-entity-kit)).
 
 ### D15. Error handling and soft delete (Q15, Q16, Q16b)
 
@@ -166,3 +166,18 @@ The design section "Owner decision gate" lists each change with its source line.
 One extension stays outside the owner confirmation, by the OQ10 ruling of 2026-10-17:
 
 - D10: write settlements also increment the query generation (design section 5.8).
+
+## Amendment of 2026-12-06: the shared entity kit
+
+- Amendment, shared entity kit. The second and later entities use the kit for the server read path and the shared contracts. They also use it for the browser data layer.
+- Source: the owner's answers "2) After" of 2026-11-29 and "A" and "A to all" of 2026-12-06.
+- The kit is a typed entity descriptor with plain functions and small classes. The bans of D14 stay.
+- Routes, permission names, grids, filter editors, pages, Google readers, upserts, and the sync lifecycle stay per entity.
+- The design record is `docs/research/shared-entity-kit-technical-design.md`.
+
+The owner answered batch question 2 on 2026-11-29. Owner, in the main chat: "2) After".
+On 2026-12-06 he chose the kit, then OU-scoped access. Owner, in the main chat: "A".
+The same day he chose option 1 of baseline questions Q1 to Q5. Owner, in the main chat: "A to all".
+
+The build merged in PRs #367 to #374.
+The [add an entity checklist](../../research/shared-entity-kit-technical-design.md#14-add-an-entity) holds the engineering steps.

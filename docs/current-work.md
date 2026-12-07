@@ -291,10 +291,48 @@ On 2026-12-05 the owner directed a counts-only Fleet Status page and approved [m
 Version 3 replaces the Suspended users section with the Users status and Devices status cards. It bounds both trees and adds the Admin role filter on Users. The card order stays the drawn default, and districts will rearrange the cards later (V2-3 A).
 On 2026-12-06 the owner signed off version 3 as built. The build merged in PRs #356 to #363. Owner, in the main chat: "All A, Create a backlog ticket to add remembering column settings in all grids." The [record](workflows/fleet-status.md#version-3-sign-off--2026-12-06) quotes the three answers.
 
-The shared entity kit is the active build after this sign-off. Its [technical design](research/shared-entity-kit-technical-design.md) holds the plan.
+The shared entity kit built after this sign-off ([Shared entity kit](#shared-entity-kit-built-2026-12-06)). Its [technical design](research/shared-entity-kit-technical-design.md) holds the plan.
 
 Live check L4 passed on 2026-12-05 (PR #354). It read 2 users on the owner's domain, both active, and each compared total was equal.
 The read-only user scope `admin.directory.user.readonly` answered HTTP 200 on his domain that day. The [credential record](portfolio/phase-3-google-credentials.md#enabled-capabilities) lists it.
+
+### Shared entity kit (built 2026-12-06)
+
+The [technical design](research/shared-entity-kit-technical-design.md) holds the plan and the card plan.
+The owner placed the kit after the first fan-out slice on 2026-11-29. Owner, in the main chat: "2) After".
+
+On 2026-12-06 the owner chose the kit, then OU-scoped access. Owner, in the main chat: "A".
+The same day he chose option 1 of baseline questions Q1 to Q5. Owner, in the main chat: "A to all".
+
+The design merged in PR #364, and the build merged in PRs #367 to #374.
+PR #366 gave the users routes the device body cap at the edge.
+Card EK-Q1 timed the kit and walked the browse steps in PR #375.
+`main` was `7728d09` after the last build PR.
+
+Card EK-Q1 records the result in its [README](validation/entity-kit-timing/README.md): "All 14 timed operations pass the owner gate of 1,000 ms. The slowest p95 is 25.91 ms at grid page miss for devices. The browse walk finds no kit regression. Fifteen steps pass, and C12 matches every fixed count and sum. C14 and C15 fail the same in-sync request check before and after the kit."
+
+The design rule was each p95 at most 1.10 times its before value ([design section 8](research/shared-entity-kit-technical-design.md#8-timing-method-q4)).
+Amended after the build: on 2026-12-07 the owner set an absolute goal. Owner, in the main chat:
+
+<!-- prettier-ignore -->
+> Shit dont be so pedantic about response speed.  This is a utility, not a interactive game. Make sure we are tailoring out response goals appropriatly. If we are millisecond responses that makes me happy.
+
+Each timed operation keeps a p95 under 1,000 ms. The 1.10 times rule records numbers only.
+
+Two steps fail the same way before and after the kit. C14 and C15 fail the in-sync request check, because the row read lands after the sync ends. The row removal, restoration, count changes, marker, and navigation count pass on both commits.
+
+The README records no NOT VERIFIED step. Its limits leave live Google writes, browser timing, and district scale unverified.
+
+The design holds an "Amended after the build" note for each contradicted statement.
+The [D14 record](superpowers/specs/2026-10-06-entity-cache-decisions.md) holds the amendment of 2026-12-06.
+The new [add an entity checklist](research/shared-entity-kit-technical-design.md#14-add-an-entity) lists the steps for the next entity.
+
+[Design section 11](research/shared-entity-kit-technical-design.md#11-gaps-for-the-s1-addendum) holds the S1 gaps.
+Items 1 to 7 come from the design, and items 8 to 13 come from the build.
+The Devices selection fence is recorded, not active.
+The Users provider drops the late answers of an earlier person, and the Devices provider keeps them.
+
+The S1 design addendum and its card plan come next (`docs/workflows/ou-scoped-access.md:72`).
 
 ### Google users slice S3 Attribute values (signed off 2026-11-28)
 
@@ -703,10 +741,12 @@ The remaining items are screen compositions and control details. Settle them aga
 Implementation of platform access is not authorized.
 
 On 2026-11-30 the owner approved the screens of [OrgUnit-scoped resource access](workflows/ou-scoped-access.md) (gap G03) and answered its questions. Owner, in the main chat: "approve, all A for everything".
-The build waits for the shared entity kit (OU6). No build card is authorized.
+The shared entity kit merged on 2026-12-06. The S1 design addendum comes next (OU6). No build card is authorized.
 
 Saved column layouts in all grids are recorded, not active. The owner asked for a backlog item on 2026-12-06.
 The Fleet Status sign-off records the request. A reload or a new session still turns an optional Users column off.
+
+The Devices selection fence is recorded, not active. The Users provider drops the late answers of an earlier person, and the Devices provider keeps them.
 
 On 2026-10-05, the owner warned against designing "curtains for a dog house."
 Ask the owner only about decisions that are expensive to change or that block the next buildable step.
