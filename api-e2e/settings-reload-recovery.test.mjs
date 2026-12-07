@@ -1,10 +1,9 @@
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import test from 'node:test';
-import {
-  ensureCustomerSettingsView,
-  reloadCustomerSettings,
-} from './browser-recovery.mjs';
+import * as browserRecovery from './browser-recovery.mjs';
+
+const { reloadCustomerSettings } = browserRecovery;
 
 // The failures of 2026-10-28, 2026-12-01, and the push run of 2026-11-25
 // ended on `/account`: the customer settings guard sends the page there when
@@ -88,6 +87,12 @@ test('a settings reload without an address keeps the reload recovery', async () 
 });
 
 test('the settings view returns from the account page and stays when it is already open', async () => {
+  const { ensureCustomerSettingsView } = browserRecovery;
+  assert.equal(
+    typeof ensureCustomerSettingsView,
+    'function',
+    'browser-recovery exports ensureCustomerSettingsView',
+  );
   const page = fakeSettingsPage();
   page.state.path = '/account';
   assert.equal(
