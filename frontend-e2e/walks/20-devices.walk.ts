@@ -416,7 +416,9 @@ test.describe('Devices walk', () => {
           page.getByRole('heading', { name: 'No battery report' }),
         ).toBeVisible({ timeout: 60_000 });
         await expect(
-          page.getByText('Google has not reported battery data for this device.'),
+          page.getByText(
+            'Google has not reported battery data for this device.',
+          ),
         ).toBeVisible();
         await backToGrid(page, 'devices');
         await waitForRows(page, 'devices');
@@ -526,8 +528,7 @@ test.describe('Devices walk', () => {
       .locator('.ag-cell[col-id="serialNumber"]')
       .allInnerTexts();
     expect(shown.length).toBeGreaterThan(0);
-    for (const serial of shown)
-      expect(serial.toUpperCase()).toContain('C');
+    for (const serial of shown) expect(serial.toUpperCase()).toContain('C');
     await shot(page, 'DV-06', 'selection-kept');
     await showAllRows(page, 'devices');
     expect(await selectedTotal(page)).toBe(selected);
@@ -628,10 +629,7 @@ test.describe('Devices walk', () => {
 });
 
 /** Remove one chip and wait for the unfiltered count. */
-async function removeChipAndWait(
-  page: Page,
-  expected: number,
-): Promise<void> {
+async function removeChipAndWait(page: Page, expected: number): Promise<void> {
   const chip = (await chips(page))[0];
   if (!chip) throw new Error('The filter bar holds no chip to remove.');
   await removeChip(page, chip);

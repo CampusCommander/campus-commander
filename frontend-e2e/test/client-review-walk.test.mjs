@@ -6,9 +6,11 @@
  */
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { mkdtempSync, writeFileSync, utimesSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { mkdtempSync, readFileSync, writeFileSync, utimesSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 import {
   collectResults,
@@ -30,6 +32,7 @@ import {
   removeEntity,
   restoreEntity,
 } from '../walks/lib/mock-control.ts';
+import { requestsDuringSync } from '../walks/lib/live-row.ts';
 import { displayOrder } from '../walks/lib/order.ts';
 import { observeSync } from '../walks/lib/sync-observation.ts';
 
@@ -159,6 +162,35 @@ test('the header order falls back to the left edge without an index', () => {
   );
 });
 
+test('a live-row query counts only inside its sync window', () => {
+  const dispatchedAt = 1_000;
+  const observedAt = 2_000;
+  const inSync = [
+    { at: 1_000, path: '/api/devices/query' },
+    { at: 1_500, path: '/api/devices/by-ids' },
+    { at: 2_000, path: '/api/devices/query' },
+  ];
+  assert.deepEqual(
+    requestsDuringSync(inSync, dispatchedAt, observedAt).map(
+      (request) => request.at,
+    ),
+    [1_000, 1_500, 2_000],
+  );
+  const lateOnly = [
+    { at: 900, path: '/api/devices/query' },
+    { at: 2_001, path: '/api/devices/query' },
+  ];
+  assert.deepEqual(
+    requestsDuringSync(lateOnly, dispatchedAt, observedAt),
+    [],
+    'A query before the dispatch or after the observation counted as in-sync.',
+  );
+  assert.throws(
+    () => requestsDuringSync([], observedAt, dispatchedAt),
+    /precedes the refresh dispatch/,
+  );
+});
+
 test('the runner refuses a retry count', () => {
   assert.throws(() => parseArguments(['--retries', '2']), /retry/);
   assert.throws(() => parseArguments(['--retries=2']), /retry/);
@@ -260,11 +292,20 @@ test('the sync verdict refuses an older, equal, and missing observation', () => 
     checkedAt: '2025-12-31T23:59:59.000Z',
   };
   assert.equal(observeSync(older, baseline), 'unchanged');
-  assert.equal(observeSync({ status: 'ready', checkedAt: baseline }, baseline), 'unchanged');
+  assert.equal(
+    observeSync({ status: 'ready', checkedAt: baseline }, baseline),
+    'unchanged',
+  );
   assert.equal(observeSync({ status: 'ready' }, baseline), 'no-observation');
-  assert.equal(observeSync({ status: 'ready', checkedAt: null }, baseline), 'no-observation');
+  assert.equal(
+    observeSync({ status: 'ready', checkedAt: null }, baseline),
+    'no-observation',
+  );
   assert.equal(observeSync(null, baseline), 'missing');
-  assert.equal(observeSync({ status: 'running', checkedAt: baseline }, baseline), 'running');
+  assert.equal(
+    observeSync({ status: 'running', checkedAt: baseline }, baseline),
+    'running',
+  );
   assert.equal(
     observeSync(
       { status: 'ready', checkedAt: '2026-01-01T00:00:01.000Z' },
@@ -302,7 +343,11 @@ test('a result file of an earlier run does not describe this run', () => {
   );
   const old = new Date('2026-01-01T00:00:00.000Z');
   utimesSync(file, old, old);
-  const collected = collectResults(folder, new Date('2026-01-02T00:00:00.000Z'), 1);
+  const collected = collectResults(
+    folder,
+    new Date('2026-01-02T00:00:00.000Z'),
+    1,
+  );
   assert.deepEqual(collected.rows, []);
   assert.match(collected.note, /older than this run/);
   assert.equal(exitCode(summary(collected.rows)), 1);
@@ -310,7 +355,11 @@ test('a result file of an earlier run does not describe this run', () => {
 
 test('a missing result file after the browser exits is a failure, not a pass', () => {
   const folder = mkdtempSync(path.join(tmpdir(), 'walk-missing-'));
-  const collected = collectResults(folder, new Date('2026-01-02T00:00:00.000Z'), 1);
+  const collected = collectResults(
+    folder,
+    new Date('2026-01-02T00:00:00.000Z'),
+    1,
+  );
   assert.deepEqual(collected.rows, []);
   assert.match(collected.note, /wrote no result file/);
   const totals = summary(collected.rows);
@@ -333,7 +382,9 @@ test('a missing result file after the browser exits is a failure, not a pass', (
 });
 
 test('a selection that matched no step is a failure with a report', () => {
-  const rows = stepRows({ suites: [{ title: 'Fleet Status walk', specs: [] }] });
+  const rows = stepRows({
+    suites: [{ title: 'Fleet Status walk', specs: [] }],
+  });
   assert.deepEqual(rows, []);
   const totals = summary(rows);
   assert.equal(exitCode(totals), 1);
@@ -356,42 +407,87 @@ test('a selection that matched no step is a failure with a report', () => {
 
 test('the report removes the tenant values of the running stack', () => {
   const message =
-    'The customer C0fixture and admin@example.org were read from 127.0.0.1.';
+    'The customer C0123456 and admin@example.org were read from 127.0.0.1.';
+  const row = {
+    id: 'FS-01',
+    title: 'first run',
+    result: 'FAIL',
+    seconds: 1,
+    shots: [],
+    error: message,
+  };
   const text = formatReport({
     folder: '/tmp/x',
-    rows: [
-      {
-        id: 'FS-01',
-        title: 'first run',
-        result: 'FAIL',
-        seconds: 1,
-        shots: [],
-        error: message,
-      },
-    ],
+    rows: [row],
     note: message,
-    summary: summary([
-      {
-        id: 'FS-01',
-        title: 'first run',
-        result: 'FAIL',
-        seconds: 1,
-        shots: [],
-        error: message,
-      },
-    ]),
+    summary: summary([row]),
     head: 'abc1234',
     startedAt: '2026-01-02T00:00:00.000Z',
     endedAt: '2026-01-02T00:00:01.000Z',
     wallSeconds: 1,
     mock: '',
-    redactions: ['C0fixture', 'admin@example.org', 'example.org'],
+    redactions: ['C0123456'],
   });
-  assert.doesNotMatch(text, /C0fixture/);
+  assert.doesNotMatch(text, /C0123456/);
   assert.doesNotMatch(text, /admin@example\.org/);
   assert.match(text, /\[tenant\]/);
+  assert.match(text, /\[email\]/);
+  const privatePath = path.join(path.sep, 'home', 'walk', 'x');
   assert.equal(
-    redactDiagnostics('C0fixture /home/seaston/x', ['C0fixture']),
+    redactDiagnostics(`C0123456 ${privatePath}`, ['C0123456']),
     '[tenant] [path]',
   );
+});
+
+test('the report-only path removes a domain from a stored result', () => {
+  const folder = mkdtempSync(path.join(tmpdir(), 'walk-report-only-'));
+  writeFileSync(
+    path.join(folder, 'results.json'),
+    JSON.stringify({
+      suites: [
+        {
+          title: 'Users walk',
+          specs: [
+            {
+              title: 'US-01 first run',
+              tests: [
+                {
+                  results: [
+                    {
+                      status: 'failed',
+                      duration: 10,
+                      errors: [
+                        {
+                          message:
+                            'The answer named the domain example.org, not the app.',
+                        },
+                      ],
+                    },
+                  ],
+                },
+              ],
+            },
+          ],
+        },
+      ],
+    }),
+  );
+  const runner = fileURLToPath(
+    new URL('../client-review-walk.mjs', import.meta.url),
+  );
+  const run = spawnSync(process.execPath, [runner, '--report-only'], {
+    encoding: 'utf8',
+    env: {
+      ...process.env,
+      CC_REVIEW_URL: 'https://127.0.0.1:4443',
+      CC_MOCK_CONTROL_PORT: '41000',
+      CC_MOCK_KEY_FILE: 'key.json',
+      CC_MOCK_ADMIN_EMAIL: 'admin@example.org',
+      CC_WALK_SHOTS: folder,
+    },
+  });
+  assert.equal(run.status, 1, run.stderr);
+  const report = readFileSync(path.join(folder, 'REPORT.md'), 'utf8');
+  assert.doesNotMatch(report, /example\.org/);
+  assert.match(report, /\[domain\]/);
 });

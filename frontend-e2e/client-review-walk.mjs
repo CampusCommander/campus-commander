@@ -161,6 +161,28 @@ export function firstError(result) {
   return String(message).split('\n')[0].trim();
 }
 
+/** File suffixes that the report shows, so a domain pattern leaves a file name alone. */
+const FILE_SUFFIXES = new Set([
+  'png',
+  'jpg',
+  'jpeg',
+  'ts',
+  'mts',
+  'mjs',
+  'cjs',
+  'js',
+  'json',
+  'md',
+  'html',
+  'css',
+  'yaml',
+  'yml',
+  'csv',
+  'txt',
+  'log',
+  'sh',
+]);
+
 /**
  * Remove a customer ID, a domain, an email address, and an absolute path from one diagnostic line.
  *
@@ -172,18 +194,34 @@ export function redactDiagnostics(text, values = []) {
   for (const value of values) {
     if (!value) continue;
     const escaped = String(value)
-      .split('.').join('[.]')
-      .split('+').join('[+]')
-      .split('-').join('[-]');
+      .split('.')
+      .join('[.]')
+      .split('+')
+      .join('[+]')
+      .split('-')
+      .join('[-]');
     answer = answer.replace(new RegExp(escaped, 'gi'), '[tenant]');
   }
-  return answer
-    .replace(/\bC0[0-9A-Za-z]{5,}\b/g, '[customer]')
-    .replace(
-      /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+\b/g,
-      '[email]',
-    )
-    .replace(/(^|\s)\/(?:home|mnt|Users|root)\/[^\s]*/g, '$1[path]');
+  return (
+    answer
+      .replace(/\bC0[0-9A-Za-z]{5,}\b/g, '[customer]')
+      .replace(
+        /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+\b/g,
+        '[email]',
+      )
+      // A domain has two or more labels. A file name keeps its suffix, because the report lists
+      // screenshots and result files.
+      .replace(
+        /\b(?:[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?\.)+[A-Za-z]{2,24}\b/g,
+        (match) =>
+          FILE_SUFFIXES.has(
+            match.slice(match.lastIndexOf('.') + 1).toLowerCase(),
+          )
+            ? match
+            : '[domain]',
+      )
+      .replace(/(^|\s)\/(?:home|mnt|Users|root)\/[^\s]*/g, '$1[path]')
+  );
 }
 
 /** One row per step of a Playwright JSON report, in step order. */
@@ -310,7 +348,9 @@ export function formatReport(context) {
   );
   if (context.grep) lines.push(`- Selection: ${context.grep}`);
   if (context.note)
-    lines.push(`- Note: ${redactDiagnostics(context.note, context.redactions)}`);
+    lines.push(
+      `- Note: ${redactDiagnostics(context.note, context.redactions)}`,
+    );
   lines.push('');
   lines.push('| Step | Result | Seconds | Title | Screenshots |');
   lines.push('| --- | --- | --- | --- | --- |');
@@ -326,7 +366,9 @@ export function formatReport(context) {
       lines.push('');
       lines.push(`### ${row.id} ${row.title}`);
       lines.push('');
-      lines.push(redactDiagnostics(row.error, context.redactions) || 'No message.');
+      lines.push(
+        redactDiagnostics(row.error, context.redactions) || 'No message.',
+      );
     }
   }
   lines.push('');
@@ -514,9 +556,7 @@ async function main(argv) {
   };
   writeReport(context);
   const ok =
-    collected.rows.length > 0 &&
-    context.summary.ok &&
-    (run.status ?? 1) === 0;
+    collected.rows.length > 0 && context.summary.ok && (run.status ?? 1) === 0;
   return ok ? 0 : 1;
 }
 

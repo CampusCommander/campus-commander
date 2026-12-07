@@ -8,10 +8,7 @@
 import { expect, type Page } from '@playwright/test';
 import { test } from './lib/walk-test';
 import { environment } from './lib/env';
-import {
-  appPost,
-  openByNavigation,
-} from './lib/session';
+import { appPost, openByNavigation } from './lib/session';
 import {
   refreshDevicesFromFleetStatus,
   refreshUsersFromFleetStatus,
@@ -136,15 +133,17 @@ function unitsUnder(
 }
 
 /** The page label of each contact band. */
-const CONTACT_ROWS: [keyof NonNullable<DeviceFleetAnswer['contact']>, string][] =
-  [
-    ['days0to7', '0 to 7 days'],
-    ['days8to28', '8 to 28 days'],
-    ['days29to90', '29 to 90 days'],
-    ['over90', 'Over 90 days'],
-    ['never', 'Never'],
-    ['noRecentContact', 'No recent contact'],
-  ];
+const CONTACT_ROWS: [
+  keyof NonNullable<DeviceFleetAnswer['contact']>,
+  string,
+][] = [
+  ['days0to7', '0 to 7 days'],
+  ['days8to28', '8 to 28 days'],
+  ['days29to90', '29 to 90 days'],
+  ['over90', 'Over 90 days'],
+  ['never', 'Never'],
+  ['noRecentContact', 'No recent contact'],
+];
 
 /** The page label of each battery class. */
 const BATTERY_ROWS: [
@@ -181,16 +180,35 @@ function compareRows(
   sectionName: string,
 ): void {
   for (const [label, count] of expected) {
-    expect(
-      pageCount(found, label),
-      `${sectionName} row ${label}`,
-    ).toBe(count);
+    expect(pageCount(found, label), `${sectionName} row ${label}`).toBe(count);
   }
 }
 
 /** Answer a section as `label=count` pairs, so a whole section compares in one poll. */
 function pairs(found: FleetSection): string {
   return found.rows.map((row) => `${row.label}=${row.count}`).join(' | ');
+}
+
+/** The five sections that hold device counts. */
+const DEVICE_SECTIONS = [
+  'Devices status',
+  'Devices by organization unit',
+  'No recent contact',
+  'Battery',
+  'Auto-update expiration',
+];
+
+/** Answer the counts of every device section, so a user change cannot hide behind one section. */
+async function deviceCounts(page: Page): Promise<string> {
+  const found = await sections(page);
+  return DEVICE_SECTIONS.map((heading) => {
+    const part = found.find((item) => item.heading === heading);
+    if (!part)
+      throw new Error(
+        `The Fleet Status page holds no section named ${heading}.`,
+      );
+    return `${heading}: ${pairs(part)}`;
+  }).join(' || ');
 }
 
 /** Wait until one section reads exactly the expected pairs. */
@@ -206,8 +224,10 @@ async function expectPairs(
 
 /** Answer whether the sync header line of one entity shows `Failed`. */
 async function headerFailed(page: Page, name: string): Promise<boolean> {
-  return (await headerLines(page)).find((line) => line.name === name)?.failed ===
-    true;
+  return (
+    (await headerLines(page)).find((line) => line.name === name)?.failed ===
+    true
+  );
 }
 
 test.describe('Fleet Status walk', () => {
@@ -1124,96 +1144,93 @@ test.describe('Fleet Status walk', () => {
       userBefore.set(name, pairs(await section(page, name)));
 
     const before = await quotaWait(page);
-    await runStep(
-      async () => {
-        await setMinimumQuotaWait(page);
-        expect(await quotaWait(page)).toBe(60);
-        await addFault(
-          { port: env.controlPort },
-          {
-            kind: 'status',
-            method: 'directory.chromeosdevices.list',
-            status: 429,
-            reason: 'rateLimitExceeded',
-            count: 500,
-          },
-        );
-        const mark = await syncMark(page, 'devices');
-        await page.getByRole('button', { name: 'Refresh Devices' }).click();
-        const sync = await waitForSync(page, 'devices', mark);
-        expect(sync.status).toBe('failed');
-        await expect
-          .poll(async () => (await readSync(page, 'devices'))?.failure ?? '', {
-            timeout: 300_000,
-          })
-          .not.toBe('');
-        expect(await headerFailed(page, 'Devices')).toBe(true);
-        expect(await headerFailed(page, 'Users')).toBe(false);
-        const stale = await banners(page);
-        expect(stale.map((banner) => banner.title)).toContain(
-          'Inventory observation is stale',
-        );
-        expect(stale.map((banner) => banner.body).join(' ')).toContain(
-          'Google limited the requests. Refresh again later. Current data stays visible during refresh.',
-        );
-        expect(await staleCount(page)).toBe(deviceSections.length);
-        for (const name of deviceSections) {
-          const found = await section(page, name);
-          expect(found.stale, `${name} stale mark`).toBe(true);
-          expect(pairs(found), `${name} counts`).toBe(deviceBefore.get(name));
-        }
-        for (const name of userSections) {
-          const found = await section(page, name);
-          expect(found.stale, `${name} stale mark`).toBe(false);
-          expect(pairs(found), `${name} counts`).toBe(userBefore.get(name));
-        }
-        await shot(page, 'FS-10', 'failed-stale');
+    await runStep(async () => {
+      await setMinimumQuotaWait(page);
+      expect(await quotaWait(page)).toBe(60);
+      await addFault(
+        { port: env.controlPort },
+        {
+          kind: 'status',
+          method: 'directory.chromeosdevices.list',
+          status: 429,
+          reason: 'rateLimitExceeded',
+          count: 500,
+        },
+      );
+      const mark = await syncMark(page, 'devices');
+      await page.getByRole('button', { name: 'Refresh Devices' }).click();
+      const sync = await waitForSync(page, 'devices', mark);
+      expect(sync.status).toBe('failed');
+      await expect
+        .poll(async () => (await readSync(page, 'devices'))?.failure ?? '', {
+          timeout: 300_000,
+        })
+        .not.toBe('');
+      expect(await headerFailed(page, 'Devices')).toBe(true);
+      expect(await headerFailed(page, 'Users')).toBe(false);
+      const stale = await banners(page);
+      expect(stale.map((banner) => banner.title)).toContain(
+        'Inventory observation is stale',
+      );
+      expect(stale.map((banner) => banner.body).join(' ')).toContain(
+        'Google limited the requests. Refresh again later. Current data stays visible during refresh.',
+      );
+      expect(await staleCount(page)).toBe(deviceSections.length);
+      for (const name of deviceSections) {
+        const found = await section(page, name);
+        expect(found.stale, `${name} stale mark`).toBe(true);
+        expect(pairs(found), `${name} counts`).toBe(deviceBefore.get(name));
+      }
+      for (const name of userSections) {
+        const found = await section(page, name);
+        expect(found.stale, `${name} stale mark`).toBe(false);
+        expect(pairs(found), `${name} counts`).toBe(userBefore.get(name));
+      }
+      await shot(page, 'FS-10', 'failed-stale');
 
-        // The Devices grid keeps every row and shows the stale state.
-        await openByNavigation(page, 'Devices');
-        await waitForRows(page, 'devices');
-        await expect(
-          page.getByText(/Stale inventory · Last complete observation/).first(),
-        ).toBeVisible({ timeout: 120_000 });
-        const gridNow = await statusCounts(page, 'devices');
-        expect(gridNow.matching, 'The stale grid matching count').toBe(
-          gridBefore.matching,
-        );
-        expect(gridNow.district, 'The stale grid district count').toBe(
-          gridBefore.district,
-        );
-        expect(await rows(page, 'devices').count()).toBeGreaterThan(0);
-        expect(await cellText(page, 'devices', 0, 'serialNumber')).toBe(
-          firstSerial,
-        );
-        await shot(page, 'FS-10', 'grid-stale');
-        await openFleetStatus(page);
+      // The Devices grid keeps every row and shows the stale state.
+      await openByNavigation(page, 'Devices');
+      await waitForRows(page, 'devices');
+      await expect(
+        page.getByText(/Stale inventory · Last complete observation/).first(),
+      ).toBeVisible({ timeout: 120_000 });
+      const gridNow = await statusCounts(page, 'devices');
+      expect(gridNow.matching, 'The stale grid matching count').toBe(
+        gridBefore.matching,
+      );
+      expect(gridNow.district, 'The stale grid district count').toBe(
+        gridBefore.district,
+      );
+      expect(await rows(page, 'devices').count()).toBeGreaterThan(0);
+      expect(await cellText(page, 'devices', 0, 'serialNumber')).toBe(
+        firstSerial,
+      );
+      await shot(page, 'FS-10', 'grid-stale');
+      await openFleetStatus(page);
 
-        await clearFaults({ port: env.controlPort });
-        await refreshDevicesFromFleetStatus(page);
-        await expect
-          .poll(async () => staleCount(page), { timeout: 300_000 })
-          .toBe(0);
-        expect(await banners(page)).toEqual([]);
-        expect(await headerFailed(page, 'Devices')).toBe(false);
-        expect(await headerFailed(page, 'Users')).toBe(false);
-        for (const [name, expected] of deviceBefore)
-          await expectPairs(page, name, expected);
-        for (const [name, expected] of userBefore)
-          await expectPairs(page, name, expected);
-        await shot(page, 'FS-10', 'recovered');
-      },
+      await clearFaults({ port: env.controlPort });
+      await refreshDevicesFromFleetStatus(page);
+      await expect
+        .poll(async () => staleCount(page), { timeout: 300_000 })
+        .toBe(0);
+      expect(await banners(page)).toEqual([]);
+      expect(await headerFailed(page, 'Devices')).toBe(false);
+      expect(await headerFailed(page, 'Users')).toBe(false);
+      for (const [name, expected] of deviceBefore)
+        await expectPairs(page, name, expected);
+      for (const [name, expected] of userBefore)
+        await expectPairs(page, name, expected);
+      await shot(page, 'FS-10', 'recovered');
+    }, [
+      ['fault rules', () => clearFaults({ port: env.controlPort })],
+      ['Quota wait limit', () => restoreQuotaWait(page, before)],
       [
-        ['fault rules', () => clearFaults({ port: env.controlPort })],
-        ['Quota wait limit', () => restoreQuotaWait(page, before)],
-        [
-          'fault list',
-          async () => {
-            expect(await listFaults({ port: env.controlPort })).toEqual([]);
-          },
-        ],
+        'fault list',
+        async () => {
+          expect(await listFaults({ port: env.controlPort })).toEqual([]);
+        },
       ],
-    );
+    ]);
     expect(await quotaWait(page)).toBe(before);
   });
 
@@ -1233,95 +1250,90 @@ test.describe('Fleet Status walk', () => {
     const populationText = population.toLocaleString('en-US');
     let restored = true;
 
-    await runStep(
-      async () => {
-        await clearFaults({ port: env.controlPort });
-        await addFault(
-          { port: env.controlPort },
-          {
-            kind: 'status',
-            method: 'chrome.telemetry.devices.list',
-            status: 500,
-            reason: 'backendError',
-            count: 500,
-          },
+    await runStep(async () => {
+      await clearFaults({ port: env.controlPort });
+      await addFault(
+        { port: env.controlPort },
+        {
+          kind: 'status',
+          method: 'chrome.telemetry.devices.list',
+          status: 500,
+          reason: 'backendError',
+          count: 500,
+        },
+      );
+      restored = false;
+      const sync = await refreshDevicesFromFleetStatus(page);
+      expect(sync.status).toBe('ready');
+      expect(await headerFailed(page, 'Devices')).toBe(false);
+      await expect(page.getByText('Battery data is unavailable')).toBeVisible({
+        timeout: 120_000,
+      });
+      await expect
+        .poll(async () => pairs(await section(page, 'Battery')), {
+          timeout: 300_000,
+        })
+        .toBe(
+          [
+            'Normal=0',
+            'Replace soon=0',
+            'Replace now=0',
+            'No battery report=0',
+            `Unavailable=${population}`,
+          ].join(' | '),
         );
-        restored = false;
-        const sync = await refreshDevicesFromFleetStatus(page);
-        expect(sync.status).toBe('ready');
-        expect(await headerFailed(page, 'Devices')).toBe(false);
-        await expect(
-          page.getByText('Battery data is unavailable'),
-        ).toBeVisible({
-          timeout: 120_000,
-        });
-        await expect
-          .poll(async () => pairs(await section(page, 'Battery')), {
-            timeout: 300_000,
-          })
-          .toBe(
-            [
-              'Normal=0',
-              'Replace soon=0',
-              'Replace now=0',
-              'No battery report=0',
-              `Unavailable=${population}`,
-            ].join(' | '),
-          );
-        const battery = await section(page, 'Battery');
-        expect(battery.meta).toContain(`No data ${populationText}`);
-        await expect(
-          page.getByText(
-            'Campus Commander could not read battery telemetry during the last refresh.',
-          ),
-        ).toBeVisible();
-        const unavailable = battery.rows.find(
-          (row) => row.label === 'Unavailable',
-        );
-        expect(unavailable?.href).toContain('battery');
-        for (const row of battery.rows.filter(
-          (item) => item.label !== 'Unavailable',
-        )) {
-          expect(row.count, `${row.label} count`).toBe(0);
-          expect(row.href, `${row.label} link`).toBeNull();
-        }
-        expect(pairs(await section(page, 'Devices status'))).toBe(
-          pairs(deviceCounts),
-        );
-        expect(pairs(await section(page, 'Auto-update expiration'))).toBe(
-          pairs(autoUpdate),
-        );
-        await shot(page, 'FS-11', 'battery-unavailable');
+      const battery = await section(page, 'Battery');
+      expect(battery.meta).toContain(`No data ${populationText}`);
+      await expect(
+        page.getByText(
+          'Campus Commander could not read battery telemetry during the last refresh.',
+        ),
+      ).toBeVisible();
+      const unavailable = battery.rows.find(
+        (row) => row.label === 'Unavailable',
+      );
+      expect(unavailable?.href).toContain('battery');
+      for (const row of battery.rows.filter(
+        (item) => item.label !== 'Unavailable',
+      )) {
+        expect(row.count, `${row.label} count`).toBe(0);
+        expect(row.href, `${row.label} link`).toBeNull();
+      }
+      expect(pairs(await section(page, 'Devices status'))).toBe(
+        pairs(deviceCounts),
+      );
+      expect(pairs(await section(page, 'Auto-update expiration'))).toBe(
+        pairs(autoUpdate),
+      );
+      await shot(page, 'FS-11', 'battery-unavailable');
 
-        await clearFaults({ port: env.controlPort });
-        await refreshDevicesFromFleetStatus(page);
-        await expect
-          .poll(async () => pairs(await section(page, 'Battery')), {
-            timeout: 300_000,
-          })
-          .toBe(pairs(batteryBefore));
-        await expect(
-          page.getByText('Battery data is unavailable'),
-        ).toHaveCount(0);
-        restored = true;
-        await shot(page, 'FS-11', 'battery-restored');
-      },
+      await clearFaults({ port: env.controlPort });
+      await refreshDevicesFromFleetStatus(page);
+      await expect
+        .poll(async () => pairs(await section(page, 'Battery')), {
+          timeout: 300_000,
+        })
+        .toBe(pairs(batteryBefore));
+      await expect(page.getByText('Battery data is unavailable')).toHaveCount(
+        0,
+      );
+      restored = true;
+      await shot(page, 'FS-11', 'battery-restored');
+    }, [
+      ['fault rules', () => clearFaults({ port: env.controlPort })],
       [
-        ['fault rules', () => clearFaults({ port: env.controlPort })],
-        [
-          'battery data',
-          async () => {
-            if (!restored) await refreshDevicesFromFleetStatus(page);
-          },
-        ],
-        [
-          'fault list',
-          async () => {
-            expect(await listFaults({ port: env.controlPort })).toEqual([]);
-          },
-        ],
+        'battery data',
+        async () => {
+          if (!restored) await refreshDevicesFromFleetStatus(page);
+        },
       ],
-    );
+      [
+        'fault list',
+        async () => {
+          expect(await listFaults({ port: env.controlPort })).toEqual([]);
+        },
+      ],
+    ]);
   });
 
   test('FS-12 a user leaves and returns without a reload', async ({
@@ -1331,7 +1343,7 @@ test.describe('Fleet Status walk', () => {
     const env = environment();
     await prepareStep(page, context, env);
     await openOverview(page);
-    const devicesBefore = pairs(await section(page, 'Devices status'));
+    const devicesBefore = await deviceCounts(page);
     const usersStatus = await section(page, 'Users status');
     const usersBefore = pairs(usersStatus);
     const unitsBefore = await section(page, 'Users by organization unit');
@@ -1399,76 +1411,69 @@ test.describe('Fleet Status walk', () => {
         performance.getEntriesByType('navigation').length;
     });
     let restored = true;
-    await runStep(
-      async () => {
-        await removeEntity({ port: env.controlPort }, userId);
-        restored = false;
-        await expect
-          .poll(async () => (await readSync(page, 'users'))?.status)
-          .toBeDefined();
-        await tabUntil(page, (info) => info.text === 'Refresh Users');
-        const mark = await syncMark(page, 'users');
-        await page.keyboard.press('Enter');
-        const sync = await waitForSync(page, 'users', mark);
-        expect(sync.status).toBe('ready');
+    await runStep(async () => {
+      await removeEntity({ port: env.controlPort }, userId);
+      restored = false;
+      await expect
+        .poll(async () => (await readSync(page, 'users'))?.status)
+        .toBeDefined();
+      await tabUntil(page, (info) => info.text === 'Refresh Users');
+      const mark = await syncMark(page, 'users');
+      await page.keyboard.press('Enter');
+      const sync = await waitForSync(page, 'users', mark);
+      expect(sync.status).toBe('ready');
 
-        await expect
-          .poll(async () => pairs(await section(page, 'Users status')), {
-            timeout: 300_000,
-          })
-          .toBe(usersAfter);
-        const unitsNow = await section(page, 'Users by organization unit');
-        expect(rootCount(unitsNow)).toBe(rootCount(unitsBefore)! - 1);
-        expect(unitCount(unitsNow)).toBe(unitBefore.count - 1);
-        expect(pairs(await section(page, 'Devices status'))).toBe(
-          devicesBefore,
-        );
-        const marker = await page.evaluate(() => ({
-          marker: (window as { __walkMarker?: number }).__walkMarker,
-          navsBefore: (window as { __walkNavs?: number }).__walkNavs,
-          navsAfter: performance.getEntriesByType('navigation').length,
-        }));
-        expect(marker.marker).toBe(1);
-        expect(marker.navsAfter).toBe(marker.navsBefore);
-        await shot(page, 'FS-12', 'counts-drop');
+      await expect
+        .poll(async () => pairs(await section(page, 'Users status')), {
+          timeout: 300_000,
+        })
+        .toBe(usersAfter);
+      const unitsNow = await section(page, 'Users by organization unit');
+      expect(rootCount(unitsNow)).toBe(rootCount(unitsBefore)! - 1);
+      expect(unitCount(unitsNow)).toBe(unitBefore.count - 1);
+      expect(await deviceCounts(page)).toBe(devicesBefore);
+      const marker = await page.evaluate(() => ({
+        marker: (window as { __walkMarker?: number }).__walkMarker,
+        navsBefore: (window as { __walkNavs?: number }).__walkNavs,
+        navsAfter: performance.getEntriesByType('navigation').length,
+      }));
+      expect(marker.marker).toBe(1);
+      expect(marker.navsAfter).toBe(marker.navsBefore);
+      await shot(page, 'FS-12', 'counts-drop');
 
-        await restoreEntity({ port: env.controlPort });
-        await refreshUsersFromFleetStatus(page);
-        await expect
-          .poll(async () => pairs(await section(page, 'Users status')), {
-            timeout: 300_000,
-          })
-          .toBe(usersBefore);
-        const unitsBack = await section(page, 'Users by organization unit');
-        expect(rootCount(unitsBack)).toBe(rootCount(unitsBefore));
-        expect(unitCount(unitsBack)).toBe(unitBefore.count);
-        expect(pairs(await section(page, 'Devices status'))).toBe(
-          devicesBefore,
-        );
-        restored = true;
-        await shot(page, 'FS-12', 'counts-returned');
-      },
+      await restoreEntity({ port: env.controlPort });
+      await refreshUsersFromFleetStatus(page);
+      await expect
+        .poll(async () => pairs(await section(page, 'Users status')), {
+          timeout: 300_000,
+        })
+        .toBe(usersBefore);
+      const unitsBack = await section(page, 'Users by organization unit');
+      expect(rootCount(unitsBack)).toBe(rootCount(unitsBefore));
+      expect(unitCount(unitsBack)).toBe(unitBefore.count);
+      expect(await deviceCounts(page)).toBe(devicesBefore);
+      restored = true;
+      await shot(page, 'FS-12', 'counts-returned');
+    }, [
       [
-        [
-          'user entity',
-          async () => {
-            if (!restored) await restoreEntity({ port: env.controlPort });
-          },
-        ],
-        [
-          'user data',
-          async () => {
-            if (!restored) await refreshUsersFromFleetStatus(page);
-          },
-        ],
-        [
-          'fault list',
-          async () => {
-            expect(await listFaults({ port: env.controlPort })).toEqual([]);
-          },
-        ],
+        'user entity',
+        async () => {
+          if (!restored) await restoreEntity({ port: env.controlPort });
+        },
       ],
-    );
+      [
+        'user data',
+        async () => {
+          if (!restored) await refreshUsersFromFleetStatus(page);
+        },
+      ],
+      [
+        'fault list',
+        async () => {
+          expect(await listFaults({ port: env.controlPort })).toEqual([]);
+        },
+      ],
+    ]);
   });
 
   test('FS-13 direct loads answer the page', async ({
@@ -1493,7 +1498,12 @@ test.describe('Fleet Status walk', () => {
         sections: 7,
         rows: null as 'devices' | 'users' | null,
       },
-      { path: '/devices', heading: 'Devices', sections: 0, rows: 'devices' as const },
+      {
+        path: '/devices',
+        heading: 'Devices',
+        sections: 0,
+        rows: 'devices' as const,
+      },
       { path: '/users', heading: 'Users', sections: 0, rows: 'users' as const },
     ];
 
@@ -1507,7 +1517,9 @@ test.describe('Fleet Status walk', () => {
         storageState: state,
       });
       const freshPage = await fresh.newPage();
-      await freshPage.goto(new URL(target.path, `${env.reviewUrl}/`).toString());
+      await freshPage.goto(
+        new URL(target.path, `${env.reviewUrl}/`).toString(),
+      );
       // The loading shell holds one heading and no navigation. The destination must answer.
       await expect(
         freshPage.getByRole('heading', { level: 1, name: target.heading }),

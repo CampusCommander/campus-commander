@@ -50,11 +50,7 @@ export function observeSync(
   baseline: string | null,
 ): SyncVerdict {
   if (!observation) return 'missing';
-  if (
-    !TERMINAL_SYNC_STATUSES.some(
-      (status) => status === observation.status,
-    )
-  )
+  if (!TERMINAL_SYNC_STATUSES.some((status) => status === observation.status))
     return 'running';
   const observed = observationTime(observation.checkedAt);
   if (observed === null) return 'no-observation';

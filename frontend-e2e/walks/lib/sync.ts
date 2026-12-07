@@ -108,8 +108,7 @@ export async function waitForSync(
     );
   }
   const state = last as SyncState | null;
-  if (!state)
-    throw new Error(`The ${entity} sync projection did not answer.`);
+  if (!state) throw new Error(`The ${entity} sync projection did not answer.`);
   return state;
 }
 

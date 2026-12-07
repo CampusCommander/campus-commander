@@ -405,10 +405,7 @@ export async function showAllSelected(
 }
 
 /** Turn Show All Selected off, and wait for the full query to return. */
-export async function showAllRows(
-  page: Page,
-  entity: Entity,
-): Promise<void> {
+export async function showAllRows(page: Page, entity: Entity): Promise<void> {
   const back = page.getByRole('button', {
     name: 'Show All Records',
     exact: true,
@@ -422,9 +419,7 @@ export async function showAllRows(
 /** Clear the selection of the tab. */
 export async function deselectAll(page: Page): Promise<void> {
   if ((await selectedTotal(page)) === 0) return;
-  await page
-    .getByRole('button', { name: 'Deselect All', exact: true })
-    .click();
+  await page.getByRole('button', { name: 'Deselect All', exact: true }).click();
   await expect
     .poll(async () => selectedTotal(page), { timeout: 120_000 })
     .toBe(0);

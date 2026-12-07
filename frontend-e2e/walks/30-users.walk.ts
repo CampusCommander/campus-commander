@@ -31,6 +31,7 @@ import {
   waitForRows,
 } from './lib/grid';
 import { readUsers } from './lib/fleet-status';
+import { refreshUsersFromGrid } from './lib/sync';
 import { prepareStep } from './lib/preconditions';
 import { shot } from './lib/shots';
 
@@ -67,12 +68,6 @@ async function customAttribute(page: Page): Promise<string> {
   if (!attributes.length)
     throw new Error('The Users grid lists no custom attribute column.');
   return attributes[0]!;
-}
-
-/** Start Refresh Selected from the Users toolbar. */
-async function refreshSelected(page: Page): Promise<void> {
-  await page.getByRole('button', { name: 'Refresh', exact: true }).click();
-  await page.getByRole('menuitem', { name: 'Refresh Selected' }).click();
 }
 
 test.describe('Users walk', () => {
@@ -152,22 +147,15 @@ test.describe('Users walk', () => {
       ).toContain(value);
     await shot(page, 'US-01', 'attribute-filter');
 
-    // Select every row of the attribute query, then refresh the selection from the grid.
+    // Select every row of the attribute query, then run Refresh Users from the grid. The full
+    // refresh reads the directory again, and the selection keeps its filter scope and count.
     const selected = await selectAll(page, filtered.matching);
     expect(selected).toBe(filtered.matching);
-    await refreshSelected(page);
-    // The app acknowledges the selection refresh with the number of selected users. The full
-    // sync projection does not move for a selection refresh, so its count is the app signal.
-    await expect(
-      page
-        .getByText(
-          new RegExp(
-            `Refresh started for ${selected.toLocaleString('en-US')} users?\\. Rows update as Google answers\\.`,
-          ),
-        )
-        .first(),
-    ).toBeVisible({ timeout: 120_000 });
-    expect(await selectedTotal(page)).toBe(selected);
+    const sync = await refreshUsersFromGrid(page);
+    expect(sync.status).toBe('ready');
+    await expect
+      .poll(async () => selectedTotal(page), { timeout: 120_000 })
+      .toBe(selected);
     expect((await chips(page)).join(' | ')).toContain(attribute);
     await waitForRows(page, 'users');
     await shot(page, 'US-01', 'selected');

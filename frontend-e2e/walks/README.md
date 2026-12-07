@@ -5,7 +5,7 @@ One command runs every step and writes a report.
 A step is a Playwright test whose title starts with its ID, for example `FS-03`.
 
 The walk sends no invented data.
-Each expected count comes from an application read of the same step, from the control API, or from a page sum.
+Each expected count comes from the same step: an application read, the control API, or a page sum.
 
 ## Run a walk
 
@@ -28,7 +28,7 @@ Each expected count comes from an application read of the same step, from the co
 To run one step, add the ID: `npm exec -- nx run frontend-e2e:client-review-walk -- --grep FS-10`.
 
 The runner exits 0 when every selected step passed.
-It exits 1 when a step failed or did not run, when no step matched, or when Playwright wrote no result.
+It exits 1 for a failed or missing step, a no-match selection, or no result file.
 It exits 2 when a check before the run failed.
 
 The full walk needs a fresh stack.
@@ -63,8 +63,8 @@ A Refresh against a real installation changes a real customer.
 
 1. Add a test to the file of its screen. Give the title its ID first: `FS-14 the new screen`.
 2. Import `test` from `./lib/walk-test`. It loads the stored administrator state and signs in again when that session ended.
-3. Set the preconditions with `prepareStep`. It clears the fault rules, checks the empty fault list, and restores the saved Job settings when a step changed them.
-4. A step that reads the first run or the unread device inventory states that precondition, and fails with a message to restart the stack.
+3. Set the preconditions with `prepareStep`. It clears the fault rules and checks the empty fault list. It restores the saved Job settings after a change.
+4. A step that reads the first run or the unread inventory states that precondition. It fails with a message to restart the stack.
 5. Use the helpers of `walks/lib/`. Use a role or a label first. Use a class selector only where no role exists, such as `.ag-row` or `[col-id]`.
 6. Take one or more screenshots with `shot(page, 'FS-14', 'name')`. Each name starts with the step ID.
 7. Restore what the step changed in `finally`. Run each restoration even when another one fails, assert the empty fault list, and propagate a restoration failure.
@@ -73,7 +73,7 @@ A Refresh against a real installation changes a real customer.
 
 ## Honest results
 
-The owner direction of 2026-12-07 applies: automated checks carry the depth, and a browser walk answers the state of a screen.
+The owner direction of 2026-12-07 applies. Automated checks carry the depth. A browser walk answers the state of a screen.
 
 - The walk runs each step once. The runner refuses a retry count.
 - A step holds no `test.skip`, no `test.fixme`, and no `test.only`.
@@ -83,27 +83,29 @@ The owner direction of 2026-12-07 applies: automated checks carry the depth, and
 
 ## The helpers
 
-| Module               | Contents                                                                                                          |
-| -------------------- | ----------------------------------------------------------------------------------------------------------------- |
-| `env.ts`             | The five variables, the URL guard, the port guard, and the screenshot folder                                      |
-| `session.ts`         | Sign-in as the review administrator, the Google connect, the stored state, and the app reads                      |
-| `walk-test.ts`       | The Playwright test that loads the stored administrator state                                                     |
-| `preconditions.ts`   | The first-run check, the inventory check, and the clean fault and settings state                                  |
-| `mock-control.ts`    | The fault rules, the entity removal and restore, the domain counts, and the one `fetch` call site                 |
-| `sync.ts`            | Refresh Devices and Refresh Users, and a bounded wait for the finished sync                                       |
-| `sync-observation.ts`| The verdict on one sync observation against the mark before the click                                             |
-| `queries.ts`         | The application query counts of the devices and the users                                                         |
-| `grid.ts`            | The columns side bar, the column menu, the filter editors, the chips, the selection, the paging, and the details   |
-| `order.ts`           | The displayed column order, from the column index or the left edge                                                |
-| `fleet-status.ts`    | The sections, their rows, the count links, the sync lines, the banners, and the trees                             |
-| `job-settings.ts`    | Read the settings, restore the saved defaults, set the Quota wait limit, and restore the value                    |
-| `people.ts`          | An invitation with one permission, accepted in a second context                                                   |
-| `shots.ts`           | The screenshots of a step, named `<step id>-<name>.png`                                                           |
-| `keys.ts`            | Tab movement, and the control that takes focus                                                                    |
+| Module                | Contents                                                                                                         |
+| --------------------- | ---------------------------------------------------------------------------------------------------------------- |
+| `env.ts`              | The five variables, the URL guard, the port guard, and the screenshot folder                                     |
+| `session.ts`          | Sign-in as the review administrator, the Google connect, the stored state, and the app reads                     |
+| `walk-test.ts`        | The Playwright test that loads the stored administrator state                                                    |
+| `preconditions.ts`    | The first-run check, the inventory check, and the clean fault and settings state                                 |
+| `mock-control.ts`     | The fault rules, the entity removal and restore, the domain counts, and the one `fetch` call site                |
+| `sync.ts`             | Refresh Devices and Refresh Users, and a bounded wait for the finished sync                                      |
+| `sync-observation.ts` | The verdict on one sync observation against the mark before the click                                            |
+| `live-row.ts`         | The request window of a live-row refresh: dispatch to the terminal sync observation                              |
+| `queries.ts`          | The application query counts of the devices and the users                                                        |
+| `grid.ts`             | The columns side bar, the column menu, the filter editors, the chips, the selection, the paging, and the details |
+| `order.ts`            | The displayed column order, from the column index or the left edge                                               |
+| `fleet-status.ts`     | The sections, their rows, the count links, the sync lines, the banners, and the trees                            |
+| `job-settings.ts`     | Read the settings, restore the saved defaults, set the Quota wait limit, and restore the value                   |
+| `people.ts`           | An invitation with one permission, accepted in a second context                                                  |
+| `shots.ts`            | The screenshots of a step, named `<step id>-<name>.png`                                                          |
+| `keys.ts`             | Tab movement, and the control that takes focus                                                                   |
 
 ## Unit tests
 
 `npm exec -- nx run frontend-e2e:test` runs the tests of the port guard, the URL guard, the
-argument check, the report, the sync observation, and the displayed column order.
+argument check, the report, the sync observation, the live-row request window, and the displayed
+column order.
 The tests reach no stack.
 A stubbed `fetch` records the calls of each guard case.

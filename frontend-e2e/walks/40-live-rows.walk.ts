@@ -20,6 +20,7 @@ import {
   type Entity,
 } from './lib/grid';
 import { listFaults, removeEntity, restoreEntity } from './lib/mock-control';
+import { requestsDuringSync } from './lib/live-row';
 import { prepareStep } from './lib/preconditions';
 import { runStep } from './lib/cleanup';
 import { shot } from './lib/shots';
@@ -91,8 +92,7 @@ async function liveRows(
   };
 
   try {
-    await runStep(
-      async () => {
+    await runStep(async () => {
       await removeEntity({ port: env.controlPort }, id);
       restored = false;
       const mark = await syncMark(page, entity);
@@ -112,13 +112,10 @@ async function liveRows(
           timeout: 120_000,
         })
         .toBe(0);
-      const rowLeftAt = Date.now();
-      const during = requests.filter(
-        (request) => request.at >= startedAt && request.at <= rowLeftAt,
-      );
+      const during = requestsDuringSync(requests, startedAt, syncEndedAt);
       expect(
         during.length,
-        `No ${entity} query reached the stack between the refresh click and the row leaving.`,
+        `No ${entity} query reached the stack between the refresh dispatch and the sync observation.`,
       ).toBeGreaterThan(0);
       await shot(page, stepId, 'row-left');
       await expect
@@ -143,8 +140,7 @@ async function liveRows(
       expect(after.marker).toBe(1);
       expect(after.navsAfter).toBe(after.navsBefore);
       await shot(page, stepId, 'row-returned');
-    },
-    [
+    }, [
       [
         'entity',
         async () => {
@@ -163,8 +159,7 @@ async function liveRows(
           expect(await listFaults({ port: env.controlPort })).toEqual([]);
         },
       ],
-    ],
-    );
+    ]);
   } finally {
     page.off('request', listener);
   }
