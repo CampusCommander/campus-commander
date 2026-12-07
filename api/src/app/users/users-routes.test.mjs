@@ -159,7 +159,7 @@ before(async () => {
   };
   // Every route resolves the connection first. The reader answers it for each test.
   respond = async (text, values) => {
-    if (text.includes('cc.user_reader'))
+    if (text.includes('cc.entity_job_reader'))
       return { rows: [{ customer_id: customer, generation: 1 }] };
     return routeRespond(text, values);
   };

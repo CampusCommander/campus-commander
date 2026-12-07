@@ -1,10 +1,12 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
-  recheckUserStream,
-  userForward,
-  userWithoutFailures,
-} from './user-stream.ts';
+  entityFeed,
+  hideFailures,
+  recheckFeed,
+} from '../entity-kit/entity-stream.ts';
+import { FULL_ACCESS } from '../entity-kit/entity-scope.ts';
+import { userDescriptor } from './user-query.ts';
 
 const CUSTOMER = 'C0123456';
 const OTHER = 'C0999999';
@@ -71,8 +73,12 @@ const district = (action, customerId = CUSTOMER) => ({
   scope: { kind: 'district', customerId },
 });
 
+/** The forward of one users feed: the kit with the descriptor and FULL_ACCESS. */
+const forwardWith = (seesEveryJob, reads) =>
+  entityFeed(userDescriptor, FULL_ACCESS, { seesEveryJob, ...reads }).forward;
+
 test('the users feed forwards a user batch with its entity type and user IDs', async () => {
-  const forward = userForward(false, {
+  const forward = forwardWith(false, {
     jobFailure: async () => null,
     sync: async () => null,
   });
@@ -103,7 +109,7 @@ test('the users feed forwards a user batch with its entity type and user IDs', a
 
 test('a job-finished user event carries the failure that the caller may see', async () => {
   const reads = [];
-  const forward = userForward(false, {
+  const forward = forwardWith(false, {
     jobFailure: async (jobId) => {
       reads.push(jobId);
       return null;
@@ -116,7 +122,7 @@ test('a job-finished user event carries the failure that the caller may see', as
   });
   assert.deepEqual(reads, [JOB_ID], 'The feed reads the visible failure once.');
 
-  const everyJob = userForward(true, {
+  const everyJob = forwardWith(true, {
     jobFailure: async () => {
       throw new Error('A jobs holder reads no failure.');
     },
@@ -134,7 +140,7 @@ test('a job-finished user event carries the failure that the caller may see', as
 
 test('a full-sync event carries the sync state of the caller', async () => {
   const state = syncState(CUSTOMER, 'quota');
-  const everyJob = userForward(true, {
+  const everyJob = forwardWith(true, {
     jobFailure: async () => null,
     sync: async () => null,
   });
@@ -149,7 +155,7 @@ test('a full-sync event carries the sync state of the caller', async () => {
   );
 
   const projected = syncState(CUSTOMER, null);
-  const forward = userForward(false, {
+  const forward = forwardWith(false, {
     jobFailure: async () => null,
     sync: async () => projected,
   });
@@ -164,7 +170,7 @@ test('a full-sync event carries the sync state of the caller', async () => {
   );
 
   // A failed read sends the event state without its failure and ends the stream.
-  const failed = userForward(false, {
+  const failed = forwardWith(false, {
     jobFailure: async () => null,
     sync: async () => {
       throw new Error('store down');
@@ -181,7 +187,10 @@ test('a full-sync event carries the sync state of the caller', async () => {
       end: true,
     },
   );
-  assert.deepEqual(userWithoutFailures(state), { ...state, failure: null });
+  assert.deepEqual(hideFailures(userDescriptor, state), {
+    ...state,
+    failure: null,
+  });
 });
 
 /** One ping of the users feed. Each answer is a value or a function of the session. */
@@ -198,7 +207,7 @@ function ping({
   return {
     calls,
     run: () =>
-      recheckUserStream({
+      recheckFeed(userDescriptor, {
         auth: {
           async authenticate(cookie, action, correlationId, options) {
             calls.authenticate.push([cookie, action, correlationId, options]);

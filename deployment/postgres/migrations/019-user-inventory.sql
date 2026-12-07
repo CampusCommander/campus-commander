@@ -100,29 +100,6 @@ ALTER TABLE cc.entity_sync_jobs DROP CONSTRAINT entity_sync_jobs_entity_type_che
 ALTER TABLE cc.entity_sync_jobs ADD CONSTRAINT entity_sync_jobs_entity_type_check
   CHECK(entity_type IN ('device','user'));
 
--- The read gate of one entity type. A device refresh needs devices:read and a user refresh needs
--- users:read (document A section 8). The message of a device refusal stays as 016 answers it.
-CREATE FUNCTION cc.entity_job_reader(p_actor uuid,p_version integer,p_type text) RETURNS cc.google_connection
-LANGUAGE plpgsql STABLE SECURITY DEFINER SET search_path=pg_catalog,cc AS $$
-DECLARE connection cc.google_connection; required text;
-BEGIN
-  required:=CASE p_type WHEN 'device' THEN 'devices:read' WHEN 'user' THEN 'users:read' END;
-  IF required IS NULL THEN
-    RAISE EXCEPTION 'The entity type is invalid.' USING ERRCODE='22023';
-  END IF;
-  SELECT * INTO connection FROM cc.google_connection WHERE singleton;
-  IF NOT EXISTS(SELECT 1 FROM cc.application_principals p
-      WHERE p.id=p_actor AND p.enabled AND p.permission_version=p_version) OR
-    NOT EXISTS(SELECT 1 FROM cc.application_grants g WHERE g.principal_id=p_actor AND g.action=required AND (
-      g.scope='{"kind":"platform"}'::jsonb OR
-      (g.scope->>'kind'='district' AND g.scope->>'customerId'=connection.customer_id))) THEN
-    RAISE EXCEPTION '%',CASE p_type WHEN 'user' THEN 'User read authority is required.'
-      ELSE 'Device read authority is required.' END USING ERRCODE='42501';
-  END IF;
-  RETURN connection;
-END;
-$$;
-
 -- The refresh job of either entity type. It repeats 016 cc.create_entity_sync_job with the typed read
 -- gate (document A section 8). An explicit ID list keeps the header scope of an entity list.
 CREATE OR REPLACE FUNCTION cc.create_entity_sync_job(p_actor uuid,p_version integer,p_customer text,p_type text,p_ids jsonb,
@@ -227,4 +204,4 @@ END;
 $$;
 
 REVOKE ALL ON cc.user_sync_state,cc.users,cc.user_attribute_categories FROM PUBLIC;
-REVOKE ALL ON FUNCTION cc.entity_job_reader(uuid,integer,text),cc.bump_user_record_version() FROM PUBLIC;
+REVOKE ALL ON FUNCTION cc.bump_user_record_version() FROM PUBLIC;

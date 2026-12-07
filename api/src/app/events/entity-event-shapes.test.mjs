@@ -34,8 +34,10 @@ registerHooks({
 });
 
 const { EventsController } = await import('./events.controller.ts');
-const { deviceForward } = await import('../devices/device-stream.ts');
-const { userForward } = await import('../users/user-stream.ts');
+const { deviceDescriptor } = await import('../devices/device-query.ts');
+const { userDescriptor } = await import('../users/user-query.ts');
+const { entityFeed } = await import('../entity-kit/entity-stream.ts');
+const { FULL_ACCESS } = await import('../entity-kit/entity-scope.ts');
 
 const CUSTOMER = 'C0123456';
 const ACTOR = '44444444-4444-4444-8444-444444444444';
@@ -247,29 +249,30 @@ test('a full sync reaches the feed of its own entity alone', async (t) => {
 });
 
 test('each forward function returns null for the event of the other entity', async () => {
-  const deviceReads = { jobFailure: async () => null, sync: async () => null };
-  const userReads = { jobFailure: async () => null, sync: async () => null };
+  const reads = { jobFailure: async () => null, sync: async () => null };
+  const forwardDevice = entityFeed(deviceDescriptor, FULL_ACCESS, {
+    seesEveryJob: true,
+    ...reads,
+  }).forward;
+  const forwardUser = entityFeed(userDescriptor, FULL_ACCESS, {
+    seesEveryJob: true,
+    ...reads,
+  }).forward;
+  assert.equal(await forwardDevice(userFullSync, false), null);
   assert.equal(
-    await deviceForward(true, deviceReads)(userFullSync, false),
-    null,
-  );
-  assert.equal(
-    await deviceForward(true, deviceReads)(
+    await forwardDevice(
       { ...userBatch, jobId: JOB, batch: 0, batchCount: 1 },
       false,
     ),
     null,
   );
-  assert.equal(await deviceForward(true, deviceReads)(userBatch, false), null);
-  assert.equal(await userForward(true, userReads)(deviceFullSync, false), null);
-  assert.equal(await userForward(true, userReads)(deviceBatch, false), null);
-  assert.deepEqual(
-    await deviceForward(true, deviceReads)(deviceFullSync, false),
-    {
-      event: deviceFullSync,
-    },
-  );
-  assert.deepEqual(await userForward(true, userReads)(userFullSync, false), {
+  assert.equal(await forwardDevice(userBatch, false), null);
+  assert.equal(await forwardUser(deviceFullSync, false), null);
+  assert.equal(await forwardUser(deviceBatch, false), null);
+  assert.deepEqual(await forwardDevice(deviceFullSync, false), {
+    event: deviceFullSync,
+  });
+  assert.deepEqual(await forwardUser(userFullSync, false), {
     event: userFullSync,
   });
 });

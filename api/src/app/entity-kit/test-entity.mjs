@@ -31,6 +31,33 @@ const testEntrySchema = {
   },
 };
 
+/** The keys of each stream event of the test entity, sorted. The schema is strict. */
+const testStreamShapes = {
+  'entity-batch': ['entityType', 'ids', 'removedIds', 'type'],
+  'job-finished': ['failure', 'type'],
+  'full-sync': ['entityType', 'sync', 'type'],
+};
+
+/** The strict stream schema of the test entity. A key outside its event shape throws. */
+const testStreamEventSchema = {
+  parse(value) {
+    if (typeof value !== 'object' || value === null)
+      throw new TypeError('An item stream event is an object.');
+    const shape = testStreamShapes[value.type];
+    if (!shape) throw new TypeError('The item stream event type is invalid.');
+    if (Object.keys(value).sort().join(',') !== shape.join(','))
+      throw new TypeError('The item stream event keys are invalid.');
+    if ('entityType' in value && !['item'].includes(value.entityType))
+      throw new TypeError('The item stream event names another entity type.');
+    if (
+      value.type === 'entity-batch' &&
+      (!Array.isArray(value.ids) || !Array.isArray(value.removedIds))
+    )
+      throw new TypeError('An item batch names both ID lists.');
+    return value;
+  },
+};
+
 export const testEntity = {
   type: 'item',
   from: 'FROM cc.test_items i',
@@ -69,5 +96,12 @@ export const testEntity = {
     // No group terms: the test entity stores no groups and answers no group route.
     // Its rows carry no removed marker, so the removal rule of a selection refresh keeps each.
     removedColumn: 'removed_at',
+  },
+  readAction: 'items:read',
+  stream: {
+    schema: testStreamEventSchema,
+    jobFinishedType: false,
+    extraEvents: [],
+    hiddenFailures: ['failure'],
   },
 };

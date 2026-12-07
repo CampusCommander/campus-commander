@@ -4,7 +4,7 @@
 -- answers `category-changed` (C7). A confirm creates one `user-schema-change` job of the `CAT-`
 -- display rule and answers its receipt. The category job worker (K16) runs the stored call.
 
--- The schema-manage gate of the plan routes. It mirrors 021 cc.user_reader with
+-- The schema-manage gate of the plan routes. It mirrors 016 cc.entity_job_reader with
 -- `users:schema-manage`, so a person without the action reads no category base and plans nothing.
 CREATE FUNCTION cc.user_schema_manager(p_actor uuid,p_version integer) RETURNS cc.google_connection
 LANGUAGE plpgsql STABLE SECURITY DEFINER SET search_path=pg_catalog,cc AS $$

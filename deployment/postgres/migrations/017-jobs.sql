@@ -393,7 +393,7 @@ END;
 $$;
 
 -- Eng-lead ruling 1: the connected customer for a caller with jobs:read, jobs:manage, or devices:read.
--- It copies cc.device_reader of 016 and accepts those actions.
+-- It copies cc.entity_job_reader of 016 and accepts those actions.
 CREATE FUNCTION cc.job_reader(p_actor uuid,p_version integer) RETURNS cc.google_connection
 LANGUAGE plpgsql STABLE SECURITY DEFINER SET search_path=pg_catalog,cc AS $$
 DECLARE connection cc.google_connection;

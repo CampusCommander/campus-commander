@@ -274,7 +274,7 @@ export async function migrate(client, { runtimeRole, migrations } = {}) {
     }
     if (migrations.some(({ id }) => id === '016-device-inventory')) {
       await client.query(`GRANT SELECT ON cc.devices, cc.device_sync_state, cc.entity_sync_jobs TO ${role};
-        GRANT EXECUTE ON FUNCTION cc.device_reader(uuid,integer),
+        GRANT EXECUTE ON FUNCTION cc.entity_job_reader(uuid,integer,text),
         cc.read_device_sync(uuid,integer),
         cc.request_device_sync(uuid,integer,text,integer,uuid,uuid),
         cc.abandon_device_sync(uuid,integer,text,uuid,text),
@@ -349,8 +349,9 @@ export async function migrate(client, { runtimeRole, migrations } = {}) {
         cc.device_write_credential(uuid,integer,text,integer) TO ${role}`);
     }
     if (migrations.some(({ id }) => id === '019-user-inventory')) {
-      await client.query(`GRANT SELECT ON cc.users, cc.user_sync_state, cc.user_attribute_categories TO ${role};
-        GRANT EXECUTE ON FUNCTION cc.entity_job_reader(uuid,integer,text) TO ${role}`);
+      await client.query(
+        `GRANT SELECT ON cc.users, cc.user_sync_state, cc.user_attribute_categories TO ${role}`,
+      );
     }
     if (migrations.some(({ id }) => id === '020-user-sync')) {
       await client.query(`GRANT EXECUTE ON FUNCTION
@@ -369,7 +370,6 @@ export async function migrate(client, { runtimeRole, migrations } = {}) {
     }
     if (migrations.some(({ id }) => id === '021-user-api')) {
       await client.query(`GRANT EXECUTE ON FUNCTION
-        cc.user_reader(uuid,integer),
         cc.visible_user_sync(uuid,integer,text),
         cc.read_user_sync(uuid,integer),
         cc.abandon_user_sync(uuid,integer,text,uuid,text),

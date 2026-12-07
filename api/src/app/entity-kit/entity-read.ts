@@ -4,7 +4,7 @@
  * The descriptor comes first, and the read takes its gate statement from `descriptor.gateSql`.
  * It runs the gate with the same actor values, then hands the read its customer ID, its
  * connection generation, and FULL_ACCESS. The scope is a required argument of `run`, so a
- * read cannot lose it. Card EK-B4 replaces both gate statements.
+ * read cannot lose it. Both gate statements call `cc.entity_job_reader` (card EK-B4).
  */
 import type { EntityDescriptor } from './entity-descriptor';
 import { FULL_ACCESS } from './entity-scope';

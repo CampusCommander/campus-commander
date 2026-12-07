@@ -6,7 +6,7 @@
  * registry. Each card adds the fields of its layer.
  */
 import type { z } from 'zod';
-import type { EntityType } from '@campus/application-contracts';
+import type { Action, EntityType } from '@campus/application-contracts';
 
 /** The value adder of one statement: it appends a value and answers its placeholder. */
 export type Add = (value: unknown) => string;
@@ -128,7 +128,7 @@ export interface EntityDescriptor<P, S, Row = unknown, Detail = unknown> {
   readonly detail: (row: Record<string, unknown>, cutoff: number) => Detail;
   /** An entity filter of the refreshing statement. Absent counts a refresh of any entity. */
   readonly refreshingFilter?: string;
-  /** The gate statement of the entity, byte for byte, until card EK-B4 replaces both. */
+  /** The gate statement of the entity. It calls `cc.entity_job_reader` with its type (EK-B4). */
   readonly gateSql: string;
   /** The select list of the selection IDs statement. */
   readonly selectionSelect: string;
@@ -157,4 +157,26 @@ export interface EntityDescriptor<P, S, Row = unknown, Detail = unknown> {
   readonly refreshLog: string;
   /** The selection rules of the entity. */
   readonly selection: EntitySelectionConfig<P>;
+  /** The read action that opens the entity feed and its ping (design section 4, EK-B4). */
+  readonly readAction: Action;
+  /** The forwarding rules of the entity stream (design section 4, EK-B4). */
+  readonly stream: EntityStreamConfig;
+}
+
+/**
+ * The forwarding rules of one entity stream (design section 4, row EK-B4 `stream`).
+ *
+ * `jobFinishedType`, `extraEvents`, and `hiddenFailures` name the parts of that row and the
+ * two twin rules that the shared feed keeps per entity. The feed parses every event that it
+ * sends with `schema`.
+ */
+export interface EntityStreamConfig {
+  /** The stream event schema of the entity. It parses every event that the feed sends. */
+  readonly schema: { parse(value: unknown): unknown };
+  /** True adds `entityType` to the `job-finished` event. */
+  readonly jobFinishedType: boolean;
+  /** The extra events of the entity. The feed forwards one with no read. */
+  readonly extraEvents: readonly string[];
+  /** The sync state fields that a hidden failure clears. */
+  readonly hiddenFailures: readonly string[];
 }
