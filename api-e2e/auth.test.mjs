@@ -20,6 +20,11 @@ import {
   startWithPortRecovery,
 } from './host-ports.mjs';
 import {
+  pairingCodeWaitMs,
+  systemClock,
+  waitForPairingCode,
+} from './pairing-code.mjs';
+import {
   RunLifecycle,
   errorText,
   stopChild,
@@ -1454,16 +1459,10 @@ test(
       lifecycle.enter('administrator enrollment');
       let enrollmentRun = enrollAdministrator(enrollmentOptions);
       enrollmentRun.catch(() => undefined);
-      let pairingCode;
-      for (let attempt = 0; attempt < 100; attempt++) {
-        pairingCode = enrollmentOutput
-          .find((line) =>
-            line.startsWith('Private administrator pairing code: '),
-          )
-          ?.split(': ')[1];
-        if (pairingCode) break;
-        await delay(100);
-      }
+      let pairingCode = await waitForPairingCode({
+        lines: () => enrollmentOutput,
+        clock: systemClock,
+      });
       assert.ok(
         pairingCode,
         'The installer must display an enrollment pairing code.',
@@ -1613,23 +1612,19 @@ test(
         enrollmentOutput.length = 0;
         enrollmentRun = enrollAdministrator(enrollmentOptions);
         enrollmentRun.catch(() => undefined);
-        for (let attempt = 0; attempt < 100; attempt++) {
-          pairingCode = enrollmentOutput
-            .find((line) =>
-              line.startsWith('Private administrator pairing code: '),
-            )
-            ?.split(': ')[1];
-          if (pairingCode) break;
-          await delay(100);
-        }
-        // The poll keeps the base 100 attempts at 100 ms. A failure names what the
-        // enrollment printed, without the pairing value itself.
+        pairingCode = await waitForPairingCode({
+          lines: () => enrollmentOutput,
+          previousCode: usedCode,
+          clock: systemClock,
+        });
+        // A failure names what the enrollment printed, without the pairing
+        // value itself. The assertion keeps the base comparison.
         const printed = enrollmentOutput
           .slice(-20)
           .map((line) => line.split(': ')[0].slice(0, 120));
         assert.ok(
           pairingCode && pairingCode !== usedCode,
-          `The enrollment printed no new pairing code in 100 attempts. Lines in its output: ${JSON.stringify(printed)}.`,
+          `The enrollment printed no new pairing code within ${pairingCodeWaitMs} ms. Lines in its output: ${JSON.stringify(printed)}.`,
         );
         evidenceSecurity.register('pairing-code', pairingCode);
         assert.equal((await pairAttempt(usedCode)).status, 403);
