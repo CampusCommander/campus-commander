@@ -234,11 +234,25 @@ export async function countOf(
   heading: string,
   label: string,
 ): Promise<number> {
-  const found = await section(page, heading);
-  const row = findRow(found, label);
-  if (!row)
+  let count: number | null = null;
+  await expect
+    .poll(
+      async () => {
+        try {
+          const found = await section(page, heading);
+          count = findRow(found, label)?.count ?? null;
+          return count;
+        } catch {
+          count = null;
+          return null;
+        }
+      },
+      { timeout: 120_000 },
+    )
+    .not.toBeNull();
+  if (count === null)
     throw new Error(`The section ${heading} holds no row named ${label}.`);
-  return row.count;
+  return count;
 }
 
 /** The link of one row of one section, read from the page. */
