@@ -1,6 +1,7 @@
 import { vi } from 'vitest';
 import type { DeviceRow } from '@campus/application-contracts';
-import { DeviceRowRefresh } from './device-row-refresh';
+import { EntityRowRefresh } from '../entity-kit/entity-row-refresh';
+import { deviceDescriptor } from './device-descriptor';
 
 const rowFor = (deviceId: string, stale: boolean): DeviceRow => ({
   deviceId,
@@ -41,7 +42,7 @@ function grid(rows: DeviceRow[]) {
 }
 
 it('lists the device rows the grid holds and skips group rows', () => {
-  const refresh = new DeviceRowRefresh();
+  const refresh = new EntityRowRefresh(deviceDescriptor);
   expect(refresh.held()).toEqual([]);
   const { api } = grid([rowFor('d1', true), rowFor('d2', false)]);
   refresh.attach(api);
@@ -50,7 +51,7 @@ it('lists the device rows the grid holds and skips group rows', () => {
 });
 
 it('updates held rows in place and ignores the rest', () => {
-  const refresh = new DeviceRowRefresh();
+  const refresh = new EntityRowRefresh(deviceDescriptor);
   const { nodes, group, api } = grid([rowFor('d1', true)]);
   refresh.attach(api);
   refresh.apply([rowFor('d1', false), rowFor('d9', false)]);
@@ -59,7 +60,7 @@ it('updates held rows in place and ignores the rest', () => {
 });
 
 it('forgets a grid that detached', () => {
-  const refresh = new DeviceRowRefresh();
+  const refresh = new EntityRowRefresh(deviceDescriptor);
   const first = grid([rowFor('d1', true)]);
   const second = grid([rowFor('d2', true)]);
   refresh.attach(first.api);
@@ -71,7 +72,7 @@ it('forgets a grid that detached', () => {
 });
 
 it('patches named fields of held rows and reports the full record (B4)', () => {
-  const refresh = new DeviceRowRefresh();
+  const refresh = new EntityRowRefresh(deviceDescriptor);
   const { nodes, group, api } = grid([rowFor('d1', true)]);
   const seen: DeviceRow[][] = [];
   refresh.onApply((rows) => seen.push([...rows]));
