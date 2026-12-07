@@ -27,14 +27,11 @@ test('a read reset by the restart runs once more and reports the retry', async (
 
 test('a socket hang up is retried once', async () => {
   let calls = 0;
-  const result = await readAfterRestart(
-    async () => {
-      calls += 1;
-      if (calls === 1) throw new Error('socket hang up');
-      return 'answer';
-    },
-    url,
-  );
+  const result = await readAfterRestart(async () => {
+    calls += 1;
+    if (calls === 1) throw new Error('socket hang up');
+    return 'answer';
+  }, url);
   assert.equal(result, 'answer');
   assert.equal(calls, 2);
 });
@@ -42,13 +39,10 @@ test('a socket hang up is retried once', async () => {
 test('a second reset ends the read with the reset error', async () => {
   let calls = 0;
   await assert.rejects(
-    readAfterRestart(
-      async () => {
-        calls += 1;
-        throw new Error(`read ECONNRESET on attempt ${calls}`);
-      },
-      url,
-    ),
+    readAfterRestart(async () => {
+      calls += 1;
+      throw new Error(`read ECONNRESET on attempt ${calls}`);
+    }, url),
     /read ECONNRESET on attempt 2/,
   );
   assert.equal(calls, 2);
@@ -57,13 +51,10 @@ test('a second reset ends the read with the reset error', async () => {
 test('an unrelated error is not retried', async () => {
   let calls = 0;
   await assert.rejects(
-    readAfterRestart(
-      async () => {
-        calls += 1;
-        throw new Error('403 Forbidden');
-      },
-      url,
-    ),
+    readAfterRestart(async () => {
+      calls += 1;
+      throw new Error('403 Forbidden');
+    }, url),
     /403 Forbidden/,
   );
   assert.equal(calls, 1);

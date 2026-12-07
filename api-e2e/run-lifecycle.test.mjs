@@ -31,14 +31,10 @@ const runFixture = (fixturePath = fixture, nodeFlags = []) => {
   // run, so it must start without the parent's runner context.
   const environment = { ...process.env };
   delete environment.NODE_TEST_CONTEXT;
-  const child = spawn(
-    process.execPath,
-    ['--test', ...nodeFlags, fixturePath],
-    {
-      env: environment,
-      stdio: ['ignore', 'pipe', 'pipe'],
-    },
-  );
+  const child = spawn(process.execPath, ['--test', ...nodeFlags, fixturePath], {
+    env: environment,
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
   let output = '';
   child.stdout.on('data', (bytes) => {
     output += bytes;
@@ -85,10 +81,7 @@ test('a run that reaches its limit runs the teardown and ends nonzero inside the
 });
 
 test('the integration targets launch the run without a flag that skips the timeout teardown', async () => {
-  for (const target of [
-    'auth-image-integration',
-    'phase3-auth-integration',
-  ]) {
+  for (const target of ['auth-image-integration', 'phase3-auth-integration']) {
     const flags = targetNodeFlags(target);
     assert.equal(
       flags.includes('--test-force-exit'),
@@ -106,10 +99,7 @@ test('the integration targets launch the run without a flag that skips the timeo
       text,
       /failure at step "fixture-check": the 500 ms test limit expired/,
     );
-    assert.match(
-      text,
-      /browser close exceeded its 300 ms bound; continuing\./,
-    );
+    assert.match(text, /browser close exceeded its 300 ms bound; continuing\./);
     assert.match(text, /fixture teardown continued/);
   }
 });

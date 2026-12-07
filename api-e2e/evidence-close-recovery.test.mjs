@@ -75,10 +75,9 @@ test('a font response whose page closed does not fail the scan', async () => {
 
 test('a closed font response whose cookie store holds a cookie fails the scan', async () => {
   const security = new EvidenceSecurity();
-  const context = await observedContext(
-    security,
-    async () => [{ name: 'asset', value: 'font-cookie-value' }],
-  );
+  const context = await observedContext(security, async () => [
+    { name: 'asset', value: 'font-cookie-value' },
+  ]);
   context.emit('response', fontResponse({ page: closedPage() }));
   await security.observePendingResponses();
   const directory = await mkdtemp(join(tmpdir(), 'cc-closed-font-cookie-'));

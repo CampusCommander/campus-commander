@@ -1,9 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import {
-  pairingCodePollMs,
-  waitForPairingCode,
-} from './pairing-code.mjs';
+import { pairingCodePollMs, waitForPairingCode } from './pairing-code.mjs';
 
 // The setup step that prints the pairing code keeps the 30 s action budget
 // of the qualification flows. This test file states that budget on its own,
