@@ -161,9 +161,6 @@ export function firstError(result) {
   return String(message).split('\n')[0].trim();
 }
 
-/** Report artifacts keep their names, so a screenshot or the result file stays readable. */
-const REPORT_ARTIFACT = /^(?:REPORT\.md|results\.json|[A-Z]{2}-\d{2}-.*\.png)$/;
-
 /**
  * Remove a customer ID, a domain, an email address, and an absolute path from one diagnostic line.
  *
@@ -190,10 +187,11 @@ export function redactDiagnostics(text, values = []) {
         /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+\b/g,
         '[email]',
       )
-      // A domain has two or more labels. Only a report artifact keeps its dotted name.
+      // A domain has two or more labels. The report table shows screenshot names outside this
+      // function, so every dotted token in a diagnostic line is redacted.
       .replace(
         /\b(?:[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?\.)+[A-Za-z]{2,24}\b/g,
-        (match) => (REPORT_ARTIFACT.test(match) ? match : '[domain]'),
+        '[domain]',
       )
       .replace(/(^|\s)\/(?:home|mnt|Users|root)\/[^\s]*/g, '$1[path]')
   );
