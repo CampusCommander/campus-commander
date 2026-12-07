@@ -158,9 +158,9 @@ export async function stopChild(
  * its limit. The abort starts the same teardown that the test `finally` runs,
  * so a limit ends the run instead of leaving the process waiting for the
  * pending call. The teardown runs once, each step has a bound, and each step
- * that fails or exceeds its bound is reported. After an aborted run the
- * process exits nonzero once the teardown ends, so a call that never settles
- * cannot hold the runner.
+ * that fails or exceeds its bound is reported. After a failed or aborted run
+ * the process exits nonzero once the teardown ends, so a call that never
+ * settles cannot hold the runner. A passing run ends naturally.
  */
 export class RunLifecycle {
   #label;
@@ -172,7 +172,10 @@ export class RunLifecycle {
   #step = 'startup';
   #abortMessage = null;
   #createdAt = Date.now();
-  #finished = false;
+  // running until the test function ends. A passed run ends naturally. A
+  // failed run, or a limit that arrives first, exits after the teardown.
+  #outcome = 'running';
+  #stopping = false;
   #write;
 
   constructor({
@@ -214,12 +217,24 @@ export class RunLifecycle {
   }
 
   /**
-   * Mark the run as finished. node:test aborts the context signal when the
-   * test function settles, and that abort is not a limit. A finished run
-   * ignores later aborts, so a passing test does not end with a forced exit.
+   * Mark the run as failed. A failed run exits nonzero after its teardown,
+   * because a bounded step can leave the call that never settled: the bound
+   * ends the wait, not the handle behind it.
    */
-  finish() {
-    this.#finished = true;
+  fail() {
+    if (this.#outcome === 'running') this.#outcome = 'failed';
+  }
+
+  /**
+   * End the test function. A passing run ends naturally: node:test aborts
+   * the context signal when the function settles, and that abort is not a
+   * limit. A failed run, or a limit that arrived while the finally block
+   * already awaited the teardown, exits nonzero after the teardown.
+   */
+  async finish() {
+    if (this.#outcome === 'running') this.#outcome = 'passed';
+    if (this.#outcome === 'passed') return;
+    await this.hardStop(this.#outcome);
   }
 
   /** Start the abort watch. The node:test limit aborts the context signal. */
@@ -237,7 +252,10 @@ export class RunLifecycle {
   #onAbort() {
     // The runner aborts the signal when the test function settles. Only an
     // abort before the end of the run is a limit that must end the process.
-    if (this.#finished) return;
+    // A run that already failed still exits through finish() after its
+    // teardown, so this abort does not change its outcome.
+    if (this.#outcome !== 'running') return;
+    this.#outcome = 'limit';
     const limit = Number.isFinite(this.#limitMs)
       ? `${this.#limitMs} ms`
       : 'unlimited';
@@ -277,11 +295,13 @@ export class RunLifecycle {
     return this.#teardownPromise;
   }
 
-  /** End the process after an aborted run. The stdout and stderr writes finish
-   * first, so the step log keeps the failure text and the reports. */
+  /** End the process after a failed or aborted run. The stdout and stderr
+   * writes finish first, so the step log keeps the failure text and the
+   * reports. A passing run never reaches this guard. */
   async hardStop(reason) {
-    if (this.#finished) return;
-    if (this.#signal && !this.#signal.aborted && reason !== 'limit') return;
+    if (this.#outcome === 'passed') return;
+    if (this.#stopping) return;
+    this.#stopping = true;
     const bound = boundTimer(1000, null);
     try {
       await Promise.race([this.#flush(), bound.promise]);

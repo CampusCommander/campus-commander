@@ -18,5 +18,5 @@ test('fixture run finishes', { timeout: 10000 }, async (t) => {
   lifecycle.watch();
   await delay(50);
   await lifecycle.teardown('finally');
-  lifecycle.finish();
+  await lifecycle.finish();
 });

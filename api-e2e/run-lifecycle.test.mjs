@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
+import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import test from 'node:test';
 import {
@@ -11,21 +12,33 @@ import {
 } from './run-lifecycle.mjs';
 
 const fixture = join(import.meta.dirname, 'run-lifecycle-exit.fixture.mjs');
+const failureFixture = join(
+  import.meta.dirname,
+  'run-lifecycle-failure.fixture.mjs',
+);
+const finallyLimitFixture = join(
+  import.meta.dirname,
+  'run-lifecycle-finally-limit.fixture.mjs',
+);
 const normalFixture = join(
   import.meta.dirname,
   'run-lifecycle-normal.fixture.mjs',
 );
 
 /** Run a fixture test file and collect its answer. */
-const runFixture = (fixturePath = fixture) => {
+const runFixture = (fixturePath = fixture, nodeFlags = []) => {
   // A test-runner child inherits NODE_TEST_CONTEXT. The fixture is a separate
   // run, so it must start without the parent's runner context.
   const environment = { ...process.env };
   delete environment.NODE_TEST_CONTEXT;
-  const child = spawn(process.execPath, ['--test', fixturePath], {
-    env: environment,
-    stdio: ['ignore', 'pipe', 'pipe'],
-  });
+  const child = spawn(
+    process.execPath,
+    ['--test', ...nodeFlags, fixturePath],
+    {
+      env: environment,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    },
+  );
   let output = '';
   child.stdout.on('data', (bytes) => {
     output += bytes;
@@ -34,6 +47,23 @@ const runFixture = (fixturePath = fixture) => {
     output += bytes;
   });
   return { child, output: () => output };
+};
+
+/**
+ * The node flags of an integration target. The timeout test launches the
+ * fixture with these flags, so a flag that ends the process before the
+ * teardown fails the test.
+ */
+const targetNodeFlags = (target) => {
+  const project = JSON.parse(
+    readFileSync(join(import.meta.dirname, 'project.json'), 'utf8'),
+  );
+  const command = project.targets?.[target]?.options?.command;
+  assert.equal(typeof command, 'string', `${target} has no command`);
+  const parts = command.split(/\s+/);
+  const testIndex = parts.indexOf('--test');
+  assert.ok(testIndex >= 0, `${target} does not run node --test`);
+  return parts.slice(testIndex + 1).filter((part) => part.startsWith('--'));
 };
 
 test('a run that reaches its limit runs the teardown and ends nonzero inside the exit bound', async () => {
@@ -52,6 +82,65 @@ test('a run that reaches its limit runs the teardown and ends nonzero inside the
   );
   assert.match(text, /browser close exceeded its 300 ms bound; continuing\./);
   assert.match(text, /fixture teardown continued/);
+});
+
+test('the integration targets launch the run without a flag that skips the timeout teardown', async () => {
+  for (const target of [
+    'auth-image-integration',
+    'phase3-auth-integration',
+  ]) {
+    const flags = targetNodeFlags(target);
+    assert.equal(
+      flags.includes('--test-force-exit'),
+      false,
+      `${target} must let the timeout teardown finish before the process exits`,
+    );
+    const startedAt = Date.now();
+    const { child, output } = runFixture(fixture, flags);
+    const [code] = await once(child, 'exit');
+    const elapsedMs = Date.now() - startedAt;
+    assert.equal(code, 1, output());
+    assert.ok(elapsedMs < 120000, `${target} ran ${elapsedMs} ms`);
+    const text = output();
+    assert.match(
+      text,
+      /failure at step "fixture-check": the 500 ms test limit expired/,
+    );
+    assert.match(
+      text,
+      /browser close exceeded its 300 ms bound; continuing\./,
+    );
+    assert.match(text, /fixture teardown continued/);
+  }
+});
+
+test('a run that fails early exits nonzero after its teardown despite a live handle', async () => {
+  const startedAt = Date.now();
+  const { child, output } = runFixture(failureFixture);
+  const [code] = await once(child, 'exit');
+  const elapsedMs = Date.now() - startedAt;
+  assert.equal(code, 1, output());
+  assert.ok(elapsedMs < 20000, `the process ran ${elapsedMs} ms`);
+  const text = output();
+  assert.match(text, /fixture failure: the settings field is missing/);
+  assert.match(text, /browser close exceeded its 50 ms bound; continuing\./);
+  assert.match(text, /fixture failure teardown continued/);
+});
+
+test('a limit that arrives while the finally block awaits the teardown still ends the process', async () => {
+  const startedAt = Date.now();
+  const { child, output } = runFixture(finallyLimitFixture);
+  const [code] = await once(child, 'exit');
+  const elapsedMs = Date.now() - startedAt;
+  assert.equal(code, 1, output());
+  assert.ok(elapsedMs < 20000, `the process ran ${elapsedMs} ms`);
+  const text = output();
+  assert.match(
+    text,
+    /failure at step "fixture-finally-check": the 500 ms test limit expired/,
+  );
+  assert.match(text, /browser close exceeded its 1500 ms bound; continuing\./);
+  assert.match(text, /fixture finally teardown continued/);
 });
 
 test('a run that finishes on its own ends with the code of its test, not a forced failure', async () => {

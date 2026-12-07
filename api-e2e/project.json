@@ -108,7 +108,7 @@
       "executor": "nx:run-commands",
       "cache": false,
       "options": {
-        "command": "node --test --test-force-exit api-e2e/auth.test.mjs",
+        "command": "node --test api-e2e/auth.test.mjs",
         "env": {
           "CC_AUTH_PACKAGED_IMAGES": "true"
         }
@@ -143,7 +143,7 @@
       "executor": "nx:run-commands",
       "cache": false,
       "options": {
-        "command": "node --test --test-force-exit api-e2e/auth.test.mjs",
+        "command": "node --test api-e2e/auth.test.mjs",
         "env": {
           "CC_AUTH_PHASE": "3"
         }
@@ -158,7 +158,7 @@
     "e2e": {
       "executor": "nx:run-commands",
       "options": {
-        "command": "node --test api-e2e/api.test.mjs api-e2e/browser-recovery.test.mjs api-e2e/evidence-close-recovery.test.mjs api-e2e/evidence-redaction.test.mjs api-e2e/evidence-security.test.mjs api-e2e/host-ports.test.mjs api-e2e/navigation-fixture.test.mjs api-e2e/pairing-code.test.mjs api-e2e/provider-fixture.test.mjs api-e2e/qualification-sign-in.test.mjs api-e2e/run-lifecycle.test.mjs api-e2e/settings-reload-recovery.test.mjs api-e2e/device-write-attacks-fixture.test.mjs"
+        "command": "node --test api-e2e/api.test.mjs api-e2e/browser-recovery.test.mjs api-e2e/evidence-close-recovery.test.mjs api-e2e/evidence-redaction.test.mjs api-e2e/evidence-security.test.mjs api-e2e/host-ports.test.mjs api-e2e/navigation-fixture.test.mjs api-e2e/pairing-code.test.mjs api-e2e/provider-fixture.test.mjs api-e2e/restart-read.test.mjs api-e2e/qualification-sign-in.test.mjs api-e2e/run-lifecycle.test.mjs api-e2e/settings-reload-recovery.test.mjs api-e2e/device-write-attacks-fixture.test.mjs"
       },
       "dependsOn": ["api:build"]
     },

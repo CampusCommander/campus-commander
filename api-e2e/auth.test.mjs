@@ -2990,14 +2990,17 @@ test(
     } catch (error) {
       // Print the failing check before the teardown. The test runner prints
       // the error text only when the file's process ends, so a run that a job
-      // limit ends would otherwise show no failing check at all.
+      // limit ends would otherwise show no failing check at all. A failed run
+      // exits after its teardown, because a bounded step can leave the call
+      // that never settled.
+      lifecycle.fail();
       lifecycle.report(errorText(error));
       throw error;
     } finally {
       await lifecycle.teardown('finally');
-      // The runner aborts the context signal when the test function settles,
-      // so the run names its end before that abort can arrive.
-      lifecycle.finish();
+      // A passing run ends on its own. A failed run, or a limit that arrives
+      // while this teardown runs, ends the process after the teardown.
+      await lifecycle.finish();
     }
   },
 );
