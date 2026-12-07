@@ -290,7 +290,7 @@ describe('the sort and the grid state of an entity', () => {
 
   it('sorts pending rows by numbers and keeps a missing value last (G5)', () => {
     const rows = [
-      item('a', { revision: 4 }),
+      item('a', { revision: 10 }),
       item('b', { revision: 2 }),
       item('c', { revision: 9 }),
     ];
@@ -299,7 +299,7 @@ describe('the sort and the grid state of an entity', () => {
         field: 'revision',
         direction: 'asc',
       }).map((row) => row.itemId),
-    ).toEqual(['b', 'a', 'c']);
+    ).toEqual(['b', 'c', 'a']);
     expect(
       sortEntityRows(
         userDescriptor,
