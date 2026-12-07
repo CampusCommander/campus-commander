@@ -44,6 +44,13 @@ The answer chose option 1 of each baseline question (baseline section 8):
 | Q4       | No slower than today. QA times the grid page, the row reads, the selection, and the stream on the mock stack. Each 95th percentile stays within 10% of the time before the kit.        | Section 8  |
 | Q5       | An empty scope slot in each query, the query cache key, the row reads, and the stream. Today the slot changes nothing. OU slice S1 fills it.                                           | Section 6  |
 
+Amended after the build: on 2026-12-07 the owner set an absolute timing goal. Owner, in the main chat:
+
+<!-- prettier-ignore -->
+> Shit dont be so pedantic about response speed.  This is a utility, not a interactive game. Make sure we are tailoring out response goals appropriatly. If we are millisecond responses that makes me happy.
+
+Each timed operation keeps a p95 under 1,000 ms. The Q4 row records the relative numbers only.
+
 Baseline defaults D1 to D10 apply as written (baseline section 7). This design adds no owner question (section 12).
 
 ## 2. Conventions and sources
@@ -326,6 +333,13 @@ The browser specs keep every screen assertion. EK-E1 changes only the event payl
 | Storage | New files: `docs/validation/entity-kit-timing/before.json` (EK-Q0), `after.json` and `README.md` (EK-Q1), with rows in `docs/document-index.csv`.                                                             |
 | Record  | Commit, date, Node version, CPU model, mock version, tier, and entity counts. Per operation: samples, warm-ups, and p95, median, minimum, and maximum in milliseconds.                                        |
 
+Amended after the build: the absolute goal replaces the relative failure gate. On 2026-12-07 the owner set it in the main chat:
+
+<!-- prettier-ignore -->
+> Shit dont be so pedantic about response speed.  This is a utility, not a interactive game. Make sure we are tailoring out response goals appropriatly. If we are millisecond responses that makes me happy.
+
+Each timed operation keeps a p95 under 1,000 ms. The Rule row records the 1.10 times numbers only.
+
 Amended after the build: EK-Q0 also added `api-e2e/entity-kit-timing.test.mjs` and its entry in `api-e2e:test` (`api-e2e/project.json:67`). Its first run found that the edge refused a Users by-IDs body above 4,096 bytes.
 PR #366 gave the users routes the device cap of 98,304 bytes (`deployment/bootstrap/application-edge.mjs:297-305`) before the recorded run, at `dea8995`.
 
@@ -519,6 +533,7 @@ After EK-T1, the design addendum and the card plan of OU slice S1 start (`docs/w
 
 A new entity needs its own workflow record and owner direction first (`AGENTS.md:10`).
 This checklist lists the engineering steps only.
+Every `path:line` citation in this section names `dea8995`, not the repository base at the top of this document.
 
 ### 14.1 Shared contracts and SQL
 

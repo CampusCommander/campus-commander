@@ -332,7 +332,7 @@ Items 1 to 7 come from the design, and items 8 to 13 come from the build.
 The Devices selection fence is recorded, not active.
 The Users provider drops the late answers of an earlier person, and the Devices provider keeps them.
 
-The S1 design addendum and its card plan come next (`docs/workflows/ou-scoped-access.md:72`).
+The S1 design addendum and its card plan come next (`docs/workflows/ou-scoped-access.md:72` at `dea8995`).
 
 ### Google users slice S3 Attribute values (signed off 2026-11-28)
 
