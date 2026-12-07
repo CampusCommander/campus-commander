@@ -1,0 +1,160 @@
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
+import { join } from 'node:path';
+import test from 'node:test';
+import {
+  RunLifecycle,
+  boundedStep,
+  errorText,
+  stopChild,
+} from './run-lifecycle.mjs';
+
+const fixture = join(import.meta.dirname, 'run-lifecycle-exit.fixture.mjs');
+
+/** Run the fixture test file and collect its answer. */
+const runFixture = () => {
+  // A test-runner child inherits NODE_TEST_CONTEXT. The fixture is a separate
+  // run, so it must start without the parent's runner context.
+  const environment = { ...process.env };
+  delete environment.NODE_TEST_CONTEXT;
+  const child = spawn(process.execPath, ['--test', fixture], {
+    env: environment,
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  let output = '';
+  child.stdout.on('data', (bytes) => {
+    output += bytes;
+  });
+  child.stderr.on('data', (bytes) => {
+    output += bytes;
+  });
+  return { child, output: () => output };
+};
+
+test('a run that reaches its limit runs the teardown and ends nonzero inside the exit bound', async () => {
+  const startedAt = Date.now();
+  const { child, output } = runFixture();
+  const [code] = await once(child, 'exit');
+  const elapsedMs = Date.now() - startedAt;
+  assert.equal(code, 1, output());
+  // The fixture limit is 500 ms. The exit bound of the harness is 120 s; this
+  // keeps a wide margin and still catches a process that never ends.
+  assert.ok(elapsedMs < 120000, `the process ran ${elapsedMs} ms`);
+  const text = output();
+  assert.match(
+    text,
+    /failure at step "fixture-check": the 500 ms test limit expired/,
+  );
+  assert.match(text, /browser close exceeded its 300 ms bound; continuing\./);
+  assert.match(text, /fixture teardown continued/);
+});
+
+test('a teardown step keeps its own bound and the next step still runs', async () => {
+  const reports = [];
+  const step = (label, work, timeoutMs) =>
+    boundedStep(label, work, timeoutMs, (message, detail) =>
+      reports.push({ message, detail }),
+    );
+  const teardown = await boundedStep(
+    'teardown (test)',
+    async () => [
+      await step('never settles', () => new Promise(() => undefined), 50),
+      await step('runs after the bound', async () => 'done', 50),
+    ],
+    5000,
+    (message, detail) => reports.push({ message, detail }),
+  );
+  assert.equal(teardown.exceeded, undefined);
+  assert.equal(teardown.value[0].exceeded, true);
+  assert.equal(teardown.value[1].value, 'done');
+  assert.match(reports[0].message, /never settles exceeded its 50 ms bound/);
+  assert.equal(reports[0].detail.exceeded, true);
+});
+
+test('a teardown step that throws is reported and does not stop the teardown', async () => {
+  const reports = [];
+  const step = (label, work, timeoutMs) =>
+    boundedStep(label, work, timeoutMs, (message) => reports.push(message));
+  const teardown = await boundedStep(
+    'teardown (test)',
+    async () => {
+      await step(
+        'docker removal',
+        async () => {
+          throw new Error('cannot remove the container');
+        },
+        1000,
+      );
+      return await step('network removal', async () => 'removed', 1000);
+    },
+    5000,
+    (message) => reports.push(message),
+  );
+  assert.equal(teardown.value.value, 'removed');
+  assert.match(
+    reports.join('\n'),
+    /docker removal failed .*cannot remove the container/,
+  );
+});
+
+test('the teardown runs once when the limit and the finally block both ask', async () => {
+  const lifecycle = new RunLifecycle({
+    label: 'test-run',
+    signal: null,
+    limitMs: 1000,
+  });
+  let runs = 0;
+  lifecycle.bindTeardown(async () => {
+    runs += 1;
+    return 'done';
+  });
+  const [first, second] = await Promise.all([
+    lifecycle.teardown('limit'),
+    lifecycle.teardown('finally'),
+  ]);
+  assert.equal(runs, 1);
+  assert.equal(first.value, 'done');
+  assert.equal(second.value, 'done');
+  assert.equal(lifecycle.teardown('again'), lifecycle.teardown('again'));
+});
+
+test('a child that ignores SIGTERM gets SIGKILL and the stop reports it', async () => {
+  // The child installs a SIGTERM handler that does not exit, and it reports
+  // that the handler is in place before the test signals it.
+  const child = spawn(
+    process.execPath,
+    [
+      '-e',
+      "process.on('SIGTERM', () => {}); console.log('ready'); setInterval(() => {}, 1000);",
+    ],
+    { stdio: ['ignore', 'pipe', 'inherit'] },
+  );
+  await once(child.stdout, 'data');
+  const result = await stopChild(child, {
+    label: 'ignoring child',
+    graceMs: 100,
+    killMs: 5000,
+  });
+  assert.equal(result.stopped, true);
+  assert.equal(result.forced, true);
+  assert.equal(child.signalCode, 'SIGKILL');
+});
+
+test('a child that ends before the stop is not signalled again', async () => {
+  const child = spawn('sh', ['-c', 'exit 0'], { stdio: 'ignore' });
+  await once(child, 'exit');
+  const result = await stopChild(child, {
+    label: 'ended child',
+    graceMs: 100,
+    killMs: 100,
+  });
+  assert.equal(result.stopped, true);
+  assert.equal(result.forced, false);
+});
+
+test('a failure report keeps the error text of an assertion', () => {
+  const error = new Error('the settings field is missing');
+  assert.match(errorText(error), /the settings field is missing/);
+  assert.equal(errorText('plain text'), 'plain text');
+});
