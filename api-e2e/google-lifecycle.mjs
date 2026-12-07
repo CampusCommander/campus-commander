@@ -1,4 +1,5 @@
 import { evidenceSecurity } from './evidence-security.mjs';
+import { readAfterRestart } from './restart-read.mjs';
 import {
   qualificationSignIn,
   qualificationBrowserStep,
@@ -33,27 +34,15 @@ export async function qualifyGoogleLifecycleApi({
     );
     const api = context.request;
     // The API restart before this qualification leaves one connection of the
-    // edge server ended by the restarted API. A GET is idempotent, so a read
-    // that a reset ends runs once more, and the retry is reported. The run of
-    // 2026-11-18 failed here with `read ECONNRESET` on this read.
-    const readAfterRestart = async (url) => {
-      for (let attempt = 1; ; attempt++) {
-        try {
-          return await api.get(url);
-        } catch (error) {
-          if (
-            attempt >= 2 ||
-            !/ECONNRESET|socket hang up/i.test(error?.message ?? '')
-          )
-            throw error;
-          console.log(
-            `The read of ${new URL(url).pathname} after the API restart was reset; retrying once.`,
-          );
-        }
-      }
-    };
+    // edge server ended by the restarted API. The read helper runs one reset
+    // once more and reports the retry. The run of 2026-11-18 failed here with
+    // `read ECONNRESET` on this read.
     const session = await (
-      await readAfterRestart(`${publicOrigin}/api/auth/session`)
+      await readAfterRestart(
+        (url) => api.get(url),
+        `${publicOrigin}/api/auth/session`,
+        { report: console.log },
+      )
     ).json();
     evidenceSecurity.register('csrf-token', session.csrfToken);
     const root = `${publicOrigin}/api/google-connection`;
