@@ -503,7 +503,7 @@ test('one stream carries the job feed and the device feed of a caller with devic
 });
 
 test('a caller without devices:read receives the job feed alone when the sync read denies it', async () => {
-  // PostgreSQL raises 42501 from cc.read_device_sync through cc.device_reader for a caller without
+  // PostgreSQL raises 42501 from cc.read_device_sync through cc.entity_job_reader for a caller without
   // devices:read, and DevicesService answers it with ForbiddenException.
   const db = database([
     ['cc.job_reader', [{ customer_id: CUSTOMER }]],
@@ -547,7 +547,7 @@ test('a caller without devices:read receives the job feed alone when the sync re
 });
 
 test('a jobs:manage-only caller receives the job feed alone', async () => {
-  // cc.job_reader admits jobs:manage, so this caller opens the job feed. cc.device_reader still
+  // cc.job_reader admits jobs:manage, so this caller opens the job feed. cc.entity_job_reader still
   // denies the protected sync read of the device feed.
   const db = database([
     ['cc.job_reader', [{ customer_id: CUSTOMER }]],

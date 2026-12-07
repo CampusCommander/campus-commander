@@ -10,6 +10,7 @@ import {
   userEntrySchema,
   userPredicateSchema,
   userRowSchema,
+  userStreamEventSchema,
   type UserDetail,
   type UserPredicate,
   type UserQuery,
@@ -194,7 +195,8 @@ export const userDescriptor: EntityDescriptor<
   row: userRow,
   detail: userDetail,
   refreshingFilter: "entity_type='user'",
-  gateSql: 'SELECT r.customer_id,r.generation FROM cc.user_reader($1,$2) r',
+  gateSql:
+    "SELECT r.customer_id,r.generation FROM cc.entity_job_reader($1,$2,'user') r",
   selectionSelect: 'u.user_id,u.removed_at',
   countAlias: 'users',
   inventory: { table: 'cc.user_sync_state', countColumn: 'user_count' },
@@ -219,6 +221,13 @@ export const userDescriptor: EntityDescriptor<
     prefix: 'cc:user-selection:',
     predicate: userPredicateSchema,
     removedColumn: 'removed_at',
+  },
+  readAction: 'users:read',
+  stream: {
+    schema: userStreamEventSchema,
+    jobFinishedType: true,
+    extraEvents: ['schema-change'],
+    hiddenFailures: ['failure'],
   },
 };
 

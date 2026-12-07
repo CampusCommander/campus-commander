@@ -132,17 +132,26 @@ CREATE TABLE cc.entity_sync_batches (
   PRIMARY KEY(job_id,batch)
 );
 
-CREATE FUNCTION cc.device_reader(p_actor uuid,p_version integer) RETURNS cc.google_connection
+-- The read gate of one entity type, and the one read gate of both entity routes (design D5).
+-- A device refresh needs devices:read and a user refresh needs users:read (document A section 8).
+-- The message of a device refusal stays as 016 answered it, and a user refusal keeps the message
+-- of the 021 gate that this function replaces.
+CREATE FUNCTION cc.entity_job_reader(p_actor uuid,p_version integer,p_type text) RETURNS cc.google_connection
 LANGUAGE plpgsql STABLE SECURITY DEFINER SET search_path=pg_catalog,cc AS $$
-DECLARE connection cc.google_connection;
+DECLARE connection cc.google_connection; required text;
 BEGIN
+  required:=CASE p_type WHEN 'device' THEN 'devices:read' WHEN 'user' THEN 'users:read' END;
+  IF required IS NULL THEN
+    RAISE EXCEPTION 'The entity type is invalid.' USING ERRCODE='22023';
+  END IF;
   SELECT * INTO connection FROM cc.google_connection WHERE singleton;
   IF NOT EXISTS(SELECT 1 FROM cc.application_principals p
       WHERE p.id=p_actor AND p.enabled AND p.permission_version=p_version) OR
-    NOT EXISTS(SELECT 1 FROM cc.application_grants g WHERE g.principal_id=p_actor AND g.action='devices:read' AND (
+    NOT EXISTS(SELECT 1 FROM cc.application_grants g WHERE g.principal_id=p_actor AND g.action=required AND (
       g.scope='{"kind":"platform"}'::jsonb OR
       (g.scope->>'kind'='district' AND g.scope->>'customerId'=connection.customer_id))) THEN
-    RAISE EXCEPTION 'Device read authority is required.' USING ERRCODE='42501';
+    RAISE EXCEPTION '%',CASE p_type WHEN 'user' THEN 'User read authority is required.'
+      ELSE 'Device read authority is required.' END USING ERRCODE='42501';
   END IF;
   RETURN connection;
 END;
@@ -170,7 +179,7 @@ CREATE FUNCTION cc.read_device_sync(p_actor uuid,p_version integer) RETURNS json
 LANGUAGE plpgsql STABLE SECURITY DEFINER SET search_path=pg_catalog,cc AS $$
 DECLARE connection cc.google_connection;
 BEGIN
-  connection:=cc.device_reader(p_actor,p_version);
+  connection:=cc.entity_job_reader(p_actor,p_version,'device');
   IF connection.customer_id IS NULL THEN RETURN NULL; END IF;
   RETURN cc.visible_device_sync(p_actor,p_version,connection.customer_id);
 END;
@@ -181,7 +190,7 @@ CREATE FUNCTION cc.request_device_sync(p_actor uuid,p_version integer,p_customer
 LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,cc AS $$
 DECLARE connection cc.google_connection; prior cc.device_sync_state; header record; now_at timestamptz;
 BEGIN
-  connection:=cc.device_reader(p_actor,p_version);
+  connection:=cc.entity_job_reader(p_actor,p_version,'device');
   IF connection.customer_id IS DISTINCT FROM p_customer OR connection.generation IS DISTINCT FROM p_generation OR
     connection.active IS NOT TRUE THEN
     RAISE EXCEPTION 'The Google connection changed.' USING DETAIL='connection-changed';
@@ -215,7 +224,7 @@ BEGIN
   PERFORM 1 FROM cc.application_principals p WHERE p.id=prior.sync_actor FOR KEY SHARE;
   PERFORM 1 FROM cc.google_connection c WHERE c.customer_id=p_customer FOR KEY SHARE;
   now_at:=clock_timestamp();
-  connection:=cc.device_reader(p_actor,p_version);
+  connection:=cc.entity_job_reader(p_actor,p_version,'device');
   IF connection.customer_id IS DISTINCT FROM p_customer OR connection.generation IS DISTINCT FROM p_generation OR
     connection.active IS NOT TRUE THEN
     RAISE EXCEPTION 'The Google connection changed.' USING DETAIL='connection-changed';
@@ -246,7 +255,7 @@ CREATE FUNCTION cc.abandon_device_sync(p_actor uuid,p_version integer,p_customer
 LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,cc AS $$
 DECLARE pending cc.device_sync_state; header record; now_at timestamptz;
 BEGIN
-  PERFORM cc.device_reader(p_actor,p_version);
+  PERFORM cc.entity_job_reader(p_actor,p_version,'device');
   IF p_failure IS DISTINCT FROM 'orchestration-unavailable' THEN
     RAISE EXCEPTION 'Only an undispatched sync can be abandoned.' USING ERRCODE='22023';
   END IF;
@@ -805,7 +814,7 @@ CREATE FUNCTION cc.create_entity_sync_job(p_actor uuid,p_version integer,p_custo
 LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,cc AS $$
 DECLARE connection cc.google_connection; job cc.entity_sync_jobs; now_at timestamptz;
 BEGIN
-  connection:=cc.device_reader(p_actor,p_version);
+  connection:=cc.entity_job_reader(p_actor,p_version,'device');
   IF connection.customer_id IS DISTINCT FROM p_customer OR connection.active IS NOT TRUE THEN
     RAISE EXCEPTION 'The Google connection changed.' USING DETAIL='connection-changed';
   END IF;
@@ -826,7 +835,7 @@ BEGIN
   PERFORM 1 FROM cc.application_principals p WHERE p.id=p_actor FOR KEY SHARE;
   PERFORM 1 FROM cc.google_connection c WHERE c.customer_id=p_customer FOR KEY SHARE;
   now_at:=clock_timestamp();
-  connection:=cc.device_reader(p_actor,p_version);
+  connection:=cc.entity_job_reader(p_actor,p_version,'device');
   IF connection.customer_id IS DISTINCT FROM p_customer OR connection.active IS NOT TRUE THEN
     RAISE EXCEPTION 'The Google connection changed.' USING DETAIL='connection-changed';
   END IF;
@@ -857,7 +866,7 @@ CREATE FUNCTION cc.abandon_entity_sync_job(p_actor uuid,p_version integer,p_cust
 LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,cc AS $$
 DECLARE header record; job cc.entity_sync_jobs; now_at timestamptz;
 BEGIN
-  PERFORM cc.device_reader(p_actor,p_version);
+  PERFORM cc.entity_job_reader(p_actor,p_version,'device');
   -- S2: a null identifier never matches a header.
   IF p_customer IS NULL OR p_job IS NULL THEN
     RAISE EXCEPTION 'The job changed.' USING DETAIL='entity-sync-changed';
@@ -985,7 +994,7 @@ END;
 $$;
 
 REVOKE ALL ON cc.device_sync_state,cc.devices,cc.entity_sync_jobs,cc.entity_sync_batches FROM PUBLIC;
-REVOKE ALL ON FUNCTION cc.device_reader(uuid,integer),cc.device_sync_projection(text),
+REVOKE ALL ON FUNCTION cc.entity_job_reader(uuid,integer,text),cc.device_sync_projection(text),
   cc.read_device_sync(uuid,integer),cc.request_device_sync(uuid,integer,text,integer,uuid,uuid),
   cc.abandon_device_sync(uuid,integer,text,uuid,text),cc.claim_device_sync(text,uuid,uuid),
   cc.device_sync_lease(text,uuid,uuid),cc.device_record(cc.devices,text),

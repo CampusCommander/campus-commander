@@ -120,7 +120,7 @@ before(async () => {
   defaultRoute = async (text) => {
     if (text.includes('cc.read_user_sync'))
       return { rows: [{ result: syncState }] };
-    if (text.includes('cc.user_reader'))
+    if (text.includes('cc.entity_job_reader'))
       return { rows: [{ customer_id: customer, generation: 1 }] };
     if (text.includes('AS suspended_users')) return { rows: groups };
     return { rows: [] };
@@ -278,7 +278,7 @@ test('a caller with users:read reads the Fleet Status object itself', async () =
   assert.deepEqual(checks, ['users:read']);
   assert.equal(statements.length, 3, JSON.stringify(statements));
   assert.match(statements[0].text, /cc\.read_user_sync/);
-  assert.match(statements[1].text, /cc\.user_reader/);
+  assert.match(statements[1].text, /cc\.entity_job_reader/);
   assert.match(statements[2].text, /AS suspended_users/);
 });
 
@@ -337,7 +337,7 @@ test('a caller with neither read action answers 403 and reads no count', async (
   assert.equal(countStatement(), undefined);
 });
 
-test('a caller that cc.user_reader refuses answers 403 forbidden', async () => {
+test('a caller that cc.entity_job_reader refuses answers 403 forbidden', async () => {
   routeRespond = async (text) => {
     if (text.includes('cc.read_user_sync'))
       return { rows: [{ result: syncState }] };

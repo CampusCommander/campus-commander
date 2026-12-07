@@ -1,24 +1,8 @@
 -- The users API of slice S1 (design card K8).
--- It adds the read gate of the user routes, the user sync state read, the abandon of a user sync,
--- the category read of document B section 9, and the credential of that read.
--- Every gate accepts users:read, where the device gate accepts devices:read (document A section 8).
-
--- The read gate of the users routes. It mirrors 016 cc.device_reader with users:read.
-CREATE FUNCTION cc.user_reader(p_actor uuid,p_version integer) RETURNS cc.google_connection
-LANGUAGE plpgsql STABLE SECURITY DEFINER SET search_path=pg_catalog,cc AS $$
-DECLARE connection cc.google_connection;
-BEGIN
-  SELECT * INTO connection FROM cc.google_connection WHERE singleton;
-  IF NOT EXISTS(SELECT 1 FROM cc.application_principals p
-      WHERE p.id=p_actor AND p.enabled AND p.permission_version=p_version) OR
-    NOT EXISTS(SELECT 1 FROM cc.application_grants g WHERE g.principal_id=p_actor AND g.action='users:read' AND (
-      g.scope='{"kind":"platform"}'::jsonb OR
-      (g.scope->>'kind'='district' AND g.scope->>'customerId'=connection.customer_id))) THEN
-    RAISE EXCEPTION 'User read authority is required.' USING ERRCODE='42501';
-  END IF;
-  RETURN connection;
-END;
-$$;
+-- It adds the user sync state read, the abandon of a user sync, the category read of document B
+-- section 9, and the credential of that read.
+-- Its read gate is 016 cc.entity_job_reader with the type `user`, which accepts users:read where
+-- the device type accepts devices:read (document A section 8).
 
 -- The user sync state as its requester, or as a person who reads jobs, may see it.
 -- It repeats 017 cc.visible_device_sync without the telemetry part of the device state.
@@ -42,7 +26,7 @@ CREATE FUNCTION cc.read_user_sync(p_actor uuid,p_version integer) RETURNS jsonb
 LANGUAGE plpgsql STABLE SECURITY DEFINER SET search_path=pg_catalog,cc AS $$
 DECLARE connection cc.google_connection;
 BEGIN
-  connection:=cc.user_reader(p_actor,p_version);
+  connection:=cc.entity_job_reader(p_actor,p_version,'user');
   IF connection.customer_id IS NULL THEN RETURN NULL; END IF;
   RETURN cc.visible_user_sync(p_actor,p_version,connection.customer_id);
 END;
@@ -55,7 +39,7 @@ RETURNS jsonb
 LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,cc AS $$
 DECLARE pending cc.user_sync_state; header record; now_at timestamptz;
 BEGIN
-  PERFORM cc.user_reader(p_actor,p_version);
+  PERFORM cc.entity_job_reader(p_actor,p_version,'user');
   -- S1: the gate reads before the locks. The abandon repeats it after the waits below, so a
   -- revocation that lands during a wait refuses the write (review round 1, R3).
   IF p_failure IS DISTINCT FROM 'orchestration-unavailable' THEN
@@ -82,7 +66,7 @@ BEGIN
   now_at:=clock_timestamp();
   -- S1: the gates read again after every wait and before the writes. A revocation that committed
   -- during a wait refuses this call with 42501 (R3).
-  PERFORM cc.user_reader(p_actor,p_version);
+  PERFORM cc.entity_job_reader(p_actor,p_version,'user');
   UPDATE cc.user_sync_state SET failure=p_failure,failure_requested_by=sync_actor,checked_at=now_at,
     sync_id=NULL,sync_actor=NULL,sync_generation=NULL,sync_attempt=NULL,sync_expires_at=NULL
   WHERE customer_id=p_customer;
@@ -181,7 +165,7 @@ CREATE FUNCTION cc.read_user_attribute_categories(p_actor uuid,p_version integer
 LANGUAGE plpgsql STABLE SECURITY DEFINER SET search_path=pg_catalog,cc AS $$
 DECLARE connection cc.google_connection;
 BEGIN
-  connection:=cc.user_reader(p_actor,p_version);
+  connection:=cc.entity_job_reader(p_actor,p_version,'user');
   IF connection.customer_id IS NULL THEN RETURN NULL; END IF;
   RETURN cc.user_attribute_categories_projection(connection.customer_id);
 END;
@@ -196,12 +180,12 @@ CREATE FUNCTION cc.replace_user_attribute_categories(p_actor uuid,p_version inte
 LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,cc AS $$
 DECLARE connection cc.google_connection; item jsonb;
 BEGIN
-  connection:=cc.user_reader(p_actor,p_version);
+  connection:=cc.entity_job_reader(p_actor,p_version,'user');
   IF connection.customer_id IS DISTINCT FROM p_customer THEN
     RAISE EXCEPTION 'The Google connection changed.' USING DETAIL='connection-changed';
   END IF;
   PERFORM pg_advisory_xact_lock(hashtext('cc:user_attribute_categories'),hashtext(p_customer));
-  PERFORM cc.user_reader(p_actor,p_version);
+  PERFORM cc.entity_job_reader(p_actor,p_version,'user');
   IF p_read_at IS NULL OR jsonb_typeof(p_categories) IS DISTINCT FROM 'array' OR
     jsonb_array_length(p_categories)>100 THEN
     RAISE EXCEPTION 'The category set is invalid.' USING ERRCODE='22023';
@@ -252,7 +236,7 @@ BEGIN
 END;
 $$;
 
-REVOKE ALL ON FUNCTION cc.user_reader(uuid,integer),cc.visible_user_sync(uuid,integer,text),
+REVOKE ALL ON FUNCTION cc.visible_user_sync(uuid,integer,text),
   cc.read_user_sync(uuid,integer),cc.abandon_user_sync(uuid,integer,text,uuid,text),
   cc.user_attribute_categories_projection(text),cc.read_user_attribute_categories(uuid,integer),
   cc.replace_user_attribute_categories(uuid,integer,text,jsonb,timestamptz),

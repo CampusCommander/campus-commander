@@ -16,7 +16,7 @@ export const USER_CATEGORY_DEADLINE_MILLISECONDS = 25_000;
 
 /** The connection, the cache, the credential, and the Google read of one category read. */
 export interface UserCategoryPort {
-  /** The connected customer from cc.user_reader. Null means no connection. */
+  /** The connected customer from cc.entity_job_reader. Null means no connection. */
   connection(
     session: SessionResponse,
   ): Promise<{ customerId: string; generation: number } | null>;

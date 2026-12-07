@@ -132,14 +132,14 @@ export async function qualifyUserApi({
     await check(
       'K8 the read gate accepts users:read for the district',
       async () => {
-        const row = await adminRow('SELECT * FROM cc.user_reader($1,$2)', [
-          reader,
-          1,
-        ]);
+        const row = await adminRow(
+          "SELECT * FROM cc.entity_job_reader($1,$2,'user')",
+          [reader, 1],
+        );
         assert.equal(row.customer_id, customer);
         assert.equal(row.generation, generation);
         const platformRow = await adminRow(
-          'SELECT * FROM cc.user_reader($1,$2)',
+          "SELECT * FROM cc.entity_job_reader($1,$2,'user')",
           [platform, 1],
         );
         assert.equal(platformRow.customer_id, customer);
@@ -152,7 +152,10 @@ export async function qualifyUserApi({
         '42501',
       );
       await rejects(
-        adminRow('SELECT * FROM cc.user_reader($1,$2)', [deviceOnly, 1]),
+        adminRow("SELECT * FROM cc.entity_job_reader($1,$2,'user')", [
+          deviceOnly,
+          1,
+        ]),
         '42501',
       );
     });
@@ -687,8 +690,8 @@ export async function qualifyUserApi({
       async () => {
         const functions = [
           [
-            'cc.user_reader(uuid,integer)',
-            'SELECT * FROM cc.user_reader($1,$2)',
+            'cc.entity_job_reader(uuid,integer,text)',
+            "SELECT * FROM cc.entity_job_reader($1,$2,'user')",
             [reader, 1],
           ],
           [
