@@ -13,7 +13,9 @@ import { displayOrder } from './order';
 export type Entity = 'devices' | 'users';
 
 /** The identity column of one entity. */
-export function identityColumn(entity: Entity): 'serialNumber' | 'primaryEmail' {
+export function identityColumn(
+  entity: Entity,
+): 'serialNumber' | 'primaryEmail' {
   return entity === 'devices' ? 'serialNumber' : 'primaryEmail';
 }
 
@@ -104,18 +106,22 @@ export async function headers(
   page: Page,
 ): Promise<{ colId: string; text: string }[]> {
   const cells = await page.evaluate(() =>
-    [...document.querySelectorAll('.ag-header-cell')].map((header, domIndex) => {
-      const index = header.getAttribute('aria-colindex');
-      return {
-        colId: header.getAttribute('col-id') ?? '',
-        text: (header.querySelector('.ag-header-cell-text')?.textContent ?? '')
-          .replace(/\s+/g, ' ')
-          .trim(),
-        ariaColIndex: index === null ? null : Number(index),
-        left: Math.round(header.getBoundingClientRect().left),
-        domIndex,
-      };
-    }),
+    [...document.querySelectorAll('.ag-header-cell')].map(
+      (header, domIndex) => {
+        const index = header.getAttribute('aria-colindex');
+        return {
+          colId: header.getAttribute('col-id') ?? '',
+          text: (
+            header.querySelector('.ag-header-cell-text')?.textContent ?? ''
+          )
+            .replace(/\s+/g, ' ')
+            .trim(),
+          ariaColIndex: index === null ? null : Number(index),
+          left: Math.round(header.getBoundingClientRect().left),
+          domIndex,
+        };
+      },
+    ),
   );
   return displayOrder(cells).map(({ colId, text }) => ({ colId, text }));
 }
@@ -171,10 +177,7 @@ export async function columnShown(page: Page, name: string): Promise<boolean> {
 }
 
 /** Open the column menu (the three dots) of one column. */
-export async function openColumnMenu(
-  page: Page,
-  colId: string,
-): Promise<void> {
+export async function openColumnMenu(page: Page, colId: string): Promise<void> {
   await page
     .locator(`.ag-header-cell[col-id="${colId}"] .ag-header-cell-menu-button`)
     .dispatchEvent('click');
@@ -216,10 +219,7 @@ export function filterPopup(page: Page): Locator {
 }
 
 /** Choose one operator of the open filter popup. */
-export async function chooseOperator(
-  page: Page,
-  label: string,
-): Promise<void> {
+export async function chooseOperator(page: Page, label: string): Promise<void> {
   const popup = filterPopup(page);
   await popup.getByRole('combobox', { name: 'Filtering operator' }).click();
   await page.getByRole('option', { name: label, exact: true }).click();
@@ -236,10 +236,7 @@ export async function typeFilterValue(
 }
 
 /** Choose one value of an open set filter popup. */
-export async function chooseSetValue(
-  page: Page,
-  label: string,
-): Promise<void> {
+export async function chooseSetValue(page: Page, label: string): Promise<void> {
   const popup = filterPopup(page);
   await popup.getByText(label, { exact: true }).click();
 }
@@ -287,23 +284,19 @@ export async function removeChip(page: Page, label: string): Promise<void> {
 
 /** Open the editor of one chip by its label. */
 export async function openChip(page: Page, label: string): Promise<Locator> {
-  await page
-    .getByRole('button', { name: label, exact: true })
-    .first()
-    .click();
+  await page.getByRole('button', { name: label, exact: true }).first().click();
   return filterEditor(page);
 }
 
 /** The chip editor of the page. */
 export function filterEditor(page: Page): Locator {
-  return page.locator('app-device-filter [role="dialog"], app-user-filter [role="dialog"]');
+  return page.locator(
+    'app-device-filter [role="dialog"], app-user-filter [role="dialog"]',
+  );
 }
 
 /** Open the chip editor from Add a filter, then choose one field. */
-export async function addFilter(
-  page: Page,
-  field: string,
-): Promise<Locator> {
+export async function addFilter(page: Page, field: string): Promise<Locator> {
   await page.getByRole('button', { name: 'Add a filter' }).click();
   const combobox = page.getByRole('combobox', { name: 'Filter field' });
   await combobox.fill(field);
@@ -343,19 +336,29 @@ export async function statusCounts(
     .first();
   await expect(line).toBeVisible({ timeout: 120_000 });
   const text = (await line.innerText()).replace(/\s+/g, ' ').trim();
-  const found = text.match(/([\d,]+) matching (?:device|devices|user|users) · ([\d,]+) in district/);
+  const found = text.match(
+    /([\d,]+) matching (?:device|devices|user|users) · ([\d,]+) in district/,
+  );
   if (!found)
     throw new Error(`The status bar does not read its counts: ${text}`);
-  return { matching: toNumber(found[1]!), district: toNumber(found[2]!), line: text };
+  return {
+    matching: toNumber(found[1]!),
+    district: toNumber(found[2]!),
+    line: text,
+  };
 }
 
 /** Select every row of the current query with the Select All button. */
 export async function selectAll(page: Page): Promise<number> {
   const button = page.getByRole('button', { name: /^Select All \([\d,]+\)$/ });
-  const name = (await button.getAttribute('aria-label')) ?? (await button.innerText());
+  const name =
+    (await button.getAttribute('aria-label')) ?? (await button.innerText());
   const count = toNumber(name);
   await button.click();
-  const panel = page.getByText(/Total Selected: [\d,]+/).filter({ visible: true }).first();
+  const panel = page
+    .getByText(/Total Selected: [\d,]+/)
+    .filter({ visible: true })
+    .first();
   await expect(panel).toBeVisible({ timeout: 120_000 });
   await expect
     .poll(async () => toNumber(await panel.innerText()), { timeout: 120_000 })
@@ -365,7 +368,9 @@ export async function selectAll(page: Page): Promise<number> {
 
 /** Show only the selected rows, and wait for the query to narrow. */
 export async function showAllSelected(page: Page): Promise<void> {
-  await page.getByRole('button', { name: /^Show All Selected \([\d,]+\)$/ }).click();
+  await page
+    .getByRole('button', { name: /^Show All Selected \([\d,]+\)$/ })
+    .click();
 }
 
 /** Turn Show All Selected off. */
@@ -376,7 +381,10 @@ export async function showAllRows(page: Page): Promise<void> {
 
 /** Move the grid to the next page. */
 export async function nextPage(page: Page): Promise<void> {
-  await page.getByRole('button', { name: 'Next Page', exact: true }).first().click();
+  await page
+    .getByRole('button', { name: 'Next Page', exact: true })
+    .first()
+    .click();
 }
 
 /** Answer the page number of the grid, such as `1 of 70`. */
@@ -394,7 +402,9 @@ export async function openDetails(
 ): Promise<string> {
   const index = await rowIndexOf(page, entity, rowIndex);
   const button = page
-    .locator(`.ag-row[row-index="${index}"] button[aria-label^="Open details for "]`)
+    .locator(
+      `.ag-row[row-index="${index}"] button[aria-label^="Open details for "]`,
+    )
     .first();
   const label = (await button.getAttribute('aria-label')) ?? '';
   await button.click();
@@ -405,20 +415,16 @@ export async function openDetails(
 }
 
 /** Move to the next entity from a details page. */
-export async function nextDetail(
-  page: Page,
-  entity: Entity,
-): Promise<void> {
+export async function nextDetail(page: Page, entity: Entity): Promise<void> {
   await page
-    .getByRole('button', { name: entity === 'devices' ? 'Next device' : 'Next user' })
+    .getByRole('button', {
+      name: entity === 'devices' ? 'Next device' : 'Next user',
+    })
     .click();
 }
 
 /** Return to the grid from a details page. */
-export async function backToGrid(
-  page: Page,
-  entity: Entity,
-): Promise<void> {
+export async function backToGrid(page: Page, entity: Entity): Promise<void> {
   await page
     .getByRole('link', {
       name: entity === 'devices' ? 'Back to devices' : 'Back to users',

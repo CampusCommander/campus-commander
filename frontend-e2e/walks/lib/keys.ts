@@ -18,8 +18,7 @@ export interface FocusInfo {
 export async function focused(page: Page): Promise<FocusInfo> {
   return page.evaluate(() => {
     const element = document.activeElement;
-    if (!element)
-      return { tag: '', role: null, ariaLabel: null, text: '' };
+    if (!element) return { tag: '', role: null, ariaLabel: null, text: '' };
     const label = element.getAttribute('aria-label');
     const text = (element.textContent ?? '').replace(/\s+/g, ' ').trim();
     return {

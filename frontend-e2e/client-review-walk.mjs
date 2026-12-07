@@ -13,7 +13,13 @@
  * Exit 2: a check before the run failed.
  */
 import { execFileSync, spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
+import {
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  readdirSync,
+  writeFileSync,
+} from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
@@ -21,7 +27,10 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 export const VARIABLES = {
   url: { name: 'CC_REVIEW_URL', banner: 'Client review:' },
   controlPort: { name: 'CC_MOCK_CONTROL_PORT', banner: 'Mock control URL:' },
-  keyFile: { name: 'CC_MOCK_KEY_FILE', banner: 'Mock service-account file to import:' },
+  keyFile: {
+    name: 'CC_MOCK_KEY_FILE',
+    banner: 'Mock service-account file to import:',
+  },
   adminEmail: { name: 'CC_MOCK_ADMIN_EMAIL', banner: 'Delegated admin email:' },
   shots: { name: 'CC_WALK_SHOTS', banner: 'none' },
 };
@@ -44,7 +53,10 @@ export function repositoryRoot(from = import.meta.url) {
 
 /** The UTC folder name of a run. */
 export function runStamp(now = new Date()) {
-  return now.toISOString().replace(/\.\d{3}Z$/, 'Z').replace(/:/g, '-');
+  return now
+    .toISOString()
+    .replace(/\.\d{3}Z$/, 'Z')
+    .replace(/:/g, '-');
 }
 
 /** The arguments after `--`. It refuses a retry count and an unknown argument. */
@@ -56,10 +68,12 @@ export function parseArguments(argv = process.argv.slice(2)) {
     if (value === '--report-only') options.reportOnly = true;
     else if (value === '--help' || value === '-h') options.help = true;
     else if (value === '--grep') options.grep = argv[++index] ?? '';
-    else if (value.startsWith('--grep=')) options.grep = value.slice('--grep='.length);
+    else if (value.startsWith('--grep='))
+      options.grep = value.slice('--grep='.length);
     else if (value === '--retries' || value.startsWith('--retries='))
       throw new Error('The walk runs each step once. A retry hides a failure.');
-    else if (value.startsWith('-')) throw new Error(`Unknown argument: ${value}`);
+    else if (value.startsWith('-'))
+      throw new Error(`Unknown argument: ${value}`);
     else options.passThrough.push(value);
   }
   return options;
@@ -72,7 +86,10 @@ export function readEnvironment(env = process.env) {
 
   const url = raw(VARIABLES.url.name);
   let origin = '';
-  if (!url) errors.push(`${VARIABLES.url.name} is empty. Copy the "${VARIABLES.url.banner}" line.`);
+  if (!url)
+    errors.push(
+      `${VARIABLES.url.name} is empty. Copy the "${VARIABLES.url.banner}" line.`,
+    );
   else {
     try {
       const parsed = new URL(url);
@@ -86,7 +103,9 @@ export function readEnvironment(env = process.env) {
         );
       else origin = parsed.origin;
     } catch {
-      errors.push(`${VARIABLES.url.name} is not an address. Copy the "${VARIABLES.url.banner}" line.`);
+      errors.push(
+        `${VARIABLES.url.name} is not an address. Copy the "${VARIABLES.url.banner}" line.`,
+      );
     }
   }
 
@@ -102,7 +121,9 @@ export function readEnvironment(env = process.env) {
 
   const keyFile = raw(VARIABLES.keyFile.name);
   if (!keyFile)
-    errors.push(`${VARIABLES.keyFile.name} is empty. Copy the "${VARIABLES.keyFile.banner}" line.`);
+    errors.push(
+      `${VARIABLES.keyFile.name} is empty. Copy the "${VARIABLES.keyFile.banner}" line.`,
+    );
   const adminEmail = raw(VARIABLES.adminEmail.name);
   if (!adminEmail)
     errors.push(
@@ -152,9 +173,17 @@ export function stepRows(report) {
           title: stepTitle(spec.title),
           status,
           result:
-            status === 'passed' ? PASS : status === 'skipped' || !last ? NOT_RUN : FAIL,
+            status === 'passed'
+              ? PASS
+              : status === 'skipped' || !last
+                ? NOT_RUN
+                : FAIL,
           expected: false,
-          seconds: Math.round(results.reduce((sum, item) => sum + (item.duration ?? 0), 0) / 100) / 10,
+          seconds:
+            Math.round(
+              results.reduce((sum, item) => sum + (item.duration ?? 0), 0) /
+                100,
+            ) / 10,
           error: firstError(last),
           shots: [],
         });
@@ -190,7 +219,14 @@ export function exitCode(totals) {
 
 /** The report of one run, as markdown. */
 export function formatReport(context) {
-  const { rows, summary: totals, head, startedAt, endedAt, wallSeconds } = context;
+  const {
+    rows,
+    summary: totals,
+    head,
+    startedAt,
+    endedAt,
+    wallSeconds,
+  } = context;
   const lines = [];
   lines.push('# Review walk');
   lines.push('');
@@ -240,7 +276,9 @@ function headCommit() {
 
 /** Ask one address for a JSON answer. */
 async function readJson(address, timeoutMs) {
-  const response = await fetch(address, { signal: AbortSignal.timeout(timeoutMs) });
+  const response = await fetch(address, {
+    signal: AbortSignal.timeout(timeoutMs),
+  });
   const text = (await response.text()).trim();
   return { status: response.status, body: text ? JSON.parse(text) : null };
 }
@@ -249,11 +287,13 @@ async function readJson(address, timeoutMs) {
 export async function checkStack(environment) {
   // The review stack serves a self-signed certificate on a loopback address, and Playwright
   // accepts it through `ignoreHTTPSErrors`. The Node fetch of this check needs the same trust.
-  if (environment.origin.startsWith('https:')) process.env['NODE_TLS_REJECT_UNAUTHORIZED'] = '0';
+  if (environment.origin.startsWith('https:'))
+    process.env['NODE_TLS_REJECT_UNAUTHORIZED'] = '0';
   const failures = [];
   try {
     const app = await readJson(`${environment.origin}/api/application`, 30_000);
-    if (app.status !== 200) failures.push(`GET /api/application answered ${app.status}.`);
+    if (app.status !== 200)
+      failures.push(`GET /api/application answered ${app.status}.`);
   } catch (error) {
     failures.push(`GET /api/application failed: ${error?.message ?? error}`);
   }
@@ -262,7 +302,9 @@ export async function checkStack(environment) {
   try {
     const health = await readJson(`${control}/health`, 10_000);
     if (health.status !== 200 || health.body?.status !== 'ok')
-      failures.push(`The control API health answered ${health.status} with ${health.body?.status}.`);
+      failures.push(
+        `The control API health answered ${health.status} with ${health.body?.status}.`,
+      );
     else {
       const parts = [];
       let version = health.body?.version ? String(health.body.version) : '';
@@ -298,7 +340,9 @@ function writeReport(context) {
   const folder = context.folder;
   mkdirSync(folder, { recursive: true });
   writeFileSync(path.join(folder, 'REPORT.md'), report);
-  process.stdout.write(`${report}\nReport: ${path.join(folder, 'REPORT.md')}\n`);
+  process.stdout.write(
+    `${report}\nReport: ${path.join(folder, 'REPORT.md')}\n`,
+  );
   return exitCode(context.summary);
 }
 
@@ -314,27 +358,40 @@ async function main(argv) {
   const environment = readEnvironment();
   if (environment.errors.length) {
     for (const error of environment.errors) process.stderr.write(`${error}\n`);
-    process.stderr.write(`Start the stack with ${START}, then copy its banner values.\n`);
+    process.stderr.write(
+      `Start the stack with ${START}, then copy its banner values.\n`,
+    );
     return 2;
   }
 
-  const folder = environment.shots || path.join(repositoryRoot(), 'dist/client-review-walk', runStamp());
+  const folder =
+    environment.shots ||
+    path.join(repositoryRoot(), 'dist/client-review-walk', runStamp());
   if (options.reportOnly) {
     const results = path.join(folder, 'results.json');
     if (!existsSync(results)) {
-      process.stderr.write(`No result file at ${results}. Run the walk first.\n`);
+      process.stderr.write(
+        `No result file at ${results}. Run the walk first.\n`,
+      );
       return 2;
     }
     const report = JSON.parse(readFileSync(results, 'utf8'));
-    const rows = stepRows(report).map((row) => ({ ...row, shots: shotsOf(folder, row.id) }));
-    return rows.length ? writeReport({ ...reportContext(folder, rows, options) }) : 1;
+    const rows = stepRows(report).map((row) => ({
+      ...row,
+      shots: shotsOf(folder, row.id),
+    }));
+    return rows.length
+      ? writeReport({ ...reportContext(folder, rows, options) })
+      : 1;
   }
 
   const startedAt = new Date();
   const check = await checkStack(environment);
   if (check.failures.length) {
     for (const failure of check.failures) process.stderr.write(`${failure}\n`);
-    process.stderr.write(`Start the stack with ${START}, then copy its banner values.\n`);
+    process.stderr.write(
+      `Start the stack with ${START}, then copy its banner values.\n`,
+    );
     return 2;
   }
 
@@ -355,13 +412,17 @@ async function main(argv) {
 
   const results = path.join(folder, 'results.json');
   if (!existsSync(results)) {
-    process.stderr.write(`The walk wrote no result file at ${results}. Start the stack with ${START}.\n`);
+    process.stderr.write(
+      `The walk wrote no result file at ${results}. Start the stack with ${START}.\n`,
+    );
     return 2;
   }
-  const rows = stepRows(JSON.parse(readFileSync(results, 'utf8'))).map((row) => ({
-    ...row,
-    shots: shotsOf(folder, row.id),
-  }));
+  const rows = stepRows(JSON.parse(readFileSync(results, 'utf8'))).map(
+    (row) => ({
+      ...row,
+      shots: shotsOf(folder, row.id),
+    }),
+  );
   const endedAt = new Date();
   const context = {
     folder,
@@ -394,7 +455,10 @@ function reportContext(folder, rows) {
   return context;
 }
 
-if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) {
+if (
+  process.argv[1] &&
+  pathToFileURL(process.argv[1]).href === import.meta.url
+) {
   main(process.argv.slice(2))
     .then((code) => {
       process.exitCode = code;

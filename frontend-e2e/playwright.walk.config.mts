@@ -27,10 +27,7 @@ export default defineConfig({
   forbidOnly: true,
   timeout: 900_000,
   expect: { timeout: 30_000 },
-  reporter: [
-    ['list'],
-    ['json', { outputFile: jsonReport }],
-  ],
+  reporter: [['list'], ['json', { outputFile: jsonReport }]],
   outputDir: path.join(outputRoot, 'artifacts'),
   use: {
     baseURL: process.env['CC_REVIEW_URL'],

@@ -9,9 +9,7 @@ import type { BrowserContextOptions } from '@playwright/test';
 import type { WalkEnvironment } from './env';
 
 /** The context options of every walk session. */
-export function browserOptions(
-  env: WalkEnvironment,
-): BrowserContextOptions {
+export function browserOptions(env: WalkEnvironment): BrowserContextOptions {
   return {
     baseURL: env.reviewUrl,
     ignoreHTTPSErrors: true,

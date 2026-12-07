@@ -27,9 +27,14 @@ export async function readSync(
   entity: 'devices' | 'users',
 ): Promise<SyncState | null> {
   const answer = await page.evaluate(async (path: string) => {
-    const response = await fetch(path, { headers: { accept: 'application/json' } });
+    const response = await fetch(path, {
+      headers: { accept: 'application/json' },
+    });
     if (!response.ok) return { status: response.status, sync: null };
-    return { status: response.status, sync: (await response.json()).sync ?? null };
+    return {
+      status: response.status,
+      sync: (await response.json()).sync ?? null,
+    };
   }, `/api/${entity}/sync`);
   return (answer as { sync: SyncState | null }).sync;
 }

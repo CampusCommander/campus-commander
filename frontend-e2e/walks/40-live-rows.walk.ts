@@ -54,7 +54,8 @@ async function liveRows(
   expect(await identityRows(page, entity, identity)).toBe(1);
   await page.evaluate(() => {
     (window as { __walkMarker?: number }).__walkMarker = 1;
-    (window as { __walkNavs?: number }).__walkNavs = performance.getEntriesByType('navigation').length;
+    (window as { __walkNavs?: number }).__walkNavs =
+      performance.getEntriesByType('navigation').length;
   });
 
   const requests: { at: number; path: string }[] = [];
@@ -76,7 +77,9 @@ async function liveRows(
     expect(during.length).toBeGreaterThan(0);
 
     await expect
-      .poll(async () => identityRows(page, entity, identity), { timeout: 120_000 })
+      .poll(async () => identityRows(page, entity, identity), {
+        timeout: 120_000,
+      })
       .toBe(0);
     await shot(page, stepId, 'row-left');
     await expect
@@ -98,7 +101,9 @@ async function liveRows(
     const restored = await waitForSync(page, entity, restoreMark);
     expect(restored.status).toBe('ready');
     await expect
-      .poll(async () => identityRows(page, entity, identity), { timeout: 120_000 })
+      .poll(async () => identityRows(page, entity, identity), {
+        timeout: 120_000,
+      })
       .toBe(1);
     await expect
       .poll(async () => (await statusCounts(page, entity)).district, {

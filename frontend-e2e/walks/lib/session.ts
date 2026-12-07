@@ -76,15 +76,17 @@ export async function connectGoogle(
   env: WalkEnvironment,
 ): Promise<'connected' | 'already-connected'> {
   await page.goto(appUrl(env, '/google-connection'));
-  const prompt = page.getByRole('heading', { name: 'Import a service account' });
+  const prompt = page.getByRole('heading', {
+    name: 'Import a service account',
+  });
   const connected = page.getByRole('heading', { name: 'Customer connected' });
   await expect(prompt.or(connected)).toBeVisible({ timeout: 120_000 });
   if (await connected.isVisible()) return 'already-connected';
 
-  await page.getByLabel('Service-account JSON key file').setInputFiles(env.keyFile);
   await page
-    .getByLabel('Delegated administrator email')
-    .fill(env.adminEmail);
+    .getByLabel('Service-account JSON key file')
+    .setInputFiles(env.keyFile);
+  await page.getByLabel('Delegated administrator email').fill(env.adminEmail);
   await page.getByRole('button', { name: 'Check credentials' }).click();
   await expect(
     page.getByRole('heading', { name: 'Review Google customer' }),
@@ -153,7 +155,9 @@ export async function signedInPage(
 /** Read one application route from the page. The read carries no CSRF token. */
 export async function appGet(page: Page, pathName: string): Promise<AppAnswer> {
   return page.evaluate(async (p: string) => {
-    const response = await fetch(p, { headers: { accept: 'application/json' } });
+    const response = await fetch(p, {
+      headers: { accept: 'application/json' },
+    });
     const text = await response.text();
     let body: unknown = null;
     try {
@@ -174,7 +178,9 @@ export async function appPost(
   return page.evaluate(
     async ({ p, payload }: { p: string; payload: unknown }) => {
       const session = (await (
-        await fetch('/api/auth/session', { headers: { accept: 'application/json' } })
+        await fetch('/api/auth/session', {
+          headers: { accept: 'application/json' },
+        })
       ).json()) as { csrfToken?: string };
       const response = await fetch(p, {
         method: 'POST',
@@ -204,7 +210,9 @@ export async function openByNavigation(
   name: 'Devices' | 'Users' | 'Fleet Status' | 'Job settings',
 ): Promise<void> {
   await page.getByRole('link', { name, exact: true }).click();
-  await expect(page.getByRole('heading', { name, level: 1 })).toContainText(name);
+  await expect(page.getByRole('heading', { name, level: 1 })).toContainText(
+    name,
+  );
 }
 
 /** Open one page of the application by its address. */

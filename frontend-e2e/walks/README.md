@@ -11,13 +11,13 @@ step, from the control API, or from a page sum.
 1. Start the stack: `npm exec -- nx run api-e2e:client-review-mock`.
 2. Export the four values of the start banner:
 
-   | Variable | Value | Banner line |
-   | --- | --- | --- |
-   | `CC_REVIEW_URL` | The HTTPS address of the app | `Client review:` |
-   | `CC_MOCK_CONTROL_PORT` | The port digits at the end of the line | `Mock control URL:` |
-   | `CC_MOCK_KEY_FILE` | The mock credential file | `Mock service-account file to import:` |
-   | `CC_MOCK_ADMIN_EMAIL` | The delegated administrator | `Delegated admin email:` |
-   | `CC_WALK_SHOTS` | The report and screenshot folder | none |
+   | Variable               | Value                                  | Banner line                            |
+   | ---------------------- | -------------------------------------- | -------------------------------------- |
+   | `CC_REVIEW_URL`        | The HTTPS address of the app           | `Client review:`                       |
+   | `CC_MOCK_CONTROL_PORT` | The port digits at the end of the line | `Mock control URL:`                    |
+   | `CC_MOCK_KEY_FILE`     | The mock credential file               | `Mock service-account file to import:` |
+   | `CC_MOCK_ADMIN_EMAIL`  | The delegated administrator            | `Delegated admin email:`               |
+   | `CC_WALK_SHOTS`        | The report and screenshot folder       | none                                   |
 
 3. Run the walk: `npm exec -- nx run frontend-e2e:client-review-walk`.
 4. Read `REPORT.md` in `CC_WALK_SHOTS`.
@@ -45,12 +45,12 @@ real installation changes a real customer.
 
 ## The steps
 
-| File | Steps |
-| --- | --- |
+| File                      | Steps                                                                                                                        |
+| ------------------------- | ---------------------------------------------------------------------------------------------------------------------------- |
 | `10-fleet-status.walk.ts` | FS-01 to FS-13: the overview, the trees, the count links, one Read permission each, the failure states, and the direct loads |
-| `20-devices.walk.ts` | DV-01 to DV-08: columns, filters, details, battery classes, the designed states, selection, paging, and grouping |
-| `30-users.walk.ts` | US-01: the user grid, an attribute column, its filter, selection, refresh, and details |
-| `40-live-rows.walk.ts` | LR-01 and LR-02: a removed device and a removed user leave their grid during a refresh |
+| `20-devices.walk.ts`      | DV-01 to DV-08: columns, filters, details, battery classes, the designed states, selection, paging, and grouping             |
+| `30-users.walk.ts`        | US-01: the user grid, an attribute column, its filter, selection, refresh, and details                                       |
+| `40-live-rows.walk.ts`    | LR-01 and LR-02: a removed device and a removed user leave their grid during a refresh                                       |
 
 ## Add a step
 
@@ -81,19 +81,19 @@ answers the state of a screen.
 
 ## The helpers
 
-| Module | Contents |
-| --- | --- |
-| `env.ts` | The five variables, the URL guard, the port guard, and the screenshot folder |
-| `session.ts` | Sign-in as the review administrator, the Google connect, the stored state, and the app reads |
-| `mock-control.ts` | The fault rules, the entity removal and restore, the domain counts, and the one `fetch` call site |
-| `sync.ts` | Refresh Devices and Refresh Users, and a bounded wait for the finished sync |
-| `grid.ts` | The columns side bar, the column menu, the filter editors, the chips, the selection, the paging, and the details |
-| `order.ts` | The displayed column order, from the column index or the left edge |
-| `fleet-status.ts` | The sections, their rows, the count links, the sync lines, the banners, and the trees |
-| `job-settings.ts` | Read the settings, set the Quota wait limit, and restore the value |
-| `people.ts` | An invitation with one permission, accepted in a second context |
-| `shots.ts` | The screenshots of a step, named `<step id>-<name>.png` |
-| `keys.ts` | Tab movement, and the control that takes focus |
+| Module            | Contents                                                                                                         |
+| ----------------- | ---------------------------------------------------------------------------------------------------------------- |
+| `env.ts`          | The five variables, the URL guard, the port guard, and the screenshot folder                                     |
+| `session.ts`      | Sign-in as the review administrator, the Google connect, the stored state, and the app reads                     |
+| `mock-control.ts` | The fault rules, the entity removal and restore, the domain counts, and the one `fetch` call site                |
+| `sync.ts`         | Refresh Devices and Refresh Users, and a bounded wait for the finished sync                                      |
+| `grid.ts`         | The columns side bar, the column menu, the filter editors, the chips, the selection, the paging, and the details |
+| `order.ts`        | The displayed column order, from the column index or the left edge                                               |
+| `fleet-status.ts` | The sections, their rows, the count links, the sync lines, the banners, and the trees                            |
+| `job-settings.ts` | Read the settings, set the Quota wait limit, and restore the value                                               |
+| `people.ts`       | An invitation with one permission, accepted in a second context                                                  |
+| `shots.ts`        | The screenshots of a step, named `<step id>-<name>.png`                                                          |
+| `keys.ts`         | Tab movement, and the control that takes focus                                                                   |
 
 ## Unit tests
 

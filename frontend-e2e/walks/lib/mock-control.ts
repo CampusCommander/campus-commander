@@ -108,7 +108,9 @@ export async function readDomain(
     spec?: { tier?: string };
   };
   if (!record.customerId)
-    throw new Error('The mock control API answered a domain without a customer ID.');
+    throw new Error(
+      'The mock control API answered a domain without a customer ID.',
+    );
   return {
     customerId: record.customerId,
     counts: record.counts ?? {},
@@ -122,7 +124,9 @@ export async function readHealth(
 ): Promise<{ status: string; domains: number }> {
   const answer = await controlFetch(options, '/health');
   if (answer.status !== 200)
-    throw new Error(`The mock control API answered ${answer.status} for GET /health.`);
+    throw new Error(
+      `The mock control API answered ${answer.status} for GET /health.`,
+    );
   const body = answer.body as { status?: string; domains?: number };
   return { status: body.status ?? '', domains: body.domains ?? 0 };
 }

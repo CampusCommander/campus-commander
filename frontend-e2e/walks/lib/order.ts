@@ -35,8 +35,7 @@ export function displayOrder<T extends OrderedHeader>(
   );
   return [...headers].sort((left, right) => {
     if (indexed) {
-      const byIndex =
-        (left.ariaColIndex ?? 0) - (right.ariaColIndex ?? 0);
+      const byIndex = (left.ariaColIndex ?? 0) - (right.ariaColIndex ?? 0);
       if (byIndex !== 0) return byIndex;
       return left.domIndex - right.domIndex;
     }

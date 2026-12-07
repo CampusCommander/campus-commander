@@ -57,7 +57,10 @@ async function openDevices(page: Page): Promise<void> {
 }
 
 test.describe('Devices walk', () => {
-  test('DV-01 optional columns and a header filter', async ({ page, context }) => {
+  test('DV-01 optional columns and a header filter', async ({
+    page,
+    context,
+  }) => {
     const env = environment();
     await signedInPage(page, context, env);
     await openDevices(page);
@@ -75,11 +78,15 @@ test.describe('Devices walk', () => {
                 : 'notes';
       await showColumn(page, name);
       await expect
-        .poll(async () => (await headerIds(page)).includes(colId), { timeout: 60_000 })
+        .poll(async () => (await headerIds(page)).includes(colId), {
+          timeout: 60_000,
+        })
         .toBe(true);
       await hideColumn(page, name);
       await expect
-        .poll(async () => (await headerIds(page)).includes(colId), { timeout: 60_000 })
+        .poll(async () => (await headerIds(page)).includes(colId), {
+          timeout: 60_000,
+        })
         .toBe(false);
     }
     await showColumn(page, 'Status');
@@ -87,18 +94,27 @@ test.describe('Devices walk', () => {
     await shot(page, 'DV-01', 'columns');
 
     const serial = (
-      await rows(page, 'devices').first().locator('[col-id="serialNumber"]').innerText()
+      await rows(page, 'devices')
+        .first()
+        .locator('[col-id="serialNumber"]')
+        .innerText()
     ).trim();
     const popup = await openFilterFromHeader(page, 'serialNumber');
     await chooseOperator(page, 'Contains');
     await popup.getByRole('textbox').first().fill(serial);
     await applyFilterPopup(page);
-    await expect.poll(async () => (await chips(page)).length, { timeout: 60_000 }).toBe(1);
+    await expect
+      .poll(async () => (await chips(page)).length, { timeout: 60_000 })
+      .toBe(1);
     expect((await chips(page)).join(' | ')).toContain('Serial');
     await expect
-      .poll(async () => (await statusCounts(page, 'devices')).matching, { timeout: 60_000 })
+      .poll(async () => (await statusCounts(page, 'devices')).matching, {
+        timeout: 60_000,
+      })
       .toBe(1);
-    expect((await statusCounts(page, 'devices')).matching).toBeLessThan(before.matching);
+    expect((await statusCounts(page, 'devices')).matching).toBeLessThan(
+      before.matching,
+    );
     await shot(page, 'DV-01', 'header-filter');
     await clearFilters(page);
   });
@@ -114,32 +130,45 @@ test.describe('Devices walk', () => {
     await waitForRows(page, 'devices');
     const before = await statusCounts(page, 'devices');
     const firstSerial = (
-      await rows(page, 'devices').first().locator('[col-id="serialNumber"]').innerText()
+      await rows(page, 'devices')
+        .first()
+        .locator('[col-id="serialNumber"]')
+        .innerText()
     ).trim();
 
     // Text.
     let editor = await addFilter(page, 'Serial');
     await editor.getByLabel('Value').fill(firstSerial);
     await applyEditor(page);
-    await expect.poll(async () => (await chips(page)).length, { timeout: 60_000 }).toBe(1);
-    await expect.poll(async () => (await statusCounts(page, 'devices')).matching).toBe(1);
+    await expect
+      .poll(async () => (await chips(page)).length, { timeout: 60_000 })
+      .toBe(1);
+    await expect
+      .poll(async () => (await statusCounts(page, 'devices')).matching)
+      .toBe(1);
     await removeChip(page, (await chips(page))[0]!);
     await expect.poll(async () => (await chips(page)).length).toBe(0);
     await expect
-      .poll(async () => (await statusCounts(page, 'devices')).matching, { timeout: 120_000 })
+      .poll(async () => (await statusCounts(page, 'devices')).matching, {
+        timeout: 120_000,
+      })
       .toBe(before.matching);
 
     // Set.
     editor = await addFilter(page, 'Battery');
     await editor.getByRole('checkbox', { name: 'Normal' }).check();
     await applyEditor(page);
-    await expect.poll(async () => (await chips(page)).length, { timeout: 60_000 }).toBe(1);
+    await expect
+      .poll(async () => (await chips(page)).length, { timeout: 60_000 })
+      .toBe(1);
     expect((await chips(page))[0]).toContain('Battery · ');
     const normal = (await statusCounts(page, 'devices')).matching;
     await removeChip(page, (await chips(page))[0]!);
     await expect.poll(async () => (await chips(page)).length).toBe(0);
     await expect
-      .poll(async () => (await statusCounts(page, 'devices')).matching, { timeout: 120_000 })
+      .poll(async () => (await statusCounts(page, 'devices')).matching, {
+        timeout: 120_000,
+      })
       .toBe(before.matching);
 
     // Date.
@@ -148,35 +177,49 @@ test.describe('Devices walk', () => {
     await openFilterFromMenu(page, 'autoUpdateThrough');
     await chooseOperator(page, 'Is empty');
     await applyFilterPopup(page);
-    await expect.poll(async () => (await chips(page)).length, { timeout: 60_000 }).toBe(1);
+    await expect
+      .poll(async () => (await chips(page)).length, { timeout: 60_000 })
+      .toBe(1);
     expect((await chips(page))[0]).toBe('Auto-update expiration is empty');
     await removeChip(page, (await chips(page))[0]!);
     await expect.poll(async () => (await chips(page)).length).toBe(0);
     await expect
-      .poll(async () => (await statusCounts(page, 'devices')).matching, { timeout: 120_000 })
+      .poll(async () => (await statusCounts(page, 'devices')).matching, {
+        timeout: 120_000,
+      })
       .toBe(before.matching);
 
     // Organization unit.
     editor = await addFilter(page, 'Organization unit');
-    await editor.getByRole('checkbox', { name: 'Chrome Devices', exact: true }).check();
+    await editor
+      .getByRole('checkbox', { name: 'Chrome Devices', exact: true })
+      .check();
     await applyEditor(page);
-    await expect.poll(async () => (await chips(page)).length, { timeout: 60_000 }).toBe(1);
+    await expect
+      .poll(async () => (await chips(page)).length, { timeout: 60_000 })
+      .toBe(1);
     expect((await chips(page))[0]).toContain('Organization unit · ');
     await removeChip(page, (await chips(page))[0]!);
     await expect.poll(async () => (await chips(page)).length).toBe(0);
     await expect
-      .poll(async () => (await statusCounts(page, 'devices')).matching, { timeout: 120_000 })
+      .poll(async () => (await statusCounts(page, 'devices')).matching, {
+        timeout: 120_000,
+      })
       .toBe(before.matching);
 
     // Clear filters restores the in-district count.
     editor = await addFilter(page, 'Serial');
     await editor.getByLabel('Value').fill(firstSerial);
     await applyEditor(page);
-    await expect.poll(async () => (await statusCounts(page, 'devices')).matching).toBe(1);
+    await expect
+      .poll(async () => (await statusCounts(page, 'devices')).matching)
+      .toBe(1);
     await clearFilters(page);
-    await expect.poll(async () => (await statusCounts(page, 'devices')).matching, {
-      timeout: 60_000,
-    }).toBe(before.district);
+    await expect
+      .poll(async () => (await statusCounts(page, 'devices')).matching, {
+        timeout: 60_000,
+      })
+      .toBe(before.district);
     expect(normal).toBeGreaterThan(0);
     await shot(page, 'DV-02', 'cleared');
   });
@@ -192,19 +235,29 @@ test.describe('Devices walk', () => {
     await chooseOperator(page, 'Contains');
     await popup.getByRole('textbox').first().fill('C');
     await applyFilterPopup(page);
-    await expect.poll(async () => (await chips(page)).length, { timeout: 60_000 }).toBe(1);
+    await expect
+      .poll(async () => (await chips(page)).length, { timeout: 60_000 })
+      .toBe(1);
     const filtered = await statusCounts(page, 'devices');
     const serial = await openDetails(page, 'devices', 0);
-    await expect(page.getByRole('heading', { name: serial, exact: true })).toBeVisible({
+    await expect(
+      page.getByRole('heading', { name: serial, exact: true }),
+    ).toBeVisible({
       timeout: 60_000,
     });
     await nextDetail(page, 'devices');
-    await expect(page.getByRole('heading', { name: serial, exact: true })).toHaveCount(0);
+    await expect(
+      page.getByRole('heading', { name: serial, exact: true }),
+    ).toHaveCount(0);
     await shot(page, 'DV-03', 'next-device');
     await backToGrid(page, 'devices');
-    await expect.poll(async () => (await chips(page)).length, { timeout: 60_000 }).toBe(1);
     await expect
-      .poll(async () => (await statusCounts(page, 'devices')).matching, { timeout: 120_000 })
+      .poll(async () => (await chips(page)).length, { timeout: 60_000 })
+      .toBe(1);
+    await expect
+      .poll(async () => (await statusCounts(page, 'devices')).matching, {
+        timeout: 120_000,
+      })
       .toBe(filtered.matching);
     await shot(page, 'DV-03', 'returned');
     await clearFilters(page);
@@ -233,7 +286,9 @@ test.describe('Devices walk', () => {
         .toBe(true);
       const count = await countOf(page, 'Battery', row.label);
       await land(page, 'Battery', row.label);
-      await expect(page.getByRole('heading', { name: 'Devices', level: 1 })).toBeVisible({
+      await expect(
+        page.getByRole('heading', { name: 'Devices', level: 1 }),
+      ).toBeVisible({
         timeout: 120_000,
       });
       await expect
@@ -265,7 +320,9 @@ test.describe('Devices walk', () => {
       paused = event.requestId;
     });
     await page.reload({ waitUntil: 'commit' });
-    await expect(page.getByText(/Loading devices/)).toBeVisible({ timeout: 60_000 });
+    await expect(page.getByText(/Loading devices/)).toBeVisible({
+      timeout: 60_000,
+    });
     await shot(page, 'DV-05', 'loading');
     if (!paused) throw new Error('The device query did not pause.');
     await cdp.send('Fetch.continueRequest', { requestId: paused });
@@ -286,7 +343,9 @@ test.describe('Devices walk', () => {
     await expect(page.getByText(/Cached inventory/).first()).toBeVisible({
       timeout: 120_000,
     });
-    await expect(page.getByText(/Connection unavailable/).first()).toBeVisible();
+    await expect(
+      page.getByText(/Connection unavailable/).first(),
+    ).toBeVisible();
     await shot(page, 'DV-05', 'offline');
     await context.setOffline(false);
   });
@@ -301,7 +360,9 @@ test.describe('Devices walk', () => {
     const popup = await openFilterFromHeader(page, 'serialNumber');
     await popup.getByRole('textbox').first().fill('C');
     await applyFilterPopup(page);
-    await expect.poll(async () => (await chips(page)).length, { timeout: 60_000 }).toBe(1);
+    await expect
+      .poll(async () => (await chips(page)).length, { timeout: 60_000 })
+      .toBe(1);
     const filtered = await statusCounts(page, 'devices');
 
     const selected = await selectAll(page);
@@ -310,27 +371,38 @@ test.describe('Devices walk', () => {
     await showAllSelected(page);
     await expect.poll(async () => (await chips(page)).length).toBe(1);
     await showAllRows(page);
-    await expect.poll(async () => (await statusCounts(page, 'devices')).matching, {
-      timeout: 60_000,
-    }).toBe(filtered.matching);
+    await expect
+      .poll(async () => (await statusCounts(page, 'devices')).matching, {
+        timeout: 60_000,
+      })
+      .toBe(filtered.matching);
     await shot(page, 'DV-06', 'selection-kept');
     await clearFilters(page);
   });
 
-  test('DV-07 a later page, a device, and the return', async ({ page, context }) => {
+  test('DV-07 a later page, a device, and the return', async ({
+    page,
+    context,
+  }) => {
     const env = environment();
     await signedInPage(page, context, env);
     await openDevices(page);
     const first = await pageNumber(page);
     await nextPage(page);
-    await expect.poll(async () => pageNumber(page), { timeout: 120_000 }).not.toBe(first);
+    await expect
+      .poll(async () => pageNumber(page), { timeout: 120_000 })
+      .not.toBe(first);
     const later = await pageNumber(page);
     const serial = await openDetails(page, 'devices', 0);
-    await expect(page.getByRole('heading', { name: serial, exact: true })).toBeVisible({
+    await expect(
+      page.getByRole('heading', { name: serial, exact: true }),
+    ).toBeVisible({
       timeout: 60_000,
     });
     await backToGrid(page, 'devices');
-    await expect.poll(async () => pageNumber(page), { timeout: 120_000 }).toBe(later);
+    await expect
+      .poll(async () => pageNumber(page), { timeout: 120_000 })
+      .toBe(later);
     await shot(page, 'DV-07', 'page-kept');
   });
 
@@ -367,7 +439,9 @@ test.describe('Devices walk', () => {
       const checkbox = groups.first().getByRole('checkbox').first();
       if (await checkbox.count()) await checkbox.check();
       const serial = await openDetails(page, 'devices', 0);
-      await expect(page.getByRole('heading', { name: serial, exact: true })).toBeVisible({
+      await expect(
+        page.getByRole('heading', { name: serial, exact: true }),
+      ).toBeVisible({
         timeout: 60_000,
       });
       await nextDetail(page, 'devices');
@@ -376,7 +450,8 @@ test.describe('Devices walk', () => {
 
       await page.reload({ waitUntil: 'domcontentloaded' });
       await waitForRows(page, 'devices');
-      if (!(await headerIds(page)).includes('battery')) await showColumn(page, 'Battery');
+      if (!(await headerIds(page)).includes('battery'))
+        await showColumn(page, 'Battery');
     }
   });
 });

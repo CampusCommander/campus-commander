@@ -5,7 +5,12 @@
  * it, and the administrator confirms the invited identity. Each person keeps one page of the
  * application in their own context.
  */
-import { expect, type Browser, type BrowserContext, type Page } from '@playwright/test';
+import {
+  expect,
+  type Browser,
+  type BrowserContext,
+  type Page,
+} from '@playwright/test';
 import type { WalkEnvironment } from './env';
 import { appUrl } from './session';
 import { browserOptions } from './browser';
@@ -25,8 +30,16 @@ export function permissionLabel(
 
 /** The sign-in ID of one invited person. The mock provider serves these three identities. */
 export const IDENTITY = {
-  usersReader: { name: 'Users Reader', signInId: 'review-recipient', button: 'Sign in as review recipient' },
-  devicesReader: { name: 'Devices Reader', signInId: 'review-observer', button: 'Sign in as review observer' },
+  usersReader: {
+    name: 'Users Reader',
+    signInId: 'review-recipient',
+    button: 'Sign in as review recipient',
+  },
+  devicesReader: {
+    name: 'Devices Reader',
+    signInId: 'review-observer',
+    button: 'Sign in as review observer',
+  },
 } as const;
 
 /** Create an invitation with one permission and answer its link. */
@@ -36,7 +49,9 @@ export async function createInvitation(
   person: { name: string; signInId: string },
   permission: 'View users' | 'View devices',
 ): Promise<string> {
-  await page.getByRole('link', { name: 'Platform invitations', exact: true }).click();
+  await page
+    .getByRole('link', { name: 'Platform invitations', exact: true })
+    .click();
   await expect(
     page.getByRole('heading', { name: 'Platform invitations', level: 1 }),
   ).toBeVisible();
@@ -70,7 +85,9 @@ export async function acceptInvitation(
   await expect(
     page.getByRole('heading', { name: 'Accept a platform invitation' }),
   ).toBeVisible();
-  await page.getByRole('button', { name: 'Sign in to accept invitation' }).click();
+  await page
+    .getByRole('button', { name: 'Sign in to accept invitation' })
+    .click();
   await expect(
     page.getByRole('heading', { name: 'Choose a review identity' }),
   ).toBeVisible({ timeout: 60_000 });
@@ -88,15 +105,21 @@ export async function confirmInvitation(
   page: Page,
   person: { name: string; signInId: string },
 ): Promise<void> {
-  const card = page.getByRole('article', { name: `Invitation for ${person.name}` });
+  const card = page.getByRole('article', {
+    name: `Invitation for ${person.name}`,
+  });
   await page.getByRole('button', { name: 'Refresh invitations' }).click();
-  await expect(card.getByRole('button', { name: 'Review identity' })).toBeVisible({
+  await expect(
+    card.getByRole('button', { name: 'Review identity' }),
+  ).toBeVisible({
     timeout: 120_000,
   });
   await card.getByRole('button', { name: 'Review identity' }).click();
   const review = page.getByRole('region', { name: 'Confirm invited identity' });
   await expect(review).toBeVisible();
-  await expect(review.getByText(person.signInId, { exact: true })).toBeVisible();
+  await expect(
+    review.getByText(person.signInId, { exact: true }),
+  ).toBeVisible();
   await review
     .getByRole('checkbox', {
       name: 'I checked the recipient’s identity and permissions.',

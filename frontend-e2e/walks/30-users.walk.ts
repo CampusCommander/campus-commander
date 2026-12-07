@@ -52,14 +52,12 @@ async function openUsers(page: Page): Promise<void> {
 /** Answer one custom attribute column that the district lists at run time. */
 async function customAttribute(page: Page): Promise<string> {
   const panel = await openColumnsPanel(page);
-  const labels = await panel
-    .getByRole('checkbox')
-    .evaluateAll((nodes) =>
-      nodes
-        .map((node) => node.getAttribute('aria-label') ?? '')
-        .filter((label) => label.startsWith('Show '))
-        .map((label) => label.slice('Show '.length)),
-    );
+  const labels = await panel.getByRole('checkbox').evaluateAll((nodes) =>
+    nodes
+      .map((node) => node.getAttribute('aria-label') ?? '')
+      .filter((label) => label.startsWith('Show '))
+      .map((label) => label.slice('Show '.length)),
+  );
   await closeColumnsPanel(page);
   const attributes = labels.filter((label) => !STATIC_COLUMNS.has(label));
   if (!attributes.length)
@@ -92,35 +90,47 @@ test.describe('Users walk', () => {
     await showColumn(page, attribute);
     await waitForRows(page, 'users');
     await expect
-      .poll(async () => (await headers(page)).some((item) => item.text === attribute), {
-        timeout: 60_000,
-      })
+      .poll(
+        async () =>
+          (await headers(page)).some((item) => item.text === attribute),
+        {
+          timeout: 60_000,
+        },
+      )
       .toBe(true);
-    const header = (await headers(page)).find((item) => item.text === attribute);
+    const header = (await headers(page)).find(
+      (item) => item.text === attribute,
+    );
     if (!header)
       throw new Error(`The Users grid shows no column named ${attribute}.`);
     const values = (
-      await page.locator(`.ag-row .ag-cell[col-id="${header.colId}"]`).allInnerTexts()
+      await page
+        .locator(`.ag-row .ag-cell[col-id="${header.colId}"]`)
+        .allInnerTexts()
     ).map((value) => value.trim());
     const value = values.find(Boolean);
     if (!value)
-      throw new Error(`The attribute column ${attribute} holds no value on this page.`);
+      throw new Error(
+        `The attribute column ${attribute} holds no value on this page.`,
+      );
     await shot(page, 'US-01', 'attribute-column');
 
     const editor = await addFilter(page, attribute);
     await editor.getByLabel('Value').fill(value);
     await applyEditor(page);
-    await expect.poll(async () => (await chips(page)).join(' | '), { timeout: 120_000 }).toContain(
-      attribute,
-    );
+    await expect
+      .poll(async () => (await chips(page)).join(' | '), { timeout: 120_000 })
+      .toContain(attribute);
     const filtered = await statusCounts(page, 'users');
     expect(filtered.matching).toBeGreaterThan(0);
     expect(filtered.matching).toBeLessThanOrEqual(filtered.district);
     await shot(page, 'US-01', 'attribute-filter');
     await clearFilters(page);
-    await expect.poll(async () => (await statusCounts(page, 'users')).matching, {
-      timeout: 60_000,
-    }).toBe(initial);
+    await expect
+      .poll(async () => (await statusCounts(page, 'users')).matching, {
+        timeout: 60_000,
+      })
+      .toBe(initial);
 
     // Select every user, then refresh the directory from Fleet Status.
     const selected = await selectAll(page);
@@ -136,23 +146,29 @@ test.describe('Users walk', () => {
     expect(before?.observedAt).not.toBe(refreshed.observedAt);
     await openUsers(page);
     await waitForRows(page, 'users');
-    await expect.poll(async () => (await statusCounts(page, 'users')).matching, {
-      timeout: 60_000,
-    }).toBe(initial);
+    await expect
+      .poll(async () => (await statusCounts(page, 'users')).matching, {
+        timeout: 60_000,
+      })
+      .toBe(initial);
 
     // Open the details of one user, step to the next, and return to the grid.
     const email = await openDetails(page, 'users', 0);
-    await expect(page.getByRole('heading', { name: email, exact: true })).toBeVisible({
+    await expect(
+      page.getByRole('heading', { name: email, exact: true }),
+    ).toBeVisible({
       timeout: 60_000,
     });
     await nextDetail(page, 'users');
     await backToGrid(page, 'users');
     await waitForRows(page, 'users');
-    await expect.poll(async () => (await statusCounts(page, 'users')).matching, {
-      timeout: 60_000,
-    }).toBe(initial);
+    await expect
+      .poll(async () => (await statusCounts(page, 'users')).matching, {
+        timeout: 60_000,
+      })
+      .toBe(initial);
     expect(await cellText(page, 'users', 0, 'primaryEmail')).toContain('@');
-    expect((await rows(page, 'users').count())).toBeGreaterThan(0);
+    expect(await rows(page, 'users').count()).toBeGreaterThan(0);
     await shot(page, 'US-01', 'after-refresh');
   });
 });

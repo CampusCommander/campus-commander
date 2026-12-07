@@ -51,7 +51,11 @@ const HELPERS = [
   ['readDomain', (options) => readDomain(options)],
   ['readHealth', (options) => readHealth(options)],
   ['listFaults', (options) => listFaults(options)],
-  ['addFault', (options) => addFault(options, { kind: 'status', method: 'x', status: 500 })],
+  [
+    'addFault',
+    (options) =>
+      addFault(options, { kind: 'status', method: 'x', status: 500 }),
+  ],
   ['clearFaults', (options) => clearFaults(options)],
   ['removeEntity', (options) => removeEntity(options, 'entity-1')],
   ['restoreEntity', (options) => restoreEntity(options)],
@@ -66,14 +70,24 @@ for (const [name, call] of HELPERS) {
         /CC_MOCK_CONTROL_PORT/,
         `${name} accepted the port ${String(port)}.`,
       );
-      assert.equal(stub.calls.length, 0, `${name} sent a call with the port ${String(port)}.`);
+      assert.equal(
+        stub.calls.length,
+        0,
+        `${name} sent a call with the port ${String(port)}.`,
+      );
     }
   });
 }
 
 test('a valid port gives the control address and nothing else', async () => {
   const stub = stubFetch(
-    JSON.stringify([{ customerId: 'C0123456', counts: { devices: 1 }, spec: { tier: 'medium' } }]),
+    JSON.stringify([
+      {
+        customerId: 'C0123456',
+        counts: { devices: 1 },
+        spec: { tier: 'medium' },
+      },
+    ]),
   );
   await readDomain({ port: '41000', fetchImpl: stub.impl });
   assert.equal(stub.calls.length, 1);
@@ -94,7 +108,11 @@ test('the URL guard refuses http, another host, and an empty value', () => {
       CC_MOCK_KEY_FILE: 'key.json',
       CC_MOCK_ADMIN_EMAIL: 'admin@example.org',
     });
-    assert.notEqual(environment.errors.length, 0, `The URL guard accepted ${url}.`);
+    assert.notEqual(
+      environment.errors.length,
+      0,
+      `The URL guard accepted ${url}.`,
+    );
   }
 });
 
@@ -144,13 +162,32 @@ test('the step rows read each result of a report', () => {
       {
         title: 'Fleet Status walk',
         specs: [
-          { title: 'FS-01 first run', tests: [{ results: [{ status: 'passed', duration: 1500 }] }] },
+          {
+            title: 'FS-01 first run',
+            tests: [{ results: [{ status: 'passed', duration: 1500 }] }],
+          },
           {
             title: 'FS-02 users first',
-            tests: [{ results: [{ status: 'failed', duration: 2500, errors: [{ message: 'boom\ntrace' }] }] }],
+            tests: [
+              {
+                results: [
+                  {
+                    status: 'failed',
+                    duration: 2500,
+                    errors: [{ message: 'boom\ntrace' }],
+                  },
+                ],
+              },
+            ],
           },
-          { title: 'FS-03 overview', tests: [{ results: [{ status: 'timedOut', duration: 3000 }] }] },
-          { title: 'FS-04 trees', tests: [{ results: [{ status: 'interrupted', duration: 500 }] }] },
+          {
+            title: 'FS-03 overview',
+            tests: [{ results: [{ status: 'timedOut', duration: 3000 }] }],
+          },
+          {
+            title: 'FS-04 trees',
+            tests: [{ results: [{ status: 'interrupted', duration: 500 }] }],
+          },
           { title: 'FS-05 links', tests: [{ results: [] }] },
         ],
         suites: [],
@@ -183,7 +220,13 @@ test('an empty selection is not a pass', () => {
 
 test('a report of passing steps reads PASS and exits 0', () => {
   const rows = [
-    { id: 'FS-01', title: 'first run', result: 'PASS', seconds: 12.5, shots: ['FS-01-a.png'] },
+    {
+      id: 'FS-01',
+      title: 'first run',
+      result: 'PASS',
+      seconds: 12.5,
+      shots: ['FS-01-a.png'],
+    },
   ];
   const totals = summary(rows);
   assert.equal(totals.text, 'PASS');

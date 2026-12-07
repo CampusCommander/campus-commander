@@ -44,10 +44,21 @@ import {
   removeEntity,
   restoreEntity,
 } from './lib/mock-control';
-import { quotaWait, restoreQuotaWait, setMinimumQuotaWait } from './lib/job-settings';
+import {
+  quotaWait,
+  restoreQuotaWait,
+  setMinimumQuotaWait,
+} from './lib/job-settings';
 import { shot } from './lib/shots';
 import { focused, tabUntil } from './lib/keys';
-import { cellText, chips, headerIds, headers, showColumn, statusCounts } from './lib/grid';
+import {
+  cellText,
+  chips,
+  headerIds,
+  headers,
+  showColumn,
+  statusCounts,
+} from './lib/grid';
 import {
   IDENTITY,
   acceptInvitation,
@@ -100,16 +111,23 @@ async function nextYear(page: Page): Promise<string> {
 async function openOverview(page: Page): Promise<void> {
   await openFleetStatus(page);
   await expect
-    .poll(async () => (await sectionHeadings(page)).join(' | '), { timeout: 120_000 })
+    .poll(async () => (await sectionHeadings(page)).join(' | '), {
+      timeout: 120_000,
+    })
     .toBe(
       'Devices status | Devices by organization unit | No recent contact | Battery | Auto-update expiration | Users status | Users by organization unit',
     );
 }
 
 /** The unit count of one organization unit row, from the device answer. */
-function unitsUnder(answer: { orgUnits?: { rows: { path: string }[] } }, path: string): number {
+function unitsUnder(
+  answer: { orgUnits?: { rows: { path: string }[] } },
+  path: string,
+): number {
   const rows = answer.orgUnits?.rows ?? [];
-  return rows.filter((row) => row.path === path || row.path.startsWith(`${path}/`)).length;
+  return rows.filter(
+    (row) => row.path === path || row.path.startsWith(`${path}/`),
+  ).length;
 }
 
 test.describe('Fleet Status walk', () => {
@@ -126,19 +144,29 @@ test.describe('Fleet Status walk', () => {
       );
 
     await openFleetStatus(page);
-    await expect(page.getByRole('heading', { name: 'No inventory yet' })).toBeVisible();
-    await expect(page.getByRole('button', { name: 'Refresh Devices' })).toBeVisible();
-    await expect(page.getByRole('button', { name: 'Refresh Users' })).toBeVisible();
+    await expect(
+      page.getByRole('heading', { name: 'No inventory yet' }),
+    ).toBeVisible();
+    await expect(
+      page.getByRole('button', { name: 'Refresh Devices' }),
+    ).toBeVisible();
+    await expect(
+      page.getByRole('button', { name: 'Refresh Users' }),
+    ).toBeVisible();
     await expect(page.locator('div.sections > section.sec')).toHaveCount(0);
     await expect(page.locator('p.fresh')).toHaveCount(0);
     await shot(page, 'FS-01', 'fleet-status-first-run');
 
     await openByNavigation(page, 'Devices');
-    await expect(page.getByRole('heading', { name: 'No device inventory yet' })).toBeVisible();
+    await expect(
+      page.getByRole('heading', { name: 'No device inventory yet' }),
+    ).toBeVisible();
     await shot(page, 'FS-01', 'devices-first-run');
 
     await openByNavigation(page, 'Users');
-    await expect(page.getByRole('heading', { name: 'No user directory yet' })).toBeVisible();
+    await expect(
+      page.getByRole('heading', { name: 'No user directory yet' }),
+    ).toBeVisible();
     await shot(page, 'FS-01', 'users-first-run');
   });
 
@@ -153,8 +181,12 @@ test.describe('Fleet Status walk', () => {
       timeout: 120_000,
     });
     const afterUsers = await headerLines(page);
-    expect(afterUsers.find((line) => line.name === 'Devices')?.age).toBe('Not read yet');
-    expect(afterUsers.find((line) => line.name === 'Users')?.age).toContain('Last full sync');
+    expect(afterUsers.find((line) => line.name === 'Devices')?.age).toBe(
+      'Not read yet',
+    );
+    expect(afterUsers.find((line) => line.name === 'Users')?.age).toContain(
+      'Last full sync',
+    );
     await shot(page, 'FS-02', 'users-only');
 
     const devices = await refreshDevicesFromFleetStatus(page);
@@ -174,19 +206,19 @@ test.describe('Fleet Status walk', () => {
     const all = await sections(page);
     const rows = [...new Set(all.map((item) => item.top))];
     expect(rows).toHaveLength(3);
-    expect(all.filter((item) => item.top === rows[0]).map((item) => item.heading)).toEqual([
+    expect(
+      all.filter((item) => item.top === rows[0]).map((item) => item.heading),
+    ).toEqual([
       'Devices status',
       'Devices by organization unit',
       'No recent contact',
     ]);
-    expect(all.filter((item) => item.top === rows[1]).map((item) => item.heading)).toEqual([
-      'Battery',
-      'Auto-update expiration',
-      'Users status',
-    ]);
-    expect(all.filter((item) => item.top === rows[2]).map((item) => item.heading)).toEqual([
-      'Users by organization unit',
-    ]);
+    expect(
+      all.filter((item) => item.top === rows[1]).map((item) => item.heading),
+    ).toEqual(['Battery', 'Auto-update expiration', 'Users status']);
+    expect(
+      all.filter((item) => item.top === rows[2]).map((item) => item.heading),
+    ).toEqual(['Users by organization unit']);
 
     const deviceAnswer = await readDevices(page);
     const userAnswer = await readUsers(page);
@@ -200,27 +232,31 @@ test.describe('Fleet Status walk', () => {
 
     expect(deviceCount('Active')).toBe(deviceAnswer.devices?.active);
     expect(deviceCount('Disabled')).toBe(deviceAnswer.devices?.disabled);
-    expect(deviceCount('Deprovisioned')).toBe(deviceAnswer.devices?.deprovisioned);
-    expect(deviceCount('In district')).toBe(deviceAnswer.devices?.total);
-    expect(deviceCount('Active')! + deviceCount('Disabled')! + deviceCount('Deprovisioned')!).toBe(
-      deviceCount('In district'),
+    expect(deviceCount('Deprovisioned')).toBe(
+      deviceAnswer.devices?.deprovisioned,
     );
+    expect(deviceCount('In district')).toBe(deviceAnswer.devices?.total);
+    expect(
+      deviceCount('Active')! +
+        deviceCount('Disabled')! +
+        deviceCount('Deprovisioned')!,
+    ).toBe(deviceCount('In district'));
 
     expect(userCount('Active')).toBe(userAnswer.users?.active);
     expect(userCount('Suspended')).toBe(userAnswer.users?.suspended);
     expect(userCount('Archived')).toBe(userAnswer.users?.archived);
     expect(userCount('In district')).toBe(userAnswer.users?.total);
-    expect(userCount('Active')! + userCount('Suspended')! + userCount('Archived')!).toBe(
-      userCount('In district'),
-    );
+    expect(
+      userCount('Active')! + userCount('Suspended')! + userCount('Archived')!,
+    ).toBe(userCount('In district'));
     expect(userCount('Admins')).toBe(userAnswer.users?.admins);
     expect(userCount('Admins without 2-step verification')).toBe(
       userAnswer.users?.adminsWithoutTwoStep,
     );
     expect(userCount('Admins without 2-step verification')!).toBeGreaterThan(0);
-    expect(userCount('Admins without 2-step verification')!).toBeLessThanOrEqual(
-      userCount('Admins')!,
-    );
+    expect(
+      userCount('Admins without 2-step verification')!,
+    ).toBeLessThanOrEqual(userCount('Admins')!);
 
     const sum = (values: (number | undefined)[]) =>
       values.reduce<number>((total, value) => total + (value ?? 0), 0);
@@ -276,8 +312,12 @@ test.describe('Fleet Status walk', () => {
     const heightBefore = await pageHeight(page);
 
     const deviceRegion = treeBox(page, 'Devices by organization unit rows');
-    await deviceRegion.getByRole('button', { name: 'Expand /Chrome Devices' }).click();
-    await deviceRegion.getByRole('button', { name: 'Expand /Student Accounts' }).click();
+    await deviceRegion
+      .getByRole('button', { name: 'Expand /Chrome Devices' })
+      .click();
+    await deviceRegion
+      .getByRole('button', { name: 'Expand /Student Accounts' })
+      .click();
     const deviceBox = await deviceRegion.boundingBox();
     expect(deviceBox!.height).toBeLessThanOrEqual(239);
     expect(await pageHeight(page)).toBe(heightBefore);
@@ -327,7 +367,10 @@ test.describe('Fleet Status walk', () => {
     await shot(page, 'FS-04', 'user-tree-scrolled');
   });
 
-  test('FS-05 each count link of the walkthrough', async ({ page, context }) => {
+  test('FS-05 each count link of the walkthrough', async ({
+    page,
+    context,
+  }) => {
     const env = environment();
     await signedInPage(page, context, env);
     await openOverview(page);
@@ -337,7 +380,13 @@ test.describe('Fleet Status walk', () => {
     const later = await nextYear(page);
     const deviceUnits = unitsUnder(deviceAnswer, '/Chrome Devices');
     const userUnits = unitsUnder(
-      { orgUnits: { rows: (userAnswer.orgUnits?.rows ?? []).map((row) => ({ path: row.path })) } },
+      {
+        orgUnits: {
+          rows: (userAnswer.orgUnits?.rows ?? []).map((row) => ({
+            path: row.path,
+          })),
+        },
+      },
       '/Employees',
     );
 
@@ -347,9 +396,17 @@ test.describe('Fleet Status walk', () => {
       chips: string[];
       units?: number;
     }[] = [
-      { section: 'Devices status', label: 'Disabled', chips: ['Status · Disabled'] },
+      {
+        section: 'Devices status',
+        label: 'Disabled',
+        chips: ['Status · Disabled'],
+      },
       { section: 'Devices status', label: 'In district', chips: [] },
-      { section: 'Users status', label: 'Suspended', chips: ['Status · Suspended'] },
+      {
+        section: 'Users status',
+        label: 'Suspended',
+        chips: ['Status · Suspended'],
+      },
       { section: 'Users status', label: 'In district', chips: [] },
       {
         section: 'Users status',
@@ -359,7 +416,10 @@ test.describe('Fleet Status walk', () => {
       {
         section: 'Auto-update expiration',
         label: 'Expired',
-        chips: ['Status · Active, Disabled', `Auto-update expiration before: ${day}`],
+        chips: [
+          'Status · Active, Disabled',
+          `Auto-update expiration before: ${day}`,
+        ],
       },
       {
         section: 'Auto-update expiration',
@@ -385,7 +445,10 @@ test.describe('Fleet Status walk', () => {
       {
         section: 'Devices by organization unit',
         label: 'Chrome Devices',
-        chips: ['Status · Active, Disabled', `Organization unit · ${deviceUnits} units`],
+        chips: [
+          'Status · Active, Disabled',
+          `Organization unit · ${deviceUnits} units`,
+        ],
       },
       {
         section: 'Users by organization unit',
@@ -404,11 +467,17 @@ test.describe('Fleet Status walk', () => {
         .toBe(item.chips.length);
       expect(await chips(page)).toEqual(item.chips);
       await expect
-        .poll(async () => (await statusCounts(page, entity)).matching, { timeout: 120_000 })
+        .poll(async () => (await statusCounts(page, entity)).matching, {
+          timeout: 120_000,
+        })
         .toBe(count);
       await expect(page.locator('.grid-message')).toHaveCount(0);
       await expect(page.locator('.action-note')).toHaveCount(0);
-      await shot(page, 'FS-05', `${item.section}-${item.label}`.replace(/[^A-Za-z0-9]+/g, '-'));
+      await shot(
+        page,
+        'FS-05',
+        `${item.section}-${item.label}`.replace(/[^A-Za-z0-9]+/g, '-'),
+      );
     }
   });
 
@@ -420,14 +489,22 @@ test.describe('Fleet Status walk', () => {
     await signedInPage(page, context, env);
     await openOverview(page);
 
-    const count = await countOf(page, 'Users status', 'Admins without 2-step verification');
+    const count = await countOf(
+      page,
+      'Users status',
+      'Admins without 2-step verification',
+    );
     const pressed = await tabUntil(page, (info) => {
       const label = info.ariaLabel ?? '';
-      return info.tag === 'a' && /admins without 2-step verification/.test(label);
+      return (
+        info.tag === 'a' && /admins without 2-step verification/.test(label)
+      );
     });
     expect(pressed.tag).toBe('a');
     await page.keyboard.press('Enter');
-    await expect(page.getByRole('heading', { name: 'Users', level: 1 })).toBeVisible();
+    await expect(
+      page.getByRole('heading', { name: 'Users', level: 1 }),
+    ).toBeVisible();
     await expect
       .poll(async () => (await chips(page)).length, { timeout: 120_000 })
       .toBe(3);
@@ -451,13 +528,21 @@ test.describe('Fleet Status walk', () => {
     await expect(header.locator('.ag-header-cell-menu-button')).toHaveCount(1);
     const sortBefore = await header.getAttribute('aria-sort');
     await header.locator('.ag-header-cell-text').click();
-    await expect.poll(async () => header.getAttribute('aria-sort')).toBe(sortBefore);
-    await expect.poll(async () => (await chips(page)).join(' | ')).toContain('Admin role');
+    await expect
+      .poll(async () => header.getAttribute('aria-sort'))
+      .toBe(sortBefore);
+    await expect
+      .poll(async () => (await chips(page)).join(' | '))
+      .toContain('Admin role');
     expect((await statusCounts(page, 'users')).matching).toBe(count);
     await shot(page, 'FS-06', 'admin-role-column');
 
     await openFleetStatus(page);
-    const again = await countOf(page, 'Users status', 'Admins without 2-step verification');
+    const again = await countOf(
+      page,
+      'Users status',
+      'Admins without 2-step verification',
+    );
     await page
       .getByRole('link', { name: /admins without 2-step verification/ })
       .first()
@@ -477,23 +562,39 @@ test.describe('Fleet Status walk', () => {
     const env = environment();
     await signedInPage(page, context, env);
     await openOverview(page);
-    const count = await countOf(page, 'Users status', 'Admins without 2-step verification');
+    const count = await countOf(
+      page,
+      'Users status',
+      'Admins without 2-step verification',
+    );
     await page
       .getByRole('link', { name: /admins without 2-step verification/ })
       .first()
       .click();
-    await expect.poll(async () => (await chips(page)).length, { timeout: 120_000 }).toBe(3);
+    await expect
+      .poll(async () => (await chips(page)).length, { timeout: 120_000 })
+      .toBe(3);
 
     const label = 'Admin role · Super admin, Delegated admin';
     await page.getByRole('button', { name: label, exact: true }).click();
     const editor = page.locator('app-user-filter [role="dialog"]');
-    await expect(editor.getByRole('heading', { name: 'Admin role' })).toBeVisible();
-    await expect(editor.getByRole('checkbox', { name: 'Super admin' })).toBeChecked();
-    await expect(editor.getByRole('checkbox', { name: 'Delegated admin' })).toBeChecked();
-    await expect(editor.getByRole('checkbox', { name: 'Not an admin' })).not.toBeChecked();
+    await expect(
+      editor.getByRole('heading', { name: 'Admin role' }),
+    ).toBeVisible();
+    await expect(
+      editor.getByRole('checkbox', { name: 'Super admin' }),
+    ).toBeChecked();
+    await expect(
+      editor.getByRole('checkbox', { name: 'Delegated admin' }),
+    ).toBeChecked();
+    await expect(
+      editor.getByRole('checkbox', { name: 'Not an admin' }),
+    ).not.toBeChecked();
     await shot(page, 'FS-07', 'editor-mouse');
     await editor.getByRole('button', { name: 'Cancel' }).click();
-    await expect.poll(async () => (await focused(page)).text).toContain('Admin role');
+    await expect
+      .poll(async () => (await focused(page)).text)
+      .toContain('Admin role');
     await shot(page, 'FS-07', 'focus-returned');
 
     await page.keyboard.press('Enter');
@@ -511,30 +612,45 @@ test.describe('Fleet Status walk', () => {
     });
     expect(query.status).toBe(200);
     const pageAnswer = query.body as {
-      page: { rows: { primaryEmail: string; isAdmin: boolean; isDelegatedAdmin: boolean }[] };
+      page: {
+        rows: {
+          primaryEmail: string;
+          isAdmin: boolean;
+          isDelegatedAdmin: boolean;
+        }[];
+      };
     };
     const both = pageAnswer.page.rows.find(
       (row) => row.isAdmin && row.isDelegatedAdmin,
     );
-    if (!both)
-      throw new Error('The mock holds no user with both admin flags.');
+    if (!both) throw new Error('The mock holds no user with both admin flags.');
     const email = both.primaryEmail;
 
     await page.getByRole('button', { name: 'Clear filters' }).click();
     await expect.poll(async () => (await chips(page)).length).toBe(0);
     await page.getByRole('button', { name: 'Add a filter' }).click();
-    await page.getByRole('combobox', { name: 'Filter field' }).fill('Primary email');
-    await page.getByRole('option', { name: 'Primary email', exact: true }).click();
+    await page
+      .getByRole('combobox', { name: 'Filter field' })
+      .fill('Primary email');
+    await page
+      .getByRole('option', { name: 'Primary email', exact: true })
+      .click();
     const emailEditor = page.locator('app-user-filter [role="dialog"]');
-    await expect(emailEditor.getByRole('heading', { name: 'Primary email' })).toBeVisible();
+    await expect(
+      emailEditor.getByRole('heading', { name: 'Primary email' }),
+    ).toBeVisible();
     await emailEditor.getByLabel('Value').fill(email);
     await emailEditor.getByRole('button', { name: 'Apply' }).click();
-    await expect.poll(async () => (await statusCounts(page, 'users')).matching, {
-      timeout: 120_000,
-    }).toBe(1);
+    await expect
+      .poll(async () => (await statusCounts(page, 'users')).matching, {
+        timeout: 120_000,
+      })
+      .toBe(1);
     await showColumn(page, 'Admin role');
     const cell = page
-      .locator('.ag-row:has([col-id="primaryEmail"]) .ag-cell[col-id="adminRole"]')
+      .locator(
+        '.ag-row:has([col-id="primaryEmail"]) .ag-cell[col-id="adminRole"]',
+      )
       .first();
     await expect(cell).toContainText('Super admin');
     await shot(page, 'FS-07', 'both-flags-user');
@@ -555,7 +671,9 @@ test.describe('Fleet Status walk', () => {
       .getByRole('link', { name: /auto-update Expired/ })
       .first()
       .click();
-    await expect.poll(async () => (await chips(page)).length, { timeout: 120_000 }).toBe(2);
+    await expect
+      .poll(async () => (await chips(page)).length, { timeout: 120_000 })
+      .toBe(2);
     expect((await statusCounts(page, 'devices')).matching).toBe(expired);
 
     await showColumn(page, 'Auto-update expiration');
@@ -563,7 +681,9 @@ test.describe('Fleet Status walk', () => {
     expect(ids.indexOf('autoUpdateThrough')).toBe(ids.indexOf('model') + 1);
     const values = (
       await page
-        .locator('.ag-row:has([col-id="serialNumber"]) .ag-cell[col-id="autoUpdateThrough"]')
+        .locator(
+          '.ag-row:has([col-id="serialNumber"]) .ag-cell[col-id="autoUpdateThrough"]',
+        )
         .allInnerTexts()
     ).map((value) => value.trim());
     expect(values.length).toBeGreaterThan(0);
@@ -582,7 +702,9 @@ test.describe('Fleet Status walk', () => {
         .locator('.ag-header-cell[col-id="autoUpdateThrough"]')
         .scrollIntoViewIfNeeded();
       await page
-        .locator('.ag-header-cell[col-id="autoUpdateThrough"] .ag-header-cell-menu-button')
+        .locator(
+          '.ag-header-cell[col-id="autoUpdateThrough"] .ag-header-cell-menu-button',
+        )
         .dispatchEvent('click');
       await page.getByRole('menuitem', { name: 'Filter', exact: true }).click();
       return page.locator('.ag-menu.ag-filter-menu');
@@ -599,21 +721,29 @@ test.describe('Fleet Status walk', () => {
     await page.getByRole('option', { name: 'Is empty', exact: true }).click();
     await popup.locator('.ag-filter-apply-panel-apply-button').click();
     await expect(popup).toBeHidden();
-    await expect.poll(async () => (await chips(page)).join(' | '), {
-      timeout: 120_000,
-    }).toBe('Status · Active, Disabled | Auto-update expiration is empty');
     await expect
-      .poll(async () => (await statusCounts(page, 'devices')).matching, { timeout: 120_000 })
+      .poll(async () => (await chips(page)).join(' | '), {
+        timeout: 120_000,
+      })
+      .toBe('Status · Active, Disabled | Auto-update expiration is empty');
+    await expect
+      .poll(async () => (await statusCounts(page, 'devices')).matching, {
+        timeout: 120_000,
+      })
       .toBe(noData);
     expect(await chips(page)).toContain('Status · Active, Disabled');
     await shot(page, 'FS-08', 'is-empty');
 
     await page
-      .locator('.ag-header-cell[col-id="autoUpdateThrough"] .ag-header-cell-filter-button')
+      .locator(
+        '.ag-header-cell[col-id="autoUpdateThrough"] .ag-header-cell-filter-button',
+      )
       .dispatchEvent('click');
     await expect(popup).toBeVisible();
     await popup.getByRole('button', { name: 'Reset' }).click();
-    await expect.poll(async () => (await chips(page)).length, { timeout: 120_000 }).toBe(1);
+    await expect
+      .poll(async () => (await chips(page)).length, { timeout: 120_000 })
+      .toBe(1);
     expect(await chips(page)).toEqual(['Status · Active, Disabled']);
     const inDistrict = (await readDevices(page)).devices?.total;
     expect((await statusCounts(page, 'devices')).district).toBe(inDistrict);
@@ -627,8 +757,12 @@ test.describe('Fleet Status walk', () => {
   }) => {
     const env = environment();
     await signedInPage(page, context, env);
-    await expect.poll(async () => (await readSync(page, 'devices'))?.status).toBe('ready');
-    await expect.poll(async () => (await readSync(page, 'users'))?.status).toBe('ready');
+    await expect
+      .poll(async () => (await readSync(page, 'devices'))?.status)
+      .toBe('ready');
+    await expect
+      .poll(async () => (await readSync(page, 'users'))?.status)
+      .toBe('ready');
 
     const usersLink = await createInvitation(
       page,
@@ -644,12 +778,17 @@ test.describe('Fleet Status walk', () => {
     );
     await confirmInvitation(page, IDENTITY.usersReader);
     await waitForInviterConfirmation(usersPerson.page);
-    await usersPerson.page.getByRole('link', { name: 'Sign in to Campus Commander' }).click();
+    await usersPerson.page
+      .getByRole('link', { name: 'Sign in to Campus Commander' })
+      .click();
     await usersPerson.page
       .getByRole('button', { name: IDENTITY.usersReader.button })
       .click();
     await expect(
-      usersPerson.page.getByRole('heading', { name: 'Your account', exact: true }),
+      usersPerson.page.getByRole('heading', {
+        name: 'Your account',
+        exact: true,
+      }),
     ).toBeVisible({ timeout: 120_000 });
     const usersNav = await navigationLinks(usersPerson.page);
     expect(usersNav).toEqual(expect.arrayContaining(['Users', 'Fleet Status']));
@@ -677,9 +816,13 @@ test.describe('Fleet Status walk', () => {
       .first()
       .click();
     await expect
-      .poll(async () => (await chips(usersPerson.page)).length, { timeout: 120_000 })
+      .poll(async () => (await chips(usersPerson.page)).length, {
+        timeout: 120_000,
+      })
       .toBe(3);
-    expect((await statusCounts(usersPerson.page, 'users')).matching).toBe(usersCount);
+    expect((await statusCounts(usersPerson.page, 'users')).matching).toBe(
+      usersCount,
+    );
     await shot(usersPerson.page, 'FS-09', 'users-only-landing');
     await usersPerson.context.close();
 
@@ -704,16 +847,24 @@ test.describe('Fleet Status walk', () => {
       .getByRole('button', { name: IDENTITY.devicesReader.button })
       .click();
     await expect(
-      devicesPerson.page.getByRole('heading', { name: 'Your account', exact: true }),
+      devicesPerson.page.getByRole('heading', {
+        name: 'Your account',
+        exact: true,
+      }),
     ).toBeVisible({ timeout: 120_000 });
     const devicesNav = await navigationLinks(devicesPerson.page);
-    expect(devicesNav).toEqual(expect.arrayContaining(['Devices', 'Fleet Status', 'Jobs']));
+    expect(devicesNav).toEqual(
+      expect.arrayContaining(['Devices', 'Fleet Status', 'Jobs']),
+    );
     expect(devicesNav).not.toContain('Users');
     await openFleetStatus(devicesPerson.page);
     await expect
-      .poll(async () => (await sectionHeadings(devicesPerson.page)).join(' | '), {
-        timeout: 120_000,
-      })
+      .poll(
+        async () => (await sectionHeadings(devicesPerson.page)).join(' | '),
+        {
+          timeout: 120_000,
+        },
+      )
       .toBe(
         'Devices status | Devices by organization unit | No recent contact | Battery | Auto-update expiration',
       );
@@ -759,7 +910,9 @@ test.describe('Fleet Status walk', () => {
           timeout: 300_000,
         })
         .not.toBe('');
-      await expect(page.getByText('Failed').first()).toBeVisible({ timeout: 120_000 });
+      await expect(page.getByText('Failed').first()).toBeVisible({
+        timeout: 120_000,
+      });
       const stale = await banners(page);
       expect(stale.map((banner) => banner.title)).toContain(
         'Inventory observation is stale',
@@ -785,7 +938,9 @@ test.describe('Fleet Status walk', () => {
 
       await clearFaults({ port: env.controlPort });
       await refreshDevicesFromFleetStatus(page);
-      await expect.poll(async () => staleCount(page), { timeout: 300_000 }).toBe(0);
+      await expect
+        .poll(async () => staleCount(page), { timeout: 300_000 })
+        .toBe(0);
       expect(await banners(page)).toEqual([]);
       await shot(page, 'FS-10', 'recovered');
     } finally {
@@ -831,26 +986,42 @@ test.describe('Fleet Status walk', () => {
           'Campus Commander could not read battery telemetry during the last refresh.',
         ),
       ).toBeVisible();
-      expect(battery.rows.filter((row) => row.label !== 'Unavailable').every((row) => row.count === 0)).toBe(true);
-      const unavailable = battery.rows.find((row) => row.label === 'Unavailable');
+      expect(
+        battery.rows
+          .filter((row) => row.label !== 'Unavailable')
+          .every((row) => row.count === 0),
+      ).toBe(true);
+      const unavailable = battery.rows.find(
+        (row) => row.label === 'Unavailable',
+      );
       expect(unavailable?.count).toBeGreaterThan(0);
       expect(unavailable?.href).toContain('battery');
-      expect((await section(page, 'Devices status')).rows.map((row) => row.count)).toEqual(
-        deviceCounts.rows.map((row) => row.count),
-      );
-      expect((await section(page, 'Auto-update expiration')).rows.map((row) => row.count)).toEqual(
-        autoUpdate.rows.map((row) => row.count),
-      );
+      expect(
+        (await section(page, 'Devices status')).rows.map((row) => row.count),
+      ).toEqual(deviceCounts.rows.map((row) => row.count));
+      expect(
+        (await section(page, 'Auto-update expiration')).rows.map(
+          (row) => row.count,
+        ),
+      ).toEqual(autoUpdate.rows.map((row) => row.count));
       await shot(page, 'FS-11', 'battery-unavailable');
 
       await clearFaults({ port: env.controlPort });
       await refreshDevicesFromFleetStatus(page);
       await expect
-        .poll(async () => (await section(page, 'Battery')).rows.map((row) => row.count).join(','), {
-          timeout: 300_000,
-        })
+        .poll(
+          async () =>
+            (await section(page, 'Battery')).rows
+              .map((row) => row.count)
+              .join(','),
+          {
+            timeout: 300_000,
+          },
+        )
         .toBe(batteryBefore.rows.map((row) => row.count).join(','));
-      await expect(page.getByText('Battery data is unavailable')).toHaveCount(0);
+      await expect(page.getByText('Battery data is unavailable')).toHaveCount(
+        0,
+      );
       await shot(page, 'FS-11', 'battery-restored');
     } finally {
       await clearFaults({ port: env.controlPort });
@@ -875,12 +1046,19 @@ test.describe('Fleet Status walk', () => {
       .getByRole('link', { name: /admins without 2-step verification/ })
       .first()
       .click();
-    await expect.poll(async () => (await chips(page)).length, { timeout: 120_000 }).toBe(3);
-    await page.locator('.ag-row:has([col-id="primaryEmail"])').first().waitFor();
+    await expect
+      .poll(async () => (await chips(page)).length, { timeout: 120_000 })
+      .toBe(3);
+    await page
+      .locator('.ag-row:has([col-id="primaryEmail"])')
+      .first()
+      .waitFor();
     const orgUnit = await cellText(page, 'users', 0, 'orgUnitPath');
     const firstLevel = orgUnit.split('/').filter(Boolean)[0];
     if (!firstLevel)
-      throw new Error(`The first user of the landing holds no organization unit: ${orgUnit}`);
+      throw new Error(
+        `The first user of the landing holds no organization unit: ${orgUnit}`,
+      );
     const unitRow = (rows: { label: string; count: number }[]) =>
       rows.find(
         (row) =>
@@ -896,7 +1074,9 @@ test.describe('Fleet Status walk', () => {
           .map((row) => row.label)
           .join(' | ')}`,
       );
-    const first = page.getByRole('button', { name: /^Open details for / }).first();
+    const first = page
+      .getByRole('button', { name: /^Open details for / })
+      .first();
     await first.click();
     await expect
       .poll(async () => new URL(page.url()).pathname, { timeout: 60_000 })
@@ -909,7 +1089,8 @@ test.describe('Fleet Status walk', () => {
     });
     await page.evaluate(() => {
       (window as { __walkMarker?: number }).__walkMarker = 1;
-      (window as { __walkNavs?: number }).__walkNavs = performance.getEntriesByType('navigation').length;
+      (window as { __walkNavs?: number }).__walkNavs =
+        performance.getEntriesByType('navigation').length;
     });
     try {
       await removeEntity({ port: env.controlPort }, userId);
@@ -928,11 +1109,14 @@ test.describe('Fleet Status walk', () => {
         'Admins',
         'Admins without 2-step verification',
       ]) {
-        const expected = usersBefore.rows.find((row) => row.label === label)!.count - 1;
+        const expected =
+          usersBefore.rows.find((row) => row.label === label)!.count - 1;
         await expect
           .poll(
             async () =>
-              (await section(page, 'Users status')).rows.find((row) => row.label === label)?.count,
+              (await section(page, 'Users status')).rows.find(
+                (row) => row.label === label,
+              )?.count,
             { timeout: 300_000 },
           )
           .toBe(expected);
@@ -940,14 +1124,17 @@ test.describe('Fleet Status walk', () => {
       await expect
         .poll(
           async () =>
-            unitRow((await section(page, 'Users by organization unit')).rows)?.count,
+            unitRow((await section(page, 'Users by organization unit')).rows)
+              ?.count,
           { timeout: 300_000 },
         )
         .toBe(unitBefore.count - 1);
       await expect
         .poll(
           async () =>
-            (await section(page, 'Devices status')).rows.map((row) => row.count).join(','),
+            (await section(page, 'Devices status')).rows
+              .map((row) => row.count)
+              .join(','),
           { timeout: 300_000 },
         )
         .toBe(devicesBefore.rows.map((row) => row.count).join(','));
@@ -973,7 +1160,9 @@ test.describe('Fleet Status walk', () => {
           { timeout: 300_000 },
         )
         .toBe(
-          usersBefore.rows.find((row) => row.label === 'Admins without 2-step verification')!.count,
+          usersBefore.rows.find(
+            (row) => row.label === 'Admins without 2-step verification',
+          )!.count,
         );
       for (const label of [
         'Active',
@@ -984,7 +1173,9 @@ test.describe('Fleet Status walk', () => {
         await expect
           .poll(
             async () =>
-              (await section(page, 'Users status')).rows.find((row) => row.label === label)?.count,
+              (await section(page, 'Users status')).rows.find(
+                (row) => row.label === label,
+              )?.count,
             { timeout: 300_000 },
           )
           .toBe(usersBefore.rows.find((row) => row.label === label)!.count);
@@ -1001,7 +1192,9 @@ test.describe('Fleet Status walk', () => {
       await expect
         .poll(
           async () =>
-            (await section(page, 'Devices status')).rows.map((row) => row.count).join(','),
+            (await section(page, 'Devices status')).rows
+              .map((row) => row.count)
+              .join(','),
           { timeout: 300_000 },
         )
         .toBe(devicesBefore.rows.map((row) => row.count).join(','));
@@ -1012,11 +1205,19 @@ test.describe('Fleet Status walk', () => {
     expect(await listFaults({ port: env.controlPort })).toEqual([]);
   });
 
-  test('FS-13 direct loads answer the page', async ({ page, context, browser }) => {
+  test('FS-13 direct loads answer the page', async ({
+    page,
+    context,
+    browser,
+  }) => {
     const env = environment();
     await signedInPage(page, context, env);
     await openOverview(page);
-    const link = await linkOf(page, 'Users status', 'Admins without 2-step verification');
+    const link = await linkOf(
+      page,
+      'Users status',
+      'Admins without 2-step verification',
+    );
     const state = await context.storageState();
 
     for (const path of ['/fleet-status', '/devices', '/users']) {
@@ -1047,10 +1248,14 @@ test.describe('Fleet Status walk', () => {
       timeout: 120_000,
     });
     await page.goto(new URL(link, `${env.reviewUrl}/`).toString());
-    await expect(page.getByRole('heading', { name: 'Users', level: 1 })).toBeVisible({
+    await expect(
+      page.getByRole('heading', { name: 'Users', level: 1 }),
+    ).toBeVisible({
       timeout: 120_000,
     });
-    await expect.poll(async () => (await chips(page)).length, { timeout: 120_000 }).toBe(3);
+    await expect
+      .poll(async () => (await chips(page)).length, { timeout: 120_000 })
+      .toBe(3);
     expect(await chips(page)).toEqual([
       'Status · Active',
       'Admin role · Super admin, Delegated admin',

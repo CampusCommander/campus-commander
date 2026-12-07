@@ -52,36 +52,43 @@ export interface FleetBanner {
 /** Answer the sections of the page, in draw order. */
 export async function sections(page: Page): Promise<FleetSection[]> {
   return page.evaluate(() =>
-    [...document.querySelectorAll('div.sections > section.sec')].map((section) => {
-      const text = (element: Element | null | undefined) =>
-        (element?.textContent ?? '').replace(/\s+/g, ' ').trim();
-      return {
-        heading: text(section.querySelector('h2')),
-        id: section.getAttribute('aria-labelledby') ?? '',
-        meta: text(section.querySelector('p.sec-meta')),
-        height: Math.round(section.getBoundingClientRect().height),
-        top: Math.round(section.getBoundingClientRect().top + window.scrollY),
-        left: Math.round(section.getBoundingClientRect().left),
-        stale: section.classList.contains('is-stale'),
-        rows: [...section.querySelectorAll('tr.mat-mdc-row')].map((row) => {
-          const cells = [...row.querySelectorAll('td')];
-          const link = row.querySelector('a.count-link');
-          const rawLabel = text(cells[0]);
-          return {
-            label: rawLabel
-              .replace(/^(expand_more|chevron_right|chevron_left|Expand|Collapse)\s*/, '')
-              .trim(),
-            count: Number(text(cells[1]).replace(/[^0-9]/g, '')),
-            aria: link?.getAttribute('aria-label') ?? '',
-            href: link?.getAttribute('href') ?? null,
-          };
-        }),
-        toggles: [...section.querySelectorAll('button.twist')].map((toggle) => ({
-          label: toggle.getAttribute('aria-label') ?? '',
-          open: toggle.getAttribute('aria-expanded') === 'true',
-        })),
-      };
-    }),
+    [...document.querySelectorAll('div.sections > section.sec')].map(
+      (section) => {
+        const text = (element: Element | null | undefined) =>
+          (element?.textContent ?? '').replace(/\s+/g, ' ').trim();
+        return {
+          heading: text(section.querySelector('h2')),
+          id: section.getAttribute('aria-labelledby') ?? '',
+          meta: text(section.querySelector('p.sec-meta')),
+          height: Math.round(section.getBoundingClientRect().height),
+          top: Math.round(section.getBoundingClientRect().top + window.scrollY),
+          left: Math.round(section.getBoundingClientRect().left),
+          stale: section.classList.contains('is-stale'),
+          rows: [...section.querySelectorAll('tr.mat-mdc-row')].map((row) => {
+            const cells = [...row.querySelectorAll('td')];
+            const link = row.querySelector('a.count-link');
+            const rawLabel = text(cells[0]);
+            return {
+              label: rawLabel
+                .replace(
+                  /^(expand_more|chevron_right|chevron_left|Expand|Collapse)\s*/,
+                  '',
+                )
+                .trim(),
+              count: Number(text(cells[1]).replace(/[^0-9]/g, '')),
+              aria: link?.getAttribute('aria-label') ?? '',
+              href: link?.getAttribute('href') ?? null,
+            };
+          }),
+          toggles: [...section.querySelectorAll('button.twist')].map(
+            (toggle) => ({
+              label: toggle.getAttribute('aria-label') ?? '',
+              open: toggle.getAttribute('aria-expanded') === 'true',
+            }),
+          ),
+        };
+      },
+    ),
   );
 }
 
@@ -121,8 +128,12 @@ export async function headerLines(page: Page): Promise<FleetHeaderLine[]> {
 export async function banners(page: Page): Promise<FleetBanner[]> {
   return page.evaluate(() =>
     [...document.querySelectorAll('section.banner')].map((banner) => ({
-      title: (banner.querySelector('h2')?.textContent ?? '').replace(/\s+/g, ' ').trim(),
-      body: (banner.querySelector('p')?.textContent ?? '').replace(/\s+/g, ' ').trim(),
+      title: (banner.querySelector('h2')?.textContent ?? '')
+        .replace(/\s+/g, ' ')
+        .trim(),
+      body: (banner.querySelector('p')?.textContent ?? '')
+        .replace(/\s+/g, ' ')
+        .trim(),
     })),
   );
 }
@@ -140,16 +151,19 @@ export function treeBox(page: Page, regionLabel: string): Locator {
 /** Answer the page height in CSS pixels. */
 export async function pageHeight(page: Page): Promise<number> {
   return page.evaluate(() =>
-    Math.max(
-      document.documentElement.scrollHeight,
-      document.body.scrollHeight,
-    ),
+    Math.max(document.documentElement.scrollHeight, document.body.scrollHeight),
   );
 }
 
 /** The device Fleet Status answer of the application. */
 export interface DeviceFleetAnswer {
-  devices?: { active: number; disabled: number; deprovisioned: number; total: number; population: number };
+  devices?: {
+    active: number;
+    disabled: number;
+    deprovisioned: number;
+    total: number;
+    population: number;
+  };
   orgUnits?: { rows: { path: string; total: number }[] };
   contact?: Record<string, number>;
   battery?: Record<string, number>;
@@ -179,9 +193,7 @@ export async function readDevices(
     `/api/devices/fleet-status?timeZone=${encodeURIComponent(timeZone)}`,
   );
   if (answer.status !== 200)
-    throw new Error(
-      `GET /api/devices/fleet-status answered ${answer.status}.`,
-    );
+    throw new Error(`GET /api/devices/fleet-status answered ${answer.status}.`);
   return answer.body as DeviceFleetAnswer;
 }
 
@@ -203,7 +215,9 @@ export async function openFleetStatus(page: Page): Promise<void> {
 
 /** Find one row of a section by its label, its path label, or its name. */
 function findRow(
-  found: { rows: { label: string; count: number; aria: string; href: string | null }[] },
+  found: {
+    rows: { label: string; count: number; aria: string; href: string | null }[];
+  },
   label: string,
 ) {
   return found.rows.find(
