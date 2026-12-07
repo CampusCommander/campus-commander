@@ -161,27 +161,8 @@ export function firstError(result) {
   return String(message).split('\n')[0].trim();
 }
 
-/** File suffixes that the report shows, so a domain pattern leaves a file name alone. */
-const FILE_SUFFIXES = new Set([
-  'png',
-  'jpg',
-  'jpeg',
-  'ts',
-  'mts',
-  'mjs',
-  'cjs',
-  'js',
-  'json',
-  'md',
-  'html',
-  'css',
-  'yaml',
-  'yml',
-  'csv',
-  'txt',
-  'log',
-  'sh',
-]);
+/** Report artifacts keep their names, so a screenshot or the result file stays readable. */
+const REPORT_ARTIFACT = /^(?:REPORT\.md|results\.json|[A-Z]{2}-\d{2}-.*\.png)$/;
 
 /**
  * Remove a customer ID, a domain, an email address, and an absolute path from one diagnostic line.
@@ -209,16 +190,10 @@ export function redactDiagnostics(text, values = []) {
         /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+\b/g,
         '[email]',
       )
-      // A domain has two or more labels. A file name keeps its suffix, because the report lists
-      // screenshots and result files.
+      // A domain has two or more labels. Only a report artifact keeps its dotted name.
       .replace(
         /\b(?:[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?\.)+[A-Za-z]{2,24}\b/g,
-        (match) =>
-          FILE_SUFFIXES.has(
-            match.slice(match.lastIndexOf('.') + 1).toLowerCase(),
-          )
-            ? match
-            : '[domain]',
+        (match) => (REPORT_ARTIFACT.test(match) ? match : '[domain]'),
       )
       .replace(/(^|\s)\/(?:home|mnt|Users|root)\/[^\s]*/g, '$1[path]')
   );

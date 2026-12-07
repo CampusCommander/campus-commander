@@ -156,6 +156,9 @@ test.describe('Users walk', () => {
     await expect
       .poll(async () => selectedTotal(page), { timeout: 120_000 })
       .toBe(selected);
+    await expect
+      .poll(async () => selectionScope(page), { timeout: 120_000 })
+      .toContain(attribute);
     expect((await chips(page)).join(' | ')).toContain(attribute);
     await waitForRows(page, 'users');
     await shot(page, 'US-01', 'selected');

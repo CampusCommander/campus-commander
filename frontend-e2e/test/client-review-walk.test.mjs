@@ -437,6 +437,14 @@ test('the report removes the tenant values of the running stack', () => {
     redactDiagnostics(`C0123456 ${privatePath}`, ['C0123456']),
     '[tenant] [path]',
   );
+  assert.equal(
+    redactDiagnostics('The host example.md answered.', []),
+    'The host [domain] answered.',
+  );
+  assert.equal(
+    redactDiagnostics('REPORT.md holds results.json and FS-03-view.png.', []),
+    'REPORT.md holds results.json and FS-03-view.png.',
+  );
 });
 
 test('the report-only path removes a domain from a stored result', () => {
