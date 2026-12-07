@@ -47,7 +47,7 @@ import {
   receiptSubtitle,
 } from '../jobs/job-receipt-messages';
 import { DevicesStore } from './devices.store';
-import { DEVICE_GRID_ID } from './device-selection';
+import { DEVICE_GRID_ID } from './device-descriptor';
 import {
   DEVICE_SINGLE_UPDATE_DRAFT_FIELDS,
   DEVICE_UPDATE_DRAFT_FIELDS,

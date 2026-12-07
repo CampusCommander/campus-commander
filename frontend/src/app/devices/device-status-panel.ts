@@ -2,7 +2,8 @@ import { Component, computed, inject } from '@angular/core';
 import { DatePipe } from '@angular/common';
 import { countLabel } from '../count-label';
 import { DevicesStore } from './devices.store';
-import { selectionScope } from './device-selection';
+import { entitySelectionScope } from '../entity-kit/entity-selection';
+import { deviceDescriptor } from './device-descriptor';
 
 /** Counts, freshness, and selection scope in the grid status bar (GRID-01, SELECT-01). */
 @Component({
@@ -67,7 +68,7 @@ import { selectionScope } from './device-selection';
 export class DeviceStatusPanel {
   protected readonly store = inject(DevicesStore);
   protected readonly scope = computed(() =>
-    selectionScope(this.store.selection.spec()),
+    entitySelectionScope(deviceDescriptor, this.store.selection.spec()),
   );
 
   protected readonly countLabel = countLabel;

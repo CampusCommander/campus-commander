@@ -64,16 +64,20 @@ import {
   type DeviceDraftColumnOptions,
 } from './device-columns';
 import {
-  defaultGridState,
-  deviceDatasource,
-  pendingDatasource,
-  savedGridState,
+  entityDatasource,
+  entityDefaultGridState,
+  entityPendingDatasource,
+  entitySavedGridState,
   sortModelFromColumnState,
+} from '../entity-kit/entity-datasource';
+import {
+  DEVICE_GRID_ID,
+  deviceDescriptor,
   type DeviceGroupLoader,
   type DeviceLoader,
   type DevicePendingDatasource,
   type DevicePendingLoader,
-} from './device-datasource';
+} from './device-descriptor';
 import {
   filterModelUpdate,
   predicatesFromFilterModel,
@@ -94,7 +98,6 @@ import {
   type OrgUnitTreeRow,
 } from './device-org-unit-tree.store';
 import type { EntityRowRefresh } from '../entity-kit/entity-row-refresh';
-import { DEVICE_GRID_ID } from './device-selection';
 import { DeviceStatusPanel } from './device-status-panel';
 import { DEVICE_FIELDS, type DeviceSortField } from './device-fields';
 
@@ -415,7 +418,7 @@ export class DeviceGrid implements OnInit {
         keys(event);
         this.draftKey(event);
       },
-      initialState: this.state() ?? defaultGridState(),
+      initialState: this.state() ?? entityDefaultGridState(deviceDescriptor),
       onFilterChanged: () => this.filtersChanged(),
       // LibreGrid refreshes only existing group stores when grouping changes.
       // A new datasource makes it switch between paged rows and groups.
@@ -783,7 +786,7 @@ export class DeviceGrid implements OnInit {
     if (!load) return;
     this.pendingViewIds = ids;
     this.pendingScope(ids);
-    const source = pendingDatasource(() => load(ids));
+    const source = entityPendingDatasource(deviceDescriptor, () => load(ids));
     this.pendingSource = source;
     this.api?.setGridOption('serverSideDatasource', source);
   }
@@ -826,14 +829,17 @@ export class DeviceGrid implements OnInit {
    * keeps the person's grouping and sort rather than the flat layout on screen.
    */
   private stateForSave(state: GridState): GridState {
-    const saved = savedGridState(state);
+    const saved = entitySavedGridState(deviceDescriptor, state);
     if (!this.pending) return saved;
     const next: GridState = { ...saved };
     const groups = this.pendingGroups;
     if (groups?.length) next.rowGroup = { groupColIds: [...groups] };
     const sort = this.pendingSort;
     // The sort model's order is its priority, which column state keeps in sortIndex (B5).
-    if (sort?.length) next.sort = { sortModel: sortModelFromColumnState(sort) };
+    if (sort?.length)
+      next.sort = {
+        sortModel: sortModelFromColumnState(deviceDescriptor, sort),
+      };
     return next;
   }
 
@@ -841,12 +847,12 @@ export class DeviceGrid implements OnInit {
   private reload(): void {
     this.api?.setGridOption(
       'serverSideDatasource',
-      deviceDatasource(
-        (offset, limit, view) => this.load()(offset, limit, view),
-        (page) => this.restore(page),
-        { gridId: DEVICE_GRID_ID, tabId: this.selection().tabId },
-        (view) => this.loadGroups()(view),
-      ),
+      entityDatasource(deviceDescriptor, {
+        load: (offset, limit, view) => this.load()(offset, limit, view),
+        onLoaded: (page) => this.restore(page),
+        selection: { gridId: DEVICE_GRID_ID, tabId: this.selection().tabId },
+        loadGroups: (view) => this.loadGroups()(view),
+      }),
     );
   }
 

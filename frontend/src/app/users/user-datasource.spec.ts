@@ -2,9 +2,14 @@ import { describe, expect, it, vi } from 'vitest';
 import type { IServerSideGetRowsParams } from 'ag-grid-community';
 import type {
   UserAttributeCategory,
+  UserPredicate,
   UserRow,
 } from '@campus/application-contracts';
-import { pendingUserDatasource, userDatasource } from './user-datasource';
+import {
+  entityDatasource,
+  entityPendingDatasource,
+} from '../entity-kit/entity-datasource';
+import { userDescriptor } from './user-descriptor';
 import { attributeColumns } from './user-fields';
 
 const category: UserAttributeCategory = {
@@ -84,13 +89,13 @@ describe('the users datasource', () => {
     const { params, success } = request({
       fullName: { filterType: 'text', type: 'contains', filter: 'A' },
     });
-    userDatasource(
+    entityDatasource(userDescriptor, {
       load,
-      undefined,
-      undefined,
-      () => attributes,
-      () => [{ field: 'aliases', operator: 'contains', value: 'a.brooks' }],
-    ).getRows(params);
+      columns: () => attributes,
+      kept: (): UserPredicate[] => [
+        { field: 'aliases', operator: 'contains', value: 'a.brooks' },
+      ],
+    }).getRows(params);
     await vi.waitFor(() => expect(success).toHaveBeenCalled());
     expect(load).toHaveBeenCalledWith(0, 100, {
       predicates: [
@@ -111,12 +116,10 @@ describe('the users datasource', () => {
     const { params } = request({
       status: { filterType: 'set', values: ['active'] },
     });
-    userDatasource(
+    entityDatasource(userDescriptor, {
       load,
-      undefined,
-      undefined,
-      () => attributes,
-      () => [
+      columns: () => attributes,
+      kept: (): UserPredicate[] => [
         {
           field: 'attribute',
           schemaName: 'Device',
@@ -124,7 +127,7 @@ describe('the users datasource', () => {
           operator: 'hasValue',
         },
       ],
-    ).getRows(params);
+    }).getRows(params);
     await vi.waitFor(() => expect(load).toHaveBeenCalled());
     expect(load.mock.calls[0][2].predicates).toEqual([
       { field: 'status', operator: 'is', values: ['active'] },
@@ -143,14 +146,12 @@ describe('the users datasource', () => {
     const { params, success, fail } = request({
       [takeHome.id]: { filterType: 'set', values: [] },
     });
-    userDatasource(
+    entityDatasource(userDescriptor, {
       load,
-      undefined,
-      undefined,
-      () => attributes,
-      () => [],
+      columns: () => attributes,
+      kept: () => [],
       unmatchable,
-    ).getRows(params);
+    }).getRows(params);
     expect(load).not.toHaveBeenCalled();
     expect(fail).not.toHaveBeenCalled();
     expect(unmatchable).toHaveBeenCalledTimes(1);
@@ -163,14 +164,12 @@ describe('the users datasource', () => {
     const { params } = request({
       [takeHome.id]: { filterType: 'set', values: ['false'] },
     });
-    userDatasource(
+    entityDatasource(userDescriptor, {
       load,
-      undefined,
-      undefined,
-      () => attributes,
-      () => [],
+      columns: () => attributes,
+      kept: () => [],
       unmatchable,
-    ).getRows(params);
+    }).getRows(params);
     await vi.waitFor(() => expect(load).toHaveBeenCalled());
     expect(unmatchable).not.toHaveBeenCalled();
     expect(load.mock.calls[0][2].predicates).toEqual([
@@ -189,7 +188,7 @@ describe('the users datasource', () => {
     const { params, success, fail } = request({
       status: 'not a filter model',
     });
-    userDatasource(load).getRows(params);
+    entityDatasource(userDescriptor, { load }).getRows(params);
     expect(load).not.toHaveBeenCalled();
     expect(success).not.toHaveBeenCalled();
     expect(fail).toHaveBeenCalled();
@@ -232,7 +231,7 @@ describe('the pending users datasource (design K26)', () => {
       pendingRow('1100000000000000002', 'Bo Ellis'),
     ];
     const load = vi.fn().mockResolvedValue(rows);
-    const source = pendingUserDatasource(load);
+    const source = entityPendingDatasource(userDescriptor, load);
     const first = pendingRequest(0, 2);
     source.getRows(first.params);
     await vi.waitFor(() => expect(first.success).toHaveBeenCalled());
@@ -258,7 +257,10 @@ describe('the pending users datasource (design K26)', () => {
       pendingRow('1100000000000000002', 'Bo Ellis'),
       pendingRow('1100000000000000003', 'Amara Okafor'),
     ];
-    const source = pendingUserDatasource(vi.fn().mockResolvedValue(rows));
+    const source = entityPendingDatasource(
+      userDescriptor,
+      vi.fn().mockResolvedValue(rows),
+    );
     const { params, success } = pendingRequest(0, 100, [
       { colId: 'fullName', sort: 'asc' },
     ]);
@@ -281,7 +283,10 @@ describe('the pending users datasource (design K26)', () => {
       pendingRow('1100000000000000002', 'Amara Okafor'),
       pendingRow('1100000000000000003', 'Bo Ellis'),
     ];
-    const source = pendingUserDatasource(vi.fn().mockResolvedValue(rows));
+    const source = entityPendingDatasource(
+      userDescriptor,
+      vi.fn().mockResolvedValue(rows),
+    );
     const { params, success } = pendingRequest(0, 100, [
       { colId: 'fullName', sort: 'desc' },
     ]);
@@ -299,7 +304,10 @@ describe('the pending users datasource (design K26)', () => {
   });
 
   it('fails the view when the read fails', async () => {
-    const source = pendingUserDatasource(vi.fn().mockResolvedValue(null));
+    const source = entityPendingDatasource(
+      userDescriptor,
+      vi.fn().mockResolvedValue(null),
+    );
     const { params, success, fail } = pendingRequest(0, 100);
     source.getRows(params);
     await vi.waitFor(() => expect(fail).toHaveBeenCalled());
@@ -311,7 +319,10 @@ describe('the pending users datasource (design K26)', () => {
       pendingRow('1100000000000000001', 'Amara Okafor'),
       pendingRow('1100000000000000002', 'Bo Ellis'),
     ];
-    const source = pendingUserDatasource(vi.fn().mockResolvedValue(rows));
+    const source = entityPendingDatasource(
+      userDescriptor,
+      vi.fn().mockResolvedValue(rows),
+    );
     const first = pendingRequest(0, 100);
     source.getRows(first.params);
     await vi.waitFor(() => expect(first.success).toHaveBeenCalled());
@@ -331,7 +342,10 @@ describe('the pending users datasource (design K26)', () => {
       pendingRow('1100000000000000001', 'Amara Okafor'),
       pendingRow('1100000000000000002', 'Bo Ellis'),
     ];
-    const source = pendingUserDatasource(vi.fn().mockResolvedValue(rows));
+    const source = entityPendingDatasource(
+      userDescriptor,
+      vi.fn().mockResolvedValue(rows),
+    );
     const first = pendingRequest(0, 100);
     source.getRows(first.params);
     await vi.waitFor(() => expect(first.success).toHaveBeenCalled());
@@ -364,10 +378,11 @@ describe('the pending users datasource (design K26)', () => {
       '1100000000000000002': false,
       '1100000000000000003': true,
     });
-    const source = pendingUserDatasource(vi.fn().mockResolvedValue(rows), {
-      key: 'tab:1' as never,
-      resolve,
-    });
+    const source = entityPendingDatasource(
+      userDescriptor,
+      vi.fn().mockResolvedValue(rows),
+      { key: 'tab:1' as never, resolve },
+    );
     const success = vi.fn();
     const params = {
       request: {

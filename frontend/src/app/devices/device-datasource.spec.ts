@@ -2,10 +2,10 @@ import type { IServerSideGetRowsParams } from 'ag-grid-community';
 import { vi } from 'vitest';
 import type { DeviceRow } from '@campus/application-contracts';
 import {
-  pendingDatasource,
-  sortPendingRows,
-  type DeviceSort,
-} from './device-datasource';
+  entityPendingDatasource,
+  sortEntityRows,
+} from '../entity-kit/entity-datasource';
+import { deviceDescriptor, type DeviceSort } from './device-descriptor';
 
 /**
  * The pending view of the in-grid editing record (addendum section 5): one read answers
@@ -63,7 +63,7 @@ function rowDataOf(success: ReturnType<typeof vi.fn>): DeviceRow[] {
 it('reads the pending rows once and answers every block from that read', async () => {
   const rows = [row({ deviceId: 'd3' }), row({ deviceId: 'd1' })];
   const load = vi.fn().mockResolvedValue(rows);
-  const datasource = pendingDatasource(load);
+  const datasource = entityPendingDatasource(deviceDescriptor, load);
 
   const first = block(0, 1);
   datasource.getRows(first.params);
@@ -87,7 +87,7 @@ it('sorts the pending rows by the active sort model', async () => {
     row({ deviceId: 'd3', serialNumber: 'C0A1-0001' }),
   ];
   const load = vi.fn().mockResolvedValue(rows);
-  const datasource = pendingDatasource(load);
+  const datasource = entityPendingDatasource(deviceDescriptor, load);
 
   const ascending = block(0, 3);
   datasource.getRows(ascending.params);
@@ -108,14 +108,16 @@ it('sorts the pending rows by the active sort model', async () => {
 
 it('fails the block when the read fails', async () => {
   const failed = block(0, 100);
-  pendingDatasource(() => Promise.resolve(null)).getRows(failed.params);
+  entityPendingDatasource(deviceDescriptor, () =>
+    Promise.resolve(null),
+  ).getRows(failed.params);
   await vi.waitFor(() => expect(failed.fail).toHaveBeenCalled());
 });
 
 it('keeps a refreshed row when the pending view sorts again', async () => {
   const rows = [row({ deviceId: 'd1', model: 'Dell Chromebook 3100' })];
   const load = vi.fn().mockResolvedValue(rows);
-  const datasource = pendingDatasource(load);
+  const datasource = entityPendingDatasource(deviceDescriptor, load);
 
   const first = block(0, 1);
   datasource.getRows(first.params);
@@ -140,7 +142,7 @@ it('applies a refresh that answers before the pending read', async () => {
         finish = resolve;
       }),
   );
-  const datasource = pendingDatasource(load);
+  const datasource = entityPendingDatasource(deviceDescriptor, load);
   const first = block(0, 1);
   datasource.getRows(first.params);
   datasource.update([row({ deviceId: 'd1', model: 'CURRENT-MODEL' })]);
@@ -157,7 +159,7 @@ it('sorts a missing value last in both directions and breaks ties by device ID',
     row({ deviceId: 'd3', serialNumber: 'C0A1-0003', assetTag: 'HS-01' }),
   ];
   const ids = (sort: DeviceSort) =>
-    sortPendingRows(rows, sort).map((item) => item.deviceId);
+    sortEntityRows(deviceDescriptor, rows, sort).map((item) => item.deviceId);
   expect(ids({ field: 'assetTag', direction: 'asc' })).toEqual([
     'd3',
     'd4',
@@ -179,9 +181,10 @@ it('sorts auto-update expiration with a missing date last', () => {
     row({ deviceId: 'd3', autoUpdateThrough: '2028-02-29' }),
   ];
   const ids = (direction: 'asc' | 'desc') =>
-    sortPendingRows(rows, { field: 'autoUpdateThrough', direction }).map(
-      (item) => item.deviceId,
-    );
+    sortEntityRows(deviceDescriptor, rows, {
+      field: 'autoUpdateThrough',
+      direction,
+    }).map((item) => item.deviceId);
   expect(ids('asc')).toEqual(['d3', 'd2', 'd1']);
   expect(ids('desc')).toEqual(['d2', 'd3', 'd1']);
 });
@@ -210,8 +213,9 @@ it('sorts batteries by the class order of the device query', () => {
     }),
   ];
   expect(
-    sortPendingRows(rows, { field: 'battery', direction: 'asc' }).map(
-      (item) => item.deviceId,
-    ),
+    sortEntityRows(deviceDescriptor, rows, {
+      field: 'battery',
+      direction: 'asc',
+    }).map((item) => item.deviceId),
   ).toEqual(['d4', 'd3', 'd2', 'd1']);
 });

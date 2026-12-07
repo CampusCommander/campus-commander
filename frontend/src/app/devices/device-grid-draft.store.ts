@@ -26,8 +26,10 @@ import {
   type JobStatus,
 } from '@campus/application-contracts';
 import { AuthStore } from '../auth.store';
+import { entityRequest } from '../entity-kit/entity-api';
 import { LiveFeeds, type LiveFeedSubscription } from '../jobs/live-feeds';
 import { type JobEventSource } from '../jobs/job-stream';
+import { deviceDescriptor } from './device-descriptor';
 import type { OrgUnitTreeRow } from './device-org-unit-tree.store';
 import { readDraftPart, writeDraftPart } from './device-draft-storage';
 import {
@@ -565,10 +567,14 @@ export class DeviceGridDraftStore {
   private async readRows(ids: readonly string[]): Promise<DeviceRow[] | null> {
     if (!ids.length) return [];
     try {
-      const response = await this.auth.request('/api/devices/by-ids', {
-        deviceIds: [...ids],
-      });
-      if (!response.ok) return null;
+      const response = await entityRequest(
+        deviceDescriptor,
+        // The draft store reports no offline state.
+        { auth: this.auth, offline: () => undefined },
+        '/by-ids',
+        { deviceIds: [...ids] },
+      );
+      if (!response?.ok) return null;
       const body: unknown = await response.json().catch(() => null);
       if (!body || typeof body !== 'object' || !('rows' in body)) return null;
       const parsed = deviceRowsSchema.safeParse(
