@@ -797,7 +797,17 @@ export class UserGrid implements OnInit {
     if (provider instanceof EntitySelectionProvider) provider.setPending(ids);
     const load = this.loadPending();
     if (!load) return;
-    const source = entityPendingDatasource(userDescriptor, load);
+    // Show All Selected narrows the pending rows to this tab's selection (R1-A).
+    const key = { gridId: USER_GRID_ID, tabId: this.selection().tabId };
+    const source = entityPendingDatasource(userDescriptor, load, {
+      key,
+      resolve: (rowIds) =>
+        this.selection().provider.resolveSelected({
+          ...key,
+          rowIds: [...rowIds],
+          groupRoutes: [],
+        }),
+    });
     this.pendingSource = source;
     api.setGridOption('serverSideDatasource', source);
   }
