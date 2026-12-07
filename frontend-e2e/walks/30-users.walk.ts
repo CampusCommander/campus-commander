@@ -72,7 +72,6 @@ test.describe('Users walk', () => {
     page,
     context,
   }) => {
-    test.setTimeout(600_000);
     const env = environment();
     await signedInPage(page, context, env);
     await openUsers(page);

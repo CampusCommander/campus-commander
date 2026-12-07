@@ -254,26 +254,23 @@ test.describe('Devices walk', () => {
     await signedInPage(page, context, env);
     await openDevices(page);
 
-    // Hold the first device query so the loading state stays on screen.
-    const query = '**/api/devices/query*';
-    let release!: () => void;
-    const gate = new Promise<void>((resolve) => {
-      release = resolve;
+    // Hold the first device query at the network layer so the loading state
+    // stays on screen. Every other request reaches the stack.
+    const cdp = await context.newCDPSession(page);
+    await cdp.send('Fetch.enable', {
+      patterns: [{ urlPattern: '*api/devices/query*' }],
     });
-    await page.route(
-      query,
-      async (route) => {
-        await gate;
-        await route.continue();
-      },
-      { times: 1 },
-    );
-    await page.reload({ waitUntil: 'domcontentloaded' });
+    let paused: string | undefined;
+    cdp.on('Fetch.requestPaused', (event) => {
+      paused = event.requestId;
+    });
+    await page.reload({ waitUntil: 'commit' });
     await expect(page.getByText(/Loading devices/)).toBeVisible({ timeout: 60_000 });
     await shot(page, 'DV-05', 'loading');
-    release();
+    if (!paused) throw new Error('The device query did not pause.');
+    await cdp.send('Fetch.continueRequest', { requestId: paused });
+    await cdp.send('Fetch.disable');
     await waitForRows(page, 'devices');
-    await page.unroute(query);
     const popup = await openFilterFromHeader(page, 'serialNumber');
     await popup.getByRole('textbox').first().fill('no-such-serial-0000');
     await applyFilterPopup(page);

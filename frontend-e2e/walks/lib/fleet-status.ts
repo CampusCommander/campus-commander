@@ -21,7 +21,7 @@ export interface FleetRow {
 export interface FleetSection {
   heading: string;
   id: string;
-  /** The meta line, such as `7,000 devices · No data 0 · Observed Just now`. */
+  /** The meta line, such as `<count> devices · No data 0 · Observed Just now`. */
   meta: string;
   /** The height of the box in CSS pixels. */
   height: number;

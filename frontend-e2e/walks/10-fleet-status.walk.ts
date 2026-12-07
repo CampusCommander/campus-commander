@@ -731,7 +731,6 @@ test.describe('Fleet Status walk', () => {
     page,
     context,
   }) => {
-    test.setTimeout(1_200_000);
     const env = environment();
     await signedInPage(page, context, env);
     await openOverview(page);
@@ -801,7 +800,6 @@ test.describe('Fleet Status walk', () => {
     page,
     context,
   }) => {
-    test.setTimeout(900_000);
     const env = environment();
     await signedInPage(page, context, env);
     await openOverview(page);
@@ -866,7 +864,6 @@ test.describe('Fleet Status walk', () => {
     page,
     context,
   }) => {
-    test.setTimeout(900_000);
     const env = environment();
     await signedInPage(page, context, env);
     await openOverview(page);

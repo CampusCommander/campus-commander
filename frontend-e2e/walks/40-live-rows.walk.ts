@@ -118,7 +118,6 @@ test.describe('Live rows walk', () => {
     page,
     context,
   }) => {
-    test.setTimeout(900_000);
     const env = environment();
     await signedInPage(page, context, env);
     await liveRows(page, env, 'devices', 'LR-01');
@@ -128,7 +127,6 @@ test.describe('Live rows walk', () => {
     page,
     context,
   }) => {
-    test.setTimeout(900_000);
     const env = environment();
     await signedInPage(page, context, env);
     await liveRows(page, env, 'users', 'LR-02');
