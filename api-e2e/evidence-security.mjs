@@ -166,26 +166,42 @@ export class EvidenceSecurity {
       };
     };
     const observe = (state, operation, request) => {
-      const observation = operation().catch((error) => {
-        // A font response cannot carry a token body. Playwright rejects its
-        // header read after the page closes, and that rejection is not a
-        // secret that left the run. Every token route still fails on the same
-        // rejection, and every completed header read still registers cookies.
-        if (
+      const observation = operation().catch(async (error) => {
+        // A font response's header read can lose its race with the page or
+        // context that closed. The scan still accounts for every cookie that
+        // response set: it reads the open context's cookie store before it
+        // skips the header observation. A closed cookie store refuses the
+        // scan, because an unread header set does not show that the response
+        // set no cookie. Every token route keeps the failure.
+        const details = lifecycle(request);
+        const skippable =
           state.stage === 'headers' &&
           !tokenBodyPaths.has(state.route) &&
-          lifecycle(request).resourceType === 'font' &&
-          /closed/i.test(error?.message ?? '')
-        ) {
-          this.#skippedClosedFonts++;
-          return;
+          details.resourceType === 'font' &&
+          /closed/i.test(error?.message ?? '') &&
+          (details.pageClosed === true ||
+            details.contextClosing ||
+            details.contextClosed);
+        if (skippable) {
+          try {
+            for (const cookie of await context.cookies())
+              this.observeResponse(
+                { 'set-cookie': [`${cookie.name}=${cookie.value}`] },
+                '',
+              );
+            this.#skippedClosedFonts++;
+            return;
+          } catch {
+            // The cookie store is gone. Count the observation as a failure:
+            // an unread header set is not a cookie-free response.
+          }
         }
         this.#responseFailures++;
         this.#failureStages[state.stage]++;
         if (this.#failedResponses.length < 32)
           this.#failedResponses.push({
             ...state,
-            ...lifecycle(request),
+            ...details,
             reason: /closed/i.test(error.message)
               ? 'target-closed'
               : /redirect/i.test(error.message)
@@ -559,7 +575,7 @@ export class EvidenceSecurity {
         'This report covers registered complete fixture secrets in the listed files and supplied logs. Partial secrets require separate review.',
         'Screenshot checks inspect surrounding document content and bind the result to exact image bytes. They do not perform image recognition.',
         'Browser JSON token observation covers successful session, invitation creation, and setup pairing responses. All browser responses retain cookie observation.',
-        'A font response whose page closed before its headers arrived is skipped, because a font cannot carry a token. Every token route and every completed response keeps the check.',
+        'A font response whose page or context closed before its headers arrived is skipped after the open context cookie store is read, so a cookie it set stays registered. A closed cookie store refuses the scan. Every token route and every completed response keeps the check.',
         'Failed runs, release bundles, and live district data require separate review.',
       ],
     };

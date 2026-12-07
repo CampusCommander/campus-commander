@@ -1,24 +1,28 @@
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { EvidenceSecurity } from './evidence-security.mjs';
 
 // The scan failed in the runs of 2026-11-25 and 2026-12-03 with a font
-// response whose header read rejected after its page closed. A font cannot
-// carry a token, so that rejection must not fail the scan. Every route that
-// can carry a token, and every response that completes its header read, keeps
-// the check.
+// response whose header read rejected after its page closed. The scan skips
+// that observation only when the target closed and the context cookie store
+// still answers, so every cookie the response set stays registered. Every
+// route that can carry a token, every open page, and every closed cookie
+// store keeps the check.
 
 const closedError = () =>
   new Error('Target page, context or browser has been closed');
 
-const closedPage = () => ({
-  isClosed: () => true,
+const pageState = (isClosed) => ({
+  isClosed: () => isClosed,
   on: () => undefined,
 });
+
+const closedPage = () => pageState(true);
+const openPage = () => pageState(false);
 
 const fontResponse = ({
   page,
@@ -41,8 +45,9 @@ const fontResponse = ({
 };
 
 /** Build a context that the scan observes, as `newContext` does. */
-const observedContext = async (security) => {
+const observedContext = async (security, cookies = async () => []) => {
   const context = new EventEmitter();
+  context.cookies = cookies;
   const page = closedPage();
   await security.newContext({ newContext: async () => context }, {});
   context.emit('page', page);
@@ -61,11 +66,56 @@ test('a font response whose page closed does not fail the scan', async () => {
     assert.equal(report.skippedClosedFontResponses, 1);
     assert.match(
       report.limits.join('\n'),
-      /A font response whose page closed before its headers arrived is skipped/,
+      /A font response whose page or context closed before its headers arrived is skipped after the open context cookie store is read/,
     );
   } finally {
     await rm(directory, { recursive: true, force: true });
   }
+});
+
+test('a closed font response whose cookie store holds a cookie fails the scan', async () => {
+  const security = new EvidenceSecurity();
+  const context = await observedContext(
+    security,
+    async () => [{ name: 'asset', value: 'font-cookie-value' }],
+  );
+  context.emit('response', fontResponse({ page: closedPage() }));
+  await security.observePendingResponses();
+  const directory = await mkdtemp(join(tmpdir(), 'cc-closed-font-cookie-'));
+  try {
+    await writeFile(
+      join(directory, 'evidence.json'),
+      JSON.stringify({ cookie: 'font-cookie-value' }),
+    );
+    await assert.rejects(
+      security.scan(directory),
+      /Evidence redaction failed: .*protected browser-cookie/,
+    );
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test('a closed font response refuses the scan when the cookie store cannot be read', async () => {
+  const security = new EvidenceSecurity();
+  const context = await observedContext(security, async () => {
+    throw new Error('Target page, context or browser has been closed');
+  });
+  context.emit('response', fontResponse({ page: closedPage() }));
+  await assert.rejects(
+    security.observePendingResponses(),
+    /Browser response secret registration did not complete\./,
+  );
+});
+
+test('a font response on an open page with the same rejection still fails the scan', async () => {
+  const security = new EvidenceSecurity();
+  const context = await observedContext(security);
+  context.emit('response', fontResponse({ page: openPage() }));
+  await assert.rejects(
+    security.observePendingResponses(),
+    /Browser response secret registration did not complete\./,
+  );
 });
 
 test('a token response with the same closed-target rejection still fails the scan', async () => {
