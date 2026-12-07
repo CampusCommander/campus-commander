@@ -1,11 +1,13 @@
 /**
  * The live row steps of the review walk: LR-01 and LR-02.
  *
- * A live row leaves the grid during a refresh, without a reload. The step removes one entity in
- * the mock, refreshes on the grid page, and checks the row, the in-district count, the network
- * request, the page marker, and the restore. The Fleet Status counts are FS-12.
+ * EK-Q1 recorded that the grid reads rows about 0.2 s after the sync ends. No approved workflow
+ * asks for a row read during the sync, so these steps do not require one. A step removes one
+ * entity, refreshes on the grid page, and bounds the row removal and the count change to 10 s
+ * after the terminal sync observation. It checks that no reload happened, restores the entity,
+ * and checks the restored row and count. The Fleet Status counts are FS-12.
  */
-import { expect, test, type Page, type Request } from '@playwright/test';
+import { expect, test, type Page } from '@playwright/test';
 import { environment, type WalkEnvironment } from './lib/env';
 import { openByNavigation } from './lib/session';
 import { syncMark, waitForSync } from './lib/sync';
@@ -20,7 +22,6 @@ import {
   type Entity,
 } from './lib/grid';
 import { listFaults, removeEntity, restoreEntity } from './lib/mock-control';
-import { requestsDuringSync } from './lib/live-row';
 import { prepareStep } from './lib/preconditions';
 import { runStep } from './lib/cleanup';
 import { shot } from './lib/shots';
@@ -61,14 +62,6 @@ async function liveRows(
       performance.getEntriesByType('navigation').length;
   });
 
-  const requests: { at: number; path: string }[] = [];
-  const listener = (request: Request) => {
-    if (request.method() !== 'POST') return;
-    const path = new URL(request.url()).pathname;
-    if (new RegExp(`/api/${entity}/(by-ids|query)$`).test(path))
-      requests.push({ at: Date.now(), path });
-  };
-  page.on('request', listener);
   let restored = true;
 
   /** Put the entity back and let the grid show the row again. */
@@ -91,78 +84,79 @@ async function liveRows(
     restored = true;
   };
 
-  try {
-    await runStep(async () => {
-      await removeEntity({ port: env.controlPort }, id);
-      restored = false;
-      const mark = await syncMark(page, entity);
-      const startedAt = Date.now();
-      await refresh(page, entity);
-      const sync = await waitForSync(page, entity, mark);
-      expect(sync.status).toBe('ready');
-      const syncEndedAt = Date.now();
-      expect(syncEndedAt).toBeGreaterThanOrEqual(startedAt);
-      const markTime = mark.checkedAt ? Date.parse(mark.checkedAt) : 0;
-      const observedTime = Date.parse(sync.checkedAt ?? '');
-      expect(Number.isFinite(observedTime)).toBe(true);
-      expect(observedTime).toBeGreaterThan(markTime);
+  await runStep(async () => {
+    await removeEntity({ port: env.controlPort }, id);
+    restored = false;
+    const mark = await syncMark(page, entity);
+    const startedAt = Date.now();
+    await refresh(page, entity);
+    const sync = await waitForSync(page, entity, mark);
+    expect(sync.status).toBe('ready');
+    const syncEndedAt = Date.now();
+    expect(syncEndedAt).toBeGreaterThanOrEqual(startedAt);
+    const markTime = mark.checkedAt ? Date.parse(mark.checkedAt) : 0;
+    const observedTime = Date.parse(sync.checkedAt ?? '');
+    expect(Number.isFinite(observedTime)).toBe(true);
+    expect(observedTime).toBeGreaterThan(markTime);
 
-      await expect
-        .poll(async () => identityRows(page, entity, identity), {
-          timeout: 120_000,
-        })
-        .toBe(0);
-      const during = requestsDuringSync(requests, startedAt, syncEndedAt);
-      expect(
-        during.length,
-        `No ${entity} query reached the stack between the refresh dispatch and the sync observation.`,
-      ).toBeGreaterThan(0);
-      await shot(page, stepId, 'row-left');
-      await expect
-        .poll(async () => (await statusCounts(page, entity)).district, {
-          timeout: 120_000,
-        })
-        .toBe(before.district - 1);
-      const marker = await page.evaluate(() => ({
-        marker: (window as { __walkMarker?: number }).__walkMarker,
-        navsBefore: (window as { __walkNavs?: number }).__walkNavs,
-        navsAfter: performance.getEntriesByType('navigation').length,
-      }));
-      expect(marker.marker).toBe(1);
-      expect(marker.navsAfter).toBe(marker.navsBefore);
+    await expect
+      .poll(async () => identityRows(page, entity, identity), {
+        timeout: 10_000,
+      })
+      .toBe(0);
+    const rowLeftAt = Date.now();
+    expect(
+      rowLeftAt - syncEndedAt,
+      `The removed ${entity} row stayed longer than 10 s after the terminal sync observation.`,
+    ).toBeLessThanOrEqual(10_000);
+    await shot(page, stepId, 'row-left');
+    await expect
+      .poll(async () => (await statusCounts(page, entity)).district, {
+        timeout: 10_000,
+      })
+      .toBe(before.district - 1);
+    const countChangedAt = Date.now();
+    expect(
+      countChangedAt - syncEndedAt,
+      `The ${entity} district count changed later than 10 s after the terminal sync observation.`,
+    ).toBeLessThanOrEqual(10_000);
+    const marker = await page.evaluate(() => ({
+      marker: (window as { __walkMarker?: number }).__walkMarker,
+      navsBefore: (window as { __walkNavs?: number }).__walkNavs,
+      navsAfter: performance.getEntriesByType('navigation').length,
+    }));
+    expect(marker.marker).toBe(1);
+    expect(marker.navsAfter).toBe(marker.navsBefore);
 
-      await restoreInventory();
-      const after = await page.evaluate(() => ({
-        marker: (window as { __walkMarker?: number }).__walkMarker,
-        navsBefore: (window as { __walkNavs?: number }).__walkNavs,
-        navsAfter: performance.getEntriesByType('navigation').length,
-      }));
-      expect(after.marker).toBe(1);
-      expect(after.navsAfter).toBe(after.navsBefore);
-      await shot(page, stepId, 'row-returned');
-    }, [
-      [
-        'entity',
-        async () => {
-          if (!restored) await restoreEntity({ port: env.controlPort });
-        },
-      ],
-      [
-        'inventory',
-        async () => {
-          if (!restored) await restoreInventory();
-        },
-      ],
-      [
-        'fault list',
-        async () => {
-          expect(await listFaults({ port: env.controlPort })).toEqual([]);
-        },
-      ],
-    ]);
-  } finally {
-    page.off('request', listener);
-  }
+    await restoreInventory();
+    const after = await page.evaluate(() => ({
+      marker: (window as { __walkMarker?: number }).__walkMarker,
+      navsBefore: (window as { __walkNavs?: number }).__walkNavs,
+      navsAfter: performance.getEntriesByType('navigation').length,
+    }));
+    expect(after.marker).toBe(1);
+    expect(after.navsAfter).toBe(after.navsBefore);
+    await shot(page, stepId, 'row-returned');
+  }, [
+    [
+      'entity',
+      async () => {
+        if (!restored) await restoreEntity({ port: env.controlPort });
+      },
+    ],
+    [
+      'inventory',
+      async () => {
+        if (!restored) await restoreInventory();
+      },
+    ],
+    [
+      'fault list',
+      async () => {
+        expect(await listFaults({ port: env.controlPort })).toEqual([]);
+      },
+    ],
+  ]);
 }
 
 test.describe('Live rows walk', () => {

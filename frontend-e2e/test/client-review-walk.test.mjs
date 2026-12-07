@@ -32,7 +32,6 @@ import {
   removeEntity,
   restoreEntity,
 } from '../walks/lib/mock-control.ts';
-import { requestsDuringSync } from '../walks/lib/live-row.ts';
 import { displayOrder } from '../walks/lib/order.ts';
 import { observeSync } from '../walks/lib/sync-observation.ts';
 
@@ -159,35 +158,6 @@ test('the header order falls back to the left edge without an index', () => {
   assert.deepEqual(
     displayOrder(cells).map((cell) => cell.colId),
     ['status', 'adminRole'],
-  );
-});
-
-test('a live-row query counts only inside its sync window', () => {
-  const dispatchedAt = 1_000;
-  const observedAt = 2_000;
-  const inSync = [
-    { at: 1_000, path: '/api/devices/query' },
-    { at: 1_500, path: '/api/devices/by-ids' },
-    { at: 2_000, path: '/api/devices/query' },
-  ];
-  assert.deepEqual(
-    requestsDuringSync(inSync, dispatchedAt, observedAt).map(
-      (request) => request.at,
-    ),
-    [1_000, 1_500, 2_000],
-  );
-  const lateOnly = [
-    { at: 900, path: '/api/devices/query' },
-    { at: 2_001, path: '/api/devices/query' },
-  ];
-  assert.deepEqual(
-    requestsDuringSync(lateOnly, dispatchedAt, observedAt),
-    [],
-    'A query before the dispatch or after the observation counted as in-sync.',
-  );
-  assert.throws(
-    () => requestsDuringSync([], observedAt, dispatchedAt),
-    /precedes the refresh dispatch/,
   );
 });
 

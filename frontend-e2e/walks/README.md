@@ -59,6 +59,10 @@ A Refresh against a real installation changes a real customer.
 | `30-users.walk.ts`        | US-01: the user grid, an attribute column, its filter, selection, refresh, and details                                       |
 | `40-live-rows.walk.ts`    | LR-01 and LR-02: a removed device and a removed user leave their grid during a refresh                                       |
 
+LR-01 and LR-02 bound the row removal and the count change to 10 seconds after the terminal sync observation.
+The grid reads rows after the sync ends.
+No approved workflow asks for a row read during the sync.
+
 ## Add a step
 
 1. Add a test to the file of its screen. Give the title its ID first: `FS-14 the new screen`.
@@ -92,7 +96,6 @@ The owner direction of 2026-12-07 applies. Automated checks carry the depth. A b
 | `mock-control.ts`     | The fault rules, the entity removal and restore, the domain counts, and the one `fetch` call site                |
 | `sync.ts`             | Refresh Devices and Refresh Users, and a bounded wait for the finished sync                                      |
 | `sync-observation.ts` | The verdict on one sync observation against the mark before the click                                            |
-| `live-row.ts`         | The request window of a live-row refresh: dispatch to the terminal sync observation                              |
 | `queries.ts`          | The application query counts of the devices and the users                                                        |
 | `grid.ts`             | The columns side bar, the column menu, the filter editors, the chips, the selection, the paging, and the details |
 | `order.ts`            | The displayed column order, from the column index or the left edge                                               |
@@ -105,7 +108,6 @@ The owner direction of 2026-12-07 applies. Automated checks carry the depth. A b
 ## Unit tests
 
 `npm exec -- nx run frontend-e2e:test` runs the tests of the port guard, the URL guard, the
-argument check, the report, the sync observation, the live-row request window, and the displayed
-column order.
+argument check, the report, the sync observation, and the displayed column order.
 The tests reach no stack.
 A stubbed `fetch` records the calls of each guard case.
