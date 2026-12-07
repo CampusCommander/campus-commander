@@ -35,10 +35,15 @@ import {
   type UserAttributeTargetsPage,
   type UserAttributeValue,
   type UserCustomSchemas,
+  type UserPredicate,
   type UserSelectionKey,
 } from '@campus/application-contracts';
 import { failure, type DelegatedCredential } from '@campus/google-connection';
-import { hasUserSelection, type UserSelectionState } from './user-selection';
+import {
+  hasSelection,
+  type EntitySelectionState,
+} from '../entity-kit/entity-selection';
+import { userDescriptor } from './user-query';
 
 /** A value preview expires 15 minutes after it was prepared (B section 10, E17). */
 export const USER_ATTRIBUTE_PREVIEW_MINUTES = 15;
@@ -143,11 +148,14 @@ export interface UserAttributePreviewPort {
   selection(
     session: SessionResponse,
     key: UserSelectionKey,
-  ): Promise<{ state: UserSelectionState; expiredAt: string | null }>;
+  ): Promise<{
+    state: EntitySelectionState<UserPredicate>;
+    expiredAt: string | null;
+  }>;
   /** The selected users and their cached values, under the write gate. */
   selectionUsers(
     session: SessionResponse,
-    state: UserSelectionState,
+    state: EntitySelectionState<UserPredicate>,
   ): Promise<UserAttributeSelectionRead>;
   /** The cached email of each named user, under the write gate. Unknown IDs are left out. */
   usersByIds(
@@ -1027,7 +1035,7 @@ export class UserAttributePreviews {
     });
     if (expiredAt !== null)
       throw new ConflictException({ reason: 'selection-expired', expiredAt });
-    if (!hasUserSelection(state))
+    if (!hasSelection(userDescriptor, state))
       throw new UnprocessableEntityException({ reason: 'nothing-selected' });
     const read = await this.port.selectionUsers(session, state);
     if (

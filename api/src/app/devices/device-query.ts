@@ -4,6 +4,8 @@
  */
 import {
   deviceDetailSchema,
+  deviceGroupScopeSchema,
+  devicePredicateSchema,
   deviceRowSchema,
   entityEntrySchema,
   freshnessCutoff,
@@ -217,6 +219,14 @@ export const deviceDescriptor: EntityDescriptor<
   cacheKeyParts: (query) => [query.predicates, query.sort, query.group],
   recordIdField: 'deviceId',
   notFound: 'device-not-found',
+  storeUnavailable: 'device-store-unavailable',
+  refreshLog: 'DeviceRefresh',
+  selection: {
+    prefix: 'cc:device-selection:',
+    predicate: devicePredicateSchema,
+    group: deviceGroupScopeSchema,
+    removedColumn: 'removed_at',
+  },
 };
 
 const iso = (value: unknown) =>

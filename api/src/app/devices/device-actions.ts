@@ -31,7 +31,7 @@ import {
   hasSelection,
   parseSelection,
   selectionStorageKey,
-} from './device-selection';
+} from '../entity-kit/entity-selection';
 import { deviceDescriptor } from './device-query';
 import { FULL_ACCESS } from '../entity-kit/entity-scope';
 import {
@@ -255,7 +255,10 @@ export class DeviceActions {
 
   private async selection(session: SessionResponse, key: DeviceSelectionKey) {
     return parseSelection(
-      await this.cache.get(selectionStorageKey(session.identity.id, key)),
+      deviceDescriptor,
+      await this.cache.get(
+        selectionStorageKey(deviceDescriptor, session.identity.id, key),
+      ),
     );
   }
 
@@ -272,7 +275,7 @@ export class DeviceActions {
     const { state, expiredAt } = await this.selection(session, input);
     if (expiredAt)
       throw new ConflictException({ reason: 'selection-expired', expiredAt });
-    if (!hasSelection(state))
+    if (!hasSelection(deviceDescriptor, state))
       throw new UnprocessableEntityException({ reason: 'nothing-selected' });
     const sql = entitySelectionIdsSql(
       deviceDescriptor,

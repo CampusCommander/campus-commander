@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { ForbiddenException, HttpException } from '@nestjs/common';
-import { UserDomainRefresh } from './user-domain-refresh.ts';
+import { EntityDomainRefresh } from '../entity-kit/entity-domain-refresh.ts';
+import { userDescriptor } from './user-query.ts';
+import { FULL_ACCESS } from '../entity-kit/entity-scope.ts';
 
 const customer = 'C0123456';
 const session = { identity: { id: 'p1', permissionVersion: 1 } };
@@ -61,7 +63,8 @@ function fakePort(overrides = {}) {
 
 test('a refresh starts the sync and then checks the two reads', async () => {
   const port = fakePort();
-  const answer = await new UserDomainRefresh(port).request(
+  const answer = await new EntityDomainRefresh(userDescriptor, port).request(
+    FULL_ACCESS,
     session,
     sync,
     correlationId,
@@ -79,7 +82,8 @@ test('a failed capability names its failure', async () => {
   const port = fakePort({
     health: health({ 'domain-observations': 'scope-mismatch' }),
   });
-  const answer = await new UserDomainRefresh(port).request(
+  const answer = await new EntityDomainRefresh(userDescriptor, port).request(
+    FULL_ACCESS,
     session,
     sync,
     correlationId,
@@ -92,7 +96,8 @@ test('a failed capability names its failure', async () => {
 
 test('a failure of another capability does not decide this answer', async () => {
   const port = fakePort({ health: health({ 'device-management': 'quota' }) });
-  const answer = await new UserDomainRefresh(port).request(
+  const answer = await new EntityDomainRefresh(userDescriptor, port).request(
+    FULL_ACCESS,
     session,
     sync,
     correlationId,
@@ -103,7 +108,8 @@ test('a failure of another capability does not decide this answer', async () => 
 test('a busy check answers busy and leaves the sync running', async () => {
   const busy = new HttpException('busy', 429);
   const port = fakePort({ healthFails: busy });
-  const answer = await new UserDomainRefresh(port).request(
+  const answer = await new EntityDomainRefresh(userDescriptor, port).request(
+    FULL_ACCESS,
     session,
     sync,
     correlationId,
@@ -114,7 +120,8 @@ test('a busy check answers busy and leaves the sync running', async () => {
 
 test('a check that cannot run answers unavailable', async () => {
   const port = fakePort({ healthFails: new Error('down') });
-  const answer = await new UserDomainRefresh(port).request(
+  const answer = await new EntityDomainRefresh(userDescriptor, port).request(
+    FULL_ACCESS,
     session,
     sync,
     correlationId,
@@ -125,7 +132,12 @@ test('a check that cannot run answers unavailable', async () => {
 test('a refused authorization starts no sync', async () => {
   const port = fakePort({ authorizeFails: true });
   await assert.rejects(
-    new UserDomainRefresh(port).request(session, sync, correlationId),
+    new EntityDomainRefresh(userDescriptor, port).request(
+      FULL_ACCESS,
+      session,
+      sync,
+      correlationId,
+    ),
     (error) => {
       assert.equal(error.getStatus(), 403);
       return true;

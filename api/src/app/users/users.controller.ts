@@ -34,7 +34,8 @@ import {
   parseTargetsCursor,
   USER_ATTRIBUTE_TARGETS_LIMIT,
 } from './user-attribute-previews';
-import { userSelectionRefreshStatus } from './user-selection-refresh';
+import { selectionRefreshStatus } from '../entity-kit/entity-selection-refresh';
+import { FULL_ACCESS } from '../entity-kit/entity-scope';
 import { UsersService } from './users.service';
 
 const userIdSchema = z.string().min(1).max(128);
@@ -197,7 +198,7 @@ export class UsersController {
       request.correlationId,
     );
     // A fully claimed selection starts no job and answers 200.
-    response.status(userSelectionRefreshStatus(refresh));
+    response.status(selectionRefreshStatus(refresh));
     return { refresh };
   }
 
@@ -210,6 +211,7 @@ export class UsersController {
     return {
       refresh: userDomainRefreshSchema.parse(
         await this.users.domainRefresh.request(
+          FULL_ACCESS,
           request.session,
           current,
           request.correlationId,
