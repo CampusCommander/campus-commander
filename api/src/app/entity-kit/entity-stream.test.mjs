@@ -342,6 +342,24 @@ test('each forwarded event passes the stream schema of its own entity', async ()
   for (const frame of userFrames)
     assert.equal(userStreamEventSchema.safeParse(frame).success, true);
   assert.equal(deviceStreamEventSchema.safeParse(userFrames[1]).success, false);
+  // The feed parses each event with the schema of its descriptor, so a malformed frame never
+  // reaches the browser and a wrong schema never sends a frame.
+  await assert.rejects(() =>
+    feedOf(deviceDescriptor).forward(
+      { ...deviceBatch, ids: ['x'.repeat(129)] },
+      false,
+    ),
+  );
+  await assert.rejects(() =>
+    feedOf(userDescriptor).forward(
+      {
+        type: 'full-sync',
+        entityType: 'user',
+        sync: { customerId: 'C0123456', generation: 1 },
+      },
+      false,
+    ),
+  );
 });
 
 test('the job failure read runs in the place of its twin', async () => {
