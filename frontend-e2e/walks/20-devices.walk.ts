@@ -445,6 +445,11 @@ test.describe('Devices walk', () => {
         timeout: 60_000,
       });
       await nextDetail(page, 'devices');
+      // Next device reads its neighbor before it routes. Wait for the route to land, or a
+      // Back click during that read returns the app to the next device after the grid.
+      await expect(
+        page.getByRole('heading', { name: serial, exact: true }),
+      ).toHaveCount(0, { timeout: 60_000 });
       await backToGrid(page, 'devices');
       await expect(groups.first()).toBeVisible({ timeout: 120_000 });
 
