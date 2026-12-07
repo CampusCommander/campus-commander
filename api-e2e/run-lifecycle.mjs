@@ -171,6 +171,8 @@ export class RunLifecycle {
   #reported = new Set();
   #step = 'startup';
   #abortMessage = null;
+  #createdAt = Date.now();
+  #finished = false;
   #write;
 
   constructor({
@@ -211,6 +213,15 @@ export class RunLifecycle {
     );
   }
 
+  /**
+   * Mark the run as finished. node:test aborts the context signal when the
+   * test function settles, and that abort is not a limit. A finished run
+   * ignores later aborts, so a passing test does not end with a forced exit.
+   */
+  finish() {
+    this.#finished = true;
+  }
+
   /** Start the abort watch. The node:test limit aborts the context signal. */
   watch() {
     if (!this.#signal) return;
@@ -224,12 +235,19 @@ export class RunLifecycle {
   }
 
   #onAbort() {
+    // The runner aborts the signal when the test function settles. Only an
+    // abort before the end of the run is a limit that must end the process.
+    if (this.#finished) return;
     const limit = Number.isFinite(this.#limitMs)
       ? `${this.#limitMs} ms`
       : 'unlimited';
     this.#abortMessage = `the ${limit} test limit expired`;
+    // The signal also aborts when the runner cancels the test for another
+    // reason. The report names the reason and the elapsed time, so the next
+    // failure separates an expired limit from a cancelled run.
+    const reason = this.#signal?.reason;
     this.report(
-      `${this.#abortMessage}; starting the teardown and the process exit.`,
+      `${this.#abortMessage} after ${Date.now() - this.#createdAt} ms (signal reason: ${reason?.name ?? 'none'}: ${reason?.message ?? 'none'}); starting the teardown and the process exit.`,
     );
     void this.teardown('limit')
       .then(() => this.hardStop('limit'))
@@ -262,6 +280,7 @@ export class RunLifecycle {
   /** End the process after an aborted run. The stdout and stderr writes finish
    * first, so the step log keeps the failure text and the reports. */
   async hardStop(reason) {
+    if (this.#finished) return;
     if (this.#signal && !this.#signal.aborted && reason !== 'limit') return;
     const bound = boundTimer(1000, null);
     try {

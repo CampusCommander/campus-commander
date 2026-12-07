@@ -3000,6 +3000,9 @@ test(
       throw error;
     } finally {
       await lifecycle.teardown('finally');
+      // The runner aborts the context signal when the test function settles,
+      // so the run names its end before that abort can arrive.
+      lifecycle.finish();
     }
   },
 );

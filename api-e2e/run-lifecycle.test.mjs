@@ -11,14 +11,18 @@ import {
 } from './run-lifecycle.mjs';
 
 const fixture = join(import.meta.dirname, 'run-lifecycle-exit.fixture.mjs');
+const normalFixture = join(
+  import.meta.dirname,
+  'run-lifecycle-normal.fixture.mjs',
+);
 
-/** Run the fixture test file and collect its answer. */
-const runFixture = () => {
+/** Run a fixture test file and collect its answer. */
+const runFixture = (fixturePath = fixture) => {
   // A test-runner child inherits NODE_TEST_CONTEXT. The fixture is a separate
   // run, so it must start without the parent's runner context.
   const environment = { ...process.env };
   delete environment.NODE_TEST_CONTEXT;
-  const child = spawn(process.execPath, ['--test', fixture], {
+  const child = spawn(process.execPath, ['--test', fixturePath], {
     env: environment,
     stdio: ['ignore', 'pipe', 'pipe'],
   });
@@ -48,6 +52,13 @@ test('a run that reaches its limit runs the teardown and ends nonzero inside the
   );
   assert.match(text, /browser close exceeded its 300 ms bound; continuing\./);
   assert.match(text, /fixture teardown continued/);
+});
+
+test('a run that finishes on its own ends with the code of its test, not a forced failure', async () => {
+  const { child, output } = runFixture(normalFixture);
+  const [code] = await once(child, 'exit');
+  assert.equal(code, 0, output());
+  assert.doesNotMatch(output(), /starting the teardown and the process exit/);
 });
 
 test('a teardown step keeps its own bound and the next step still runs', async () => {
