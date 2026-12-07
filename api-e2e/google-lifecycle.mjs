@@ -32,8 +32,28 @@ export async function qualifyGoogleLifecycleApi({
       'google-lifecycle',
     );
     const api = context.request;
+    // The API restart before this qualification leaves one connection of the
+    // edge server ended by the restarted API. A GET is idempotent, so a read
+    // that a reset ends runs once more, and the retry is reported. The run of
+    // 2026-11-18 failed here with `read ECONNRESET` on this read.
+    const readAfterRestart = async (url) => {
+      for (let attempt = 1; ; attempt++) {
+        try {
+          return await api.get(url);
+        } catch (error) {
+          if (
+            attempt >= 2 ||
+            !/ECONNRESET|socket hang up/i.test(error?.message ?? '')
+          )
+            throw error;
+          console.log(
+            `The read of ${new URL(url).pathname} after the API restart was reset; retrying once.`,
+          );
+        }
+      }
+    };
     const session = await (
-      await api.get(`${publicOrigin}/api/auth/session`)
+      await readAfterRestart(`${publicOrigin}/api/auth/session`)
     ).json();
     evidenceSecurity.register('csrf-token', session.csrfToken);
     const root = `${publicOrigin}/api/google-connection`;

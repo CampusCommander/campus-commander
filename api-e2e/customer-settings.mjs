@@ -1,5 +1,8 @@
 import { evidenceSecurity } from './evidence-security.mjs';
-import { reloadCustomerSettings } from './browser-recovery.mjs';
+import {
+  ensureCustomerSettingsView,
+  reloadCustomerSettings,
+} from './browser-recovery.mjs';
 import {
   qualificationBrowserStep,
   qualificationSignIn,
@@ -279,6 +282,11 @@ export async function qualifyCustomerSettings({
   );
   await restartApi();
   assert.deepEqual(await read(), beforeRestart);
+  // The API restart can make the settings guard move the page to `/account`.
+  // The refresh click and its response need the settings view.
+  await ensureCustomerSettingsView(page, {
+    url: `${publicOrigin}/customer-settings`,
+  });
   const refreshed = page.waitForResponse(
     (response) =>
       response.url() === root && response.request().method() === 'GET',
@@ -311,6 +319,11 @@ export async function qualifyCustomerSettings({
   );
   await evidenceSecurity.close(loginPage);
   await page.getByRole('button', { name: 'Recheck access' }).click();
+  // The access recheck can land on `/account` when the session read fails.
+  // The draft check needs the settings view.
+  await ensureCustomerSettingsView(page, {
+    url: `${publicOrigin}/customer-settings`,
+  });
   await expect(page.getByLabel('Customer display name')).toHaveValue(
     'Unsaved name through recovery',
   );
@@ -338,7 +351,9 @@ export async function qualifyCustomerSettings({
     evidenceDirectory,
     'customer-settings-restart-reload',
     async () => {
-      await reloadCustomerSettings(page);
+      await reloadCustomerSettings(page, {
+        url: `${publicOrigin}/customer-settings`,
+      });
       await expect(page.getByLabel('Customer display name')).toHaveValue(
         'My preserved district',
         { timeout: 15000 },

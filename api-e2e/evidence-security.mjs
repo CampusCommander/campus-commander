@@ -49,6 +49,7 @@ export class EvidenceSecurity {
   #incompleteResponses = 0;
   #failureStages = { headers: 0, body: 0 };
   #failedResponses = [];
+  #skippedClosedFonts = 0;
   #contextSequence = 0;
   #pageSequence = 0;
   #pageIds = new WeakMap();
@@ -166,6 +167,19 @@ export class EvidenceSecurity {
     };
     const observe = (state, operation, request) => {
       const observation = operation().catch((error) => {
+        // A font response cannot carry a token body. Playwright rejects its
+        // header read after the page closes, and that rejection is not a
+        // secret that left the run. Every token route still fails on the same
+        // rejection, and every completed header read still registers cookies.
+        if (
+          state.stage === 'headers' &&
+          !tokenBodyPaths.has(state.route) &&
+          lifecycle(request).resourceType === 'font' &&
+          /closed/i.test(error?.message ?? '')
+        ) {
+          this.#skippedClosedFonts++;
+          return;
+        }
         this.#responseFailures++;
         this.#failureStages[state.stage]++;
         if (this.#failedResponses.length < 32)
@@ -540,10 +554,12 @@ export class EvidenceSecurity {
       files,
       screenshotChecks: this.#screenshots.size,
       incompleteBrowserRequests: this.#incompleteResponses,
+      skippedClosedFontResponses: this.#skippedClosedFonts,
       limits: [
         'This report covers registered complete fixture secrets in the listed files and supplied logs. Partial secrets require separate review.',
         'Screenshot checks inspect surrounding document content and bind the result to exact image bytes. They do not perform image recognition.',
         'Browser JSON token observation covers successful session, invitation creation, and setup pairing responses. All browser responses retain cookie observation.',
+        'A font response whose page closed before its headers arrived is skipped, because a font cannot carry a token. Every token route and every completed response keeps the check.',
         'Failed runs, release bundles, and live district data require separate review.',
       ],
     };
