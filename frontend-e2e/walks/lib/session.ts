@@ -96,7 +96,7 @@ export async function connectGoogle(
   const domain = await readDomain({ port: env.controlPort });
   if (reviewed !== domain.customerId)
     throw new Error(
-      `The Review Google customer step shows customer ${reviewed ?? 'nothing'}, and the mock control API answers ${domain.customerId}. The walk stops before any Refresh.`,
+      'The Review Google customer step shows a customer ID that differs from the mock control API. The walk stops before any Refresh.',
     );
 
   await page
@@ -210,9 +210,9 @@ export async function openByNavigation(
   name: 'Devices' | 'Users' | 'Fleet Status' | 'Job settings',
 ): Promise<void> {
   await page.getByRole('link', { name, exact: true }).click();
-  await expect(page.getByRole('heading', { name, level: 1 })).toContainText(
-    name,
-  );
+  await expect(
+    page.getByRole('heading', { name, level: 1, exact: true }),
+  ).toHaveText(name);
 }
 
 /** Open one page of the application by its address. */

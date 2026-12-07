@@ -27,6 +27,30 @@ export interface JobSettingsState {
   effective: JobSettings;
 }
 
+/**
+ * The stored defaults of `deployment/postgres/migrations/031-job-batches.sql:109-112`, as
+ * `frontend/src/app/job-settings/job-settings.fields.ts:13-19` restates them. A null
+ * `batchConcurrency` means the installer value applies.
+ */
+export const STORED_DEFAULTS: JobSettings = {
+  batchConcurrency: null,
+  jobBatchSize: 500,
+  googleBatchLimit: 250,
+  quotaTimeLimitSeconds: 900,
+  quotaMaxWaitSeconds: 60,
+};
+
+/** Answer whether one settings object holds the stored defaults. */
+export function isDefaultSettings(settings: JobSettings): boolean {
+  return (
+    (settings.batchConcurrency ?? null) === STORED_DEFAULTS.batchConcurrency &&
+    settings.jobBatchSize === STORED_DEFAULTS.jobBatchSize &&
+    settings.googleBatchLimit === STORED_DEFAULTS.googleBatchLimit &&
+    settings.quotaTimeLimitSeconds === STORED_DEFAULTS.quotaTimeLimitSeconds &&
+    settings.quotaMaxWaitSeconds === STORED_DEFAULTS.quotaMaxWaitSeconds
+  );
+}
+
 /** Read the Job settings of the district. */
 export async function readSettings(page: Page): Promise<JobSettingsState> {
   const answer = await appGet(page, '/api/job-settings');
@@ -54,9 +78,7 @@ export async function saveSettings(
     settings,
   });
   if (answer.status !== 200 && answer.status !== 201)
-    throw new Error(
-      `POST /api/job-settings answered ${answer.status}: ${JSON.stringify(answer.body)}`,
-    );
+    throw new Error(`POST /api/job-settings answered ${answer.status}.`);
 }
 
 /** Set the Quota wait limit to the page minimum of 1 minute, which is 60 seconds. */
@@ -83,4 +105,16 @@ export async function restoreQuotaWait(
 /** Read the effective Quota wait limit, so a step can assert the restore. */
 export async function quotaWait(page: Page): Promise<number> {
   return (await readSettings(page)).effective.quotaTimeLimitSeconds;
+}
+
+/**
+ * Restore the stored Job settings when an earlier run changed them.
+ *
+ * A stack with no saved settings already applies the defaults. A step that changes the settings
+ * restores the value it read, in its own cleanup.
+ */
+export async function ensureDefaultSettings(page: Page): Promise<void> {
+  const state = await readSettings(page);
+  if (state.settings === null || isDefaultSettings(state.settings)) return;
+  await saveSettings(page, { ...STORED_DEFAULTS });
 }

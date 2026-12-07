@@ -1,24 +1,28 @@
 /**
  * The device and user refreshes of the walk.
  *
- * Each helper starts a refresh and waits for the finished state of the sync projection with a
- * `checkedAt` newer than the value before the click. A fixed sleep never decides that a refresh
+ * Each helper starts a refresh and waits for a terminal sync state with a `checkedAt` that is
+ * strictly newer than the mark before the click. A refused read stops the step: it is not the
+ * same state as a stack that holds no inventory yet. A fixed sleep never decides that a refresh
  * ended.
  */
 import { expect, type Page } from '@playwright/test';
-
-/** The finished statuses of a sync projection. */
-const FINISHED = ['ready', 'failed'];
+import { observeSync, type SyncVerdict } from './sync-observation';
 
 /** The sync projection of one entity. */
 export interface SyncState {
   status?: string;
-  checkedAt?: string;
-  observedAt?: string;
+  checkedAt?: string | null;
+  observedAt?: string | null;
   stale?: boolean;
   failure?: string | null;
   deviceCount?: number;
   userCount?: number;
+}
+
+/** The mark before a refresh: the `checkedAt` of the last observation, or null for none. */
+export interface SyncMark {
+  checkedAt: string | null;
 }
 
 /** Read the sync projection of one entity from the page. */
@@ -26,29 +30,42 @@ export async function readSync(
   page: Page,
   entity: 'devices' | 'users',
 ): Promise<SyncState | null> {
-  const answer = await page.evaluate(async (path: string) => {
+  const answer = (await page.evaluate(async (path: string) => {
     const response = await fetch(path, {
       headers: { accept: 'application/json' },
     });
-    if (!response.ok) return { status: response.status, sync: null };
-    return {
-      status: response.status,
-      sync: (await response.json()).sync ?? null,
-    };
-  }, `/api/${entity}/sync`);
-  return (answer as { sync: SyncState | null }).sync;
+    const text = await response.text();
+    if (!response.ok) return { ok: false, status: response.status, sync: null };
+    let body: { sync?: SyncState | null } = {};
+    try {
+      body = text ? (JSON.parse(text) as { sync?: SyncState | null }) : {};
+    } catch {
+      return { ok: false, status: response.status, sync: null };
+    }
+    return { ok: true, status: response.status, sync: body.sync ?? null };
+  }, `/api/${entity}/sync`)) as {
+    ok: boolean;
+    status: number;
+    sync: SyncState | null;
+  };
+  if (!answer.ok)
+    throw new Error(
+      `GET /api/${entity}/sync answered ${answer.status} instead of its sync state.`,
+    );
+  return answer.sync;
 }
 
-/** Answer the `checkedAt` of the sync projection, before a refresh starts. */
+/** Answer the mark before a refresh. A refused read stops the step. */
 export async function syncMark(
   page: Page,
   entity: 'devices' | 'users',
-): Promise<string | undefined> {
-  return (await readSync(page, entity))?.checkedAt;
+): Promise<SyncMark> {
+  const sync = await readSync(page, entity);
+  return { checkedAt: sync?.checkedAt ?? null };
 }
 
 /**
- * Wait until the sync projection reads a finished state with a `checkedAt` newer than `after`.
+ * Wait until the sync projection reads a terminal state with a `checkedAt` newer than the mark.
  *
  * The wait is bounded by `timeoutMs`. A failed sync ends the wait too, so a step reports the
  * failure instead of waiting for a state that will not come.
@@ -56,28 +73,43 @@ export async function syncMark(
 export async function waitForSync(
   page: Page,
   entity: 'devices' | 'users',
-  after: string | undefined,
+  mark: SyncMark,
   timeoutMs = 900_000,
 ): Promise<SyncState> {
   let last: SyncState | null = null;
-  await expect
-    .poll(
-      async () => {
-        last = await readSync(page, entity);
-        if (!last) return 'missing';
-        if (!FINISHED.includes(last.status ?? '')) return 'running';
-        if (after && last.checkedAt === after) return 'unchanged';
-        return 'finished';
-      },
-      { timeout: timeoutMs, intervals: [1000, 2000, 3000] },
-    )
-    .toBe('finished');
+  let lastVerdict: SyncVerdict = 'missing';
+  let lastError = '';
+  let outcome: SyncVerdict | 'finished' = lastVerdict;
+  try {
+    await expect
+      .poll(
+        async () => {
+          try {
+            last = await readSync(page, entity);
+            lastError = '';
+          } catch (error) {
+            last = null;
+            lastError = (error as Error)?.message ?? String(error);
+          }
+          lastVerdict = observeSync(last, mark.checkedAt);
+          return lastVerdict;
+        },
+        { timeout: timeoutMs, intervals: [1000, 2000, 3000] },
+      )
+      .toBe('finished');
+    outcome = 'finished';
+  } catch {
+    outcome = lastVerdict;
+  }
+  if (outcome !== 'finished') {
+    const reason = lastError ? ` The last read failed: ${lastError}` : '';
+    throw new Error(
+      `The ${entity} sync did not end with a newer observation: ${outcome}.${reason}`,
+    );
+  }
   const state = last as SyncState | null;
-  if (!state) throw new Error(`The ${entity} sync projection did not answer.`);
-  if (!FINISHED.includes(state.status ?? ''))
-    throw new Error(`The ${entity} sync did not finish: ${state.status}.`);
-  if (after && state.checkedAt === after)
-    throw new Error(`The ${entity} sync kept the earlier observation.`);
+  if (!state)
+    throw new Error(`The ${entity} sync projection did not answer.`);
   return state;
 }
 

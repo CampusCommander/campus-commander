@@ -15,6 +15,8 @@ export interface FleetRow {
   aria: string;
   /** The link target of the count, or null for a plain count. */
   href: string | null;
+  /** The organization unit path of a tree row, or null for another row. */
+  path: string | null;
 }
 
 /** One section of the page. */
@@ -68,6 +70,8 @@ export async function sections(page: Page): Promise<FleetSection[]> {
             const cells = [...row.querySelectorAll('td')];
             const link = row.querySelector('a.count-link');
             const rawLabel = text(cells[0]);
+            const aria = link?.getAttribute('aria-label') ?? '';
+            const unit = /\b(?:devices?|users?) in (.*)$/.exec(aria);
             return {
               label: rawLabel
                 .replace(
@@ -76,8 +80,13 @@ export async function sections(page: Page): Promise<FleetSection[]> {
                 )
                 .trim(),
               count: Number(text(cells[1]).replace(/[^0-9]/g, '')),
-              aria: link?.getAttribute('aria-label') ?? '',
+              aria,
               href: link?.getAttribute('href') ?? null,
+              path: unit
+                ? unit[1] === 'all organization units'
+                  ? '/'
+                  : unit[1]!
+                : null,
             };
           }),
           toggles: [...section.querySelectorAll('button.twist')].map(

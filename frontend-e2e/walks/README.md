@@ -1,10 +1,11 @@
 # Scripted review walks
 
-The walk drives the running review mock stack with Playwright. One command runs every step and
-writes a report. A step is a Playwright test whose title starts with its ID, for example `FS-03`.
+The walk drives the running review mock stack with Playwright.
+One command runs every step and writes a report.
+A step is a Playwright test whose title starts with its ID, for example `FS-03`.
 
-The walk sends no invented data. Each expected count comes from an application read of the same
-step, from the control API, or from a page sum.
+The walk sends no invented data.
+Each expected count comes from an application read of the same step, from the control API, or from a page sum.
 
 ## Run a walk
 
@@ -26,22 +27,28 @@ step, from the control API, or from a page sum.
 
 To run one step, add the ID: `npm exec -- nx run frontend-e2e:client-review-walk -- --grep FS-10`.
 
-The runner exits 0 when every selected step passed. It exits 1 when a step failed or did not run,
-or when no step matched. It exits 2 when a check before the run failed.
+The runner exits 0 when every selected step passed.
+It exits 1 when a step failed or did not run, when no step matched, or when Playwright wrote no result.
+It exits 2 when a check before the run failed.
 
-The full walk needs a fresh stack, because FS-01 reads the empty first run and FS-09 creates
-each invitation once. A `--grep` run takes a running stack with an inventory.
+The full walk needs a fresh stack.
+FS-01 reads the empty first run.
+FS-02 reads the device inventory before its first device refresh.
+FS-09 creates each invitation once.
+A `--grep` run takes a running stack.
+FS-01 and FS-02 fail on a stack that already holds an inventory, with a message to restart the stack.
 
 ## The port guard
 
-The mock control API answers `GET /domains` with the customer ID and the counts. An empty
-`CC_MOCK_CONTROL_PORT` sends that call to the real Google. The walk must never change real data.
+The mock control API answers `GET /domains` with the customer ID and the counts.
+An empty `CC_MOCK_CONTROL_PORT` sends that call to the real Google.
+The walk must never change real data.
 
-Each mock helper therefore reads the port first and throws before the network call. The control
-address is always `http://127.0.0.1:<port>`.
+Each mock helper therefore reads the port first and throws before the network call.
+The walk builds the control address from the loopback host and that port only.
 
-`CC_REVIEW_URL` must name `https` and the host `127.0.0.1` or `localhost`. A Refresh against a
-real installation changes a real customer.
+`CC_REVIEW_URL` must name `https` and a loopback host.
+A Refresh against a real installation changes a real customer.
 
 ## The steps
 
@@ -55,48 +62,48 @@ real installation changes a real customer.
 ## Add a step
 
 1. Add a test to the file of its screen. Give the title its ID first: `FS-14 the new screen`.
-2. Set the preconditions in the step. A step signs in, waits for the inventory, clears the fault
-   rules, and sets the Job settings it reads.
-3. Use the helpers of `walks/lib/`. Use a role or a label first. Use a class selector only where
-   no role exists, such as `.ag-row` or `[col-id]`.
-4. Take one or more screenshots with `shot(page, 'FS-14', 'name')`. Each name starts with the
-   step ID.
-5. Restore what the step changed in `finally`, then assert that the fault list is empty.
-6. Read each count at run time. Read each date from the browser in the zone of the config.
-7. Wait on a web-first assertion or on `expect.poll` of an application read. Never wait a fixed
-   time.
+2. Import `test` from `./lib/walk-test`. It loads the stored administrator state and signs in again when that session ended.
+3. Set the preconditions with `prepareStep`. It clears the fault rules, checks the empty fault list, and restores the saved Job settings when a step changed them.
+4. A step that reads the first run or the unread device inventory states that precondition, and fails with a message to restart the stack.
+5. Use the helpers of `walks/lib/`. Use a role or a label first. Use a class selector only where no role exists, such as `.ag-row` or `[col-id]`.
+6. Take one or more screenshots with `shot(page, 'FS-14', 'name')`. Each name starts with the step ID.
+7. Restore what the step changed in `finally`. Run each restoration even when another one fails, assert the empty fault list, and propagate a restoration failure.
+8. Read each count at run time. Read each date from the browser in the zone of the config.
+9. Wait on a web-first assertion or on `expect.poll` of an application read. Never wait a fixed time.
 
 ## Honest results
 
-The owner direction of 2026-12-07 applies: automated checks carry the depth, and a browser walk
-answers the state of a screen.
+The owner direction of 2026-12-07 applies: automated checks carry the depth, and a browser walk answers the state of a screen.
 
 - The walk runs each step once. The runner refuses a retry count.
 - A step holds no `test.skip`, no `test.fixme`, and no `test.only`.
-- The report reads PASS only when every selected step passed. A skipped, interrupted, or missing
-  step reads NOT RUN, and the summary reads FAIL.
+- The report reads PASS only when every selected step passed. A skipped, interrupted, or missing step reads NOT RUN, and the summary reads FAIL.
 - A step that fails against a build is a finding. The walk does not weaken an assertion to pass.
-- One page of the app belongs to one browser context. The edge serves HTTP/1.1, and a second tab
-  stops its live updates.
+- One page of the app belongs to one browser context. The edge serves HTTP/1.1, and a second tab stops its live updates.
 
 ## The helpers
 
-| Module            | Contents                                                                                                         |
-| ----------------- | ---------------------------------------------------------------------------------------------------------------- |
-| `env.ts`          | The five variables, the URL guard, the port guard, and the screenshot folder                                     |
-| `session.ts`      | Sign-in as the review administrator, the Google connect, the stored state, and the app reads                     |
-| `mock-control.ts` | The fault rules, the entity removal and restore, the domain counts, and the one `fetch` call site                |
-| `sync.ts`         | Refresh Devices and Refresh Users, and a bounded wait for the finished sync                                      |
-| `grid.ts`         | The columns side bar, the column menu, the filter editors, the chips, the selection, the paging, and the details |
-| `order.ts`        | The displayed column order, from the column index or the left edge                                               |
-| `fleet-status.ts` | The sections, their rows, the count links, the sync lines, the banners, and the trees                            |
-| `job-settings.ts` | Read the settings, set the Quota wait limit, and restore the value                                               |
-| `people.ts`       | An invitation with one permission, accepted in a second context                                                  |
-| `shots.ts`        | The screenshots of a step, named `<step id>-<name>.png`                                                          |
-| `keys.ts`         | Tab movement, and the control that takes focus                                                                   |
+| Module               | Contents                                                                                                          |
+| -------------------- | ----------------------------------------------------------------------------------------------------------------- |
+| `env.ts`             | The five variables, the URL guard, the port guard, and the screenshot folder                                      |
+| `session.ts`         | Sign-in as the review administrator, the Google connect, the stored state, and the app reads                      |
+| `walk-test.ts`       | The Playwright test that loads the stored administrator state                                                     |
+| `preconditions.ts`   | The first-run check, the inventory check, and the clean fault and settings state                                  |
+| `mock-control.ts`    | The fault rules, the entity removal and restore, the domain counts, and the one `fetch` call site                 |
+| `sync.ts`            | Refresh Devices and Refresh Users, and a bounded wait for the finished sync                                       |
+| `sync-observation.ts`| The verdict on one sync observation against the mark before the click                                             |
+| `queries.ts`         | The application query counts of the devices and the users                                                         |
+| `grid.ts`            | The columns side bar, the column menu, the filter editors, the chips, the selection, the paging, and the details   |
+| `order.ts`           | The displayed column order, from the column index or the left edge                                                |
+| `fleet-status.ts`    | The sections, their rows, the count links, the sync lines, the banners, and the trees                             |
+| `job-settings.ts`    | Read the settings, restore the saved defaults, set the Quota wait limit, and restore the value                    |
+| `people.ts`          | An invitation with one permission, accepted in a second context                                                   |
+| `shots.ts`           | The screenshots of a step, named `<step id>-<name>.png`                                                           |
+| `keys.ts`            | Tab movement, and the control that takes focus                                                                    |
 
 ## Unit tests
 
 `npm exec -- nx run frontend-e2e:test` runs the tests of the port guard, the URL guard, the
-argument check, the report, and the displayed column order. The tests reach no stack. A stubbed
-`fetch` records the calls of each guard case.
+argument check, the report, the sync observation, and the displayed column order.
+The tests reach no stack.
+A stubbed `fetch` records the calls of each guard case.

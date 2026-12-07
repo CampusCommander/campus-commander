@@ -349,34 +349,85 @@ export async function statusCounts(
 }
 
 /** Select every row of the current query with the Select All button. */
-export async function selectAll(page: Page): Promise<number> {
+export async function selectAll(page: Page, expected: number): Promise<number> {
   const button = page.getByRole('button', { name: /^Select All \([\d,]+\)$/ });
-  const name =
-    (await button.getAttribute('aria-label')) ?? (await button.innerText());
-  const count = toNumber(name);
-  await button.click();
-  const panel = page
-    .getByText(/Total Selected: [\d,]+/)
-    .filter({ visible: true })
-    .first();
-  await expect(panel).toBeVisible({ timeout: 120_000 });
+  // The button names the last loaded query. Wait for that query before its count is read, so the
+  // selection lands on the rows of the filter rather than the rows of the page before it.
   await expect
-    .poll(async () => toNumber(await panel.innerText()), { timeout: 120_000 })
+    .poll(async () => toNumber(await button.innerText()), { timeout: 120_000 })
+    .toBe(expected);
+  const count = toNumber(await button.innerText());
+  await button.click();
+  await expect
+    .poll(async () => selectedTotal(page), { timeout: 120_000 })
     .toBe(count);
   return count;
 }
 
-/** Show only the selected rows, and wait for the query to narrow. */
-export async function showAllSelected(page: Page): Promise<void> {
+/** Answer the Total Selected count of the selection footer. */
+export async function selectedTotal(page: Page): Promise<number> {
+  const total = page
+    .locator('.lgr-ssrm-selection-footer__total')
+    .filter({ visible: true })
+    .first();
+  await expect(total).toContainText('Total Selected:', { timeout: 120_000 });
+  return toNumber(await total.innerText());
+}
+
+/** Answer the selection scope line of the status bar. */
+export async function selectionScope(page: Page): Promise<string> {
+  const scope = page
+    .locator('.status p')
+    .filter({ hasText: 'Selected by filter:' })
+    .first();
+  return (await scope.innerText()).replace(/\s+/g, ' ').trim();
+}
+
+/**
+ * Show only the selected rows, and wait for the footer to hold the selected count.
+ *
+ * The status bar keeps the count of the toolbar filter. The view answers the selected rows, so
+ * the step proves the view through the footer, the scope line, and the visible rows.
+ */
+export async function showAllSelected(
+  page: Page,
+  expected: number,
+): Promise<void> {
   await page
     .getByRole('button', { name: /^Show All Selected \([\d,]+\)$/ })
     .click();
+  await expect(
+    page.getByRole('button', { name: 'Show All Records', exact: true }),
+  ).toBeVisible({ timeout: 120_000 });
+  await expect
+    .poll(async () => selectedTotal(page), { timeout: 120_000 })
+    .toBe(expected);
 }
 
-/** Turn Show All Selected off. */
-export async function showAllRows(page: Page): Promise<void> {
-  const back = page.getByRole('button', { name: /^Show All Selected/ });
+/** Turn Show All Selected off, and wait for the full query to return. */
+export async function showAllRows(
+  page: Page,
+  entity: Entity,
+): Promise<void> {
+  const back = page.getByRole('button', {
+    name: 'Show All Records',
+    exact: true,
+  });
   if (await back.isVisible().catch(() => false)) await back.click();
+  await expect(
+    page.getByRole('button', { name: /^Show All Selected \([\d,]+\)$/ }),
+  ).toBeVisible({ timeout: 120_000 });
+}
+
+/** Clear the selection of the tab. */
+export async function deselectAll(page: Page): Promise<void> {
+  if ((await selectedTotal(page)) === 0) return;
+  await page
+    .getByRole('button', { name: 'Deselect All', exact: true })
+    .click();
+  await expect
+    .poll(async () => selectedTotal(page), { timeout: 120_000 })
+    .toBe(0);
 }
 
 /** Move the grid to the next page. */
@@ -387,7 +438,7 @@ export async function nextPage(page: Page): Promise<void> {
     .click();
 }
 
-/** Answer the page number of the grid, such as `1 of 70`. */
+/** Answer the page number of the grid, in the form that its pager shows. */
 export async function pageNumber(page: Page): Promise<string> {
   const field = page.locator('[aria-label^="Page number"]').first();
   const label = (await field.getAttribute('aria-label')) ?? '';
@@ -444,10 +495,90 @@ export async function groupBy(
     .click();
 }
 
+/**
+ * Stop grouping one column, and wait for its group rows to leave.
+ */
+export async function stopGrouping(
+  page: Page,
+  colId: string,
+  label: string,
+): Promise<void> {
+  await openColumnMenu(page, colId);
+  await page
+    .getByRole('menuitem', { name: `Stop grouping by ${label}` })
+    .click();
+  await expect
+    .poll(async () => groupRowElements(page).count(), { timeout: 120_000 })
+    .toBe(0);
+}
+
 /** The group rows of the grid, in draw order. */
-export async function groupRows(page: Page): Promise<string[]> {
-  return page
-    .locator('.ag-row[row-id^="row-group"]')
-    .allInnerTexts()
-    .then((texts) => texts.map((text) => text.replace(/\s+/g, ' ').trim()));
+export function groupRowElements(page: Page): Locator {
+  return page.locator(
+    '.ag-row.ag-row-group-expanded, .ag-row.ag-row-group-contracted',
+  );
+}
+
+/** One group row: its label and the device count that the server gave it. */
+export interface GroupRow {
+  label: string;
+  count: number;
+}
+
+/** Answer the group rows of the grid, in draw order. */
+export async function groupRows(page: Page): Promise<GroupRow[]> {
+  const cells = await groupRowElements(page)
+    .locator('[role="button"][aria-expanded]')
+    .allInnerTexts();
+  return cells.map((text) => {
+    const value = text.replace(/\s+/g, ' ').trim();
+    const found = /^(.*) \(([\d,]+)\)$/.exec(value);
+    if (!found)
+      throw new Error(`The group row reads no label and count: ${value}`);
+    return { label: found[1]!.trim(), count: toNumber(found[2]!) };
+  });
+}
+
+/** Open one group row, so its devices load. */
+export async function openGroup(page: Page, index: number): Promise<void> {
+  const row = groupRowElements(page).nth(index);
+  const cell = row.locator('[role="button"][aria-expanded]').first();
+  await expect(cell).toHaveAttribute('aria-expanded', 'false');
+  // The disclosure icon holds the click handler; the group cell itself expands on a double
+  // click or Enter only.
+  await row.locator('.lgr-group-cell-toggle').first().click();
+  await expect(cell).toHaveAttribute('aria-expanded', 'true');
+  await expect
+    .poll(async () => rows(page, 'devices').count(), { timeout: 120_000 })
+    .toBeGreaterThan(0);
+}
+
+/** The identity values of the visible rows, in draw order. */
+export async function identityValues(
+  page: Page,
+  entity: Entity,
+): Promise<string[]> {
+  const values = await rows(page, entity)
+    .locator(`[col-id="${identityColumn(entity)}"]`)
+    .allInnerTexts();
+  return values.map((value) => value.replace(/\s+/g, ' ').trim());
+}
+
+/** Select one group row, and wait for the footer to hold its selected count. */
+export async function selectGroup(
+  page: Page,
+  index: number,
+  expected: number,
+): Promise<number> {
+  const group = groupRowElements(page).nth(index);
+  const box = group.getByRole('checkbox').first();
+  await expect(
+    box,
+    `The group row ${index} carries no selection checkbox.`,
+  ).toHaveCount(1);
+  await box.check();
+  await expect
+    .poll(async () => selectedTotal(page), { timeout: 120_000 })
+    .toBe(expected);
+  return expected;
 }

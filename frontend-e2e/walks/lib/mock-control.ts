@@ -135,6 +135,9 @@ export async function readHealth(
 export async function readBackend(
   options: ControlOptions = {},
 ): Promise<{ version: string | null; tier: string | null }> {
+  // The guard runs outside the optional-metadata catches, so a missing port stops the call
+  // before any network use. A caught guard error would report null metadata instead.
+  controlAddress(options);
   let version: string | null = null;
   let tier: string | null = null;
   try {

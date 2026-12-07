@@ -3,31 +3,35 @@
  *
  * Every count comes from the application read of the same step or from the page itself.
  */
-import { expect, test, type Page } from '@playwright/test';
+import { expect, type Page } from '@playwright/test';
+import { test } from './lib/walk-test';
 import { environment } from './lib/env';
-import { openByNavigation, signedInPage } from './lib/session';
-import { refreshUsersFromFleetStatus, readSync } from './lib/sync';
+import { openByNavigation } from './lib/session';
 import {
   addFilter,
   applyEditor,
   backToGrid,
   cellText,
   chips,
-  clearFilters,
   closeColumnsPanel,
   headerIds,
   headers,
   nextDetail,
   openColumnsPanel,
   openDetails,
+  removeChip,
   rows,
   selectAll,
+  selectedTotal,
+  selectionScope,
+  showAllRows,
   showAllSelected,
   showColumn,
   statusCounts,
   waitForRows,
 } from './lib/grid';
-import { openFleetStatus, readUsers } from './lib/fleet-status';
+import { readUsers } from './lib/fleet-status';
+import { prepareStep } from './lib/preconditions';
 import { shot } from './lib/shots';
 
 /** The Users columns that hold no custom attribute. */
@@ -65,13 +69,19 @@ async function customAttribute(page: Page): Promise<string> {
   return attributes[0]!;
 }
 
+/** Start Refresh Selected from the Users toolbar. */
+async function refreshSelected(page: Page): Promise<void> {
+  await page.getByRole('button', { name: 'Refresh', exact: true }).click();
+  await page.getByRole('menuitem', { name: 'Refresh Selected' }).click();
+}
+
 test.describe('Users walk', () => {
   test('US-01 browse, filter an attribute, select, refresh, and open a user', async ({
     page,
     context,
   }) => {
     const env = environment();
-    await signedInPage(page, context, env);
+    await prepareStep(page, context, env);
     await openUsers(page);
 
     const answer = await readUsers(page);
@@ -103,12 +113,13 @@ test.describe('Users walk', () => {
     );
     if (!header)
       throw new Error(`The Users grid shows no column named ${attribute}.`);
-    const values = (
+    const value = (
       await page
         .locator(`.ag-row .ag-cell[col-id="${header.colId}"]`)
         .allInnerTexts()
-    ).map((value) => value.trim());
-    const value = values.find(Boolean);
+    )
+      .map((text) => text.replace(/\s+/g, ' ').trim())
+      .find(Boolean);
     if (!value)
       throw new Error(
         `The attribute column ${attribute} holds no value on this page.`,
@@ -121,31 +132,61 @@ test.describe('Users walk', () => {
     await expect
       .poll(async () => (await chips(page)).join(' | '), { timeout: 120_000 })
       .toContain(attribute);
-    const filtered = await statusCounts(page, 'users');
-    expect(filtered.matching).toBeGreaterThan(0);
-    expect(filtered.matching).toBeLessThanOrEqual(filtered.district);
-    await shot(page, 'US-01', 'attribute-filter');
-    await clearFilters(page);
+    // The footer keeps the previous query until the attribute query lands.
     await expect
       .poll(async () => (await statusCounts(page, 'users')).matching, {
-        timeout: 60_000,
+        timeout: 120_000,
       })
-      .toBe(initial);
+      .not.toBe(initial);
+    const filtered = await statusCounts(page, 'users');
+    expect(filtered.matching).toBeGreaterThan(0);
+    expect(filtered.matching).toBeLessThan(initial);
+    const attributeCells = await page
+      .locator(`.ag-row .ag-cell[col-id="${header.colId}"]`)
+      .allInnerTexts();
+    expect(attributeCells.length).toBeGreaterThan(0);
+    for (const cell of attributeCells)
+      expect(
+        cell.replace(/\s+/g, ' ').trim(),
+        `The ${attribute} query returned another value.`,
+      ).toContain(value);
+    await shot(page, 'US-01', 'attribute-filter');
 
-    // Select every user, then refresh the directory from Fleet Status.
-    const selected = await selectAll(page);
-    expect(selected).toBe(initial);
-    await showAllSelected(page);
-    await shot(page, 'US-01', 'selected');
-
-    await openFleetStatus(page);
-    const before = await readSync(page, 'users');
-    const refreshed = await refreshUsersFromFleetStatus(page);
-    expect(refreshed.status).toBe('ready');
-    expect(refreshed.userCount).toBe(answer.users?.total);
-    expect(before?.observedAt).not.toBe(refreshed.observedAt);
-    await openUsers(page);
+    // Select every row of the attribute query, then refresh the selection from the grid.
+    const selected = await selectAll(page, filtered.matching);
+    expect(selected).toBe(filtered.matching);
+    await refreshSelected(page);
+    // The app acknowledges the selection refresh with the number of selected users. The full
+    // sync projection does not move for a selection refresh, so its count is the app signal.
+    await expect(
+      page
+        .getByText(
+          new RegExp(
+            `Refresh started for ${selected.toLocaleString('en-US')} users?\\. Rows update as Google answers\\.`,
+          ),
+        )
+        .first(),
+    ).toBeVisible({ timeout: 120_000 });
+    expect(await selectedTotal(page)).toBe(selected);
+    expect((await chips(page)).join(' | ')).toContain(attribute);
     await waitForRows(page, 'users');
+    await shot(page, 'US-01', 'selected');
+    await showAllSelected(page, selected);
+    await waitForRows(page, 'users');
+    expect(await selectionScope(page)).toContain(attribute);
+    expect((await chips(page)).join(' | ')).toContain(attribute);
+    const selectedCells = await rows(page, 'users')
+      .locator(`.ag-cell[col-id="${header.colId}"]`)
+      .allInnerTexts();
+    expect(selectedCells.length).toBeGreaterThan(0);
+    for (const cell of selectedCells)
+      expect(cell.replace(/\s+/g, ' ').trim()).toContain(value);
+    await showAllRows(page, 'users');
+    expect(await selectedTotal(page)).toBe(selected);
+    await removeChip(page, (await chips(page))[0]!);
+    await expect
+      .poll(async () => (await chips(page)).length, { timeout: 60_000 })
+      .toBe(0);
     await expect
       .poll(async () => (await statusCounts(page, 'users')).matching, {
         timeout: 60_000,

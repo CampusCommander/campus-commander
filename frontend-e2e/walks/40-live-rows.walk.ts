@@ -7,7 +7,7 @@
  */
 import { expect, test, type Page, type Request } from '@playwright/test';
 import { environment, type WalkEnvironment } from './lib/env';
-import { openByNavigation, signedInPage } from './lib/session';
+import { openByNavigation } from './lib/session';
 import { syncMark, waitForSync } from './lib/sync';
 import {
   backToGrid,
@@ -20,6 +20,8 @@ import {
   type Entity,
 } from './lib/grid';
 import { listFaults, removeEntity, restoreEntity } from './lib/mock-control';
+import { prepareStep } from './lib/preconditions';
+import { runStep } from './lib/cleanup';
 import { shot } from './lib/shots';
 
 /** Refresh one grid with its toolbar menu. */
@@ -66,40 +68,15 @@ async function liveRows(
       requests.push({ at: Date.now(), path });
   };
   page.on('request', listener);
-  try {
-    await removeEntity({ port: env.controlPort }, id);
+  let restored = true;
+
+  /** Put the entity back and let the grid show the row again. */
+  const restoreInventory = async (): Promise<void> => {
+    await restoreEntity({ port: env.controlPort });
     const mark = await syncMark(page, entity);
-    const started = Date.now();
     await refresh(page, entity);
     const sync = await waitForSync(page, entity, mark);
     expect(sync.status).toBe('ready');
-    const during = requests.filter((request) => request.at >= started);
-    expect(during.length).toBeGreaterThan(0);
-
-    await expect
-      .poll(async () => identityRows(page, entity, identity), {
-        timeout: 120_000,
-      })
-      .toBe(0);
-    await shot(page, stepId, 'row-left');
-    await expect
-      .poll(async () => (await statusCounts(page, entity)).district, {
-        timeout: 120_000,
-      })
-      .toBe(before.district - 1);
-    const marker = await page.evaluate(() => ({
-      marker: (window as { __walkMarker?: number }).__walkMarker,
-      navsBefore: (window as { __walkNavs?: number }).__walkNavs,
-      navsAfter: performance.getEntriesByType('navigation').length,
-    }));
-    expect(marker.marker).toBe(1);
-    expect(marker.navsAfter).toBe(marker.navsBefore);
-
-    await restoreEntity({ port: env.controlPort });
-    const restoreMark = await syncMark(page, entity);
-    await refresh(page, entity);
-    const restored = await waitForSync(page, entity, restoreMark);
-    expect(restored.status).toBe('ready');
     await expect
       .poll(async () => identityRows(page, entity, identity), {
         timeout: 120_000,
@@ -110,12 +87,87 @@ async function liveRows(
         timeout: 120_000,
       })
       .toBe(before.district);
-    await shot(page, stepId, 'row-returned');
+    restored = true;
+  };
+
+  try {
+    await runStep(
+      async () => {
+      await removeEntity({ port: env.controlPort }, id);
+      restored = false;
+      const mark = await syncMark(page, entity);
+      const startedAt = Date.now();
+      await refresh(page, entity);
+      const sync = await waitForSync(page, entity, mark);
+      expect(sync.status).toBe('ready');
+      const syncEndedAt = Date.now();
+      expect(syncEndedAt).toBeGreaterThanOrEqual(startedAt);
+      const markTime = mark.checkedAt ? Date.parse(mark.checkedAt) : 0;
+      const observedTime = Date.parse(sync.checkedAt ?? '');
+      expect(Number.isFinite(observedTime)).toBe(true);
+      expect(observedTime).toBeGreaterThan(markTime);
+
+      await expect
+        .poll(async () => identityRows(page, entity, identity), {
+          timeout: 120_000,
+        })
+        .toBe(0);
+      const rowLeftAt = Date.now();
+      const during = requests.filter(
+        (request) => request.at >= startedAt && request.at <= rowLeftAt,
+      );
+      expect(
+        during.length,
+        `No ${entity} query reached the stack between the refresh click and the row leaving.`,
+      ).toBeGreaterThan(0);
+      await shot(page, stepId, 'row-left');
+      await expect
+        .poll(async () => (await statusCounts(page, entity)).district, {
+          timeout: 120_000,
+        })
+        .toBe(before.district - 1);
+      const marker = await page.evaluate(() => ({
+        marker: (window as { __walkMarker?: number }).__walkMarker,
+        navsBefore: (window as { __walkNavs?: number }).__walkNavs,
+        navsAfter: performance.getEntriesByType('navigation').length,
+      }));
+      expect(marker.marker).toBe(1);
+      expect(marker.navsAfter).toBe(marker.navsBefore);
+
+      await restoreInventory();
+      const after = await page.evaluate(() => ({
+        marker: (window as { __walkMarker?: number }).__walkMarker,
+        navsBefore: (window as { __walkNavs?: number }).__walkNavs,
+        navsAfter: performance.getEntriesByType('navigation').length,
+      }));
+      expect(after.marker).toBe(1);
+      expect(after.navsAfter).toBe(after.navsBefore);
+      await shot(page, stepId, 'row-returned');
+    },
+    [
+      [
+        'entity',
+        async () => {
+          if (!restored) await restoreEntity({ port: env.controlPort });
+        },
+      ],
+      [
+        'inventory',
+        async () => {
+          if (!restored) await restoreInventory();
+        },
+      ],
+      [
+        'fault list',
+        async () => {
+          expect(await listFaults({ port: env.controlPort })).toEqual([]);
+        },
+      ],
+    ],
+    );
   } finally {
     page.off('request', listener);
-    await restoreEntity({ port: env.controlPort }).catch(() => undefined);
   }
-  expect(await listFaults({ port: env.controlPort })).toEqual([]);
 }
 
 test.describe('Live rows walk', () => {
@@ -124,7 +176,7 @@ test.describe('Live rows walk', () => {
     context,
   }) => {
     const env = environment();
-    await signedInPage(page, context, env);
+    await prepareStep(page, context, env);
     await liveRows(page, env, 'devices', 'LR-01');
   });
 
@@ -133,7 +185,7 @@ test.describe('Live rows walk', () => {
     context,
   }) => {
     const env = environment();
-    await signedInPage(page, context, env);
+    await prepareStep(page, context, env);
     await liveRows(page, env, 'users', 'LR-02');
   });
 });

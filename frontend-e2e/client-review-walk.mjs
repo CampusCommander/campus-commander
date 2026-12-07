@@ -9,7 +9,7 @@
  * app and the control API, then runs Playwright with `playwright.walk.config.mts`.
  *
  * Exit 0: every selected step passed.
- * Exit 1: a step failed or did not run, or no step matched.
+ * Exit 1: a step failed or did not run, no step matched, or Playwright wrote no result.
  * Exit 2: a check before the run failed.
  */
 import { execFileSync, spawnSync } from 'node:child_process';
@@ -18,6 +18,8 @@ import {
   mkdirSync,
   readFileSync,
   readdirSync,
+  rmSync,
+  statSync,
   writeFileSync,
 } from 'node:fs';
 import path from 'node:path';
@@ -159,6 +161,31 @@ export function firstError(result) {
   return String(message).split('\n')[0].trim();
 }
 
+/**
+ * Remove a customer ID, a domain, an email address, and an absolute path from one diagnostic line.
+ *
+ * The report holds no tenant value, so a step error cannot carry one into `REPORT.md`. The exact
+ * values of the running stack go first, then the patterns cover a value that a step invented.
+ */
+export function redactDiagnostics(text, values = []) {
+  let answer = String(text ?? '');
+  for (const value of values) {
+    if (!value) continue;
+    const escaped = String(value)
+      .split('.').join('[.]')
+      .split('+').join('[+]')
+      .split('-').join('[-]');
+    answer = answer.replace(new RegExp(escaped, 'gi'), '[tenant]');
+  }
+  return answer
+    .replace(/\bC0[0-9A-Za-z]{5,}\b/g, '[customer]')
+    .replace(
+      /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+\b/g,
+      '[email]',
+    )
+    .replace(/(^|\s)\/(?:home|mnt|Users|root)\/[^\s]*/g, '$1[path]');
+}
+
 /** One row per step of a Playwright JSON report, in step order. */
 export function stepRows(report) {
   const rows = [];
@@ -195,11 +222,20 @@ export function stepRows(report) {
   return rows.sort((left, right) => left.id.localeCompare(right.id));
 }
 
-/** The screenshots of one step, by file name. */
-export function shotsOf(folder, id) {
+/** The screenshots of one step, by file name. A shot older than the run does not belong to it. */
+export function shotsOf(folder, id, since) {
   if (!folder || !existsSync(folder)) return [];
+  const floor = since ? since.getTime() : 0;
   return readdirSync(folder)
     .filter((name) => name.startsWith(`${id}-`) && name.endsWith('.png'))
+    .filter((name) => {
+      if (!floor) return true;
+      try {
+        return statSync(path.join(folder, name)).mtimeMs >= floor;
+      } catch {
+        return false;
+      }
+    })
     .sort();
 }
 
@@ -215,6 +251,39 @@ export function summary(rows) {
 /** The exit code of a finished selection. */
 export function exitCode(totals) {
   return totals.ok ? 0 : 1;
+}
+
+/**
+ * Read the result file of one run.
+ *
+ * A missing, stale, or unreadable file is not a result. The answer holds no rows and a note, so
+ * the report states the failure and the command exits 1.
+ */
+export function collectResults(folder, startedAt, childStatus) {
+  const file = path.join(folder, 'results.json');
+  if (!existsSync(file))
+    return {
+      rows: [],
+      note: `Playwright exited ${String(childStatus)} and wrote no result file at ${file}.`,
+    };
+  try {
+    if (statSync(file).mtimeMs < startedAt.getTime())
+      return {
+        rows: [],
+        note: 'The result file is older than this run. Its steps do not belong to this run.',
+      };
+    const report = JSON.parse(readFileSync(file, 'utf8'));
+    const rows = stepRows(report).map((row) => ({
+      ...row,
+      shots: shotsOf(folder, row.id, startedAt),
+    }));
+    return { rows, note: '' };
+  } catch (error) {
+    return {
+      rows: [],
+      note: `The result file is not readable: ${(error && error.message) || error}.`,
+    };
+  }
 }
 
 /** The report of one run, as markdown. */
@@ -240,6 +309,8 @@ export function formatReport(context) {
     `- Steps: ${rows.length}. PASS ${totals.passed}. FAIL ${totals.failed}. NOT RUN ${totals.notRun}.`,
   );
   if (context.grep) lines.push(`- Selection: ${context.grep}`);
+  if (context.note)
+    lines.push(`- Note: ${redactDiagnostics(context.note, context.redactions)}`);
   lines.push('');
   lines.push('| Step | Result | Seconds | Title | Screenshots |');
   lines.push('| --- | --- | --- | --- | --- |');
@@ -255,7 +326,7 @@ export function formatReport(context) {
       lines.push('');
       lines.push(`### ${row.id} ${row.title}`);
       lines.push('');
-      lines.push(row.error || 'No message.');
+      lines.push(redactDiagnostics(row.error, context.redactions) || 'No message.');
     }
   }
   lines.push('');
@@ -290,6 +361,7 @@ export async function checkStack(environment) {
   if (environment.origin.startsWith('https:'))
     process.env['NODE_TLS_REJECT_UNAUTHORIZED'] = '0';
   const failures = [];
+  const redactions = [];
   try {
     const app = await readJson(`${environment.origin}/api/application`, 30_000);
     if (app.status !== 200)
@@ -321,6 +393,15 @@ export async function checkStack(environment) {
         const found = Array.isArray(domains.body) ? domains.body[0] : null;
         const reported = found?.spec?.tier;
         if (reported) tier = String(reported);
+        for (const value of [
+          found?.customerId,
+          found?.adminEmail,
+          found?.primaryDomain,
+          found?.domain,
+          found?.spec?.primaryDomain,
+          found?.spec?.domain,
+        ])
+          if (value) redactions.push(String(value));
       } catch {
         // The control API does not answer /domains. The health answer stands.
       }
@@ -331,7 +412,7 @@ export async function checkStack(environment) {
   } catch (error) {
     failures.push(`The control API health failed: ${error?.message ?? error}`);
   }
-  return { failures, mock };
+  return { failures, mock, redactions };
 }
 
 /** Print the report and answer the exit code. */
@@ -380,9 +461,7 @@ async function main(argv) {
       ...row,
       shots: shotsOf(folder, row.id),
     }));
-    return rows.length
-      ? writeReport({ ...reportContext(folder, rows, options) })
-      : 1;
+    return writeReport({ ...reportContext(folder, rows) });
   }
 
   const startedAt = new Date();
@@ -394,6 +473,14 @@ async function main(argv) {
     );
     return 2;
   }
+
+  // A result or a screenshot of an earlier run must never describe this run.
+  const results = path.join(folder, 'results.json');
+  rmSync(results, { force: true });
+  mkdirSync(folder, { recursive: true });
+  for (const name of readdirSync(folder))
+    if (/^[A-Z]{2}-\d{2}-.*\.png$/.test(name))
+      rmSync(path.join(folder, name), { force: true });
 
   const args = [
     path.join('node_modules', '@playwright', 'test', 'cli.js'),
@@ -410,40 +497,35 @@ async function main(argv) {
   });
   if (run.error) throw run.error;
 
-  const results = path.join(folder, 'results.json');
-  if (!existsSync(results)) {
-    process.stderr.write(
-      `The walk wrote no result file at ${results}. Start the stack with ${START}.\n`,
-    );
-    return 2;
-  }
-  const rows = stepRows(JSON.parse(readFileSync(results, 'utf8'))).map(
-    (row) => ({
-      ...row,
-      shots: shotsOf(folder, row.id),
-    }),
-  );
+  const collected = collectResults(folder, startedAt, run.status);
   const endedAt = new Date();
   const context = {
     folder,
-    rows,
-    summary: summary(rows),
+    rows: collected.rows,
+    note: collected.note,
+    summary: summary(collected.rows),
     head: headCommit(),
     startedAt: startedAt.toISOString(),
     endedAt: endedAt.toISOString(),
     wallSeconds: Math.round((endedAt - startedAt) / 1000),
     mock: check.mock,
     grep: options.grep,
+    redactions: check.redactions,
   };
-  const code = rows.length ? writeReport(context) : 1;
-  return code || (run.status ?? 0);
+  writeReport(context);
+  const ok =
+    collected.rows.length > 0 &&
+    context.summary.ok &&
+    (run.status ?? 1) === 0;
+  return ok ? 0 : 1;
 }
 
 /** The report context of a run that reads an earlier result file. */
 function reportContext(folder, rows) {
-  const context = {
+  return {
     folder,
     rows,
+    note: '',
     summary: summary(rows),
     head: headCommit(),
     startedAt: 'unknown',
@@ -452,7 +534,6 @@ function reportContext(folder, rows) {
     mock: '',
     grep: '',
   };
-  return context;
 }
 
 if (
