@@ -5,6 +5,7 @@
  * first argument. The kit holds no abstract base class, no generic repository, and no
  * registry. Each card adds the fields of its layer.
  */
+import type { z } from 'zod';
 import type { EntityType } from '@campus/application-contracts';
 
 /** The value adder of one statement: it appends a value and answers its placeholder. */
@@ -16,16 +17,34 @@ export interface EntityGrouping {
   readonly keys: readonly string[];
 }
 
+/** One group of a grouped selection: its filters, its grouped fields, and its group keys. */
+export interface EntitySelectionGroup<P> {
+  readonly predicates: readonly P[];
+  readonly by: readonly string[];
+  readonly route: readonly string[];
+}
+
 /** A selection as the storage holds it. The groups are absent on the user entity. */
 export interface EntitySelection<P> {
   readonly terms: readonly (readonly P[])[];
-  readonly groups?: readonly {
-    readonly predicates: readonly P[];
-    readonly by: readonly string[];
-    readonly route: readonly string[];
-  }[];
+  readonly groups?: readonly EntitySelectionGroup<P>[];
   readonly additions: readonly string[];
   readonly exceptions: readonly string[];
+}
+
+/**
+ * The selection rules of one entity (design section 4, row EK-B3 `selection`). The kit reads
+ * every storage key, every schema, and every group rule from this field.
+ */
+export interface EntitySelectionConfig<P> {
+  /** The Redis key prefix of a stored selection, ending with its separator. */
+  readonly prefix: string;
+  /** The predicate schema of one selection term. */
+  readonly predicate: z.ZodType<P>;
+  /** The group scope schema of a grouped entity. Absent when the entity has no groups. */
+  readonly group?: z.ZodType<EntitySelectionGroup<P>>;
+  /** The removed marker column of the selection IDs statement. */
+  readonly removedColumn: string;
 }
 
 /** One grid or group query of the slice. */
@@ -132,4 +151,10 @@ export interface EntityDescriptor<P, S, Row = unknown, Detail = unknown> {
   readonly recordIdField: string;
   /** The 404 reason of a detail read that answers no row (N3). */
   readonly notFound: string;
+  /** The 503 reason of a refresh store failure. */
+  readonly storeUnavailable: string;
+  /** The logger context of a swallowed refresh-store failure. */
+  readonly refreshLog: string;
+  /** The selection rules of the entity. */
+  readonly selection: EntitySelectionConfig<P>;
 }

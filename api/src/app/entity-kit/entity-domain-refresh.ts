@@ -1,11 +1,20 @@
+/**
+ * The shared domain refresh: start the full entity sync, then check the two domain reads
+ * (design section 5, the second EK-B3 Refresh row, and section 6, N6).
+ *
+ * The class takes the descriptor first, as every kit class does (section 4). A domain
+ * refresh reads no row of its entity, so the kit reads no field of the descriptor.
+ */
 import { HttpException } from '@nestjs/common';
 import type {
-  DeviceSyncState,
+  EntityType,
   GoogleHealth,
   GoogleHealthCapability,
   GoogleHealthFailure,
   SessionResponse,
 } from '@campus/application-contracts';
+import { requireScope, scopeCoversDomain } from './entity-scope';
+import type { ReadScope } from './entity-scope';
 
 /** The two reads that a Refresh Domain request refreshes. */
 const refreshCapabilities: GoogleHealthCapability[] = [
@@ -13,19 +22,25 @@ const refreshCapabilities: GoogleHealthCapability[] = [
   'domain-observations',
 ];
 
-export interface DomainRefreshPort {
+/** The sync state parts that a domain refresh reads. */
+export interface DomainRefreshSync {
+  readonly customerId: string;
+  readonly generation: number;
+}
+
+export interface DomainRefreshPort<Sync extends DomainRefreshSync> {
   /** Authorize connection:diagnose for this district. */
   authorize(
     session: SessionResponse,
     customerId: string,
     correlationId: string,
   ): Promise<void>;
-  /** Start the full device sync. A running sync throws 409. A start failure throws 503. */
+  /** Start the full sync. A running sync throws 409. A start failure throws 503. */
   requestSync(
     session: SessionResponse,
-    current: DeviceSyncState,
+    current: Sync,
     correlationId: string,
-  ): Promise<DeviceSyncState>;
+  ): Promise<Sync>;
   /** Run the two capability checks and answer the stored health state. */
   checkHealth(
     session: SessionResponse,
@@ -41,25 +56,37 @@ export interface DomainRefreshAnswer {
   reason: GoogleHealthFailure | 'busy' | 'unavailable' | null;
 }
 
-export interface DomainRefreshResult {
-  sync: DeviceSyncState;
+export interface DomainRefreshResult<Sync> {
+  sync: Sync;
   domain: DomainRefreshAnswer;
 }
 
-/**
- * Refresh Domain: start the full device sync, then check the domain details. The sync carries
- * each device's org unit and battery data, so no Google org unit tree read runs here.
- */
-export class DeviceDomainRefresh {
-  private readonly port: DomainRefreshPort;
+/** The scoped form of a domain refresh is the concern of OU slice S1. */
+const scopedFormRefusal = 'The scoped form arrives with OU slice S1.';
 
-  constructor(port: DomainRefreshPort) {
+/**
+ * Refresh Domain: start the full entity sync, then check the domain details. The sync carries
+ * each row's org unit and battery data, so no Google org unit tree read runs here.
+ */
+export class EntityDomainRefresh<Sync extends DomainRefreshSync> {
+  /**
+   * The entity of this refresh. A domain refresh reads no row, so the kit reads no other field
+   * of the descriptor. It stays the first constructor argument, as section 4 requires.
+   */
+  readonly descriptor: { readonly type: EntityType };
+  private readonly port: DomainRefreshPort<Sync>;
+
+  constructor(
+    descriptor: { readonly type: EntityType },
+    port: DomainRefreshPort<Sync>,
+  ) {
+    this.descriptor = descriptor;
     this.port = port;
   }
 
   private async domain(
     session: SessionResponse,
-    sync: DeviceSyncState,
+    sync: Sync,
     correlationId: string,
   ): Promise<DomainRefreshAnswer> {
     try {
@@ -92,10 +119,14 @@ export class DeviceDomainRefresh {
   }
 
   async request(
+    scope: ReadScope,
     session: SessionResponse,
-    current: DeviceSyncState,
+    current: Sync,
     correlationId: string,
-  ): Promise<DomainRefreshResult> {
+  ): Promise<DomainRefreshResult<Sync>> {
+    requireScope(scope);
+    // A domain refresh covers every unit of its district, or no unit (N6).
+    if (!scopeCoversDomain(scope)) throw new TypeError(scopedFormRefusal);
     await this.port.authorize(session, current.customerId, correlationId);
     const sync = await this.port.requestSync(session, current, correlationId);
     return { sync, domain: await this.domain(session, sync, correlationId) };

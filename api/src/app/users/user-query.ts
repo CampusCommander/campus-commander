@@ -8,6 +8,7 @@ import {
   userAttributeKey,
   userDetailSchema,
   userEntrySchema,
+  userPredicateSchema,
   userRowSchema,
   type UserDetail,
   type UserPredicate,
@@ -25,7 +26,7 @@ import {
   selectionRowsClause,
   type SqlStatement,
 } from '../entity-kit/entity-sql';
-import type { UserSelectionState } from './user-selection';
+import type { EntitySelectionState } from '../entity-kit/entity-selection';
 
 /** The status precedence of A section 15.4: Archived over Suspended over Active. */
 const status =
@@ -212,6 +213,13 @@ export const userDescriptor: EntityDescriptor<
   cacheKeyParts: (query) => [query.predicates, query.sort],
   recordIdField: 'userId',
   notFound: 'user-not-found',
+  storeUnavailable: 'user-store-unavailable',
+  refreshLog: 'UserRefresh',
+  selection: {
+    prefix: 'cc:user-selection:',
+    predicate: userPredicateSchema,
+    removedColumn: 'removed_at',
+  },
 };
 
 const iso = (value: unknown) =>
@@ -293,7 +301,7 @@ export function userFleetStatusSql(
 export function selectionTargetsSql(
   scope: ReadScope,
   customerId: string,
-  selection: UserSelectionState,
+  selection: EntitySelectionState<UserPredicate>,
   limit = 100_001,
 ): SqlStatement {
   const values: unknown[] = [customerId];

@@ -1,3 +1,12 @@
+/**
+ * The shared refresh request: claim the IDs, create one sync job, and start its flow
+ * (design section 5, the first EK-B3 Refresh row).
+ *
+ * The class takes the descriptor first, as every kit class does (section 4). The descriptor
+ * supplies the entity type, the two 503 reasons, and the logger context, so this module names
+ * no entity value. The IDs arrive already scoped from their source, so the methods take no
+ * scope (N6).
+ */
 import { randomUUID } from 'node:crypto';
 import { HttpException, ServiceUnavailableException } from '@nestjs/common';
 import {
@@ -6,25 +15,38 @@ import {
   entitySyncJobSchema,
   inflightKey,
 } from '@campus/application-contracts';
+import type { EntityType } from '@campus/application-contracts';
 import type { CacheService } from '../cache/cache.service';
 import { logSwallowedError } from '../error-log';
 import type { OrchestrationService } from '../orchestration/orchestration.service';
 
+/** The entity parts that a refresh request reads. */
+export interface EntityRefreshDescriptor {
+  readonly type: EntityType;
+  /** The 503 reason of a store failure. */
+  readonly storeUnavailable: string;
+  /** The logger context of a swallowed purge failure. */
+  readonly refreshLog: string;
+}
+
 /**
- * Start one refresh job for device IDs. Each device ID stays claimed for two minutes
- * after its last claim, so overlapping requests do not dispatch it twice.
+ * Start one refresh job for entity IDs. Each ID stays claimed for two minutes after its last
+ * claim, so overlapping requests do not dispatch it twice.
  */
-export class DeviceRefresh {
+export class EntityRefresh {
+  private readonly descriptor: EntityRefreshDescriptor;
   // Explicit fields: Node's type-stripping test runner rejects parameter properties.
   private readonly cache: Pick<CacheService, 'addMembers' | 'removeMembers'>;
   private readonly orchestration: Pick<OrchestrationService, 'startEntitySync'>;
   private readonly store: (sql: string, values: unknown[]) => Promise<unknown>;
 
   constructor(
+    descriptor: EntityRefreshDescriptor,
     cache: Pick<CacheService, 'addMembers' | 'removeMembers'>,
     orchestration: Pick<OrchestrationService, 'startEntitySync'>,
     store: (sql: string, values: unknown[]) => Promise<unknown>,
   ) {
+    this.descriptor = descriptor;
     this.cache = cache;
     this.orchestration = orchestration;
     this.store = store;
@@ -46,15 +68,15 @@ export class DeviceRefresh {
       customerId,
       100,
     ]).catch((failure: unknown) =>
-      logSwallowedError('DeviceRefresh', failure, correlationId),
+      logSwallowedError(this.descriptor.refreshLog, failure, correlationId),
     );
-    const key = inflightKey('device', customerId);
+    const key = inflightKey(this.descriptor.type, customerId);
     let fresh: string[];
     try {
       fresh = await this.cache.addMembers(key, ids, ENTITY_INFLIGHT_SECONDS);
     } catch {
       throw new ServiceUnavailableException({
-        reason: 'device-store-unavailable',
+        reason: this.descriptor.storeUnavailable,
       });
     }
     if (fresh.length === 0) return null;
@@ -68,7 +90,7 @@ export class DeviceRefresh {
           [
             ...actor,
             customerId,
-            'device',
+            this.descriptor.type,
             JSON.stringify(fresh),
             ENTITY_SYNC_BATCH_SIZE,
             jobId,
@@ -82,7 +104,7 @@ export class DeviceRefresh {
       await this.cache.removeMembers(key, fresh).catch(() => undefined);
       if (error instanceof HttpException) throw error;
       throw new ServiceUnavailableException({
-        reason: 'device-store-unavailable',
+        reason: this.descriptor.storeUnavailable,
       });
     }
     try {

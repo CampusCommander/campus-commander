@@ -49,8 +49,12 @@ const load = async () => {
   );
   const selection = await import(
     pathToFileURL(
-      resolve(process.cwd(), 'api/src/app/devices/device-selection.ts'),
+      resolve(process.cwd(), 'api/src/app/entity-kit/entity-selection.ts'),
     ).href
+  );
+  const query = await import(
+    pathToFileURL(resolve(process.cwd(), 'api/src/app/devices/device-query.ts'))
+      .href
   );
   const actions = await import(
     pathToFileURL(
@@ -103,6 +107,7 @@ const load = async () => {
     manifestDigest: updates.manifestDigest,
     targetDocument: updates.targetDocument,
     selectionStorageKey: selection.selectionStorageKey,
+    deviceDescriptor: query.deviceDescriptor,
     requireDeviceUpdateActions: actions.requireDeviceUpdateActions,
     authorizeAction: authorize.authorizeAction,
     createArtifactStore: store.createArtifactStore,
@@ -135,6 +140,7 @@ export async function qualifyDeviceUpdates({
     manifestDigest,
     targetDocument,
     selectionStorageKey,
+    deviceDescriptor,
     requireDeviceUpdateActions,
     authorizeAction,
     createArtifactStore,
@@ -145,7 +151,7 @@ export async function qualifyDeviceUpdates({
   } = await load();
   const actor = randomUUID();
   const key = { gridId: 'devices', tabId: 'b3' };
-  const selectionKey = selectionStorageKey(actor, key);
+  const selectionKey = selectionStorageKey(deviceDescriptor, actor, key);
   const selections = new Map();
   const cache = { get: async (name) => selections.get(name) ?? null };
   const createdArtifacts = new Set();
@@ -1087,7 +1093,11 @@ export async function qualifyDeviceUpdates({
           gridId: 'devices',
           tabId: '66666666-6666-4666-8666-666666666666',
         };
-        const limitedSelectionKey = selectionStorageKey(limited, controllerKey);
+        const limitedSelectionKey = selectionStorageKey(
+          deviceDescriptor,
+          limited,
+          controllerKey,
+        );
         selections.set(limitedSelectionKey, raw({ additions: ['b3-a'] }));
         const correlationId = randomUUID();
         // R2-F2 (round 4): the real controller runs the real AuthService.authorize, and the real
@@ -1516,7 +1526,7 @@ export async function qualifyDeviceUpdates({
           'devices:write',
           'devices:bulk-actions',
         ]);
-        const victimKey = selectionStorageKey(victim, key);
+        const victimKey = selectionStorageKey(deviceDescriptor, victim, key);
         selections.set(victimKey, raw({ additions: ['b3-a'] }));
         const holder = await connect('cc-migrator', 'cc-app');
         const caller = await connect('cc-app', 'cc-app');

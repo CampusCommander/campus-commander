@@ -2,17 +2,18 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { userQuerySchema } from '@campus/application-contracts';
 import {
-  USER_SELECTION_SECONDS,
-  UserSelectionBusyError,
-  UserSelectionTooLargeError,
-  applyUserSelectionOps,
-  changeUserSelection,
-  emptyUserSelection,
-  hasUserSelection,
-  parseUserSelection,
-  userSelectionSpec,
-  userSelectionStorageKey,
-} from './user-selection.ts';
+  SELECTION_SECONDS,
+  SelectionBusyError,
+  SelectionTooLargeError,
+  applySelectionOps,
+  changeSelection,
+  emptySelection,
+  hasSelection,
+  parseSelection,
+  selectionSpec,
+  selectionStorageKey,
+} from '../entity-kit/entity-selection.ts';
+import { userDescriptor } from './user-query.ts';
 
 const at = Date.parse('2026-11-17T12:00:00.000Z');
 const hoursAgo = (hours) => new Date(at - hours * 3_600_000).toISOString();
@@ -25,14 +26,14 @@ test('a selection read after twelve hours is empty and names its expiry', () => 
     exceptions: [],
     changedAt: hoursAgo(13),
   });
-  const parsed = parseUserSelection(raw, at);
-  assert.deepEqual(parsed.state, emptyUserSelection());
+  const parsed = parseSelection(userDescriptor, raw, at);
+  assert.deepEqual(parsed.state, emptySelection(userDescriptor));
   assert.equal(
     parsed.expiredAt,
-    new Date(at - 13 * 3_600_000 + USER_SELECTION_SECONDS * 1000).toISOString(),
+    new Date(at - 13 * 3_600_000 + SELECTION_SECONDS * 1000).toISOString(),
   );
   assert.equal(parsed.state.terms.length, 0);
-  assert.equal(hasUserSelection(parsed.state), false);
+  assert.equal(hasSelection(userDescriptor, parsed.state), false);
 });
 
 test('a selection just short of twelve hours still counts', () => {
@@ -42,33 +43,41 @@ test('a selection just short of twelve hours still counts', () => {
     exceptions: [],
     changedAt: hoursAgo(11.9),
   });
-  const parsed = parseUserSelection(raw, at);
+  const parsed = parseSelection(userDescriptor, raw, at);
   assert.equal(parsed.expiredAt, null);
   assert.equal(parsed.state.terms.length, 1);
   assert.deepEqual(parsed.state.additions, ['u1']);
-  assert.equal(hasUserSelection(parsed.state), true);
+  assert.equal(hasSelection(userDescriptor, parsed.state), true);
 });
 
 test('a missing or unreadable selection is empty and current', () => {
-  assert.deepEqual(parseUserSelection(null, at).state, emptyUserSelection());
-  assert.equal(parseUserSelection(null, at).expiredAt, null);
-  assert.deepEqual(parseUserSelection('{oops', at).state, emptyUserSelection());
   assert.deepEqual(
-    parseUserSelection('{"terms":"no"}', at).state,
-    emptyUserSelection(),
+    parseSelection(userDescriptor, null, at).state,
+    emptySelection(userDescriptor),
+  );
+  assert.equal(parseSelection(userDescriptor, null, at).expiredAt, null);
+  assert.deepEqual(
+    parseSelection(userDescriptor, '{oops', at).state,
+    emptySelection(userDescriptor),
+  );
+  assert.deepEqual(
+    parseSelection(userDescriptor, '{"terms":"no"}', at).state,
+    emptySelection(userDescriptor),
   );
 });
 
 test('select all adds one term and a repeat adds nothing', async () => {
-  const once = await applyUserSelectionOps(emptyUserSelection(), [
-    { op: 'selectAll', predicates: active },
-  ]);
+  const once = await applySelectionOps(
+    userDescriptor,
+    emptySelection(userDescriptor),
+    [{ op: 'selectAll', predicates: active }],
+  );
   assert.equal(once.terms.length, 1);
-  const twice = await applyUserSelectionOps(once, [
+  const twice = await applySelectionOps(userDescriptor, once, [
     { op: 'selectAll', predicates: active },
   ]);
   assert.equal(twice.terms.length, 1);
-  const other = await applyUserSelectionOps(twice, [
+  const other = await applySelectionOps(userDescriptor, twice, [
     {
       op: 'selectAll',
       predicates: [
@@ -86,7 +95,8 @@ test('select all adds one term and a repeat adds nothing', async () => {
 });
 
 test('select removes an exception that the same ID held', async () => {
-  const state = await applyUserSelectionOps(
+  const state = await applySelectionOps(
+    userDescriptor,
     { terms: [active], additions: [], exceptions: ['u1'] },
     [{ op: 'select', ids: ['u1', 'u2'] }],
   );
@@ -95,13 +105,15 @@ test('select removes an exception that the same ID held', async () => {
 });
 
 test('deselect records an exception only when a filter term can still match', async () => {
-  const withTerm = await applyUserSelectionOps(
+  const withTerm = await applySelectionOps(
+    userDescriptor,
     { terms: [active], additions: ['u1', 'u2'], exceptions: [] },
     [{ op: 'deselect', ids: ['u1'] }],
   );
   assert.deepEqual(withTerm.additions, ['u2']);
   assert.deepEqual(withTerm.exceptions, ['u1']);
-  const withoutTerm = await applyUserSelectionOps(
+  const withoutTerm = await applySelectionOps(
+    userDescriptor,
     { terms: [], additions: ['u1', 'u2'], exceptions: [] },
     [{ op: 'deselect', ids: ['u1'] }],
   );
@@ -110,16 +122,18 @@ test('deselect records an exception only when a filter term can still match', as
 });
 
 test('deselect all empties the selection', async () => {
-  const state = await applyUserSelectionOps(
+  const state = await applySelectionOps(
+    userDescriptor,
     { terms: [active], additions: ['u1'], exceptions: ['u2'] },
     [{ op: 'deselectAll' }],
   );
-  assert.deepEqual(state, emptyUserSelection());
+  assert.deepEqual(state, emptySelection(userDescriptor));
 });
 
 test('select all drops an exception that the new term matches', async () => {
   const asked = [];
-  const state = await applyUserSelectionOps(
+  const state = await applySelectionOps(
+    userDescriptor,
     { terms: [], additions: [], exceptions: ['u1', 'u9'] },
     [{ op: 'selectAll', predicates: active }],
     async (predicates, ids) => {
@@ -136,19 +150,21 @@ test('a selection over the term bound is refused', async () => {
     { field: 'title', operator: 'equals', value: `T${index}` },
   ]);
   await assert.doesNotReject(
-    applyUserSelectionOps(emptyUserSelection(), [
+    applySelectionOps(userDescriptor, emptySelection(userDescriptor), [
       { op: 'selectAll', predicates: terms[0] },
     ]),
   );
   let refused;
   try {
-    await applyUserSelectionOps({ terms, additions: [], exceptions: [] }, [
-      { op: 'selectAll', predicates: active },
-    ]);
+    await applySelectionOps(
+      userDescriptor,
+      { terms, additions: [], exceptions: [] },
+      [{ op: 'selectAll', predicates: active }],
+    );
   } catch (error) {
     refused = error;
   }
-  assert.equal(refused instanceof UserSelectionTooLargeError, true);
+  assert.equal(refused instanceof SelectionTooLargeError, true);
 });
 
 test('a change retries a lost swap and stores the change time', async () => {
@@ -166,11 +182,14 @@ test('a change retries a lost swap and stores the change time', async () => {
       return true;
     },
   };
-  const state = await changeUserSelection(
+  const state = await changeSelection(
+    userDescriptor,
     cache,
-    userSelectionStorageKey('p1', { gridId: 'users', tabId: 't1' }),
+    selectionStorageKey(userDescriptor, 'p1', { gridId: 'users', tabId: 't1' }),
     async (current) =>
-      applyUserSelectionOps(current, [{ op: 'select', ids: ['u1'] }]),
+      applySelectionOps(userDescriptor, current, [
+        { op: 'select', ids: ['u1'] },
+      ]),
   );
   assert.equal(attempts, 2);
   assert.deepEqual(state.additions, ['u1']);
@@ -187,8 +206,13 @@ test('a change that never wins the swap reports a busy selection', async () => {
     },
   };
   await assert.rejects(
-    changeUserSelection(cache, 'cc:user-selection:p1:users:t1', async (s) => s),
-    (error) => error instanceof UserSelectionBusyError,
+    changeSelection(
+      userDescriptor,
+      cache,
+      'cc:user-selection:p1:users:t1',
+      async (s) => s,
+    ),
+    (error) => error instanceof SelectionBusyError,
   );
 });
 
@@ -215,8 +239,14 @@ test('the first change after expiry starts from empty', async () => {
       return true;
     },
   };
-  const state = await changeUserSelection(cache, key, async (current) =>
-    applyUserSelectionOps(current, [{ op: 'select', ids: ['u1'] }]),
+  const state = await changeSelection(
+    userDescriptor,
+    cache,
+    key,
+    async (current) =>
+      applySelectionOps(userDescriptor, current, [
+        { op: 'select', ids: ['u1'] },
+      ]),
   );
   assert.deepEqual(state.additions, ['u1']);
   assert.equal(state.terms.length, 0);
@@ -224,13 +254,14 @@ test('the first change after expiry starts from empty', async () => {
 
 test('the storage key keeps one grid of one person apart', () => {
   assert.equal(
-    userSelectionStorageKey('p1', { gridId: 'users', tabId: 't1' }),
+    selectionStorageKey(userDescriptor, 'p1', { gridId: 'users', tabId: 't1' }),
     'cc:user-selection:p1:users:t1',
   );
 });
 
 test('the answer names the term count and the stored counts', () => {
-  const spec = userSelectionSpec(
+  const spec = selectionSpec(
+    userDescriptor,
     { terms: [active, active], additions: ['u1', 'u2'], exceptions: ['u3'] },
     7,
     '2026-11-17T00:00:00.000Z',

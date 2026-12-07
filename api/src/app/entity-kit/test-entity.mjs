@@ -6,8 +6,16 @@
  * branches that neither real entity covers. Only tests import it, which the ESLint file
  * pattern in api/eslint.config.mjs allows.
  */
+import { z } from 'zod';
 
 export const testColumns = 'i.item_id,i.name,i.label';
+
+/** The one text predicate of the test entity. */
+const testPredicateSchema = z.strictObject({
+  field: z.enum(['name', 'label']),
+  operator: z.enum(['equals', 'contains']),
+  value: z.string().min(1).max(256),
+});
 
 /** The entry schema of the test entity. A value holds a version and a record. */
 const testEntrySchema = {
@@ -53,4 +61,13 @@ export const testEntity = {
   cacheKeyParts: (query) => [query.predicates, query.sort],
   recordIdField: 'id',
   notFound: 'item-not-found',
+  storeUnavailable: 'item-store-unavailable',
+  refreshLog: 'ItemRefresh',
+  selection: {
+    prefix: 'cc:item-selection:',
+    predicate: testPredicateSchema,
+    // No group terms: the test entity stores no groups and answers no group route.
+    // Its rows carry no removed marker, so the removal rule of a selection refresh keeps each.
+    removedColumn: 'removed_at',
+  },
 };

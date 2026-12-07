@@ -45,7 +45,8 @@ const load = async () => {
     import(pathToFileURL(resolve(process.cwd(), path)).href);
   const actions = await module('api/src/app/devices/device-actions.ts');
   const guards = await module('api/src/app/devices/device-updates-actions.ts');
-  const selection = await module('api/src/app/devices/device-selection.ts');
+  const selection = await module('api/src/app/entity-kit/entity-selection.ts');
+  const query = await module('api/src/app/devices/device-query.ts');
   const controller = await module(
     'api/src/app/devices/device-actions.controller.ts',
   );
@@ -66,6 +67,7 @@ const load = async () => {
     requireDeviceActions: guards.requireDeviceActions,
     requireDeviceAction: guards.requireDeviceAction,
     selectionStorageKey: selection.selectionStorageKey,
+    deviceDescriptor: query.deviceDescriptor,
     DeviceCommandsController: controller.DeviceCommandsController,
     DeviceStatusChangesController: controller.DeviceStatusChangesController,
     ApplicationExceptionFilter: security.ApplicationExceptionFilter,
@@ -95,6 +97,7 @@ export async function qualifyDeviceActions({ runtime, migrator, issuer }) {
     requireDeviceActions,
     requireDeviceAction,
     selectionStorageKey,
+    deviceDescriptor,
     DeviceCommandsController,
     DeviceStatusChangesController,
     ApplicationExceptionFilter,
@@ -110,7 +113,7 @@ export async function qualifyDeviceActions({ runtime, migrator, issuer }) {
     gridId: 'devices',
     tabId: '66666666-6666-4666-8666-666666666666',
   };
-  const selectionKey = selectionStorageKey(actor, key);
+  const selectionKey = selectionStorageKey(deviceDescriptor, actor, key);
   const selections = new Map();
   const cache = { get: async (name) => selections.get(name) ?? null };
   // The service stores the manifest before the confirmation function runs. Publish a real, ready
@@ -223,7 +226,10 @@ export async function qualifyDeviceActions({ runtime, migrator, issuer }) {
   const fresh = (additions) => selections.set(selectionKey, raw(additions));
   /** The stored selection of one person. Each principal reads its own cache key. */
   const freshFor = (id, additions) =>
-    selections.set(selectionStorageKey(id, key), raw(additions));
+    selections.set(
+      selectionStorageKey(deviceDescriptor, id, key),
+      raw(additions),
+    );
   const insertDevice = async (id, status, extra = {}) =>
     migrator.query(
       `INSERT INTO cc.devices(customer_id,device_id,serial_number,model,asset_tag,org_unit_path,
