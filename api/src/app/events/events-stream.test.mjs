@@ -9,7 +9,9 @@ import {
   jobEventsChannel,
 } from '@campus/application-contracts';
 import { streamEvents } from '../devices/device-events';
-import { deviceReadable, recheckEventStream } from './events-stream';
+import { deviceDescriptor } from '../devices/device-query';
+import { feedReadable } from '../entity-kit/entity-stream';
+import { recheckEventStream } from './events-stream';
 
 const CUSTOMER = 'C0123456';
 const OTHER = 'C0999999';
@@ -189,10 +191,11 @@ test('a ping closes the stream when the device probe fails', async () => {
 
 test('the device open rule needs the deployment phase and devices:read for the customer', () => {
   const reader = session([district('devices:read')]);
-  assert.equal(deviceReadable(3, reader, CUSTOMER), true);
+  assert.equal(feedReadable(deviceDescriptor, 3, reader, CUSTOMER), true);
   // A platform grant covers every customer.
   assert.equal(
-    deviceReadable(
+    feedReadable(
+      deviceDescriptor,
       3,
       session([{ action: 'devices:read', scope: { kind: 'platform' } }]),
       CUSTOMER,
@@ -200,19 +203,32 @@ test('the device open rule needs the deployment phase and devices:read for the c
     true,
   );
   // A grant for another customer does not open this customer's device feed.
-  assert.equal(deviceReadable(3, reader, OTHER), false);
+  assert.equal(feedReadable(deviceDescriptor, 3, reader, OTHER), false);
   assert.equal(
-    deviceReadable(3, session([district('jobs:read')]), CUSTOMER),
+    feedReadable(
+      deviceDescriptor,
+      3,
+      session([district('jobs:read')]),
+      CUSTOMER,
+    ),
     false,
   );
   // jobs:manage does not open the device feed either.
   assert.equal(
-    deviceReadable(3, session([district('jobs:manage')]), CUSTOMER),
+    feedReadable(
+      deviceDescriptor,
+      3,
+      session([district('jobs:manage')]),
+      CUSTOMER,
+    ),
     false,
   );
   // Authorization applies in phase 3 only, as `authorizeAction` decides it.
-  assert.equal(deviceReadable(2, reader, CUSTOMER), false);
-  assert.equal(deviceReadable(undefined, reader, CUSTOMER), false);
+  assert.equal(feedReadable(deviceDescriptor, 2, reader, CUSTOMER), false);
+  assert.equal(
+    feedReadable(deviceDescriptor, undefined, reader, CUSTOMER),
+    false,
+  );
 });
 
 /** An SSE response stand-in. */

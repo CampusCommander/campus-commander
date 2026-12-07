@@ -2,10 +2,12 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { deviceStreamEventSchema } from '@campus/application-contracts';
 import {
-  deviceForward,
-  recheckDeviceStream,
-  withoutFailures,
-} from './device-stream.ts';
+  entityFeed,
+  hideFailures,
+  recheckFeed,
+} from '../entity-kit/entity-stream.ts';
+import { FULL_ACCESS } from '../entity-kit/entity-scope.ts';
+import { deviceDescriptor } from './device-query.ts';
 
 const job = {
   jobId: '33333333-3333-4333-8333-333333333333',
@@ -44,9 +46,15 @@ const reads = (overrides = {}) => ({
   sync: async () => null,
   ...overrides,
 });
+/** The forward of one Devices feed: the kit with the descriptor and FULL_ACCESS. */
+const forwardWith = (seesEveryJob, reads_) =>
+  entityFeed(deviceDescriptor, FULL_ACCESS, {
+    seesEveryJob,
+    ...reads_,
+  }).forward;
 
 test('an entity batch loses the job ID and the batch counters', async () => {
-  const forwarded = await deviceForward(false, reads())(batch, false);
+  const forwarded = await forwardWith(false, reads())(batch, false);
   assert.deepEqual(forwarded, {
     event: {
       type: 'entity-batch',
@@ -65,7 +73,7 @@ test('an entity batch loses the job ID and the batch counters', async () => {
 });
 
 test('a caller without jobs:read reads the failure of another job as null', async () => {
-  const forwarded = await deviceForward(
+  const forwarded = await forwardWith(
     false,
     reads({ jobFailure: async () => null }),
   )({ type: 'job-finished', job }, false);
@@ -76,7 +84,7 @@ test('a caller without jobs:read reads the failure of another job as null', asyn
 
 test('a caller without jobs:read receives the failure of its own job', async () => {
   let asked;
-  const forwarded = await deviceForward(
+  const forwarded = await forwardWith(
     false,
     reads({
       jobFailure: async (jobId) => {
@@ -93,7 +101,7 @@ test('a caller without jobs:read receives the failure of its own job', async () 
 
 test('a holder of jobs:read receives the job failure without a read', async () => {
   let read = 0;
-  const forwarded = await deviceForward(
+  const forwarded = await forwardWith(
     true,
     reads({
       jobFailure: async () => {
@@ -109,7 +117,7 @@ test('a holder of jobs:read receives the job failure without a read', async () =
 });
 
 test('a failed job read sends a null failure and ends the stream', async () => {
-  const forwarded = await deviceForward(
+  const forwarded = await forwardWith(
     false,
     reads({
       jobFailure: async () => {
@@ -124,7 +132,7 @@ test('a failed job read sends a null failure and ends the stream', async () => {
 });
 
 test('a full sync of a caller without jobs:read reads its own projection', async () => {
-  const forwarded = await deviceForward(
+  const forwarded = await forwardWith(
     false,
     reads({
       sync: async () => ({ ...sync, failure: null, telemetryFailure: null }),
@@ -138,7 +146,7 @@ test('a full sync of a caller without jobs:read reads its own projection', async
 });
 
 test('a missing projection drops the failures of the event', async () => {
-  const forwarded = await deviceForward(false, reads())(
+  const forwarded = await forwardWith(false, reads())(
     {
       type: 'full-sync',
       entityType: 'device',
@@ -149,12 +157,12 @@ test('a missing projection drops the failures of the event', async () => {
   assert.deepEqual(forwarded?.event, {
     type: 'full-sync',
     entityType: 'device',
-    sync: withoutFailures(sync),
+    sync: hideFailures(deviceDescriptor, sync),
   });
 });
 
 test('a holder of jobs:read receives the sync unchanged', async () => {
-  const forwarded = await deviceForward(true, reads())(
+  const forwarded = await forwardWith(true, reads())(
     {
       type: 'full-sync',
       entityType: 'device',
@@ -170,7 +178,7 @@ test('a holder of jobs:read receives the sync unchanged', async () => {
 });
 
 test('a failed full-sync read sends null failures and ends the stream', async () => {
-  const forwarded = await deviceForward(false, reads())(
+  const forwarded = await forwardWith(false, reads())(
     {
       type: 'full-sync',
       entityType: 'device',
@@ -182,14 +190,14 @@ test('a failed full-sync read sends null failures and ends the stream', async ()
     event: {
       type: 'full-sync',
       entityType: 'device',
-      sync: withoutFailures(sync),
+      sync: hideFailures(deviceDescriptor, sync),
     },
     end: true,
   });
 });
 
 test('a job-changed event has no Devices stream event', async () => {
-  const forwarded = await deviceForward(true, reads())(
+  const forwarded = await forwardWith(true, reads())(
     // The channel schema rejects this event. The mapping still maps it to none.
     {
       type: 'job-changed',
@@ -234,7 +242,7 @@ function ping({
   return {
     calls,
     run: (seesEveryJob) =>
-      recheckDeviceStream({
+      recheckFeed(deviceDescriptor, {
         auth: {
           async authenticate(cookie, action, correlationId, options) {
             calls.authenticate.push([cookie, action, correlationId, options]);

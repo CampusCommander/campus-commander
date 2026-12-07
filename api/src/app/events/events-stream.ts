@@ -1,28 +1,23 @@
+import type { SessionResponse } from '@campus/application-contracts';
+import { deviceDescriptor } from '../devices/device-query';
 import {
-  isAuthorized,
-  type SessionResponse,
-} from '@campus/application-contracts';
-import {
-  recheckDeviceStream,
-  type DeviceStreamPingReads,
-} from '../devices/device-stream';
-import {
-  recheckUserStream,
-  type UserStreamPingReads,
-} from '../users/user-stream';
+  recheckFeed,
+  type EntityStreamPingReads,
+} from '../entity-kit/entity-stream';
 import {
   recheckJobStream,
   type JobStreamAuth,
   type JobStreamReads,
 } from '../jobs/jobs-stream';
+import { userDescriptor } from '../users/user-query';
 
 /** The open device feed of one stream, with the job visibility of its caller. */
-export type EventStreamDevice = DeviceStreamPingReads & {
+export type EventStreamDevice = EntityStreamPingReads & {
   seesEveryJob: boolean;
 };
 
 /** The open users feed of one stream, with the job visibility of its caller. */
-export type EventStreamUsers = UserStreamPingReads & {
+export type EventStreamUsers = EntityStreamPingReads & {
   seesEveryJob: boolean;
 };
 
@@ -71,7 +66,7 @@ export async function recheckEventStream(input: {
     if (!job.allowed || !session) return { allowed: false, session: null };
     let current = session;
     if (input.device) {
-      const checked = await recheckDeviceStream({
+      const checked = await recheckFeed(deviceDescriptor, {
         auth: input.auth,
         reads: input.device,
         cookie: input.cookie,
@@ -83,7 +78,7 @@ export async function recheckEventStream(input: {
       current = checked.session ?? current;
     }
     if (input.users) {
-      const checked = await recheckUserStream({
+      const checked = await recheckFeed(userDescriptor, {
         auth: input.auth,
         reads: input.users,
         cookie: input.cookie,
@@ -108,38 +103,4 @@ export async function recheckEventStream(input: {
   } catch {
     return { allowed: false, session: null };
   }
-}
-
-/**
- * The open rule of the Devices stream as a check that writes no audit row. `AuthService.authorize`
- * answers the same rule, and it records every denial. A stream that repeats this check on each ping
- * must not write a denial per ping, so the rule reads the grants directly.
- */
-export function deviceReadable(
-  phase: number | undefined,
-  session: SessionResponse,
-  customerId: string,
-): boolean {
-  return (
-    phase === 3 &&
-    isAuthorized(session.identity.grants, 'devices:read', {
-      kind: 'district',
-      customerId,
-    })
-  );
-}
-
-/** The open rule of the users feed, as `deviceReadable` answers it for the Devices stream. */
-export function userReadable(
-  phase: number | undefined,
-  session: SessionResponse,
-  customerId: string,
-): boolean {
-  return (
-    phase === 3 &&
-    isAuthorized(session.identity.grants, 'users:read', {
-      kind: 'district',
-      customerId,
-    })
-  );
 }

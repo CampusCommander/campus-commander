@@ -23,9 +23,6 @@ import {
   deviceSelectionKeySchema,
   deviceSelectionRefreshSchema,
   deviceSelectionResolveSchema,
-  entityEventSchema,
-  entityEventsChannel,
-  type EntityEvent,
   type DeviceSyncState,
   type SessionResponse,
 } from '@campus/application-contracts';
@@ -40,19 +37,6 @@ import { FULL_ACCESS } from '../entity-kit/entity-scope';
 import { DevicesService } from './devices.service';
 
 const deviceIdSchema = z.string().min(1).max(128);
-
-/** The entity channel and its schema. The Devices stream forwards the events of section 3.1. */
-export const entityListener = {
-  channel: entityEventsChannel,
-  parse: (message: string): EntityEvent | null => {
-    try {
-      const parsed = entityEventSchema.safeParse(JSON.parse(message));
-      return parsed.success ? parsed.data : null;
-    } catch {
-      return null;
-    }
-  },
-};
 
 @Controller('api/devices')
 @UseGuards(AuthGuard)
