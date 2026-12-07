@@ -21,10 +21,12 @@ const tokenBodyPaths = new Set([
   '/api/auth/invitations',
 ]);
 // A font response's header read can lose its race with the page or context
-// that closed. The route below captures the response's own Set-Cookie values
-// before the page receives that response. A cookie-store snapshot cannot
-// replace this capture: Chromium keeps one value for an overwritten cookie
-// and no value for an immediately expired one.
+// that closed. The route below fetches the response and fulfills the page with
+// that same response. The fetched response and the delivered response are one
+// response: the page never receives a separately continued reply whose headers
+// could differ from the captured ones. Every Set-Cookie value of the delivered
+// response is recorded, so an overwritten or immediately expired cookie cannot
+// hide behind the browser store.
 const fontResponsePattern = /\.(?:woff2?|ttf|otf|eot)(?:[?#]|$)/i;
 // Every protected value registered in this process, in the forms that the
 // evidence scan rejects. A failure record redacts free text, which has no
@@ -62,33 +64,41 @@ export class EvidenceSecurity {
   #closing = new WeakSet();
   #requests = new Map();
   #retiredRequests = new WeakSet();
-  #fontResponseCookies = new WeakMap();
+  #fontResponseCaptures = new WeakMap();
 
   async newContext(browser, options) {
     const context = await browser.newContext(options);
-    // Capture each font response's own Set-Cookie values before the page
-    // receives the response. The request then continues to the network, so the
-    // page keeps the original response headers, cookies, and cache rules.
-    const fontCookies = new Map();
-    this.#fontResponseCookies.set(context, fontCookies);
+    // Capture each font response's own Set-Cookie values and deliver that
+    // same response to the page. One fetch plus one fulfill is one response,
+    // so the page cannot receive a second reply with different headers.
+    const fontCaptures = new Map();
+    this.#fontResponseCaptures.set(context, fontCaptures);
     if (typeof context.route === 'function') {
       await context.route(fontResponsePattern, async (route) => {
         const request = route.request();
         try {
           const response = await route.fetch();
           const headers = await response.headersArray();
-          fontCookies.set(
-            request,
-            headers
+          const capture = {
+            setCookie: headers
               .filter(({ name }) => name.toLowerCase() === 'set-cookie')
               .map(({ value }) => value),
-          );
+            delivered: false,
+          };
+          fontCaptures.set(request, capture);
+          // Register every value before delivery. Fulfill below is the only
+          // path that delivers this response, so these are the cookie values
+          // the browser applies even when its header read loses the close race.
+          this.observeResponse({ 'set-cookie': capture.setCookie }, '');
+          // The response event can fire before fulfill resolves. Mark the
+          // capture first; a failed fulfill removes it again.
+          capture.delivered = true;
+          await route.fulfill({ response });
         } catch {
-          // Without a capture the scan cannot show what the response set.
-          fontCookies.delete(request);
+          // Without a delivered response the scan must refuse a closed font
+          // header observation instead of trusting a prefetched reply.
+          fontCaptures.delete(request);
         }
-        // A route that does not continue or fulfill leaves the page waiting.
-        await route.continue().catch(() => undefined);
       });
     }
     const contextId = ++this.#contextSequence;
@@ -103,7 +113,9 @@ export class EvidenceSecurity {
     let contextClosed = false;
     context.on('close', () => {
       contextClosed = true;
-      this.#fontResponseCookies.delete(context);
+      // Keep the captures: a response observation can reject after this
+      // event, and it still needs the capture of its delivered response.
+      // The WeakMap entry ends with the context itself.
       for (const [request, active] of this.#requests)
         if (active.context === context) this.#finishRequest(request);
     });
@@ -201,11 +213,11 @@ export class EvidenceSecurity {
     const observe = (state, operation, request) => {
       const observation = operation().catch(async (error) => {
         // A font response's header read can lose its race with the page or
-        // context that closed. The route captured every Set-Cookie value of
-        // that response before the page received it, so the scan skips the
-        // header observation only when that complete capture exists. An
+        // context that closed. The route fulfilled that same response to the
+        // page and recorded every Set-Cookie value, so the scan skips the
+        // header observation only when that delivered capture exists. An
         // open page, a token route, a non-font response, and a font response
-        // without a capture keep the failure.
+        // without a delivered capture keep the failure.
         const details = lifecycle(request);
         const skippable =
           state.stage === 'headers' &&
@@ -216,9 +228,12 @@ export class EvidenceSecurity {
             details.contextClosing ||
             details.contextClosed);
         if (skippable) {
-          const captured = this.#fontResponseCookies.get(context)?.get(request);
-          if (captured) {
-            for (const cookie of captured)
+          const capture = this.#fontResponseCaptures.get(context)?.get(request);
+          // Only the fulfill path marks a capture as delivered. A fetched
+          // response that the page did not receive is not proof about the
+          // response the page received.
+          if (capture?.delivered === true) {
+            for (const cookie of capture.setCookie)
               this.observeResponse({ 'set-cookie': [cookie] }, '');
             this.#skippedClosedFonts++;
             return;
@@ -264,7 +279,7 @@ export class EvidenceSecurity {
             active.headersObserved = true;
             if (!tokenBodyPaths.has(state.route)) this.#finishRequest(request);
           }
-          this.#fontResponseCookies.get(context)?.delete(request);
+          this.#fontResponseCaptures.get(context)?.delete(request);
         },
         response.request?.(),
       );
@@ -604,7 +619,7 @@ export class EvidenceSecurity {
         'This report covers registered complete fixture secrets in the listed files and supplied logs. Partial secrets require separate review.',
         'Screenshot checks inspect surrounding document content and bind the result to exact image bytes. They do not perform image recognition.',
         'Browser JSON token observation covers successful session, invitation creation, and setup pairing responses. All browser responses retain cookie observation.',
-        'A font response whose page or context closed before its headers arrived is skipped after its own Set-Cookie values were captured from the routed request before the page received the response. A font response without that complete capture refuses the scan. Every token route and every completed response keeps the check.',
+        'A font response whose page or context closed before its headers could be read through the browser is skipped only after the same response was fetched and fulfilled to the page, with every Set-Cookie value recorded from that delivered response. The page never receives a separately continued reply, so the capture and the delivered headers are the same response. A font response without that complete capture refuses the scan. Every token route and every completed response keeps the check.',
         'Failed runs, release bundles, and live district data require separate review.',
       ],
     };
