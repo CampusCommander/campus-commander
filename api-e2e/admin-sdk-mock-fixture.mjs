@@ -404,6 +404,11 @@ export async function startAdminSdkMock({
     name,
     '--network',
     network,
+    // The control API accepts four host names. The scenario seed reaches the
+    // control API under the accepted name (S1 design section 3.12).
+    ...(scenario === OU_ACCESS_SCENARIO
+      ? ['--network-alias', 'admin-sdk-mock']
+      : []),
     ...MOCK_GOOGLE_HOSTS.flatMap((host) => ['--network-alias', host]),
     ...Object.entries(environment).flatMap(([key, value]) => [
       '-e',

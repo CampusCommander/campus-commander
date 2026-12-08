@@ -237,7 +237,7 @@ export async function prepareOuAccessReview({
       configPath,
       operatorPath,
       '--mock-control',
-      `http://${mock.name}:8080`,
+      'http://admin-sdk-mock:8080',
       ...OU_ACCESS_SUBJECTS.flatMap((subject) => [
         '--issuer',
         issuer,
@@ -255,7 +255,12 @@ export async function prepareOuAccessReview({
     const active = JSON.parse(answer.text);
     assert.equal(active.identity.displayName, person.displayName);
     assert.equal(active.identity.id, person.principalId);
-    sessions.push(active);
+    sessions.push({
+      principalId: active.identity.id,
+      displayName: active.identity.displayName,
+      permissionVersion: active.identity.permissionVersion,
+      permissions: active.identity.permissions,
+    });
   }
 
   return { seed, sessions };

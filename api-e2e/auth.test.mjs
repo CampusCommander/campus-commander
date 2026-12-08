@@ -1185,6 +1185,11 @@ test(
               `Review person: ${person.displayName}, ${assignment.role}, ${assignment.collection}, ${counted.devices} devices\n`,
             );
           }
+          process.stdout.write(
+            `Review seed: ${JSON.stringify(scenarioRun.seed)}\n`,
+          );
+          for (const read of scenarioRun.sessions)
+            process.stdout.write(`Review session: ${JSON.stringify(read)}\n`);
         }
         if (mock) {
           process.stdout.write(
