@@ -1,10 +1,10 @@
 # OrgUnit-scoped resource access
 
 Status: on 2026-11-30 the owner approved the screens and answered every question. Owner, in the main chat: "approve, all A for everything".
-This record authorizes no build card. The shared entity kit merged on 2026-12-06, and the S1 design addendum comes next (OU6).
+The owner authorized the S1 build on 2026-12-06 ("A": the shared entity kit, then OrgUnit-scoped access) and on 2026-12-08 ("Go ahead with this work"). The S1 design addendum merged on 2026-12-07 (OU6). On 2026-12-08 the owner answered its five questions and approved the added states 13 to 17 ([answers](#owner-answers--2026-12-08)).
 
-Source: the owner's direction of 2026-11-29 and his answers of 2026-11-30, quoted below.
-Design: the approved [OrgUnit-scoped access mockup](../ui/designs/2026-11-30-ou-access.html), states 01 to 12, and its [notes](../ui/designs/2026-11-30-ou-access-notes.md). The screens outrank this record on composition.
+Source: the owner's direction of 2026-11-29 and his answers of 2026-11-30 and 2026-12-08, quoted below.
+Design: the approved [OrgUnit-scoped access mockup](../ui/designs/2026-11-30-ou-access.html), states 01 to 12, and its [notes](../ui/designs/2026-11-30-ou-access-notes.md). The [version 2 mockup](../ui/designs/2026-12-08-ou-access-v2.html) adds states 13 to 17. The screens outrank this record on composition.
 
 Technical design: [OrgUnit-scoped resource access](../research/ou-scoped-access-technical-design.md). The [planning baseline](../research/ou-scoped-access-planning-baseline.md) holds the binding decisions, the vocabulary, the defaults, and the scenario data.
 Replaces: none. This workflow builds the model of the [platform-access record](platform-access.md#roles-orgunit-collections-and-access-assignments--2026-09-17) for gap G03.
@@ -90,8 +90,69 @@ Design section 11 maps each S1 need to a kit symbol and lists the S1 gaps ([S1 g
 
 Each slice completes when the owner sees it work on admin-sdk-mock. The scenario cases are baseline section 8.
 
-1. S1: as `tech.lee`, open Devices and see 455 devices and the three Smith OrgUnits in the OU filter (case 1). Rename `/Schools/Smith` in the mock and see the collection keep its entry (case 3). Live read-only checks L1 to L3 pass.
+1. S1: as `tech.lee`, open Devices and see 455 devices and the three Smith OrgUnits in the OU filter (case 1). Rename `/Schools/Smith` in the mock and see the collection keep its entry (case 3). Refresh the Google OrgUnits in the collection editor (states 13 to 15). As `tech.lee`, see the in-scope Fleet Status counts (state 16) and the omitted line of an export (state 17). Live read-only checks L1 to L3 pass.
 2. S2: the OU picker offers no Jones OrgUnit to `tech.lee` (case 2). A saved role change during a running job skips the later items with `permission-changed` (case 6).
 3. S3: as `lead.diaz`, see the jobs of cases 4 and 5 on Jobs.
 
 The owner signs off each slice. Passing tests approve no screen.
+
+## Owner answers — 2026-12-08
+
+The [S1 design](../research/ou-scoped-access-s1-technical-design.md#8-owner-questions) asked five questions. The owner answered in the main chat:
+
+<!-- prettier-ignore -->
+> 1) A 2) A 3) Need more info on this 4) A 5) A
+
+The eng-lead then explained S1-Q3 with its two options. The owner answered in the main chat:
+
+<!-- prettier-ignore -->
+> A
+
+Letter A is option 1 of each question.
+
+| ID    | Question                                                                    | Chosen option                                                                      | States     |
+| ----- | --------------------------------------------------------------------------- | ---------------------------------------------------------------------------------- | ---------- |
+| S1-Q1 | Fleet Status for a scoped person                                            | The page opens with the in-scope counts and the M1 caption under the title.        | 16         |
+| S1-Q2 | The full sync entry of the Refresh menu without whole-domain coverage       | The menu hides the entry for that person.                                          | none       |
+| S1-Q3 | Asset rows of the Platform access and Invitations editors after the Q8 rule | Both editors list no device or user asset action. Platform Admin keeps its preset. | none       |
+| S1-Q4 | The omitted count of an export (E12)                                        | The export confirmation shows the count in one drafted line.                       | 17         |
+| S1-Q5 | The place of the manual hierarchy refresh control (E10)                     | An icon button beside the read time in the tree head, with a drafted name.         | 13, 14, 15 |
+
+S1-Q2 and S1-Q3 hide or remove a control, so no frame draws them.
+
+The eng-lead then handed off the added states 13 to 17 and two questions, V2-1 and V2-2. The owner answered in the main chat:
+
+<!-- prettier-ignore -->
+> Approve A all
+
+The reply approves states 13 to 17 of the [version 2 mockup](../ui/designs/2026-12-08-ou-access-v2.html) and chooses option A of both questions.
+Its [notes](../ui/designs/2026-12-08-ou-access-v2-notes.md) hold the approval and build rulings.
+
+| ID   | Question                                                                                  | Chosen option                                                                                         | States |
+| ---- | ----------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------- | ------ |
+| V2-1 | The place of the omitted count line of an export                                          | The running export dialog shows the line after the export starts. The export receipt holds the count. | 17     |
+| V2-2 | Fleet Status Refresh Devices and Refresh Users for a person without whole-domain coverage | Fleet Status hides both buttons, as S1-Q2 hides the full sync entry.                                  | 16     |
+
+The approval accepts the stated defaults of the hand-off and the composition that the frames draw:
+
+1. The tooltip of the refresh button covers the right pane header while it shows (state 13).
+2. The OrgUnit tree stays usable during a refresh (state 14).
+3. `Write rows` counts the exported devices, not the selection (state 17).
+4. States 16 and 17 use the current navigation with Fleet Status.
+5. In state 17, Building Technician holds Device Export. The review seed of card S1-P1 gives the same grant.
+
+The new texts stay drafted strings until the owner approves their wording at the end of S1:
+
+- `Refresh Google OrgUnits`
+- `Reading the OrgUnits from Google failed. The last read stays in use.`
+- `In your access`
+- `N selected devices are outside your access and are left out of the export.`
+
+The added states close these design gaps:
+
+| Gap                                                          | States     |
+| ------------------------------------------------------------ | ---------- |
+| E10: the collection editor offers a manual hierarchy refresh | 13, 14, 15 |
+| E8: a failed hierarchy read keeps the last hierarchy         | 15         |
+| E12: the export answers the left-out count                   | 17         |
+| S1 design section 3.6: Fleet Status under scope              | 16         |
