@@ -7,13 +7,28 @@ import { Pool, type PoolClient } from 'pg';
 import { randomUUID } from 'node:crypto';
 import { checkServerIdentity } from 'node:tls';
 import { ConfigurationService } from '../configuration/configuration.service';
+import { captureRequestMark, withoutMark } from '../error-log';
 import type { SecurityEvent } from '@campus/application-contracts';
 
 export type { SecurityEvent } from '@campus/application-contracts';
 
+/** The part of a pool or a client that runs one statement. */
+interface StatementSink {
+  query(text: string, values?: unknown[]): Promise<unknown>;
+}
+
+/**
+ * The application database. Each statement that completes through the pool marks the request of
+ * its caller (OU slice S1, design section 3.9). Transaction control and audit rows set no mark,
+ * and a statement inside a replayable transaction sets none until `COMMIT` is sent.
+ */
 @Injectable()
 export class DatabaseService implements OnApplicationShutdown {
   private readonly pool?: Pool;
+  /** The marked view of each pool and client, so the wrapper keeps one identity per target. */
+  private readonly markedViews = new WeakMap<object, object>();
+  /** The raw target of each marked view, so `audit` writes without a mark. */
+  private readonly rawTargets = new WeakMap<object, object>();
 
   constructor(configuration: ConfigurationService) {
     const service = configuration.deployment?.services.applicationDatabase;
@@ -52,19 +67,43 @@ export class DatabaseService implements OnApplicationShutdown {
     });
   }
 
+  /**
+   * The pool, with a marked `query` and a `connect` that returns a marked client. The getter reads
+   * `this.pool` at each call, so a pool that a suite assigns after construction works unchanged.
+   */
   get connection(): Pool {
-    if (!this.pool)
+    const pool = this.pool;
+    if (!pool)
       throw new ServiceUnavailableException(
         'The application database is unavailable.',
       );
-    return this.pool;
+    return this.marked(pool) as Pool;
   }
 
-  async transaction<T>(run: (client: PoolClient) => Promise<T>): Promise<T> {
-    const client = await this.connection.connect();
+  /**
+   * One transaction. A statement of `run` marks its request when it completes, also when the
+   * transaction later rolls back. The control statements set no mark.
+   *
+   * `replayable: true` states the caller rule: the callback uses only its client, calls no
+   * service, and writes no file. Its statements set no mark, and the request is marked right
+   * before `COMMIT` is sent, so a lost `COMMIT` answer keeps its refusal (design section 3.9).
+   */
+  async transaction<T>(
+    run: (client: PoolClient) => Promise<T>,
+    options: { replayable?: boolean } = {},
+  ): Promise<T> {
+    const pool = this.pool;
+    if (!pool)
+      throw new ServiceUnavailableException(
+        'The application database is unavailable.',
+      );
+    const client = await pool.connect();
     try {
       await client.query('BEGIN');
-      const result = await run(client);
+      const result = options.replayable
+        ? await withoutMark(() => run(this.marked(client) as PoolClient))
+        : await run(this.marked(client) as PoolClient);
+      if (options.replayable) captureRequestMark()();
       await client.query('COMMIT');
       return result;
     } catch (error) {
@@ -82,7 +121,9 @@ export class DatabaseService implements OnApplicationShutdown {
     detail?: string,
     client: Pool | PoolClient = this.connection,
   ) {
-    await client.query(
+    // An audit row records one real attempt, so it sets no mark (design section 3.9).
+    const target = (this.rawTargets.get(client) ?? client) as Pool | PoolClient;
+    await target.query(
       'INSERT INTO cc.security_events (id,actor_id,event,correlation_id,detail) VALUES ($1,$2,$3,$4,$5)',
       [randomUUID(), actorId ?? null, event, correlationId, detail ?? null],
     );
@@ -90,5 +131,47 @@ export class DatabaseService implements OnApplicationShutdown {
 
   async onApplicationShutdown() {
     await this.pool?.end();
+  }
+
+  /** The marked view of one pool or client. */
+  private marked<T extends object>(target: T): T {
+    const held = this.markedViews.get(target);
+    if (held) return held as T;
+    const view = new Proxy(target, {
+      get: (inner, property) => {
+        if (property === 'query')
+          return (text: string, values?: unknown[]) =>
+            this.markedStatement(inner as StatementSink, text, values);
+        if (property === 'connect')
+          return (...args: unknown[]) => {
+            const connected = (
+              inner as unknown as {
+                connect(...values: unknown[]): unknown;
+              }
+            ).connect(...args);
+            return connected instanceof Promise
+              ? connected.then((client) => this.marked(client as object))
+              : connected;
+          };
+        const value = Reflect.get(inner, property, inner) as unknown;
+        return typeof value === 'function' ? value.bind(inner) : value;
+      },
+    });
+    this.markedViews.set(target, view);
+    this.rawTargets.set(view, target);
+    return view;
+  }
+
+  /** Run one statement and mark the request that sent it when it completes. */
+  private async markedStatement<T>(
+    target: StatementSink,
+    text: string,
+    values?: unknown[],
+  ): Promise<T> {
+    // Capture the caller's mark before the statement, never in a pool callback.
+    const mark = captureRequestMark();
+    const result = await target.query(text, values);
+    mark();
+    return result as T;
   }
 }
