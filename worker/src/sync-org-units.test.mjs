@@ -18,27 +18,31 @@ const request = {
   syncId: randomUUID(),
   correlationId: randomUUID(),
 };
+// One sampled test clock. Every fixture time is relative to it, so no calendar date expires.
+const clock = Date.now();
+const observedAt = new Date(clock).toISOString();
+const startedAt = new Date(clock - 60_000).toISOString();
 const deviceState = {
   customerId,
   generation: 1,
   status: 'ready',
-  observedAt: '2026-10-05T12:00:00.000Z',
+  observedAt,
   deviceCount: 1,
   failure: null,
   telemetryFailure: null,
-  startedAt: '2026-10-05T11:59:00.000Z',
-  checkedAt: '2026-10-05T12:00:00.000Z',
+  startedAt,
+  checkedAt: observedAt,
   stale: false,
 };
 const userState = {
   customerId,
   generation: 1,
   status: 'ready',
-  observedAt: '2026-10-05T12:00:00.000Z',
+  observedAt,
   userCount: 1,
   failure: null,
-  startedAt: '2026-10-05T11:59:00.000Z',
-  checkedAt: '2026-10-05T12:00:00.000Z',
+  startedAt,
+  checkedAt: observedAt,
   stale: false,
 };
 const device = (deviceId) => ({
