@@ -107,7 +107,7 @@ function port(overrides = {}) {
     },
     open(claim) {
       log.push(['open', claim.credentialId]);
-      return { subject: 'spencer@example.org', token: TOKEN };
+      return { subject: 'owner@example.org', token: TOKEN };
     },
     async read(credential, customerId, signal) {
       log.push([
