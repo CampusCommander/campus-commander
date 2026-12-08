@@ -10,6 +10,7 @@ import {
   googleCustomerIdSchema,
   type BatteryObservation,
   type DeviceObservation,
+  type DeviceOrgUnitTreeEntry,
   type DeviceSyncState,
 } from '@campus/application-contracts';
 import {
@@ -28,7 +29,19 @@ export interface DeviceSyncDatabase {
   ): Promise<{ rows: Record<string, unknown>[] }>;
 }
 
-export interface DeviceReader {
+/** The lease of one full sync: the customer, the sync ID, and the attempt. */
+export type SyncLease = [customerId: string, syncId: string, attempt: string];
+
+/** The OrgUnit tree read of a full sync (S1 design 3.10, E8). */
+export interface OrgUnitTreeReader {
+  readOrgUnitTree(
+    credential: DelegatedCredential,
+    customerId: string,
+    signal: AbortSignal,
+  ): Promise<DeviceOrgUnitTreeEntry[]>;
+}
+
+export interface DeviceReader extends OrgUnitTreeReader {
   devicePages(
     credential: DelegatedCredential,
     customerId: string,
@@ -150,6 +163,70 @@ export async function readQuotaWait(
     quotaTimeLimitMs: answer.data.quotaTimeLimitSeconds * 1_000,
     maxDelayMs: answer.data.quotaMaxWaitSeconds * 1_000,
   };
+}
+
+/**
+ * The hierarchy step of both full syncs (S1 design 3.10, E8, EC17). It reads the tree once with
+ * the signal of the lease watch and publishes it through `cc.publish_sync_org_units`. A failed
+ * read records the failure code and the sync continues with the last hierarchy. A lease code
+ * ends the run. A publish that the store refuses records `invalid-response` and the sync
+ * continues.
+ */
+export async function publishSyncOrgUnits(
+  database: DeviceSyncDatabase,
+  reader: OrgUnitTreeReader,
+  credential: DelegatedCredential,
+  type: 'device' | 'user',
+  lease: SyncLease,
+  renewal: LeaseWatch,
+): Promise<void> {
+  /** One wrapper call. A store outage ends the step, so the finish reports it as today. */
+  const publish = async (
+    units: DeviceOrgUnitTreeEntry[] | null,
+    failure: string | null,
+  ): Promise<boolean> => {
+    try {
+      await callStore(
+        database,
+        'SELECT cc.publish_sync_org_units($1,$2,$3,$4,$5,$6) AS result',
+        [
+          lease[0],
+          type,
+          lease[1],
+          lease[2],
+          units === null ? null : JSON.stringify(units),
+          failure,
+        ],
+      );
+      return true;
+    } catch (error) {
+      if (
+        error instanceof DeviceSyncError &&
+        error.code === 'store-unavailable'
+      )
+        return false;
+      throw error;
+    }
+  };
+  let units: DeviceOrgUnitTreeEntry[];
+  try {
+    units = await reader.readOrgUnitTree(credential, lease[0], renewal.signal);
+  } catch (error) {
+    // A refused lease raises its code. A cancel or a shutdown ends the step without a call.
+    if (renewal.signal.aborted) {
+      renewal.throwIfRefused();
+      return;
+    }
+    await publish(
+      null,
+      error instanceof GoogleConnectionError ? error.code : 'request-failed',
+    );
+    return;
+  }
+  if (await publish(units, null)) return;
+  // A refused tree carries no lease DETAIL, so the store maps it to store-unavailable. One
+  // failure record keeps the last hierarchy and lets the sync finish.
+  await publish(null, 'invalid-response');
 }
 
 /**
@@ -349,7 +426,7 @@ export class DeviceSync {
     signal: AbortSignal,
   ): Promise<DeviceSyncState> {
     const input = deviceSyncRequestSchema.parse(request);
-    const lease = [input.customerId, input.syncId, randomUUID()];
+    const lease: SyncLease = [input.customerId, input.syncId, randomUUID()];
     const claim = claimSchema.parse(
       await this.call('SELECT cc.claim_device_sync($1,$2,$3) AS result', lease),
     );
@@ -414,6 +491,16 @@ export class DeviceSync {
           if (!(error instanceof GoogleConnectionError)) throw error;
           telemetryFailure = error.code;
         }
+        // The step runs after the last page loop and before the lease stops (S1 design 3.10).
+        // The entity read reached here without a failure, so a battery failure alone still runs it.
+        await publishSyncOrgUnits(
+          this.database,
+          this.reader,
+          credential,
+          'device',
+          lease,
+          renewal,
+        );
       } catch (error) {
         if (error instanceof DeviceSyncError) throw error;
         renewal.throwIfRefused();
