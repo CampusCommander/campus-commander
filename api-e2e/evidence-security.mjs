@@ -43,6 +43,18 @@ const isTokenBodyResponse = (route, status, method, contentType) =>
 const fontResponsePattern = /\.(?:woff2?|ttf|otf|eot)(?:[?#]|$)/i;
 const redirectStatuses = new Set([301, 302, 303, 307, 308]);
 const maximumFontRedirects = 10;
+// Playwright combines repeated response fields with ", " in
+// response.headers(). The browser body rule reads that combined content-type
+// value, so the font route below must read it the same way. Selecting only
+// the first field would let a token response whose first field is text/plain
+// skip body observation while the browser still receives the JSON field.
+const combinedHeader = (headers, field) => {
+  const value = headers
+    .filter(({ name }) => name.toLowerCase() === field)
+    .map(({ value: fieldValue }) => fieldValue)
+    .join(', ');
+  return value || undefined;
+};
 // Every protected value registered in this process, in the forms that the
 // evidence scan rejects. A failure record redacts free text, which has no
 // delimiter or length rule that identifies a credential, so it reads the
@@ -119,9 +131,7 @@ export class EvidenceSecurity {
             // cannot name a token route behind a redirect. Inspect every
             // fetched response with the same token rule as a direct one.
             const hopRoute = new URL(response.url()).pathname;
-            const contentType = responseHeaders.find(
-              ({ name }) => name.toLowerCase() === 'content-type',
-            )?.value;
+            const contentType = combinedHeader(responseHeaders, 'content-type');
             if (
               isTokenBodyResponse(
                 hopRoute,

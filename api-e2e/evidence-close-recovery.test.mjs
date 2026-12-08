@@ -59,9 +59,9 @@ const redirectResponse = (hop) => ({
   headersArray: async () => [
     ...(hop.setCookie ?? []).map((value) => ({ name: 'set-cookie', value })),
     ...(hop.location ? [{ name: 'location', value: hop.location }] : []),
-    ...(hop.contentType
-      ? [{ name: 'content-type', value: hop.contentType }]
-      : []),
+    ...(hop.contentTypes ?? (hop.contentType ? [hop.contentType] : [])).map(
+      (value) => ({ name: 'content-type', value }),
+    ),
   ],
   text: async () => {
     if (hop.bodyFails) throw closedError();
@@ -568,6 +568,95 @@ test('a font redirect to the invitation token route protects its response body',
   ]);
   assert.throws(
     () => security.assertSafe('invitation-redirect-example', 'report'),
+    /protected response-secret/,
+  );
+});
+
+test('a font redirect to the session token route combines repeated Content-Type fields', async () => {
+  const security = new EvidenceSecurity();
+  const context = await observedContext(security);
+  const request = fontRequest(
+    'https://fixture.invalid/assets/entry.woff2',
+    openPage(),
+  );
+  // Chromium joins repeated Content-Type fields with ", ". The browser path
+  // reads that combined value, so a text/plain first field must not hide a
+  // second JSON field from the token-body rule on the font route.
+  const result = await context.captureRedirects(request, [
+    {
+      url: 'https://fixture.invalid/assets/entry.woff2',
+      status: 307,
+      location: '/api/auth/session',
+    },
+    {
+      url: 'https://fixture.invalid/api/auth/session',
+      status: 200,
+      contentTypes: ['text/plain', 'application/json; charset=utf-8'],
+      body: JSON.stringify({
+        csrfToken: 'session-combined-header-example',
+      }),
+    },
+  ]);
+  assert.equal(result.fulfilled, true);
+  assert.throws(
+    () => security.assertSafe('session-combined-header-example', 'report'),
+    /protected response-secret/,
+  );
+});
+
+test('a font redirect to the pair token route combines repeated Content-Type fields', async () => {
+  const security = new EvidenceSecurity();
+  const context = await observedContext(security);
+  const request = fontRequest(
+    'https://fixture.invalid/assets/entry.woff2',
+    openPage(),
+  );
+  const result = await context.captureRedirects(request, [
+    {
+      url: 'https://fixture.invalid/assets/entry.woff2',
+      status: 307,
+      location: '/pair',
+    },
+    {
+      url: 'https://fixture.invalid/pair',
+      status: 200,
+      contentTypes: ['text/plain', 'application/json'],
+      body: JSON.stringify({ csrfToken: 'pair-combined-header-example' }),
+    },
+  ]);
+  assert.equal(result.fulfilled, true);
+  assert.throws(
+    () => security.assertSafe('pair-combined-header-example', 'report'),
+    /protected response-secret/,
+  );
+});
+
+test('a font redirect to the invitation token route combines repeated Content-Type fields', async () => {
+  const security = new EvidenceSecurity();
+  const context = await observedContext(security);
+  const request = fontRequest(
+    'https://fixture.invalid/assets/entry.woff2',
+    openPage(),
+    'POST',
+  );
+  const result = await context.captureRedirects(request, [
+    {
+      url: 'https://fixture.invalid/assets/entry.woff2',
+      status: 307,
+      location: '/api/auth/invitations',
+    },
+    {
+      url: 'https://fixture.invalid/api/auth/invitations',
+      status: 201,
+      contentTypes: ['text/plain', 'application/json'],
+      body: JSON.stringify({
+        token: 'invitation-combined-header-example',
+      }),
+    },
+  ]);
+  assert.equal(result.fulfilled, true);
+  assert.throws(
+    () => security.assertSafe('invitation-combined-header-example', 'report'),
     /protected response-secret/,
   );
 });
