@@ -19,6 +19,13 @@
       "options": {
         "command": "node frontend-e2e/client-review-update.mjs"
       }
+    },
+    "client-review-walk": {
+      "executor": "nx:run-commands",
+      "cache": false,
+      "options": {
+        "command": "node frontend-e2e/client-review-walk.mjs"
+      }
     }
   }
 }
