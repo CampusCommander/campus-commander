@@ -7,15 +7,16 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import {
-  assertOneInvitationCard,
-  readChangedLink,
-} from '../walks/lib/invitation-target.ts';
-
 const PREVIOUS = 'https://review.example.org/invitation#previous-token';
 const CREATED = 'https://review.example.org/invitation#created-token';
 
+/** Load the guards of the walk. A missing module fails each test that needs it. */
+async function guards() {
+  return import('../walks/lib/invitation-target.ts');
+}
+
 test('the link read answers the new value when the field changes after a delay', async () => {
+  const { readChangedLink } = await guards();
   let value = PREVIOUS;
   const field = {
     inputValue: async () => value,
@@ -32,6 +33,7 @@ test('the link read answers the new value when the field changes after a delay',
 });
 
 test('the link read waits for a link when the page shows no previous link', async () => {
+  const { readChangedLink } = await guards();
   let value = '';
   const field = {
     inputValue: async () => value,
@@ -45,6 +47,7 @@ test('the link read waits for a link when the page shows no previous link', asyn
 });
 
 test('the link read refuses the previous link when the field did not change', async () => {
+  const { readChangedLink } = await guards();
   const field = {
     inputValue: async () => PREVIOUS,
     waitForChange: async () => {},
@@ -55,14 +58,16 @@ test('the link read refuses the previous link when the field did not change', as
   );
 });
 
-test('two cards with one recipient name stop the step before any action', () => {
+test('two cards with one recipient name stop the step before any action', async () => {
+  const { assertOneInvitationCard } = await guards();
   assert.throws(
     () => assertOneInvitationCard('Devices Reader', 2),
     /shows 2 invitations for Devices Reader/,
   );
 });
 
-test('one card lets the step act, and a missing card fails with the count', () => {
+test('one card lets the step act, and a missing card fails with the count', async () => {
+  const { assertOneInvitationCard } = await guards();
   assert.doesNotThrow(() => assertOneInvitationCard('Devices Reader', 1));
   assert.throws(
     () => assertOneInvitationCard('Devices Reader', 0),
