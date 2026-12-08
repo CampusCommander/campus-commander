@@ -496,6 +496,7 @@ try {
   assert.deepEqual(afterConfirmation, {
     ...beforeUpgrade,
     permission_version: 2,
+    scope_revision: 1,
   });
   await assert.rejects(
     changeApplicationAccess(migrators[0], confirmation, issuer, 3),

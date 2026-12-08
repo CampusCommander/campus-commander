@@ -25,7 +25,6 @@ export async function qualifyAccessScope({
   ).rows[0];
   const customer = connection.customer_id;
   const generation = connection.generation;
-  const wasActive = connection.active;
   const results = [];
   const failures = [];
   const principals = [];
@@ -285,6 +284,7 @@ export async function qualifyAccessScope({
     await check(
       'V1: an enabled principal at another version is refused by both coverage functions',
       async () => {
+        // Preconditions: principal V1, enabled with version 1, no grant, no assignment; no hierarchy; 0 expected rows.
         const actor = await principal('v1');
         await rejects(coverage(actor, 'devices:read', 2), {
           code: '42501',
@@ -303,6 +303,7 @@ export async function qualifyAccessScope({
     await check(
       'V2: a disabled principal answers null and false although it holds a grant and an assignment',
       async () => {
+        // Preconditions: principal V2, disabled, with a platform devices:read grant and an Asset Super Admin assignment; no hierarchy; 0 expected rows.
         const actor = await principal('v2', { enabled: false });
         await grant(actor, 'devices:read');
         await assignmentOf(actor, await builtinRole('asset-super-admin'), null);
@@ -315,6 +316,7 @@ export async function qualifyAccessScope({
     await check(
       'V3: a platform grant and a district grant of the connection customer answer all',
       async () => {
+        // Preconditions: principals V3 platform, district, other, and action; a platform grant, a district grant of C0123456, a district grant of C9999999, and a users:read grant; no hierarchy; 0 expected rows.
         const platformActor = await principal('v3-platform');
         await grant(platformActor, 'devices:read');
         assert.equal(await coverage(platformActor, 'devices:read'), 'all');
@@ -335,6 +337,7 @@ export async function qualifyAccessScope({
     await check(
       'V4: an Asset Super Admin assignment answers all for each of the 14 actions',
       async () => {
+        // Preconditions: principal V4 with one Asset Super Admin assignment and a null collection; no hierarchy; 0 expected rows.
         const actor = await principal('v4');
         await assignmentOf(actor, await builtinRole('asset-super-admin'), null);
         for (const action of ASSET_ACTIONS)
@@ -350,6 +353,7 @@ export async function qualifyAccessScope({
     await check(
       'V5: a path row answers scoped, a schema-manage role answers scoped without a row, and a non-asset action raises 22023',
       async () => {
+        // Preconditions: principals V5 scoped (Device Reader at V5 Smith), schema (Schema Manager at V5 Schema), and bare; revision 1 with 11 units; 1, 0, and 0 expected rows.
         const smithRole = await roleOf('V5 Device Reader', ['devices:read']);
         const smith = await collectionOf('V5 Smith', [
           ['03ph8a2z1smith', false],
@@ -393,6 +397,7 @@ export async function qualifyAccessScope({
     await check(
       'V6: the root with Include descendants answers true, and the other four cases answer false',
       async () => {
+        // Preconditions: principals V6 root (Device Writer at V6 Root with descendants), plain (the root without descendants), and child (Schools with descendants); revision 1 with 11 units; 11, 1, and 9 expected rows.
         const actor = await principal('v6');
         const writer = await roleOf('V6 Device Writer', ['devices:write']);
         const rootCollection = await collectionOf('V6 Root', [
@@ -437,6 +442,7 @@ export async function qualifyAccessScope({
     await check(
       'R1: Include descendants off adds the entry path only, and on adds three levels',
       async () => {
+        // Preconditions: principals R1 off (Device Reader at R1 Off) and on (R1 On with descendants); revision 1 with 11 units; 1 and 6 expected rows.
         const reader = await roleOf('R1 Device Reader', ['devices:read']);
         const off = await collectionOf('R1 Off', [['03ph8a2z1smith', false]]);
         const offActor = await principal('r1-off');
@@ -472,6 +478,7 @@ export async function qualifyAccessScope({
     await check(
       'R2: an entry of an absent unit adds no row and the other entries keep their rows',
       async () => {
+        // Preconditions: principal R2 (Device Reader at R2 Missing: Smith and the absent id:03missing); revision 1 with 11 units; 1 expected row.
         const reader = await roleOf('R2 Device Reader', ['devices:read']);
         const collection = await collectionOf('R2 Missing', [
           ['03ph8a2z1smith', false],
@@ -500,6 +507,7 @@ export async function qualifyAccessScope({
     await check(
       'R3: two assignments over one path write one row each, and the other keeps its rows',
       async () => {
+        // Preconditions: principal R3 with two roles over R3 Overlap (Smith); revision 1 with 11 units; 2 expected rows.
         const first = await roleOf('R3 First', ['devices:read']);
         const second = await roleOf('R3 Second', ['devices:read']);
         const collection = await collectionOf('R3 Overlap', [
@@ -533,6 +541,7 @@ export async function qualifyAccessScope({
     await check(
       'R4: a devices:write role writes devices:read rows, and the whole-domain and built-in roles write none',
       async () => {
+        // Preconditions: principals R4 writer (devices:write at R4 Write), schema (users:schema-manage at R4 Schema), and super (Asset Super Admin); revision 1 with 11 units; 2, 0, and 0 expected rows.
         const writer = await roleOf('R4 Writer', ['devices:write']);
         const collection = await collectionOf('R4 Write', [
           ['03ph8a2z1smith', false],
@@ -586,6 +595,7 @@ export async function qualifyAccessScope({
     await check(
       'R5: the recompute increments scope_revision of each named principal only and keeps permission_version',
       async () => {
+        // Preconditions: principals R5 first, second, and untouched at version 1; revision 1 with 11 units; 0 expected rows.
         const first = await principal('r5-first');
         const second = await principal('r5-second');
         const untouched = await principal('r5-untouched');
@@ -613,6 +623,7 @@ export async function qualifyAccessScope({
     await check(
       'P1: another generation and a disconnected connection both refuse and change nothing',
       async () => {
+        // Preconditions: principal P1 as requester; revision 0 with 11 units; 0 expected rows; no marks.
         const requester = await principal('p1');
         await publish(smithTree(), requester);
         await clearMarks();
@@ -634,9 +645,10 @@ export async function qualifyAccessScope({
             detail: 'connection-disconnected',
           });
         } finally {
+          // The module keeps the connection active for its later checks, and its final restore
+          // returns the row that the earlier suites left.
           await sql(
-            'UPDATE cc.google_connection SET active=$1 WHERE singleton',
-            [wasActive],
+            'UPDATE cc.google_connection SET active=true WHERE singleton',
           );
         }
         const after = await hierarchy();
@@ -662,6 +674,7 @@ export async function qualifyAccessScope({
     await check(
       'P2: a renamed unit keeps its ID, takes the new path with its descendants, and increments both revisions',
       async () => {
+        // Preconditions: principal P2 (Device Reader at P2 Smith with descendants); revision 0 to 1 with 11 units; 6 expected rows.
         const reader = await roleOf('P2 Reader', ['devices:read']);
         const collection = await collectionOf('P2 Smith', [
           ['03ph8a2z1smith', true],
@@ -717,6 +730,7 @@ export async function qualifyAccessScope({
     await check(
       'P3: a letter case change replaces the scope rows and the old case finds no row',
       async () => {
+        // Preconditions: principal P3 (Device Reader at P3 Case); revision 1 to 3 with 11 units; 1 expected row.
         const reader = await roleOf('P3 Reader', ['devices:read']);
         const collection = await collectionOf('P3 Case', [
           ['03ph8a2z1smith', false],
@@ -753,6 +767,7 @@ export async function qualifyAccessScope({
     await check(
       'P4: a deleted unit leaves the hierarchy, its entry keeps the last path, and it adds no row',
       async () => {
+        // Preconditions: principal P4 (Device Reader at P4 Deleted: 1C); revision 3 to 5 with 11 then 10 units; 1 then 0 expected rows.
         const reader = await roleOf('P4 Reader', ['devices:read']);
         const collection = await collectionOf('P4 Deleted', [
           ['03gen1c', false],
@@ -794,6 +809,7 @@ export async function qualifyAccessScope({
     await check(
       'P5: a second publish of the same tree keeps the revision, the scope revision, and the marks, and moves refreshed_at',
       async () => {
+        // Preconditions: principal P5 (Device Reader at P5 Same: Smith); revision 5 to 6 with 11 units; 1 expected row; no marks.
         const reader = await roleOf('P5 Reader', ['devices:read']);
         const collection = await collectionOf('P5 Same', [
           ['03ph8a2z1smith', false],
@@ -836,6 +852,7 @@ export async function qualifyAccessScope({
     await check(
       'P6: a changed path marks both state rows with the requester and the time, and creates a missing row',
       async () => {
+        // Preconditions: principal P6 as requester; revision 0 to 5 with 11 units; 0 expected rows; marks cleared.
         const requester = await principal('p6');
         const other = await principal('p6-other');
         await sql('DELETE FROM cc.org_units WHERE customer_id=$1', [customer]);
@@ -909,6 +926,7 @@ export async function qualifyAccessScope({
     await check(
       'P7: each invalid tree raises 22023 and changes nothing, and a path swap succeeds',
       async () => {
+        // Preconditions: principal P7 as requester; revision 5 to 7 with 11 units; 0 expected rows; no marks.
         const requester = await principal('p7');
         await publish(smithTree(), requester);
         await clearMarks();
@@ -1009,6 +1027,7 @@ export async function qualifyAccessScope({
     await check(
       'P8: a failure stores the failure and the time only, and the next success clears it',
       async () => {
+        // Preconditions: principal P8 and a platform administrator; revision 7 with 11 units; 0 expected rows.
         const actor = await principal('p8');
         await publish(smithTree(), actor);
         const admin = await platformAdmin('p8-admin');
@@ -1069,6 +1088,7 @@ export async function qualifyAccessScope({
     await check(
       'L1: another attempt, an expired lease, a finished sync, and another sync ID each refuse and change nothing',
       async () => {
+        // Preconditions: principal L1 as requester with platform devices:read and users:read; revision 7 with 11 units; 0 expected rows.
         const requester = await principal('l1');
         await grant(requester, 'devices:read');
         await grant(requester, 'users:read');
@@ -1216,6 +1236,7 @@ export async function qualifyAccessScope({
     await check(
       'L2: a successful sync publish marks the sync requester, not another principal',
       async () => {
+        // Preconditions: principal L2 as requester with a platform devices:read grant; revision 7 with 11 units; marks cleared.
         const requester = await principal('l2');
         const other = await principal('l2-other');
         await grant(requester, 'devices:read');
@@ -1271,6 +1292,7 @@ export async function qualifyAccessScope({
     await check(
       'M1: both refresh functions refuse a caller without platform-users:manage, a disabled caller, and a stale version',
       async () => {
+        // Preconditions: principals M1 plain, disabled, and stale with platform grants; revision 7 with 11 units.
         const plain = await principal('m1-plain');
         await grant(plain, 'devices:read');
         for (const admin of [plain])
@@ -1338,6 +1360,7 @@ export async function qualifyAccessScope({
     await check(
       'M2: a change that holds the lock makes the refresh wait and then refuse, and the control succeeds',
       async () => {
+        // Preconditions: platform administrator M2 actor, caller M2 caller (platform-users:manage), control caller, and target; revision 7 with 11 units.
         const actor = await platformAdmin('m2-actor');
         const caller = await principal('m2-caller');
         await grant(caller, 'platform-users:manage');
@@ -1436,6 +1459,7 @@ export async function qualifyAccessScope({
     await check(
       'M3: each manual refresh writes one org-units-refreshed row with the actor and the correlation, and a changed path marks the caller',
       async () => {
+        // Preconditions: platform administrator M3 admin; revision 7 to 8 with 11 units; marks cleared.
         const admin = await platformAdmin('m3-admin');
         await publish(smithTree(), admin);
         await clearMarks();
@@ -1482,7 +1506,11 @@ export async function qualifyAccessScope({
     await check(
       'M4: the credential function answers the envelope of the current generation and refuses an old generation',
       async () => {
+        // Preconditions: platform administrator M4 admin; revision 8 with 11 units; 0 expected rows.
         const admin = await platformAdmin('m4-admin');
+        const working = (
+          await sql('SELECT * FROM cc.google_connection WHERE singleton')
+        ).rows[0];
         const envelope = {
           format: 1,
           keyId: 'fixture-key',
@@ -1530,7 +1558,7 @@ export async function qualifyAccessScope({
             { code: 'P0001', detail: 'credential-changed' },
           );
         } finally {
-          await restoreRow('google_connection', connection, 'singleton', true);
+          await restoreRow('google_connection', working, 'singleton', true);
         }
       },
     );
@@ -1539,6 +1567,7 @@ export async function qualifyAccessScope({
     await check(
       'A1: the runtime role reads the three granted tables and is refused the private calls and every write',
       async () => {
+        // Preconditions: the runtime role cc-app; revision 8 with 11 units.
         for (const table of [
           'org_units',
           'org_unit_hierarchy',
@@ -1572,6 +1601,7 @@ export async function qualifyAccessScope({
     await check(
       'T1: role and collection names refuse a duplicate in another case, an empty name, and 101 code points',
       async () => {
+        // Preconditions: no principal; 4 roles and 2 collections added by the check; 0 expected rows.
         const firstName = randomUUID();
         roles.push(firstName);
         await sql(
@@ -1638,6 +1668,7 @@ export async function qualifyAccessScope({
     await check(
       'T2: a non-asset action and an action row of a built-in role are refused',
       async () => {
+        // Preconditions: role T2 without actions and the Asset Super Admin seed; 0 expected rows.
         const ordinary = await roleOf('T2 Role', []);
         await rejects(
           sql(
@@ -1660,6 +1691,7 @@ export async function qualifyAccessScope({
     await check(
       'T3: a null collection for an ordinary role, a collection for Asset Super Admin, a Platform Admin assignment, and a duplicate are refused, and assigned deletes are refused',
       async () => {
+        // Preconditions: principal T3 and role T3 (devices:read); 1 expected assignment.
         const ordinary = await roleOf('T3 Role', ['devices:read']);
         const actor = await principal('t3');
         await rejects(assignmentOf(actor, ordinary, null), { code: '22023' });
@@ -1699,6 +1731,7 @@ export async function qualifyAccessScope({
     await check(
       'T4: the migration leaves exactly the two built-in roles',
       async () => {
+        // Preconditions: no principal; the migration seed only.
         const rows = (
           await sql(
             'SELECT name,builtin FROM cc.access_roles WHERE builtin IS NOT NULL ORDER BY builtin',
@@ -1715,6 +1748,7 @@ export async function qualifyAccessScope({
     await check(
       'T5: the four new events insert and drive-settings-changed of 017 still inserts',
       async () => {
+        // Preconditions: no principal; 5 expected event rows.
         const correlation = randomUUID();
         for (const event of [
           'role-changed',
@@ -1748,6 +1782,7 @@ export async function qualifyAccessScope({
     await check(
       'K2: the rows of cc.asset_actions equal ASSET_ACTIONS and the includes of the contracts module',
       async () => {
+        // Preconditions: no principal; 14 expected catalog rows.
         const rows = (
           await sql(
             'SELECT action,includes,whole_domain FROM cc.asset_actions ORDER BY action',
