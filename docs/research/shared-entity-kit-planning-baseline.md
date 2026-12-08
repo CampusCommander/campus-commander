@@ -18,8 +18,8 @@ Reading guide:
 
 | Date       | Direction                                                                                                     | Source                                               |
 | ---------- | ------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------- |
-| 2026-10-05 | The owner warned against designing "curtains for a dog house."                                                | `docs/current-work.md:711`                           |
-| 2026-11-29 | Batch question 2, the entity kit. Answer, verbatim: "2) After". The kit starts after the first fan-out slice. | `docs/current-work.md:691`                           |
+| 2026-10-05 | The owner warned against designing "curtains for a dog house."                                                | `docs/current-work.md:751`                           |
+| 2026-11-29 | Batch question 2, the entity kit. Answer, verbatim: "2) After". The kit starts after the first fan-out slice. | `docs/current-work.md:729`                           |
 | 2026-11-30 | OU6: "Start S1 after the shared entity kit K1, so the scope test is written once in the shared kit."          | `docs/workflows/ou-scoped-access.md:39`              |
 | 2026-11-30 | Scheduled sync SS5: the scheduled sync is the refresh slice of the fan-out pipeline, after card B9.           | `docs/research/fleet-status-technical-design.md:138` |
 | 2026-12-04 | The owner signed off the first fan-out slice (SO-1).                                                          | `docs/current-work.md:103`                           |

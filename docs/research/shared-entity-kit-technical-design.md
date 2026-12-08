@@ -2,7 +2,8 @@
 
 Technical design · Campus Commander · 2026-12-06
 
-Status: design addendum for the owner's answers of 2026-12-06. The build cards start after the Fleet Status sign-off gate G-FS (section 13).
+Status: design addendum for the owner's answers of 2026-12-06. The build cards start after the Fleet Status sign-off gate G-FS (section 13). The build merged on 2026-12-06 in PRs #367 to #374, and [EK-Q1](../validation/entity-kit-timing/README.md) timed it.
+
 Planning baseline: [shared-entity-kit-planning-baseline.md](shared-entity-kit-planning-baseline.md). This document cites it as "baseline section N".
 Repository base: `origin/main` at `2bfb9615e81bf785b8d441402dabe6d481d698d8` (PR #362). Every `path:line` citation names that commit.
 
@@ -11,11 +12,11 @@ Reading guide:
 - [Approval rulings](#1-approval-rulings), [conventions](#2-conventions-and-sources), and [scope](#3-scope-q1)
 - [Entity descriptor](#4-entity-descriptor-d1), [module map](#5-module-map-per-layer-d1-to-d3), and [scope slot contract](#6-scope-slot-contract-q5-n1-to-n11)
 - [Q3 fix list](#7-q3-fix-list), [timing method](#8-timing-method-q4), and [test method](#9-test-method-d7-to-d9)
-- [D14 amendment](#10-d14-amendment), [S1 gaps](#11-gaps-for-the-s1-addendum), [choices and risks](#12-engineering-choices-owner-questions-risks-and-follow-ups), and the [card plan](#13-card-plan)
+- [D14 amendment](#10-d14-amendment), [S1 gaps](#11-gaps-for-the-s1-addendum), [choices and risks](#12-engineering-choices-owner-questions-risks-and-follow-ups), the [card plan](#13-card-plan), and the [add an entity checklist](#14-add-an-entity)
 
 ## 1. Approval rulings
 
-The owner answered batch question 2, the entity kit, on 2026-11-29 (`docs/current-work.md:691`):
+The owner answered batch question 2, the entity kit, on 2026-11-29 (`docs/current-work.md:729`):
 
 <!-- prettier-ignore -->
 > 2) After
@@ -42,6 +43,13 @@ The answer chose option 1 of each baseline question (baseline section 8):
 | Q3       | No change that a person sees. The allowed internal fixes are one batch event shape and one full sync event shape for both entities, and one place for the entity filter on the stream. | Section 7  |
 | Q4       | No slower than today. QA times the grid page, the row reads, the selection, and the stream on the mock stack. Each 95th percentile stays within 10% of the time before the kit.        | Section 8  |
 | Q5       | An empty scope slot in each query, the query cache key, the row reads, and the stream. Today the slot changes nothing. OU slice S1 fills it.                                           | Section 6  |
+
+Amended after the build: on 2026-12-07 the owner set an absolute timing goal. Owner, in the main chat:
+
+<!-- prettier-ignore -->
+> Shit dont be so pedantic about response speed.  This is a utility, not a interactive game. Make sure we are tailoring out response goals appropriatly. If we are millisecond responses that makes me happy.
+
+Each timed operation keeps a p95 under 1,000 ms. The Q4 row records the relative numbers only.
 
 Baseline defaults D1 to D10 apply as written (baseline section 7). This design adds no owner question (section 12).
 
@@ -115,10 +123,17 @@ Each slice query file keeps its entity parts and exports the descriptor: `api/sr
 | `stream`           | Event schema. `job-finished` without `entityType` (`libs/application-contracts/src/lib/entity-cache.ts:147-150`) | Event schema. `job-finished` with `entityType`, plus `schema-change` (`libs/application-contracts/src/lib/users.ts:393-407`) | EK-B4 |
 
 The `gateSql` field keeps each gate statement as it reads today until EK-B4 replaces both with the one gate.
+
+Amended after the build: the server descriptor also holds `customerColumn`, `selectionSelect`, `detailColumns`, and `countAlias` (EK-B1). It adds `freshness` and `recordIdField` (EK-B2), `refreshLog` and `selection` rules `prefix`, `predicate`, `group`, and `removedColumn` (EK-B3), and `stream.hiddenFailures` (EK-B4).
+`gateSql` stays, and each value calls `cc.entity_job_reader` with its type (`api/src/app/entity-kit/entity-descriptor.ts:105-182` at `dea8995`).
+
 The browser descriptor type sits in `frontend/src/app/entity-kit/entity-descriptor.ts` (EK-F1).
 It holds the type, the route prefix, the row ID field, and the by-IDs body field and limit.
 It also holds the stream event schema, the banner title, and the message nouns.
 Its options are those of section 5: the row version fence (users), the row patch (devices), and grouping (devices).
+
+Amended after the build: the browser descriptor also holds `rowsSchema`, `events`, and `refreshButton` (EK-F1) (`frontend/src/app/entity-kit/entity-descriptor.ts:46-82`). EK-F2 added the datasource rules `sort`, `filter`, and `grouping`, and the selection rules (`frontend/src/app/entity-kit/entity-descriptor.ts:231-303`).
+`selection.fence` is `true` for users and `false` for devices (`frontend/src/app/users/user-descriptor.ts:172`, `frontend/src/app/devices/device-descriptor.ts:198`), at `dea8995`.
 
 The test entity (D8) sits in `api/src/app/entity-kit/test-entity.mjs` and `frontend/src/app/entity-kit/testing/test-entity.ts`.
 Its type is `item`, its SQL source text is `cc.test_items i`, and its ID column is `i.item_id`.
@@ -159,6 +174,9 @@ The kit row refresh carries both as descriptor options, and each entity keeps it
 
 The freshness banner titles differ per entity, so the title is a descriptor field (`frontend/src/app/devices/device-freshness.ts:35`).
 The stream ping recheck stays in `api/src/app/events/events-stream.ts`. It calls the kit open rule.
+
+Amended after the build: the ping order stays in `api/src/app/events/events-stream.ts`, and it calls the kit `recheckFeed`. The call sits at `api/src/app/events/events-stream.ts:69` and `:81`, and at `api/src/app/entity-kit/entity-stream.ts:321`.
+The recheck keeps the audit-writing `authorize` of its `current` read (fact F6), at `dea8995`.
 
 EK-B4 builds the one read gate (D5) in five steps:
 
@@ -205,6 +223,15 @@ Rules of the slot:
 | N10 | `access-changed`, then a reload of the open rows (E7)         | `EntityFeed` has one reload entry point. A replaced connection calls it today. S1 maps the new event to the same entry point.                             | `frontend/src/app/jobs/live-feeds.ts:9-16`, `frontend/src/app/devices/devices.store.ts:460`, `frontend/src/app/users/users.store.ts:440-442` | EK-F1        |
 | N11 | A 409 `access-reloaded` answer repeats the request once (E5)  | `entityRequest` in `entity-api.ts` sends every browse request. S1 adds the single repeat there.                                                           | Browse requests of `frontend/src/app/devices/devices.store.ts` and `frontend/src/app/users/users.store.ts`                                   | EK-F1        |
 
+Amended after the build: both controllers pass `FULL_ACCESS` to the domain refresh (`api/src/app/devices/devices.controller.ts:236`, `api/src/app/users/users.controller.ts:214`). A false answer from `scopeCoversDomain` throws a `TypeError` (`api/src/app/entity-kit/entity-domain-refresh.ts:129` at `dea8995`).
+Slice S1 gives the real answer.
+
+Amended after the build: `removedIds` also pass through `scopeIds` (`api/src/app/entity-kit/entity-stream.ts:184-185` at `dea8995`).
+
+Amended after the build: `openFeed` keeps the audit-writing `authorize`, so a denial writes its audit row (`api/src/app/entity-kit/entity-stream.ts:269-291`). `feedReadable` runs for a feed that the stream leaves out (`api/src/app/events/events.controller.ts:208`, `:252`, at `dea8995`).
+
+Amended after the build: the Users landing reads `GET /api/users/fleet-status` with `auth.request`, outside `entityRequest` (`frontend/src/app/users/users.ts:437`). The Fleet Status store reads its counts the same way (`frontend/src/app/fleet-status/fleet-status.store.ts:203`, `:217`, at `dea8995`).
+
 ### 6.1 The cached row path (N4)
 
 `hydrate` reads Redis for every requested ID (`api/src/app/devices/device-pager.ts:125-141`).
@@ -233,6 +260,9 @@ The page total comes from the sync state row (`api/src/app/devices/devices.servi
 Callers outside the gated read pass `FULL_ACCESS` until a later slice replaces it.
 They are the write previews (`api/src/app/devices/device-actions.ts:272`, `api/src/app/devices/device-updates.ts:543`, `api/src/app/users/users.service.ts:437`), the export (`api/src/app/devices/device-exports.ts:202`), and the selection refresh (`api/src/app/devices/device-selection-refresh.ts:89`, `api/src/app/users/user-selection-refresh.ts:89`).
 Section 11 lists them for the S1 addendum.
+
+Amended after the build: eight callers pass `FULL_ACCESS`. The three write previews are `api/src/app/devices/device-actions.ts:282`, `api/src/app/devices/device-updates.ts:553`, and `api/src/app/users/users.service.ts:448`, and the export is `api/src/app/devices/device-exports.ts:209`.
+Selection refresh sits at `api/src/app/devices/devices.service.ts:200` and `api/src/app/users/users.service.ts:555`, and the two domain refresh controllers of fact F4 join them at `dea8995`.
 
 ## 7. Q3 fix list
 
@@ -303,6 +333,16 @@ The browser specs keep every screen assertion. EK-E1 changes only the event payl
 | Storage | New files: `docs/validation/entity-kit-timing/before.json` (EK-Q0), `after.json` and `README.md` (EK-Q1), with rows in `docs/document-index.csv`.                                                             |
 | Record  | Commit, date, Node version, CPU model, mock version, tier, and entity counts. Per operation: samples, warm-ups, and p95, median, minimum, and maximum in milliseconds.                                        |
 
+Amended after the build: the absolute goal replaces the relative failure gate. On 2026-12-07 the owner set it in the main chat:
+
+<!-- prettier-ignore -->
+> Shit dont be so pedantic about response speed.  This is a utility, not a interactive game. Make sure we are tailoring out response goals appropriatly. If we are millisecond responses that makes me happy.
+
+Each timed operation keeps a p95 under 1,000 ms. The Rule row records the 1.10 times numbers only.
+
+Amended after the build: EK-Q0 also added `api-e2e/entity-kit-timing.test.mjs` and its entry in `api-e2e:test` (`api-e2e/project.json:67`). Its first run found that the edge refused a Users by-IDs body above 4,096 bytes.
+PR #366 gave the users routes the device cap of 98,304 bytes (`deployment/bootstrap/application-edge.mjs:297-305`) before the recorded run, at `dea8995`.
+
 | Operation          | Request for each entity                                                                              |
 | ------------------ | ---------------------------------------------------------------------------------------------------- |
 | Grid page, miss    | `POST query`, 100 rows, no filter, after a bump of the query generation key, so every sample misses. |
@@ -328,6 +368,9 @@ Scale stays with the scale harness and with OU slice S1 (Q4 option 1 cost, basel
 - Later commits run the kit builders with `FULL_ACCESS`. Each text and each value list must equal its snapshot entry.
 - No commit after the first one changes the snapshot. A changed entry fails review.
 
+Amended after the build: the EK-B1 review found two old device test inputs that the snapshot left out. `api/src/app/entity-kit/sql-snapshot-supplement.json` holds their pairs.
+The old builders at the EK-B1 base generated it in its own commit, and `api/src/app/entity-kit/sql-snapshot.test.mjs` asserts both files at `dea8995`.
+
 ### 9.2 Entity suites (D7)
 
 Each existing test file stays byte-unchanged in every build card. The exceptions are the three edits below and the twin unit tests of section 9.3.
@@ -346,6 +389,9 @@ It also holds the browser specs of grids, pages, filters, and details, and the `
    - EK-B4: `api/src/app/events/events-stream.test.mjs:12`.
    - EK-F1 and EK-F2: `frontend/src/app/users/users.store.spec.ts:19-21` and `frontend/src/app/devices/device-grid.spec.ts:19-25`.
    - These are the known cases at the base. Each card checks its importers at its start commit.
+
+Amended after the build: six more suites changed only imports, loads, and calls. EK-B1 changed `deployment/google-proof/fleet-status-users-live.test.mjs`, and EK-B2 changed `deployment/postgres/entity-entries.integration.mjs`.
+EK-B3 changed `deployment/postgres/device-actions.integration.mjs`, `deployment/postgres/device-updates.integration.mjs`, and `deployment/postgres/device-write-confirm.integration.mjs`, and EK-B4 changed `api/src/app/events/entity-event-shapes.test.mjs`, a file of EK-E1, at `dea8995`.
 
 Each exception edit changes only the old name, the old shape, or the import. The card lists each edited line in its hand-off.
 `git diff -U0` then shows no other change in those files.
@@ -378,6 +424,8 @@ EK-T1 adds this amendment under D14 after EK-Q1:
 - Routes, permission names, grids, filter editors, pages, Google readers, upserts, and the sync lifecycle stay per entity.
 - The design record is `docs/research/shared-entity-kit-technical-design.md`.
 
+The D14 record holds this amendment now, in its [amendment of 2026-12-06](../superpowers/specs/2026-10-06-entity-cache-decisions.md#amendment-of-2026-12-06-the-shared-entity-kit).
+
 ## 11. Gaps for the S1 addendum
 
 1. Fleet Status counts and their drill-through links shipped after the OU design, and its section 10.2 omits them. The kit gives them the scope slot (section 6.2).
@@ -399,12 +447,28 @@ EK-T1 adds this amendment under D14 after EK-Q1:
 | `libs/google-connection/src/lib/devices.ts:102` (`docs/research/ou-scoped-access-technical-design.md:169`)                                                     | `libs/google-connection/src/lib/devices.ts:108`                |
 | admin-sdk-mock 0.4.0 at `package.json:16` (`docs/research/ou-scoped-access-technical-design.md:382`)                                                           | The base pins 0.6.0 (`package.json:16`)                        |
 
+8. S1 gives `scopeCoversDomain` its real answer under rule 6 of the OU design for the domain.
+   It replaces `FULL_ACCESS` in both domain refresh controllers (fact F4, `docs/research/ou-scoped-access-technical-design.md:332` at `dea8995`).
+9. S1 decides which removed IDs a scoped session receives.
+   Today `removedIds` pass through `scopeIds` beside `ids` (fact F5).
+10. S1 gives the single 409 repeat (N11) to the reads outside `entityRequest`.
+    Those reads are the Users landing count read and the Fleet Status store reads (fact F7).
+11. S1 adds coverage to the scope that `openFeed` answers and to `recheckFeed`.
+    `feedReadable` answers only a feed that the stream leaves out (facts F3 and F6).
+12. Item 2 above names old caller files (fact F8).
+    S1 replaces the export, selection refresh, and domain refresh callers.
+    S2 replaces the three write preview callers.
+13. No Postgres check refuses a grant of `users:read` alone at the four device callers of the gate.
+    S1 changes the gate, so its tests add that check (`deployment/postgres/migrations/016-device-inventory.sql:182`, `:193`, `:227`, `:258` at `dea8995`).
+
+The [OU technical design](ou-scoped-access-technical-design.md) cites these kit symbols now.
+
 ## 12. Engineering choices, owner questions, risks, and follow-ups
 
 | No. | Choice                                                                         | Reason                                                                                                                    |
 | --- | ------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------- |
 | EC1 | The one read gate is the existing `cc.entity_job_reader` (`019:105-124`).      | It already answers both entity types with the checks and messages of both old gates. A new name changes more tests.       |
-| EC2 | EK-B4 edits `016`, `019`, and `021` in place and drops the two old gates.      | Development data is disposable (`AGENTS.md:27-28`). Card B10f split the existing `017` file (`docs/current-work.md:686`). |
+| EC2 | EK-B4 edits `016`, `019`, and `021` in place and drops the two old gates.      | Development data is disposable (`AGENTS.md:27-28`). Card B10f split the existing `017` file (`docs/current-work.md:724`). |
 | EC3 | Each slice query file keeps its entity parts and exports its descriptor.       | The smallest move. The Fleet Status statements stay there (D3).                                                           |
 | EC4 | Callers outside the gated read pass `FULL_ACCESS` until S1 or S2.              | No new gate statement enters those paths, so no route test changes.                                                       |
 | EC5 | The device refreshing statement keeps its form without an entity type filter.  | The Devices banner shows a running user refresh today. A change is visible, and Q3 forbids it.                            |
@@ -429,6 +493,9 @@ Follow-ups outside this plan:
 - The user full sync imports its shared helpers from the device file (`worker/src/user-sync.ts:21-29`). The refresh slice replaces them (D4).
 - `docs/research/fleet-status-counts-addendum.md` and `docs/research/2026-11-30-job-batch-kestra-checks.md` have no row in `docs/document-index.csv`.
 
+Amended after the build: the Devices selection provider has no fence against the late answers of an earlier person. The Users provider has one (`frontend/src/app/entity-kit/entity-selection.ts:177-179`).
+The fence is recorded, not active, and a follow-up card adds it after EK-Q1 at `dea8995`.
+
 ## 13. Card plan
 
 Gate G-FS: the owner's Fleet Status sign-off. His "A" of 2026-12-06 placed the kit after it (section 1).
@@ -443,6 +510,8 @@ Plan rules:
 5. EK-Q0 merges before any build card starts. So its numbers come from `main` without the kit.
 6. `deployment:postgres-integration` runs the Postgres suites. `frontend-e2e:test` runs the browser specs on route mocks.
 7. Size is the estimate of added lines, tests and snapshot included. Each code card stays under about 3,000.
+
+Amended after the build: the EK-B1 review ruling leaves the generated snapshot JSON files out of the size count. Every other size rule stays at `dea8995`.
 
 | Order | Card  | Profile     | Content and file set                                                                                                                                                                                                                                                                                                                                                                               | After        | Gate                                                                                                                                                                                                               | Size  |
 | ----- | ----- | ----------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ----- |
@@ -459,3 +528,113 @@ Plan rules:
 | 11    | EK-T1 | tech-writer | Records: the `docs/current-work.md` entry and the D14 amendment (section 10). Also the "add an entity" checklist and the OU citations of section 11.                                                                                                                                                                                                                                               | EK-Q1        | STE lint clean. Citation check of each moved line. Prettier clean.                                                                                                                                                 | Docs  |
 
 After EK-T1, the design addendum and the card plan of OU slice S1 start (`docs/workflows/ou-scoped-access.md:72`).
+
+## 14. Add an entity
+
+A new entity needs its own workflow record and owner direction first (`AGENTS.md:10`).
+This checklist lists the engineering steps only.
+Every `path:line` citation in this section names `dea8995`, not the repository base at the top of this document.
+
+### 14.1 Shared contracts and SQL
+
+Each item changes once per new entity.
+
+| Item                | Where and what changes                                                                                                                                                   |
+| ------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Entity type         | `entityTypeSchema` gains the type (`libs/application-contracts/src/lib/entity-types.ts:7`).                                                                              |
+| Sync job checks     | The `entity_type` checks of `cc.entity_sync_jobs` and `cc.jobs` gain the type (`deployment/postgres/migrations/019-user-inventory.sql:99-101`, `020-user-sync.sql:8-9`). |
+| Read gate           | `cc.entity_job_reader` gains the read action and its refusal text (`016-device-inventory.sql:143`, `:153-154`).                                                          |
+| Read action schema  | `actionSchema` gains the read action (`libs/application-contracts/src/lib/authorization.ts:3`).                                                                          |
+| Sync event          | `entityEventSchema` gains the `full-sync` member (`libs/application-contracts/src/lib/entity-cache.ts:108-130`).                                                         |
+| Stream event schema | The stream event schema of the entity holds its frames.                                                                                                                  |
+
+### 14.2 Server descriptor
+
+One table row per field of `EntityDescriptor` (`api/src/app/entity-kit/entity-descriptor.ts:105-182`).
+
+| Field              | What it holds                                                                           |
+| ------------------ | --------------------------------------------------------------------------------------- |
+| `type`             | The entity type of the gate, the stream, and the events.                                |
+| `from`             | The SQL source text with its alias.                                                     |
+| `customerColumn`   | The customer ID column, qualified by its alias.                                         |
+| `idColumn`         | The ID column, qualified by its alias.                                                  |
+| `selectColumns`    | The grid select list.                                                                   |
+| `predicateClauses` | The SQL of each typed predicate.                                                        |
+| `orderBy`          | The SQL order of one sort.                                                              |
+| `grouping`         | The keys, order, and clauses of a grouped entity, or null.                              |
+| `scopeColumn`      | The OrgUnit path column of the scope clause (S1).                                       |
+| `rowsById`         | The entry version, the record columns, an optional record version, and an extra select. |
+| `row`              | The grid row from a record and the freshness cutoff.                                    |
+| `detail`           | The detail row from a record and the freshness cutoff.                                  |
+| `refreshingFilter` | The entity filter of the refreshing statement, or none.                                 |
+| `gateSql`          | The gate statement, which calls `cc.entity_job_reader` with the type.                   |
+| `selectionSelect`  | The select list of the selection IDs statement.                                         |
+| `detailColumns`    | An optional select expression after the grid columns.                                   |
+| `countAlias`       | The row count alias of the OU list and the group list.                                  |
+| `inventory`        | The sync state table and its count column.                                              |
+| `entry`            | The Redis entry schema and an optional overlay.                                         |
+| `freshness`        | The freshness cutoff at a given time.                                                   |
+| `cacheKeyParts`    | The query parts of the cache key (N5).                                                  |
+| `recordIdField`    | The record field that holds the ID.                                                     |
+| `notFound`         | The 404 reason of a detail read (N3).                                                   |
+| `storeUnavailable` | The 503 reason of a refresh store failure.                                              |
+| `refreshLog`       | The logger context of a swallowed store failure.                                        |
+| `selection`        | The rules `prefix`, `predicate`, `group`, and `removedColumn`.                          |
+| `readAction`       | The read action of the feed open and its ping.                                          |
+| `stream`           | The rules `schema`, `jobFinishedType`, `extraEvents`, and `hiddenFailures`.             |
+
+The `selection` subfield holds `prefix`, `predicate`, `group`, and `removedColumn`.
+The `stream` subfield holds `schema`, `jobFinishedType`, `extraEvents`, and `hiddenFailures`.
+
+### 14.3 Browser descriptor
+
+One table row per field of `EntityDescriptor` (`frontend/src/app/entity-kit/entity-descriptor.ts:46-82`).
+
+| Field               | What it holds                                                 |
+| ------------------- | ------------------------------------------------------------- |
+| `type`              | The entity type of the frames, and the filter of the feed.    |
+| `route`             | The route prefix of every request.                            |
+| `rowId`             | The row field that holds the row ID.                          |
+| `byIdsField`        | The body field of a rows-by-ID request.                       |
+| `byIdsLimit`        | The most IDs that one rows-by-ID request carries.             |
+| `rowsSchema`        | The rows-by-ID answer schema.                                 |
+| `streamEventSchema` | The stream frame schema of the entity.                        |
+| `events`            | The frame names that the entity follows.                      |
+| `bannerTitle`       | The title of the stale banner.                                |
+| `nouns`             | The message nouns `one` and `many`.                           |
+| `refreshButton`     | The name of the refresh action.                               |
+| `rowVersion`        | The record version of a row, for the older-answer fence (R8). |
+| `rowPatch`          | True when the row refresh patches named fields (B4).          |
+
+The datasource rules add `sort`, `filter`, `grouping`, and `view` (`frontend/src/app/entity-kit/entity-descriptor.ts:231-303`).
+The selection rules add `gridId`, `tabKey`, `key`, `spec`, `empty`, `unavailableText`, `fence`, `pending`, `terms`, `groups`, `contextPredicates`, `contextColumns`, and `contextGroups`.
+`selection.fence` is `true` for users and `false` for devices (`frontend/src/app/users/user-descriptor.ts:172`, `frontend/src/app/devices/device-descriptor.ts:198`).
+
+### 14.4 Files a new entity adds
+
+| Layer          | Files                                                                                                                                                                         |
+| -------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Server query   | The slice query file with the descriptor (EC3).                                                                                                                               |
+| Server service | The service.                                                                                                                                                                  |
+| Migration      | The migration.                                                                                                                                                                |
+| Controller     | The controller, with its routes and permission names (D2).                                                                                                                    |
+| Feed           | The wiring in `api/src/app/events/events.controller.ts` and `api/src/app/events/events-stream.ts`, with `openFeed`, `feedReadable`, and `recheckFeed` and the new descriptor. |
+| Worker         | The worker sync code and the SQL sync lifecycle stay per entity (D4).                                                                                                         |
+| Edge           | The route family joins the 98,304-byte branch of `deployment/bootstrap/application-edge.mjs:297-305`. PR #366 shows the cost of a missing family.                             |
+| Browser        | The descriptor file beside `frontend/src/app/devices/device-descriptor.ts`, the store, the grid, the filter editor, and the page (Q1).                                        |
+
+### 14.5 Tests
+
+- Twin guards: each behavior that differs from an existing entity is a descriptor field or option.
+  Each gets a regression test that fails when a scratch copy drops the guard.
+- The slice query tests use the inputs of the new entity.
+  Both snapshot files stay byte-unchanged.
+- The route tests cover the 404 and 503 reasons of the descriptor.
+- A Postgres check proves that the gate refuses the read action of another entity.
+- Stream frames run against literals.
+  The feed drops the events of another entity type.
+- An edge test runs at both bounds of the family.
+  One end-to-end batch crosses the edge at the contract limit.
+- The browser specs run.
+  Every existing entity suite stays byte-unchanged.
+- A read outside the gated read passes `FULL_ACCESS` and joins the caller list of section 6.2.
