@@ -18,7 +18,9 @@ export async function qualifyAccessScope({
   runtime,
   migrator,
   connect,
+  close,
   issuer,
+  password,
 }) {
   const connection = (
     await migrator.query('SELECT * FROM cc.google_connection')
@@ -296,6 +298,11 @@ export async function qualifyAccessScope({
         });
         assert.equal(await coverage(actor, 'devices:read'), null);
         assert.equal(await coversDomain(actor, 'devices:read'), false);
+        // An unknown principal answers null and false even at another version, because no version
+        // refusal names it (V1, V2).
+        const unknown = randomUUID();
+        assert.equal(await coverage(unknown, 'devices:read', 2), null);
+        assert.equal(await coversDomain(unknown, 'devices:read', 2), false);
       },
     );
 
@@ -309,6 +316,10 @@ export async function qualifyAccessScope({
         await assignmentOf(actor, await builtinRole('asset-super-admin'), null);
         assert.equal(await coverage(actor, 'devices:read'), null);
         assert.equal(await coversDomain(actor, 'devices:read'), false);
+        // A disabled principal at another version answers null and false, because the enabled rule
+        // comes first (V1, V2).
+        assert.equal(await coverage(actor, 'devices:read', 2), null);
+        assert.equal(await coversDomain(actor, 'devices:read', 2), false);
       },
     );
 
@@ -397,13 +408,19 @@ export async function qualifyAccessScope({
     await check(
       'V6: the root with Include descendants answers true, and the other four cases answer false',
       async () => {
-        // Preconditions: principals V6 root (Device Writer at V6 Root with descendants), plain (the root without descendants), and child (Schools with descendants); revision 1 with 11 units; 11, 1, and 9 expected rows.
+        // Preconditions: principals V6 root (Device Writer at V6 Root with descendants and User Writer at V6 Users with descendants), plain (the root without descendants), child (Schools with descendants), and all (a platform devices:read grant); revision 1 with 11 units; 11, 9, 1, and 0 expected rows.
         const actor = await principal('v6');
         const writer = await roleOf('V6 Device Writer', ['devices:write']);
         const rootCollection = await collectionOf('V6 Root', [
           ['03ph8a2z1root', true],
         ]);
         await assignmentOf(actor, writer, rootCollection);
+        // The target action holds coverage through a child assignment, which does not cover the domain.
+        const targetWriter = await roleOf('V6 User Writer', ['users:write']);
+        const targetCollection = await collectionOf('V6 Users', [
+          ['03ph8a2z1schools', true],
+        ]);
+        await assignmentOf(actor, targetWriter, targetCollection);
         await publish(smithTree(), actor);
         await recompute([actor]);
         assert.equal(await coversDomain(actor, 'devices:write'), true);
@@ -425,8 +442,15 @@ export async function qualifyAccessScope({
         await assignmentOf(childActor, writer, childCollection);
         await recompute([childActor]);
         assert.equal(await coversDomain(childActor, 'devices:write'), false);
-        // A role without the action answers false.
+        // The target action has coverage through a child assignment, and the root entry of another
+        // assignment does not extend it, so the answer is false (V6).
+        assert.equal(await coverage(actor, 'users:write'), 'scoped');
         assert.equal(await coversDomain(actor, 'users:write'), false);
+        // Coverage all answers true without a collection (V6).
+        const allActor = await principal('v6-all');
+        await grant(allActor, 'devices:read');
+        assert.equal(await coverage(allActor, 'devices:read'), 'all');
+        assert.equal(await coversDomain(allActor, 'devices:read'), true);
         // Without a hierarchy row the answer is false.
         await sql('DELETE FROM cc.org_unit_hierarchy WHERE customer_id=$1', [
           customer,
@@ -962,6 +986,16 @@ export async function qualifyAccessScope({
           ...smithTree(),
           { ...extraUnit, orgUnitId: 'id:03 bad' },
         ];
+        // One required property is absent, and the tree must still reach 22023 (R1, P7).
+        const missingName = smithTree().map((unit) =>
+          unit.orgUnitId === '03ph8a2z1smith'
+            ? {
+                orgUnitId: unit.orgUnitId,
+                orgUnitPath: unit.orgUnitPath,
+                parentOrgUnitId: unit.parentOrgUnitId,
+              }
+            : unit,
+        );
         const tooMany = [
           {
             orgUnitId: '03tree-root',
@@ -983,6 +1017,7 @@ export async function qualifyAccessScope({
           duplicateId,
           duplicatePath,
           outsideId,
+          missingName,
           tooMany,
         ])
           await rejects(publish(unitsValue, requester), { code: '22023' });
@@ -1025,30 +1060,77 @@ export async function qualifyAccessScope({
 
     // P8: the failed read (E8).
     await check(
-      'P8: a failure stores the failure and the time only, and the next success clears it',
+      'P8: a failure stores the failure and the time only, the first failure starts at revision 0, and the next success clears it',
       async () => {
-        // Preconditions: principal P8 and a platform administrator; revision 7 with 11 units; 0 expected rows.
+        // Preconditions: principals P8 as requester and P8 admin as platform administrator; revision 7 with 11 units; 0 expected rows.
         const actor = await principal('p8');
         await publish(smithTree(), actor);
         const admin = await platformAdmin('p8-admin');
+        const refreshedText = async () =>
+          (
+            await sql(
+              'SELECT refreshed_at::text AS at FROM cc.org_unit_hierarchy WHERE customer_id=$1',
+              [customer],
+            )
+          ).rows[0].at;
+        const scopePathCount = async () =>
+          (
+            await sql(
+              'SELECT count(*)::int AS count FROM cc.access_scope_paths',
+            )
+          ).rows[0].count;
+        const refresh = (units, failure, correlation) =>
+          answer(
+            migrator,
+            'SELECT cc.refresh_org_units($1,$2,$3,$4,$5,$6,$7) AS result',
+            [
+              admin,
+              1,
+              customer,
+              generation,
+              units === null ? null : JSON.stringify(units),
+              failure,
+              correlation,
+            ],
+          );
+
+        // A first failure creates the hierarchy row with revision 0, unit count 0, and no
+        // observation time.
+        await sql('DELETE FROM cc.org_unit_hierarchy WHERE customer_id=$1', [
+          customer,
+        ]);
+        const firstCorrelation = randomUUID();
+        const first = await refresh(null, 'network-failure', firstCorrelation);
+        added.events.push(firstCorrelation);
+        assert.equal(first.failure, 'network-failure');
+        assert.equal(first.revision, 0);
+        assert.equal(first.unitCount, 0);
+        assert.equal(first.refreshedAt, null);
+        const created = await hierarchy();
+        assert.equal(created.revision, 0);
+        assert.equal(created.unit_count, 0);
+        assert.equal(created.refreshed_at, null);
+        assert.notEqual(created.failed_at, null);
+
+        // The next success clears the failure.
+        const clearCorrelation = randomUUID();
+        const cleared = await refresh(smithTree(), null, clearCorrelation);
+        added.events.push(clearCorrelation);
+        assert.equal(cleared.failure, null);
+        assert.equal((await hierarchy()).failed_at, null);
+
+        // A later failure keeps every field except failure and failed_at.
         const before = await hierarchy();
+        const beforeRefreshed = await refreshedText();
         const units = await unitCount();
-        const paths = (
-          await sql('SELECT count(*)::int AS count FROM cc.access_scope_paths')
-        ).rows[0].count;
-        const failure = await answer(
-          migrator,
-          'SELECT cc.refresh_org_units($1,$2,$3,$4,$5,$6,$7) AS result',
-          [
-            admin,
-            1,
-            customer,
-            generation,
-            null,
-            'network-failure',
-            randomUUID(),
-          ],
+        const paths = await scopePathCount();
+        const failureCorrelation = randomUUID();
+        const failure = await refresh(
+          null,
+          'network-failure',
+          failureCorrelation,
         );
+        added.events.push(failureCorrelation);
         assert.equal(failure.failure, 'network-failure');
         assert.equal(failure.revision, before.revision);
         assert.equal(failure.unitCount, units);
@@ -1057,28 +1139,71 @@ export async function qualifyAccessScope({
         assert.notEqual(stored.failed_at, null);
         assert.equal(stored.revision, before.revision);
         assert.equal(stored.unit_count, units);
+        assert.equal(await refreshedText(), beforeRefreshed);
         assert.equal(await unitCount(), units);
-        assert.equal(
-          (
-            await sql(
-              'SELECT count(*)::int AS count FROM cc.access_scope_paths',
-            )
-          ).rows[0].count,
-          paths,
-        );
-        const success = await answer(
-          migrator,
-          'SELECT cc.refresh_org_units($1,$2,$3,$4,$5,$6,$7) AS result',
-          [
-            admin,
-            1,
-            customer,
-            generation,
-            JSON.stringify(smithTree()),
-            null,
-            randomUUID(),
-          ],
-        );
+        assert.equal(await scopePathCount(), paths);
+
+        // The sync wrapper failure writes the failure and the time only, and the next sync success
+        // clears it (E8).
+        const savedDevice = await stateRow('device_sync_state');
+        const jobId = randomUUID();
+        const attempt = randomUUID();
+        try {
+          await sql(
+            `UPDATE cc.device_sync_state SET sync_id=NULL,sync_actor=NULL,sync_generation=NULL,sync_attempt=NULL,
+              sync_started_at=NULL,sync_expires_at=NULL WHERE customer_id=$1`,
+            [customer],
+          );
+          await answer(
+            migrator,
+            'SELECT cc.request_device_sync($1,$2,$3,$4,$5,$6) AS result',
+            [admin, 1, customer, generation, jobId, randomUUID()],
+          );
+          await answer(
+            migrator,
+            'SELECT cc.claim_device_sync($1,$2,$3) AS result',
+            [customer, jobId, attempt],
+          );
+          const syncBefore = await hierarchy();
+          const syncRefreshed = await refreshedText();
+          const syncPaths = await scopePathCount();
+          const syncFailure = await answer(
+            migrator,
+            'SELECT cc.publish_sync_org_units($1,$2,$3,$4,$5,$6) AS result',
+            [customer, 'device', jobId, attempt, null, 'quota'],
+          );
+          assert.equal(syncFailure.failure, 'quota');
+          assert.equal(syncFailure.revision, syncBefore.revision);
+          assert.equal(syncFailure.unitCount, syncBefore.unit_count);
+          const syncStored = await hierarchy();
+          assert.equal(syncStored.failure, 'quota');
+          assert.notEqual(syncStored.failed_at, null);
+          assert.equal(syncStored.revision, syncBefore.revision);
+          assert.equal(syncStored.unit_count, syncBefore.unit_count);
+          assert.equal(await refreshedText(), syncRefreshed);
+          assert.equal(await scopePathCount(), syncPaths);
+          const syncSuccess = await answer(
+            migrator,
+            'SELECT cc.publish_sync_org_units($1,$2,$3,$4,$5,$6) AS result',
+            [
+              customer,
+              'device',
+              jobId,
+              attempt,
+              JSON.stringify(smithTree()),
+              null,
+            ],
+          );
+          assert.equal(syncSuccess.failure, null);
+          assert.equal((await hierarchy()).failed_at, null);
+        } finally {
+          await restoreRow('device_sync_state', savedDevice);
+          await sql('DELETE FROM cc.jobs WHERE job_id=$1', [jobId]);
+        }
+
+        const successCorrelation = randomUUID();
+        const success = await refresh(smithTree(), null, successCorrelation);
+        added.events.push(successCorrelation);
         assert.equal(success.failure, null);
         assert.equal((await hierarchy()).failed_at, null);
       },
@@ -1356,14 +1481,16 @@ export async function qualifyAccessScope({
       },
     );
 
-    // M2: the authority check after the lock, in two sessions.
+    // M2: the authority check after the lock, in two sessions and through both refresh functions.
     await check(
-      'M2: a change that holds the lock makes the refresh wait and then refuse, and the control succeeds',
+      'M2: both refresh functions wait on the global access lock and then refuse a revoked caller, and both controls succeed',
       async () => {
-        // Preconditions: platform administrator M2 actor, caller M2 caller (platform-users:manage), control caller, and target; revision 7 with 11 units.
+        // Preconditions: platform administrator M2 actor, callers M2 refresh and M2 credential (platform-users:manage), control caller, and target; revision 0 with 11 units.
         const actor = await platformAdmin('m2-actor');
-        const caller = await principal('m2-caller');
-        await grant(caller, 'platform-users:manage');
+        const refreshCaller = await principal('m2-refresh-caller');
+        await grant(refreshCaller, 'platform-users:manage');
+        const credentialCaller = await principal('m2-credential-caller');
+        await grant(credentialCaller, 'platform-users:manage');
         const controlCaller = await principal('m2-control-caller');
         await grant(controlCaller, 'platform-users:manage');
         const target = await principal('m2-target');
@@ -1371,13 +1498,20 @@ export async function qualifyAccessScope({
         const holder = await connect('cc-migrator', 'cc-app');
         const holderPid = (await holder.query('SELECT pg_backend_pid() AS pid'))
           .rows[0].pid;
-        const callerRow = await versionOf(caller);
-        const targetRow = await versionOf(target);
-        const waitForBlock = async (pid) => {
+        // A wait on the global access lock names the advisory lock that the holder granted, and no
+        // principal-row lock. pg_stat_activity hides the wait fields of another role, so pg_locks
+        // supplies the evidence (R5).
+        const waitForGlobalLock = async (pid) => {
           for (let attempt = 0; attempt < 200; attempt++) {
             const blocked = (
               await migrator.query(
-                'SELECT EXISTS(SELECT 1 FROM pg_stat_activity a WHERE a.datname=current_database() AND a.pid=$1 AND $2::int=ANY(pg_blocking_pids(a.pid))) AS blocked',
+                `SELECT EXISTS(
+                  SELECT 1 FROM pg_locks waiting
+                  JOIN pg_locks held ON held.locktype='advisory' AND held.granted
+                    AND held.classid=waiting.classid AND held.objid=waiting.objid
+                    AND held.objsubid=waiting.objsubid
+                  WHERE waiting.pid=$1 AND waiting.locktype='advisory' AND NOT waiting.granted
+                    AND held.pid=$2) AS blocked`,
                 [pid, holderPid],
               )
             ).rows[0].blocked;
@@ -1386,12 +1520,21 @@ export async function qualifyAccessScope({
           }
           return false;
         };
-        const change = (targetId, targetVersion) =>
+        const change = (targetId, targetVersion, enabled = true) =>
           holder.query(
             'SELECT cc.change_platform_access($1,$2,$3,$4,$5,$6::jsonb,$7,$8::jsonb) AS result',
-            [actor, 1, targetId, targetVersion, true, '[]', randomUUID(), '[]'],
+            [
+              actor,
+              1,
+              targetId,
+              targetVersion,
+              enabled,
+              '[]',
+              randomUUID(),
+              '[]',
+            ],
           );
-        const refresh = (principalId) =>
+        const refresh = (principalId, correlation) =>
           runtime.query(
             'SELECT cc.refresh_org_units($1,$2,$3,$4,$5,$6,$7) AS result',
             [
@@ -1401,39 +1544,84 @@ export async function qualifyAccessScope({
               generation,
               JSON.stringify(smithTree()),
               null,
-              randomUUID(),
+              correlation,
             ],
+          );
+        const credential = (principalId) =>
+          runtime.query(
+            'SELECT cc.org_unit_refresh_credential($1,$2,$3,$4) AS result',
+            [principalId, 1, customer, generation],
           );
         let pending = null;
         try {
-          // The revocation of the caller holds the lock, and the refresh waits, then refuses.
-          await holder.query('BEGIN');
-          await change(caller, callerRow.permission_version);
-          const callerPid = (
-            await runtime.query('SELECT pg_backend_pid() AS pid')
-          ).rows[0].pid;
-          pending = refresh(caller);
-          pending.catch(() => undefined);
-          assert.equal(await waitForBlock(callerPid), true);
-          await holder.query('COMMIT');
-          await rejects(pending, { code: '42501' });
-          pending = null;
-          // The control: the change names another principal, and the refresh succeeds.
-          await holder.query('BEGIN');
-          await change(target, targetRow.permission_version);
-          const controlPid = (
-            await runtime.query('SELECT pg_backend_pid() AS pid')
-          ).rows[0].pid;
-          pending = refresh(controlCaller);
-          pending.catch(() => undefined);
-          assert.equal(await waitForBlock(controlPid), true);
-          await holder.query('COMMIT');
-          const succeeded = (await pending).rows[0].result;
-          assert.equal(succeeded.failure, null);
-          pending = null;
+          // The revocation of each caller holds the lock, and each call waits on the advisory
+          // lock, then refuses (M1, M2).
+          for (const [label, caller] of [
+            ['refresh', refreshCaller],
+            ['credential', credentialCaller],
+          ]) {
+            const callerRow = await versionOf(caller);
+            await holder.query('BEGIN');
+            await change(caller, callerRow.permission_version);
+            const callerPid = (
+              await runtime.query('SELECT pg_backend_pid() AS pid')
+            ).rows[0].pid;
+            const correlation = randomUUID();
+            pending =
+              label === 'refresh'
+                ? refresh(caller, correlation)
+                : credential(caller);
+            pending.catch(() => undefined);
+            assert.equal(
+              await waitForGlobalLock(callerPid),
+              true,
+              `${label} waits on the advisory lock`,
+            );
+            await holder.query('COMMIT');
+            await rejects(pending, { code: '42501' });
+            pending = null;
+            if (label === 'refresh') added.events.push(correlation);
+          }
+          // The controls: the change names another principal, and both calls succeed.
+          for (const label of ['refresh', 'credential']) {
+            const targetRow = await versionOf(target);
+            await holder.query('BEGIN');
+            // Each control writes a genuine change: the first enables the target, and the second
+            // disables it, so the review never sees an unchanged principal.
+            await change(
+              target,
+              targetRow.permission_version,
+              label === 'refresh',
+            );
+            const controlPid = (
+              await runtime.query('SELECT pg_backend_pid() AS pid')
+            ).rows[0].pid;
+            const correlation = randomUUID();
+            pending =
+              label === 'refresh'
+                ? refresh(controlCaller, correlation)
+                : credential(controlCaller);
+            pending.catch(() => undefined);
+            assert.equal(
+              await waitForGlobalLock(controlPid),
+              true,
+              `${label} control waits on the advisory lock`,
+            );
+            await holder.query('COMMIT');
+            const succeeded = (await pending).rows[0].result;
+            if (label === 'refresh') {
+              assert.equal(succeeded.failure, null);
+              added.events.push(correlation);
+            } else {
+              assert.equal(succeeded.generation, generation);
+            }
+            pending = null;
+          }
         } finally {
-          await pending?.catch(() => undefined);
+          // Release the holder before awaiting a refused call, so a failed assertion cannot wait on
+          // the lock that the open holder transaction owns (M2).
           await holder.query('ROLLBACK').catch(() => undefined);
+          await pending?.catch(() => undefined);
           await holder.end().catch(() => undefined);
           added.changes.push(
             ...(
@@ -1597,6 +1785,87 @@ export async function qualifyAccessScope({
       },
     );
 
+    // A2: an unrelated role holds schema usage but no function privilege (R7).
+    await check(
+      'A2: an unrelated role with schema usage is refused by each runtime SECURITY DEFINER call',
+      async () => {
+        // Preconditions: principal A2 as a valid actor and the shipped lease and generation values; the runtime role cc-app; 0 expected rows.
+        const actor = await principal('a2');
+        const roleName = `cc-s1b1-outsider-${randomUUID().slice(0, 8)}`;
+        const adminSession = await connect('postgres', 'cc-app');
+        let outsider;
+        try {
+          await adminSession.query(
+            `CREATE ROLE "${roleName}" LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS PASSWORD '${password}'`,
+          );
+          await adminSession.query(
+            `GRANT CONNECT ON DATABASE "cc-app" TO "${roleName}"`,
+          );
+          await adminSession.query(`GRANT USAGE ON SCHEMA cc TO "${roleName}"`);
+          outsider = await connect(roleName, 'cc-app');
+          // The actor, the generation, and the lease inputs are valid, so only the missing function
+          // privilege can refuse the call.
+          for (const [signature, call, values] of [
+            [
+              'asset_coverage',
+              'SELECT cc.asset_coverage($1,$2,$3) AS result',
+              [actor, 1, 'devices:read'],
+            ],
+            [
+              'asset_covers_domain',
+              'SELECT cc.asset_covers_domain($1,$2,$3) AS result',
+              [actor, 1, 'devices:read'],
+            ],
+            [
+              'publish_sync_org_units',
+              'SELECT cc.publish_sync_org_units($1,$2,$3,$4,$5,$6) AS result',
+              [
+                customer,
+                'device',
+                randomUUID(),
+                randomUUID(),
+                JSON.stringify(smithTree()),
+                null,
+              ],
+            ],
+            [
+              'org_unit_refresh_credential',
+              'SELECT cc.org_unit_refresh_credential($1,$2,$3,$4) AS result',
+              [actor, 1, customer, generation],
+            ],
+            [
+              'refresh_org_units',
+              'SELECT cc.refresh_org_units($1,$2,$3,$4,$5,$6,$7) AS result',
+              [
+                actor,
+                1,
+                customer,
+                generation,
+                JSON.stringify(smithTree()),
+                null,
+                randomUUID(),
+              ],
+            ],
+          ]) {
+            const denied = await rejects(outsider.query(call, values), {
+              code: '42501',
+            });
+            assert.match(
+              denied.message,
+              new RegExp(`permission denied for function ${signature}`),
+              signature,
+            );
+          }
+        } finally {
+          if (outsider !== undefined) await close(outsider);
+          await adminSession
+            .query(`DROP ROLE IF EXISTS "${roleName}"`)
+            .catch(() => undefined);
+          await close(adminSession);
+        }
+      },
+    );
+
     // T1: the names of roles and collections.
     await check(
       'T1: role and collection names refuse a duplicate in another case, an empty name, and 101 code points',
@@ -1691,7 +1960,7 @@ export async function qualifyAccessScope({
     await check(
       'T3: a null collection for an ordinary role, a collection for Asset Super Admin, a Platform Admin assignment, and a duplicate are refused, and assigned deletes are refused',
       async () => {
-        // Preconditions: principal T3 and role T3 (devices:read); 1 expected assignment.
+        // Preconditions: principals T3 and T3 super and role T3 (devices:read); 2 expected assignments.
         const ordinary = await roleOf('T3 Role', ['devices:read']);
         const actor = await principal('t3');
         await rejects(assignmentOf(actor, ordinary, null), { code: '22023' });
@@ -1706,14 +1975,32 @@ export async function qualifyAccessScope({
           ),
           { code: '22023' },
         );
+        // The Platform Admin rule is tested with a collection that an ordinary role accepts, so the
+        // ordinary null-collection rule cannot hide it (T3).
         await rejects(
-          assignmentOf(actor, await builtinRole('platform-admin'), null),
+          assignmentOf(actor, await builtinRole('platform-admin'), collection),
           { code: '22023' },
         );
         await assignmentOf(actor, ordinary, collection);
         await rejects(assignmentOf(actor, ordinary, collection), {
           code: '23505',
         });
+        // A duplicate Asset Super Admin assignment with a null collection is refused, so the unique
+        // rule treats null collections as equal (T3, B19).
+        const superActor = await principal('t3-super');
+        await assignmentOf(
+          superActor,
+          await builtinRole('asset-super-admin'),
+          null,
+        );
+        await rejects(
+          assignmentOf(
+            superActor,
+            await builtinRole('asset-super-admin'),
+            null,
+          ),
+          { code: '23505' },
+        );
         await rejects(
           sql('DELETE FROM cc.access_roles WHERE role_id=$1', [ordinary]),
           { code: '23001' },
@@ -1839,10 +2126,11 @@ export async function qualifyAccessScope({
       await sql('DELETE FROM cc.application_access_changes WHERE id=$1', [
         change,
       ]);
-    for (const correlation of added.events)
-      await sql('DELETE FROM cc.security_events WHERE correlation_id=$1', [
-        correlation,
-      ]);
+    // Every event of this suite names a fixture principal or a tracked correlation (R6).
+    await sql(
+      'DELETE FROM cc.security_events WHERE actor_id=ANY($1::uuid[]) OR correlation_id=ANY($2::uuid[])',
+      [principals, added.events],
+    );
     for (const job of added.jobs)
       await sql('DELETE FROM cc.jobs WHERE job_id=$1', [job]);
     for (const credential of added.credentials)
@@ -1854,6 +2142,15 @@ export async function qualifyAccessScope({
     await restoreRow('device_sync_state', saved.device);
     await restoreRow('user_sync_state', saved.user);
     await restoreRow('google_connection', saved.connection, 'singleton', true);
+    // A successful run leaves no event of this suite behind (R6).
+    const remainingEvents = (
+      await sql(
+        'SELECT count(*)::int AS count FROM cc.security_events WHERE actor_id=ANY($1::uuid[]) OR correlation_id=ANY($2::uuid[])',
+        [principals, added.events],
+      )
+    ).rows[0].count;
+    if (remainingEvents)
+      failures.push(`cleanup: ${remainingEvents} security event rows remain`);
   }
 
   if (failures.length) throw new Error(`access scope: ${failures.join(' | ')}`);
