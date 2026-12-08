@@ -1,0 +1,1184 @@
+import 'reflect-metadata';
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { createRequire, registerHooks } from 'node:module';
+import { fileURLToPath } from 'node:url';
+import { after, before, test } from 'node:test';
+import esbuild from 'esbuild';
+
+/**
+ * Node's type stripping does not transform the Nest decorators of the API sources. Compile the
+ * `api/src` TypeScript for this test only, as `job-settings-route.test.mjs` does, so the real
+ * access controller, the real service, the real `AuthGuard`, and the real exception filter answer
+ * these requests.
+ */
+registerHooks({
+  load(url, context, nextLoad) {
+    if (url.endsWith('.ts') && url.includes('/api/src/')) {
+      const file = fileURLToPath(url);
+      const { code } = esbuild.transformSync(readFileSync(file, 'utf8'), {
+        loader: 'ts',
+        format: 'esm',
+        target: 'node22',
+        tsconfigRaw: {
+          compilerOptions: {
+            experimentalDecorators: true,
+            useDefineForClassFields: false,
+          },
+        },
+        sourcefile: file,
+      });
+      return { format: 'module', shortCircuit: true, source: code };
+    }
+    return nextLoad(url, context);
+  },
+});
+
+const require = createRequire(import.meta.url);
+const { Module } = require('@nestjs/common');
+const { Reflector } = require('@nestjs/core');
+const { Test } = require('@nestjs/testing');
+
+/**
+ * The configuration token. The controller and the guard read only `deployment` and `auth` from
+ * it, and the real class parses the installer file. This test names the token and supplies the
+ * two fields, so no test reads an installer file.
+ */
+class ConfigurationService {}
+
+const ACTOR = '44444444-4444-4444-8444-444444444444';
+const ROLE_ID = '11111111-1111-4111-8111-111111111111';
+const COLLECTION_ID = '22222222-2222-4222-8222-222222222222';
+const ASSIGNMENT_ID = '33333333-3333-4333-8333-333333333333';
+const PRINCIPAL_ID = '66666666-6666-4666-8666-666666666666';
+const PLATFORM_ADMIN = '00000000-0000-4000-8000-000000000001';
+const SUPER_ADMIN = '00000000-0000-4000-8000-000000000002';
+const RECEIPT_ID = '77777777-7777-4777-8777-777777777777';
+const CSRF = 'a'.repeat(64);
+const CUSTOMER = 'C0123456';
+
+const READ = 'platform-users:read';
+const MANAGE = 'platform-users:manage';
+
+/** The eight read paths other than `me`, and the nine write path forms of Scope item 9. */
+const readRoutes = [
+  ['GET', '/api/access/permissions'],
+  ['GET', '/api/access/roles'],
+  ['GET', `/api/access/roles/${ROLE_ID}`],
+  ['GET', '/api/access/org-units'],
+  ['GET', '/api/access/collections'],
+  ['GET', `/api/access/collections/${COLLECTION_ID}`],
+  ['GET', '/api/access/assignments'],
+];
+const writeRoutes = [
+  ['POST', '/api/access/roles', 'role'],
+  ['POST', `/api/access/roles/${ROLE_ID}`, 'role'],
+  ['POST', `/api/access/roles/${ROLE_ID}/delete`, 'delete'],
+  ['POST', '/api/access/org-units/refresh', 'refresh'],
+  ['POST', '/api/access/collections', 'collection'],
+  ['POST', `/api/access/collections/${COLLECTION_ID}`, 'collection'],
+  ['POST', `/api/access/collections/${COLLECTION_ID}/delete`, 'delete'],
+  ['POST', '/api/access/assignments', 'assignment'],
+  ['POST', `/api/access/assignments/${ASSIGNMENT_ID}/delete`, 'delete'],
+];
+const allRoutes = [['GET', '/api/access/me'], ...readRoutes, ...writeRoutes];
+
+const roleRecord = {
+  roleId: ROLE_ID,
+  name: 'Building Technician',
+  builtin: null,
+  revision: 2,
+  permissions: ['devices:read'],
+};
+const roleBody = { name: 'Building Technician', permissions: ['devices:read'] };
+const saveRoleBody = {
+  expectedRevision: 2,
+  name: 'Building Technician',
+  permissions: ['devices:read', 'users:read'],
+};
+const deleteBody = { expectedRevision: 2 };
+const collectionBody = {
+  name: 'Smith Elementary',
+  entries: [{ orgUnitId: '03ph8a2z1smith', includeDescendants: true }],
+};
+const saveCollectionBody = { expectedRevision: 2, ...collectionBody };
+const assignmentBody = {
+  principalId: PRINCIPAL_ID,
+  roleId: ROLE_ID,
+  collectionId: COLLECTION_ID,
+};
+
+/** The valid answer of each save route, with the correlation of its own request. */
+function saveAnswer(kind, values) {
+  const correlationId = values[values.length - 1];
+  if (kind === 'role')
+    return {
+      result: {
+        receiptId: RECEIPT_ID,
+        correlationId,
+        role: roleRecord,
+        affectedPrincipals: 0,
+      },
+    };
+  if (kind === 'collection')
+    return {
+      result: {
+        receiptId: RECEIPT_ID,
+        correlationId,
+        collection: {
+          collectionId: COLLECTION_ID,
+          name: collectionBody.name,
+          revision: 2,
+          entries: [
+            {
+              orgUnitId: '03ph8a2z1smith',
+              includeDescendants: true,
+              lastKnownPath: '/Schools/Smith',
+            },
+          ],
+        },
+        affectedPrincipals: 0,
+      },
+    };
+  if (kind === 'assignment')
+    return {
+      result: {
+        receiptId: RECEIPT_ID,
+        correlationId,
+        assignment: {
+          assignmentId: ASSIGNMENT_ID,
+          principalId: PRINCIPAL_ID,
+          roleId: ROLE_ID,
+          collectionId: COLLECTION_ID,
+        },
+        affectedPrincipals: 1,
+      },
+    };
+  return {
+    result: { receiptId: RECEIPT_ID, correlationId, affectedPrincipals: 0 },
+  };
+}
+
+const refreshAnswer = {
+  hierarchy: { revision: 2, refreshedAt: null, unitCount: 1, failure: null },
+  units: [
+    {
+      orgUnitId: '03ph8a2z1root',
+      orgUnitPath: '/',
+      name: 'example.org',
+      parentOrgUnitId: null,
+    },
+  ],
+  state: 'granted',
+};
+
+/** The answer of every read statement of a happy-path request. */
+const readAnswers = [
+  // The most specific needles come first: some statements share a prefix.
+  [
+    'cc.access_connection(',
+    [{ result: { customerId: CUSTOMER, generation: 2, active: true } }],
+  ],
+  [
+    'cc.asset_coverage($1,$2,a.action)',
+    [
+      {
+        scope_revision: 3,
+        coverage: [{ action: 'devices:read', coverage: 'all' }],
+        assignments: [
+          {
+            roleName: 'Building Technician',
+            collectionName: 'Smith Elementary',
+          },
+        ],
+      },
+    ],
+  ],
+  [
+    "'permissionCount'",
+    [
+      {
+        items: [
+          {
+            roleId: PLATFORM_ADMIN,
+            name: 'Platform Admin',
+            builtin: 'platform-admin',
+            permissionCount: 14,
+            assignmentCount: 1,
+            revision: 1,
+          },
+          {
+            roleId: ROLE_ID,
+            name: 'Building Technician',
+            builtin: null,
+            permissionCount: 1,
+            assignmentCount: 0,
+            revision: 2,
+          },
+        ],
+      },
+    ],
+  ],
+  ["'permissions',COALESCE", [{ role: roleRecord }]],
+  [
+    "'missingCount'",
+    [
+      {
+        items: [
+          {
+            collectionId: COLLECTION_ID,
+            name: 'Smith Elementary',
+            entryCount: 1,
+            missingCount: 0,
+            assignmentCount: 1,
+            revision: 2,
+          },
+        ],
+      },
+    ],
+  ],
+  [
+    "'coveredUnitCount'",
+    [
+      {
+        collection: {
+          collectionId: COLLECTION_ID,
+          name: 'Smith Elementary',
+          revision: 2,
+          entries: [
+            {
+              orgUnitId: '03ph8a2z1smith',
+              orgUnitPath: '/Schools/Smith',
+              lastKnownPath: '/Schools/Smith',
+              includeDescendants: true,
+              missing: false,
+              coveredUnitCount: 3,
+            },
+          ],
+        },
+      },
+    ],
+  ],
+  [
+    "'assignment'::text AS source",
+    [
+      {
+        assignment_id: ASSIGNMENT_ID,
+        principal_id: PRINCIPAL_ID,
+        display_name: 'Lee Tran',
+        enabled: true,
+        role_id: ROLE_ID,
+        role_name: 'Building Technician',
+        builtin: null,
+        collection_id: COLLECTION_ID,
+        collection_name: 'Smith Elementary',
+        source: 'assignment',
+      },
+      {
+        assignment_id: null,
+        principal_id: ACTOR,
+        display_name: 'Grace Hopper',
+        enabled: true,
+        role_id: PLATFORM_ADMIN,
+        role_name: 'Platform Admin',
+        builtin: 'platform-admin',
+        collection_id: null,
+        collection_name: null,
+        source: 'platform-users',
+      },
+    ],
+  ],
+  [
+    'AS hierarchy',
+    [
+      {
+        hierarchy: {
+          revision: 2,
+          refreshedAt: '2026-12-08T12:00:00+00:00',
+          unitCount: 1,
+          failure: null,
+        },
+        units: [
+          {
+            orgUnitId: '03ph8a2z1root',
+            orgUnitPath: '/',
+            name: 'example.org',
+            parentOrgUnitId: null,
+          },
+        ],
+      },
+    ],
+  ],
+];
+
+/**
+ * A database whose answers match a needle of the statement text. Every call is recorded, and a
+ * statement whose placeholders and values disagree fails as PostgreSQL fails it.
+ */
+function database(routes) {
+  const calls = [];
+  return {
+    calls,
+    connection: {
+      async query(text, values = []) {
+        calls.push([text, values]);
+        const used = new Set(
+          [...text.matchAll(/\$(\d+)/g)].map((match) => Number(match[1])),
+        );
+        const highest = used.size ? Math.max(...used) : 0;
+        if (used.size !== highest || highest !== values.length)
+          throw Object.assign(
+            new Error(
+              `bind message supplies ${values.length} parameters, but prepared statement requires ${highest}`,
+            ),
+            { code: '08P01' },
+          );
+        for (const [needle, answer] of routes) {
+          if (text.includes(needle)) {
+            const rows =
+              typeof answer === 'function' ? answer(values, text) : answer;
+            return { rows: Array.isArray(rows) ? rows : [rows] };
+          }
+        }
+        throw new Error(`Unexpected statement: ${text}`);
+      },
+    },
+  };
+}
+
+/** The happy-path database: every read answer, and every save answer of its own route. */
+function happyDatabase() {
+  return database([
+    ...readAnswers,
+    ['cc.create_access_role(', (values) => saveAnswer('role', values)],
+    ['cc.save_access_role(', (values) => saveAnswer('role', values)],
+    ['cc.delete_access_role(', (values) => saveAnswer('delete', values)],
+    [
+      'cc.create_org_unit_collection(',
+      (values) => saveAnswer('collection', values),
+    ],
+    [
+      'cc.save_org_unit_collection(',
+      (values) => saveAnswer('collection', values),
+    ],
+    [
+      'cc.delete_org_unit_collection(',
+      (values) => saveAnswer('delete', values),
+    ],
+    [
+      'cc.create_access_assignment(',
+      (values) => saveAnswer('assignment', values),
+    ],
+    ['cc.delete_access_assignment(', (values) => saveAnswer('delete', values)],
+  ]);
+}
+
+/** A PostgreSQL refusal with a SQLSTATE and, for the conflicts, a detail and a hint. */
+const failure = (code, detail, hint) =>
+  Object.assign(new Error('The access call failed.'), {
+    code,
+    ...(detail === undefined ? {} : { detail }),
+    ...(hint === undefined ? {} : { hint }),
+  });
+
+const session = (actions = [], version = 1) => ({
+  identity: {
+    id: ACTOR,
+    displayName: 'Grace Hopper',
+    permissions: ['identity:read'],
+    permissionVersion: version,
+    grants: actions.map((action) => ({ action, scope: { kind: 'platform' } })),
+    preferences: { theme: 'system', navigationCollapsed: false },
+  },
+  expiresAt: '2026-12-01T13:00:00.000Z',
+  csrfToken: CSRF,
+});
+
+let app;
+let origin;
+let configuration;
+let auth;
+let auditEvents;
+let refreshed;
+let activeDb;
+let currentSession;
+let signedOut;
+
+before(async () => {
+  const [
+    controllerModule,
+    securityModule,
+    guardModule,
+    serviceModule,
+    refreshModule,
+    refreshPortModule,
+    authModule,
+    authzModule,
+  ] = await Promise.all([
+    import('./access.controller.ts'),
+    import('../security.ts'),
+    import('../auth/auth.guard.ts'),
+    import('./access.service.ts'),
+    import('./org-unit-refresh.ts'),
+    import('./org-unit-refresh-port.ts'),
+    import('../auth/auth.service.ts'),
+    import('../auth/authorize-action.ts'),
+  ]);
+  const { AccessController } = controllerModule;
+  const { ApplicationExceptionFilter, securityHeaders } = securityModule;
+  const { AuthGuard } = guardModule;
+  const { AccessService } = serviceModule;
+  const { OrgUnitRefresh } = refreshModule;
+  const { AuthService } = authModule;
+  const { authorizeAction } = authzModule;
+  assert.ok(refreshPortModule.createOrgUnitRefreshPort);
+
+  configuration = { deployment: { phase: 3 }, auth: { publicOrigin: '' } };
+  auditEvents = [];
+  refreshed = [];
+  signedOut = false;
+  // The real service and the real refresh class; only their stores are doubles.
+  const access = new AccessService(configuration, {
+    connection: {
+      query: (text, values) => activeDb.connection.query(text, values),
+    },
+  });
+  const refresh = new OrgUnitRefresh({
+    connection: async (value, correlationId) => {
+      refreshed.push(['connection', value.identity.id, correlationId]);
+      return { customerId: CUSTOMER, generation: 2, active: true };
+    },
+    credential: async () => null,
+    open: () => {
+      throw new Error('The route test opens no credential.');
+    },
+    read: async () => [],
+    publish: async () => refreshAnswer.hierarchy,
+    units: async () => refreshAnswer.units,
+  });
+  // The session, the audit store, and the browser checks read this double. The permission
+  // decision, `authorizeAction`, and the guard are real.
+  auth = {
+    async authenticate(cookie) {
+      if (signedOut || !cookie)
+        throw new (require('@nestjs/common').UnauthorizedException)(
+          'Sign in to continue.',
+        );
+      return currentSession;
+    },
+    async recordDeniedRequest(correlationId, actorId) {
+      auditEvents.push([
+        'access-denied',
+        correlationId,
+        actorId,
+        'browser-security',
+      ]);
+    },
+    async authorize(value, action, resource, correlationId) {
+      await authorizeAction(
+        {
+          phase: configuration.deployment?.phase,
+          audit: async (...entry) => auditEvents.push(entry),
+        },
+        value,
+        action,
+        resource,
+        correlationId,
+      );
+    },
+  };
+
+  // esbuild does not emit decorator metadata, so the harness names the constructor tokens.
+  Reflect.defineMetadata(
+    'design:paramtypes',
+    [AccessService, OrgUnitRefresh, AuthService, ConfigurationService],
+    AccessController,
+  );
+  Reflect.defineMetadata(
+    'design:paramtypes',
+    [AuthService, Reflector, ConfigurationService],
+    AuthGuard,
+  );
+
+  class AccessRouteModule {}
+  Module({
+    controllers: [AccessController],
+    providers: [
+      { provide: AccessService, useValue: access },
+      {
+        provide: OrgUnitRefresh,
+        useValue: {
+          refresh: async (value, correlationId) => {
+            refreshed.push(['refresh', value.identity.id, correlationId]);
+            return refreshAnswer;
+          },
+        },
+      },
+      { provide: AuthService, useValue: auth },
+      { provide: Reflector, useValue: new Reflector() },
+      { provide: ConfigurationService, useValue: configuration },
+    ],
+  })(AccessRouteModule);
+
+  const moduleRef = await Test.createTestingModule({
+    imports: [AccessRouteModule],
+  }).compile();
+  app = moduleRef.createNestApplication({ logger: false });
+  app.use(securityHeaders);
+  app.useGlobalFilters(new ApplicationExceptionFilter());
+  await app.listen(0, '127.0.0.1');
+  origin = `http://127.0.0.1:${app.getHttpServer().address().port}`;
+  configuration.auth.publicOrigin = origin;
+});
+
+after(async () => {
+  await app?.close();
+});
+
+/** Name one test's caller, rows, and audit rows. */
+function arrange(db, actions = [READ, MANAGE], phase = 3) {
+  activeDb = db;
+  configuration.deployment = { phase };
+  currentSession = session(actions);
+  signedOut = false;
+  auditEvents = [];
+  refreshed = [];
+}
+
+/** One request of the test client. Every POST carries the browser security headers. */
+async function call(method, path, body, overrides = {}) {
+  const headers = {
+    ...(overrides.cookie === false ? {} : { cookie: 'cc_session=test-token' }),
+    ...(overrides.headers ?? {}),
+  };
+  if (method !== 'GET') {
+    headers['content-type'] ??= 'application/json';
+    headers.origin ??= origin;
+    headers['x-csrf-token'] ??= CSRF;
+  }
+  const response = await fetch(`${origin}${path}`, {
+    method,
+    headers,
+    ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+    ...(overrides.rawBody === undefined ? {} : { body: overrides.rawBody }),
+  });
+  return {
+    status: response.status,
+    body: await response.json(),
+    correlationId: response.headers.get('x-correlation-id'),
+  };
+}
+
+/** The body of one write path form. The refresh route takes the empty strict object. */
+function bodyOf(kind) {
+  if (kind === 'role') return roleBody;
+  if (kind === 'collection') return collectionBody;
+  if (kind === 'assignment') return assignmentBody;
+  if (kind === 'delete') return deleteBody;
+  return {};
+}
+
+const statements = (db, needle) =>
+  db.calls.filter(([text]) => text.includes(needle));
+
+test('the seven read routes other than me answer 200 with the contract schema (D3)', async () => {
+  const db = happyDatabase();
+  arrange(db, [READ]);
+  for (const [method, path] of readRoutes) {
+    const answer = await call(method, path);
+    assert.equal(answer.status, 200, path);
+  }
+  // me reads without any grant (S1), and the catalog route runs no statement.
+  const me = await call('GET', '/api/access/me');
+  assert.equal(me.status, 200);
+  assert.deepEqual(me.body, {
+    assetCoverage: [{ action: 'devices:read', coverage: 'all' }],
+    scopeRevision: 3,
+    assignments: [
+      { roleName: 'Building Technician', collectionName: 'Smith Elementary' },
+    ],
+  });
+  assert.equal(statements(db, 'cc.asset_coverage(').length, 1);
+  assert.equal(statements(db, "'permissionCount'").length, 1);
+  assert.equal(statements(db, "'coveredUnitCount'").length, 1);
+  assert.equal(statements(db, "'assignment'::text AS source").length, 1);
+  // org-units reads the connection and then the units.
+  assert.equal(statements(db, 'cc.access_connection(').length, 1);
+  assert.equal(statements(db, 'AS hierarchy').length, 1);
+});
+
+test('the catalog route answers the areas of OU design 7.2 in catalog order (S1)', async () => {
+  const db = happyDatabase();
+  arrange(db, [READ]);
+  const answer = await call('GET', '/api/access/permissions');
+  assert.equal(answer.status, 200);
+  assert.deepEqual(
+    answer.body.areas.map((area) => area.area),
+    ['devices', 'users', 'jobs'],
+  );
+  assert.equal(answer.body.areas[0].permissions.length, 8);
+  assert.deepEqual(answer.body.areas[0].permissions[0], {
+    action: 'devices:read',
+    label: 'Device Read',
+    includes: [],
+    wholeDomain: false,
+  });
+  assert.deepEqual(answer.body.areas[0].permissions[1].includes, [
+    'devices:read',
+  ]);
+  assert.equal(answer.body.areas[1].permissions[1].wholeDomain, true);
+  // The catalog route reads nothing.
+  assert.equal(db.calls.length, 0);
+});
+
+test('H1: without a session cookie each of the 17 routes answers 401 and runs no statement', async () => {
+  for (const [method, path] of allRoutes) {
+    const db = happyDatabase();
+    arrange(db, [READ, MANAGE]);
+    const answer = await call(method, path, method === 'GET' ? undefined : {}, {
+      cookie: false,
+    });
+    assert.equal(answer.status, 401, `${method} ${path}`);
+    assert.equal(db.calls.length, 0, `${method} ${path}`);
+  }
+});
+
+test('H2: each of the nine POST routes refuses a wrong origin, a missing CSRF token, and a text body', async () => {
+  for (const [method, path, kind] of writeRoutes) {
+    for (const variant of ['origin', 'csrf', 'type']) {
+      const db = happyDatabase();
+      arrange(db, [READ, MANAGE]);
+      const headers = {};
+      if (variant === 'origin') headers.origin = 'http://example.org';
+      if (variant === 'csrf') headers['x-csrf-token'] = 'b'.repeat(64);
+      if (variant === 'type') headers['content-type'] = 'text/plain';
+      const answer = await call(method, path, {}, { headers });
+      assert.equal(answer.status, 403, `${path} ${variant}`);
+      assert.equal(db.calls.length, 0, `${path} ${variant}`);
+      assert.deepEqual(auditEvents, [
+        ['access-denied', answer.correlationId, ACTOR, 'browser-security'],
+      ]);
+    }
+  }
+});
+
+test('H3: a person without platform-users:read gets 403 on each read and no statement runs', async () => {
+  for (const [method, path] of readRoutes) {
+    const db = happyDatabase();
+    arrange(db, []);
+    const answer = await call(method, path);
+    assert.equal(answer.status, 403, path);
+    assert.deepEqual(auditEvents, [
+      ['access-denied', answer.correlationId, ACTOR, READ],
+    ]);
+    assert.equal(db.calls.length, 0, path);
+  }
+});
+
+test('H4: a person with only platform-users:read gets 403 on each POST route and no statement runs', async () => {
+  for (const [method, path, kind] of writeRoutes) {
+    const db = happyDatabase();
+    arrange(db, [READ]);
+    const answer = await call(method, path, bodyOf(kind));
+    assert.equal(answer.status, 403, path);
+    assert.deepEqual(auditEvents, [
+      ['access-denied', answer.correlationId, ACTOR, MANAGE],
+    ]);
+    assert.equal(db.calls.length, 0, path);
+  }
+});
+
+test('H5: at phase 2 each of the 17 routes answers 404 and runs no statement', async () => {
+  for (const [method, path, kind] of allRoutes) {
+    const db = happyDatabase();
+    arrange(db, [READ, MANAGE], 2);
+    const answer = await call(
+      method,
+      path,
+      method === 'GET' ? undefined : bodyOf(kind),
+    );
+    assert.equal(answer.status, 404, `${method} ${path}`);
+    assert.equal(db.calls.length, 0, `${method} ${path}`);
+    assert.deepEqual(auditEvents, []);
+  }
+});
+
+test('H6: a path ID, a body, an entry list, and a page limit outside the schemas answer 400 before a statement', async () => {
+  const cases = [
+    ['GET', '/api/access/roles/not-a-uuid', undefined],
+    ['GET', '/api/access/collections/not-a-uuid', undefined],
+    ['POST', '/api/access/roles/not-a-uuid', saveRoleBody],
+    ['POST', `/api/access/assignments/not-a-uuid/delete`, {}],
+    ['POST', '/api/access/roles', { ...roleBody, extra: true }],
+    ['POST', `/api/access/roles/${ROLE_ID}`, { ...saveRoleBody, extra: true }],
+    [
+      'POST',
+      `/api/access/roles/${ROLE_ID}/delete`,
+      { expectedRevision: 2, extra: true },
+    ],
+    [
+      'POST',
+      '/api/access/collections',
+      {
+        name: 'Smith Elementary',
+        entries: Array.from({ length: 501 }, (_, index) => ({
+          orgUnitId: `03unit${index}`,
+          includeDescendants: false,
+        })),
+      },
+    ],
+    [
+      'POST',
+      `/api/access/collections/${COLLECTION_ID}/delete`,
+      { expectedRevision: 0 },
+    ],
+    ['POST', '/api/access/org-units/refresh', { extra: true }],
+    [
+      'POST',
+      `/api/access/assignments/${ASSIGNMENT_ID}/delete`,
+      { extra: true },
+    ],
+    ['GET', '/api/access/assignments?limit=101', undefined],
+    ['GET', '/api/access/assignments?offset=-1', undefined],
+  ];
+  for (const [method, path, body] of cases) {
+    const db = happyDatabase();
+    arrange(db, [READ, MANAGE]);
+    const answer = await call(method, path, body);
+    assert.equal(answer.status, 400, `${method} ${path}`);
+    assert.equal(db.calls.length, 0, `${method} ${path}`);
+  }
+});
+
+test('H7: each save function maps SQL NULL, 42501, DETAIL, HINT, and the unknown failure', async () => {
+  const routes = [
+    ['cc.create_access_role(', ['POST', '/api/access/roles', roleBody]],
+    [
+      'cc.save_access_role(',
+      ['POST', `/api/access/roles/${ROLE_ID}`, saveRoleBody],
+    ],
+    [
+      'cc.delete_access_role(',
+      ['POST', `/api/access/roles/${ROLE_ID}/delete`, deleteBody],
+    ],
+    [
+      'cc.create_org_unit_collection(',
+      ['POST', '/api/access/collections', collectionBody],
+    ],
+    [
+      'cc.save_org_unit_collection(',
+      ['POST', `/api/access/collections/${COLLECTION_ID}`, saveCollectionBody],
+    ],
+    [
+      'cc.delete_org_unit_collection(',
+      ['POST', `/api/access/collections/${COLLECTION_ID}/delete`, deleteBody],
+    ],
+    [
+      'cc.create_access_assignment(',
+      ['POST', '/api/access/assignments', assignmentBody],
+    ],
+    [
+      'cc.delete_access_assignment(',
+      ['POST', `/api/access/assignments/${ASSIGNMENT_ID}/delete`, {}],
+    ],
+  ];
+  const cases = [
+    [
+      'null',
+      () => [{ result: null }],
+      404,
+      (body) => assert.equal(body.message, 'Not Found'),
+    ],
+    [
+      '42501',
+      () => {
+        throw failure('42501');
+      },
+      403,
+      (body) =>
+        assert.equal(
+          body.message,
+          'This action requires additional permission.',
+        ),
+    ],
+    [
+      '22023 detail',
+      () => {
+        throw failure('22023', 'name-invalid');
+      },
+      400,
+      (body) => assert.deepEqual(body, { reason: 'name-invalid' }),
+    ],
+    [
+      '22023 none',
+      () => {
+        throw failure('22023');
+      },
+      400,
+      (body) => assert.equal(body.message, 'Bad Request'),
+    ],
+    [
+      'P0001 in-use',
+      () => {
+        throw failure('P0001', 'in-use', '2');
+      },
+      409,
+      (body) =>
+        assert.deepEqual(body, { reason: 'in-use', assignmentCount: 2 }),
+    ],
+    [
+      'P0001 limit',
+      () => {
+        throw failure('P0001', 'limit-reached');
+      },
+      409,
+      (body) => assert.deepEqual(body, { reason: 'limit-reached' }),
+    ],
+    [
+      'P0001 builtin',
+      () => {
+        throw failure('P0001', 'builtin-fixed');
+      },
+      409,
+      (body) => assert.deepEqual(body, { reason: 'builtin-fixed' }),
+    ],
+    [
+      'P0001 unknown',
+      () => {
+        throw failure('P0001', 'other-detail');
+      },
+      503,
+      (body) => assert.deepEqual(body, { reason: 'access-store-unavailable' }),
+    ],
+    [
+      'other',
+      () => {
+        throw failure('08006');
+      },
+      503,
+      (body) => assert.deepEqual(body, { reason: 'access-store-unavailable' }),
+    ],
+  ];
+  for (const [needle, [method, path, body]] of routes) {
+    for (const [label, answer, status, check] of cases) {
+      const db = database([[needle, answer]]);
+      arrange(db, [READ, MANAGE]);
+      const result = await call(method, path, body);
+      assert.equal(result.status, status, `${needle} ${label}`);
+      check(result.body, `${needle} ${label}`);
+      // The refusal ran the one statement and answered its mapped status.
+      assert.equal(db.calls.length, 1, `${needle} ${label}`);
+    }
+  }
+});
+
+test('H8: each save binds the actor, the version, the path ID, the body, and the correlation in function order', async () => {
+  const cases = [
+    [
+      'cc.create_access_role(',
+      ['POST', '/api/access/roles', roleBody],
+      (correlationId) => [
+        ACTOR,
+        1,
+        roleBody.name,
+        roleBody.permissions,
+        correlationId,
+      ],
+    ],
+    [
+      'cc.save_access_role(',
+      ['POST', `/api/access/roles/${ROLE_ID}`, saveRoleBody],
+      (correlationId) => [
+        ACTOR,
+        1,
+        ROLE_ID,
+        saveRoleBody.expectedRevision,
+        saveRoleBody.name,
+        saveRoleBody.permissions,
+        correlationId,
+      ],
+    ],
+    [
+      'cc.delete_access_role(',
+      ['POST', `/api/access/roles/${ROLE_ID}/delete`, deleteBody],
+      (correlationId) => [
+        ACTOR,
+        1,
+        ROLE_ID,
+        deleteBody.expectedRevision,
+        correlationId,
+      ],
+    ],
+    [
+      'cc.create_org_unit_collection(',
+      ['POST', '/api/access/collections', collectionBody],
+      (correlationId) => [
+        ACTOR,
+        1,
+        collectionBody.name,
+        JSON.stringify(collectionBody.entries),
+        correlationId,
+      ],
+    ],
+    [
+      'cc.save_org_unit_collection(',
+      ['POST', `/api/access/collections/${COLLECTION_ID}`, saveCollectionBody],
+      (correlationId) => [
+        ACTOR,
+        1,
+        COLLECTION_ID,
+        saveCollectionBody.expectedRevision,
+        saveCollectionBody.name,
+        JSON.stringify(saveCollectionBody.entries),
+        correlationId,
+      ],
+    ],
+    [
+      'cc.delete_org_unit_collection(',
+      ['POST', `/api/access/collections/${COLLECTION_ID}/delete`, deleteBody],
+      (correlationId) => [
+        ACTOR,
+        1,
+        COLLECTION_ID,
+        deleteBody.expectedRevision,
+        correlationId,
+      ],
+    ],
+    [
+      'cc.create_access_assignment(',
+      ['POST', '/api/access/assignments', assignmentBody],
+      (correlationId) => [
+        ACTOR,
+        1,
+        assignmentBody.principalId,
+        assignmentBody.roleId,
+        assignmentBody.collectionId,
+        correlationId,
+      ],
+    ],
+    [
+      'cc.delete_access_assignment(',
+      ['POST', `/api/access/assignments/${ASSIGNMENT_ID}/delete`, {}],
+      (correlationId) => [ACTOR, 1, ASSIGNMENT_ID, correlationId],
+    ],
+  ];
+  for (const [needle, [method, path, body], expected] of cases) {
+    const db = happyDatabase();
+    arrange(db, [READ, MANAGE]);
+    const answer = await call(method, path, body);
+    assert.ok(answer.status === 200 || answer.status === 201, needle);
+    const [statement] = statements(db, needle);
+    assert.deepEqual(statement[1], expected(answer.correlationId), needle);
+  }
+});
+
+test('the saves answer 201 for a create and 200 for a save and a delete', async () => {
+  const creates = [
+    [['POST', '/api/access/roles', roleBody], 201],
+    [['POST', '/api/access/collections', collectionBody], 201],
+    [['POST', '/api/access/assignments', assignmentBody], 201],
+    [['POST', `/api/access/roles/${ROLE_ID}`, saveRoleBody], 200],
+    [['POST', `/api/access/roles/${ROLE_ID}/delete`, deleteBody], 200],
+    [
+      ['POST', `/api/access/collections/${COLLECTION_ID}`, saveCollectionBody],
+      200,
+    ],
+    [
+      ['POST', `/api/access/collections/${COLLECTION_ID}/delete`, deleteBody],
+      200,
+    ],
+    [['POST', `/api/access/assignments/${ASSIGNMENT_ID}/delete`, {}], 200],
+  ];
+  for (const [[method, path, body], status] of creates) {
+    const db = happyDatabase();
+    arrange(db, [READ, MANAGE]);
+    const answer = await call(method, path, body);
+    assert.equal(answer.status, status, path);
+  }
+});
+
+test('the refresh route checks platform-users:manage and passes the session and correlation', async () => {
+  const db = happyDatabase();
+  arrange(db, [READ, MANAGE]);
+  const answer = await call('POST', '/api/access/org-units/refresh', {});
+  assert.equal(answer.status, 200);
+  assert.deepEqual(answer.body, refreshAnswer);
+  assert.deepEqual(refreshed, [['refresh', ACTOR, answer.correlationId]]);
+
+  const refused = happyDatabase();
+  arrange(refused, [READ]);
+  const denied = await call('POST', '/api/access/org-units/refresh', {});
+  assert.equal(denied.status, 403);
+  assert.deepEqual(refreshed, []);
+});
+
+test('S1: me answers any signed-in person, and a signed-out caller answers 401', async () => {
+  const db = happyDatabase();
+  arrange(db, []);
+  const answer = await call('GET', '/api/access/me');
+  assert.equal(answer.status, 200);
+
+  signedOut = true;
+  const refused = await call('GET', '/api/access/me');
+  assert.equal(refused.status, 401);
+  assert.equal(db.calls.length, 1);
+});
+
+test('S2: PUT and DELETE on a role, a collection, and an assignment path answer 404 and run no statement', async () => {
+  const paths = [
+    `/api/access/roles/${ROLE_ID}`,
+    `/api/access/roles/${ROLE_ID}/delete`,
+    `/api/access/collections/${COLLECTION_ID}`,
+    `/api/access/collections/${COLLECTION_ID}/delete`,
+    `/api/access/assignments/${ASSIGNMENT_ID}/delete`,
+  ];
+  for (const method of ['PUT', 'DELETE']) {
+    for (const path of paths) {
+      const db = happyDatabase();
+      arrange(db, [READ, MANAGE]);
+      const answer = await call(method, path, {});
+      assert.equal(answer.status, 404, `${method} ${path}`);
+      assert.equal(db.calls.length, 0, `${method} ${path}`);
+    }
+  }
+});
+
+test('S3: the worst collection body reaches the save statement with 500 entries', async () => {
+  const entries = Array.from({ length: 500 }, (_, index) => ({
+    orgUnitId: `${'a'.repeat(120)}${String(index).padStart(8, '0')}`,
+    includeDescendants: index % 2 === 0,
+  }));
+  const name = `${'😀'.repeat(50)}${'x'.repeat(50)}`;
+  assert.equal([...name].length, 100);
+  const body = { expectedRevision: 2, name, entries };
+  const db = happyDatabase();
+  arrange(db, [READ, MANAGE]);
+
+  const answer = await call(
+    'POST',
+    `/api/access/collections/${COLLECTION_ID}`,
+    body,
+  );
+
+  assert.equal(answer.status, 200);
+  const [statement] = statements(db, 'cc.save_org_unit_collection(');
+  const entriesBind = statement[1][5];
+  assert.equal(typeof entriesBind, 'string');
+  assert.equal(JSON.parse(entriesBind).length, 500);
+  assert.equal(statement[1][4], name);
+});
+
+test('the assignments page sorts, filters by principal, and pages after the sort (D6)', async () => {
+  const rows = [
+    {
+      assignment_id: ASSIGNMENT_ID,
+      principal_id: PRINCIPAL_ID,
+      display_name: 'Lee Tran',
+      enabled: true,
+      role_id: ROLE_ID,
+      role_name: 'Building Technician',
+      builtin: null,
+      collection_id: COLLECTION_ID,
+      collection_name: 'Smith Elementary',
+      source: 'assignment',
+    },
+    {
+      assignment_id: null,
+      principal_id: ACTOR,
+      display_name: 'Grace Hopper',
+      enabled: true,
+      role_id: PLATFORM_ADMIN,
+      role_name: 'Platform Admin',
+      builtin: 'platform-admin',
+      collection_id: null,
+      collection_name: null,
+      source: 'platform-users',
+    },
+    {
+      assignment_id: '99999999-9999-4999-8999-999999999999',
+      principal_id: PRINCIPAL_ID,
+      display_name: 'Lee Tran',
+      enabled: true,
+      role_id: SUPER_ADMIN,
+      role_name: 'Asset Super Admin',
+      builtin: 'asset-super-admin',
+      collection_id: null,
+      collection_name: null,
+      source: 'assignment',
+    },
+  ];
+  const db = database([["'assignment'::text AS source", rows]]);
+  arrange(db, [READ]);
+
+  const first = await call('GET', '/api/access/assignments?limit=2');
+  assert.equal(first.status, 200);
+  assert.equal(first.body.total, 3);
+  assert.deepEqual(
+    first.body.items.map((row) => [
+      row.principal.displayName,
+      row.role.name,
+      row.assignmentId,
+    ]),
+    [
+      ['Grace Hopper', 'Platform Admin', null],
+      ['Lee Tran', 'Asset Super Admin', '99999999-9999-4999-8999-999999999999'],
+    ],
+  );
+
+  const second = await call('GET', `/api/access/assignments?offset=2&limit=2`);
+  assert.equal(second.body.total, 3);
+  assert.equal(second.body.items.length, 1);
+
+  const filtered = await call(
+    'GET',
+    `/api/access/assignments?principalId=${PRINCIPAL_ID}`,
+  );
+  assert.equal(filtered.body.total, 2);
+  assert.ok(
+    filtered.body.items.every((row) => row.principal.id === PRINCIPAL_ID),
+  );
+});
+
+test('the role detail lists the selected and included actions for a built-in role (D4)', async () => {
+  const db = database([
+    [
+      "'permissions',COALESCE",
+      [
+        {
+          role: {
+            roleId: PLATFORM_ADMIN,
+            name: 'Platform Admin',
+            builtin: 'platform-admin',
+            revision: 1,
+            permissions: [],
+          },
+        },
+      ],
+    ],
+  ]);
+  arrange(db, [READ]);
+  const answer = await call('GET', `/api/access/roles/${PLATFORM_ADMIN}`);
+  assert.equal(answer.status, 200);
+  assert.equal(answer.body.permissions.length, 14);
+  assert.deepEqual(answer.body.permissions, answer.body.coverage);
+});
+
+test('an unknown role and an unknown collection answer 404', async () => {
+  const missingRole = database([["'permissions',COALESCE", [{ role: null }]]]);
+  arrange(missingRole, [READ]);
+  const role = await call(
+    'GET',
+    `/api/access/roles/${'99999999-9999-4999-8999-999999999999'}`,
+  );
+  assert.equal(role.status, 404);
+
+  const missingCollection = database([
+    ["'coveredUnitCount'", [{ collection: null }]],
+  ]);
+  arrange(missingCollection, [READ]);
+  const collection = await call(
+    'GET',
+    `/api/access/collections/${COLLECTION_ID}`,
+  );
+  assert.equal(collection.status, 404);
+});

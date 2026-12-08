@@ -287,6 +287,27 @@ test('application routes require Phase 3 and exact methods and paths', async () 
       ['GET', '/api/google/drive/files/synthetic-file-1/tabs', 'api'],
       ['GET', `/api/google/drive/files/${'x'.repeat(128)}/tabs`, 'api'],
       ['POST', '/api/devices/imports/drive', 'api'],
+      // Card S1-B5: the eight access reads, the nine access writes, and the three access pages.
+      ['GET', '/api/access/me', 'api'],
+      ['GET', '/api/access/permissions', 'api'],
+      ['GET', '/api/access/roles', 'api'],
+      ['GET', `/api/access/roles/${id}`, 'api'],
+      ['POST', '/api/access/roles', 'api'],
+      ['POST', `/api/access/roles/${id}`, 'api'],
+      ['POST', `/api/access/roles/${id}/delete`, 'api'],
+      ['GET', '/api/access/org-units', 'api'],
+      ['POST', '/api/access/org-units/refresh', 'api'],
+      ['GET', '/api/access/collections', 'api'],
+      ['GET', `/api/access/collections/${id}`, 'api'],
+      ['POST', '/api/access/collections', 'api'],
+      ['POST', `/api/access/collections/${id}`, 'api'],
+      ['POST', `/api/access/collections/${id}/delete`, 'api'],
+      ['GET', '/api/access/assignments', 'api'],
+      ['POST', '/api/access/assignments', 'api'],
+      ['POST', `/api/access/assignments/${id}/delete`, 'api'],
+      ['GET', '/access/roles', 'frontend'],
+      ['GET', '/access/collections', 'frontend'],
+      ['GET', '/access/assignments', 'frontend'],
     ];
     for (const [method, path, expected] of routes) {
       const response = await fetch(`${origin(edge)}${path}`, { method });
@@ -451,6 +472,26 @@ test('application routes require Phase 3 and exact methods and paths', async () 
       ['GET', '/api/devices/imports/drive', 405],
       ['DELETE', '/api/devices/imports/drive', 405],
       ['GET', '/api/google-connection/drive/extra', 404],
+      // Card S1-B5: the method split and the exact ID form of the access routes.
+      ['GET', `/api/access/roles/${id}/delete`, 405],
+      ['GET', `/api/access/collections/${id}/delete`, 405],
+      ['GET', `/api/access/assignments/${id}/delete`, 405],
+      ['GET', '/api/access/org-units/refresh', 405],
+      ['POST', '/api/access/me', 405],
+      ['POST', '/api/access/permissions', 405],
+      ['POST', '/api/access/org-units', 405],
+      ['PUT', '/api/access/roles', 405],
+      ['DELETE', '/api/access/collections', 405],
+      ['PATCH', '/api/access/assignments', 405],
+      ['GET', '/api/access/roles/not-a-uuid', 404],
+      ['POST', '/api/access/roles/not-a-uuid', 404],
+      ['GET', '/api/access/roles/ABCDEF01-2345-4678-8ABC-DEF012345678', 404],
+      ['GET', `/api/access/assignments/${id}`, 404],
+      ['POST', `/api/access/assignments/${id}`, 404],
+      ['GET', '/api/access/roles/extra/segment', 404],
+      ['GET', '/api/access', 404],
+      ['GET', '/api/access/private', 404],
+      ['POST', '/api/access/org-units/refresh/extra', 404],
     ]) {
       assert.equal(
         (await fetch(`${origin(edge)}${path}`, { method })).status,
@@ -641,6 +682,77 @@ test('application routes require Phase 3 and exact methods and paths', async () 
         status,
         `imports/drive ${size} bytes`,
       );
+    // E5: the access write family takes 98,304 bytes and refuses one byte more, for a declared
+    // body and for a chunked body. The worst collection save of S3 stays under the cap.
+    const chunkedPost = (path, size) =>
+      new Promise((resolve, reject) => {
+        const request = http.request(
+          `${origin(edge)}${path}`,
+          {
+            method: 'POST',
+            headers: {
+              'content-type': 'application/json',
+              'transfer-encoding': 'chunked',
+            },
+          },
+          (response) => {
+            let text = '';
+            response.setEncoding('utf8');
+            response.on('data', (chunk) => (text += chunk));
+            response.on('end', () => {
+              request.destroy();
+              resolve({ status: response.statusCode, text });
+            });
+          },
+        );
+        request.on('error', reject);
+        for (let sent = 0; sent < size; sent += 16384)
+          request.write('x'.repeat(Math.min(16384, size - sent)));
+        request.end();
+      });
+    for (const [size, status] of [
+      [98304, 200],
+      [98305, 413],
+    ]) {
+      assert.equal(
+        (
+          await fetch(`${origin(edge)}/api/access/collections/${id}`, {
+            method: 'POST',
+            body: 'x'.repeat(size),
+          })
+        ).status,
+        status,
+        `access declared ${size} bytes`,
+      );
+      assert.equal(
+        (await chunkedPost(`/api/access/collections/${id}`, size)).status,
+        status,
+        `access chunked ${size} bytes`,
+      );
+    }
+    {
+      const entries = Array.from({ length: 500 }, (_, index) => ({
+        orgUnitId: `${'a'.repeat(120)}${String(index).padStart(8, '0')}`,
+        includeDescendants: index % 2 === 0,
+      }));
+      const worst = JSON.stringify({
+        expectedRevision: 1,
+        name: `${'😀'.repeat(50)}${'x'.repeat(50)}`,
+        entries,
+      });
+      assert.ok(Buffer.byteLength(worst) > 80000);
+      assert.ok(Buffer.byteLength(worst) < 98304);
+      assert.equal(
+        (
+          await fetch(`${origin(edge)}/api/access/collections/${id}`, {
+            method: 'POST',
+            body: worst,
+          })
+        ).status,
+        200,
+        `worst collection save ${Buffer.byteLength(worst)} bytes`,
+      );
+    }
     phase = 2;
     // Every phase 3 route refuses before phase 3, and the edge owns the answer.
     for (const [method, path] of routes) {
