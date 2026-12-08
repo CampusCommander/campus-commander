@@ -381,7 +381,6 @@ BEGIN
     WHERE CASE WHEN jsonb_typeof(e.value)<>'object' THEN true ELSE
       (e.value-ARRAY['orgUnitId','name','orgUnitPath','parentOrgUnitId'])<>'{}'::jsonb OR
       -- A missing property must reach 22023, so every test below answers true when the key is absent.
-      NOT (e.value ?& ARRAY['orgUnitId','name','orgUnitPath','parentOrgUnitId']) OR
       jsonb_typeof(e.value->'orgUnitId') IS DISTINCT FROM 'string' OR
         COALESCE(e.value->>'orgUnitId' !~ '^[A-Za-z0-9:_-]{1,128}$',true) OR
       jsonb_typeof(e.value->'name') IS DISTINCT FROM 'string' OR
