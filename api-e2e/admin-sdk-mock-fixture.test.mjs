@@ -277,3 +277,17 @@ test('the mock network serves the Sheets host beside the other Google hosts', as
     mock.watch.stop();
   }
 });
+
+test('the OU-scoped review scenario serves the baseline fixture domain', async (t) => {
+  const start = await mockProbe(t);
+  const mock = await start({ scenario: 'ou-access' });
+  try {
+    // S1 design section 3.12 and EC15: one fixture domain with the baseline
+    // units and devices, and one administrator on the fixture domain.
+    assert.equal(mock.adminEmail, 'admin@example.org');
+    assert.equal(mock.tier, 'empty');
+    assert.equal((await mock.counts()).devices, 847);
+  } finally {
+    mock.watch.stop();
+  }
+});
