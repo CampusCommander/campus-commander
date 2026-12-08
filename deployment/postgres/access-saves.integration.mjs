@@ -300,6 +300,41 @@ export async function qualifyAccessSaves({
       correlation,
     ]);
 
+  /** The eight saves in card order, for the authority and privilege checks. */
+  const eightCalls = (who, roleId, collectionId, assignmentId, correlation) => [
+    [
+      'create_access_role',
+      [who, 1, 'S1B4 Role', ['devices:read'], correlation],
+    ],
+    [
+      'save_access_role',
+      [who, 1, roleId, 1, 'S1B4 Role', ['devices:read'], correlation],
+    ],
+    ['delete_access_role', [who, 1, roleId, 1, correlation]],
+    [
+      'create_org_unit_collection',
+      [who, 1, 'S1B4 Collection', JSON.stringify([entry(SMITH)]), correlation],
+    ],
+    [
+      'save_org_unit_collection',
+      [
+        who,
+        1,
+        collectionId,
+        1,
+        'S1B4 Collection',
+        JSON.stringify([entry(SMITH)]),
+        correlation,
+      ],
+    ],
+    ['delete_org_unit_collection', [who, 1, collectionId, 1, correlation]],
+    [
+      'create_access_assignment',
+      [who, 1, who, roleId, collectionId, correlation],
+    ],
+    ['delete_access_assignment', [who, 1, assignmentId, correlation]],
+  ];
+
   /** Every definition table, both counters, the receipt count, and the event count. */
   const snapshot = async () => ({
     roles: (
@@ -451,8 +486,7 @@ export async function qualifyAccessSaves({
     await check(
       'A1: each of the eight saves refuses a caller without current platform-users:manage and changes nothing',
       async () => {
-        // Preconditions: actor A1 is a platform administrator; callers A1 read-only, A1 disabled,
-        // and A1 stale; role A1, collection A1, and assignment A1; hierarchy revision 1, 512 units.
+        // Preconditions: actor A1 is a platform administrator; callers A1 read-only, disabled, and stale; role A1, collection A1, and assignment A1; hierarchy revision 1, 512 units.
         const actor = await platformAdmin('a1-actor');
         const readOnly = await principal('a1-read-only');
         await grant(readOnly, 'platform-users:read');
@@ -474,51 +508,14 @@ export async function qualifyAccessSaves({
           targetRole,
           targetCollection,
         );
-        const calls = (who) => [
-          [
-            'create_access_role',
-            [who, 1, 'A1 Created', ['devices:read'], randomUUID()],
-          ],
-          [
-            'save_access_role',
-            [who, 1, targetRole, 1, 'A1 Saved', ['devices:read'], randomUUID()],
-          ],
-          ['delete_access_role', [who, 1, targetRole, 1, randomUUID()]],
-          [
-            'create_org_unit_collection',
-            [
-              who,
-              1,
-              'A1 Created Collection',
-              JSON.stringify([entry(SMITH)]),
-              randomUUID(),
-            ],
-          ],
-          [
-            'save_org_unit_collection',
-            [
-              who,
-              1,
-              targetCollection,
-              1,
-              'A1 Saved Collection',
-              JSON.stringify([entry(SMITH)]),
-              randomUUID(),
-            ],
-          ],
-          [
-            'delete_org_unit_collection',
-            [who, 1, targetCollection, 1, randomUUID()],
-          ],
-          [
-            'create_access_assignment',
-            [who, 1, person, targetRole, targetCollection, randomUUID()],
-          ],
-          [
-            'delete_access_assignment',
-            [who, 1, targetAssignment, randomUUID()],
-          ],
-        ];
+        const calls = (who) =>
+          eightCalls(
+            who,
+            targetRole,
+            targetCollection,
+            targetAssignment,
+            randomUUID(),
+          );
         const before = await snapshot();
         for (const [label, who] of [
           ['read-only', readOnly],
@@ -766,8 +763,7 @@ export async function qualifyAccessSaves({
     await check(
       'V1: the role and collection saves and deletes refuse the revision minus one and plus one and change nothing',
       async () => {
-        // Preconditions: actor V1 is a platform administrator; one role and one collection per
-        // delta, each at revision 1; hierarchy revision 1, 512 units.
+        // Preconditions: actor V1 is a platform administrator; one role and one collection per delta at revision 1; hierarchy revision 1, 512 units.
         const actor = await platformAdmin('v1-actor');
         const cases = [];
         for (const delta of [-1, 1]) {
@@ -822,8 +818,7 @@ export async function qualifyAccessSaves({
     await check(
       'V2: a create answers revision 1, and each save adds one and sets changed_by to the actor',
       async () => {
-        // Preconditions: actor V2 is a platform administrator; no role or collection yet; hierarchy
-        // revision 1, 512 units. The role names the two actions in reverse catalog order.
+        // Preconditions: actor V2 is a platform administrator; no role or collection yet; hierarchy revision 1, 512 units; the role names the two actions in reverse catalog order.
         const actor = await platformAdmin('v2-actor');
         const createdRole = await createRole(
           actor,
@@ -882,8 +877,7 @@ export async function qualifyAccessSaves({
     await check(
       'N1: a name equal to another role or collection name without letter case answers name-taken, and a save that keeps its own name passes',
       async () => {
-        // Preconditions: actor N1 is a platform administrator; roles N1 Alpha and N1 Beta;
-        // collections N1 Fixture and N1 Other; hierarchy revision 1, 512 units.
+        // Preconditions: actor N1 is a platform administrator; roles N1 Alpha and N1 Beta; collections N1 Fixture and N1 Other; hierarchy revision 1, 512 units.
         const actor = await platformAdmin('n1-actor');
         await rejects(
           createRole(actor, 'platform admin', ['devices:read'], randomUUID()),
@@ -926,22 +920,50 @@ export async function qualifyAccessSaves({
         );
       },
     );
-    // N2: the name rules.
+    // N2: the name rules of each role and collection write.
     await check(
-      'N2: an empty name, a blank name, and 101 code points answer name-invalid, and 100 surrogate-pair characters pass',
+      'N2: an empty name, a blank name, Unicode white space, and 101 code points answer name-invalid on each role and collection write, and 100 surrogate-pair characters pass',
       async () => {
-        // Preconditions: actor N2 is a platform administrator; no role yet; hierarchy revision 1,
-        // 512 units.
+        // Preconditions: actor N2 is a platform administrator; role N2 Saved Role and collection N2 Saved Collection hold the initial names; hierarchy revision 1, 512 units.
         const actor = await platformAdmin('n2-actor');
+        const savedRole = await roleOf('N2 Saved Role', ['devices:read']);
+        const savedCollection = await collectionOf('N2 Saved Collection', [
+          [SMITH, false],
+        ]);
         const before = await snapshot();
-        for (const name of ['', '   ', '😀'.repeat(101)])
-          await rejects(
+        const blanks = [
+          '',
+          '   ',
+          '😀'.repeat(101),
+          '\u00a0',
+          '\u2007',
+          '\u202f',
+        ];
+        const writes = {
+          'role create': (name) =>
             createRole(actor, name, ['devices:read'], randomUUID()),
-            {
+          'role save': (name) =>
+            saveRole(actor, savedRole, 1, name, ['devices:read'], randomUUID()),
+          'collection create': (name) =>
+            createCollection(actor, name, [entry(SMITH)], randomUUID()),
+          'collection save': (name) =>
+            saveCollection(
+              actor,
+              savedCollection,
+              1,
+              name,
+              [entry(SMITH)],
+              randomUUID(),
+            ),
+        };
+        for (const blank of blanks)
+          for (const [label, write] of Object.entries(writes))
+            await rejects(write(blank), {
               code: '22023',
               detail: 'name-invalid',
-            },
-          );
+            }).catch((error) => {
+              throw new Error(`${label}: ${error.message}`);
+            });
         assert.deepEqual(await snapshot(), before);
         const hundred = await createRole(
           actor,
@@ -957,8 +979,7 @@ export async function qualifyAccessSaves({
     await check(
       'P1: a null, empty, duplicate, non-asset, and unknown permission list answers permission-invalid',
       async () => {
-        // Preconditions: actor P1 is a platform administrator; no role yet; hierarchy revision 1,
-        // 512 units.
+        // Preconditions: actor P1 is a platform administrator; no role yet; hierarchy revision 1, 512 units.
         const actor = await platformAdmin('p1-actor');
         const before = await snapshot();
         for (const permissions of [
@@ -1023,8 +1044,7 @@ export async function qualifyAccessSaves({
     await check(
       'C2: a kept missing entry stays with its last known path, and a new entry takes the current path',
       async () => {
-        // Preconditions: actor C2 is a platform administrator; collection C2 holds the Staff unit;
-        // the published tree drops that unit, and one Students entry stays current.
+        // Preconditions: actor C2 is a platform administrator; collection C2 holds the Staff unit; the published tree drops that unit, and one Students entry stays current.
         const actor = await platformAdmin('c2-actor');
         const requester = await principal('c2-publisher');
         const targetCollection = await collectionOf('C2 Collection', [
@@ -1377,6 +1397,12 @@ export async function qualifyAccessSaves({
         // collection K2 at Smith, and the holder holds it; role K2 Second holds users:read with
         // collection K2 Second at Smith; half K2 holds nothing.
         const actor = await platformAdmin('k2-actor');
+        const expectStep = async (principalId, prior) =>
+          assert.deepEqual(await versionOf(principalId), {
+            ...prior,
+            permission_version: prior.permission_version + 1,
+            scope_revision: prior.scope_revision + 1,
+          });
         const targetRole = await roleOf('K2 Role', ['devices:read']);
         const targetCollection = await collectionOf('K2 Collection', [
           [SMITH, false],
@@ -1400,15 +1426,13 @@ export async function qualifyAccessSaves({
           ),
           ['/Schools/Jones', '/Schools/Jones/Students'],
         );
-        assert.equal(
-          (await versionOf(holder)).permission_version,
-          holderBefore.permission_version + 1,
-        );
+        await expectStep(holder, holderBefore);
         const secondRole = await roleOf('K2 Second', ['users:read']);
         const secondCollection = await collectionOf('K2 Second Collection', [
           [SMITH, false],
         ]);
         const secondPerson = await principal('k2-second');
+        const secondBefore = await versionOf(secondPerson);
         const created = await createAssignment(
           actor,
           secondPerson,
@@ -1424,7 +1448,8 @@ export async function qualifyAccessSaves({
           ),
           ['/Schools/Smith'],
         );
-        assert.equal((await versionOf(secondPerson)).permission_version, 2);
+        await expectStep(secondPerson, secondBefore);
+        const secondBeforeDelete = await versionOf(secondPerson);
         const deleted = await deleteAssignment(
           actor,
           created.assignment.assignmentId,
@@ -1432,7 +1457,7 @@ export async function qualifyAccessSaves({
         );
         assert.equal(deleted.affectedPrincipals, 1);
         assert.deepEqual(await scopePaths(secondPerson, 'users:read'), []);
-        assert.equal((await versionOf(secondPerson)).permission_version, 3);
+        await expectStep(secondPerson, secondBeforeDelete);
         const before = await snapshot();
         const createdRole = await createRole(
           actor,
@@ -1524,13 +1549,55 @@ export async function qualifyAccessSaves({
 
     // L1: the E4 limits.
     await check(
-      'L1: the next role, collection, and assignment creates pass at one below each limit, the following ones answer limit-reached, and a collection of 501 entries answers limit-reached',
+      'L1: the next role, collection, and assignment creates pass at one below each limit, the following ones answer limit-reached, and a 501st entry answers limit-reached on collection create and save after 500 entries pass',
       async () => {
         // Preconditions: actor L1 is a platform administrator; person L1 holds no assignment; the
         // role and collection counts are raised to one below each limit with migrator INSERTs;
         // hierarchy revision 1, 512 units.
         const actor = await platformAdmin('l1-actor');
         const person = await principal('l1-person');
+        // The entry cap runs while the customer holds far fewer than 500 collections, so only the
+        // entry guard can answer. The 500-entry create and save are the valid boundary controls.
+        const entriesOf = (size) =>
+          GENERATED.slice(0, size).map((unit) => entry(unit.orgUnitId));
+        const entryLimit = entriesOf(ACCESS_LIMITS.entries);
+        const entryOver = entriesOf(ACCESS_LIMITS.entries + 1);
+        const boundary = await createCollection(
+          actor,
+          'L1 Entries Boundary',
+          entryLimit,
+          randomUUID(),
+        );
+        collections.push(boundary.collection.collectionId);
+        assert.equal(boundary.collection.entries.length, ACCESS_LIMITS.entries);
+        const edited = await collectionOf('L1 Entries Save', [[SMITH, false]]);
+        const boundarySave = await saveCollection(
+          actor,
+          edited,
+          1,
+          'L1 Entries Save',
+          entryLimit,
+          randomUUID(),
+        );
+        assert.equal(
+          boundarySave.collection.entries.length,
+          ACCESS_LIMITS.entries,
+        );
+        await rejects(
+          saveCollection(
+            actor,
+            edited,
+            2,
+            'L1 Entries Save',
+            entryOver,
+            randomUUID(),
+          ),
+          { code: 'P0001', detail: 'limit-reached' },
+        );
+        await rejects(
+          createCollection(actor, 'L1 Entries', entryOver, randomUUID()),
+          { code: 'P0001', detail: 'limit-reached' },
+        );
         const roleTarget = ACCESS_LIMITS.roles - 1;
         const collectionTarget = ACCESS_LIMITS.collections - 1;
         const fixtureRoles = roleTarget - (await count('access_roles'));
@@ -1617,17 +1684,6 @@ export async function qualifyAccessSaves({
           ),
           { code: 'P0001', detail: 'limit-reached' },
         );
-        await rejects(
-          createCollection(
-            actor,
-            'L1 Entries',
-            GENERATED.slice(0, ACCESS_LIMITS.entries + 1).map((unit) =>
-              entry(unit.orgUnitId),
-            ),
-            randomUUID(),
-          ),
-          { code: 'P0001', detail: 'limit-reached' },
-        );
       },
     );
 
@@ -1635,8 +1691,7 @@ export async function qualifyAccessSaves({
     await check(
       'A3: the runtime role executes the eight saves and reads the six tables, an outside role gets 42501, and the runtime role holds no write grant',
       async () => {
-        // Preconditions: the runtime role cc-app; actor A3 is a platform administrator; hierarchy
-        // revision 1, 512 units.
+        // Preconditions: the runtime role cc-app; actor A3 is a platform administrator; hierarchy revision 1, 512 units.
         assert.equal(role, 'cc-app');
         for (const table of [
           'asset_actions',
@@ -1659,36 +1714,13 @@ export async function qualifyAccessSaves({
           targetCollection,
         );
         // A null correlation answers 22023, so the function runs and the call writes nothing.
-        for (const [name, values] of [
-          ['create_access_role', [actor, 1, 'A3', ['devices:read'], null]],
-          [
-            'save_access_role',
-            [actor, 1, targetRole, 1, 'A3', ['devices:read'], null],
-          ],
-          ['delete_access_role', [actor, 1, targetRole, 1, null]],
-          [
-            'create_org_unit_collection',
-            [actor, 1, 'A3', JSON.stringify([entry(SMITH)]), null],
-          ],
-          [
-            'save_org_unit_collection',
-            [
-              actor,
-              1,
-              targetCollection,
-              1,
-              'A3',
-              JSON.stringify([entry(SMITH)]),
-              null,
-            ],
-          ],
-          ['delete_org_unit_collection', [actor, 1, targetCollection, 1, null]],
-          [
-            'create_access_assignment',
-            [actor, 1, person, targetRole, targetCollection, null],
-          ],
-          ['delete_access_assignment', [actor, 1, targetAssignment, null]],
-        ])
+        for (const [name, values] of eightCalls(
+          actor,
+          targetRole,
+          targetCollection,
+          targetAssignment,
+          null,
+        ))
           await rejects(saveCall(name, values), { code: '22023' }).catch(
             (error) => {
               throw new Error(`${name}: ${error.message}`);
@@ -1731,45 +1763,13 @@ export async function qualifyAccessSaves({
             `GRANT USAGE ON SCHEMA cc TO "${outsiderName}"`,
           );
           outsider = await connect(outsiderName, 'cc-app');
-          for (const [name, values] of [
-            [
-              'create_access_role',
-              [actor, 1, 'A3', ['devices:read'], randomUUID()],
-            ],
-            [
-              'save_access_role',
-              [actor, 1, targetRole, 1, 'A3', ['devices:read'], randomUUID()],
-            ],
-            ['delete_access_role', [actor, 1, targetRole, 1, randomUUID()]],
-            [
-              'create_org_unit_collection',
-              [actor, 1, 'A3', JSON.stringify([entry(SMITH)]), randomUUID()],
-            ],
-            [
-              'save_org_unit_collection',
-              [
-                actor,
-                1,
-                targetCollection,
-                1,
-                'A3',
-                JSON.stringify([entry(SMITH)]),
-                randomUUID(),
-              ],
-            ],
-            [
-              'delete_org_unit_collection',
-              [actor, 1, targetCollection, 1, randomUUID()],
-            ],
-            [
-              'create_access_assignment',
-              [actor, 1, person, targetRole, targetCollection, randomUUID()],
-            ],
-            [
-              'delete_access_assignment',
-              [actor, 1, targetAssignment, randomUUID()],
-            ],
-          ]) {
+          for (const [name, values] of eightCalls(
+            actor,
+            targetRole,
+            targetCollection,
+            targetAssignment,
+            randomUUID(),
+          )) {
             const denied = await rejects(
               answer(
                 outsider,

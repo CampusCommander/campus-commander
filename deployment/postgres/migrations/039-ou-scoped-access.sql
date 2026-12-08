@@ -1008,7 +1008,7 @@ BEGIN
   END IF;
   -- Guard N2: a name holds 1 to 100 code points and is not only white space.
   IF p_name IS NULL OR char_length(p_name) NOT BETWEEN 1 AND 100 OR
-    p_name ~ '^[[:space:]]*$' THEN
+    btrim(p_name,E' \t\n\r\f\v\u0085\u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000')='' THEN
     RAISE EXCEPTION 'The name is invalid.' USING ERRCODE='22023',DETAIL='name-invalid';
   END IF;
   -- Guard P1: the permission list holds distinct asset actions only.
@@ -1063,7 +1063,7 @@ BEGIN
   END IF;
   -- Guard N2: the name rule of a create.
   IF p_name IS NULL OR char_length(p_name) NOT BETWEEN 1 AND 100 OR
-    p_name ~ '^[[:space:]]*$' THEN
+    btrim(p_name,E' \t\n\r\f\v\u0085\u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000')='' THEN
     RAISE EXCEPTION 'The name is invalid.' USING ERRCODE='22023',DETAIL='name-invalid';
   END IF;
   -- Guard P1: the permission rule of a create.
@@ -1146,7 +1146,7 @@ BEGIN
   END IF;
   -- Guard N2: the name rule.
   IF p_name IS NULL OR char_length(p_name) NOT BETWEEN 1 AND 100 OR
-    p_name ~ '^[[:space:]]*$' THEN
+    btrim(p_name,E' \t\n\r\f\v\u0085\u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000')='' THEN
     RAISE EXCEPTION 'The name is invalid.' USING ERRCODE='22023',DETAIL='name-invalid';
   END IF;
   -- Guard C1: the entry list shape, its distinct IDs, and its one entry at least.
@@ -1199,7 +1199,7 @@ BEGIN
   END IF;
   -- Guard N2: the name rule.
   IF p_name IS NULL OR char_length(p_name) NOT BETWEEN 1 AND 100 OR
-    p_name ~ '^[[:space:]]*$' THEN
+    btrim(p_name,E' \t\n\r\f\v\u0085\u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000')='' THEN
     RAISE EXCEPTION 'The name is invalid.' USING ERRCODE='22023',DETAIL='name-invalid';
   END IF;
   -- Guard C1: the entry list shape, its distinct IDs, and its one entry at least.
