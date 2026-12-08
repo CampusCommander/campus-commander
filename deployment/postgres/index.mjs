@@ -137,6 +137,7 @@ export async function loadMigrations() {
       '036-job-detail',
       '037-job-batch-cancel-reconcile',
       '038-device-write-switch',
+      '039-ou-scoped-access',
     ].map(async (id) => {
       const sql = await readFile(
         new URL(`./migrations/${id}.sql`, import.meta.url),
@@ -516,6 +517,17 @@ export async function migrate(client, { runtimeRole, migrations } = {}) {
       await client.query(`GRANT EXECUTE ON FUNCTION
         cc.begin_device_write_confirm(uuid,integer,text,uuid,text,text),
         cc.finish_device_write_confirm(uuid,integer,text,uuid,uuid) TO ${role}`);
+    }
+    if (migrations.some(({ id }) => id === '039-ou-scoped-access')) {
+      // The hierarchy and scope reads of the access pages, and the five calls of the API and the
+      // worker. The publish, the recompute, and every row rule stay private to their
+      // SECURITY DEFINER callers (scope item 9 of S1-B1).
+      await client.query(`GRANT SELECT ON cc.org_units, cc.org_unit_hierarchy, cc.access_scope_paths TO ${role};
+        GRANT EXECUTE ON FUNCTION cc.asset_coverage(uuid,integer,text),
+        cc.asset_covers_domain(uuid,integer,text),
+        cc.publish_sync_org_units(text,text,uuid,uuid,jsonb,text),
+        cc.org_unit_refresh_credential(uuid,integer,text,integer),
+        cc.refresh_org_units(uuid,integer,text,integer,jsonb,text,uuid) TO ${role}`);
     }
   } finally {
     await client.query('SELECT pg_advisory_unlock($1::bigint)', [LOCK]);
