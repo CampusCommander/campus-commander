@@ -199,10 +199,19 @@ export class GoogleWorker {
     } catch {
       cache = noEntityCache;
     }
-    return new UserSync(pool, cipher, new GoogleUserReader(), cache).run(
-      input,
-      signal,
-    );
+    // The user sync reads users, and refreshes the OrgUnit hierarchy with the device reader's
+    // one tree read (S1-B2). Each method is bound to its own object.
+    const users = new GoogleUserReader();
+    const tree = new GoogleDeviceReader();
+    return new UserSync(
+      pool,
+      cipher,
+      {
+        userPages: users.userPages.bind(users),
+        readOrgUnitTree: tree.readOrgUnitTree.bind(tree),
+      },
+      cache,
+    ).run(input, signal);
   }
 
   /**

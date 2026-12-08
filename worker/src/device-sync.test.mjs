@@ -147,6 +147,21 @@ function cache() {
 const cipher = {
   open: () => ({ subject: 'fixture@example.invalid', serviceAccount: {} }),
 };
+/** The fixed two-unit tree of the hierarchy step (S1-B2). */
+const orgUnitTree = [
+  {
+    orgUnitId: 'ou-root',
+    name: 'example.org',
+    orgUnitPath: '/',
+    parentOrgUnitId: null,
+  },
+  {
+    orgUnitId: 'ou-students',
+    name: 'Students',
+    orgUnitPath: '/Students',
+    parentOrgUnitId: 'ou-root',
+  },
+];
 function reader({
   devices = [[device('d1'), device('d2')]],
   batteries = [[]],
@@ -163,6 +178,9 @@ function reader({
         if (page instanceof Error) throw page;
         yield page;
       }
+    },
+    async readOrgUnitTree() {
+      return orgUnitTree;
     },
   };
 }
@@ -292,13 +310,14 @@ test('stages every page, publishes, fills Redis, and bumps the query generation'
     'job_settings',
     'stage_devices',
     'stage_device_batteries',
+    'publish_sync_org_units',
     'finish_device_sync',
     'page_last_removed_device_ids',
     'page_device_records',
     'page_device_records',
   ]);
-  assert.deepEqual(db.calls[6].values, [customerId, '', 1000]);
-  assert.deepEqual(db.calls[7].values, [customerId, 'd2', 1000]);
+  assert.deepEqual(db.calls[7].values, [customerId, '', 1000]);
+  assert.deepEqual(db.calls[8].values, [customerId, 'd2', 1000]);
   assert.deepEqual(names(redis.calls), ['setRecords', 'increment', 'publish']);
   assert.deepEqual(
     redis.calls[0].args[0].map((entry) => entry.key),
@@ -420,6 +439,7 @@ test('the no-op cache lets a full sync publish without Redis', async () => {
     'job_settings',
     'stage_devices',
     'stage_device_batteries',
+    'publish_sync_org_units',
     'finish_device_sync',
     'page_last_removed_device_ids',
     'page_device_records',
@@ -548,6 +568,7 @@ test('a cancel that the finish does not refuse still runs no Redis step and publ
     'job_settings',
     'stage_devices',
     'stage_device_batteries',
+    'publish_sync_org_units',
     'finish_device_sync',
     'job_cancel_requested',
   ]);

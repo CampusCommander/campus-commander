@@ -142,6 +142,21 @@ function cache() {
 const cipher = {
   open: () => ({ subject: 'fixture@example.invalid', serviceAccount: {} }),
 };
+/** The fixed two-unit tree of the hierarchy step (S1-B2). */
+const orgUnitTree = [
+  {
+    orgUnitId: 'ou-root',
+    name: 'example.org',
+    orgUnitPath: '/',
+    parentOrgUnitId: null,
+  },
+  {
+    orgUnitId: 'ou-students',
+    name: 'Students',
+    orgUnitPath: '/Students',
+    parentOrgUnitId: 'ou-root',
+  },
+];
 function reader({ users = [[user('u1'), user('u2')]] } = {}) {
   return {
     async *userPages() {
@@ -149,6 +164,9 @@ function reader({ users = [[user('u1'), user('u2')]] } = {}) {
         if (page instanceof Error) throw page;
         yield page;
       }
+    },
+    async readOrgUnitTree() {
+      return orgUnitTree;
     },
   };
 }
@@ -266,6 +284,7 @@ test('stages every page, publishes the sync, and fills Redis with user records',
     'claim_user_sync',
     'job_settings',
     'stage_users',
+    'publish_sync_org_units',
     'finish_user_sync',
     'page_last_removed_user_ids',
     'page_user_records',
@@ -284,8 +303,8 @@ test('stages every page, publishes the sync, and fills Redis with user records',
   assert.deepEqual(JSON.parse(stage.values[3])[0].customSchemas, {
     StudentInfo: { GradeLevel: 7 },
   });
-  assert.deepEqual(db.calls[5].values, [customerId, '', 1000]);
-  assert.deepEqual(db.calls[6].values, [customerId, 'u2', 1000]);
+  assert.deepEqual(db.calls[6].values, [customerId, '', 1000]);
+  assert.deepEqual(db.calls[7].values, [customerId, 'u2', 1000]);
   assert.deepEqual(names(redis.calls), ['setRecords', 'increment', 'publish']);
   assert.deepEqual(
     redis.calls[0].args[0].map((entry) => entry.key),

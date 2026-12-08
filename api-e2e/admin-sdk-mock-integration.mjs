@@ -416,6 +416,26 @@ async function runAdminSdkMockIntegration({
 
   const counts = await mock.counts();
   assert.equal(state.deviceCount, counts.devices);
+  // S1-B2 O10: the full device sync refreshed the hierarchy through the lease wrapper.
+  const hierarchy = async () =>
+    (
+      await migrator.query(
+        `SELECT unit_count,failure,refreshed_at::text AS refreshed_at
+         FROM cc.org_unit_hierarchy WHERE customer_id=$1`,
+        [mock.customerId],
+      )
+    ).rows[0];
+  const deviceHierarchy = await hierarchy();
+  assert.equal(
+    deviceHierarchy.unit_count,
+    counts.orgUnits,
+    'The hierarchy holds the orgUnits mock count after the device sync.',
+  );
+  assert.equal(
+    deviceHierarchy.failure,
+    null,
+    'The device sync records no hierarchy failure.',
+  );
   const page = JSON.parse(
     (
       await call('/api/devices/query', {
@@ -818,6 +838,17 @@ async function runAdminSdkMockIntegration({
   assert.equal(usersState.failure, null);
   const userCounts = await mock.counts();
   assert.equal(usersState.userCount, userCounts.users);
+  // S1-B2 O10: the full user sync refreshed the hierarchy again, and the failure stays null.
+  const userHierarchy = await hierarchy();
+  assert.equal(
+    userHierarchy.failure,
+    null,
+    'The user sync records no hierarchy failure.',
+  );
+  assert.ok(
+    userHierarchy.refreshed_at > deviceHierarchy.refreshed_at,
+    'The user sync refreshes the hierarchy after the device sync.',
+  );
 
   // D7: a Users grid refresh reads up to 500 held rows in one by-ids request. The mock
   // holds more than 500 users, so this body exceeds the 4,096-byte edge default and
