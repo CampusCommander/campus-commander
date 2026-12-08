@@ -742,8 +742,9 @@ test('application routes require Phase 3 and exact methods and paths', async () 
         expectedRevision: 1,
         name,
         entries,
-      }).replace(/[\u007f-\uffff]/g, (char) =>
-        `\\u${char.charCodeAt(0).toString(16).padStart(4, '0')}`,
+      }).replace(
+        /[\u007f-\uffff]/g,
+        (char) => `\\u${char.charCodeAt(0).toString(16).padStart(4, '0')}`,
       );
       assert.equal([...name].length, 100);
       assert.ok(Buffer.byteLength(worst) > 80000);

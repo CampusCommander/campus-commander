@@ -685,9 +685,7 @@ test('H2: each of the nine POST routes refuses a wrong origin, an absent CSRF to
         {
           headers,
           // The absent variant drops the default token, so the guard sees no header at all.
-          ...(variant === 'csrf-absent'
-            ? { omit: ['x-csrf-token'] }
-            : {}),
+          ...(variant === 'csrf-absent' ? { omit: ['x-csrf-token'] } : {}),
         },
       );
       assert.equal(answer.status, 403, `${path} ${variant}`);

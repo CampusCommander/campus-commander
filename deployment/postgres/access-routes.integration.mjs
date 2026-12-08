@@ -459,9 +459,7 @@ export async function qualifyAccessRoutes({
       );
       assert.ok(
         ordinary.some(
-          (item) =>
-            item.name.toLowerCase() <
-            builtins[0].name.toLowerCase(),
+          (item) => item.name.toLowerCase() < builtins[0].name.toLowerCase(),
         ),
         'an ordinary name sorts before every built-in name',
       );
