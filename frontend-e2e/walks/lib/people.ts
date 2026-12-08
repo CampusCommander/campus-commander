@@ -14,6 +14,11 @@ import {
 import type { WalkEnvironment } from './env';
 import { appUrl } from './session';
 import { browserOptions } from './browser';
+import {
+  assertOneInvitationCard,
+  readChangedLink,
+  type LinkField,
+} from './invitation-target';
 
 /** The two permissions that a walk grants. */
 export const PERMISSION = {
@@ -42,6 +47,31 @@ export const IDENTITY = {
   },
 } as const;
 
+/** The link that the create form shows before the click, or an empty value. */
+async function shownLink(page: Page): Promise<string> {
+  const field = page.getByLabel('Invitation link');
+  return (await field.isVisible()) ? field.inputValue() : '';
+}
+
+/**
+ * The "Invitation link" field of the create form.
+ *
+ * The form keeps the previous link until the create answer arrives, so the wait ends only when
+ * the field holds a value that differs from the one before the click.
+ */
+function invitationLinkField(page: Page): LinkField {
+  const field = page.getByLabel('Invitation link');
+  return {
+    inputValue: () => field.inputValue(),
+    async waitForChange(previous) {
+      await expect(field).toBeVisible({ timeout: 60_000 });
+      if (previous)
+        await expect(field).not.toHaveValue(previous, { timeout: 60_000 });
+      await expect(field).toHaveValue(/\S/, { timeout: 60_000 });
+    },
+  };
+}
+
 /** Create an invitation with one permission and answer its link. */
 export async function createInvitation(
   page: Page,
@@ -58,13 +88,9 @@ export async function createInvitation(
   await page.getByLabel('Recipient name').fill(person.name);
   await page.getByLabel('Sign-in ID').fill(person.signInId);
   await page.getByRole('checkbox', { name: permission }).check();
+  const previous = await shownLink(page);
   await page.getByRole('button', { name: 'Create invitation' }).click();
-  const field = page.getByLabel('Invitation link');
-  await expect(field).toBeVisible({ timeout: 60_000 });
-  const link = await field.inputValue();
-  if (!link)
-    throw new Error(`The invitation for ${person.name} produced no link.`);
-  return link;
+  return readChangedLink(invitationLinkField(page), previous, person.name);
 }
 
 /**
@@ -100,36 +126,74 @@ export async function acceptInvitation(
   return { context, page };
 }
 
+/** The live cards of one recipient name. Each call resolves the current invitation list. */
+function invitationCards(page: Page, name: string) {
+  return page.getByRole('article', {
+    name: `Invitation for ${name}`,
+  });
+}
+
+/**
+ * Stop the step unless the page shows exactly one card for one recipient name.
+ *
+ * The page labels a card by its recipient name only, and the list can refresh between two
+ * actions. The check runs again before each card-scoped action, so a second invitation for the
+ * same name stops the step instead of answering for the invitation that this step created.
+ */
+async function requireOneInvitationCard(
+  page: Page,
+  name: string,
+): Promise<void> {
+  assertOneInvitationCard(name, await invitationCards(page, name).count());
+}
+
+/**
+ * Answer the one card of one recipient name, or stop when the name matches another card.
+ */
+async function invitationCard(page: Page, name: string) {
+  const cards = invitationCards(page, name);
+  await expect
+    .poll(async () => cards.count(), { timeout: 120_000 })
+    .toBeGreaterThan(0);
+  assertOneInvitationCard(name, await cards.count());
+  return cards;
+}
+
 /** Confirm the invited identity as the administrator, with the sign-in ID checked. */
 export async function confirmInvitation(
   page: Page,
   person: { name: string; signInId: string },
 ): Promise<void> {
-  const card = page.getByRole('article', {
-    name: `Invitation for ${person.name}`,
-  });
   await page.getByRole('button', { name: 'Refresh invitations' }).click();
-  await expect(
-    card.getByRole('button', { name: 'Review identity' }),
-  ).toBeVisible({
-    timeout: 120_000,
+  const card = await invitationCard(page, person.name);
+  const guard = () => requireOneInvitationCard(page, person.name);
+  const reviewIdentity = card.getByRole('button', { name: 'Review identity' });
+  await expect(reviewIdentity).toBeVisible({ timeout: 120_000 });
+  await guard();
+  await reviewIdentity.click();
+  const review = card.getByRole('region', {
+    name: 'Confirm invited identity',
   });
-  await card.getByRole('button', { name: 'Review identity' }).click();
-  const review = page.getByRole('region', { name: 'Confirm invited identity' });
   await expect(review).toBeVisible();
+  await guard();
   await expect(
     review.getByText(person.signInId, { exact: true }),
   ).toBeVisible();
-  await review
-    .getByRole('checkbox', {
-      name: 'I checked the recipient’s identity and permissions.',
-    })
-    .check();
-  await review
-    .getByRole('button', { name: 'Confirm identity and grant access' })
-    .click();
+  const identity = review.getByRole('checkbox', {
+    name: 'I checked the recipient’s identity and permissions.',
+  });
+  await guard();
+  await identity.check();
+  const confirm = review.getByRole('button', {
+    name: 'Confirm identity and grant access',
+  });
+  await guard();
+  await confirm.click();
+  // The list refreshes after the confirm. Check the cards again before the status assertion, so
+  // a second invitation with this name cannot answer for the invitation that this step created.
+  const confirmed = await invitationCard(page, person.name);
   await expect(
-    card.getByText(/Status: confirmed|Status: accepted/),
+    confirmed.getByText(/Status: confirmed|Status: accepted/),
   ).toBeVisible({ timeout: 120_000 });
 }
 
