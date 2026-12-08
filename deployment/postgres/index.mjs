@@ -527,7 +527,9 @@ export async function migrate(client, { runtimeRole, migrations } = {}) {
         cc.asset_covers_domain(uuid,integer,text),
         cc.publish_sync_org_units(text,text,uuid,uuid,jsonb,text),
         cc.org_unit_refresh_credential(uuid,integer,text,integer),
-        cc.refresh_org_units(uuid,integer,text,integer,jsonb,text,uuid) TO ${role}`);
+        cc.refresh_org_units(uuid,integer,text,integer,jsonb,text,uuid),
+        cc.reserve_sync_follow_up(text,text,uuid,uuid),
+        cc.abandon_sync_follow_up(text,text,uuid) TO ${role}`);
     }
   } finally {
     await client.query('SELECT pg_advisory_unlock($1::bigint)', [LOCK]);
