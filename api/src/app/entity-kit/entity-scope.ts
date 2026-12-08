@@ -21,9 +21,7 @@ export interface ScopedReadScope {
 }
 
 /** The read scope of one request. */
-export type ReadScope =
-  | { readonly coverage: 'all' }
-  | ScopedReadScope;
+export type ReadScope = { readonly coverage: 'all' } | ScopedReadScope;
 
 export const FULL_ACCESS: ReadScope = Object.freeze({ coverage: 'all' });
 
@@ -77,12 +75,7 @@ export function scopeKeyParts(scope: ReadScope): string[] {
   if (scope.coverage === 'all') return [];
   if (scope.coverage !== 'scoped')
     throw new TypeError('The read scope is unknown.');
-  return [
-    'scope',
-    scope.principalId,
-    String(scope.revision),
-    ...scope.actions,
-  ];
+  return ['scope', scope.principalId, String(scope.revision), ...scope.actions];
 }
 
 /**

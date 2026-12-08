@@ -38,35 +38,35 @@ test('C2: fourteen coverage entries pass and a fifteenth refuses', () => {
     () =>
       identitySchema.parse({
         ...person,
-        assetCoverage: [...ASSET_ACTIONS.map(coverage), coverage('devices:read')],
+        assetCoverage: [
+          ...ASSET_ACTIONS.map(coverage),
+          coverage('devices:read'),
+        ],
       }),
     /too big|at most/i,
   );
 });
 
 test('C2: an unknown action, a coverage none, and an extra key each refuse', () => {
-  assert.throws(
-    () =>
-      identitySchema.parse({
-        ...person,
-        assetCoverage: [{ action: 'billing:read', coverage: 'all' }],
-      }),
+  assert.throws(() =>
+    identitySchema.parse({
+      ...person,
+      assetCoverage: [{ action: 'billing:read', coverage: 'all' }],
+    }),
   );
-  assert.throws(
-    () =>
-      identitySchema.parse({
-        ...person,
-        assetCoverage: [{ action: 'devices:read', coverage: 'none' }],
-      }),
+  assert.throws(() =>
+    identitySchema.parse({
+      ...person,
+      assetCoverage: [{ action: 'devices:read', coverage: 'none' }],
+    }),
   );
-  assert.throws(
-    () =>
-      identitySchema.parse({
-        ...person,
-        assetCoverage: [
-          { action: 'devices:read', coverage: 'all', label: 'Device Read' },
-        ],
-      }),
+  assert.throws(() =>
+    identitySchema.parse({
+      ...person,
+      assetCoverage: [
+        { action: 'devices:read', coverage: 'all', label: 'Device Read' },
+      ],
+    }),
   );
 });
 

@@ -60,7 +60,10 @@ test('every reader fails closed on an unknown coverage', async () => {
   );
   assert.throws(() => scopeKeyParts(unknown), TypeError);
   assert.throws(() => scopeIds(unknown, ['a'], async () => ['a']), TypeError);
-  assert.throws(() => scopeSync(unknown, null, async (sync) => sync), TypeError);
+  assert.throws(
+    () => scopeSync(unknown, null, async (sync) => sync),
+    TypeError,
+  );
   assert.equal(scopeCoversDomain(unknown), false);
 });
 
@@ -84,7 +87,10 @@ test('the scoped clause binds the principal and the read action', () => {
   assert.ok(clause.includes('s.principal_id=$2'));
   assert.ok(clause.includes('s.action=$3'));
   assert.ok(clause.includes('s.org_unit_path=d.org_unit_path'));
-  assert.ok(!clause.includes(scoped.principalId), 'The text holds no principal.');
+  assert.ok(
+    !clause.includes(scoped.principalId),
+    'The text holds no principal.',
+  );
   assert.ok(!clause.includes('devices:read'), 'The text holds no action.');
 });
 
@@ -107,7 +113,10 @@ test('the scoped key parts hold the principal, the revision, and the actions', (
     '4',
     'devices:read',
   ]);
-  assert.notDeepEqual(scopeKeyParts({ ...scoped, revision: 5 }), scopeKeyParts(scoped));
+  assert.notDeepEqual(
+    scopeKeyParts({ ...scoped, revision: 5 }),
+    scopeKeyParts(scoped),
+  );
 });
 
 test('the scoped ID filter keeps the input order and drops an added ID', async () => {
@@ -153,5 +162,8 @@ test('the scoped sync counts once and passes a null sync without a read', async 
 test('the scoped domain answer follows the member and fails closed', () => {
   assert.equal(scopeCoversDomain(scoped), false);
   assert.equal(scopeCoversDomain({ ...scoped, coversDomain: true }), true);
-  assert.equal(scopeCoversDomain({ ...scoped, coversDomain: undefined }), false);
+  assert.equal(
+    scopeCoversDomain({ ...scoped, coversDomain: undefined }),
+    false,
+  );
 });

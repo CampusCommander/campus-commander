@@ -7,12 +7,12 @@
  */
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { deviceQuerySchema, userQuerySchema } from '@campus/application-contracts';
-import { deviceDescriptor } from '../devices/device-query.ts';
 import {
-  selectionTargetsSql,
-  userDescriptor,
-} from '../users/user-query.ts';
+  deviceQuerySchema,
+  userQuerySchema,
+} from '@campus/application-contracts';
+import { deviceDescriptor } from '../devices/device-query.ts';
+import { selectionTargetsSql, userDescriptor } from '../users/user-query.ts';
 import { entityFeed } from './entity-stream.ts';
 import {
   entityDetailSql,
@@ -57,7 +57,10 @@ function assertClause(statement, action) {
   assert.equal(statement.values[0], customer);
   assert.equal(statement.values[numbers[0] - 1], principalId);
   assert.equal(statement.values[numbers[1] - 1], action);
-  assert.ok(!statement.text.includes(principalId), 'The text holds no principal.');
+  assert.ok(
+    !statement.text.includes(principalId),
+    'The text holds no principal.',
+  );
   assert.ok(!statement.text.includes(action), 'The text holds no action.');
 }
 
@@ -72,8 +75,14 @@ test('Q1: the six statement builders bind the scoped clause', () => {
     ]),
     'devices:read',
   );
-  assertClause(entityDetailSql(deviceDescriptor, scoped, customer, 'd1'), 'devices:read');
-  assertClause(entityOrgUnitsSql(deviceDescriptor, scoped, customer), 'devices:read');
+  assertClause(
+    entityDetailSql(deviceDescriptor, scoped, customer, 'd1'),
+    'devices:read',
+  );
+  assertClause(
+    entityOrgUnitsSql(deviceDescriptor, scoped, customer),
+    'devices:read',
+  );
   assertClause(
     entitySelectionIdsSql(deviceDescriptor, scoped, customer, deviceSelection),
     'devices:read',
@@ -108,7 +117,10 @@ test('Q2: the selection reads bind the limit in the LIMIT placeholder', () => {
     const numbers = [...clause[0].matchAll(/\$(\d+)/g)].map((match) =>
       Number(match[1]),
     );
-    assert.ok(Math.max(...numbers) < Number(limit[1]), 'The scope precedes the limit.');
+    assert.ok(
+      Math.max(...numbers) < Number(limit[1]),
+      'The scope precedes the limit.',
+    );
   }
 });
 

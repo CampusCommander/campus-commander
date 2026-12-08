@@ -182,7 +182,11 @@ test('M5: an audit row through the pool and through a transaction client leaves 
         inner,
       );
     });
-    assert.equal(requestMarked(), false, 'The transaction audit row sets no mark.');
+    assert.equal(
+      requestMarked(),
+      false,
+      'The transaction audit row sets no mark.',
+    );
   });
 });
 
@@ -265,7 +269,11 @@ test('M8: a replayable transaction marks right before COMMIT and its statements 
     await service.transaction(
       async (inner) => {
         await inner.query('SELECT 1');
-        assert.equal(requestMarked(), false, 'A replayable statement sets no mark.');
+        assert.equal(
+          requestMarked(),
+          false,
+          'A replayable statement sets no mark.',
+        );
       },
       { replayable: true },
     );

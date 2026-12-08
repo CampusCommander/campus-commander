@@ -92,13 +92,7 @@ function databaseFor(row = null) {
 }
 
 function serviceWith(phase, database) {
-  return new AuthService(
-    configuration(phase),
-    database,
-    cacheFor(),
-    {},
-    {},
-  );
+  return new AuthService(configuration(phase), database, cacheFor(), {}, {});
 }
 
 const principalRow = {
@@ -128,7 +122,11 @@ test('A1: the principal read answers the coverage in catalog order', async () =>
     { action: 'users:read', coverage: 'scoped' },
   ]);
   assert.equal(answer.identity.scopeRevision, 7);
-  assert.equal(database.statements.length, 1, 'One statement reads the principal.');
+  assert.equal(
+    database.statements.length,
+    1,
+    'One statement reads the principal.',
+  );
   assert.deepEqual(database.statements[0].values, [principalId]);
   assert.match(
     database.statements[0].text,
