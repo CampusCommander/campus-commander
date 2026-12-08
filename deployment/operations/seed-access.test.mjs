@@ -189,7 +189,11 @@ test('E2 a failed call, a non-200 answer, and a non-list answer refuse', async (
         throw new Error('The mock control is unreachable.');
       },
     ],
-    ['the answer is not 200', async () => json([], 503)],
+    // The stored customer is present, so only the status check refuses it.
+    [
+      'the answer is not 200',
+      async () => json([{ customerId: CUSTOMER }], 503),
+    ],
     ['the answer is not a list', async () => json({ domains: [] })],
   ];
   for (const [name, fetchImpl] of cases) {
@@ -258,17 +262,12 @@ test('P1 the pair list refuses a missing, extra, or empty pair', async () => {
 
 test('P2 an unknown option refuses and the strict form parses one or two pairs', () => {
   const base = ['profile.json', 'operator.json', '--mock-control', CONTROL];
-  assert.throws(
-    () =>
-      parseSeedArguments([
-        ...base,
-        '--mock-control',
-        CONTROL,
-        '--tier',
-        'small',
-      ]),
-    { message: SEED_REFUSALS.arguments },
-  );
+  const one = [...base, '--issuer', ISSUER, '--subject', SEED_SUBJECTS[0]];
+  // The seed takes no email. Each forbidden option refuses beside a valid form.
+  for (const option of ['--email', '--tier'])
+    assert.throws(() => parseSeedArguments([...one, option, 'value']), {
+      message: SEED_REFUSALS.arguments,
+    });
   assert.throws(
     () => parseSeedArguments([...base, '--subject', SEED_SUBJECTS[0]]),
     { message: SEED_REFUSALS.pairs },
@@ -276,26 +275,17 @@ test('P2 an unknown option refuses and the strict form parses one or two pairs',
   assert.throws(() => parseSeedArguments([...base, '--issuer', ISSUER]), {
     message: SEED_REFUSALS.pairs,
   });
-  const one = parseSeedArguments([
-    ...base,
-    '--issuer',
-    ISSUER,
-    '--subject',
-    SEED_SUBJECTS[0],
-  ]);
-  assert.deepEqual(one.pairs, [PAIRS[0]]);
-  const two = parseSeedArguments([
-    ...base,
-    '--issuer',
-    ISSUER,
-    '--subject',
-    SEED_SUBJECTS[0],
-    '--issuer',
-    ISSUER,
-    '--subject',
-    SEED_SUBJECTS[1],
-  ]);
-  assert.deepEqual(two.pairs, PAIRS);
+  assert.deepEqual(parseSeedArguments(one).pairs, [PAIRS[0]]);
+  assert.deepEqual(
+    parseSeedArguments([
+      ...one,
+      '--issuer',
+      ISSUER,
+      '--subject',
+      SEED_SUBJECTS[1],
+    ]).pairs,
+    PAIRS,
+  );
 });
 
 test('A1 no enabled actor refuses and rolls back', async () => {

@@ -10,12 +10,12 @@ import {
   MOCK_SEED,
   writeMockConfiguration,
 } from './admin-sdk-mock-fixture.mjs';
-import { reviewIdentityPage } from './client-review-identity.mjs';
 import {
-  OU_ACCESS_DEVICE_COUNTS,
-  OU_ACCESS_DEVICE_TOTAL,
+  reviewIdentities,
+  reviewIdentityPage,
+} from './client-review-identity.mjs';
+import {
   OU_ACCESS_SPEC,
-  OU_ACCESS_UNITS,
   ouAccessFixtures,
   reviewScenario,
 } from './ou-access-review.mjs';
@@ -29,16 +29,32 @@ const REVIEW_ENV = {
   CC_CLIENT_REVIEW: '1',
   CC_CLIENT_REVIEW_GOOGLE: 'admin-sdk-mock',
 };
+const SCENARIO_ENV = { ...REVIEW_ENV, CC_REVIEW_SCENARIO: 'ou-access' };
+
+const APPROVED_UNITS = [
+  '/Schools/Smith',
+  '/Schools/Smith/Students',
+  '/Schools/Smith/Staff',
+  '/Schools/Jones',
+  '/Schools/Jones/Students',
+  '/District Office',
+];
+const APPROVED_DEVICES = [
+  ['/Schools/Smith/Students', 420],
+  ['/Schools/Smith/Staff', 35],
+  ['/Schools/Jones/Students', 380],
+  ['/District Office', 12],
+];
+const APPROVED_TOTAL = 847;
 
 test('F1 the fixture domain holds the six units and 847 devices', () => {
   const fixtures = ouAccessFixtures();
   assert.deepEqual(
     fixtures.orgUnits.map(({ path }) => path),
-    OU_ACCESS_UNITS,
+    APPROVED_UNITS,
   );
-  assert.equal(OU_ACCESS_UNITS.length, 6);
-  assert.equal(fixtures.devices.length, OU_ACCESS_DEVICE_TOTAL);
-  for (const { path, count } of OU_ACCESS_DEVICE_COUNTS)
+  assert.equal(fixtures.devices.length, APPROVED_TOTAL);
+  for (const [path, count] of APPROVED_DEVICES)
     assert.equal(
       fixtures.devices.filter((device) => device.orgUnitPath === path).length,
       count,
@@ -46,47 +62,38 @@ test('F1 the fixture domain holds the six units and 847 devices', () => {
     );
   assert.ok(fixtures.devices.every((device) => device.status === 'ACTIVE'));
   const serials = fixtures.devices.map(({ serialNumber }) => serialNumber);
-  assert.equal(new Set(serials).size, OU_ACCESS_DEVICE_TOTAL);
+  assert.equal(new Set(serials).size, APPROVED_TOTAL);
   // The same call builds the same file, so every run serves the same data.
   assert.deepEqual(ouAccessFixtures(), fixtures);
 });
 
 test('S1 the switch refuses every conflicting run and answers null unset', () => {
   assert.equal(reviewScenario({}), null);
-  assert.equal(reviewScenario(REVIEW_ENV) === null, true);
-  assert.equal(
-    reviewScenario({ ...REVIEW_ENV, CC_REVIEW_SCENARIO: 'ou-access' }),
-    'ou-access',
-  );
-  assert.throws(() => reviewScenario({ CC_REVIEW_SCENARIO: 'other' }));
-  assert.throws(() => reviewScenario({ CC_REVIEW_SCENARIO: 'ou-access' }));
-  assert.throws(() =>
-    reviewScenario({
-      CC_REVIEW_SCENARIO: 'ou-access',
-      CC_CLIENT_REVIEW_GOOGLE: 'admin-sdk-mock',
-    }),
-  );
-  assert.throws(() =>
-    reviewScenario({
-      ...REVIEW_ENV,
-      CC_REVIEW_SCENARIO: 'ou-access',
-      CC_MOCK_INTEGRATION: '1',
-    }),
-  );
-  assert.throws(() =>
-    reviewScenario({
-      ...REVIEW_ENV,
-      CC_REVIEW_SCENARIO: 'ou-access',
-      CC_ENTITY_KIT_TIMING: '1',
-    }),
-  );
-  assert.throws(() =>
-    reviewScenario({
-      ...REVIEW_ENV,
-      CC_REVIEW_SCENARIO: 'ou-access',
-      CC_MOCK_TIER: 'small',
-    }),
-  );
+  assert.equal(reviewScenario(REVIEW_ENV), null);
+  assert.equal(reviewScenario(SCENARIO_ENV), 'ou-access');
+  const cases = [
+    [{ CC_REVIEW_SCENARIO: 'other' }, /must be unset or ou-access/],
+    [{ CC_REVIEW_SCENARIO: 'ou-access' }, /requires CC_CLIENT_REVIEW=1/],
+    [
+      { CC_REVIEW_SCENARIO: 'ou-access', CC_CLIENT_REVIEW: '1' },
+      /requires CC_CLIENT_REVIEW_GOOGLE=admin-sdk-mock/,
+    ],
+    [
+      { ...SCENARIO_ENV, CC_CLIENT_REVIEW_GOOGLE: 'google' },
+      /requires CC_CLIENT_REVIEW_GOOGLE=admin-sdk-mock/,
+    ],
+    [
+      { ...SCENARIO_ENV, CC_MOCK_INTEGRATION: '1' },
+      /refuses CC_MOCK_INTEGRATION/,
+    ],
+    [
+      { ...SCENARIO_ENV, CC_ENTITY_KIT_TIMING: '1' },
+      /refuses CC_ENTITY_KIT_TIMING/,
+    ],
+    [{ ...SCENARIO_ENV, CC_MOCK_TIER: 'small' }, /refuses CC_MOCK_TIER/],
+  ];
+  for (const [env, message] of cases)
+    assert.throws(() => reviewScenario(env), { message });
 });
 
 test('S2 only the scenario target sets the review scenario', async () => {
@@ -135,7 +142,7 @@ test('S3 the default configuration holds no fixtures key and the base spec', asy
     assert.deepEqual(scenarioConfig.domains[0].spec, OU_ACCESS_SPEC);
     assert.equal(scenario.tier, 'empty');
     const fixtures = JSON.parse(await readFile(scenario.fixtureFile, 'utf8'));
-    assert.equal(fixtures.devices.length, OU_ACCESS_DEVICE_TOTAL);
+    assert.equal(fixtures.devices.length, APPROVED_TOTAL);
     assert.equal((await stat(scenario.fixtureFile)).mode & 0o777, 0o600);
   } finally {
     await rm(directory, { recursive: true, force: true });
@@ -143,6 +150,9 @@ test('S3 the default configuration holds no fixtures key and the base spec', asy
 });
 
 test('R1 the chooser holds five buttons and the two scoped names', async () => {
+  // The provider maps each new subject to its display name.
+  assert.equal(reviewIdentities.get('tech-lee'), 'Lee Tran');
+  assert.equal(reviewIdentities.get('lead-diaz'), 'Ana Diaz');
   const page = await reviewIdentityPage(new URLSearchParams());
   const buttons = [
     ...page.matchAll(
