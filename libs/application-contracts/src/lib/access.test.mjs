@@ -3,10 +3,40 @@ import test from 'node:test';
 import { actionSchema } from './authorization.ts';
 import {
   ASSET_ACTIONS,
+  ACCESS_LIMITS,
+  accessAssignmentPageSchema,
+  accessAssignmentQuerySchema,
+  accessAssignmentRecordSchema,
+  accessCollectionDetailSchema,
+  accessCollectionListSchema,
+  accessCollectionRecordSchema,
+  accessDeleteResultSchema,
+  accessMeSchema,
+  accessOrgUnitsSchema,
+  accessRejectionSchema,
+  accessRoleDetailSchema,
+  accessRoleListSchema,
+  accessRoleRecordSchema,
+  accessSaveResultSchema,
   assetActionIncludes,
+  assetActionLabels,
+  assetCoverageEntrySchema,
   assetCoverageSchema,
+  assetPermissionCatalogSchema,
   builtinRoleSchema,
+  collectionEntryInputSchema,
+  collectionEntryRecordSchema,
+  createAccessAssignmentSchema,
+  createAccessRoleSchema,
+  createOrgUnitCollectionSchema,
+  deleteAccessAssignmentSchema,
+  deleteAccessDefinitionSchema,
+  orgUnitHierarchySchema,
+  orgUnitHierarchyStateSchema,
   orgUnitIdSchema,
+  orgUnitRefreshSchema,
+  saveAccessRoleSchema,
+  saveOrgUnitCollectionSchema,
   wholeDomainActions,
 } from './access.ts';
 
@@ -99,4 +129,353 @@ test('an OrgUnit ID holds 1 to 128 letters, digits, colons, hyphens, or undersco
   for (const value of ['a'.repeat(129), '/', ' ', '', 'a b', 'a/b', 'é'])
     assert.throws(() => orgUnitIdSchema.parse(value), `${value} is accepted`);
   assert.equal(orgUnitIdSchema.parse('a'.repeat(128)), 'a'.repeat(128));
+});
+
+/** The example IDs of the X1 and X2 checks. */
+const IDS = {
+  principal: '00000000-0000-4000-8000-000000000011',
+  role: '00000000-0000-4000-8000-000000000012',
+  collection: '00000000-0000-4000-8000-000000000013',
+  assignment: '00000000-0000-4000-8000-000000000014',
+  receipt: '00000000-0000-4000-8000-000000000015',
+  correlation: '00000000-0000-4000-8000-000000000016',
+};
+const ROLE_EXAMPLE = {
+  roleId: IDS.role,
+  name: 'Smith Reader',
+  builtin: null,
+  revision: 1,
+  permissions: ['devices:read'],
+};
+const COLLECTION_EXAMPLE = {
+  collectionId: IDS.collection,
+  name: 'Smith Elementary',
+  revision: 1,
+  entries: [
+    {
+      orgUnitId: '03ph8a2z1smith',
+      includeDescendants: true,
+      lastKnownPath: '/Schools/Smith',
+    },
+  ],
+};
+const ASSIGNMENT_EXAMPLE = {
+  assignmentId: IDS.assignment,
+  principalId: IDS.principal,
+  roleId: IDS.role,
+  collectionId: null,
+};
+const HIERARCHY_EXAMPLE = {
+  revision: 1,
+  refreshedAt: '2026-12-08T12:00:00+00:00',
+  unitCount: 11,
+  failure: null,
+};
+const ORG_UNIT_EXAMPLE = {
+  orgUnitId: '03ph8a2z1smith',
+  orgUnitPath: '/Schools/Smith',
+  name: 'Smith',
+  parentOrgUnitId: '03ph8a2z1schools',
+};
+const ENTRY_EXAMPLE = {
+  orgUnitId: '03ph8a2z1smith',
+  includeDescendants: true,
+};
+
+/** X1: one valid example per section 8 schema (scope item 11). */
+test('X1: each section 8 schema accepts one valid example', () => {
+  const examples = [
+    [assetCoverageEntrySchema, { action: 'devices:read', coverage: 'scoped' }],
+    [
+      accessMeSchema,
+      {
+        assetCoverage: [{ action: 'devices:read', coverage: 'all' }],
+        scopeRevision: 3,
+        assignments: [{ roleName: 'Smith Reader', collectionName: null }],
+      },
+    ],
+    [
+      assetPermissionCatalogSchema,
+      {
+        areas: [
+          {
+            area: 'devices',
+            permissions: [
+              {
+                action: 'devices:read',
+                label: 'Device Read',
+                includes: [],
+                wholeDomain: false,
+              },
+            ],
+          },
+        ],
+      },
+    ],
+    [accessRoleRecordSchema, ROLE_EXAMPLE],
+    [
+      accessRoleDetailSchema,
+      { ...ROLE_EXAMPLE, coverage: ['devices:read', 'devices:write'] },
+    ],
+    [
+      accessRoleListSchema,
+      {
+        items: [
+          {
+            roleId: IDS.role,
+            name: 'Smith Reader',
+            builtin: 'asset-super-admin',
+            permissionCount: 1,
+            assignmentCount: 0,
+            revision: 1,
+          },
+        ],
+      },
+    ],
+    [
+      createAccessRoleSchema,
+      { name: 'Smith Reader', permissions: ['devices:read'] },
+    ],
+    [
+      saveAccessRoleSchema,
+      {
+        expectedRevision: 1,
+        name: 'Smith Reader',
+        permissions: ['devices:read'],
+      },
+    ],
+    [deleteAccessDefinitionSchema, { expectedRevision: 1 }],
+    [orgUnitHierarchyStateSchema, 'granted'],
+    [orgUnitHierarchySchema, HIERARCHY_EXAMPLE],
+    [
+      accessOrgUnitsSchema,
+      { hierarchy: HIERARCHY_EXAMPLE, units: [ORG_UNIT_EXAMPLE] },
+    ],
+    [
+      orgUnitRefreshSchema,
+      {
+        hierarchy: HIERARCHY_EXAMPLE,
+        units: [ORG_UNIT_EXAMPLE],
+        state: 'denied',
+      },
+    ],
+    [collectionEntryInputSchema, ENTRY_EXAMPLE],
+    [
+      createOrgUnitCollectionSchema,
+      { name: 'Smith Elementary', entries: [ENTRY_EXAMPLE] },
+    ],
+    [
+      saveOrgUnitCollectionSchema,
+      {
+        expectedRevision: 2,
+        name: 'Smith Elementary',
+        entries: [ENTRY_EXAMPLE],
+      },
+    ],
+    [
+      collectionEntryRecordSchema,
+      { ...ENTRY_EXAMPLE, lastKnownPath: '/Schools/Smith' },
+    ],
+    [accessCollectionRecordSchema, COLLECTION_EXAMPLE],
+    [
+      accessCollectionDetailSchema,
+      {
+        collectionId: IDS.collection,
+        name: 'Smith Elementary',
+        revision: 2,
+        entries: [
+          {
+            orgUnitId: '03ph8a2z1smith',
+            orgUnitPath: '/Schools/Smith',
+            lastKnownPath: '/Schools/Smith',
+            includeDescendants: true,
+            missing: false,
+            coveredUnitCount: 4,
+          },
+        ],
+      },
+    ],
+    [
+      accessCollectionListSchema,
+      {
+        items: [
+          {
+            collectionId: IDS.collection,
+            name: 'Smith Elementary',
+            entryCount: 1,
+            missingCount: 0,
+            assignmentCount: 0,
+            revision: 1,
+          },
+        ],
+      },
+    ],
+    [accessAssignmentRecordSchema, ASSIGNMENT_EXAMPLE],
+    [
+      createAccessAssignmentSchema,
+      {
+        principalId: IDS.principal,
+        roleId: IDS.role,
+        collectionId: null,
+      },
+    ],
+    [deleteAccessAssignmentSchema, {}],
+    [
+      accessAssignmentQuerySchema,
+      { offset: '0', limit: '100', principalId: IDS.principal },
+    ],
+    [
+      accessAssignmentPageSchema,
+      {
+        total: 1,
+        items: [
+          {
+            assignmentId: null,
+            principal: {
+              id: IDS.principal,
+              displayName: 'Ana Diaz',
+              enabled: true,
+            },
+            role: {
+              roleId: IDS.role,
+              name: 'Smith Reader',
+              builtin: null,
+            },
+            collection: {
+              collectionId: IDS.collection,
+              name: 'Smith Elementary',
+            },
+            source: 'platform-users',
+          },
+        ],
+      },
+    ],
+    [
+      accessSaveResultSchema,
+      {
+        receiptId: IDS.receipt,
+        correlationId: IDS.correlation,
+        role: ROLE_EXAMPLE,
+        affectedPrincipals: 2,
+      },
+    ],
+    [
+      accessSaveResultSchema,
+      {
+        receiptId: IDS.receipt,
+        correlationId: IDS.correlation,
+        collection: COLLECTION_EXAMPLE,
+        affectedPrincipals: 0,
+      },
+    ],
+    [
+      accessSaveResultSchema,
+      {
+        receiptId: IDS.receipt,
+        correlationId: IDS.correlation,
+        assignment: ASSIGNMENT_EXAMPLE,
+        affectedPrincipals: 1,
+      },
+    ],
+    [
+      accessDeleteResultSchema,
+      {
+        receiptId: IDS.receipt,
+        correlationId: IDS.correlation,
+        affectedPrincipals: 0,
+      },
+    ],
+    [accessRejectionSchema, { reason: 'in-use', assignmentCount: 2 }],
+  ];
+  for (const [index, [schema, example]] of examples.entries())
+    assert.doesNotThrow(() => schema.parse(example), `example ${index}`);
+  assert.deepEqual(accessAssignmentQuerySchema.parse({}), {
+    offset: 0,
+    limit: 50,
+  });
+  for (const action of ASSET_ACTIONS)
+    assert.equal(typeof assetActionLabels[action], 'string', action);
+  assert.equal(Object.keys(assetActionLabels).length, ASSET_ACTIONS.length);
+});
+
+/** X1: the operator note of 2026-12-08, before the first hierarchy refresh. */
+test('X1: accessOrgUnitsSchema accepts a customer without a hierarchy row', () => {
+  assert.deepEqual(accessOrgUnitsSchema.parse({ hierarchy: null, units: [] }), {
+    hierarchy: null,
+    units: [],
+  });
+});
+
+/** X1: the refused examples of scope item 11. */
+test('X1: the section 8 schemas refuse the invalid examples of scope item 11', () => {
+  const entries = (count) =>
+    Array.from({ length: count }, (_, index) => ({
+      orgUnitId: `03sav${String(index).padStart(4, '0')}`,
+      includeDescendants: false,
+    }));
+  const refuse = (schema, example) =>
+    assert.throws(() => schema.parse(example));
+  refuse(createOrgUnitCollectionSchema, {
+    name: 'Big',
+    entries: entries(ACCESS_LIMITS.entries + 1),
+  });
+  const [first] = entries(1);
+  refuse(createOrgUnitCollectionSchema, {
+    name: 'Twice',
+    entries: [first, { ...first }],
+  });
+  refuse(createAccessRoleSchema, {
+    name: '😀'.repeat(101),
+    permissions: ['devices:read'],
+  });
+  assert.equal(
+    createAccessRoleSchema.parse({
+      name: '😀'.repeat(100),
+      permissions: ['devices:read'],
+    }).name,
+    '😀'.repeat(100),
+  );
+  refuse(createAccessRoleSchema, { name: 'Empty', permissions: [] });
+  refuse(createAccessRoleSchema, {
+    name: 'Non-asset',
+    permissions: ['platform-users:manage'],
+  });
+  refuse(deleteAccessDefinitionSchema, { expectedRevision: 0 });
+  refuse(saveAccessRoleSchema, {
+    expectedRevision: 0,
+    name: 'Zero',
+    permissions: ['devices:read'],
+  });
+  refuse(createAccessRoleSchema, {
+    name: 'Extra',
+    permissions: ['devices:read'],
+    extra: true,
+  });
+  refuse(deleteAccessAssignmentSchema, { assignmentId: IDS.assignment });
+  refuse(accessAssignmentQuerySchema, { limit: '101' });
+});
+
+/** X2: the reason list of the suite (scope item 11). */
+test('X2: accessRejectionSchema lists exactly the 8.5 reasons plus limit-reached', () => {
+  assert.deepEqual(accessRejectionSchema.shape.reason.options, [
+    'name-invalid',
+    'collection-empty',
+    'entry-unknown',
+    'permission-invalid',
+    'collection-required',
+    'name-taken',
+    'revision-changed',
+    'in-use',
+    'builtin-fixed',
+    'assignment-exists',
+    'access-reloaded',
+    'limit-reached',
+  ]);
+  assert.throws(() =>
+    accessRejectionSchema.parse({
+      reason: 'limit-reached',
+      assignmentCount: -1,
+    }),
+  );
+  assert.throws(() => accessRejectionSchema.parse({ reason: 'unchanged' }));
 });

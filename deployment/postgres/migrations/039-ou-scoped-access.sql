@@ -894,3 +894,489 @@ $$;
 -- two EXECUTE grants from deployment/postgres/index.mjs, and no other role calls them.
 REVOKE ALL ON FUNCTION cc.reserve_sync_follow_up(text,text,uuid,uuid),
   cc.abandon_sync_follow_up(text,text,uuid) FROM PUBLIC;
+
+-- Section 12: the access saves of OU design 7.5 (B17 to B20, E2 to E4).
+-- Every save takes the global access lock and checks the actor first, through cc.invitation_actor
+-- (004-application-invitations.sql:23-34, OU design :238). Every refusal runs before the first
+-- write, so it changes no row, writes no receipt, and writes no event. A successful save writes one
+-- receipt and one event in its transaction, and recomputes each affected principal (B17).
+
+-- The three record answers of scope item 8. The permissions hold the catalog order.
+CREATE FUNCTION cc.access_role_answer(p_role uuid) RETURNS jsonb
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path=pg_catalog,cc AS $$
+  SELECT jsonb_build_object('roleId',r.role_id,'name',r.name,'builtin',r.builtin,
+    'revision',r.revision,
+    'permissions',COALESCE((SELECT jsonb_agg(ra.action ORDER BY array_position(
+      ARRAY['devices:read','devices:write','devices:deprovision','devices:bulk-actions',
+        'devices:commands','devices:wipe','devices:status','devices:export','users:read',
+        'users:schema-manage','users:write','users:bulk-actions','jobs:read','jobs:manage']::text[],
+      ra.action))
+      FROM cc.access_role_actions ra WHERE ra.role_id=r.role_id),'[]'::jsonb))
+  FROM cc.access_roles r WHERE r.role_id=p_role;
+$$;
+
+CREATE FUNCTION cc.access_collection_answer(p_collection uuid) RETURNS jsonb
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path=pg_catalog,cc AS $$
+  SELECT jsonb_build_object('collectionId',c.collection_id,'name',c.name,'revision',c.revision,
+    'entries',COALESCE((SELECT jsonb_agg(jsonb_build_object('orgUnitId',e.org_unit_id,
+      'includeDescendants',e.include_descendants,'lastKnownPath',e.last_known_path)
+      ORDER BY e.org_unit_id)
+      FROM cc.org_unit_collection_entries e WHERE e.collection_id=c.collection_id),'[]'::jsonb))
+  FROM cc.org_unit_collections c WHERE c.collection_id=p_collection;
+$$;
+
+CREATE FUNCTION cc.access_assignment_answer(p_assignment uuid) RETURNS jsonb
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path=pg_catalog,cc AS $$
+  SELECT jsonb_build_object('assignmentId',a.assignment_id,'principalId',a.principal_id,
+    'roleId',a.role_id,'collectionId',a.collection_id)
+  FROM cc.access_assignments a WHERE a.assignment_id=p_assignment;
+$$;
+
+-- The entry list of scope item 3 row 6: objects with exactly orgUnitId (EC6) and a boolean
+-- includeDescendants, one entry per OrgUnit, and at least one entry (default 11).
+CREATE FUNCTION cc.check_collection_entries(p_entries jsonb) RETURNS void
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,cc AS $$
+BEGIN
+  IF p_entries IS NULL OR jsonb_typeof(p_entries)<>'array' THEN
+    RAISE EXCEPTION 'The collection entries are invalid.' USING ERRCODE='22023';
+  END IF;
+  IF EXISTS(SELECT 1 FROM jsonb_array_elements(p_entries) e WHERE
+    CASE WHEN jsonb_typeof(e.value)<>'object' THEN true ELSE
+      (e.value-ARRAY['orgUnitId','includeDescendants'])<>'{}'::jsonb OR
+      jsonb_typeof(e.value->'orgUnitId') IS DISTINCT FROM 'string' OR
+      COALESCE(e.value->>'orgUnitId' !~ '^[A-Za-z0-9:_-]{1,128}$',true) OR
+      jsonb_typeof(e.value->'includeDescendants') IS DISTINCT FROM 'boolean'
+    END) THEN
+    RAISE EXCEPTION 'The collection entries are invalid.' USING ERRCODE='22023';
+  END IF;
+  IF (SELECT count(DISTINCT e.value->>'orgUnitId') FROM jsonb_array_elements(p_entries) e)
+      <>jsonb_array_length(p_entries) THEN
+    RAISE EXCEPTION 'The collection entries are invalid.' USING ERRCODE='22023';
+  END IF;
+  IF jsonb_array_length(p_entries)=0 THEN
+    RAISE EXCEPTION 'A collection needs an OrgUnit.'
+      USING ERRCODE='22023',DETAIL='collection-empty';
+  END IF;
+END;
+$$;
+
+-- An entry names a current unit of the collection customer, unless the saved collection holds it
+-- already, so a missing entry keeps its last known path (default 10). Without a connection no
+-- entry names a current unit, so each entry answers entry-unknown.
+CREATE FUNCTION cc.check_collection_units(p_entries jsonb,p_customer text,p_collection uuid)
+RETURNS void
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,cc AS $$
+BEGIN
+  IF p_customer IS NULL OR EXISTS(SELECT 1 FROM jsonb_array_elements(p_entries) e
+    WHERE NOT EXISTS(SELECT 1 FROM cc.org_units u
+        WHERE u.customer_id=p_customer AND u.org_unit_id=e.value->>'orgUnitId')
+      AND NOT EXISTS(SELECT 1 FROM cc.org_unit_collection_entries saved_entry
+        WHERE saved_entry.collection_id=p_collection AND
+          saved_entry.org_unit_id=e.value->>'orgUnitId')) THEN
+    RAISE EXCEPTION 'The entry names no current OrgUnit.'
+      USING ERRCODE='22023',DETAIL='entry-unknown';
+  END IF;
+END;
+$$;
+
+-- The one receipt and the one event of a successful save (B17, scope item 7). The answer reuses
+-- the receipt ID.
+CREATE FUNCTION cc.record_access_change(p_actor uuid,p_correlation uuid,p_subject text,
+  p_subject_id uuid,p_previous jsonb,p_next jsonb,p_affected uuid[],p_event text) RETURNS uuid
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,cc AS $$
+DECLARE receipt uuid:=gen_random_uuid();
+BEGIN
+  INSERT INTO cc.access_definition_changes(id,actor_id,correlation_id,subject,subject_id,previous,
+    next,affected_principals)
+    VALUES(receipt,p_actor,p_correlation,p_subject,p_subject_id,p_previous,p_next,
+      COALESCE(p_affected,'{}'::uuid[]));
+  INSERT INTO cc.security_events(id,actor_id,event,correlation_id,target_id,resource_scope)
+    VALUES(gen_random_uuid(),p_actor,p_event,p_correlation,p_subject_id,'{"kind":"platform"}');
+  RETURN receipt;
+END;
+$$;
+
+CREATE FUNCTION cc.create_access_role(p_actor uuid,p_version integer,p_name text,
+  p_permissions text[],p_correlation uuid) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,cc AS $$
+DECLARE v_role uuid:=gen_random_uuid(); v_receipt uuid;
+BEGIN
+  -- Guard A1: the actor holds current platform-users:manage, under the global access lock.
+  PERFORM cc.invitation_actor(p_actor,p_version,'platform-users:manage');
+  IF p_correlation IS NULL THEN
+    RAISE EXCEPTION 'The correlation identifier is required.' USING ERRCODE='22023';
+  END IF;
+  -- Guard N2: a name holds 1 to 100 code points and is not only white space.
+  IF p_name IS NULL OR char_length(p_name) NOT BETWEEN 1 AND 100 OR
+    p_name ~ '^[[:space:]]*$' THEN
+    RAISE EXCEPTION 'The name is invalid.' USING ERRCODE='22023',DETAIL='name-invalid';
+  END IF;
+  -- Guard P1: the permission list holds distinct asset actions only.
+  IF p_permissions IS NULL OR cardinality(p_permissions)=0 OR
+    (SELECT count(DISTINCT a.action) FROM unnest(p_permissions) AS a(action))
+      <>cardinality(p_permissions) OR
+    EXISTS(SELECT 1 FROM unnest(p_permissions) AS a(action) WHERE NOT EXISTS(
+      SELECT 1 FROM cc.asset_actions x WHERE x.action=a.action)) THEN
+    RAISE EXCEPTION 'The permission list is invalid.'
+      USING ERRCODE='22023',DETAIL='permission-invalid';
+  END IF;
+  -- Guard N1: no role holds the name without letter case.
+  IF EXISTS(SELECT 1 FROM cc.access_roles r WHERE lower(r.name)=lower(p_name)) THEN
+    RAISE EXCEPTION 'The name is taken.' USING DETAIL='name-taken';
+  END IF;
+  -- Guard L1: the role count includes the two built-in roles (E4).
+  IF (SELECT count(*) FROM cc.access_roles)>=200 THEN
+    RAISE EXCEPTION 'The role limit is reached.' USING DETAIL='limit-reached';
+  END IF;
+  INSERT INTO cc.access_roles(role_id,name,revision,changed_at,changed_by)
+    VALUES(v_role,p_name,1,clock_timestamp(),p_actor);
+  INSERT INTO cc.access_role_actions(role_id,action)
+    SELECT v_role,a.action FROM unnest(p_permissions) AS a(action);
+  -- A create affects nobody (scope item 7).
+  v_receipt:=cc.record_access_change(p_actor,p_correlation,'role',v_role,NULL,
+    cc.access_role_answer(v_role),'{}'::uuid[],'role-changed');
+  RETURN jsonb_build_object('receiptId',v_receipt,'correlationId',p_correlation,
+    'role',cc.access_role_answer(v_role),'affectedPrincipals',0);
+END;
+$$;
+
+CREATE FUNCTION cc.save_access_role(p_actor uuid,p_version integer,p_role uuid,p_expected integer,
+  p_name text,p_permissions text[],p_correlation uuid) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,cc AS $$
+DECLARE v_role cc.access_roles; v_previous jsonb; v_affected uuid[]; v_receipt uuid;
+BEGIN
+  -- Guard A1: the global access lock, then the actor check (004:23-34).
+  PERFORM cc.invitation_actor(p_actor,p_version,'platform-users:manage');
+  IF p_correlation IS NULL THEN
+    RAISE EXCEPTION 'The correlation identifier is required.' USING ERRCODE='22023';
+  END IF;
+  -- Guard G3: an unknown role answers SQL NULL before any other check.
+  SELECT * INTO v_role FROM cc.access_roles r WHERE r.role_id=p_role FOR UPDATE;
+  IF NOT FOUND THEN RETURN NULL; END IF;
+  -- Guard B20: the definition of a built-in role stays fixed (Q8).
+  IF v_role.builtin IS NOT NULL THEN
+    RAISE EXCEPTION 'A built-in role is fixed.' USING DETAIL='builtin-fixed';
+  END IF;
+  -- Guard V1: the saved revision is the stored revision (E2).
+  IF p_expected IS DISTINCT FROM v_role.revision THEN
+    RAISE EXCEPTION 'The definition changed.' USING DETAIL='revision-changed';
+  END IF;
+  -- Guard N2: the name rule of a create.
+  IF p_name IS NULL OR char_length(p_name) NOT BETWEEN 1 AND 100 OR
+    p_name ~ '^[[:space:]]*$' THEN
+    RAISE EXCEPTION 'The name is invalid.' USING ERRCODE='22023',DETAIL='name-invalid';
+  END IF;
+  -- Guard P1: the permission rule of a create.
+  IF p_permissions IS NULL OR cardinality(p_permissions)=0 OR
+    (SELECT count(DISTINCT a.action) FROM unnest(p_permissions) AS a(action))
+      <>cardinality(p_permissions) OR
+    EXISTS(SELECT 1 FROM unnest(p_permissions) AS a(action) WHERE NOT EXISTS(
+      SELECT 1 FROM cc.asset_actions x WHERE x.action=a.action)) THEN
+    RAISE EXCEPTION 'The permission list is invalid.'
+      USING ERRCODE='22023',DETAIL='permission-invalid';
+  END IF;
+  -- Guard N1: the name rule excludes the saved role itself.
+  IF EXISTS(SELECT 1 FROM cc.access_roles r
+    WHERE lower(r.name)=lower(p_name) AND r.role_id<>p_role) THEN
+    RAISE EXCEPTION 'The name is taken.' USING DETAIL='name-taken';
+  END IF;
+  v_previous:=cc.access_role_answer(p_role);
+  UPDATE cc.access_roles SET name=p_name,revision=v_role.revision+1,changed_at=clock_timestamp(),
+    changed_by=p_actor WHERE role_id=p_role;
+  DELETE FROM cc.access_role_actions ra WHERE ra.role_id=p_role;
+  INSERT INTO cc.access_role_actions(role_id,action)
+    SELECT p_role,a.action FROM unnest(p_permissions) AS a(action);
+  -- Guard K1 and B17: each holder takes one recompute and one permission version step.
+  SELECT COALESCE(array_agg(DISTINCT a.principal_id ORDER BY a.principal_id),'{}'::uuid[])
+    INTO v_affected FROM cc.access_assignments a WHERE a.role_id=p_role;
+  IF cardinality(v_affected)>0 THEN
+    PERFORM cc.recompute_access_scope(v_affected);
+    UPDATE cc.application_principals p SET permission_version=p.permission_version+1
+      WHERE p.id=ANY(v_affected);
+  END IF;
+  v_receipt:=cc.record_access_change(p_actor,p_correlation,'role',p_role,v_previous,
+    cc.access_role_answer(p_role),v_affected,'role-changed');
+  RETURN jsonb_build_object('receiptId',v_receipt,'correlationId',p_correlation,
+    'role',cc.access_role_answer(p_role),'affectedPrincipals',cardinality(v_affected));
+END;
+$$;
+
+CREATE FUNCTION cc.delete_access_role(p_actor uuid,p_version integer,p_role uuid,
+  p_expected integer,p_correlation uuid) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,cc AS $$
+DECLARE v_role cc.access_roles; v_previous jsonb; v_count integer; v_receipt uuid;
+BEGIN
+  PERFORM cc.invitation_actor(p_actor,p_version,'platform-users:manage');
+  IF p_correlation IS NULL THEN
+    RAISE EXCEPTION 'The correlation identifier is required.' USING ERRCODE='22023';
+  END IF;
+  -- Guard G3: an unknown role answers SQL NULL.
+  SELECT * INTO v_role FROM cc.access_roles r WHERE r.role_id=p_role FOR UPDATE;
+  IF NOT FOUND THEN RETURN NULL; END IF;
+  -- Guard B20: a built-in role is never deleted (Q8).
+  IF v_role.builtin IS NOT NULL THEN
+    RAISE EXCEPTION 'A built-in role is fixed.' USING DETAIL='builtin-fixed';
+  END IF;
+  -- Guard V1: the stored revision (E2).
+  IF p_expected IS DISTINCT FROM v_role.revision THEN
+    RAISE EXCEPTION 'The definition changed.' USING DETAIL='revision-changed';
+  END IF;
+  -- Guard B19: an assigned role is never deleted, and the count reaches the hint.
+  SELECT count(*) INTO v_count FROM cc.access_assignments a WHERE a.role_id=p_role;
+  IF v_count>0 THEN
+    RAISE EXCEPTION 'The role is in use.' USING DETAIL='in-use',HINT=v_count::text;
+  END IF;
+  v_previous:=cc.access_role_answer(p_role);
+  DELETE FROM cc.access_roles r WHERE r.role_id=p_role;
+  v_receipt:=cc.record_access_change(p_actor,p_correlation,'role',p_role,v_previous,NULL,
+    '{}'::uuid[],'role-changed');
+  RETURN jsonb_build_object('receiptId',v_receipt,'correlationId',p_correlation,
+    'affectedPrincipals',0);
+END;
+$$;
+
+CREATE FUNCTION cc.create_org_unit_collection(p_actor uuid,p_version integer,p_name text,
+  p_entries jsonb,p_correlation uuid) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,cc AS $$
+DECLARE v_collection uuid:=gen_random_uuid(); v_customer text; v_receipt uuid;
+BEGIN
+  PERFORM cc.invitation_actor(p_actor,p_version,'platform-users:manage');
+  IF p_correlation IS NULL THEN
+    RAISE EXCEPTION 'The correlation identifier is required.' USING ERRCODE='22023';
+  END IF;
+  -- Guard N2: the name rule.
+  IF p_name IS NULL OR char_length(p_name) NOT BETWEEN 1 AND 100 OR
+    p_name ~ '^[[:space:]]*$' THEN
+    RAISE EXCEPTION 'The name is invalid.' USING ERRCODE='22023',DETAIL='name-invalid';
+  END IF;
+  -- Guard C1: the entry list shape, its distinct IDs, and its one entry at least.
+  PERFORM cc.check_collection_entries(p_entries);
+  SELECT c.customer_id INTO v_customer FROM cc.google_connection c WHERE c.singleton;
+  -- Guard C1 and default 10: each entry names a current unit of the customer.
+  PERFORM cc.check_collection_units(p_entries,v_customer,NULL);
+  -- Guard N1: no collection of the customer holds the name without letter case.
+  IF EXISTS(SELECT 1 FROM cc.org_unit_collections c
+    WHERE c.customer_id=v_customer AND lower(c.name)=lower(p_name)) THEN
+    RAISE EXCEPTION 'The name is taken.' USING DETAIL='name-taken';
+  END IF;
+  -- Guard L1: 500 collections of the customer and 500 entries (E4).
+  IF (SELECT count(*) FROM cc.org_unit_collections c WHERE c.customer_id=v_customer)>=500 OR
+    jsonb_array_length(p_entries)>500 THEN
+    RAISE EXCEPTION 'The collection limit is reached.' USING DETAIL='limit-reached';
+  END IF;
+  INSERT INTO cc.org_unit_collections(collection_id,customer_id,name,revision,changed_at,changed_by)
+    VALUES(v_collection,v_customer,p_name,1,clock_timestamp(),p_actor);
+  INSERT INTO cc.org_unit_collection_entries(collection_id,org_unit_id,include_descendants,
+    last_known_path)
+    SELECT v_collection,e.value->>'orgUnitId',(e.value->>'includeDescendants')::boolean,
+      u.org_unit_path
+    FROM jsonb_array_elements(p_entries) e
+    JOIN cc.org_units u ON u.customer_id=v_customer AND u.org_unit_id=e.value->>'orgUnitId';
+  -- A create affects nobody (scope item 7).
+  v_receipt:=cc.record_access_change(p_actor,p_correlation,'collection',v_collection,NULL,
+    cc.access_collection_answer(v_collection),'{}'::uuid[],'collection-changed');
+  RETURN jsonb_build_object('receiptId',v_receipt,'correlationId',p_correlation,
+    'collection',cc.access_collection_answer(v_collection),'affectedPrincipals',0);
+END;
+$$;
+
+CREATE FUNCTION cc.save_org_unit_collection(p_actor uuid,p_version integer,p_collection uuid,
+  p_expected integer,p_name text,p_entries jsonb,p_correlation uuid) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,cc AS $$
+DECLARE v_collection cc.org_unit_collections; v_previous jsonb; v_affected uuid[]; v_receipt uuid;
+BEGIN
+  PERFORM cc.invitation_actor(p_actor,p_version,'platform-users:manage');
+  IF p_correlation IS NULL THEN
+    RAISE EXCEPTION 'The correlation identifier is required.' USING ERRCODE='22023';
+  END IF;
+  -- Guard G3: an unknown collection answers SQL NULL.
+  SELECT * INTO v_collection FROM cc.org_unit_collections c WHERE c.collection_id=p_collection
+    FOR UPDATE;
+  IF NOT FOUND THEN RETURN NULL; END IF;
+  -- Guard V1: the stored revision (E2).
+  IF p_expected IS DISTINCT FROM v_collection.revision THEN
+    RAISE EXCEPTION 'The definition changed.' USING DETAIL='revision-changed';
+  END IF;
+  -- Guard N2: the name rule.
+  IF p_name IS NULL OR char_length(p_name) NOT BETWEEN 1 AND 100 OR
+    p_name ~ '^[[:space:]]*$' THEN
+    RAISE EXCEPTION 'The name is invalid.' USING ERRCODE='22023',DETAIL='name-invalid';
+  END IF;
+  -- Guard C1: the entry list shape, its distinct IDs, and its one entry at least.
+  PERFORM cc.check_collection_entries(p_entries);
+  -- Guard C1 and default 10: a kept entry may name a missing unit, and a new one may not.
+  PERFORM cc.check_collection_units(p_entries,v_collection.customer_id,p_collection);
+  -- Guard N1: the name rule excludes the saved collection itself.
+  IF EXISTS(SELECT 1 FROM cc.org_unit_collections c
+    WHERE c.customer_id=v_collection.customer_id AND lower(c.name)=lower(p_name) AND
+      c.collection_id<>p_collection) THEN
+    RAISE EXCEPTION 'The name is taken.' USING DETAIL='name-taken';
+  END IF;
+  -- Guard L1: 500 entries (E4).
+  IF jsonb_array_length(p_entries)>500 THEN
+    RAISE EXCEPTION 'The collection limit is reached.' USING DETAIL='limit-reached';
+  END IF;
+  v_previous:=cc.access_collection_answer(p_collection);
+  -- Guard C2 and default 10: a kept entry takes the current path of its unit, and a kept missing
+  -- entry keeps its last known path.
+  INSERT INTO cc.org_unit_collection_entries(collection_id,org_unit_id,include_descendants,
+    last_known_path)
+    SELECT p_collection,e.value->>'orgUnitId',(e.value->>'includeDescendants')::boolean,
+      COALESCE(u.org_unit_path,(SELECT saved_entry.last_known_path
+        FROM cc.org_unit_collection_entries saved_entry
+        WHERE saved_entry.collection_id=p_collection AND
+          saved_entry.org_unit_id=e.value->>'orgUnitId'))
+    FROM jsonb_array_elements(p_entries) e
+    LEFT JOIN cc.org_units u ON u.customer_id=v_collection.customer_id AND
+      u.org_unit_id=e.value->>'orgUnitId'
+    ON CONFLICT (collection_id,org_unit_id) DO UPDATE SET
+      include_descendants=EXCLUDED.include_descendants,last_known_path=EXCLUDED.last_known_path;
+  DELETE FROM cc.org_unit_collection_entries old
+    WHERE old.collection_id=p_collection AND NOT EXISTS(
+      SELECT 1 FROM jsonb_array_elements(p_entries) e
+      WHERE e.value->>'orgUnitId'=old.org_unit_id);
+  UPDATE cc.org_unit_collections SET name=p_name,revision=v_collection.revision+1,
+    changed_at=clock_timestamp(),changed_by=p_actor WHERE collection_id=p_collection;
+  -- Guard K2 and B17: each holder takes one recompute and one permission version step.
+  SELECT COALESCE(array_agg(DISTINCT a.principal_id ORDER BY a.principal_id),'{}'::uuid[])
+    INTO v_affected FROM cc.access_assignments a WHERE a.collection_id=p_collection;
+  IF cardinality(v_affected)>0 THEN
+    PERFORM cc.recompute_access_scope(v_affected);
+    UPDATE cc.application_principals p SET permission_version=p.permission_version+1
+      WHERE p.id=ANY(v_affected);
+  END IF;
+  v_receipt:=cc.record_access_change(p_actor,p_correlation,'collection',p_collection,v_previous,
+    cc.access_collection_answer(p_collection),v_affected,'collection-changed');
+  RETURN jsonb_build_object('receiptId',v_receipt,'correlationId',p_correlation,
+    'collection',cc.access_collection_answer(p_collection),
+    'affectedPrincipals',cardinality(v_affected));
+END;
+$$;
+
+CREATE FUNCTION cc.delete_org_unit_collection(p_actor uuid,p_version integer,p_collection uuid,
+  p_expected integer,p_correlation uuid) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,cc AS $$
+DECLARE v_collection cc.org_unit_collections; v_previous jsonb; v_count integer; v_receipt uuid;
+BEGIN
+  PERFORM cc.invitation_actor(p_actor,p_version,'platform-users:manage');
+  IF p_correlation IS NULL THEN
+    RAISE EXCEPTION 'The correlation identifier is required.' USING ERRCODE='22023';
+  END IF;
+  -- Guard G3: an unknown collection answers SQL NULL.
+  SELECT * INTO v_collection FROM cc.org_unit_collections c WHERE c.collection_id=p_collection
+    FOR UPDATE;
+  IF NOT FOUND THEN RETURN NULL; END IF;
+  -- Guard V1: the stored revision (E2).
+  IF p_expected IS DISTINCT FROM v_collection.revision THEN
+    RAISE EXCEPTION 'The definition changed.' USING DETAIL='revision-changed';
+  END IF;
+  -- Guard B19: an assigned collection is never deleted, and the count reaches the hint.
+  SELECT count(*) INTO v_count FROM cc.access_assignments a WHERE a.collection_id=p_collection;
+  IF v_count>0 THEN
+    RAISE EXCEPTION 'The collection is in use.' USING DETAIL='in-use',HINT=v_count::text;
+  END IF;
+  v_previous:=cc.access_collection_answer(p_collection);
+  DELETE FROM cc.org_unit_collections c WHERE c.collection_id=p_collection;
+  v_receipt:=cc.record_access_change(p_actor,p_correlation,'collection',p_collection,v_previous,
+    NULL,'{}'::uuid[],'collection-changed');
+  RETURN jsonb_build_object('receiptId',v_receipt,'correlationId',p_correlation,
+    'affectedPrincipals',0);
+END;
+$$;
+
+CREATE FUNCTION cc.create_access_assignment(p_actor uuid,p_version integer,p_principal uuid,
+  p_role uuid,p_collection uuid,p_correlation uuid) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,cc AS $$
+DECLARE v_assignment uuid:=gen_random_uuid(); v_principal cc.application_principals;
+  v_role cc.access_roles; v_collection cc.org_unit_collections; v_affected uuid[]; v_receipt uuid;
+BEGIN
+  PERFORM cc.invitation_actor(p_actor,p_version,'platform-users:manage');
+  IF p_correlation IS NULL THEN
+    RAISE EXCEPTION 'The correlation identifier is required.' USING ERRCODE='22023';
+  END IF;
+  -- Guard G3: an unknown principal, role, or collection answers SQL NULL before any other check.
+  SELECT * INTO v_principal FROM cc.application_principals p WHERE p.id=p_principal FOR UPDATE;
+  IF NOT FOUND THEN RETURN NULL; END IF;
+  SELECT * INTO v_role FROM cc.access_roles r WHERE r.role_id=p_role FOR UPDATE;
+  IF NOT FOUND THEN RETURN NULL; END IF;
+  IF p_collection IS NOT NULL THEN
+    SELECT * INTO v_collection FROM cc.org_unit_collections c
+      WHERE c.collection_id=p_collection FOR UPDATE;
+    IF NOT FOUND THEN RETURN NULL; END IF;
+  END IF;
+  -- Guard B20: no assignment names the Platform Admin role (Q8).
+  IF v_role.builtin='platform-admin' THEN
+    RAISE EXCEPTION 'A built-in role is fixed.' USING DETAIL='builtin-fixed';
+  END IF;
+  -- Guard G1 and default 13: Asset Super Admin needs no collection, and an ordinary role needs one.
+  IF v_role.builtin='asset-super-admin' AND p_collection IS NOT NULL THEN
+    RAISE EXCEPTION 'The collection is invalid.'
+      USING ERRCODE='22023',DETAIL='collection-required';
+  END IF;
+  IF v_role.builtin IS NULL AND p_collection IS NULL THEN
+    RAISE EXCEPTION 'The collection is required.'
+      USING ERRCODE='22023',DETAIL='collection-required';
+  END IF;
+  -- Guard G2: the same principal, role, and collection form one assignment (E3).
+  IF EXISTS(SELECT 1 FROM cc.access_assignments a WHERE a.principal_id=p_principal AND
+    a.role_id=p_role AND a.collection_id IS NOT DISTINCT FROM p_collection) THEN
+    RAISE EXCEPTION 'The assignment exists.' USING DETAIL='assignment-exists';
+  END IF;
+  -- Guard L1: 50 assignments of one platform user (E4).
+  IF (SELECT count(*) FROM cc.access_assignments a WHERE a.principal_id=p_principal)>=50 THEN
+    RAISE EXCEPTION 'The assignment limit is reached.' USING DETAIL='limit-reached';
+  END IF;
+  INSERT INTO cc.access_assignments(assignment_id,principal_id,role_id,collection_id)
+    VALUES(v_assignment,p_principal,p_role,p_collection);
+  -- Guard K2 and B17: the principal takes one recompute and one permission version step.
+  v_affected:=ARRAY[p_principal];
+  PERFORM cc.recompute_access_scope(v_affected);
+  UPDATE cc.application_principals p SET permission_version=p.permission_version+1
+    WHERE p.id=p_principal;
+  v_receipt:=cc.record_access_change(p_actor,p_correlation,'assignment',v_assignment,NULL,
+    cc.access_assignment_answer(v_assignment),v_affected,'assignment-changed');
+  RETURN jsonb_build_object('receiptId',v_receipt,'correlationId',p_correlation,
+    'assignment',cc.access_assignment_answer(v_assignment),'affectedPrincipals',1);
+END;
+$$;
+
+CREATE FUNCTION cc.delete_access_assignment(p_actor uuid,p_version integer,p_assignment uuid,
+  p_correlation uuid) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,cc AS $$
+DECLARE v_assignment cc.access_assignments; v_previous jsonb; v_affected uuid[]; v_receipt uuid;
+BEGIN
+  PERFORM cc.invitation_actor(p_actor,p_version,'platform-users:manage');
+  IF p_correlation IS NULL THEN
+    RAISE EXCEPTION 'The correlation identifier is required.' USING ERRCODE='22023';
+  END IF;
+  -- Guard G3: an unknown assignment answers SQL NULL.
+  SELECT * INTO v_assignment FROM cc.access_assignments a WHERE a.assignment_id=p_assignment
+    FOR UPDATE;
+  IF NOT FOUND THEN RETURN NULL; END IF;
+  v_previous:=cc.access_assignment_answer(p_assignment);
+  DELETE FROM cc.access_assignments a WHERE a.assignment_id=p_assignment;
+  -- Guard K2 and B17: the principal takes one recompute and one permission version step.
+  v_affected:=ARRAY[v_assignment.principal_id];
+  PERFORM cc.recompute_access_scope(v_affected);
+  UPDATE cc.application_principals p SET permission_version=p.permission_version+1
+    WHERE p.id=v_assignment.principal_id;
+  v_receipt:=cc.record_access_change(p_actor,p_correlation,'assignment',p_assignment,v_previous,
+    NULL,v_affected,'assignment-changed');
+  RETURN jsonb_build_object('receiptId',v_receipt,'correlationId',p_correlation,
+    'affectedPrincipals',1);
+END;
+$$;
+
+-- The eight save functions take their EXECUTE grants from deployment/postgres/index.mjs. The
+-- helpers stay private to their SECURITY DEFINER callers, and no role reads a receipt directly.
+REVOKE ALL ON FUNCTION cc.create_access_role(uuid,integer,text,text[],uuid),
+  cc.save_access_role(uuid,integer,uuid,integer,text,text[],uuid),
+  cc.delete_access_role(uuid,integer,uuid,integer,uuid),
+  cc.create_org_unit_collection(uuid,integer,text,jsonb,uuid),
+  cc.save_org_unit_collection(uuid,integer,uuid,integer,text,jsonb,uuid),
+  cc.delete_org_unit_collection(uuid,integer,uuid,integer,uuid),
+  cc.create_access_assignment(uuid,integer,uuid,uuid,uuid,uuid),
+  cc.delete_access_assignment(uuid,integer,uuid,uuid),
+  cc.access_role_answer(uuid),cc.access_collection_answer(uuid),cc.access_assignment_answer(uuid),
+  cc.check_collection_entries(jsonb),cc.check_collection_units(jsonb,text,uuid),
+  cc.record_access_change(uuid,uuid,text,uuid,jsonb,jsonb,uuid[],text) FROM PUBLIC;

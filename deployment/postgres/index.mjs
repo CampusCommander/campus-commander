@@ -519,17 +519,29 @@ export async function migrate(client, { runtimeRole, migrations } = {}) {
         cc.finish_device_write_confirm(uuid,integer,text,uuid,uuid) TO ${role}`);
     }
     if (migrations.some(({ id }) => id === '039-ou-scoped-access')) {
-      // The hierarchy and scope reads of the access pages, and the five calls of the API and the
-      // worker. The publish, the recompute, and every row rule stay private to their
-      // SECURITY DEFINER callers (scope item 9 of S1-B1).
-      await client.query(`GRANT SELECT ON cc.org_units, cc.org_unit_hierarchy, cc.access_scope_paths TO ${role};
+      // The hierarchy and scope reads of the access pages, the six definition tables of the save
+      // answers, and the thirteen calls of the API and the worker. The publish, the recompute, the
+      // save helpers, and every row rule stay private to their SECURITY DEFINER callers (scope
+      // item 9 of S1-B1 and S1-B4). The runtime role holds no write on any table, and no grant on
+      // cc.access_definition_changes.
+      await client.query(`GRANT SELECT ON cc.org_units, cc.org_unit_hierarchy, cc.access_scope_paths,
+        cc.asset_actions, cc.access_roles, cc.access_role_actions, cc.org_unit_collections,
+        cc.org_unit_collection_entries, cc.access_assignments TO ${role};
         GRANT EXECUTE ON FUNCTION cc.asset_coverage(uuid,integer,text),
         cc.asset_covers_domain(uuid,integer,text),
         cc.publish_sync_org_units(text,text,uuid,uuid,jsonb,text),
         cc.org_unit_refresh_credential(uuid,integer,text,integer),
         cc.refresh_org_units(uuid,integer,text,integer,jsonb,text,uuid),
         cc.reserve_sync_follow_up(text,text,uuid,uuid),
-        cc.abandon_sync_follow_up(text,text,uuid) TO ${role}`);
+        cc.abandon_sync_follow_up(text,text,uuid),
+        cc.create_access_role(uuid,integer,text,text[],uuid),
+        cc.save_access_role(uuid,integer,uuid,integer,text,text[],uuid),
+        cc.delete_access_role(uuid,integer,uuid,integer,uuid),
+        cc.create_org_unit_collection(uuid,integer,text,jsonb,uuid),
+        cc.save_org_unit_collection(uuid,integer,uuid,integer,text,jsonb,uuid),
+        cc.delete_org_unit_collection(uuid,integer,uuid,integer,uuid),
+        cc.create_access_assignment(uuid,integer,uuid,uuid,uuid,uuid),
+        cc.delete_access_assignment(uuid,integer,uuid,uuid) TO ${role}`);
     }
   } finally {
     await client.query('SELECT pg_advisory_unlock($1::bigint)', [LOCK]);
