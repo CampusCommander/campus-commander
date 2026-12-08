@@ -52,15 +52,19 @@ test('the asset catalog is the 14 actions of OU design 7.2', () => {
       `${action} is not an application action`,
     );
   for (const action of NON_ASSET_ACTIONS) {
-    assert.ok(!ASSET_ACTIONS.includes(action), `${action} is not an asset action`);
+    assert.ok(
+      !ASSET_ACTIONS.includes(action),
+      `${action} is not an asset action`,
+    );
     assert.ok(actionSchema.options.includes(action), `${action} is unknown`);
   }
 });
 
 test('each action includes the actions of its Includes column', () => {
-  assert.deepEqual(Object.keys(assetActionIncludes).sort(), [
-    ...ASSET_ACTIONS,
-  ].sort());
+  assert.deepEqual(
+    Object.keys(assetActionIncludes).sort(),
+    [...ASSET_ACTIONS].sort(),
+  );
   for (const action of ASSET_ACTIONS)
     assert.deepEqual(
       [...assetActionIncludes[action]].sort(),

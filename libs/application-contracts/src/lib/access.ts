@@ -56,7 +56,10 @@ export const assetCoverageSchema = z.enum(['all', 'scoped']);
 export type AssetCoverage = z.infer<typeof assetCoverageSchema>;
 
 /** The two built-in roles of default 18. Their names come from approved state 01. */
-export const builtinRoleSchema = z.enum(['platform-admin', 'asset-super-admin']);
+export const builtinRoleSchema = z.enum([
+  'platform-admin',
+  'asset-super-admin',
+]);
 export type BuiltinRole = z.infer<typeof builtinRoleSchema>;
 
 /** A Google OrgUnit ID: 1 to 128 letters, digits, colons, hyphens, or underscores (EC6). */
