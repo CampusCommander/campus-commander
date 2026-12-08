@@ -238,12 +238,12 @@ export async function prepareOuAccessReview({
       operatorPath,
       '--mock-control',
       `http://${mock.name}:8080`,
-      '--issuer',
-      issuer,
-      '--subject',
-      OU_ACCESS_SUBJECTS[0],
-      '--subject',
-      OU_ACCESS_SUBJECTS[1],
+      ...OU_ACCESS_SUBJECTS.flatMap((subject) => [
+        '--issuer',
+        issuer,
+        '--subject',
+        subject,
+      ]),
     ),
   );
 
