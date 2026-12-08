@@ -3,7 +3,13 @@ import { mkdtemp, readFile, rm, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { writeMockConfiguration } from './admin-sdk-mock-fixture.mjs';
+import {
+  MOCK_DISTRICT_NAME,
+  MOCK_PRIMARY_DOMAIN,
+  MOCK_RATES,
+  MOCK_SEED,
+  writeMockConfiguration,
+} from './admin-sdk-mock-fixture.mjs';
 import { reviewIdentityPage } from './client-review-identity.mjs';
 import {
   OU_ACCESS_DEVICE_COUNTS,
@@ -109,10 +115,10 @@ test('S3 the default configuration holds no fixtures key and the base spec', asy
     assert.equal('fixtures' in baseConfig.domains[0], false);
     assert.deepEqual(baseConfig.domains[0].spec, {
       tier: 'small',
-      seed: 'campus-commander-review',
-      name: 'Easton Consulting',
-      primaryDomain: 'easton-consulting.com',
-      rates: { noSupportDate: 0.012, neverSynced: 0.006 },
+      seed: MOCK_SEED,
+      name: MOCK_DISTRICT_NAME,
+      primaryDomain: MOCK_PRIMARY_DOMAIN,
+      rates: MOCK_RATES,
       customSchemas: true,
     });
 
