@@ -329,9 +329,16 @@ export async function qualifyEntityReadScope({
       );
 
     await check('D4 the scoped page answers the row on its exact scope path', async () => {
-      assert.ok(
-        (await scopedIds()).includes('s1b6-exact'),
-        'The in-scope row answers.',
+      const fixture = new Set([
+        's1b6-exact',
+        's1b6-child',
+        's1b6-other',
+        's1b6-users',
+      ]);
+      assert.deepEqual(
+        (await scopedIds()).filter((id) => fixture.has(id)),
+        ['s1b6-exact'],
+        'The page answers only the exact path.',
       );
     });
 

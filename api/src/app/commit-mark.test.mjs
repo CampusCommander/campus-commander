@@ -187,30 +187,21 @@ test('M5: an audit row through the pool and through a transaction client leaves 
 });
 
 test('M6: the principal read of authenticate leaves no mark', async () => {
-  const database = {
-    connection: {
-      async query() {
-        return {
-          rows: [
-            {
-              id: principalId,
-              display_name: 'Test person',
-              permissions: ['identity:read'],
-              permission_version: 4,
-              grants: [],
-              preferences: { theme: 'system', navigationCollapsed: false },
-            },
-          ],
-        };
+  const pool = poolWith(async () => ({
+    rows: [
+      {
+        id: principalId,
+        display_name: 'Test person',
+        permissions: ['identity:read'],
+        permission_version: 4,
+        grants: [],
+        preferences: { theme: 'system', navigationCollapsed: false },
       },
-    },
-    async audit() {
-      /* The audit row sets no mark. */
-    },
-  };
+    ],
+  }));
   const service = new AuthService(
     { deployment: { phase: 3 }, auth: { sessionIdleSeconds: 1800 } },
-    database,
+    databaseService(pool),
     sessionCache(),
     {},
     {},
@@ -223,6 +214,7 @@ test('M6: the principal read of authenticate leaves no mark', async () => {
     );
     assert.equal(requestMarked(), false);
   });
+  assert.equal(pool.statements.length, 1, 'One principal read.');
 });
 
 test('M7: two interleaved requests keep separate marks', async () => {
