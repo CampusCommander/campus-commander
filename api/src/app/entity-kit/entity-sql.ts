@@ -4,6 +4,7 @@
  * Every builder takes the descriptor first and the scope as a required argument. A missing
  * scope throws, so a forgotten argument fails closed (section 6, rule 3).
  */
+import type { Action } from '@campus/application-contracts';
 import type {
   Add,
   EntityDescriptor,
@@ -354,19 +355,19 @@ export function entityInventorySql(
   descriptor: {
     readonly inventory: EntityInventory;
     readonly scopeColumn?: string;
+    readonly readAction?: Action;
   },
   scope: ReadScope,
   customerId: string,
 ): SqlStatement {
   requireScope(scope);
+  const values: unknown[] = [customerId];
   // The scoped page total is a later read (S1 design :170). This builder refuses the scoped
   // member, so a caller cannot serve the FULL_ACCESS count as a scoped count.
-  if (scope.coverage !== 'all')
+  if (scopeClause(descriptor, scope, values))
     throw new TypeError('The scoped page total is not built.');
-  const values: unknown[] = [customerId];
-  const scoped = scopeClause(descriptor, scope, values);
   return {
-    text: `SELECT ${descriptor.inventory.countColumn},observed_at FROM ${descriptor.inventory.table} WHERE customer_id=$1${scoped ? ` AND ${scoped}` : ''}`,
+    text: `SELECT ${descriptor.inventory.countColumn},observed_at FROM ${descriptor.inventory.table} WHERE customer_id=$1`,
     values,
   };
 }
