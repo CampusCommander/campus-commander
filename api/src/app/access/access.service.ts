@@ -306,13 +306,15 @@ export class AccessService {
         'This action requires additional permission.',
       );
     if (code === '22023') {
-      const rejection =
-        detail === undefined
-          ? null
-          : accessRejectionSchema.safeParse({ reason: detail });
-      return rejection?.success
+      // The refusal table of Scope item 2: without a DETAIL the built 400 answers, a DETAIL of
+      // accessRejectionSchema answers 400 with its reason, and any other DETAIL answers 503.
+      if (detail === undefined) return new BadRequestException();
+      const rejection = accessRejectionSchema.safeParse({ reason: detail });
+      return rejection.success
         ? new BadRequestException({ reason: rejection.data.reason })
-        : new BadRequestException();
+        : new ServiceUnavailableException({
+            reason: 'access-store-unavailable',
+          });
     }
     if (code === 'P0001') {
       const rejection = accessRejectionSchema.safeParse({ reason: detail });
@@ -397,9 +399,11 @@ export class AccessService {
   }
 
   async role(roleId: string) {
-    const row = roleRowSchema.parse(
-      await this.row(ROLE_SQL, [roleId, catalog]),
-    );
+    const raw = await this.row(ROLE_SQL, [roleId, catalog]);
+    // ROLE_SQL answers zero rows for an unknown ID, and `row()` answers undefined. The route
+    // answers the built 404 before any output parse (OU :298).
+    if (raw === undefined) throw new NotFoundException();
+    const row = roleRowSchema.parse(raw);
     if (row.role === null) throw new NotFoundException();
     // A built-in role lists every asset action in both (B20). An ordinary role lists the selected
     // actions and their includes, in catalog order.
@@ -421,22 +425,28 @@ export class AccessService {
   }
 
   async collection(collectionId: string) {
-    const row = collectionRowSchema.parse(
-      await this.row(COLLECTION_SQL, [collectionId]),
-    );
+    const raw = await this.row(COLLECTION_SQL, [collectionId]);
+    // COLLECTION_SQL answers zero rows for an unknown ID. The route answers the built 404 before
+    // any output parse (OU :298).
+    if (raw === undefined) throw new NotFoundException();
+    const row = collectionRowSchema.parse(raw);
     if (row.collection === null || row.collection === undefined)
       throw new NotFoundException();
     return accessCollectionDetailSchema.parse(row.collection);
   }
 
   async assignments(query: AccessAssignmentQuery) {
+    // The query schema accepts either letter case of a UUID, and PostgreSQL answers the canonical
+    // lower-case text. Filter with one spelling on both sides, so an upper-case request keeps its
+    // rows.
+    const principalId = query.principalId?.toLowerCase();
     const rows = z
       .array(assignmentDbRowSchema)
       .parse(await this.rows(ASSIGNMENTS_SQL, []))
       .filter(
         (row) =>
-          query.principalId === undefined ||
-          row.principal_id === query.principalId,
+          principalId === undefined ||
+          row.principal_id.toLowerCase() === principalId,
       )
       .sort(compareAssignments);
     return accessAssignmentPageSchema.parse({

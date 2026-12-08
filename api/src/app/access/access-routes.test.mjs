@@ -580,6 +580,8 @@ async function call(method, path, body, overrides = {}) {
     headers.origin ??= origin;
     headers['x-csrf-token'] ??= CSRF;
   }
+  // A test can drop a default header, so the request reaches the guard without it (H2).
+  for (const name of overrides.omit ?? []) delete headers[name];
   const response = await fetch(`${origin}${path}`, {
     method,
     headers,
@@ -667,16 +669,27 @@ test('H1: without a session cookie each of the 17 routes answers 401 and runs no
   }
 });
 
-test('H2: each of the nine POST routes refuses a wrong origin, a missing CSRF token, and a text body', async () => {
+test('H2: each of the nine POST routes refuses a wrong origin, an absent CSRF token, and a text body', async () => {
   for (const [method, path, kind] of writeRoutes) {
-    for (const variant of ['origin', 'csrf', 'type']) {
+    for (const variant of ['origin', 'csrf-absent', 'csrf-wrong', 'type']) {
       const db = happyDatabase();
       arrange(db, [READ, MANAGE]);
       const headers = {};
       if (variant === 'origin') headers.origin = 'http://example.org';
-      if (variant === 'csrf') headers['x-csrf-token'] = 'b'.repeat(64);
+      if (variant === 'csrf-wrong') headers['x-csrf-token'] = 'b'.repeat(64);
       if (variant === 'type') headers['content-type'] = 'text/plain';
-      const answer = await call(method, path, {}, { headers });
+      const answer = await call(
+        method,
+        path,
+        {},
+        {
+          headers,
+          // The absent variant drops the default token, so the guard sees no header at all.
+          ...(variant === 'csrf-absent'
+            ? { omit: ['x-csrf-token'] }
+            : {}),
+        },
+      );
       assert.equal(answer.status, 403, `${path} ${variant}`);
       assert.equal(db.calls.length, 0, `${path} ${variant}`);
       assert.deepEqual(auditEvents, [
@@ -840,6 +853,14 @@ test('H7: each save function maps SQL NULL, 42501, DETAIL, HINT, and the unknown
       },
       400,
       (body) => assert.equal(body.message, 'Bad Request'),
+    ],
+    [
+      '22023 unknown detail',
+      () => {
+        throw failure('22023', 'other-detail');
+      },
+      503,
+      (body) => assert.deepEqual(body, { reason: 'access-store-unavailable' }),
     ],
     [
       'P0001 in-use',
@@ -1072,8 +1093,10 @@ test('S3: the worst collection body reaches the save statement with 500 entries'
     orgUnitId: `${'a'.repeat(120)}${String(index).padStart(8, '0')}`,
     includeDescendants: index % 2 === 0,
   }));
-  const name = `${'😀'.repeat(50)}${'x'.repeat(50)}`;
+  // 100 code points, each a non-BMP surrogate pair: 200 UTF-16 code units, 1,200 escaped bytes.
+  const name = '😀'.repeat(100);
   assert.equal([...name].length, 100);
+  assert.equal(name.length, 200);
   const body = { expectedRevision: 2, name, entries };
   const db = happyDatabase();
   arrange(db, [READ, MANAGE]);
@@ -1130,13 +1153,26 @@ test('the assignments page sorts, filters by principal, and pages after the sort
       collection_name: null,
       source: 'assignment',
     },
+    {
+      // The second row source for the same principal: an enabled full platform administrator.
+      assignment_id: null,
+      principal_id: PRINCIPAL_ID,
+      display_name: 'Lee Tran',
+      enabled: true,
+      role_id: PLATFORM_ADMIN,
+      role_name: 'Platform Admin',
+      builtin: 'platform-admin',
+      collection_id: null,
+      collection_name: null,
+      source: 'platform-users',
+    },
   ];
   const db = database([["'assignment'::text AS source", rows]]);
   arrange(db, [READ]);
 
   const first = await call('GET', '/api/access/assignments?limit=2');
   assert.equal(first.status, 200);
-  assert.equal(first.body.total, 3);
+  assert.equal(first.body.total, 4);
   assert.deepEqual(
     first.body.items.map((row) => [
       row.principal.displayName,
@@ -1150,17 +1186,35 @@ test('the assignments page sorts, filters by principal, and pages after the sort
   );
 
   const second = await call('GET', `/api/access/assignments?offset=2&limit=2`);
-  assert.equal(second.body.total, 3);
-  assert.equal(second.body.items.length, 1);
+  assert.equal(second.body.total, 4);
+  assert.equal(second.body.items.length, 2);
 
+  // The query schema accepts an upper-case UUID spelling. PostgreSQL answers the canonical
+  // lower-case text, so the filter must compare both spellings as one UUID.
+  const upper = PRINCIPAL_ID.toUpperCase();
   const filtered = await call(
     'GET',
-    `/api/access/assignments?principalId=${PRINCIPAL_ID}`,
+    `/api/access/assignments?principalId=${upper}`,
   );
-  assert.equal(filtered.body.total, 2);
+  assert.equal(filtered.status, 200);
+  assert.equal(filtered.body.total, 3);
+  assert.equal(filtered.body.items.length, 3);
   assert.ok(
     filtered.body.items.every((row) => row.principal.id === PRINCIPAL_ID),
   );
+  assert.deepEqual(
+    [...new Set(filtered.body.items.map((row) => row.source))].sort(),
+    ['assignment', 'platform-users'],
+  );
+
+  // Offset and limit apply after the filter and the sort, with the upper-case spelling.
+  const paged = await call(
+    'GET',
+    `/api/access/assignments?principalId=${upper}&limit=1&offset=1`,
+  );
+  assert.equal(paged.body.total, 3);
+  assert.equal(paged.body.items.length, 1);
+  assert.equal(paged.body.items[0].principal.id, PRINCIPAL_ID);
 });
 
 test('the role detail lists the selected and included actions for a built-in role (D4)', async () => {
@@ -1187,7 +1241,23 @@ test('the role detail lists the selected and included actions for a built-in rol
   assert.deepEqual(answer.body.permissions, answer.body.coverage);
 });
 
-test('an unknown role and an unknown collection answer 404', async () => {
+test('an unknown role and an unknown collection answer 404 before the output parse', async () => {
+  // ROLE_SQL and COLLECTION_SQL answer zero rows for an unknown ID: the real shapes.
+  for (const [label, needle] of [
+    ['role', "'permissions',COALESCE"],
+    ['collection', "'coveredUnitCount'"],
+  ]) {
+    const empty = database([[needle, []]]);
+    arrange(empty, [READ]);
+    const path =
+      label === 'role'
+        ? `/api/access/roles/${'99999999-9999-4999-8999-999999999999'}`
+        : `/api/access/collections/${COLLECTION_ID}`;
+    const answer = await call('GET', path);
+    assert.equal(answer.status, 404, `${label} zero rows`);
+    assert.equal(empty.calls.length, 1, `${label} zero rows`);
+  }
+  // The null record shapes also answer 404.
   const missingRole = database([["'permissions',COALESCE", [{ role: null }]]]);
   arrange(missingRole, [READ]);
   const role = await call(
