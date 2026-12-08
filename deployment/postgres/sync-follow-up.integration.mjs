@@ -48,6 +48,14 @@ export async function qualifySyncFollowUp({
   };
   await migrator.query('UPDATE cc.google_connection SET active=true');
   const sql = (text, values = []) => migrator.query(text, values);
+  // The reserve reads an existing state row. A database that no sync has touched yet takes one
+  // here, and the cleanup removes it when it was absent at the start.
+  for (const [table, key] of [
+    ['device_sync_state', 'device'],
+    ['user_sync_state', 'user'],
+  ])
+    if (!saved[key])
+      await sql(`INSERT INTO cc.${table}(customer_id) VALUES($1)`, [customer]);
   const answer = async (client, text, values) =>
     (await client.query(text, values)).rows[0]?.result;
   const check = async (name, body) => {
