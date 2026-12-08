@@ -753,19 +753,21 @@ export async function qualifySyncFollowUp({
 
     // A4: the abandon fence.
     for (const type of ['device', 'user']) {
+      const otherType = type === 'device' ? 'user' : 'device';
       await check(
-        `A4 ${type}: a claimed sync, another sync ID, and a finished header answer superseded and change no row`,
+        `A4 ${type}: a claimed sync, a missing header, another existing sync ID, and a finished header answer superseded and change no row`,
         async () => {
-          // Preconditions: person A4 with the platform <action> grant, and one reserved sync for each case.
+          // Preconditions: person A4 with both platform read grants, and one reserved sync for each case.
           await reset();
           const person = await personWithGrants(`a4-${type}`, [
-            readAction(type),
+            readAction('device'),
+            readAction('user'),
           ]);
-          const reserved = async () => {
-            await markFor(type, person, '-1 second');
+          const reserved = async (kind = type) => {
+            await markFor(kind, person, '-1 second');
             const id = randomUUID();
             jobs.push(id);
-            assert.deepEqual(await reserve(type, id), { outcome: 'reserved' });
+            assert.deepEqual(await reserve(kind, id), { outcome: 'reserved' });
             return id;
           };
           // A claimed sync.
@@ -779,17 +781,42 @@ export async function qualifySyncFollowUp({
           assert.deepEqual(await stateOf(type), stateBefore);
           assert.deepEqual(await headerOf(claimed), headerBefore);
           assert.equal((await stateOf(type)).follow_up_by, null);
-          // Another sync ID.
+          // A missing header.
           await reset();
-          const other = await reserved();
+          const current = await reserved();
           stateBefore = await stateOf(type);
-          headerBefore = await headerOf(other);
+          headerBefore = await headerOf(current);
           assert.deepEqual(await abandon(type, randomUUID()), {
             outcome: 'superseded',
           });
           assert.deepEqual(await stateOf(type), stateBefore);
-          assert.deepEqual(await headerOf(other), headerBefore);
+          assert.deepEqual(await headerOf(current), headerBefore);
           assert.equal((await stateOf(type)).follow_up_by, null);
+          // Another existing, running, and unfinished header under the same customer: the other
+          // entity's production reservation supplies it, and the state row still names `current`.
+          await reset();
+          const own = await reserved();
+          const sibling = await reserved(otherType);
+          const statesBefore = [await stateOf('device'), await stateOf('user')];
+          const headersBefore = [await headerOf(own), await headerOf(sibling)];
+          assert.deepEqual(
+            statesBefore.map((row) => row.follow_up_by),
+            [null, null],
+            'Both marks are clear before the call.',
+          );
+          assert.deepEqual(await abandon(type, sibling), {
+            outcome: 'superseded',
+          });
+          assert.deepEqual(
+            [await stateOf('device'), await stateOf('user')],
+            statesBefore,
+            'Another existing sync ID changes no state row.',
+          );
+          assert.deepEqual(
+            [await headerOf(own), await headerOf(sibling)],
+            headersBefore,
+            'Another existing sync ID changes no header.',
+          );
           // A finished header: the finish clears the state, so the state names the finished header
           // again to isolate the header fence.
           await reset();

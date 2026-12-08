@@ -197,7 +197,7 @@ test('J4: a throwing start abandons its own sync and the next mark still starts'
   );
 });
 
-test('J5: a throwing due read, reserve, or abandon leaves the tick resolved and the next tick reads again', async () => {
+test('J5: a throwing due read, reserve, or abandon leaves the tick resolved, the other due mark still runs, and the next tick reads again', async () => {
   // A due read that throws on the first tick only: the tick resolves, and the next tick reads.
   let dueReads = 0;
   const dueDatabase = tickDatabase({
@@ -216,10 +216,15 @@ test('J5: a throwing due read, reserve, or abandon leaves the tick resolved and 
   await dueService.tick();
   assert.equal(dueReads, 2, 'The next tick reads the marks again.');
 
-  // A reserve that throws on the first tick only: the tick resolves, and the next tick starts.
+  // A reserve that throws on the first mark of the first tick only: the second due mark still
+  // reserves and starts in the same tick, and the next tick reads both marks again.
+  let reserveDueReads = 0;
   let reserveCalls = 0;
   const reserveDatabase = tickDatabase({
-    due: [mark('device')],
+    due: () => {
+      reserveDueReads += 1;
+      return [mark('device'), mark('user', OTHER)];
+    },
     reserve: () => {
       reserveCalls += 1;
       if (reserveCalls === 1) throw new Error('The reserve failed.');
@@ -232,22 +237,47 @@ test('J5: a throwing due read, reserve, or abandon leaves the tick resolved and 
     orchestration: reserveOrchestration,
   });
   await reserveService.tick();
+  assert.equal(reserveDueReads, 1, 'The first tick reads the due marks once.');
+  assert.equal(
+    reserveCalls,
+    2,
+    'The second mark reserves in the same tick as the failed first reserve.',
+  );
+  const reserves = callsOf(reserveDatabase, 'cc.reserve_sync_follow_up');
+  const [secondCustomer, secondKind, secondSyncId, secondCorrelationId] =
+    reserves[1].values;
+  assert.deepEqual([secondCustomer, secondKind], [OTHER, 'user']);
   assert.deepEqual(
     reserveOrchestration.calls,
-    [],
-    'No start runs after a failed reserve.',
+    [
+      {
+        name: 'startUserSync',
+        input: {
+          customerId: OTHER,
+          syncId: secondSyncId,
+          correlationId: secondCorrelationId,
+        },
+      },
+    ],
+    'The second mark starts in the same tick.',
   );
   await reserveService.tick();
-  assert.equal(reserveCalls, 2);
-  assert.equal(
-    reserveOrchestration.calls.length,
-    1,
-    'The next tick starts the sync.',
+  assert.equal(reserveDueReads, 2, 'The next tick reads the marks again.');
+  assert.equal(reserveCalls, 4, 'The next tick reserves both marks.');
+  assert.deepEqual(
+    reserveOrchestration.calls.map((call) => call.name),
+    ['startUserSync', 'startDeviceSync', 'startUserSync'],
+    'The next tick starts both syncs.',
   );
 
-  // A throwing start and a throwing abandon: the tick resolves and the abandon error is ignored.
+  // A throwing start and a throwing abandon: the tick resolves, the abandon error is ignored,
+  // and the next tick after the error reads the marks again.
+  let abandonDueReads = 0;
   const abandonDatabase = tickDatabase({
-    due: [mark('user')],
+    due: () => {
+      abandonDueReads += 1;
+      return [mark('user')];
+    },
     reserve: () => ({ outcome: 'reserved' }),
     abandon: () => {
       throw new Error('The abandon failed.');
@@ -258,14 +288,27 @@ test('J5: a throwing due read, reserve, or abandon leaves the tick resolved and 
       throw new Error('The flow failed.');
     },
   });
-  await serviceOf({
+  const abandonService = serviceOf({
     database: abandonDatabase,
     orchestration: abandonOrchestration,
-  }).tick();
+  });
+  await abandonService.tick();
   assert.equal(
     callsOf(abandonDatabase, 'cc.abandon_sync_follow_up').length,
     1,
     'The abandon runs once and its failure does not escape the tick.',
   );
   assert.equal(abandonOrchestration.calls.length, 1);
+  assert.equal(abandonDueReads, 1);
+  await abandonService.tick();
+  assert.equal(
+    abandonDueReads,
+    2,
+    'The next tick after an abandon error reads the marks again.',
+  );
+  assert.equal(
+    callsOf(abandonDatabase, 'cc.abandon_sync_follow_up').length,
+    2,
+    'The second tick abandons again.',
+  );
 });
