@@ -35,8 +35,8 @@ import {
   wholeDomainActions,
   type SessionResponse,
 } from '@campus/application-contracts';
-import type { ConfigurationService } from '../configuration/configuration.service';
-import type { DatabaseService } from '../database/database.service';
+import { ConfigurationService } from '../configuration/configuration.service';
+import { DatabaseService } from '../database/database.service';
 import {
   ACCESS_CONNECTION_SQL,
   ACCESS_UNITS_SQL,

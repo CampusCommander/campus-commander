@@ -13,8 +13,36 @@ import esbuild from 'esbuild';
  * these requests.
  */
 registerHooks({
+  resolve(specifier, context, nextResolve) {
+    // The API's tsconfig names `deployment` and the two libs. The production build resolves them;
+    // this test names the same sources so the real `ConfigurationService` loads.
+    const alias = {
+      deployment: '../../../../deployment/src/index.ts',
+      '@campus/application-contracts':
+        '../../../../libs/application-contracts/src/index.ts',
+      '@campus/google-connection':
+        '../../../../libs/google-connection/src/index.ts',
+    }[specifier];
+    if (alias)
+      return nextResolve(new URL(alias, import.meta.url).href, context);
+    try {
+      return nextResolve(specifier, context);
+    } catch (error) {
+      // The deployment sources use extensionless relative imports, as the libs do.
+      if (
+        error.code === 'ERR_MODULE_NOT_FOUND' &&
+        specifier.startsWith('.') &&
+        context.parentURL?.includes('/deployment/')
+      )
+        return nextResolve(`${specifier}.ts`, context);
+      throw error;
+    }
+  },
   load(url, context, nextLoad) {
-    if (url.endsWith('.ts') && url.includes('/api/src/')) {
+    if (
+      url.endsWith('.ts') &&
+      (url.includes('/api/src/') || url.includes('/deployment/src/'))
+    ) {
       const file = fileURLToPath(url);
       const { code } = esbuild.transformSync(readFileSync(file, 'utf8'), {
         loader: 'ts',
@@ -38,13 +66,6 @@ const require = createRequire(import.meta.url);
 const { Module } = require('@nestjs/common');
 const { Reflector } = require('@nestjs/core');
 const { Test } = require('@nestjs/testing');
-
-/**
- * The configuration token. The controller and the guard read only `deployment` and `auth` from
- * it, and the real class parses the installer file. This test names the token and supplies the
- * two fields, so no test reads an installer file.
- */
-class ConfigurationService {}
 
 const ACTOR = '44444444-4444-4444-8444-444444444444';
 const ROLE_ID = '11111111-1111-4111-8111-111111111111';
@@ -414,6 +435,7 @@ before(async () => {
     refreshPortModule,
     authModule,
     authzModule,
+    configurationModule,
   ] = await Promise.all([
     import('./access.controller.ts'),
     import('../security.ts'),
@@ -423,6 +445,7 @@ before(async () => {
     import('./org-unit-refresh-port.ts'),
     import('../auth/auth.service.ts'),
     import('../auth/authorize-action.ts'),
+    import('../configuration/configuration.service.ts'),
   ]);
   const { AccessController } = controllerModule;
   const { ApplicationExceptionFilter, securityHeaders } = securityModule;
@@ -431,6 +454,7 @@ before(async () => {
   const { OrgUnitRefresh } = refreshModule;
   const { AuthService } = authModule;
   const { authorizeAction } = authzModule;
+  const { ConfigurationService } = configurationModule;
   assert.ok(refreshPortModule.createOrgUnitRefreshPort);
 
   configuration = { deployment: { phase: 3 }, auth: { publicOrigin: '' } };

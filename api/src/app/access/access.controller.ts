@@ -23,7 +23,7 @@ import {
 } from '@campus/application-contracts';
 import { AuthGuard, type AuthenticatedRequest } from '../auth/auth.guard';
 import { AuthService } from '../auth/auth.service';
-import type { ConfigurationService } from '../configuration/configuration.service';
+import { ConfigurationService } from '../configuration/configuration.service';
 import { AccessService } from './access.service';
 import { OrgUnitRefresh } from './org-unit-refresh';
 
