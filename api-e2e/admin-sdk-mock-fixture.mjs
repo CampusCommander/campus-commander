@@ -10,6 +10,11 @@ import {
   GOOGLE_SCHEMA_READ_SCOPE,
   GOOGLE_SCHEMA_WRITE_SCOPE,
 } from '../libs/application-contracts/src/lib/google-capabilities.ts';
+import {
+  OU_ACCESS_SCENARIO,
+  OU_ACCESS_SPEC,
+  ouAccessFixtures,
+} from './ou-access-review.mjs';
 
 /** The fixed review seed. A seed always yields the same customer ID and district. */
 export const MOCK_SEED = 'campus-commander-review';
@@ -17,6 +22,20 @@ export const MOCK_SEED = 'campus-commander-review';
 export const MOCK_DISTRICT_NAME = 'Easton Consulting';
 /** The primary domain of the review district. The mock derives its child domains. */
 export const MOCK_PRIMARY_DOMAIN = 'easton-consulting.com';
+/** The Fleet Status shares of the review district. */
+export const MOCK_RATES = { noSupportDate: 0.012, neverSynced: 0.006 };
+
+/** The domain specification of the base review district. */
+export function mockSpec(tier) {
+  return {
+    tier,
+    seed: MOCK_SEED,
+    name: MOCK_DISTRICT_NAME,
+    primaryDomain: MOCK_PRIMARY_DOMAIN,
+    rates: { ...MOCK_RATES },
+    customSchemas: true,
+  };
+}
 /** The tiers that CC_MOCK_TIER accepts. */
 export const MOCK_TIERS = ['small', 'medium', 'large', 'xlarge'];
 /** The hostnames the mock serves. The container carries them as network aliases. */
@@ -288,6 +307,69 @@ export function startMockExitGuard({
 }
 
 /**
+ * Write the mock configuration of one run.
+ *
+ * Without a scenario the file holds the base review district and no `fixtures`
+ * key. The `ou-access` scenario writes the fixture file of
+ * `docs/research/ou-scoped-access-planning-baseline.md` section 8 beside the
+ * configuration, and the one domain names it.
+ */
+export async function writeMockConfiguration({
+  directory,
+  tier,
+  delays,
+  scenario = null,
+}) {
+  const root = join(directory, 'admin-sdk-mock');
+  await mkdir(join(root, 'credentials'), { recursive: true, mode: 0o700 });
+  const configFile = join(root, 'admin-sdk-mock.json');
+  const caFile = join(root, 'ca.pem');
+  const readyFile = join(root, 'ready.json');
+  const keyFile = join(root, 'credentials', `${MOCK_SEED}.json`);
+  const fixtureFile = join(root, 'ou-access-fixtures.json');
+  const scenarioRun = scenario === OU_ACCESS_SCENARIO;
+  const domain = {
+    spec: scenarioRun ? { ...OU_ACCESS_SPEC } : mockSpec(tier),
+    ...(scenarioRun ? { fixtures: 'ou-access-fixtures.json' } : {}),
+    serviceAccounts: [{ out: keyFile, scopes: MOCK_SCOPES }],
+  };
+  await writeFile(
+    configFile,
+    `${JSON.stringify(
+      {
+        dataDir: join(root, 'data'),
+        caFile,
+        readyFile,
+        listen: {
+          google: { host: '0.0.0.0', port: 443 },
+          control: { host: '0.0.0.0', port: 8080 },
+        },
+        timing: { scale: 1, delays },
+        domains: [domain],
+      },
+      null,
+      2,
+    )}\n`,
+    { mode: 0o600 },
+  );
+  if (scenarioRun)
+    await writeFile(
+      fixtureFile,
+      `${JSON.stringify(ouAccessFixtures(), null, 2)}\n`,
+      { mode: 0o600 },
+    );
+  return {
+    root,
+    configFile,
+    caFile,
+    readyFile,
+    keyFile,
+    fixtureFile,
+    tier: domain.spec.tier,
+  };
+}
+
+/**
  * Start the Admin SDK mock on the harness network and wait for its ready signal.
  *
  * The mock runs the pinned package from this checkout, mounted read-only, on the
@@ -303,49 +385,18 @@ export async function startAdminSdkMock({
   nodeImage,
   tier,
   delays,
+  scenario = null,
   environment = {},
 }) {
   const name = `${network}-mock`;
   names.push(name);
-  const root = join(directory, 'admin-sdk-mock');
-  await mkdir(join(root, 'credentials'), { recursive: true, mode: 0o700 });
-  const configFile = join(root, 'admin-sdk-mock.json');
-  const caFile = join(root, 'ca.pem');
-  const readyFile = join(root, 'ready.json');
-  const keyFile = join(root, 'credentials', `${MOCK_SEED}.json`);
-  await writeFile(
-    configFile,
-    `${JSON.stringify(
-      {
-        dataDir: join(root, 'data'),
-        caFile,
-        readyFile,
-        listen: {
-          google: { host: '0.0.0.0', port: 443 },
-          control: { host: '0.0.0.0', port: 8080 },
-        },
-        timing: { scale: 1, delays },
-        domains: [
-          {
-            spec: {
-              tier,
-              seed: MOCK_SEED,
-              name: MOCK_DISTRICT_NAME,
-              primaryDomain: MOCK_PRIMARY_DOMAIN,
-              // The Fleet Status shares: Never 27 and No data 59 of 4,812 devices.
-              // The 0.6.0 admin defaults: super admins 2, delegated admins 0.0075, admins without 2-step 0.1.
-              rates: { noSupportDate: 0.012, neverSynced: 0.006 },
-              customSchemas: true,
-            },
-            serviceAccounts: [{ out: keyFile, scopes: MOCK_SCOPES }],
-          },
-        ],
-      },
-      null,
-      2,
-    )}\n`,
-    { mode: 0o600 },
-  );
+  const written = await writeMockConfiguration({
+    directory,
+    tier,
+    delays,
+    scenario,
+  });
+  const { root, configFile, caFile, readyFile, keyFile } = written;
   docker(
     'run',
     '-d',
@@ -454,7 +505,7 @@ export async function startAdminSdkMock({
   const mock = {
     name,
     watch,
-    tier,
+    tier: written.tier,
     delays,
     version,
     root,
