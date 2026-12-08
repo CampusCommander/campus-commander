@@ -32,6 +32,7 @@ import { qualifyDeviceWriteSwitch } from './device-write-switch.integration.mjs'
 import { qualifyDeviceWriteConfirm } from './device-write-confirm.integration.mjs';
 import { qualifyAccessScope } from './access-scope.integration.mjs';
 import { qualifySyncFollowUp } from './sync-follow-up.integration.mjs';
+import { qualifyAccessSaves } from './access-saves.integration.mjs';
 import { qualifyRestoredAccess } from './restore-access.integration.mjs';
 import { qualifyGoogleLifecycle } from './google-lifecycle.integration.mjs';
 import { qualifyGoogleHealth } from './google-health.integration.mjs';
@@ -870,6 +871,16 @@ try {
   );
   results.push(
     ...(await qualifySyncFollowUp({
+      runtime,
+      migrator: migrators[0],
+      connect,
+      close,
+      issuer,
+      password,
+    })),
+  );
+  results.push(
+    ...(await qualifyAccessSaves({
       runtime,
       migrator: migrators[0],
       connect,
