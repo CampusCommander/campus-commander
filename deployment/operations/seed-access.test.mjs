@@ -2,13 +2,26 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import test from 'node:test';
 import {
-  COLLECTION_DEFINITIONS,
   ROLE_DEFINITIONS,
   SEED_REFUSALS,
   SEED_SUBJECTS,
   parseSeedArguments,
   seedAccess,
 } from './seed-access.mjs';
+
+/** v2 notes state 17: the Building Technician holds Device Export. */
+const ROLE_BASELINE = [
+  [
+    'devices:read',
+    'devices:write',
+    'devices:bulk-actions',
+    'devices:commands',
+    'devices:status',
+    'devices:export',
+    'users:read',
+  ],
+  ['devices:read', 'users:read', 'jobs:read'],
+];
 
 /**
  * The guards of S1 design section 3.12 (scope item 10). Each check states its
@@ -333,11 +346,14 @@ test('W3 the calls name the two roles, three collections, and two assignments', 
   );
   assert.deepEqual(
     roleCalls.map(({ values }) => [values[2], values[3]]),
-    ROLE_DEFINITIONS.map(({ name, permissions }) => [name, permissions]),
+    [
+      ['Building Technician', ROLE_BASELINE[0]],
+      ['Tech Lead', ROLE_BASELINE[1]],
+    ],
   );
   assert.deepEqual(
     answer.roles.map(({ permissions }) => permissions),
-    [ROLE_DEFINITIONS[0].permissions, ROLE_DEFINITIONS[1].permissions],
+    ROLE_BASELINE,
   );
   const collectionCalls = client.statements.filter(({ text }) =>
     text.includes('cc.create_org_unit_collection'),
