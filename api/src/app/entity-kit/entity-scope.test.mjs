@@ -28,11 +28,12 @@ test('FULL_ACCESS adds no key part', () => {
   assert.deepEqual(scopeKeyParts(FULL_ACCESS), []);
 });
 
-test('FULL_ACCESS returns its IDs and its sync state unchanged', () => {
+test('FULL_ACCESS returns its IDs and its sync state unchanged', async () => {
   const ids = ['a', 'b'];
-  assert.equal(scopeIds(FULL_ACCESS, ids), ids);
+  const refused = async () => assert.fail('FULL_ACCESS reads no scope.');
+  assert.equal(await scopeIds(FULL_ACCESS, ids, refused), ids);
   const sync = { sequence: 3, items: [] };
-  assert.equal(scopeSync(FULL_ACCESS, sync), sync);
+  assert.equal(await scopeSync(FULL_ACCESS, sync, refused), sync);
 });
 
 test('FULL_ACCESS covers every domain', () => {
@@ -51,11 +52,106 @@ test('every reader refuses a missing scope', () => {
   for (const read of readers) assert.throws(read, TypeError);
 });
 
-test('the scoped form fails closed until OU slice S1 adds it', () => {
+test('every reader fails closed on an unknown coverage', async () => {
+  const unknown = { coverage: 'ou' };
   assert.throws(
-    () => scopeClause({ scopeColumn: 'i.org_unit_path' }, { coverage: 'ou' }),
-    /OU slice S1/,
+    () => scopeClause({ scopeColumn: 'i.org_unit_path' }, unknown, []),
+    TypeError,
   );
-  assert.throws(() => scopeClause({}, { coverage: 'ou' }), /scope column/);
-  assert.equal(scopeCoversDomain({ coverage: 'ou' }), false);
+  assert.throws(() => scopeKeyParts(unknown), TypeError);
+  assert.throws(() => scopeIds(unknown, ['a'], async () => ['a']), TypeError);
+  assert.throws(() => scopeSync(unknown, null, async (sync) => sync), TypeError);
+  assert.equal(scopeCoversDomain(unknown), false);
+});
+
+/** One scoped member with the two fields that the SQL names (S1 design 3.2). */
+const scoped = {
+  coverage: 'scoped',
+  principalId: '11111111-1111-4111-8111-111111111111',
+  actions: ['devices:read'],
+  revision: 4,
+  coversDomain: false,
+};
+
+test('the scoped clause binds the principal and the read action', () => {
+  const values = ['C0123456'];
+  const clause = scopeClause(
+    { scopeColumn: 'd.org_unit_path', readAction: 'devices:read' },
+    scoped,
+    values,
+  );
+  assert.deepEqual(values, ['C0123456', scoped.principalId, 'devices:read']);
+  assert.ok(clause.includes('s.principal_id=$2'));
+  assert.ok(clause.includes('s.action=$3'));
+  assert.ok(clause.includes('s.org_unit_path=d.org_unit_path'));
+  assert.ok(!clause.includes(scoped.principalId), 'The text holds no principal.');
+  assert.ok(!clause.includes('devices:read'), 'The text holds no action.');
+});
+
+test('the scoped clause refuses a missing column, action, or in-scope action', () => {
+  for (const descriptor of [
+    { readAction: 'devices:read' },
+    { scopeColumn: 'd.org_unit_path' },
+    { scopeColumn: 'd.org_unit_path', readAction: 'users:read' },
+  ]) {
+    const values = [];
+    assert.throws(() => scopeClause(descriptor, scoped, values), TypeError);
+    assert.deepEqual(values, [], 'A refused clause pushes no value.');
+  }
+});
+
+test('the scoped key parts hold the principal, the revision, and the actions', () => {
+  assert.deepEqual(scopeKeyParts(scoped), [
+    'scope',
+    scoped.principalId,
+    '4',
+    'devices:read',
+  ]);
+  assert.notDeepEqual(scopeKeyParts({ ...scoped, revision: 5 }), scopeKeyParts(scoped));
+});
+
+test('the scoped ID filter keeps the input order and drops an added ID', async () => {
+  const calls = [];
+  const inScope = async (ids) => {
+    calls.push(ids);
+    return ['b', 'c', 'a'];
+  };
+  assert.deepEqual(await scopeIds(scoped, ['a', 'b'], inScope), ['a', 'b']);
+  assert.deepEqual(calls, [['a', 'b']], 'One read per batch.');
+  assert.deepEqual(
+    await scopeIds(scoped, ['c', 'a'], async (ids) => ids.slice(0, 1)),
+    ['c'],
+    'An input ID that the read leaves out is dropped.',
+  );
+  const emptyCalls = [];
+  assert.deepEqual(
+    await scopeIds(scoped, [], async (ids) => {
+      emptyCalls.push(ids);
+      return [];
+    }),
+    [],
+  );
+  assert.deepEqual(emptyCalls, [], 'An empty input reads nothing.');
+});
+
+test('the scoped sync counts once and passes a null sync without a read', async () => {
+  const calls = [];
+  const count = async (sync) => {
+    calls.push(sync);
+    return { ...sync, total: 2 };
+  };
+  assert.deepEqual(await scopeSync(scoped, { sequence: 3 }, count), {
+    sequence: 3,
+    total: 2,
+  });
+  assert.deepEqual(calls, [{ sequence: 3 }], 'One count per sync.');
+  assert.equal(await scopeSync(scoped, null, count), null);
+  assert.equal(await scopeSync(scoped, undefined, count), undefined);
+  assert.equal(calls.length, 1, 'A null sync reads nothing.');
+});
+
+test('the scoped domain answer follows the member and fails closed', () => {
+  assert.equal(scopeCoversDomain(scoped), false);
+  assert.equal(scopeCoversDomain({ ...scoped, coversDomain: true }), true);
+  assert.equal(scopeCoversDomain({ ...scoped, coversDomain: undefined }), false);
 });

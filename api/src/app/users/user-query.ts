@@ -316,8 +316,8 @@ export function selectionTargetsSql(
   const values: unknown[] = [customerId];
   const add = adder(values);
   const chosen = selectionRowsClause(userDescriptor, selection, add);
+  const scoped = scopeClause(userDescriptor, scope, values);
   values.push(limit);
-  const scoped = scopeClause(userDescriptor, scope);
   return {
     text: `SELECT u.user_id,u.primary_email,u.custom_schemas,u.last_entity_sync ${from}
       WHERE s.customer_id=$1${scoped ? ` AND ${scoped}` : ''} AND ${chosen} AND u.removed_at IS NULL
