@@ -1,6 +1,6 @@
 # Current work
 
-Updated: 2026-12-06.
+Updated: 2026-12-08.
 
 ## Authorized now
 
@@ -741,7 +741,7 @@ The remaining items are screen compositions and control details. Settle them aga
 Implementation of platform access is not authorized.
 
 On 2026-11-30 the owner approved the screens of [OrgUnit-scoped resource access](workflows/ou-scoped-access.md) (gap G03) and answered its questions. Owner, in the main chat: "approve, all A for everything".
-The shared entity kit merged on 2026-12-06. The S1 design addendum comes next (OU6). No build card is authorized.
+The shared entity kit merged on 2026-12-06, and the S1 design addendum merged on 2026-12-07 (OU6). On 2026-12-08 the owner answered the S1 questions and approved the added states 13 to 17 ([answers](workflows/ou-scoped-access.md#owner-answers--2026-12-08)). Owner, in the main chat: "Approve A all". The owner authorized the S1 build on 2026-12-06 ("A") and on 2026-12-08 ("Go ahead with this work").
 
 Saved column layouts in all grids are recorded, not active. The owner asked for a backlog item on 2026-12-06.
 The Fleet Status sign-off records the request. A reload or a new session still turns an optional Users column off.
