@@ -50,7 +50,7 @@ test('the link read refuses the previous link when the field did not change', as
   const { readChangedLink } = await guards();
   const field = {
     inputValue: async () => PREVIOUS,
-    waitForChange: async () => {},
+    waitForChange: () => Promise.resolve(),
   };
   await assert.rejects(
     () => readChangedLink(field, PREVIOUS, 'Devices Reader'),
