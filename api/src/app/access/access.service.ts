@@ -280,10 +280,13 @@ export class AccessService {
   private readRefusal(error: unknown): Error {
     const parsed = z.object({ code: z.string().optional() }).safeParse(error);
     if (parsed.success && parsed.data.code === '42501')
-      return new ForbiddenException({ reason: 'forbidden' });
-    return new ServiceUnavailableException({
-      reason: 'access-store-unavailable',
-    });
+      return new ForbiddenException({ reason: 'forbidden' }, { cause: error });
+    return new ServiceUnavailableException(
+      {
+        reason: 'access-store-unavailable',
+      },
+      { cause: error },
+    );
   }
 
   /** Map the refusals of Scope item 2 to HTTP, and every other failure to 503. */

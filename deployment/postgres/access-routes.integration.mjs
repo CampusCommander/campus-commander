@@ -125,7 +125,10 @@ export async function qualifyAccessRoutes({
       results.push(`${name}: pass`);
     } catch (error) {
       failures.push(name);
-      results.push(`${name}: FAIL ${error.message}`);
+      const cause = error?.cause?.message
+        ? ` (cause: ${error.cause.message})`
+        : '';
+      results.push(`${name}: FAIL ${error.message}${cause}`);
     }
     process.stderr.write(`check ${results.at(-1)}\n`);
   };
@@ -247,11 +250,11 @@ export async function qualifyAccessRoutes({
       [id, customer, name],
     );
     collections.push(id);
-    for (const [orgUnitId, includeDescendants] of entries)
+    for (const item of entries)
       await sql(
         `INSERT INTO cc.org_unit_collection_entries(collection_id,org_unit_id,include_descendants,last_known_path)
           VALUES($1,$2,$3,(SELECT org_unit_path FROM cc.org_units WHERE customer_id=$4 AND org_unit_id=$2))`,
-        [id, orgUnitId, includeDescendants, customer],
+        [id, item.orgUnitId, item.includeDescendants, customer],
       );
     return id;
   };
@@ -306,6 +309,14 @@ export async function qualifyAccessRoutes({
   const admin = await platformAdmin('admin');
   let outsiderName = null;
   let outsiderCreated = false;
+  // The suite publishes its own small tree, because a fresh database holds no unit after the
+  // earlier suites restore their own empty state. Cleanup restores the saved tree.
+  const ROOT = unit('03s1b5root', 'example.org', '/', null);
+  const A = unit('03s1b5a', 'A', '/S1B5/A', ROOT.orgUnitId);
+  const AB = unit('03s1b5ab', 'B', '/S1B5/A/B', A.orgUnitId);
+  const C = unit('03s1b5c', 'C', '/S1B5/C', ROOT.orgUnitId);
+  const TREE = [ROOT, A, AB, C];
+  await publish(TREE, admin);
 
   try {
     await check('D1 connection authority', async () => {
@@ -399,7 +410,7 @@ export async function qualifyAccessRoutes({
       // Every read route answers through the runtime role. This proves that no read needs a
       // grant beyond S1-B1, S1-B4, and index.mjs:202-209.
       const session = await sessionOf(admin);
-      const unitId = saved.units[0].org_unit_id;
+      const unitId = A.orgUnitId;
       const roleId = await roleOf('S1B5 Runtime Reader', ['devices:read']);
       const collectionId = await collectionOf('S1B5 Runtime Collection', [
         entry(unitId, true),
@@ -421,8 +432,8 @@ export async function qualifyAccessRoutes({
         (await service.assignments({ limit: 100, offset: 0 })).total >= 1,
       );
       const units = await service.orgUnits(session);
-      assert.equal(units.units.length, saved.units.length);
-      assert.equal(units.hierarchy?.unitCount, saved.hierarchy?.unit_count);
+      assert.equal(units.units.length, TREE.length);
+      assert.equal(units.hierarchy?.unitCount, TREE.length);
     });
 
     await check('D4 role list', async () => {
@@ -469,14 +480,9 @@ export async function qualifyAccessRoutes({
     });
 
     await check('D5 collection reads', async () => {
-      const root = unit('03s1b5root', 'example.org', '/', null);
-      const a = unit('03s1b5a', 'A', '/S1B5/A', root.orgUnitId);
-      const ab = unit('03s1b5ab', 'B', '/S1B5/A/B', a.orgUnitId);
-      const c = unit('03s1b5c', 'C', '/S1B5/C', root.orgUnitId);
-      await publish([root, a, ab, c], admin);
       const collectionId = await collectionOf('S1B5 Missing', [
-        entry(a.orgUnitId, true),
-        entry(c.orgUnitId, false),
+        entry(A.orgUnitId, true),
+        entry(C.orgUnitId, false),
         entry('03s1b5gone', false),
       ]);
       // A present entry counts its subtree; a missing entry covers nothing.
@@ -485,21 +491,24 @@ export async function qualifyAccessRoutes({
         Object.fromEntries(
           answer.entries.map((item) => [item.orgUnitId, item]),
         );
-      assert.equal(byId(before)[a.orgUnitId].coveredUnitCount, 2);
-      assert.equal(byId(before)[c.orgUnitId].coveredUnitCount, 1);
+      assert.equal(byId(before)[A.orgUnitId].coveredUnitCount, 2);
+      assert.equal(byId(before)[C.orgUnitId].coveredUnitCount, 1);
       assert.equal(byId(before)['03s1b5gone'].coveredUnitCount, 0);
       assert.equal(byId(before)['03s1b5gone'].missing, true);
       // A unit deleted through cc.publish_org_units raises missingCount and clears the path.
-      await publish([root, c], admin);
+      await publish([ROOT, C], admin);
       const list = await service.collections();
       const item = list.items.find((row) => row.collectionId === collectionId);
       assert.equal(item.missingCount, 2);
       const after = await service.collection(collectionId);
-      const deleted = byId(after)[a.orgUnitId];
+      const deleted = byId(after)[A.orgUnitId];
       assert.equal(deleted.missing, true);
       assert.equal(deleted.orgUnitPath, null);
       assert.equal(deleted.lastKnownPath, '/S1B5/A');
       assert.equal(deleted.coveredUnitCount, 0);
+      // Restore the tree for the later checks and the cleanup's saved rows.
+      await publish(TREE, admin);
+      await recompute([reader]);
     });
 
     await check('D6 assignment page', async () => {
