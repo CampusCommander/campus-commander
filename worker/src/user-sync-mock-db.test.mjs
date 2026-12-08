@@ -18,6 +18,7 @@ import { startMock } from '@campuscommander/admin-sdk-mock';
 import { GOOGLE_CAPABILITIES } from '@campus/application-contracts';
 import {
   GoogleConnectionError,
+  GoogleDeviceReader,
   GoogleUserReader,
   validateServiceAccount,
 } from '@campus/google-connection';
@@ -39,6 +40,10 @@ const timeout = 120_000;
 const scopes = [
   GOOGLE_CAPABILITIES.find((capability) => capability.id === 'user-inventory')
     .scope,
+  // The hierarchy read of the full sync (S1-B2).
+  GOOGLE_CAPABILITIES.find(
+    (capability) => capability.id === 'school-ou-references',
+  ).scope,
 ];
 
 let mock;
@@ -517,6 +522,121 @@ test('the full sync stores every mock user with its raw customSchemas answer', a
     );
     assert.equal(row.removed_at, null);
   }
+});
+
+/** The production user reader of S1-B2: user pages and the device reader's tree read. */
+function syncReader() {
+  const users = new GoogleUserReader();
+  const tree = new GoogleDeviceReader();
+  return {
+    userPages: users.userPages.bind(users),
+    readOrgUnitTree: tree.readOrgUnitTree.bind(tree),
+  };
+}
+
+test('a full user sync publishes the mock hierarchy through the lease wrapper', async () => {
+  const counts = (await mock.control('GET', '/domains')).find(
+    (record) => record.customerId === domain.customerId,
+  ).counts;
+  const state = await fullSync(randomUUID(), syncReader());
+  assert.equal(state.failure, null);
+  const units = await runtime.query(
+    'SELECT org_unit_id,parent_org_unit_id FROM cc.org_units WHERE customer_id=$1',
+    [domain.customerId],
+  );
+  assert.equal(
+    units.rows.length,
+    counts.orgUnits,
+    'the store holds the mock tree',
+  );
+  assert.equal(
+    units.rows.filter((row) => row.parent_org_unit_id === null).length,
+    1,
+    'one unit has no parent',
+  );
+  const { rows } = await runtime.query(
+    `SELECT revision,unit_count,failure,failed_at,refreshed_at::text AS refreshed_at
+     FROM cc.org_unit_hierarchy WHERE customer_id=$1`,
+    [domain.customerId],
+  );
+  assert.equal(
+    rows[0].revision,
+    1,
+    'the first publish moves the revision to 1',
+  );
+  assert.equal(rows[0].unit_count, counts.orgUnits);
+  assert.equal(rows[0].failure, null);
+  assert.equal(rows[0].failed_at, null);
+  assert.match(rows[0].refreshed_at, /^\d{4}-\d{2}-\d{2} \d{2}:/);
+});
+
+test('a failed hierarchy read keeps the last hierarchy and the sync continues', async () => {
+  const before = (
+    await runtime.query(
+      `SELECT revision,unit_count,refreshed_at::text AS refreshed_at
+       FROM cc.org_unit_hierarchy WHERE customer_id=$1`,
+      [domain.customerId],
+    )
+  ).rows[0];
+  const unitsBefore = (
+    await runtime.query(
+      'SELECT count(*)::int AS count FROM cc.org_units WHERE customer_id=$1',
+      [domain.customerId],
+    )
+  ).rows[0].count;
+  await mock.control('POST', `/domains/${domain.customerId}/faults`, {
+    kind: 'status',
+    method: 'directory.orgunits.list',
+    status: 403,
+    reason: 'forbidden',
+    count: 1,
+  });
+  const failed = await fullSync(randomUUID(), syncReader());
+  assert.equal(failed.status, 'ready', 'the sync answers ready');
+  assert.equal(failed.failure, null, 'the entity read records no failure');
+  const counts = (await mock.control('GET', '/domains')).find(
+    (record) => record.customerId === domain.customerId,
+  ).counts;
+  assert.equal(failed.userCount, counts.users, 'the sync holds every user');
+  const kept = (
+    await runtime.query(
+      `SELECT revision,unit_count,failure,failed_at,refreshed_at::text AS refreshed_at
+       FROM cc.org_unit_hierarchy WHERE customer_id=$1`,
+      [domain.customerId],
+    )
+  ).rows[0];
+  assert.equal(kept.revision, before.revision, 'the revision stays');
+  assert.equal(kept.unit_count, before.unit_count, 'the unit count stays');
+  assert.equal(
+    kept.refreshed_at,
+    before.refreshed_at,
+    'the refresh time stays',
+  );
+  assert.notEqual(kept.failure, null, 'the failed read records its code');
+  assert.notEqual(kept.failed_at, null, 'the failed read records its time');
+  const unitsAfter = (
+    await runtime.query(
+      'SELECT count(*)::int AS count FROM cc.org_units WHERE customer_id=$1',
+      [domain.customerId],
+    )
+  ).rows[0].count;
+  assert.equal(unitsAfter, unitsBefore, 'the stored tree stays');
+
+  const cleared = await fullSync(randomUUID(), syncReader());
+  assert.equal(cleared.failure, null);
+  const next = (
+    await runtime.query(
+      `SELECT failure,failed_at,refreshed_at::text AS refreshed_at
+       FROM cc.org_unit_hierarchy WHERE customer_id=$1`,
+      [domain.customerId],
+    )
+  ).rows[0];
+  assert.equal(next.failure, null, 'the next sync clears the failure');
+  assert.equal(next.failed_at, null, 'the next sync clears the failure time');
+  assert.ok(
+    next.refreshed_at > kept.refreshed_at,
+    'the next sync refreshes the hierarchy again',
+  );
 });
 
 test('a refresh marks a deleted user removed, and a later presence read restores it', async () => {
