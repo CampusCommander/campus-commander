@@ -1,5 +1,6 @@
 export * from './lib/application-contracts';
 export * from './lib/authorization';
+export * from './lib/access';
 export * from './lib/invitations';
 export * from './lib/platform-access';
 export * from './lib/google-connection';
