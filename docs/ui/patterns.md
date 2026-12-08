@@ -24,6 +24,7 @@ Examples describe display requirements. They do not define new API payloads or b
 - Keep Save, Clear, and Filter Changed or Show All in the conditional draft panel.
 - Disable selection-dependent actions when the selection is empty.
 - Use server-side row models. Do not load the district dataset solely to render the grid.
+- Keep each person's column visibility, order, width, and pinned side per grid in browser storage across reloads. Reset Columns clears the kept layout. Sort, filters, grouping, and page size start at their defaults after a reload.
 
 **GRID-03 — Cell roles.** Put a details icon immediately after each selection checkbox in every entity grid.
 
