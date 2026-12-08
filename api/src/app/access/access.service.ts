@@ -82,7 +82,7 @@ const ROLES_SQL = `SELECT COALESCE(jsonb_agg(jsonb_build_object(
       THEN (SELECT count(*)::int FROM cc.application_principals p WHERE p.enabled AND NOT EXISTS(
         SELECT 1 FROM cc.application_actions a WHERE NOT EXISTS(
           SELECT 1 FROM cc.application_grants g WHERE g.principal_id=p.id AND
-            g.action=a.action AND g.scope='{"kind":"platform"}'::jsonb))))
+            g.action=a.action AND g.scope='{"kind":"platform"}'::jsonb)))
       ELSE (SELECT count(*)::int FROM cc.access_assignments a WHERE a.role_id=r.role_id) END,
     'revision',r.revision) ORDER BY (r.builtin IS NULL),lower(r.name),r.role_id),'[]'::jsonb) AS items
   FROM cc.access_roles r`;
@@ -154,7 +154,7 @@ const ASSIGNMENTS_SQL = `SELECT a.assignment_id,p.id AS principal_id,p.display_n
   WHERE p.enabled AND NOT EXISTS(
     SELECT 1 FROM cc.application_actions a WHERE NOT EXISTS(
       SELECT 1 FROM cc.application_grants g WHERE g.principal_id=p.id AND
-        g.action=a.action AND g.scope='{"kind":"platform"}'::jsonb)))`;
+        g.action=a.action AND g.scope='{"kind":"platform"}'::jsonb))`;
 
 /** GET /api/access/org-units: the hierarchy row and its units. */
 const ORG_UNITS_SQL = `SELECT

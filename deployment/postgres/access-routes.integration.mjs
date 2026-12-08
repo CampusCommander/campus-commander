@@ -460,7 +460,7 @@ export async function qualifyAccessRoutes({
             `SELECT count(*)::int AS count FROM cc.application_principals p WHERE p.enabled AND NOT EXISTS(
               SELECT 1 FROM cc.application_actions a WHERE NOT EXISTS(
                 SELECT 1 FROM cc.application_grants g WHERE g.principal_id=p.id AND
-                  g.action=a.action AND g.scope='{"kind":"platform"}'::jsonb)))`,
+                  g.action=a.action AND g.scope='{"kind":"platform"}'::jsonb))`,
           )
         ).rows[0].count;
       const platformAdminRole = before.items.find(
