@@ -32,6 +32,7 @@ import {
   type GridReadyEvent,
   type GridState,
   type IRowNode,
+  type StateUpdatedEvent,
   type ColumnState,
 } from 'ag-grid-community';
 import { ServerSideRowModelModule } from '@libregrid/server-side-row-model';
@@ -70,6 +71,19 @@ import {
   entitySavedGridState,
   sortModelFromColumnState,
 } from '../entity-kit/entity-datasource';
+import {
+  columnStateFromLayout,
+  clearColumnLayout,
+  defaultColumnLayout,
+  isColumnLayoutChange,
+  layoutFromColumnState,
+  readColumnLayout,
+  recordDefaultColumnLayout,
+  writeColumnLayout,
+  COLUMN_LAYOUT_SAVE_DELAY,
+  type EntityColumnLayout,
+} from '../entity-kit/entity-column-layout';
+import { AuthStore } from '../auth.store';
 import {
   DEVICE_GRID_ID,
   deviceDescriptor,
@@ -118,6 +132,11 @@ interface DeviceGridPicker {
   row: DeviceRow;
   node: IRowNode<DeviceRow>;
 }
+
+/** The details column stays fixed: a saved layout never holds it (E5). */
+const DEVICE_LAYOUT_OPTIONS = {
+  omit: ['details'],
+} as const satisfies { omit: readonly string[] };
 
 interface DeviceGridConflictView {
   entry: DeviceGridDraftEntry;
@@ -283,6 +302,7 @@ export class DeviceGrid implements OnInit {
   private readonly host = inject(ElementRef<HTMLElement>);
   private readonly draft = inject(DeviceGridDraftStore);
   private readonly orgUnitTree = inject(DeviceOrgUnitTreeStore);
+  private readonly auth = inject(AuthStore);
   readonly details = output<{
     row: DeviceRow;
     index: number;
@@ -307,6 +327,14 @@ export class DeviceGrid implements OnInit {
     viewChild<ElementRef<HTMLElement>>('conflictCard');
 
   private api: GridApi<DeviceRow> | null = null;
+  /** The grid is applying the saved layout. Its own state events are not a person's change. */
+  private applyingLayout = false;
+  /** The saved layout that the grid opened with, before the first row read (E3). */
+  private savedLayout: EntityColumnLayout | null = null;
+  /** The one waiting column save of this grid (E4). */
+  private saveTimer: ReturnType<typeof setTimeout> | null = null;
+  /** A reload does not run `onGridPreDestroyed`, so the window closes a waiting save (E4). */
+  private readonly pageHide = (): void => this.flushColumnLayout();
   /** The grid shows the pending view: flat rows of the draft's devices. */
   private pending = false;
   /** The person's row grouping, put back when the pending view closes. */
@@ -384,6 +412,15 @@ export class DeviceGrid implements OnInit {
   }
 
   ngOnInit(): void {
+    // E3: an in-memory state opens the grid. Only a first start reads the saved layout,
+    // once, and it applies before the first row read (E11).
+    this.savedLayout = this.state()
+      ? null
+      : readColumnLayout(DEVICE_GRID_ID, this.principal());
+    window.addEventListener('pagehide', this.pageHide);
+    this.destroyRef.onDestroy(() =>
+      window.removeEventListener('pagehide', this.pageHide),
+    );
     const status = createComponent(DeviceStatusPanel, {
       environmentInjector: this.environment,
       elementInjector: this.injector,
@@ -419,6 +456,8 @@ export class DeviceGrid implements OnInit {
         this.draftKey(event);
       },
       initialState: this.state() ?? entityDefaultGridState(deviceDescriptor),
+      // A column change saves the layout after one short delay (E4).
+      onStateUpdated: (event) => this.columnStateUpdated(event),
       onFilterChanged: () => this.filtersChanged(),
       // LibreGrid refreshes only existing group stores when grouping changes.
       // A new datasource makes it switch between paged rows and groups.
@@ -427,6 +466,8 @@ export class DeviceGrid implements OnInit {
         this.endLiveEdit();
         this.picker.set(null);
         this.conflict.set(null);
+        // A waiting column save runs now, before the grid releases its column state (E4).
+        this.flushColumnLayout();
         // The selection provider belongs to the page. A closed pending view leaves no scope.
         this.pendingScope(null);
         this.saveState()(
@@ -454,6 +495,11 @@ export class DeviceGrid implements OnInit {
 
   protected ready(event: GridReadyEvent<DeviceRow>): void {
     this.api = event.api;
+    // E7: the state before any layout applies is the default layout of this grid.
+    recordDefaultColumnLayout(DEVICE_GRID_ID, event.api.getColumnState());
+    this.interceptColumnReset(event.api);
+    // E3: the saved layout applies before the first row read.
+    this.applySavedLayout();
     const refresh = this.rowRefresh();
     refresh?.attach(event.api);
     // A refreshed record reaches the pending view's cached rows, so sorting keeps it (D7).
@@ -507,6 +553,110 @@ export class DeviceGrid implements OnInit {
     return state
       .filter((column) => !column.hide && reportFields.has(column.colId))
       .map((column) => column.colId as DeviceReportFieldId);
+  }
+
+  /** The signed-in person. Without one, the grid reads and writes no layout (E2). */
+  private principal(): string | null {
+    return this.auth.session()?.identity.id ?? null;
+  }
+
+  /** Apply the saved layout that the grid read at its start (E3). */
+  private applySavedLayout(): void {
+    const api = this.api;
+    const layout = this.savedLayout;
+    if (!api || !layout) return;
+    const state = columnStateFromLayout(
+      layout,
+      api.getColumnState(),
+      DEVICE_LAYOUT_OPTIONS,
+    );
+    if (!state.length) return;
+    this.applyingLayout = true;
+    try {
+      api.applyColumnState({ state, applyOrder: true });
+    } finally {
+      this.applyingLayout = false;
+    }
+  }
+
+  /**
+   * E7: Reset Columns returns the column definitions, and it clears the saved layout. The
+   * grid reset leaves a width that a person set, so the menu call also returns the recorded
+   * default widths.
+   */
+  private interceptColumnReset(api: GridApi<DeviceRow>): void {
+    const reset = api.resetColumnState.bind(api);
+    api.resetColumnState = (): void => {
+      reset();
+      this.restoreDefaultColumns(api);
+      clearColumnLayout(DEVICE_GRID_ID, this.principal());
+      this.savedLayout = null;
+    };
+  }
+
+  private restoreDefaultColumns(api: GridApi<DeviceRow>): void {
+    const state = columnStateFromLayout(
+      defaultColumnLayout(DEVICE_GRID_ID),
+      api.getColumnState(),
+      DEVICE_LAYOUT_OPTIONS,
+    );
+    if (!state.length) return;
+    this.applyingLayout = true;
+    try {
+      api.applyColumnState({ state, applyOrder: true });
+    } finally {
+      this.applyingLayout = false;
+    }
+  }
+
+  /** A column change starts the one delayed save of this grid (E4). */
+  private columnStateUpdated(event: StateUpdatedEvent<DeviceRow>): void {
+    // E9: the pending view keeps no saved layout of its own.
+    if (this.pending || this.applyingLayout) return;
+    if (!isColumnLayoutChange(event.sources)) return;
+    this.scheduleColumnLayoutSave();
+  }
+
+  private scheduleColumnLayoutSave(): void {
+    if (this.saveTimer !== null) clearTimeout(this.saveTimer);
+    this.saveTimer = setTimeout(
+      () => this.saveColumnLayout(),
+      COLUMN_LAYOUT_SAVE_DELAY,
+    );
+  }
+
+  /** Write the layout that the grid holds now. A default layout removes the entry (E7). */
+  private saveColumnLayout(): void {
+    if (this.saveTimer !== null) {
+      clearTimeout(this.saveTimer);
+      this.saveTimer = null;
+    }
+    const api = this.api;
+    // E9: no write while the pending view is on.
+    if (!api || this.pending) return;
+    const layout = layoutFromColumnState(
+      api.getColumnState(),
+      DEVICE_LAYOUT_OPTIONS.omit,
+    );
+    // E5a: a grouped column shows again after a reload, because the grouping does not
+    // return (Q1 A). AG Grid hides the column while the person groups by it.
+    const grouped = new Set(
+      api.getRowGroupColumns().map((column) => column.getColId()),
+    );
+    for (const item of layout.columns)
+      if (grouped.has(item.colId)) item.hide = false;
+    writeColumnLayout(
+      DEVICE_GRID_ID,
+      this.principal(),
+      layout,
+      DEVICE_LAYOUT_OPTIONS,
+    );
+  }
+
+  /** A waiting save runs at once, at the grid destroy and at the window pagehide (E4). */
+  private flushColumnLayout(): void {
+    if (this.saveTimer === null) return;
+    this.saveColumnLayout();
   }
 
   /**
@@ -766,6 +916,8 @@ export class DeviceGrid implements OnInit {
     this.applyPredicates(this.predicates());
     this.switching = false;
     this.reload();
+    // E9: leaving the pending view writes the person's layout once.
+    this.scheduleColumnLayoutSave();
   }
 
   /** Every column's sort is replaced, so no pending order stays behind. */

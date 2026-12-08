@@ -32,6 +32,7 @@ import {
   type GridReadyEvent,
   type GridState,
   type IRowNode,
+  type StateUpdatedEvent,
   type ToolPanelVisibleChangedEvent,
 } from 'ag-grid-community';
 import { ServerSideRowModelModule } from '@libregrid/server-side-row-model';
@@ -66,6 +67,21 @@ import {
   entityPendingDatasource,
   entitySavedGridState,
 } from '../entity-kit/entity-datasource';
+import {
+  columnStateFromLayout,
+  clearColumnLayout,
+  defaultColumnLayout,
+  isColumnLayoutChange,
+  layoutFromColumnState,
+  mergeColumnLayout,
+  readColumnLayout,
+  recordDefaultColumnLayout,
+  writeColumnLayout,
+  COLUMN_LAYOUT_SAVE_DELAY,
+  type EntityColumnLayout,
+  type EntityColumnLayoutItem,
+} from '../entity-kit/entity-column-layout';
+import { AuthStore } from '../auth.store';
 import {
   EmptySetFilterError,
   filterModelUpdate,
@@ -107,6 +123,12 @@ ModuleRegistry.registerModules([
   FiltersToolPanelModule,
   StatusBarModule,
 ]);
+
+/** The details column stays fixed, and the Name column keeps its pinned side (E5). */
+const USER_LAYOUT_OPTIONS = {
+  omit: ['details'],
+  lockPinned: ['fullName'],
+} as const satisfies { omit: readonly string[]; lockPinned: readonly string[] };
 
 /** The users grid: server-side rows, the Columns panel, filters, and selection (A section 9). */
 @Component({
@@ -312,6 +334,7 @@ export class UserGrid implements OnInit {
   private readonly host = inject<ElementRef<HTMLElement>>(ElementRef);
   /** The grid draft holds the pending attribute cells (design K26). */
   private readonly draft = inject(UserAttributeGridDraft);
+  private readonly auth = inject(AuthStore);
 
   /** The open date picker or list editor of one cell (B section 12). */
   protected readonly cellDialog = signal<{
@@ -322,6 +345,16 @@ export class UserGrid implements OnInit {
   } | null>(null);
 
   private api: GridApi<UserRow> | null = null;
+  /** The saved layout that the grid opened with, before the first row read (E3). */
+  private savedLayout: EntityColumnLayout | null = null;
+  /** The grid is applying the saved layout. Its own state events are not a person's change. */
+  private applyingLayout = false;
+  /** The first attribute set applied. Until then a save keeps the saved attribute items (E6). */
+  private attributesApplied = false;
+  /** The one waiting column save of this grid (E4). */
+  private saveTimer: ReturnType<typeof setTimeout> | null = null;
+  /** A reload does not run `onGridPreDestroyed`, so the window closes a waiting save (E4). */
+  private readonly pageHide = (): void => this.flushColumnLayout();
   /** The grid started. The column effect waits for it, so an early category read lands. */
   private readonly started = signal(false);
   /** The attribute set that the grid already holds, so one read sets the columns once. */
@@ -398,6 +431,8 @@ export class UserGrid implements OnInit {
         this.restoringColumns = true;
         try {
           this.api.setGridOption('columnDefs', this.columnDefs());
+          // E7: a new attribute column enters the default layout before any layout applies.
+          recordDefaultColumnLayout(USER_GRID_ID, this.api.getColumnState());
           this.api.setFilterModel(model);
           // The rebuilt definitions reapply their `hide` defaults. Restore the columns
           // that existed before the rebuild, so a shown attribute stays shown.
@@ -407,6 +442,9 @@ export class UserGrid implements OnInit {
           );
           if (restored.length)
             this.api.applyColumnState({ state: restored, applyOrder: false });
+          // E6: the saved part of the attribute columns applies after the rebuild.
+          this.applySavedLayout();
+          this.attributesApplied = true;
         } finally {
           this.restoringColumns = false;
         }
@@ -453,6 +491,15 @@ export class UserGrid implements OnInit {
   }
 
   ngOnInit(): void {
+    // E3: an in-memory state opens the grid. Only a first start reads the saved layout,
+    // once, and it applies before the first row read (E11).
+    this.savedLayout = this.state()
+      ? null
+      : readColumnLayout(USER_GRID_ID, this.principal());
+    window.addEventListener('pagehide', this.pageHide);
+    this.destroyRef.onDestroy(() =>
+      window.removeEventListener('pagehide', this.pageHide),
+    );
     const panel = createComponent(UserStatusPanel, {
       environmentInjector: this.environment,
       elementInjector: this.injector,
@@ -485,6 +532,8 @@ export class UserGrid implements OnInit {
       // The users grid keeps one header row. A category still groups its columns in the panel.
       groupHeaderHeight: 0,
       initialState: this.state() ?? entityDefaultGridState(userDescriptor),
+      // A column change saves the layout after one short delay (E4).
+      onStateUpdated: (event) => this.columnStateUpdated(event),
       onFilterChanged: () => this.filtersChanged(),
       onToolPanelVisibleChanged: (event) => this.panelToggled(event),
       // DRAFT-02: an edit stages in the draft and never writes the row data.
@@ -501,6 +550,8 @@ export class UserGrid implements OnInit {
       },
       onDisplayedColumnsChanged: () => this.scheduleGroupHeader(),
       onGridPreDestroyed: ({ state, api }) => {
+        // A waiting column save runs now, before the grid releases its column state (E4).
+        this.flushColumnLayout();
         this.saveState()(
           entitySavedGridState(userDescriptor, state),
           api.getGridOption('ssrmSelectionViewActive') === true,
@@ -534,6 +585,115 @@ export class UserGrid implements OnInit {
       onOpen: (row, node) => this.openedRow(row, node),
       draft: this.draftOptions(),
     });
+  }
+
+  /** The signed-in person. Without one, the grid reads and writes no layout (E2). */
+  private principal(): string | null {
+    return this.auth.session()?.identity.id ?? null;
+  }
+
+  /** Apply the saved layout that the grid read at its start (E3, E6). */
+  private applySavedLayout(): void {
+    const api = this.api;
+    const layout = this.savedLayout;
+    if (!api || !layout) return;
+    const state = columnStateFromLayout(
+      layout,
+      api.getColumnState(),
+      USER_LAYOUT_OPTIONS,
+    );
+    if (!state.length) return;
+    this.applyingLayout = true;
+    try {
+      api.applyColumnState({ state, applyOrder: true });
+    } finally {
+      this.applyingLayout = false;
+    }
+  }
+
+  /**
+   * E7: Reset Columns returns the column definitions, and it clears the saved layout. The
+   * grid reset leaves a width that a person set, so the menu call also returns the recorded
+   * default widths.
+   */
+  private interceptColumnReset(api: GridApi<UserRow>): void {
+    const reset = api.resetColumnState.bind(api);
+    api.resetColumnState = (): void => {
+      reset();
+      this.restoreDefaultColumns(api);
+      clearColumnLayout(USER_GRID_ID, this.principal());
+      this.savedLayout = null;
+    };
+  }
+
+  private restoreDefaultColumns(api: GridApi<UserRow>): void {
+    const state = columnStateFromLayout(
+      defaultColumnLayout(USER_GRID_ID),
+      api.getColumnState(),
+      USER_LAYOUT_OPTIONS,
+    );
+    if (!state.length) return;
+    this.applyingLayout = true;
+    try {
+      api.applyColumnState({ state, applyOrder: true });
+    } finally {
+      this.applyingLayout = false;
+    }
+  }
+
+  /** A column change starts the one delayed save of this grid (E4). */
+  private columnStateUpdated(event: StateUpdatedEvent<UserRow>): void {
+    // E9: the pending view keeps no saved layout of its own. E6: a rebuild is not a change.
+    if (this.pending || this.applyingLayout || this.restoringColumns) return;
+    if (!isColumnLayoutChange(event.sources)) return;
+    this.scheduleColumnLayoutSave();
+  }
+
+  private scheduleColumnLayoutSave(): void {
+    if (this.saveTimer !== null) clearTimeout(this.saveTimer);
+    this.saveTimer = setTimeout(
+      () => this.saveColumnLayout(),
+      COLUMN_LAYOUT_SAVE_DELAY,
+    );
+  }
+
+  /** Write the layout that the grid holds now. A default layout removes the entry (E7). */
+  private saveColumnLayout(): void {
+    if (this.saveTimer !== null) {
+      clearTimeout(this.saveTimer);
+      this.saveTimer = null;
+    }
+    const api = this.api;
+    // E9: no write while the pending view is on.
+    if (!api || this.pending) return;
+    const current = layoutFromColumnState(
+      api.getColumnState(),
+      USER_LAYOUT_OPTIONS.omit,
+    );
+    // E6: before the first attribute set, a write keeps the saved attribute items.
+    const layout = this.attributesApplied
+      ? current
+      : mergeColumnLayout(this.savedLayout, current);
+    writeColumnLayout(USER_GRID_ID, this.principal(), layout, {
+      ...USER_LAYOUT_OPTIONS,
+      definitions: this.attributeDefinitions(),
+    });
+  }
+
+  /** The definition of each attribute column, for the default comparison (E7). */
+  private attributeDefinitions(): EntityColumnLayoutItem[] {
+    return this.attributes().map((attribute) => ({
+      colId: attribute.id,
+      hide: true,
+      width: attribute.field.multiValued ? 180 : 165,
+      pinned: null,
+    }));
+  }
+
+  /** A waiting save runs at once, at the grid destroy and at the window pagehide (E4). */
+  private flushColumnLayout(): void {
+    if (this.saveTimer === null) return;
+    this.saveColumnLayout();
   }
 
   /**
@@ -824,6 +984,8 @@ export class UserGrid implements OnInit {
     if (provider instanceof EntitySelectionProvider) provider.setPending(null);
     this.applyPredicates(this.predicates());
     this.reload();
+    // E9: leaving the pending view writes the person's layout once.
+    this.scheduleColumnLayoutSave();
   }
 
   /** GRID-03: the details control opens the page, so the row is recorded first. */
@@ -855,6 +1017,11 @@ export class UserGrid implements OnInit {
 
   protected ready(event: GridReadyEvent<UserRow>): void {
     this.api = event.api;
+    // E7: the state before any layout applies is the default layout of this grid.
+    recordDefaultColumnLayout(USER_GRID_ID, event.api.getColumnState());
+    this.interceptColumnReset(event.api);
+    // E3: the saved layout applies before the first row read.
+    this.applySavedLayout();
     this.started.set(true);
     this.scheduleGroupHeader();
     const refresh = this.rowRefresh();
