@@ -380,14 +380,19 @@ BEGIN
     SELECT 1 FROM jsonb_array_elements(p_units) e
     WHERE CASE WHEN jsonb_typeof(e.value)<>'object' THEN true ELSE
       (e.value-ARRAY['orgUnitId','name','orgUnitPath','parentOrgUnitId'])<>'{}'::jsonb OR
-      jsonb_typeof(e.value->'orgUnitId')<>'string' OR
-        e.value->>'orgUnitId' !~ '^[A-Za-z0-9:_-]{1,128}$' OR
-      jsonb_typeof(e.value->'name')<>'string' OR char_length(e.value->>'name') NOT BETWEEN 1 AND 256 OR
-      jsonb_typeof(e.value->'orgUnitPath')<>'string' OR left(e.value->>'orgUnitPath',1)<>'/' OR
-        char_length(e.value->>'orgUnitPath')>4096 OR
-      jsonb_typeof(e.value->'parentOrgUnitId') NOT IN ('string','null') OR
+      -- A missing property must reach 22023, so every test below answers true when the key is absent.
+      NOT (e.value ?& ARRAY['orgUnitId','name','orgUnitPath','parentOrgUnitId']) OR
+      jsonb_typeof(e.value->'orgUnitId') IS DISTINCT FROM 'string' OR
+        COALESCE(e.value->>'orgUnitId' !~ '^[A-Za-z0-9:_-]{1,128}$',true) OR
+      jsonb_typeof(e.value->'name') IS DISTINCT FROM 'string' OR
+        COALESCE(char_length(e.value->>'name') NOT BETWEEN 1 AND 256,true) OR
+      jsonb_typeof(e.value->'orgUnitPath') IS DISTINCT FROM 'string' OR
+        COALESCE(left(e.value->>'orgUnitPath',1)<>'/',true) OR
+        COALESCE(char_length(e.value->>'orgUnitPath')>4096,true) OR
+      (jsonb_typeof(e.value->'parentOrgUnitId') IS DISTINCT FROM 'string' AND
+        jsonb_typeof(e.value->'parentOrgUnitId') IS DISTINCT FROM 'null') OR
       (jsonb_typeof(e.value->'parentOrgUnitId')='string' AND
-        e.value->>'parentOrgUnitId' !~ '^[A-Za-z0-9:_-]{1,128}$')
+        COALESCE(e.value->>'parentOrgUnitId' !~ '^[A-Za-z0-9:_-]{1,128}$',true))
     END
   ) THEN
     RAISE EXCEPTION 'The OrgUnit tree is invalid.' USING ERRCODE='22023';
