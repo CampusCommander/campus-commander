@@ -126,16 +126,32 @@ export async function acceptInvitation(
   return { context, page };
 }
 
-/**
- * Answer the one card of one recipient name, or stop when the name matches another card.
- *
- * The page labels a card by its recipient name only. A second invitation for the same name
- * renders a second card with the same label, so the step stops instead of acting on one of them.
- */
-async function invitationCard(page: Page, name: string) {
-  const cards = page.getByRole('article', {
+/** The live cards of one recipient name. Each call resolves the current invitation list. */
+function invitationCards(page: Page, name: string) {
+  return page.getByRole('article', {
     name: `Invitation for ${name}`,
   });
+}
+
+/**
+ * Stop the step unless the page shows exactly one card for one recipient name.
+ *
+ * The page labels a card by its recipient name only, and the list can refresh between two
+ * actions. The check runs again before each card-scoped action, so a second invitation for the
+ * same name stops the step instead of answering for the invitation that this step created.
+ */
+async function requireOneInvitationCard(
+  page: Page,
+  name: string,
+): Promise<void> {
+  assertOneInvitationCard(name, await invitationCards(page, name).count());
+}
+
+/**
+ * Answer the one card of one recipient name, or stop when the name matches another card.
+ */
+async function invitationCard(page: Page, name: string) {
+  const cards = invitationCards(page, name);
   await expect
     .poll(async () => cards.count(), { timeout: 120_000 })
     .toBeGreaterThan(0);
@@ -150,24 +166,29 @@ export async function confirmInvitation(
 ): Promise<void> {
   await page.getByRole('button', { name: 'Refresh invitations' }).click();
   const card = await invitationCard(page, person.name);
+  const guard = () => requireOneInvitationCard(page, person.name);
   const reviewIdentity = card.getByRole('button', { name: 'Review identity' });
   await expect(reviewIdentity).toBeVisible({ timeout: 120_000 });
+  await guard();
   await reviewIdentity.click();
   const review = card.getByRole('region', {
     name: 'Confirm invited identity',
   });
   await expect(review).toBeVisible();
+  await guard();
   await expect(
     review.getByText(person.signInId, { exact: true }),
   ).toBeVisible();
-  await review
-    .getByRole('checkbox', {
-      name: 'I checked the recipient’s identity and permissions.',
-    })
-    .check();
-  await review
-    .getByRole('button', { name: 'Confirm identity and grant access' })
-    .click();
+  const identity = review.getByRole('checkbox', {
+    name: 'I checked the recipient’s identity and permissions.',
+  });
+  await guard();
+  await identity.check();
+  const confirm = review.getByRole('button', {
+    name: 'Confirm identity and grant access',
+  });
+  await guard();
+  await confirm.click();
   // The list refreshes after the confirm. Check the cards again before the status assertion, so
   // a second invitation with this name cannot answer for the invitation that this step created.
   const confirmed = await invitationCard(page, person.name);
