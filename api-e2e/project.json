@@ -84,7 +84,7 @@
       "cache": false,
       "dependsOn": ["worker:build"],
       "options": {
-        "command": "node --test api-e2e/kestra-fixture.test.mjs api-e2e/entity-kit-timing.test.mjs"
+        "command": "node --test api-e2e/kestra-fixture.test.mjs api-e2e/entity-kit-timing.test.mjs api-e2e/ou-access-review.test.mjs"
       }
     },
     "admin-sdk-mock-fixture-test": {
