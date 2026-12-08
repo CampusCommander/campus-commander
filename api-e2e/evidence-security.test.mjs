@@ -442,7 +442,7 @@ test('failed response diagnostics record bounded browser lifecycle fields withou
     status: () => 200,
     request: () => ({
       frame: () => ({ page: () => page }),
-      resourceType: () => 'font',
+      resourceType: () => 'script',
     }),
     headersArray: async () => {
       throw new Error(`Target closed: ${secret}`);
@@ -457,7 +457,7 @@ test('failed response diagnostics record bounded browser lifecycle fields withou
       status: 200,
       contextId: 1,
       pageId: 1,
-      resourceType: 'font',
+      resourceType: 'script',
       pageClosing: true,
       pageClosed: true,
       contextClosing: false,
@@ -762,7 +762,9 @@ test('page closure retires late requests that Chromium does not finish', async (
       url: request.url,
       request: () => request,
       headersArray: async () => {
-        throw new Error('Target page has been closed');
+        // A closed-target rejection of a font is skipped, so this check uses
+        // a failure that keeps its report.
+        throw new Error('Protocol error');
       },
     });
     await assert.rejects(

@@ -29,12 +29,19 @@ const signedOutSessionStatuses = [401];
  * network change aborts. The ready check waits for the settings field, so a
  * reload that leaves the document blank fails the attempt instead of passing.
  * The load keeps the Playwright navigation budget.
+ *
+ * A failed reload can end on another route: the customer settings guard sends
+ * the page to `/account` when the store of the page cannot read the customer
+ * data. A later attempt must reach the settings address again, because a reload
+ * of `/account` never shows the settings field. `url` is that address.
  */
 export function reloadCustomerSettings(page, options = {}) {
+  const { url, ...rest } = options;
   return reloadAfterNetworkChange(page, {
-    ...options,
+    ...rest,
     timeoutMs: navigationTimeoutMs + settingsViewTimeoutMs,
     loadTimeoutMs: navigationTimeoutMs,
+    ...(url ? { retryLoad: (timeout) => page.goto(url, { timeout }) } : {}),
     ready: () =>
       page.getByLabel('Customer display name').waitFor({
         state: 'visible',
@@ -138,6 +145,38 @@ export function openSignInPage(
     // multiply the navigation attempts and the recovery records.
     { retryOnNetworkChange: false },
   );
+}
+
+/**
+ * Reach the customer settings view after the page guard moved the page away.
+ *
+ * The customer settings guard sends the page to `/account` when the page
+ * cannot read the customer data, and a failed read after an API restart is
+ * such a case. A later check of that page must reach the settings address
+ * again: a reload of `/account` never shows the settings field. This helper
+ * navigates only when the page holds another path, and it keeps the
+ * navigation and view budgets of the settings step.
+ */
+export async function ensureCustomerSettingsView(
+  page,
+  { url, label = 'customer-settings' },
+) {
+  const target = new URL(url);
+  if (new URL(page.url()).pathname === target.pathname) return false;
+  const from = new URL(page.url()).pathname;
+  console.log(
+    `${label}: the page was on ${from} instead of ${target.pathname}; navigating to the settings address.`,
+  );
+  await navigateAfterNetworkChange(page, url, {
+    timeoutMs: navigationTimeoutMs + settingsViewTimeoutMs,
+    loadTimeoutMs: navigationTimeoutMs,
+    ready: () =>
+      page.getByLabel('Customer display name').waitFor({
+        state: 'visible',
+        timeout: settingsViewTimeoutMs,
+      }),
+  });
+  return true;
 }
 
 /**

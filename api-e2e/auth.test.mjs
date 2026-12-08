@@ -14,6 +14,22 @@ import { qualifyGoogleConnectionApi } from './google-connection-api.mjs';
 import { qualifyAccessRevocationBrowser } from './access-revocation-browser.mjs';
 import { qualifyAccessRevocation } from './access-revocation-api.mjs';
 import { openSignInPage } from './browser-recovery.mjs';
+import {
+  freePort,
+  isBindConflict,
+  startWithPortRecovery,
+} from './host-ports.mjs';
+import {
+  pairingCodeWaitMs,
+  systemClock,
+  waitForPairingCode,
+} from './pairing-code.mjs';
+import {
+  RunLifecycle,
+  errorText,
+  stopChild,
+  teardownBounds,
+} from './run-lifecycle.mjs';
 import assert from 'node:assert/strict';
 import { execFile, execFileSync, spawn } from 'node:child_process';
 import {
@@ -33,7 +49,6 @@ import {
   writeFile,
 } from 'node:fs/promises';
 import https from 'node:https';
-import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -84,8 +99,17 @@ const docker = (...args) =>
 // The same call without blocking. Teardown removes containers in parallel.
 const dockerAsync = (...args) =>
   new Promise((resolve) => {
-    execFile('docker', args, { encoding: 'utf8' }, (error) =>
-      resolve(error ?? null),
+    execFile(
+      'docker',
+      args,
+      {
+        encoding: 'utf8',
+        // A teardown docker call keeps its own bound. A daemon that does not
+        // answer must not hold the end of the run.
+        timeout: teardownBounds.dockerCallMs,
+        killSignal: 'SIGKILL',
+      },
+      (error) => resolve(error ?? null),
     );
   });
 
@@ -137,6 +161,9 @@ async function startReviewSupervisor({ directory, names, network }) {
 }
 const packaged = process.env.CC_AUTH_PACKAGED_IMAGES === 'true';
 const clientReview = process.env.CC_CLIENT_REVIEW === '1';
+// The limit of the auth test. The review mode runs without a limit, because
+// the reviewer drives it. The integration run keeps the 300 s limit.
+const testLimitMs = clientReview ? Infinity : 300000;
 const reviewGoogle = process.env.CC_CLIENT_REVIEW_GOOGLE ?? '';
 assert.ok(
   ['', 'admin-sdk-mock'].includes(reviewGoogle),
@@ -175,13 +202,8 @@ const applicationImages = {
     process.env.CC_AUTH_FRONTEND_IMAGE ?? 'campus-commander/frontend:cc-6',
   worker: process.env.CC_AUTH_WORKER_IMAGE ?? 'campus-commander/worker:cc-6',
 };
-async function freePort() {
-  const server = createServer().listen(0, '127.0.0.1');
-  await once(server, 'listening');
-  const port = server.address().port;
-  await new Promise((resolve) => server.close(resolve));
-  return port;
-}
+// The host port choice and the API start recovery live in host-ports.mjs, so
+// a unit test can drive the daemon's port conflict.
 
 function request(url, { ca, cookie, method = 'GET', body, headers = {} } = {}) {
   return new Promise((resolve, reject) => {
@@ -231,8 +253,8 @@ test(
   clientReview
     ? 'Interactive client review with synthetic Google services'
     : 'OIDC, Redis sessions, permission checks, CSRF, revocation, and API restart',
-  { timeout: clientReview ? Infinity : 300000 },
-  async () => {
+  { timeout: testLimitMs },
+  async (t) => {
     const startedAt = Date.now();
     const id = randomUUID();
     const directory = await mkdtemp(join(tmpdir(), 'cc-phase2-auth-'));
@@ -247,7 +269,99 @@ test(
     let redis;
     let mockWatch;
     let mockExit;
+    // The teardown runs from the test finally and from the limit abort of the
+    // run lifecycle. Each step keeps a bound, so a call that never settles
+    // cannot hold the end of the run. A step that fails or exceeds its bound
+    // is reported and the next step still runs.
+    const teardown = async (step) => {
+      // A failure elsewhere must not hide a stopped mock. The report runs
+      // before the teardown removes the container, and the run stays nonzero.
+      if (mockExit?.report()) process.exitCode = 1;
+      mockWatch?.stop();
+      // The review environment stopped with its temporary data.
+      if (clientReview)
+        await step(
+          'remove the review runtime record',
+          () => rm('dist/client-review/runtime.json', { force: true }),
+          teardownBounds.serverMs,
+        );
+      if (browser)
+        await step(
+          'close the browser',
+          () => browser.close(),
+          teardownBounds.browserMs,
+        );
+      if (edgeServer)
+        await step(
+          'close the edge server',
+          async () => {
+            edgeServer.closeAllConnections();
+            await new Promise((resolve) => edgeServer.close(resolve));
+          },
+          teardownBounds.serverMs,
+        );
+      await step(
+        'stop the child processes',
+        () =>
+          Promise.allSettled(
+            children.map((child) =>
+              stopChild(child, { label: 'child process' }),
+            ),
+          ),
+        teardownBounds.childGraceMs + teardownBounds.childKillMs + 1000,
+      );
+      if (redis?.isOpen) redis.destroy();
+      if (issuerServer)
+        await step(
+          'close the issuer server',
+          () => new Promise((resolve) => issuerServer.close(resolve)),
+          teardownBounds.serverMs,
+        );
+      await step(
+        'end the clients',
+        () => Promise.allSettled(clients.map((client) => client.end())),
+        teardownBounds.clientMs,
+      );
+      // A task runner can end this process a few seconds after the stop
+      // signal. Remove the containers in parallel and the temporary data at
+      // the same time, so both finish inside that window.
+      const removal = await step(
+        'remove the run directory and the containers',
+        () =>
+          Promise.allSettled([
+            rm(directory, { recursive: true, force: true }),
+            ...names.map((name) => dockerAsync('rm', '-f', name)),
+          ]),
+        teardownBounds.filesMs + teardownBounds.containerMs,
+      );
+      if (removal.value) {
+        const leftInPlace = removal.value.filter(
+          (entry) =>
+            entry.status === 'rejected' || entry.value instanceof Error,
+        ).length;
+        if (leftInPlace)
+          process.stderr.write(
+            `Teardown left ${leftInPlace} entries in place. Check the review containers and the run directory.\n`,
+          );
+      }
+      await step(
+        'remove the network',
+        () => dockerAsync('network', 'rm', network),
+        teardownBounds.networkMs,
+      );
+    };
+    // The node:test limit aborts this signal. The abort starts the teardown
+    // and ends the process, so a limit does not leave the runner waiting for
+    // the test function.
+    const lifecycle = new RunLifecycle({
+      label: 'auth',
+      signal: t.signal,
+      limitMs: testLimitMs,
+    });
+    lifecycle.bindTeardown(teardown);
+    lifecycle.watch();
     try {
+      lifecycle.enter('create the network');
       docker('network', 'create', network);
       await mkdir(secretRoot, { recursive: true, mode: 0o700 });
       const secret = async (name, value) => {
@@ -293,9 +407,12 @@ test(
       const ca = await readFile(cert);
       const tlsKey = await readFile(privateKey);
       evidenceSecurity.register('tls-private-key', tlsKey);
-      const apiPort = await freePort();
+      // The API and edge ports sit below Docker's automatic host port range.
+      // The initial API start can move the API port when the daemon refuses
+      // it, so the dependent origin is written after that start.
+      let apiPort = await freePort();
       const edgePort = await freePort();
-      const apiOrigin = `https://127.0.0.1:${apiPort}`;
+      let apiOrigin = `https://127.0.0.1:${apiPort}`;
       const publicOrigin = `https://127.0.0.1:${edgePort}`;
       const config = JSON.parse(
         await readFile('deployment/examples/all-docker.json', 'utf8'),
@@ -747,9 +864,12 @@ test(
       );
       await startup(() => initializeBootstrap(migrator, bootstrapCredential));
       let output = '';
-      const startApi = async (listenPort = apiPort) => {
+      // Start one API process on one host port. A daemon bind conflict is an
+      // answer of its own: the caller starts the API again on a new port.
+      const startApiAttempt = async (listenPort) => {
         const name = `cc-phase2-api-${id}-${children.length}`;
         names.push(name);
+        const outputStart = output.length;
         const image = (
           await readFile('deployment/images/api.Dockerfile', 'utf8')
         ).match(/^FROM (node:\S+)/m)[1];
@@ -806,14 +926,21 @@ test(
         });
         let lastProbe;
         for (let attempt = 0; attempt < 100; attempt++) {
-          assert.equal(child.exitCode, null, `API exited: ${output}`);
+          if (child.exitCode !== null) {
+            const attemptOutput = output.slice(outputStart);
+            // The daemon refused the host port, which another process holds.
+            // A new port starts the API; every other exit keeps its failure.
+            if (isBindConflict(attemptOutput))
+              return { bindConflict: true, port: listenPort };
+            assert.fail(`API exited: ${output}`);
+          }
           try {
             const result = await request(
               `https://127.0.0.1:${listenPort}/health/live`,
               { ca },
             );
             lastProbe = result;
-            if (result.status === 200) return child;
+            if (result.status === 200) return { child };
           } catch (error) {
             lastProbe = { code: error.code, message: error.message };
           }
@@ -823,7 +950,47 @@ test(
           `API probe failed: ${JSON.stringify(lastProbe)}. Output: ${output}`,
         );
       };
-      let api = await startup(() => startApi());
+      /**
+       * Start the API and recover a host port that another process takes
+       * between the choice and the publish. `onPortChange` receives the port
+       * that the daemon accepted, so a caller can point a dependent origin at
+       * it. A restart keeps its port, because the edge server of the run
+       * already names it; the retry still covers a conflict there.
+       */
+      const startApi = async (listenPort = apiPort, onPortChange) => {
+        const started = await startWithPortRecovery({
+          port: listenPort,
+          start: (port) => startApiAttempt(port),
+        });
+        if (started.conflicts.length) {
+          console.log(
+            `API host port taken: ${started.conflicts
+              .map(({ port }) => port)
+              .join(', ')}; started on ${started.port}.`,
+          );
+          onPortChange?.(started.port);
+        }
+        return started.child;
+      };
+      // Stop one API process before a restart. The wait is bounded: a process
+      // that ignores SIGTERM gets SIGKILL after the grace period, and a
+      // process that still does not end is reported instead of holding the
+      // run.
+      const stopApiProcess = async (child, label) => {
+        const stopped = await stopChild(child, { label });
+        assert.ok(
+          stopped.stopped,
+          `${label} did not stop within the restart bound.`,
+        );
+      };
+      lifecycle.enter('start the API');
+      let api = await startup(() =>
+        startApi(apiPort, (port) => {
+          apiPort = port;
+          apiOrigin = `https://127.0.0.1:${apiPort}`;
+        }),
+      );
+      lifecycle.enter('start the frontend');
       const frontendPort = await freePort();
       const frontendName = `cc-phase2-frontend-${id}`;
       names.push(frontendName);
@@ -885,6 +1052,7 @@ test(
           path: '/run/secrets/synthetic-private-key',
         },
       };
+      lifecycle.enter('start the edge server');
       edgeServer = await startup(() =>
         createBootstrapEdge({
           config: edgeConfig,
@@ -1014,9 +1182,7 @@ test(
             docker,
             // Q1b scope item 1: replace the API container through startApi.
             restartApi: async () => {
-              const exited = once(api, 'exit');
-              api.kill('SIGTERM');
-              await exited;
+              await stopApiProcess(api, 'the API process');
               api = await startApi();
             },
             restartWorker: kestraFixture.restartWorker,
@@ -1290,18 +1456,13 @@ test(
         ask: async () => 'yes',
         pause: () => delay(50),
       };
+      lifecycle.enter('administrator enrollment');
       let enrollmentRun = enrollAdministrator(enrollmentOptions);
       enrollmentRun.catch(() => undefined);
-      let pairingCode;
-      for (let attempt = 0; attempt < 100; attempt++) {
-        pairingCode = enrollmentOutput
-          .find((line) =>
-            line.startsWith('Private administrator pairing code: '),
-          )
-          ?.split(': ')[1];
-        if (pairingCode) break;
-        await delay(100);
-      }
+      let pairingCode = await waitForPairingCode({
+        lines: () => enrollmentOutput,
+        clock: systemClock,
+      });
       assert.ok(
         pairingCode,
         'The installer must display an enrollment pairing code.',
@@ -1451,16 +1612,20 @@ test(
         enrollmentOutput.length = 0;
         enrollmentRun = enrollAdministrator(enrollmentOptions);
         enrollmentRun.catch(() => undefined);
-        for (let attempt = 0; attempt < 100; attempt++) {
-          pairingCode = enrollmentOutput
-            .find((line) =>
-              line.startsWith('Private administrator pairing code: '),
-            )
-            ?.split(': ')[1];
-          if (pairingCode) break;
-          await delay(100);
-        }
-        assert.ok(pairingCode && pairingCode !== usedCode);
+        pairingCode = await waitForPairingCode({
+          lines: () => enrollmentOutput,
+          previousCode: usedCode,
+          clock: systemClock,
+        });
+        // A failure names what the enrollment printed, without the pairing
+        // value itself. The assertion keeps the base comparison.
+        const printed = enrollmentOutput
+          .slice(-20)
+          .map((line) => line.split(': ')[0].slice(0, 120));
+        assert.ok(
+          pairingCode && pairingCode !== usedCode,
+          `The enrollment printed no new pairing code within ${pairingCodeWaitMs} ms. Lines in its output: ${JSON.stringify(printed)}.`,
+        );
         evidenceSecurity.register('pairing-code', pairingCode);
         assert.equal((await pairAttempt(usedCode)).status, 403);
         await expect(
@@ -2011,15 +2176,13 @@ test(
         ).identity.preferences,
         preferences,
       );
-      const exited = once(api, 'exit');
       oidcPassword = randomUUID();
       assert.equal(
         (await login()).finish.headers.location,
         '/login?error=sign-in-failed',
       );
       await secret('oidc-secret', oidcPassword);
-      api.kill('SIGTERM');
-      await exited;
+      await stopApiProcess(api, 'the API process');
       api = await startApi();
       assert.equal((await login()).finish.headers.location, '/');
       assert.equal(
@@ -2098,9 +2261,12 @@ test(
           })
         ).text,
       );
-      const replicaPort = await freePort();
-      let replica = await startApi(replicaPort);
-      const replicaOrigin = `https://127.0.0.1:${replicaPort}`;
+      let replicaPort = await freePort();
+      let replicaOrigin = `https://127.0.0.1:${replicaPort}`;
+      let replica = await startApi(replicaPort, (port) => {
+        replicaPort = port;
+        replicaOrigin = `https://127.0.0.1:${replicaPort}`;
+      });
       assert.equal(
         (
           await request(`${replicaOrigin}/api/auth/session`, {
@@ -2225,6 +2391,7 @@ test(
           );
         }
       }
+      lifecycle.enter('open the browser');
       browser = await chromium.launch({
         args: ['--host-resolver-rules=MAP host.docker.internal 127.0.0.1'],
       });
@@ -2553,6 +2720,7 @@ test(
         });
       if (applicationPhase === 3) {
         subject = 'administrator';
+        lifecycle.enter('customer settings');
         await qualifyCustomerSettings({
           page,
           publicOrigin,
@@ -2561,11 +2729,11 @@ test(
           auditAccessibility,
           evidenceDirectory,
           restartApi: async () => {
-            for (const process of [api, replica]) {
-              const exited = once(process, 'exit');
-              process.kill('SIGTERM');
-              await exited;
-            }
+            for (const [process, label] of [
+              [api, 'the API process'],
+              [replica, 'the replica process'],
+            ])
+              await stopApiProcess(process, label);
             api = await startApi();
             replica = await startApi(replicaPort);
           },
@@ -2578,16 +2746,15 @@ test(
       ).toBeVisible();
       assert.deepEqual(browserErrors, []);
       assert.deepEqual(policyErrors, []);
-      if (applicationPhase === 3)
+      if (applicationPhase === 3) {
+        lifecycle.enter('access revocation');
         await qualifyAccessRevocation({
           login,
           setSubject: (value) => {
             subject = value;
           },
           restartReplica: async () => {
-            const exited = once(replica, 'exit');
-            replica.kill('SIGTERM');
-            await exited;
+            await stopApiProcess(replica, 'the replica process');
             replica = await startApi(replicaPort);
           },
           restartRedis: async () => {
@@ -2624,6 +2791,7 @@ test(
           redis,
           evidenceDirectory,
         });
+      }
       if (applicationPhase === 3)
         await qualifyAccessRevocationBrowser({
           browser,
@@ -2636,22 +2804,24 @@ test(
           evidenceDirectory,
         });
       await evidenceSecurity.close(context);
-      if (applicationPhase === 3)
+      if (applicationPhase === 3) {
+        lifecycle.enter('google worker');
         await qualifyGoogleWorker({
           fixture: kestraFixture,
           migrator,
           directory,
           evidenceDirectory,
           restartApi: async () => {
-            for (const process of [api, replica]) {
-              const exited = once(process, 'exit');
-              process.kill('SIGTERM');
-              await exited;
-            }
+            for (const [process, label] of [
+              [api, 'the API process'],
+              [replica, 'the replica process'],
+            ])
+              await stopApiProcess(process, label);
             api = await startApi();
             replica = await startApi(replicaPort);
           },
         });
+      }
       if (applicationPhase === 3)
         await qualifyGoogleLifecycleApi({
           browser,
@@ -2817,44 +2987,20 @@ test(
           ),
         );
       }
+    } catch (error) {
+      // Print the failing check before the teardown. The test runner prints
+      // the error text only when the file's process ends, so a run that a job
+      // limit ends would otherwise show no failing check at all. A failed run
+      // exits after its teardown, because a bounded step can leave the call
+      // that never settled.
+      lifecycle.fail();
+      lifecycle.report(errorText(error));
+      throw error;
     } finally {
-      // A failure elsewhere must not hide a stopped mock. The report runs
-      // before the teardown removes the container, and the run stays nonzero.
-      if (mockExit?.report()) process.exitCode = 1;
-      mockWatch?.stop();
-      // The review environment stopped with its temporary data.
-      if (clientReview)
-        await rm('dist/client-review/runtime.json', { force: true });
-      await browser?.close();
-      if (edgeServer) {
-        edgeServer.closeAllConnections();
-        await new Promise((resolve) => edgeServer.close(resolve));
-      }
-      for (const child of children)
-        if (child.exitCode === null && child.signalCode === null) {
-          const ended = once(child, 'exit');
-          child.kill('SIGTERM');
-          await ended;
-        }
-      if (redis?.isOpen) redis.destroy();
-      if (issuerServer)
-        await new Promise((resolve) => issuerServer.close(resolve));
-      await Promise.allSettled(clients.map((client) => client.end()));
-      // A task runner can end this process a few seconds after the stop
-      // signal. Remove the containers in parallel and the temporary data at
-      // the same time, so both finish inside that window.
-      const removal = await Promise.allSettled([
-        rm(directory, { recursive: true, force: true }),
-        ...names.map((name) => dockerAsync('rm', '-f', name)),
-      ]);
-      const leftInPlace = removal.filter(
-        (entry) => entry.status === 'rejected' || entry.value instanceof Error,
-      ).length;
-      if (leftInPlace)
-        process.stderr.write(
-          `Teardown left ${leftInPlace} entries in place. Check the review containers and the run directory.\n`,
-        );
-      await dockerAsync('network', 'rm', network);
+      await lifecycle.teardown('finally');
+      // A passing run ends on its own. A failed run, or a limit that arrives
+      // while this teardown runs, ends the process after the teardown.
+      await lifecycle.finish();
     }
   },
 );

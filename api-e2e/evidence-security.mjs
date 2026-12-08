@@ -20,6 +20,41 @@ const tokenBodyPaths = new Set([
   '/pair',
   '/api/auth/invitations',
 ]);
+// The body of a token response carries a secret. The response handler and the
+// font route below use this rule, so a token response that a font redirect
+// fetches cannot skip body observation. A 301, 302, or 303 can change the
+// method to GET before the final hop.
+const isTokenBodyResponse = (route, status, method, contentType) =>
+  tokenBodyPaths.has(route) &&
+  typeof contentType === 'string' &&
+  contentType.includes('application/json') &&
+  ((route === '/api/auth/session' && status === 200) ||
+    (route === '/pair' && status === 200) ||
+    (route === '/api/auth/invitations' && status === 201 && method === 'POST'));
+// A font response's header read can lose its race with the page or context
+// that closed. The route below fetches the response and fulfills the page with
+// that same response. The fetched response and the delivered response are one
+// response: the page never receives a separately continued reply whose headers
+// could differ from the captured ones. Every Set-Cookie value of the delivered
+// response is recorded, so an overwritten or immediately expired cookie cannot
+// hide behind the browser store. Every fetched hop keeps the direct token-body
+// rule, so a redirect to a token route cannot hide its body behind the font
+// URL.
+const fontResponsePattern = /\.(?:woff2?|ttf|otf|eot)(?:[?#]|$)/i;
+const redirectStatuses = new Set([301, 302, 303, 307, 308]);
+const maximumFontRedirects = 10;
+// Playwright combines repeated response fields with ", " in
+// response.headers(). The browser body rule reads that combined content-type
+// value, so the font route below must read it the same way. Selecting only
+// the first field would let a token response whose first field is text/plain
+// skip body observation while the browser still receives the JSON field.
+const combinedHeader = (headers, field) => {
+  const value = headers
+    .filter(({ name }) => name.toLowerCase() === field)
+    .map(({ value: fieldValue }) => fieldValue)
+    .join(', ');
+  return value || undefined;
+};
 // Every protected value registered in this process, in the forms that the
 // evidence scan rejects. A failure record redacts free text, which has no
 // delimiter or length rule that identifies a credential, so it reads the
@@ -49,15 +84,136 @@ export class EvidenceSecurity {
   #incompleteResponses = 0;
   #failureStages = { headers: 0, body: 0 };
   #failedResponses = [];
+  #skippedClosedFonts = 0;
   #contextSequence = 0;
   #pageSequence = 0;
   #pageIds = new WeakMap();
   #closing = new WeakSet();
   #requests = new Map();
   #retiredRequests = new WeakSet();
+  #fontResponseCaptures = new WeakMap();
 
   async newContext(browser, options) {
     const context = await browser.newContext(options);
+    // Capture each font response's own Set-Cookie values and deliver that
+    // same response to the page. A redirect chain is followed here, one
+    // fetched response per hop. route.fetch() would follow a redirect
+    // internally and apply that response's cookies without a browser response
+    // event, so each hop is fetched with maxRedirects 0. Every hop's
+    // Set-Cookie values are registered, and only the final response is
+    // fulfilled to the page.
+    const fontCaptures = new Map();
+    this.#fontResponseCaptures.set(context, fontCaptures);
+    if (typeof context.route === 'function') {
+      await context.route(fontResponsePattern, async (route) => {
+        const request = route.request();
+        try {
+          let response = await route.fetch({ maxRedirects: 0 });
+          let method = request.method();
+          let headers = { ...request.headers() };
+          // Let the context cookie jar supply each hop's Cookie header.
+          delete headers.cookie;
+          delete headers.host;
+          delete headers['content-length'];
+          const setCookie = [];
+          let redirects = 0;
+          for (;;) {
+            const responseHeaders = await response.headersArray();
+            const hopCookies = responseHeaders
+              .filter(({ name }) => name.toLowerCase() === 'set-cookie')
+              .map(({ value }) => value);
+            // Register every hop before delivery. A redirect response applies
+            // its cookies inside route.fetch, where no browser response event
+            // can observe them.
+            this.observeResponse({ 'set-cookie': hopCookies }, '');
+            setCookie.push(...hopCookies);
+            // The browser sees the original font URL, so its body filter
+            // cannot name a token route behind a redirect. Inspect every
+            // fetched response with the same token rule as a direct one.
+            const hopRoute = new URL(response.url()).pathname;
+            const contentType = combinedHeader(responseHeaders, 'content-type');
+            if (
+              isTokenBodyResponse(
+                hopRoute,
+                response.status(),
+                method,
+                contentType,
+              )
+            ) {
+              try {
+                this.observeResponse({}, await response.text());
+              } catch (error) {
+                // An unread token body leaves the scan without complete
+                // observation. Record the failure, then abort the delivery.
+                this.#responseFailures++;
+                this.#failureStages.body++;
+                if (this.#failedResponses.length < 32)
+                  this.#failedResponses.push({
+                    stage: 'body',
+                    route: hopRoute,
+                    status: response.status(),
+                    resourceType: 'font',
+                    reason: /closed/i.test(error?.message ?? '')
+                      ? 'target-closed'
+                      : 'token-body-unavailable',
+                  });
+                throw error;
+              }
+            }
+            const location = responseHeaders.find(
+              ({ name }) => name.toLowerCase() === 'location',
+            )?.value;
+            if (!redirectStatuses.has(response.status()) || !location) break;
+            if (++redirects > maximumFontRedirects)
+              throw new Error('The font redirect chain exceeded its bound.');
+            const nextUrl = new URL(location, response.url()).toString();
+            if (new URL(nextUrl).origin !== new URL(response.url()).origin)
+              delete headers.authorization;
+            if (
+              response.status() === 303 ||
+              ((response.status() === 301 || response.status() === 302) &&
+                method !== 'GET' &&
+                method !== 'HEAD')
+            ) {
+              method = 'GET';
+              headers = { ...headers };
+              for (const name of [
+                'content-encoding',
+                'content-language',
+                'content-length',
+                'content-location',
+                'content-type',
+              ])
+                delete headers[name];
+            }
+            response = await route.fetch({
+              url: nextUrl,
+              method,
+              headers,
+              maxRedirects: 0,
+              ...(method === 'GET' || method === 'HEAD'
+                ? { data: Buffer.alloc(0) }
+                : {}),
+            });
+          }
+          const capture = { setCookie, delivered: false };
+          fontCaptures.set(request, capture);
+          // The response event can fire before fulfill resolves. Mark the
+          // capture first; a failed fulfill removes it again.
+          capture.delivered = true;
+          await route.fulfill({ response });
+        } catch {
+          // Without a delivered response the scan must refuse a closed font
+          // header observation instead of trusting a prefetched reply.
+          fontCaptures.delete(request);
+          try {
+            await route.abort?.('failed');
+          } catch {
+            // The page or context can close before the abort arrives.
+          }
+        }
+      });
+    }
     const contextId = ++this.#contextSequence;
     context.on('page', (page) => {
       this.#pageIds.set(page, ++this.#pageSequence);
@@ -70,6 +226,9 @@ export class EvidenceSecurity {
     let contextClosed = false;
     context.on('close', () => {
       contextClosed = true;
+      // Keep the captures: a response observation can reject after this
+      // event, and it still needs the capture of its delivered response.
+      // The WeakMap entry ends with the context itself.
       for (const [request, active] of this.#requests)
         if (active.context === context) this.#finishRequest(request);
     });
@@ -165,13 +324,40 @@ export class EvidenceSecurity {
       };
     };
     const observe = (state, operation, request) => {
-      const observation = operation().catch((error) => {
+      const observation = operation().catch(async (error) => {
+        // A font response's header read can lose its race with the page or
+        // context that closed. The route fulfilled that same response to the
+        // page and recorded every Set-Cookie value, so the scan skips the
+        // header observation only when that delivered capture exists. An
+        // open page, a token route, a non-font response, and a font response
+        // without a delivered capture keep the failure.
+        const details = lifecycle(request);
+        const skippable =
+          state.stage === 'headers' &&
+          !tokenBodyPaths.has(state.route) &&
+          details.resourceType === 'font' &&
+          /closed/i.test(error?.message ?? '') &&
+          (details.pageClosed === true ||
+            details.contextClosing ||
+            details.contextClosed);
+        if (skippable) {
+          const capture = this.#fontResponseCaptures.get(context)?.get(request);
+          // Only the fulfill path marks a capture as delivered. A fetched
+          // response that the page did not receive is not proof about the
+          // response the page received.
+          if (capture?.delivered === true) {
+            for (const cookie of capture.setCookie)
+              this.observeResponse({ 'set-cookie': [cookie] }, '');
+            this.#skippedClosedFonts++;
+            return;
+          }
+        }
         this.#responseFailures++;
         this.#failureStages[state.stage]++;
         if (this.#failedResponses.length < 32)
           this.#failedResponses.push({
             ...state,
-            ...lifecycle(request),
+            ...details,
             reason: /closed/i.test(error.message)
               ? 'target-closed'
               : /redirect/i.test(error.message)
@@ -206,6 +392,7 @@ export class EvidenceSecurity {
             active.headersObserved = true;
             if (!tokenBodyPaths.has(state.route)) this.#finishRequest(request);
           }
+          this.#fontResponseCaptures.get(context)?.delete(request);
         },
         response.request?.(),
       );
@@ -220,15 +407,13 @@ export class EvidenceSecurity {
         async () => {
           const response = await request.response();
           if (response) Object.assign(state, stateFor(response, 'body'));
-          const tokenResponse =
-            (state.route === '/api/auth/session' && state.status === 200) ||
-            (state.route === '/pair' && state.status === 200) ||
-            (state.route === '/api/auth/invitations' &&
-              state.status === 201 &&
-              request.method() === 'POST');
           if (
-            tokenResponse &&
-            response.headers()['content-type']?.includes('application/json')
+            isTokenBodyResponse(
+              state.route,
+              state.status,
+              typeof request.method === 'function' ? request.method() : null,
+              response.headers()['content-type'],
+            )
           )
             this.observeResponse({}, await response.text());
         },
@@ -540,10 +725,12 @@ export class EvidenceSecurity {
       files,
       screenshotChecks: this.#screenshots.size,
       incompleteBrowserRequests: this.#incompleteResponses,
+      skippedClosedFontResponses: this.#skippedClosedFonts,
       limits: [
         'This report covers registered complete fixture secrets in the listed files and supplied logs. Partial secrets require separate review.',
         'Screenshot checks inspect surrounding document content and bind the result to exact image bytes. They do not perform image recognition.',
         'Browser JSON token observation covers successful session, invitation creation, and setup pairing responses. All browser responses retain cookie observation.',
+        'A font response whose page or context closed before its headers could be read through the browser is skipped only after the same response was fetched and fulfilled to the page, with every Set-Cookie value recorded from that delivered response. The page never receives a separately continued reply, so the capture and the delivered headers are the same response. A font response without that complete capture refuses the scan. Every token route, including a final route behind a font redirect, and every completed response keeps the method, status, and content-type body check.',
         'Failed runs, release bundles, and live district data require separate review.',
       ],
     };

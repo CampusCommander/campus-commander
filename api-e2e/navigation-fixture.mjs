@@ -50,6 +50,9 @@ const httpErrorStatus = (response, ignoreStatuses = []) => {
  * aborts.
  *
  * `load` starts one document load and takes the timeout of that load.
+ * `retryLoad` starts a later attempt and takes the same timeout. A caller that
+ * must reach one address again passes it, because the page of a failed load
+ * can hold another address. Without `retryLoad`, every attempt starts `load`.
  * `loadTimeoutMs` bounds one load, so a caller keeps the load budget of the
  * call that this helper replaces while the deadline `timeoutMs` still covers
  * the ready wait. The optional `ready` function reports that the page reached
@@ -73,6 +76,7 @@ async function loadAfterNetworkChange(
     name,
     started,
     load,
+    retryLoad = load,
     retryDelayMs = 250,
     timeoutMs = 15000,
     loadTimeoutMs = Infinity,
@@ -139,7 +143,8 @@ async function loadAfterNetworkChange(
       attempt = current;
       let response = null;
       try {
-        response = await load(
+        const startLoad = attemptNumber === 1 ? load : retryLoad;
+        response = await startLoad(
           Math.max(1, Math.min(loadTimeoutMs, deadline - Date.now())),
         );
       } catch (error) {
