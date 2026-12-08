@@ -565,3 +565,332 @@ REVOKE ALL ON FUNCTION cc.asset_coverage(uuid,integer,text),cc.asset_covers_doma
   cc.refresh_org_units(uuid,integer,text,integer,jsonb,text,uuid),
   cc.org_unit_hierarchy_answer(text),cc.record_org_unit_failure(text,text),
   cc.validate_asset_action(),cc.validate_access_role_action(),cc.validate_access_assignment() FROM PUBLIC;
+-- Section 11: the E9 sync follow-ups (S1 design 3.10, EC18).
+-- A changed path marks both sync state rows in the publish. The tick reserves one due mark as the
+-- mark person, starts the flow, and abandons the sync when the start throws. Every function below
+-- takes the global access lock before any row lock, and every write of a mark holds it.
+CREATE FUNCTION cc.reserve_sync_follow_up(p_customer text,p_type text,p_id uuid,p_correlation uuid)
+RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,cc AS $$
+DECLARE connection cc.google_connection; prior record; header record; principal cc.application_principals;
+  marker uuid; due_at timestamptz; now_at timestamptz; action text;
+BEGIN
+  IF p_customer IS NULL OR p_type IS NULL OR p_id IS NULL OR p_correlation IS NULL THEN
+    RAISE EXCEPTION 'The follow-up arguments are required.' USING ERRCODE='22023';
+  END IF;
+  IF p_type IS DISTINCT FROM 'device' AND p_type IS DISTINCT FROM 'user' THEN
+    RAISE EXCEPTION 'The sync type is invalid.' USING ERRCODE='22023';
+  END IF;
+  action:=CASE p_type WHEN 'device' THEN 'devices:read' ELSE 'users:read' END;
+  -- Rule G: the global access lock first. The publish, the abandon, and both finish functions take
+  -- the same lock, so no mark changes under this call.
+  PERFORM pg_advisory_xact_lock(7240173008);
+  -- The mark of the state row of p_type. A missing row, a null mark, and a mark in the future answer
+  -- none before any row lock.
+  IF p_type='device' THEN
+    SELECT s.follow_up_by,s.follow_up_after INTO marker,due_at
+      FROM cc.device_sync_state s WHERE s.customer_id=p_customer;
+  ELSE
+    SELECT s.follow_up_by,s.follow_up_after INTO marker,due_at
+      FROM cc.user_sync_state s WHERE s.customer_id=p_customer;
+  END IF;
+  IF marker IS NULL OR due_at>clock_timestamp() THEN RETURN '{"outcome":"none"}'; END IF;
+  -- The locks of the request function in its order, from the principal row on (016:206-226,
+  -- 020:48-63). The state row exists, so this function inserts none.
+  PERFORM 1 FROM cc.application_principals p WHERE p.id=marker FOR KEY SHARE;
+  IF p_type='device' THEN
+    SELECT * INTO prior FROM cc.device_sync_state WHERE customer_id=p_customer FOR UPDATE;
+  ELSE
+    SELECT * INTO prior FROM cc.user_sync_state WHERE customer_id=p_customer FOR UPDATE;
+  END IF;
+  IF NOT FOUND THEN RETURN '{"outcome":"none"}'; END IF;
+  -- The scoped header of the sync that the state names locks second, as the request function does.
+  IF prior.sync_id IS NOT NULL THEN
+    SELECT * INTO header FROM cc.jobs j WHERE j.job_id=prior.sync_id AND j.customer_id=p_customer FOR UPDATE;
+    IF NOT FOUND THEN
+      RAISE EXCEPTION '%',CASE p_type WHEN 'device' THEN 'The device sync expired or changed.'
+        ELSE 'The user sync expired or changed.' END
+        USING DETAIL=CASE p_type WHEN 'device' THEN 'device-sync-changed' ELSE 'user-sync-changed' END;
+    END IF;
+  END IF;
+  PERFORM 1 FROM cc.application_principals p WHERE p.id=prior.sync_actor FOR KEY SHARE;
+  PERFORM 1 FROM cc.google_connection c WHERE c.customer_id=p_customer FOR KEY SHARE;
+  now_at:=clock_timestamp();
+  -- The checks of Scope item 2, in order and after every blocking lock. Each refusal changes nothing.
+  IF prior.follow_up_by IS NULL OR prior.follow_up_after>now_at THEN
+    RETURN '{"outcome":"none"}';
+  END IF;
+  SELECT * INTO connection FROM cc.google_connection c WHERE c.singleton;
+  IF connection.customer_id IS DISTINCT FROM p_customer OR connection.active IS NOT TRUE THEN
+    RETURN '{"outcome":"disconnected"}';
+  END IF;
+  SELECT * INTO principal FROM cc.application_principals p WHERE p.id=marker;
+  IF principal.id IS NULL OR NOT principal.enabled OR
+    NOT cc.asset_covers_domain(principal.id,principal.permission_version,action) THEN
+    RETURN '{"outcome":"refused"}';
+  END IF;
+  IF prior.sync_id IS NOT NULL AND prior.sync_expires_at>now_at THEN
+    RETURN '{"outcome":"running"}';
+  END IF;
+  -- The writes of the request function (016:235-249, 020:72-87), with the mark cleared in the same
+  -- state write. The requester is the mark person and the generation is the connection generation.
+  IF p_type='device' THEN
+    INSERT INTO cc.jobs(job_id,display_id,customer_id,kind,scope_kind,status,requested_by,generation,
+      correlation_id,created_at,started_at)
+    VALUES(p_id,cc.job_display_id('REF',nextval('cc.job_number_ref')),p_customer,'inventory-refresh',
+      'all-devices','running',marker,connection.generation,p_correlation,now_at,now_at);
+    UPDATE cc.device_sync_state SET
+      failure=CASE WHEN prior.sync_id IS NOT NULL THEN 'interrupted' ELSE failure END,
+      failure_requested_by=CASE WHEN prior.sync_id IS NOT NULL THEN prior.sync_actor ELSE failure_requested_by END,
+      checked_at=CASE WHEN prior.sync_id IS NOT NULL THEN prior.sync_expires_at ELSE checked_at END,
+      sync_id=p_id,sync_actor=marker,sync_generation=connection.generation,sync_attempt=NULL,
+      sync_started_at=now_at,sync_expires_at=now_at+interval '2 minutes',correlation_id=p_correlation,
+      follow_up_by=NULL,follow_up_after=NULL
+    WHERE customer_id=p_customer;
+  ELSE
+    INSERT INTO cc.jobs(job_id,display_id,customer_id,kind,scope_kind,entity_type,status,requested_by,
+      generation,correlation_id,created_at,started_at)
+    VALUES(p_id,cc.job_display_id('REF',nextval('cc.job_number_ref')),p_customer,'inventory-refresh',
+      'all-devices','user','running',marker,connection.generation,p_correlation,now_at,now_at);
+    UPDATE cc.user_sync_state SET
+      failure=CASE WHEN prior.sync_id IS NOT NULL THEN 'interrupted' ELSE failure END,
+      failure_requested_by=CASE WHEN prior.sync_id IS NOT NULL THEN prior.sync_actor ELSE failure_requested_by END,
+      checked_at=CASE WHEN prior.sync_id IS NOT NULL THEN prior.sync_expires_at ELSE checked_at END,
+      sync_id=p_id,sync_actor=marker,sync_generation=connection.generation,sync_attempt=NULL,
+      sync_started_at=now_at,sync_expires_at=now_at+interval '2 minutes',correlation_id=p_correlation,
+      follow_up_by=NULL,follow_up_after=NULL
+    WHERE customer_id=p_customer;
+  END IF;
+  -- A reserve that replaces an expired sync closes its header as interrupted, as the request does.
+  IF prior.sync_id IS NOT NULL THEN PERFORM cc.close_refresh_job(prior.sync_id,'interrupted'); END IF;
+  PERFORM cc.record_job_change(p_id,true);
+  RETURN '{"outcome":"reserved"}';
+END;
+$$;
+
+CREATE FUNCTION cc.abandon_sync_follow_up(p_customer text,p_type text,p_id uuid) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,cc AS $$
+DECLARE pending record; header record; now_at timestamptz;
+BEGIN
+  IF p_customer IS NULL OR p_type IS NULL OR p_id IS NULL THEN
+    RAISE EXCEPTION 'The follow-up arguments are required.' USING ERRCODE='22023';
+  END IF;
+  IF p_type IS DISTINCT FROM 'device' AND p_type IS DISTINCT FROM 'user' THEN
+    RAISE EXCEPTION 'The sync type is invalid.' USING ERRCODE='22023';
+  END IF;
+  -- Rule G: the global access lock first. The state row locks next, the header second, and the
+  -- clock third (016:266-286). No actor is needed: the job service holds no session.
+  PERFORM pg_advisory_xact_lock(7240173008);
+  IF p_type='device' THEN
+    SELECT * INTO pending FROM cc.device_sync_state WHERE customer_id=p_customer FOR UPDATE;
+  ELSE
+    SELECT * INTO pending FROM cc.user_sync_state WHERE customer_id=p_customer FOR UPDATE;
+  END IF;
+  IF NOT FOUND THEN RETURN '{"outcome":"superseded"}'; END IF;
+  SELECT * INTO header FROM cc.jobs j WHERE j.job_id=p_id AND j.customer_id=p_customer FOR UPDATE;
+  -- A superseded call changes nothing: a missing header, another sync ID, a claimed sync, or a
+  -- finished header.
+  IF NOT FOUND THEN RETURN '{"outcome":"superseded"}'; END IF;
+  now_at:=clock_timestamp();
+  IF pending.sync_id IS DISTINCT FROM p_id OR pending.sync_attempt IS NOT NULL OR
+    header.status<>'running' OR header.finished_at IS NOT NULL THEN
+    RETURN '{"outcome":"superseded"}';
+  END IF;
+  -- The state write names the sync actor, and the closure publication references the connection row.
+  -- Those rows lock here, the principal row before the connection row (016:284-286).
+  PERFORM 1 FROM cc.application_principals p WHERE p.id=pending.sync_actor FOR KEY SHARE;
+  PERFORM 1 FROM cc.google_connection c WHERE c.customer_id=p_customer FOR KEY SHARE;
+  now_at:=clock_timestamp();
+  -- The abandon of 016:287-290 and 021:70-73, with the mark restored after the five-minute delay of
+  -- EC18. A newer mark person that a publish set after the reserve stays.
+  IF p_type='device' THEN
+    UPDATE cc.device_sync_state SET failure='orchestration-unavailable',
+      failure_requested_by=sync_actor,checked_at=now_at,
+      sync_id=NULL,sync_actor=NULL,sync_generation=NULL,sync_attempt=NULL,sync_expires_at=NULL,
+      follow_up_by=COALESCE(follow_up_by,sync_actor),follow_up_after=now_at+interval '5 minutes'
+    WHERE customer_id=p_customer;
+  ELSE
+    UPDATE cc.user_sync_state SET failure='orchestration-unavailable',
+      failure_requested_by=sync_actor,checked_at=now_at,
+      sync_id=NULL,sync_actor=NULL,sync_generation=NULL,sync_attempt=NULL,sync_expires_at=NULL,
+      follow_up_by=COALESCE(follow_up_by,sync_actor),follow_up_after=now_at+interval '5 minutes'
+    WHERE customer_id=p_customer;
+  END IF;
+  PERFORM cc.close_refresh_job(p_id,'orchestration-unavailable');
+  RETURN '{"outcome":"abandoned"}';
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION cc.finish_device_sync(p_customer text,p_id uuid,p_attempt uuid,p_failure text,p_telemetry_failure text)
+RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,cc AS $$
+DECLARE pending cc.device_sync_state; header record; now_at timestamptz; staged integer;
+BEGIN
+  -- Rule G (B2b round 3): a successful finish reaches the global access lock (advisory lock 7240173008)
+  -- through the generation helper, so every finish takes that lock first, before any row lock. The
+  -- generation call still precedes the principal KEY SHARE below.
+  PERFORM pg_advisory_xact_lock(7240173008);
+  SELECT * INTO pending FROM cc.device_sync_state WHERE customer_id=p_customer FOR UPDATE;
+  -- S1: the sync state row locks first, the header second, and the clock third (section 1.8, review F11).
+  -- The header type stays dynamic here, because 016 runs before 017 creates cc.jobs.
+  SELECT * INTO header FROM cc.jobs j WHERE j.job_id=p_id AND j.customer_id=p_customer FOR UPDATE;
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'The device sync expired or changed.' USING DETAIL='device-sync-changed';
+  END IF;
+  now_at:=clock_timestamp();
+  IF p_id IS NULL OR p_attempt IS NULL OR pending.sync_id IS DISTINCT FROM p_id OR
+    pending.sync_attempt IS DISTINCT FROM p_attempt OR pending.sync_expires_at IS NULL OR
+    pending.sync_expires_at<=now_at OR header.status<>'running' OR
+    header.finished_at IS NOT NULL THEN
+    RAISE EXCEPTION 'The device sync expired or changed.' USING DETAIL='device-sync-changed';
+  END IF;
+  SELECT count(*) INTO staged FROM cc.job_targets t WHERE t.job_id=p_id;
+  IF p_failure IS NULL THEN
+    PERFORM cc.google_current_generation(p_customer,pending.sync_generation);
+    -- The state write can name the sync actor as the telemetry failure requester. That principal row locks
+    -- here, under the advisory lock of the generation helper, which every principal FOR UPDATE caller takes
+    -- first (004, 007, 013), so the state write never waits on it.
+    PERFORM 1 FROM cc.application_principals p WHERE p.id=pending.sync_actor FOR KEY SHARE;
+    -- The removal locks every candidate row in device_id order first (section 1.8, review F11).
+    -- A removed row that a refresh revives stays in the set, so the prelock covers the UPDATE (review F20).
+    PERFORM 1 FROM cc.devices d WHERE d.customer_id=p_customer AND
+        d.last_entity_sync<pending.sync_started_at
+      ORDER BY d.device_id FOR UPDATE;
+  ELSE
+    -- S1 (B2b round 2, R1-F6): a failed finish reads no generation, so it holds no connection lock yet. Its
+    -- state write names the failure requester, and its publication references the connection row. Those
+    -- rows lock here, the principal row before the connection row, as the credential functions take them
+    -- (007 cc.google_connection_actor), so no write below waits. A disconnected generation still records
+    -- the failure, because this lock reads no generation.
+    PERFORM 1 FROM cc.application_principals p WHERE p.id=pending.sync_actor FOR KEY SHARE;
+    PERFORM 1 FROM cc.google_connection c WHERE c.customer_id=p_customer FOR KEY SHARE;
+  END IF;
+  -- The lease fence reads the database clock again after the device and connection locks (review F17,
+  -- R1-F6).
+  now_at:=clock_timestamp();
+  IF pending.sync_expires_at<=now_at THEN
+    RAISE EXCEPTION 'The device sync expired or changed.' USING DETAIL='device-sync-changed';
+  END IF;
+  IF p_failure IS NULL THEN
+    -- The absence time is this finish, not the first absence. A repeated full sync moves the
+    -- tombstone forward, so a held presence answer that both absences predate cannot restore the row.
+    UPDATE cc.devices SET removed_at=now_at
+    WHERE customer_id=p_customer AND (removed_at IS NULL OR removed_at<now_at)
+      AND last_entity_sync<pending.sync_started_at;
+    UPDATE cc.device_sync_state SET generation=pending.sync_generation,observed_at=now_at,
+      device_count=(SELECT count(*) FROM cc.devices WHERE customer_id=p_customer AND removed_at IS NULL),
+      telemetry_failure=p_telemetry_failure,
+      telemetry_failure_requested_by=CASE WHEN p_telemetry_failure IS NULL THEN NULL ELSE pending.sync_actor END,
+      failure=NULL,failure_requested_by=NULL
+    WHERE customer_id=p_customer;
+    -- E9: a successful sync that started after the mark clears it. A sync that started
+    -- before the mark leaves it, and a failed finish leaves it (S1 design 3.10).
+    UPDATE cc.device_sync_state SET follow_up_by=NULL,follow_up_after=NULL
+    WHERE customer_id=p_customer AND follow_up_after IS NOT NULL AND
+      follow_up_after<pending.sync_started_at;
+    UPDATE cc.jobs SET target_count=staged,
+      target_org_unit_paths=(SELECT COALESCE(array_agg(DISTINCT t.org_unit_path)
+        FILTER (WHERE t.org_unit_path IS NOT NULL),'{}'::text[]) FROM cc.job_targets t WHERE t.job_id=p_id),
+      succeeded=staged,status='completed',failure=NULL
+    WHERE job_id=p_id;
+  ELSE
+    UPDATE cc.device_sync_state SET failure=p_failure,failure_requested_by=pending.sync_actor
+    WHERE customer_id=p_customer;
+    -- A failed finish records its observed target paths too (section 1.2, review F13).
+    UPDATE cc.jobs SET target_count=staged,
+      target_org_unit_paths=(SELECT COALESCE(array_agg(DISTINCT t.org_unit_path)
+        FILTER (WHERE t.org_unit_path IS NOT NULL),'{}'::text[]) FROM cc.job_targets t WHERE t.job_id=p_id),
+      status='failed',failure=p_failure WHERE job_id=p_id;
+  END IF;
+  UPDATE cc.device_sync_state SET checked_at=now_at,sync_id=NULL,sync_actor=NULL,sync_generation=NULL,
+    sync_attempt=NULL,sync_expires_at=NULL
+  WHERE customer_id=p_customer;
+  UPDATE cc.jobs SET finished_at=now_at WHERE job_id=p_id;
+  PERFORM cc.record_job_change(p_id,true);
+  RETURN cc.device_sync_projection(p_customer);
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION cc.finish_user_sync(p_customer text,p_id uuid,p_attempt uuid,p_failure text)
+RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,cc AS $$
+DECLARE pending cc.user_sync_state; header record; now_at timestamptz; staged integer;
+BEGIN
+  -- Rule G: a successful finish reaches the global access lock through the generation helper, so every
+  -- finish takes that lock first, before any row lock.
+  PERFORM pg_advisory_xact_lock(7240173008);
+  SELECT * INTO pending FROM cc.user_sync_state WHERE customer_id=p_customer FOR UPDATE;
+  -- S1: the sync state row locks first, the header second, and the clock third.
+  SELECT * INTO header FROM cc.jobs j WHERE j.job_id=p_id AND j.customer_id=p_customer FOR UPDATE;
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'The user sync expired or changed.' USING DETAIL='user-sync-changed';
+  END IF;
+  now_at:=clock_timestamp();
+  IF p_id IS NULL OR p_attempt IS NULL OR pending.sync_id IS DISTINCT FROM p_id OR
+    pending.sync_attempt IS DISTINCT FROM p_attempt OR pending.sync_expires_at IS NULL OR
+    pending.sync_expires_at<=now_at OR header.status<>'running' OR
+    header.finished_at IS NOT NULL THEN
+    RAISE EXCEPTION 'The user sync expired or changed.' USING DETAIL='user-sync-changed';
+  END IF;
+  SELECT count(*) INTO staged FROM cc.job_targets t WHERE t.job_id=p_id;
+  IF p_failure IS NULL THEN
+    PERFORM cc.google_current_generation(p_customer,pending.sync_generation);
+    -- The state write names the sync actor as the failure requester. That principal row locks here.
+    PERFORM 1 FROM cc.application_principals p WHERE p.id=pending.sync_actor FOR KEY SHARE;
+    -- The removal locks every candidate row in user_id order first.
+    PERFORM 1 FROM cc.users u WHERE u.customer_id=p_customer AND
+        u.last_entity_sync<pending.sync_started_at
+      ORDER BY u.user_id FOR UPDATE;
+  ELSE
+    -- S1: a failed finish reads no generation, so it holds no connection lock yet. Its state write names
+    -- the failure requester, and its publication references the connection row.
+    PERFORM 1 FROM cc.application_principals p WHERE p.id=pending.sync_actor FOR KEY SHARE;
+    PERFORM 1 FROM cc.google_connection c WHERE c.customer_id=p_customer FOR KEY SHARE;
+  END IF;
+  -- The lease fence reads the database clock again after the user and connection locks.
+  now_at:=clock_timestamp();
+  IF pending.sync_expires_at<=now_at THEN
+    RAISE EXCEPTION 'The user sync expired or changed.' USING DETAIL='user-sync-changed';
+  END IF;
+  IF p_failure IS NULL THEN
+    -- The removal shares the finish clock with the state's checked_at, so the Redis cleanup page
+    -- finds exactly the users of this sync (device model, 016). A user that an earlier absence
+    -- already removed moves to this observation, so the fence holds the newest absence (R3a).
+    UPDATE cc.users SET removed_at=now_at
+    WHERE customer_id=p_customer AND last_entity_sync<pending.sync_started_at
+      AND (removed_at IS NULL OR removed_at<now_at);
+    UPDATE cc.user_sync_state SET generation=pending.sync_generation,observed_at=now_at,
+      user_count=(SELECT count(*) FROM cc.users WHERE customer_id=p_customer AND removed_at IS NULL),
+      failure=NULL,failure_requested_by=NULL
+    WHERE customer_id=p_customer;
+    -- E9: a successful sync that started after the mark clears it. A sync that started
+    -- before the mark leaves it, and a failed finish leaves it (S1 design 3.10).
+    UPDATE cc.user_sync_state SET follow_up_by=NULL,follow_up_after=NULL
+    WHERE customer_id=p_customer AND follow_up_after IS NOT NULL AND
+      follow_up_after<pending.sync_started_at;
+    UPDATE cc.jobs SET target_count=staged,
+      target_org_unit_paths=(SELECT COALESCE(array_agg(DISTINCT t.org_unit_path)
+        FILTER (WHERE t.org_unit_path IS NOT NULL),'{}'::text[]) FROM cc.job_targets t WHERE t.job_id=p_id),
+      succeeded=staged,status='completed',failure=NULL
+    WHERE job_id=p_id;
+  ELSE
+    UPDATE cc.user_sync_state SET failure=p_failure,failure_requested_by=pending.sync_actor
+    WHERE customer_id=p_customer;
+    UPDATE cc.jobs SET target_count=staged,
+      target_org_unit_paths=(SELECT COALESCE(array_agg(DISTINCT t.org_unit_path)
+        FILTER (WHERE t.org_unit_path IS NOT NULL),'{}'::text[]) FROM cc.job_targets t WHERE t.job_id=p_id),
+      status='failed',failure=p_failure WHERE job_id=p_id;
+  END IF;
+  UPDATE cc.user_sync_state SET checked_at=now_at,sync_id=NULL,sync_actor=NULL,sync_generation=NULL,
+    sync_attempt=NULL,sync_expires_at=NULL
+  WHERE customer_id=p_customer;
+  UPDATE cc.jobs SET finished_at=now_at WHERE job_id=p_id;
+  PERFORM cc.record_job_change(p_id,true);
+  RETURN cc.user_sync_projection(p_customer);
+END;
+$$;
+
+-- The two new functions stay private to their SECURITY DEFINER callers. The runtime role takes its
+-- two EXECUTE grants from deployment/postgres/index.mjs, and no other role calls them.
+REVOKE ALL ON FUNCTION cc.reserve_sync_follow_up(text,text,uuid,uuid),
+  cc.abandon_sync_follow_up(text,text,uuid) FROM PUBLIC;

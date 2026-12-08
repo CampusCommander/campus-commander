@@ -78,6 +78,18 @@ export interface JobServiceOrchestration extends JobBatchOrchestration {
     verifyAttempt?: string;
     correlationId: string;
   }): Promise<string>;
+  /** Start one full device sync after a changed OU path marked a follow-up (S1 design 3.10). */
+  startDeviceSync(input: {
+    customerId: string;
+    syncId: string;
+    correlationId: string;
+  }): Promise<string>;
+  /** Start one full user sync after a changed OU path marked a follow-up (S1 design 3.10). */
+  startUserSync(input: {
+    customerId: string;
+    syncId: string;
+    correlationId: string;
+  }): Promise<string>;
 }
 
 export interface JobServiceOptions {
@@ -219,12 +231,72 @@ export class JobService {
       }
       // Section 10.2 step 4: one expiry pass per tick. A failed pass waits for the next tick.
       await this.step(() => this.expireDetailsLocked());
+      // S1 design 3.10: one follow-up step per tick, after the expiry pass and inside the same
+      // exclusive section. It reads its own due marks, so a tick without job work still runs it.
+      await this.step(() => this.followUpsLocked());
     });
   }
 
   /** Delete the detail rows of each job unread for 30 minutes (section 10.2 step 4). */
   private async expireDetailsLocked(): Promise<void> {
     await this.rows('SELECT cc.expire_job_details() AS result');
+  }
+
+  /**
+   * The E9 sync follow-ups of S1 design 3.10: one due mark at a time. The read runs in one
+   * statement through the runtime SELECT grants, and device marks come first.
+   */
+  private async followUpsLocked(): Promise<void> {
+    const due = await this.rows(
+      `SELECT m.kind,m.customer_id FROM (
+        SELECT 0 AS ord,'device' AS kind,s.customer_id,s.follow_up_after
+          FROM cc.device_sync_state s
+          WHERE s.follow_up_by IS NOT NULL AND s.follow_up_after<=clock_timestamp()
+        UNION ALL
+        SELECT 1,'user',s.customer_id,s.follow_up_after
+          FROM cc.user_sync_state s
+          WHERE s.follow_up_by IS NOT NULL AND s.follow_up_after<=clock_timestamp()
+      ) m ORDER BY m.ord,m.follow_up_after,m.customer_id`,
+    );
+    for (const mark of due) await this.step(() => this.followUpLocked(mark));
+  }
+
+  /**
+   * Reserve one due mark and start its flow. A start that throws abandons the sync with the same
+   * identifier, so the mark returns with the five-minute delay of EC18. Each call is its own
+   * statement (rule G).
+   */
+  private async followUpLocked(mark: Record<string, unknown>): Promise<void> {
+    const customerId = String(mark['customer_id']);
+    const kind = String(mark['kind']);
+    const syncId = randomUUID();
+    const correlationId = randomUUID();
+    const reserved = await this.result<{ outcome?: string } | null>(
+      'SELECT cc.reserve_sync_follow_up($1,$2,$3,$4) AS result',
+      [customerId, kind, syncId, correlationId],
+    );
+    if (reserved?.outcome !== 'reserved') return;
+    try {
+      if (kind === 'device')
+        await this.orchestration.startDeviceSync({
+          customerId,
+          syncId,
+          correlationId,
+        });
+      else
+        await this.orchestration.startUserSync({
+          customerId,
+          syncId,
+          correlationId,
+        });
+    } catch {
+      // The sync stays unclaimed. The abandon closes it and restores the mark. Its own failure
+      // waits for the next tick, which reads the mark again.
+      await this.result(
+        'SELECT cc.abandon_sync_follow_up($1,$2,$3) AS result',
+        [customerId, kind, syncId],
+      ).catch(() => undefined);
+    }
   }
 
   /**
