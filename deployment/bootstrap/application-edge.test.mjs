@@ -735,11 +735,17 @@ test('application routes require Phase 3 and exact methods and paths', async () 
         orgUnitId: `${'a'.repeat(120)}${String(index).padStart(8, '0')}`,
         includeDescendants: index % 2 === 0,
       }));
+      // The name holds 100 non-BMP code points. The body crosses the edge as escaped wire text, so
+      // each surrogate pair costs twelve bytes (`\uXXXX\uXXXX`), the worst form of the body.
+      const name = '😀'.repeat(100);
       const worst = JSON.stringify({
         expectedRevision: 1,
-        name: `${'😀'.repeat(50)}${'x'.repeat(50)}`,
+        name,
         entries,
-      });
+      }).replace(/[\u007f-\uffff]/g, (char) =>
+        `\\u${char.charCodeAt(0).toString(16).padStart(4, '0')}`,
+      );
+      assert.equal([...name].length, 100);
       assert.ok(Buffer.byteLength(worst) > 80000);
       assert.ok(Buffer.byteLength(worst) < 98304);
       assert.equal(

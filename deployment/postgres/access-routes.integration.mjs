@@ -229,43 +229,40 @@ export async function qualifyAccessRoutes({
       csrfToken: 'a'.repeat(64),
     };
   };
-  const roleOf = async (name, actions) => {
+  // The card requires the definitions through the S1-B4 save functions (Scope item 9). Each helper
+  // runs the real service as the platform administrator, records the new row for cleanup, and
+  // keeps its correlation for the receipt and event cleanup.
+  const correlation = () => {
     const id = randomUUID();
-    await sql('INSERT INTO cc.access_roles(role_id,name) VALUES($1,$2)', [
-      id,
-      name,
-    ]);
-    roles.push(id);
-    for (const action of actions)
-      await sql(
-        'INSERT INTO cc.access_role_actions(role_id,action) VALUES($1,$2)',
-        [id, action],
-      );
+    correlations.push(id);
     return id;
   };
-  const collectionOf = async (name, entries = []) => {
-    const id = randomUUID();
-    await sql(
-      'INSERT INTO cc.org_unit_collections(collection_id,customer_id,name) VALUES($1,$2,$3)',
-      [id, customer, name],
+  const roleOf = async (name, actions) => {
+    const created = await service.createRole(
+      await sessionOf(admin),
+      { name, permissions: actions },
+      correlation(),
     );
-    collections.push(id);
-    for (const item of entries)
-      await sql(
-        `INSERT INTO cc.org_unit_collection_entries(collection_id,org_unit_id,include_descendants,last_known_path)
-          VALUES($1,$2,$3,(SELECT org_unit_path FROM cc.org_units WHERE customer_id=$4 AND org_unit_id=$2))`,
-        [id, item.orgUnitId, item.includeDescendants, customer],
-      );
-    return id;
+    roles.push(created.role.roleId);
+    return created.role.roleId;
+  };
+  const collectionOf = async (name, entries) => {
+    const created = await service.createCollection(
+      await sessionOf(admin),
+      { name, entries },
+      correlation(),
+    );
+    collections.push(created.collection.collectionId);
+    return created.collection.collectionId;
   };
   const assignmentOf = async (principalId, roleId, collectionId) => {
-    const id = randomUUID();
-    await sql(
-      'INSERT INTO cc.access_assignments(assignment_id,principal_id,role_id,collection_id) VALUES($1,$2,$3,$4)',
-      [id, principalId, roleId, collectionId],
+    const created = await service.createAssignment(
+      await sessionOf(admin),
+      { principalId, roleId, collectionId },
+      correlation(),
     );
-    assignments.push(id);
-    return id;
+    assignments.push(created.assignment.assignmentId);
+    return created.assignment.assignmentId;
   };
   const publish = async (units, requester) =>
     answer(migrator, 'SELECT cc.publish_org_units($1,$2,$3,$4) AS result', [
@@ -438,6 +435,12 @@ export async function qualifyAccessRoutes({
 
     await check('D4 role list', async () => {
       const session = await sessionOf(admin);
+      // The ordering fixtures discriminate the built-in-first term: one ordinary name sorts before
+      // both built-in names, and three ordinary names force a real name order. Deleting the term
+      // puts `Aardvark S1B5` first and the built-in assertion fails.
+      await roleOf('Aardvark S1B5', ['devices:read']);
+      await roleOf('Mango S1B5', ['devices:read']);
+      await roleOf('Zebra S1B5', ['devices:read']);
       const before = await service.roles();
       // Built-in roles first, then every other role by name without letter case.
       const ordinary = before.items.filter((item) => item.builtin === null);
@@ -447,7 +450,21 @@ export async function qualifyAccessRoutes({
         builtins,
         'built-in roles come first',
       );
-      assert.ok(ordinary.length >= 1);
+      assert.ok(ordinary.length >= 4);
+      assert.ok(
+        ['Aardvark S1B5', 'Mango S1B5', 'Zebra S1B5'].every((name) =>
+          ordinary.some((item) => item.name === name),
+        ),
+        'the ordering fixtures exist',
+      );
+      assert.ok(
+        ordinary.some(
+          (item) =>
+            item.name.toLowerCase() <
+            builtins[0].name.toLowerCase(),
+        ),
+        'an ordinary name sorts before every built-in name',
+      );
       const names = ordinary.map((item) => item.name.toLowerCase());
       assert.deepEqual(names, [...names].sort());
       // A built-in role counts the catalog.
@@ -480,21 +497,23 @@ export async function qualifyAccessRoutes({
     });
 
     await check('D5 collection reads', async () => {
+      // The definition comes from the real create, so every entry names a current unit. The
+      // missing entries then come from a real publish that removes their units (Scope item 9).
       const collectionId = await collectionOf('S1B5 Missing', [
         entry(A.orgUnitId, true),
+        entry(AB.orgUnitId, false),
         entry(C.orgUnitId, false),
-        entry('03s1b5gone', false),
       ]);
-      // A present entry counts its subtree; a missing entry covers nothing.
+      // A present entry counts its subtree; a leaf entry counts itself.
       const before = await service.collection(collectionId);
       const byId = (answer) =>
         Object.fromEntries(
           answer.entries.map((item) => [item.orgUnitId, item]),
         );
       assert.equal(byId(before)[A.orgUnitId].coveredUnitCount, 2);
+      assert.equal(byId(before)[AB.orgUnitId].coveredUnitCount, 1);
       assert.equal(byId(before)[C.orgUnitId].coveredUnitCount, 1);
-      assert.equal(byId(before)['03s1b5gone'].coveredUnitCount, 0);
-      assert.equal(byId(before)['03s1b5gone'].missing, true);
+      assert.equal(byId(before)[AB.orgUnitId].missing, false);
       // A unit deleted through cc.publish_org_units raises missingCount and clears the path.
       await publish([ROOT, C], admin);
       const list = await service.collections();
@@ -506,6 +525,10 @@ export async function qualifyAccessRoutes({
       assert.equal(deleted.orgUnitPath, null);
       assert.equal(deleted.lastKnownPath, '/S1B5/A');
       assert.equal(deleted.coveredUnitCount, 0);
+      // The second removed entry answers as the first does.
+      assert.equal(byId(after)[AB.orgUnitId].missing, true);
+      assert.equal(byId(after)[AB.orgUnitId].lastKnownPath, '/S1B5/A/B');
+      assert.equal(byId(after)[AB.orgUnitId].coveredUnitCount, 0);
       // Restore the tree for the later checks and the cleanup's saved rows.
       await publish(TREE, admin);
       await recompute([reader]);
