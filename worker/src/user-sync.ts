@@ -23,12 +23,15 @@ import {
   DeviceSyncError,
   LeaseWatch,
   callStore,
+  publishSyncOrgUnits,
   readQuotaWait,
   type DeviceSyncDatabase,
+  type OrgUnitTreeReader,
+  type SyncLease,
   type SyncTimers,
 } from './device-sync';
 
-export interface UserReader {
+export interface UserReader extends OrgUnitTreeReader {
   userPages(
     credential: DelegatedCredential,
     customerId: string,
@@ -89,7 +92,7 @@ export class UserSync {
     signal: AbortSignal,
   ): Promise<UserSyncState> {
     const input = userSyncRequestSchema.parse(request);
-    const lease = [input.customerId, input.syncId, randomUUID()];
+    const lease: SyncLease = [input.customerId, input.syncId, randomUUID()];
     const claim = claimSchema.parse(
       await this.call('SELECT cc.claim_user_sync($1,$2,$3) AS result', lease),
     );
@@ -136,6 +139,15 @@ export class UserSync {
             JSON.stringify(page),
           ]);
         }
+        // The step runs after the page loop and before the lease stops (S1 design 3.10).
+        await publishSyncOrgUnits(
+          this.database,
+          this.reader,
+          credential,
+          'user',
+          lease,
+          renewal,
+        );
       } catch (error) {
         if (error instanceof DeviceSyncError) throw error;
         renewal.throwIfRefused();
