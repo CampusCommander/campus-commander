@@ -1794,10 +1794,12 @@ export async function qualifyAccessScope({
         const roleName = `cc-s1b1-outsider-${randomUUID().slice(0, 8)}`;
         const adminSession = await connect('postgres', 'cc-app');
         let outsider;
+        let created = false;
         try {
           await adminSession.query(
             `CREATE ROLE "${roleName}" LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS PASSWORD '${password}'`,
           );
+          created = true;
           await adminSession.query(
             `GRANT CONNECT ON DATABASE "cc-app" TO "${roleName}"`,
           );
@@ -1858,9 +1860,25 @@ export async function qualifyAccessScope({
           }
         } finally {
           if (outsider !== undefined) await close(outsider);
-          await adminSession
-            .query(`DROP ROLE IF EXISTS "${roleName}"`)
-            .catch(() => undefined);
+          if (created) {
+            // The GRANTs above create dependencies that DROP ROLE refuses (2BP01). Revoke exactly
+            // those two fixture privileges, then drop without suppressing a cleanup failure (R10).
+            await adminSession.query(
+              `REVOKE CONNECT ON DATABASE "cc-app" FROM "${roleName}"`,
+            );
+            await adminSession.query(
+              `REVOKE USAGE ON SCHEMA cc FROM "${roleName}"`,
+            );
+            await adminSession.query(`DROP ROLE "${roleName}"`);
+          }
+          // The temporary login role must be absent before the container teardown (R10).
+          const remaining = (
+            await adminSession.query(
+              'SELECT rolname FROM pg_roles WHERE rolname=$1',
+              [roleName],
+            )
+          ).rowCount;
+          assert.equal(remaining, 0, 'the temporary role remains');
           await close(adminSession);
         }
       },
