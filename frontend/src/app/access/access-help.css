@@ -1,0 +1,41 @@
+/*
+ * The contextual help pane of the Roles and Access assignments pages (S1-F1 Scope item 8).
+ * Documentation type in the 12 px help style of the built export and import help. Every
+ * value is a token of `theme/tokens.css`.
+ */
+:host {
+  display: block;
+  min-width: 0;
+}
+
+.access-help {
+  padding: var(--cc-space-lg) var(--cc-space-xl);
+  border: 1px solid var(--cc-border);
+  border-radius: var(--cc-radius-control);
+  background: var(--cc-surface-app);
+}
+
+.access-help h3 {
+  margin: 0;
+  font-size: 16px;
+  line-height: 24px;
+  font-weight: 500;
+}
+
+.access-help p {
+  margin: var(--cc-space-sm) 0 0;
+  color: var(--cc-text-secondary);
+  font-size: 12px;
+  line-height: 16px;
+}
+
+.access-help ul {
+  margin: var(--cc-space-sm) 0 0;
+  padding-inline-start: 16px;
+  font-size: 12px;
+  line-height: 16px;
+}
+
+.access-help li + li {
+  margin-block-start: 2px;
+}
