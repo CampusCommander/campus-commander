@@ -914,8 +914,19 @@ describe('DeviceExportImportDialog', () => {
     expect(
       panel()?.querySelector('.export-actions a[mat-flat-button]'),
     ).not.toBeNull();
-    // The retention is longer than one native timer, and the file still flips.
-    await vi.advanceTimersByTimeAsync(30 * 24 * 60 * 60 * 1000 + 60_000);
+    // The retention is longer than one native timer, so the clock arms bounded waits.
+    // Walk the wakes only, so the test counts two callbacks and not a 30-day sweep.
+    await vi.advanceTimersToNextTimerAsync();
+    fixture.detectChanges();
+    // The first wake ends at the native maximum, short of the deadline.
+    expect(Date.now()).toBeLessThan(deadline);
+    expect(text()).toContain('Ready');
+    // One minute before the deadline the file is still ready.
+    await vi.advanceTimersByTimeAsync(deadline - 60_000 - Date.now());
+    fixture.detectChanges();
+    expect(text()).toContain('Ready');
+    // The deadline passes without a job event or a manual read.
+    await vi.advanceTimersByTimeAsync(120_000);
     fixture.detectChanges();
     expect(text()).toContain('Expired');
     expect(
