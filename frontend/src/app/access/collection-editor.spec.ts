@@ -1,13 +1,31 @@
+import { signal } from '@angular/core';
 import { TestBed, type ComponentFixture } from '@angular/core/testing';
 import { vi } from 'vitest';
 import { AuthStore } from '../auth.store';
-import { AccessStore, type AccessOrgUnitRow } from './access.store';
+import {
+  AccessStore,
+  type AccessCollectionDetail,
+  type AccessOrgUnitRow,
+} from './access.store';
 import { AccessCollectionEditor } from './collection-editor';
 
 /**
  * Guards U6 to U14 of card S1-F2: the tree and the table agree, the save body holds the
  * opened revision, the refusal texts land in their places, and one click sends one request.
  */
+
+/**
+ * The rendered read time. DatePipe formats in the process zone, so build each expectation
+ * in that same zone. The literal then holds under CI's UTC and a US Eastern host (R7).
+ */
+function readText(iso: string): string {
+  return `Read ${new Intl.DateTimeFormat('en-US', {
+    month: 'short',
+    day: 'numeric',
+    hour: 'numeric',
+    minute: '2-digit',
+  }).format(new Date(iso))}`;
+}
 
 const COLLECTION_ID = '00000000-0000-4000-8000-000000000022';
 const REVISION = 4;
@@ -99,11 +117,32 @@ const savedAnswer = () =>
     affectedPrincipals: 1,
   });
 
+const sessionFor = (
+  id = 'actor',
+  permissionVersion = 1,
+  csrfToken = 'session',
+) => ({
+  identity: {
+    id,
+    permissionVersion,
+    grants: [],
+    preferences: { theme: 'light', navigationCollapsed: false },
+  },
+  csrfToken,
+});
+
+type EditorSession = ReturnType<typeof sessionFor>;
+
 interface Harness {
   fixture: ComponentFixture<AccessCollectionEditor>;
   element: HTMLElement;
   request: ReturnType<typeof vi.fn>;
   sent: { path: string; body: unknown }[];
+  /** A mutable session, so a test can fence a held write or read (R1). */
+  session: ReturnType<typeof signal<EditorSession>>;
+  saved: AccessCollectionDetail[];
+  deleted: number;
+  closed: number;
 }
 
 async function setup(
@@ -111,6 +150,8 @@ async function setup(
     savedAnswer(),
   mode: 'create' | 'edit' = 'edit',
   assignmentCount = 0,
+  unitsAnswer: () => Response = () => orgUnits(),
+  detailAnswer: () => Response = () => Response.json(detail()),
 ): Promise<Harness> {
   const sent: { path: string; body: unknown }[] = [];
   const request = vi.fn(async (path: string, body?: unknown) => {
@@ -118,27 +159,20 @@ async function setup(
       body === undefined &&
       path === `/api/access/collections/${COLLECTION_ID}`
     )
-      return Response.json(detail());
+      return detailAnswer();
     if (body === undefined && path === '/api/access/org-units')
-      return orgUnits();
+      return unitsAnswer();
     sent.push({ path, body });
     return answer(path, body);
   });
+  const session = signal(sessionFor());
   TestBed.configureTestingModule({
     providers: [
       {
         provide: AuthStore,
         useValue: {
           request,
-          session: () => ({
-            identity: {
-              id: 'actor',
-              permissionVersion: 1,
-              grants: [],
-              preferences: { theme: 'light', navigationCollapsed: false },
-            },
-            csrfToken: 'session',
-          }),
+          session,
           interrupted: () => false,
           metadata: () => ({ phase: 3 }),
           can: () => true,
@@ -156,9 +190,29 @@ async function setup(
     fixture.componentRef.setInput('collectionName', 'North Cluster');
     fixture.componentRef.setInput('assignmentCount', assignmentCount);
   }
+  const saved: AccessCollectionDetail[] = [];
+  let deleted = 0;
+  let closed = 0;
+  fixture.componentInstance.saved.subscribe((value) => saved.push(value));
+  fixture.componentInstance.deleted.subscribe(() => (deleted += 1));
+  fixture.componentInstance.closed.subscribe(() => (closed += 1));
   fixture.detectChanges();
   TestBed.tick();
-  return { fixture, element: fixture.nativeElement, request, sent };
+  return {
+    fixture,
+    element: fixture.nativeElement,
+    request,
+    sent,
+    session,
+    saved,
+    // A getter reads the live counter; a plain property would snapshot zero (R8).
+    get deleted() {
+      return deleted;
+    },
+    get closed() {
+      return closed;
+    },
+  };
 }
 
 async function settle(harness: Harness): Promise<void> {
@@ -436,7 +490,19 @@ it('shows each refusal text in its place and keeps the inputs', async () => {
     await settle(harness);
     await typeName(harness, 'North Cluster North');
     await press(harness, 'Save collection');
-    expect(harness.element.textContent).toContain(text);
+    // U11: a name refusal shows under the field, and every other refusal in the action bar.
+    const nameError = harness.element.querySelector('#collection-name-error');
+    const state = harness.element.querySelector('.dlg-state');
+    const nameFailure =
+      (body as { reason?: string }).reason === 'name-taken' ||
+      (body as { reason?: string }).reason === 'name-invalid';
+    if (nameFailure) {
+      expect(nameError?.textContent).toContain(text);
+      expect(state?.textContent ?? '').not.toContain(text);
+    } else {
+      expect(nameError).toBeNull();
+      expect(state?.textContent).toContain(text);
+    }
     // The editor stays open with its inputs.
     expect(nameField(harness.element).value).toBe('North Cluster North');
   }
@@ -522,10 +588,333 @@ it('shows the band for a stored hierarchy failure and clears it on a null failur
   expect(element.querySelector('[role="alert"]')).toBeNull();
 });
 
-it('takes the new tree and read time on a granted refresh and keeps the last read on a denial', async () => {
+it('keeps the table row and the remove action of an entry that an ancestor covers', async () => {
+  const harness = await setup(
+    async () => savedAnswer(),
+    'edit',
+    0,
+    () =>
+      Response.json({
+        hierarchy: {
+          revision: 3,
+          refreshedAt: '2026-11-30T13:21:00Z',
+          unitCount: units.length + 1,
+          failure: null,
+        },
+        units: [
+          ...units,
+          // Staff exists in Google and is both an explicit entry and a covered descendant.
+          {
+            orgUnitId: 'ou-7',
+            orgUnitPath: '/Schools/Smith/Staff',
+            name: 'Staff',
+            parentOrgUnitId: 'ou-6',
+          },
+        ],
+      }),
+    () =>
+      Response.json({
+        collectionId: COLLECTION_ID,
+        name: 'North Cluster',
+        revision: REVISION,
+        entries: [
+          {
+            orgUnitId: 'ou-6',
+            orgUnitPath: '/Schools/Smith',
+            lastKnownPath: '/Schools/Smith',
+            includeDescendants: true,
+            missing: false,
+            coveredUnitCount: 2,
+          },
+          {
+            orgUnitId: 'ou-7',
+            orgUnitPath: '/Schools/Smith/Staff',
+            lastKnownPath: '/Schools/Smith/Staff',
+            includeDescendants: false,
+            missing: false,
+            coveredUnitCount: 0,
+          },
+        ],
+      }),
+  );
+  await settle(harness);
+  // Staff is an explicit entry and a covered descendant of Smith (U5).
+  const staffBox = checkbox(harness.element, '/Schools/Smith/Staff');
+  expect(staffBox.checked).toBe(true);
+  expect(staffBox.disabled).toBe(true);
+  expect(
+    harness.element.querySelector('[role="treeitem"][data-ou-id="ou-7"]')
+      ?.textContent,
+  ).toContain('Included');
+  const remove = [...harness.element.querySelectorAll('button')].find(
+    (item) => item.getAttribute('aria-label') === 'Remove /Schools/Smith/Staff',
+  );
+  expect(remove?.hasAttribute('disabled')).toBe(false);
+  (remove as HTMLButtonElement).click();
+  await settle(harness);
+  // Removing the explicit entry leaves the coverage in place.
+  expect(
+    harness.element.querySelector(
+      'button[aria-label="Remove /Schools/Smith/Staff"]',
+    ),
+  ).toBeNull();
+  expect(checkbox(harness.element, '/Schools/Smith/Staff').checked).toBe(true);
+  expect(checkbox(harness.element, '/Schools/Smith/Staff').disabled).toBe(true);
+});
+
+it('keeps Save collection disabled with no entry and with an empty name', async () => {
+  const harness = await setup();
+  await settle(harness);
+  const save = () => button(harness.element, 'Save collection');
+  for (const label of [
+    'Remove /Schools/Smith',
+    'Remove /Schools/Jones Annex',
+  ]) {
+    const remove = [...harness.element.querySelectorAll('button')].find(
+      (item) => item.getAttribute('aria-label') === label,
+    );
+    (remove as HTMLButtonElement).click();
+    await settle(harness);
+  }
+  expect(entryPaths(harness.element)).toEqual([]);
+  await typeName(harness, 'North Cluster North');
+  expect(save().disabled).toBe(true);
+});
+
+it('keeps Save collection disabled for a new collection with no entry', async () => {
+  const harness = await setup(async () => savedAnswer(), 'create');
+  await settle(harness);
+  const save = () => button(harness.element, 'Save collection');
+  await typeName(harness, 'Walk Cluster');
+  expect(save().disabled).toBe(true);
+  checkbox(harness.element, '/Schools/Jones').click();
+  await settle(harness);
+  expect(save().disabled).toBe(false);
+});
+
+it('sends one delete per click while the delete runs', async () => {
+  let release = () => undefined as void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const harness = await setup(async () => {
+    await gate;
+    return Response.json({
+      receiptId: '00000000-0000-4000-8000-000000000030',
+      correlationId: '00000000-0000-4000-8000-000000000031',
+      affectedPrincipals: 1,
+    });
+  });
+  await settle(harness);
+  const remove = button(harness.element, 'Delete collection');
+  remove.click();
+  remove.click();
+  await settle(harness);
+  expect(
+    harness.sent.filter((item) => item.path.endsWith('/delete')),
+  ).toHaveLength(1);
+  release();
+  await settle(harness);
+  expect(harness.deleted).toBe(1);
+});
+
+it('sends one refresh per click while the refresh runs', async () => {
+  let release = () => undefined as void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const harness = await setup(async () => {
+    await gate;
+    return Response.json({
+      hierarchy: {
+        revision: 4,
+        refreshedAt: '2026-11-30T15:04:00Z',
+        unitCount: units.length,
+        failure: null,
+      },
+      units,
+      state: 'granted',
+    });
+  });
+  await settle(harness);
+  const refresh = iconButton(harness.element, 'Refresh Google OrgUnits');
+  refresh.click();
+  refresh.click();
+  await settle(harness);
+  expect(
+    harness.sent.filter(
+      (item) => item.path === '/api/access/org-units/refresh',
+    ),
+  ).toHaveLength(1);
+  release();
+  await settle(harness);
+});
+
+it('fences a save, a create, and a delete answer across a session change', async () => {
+  const gates: Array<() => void> = [];
+  const held = () =>
+    new Promise<Response>((resolve) => {
+      gates.push(() => resolve(savedAnswer()));
+    });
+  for (const mode of ['edit', 'create'] as const) {
+    TestBed.resetTestingModule();
+    const harness = await setup(async () => held(), mode);
+    await settle(harness);
+    await typeName(harness, 'Walk Cluster');
+    if (mode === 'create') {
+      checkbox(harness.element, '/Schools/Jones').click();
+      await settle(harness);
+    }
+    await press(harness, 'Save collection');
+    expect(harness.sent).toHaveLength(1);
+    harness.session.set(sessionFor('actor', 2));
+    TestBed.tick();
+    gates.at(-1)?.();
+    await settle(harness);
+    expect(harness.saved).toHaveLength(0);
+    expect(harness.closed).toBe(0);
+    expect(nameField(harness.element).value).toBe('Walk Cluster');
+  }
+  // Delete keeps the same rule.
+  TestBed.resetTestingModule();
+  const harness = await setup(async () => held());
+  await settle(harness);
+  await press(harness, 'Delete collection');
+  expect(harness.sent).toHaveLength(1);
+  harness.session.set(sessionFor('actor', 2));
+  TestBed.tick();
+  gates.at(-1)?.();
+  await settle(harness);
+  expect(harness.deleted).toBe(0);
+});
+
+it('closes on every dismissal path while a save is pending and drops the answer', async () => {
+  for (const path of ['Cancel', 'Escape', 'Close', 'scrim'] as const) {
+    TestBed.resetTestingModule();
+    let release = () => undefined as void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const harness = await setup(async () => {
+      await gate;
+      return savedAnswer();
+    });
+    await settle(harness);
+    await typeName(harness, 'North Cluster North');
+    await press(harness, 'Save collection');
+    if (path === 'Escape')
+      harness.element
+        .querySelector('[role="dialog"]')
+        ?.dispatchEvent(
+          new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }),
+        );
+    else if (path === 'scrim')
+      harness.element
+        .querySelector('.picker-scrim')
+        ?.dispatchEvent(new MouseEvent('click'));
+    else if (path === 'Close') iconButton(harness.element, 'Close').click();
+    else button(harness.element, path).click();
+    await settle(harness);
+    expect(harness.closed).toBe(1);
+    release();
+    await settle(harness);
+    // The late answer of the closed editor publishes nothing (R8).
+    expect(harness.saved).toHaveLength(0);
+  }
+});
+
+it('closes while a delete is pending and drops the answer', async () => {
+  let release = () => undefined as void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const harness = await setup(async () => {
+    await gate;
+    return Response.json({
+      receiptId: '00000000-0000-4000-8000-000000000030',
+      correlationId: '00000000-0000-4000-8000-000000000031',
+      affectedPrincipals: 1,
+    });
+  });
+  await settle(harness);
+  await press(harness, 'Delete collection');
+  button(harness.element, 'Cancel').click();
+  await settle(harness);
+  expect(harness.closed).toBe(1);
+  release();
+  await settle(harness);
+  expect(harness.deleted).toBe(0);
+});
+
+it('shows the generic text and keeps Save disabled when the hierarchy read fails', async () => {
+  const harness = await setup(
+    async () => savedAnswer(),
+    'edit',
+    0,
+    () => Response.json({}, { status: 503 }),
+  );
+  await settle(harness);
+  expect(harness.element.querySelector('.dlg-state')?.textContent?.trim()).toBe(
+    'Access settings are unavailable. Try again.',
+  );
+  // The inputs stay usable.
+  await typeName(harness, 'North Cluster North');
+  expect(nameField(harness.element).value).toBe('North Cluster North');
+  expect(button(harness.element, 'Save collection').disabled).toBe(true);
+  // The entries table keeps its rows; the missing marker needs a known hierarchy (U12).
+  expect(
+    harness.element.querySelector('tbody tr:last-child')?.textContent,
+  ).toContain('/Schools/Jones Annex');
+});
+
+it('opens the editor with one detail and one org-units read for 10,000 units', async () => {
+  const large: AccessOrgUnitRow[] = [
+    {
+      orgUnitId: 'ou-1',
+      orgUnitPath: '/',
+      name: 'All organization units',
+      parentOrgUnitId: null,
+    },
+  ];
+  for (let index = 0; index < 9_999; index += 1)
+    large.push({
+      orgUnitId: `ou-${index + 2}`,
+      orgUnitPath: `/Unit ${index + 1}`,
+      name: `Unit ${index + 1}`,
+      parentOrgUnitId: 'ou-1',
+    });
+  const harness = await setup(
+    async () => savedAnswer(),
+    'edit',
+    0,
+    () =>
+      Response.json({
+        hierarchy: {
+          revision: 3,
+          refreshedAt: '2026-11-30T13:21:00Z',
+          unitCount: large.length,
+          failure: null,
+        },
+        units: large,
+      }),
+  );
+  await settle(harness);
+  const detailReads = harness.request.mock.calls.filter(
+    ([path]) => path === `/api/access/collections/${COLLECTION_ID}`,
+  );
+  const unitReads = harness.request.mock.calls.filter(
+    ([path]) => path === '/api/access/org-units',
+  );
+  expect(detailReads).toHaveLength(1);
+  expect(unitReads).toHaveLength(1);
+});
+
+it('takes the new tree and read time on a granted refresh and keeps them on every failure', async () => {
   let answer = 'granted';
   const harness = await setup(async (path) => {
     if (path !== '/api/access/org-units/refresh') return savedAnswer();
+    if (answer === 'refuse-409')
+      return Response.json({ reason: 'in-use' }, { status: 409 });
     return Response.json({
       hierarchy: {
         revision: 4,
@@ -540,19 +929,29 @@ it('takes the new tree and read time on a granted refresh and keeps the last rea
   await settle(harness);
   await typeName(harness, 'North Cluster North');
   await clickRefresh(harness);
-  expect(harness.element.textContent).toContain('Read Nov 30, 10:04 AM');
+  expect(harness.element.textContent).toContain(
+    readText('2026-11-30T15:04:00Z'),
+  );
   expect(harness.element.querySelector('[role="alert"]')).toBeNull();
   // The draft stays across a granted refresh.
   expect(nameField(harness.element).value).toBe('North Cluster North');
-  answer = 'denied';
-  await clickRefresh(harness);
-  expect(
-    harness.element.querySelector('[role="alert"]')?.textContent,
-  ).toContain(
-    'Reading the OrgUnits from Google failed. The last read stays in use.',
-  );
-  // The tree and the read time keep the last read, and the drafts stay (U13).
-  expect(harness.element.textContent).toContain('Read Nov 30, 10:04 AM');
-  expect(checkbox(harness.element, '/Schools/Smith').checked).toBe(true);
-  expect(nameField(harness.element).value).toBe('North Cluster North');
+  // A denied, unavailable, or 409 answer keeps the tree, the read time, and the drafts (U13).
+  for (const next of ['denied', 'unavailable', 'refuse-409']) {
+    answer = next;
+    await clickRefresh(harness);
+    expect(
+      harness.element.querySelector('[role="alert"]')?.textContent,
+    ).toContain(
+      'Reading the OrgUnits from Google failed. The last read stays in use.',
+    );
+    expect(harness.element.textContent).toContain(
+      readText('2026-11-30T15:04:00Z'),
+    );
+    expect(checkbox(harness.element, '/Schools/Smith').checked).toBe(true);
+    expect(nameField(harness.element).value).toBe('North Cluster North');
+    // The refresh button is enabled again.
+    expect(
+      iconButton(harness.element, 'Refresh Google OrgUnits').disabled,
+    ).toBe(false);
+  }
 });

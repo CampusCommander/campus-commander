@@ -26,10 +26,13 @@ const collection = (
   revision: 1,
 });
 
+/**
+ * The answer order is deliberately not ascending, so a client sort fails U4.
+ */
 const rows = () => [
+  collection(23, 'Smith Elementary', 1, ['/Schools/Smith'], 1),
   collection(21, 'Jones Middle', 1, ['/Schools/Jones'], 0),
   collection(22, 'North Cluster', 2, ['/Schools/Smith', '/Schools/Jones'], 1),
-  collection(23, 'Smith Elementary', 1, ['/Schools/Smith'], 1),
 ];
 
 function setup(
@@ -128,9 +131,9 @@ it('keeps the answer order and joins the paths with a comma and a space', async 
   const { element, fixture } = setup();
   await ready(fixture);
   expect(bodyRows(element)).toEqual([
+    ['Smith Elementary', '1', '/Schools/Smith', '1', ''],
     ['Jones Middle', '1', '/Schools/Jones', '0', ''],
     ['North Cluster', '2', '/Schools/Smith, /Schools/Jones', '1', ''],
-    ['Smith Elementary', '1', '/Schools/Smith', '1', ''],
   ]);
 });
 
@@ -151,9 +154,9 @@ it('shows the create button and one link per row with platform-users:manage', as
     ...tableOf(element).querySelectorAll('button[data-collection-id]'),
   ];
   expect(links.map((link) => link.getAttribute('aria-label'))).toEqual([
+    'Open collection Smith Elementary',
     'Open collection Jones Middle',
     'Open collection North Cluster',
-    'Open collection Smith Elementary',
   ]);
 });
 
@@ -205,4 +208,187 @@ it('shows the error card with Try again in place of the table when the list read
     'Access settings are unavailable. Try again.',
   );
   expect(element.querySelector('#collections-retry')).toBeTruthy();
+});
+
+/**
+ * R2: a closed editor drops its hierarchy, its detail, its reads, and its replays. The tests
+ * release the answers of both editor lifetimes in both orders.
+ */
+const NORTH_ID = `00000000-0000-4000-8000-000000000022`;
+
+interface Held {
+  path: string;
+  resolve: (response: Response) => void;
+}
+
+function deferredSetup(): {
+  element: HTMLElement;
+  store: InstanceType<typeof AccessStore>;
+  fixture: ReturnType<typeof TestBed.createComponent<AccessCollections>>;
+  held: Held[];
+} {
+  const held: Held[] = [];
+  const request = vi.fn(
+    (path: string) =>
+      new Promise<Response>((resolve) => {
+        if (path === '/api/access/collections')
+          resolve(Response.json({ items: rows() }));
+        else held.push({ path, resolve });
+      }),
+  );
+  TestBed.configureTestingModule({
+    providers: [
+      {
+        provide: AuthStore,
+        useValue: {
+          request,
+          session: () => ({
+            identity: {
+              id: 'actor',
+              permissionVersion: 1,
+              grants: [],
+              preferences: { theme: 'light', navigationCollapsed: false },
+            },
+            csrfToken: 'session',
+          }),
+          interrupted: () => false,
+          metadata: () => ({ phase: 3 }),
+          can: () => true,
+        },
+      },
+    ],
+  });
+  const store = TestBed.inject(AccessStore);
+  const fixture = TestBed.createComponent(AccessCollections);
+  fixture.detectChanges();
+  return { element: fixture.nativeElement, store, fixture, held };
+}
+
+const collectionDetail = (name: string) =>
+  Response.json({
+    collectionId: NORTH_ID,
+    name,
+    revision: 1,
+    entries: [
+      {
+        orgUnitId: 'ou-6',
+        orgUnitPath: '/Schools/Smith',
+        lastKnownPath: '/Schools/Smith',
+        includeDescendants: false,
+        missing: false,
+        coveredUnitCount: 0,
+      },
+    ],
+  });
+
+const collectionUnits = (smith: string) =>
+  Response.json({
+    hierarchy: {
+      revision: 3,
+      refreshedAt: '2026-11-30T13:21:00Z',
+      unitCount: 3,
+      failure: null,
+    },
+    units: [
+      {
+        orgUnitId: 'ou-1',
+        orgUnitPath: '/',
+        name: 'All organization units',
+        parentOrgUnitId: null,
+      },
+      {
+        orgUnitId: 'ou-3',
+        orgUnitPath: '/Schools',
+        name: 'Schools',
+        parentOrgUnitId: 'ou-1',
+      },
+      {
+        orgUnitId: 'ou-6',
+        orgUnitPath: '/Schools/Smith',
+        name: smith,
+        parentOrgUnitId: 'ou-3',
+      },
+    ],
+  });
+
+async function openEditor(
+  fixture: ReturnType<typeof TestBed.createComponent<AccessCollections>>,
+): Promise<HTMLElement> {
+  const element: HTMLElement = fixture.nativeElement;
+  const opener = element.querySelector<HTMLElement>(
+    `[data-collection-id="${NORTH_ID}"]`,
+  );
+  if (!opener) throw new Error('No collection link');
+  opener.click();
+  await ready(fixture);
+  return opener;
+}
+
+async function closeEditor(
+  fixture: ReturnType<typeof TestBed.createComponent<AccessCollections>>,
+): Promise<void> {
+  const element: HTMLElement = fixture.nativeElement;
+  const cancel = [...element.querySelectorAll('button')].find(
+    (item) => item.textContent?.trim() === 'Cancel',
+  );
+  if (!cancel) throw new Error('No Cancel button');
+  cancel.click();
+  await ready(fixture);
+}
+
+function nameField(element: HTMLElement): HTMLInputElement {
+  const input = element.querySelector<HTMLInputElement>('.name-row input');
+  if (!input) throw new Error('No name field');
+  return input;
+}
+
+it('drops the first editor hierarchy when its answer arrives after a reopen', async () => {
+  const { element, store, fixture, held } = deferredSetup();
+  await ready(fixture);
+  await openEditor(fixture);
+  expect(held.map((item) => item.path)).toEqual([
+    `/api/access/collections/${NORTH_ID}`,
+    '/api/access/org-units',
+  ]);
+  await closeEditor(fixture);
+  // The held data and the reads of the closed editor are gone.
+  expect(store.orgUnits()).toBeNull();
+  expect(store.collectionDetail()).toBeNull();
+  await openEditor(fixture);
+  expect(held).toHaveLength(4);
+  // The reopened editor answers first.
+  held[2].resolve(collectionDetail('Fresh Cluster'));
+  held[3].resolve(collectionUnits('Fresh Smith'));
+  await ready(fixture);
+  expect(nameField(element).value).toBe('Fresh Cluster');
+  expect(element.textContent).toContain('Fresh Smith');
+  // The first editor answers late and publishes nothing.
+  held[0].resolve(collectionDetail('Stale Cluster'));
+  held[1].resolve(collectionUnits('Stale Smith'));
+  await ready(fixture);
+  expect(nameField(element).value).toBe('Fresh Cluster');
+  expect(element.textContent).toContain('Fresh Smith');
+  expect(element.textContent).not.toContain('Stale');
+});
+
+it('drops the first editor hierarchy when its answer arrives before the reopen answer', async () => {
+  const { element, store, fixture, held } = deferredSetup();
+  await ready(fixture);
+  await openEditor(fixture);
+  await closeEditor(fixture);
+  await openEditor(fixture);
+  expect(held).toHaveLength(4);
+  // The first editor answers while the reopened editor waits.
+  held[0].resolve(collectionDetail('Stale Cluster'));
+  held[1].resolve(collectionUnits('Stale Smith'));
+  await ready(fixture);
+  expect(element.textContent).not.toContain('Stale');
+  expect(store.orgUnits()).toBeNull();
+  expect(store.collectionDetail()).toBeNull();
+  // The reopened editor answers.
+  held[2].resolve(collectionDetail('Fresh Cluster'));
+  held[3].resolve(collectionUnits('Fresh Smith'));
+  await ready(fixture);
+  expect(nameField(element).value).toBe('Fresh Cluster');
+  expect(element.textContent).toContain('Fresh Smith');
 });

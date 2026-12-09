@@ -8,6 +8,19 @@ import type { AccessOrgUnitRow } from './access.store';
  * draws an empty tree with the refresh control and no read time.
  */
 
+/**
+ * The rendered read time. DatePipe formats in the process zone, so build each expectation
+ * in that same zone. The literal then holds under CI's UTC and a US Eastern host (R7).
+ */
+function readText(iso: string): string {
+  return `Read ${new Intl.DateTimeFormat('en-US', {
+    month: 'short',
+    day: 'numeric',
+    hour: 'numeric',
+    minute: '2-digit',
+  }).format(new Date(iso))}`;
+}
+
 const unit = (
   orgUnitId: string,
   orgUnitPath: string,
@@ -109,6 +122,60 @@ it('clears the covered marks when Include descendants turns off', () => {
   expect(element.textContent).not.toContain('Included');
 });
 
+it('keeps an entry with Include descendants off and leaves its descendants unmarked', () => {
+  const { element } = setup(UNITS, [
+    { orgUnitId: 'ou-6', includeDescendants: false },
+  ]);
+  // The entry stays an entry, and its children are not covered (U5).
+  expect(checkbox(element, '/Schools/Smith').checked).toBe(true);
+  expect(checkbox(element, '/Schools/Smith').disabled).toBe(false);
+  for (const path of ['/Schools/Smith/Staff', '/Schools/Smith/Students']) {
+    const box = checkbox(element, path);
+    expect(box.checked).toBe(false);
+    expect(box.disabled).toBe(false);
+  }
+  expect(tag(element, 'ou-7')).toBe('');
+  expect(element.textContent).not.toContain('Included');
+});
+
+it('marks an explicit entry that a proper ancestor covers', () => {
+  const { element } = setup(UNITS, [
+    { orgUnitId: 'ou-6', includeDescendants: true },
+    // Staff is both an explicit entry and a covered descendant of Smith.
+    { orgUnitId: 'ou-7', includeDescendants: false },
+  ]);
+  const staff = checkbox(element, '/Schools/Smith/Staff');
+  expect(staff.checked).toBe(true);
+  expect(staff.disabled).toBe(true);
+  expect(tag(element, 'ou-7')).toBe('Included');
+  // The sibling that only shares the path prefix stays unmarked.
+  expect(checkbox(element, '/Schools/Jones Annex').disabled).toBe(false);
+});
+
+it('moves keyboard focus from a row to a covered row and back', async () => {
+  const { element } = setup(UNITS, [
+    { orgUnitId: 'ou-4', includeDescendants: true },
+  ]);
+  const jones = checkbox(element, '/Schools/Jones');
+  jones.focus();
+  expect(document.activeElement).toBe(jones);
+  jones.dispatchEvent(
+    new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true }),
+  );
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  const covered = element.querySelector<HTMLElement>(
+    '[role="treeitem"][data-ou-id="ou-5"]',
+  );
+  // The disabled checkbox cannot take focus, so the covered treeitem does (R5).
+  expect(covered).toBeTruthy();
+  expect(document.activeElement).toBe(covered);
+  covered?.dispatchEvent(
+    new KeyboardEvent('keydown', { key: 'ArrowUp', bubbles: true }),
+  );
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  expect(document.activeElement).toBe(jones);
+});
+
 it('reports one toggle with the unit id and the new check state', () => {
   const { fixture, element } = setup(UNITS);
   const seen: { orgUnitId: string; checked: boolean }[] = [];
@@ -137,7 +204,7 @@ it('draws an empty tree with the refresh control and no read time when the read 
 
 it('shows the read time of the answer', () => {
   const { element } = setup();
-  expect(element.textContent).toContain('Read Nov 30, 8:21 AM');
+  expect(element.textContent).toContain(readText('2026-11-30T13:21:00Z'));
 });
 
 it('draws the band and an unusable-while-busy tree when the caller reports a failure', () => {
@@ -169,7 +236,7 @@ it('draws the band and an unusable-while-busy tree when the caller reports a fai
   expect(element.querySelectorAll('li[role="treeitem"]').length).toBe(
     UNITS.length,
   );
-  expect(element.textContent).toContain('Read Nov 30, 8:21 AM');
+  expect(element.textContent).toContain(readText('2026-11-30T13:21:00Z'));
 });
 
 /**
