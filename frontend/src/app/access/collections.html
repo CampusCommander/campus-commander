@@ -1,0 +1,137 @@
+<div class="settings-page">
+  <header class="page-header">
+    <h1>{{ ORG_UNIT_COLLECTIONS_TITLE }}</h1>
+    <p class="subtitle">{{ SETTINGS_SUBTITLE }}</p>
+  </header>
+
+  <div class="filter-row">
+    <div class="actions">
+      @if (canManage() && !loading() && !failed()) {
+      <button
+        id="create-collection-toolbar"
+        mat-flat-button
+        type="button"
+        (click)="createCollection($event)"
+      >
+        <span class="material-symbols-outlined" aria-hidden="true">add</span>
+        {{ CREATE_COLLECTION_LABEL }}
+      </button>
+      }
+    </div>
+    <div class="actions">
+      <button
+        mat-icon-button
+        type="button"
+        [attr.aria-label]="COLLECTIONS_HELP_LABEL"
+        aria-controls="collections-help-page"
+        [attr.aria-expanded]="helpOpen()"
+        [class.help-on]="helpOpen()"
+        (click)="helpOpen.set(!helpOpen())"
+      >
+        <span class="material-symbols-outlined" aria-hidden="true">info</span>
+      </button>
+    </div>
+  </div>
+
+  @if (helpOpen()) {
+  <app-access-help
+    id="collections-help-page"
+    titleId="collections-help-title"
+    [title]="COLLECTIONS_HELP.title"
+    [intro]="COLLECTIONS_HELP.intro"
+    [rules]="COLLECTIONS_HELP.rules"
+  />
+  } @if (loading()) {
+  <p class="loading" role="status">{{ COLLECTIONS_LOADING_TEXT }}</p>
+  } @else if (failed()) {
+  <section class="card error-card" aria-labelledby="collections-error-title">
+    <h2 id="collections-error-title">{{ COLLECTIONS_ERROR_TITLE }}</h2>
+    <p role="alert">{{ ACCESS_UNAVAILABLE_TEXT }}</p>
+    <div class="error-actions">
+      <button
+        id="collections-retry"
+        mat-flat-button
+        type="button"
+        (click)="retry()"
+      >
+        {{ TRY_AGAIN_LABEL }}
+      </button>
+    </div>
+  </section>
+  } @else {
+
+  <div class="list-region scroll-region">
+    <table class="cat-grid" [attr.aria-label]="TABLE_COLLECTIONS">
+      <colgroup>
+        <col style="width: 280px" />
+        <col style="width: 140px" />
+        <col style="width: 360px" />
+        <col style="width: 200px" />
+        <col />
+      </colgroup>
+      <thead>
+        <tr>
+          <th scope="col" aria-sort="ascending">
+            <span class="th-in"
+              ><span>{{ COLUMN_ORG_UNIT_COLLECTION }}</span
+              ><span
+                class="material-symbols-outlined sort-icon"
+                aria-hidden="true"
+                >arrow_upward</span
+              ></span
+            >
+            <span class="rz" aria-hidden="true"></span>
+          </th>
+          <th scope="col" class="num">
+            <span class="th-in"><span>{{ COLUMN_ORG_UNITS }}</span></span>
+            <span class="rz" aria-hidden="true"></span>
+          </th>
+          <th scope="col">
+            <span class="th-in"><span>{{ COLUMN_PATHS }}</span></span>
+            <span class="rz" aria-hidden="true"></span>
+          </th>
+          <th scope="col" class="num">
+            <span class="th-in"
+              ><span>{{ COLUMN_ACCESS_ASSIGNMENTS }}</span></span
+            >
+            <span class="rz" aria-hidden="true"></span>
+          </th>
+          <th aria-hidden="true"></th>
+        </tr>
+      </thead>
+      <tbody>
+        @for (collection of collections(); track collection.collectionId) {
+        <tr>
+          <td>
+            @if (canManage()) {
+            <button
+              type="button"
+              class="cat-link"
+              [attr.aria-label]="openCollectionLabel(collection.name)"
+              (click)="open(collection, $event)"
+            >
+              {{ collection.name }}
+            </button>
+            } @else { {{ collection.name }} }
+          </td>
+          <td class="num">{{ collection.entryCount }}</td>
+          <td>{{ collection.paths.join(', ') }}</td>
+          <td class="num">{{ collection.assignmentCount }}</td>
+          <td aria-hidden="true"></td>
+        </tr>
+        }
+      </tbody>
+    </table>
+  </div>
+  } @if (editor(); as state) {
+  <app-access-collection-editor
+    [mode]="state.mode"
+    [collectionId]="state.row?.collectionId ?? null"
+    [collectionName]="state.row?.name ?? ''"
+    [assignmentCount]="state.row?.assignmentCount ?? 0"
+    (closed)="closeEditor()"
+    (saved)="changed()"
+    (deleted)="changed()"
+  />
+  }
+</div>

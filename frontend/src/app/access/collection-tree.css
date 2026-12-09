@@ -1,0 +1,170 @@
+/*
+ * The OrgUnit tree pane of the collection editor (S1-F2 Scope items 5, 7, and 10).
+ * The pane, its head, the rows, and the refresh head follow the approved mockup
+ * (docs/ui/designs/2026-11-30-ou-access.html:2853-2878) and its version 2
+ * (docs/ui/designs/2026-12-08-ou-access-v2.html:3603-3616). Every value is a token of
+ * `theme/tokens.css`.
+ */
+:host {
+  display: block;
+  min-width: 0;
+  min-height: 0;
+  max-height: 100%;
+}
+
+.pane {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  max-height: 100%;
+  border: 1px solid var(--cc-border);
+  border-radius: var(--cc-radius-control);
+  background: var(--cc-surface-card);
+  overflow: hidden;
+}
+
+.pane-head {
+  display: flex;
+  flex: none;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--cc-space-sm);
+  min-height: 41px;
+  margin: 0;
+  padding: 0 var(--cc-space-lg);
+  border-block-end: 1px solid var(--cc-border);
+  font-size: 14px;
+  line-height: 20px;
+  font-weight: 500;
+}
+
+.pane-head .pane-title {
+  margin: 0;
+  font: inherit;
+}
+
+.pane-head .count {
+  color: var(--cc-text-secondary);
+  font-size: 12px;
+  line-height: 16px;
+  font-weight: 400;
+  font-variant-numeric: tabular-nums;
+}
+
+/* The read time and the refresh button sit at the end of the head (v2 choice 14). The 40 px
+   button fits the 41 px head, so the head keeps its height. The -8 px end margin puts the glyph
+   edge where the read time ended in state 04. */
+.pane-head .head-end {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: var(--cc-space-xs);
+  margin-inline-end: -8px;
+}
+
+.pane-head .head-end .mat-mdc-icon-button {
+  color: var(--cc-text-secondary);
+}
+
+.pane-head .head-end .mat-mdc-icon-button.mat-mdc-button-disabled {
+  color: var(--cc-text-disabled);
+}
+
+/* State 14: the indeterminate bar of the built preparing step, on the head's bottom edge. */
+.pane-head.is-busy {
+  position: relative;
+}
+
+.pane-head.is-busy .mat-mdc-progress-bar {
+  position: absolute;
+  inset-inline: 0;
+  inset-block-end: -1px;
+}
+
+/* State 15: the failure band copies the missing OrgUnit line of state 09 and its 6 % tint. */
+.pane-alert {
+  display: flex;
+  flex: none;
+  align-items: flex-start;
+  gap: var(--cc-space-xs);
+  margin: 0;
+  padding: var(--cc-space-sm) var(--cc-space-lg);
+  border-block-end: 1px solid var(--cc-border);
+  background: color-mix(in srgb, var(--cc-status-error) 6%, transparent);
+  color: var(--cc-status-error-text);
+  font-size: 12px;
+  line-height: 16px;
+  max-width: none;
+}
+
+.pane-alert .alert-icon {
+  flex: none;
+  font-size: 16px;
+  width: 16px;
+  height: 16px;
+}
+
+.tree {
+  margin: 0;
+  padding: var(--cc-space-xs) 0;
+  list-style: none;
+  min-height: 0;
+  overflow-y: auto;
+}
+
+.node {
+  display: flex;
+  align-items: center;
+  min-height: 40px;
+  padding-inline-end: var(--cc-space-lg);
+}
+
+.node .twist {
+  display: inline-flex;
+  flex: none;
+  width: 24px;
+  justify-content: center;
+  color: var(--cc-text-secondary);
+}
+
+.node .twist span.material-symbols-outlined {
+  font-size: 20px;
+}
+
+.node .twist-button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--cc-radius-control);
+  background: none;
+  color: inherit;
+  cursor: pointer;
+}
+
+.node .twist-button:hover {
+  background: var(--cc-surface-hover);
+}
+
+.node .twist-button:focus-visible {
+  outline: 2px solid currentColor;
+  outline-offset: 1px;
+}
+
+.node .label {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.node .tag {
+  flex: none;
+  color: var(--cc-text-secondary);
+  font-size: 12px;
+  line-height: 16px;
+}

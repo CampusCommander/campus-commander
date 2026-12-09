@@ -1,0 +1,89 @@
+<section class="pane" aria-labelledby="collection-tree-title">
+  <div class="pane-head" [class.is-busy]="refreshing()">
+    <h3 class="pane-title" id="collection-tree-title">
+      {{ GOOGLE_ORG_UNITS_LABEL }}
+    </h3>
+    <span class="head-end">
+      @if (refreshedAt(); as readAt) {
+      <span class="count">Read {{ readAt | date: 'MMM d, h:mm a' }}</span>
+      }
+      <button
+        id="refresh-org-units"
+        mat-icon-button
+        type="button"
+        [attr.aria-label]="REFRESH_ORG_UNITS_LABEL"
+        [matTooltip]="REFRESH_ORG_UNITS_LABEL"
+        matTooltipPosition="below"
+        [disabled]="refreshing()"
+        [disabledInteractive]="true"
+        (click)="requestRefresh()"
+      >
+        <mat-icon fontSet="material-symbols-outlined" aria-hidden="true"
+          >refresh</mat-icon
+        >
+      </button>
+    </span>
+    @if (refreshing()) {
+    <mat-progress-bar
+      mode="indeterminate"
+      [attr.aria-label]="REFRESH_PROGRESS_LABEL"
+    />
+    }
+  </div>
+
+  @if (failed()) {
+  <p class="pane-alert" role="alert">
+    <span class="material-symbols-outlined alert-icon" aria-hidden="true"
+      >error</span
+    ><span>{{ REFRESH_FAILED_TEXT }}</span>
+  </p>
+  }
+
+  <ul
+    class="tree"
+    role="tree"
+    [attr.aria-label]="GOOGLE_ORG_UNITS_LABEL"
+    [attr.aria-busy]="refreshing() ? 'true' : null"
+    (keydown)="navigate($event)"
+  >
+    @for (row of rows(); track row.unit.orgUnitId) {
+    <li
+      class="node"
+      role="treeitem"
+      [attr.data-ou-id]="row.unit.orgUnitId"
+      [attr.aria-level]="row.level"
+      [attr.aria-posinset]="row.position"
+      [attr.aria-setsize]="row.size"
+      [attr.aria-expanded]="row.hasChildren ? row.expanded : null"
+      [attr.aria-label]="row.label"
+      [style.padding-inline-start.px]="row.indent"
+    >
+      <span class="twist">
+        @if (row.hasChildren) {
+        <button
+          type="button"
+          class="twist-button"
+          tabindex="-1"
+          [attr.aria-label]="(row.expanded ? 'Collapse ' : 'Expand ') + row.label"
+          (click)="toggleRow(row)"
+        >
+          <span class="material-symbols-outlined" aria-hidden="true"
+            >{{ row.expanded ? 'expand_more' : 'chevron_right' }}</span
+          >
+        </button>
+        }
+      </span>
+      <mat-checkbox
+        [checked]="row.checked"
+        [disabled]="row.disabled"
+        [aria-label]="row.checkName"
+        (change)="toggle(row, $event.checked)"
+      />
+      <span class="label">{{ row.label }}</span>
+      @if (row.covered) {
+      <span class="tag">{{ 'Included' }}</span>
+      }
+    </li>
+    }
+  </ul>
+</section>
