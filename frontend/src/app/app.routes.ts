@@ -222,6 +222,38 @@ export const routes: Routes = [
           import('./invitations/invitations').then((m) => m.Invitations),
       },
       {
+        path: 'access/roles',
+        title: 'Roles · Campus Commander',
+        canActivate: [
+          () => {
+            const auth = inject(AuthStore);
+            const router = inject(Router);
+            return (
+              auth.can('platform-users:read', { kind: 'platform' }) ||
+              router.parseUrl('/account')
+            );
+          },
+        ],
+        loadComponent: () =>
+          import('./access/roles').then((m) => m.AccessRoles),
+      },
+      {
+        path: 'access/assignments',
+        title: 'Access assignments · Campus Commander',
+        canActivate: [
+          () => {
+            const auth = inject(AuthStore);
+            const router = inject(Router);
+            return (
+              auth.can('platform-users:read', { kind: 'platform' }) ||
+              router.parseUrl('/account')
+            );
+          },
+        ],
+        loadComponent: () =>
+          import('./access/assignments').then((m) => m.AccessAssignments),
+      },
+      {
         path: 'account',
         title: 'Your account · Campus Commander',
         loadComponent: () => import('./account/account').then((m) => m.Account),

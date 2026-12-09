@@ -207,7 +207,13 @@ export async function appPost(
 /** Open one page of the application through the navigation. */
 export async function openByNavigation(
   page: Page,
-  name: 'Devices' | 'Users' | 'Fleet Status' | 'Job settings',
+  name:
+    | 'Devices'
+    | 'Users'
+    | 'Fleet Status'
+    | 'Job settings'
+    | 'Roles'
+    | 'Access assignments',
 ): Promise<void> {
   await page.getByRole('link', { name, exact: true }).click();
   await expect(

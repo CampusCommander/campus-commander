@@ -1,0 +1,554 @@
+import { effect, inject, Injector, untracked } from '@angular/core';
+import { patchState, signalStore, withMethods, withState } from '@ngrx/signals';
+import type * as z from 'zod';
+import {
+  accessAssignmentPageSchema,
+  accessAssignmentRowSchema,
+  accessCollectionListSchema,
+  accessDeleteResultSchema,
+  accessRejectionSchema,
+  accessRoleDetailSchema,
+  accessRoleListSchema,
+  accessRoleRecordSchema,
+  accessSaveResultSchema,
+  assetPermissionCatalogSchema,
+  platformPrincipalPageSchema,
+  type PlatformPrincipal,
+  type SessionResponse,
+} from '@campus/application-contracts';
+import { AuthStore } from '../auth.store';
+
+export type AccessPermissionCatalog = z.infer<
+  typeof assetPermissionCatalogSchema
+>;
+type AccessRoleList = z.infer<typeof accessRoleListSchema>;
+export type AccessRoleListItem = AccessRoleList['items'][number];
+type AccessRoleDetail = z.infer<typeof accessRoleDetailSchema>;
+export type AccessRoleRecord = z.infer<typeof accessRoleRecordSchema>;
+type AccessCollectionList = z.infer<typeof accessCollectionListSchema>;
+type AccessAssignmentPage = z.infer<typeof accessAssignmentPageSchema>;
+export type AccessAssignmentRow = z.infer<typeof accessAssignmentRowSchema>;
+type AccessSaveResult = z.infer<typeof accessSaveResultSchema>;
+type AccessDeleteResult = z.infer<typeof accessDeleteResultSchema>;
+
+/** The reasons of a refused write: the server reasons plus the transport kinds. */
+export type AccessWriteFailureReason =
+  | z.infer<typeof accessRejectionSchema>['reason']
+  | 'forbidden'
+  | 'not-found'
+  | 'unavailable';
+
+/** A refused or unreadable write keeps the editor open with its inputs. */
+export interface AccessWriteFailure {
+  readonly ok: false;
+  readonly reason: AccessWriteFailureReason;
+  readonly assignmentCount: number | null;
+}
+
+export type AccessWriteResult<T> =
+  | { readonly ok: true; readonly value: T }
+  | AccessWriteFailure;
+
+/** One role card: the identity and the assignment count of the opened row. */
+export interface AccessRoleSummary {
+  readonly roleId: string;
+  readonly name: string;
+  readonly revision: number;
+  readonly assignmentCount: number;
+}
+
+interface AccessState {
+  /** The identity, permission version, and CSRF token that the held answers belong to. */
+  sessionKey: string | null;
+  permissions: AccessPermissionCatalog | null;
+  permissionsLoading: boolean;
+  permissionsFailed: boolean;
+  roles: AccessRoleList | null;
+  rolesLoading: boolean;
+  rolesFailed: boolean;
+  roleId: string | null;
+  roleDetail: AccessRoleDetail | null;
+  roleLoading: boolean;
+  roleFailed: boolean;
+  collections: AccessCollectionList | null;
+  collectionsLoading: boolean;
+  collectionsFailed: boolean;
+  platformUsers: PlatformPrincipal[] | null;
+  platformUsersLoading: boolean;
+  platformUsersFailed: boolean;
+  assignmentRows: AccessAssignmentRow[];
+  assignmentTotal: number;
+  assignmentsLoaded: boolean;
+  assignmentsLoading: boolean;
+  assignmentsFailed: boolean;
+}
+
+const initialState: AccessState = {
+  sessionKey: null,
+  permissions: null,
+  permissionsLoading: false,
+  permissionsFailed: false,
+  roles: null,
+  rolesLoading: false,
+  rolesFailed: false,
+  roleId: null,
+  roleDetail: null,
+  roleLoading: false,
+  roleFailed: false,
+  collections: null,
+  collectionsLoading: false,
+  collectionsFailed: false,
+  platformUsers: null,
+  platformUsersLoading: false,
+  platformUsersFailed: false,
+  assignmentRows: [],
+  assignmentTotal: 0,
+  assignmentsLoaded: false,
+  assignmentsLoading: false,
+  assignmentsFailed: false,
+};
+
+/** The state after a change of the identity, the permission version, or the CSRF token. */
+const clearedState: AccessState = { ...initialState };
+
+const ASSIGNMENT_PAGE_SIZE = 100;
+const PLATFORM_USER_PAGE_SIZE = 100;
+
+function sessionKeyOf(session: SessionResponse | null): string | null {
+  return session
+    ? `${session.identity.id}:${session.identity.permissionVersion}:${session.csrfToken}`
+    : null;
+}
+
+/**
+ * The access reads and writes of S1-F1. Every request goes through `auth.request`, and every
+ * answer parses with its shared schema. A change of the identity, the permission version, or
+ * the CSRF token drops the held answers and repeats the reads that a page began (U18).
+ */
+export const AccessStore = signalStore(
+  { providedIn: 'root' },
+  withState<AccessState>(initialState),
+  withMethods(
+    (store, auth = inject(AuthStore), injector = inject(Injector)) => {
+      /** The reads that a page began, so a session change can repeat them once. */
+      const replays = new Map<string, () => Promise<unknown>>();
+      const keyOf = () => sessionKeyOf(auth.session());
+      /**
+       * Every fence (a key change or a resume after an interruption) increments the
+       * generation. A read from an older generation never publishes, even when the
+       * identity, permission version, and CSRF token return unchanged.
+       */
+      let generation = 0;
+      const current = (token: string | null, readGeneration: number) =>
+        readGeneration === generation &&
+        token === keyOf() &&
+        !auth.interrupted();
+      const remember = (name: string, run: () => Promise<unknown>): void => {
+        replays.set(name, run);
+      };
+
+      const loadPermissions = async (): Promise<void> => {
+        remember('permissions', loadPermissions);
+        if (store.permissions() || store.permissionsLoading()) return;
+        const token = keyOf();
+        const readGeneration = generation;
+        patchState(store, {
+          permissionsLoading: true,
+          permissionsFailed: false,
+        });
+        try {
+          const response = await auth.request('/api/access/permissions');
+          if (!response.ok) throw new Error();
+          const catalog = assetPermissionCatalogSchema.parse(
+            await response.json(),
+          );
+          if (!current(token, readGeneration)) return;
+          patchState(store, {
+            permissions: catalog,
+            permissionsLoading: false,
+          });
+        } catch {
+          if (!current(token, readGeneration)) return;
+          patchState(store, {
+            permissionsFailed: true,
+            permissionsLoading: false,
+          });
+        }
+      };
+
+      const loadRoles = async (): Promise<void> => {
+        remember('roles', loadRoles);
+        const token = keyOf();
+        const readGeneration = generation;
+        patchState(store, { rolesLoading: true, rolesFailed: false });
+        try {
+          const response = await auth.request('/api/access/roles');
+          if (!response.ok) throw new Error();
+          const roles = accessRoleListSchema.parse(await response.json());
+          if (!current(token, readGeneration)) return;
+          patchState(store, { roles, rolesLoading: false });
+        } catch {
+          if (!current(token, readGeneration)) return;
+          patchState(store, { rolesFailed: true, rolesLoading: false });
+        }
+      };
+
+      const loadRole = async (roleId: string): Promise<void> => {
+        remember('role', () => loadRole(roleId));
+        const token = keyOf();
+        const readGeneration = generation;
+        patchState(store, {
+          roleId,
+          roleDetail: null,
+          roleLoading: true,
+          roleFailed: false,
+        });
+        try {
+          const response = await auth.request(
+            `/api/access/roles/${encodeURIComponent(roleId)}`,
+          );
+          if (!response.ok) throw new Error();
+          const detail = accessRoleDetailSchema.parse(await response.json());
+          if (!current(token, readGeneration) || store.roleId() !== roleId)
+            return;
+          patchState(store, { roleDetail: detail, roleLoading: false });
+        } catch {
+          if (!current(token, readGeneration) || store.roleId() !== roleId)
+            return;
+          patchState(store, { roleFailed: true, roleLoading: false });
+        }
+      };
+
+      const loadCollections = async (): Promise<void> => {
+        remember('collections', loadCollections);
+        const token = keyOf();
+        const readGeneration = generation;
+        patchState(store, {
+          collectionsLoading: true,
+          collectionsFailed: false,
+        });
+        try {
+          const response = await auth.request('/api/access/collections');
+          if (!response.ok) throw new Error();
+          const collections = accessCollectionListSchema.parse(
+            await response.json(),
+          );
+          if (!current(token, readGeneration)) return;
+          patchState(store, {
+            collections,
+            collectionsLoading: false,
+          });
+        } catch {
+          if (!current(token, readGeneration)) return;
+          patchState(store, {
+            collectionsFailed: true,
+            collectionsLoading: false,
+          });
+        }
+      };
+
+      const loadPlatformUsers = async (): Promise<void> => {
+        remember('platformUsers', loadPlatformUsers);
+        const token = keyOf();
+        const readGeneration = generation;
+        patchState(store, {
+          platformUsersLoading: true,
+          platformUsersFailed: false,
+        });
+        const users: PlatformPrincipal[] = [];
+        let offset = 0;
+        let total = 0;
+        try {
+          do {
+            const response = await auth.request(
+              `/api/platform-users?offset=${offset}&limit=${PLATFORM_USER_PAGE_SIZE}`,
+            );
+            if (!response.ok) throw new Error();
+            const page = platformPrincipalPageSchema.parse(
+              await response.json(),
+            );
+            if (!current(token, readGeneration)) return;
+            total = page.total;
+            users.push(...page.items.filter((item) => item.enabled));
+            if (!page.items.length) break;
+            offset += page.items.length;
+          } while (offset < total);
+          if (!current(token, readGeneration)) return;
+          patchState(store, {
+            platformUsers: users,
+            platformUsersLoading: false,
+          });
+        } catch {
+          if (!current(token, readGeneration)) return;
+          patchState(store, {
+            platformUsersFailed: true,
+            platformUsersLoading: false,
+          });
+        }
+      };
+
+      /** The assignment list reads one page at a time. A reset fences the running answer. */
+      let assignmentRead: Promise<void> | null = null;
+      let assignmentReadVersion = 0;
+      let assignmentReset: Promise<void> | null = null;
+
+      const startAssignmentRead = (offset: number): Promise<void> => {
+        const version = ++assignmentReadVersion;
+        const token = keyOf();
+        const readGeneration = generation;
+        patchState(store, {
+          assignmentsLoading: true,
+          assignmentsFailed: false,
+        });
+        const read = (async () => {
+          try {
+            const response = await auth.request(
+              `/api/access/assignments?offset=${offset}&limit=${ASSIGNMENT_PAGE_SIZE}`,
+            );
+            if (!response.ok) throw new Error();
+            const page: AccessAssignmentPage = accessAssignmentPageSchema.parse(
+              await response.json(),
+            );
+            if (
+              version !== assignmentReadVersion ||
+              !current(token, readGeneration)
+            )
+              return;
+            patchState(store, {
+              assignmentRows:
+                offset === 0
+                  ? page.items
+                  : [...store.assignmentRows(), ...page.items],
+              assignmentTotal: page.total,
+              assignmentsLoaded: true,
+              assignmentsLoading: false,
+            });
+          } catch {
+            if (
+              version !== assignmentReadVersion ||
+              !current(token, readGeneration)
+            )
+              return;
+            patchState(store, {
+              assignmentsFailed: true,
+              assignmentsLoading: false,
+            });
+          }
+        })();
+        assignmentRead = read;
+        void read.finally(() => {
+          if (assignmentRead === read) assignmentRead = null;
+        });
+        return read;
+      };
+
+      const loadAssignments = (offset = 0): Promise<void> => {
+        remember('assignments', () => loadAssignments(0));
+        if (offset === 0) {
+          // A reset clears the list, so a running page read must not publish its answer.
+          // The reset waits for that read, then reads the first page again (U17).
+          if (assignmentRead) {
+            assignmentReadVersion += 1;
+            if (!assignmentReset) {
+              const resetKey = keyOf();
+              const resetGeneration = generation;
+              const running = assignmentRead;
+              assignmentReset = running.then(() => {
+                assignmentReset = null;
+                if (resetGeneration !== generation || keyOf() !== resetKey)
+                  return;
+                return loadAssignments(0);
+              });
+            }
+            return assignmentReset;
+          }
+          return startAssignmentRead(0);
+        }
+        if (assignmentRead || assignmentReset) return Promise.resolve();
+        return startAssignmentRead(offset);
+      };
+
+      /** The next page, at most one read at a time (U17). */
+      const loadMoreAssignments = async (): Promise<void> => {
+        if (
+          store.assignmentsLoading() ||
+          !store.assignmentsLoaded() ||
+          store.assignmentRows().length >= store.assignmentTotal()
+        )
+          return;
+        await loadAssignments(store.assignmentRows().length);
+      };
+
+      /** A refusal of a write: 403, 404, a parsed reason, or the last row (U11). */
+      const refusal = async (
+        response: Response,
+      ): Promise<AccessWriteFailure> => {
+        if (response.status === 403)
+          return { ok: false, reason: 'forbidden', assignmentCount: null };
+        if (response.status === 404)
+          return { ok: false, reason: 'not-found', assignmentCount: null };
+        const body = await response.json().catch(() => null);
+        const parsed = accessRejectionSchema.safeParse(body);
+        if (!parsed.success)
+          return { ok: false, reason: 'unavailable', assignmentCount: null };
+        return {
+          ok: false,
+          reason: parsed.data.reason,
+          assignmentCount: parsed.data.assignmentCount ?? null,
+        };
+      };
+
+      const writeRole = async (
+        path: string,
+        body: unknown,
+      ): Promise<AccessWriteResult<AccessRoleRecord>> => {
+        try {
+          const response = await auth.request(path, body);
+          if (!response.ok) return refusal(response);
+          const answer = accessSaveResultSchema.parse(await response.json());
+          if (!('role' in answer))
+            return {
+              ok: false,
+              reason: 'unavailable',
+              assignmentCount: null,
+            };
+          return {
+            ok: true,
+            value: (answer as Extract<AccessSaveResult, { role: unknown }>)
+              .role,
+          };
+        } catch {
+          return { ok: false, reason: 'unavailable', assignmentCount: null };
+        }
+      };
+
+      const createRole = (input: {
+        name: string;
+        permissions: string[];
+      }): Promise<AccessWriteResult<AccessRoleRecord>> =>
+        writeRole('/api/access/roles', input);
+
+      const saveRole = (
+        roleId: string,
+        input: {
+          expectedRevision: number;
+          name: string;
+          permissions: string[];
+        },
+      ): Promise<AccessWriteResult<AccessRoleRecord>> =>
+        writeRole(`/api/access/roles/${encodeURIComponent(roleId)}`, input);
+
+      const deleteRole = async (
+        roleId: string,
+        expectedRevision: number,
+      ): Promise<AccessWriteResult<AccessDeleteResult>> => {
+        try {
+          const response = await auth.request(
+            `/api/access/roles/${encodeURIComponent(roleId)}/delete`,
+            { expectedRevision },
+          );
+          if (!response.ok) return refusal(response);
+          return {
+            ok: true,
+            value: accessDeleteResultSchema.parse(await response.json()),
+          };
+        } catch {
+          return { ok: false, reason: 'unavailable', assignmentCount: null };
+        }
+      };
+
+      const createAssignment = async (input: {
+        principalId: string;
+        roleId: string;
+        collectionId: string | null;
+      }): Promise<AccessWriteResult<AccessSaveResult>> => {
+        try {
+          const response = await auth.request('/api/access/assignments', input);
+          if (!response.ok) return refusal(response);
+          return {
+            ok: true,
+            value: accessSaveResultSchema.parse(await response.json()),
+          };
+        } catch {
+          return { ok: false, reason: 'unavailable', assignmentCount: null };
+        }
+      };
+
+      const deleteAssignment = async (
+        assignmentId: string,
+      ): Promise<AccessWriteResult<AccessDeleteResult>> => {
+        try {
+          const response = await auth.request(
+            `/api/access/assignments/${encodeURIComponent(assignmentId)}/delete`,
+            {},
+          );
+          if (!response.ok) return refusal(response);
+          return {
+            ok: true,
+            value: accessDeleteResultSchema.parse(await response.json()),
+          };
+        } catch {
+          return { ok: false, reason: 'unavailable', assignmentCount: null };
+        }
+      };
+
+      // A change of the identity, the permission version, or the CSRF token drops the
+      // held answers and repeats the reads that a page began (U18). A resumed session
+      // with the same key also repeats a read that the interruption fenced.
+      patchState(store, { sessionKey: keyOf() });
+      let interruptedBefore = untracked(() => auth.interrupted());
+      effect(
+        () => {
+          const key = keyOf();
+          const interrupted = auth.interrupted();
+          const previous = untracked(() => store.sessionKey());
+          const resumed = untracked(() => interruptedBefore) && !interrupted;
+          interruptedBefore = interrupted;
+          if (key === previous && !resumed) return;
+          // Every transition fences every read that started before it, including a
+          // resume that restores the identical key (R1).
+          generation += 1;
+          // A read of the old session must not publish, and a new read may start now.
+          // A queued reset from before the fence must not run either.
+          assignmentReadVersion += 1;
+          assignmentRead = null;
+          assignmentReset = null;
+          if (key !== previous) {
+            // Bind the replacement key with the cleared answers. A null session clears
+            // too, so a later sign-in clears again and replays its page reads.
+            patchState(store, { ...clearedState, sessionKey: key });
+          } else {
+            // The fenced read left its loading flag behind. Keep the held answers and
+            // let the replay replace them.
+            patchState(store, {
+              permissionsLoading: false,
+              rolesLoading: false,
+              roleLoading: false,
+              collectionsLoading: false,
+              platformUsersLoading: false,
+              assignmentsLoading: false,
+            });
+          }
+          if (key === null) return;
+          for (const replay of [...replays.values()]) void replay();
+        },
+        { injector },
+      );
+
+      return {
+        loadPermissions,
+        loadRoles,
+        loadRole,
+        loadCollections,
+        loadPlatformUsers,
+        loadAssignments,
+        loadMoreAssignments,
+        createRole,
+        saveRole,
+        deleteRole,
+        createAssignment,
+        deleteAssignment,
+      };
+    },
+  ),
+);

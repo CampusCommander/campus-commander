@@ -1,0 +1,165 @@
+<div class="settings-page">
+  <header class="page-header">
+    <h1>{{ ROLES_TITLE }}</h1>
+    <p class="subtitle">{{ SETTINGS_SUBTITLE }}</p>
+  </header>
+
+  <div class="filter-row">
+    <div class="actions">
+      @if (canManage() && !empty() && !loading() && !failed()) {
+      <button
+        id="create-role-toolbar"
+        mat-flat-button
+        type="button"
+        (click)="createRole($event)"
+      >
+        <span class="material-symbols-outlined" aria-hidden="true">add</span>
+        {{ CREATE_ROLE_LABEL }}
+      </button>
+      }
+    </div>
+    <div class="actions">
+      <button
+        mat-icon-button
+        type="button"
+        [attr.aria-label]="ROLES_HELP_LABEL"
+        aria-controls="roles-help-page"
+        [attr.aria-expanded]="helpOpen()"
+        [class.help-on]="helpOpen()"
+        (click)="helpOpen.set(!helpOpen())"
+      >
+        <span class="material-symbols-outlined" aria-hidden="true">info</span>
+      </button>
+    </div>
+  </div>
+
+  @if (helpOpen()) {
+  <app-access-help
+    id="roles-help-page"
+    titleId="roles-help-title"
+    [title]="ROLES_HELP.title"
+    [intro]="ROLES_HELP.intro"
+    [rules]="ROLES_HELP.rules"
+  />
+  } @if (loading()) {
+  <p class="loading" role="status">{{ ROLES_LOADING_TEXT }}</p>
+  } @else if (failed()) {
+  <section class="card error-card" aria-labelledby="roles-error-title">
+    <h2 id="roles-error-title">{{ ROLES_ERROR_TITLE }}</h2>
+    <p role="alert">{{ ACCESS_UNAVAILABLE_TEXT }}</p>
+    <div class="error-actions">
+      <button id="roles-retry" mat-flat-button type="button" (click)="retry()">
+        {{ TRY_AGAIN_LABEL }}
+      </button>
+    </div>
+  </section>
+  } @else { @if (note(); as saved) {
+  <section
+    class="action-note saved-note"
+    role="status"
+    aria-labelledby="saved-note-title"
+  >
+    <div class="saved-head" id="saved-note-title">
+      <span class="material-symbols-outlined" aria-hidden="true"
+        >check_circle</span
+      ><span>{{ saved }}</span>
+    </div>
+  </section>
+  }
+
+  <div class="list-region">
+    <table class="cat-grid" [attr.aria-label]="TABLE_ROLES">
+      <colgroup>
+        <col style="width: 300px" />
+        <col style="width: 200px" />
+        <col style="width: 160px" />
+        <col style="width: 200px" />
+        <col />
+      </colgroup>
+      <thead>
+        <tr>
+          <th scope="col">
+            <span class="th-in"><span>{{ COLUMN_ROLE }}</span></span>
+            <span class="rz" aria-hidden="true"></span>
+          </th>
+          <th scope="col">
+            <span class="th-in"><span>{{ COLUMN_TYPE }}</span></span>
+            <span class="rz" aria-hidden="true"></span>
+          </th>
+          <th scope="col" class="num">
+            <span class="th-in"><span>{{ COLUMN_PERMISSIONS }}</span></span>
+            <span class="rz" aria-hidden="true"></span>
+          </th>
+          <th scope="col" class="num">
+            <span class="th-in"
+              ><span>{{ COLUMN_ACCESS_ASSIGNMENTS }}</span></span
+            >
+            <span class="rz" aria-hidden="true"></span>
+          </th>
+          <th aria-hidden="true"></th>
+        </tr>
+      </thead>
+      <tbody>
+        @for (role of roles(); track role.roleId) {
+        <tr>
+          <td>
+            @if (role.builtin) {
+            <span class="with-icon"
+              >{{ role.name }}<span
+                class="material-symbols-outlined lock"
+                aria-hidden="true"
+                >lock</span
+              ></span
+            >
+            } @else if (canManage()) {
+            <button
+              type="button"
+              class="cat-link"
+              [attr.aria-label]="openRoleLabel(role.name)"
+              (click)="open(role, $event)"
+            >
+              {{ role.name }}
+            </button>
+            } @else { {{ role.name }} }
+          </td>
+          <td [class.muted]="role.builtin">
+            {{ role.builtin ? TYPE_BUILT_IN : TYPE_CUSTOM }}
+          </td>
+          <td class="num">{{ permissionCount(role) }}</td>
+          <td class="num">{{ role.assignmentCount }}</td>
+          <td aria-hidden="true"></td>
+        </tr>
+        }
+      </tbody>
+    </table>
+  </div>
+
+  @if (empty()) {
+  <section class="card empty-card" aria-labelledby="roles-empty-title">
+    <h2 id="roles-empty-title">{{ ROLES_EMPTY_TITLE }}</h2>
+    <p>{{ ROLES_EMPTY_BODY }}</p>
+    @if (canManage()) {
+    <button
+      id="create-role-empty"
+      mat-flat-button
+      type="button"
+      (click)="createRole($event)"
+    >
+      <span class="material-symbols-outlined" aria-hidden="true">add</span>
+      {{ CREATE_ROLE_LABEL }}
+    </button>
+    }
+  </section>
+  } } @if (editor(); as state) {
+  <app-access-role-editor
+    [mode]="state.mode"
+    [roleId]="state.summary?.roleId ?? null"
+    [roleName]="state.summary?.name ?? ''"
+    [assignmentCount]="state.summary?.assignmentCount ?? 0"
+    [catalog]="store.permissions()"
+    (closed)="closeEditor()"
+    (saved)="saved($event)"
+    (deleted)="deleted()"
+  />
+  }
+</div>

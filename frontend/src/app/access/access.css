@@ -1,0 +1,272 @@
+/*
+ * The list look of the Roles and Access assignments pages (S1-F1 Scope items 3, 6, and 10).
+ * The table, the toolbar, the empty card, the error card, and the saved note follow the
+ * approved mockup (docs/ui/designs/2026-11-30-ou-access.html:2776-2809). Every value is a
+ * token of `theme/tokens.css`.
+ */
+:host {
+  display: block;
+  min-width: 0;
+}
+
+.settings-page {
+  display: flex;
+  flex-direction: column;
+  gap: var(--cc-space-md);
+  min-width: 0;
+}
+
+.page-header {
+  min-width: 0;
+}
+
+.page-header h1 {
+  margin-block-end: 0;
+}
+
+.subtitle {
+  margin-block-start: var(--cc-space-xs);
+  color: var(--cc-text-secondary);
+}
+
+/* The toolbar: the primary action at the start, the help control at the end. */
+.filter-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--cc-space-sm);
+}
+
+.filter-row .actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--cc-space-sm);
+}
+
+.filter-row .mat-mdc-icon-button {
+  color: var(--cc-text-secondary);
+}
+
+.filter-row .mat-mdc-icon-button.help-on {
+  color: var(--cc-text-link);
+  background: var(--cc-surface-selected);
+}
+
+.loading {
+  margin: 0;
+}
+
+/* The table sits in the grid look of the built client: one bordered surface. */
+.list-region {
+  min-width: 0;
+  border: 1px solid var(--cc-border);
+  border-radius: var(--cc-radius-control);
+  background: var(--cc-surface-card);
+  overflow: hidden;
+}
+
+.cat-grid {
+  width: 100%;
+  border-collapse: collapse;
+  table-layout: fixed;
+  font-size: 14px;
+}
+
+.cat-grid th {
+  position: relative;
+  height: 48px;
+  padding: 0 16px;
+  border-bottom: 1px solid var(--cc-border);
+  background: var(--cc-surface-app);
+  font-weight: 500;
+  text-align: start;
+  white-space: nowrap;
+}
+
+.cat-grid th .th-in {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.cat-grid th.num .th-in {
+  justify-content: flex-end;
+}
+
+.cat-grid th .rz {
+  position: absolute;
+  top: 15px;
+  right: 0;
+  width: 1px;
+  height: 18px;
+  background: var(--cc-border);
+}
+
+.cat-grid td {
+  height: 42px;
+  padding: 0 16px;
+  border-bottom: 1px solid var(--cc-border);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.cat-grid tr:last-child td {
+  border-bottom: 0;
+}
+
+.cat-grid td.num {
+  text-align: end;
+  font-variant-numeric: tabular-nums;
+}
+
+.cat-grid td.act {
+  padding: 0 8px;
+  text-align: end;
+}
+
+.cat-grid td.act .mat-mdc-icon-button {
+  color: var(--cc-text-secondary);
+}
+
+.cat-grid .cat-link {
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--cc-text-link);
+  font: inherit;
+  font-weight: 500;
+  text-decoration: none;
+  cursor: pointer;
+}
+
+.cat-grid .cat-link:hover {
+  text-decoration: underline;
+}
+
+.cat-grid .muted {
+  color: var(--cc-text-secondary);
+}
+
+.cat-grid .with-icon {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--cc-space-xs);
+  vertical-align: middle;
+}
+
+.cat-grid .with-icon .material-symbols-outlined {
+  color: var(--cc-text-secondary);
+  font-size: 18px;
+  width: 18px;
+  height: 18px;
+}
+
+.cat-grid .with-icon .material-symbols-outlined.lock {
+  font-size: 16px;
+  width: 16px;
+  height: 16px;
+}
+
+/* The empty card of state 12 (choice 13). The page gap sets its distance from the table. */
+.empty-card h2 {
+  margin-block-start: 0;
+}
+
+.empty-card p {
+  margin-block: 0 var(--cc-space-lg);
+}
+
+.empty-card .mat-mdc-button-base {
+  align-self: flex-start;
+}
+
+.empty-card .material-symbols-outlined,
+.filter-row .actions .material-symbols-outlined {
+  margin-inline-end: var(--cc-space-xs);
+  font-size: 18px;
+}
+
+/* The error card in place of the table (Scope item 9). */
+.error-card h2 {
+  margin-block-start: 0;
+}
+
+.error-card p {
+  margin-block: 0;
+}
+
+.error-card .error-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--cc-space-sm);
+  margin-block-start: var(--cc-space-lg);
+}
+
+/* The assignments table keeps a bounded height and scrolls inside (Scope item 6). */
+.list-region.scroll-region {
+  max-height: calc(
+    100vh - var(--cc-header-height) - var(--cc-footer-height) - 190px
+  );
+  overflow-y: auto;
+}
+
+.scroll-region thead th {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+}
+
+.cat-grid th .sort-icon {
+  font-size: 14px;
+  width: 14px;
+  height: 14px;
+  color: var(--cc-text-secondary);
+}
+
+/* A failed row delete shows the refusal text above the table (Scope item 9). */
+.failure-note {
+  border-inline-start: 4px solid var(--cc-status-error);
+}
+
+.failure-note .material-symbols-outlined {
+  color: var(--cc-status-error-text);
+  font-size: 20px;
+  width: 20px;
+  height: 20px;
+}
+
+/* The saved note of state 10: the action-note band with the success edge (choice 10). */
+.action-note {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--cc-space-md);
+  padding: var(--cc-space-md) var(--cc-card-padding);
+  border: 1px solid var(--cc-border);
+  border-radius: var(--cc-radius-control);
+  background: var(--cc-surface-hover);
+}
+
+.saved-note {
+  flex-direction: column;
+  align-items: stretch;
+  gap: var(--cc-space-xs);
+  border-inline-start: 4px solid var(--cc-status-success);
+}
+
+.saved-note .saved-head {
+  display: flex;
+  align-items: center;
+  gap: var(--cc-space-sm);
+  font-weight: 500;
+}
+
+.saved-note .saved-head .material-symbols-outlined {
+  color: var(--cc-status-success-text);
+  font-size: 20px;
+  width: 20px;
+  height: 20px;
+}
