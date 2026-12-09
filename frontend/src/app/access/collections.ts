@@ -96,6 +96,8 @@ export class AccessCollections implements OnInit {
     if (!this.canManage()) return;
     this.opener = event.currentTarget as HTMLElement | null;
     this.editedCollectionId = row.collectionId;
+    // One editor lifetime: a held read of an earlier editor publishes nothing (R2).
+    this.store.openCollectionEditor();
     this.editor.set({ mode: 'edit', row });
     void this.store.loadCollection(row.collectionId);
     void this.store.loadOrgUnits();
@@ -105,6 +107,7 @@ export class AccessCollections implements OnInit {
     if (!this.canManage()) return;
     this.opener = event.currentTarget as HTMLElement | null;
     this.editedCollectionId = null;
+    this.store.openCollectionEditor();
     this.editor.set({ mode: 'create', row: null });
     void this.store.loadOrgUnits();
   }
@@ -113,6 +116,7 @@ export class AccessCollections implements OnInit {
     const opener = this.opener;
     this.opener = null;
     this.editedCollectionId = null;
+    this.store.closeCollectionEditor();
     this.editor.set(null);
     this.returnFocus(opener);
   }
@@ -123,6 +127,7 @@ export class AccessCollections implements OnInit {
     const collectionId = this.editedCollectionId;
     this.opener = null;
     this.editedCollectionId = null;
+    this.store.closeCollectionEditor();
     this.editor.set(null);
     await this.store.loadCollections();
     this.returnFocus(opener, collectionId);

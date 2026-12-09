@@ -7,9 +7,13 @@ import {
   input,
   output,
   signal,
+  viewChild,
 } from '@angular/core';
 import { DatePipe, NgTemplateOutlet } from '@angular/common';
-import { ScrollingModule } from '@angular/cdk/scrolling';
+import {
+  ScrollingModule,
+  CdkVirtualScrollViewport,
+} from '@angular/cdk/scrolling';
 import { MatButtonModule } from '@angular/material/button';
 import { MatCheckboxModule } from '@angular/material/checkbox';
 import { MatIconModule } from '@angular/material/icon';
@@ -82,6 +86,8 @@ export class CollectionTree {
   readonly refresh = output<void>();
 
   private readonly element = inject<ElementRef<HTMLElement>>(ElementRef);
+  /** The virtual window of a large hierarchy, so an offscreen key target can scroll in (R5). */
+  private readonly viewport = viewChild(CdkVirtualScrollViewport);
   /** Every branch starts expanded, so this holds the branches the person closed. */
   private readonly collapsed = signal<ReadonlySet<string>>(new Set());
   /**
@@ -170,10 +176,11 @@ export class CollectionTree {
           expanded: hasChildren && !collapsed.has(unit.orgUnitId),
           label: root ? ROOT_ORG_UNIT_LABEL : unit.name,
           checkName: root ? ROOT_ORG_UNIT_LABEL : unit.orgUnitPath,
-          // A covered unit that is also an entry keeps its own enabled box.
+          // A covered unit is checked, disabled, and marked Included, also when it is
+          // an explicit entry of the draft (U5). Its table row stays removable.
           checked: own || isCovered,
-          disabled: isCovered && !own,
-          covered: isCovered && !own,
+          disabled: isCovered,
+          covered: isCovered,
         });
         if (hasChildren && !collapsed.has(unit.orgUnitId))
           visit(unit.orgUnitId, level + 1);
@@ -218,46 +225,76 @@ export class CollectionTree {
     const index = rows.findIndex((row) => row.unit.orgUnitId === id);
     if (index < 0) return;
     const row = rows[index];
-    let next: string | undefined;
+    let next: number | undefined;
     switch (event.key) {
       case 'ArrowDown':
-        next = rows[index + 1]?.unit.orgUnitId;
+        if (index + 1 < rows.length) next = index + 1;
         break;
       case 'ArrowUp':
-        next = rows[index - 1]?.unit.orgUnitId;
+        if (index > 0) next = index - 1;
         break;
       case 'Home':
-        next = rows[0]?.unit.orgUnitId;
+        next = 0;
         break;
       case 'End':
-        next = rows.at(-1)?.unit.orgUnitId;
+        next = rows.length - 1;
         break;
       case 'ArrowRight':
         if (row.hasChildren) {
-          if (row.expanded) next = rows[index + 1]?.unit.orgUnitId;
-          else this.toggleRow(row);
+          if (row.expanded && index + 1 < rows.length) next = index + 1;
+          else if (!row.expanded) this.toggleRow(row);
         }
         break;
       case 'ArrowLeft':
         if (row.hasChildren && row.expanded) this.toggleRow(row);
-        else next = row.unit.parentOrgUnitId ?? undefined;
+        else
+          next = rows.findIndex(
+            (candidate) =>
+              candidate.unit.orgUnitId === row.unit.parentOrgUnitId,
+          );
         break;
       default:
         return;
     }
     event.preventDefault();
     event.stopPropagation();
-    if (next) this.moveFocus(next);
+    if (next !== undefined && next >= 0) this.moveFocus(rows[next], next);
   }
 
-  private moveFocus(orgUnitId: string): void {
-    queueMicrotask(() => {
-      const row = Array.from(
+  /**
+   * Focus the target row. A normal row focuses its checkbox. A covered row focuses the
+   * treeitem itself, because a disabled checkbox cannot take focus (R5). A virtual window
+   * scrolls the row into its rendered range before the focus runs.
+   */
+  private moveFocus(row: TreeRow, index: number): void {
+    const viewport = this.viewport();
+    const focus = (): boolean => {
+      const item = Array.from(
         this.element.nativeElement.querySelectorAll<HTMLElement>(
           '[role="treeitem"]',
         ),
-      ).find((item) => item.getAttribute('data-ou-id') === orgUnitId);
-      row?.querySelector<HTMLElement>('input[type="checkbox"]')?.focus();
-    });
+      ).find(
+        (candidate) =>
+          candidate.getAttribute('data-ou-id') === row.unit.orgUnitId,
+      );
+      if (!item) return false;
+      const box = item.querySelector<HTMLInputElement>(
+        'input[type="checkbox"]',
+      );
+      if (box && !box.disabled) box.focus();
+      else item.focus();
+      return true;
+    };
+    if (!viewport) {
+      queueMicrotask(focus);
+      return;
+    }
+    viewport.scrollToIndex(index, 'auto');
+    // The viewport renders the new range after its scroll event, so retry for a few frames.
+    const attempt = (remaining: number): void => {
+      if (focus() || remaining <= 0) return;
+      requestAnimationFrame(() => attempt(remaining - 1));
+    };
+    requestAnimationFrame(() => attempt(10));
   }
 }

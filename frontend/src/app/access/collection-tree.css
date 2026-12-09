@@ -134,6 +134,12 @@ cdk-virtual-scroll-viewport.tree {
   padding-inline-end: var(--cc-space-lg);
 }
 
+/* A covered row takes keyboard focus itself, because its checkbox is disabled (R5). */
+.node:focus-visible {
+  outline: 2px solid var(--cc-accent);
+  outline-offset: -2px;
+}
+
 .node .twist {
   display: inline-flex;
   flex: none;

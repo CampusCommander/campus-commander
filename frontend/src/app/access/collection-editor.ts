@@ -191,20 +191,29 @@ export class AccessCollectionEditor {
     () =>
       this.mode() === 'edit' && !this.detail() && this.store.collectionFailed(),
   );
+  /**
+   * An editor read failed: the collection detail or the Google OrgUnits read. The editor keeps
+   * its inputs and shows the generic text; Save stays disabled (Scope item 4, R3). A refused
+   * manual refresh is separate, because it keeps the last usable tree.
+   */
+  protected readonly readFailed = computed(
+    () => this.detailFailed() || this.store.orgUnitsFailed(),
+  );
   protected readonly stateText = computed(() => {
     const error = this.actionError();
     if (error) return error;
-    if (this.detailFailed()) return ACCESS_UNAVAILABLE_TEXT;
+    if (this.readFailed()) return ACCESS_UNAVAILABLE_TEXT;
     if (this.mode() === 'create') return '';
     return collectionUseLine(this.useCount());
   });
   protected readonly stateError = computed(
-    () => !!this.actionError() || this.detailFailed(),
+    () => !!this.actionError() || this.readFailed(),
   );
   protected readonly saveDisabled = computed(
     () =>
       this.busy() ||
       this.stale() ||
+      this.readFailed() ||
       !this.name().trim() ||
       !this.entries().length ||
       (this.mode() === 'edit' && !this.detail()) ||
@@ -312,12 +321,18 @@ export class AccessCollectionEditor {
     const result = await this.store.refreshOrgUnits();
     if (!this.alive) return;
     this.refreshing.set(false);
+    // A fenced answer of an older session or a closed editor publishes nothing (U16).
+    if (!result) return;
     // A denied or unavailable answer keeps the last read and shows the band (Scope item 7).
     this.refreshFailed.set(!result.ok || result.value.state !== 'granted');
   }
 
+  /**
+   * Close, Cancel, Escape, and the scrim close the editor while a write runs (Scope item 4,
+   * R8). A late write answer never reaches the closed editor.
+   */
   protected dismiss(): void {
-    if (this.busy()) return;
+    this.alive = false;
     this.closed.emit();
   }
 
@@ -373,6 +388,8 @@ export class AccessCollectionEditor {
     );
     if (!this.alive) return;
     this.busy.set(false);
+    // A fenced answer of an older session publishes nothing (R1).
+    if (!result) return;
     if (!result.ok) {
       this.showRefusal(result);
       return;
