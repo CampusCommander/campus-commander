@@ -65,6 +65,7 @@ export const platformAccessRejectionSchema = z.strictObject({
     'delegation',
     'last-administrator',
     'forbidden',
+    'asset-grant-refused',
   ]),
 });
 export const platformAccessReceiptSchema = z.strictObject({

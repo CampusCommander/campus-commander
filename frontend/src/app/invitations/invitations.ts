@@ -13,7 +13,6 @@ import { MatCheckboxModule } from '@angular/material/checkbox';
 import { MatFormFieldModule } from '@angular/material/form-field';
 import { MatInputModule } from '@angular/material/input';
 import {
-  actionSchema,
   createInvitationSchema,
   invitationSchema,
   type Action,
@@ -21,7 +20,7 @@ import {
 } from '@campus/application-contracts';
 import { AuthStore } from '../auth.store';
 
-import { actionLabels } from '../action-labels';
+import { actionLabels, grantEditorActions } from '../action-labels';
 
 @Component({
   selector: 'app-invitations',
@@ -48,7 +47,7 @@ export class Invitations implements OnInit, OnDestroy {
   protected readonly link = signal('');
   protected readonly review = signal<Invitation | null>(null);
   protected readonly labels = actionLabels;
-  protected readonly actions = actionSchema.options;
+  protected readonly actions = grantEditorActions;
   protected label = '';
   protected expectedSubject = '';
   protected expiresInHours = 24;

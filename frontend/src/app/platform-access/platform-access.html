@@ -191,7 +191,7 @@
         The preset selects permissions for you. Check the selections before
         saving.
       </p>
-      @for (action of actions; track action) {
+      @for (action of editorActions; track action) {
       <mat-checkbox
         [(ngModel)]="chosen[action]"
         (ngModelChange)="invalidate()"

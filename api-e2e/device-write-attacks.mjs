@@ -2629,72 +2629,145 @@ async function runCatalog(context) {
   await runAttack('S14', 'The retained-failure sequence', async (rec) => {
     const [deviceId] = takeDevices(1);
     const device = await db.device(deviceId);
-    /** Grant one review identity devices:read at platform scope through an invitation. */
+    // S1 design 3.7: an invitation holds no asset action. One collection on the root OrgUnit
+    // with Include descendants, one role with devices:read, and one assignment for each reader
+    // grant the read that the invitation granted at the base.
+    const walkDomain = 'S14 Domain';
+    const deviceReadRole = 'S14 Device Read';
+    const orgUnits = await apiJson(admin, '/api/access/org-units');
+    const root = orgUnits.units.find((unit) => unit.parentOrgUnitId === null);
+    assert.ok(root, 'The access hierarchy holds no root OrgUnit.');
+    const collectionList = await apiJson(admin, '/api/access/collections');
+    const existingCollection = collectionList.items.find(
+      (item) => item.name === walkDomain,
+    );
+    const collectionId = existingCollection
+      ? existingCollection.collectionId
+      : (
+          await apiJson(
+            admin,
+            '/api/access/collections',
+            {
+              method: 'POST',
+              body: {
+                name: walkDomain,
+                entries: [
+                  { orgUnitId: root.orgUnitId, includeDescendants: true },
+                ],
+              },
+            },
+            [201],
+          )
+        ).collection.collectionId;
+    const roleList = await apiJson(admin, '/api/access/roles');
+    const existingRole = roleList.items.find(
+      (item) => item.name === deviceReadRole,
+    );
+    const roleId = existingRole
+      ? existingRole.roleId
+      : (
+          await apiJson(
+            admin,
+            '/api/access/roles',
+            {
+              method: 'POST',
+              body: { name: deviceReadRole, permissions: ['devices:read'] },
+            },
+            [201],
+          )
+        ).role.roleId;
+    const assignments = async () =>
+      (await apiJson(admin, '/api/access/assignments?offset=0&limit=100'))
+        .items;
+    const grantedActions = async (session) =>
+      (
+        await db.query(
+          `SELECT ra.action FROM cc.access_assignments a
+             JOIN cc.access_role_actions ra ON ra.role_id=a.role_id
+            WHERE a.principal_id=$1 ORDER BY ra.action`,
+          [session.identityId],
+        )
+      ).rows.map((row) => row.action);
+    const holds = async (session, action) =>
+      (
+        await db.query(
+          `SELECT 1 FROM cc.access_assignments a
+             JOIN cc.access_role_actions ra ON ra.role_id=a.role_id
+            WHERE a.principal_id=$1 AND ra.action=$2`,
+          [session.identityId, action],
+        )
+      ).rowCount === 1;
+    /** Invite one review identity with no permission and grant devices:read by assignment. */
     const inviteReader = async (identity, label) => {
-      const already = await db.row(
-        `SELECT 1 FROM cc.application_grants g
-           JOIN cc.application_principals p ON p.id=g.principal_id
-          WHERE p.subject=$1 AND g.action='devices:read'`,
-        [identity],
+      const created = await apiJson(
+        admin,
+        '/api/auth/invitations',
+        {
+          method: 'POST',
+          body: {
+            label,
+            expectedSubject: identity,
+            expiresInHours: 1,
+            grants: [],
+          },
+        },
+        [201],
       );
-      if (already === undefined) {
-        const created = await apiJson(
+      const token = new URL(created.url).hash.slice(1);
+      const redeemed = await request(
+        `${publicOrigin}/api/auth/invitations/redeem`,
+        {
+          ca,
+          method: 'POST',
+          body: { token },
+          headers: { origin: publicOrigin },
+        },
+      );
+      assert.ok([200, 201].includes(redeemed.status), redeemed.text);
+      const login = cookieValue(redeemed.headers, '__Host-cc-login');
+      const authorize = new URL(bodyOf(redeemed).url);
+      authorize.searchParams.set('review_identity', identity);
+      const granted = await request(authorize, { ca, cookie: login });
+      assert.equal(granted.status, 303, granted.text);
+      const finish = await request(
+        new URL(granted.headers.location, publicOrigin),
+        { ca, cookie: login },
+      );
+      assert.equal(finish.status, 303, finish.text);
+      const invitations = await apiJson(admin, '/api/auth/invitations');
+      const invitation = invitations.find((one) => one.id === created.id);
+      assert.ok(invitation, 'The invitation is missing from the list.');
+      await apiJson(
+        admin,
+        `/api/auth/invitations/${created.id}/confirm`,
+        {
+          method: 'POST',
+          body: { version: invitation.version, subject: identity },
+        },
+        [200, 201],
+      );
+      const session = await sessions.signIn(identity);
+      const already = (await assignments()).some(
+        (row) =>
+          row.assignmentId &&
+          row.principal.id === session.identityId &&
+          row.role.roleId === roleId,
+      );
+      if (!already)
+        await apiJson(
           admin,
-          '/api/auth/invitations',
+          '/api/access/assignments',
           {
             method: 'POST',
             body: {
-              label,
-              expectedSubject: identity,
-              expiresInHours: 1,
-              grants: [{ action: 'devices:read', scope: { kind: 'platform' } }],
+              principalId: session.identityId,
+              roleId,
+              collectionId,
             },
           },
           [201],
         );
-        const token = new URL(created.url).hash.slice(1);
-        const redeemed = await request(
-          `${publicOrigin}/api/auth/invitations/redeem`,
-          {
-            ca,
-            method: 'POST',
-            body: { token },
-            headers: { origin: publicOrigin },
-          },
-        );
-        assert.ok([200, 201].includes(redeemed.status), redeemed.text);
-        const login = cookieValue(redeemed.headers, '__Host-cc-login');
-        const authorize = new URL(bodyOf(redeemed).url);
-        authorize.searchParams.set('review_identity', identity);
-        const granted = await request(authorize, { ca, cookie: login });
-        assert.equal(granted.status, 303, granted.text);
-        const finish = await request(
-          new URL(granted.headers.location, publicOrigin),
-          { ca, cookie: login },
-        );
-        assert.equal(finish.status, 303, finish.text);
-        const invitations = await apiJson(admin, '/api/auth/invitations');
-        const invitation = invitations.find((one) => one.id === created.id);
-        assert.ok(invitation, 'The invitation is missing from the list.');
-        await apiJson(
-          admin,
-          `/api/auth/invitations/${created.id}/confirm`,
-          {
-            method: 'POST',
-            body: { version: invitation.version, subject: identity },
-          },
-          [200, 201],
-        );
-      }
-      const session = await sessions.signIn(identity);
-      const actions = (
-        await db.query(
-          `SELECT g.action FROM cc.application_grants g
-            WHERE g.principal_id=$1 ORDER BY g.action`,
-          [session.identityId],
-        )
-      ).rows.map((row) => row.action);
-      rec.observe(`actions.${identity}`, actions);
+      rec.observe(`actions.${identity}`, await grantedActions(session));
       return session;
     };
     const readerA = await inviteReader('review-recipient', 'Review recipient');
@@ -2703,34 +2776,14 @@ async function runCatalog(context) {
     const readerB = await inviteReader('review-observer', 'Review observer');
     rec.check(
       'A holds devices:read without jobs:read',
-      (
-        await db.query(
-          `SELECT 1 FROM cc.application_grants WHERE principal_id=$1 AND action='jobs:read'`,
-          [readerA.identityId],
-        )
-      ).rowCount === 0 &&
-        (
-          await db.query(
-            `SELECT 1 FROM cc.application_grants WHERE principal_id=$1 AND action='devices:read'`,
-            [readerA.identityId],
-          )
-        ).rowCount === 1,
+      (await holds(readerA, 'devices:read')) &&
+        !(await holds(readerA, 'jobs:read')),
       rec.observations['actions.review-recipient'],
     );
     rec.check(
       'B holds devices:read without jobs:read',
-      (
-        await db.query(
-          `SELECT 1 FROM cc.application_grants WHERE principal_id=$1 AND action='jobs:read'`,
-          [readerB.identityId],
-        )
-      ).rowCount === 0 &&
-        (
-          await db.query(
-            `SELECT 1 FROM cc.application_grants WHERE principal_id=$1 AND action='devices:read'`,
-            [readerB.identityId],
-          )
-        ).rowCount === 1,
+      (await holds(readerB, 'devices:read')) &&
+        !(await holds(readerB, 'jobs:read')),
       rec.observations['actions.review-observer'],
     );
     // U2: the organization unit tree asks for every update action, so a person

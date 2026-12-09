@@ -879,24 +879,15 @@ export async function qualifyJobBatchCancelReconcile({
             true,
             'The cancel waits on the principal row.',
           );
-          // The production access function revokes jobs:manage and advances the version.
+          // S1 design 3.7: the review refuses this asset grant proposal, so the fixture statement revokes
+          // the jobs:manage grant and advances the permission version. The cancel then refuses.
           await holder.query(
-            'SELECT cc.change_platform_access($1,$2,$3,$4,$5,$6,$7,$8) AS result',
-            [
-              administrator.id,
-              administrator.version,
-              actor.id,
-              actor.version,
-              true,
-              JSON.stringify([
-                {
-                  action: 'jobs:read',
-                  scope: { kind: 'district', customerId: customer },
-                },
-              ]),
-              randomUUID(),
-              JSON.stringify([]),
-            ],
+            "DELETE FROM cc.application_grants WHERE principal_id=$1 AND action='jobs:manage'",
+            [actor.id],
+          );
+          await holder.query(
+            'UPDATE cc.application_principals SET permission_version=permission_version+1 WHERE id=$1',
+            [actor.id],
           );
           await holder.query('COMMIT');
           await assert.rejects(pending, (error) => {

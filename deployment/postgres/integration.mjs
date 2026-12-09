@@ -68,6 +68,7 @@ import {
 import { changeApplicationAccess } from '../bootstrap/application-access.mjs';
 import { qualifyInvitations } from './invitations.integration.mjs';
 import { qualifyPlatformAccess } from './platform-access.integration.mjs';
+import { qualifyDirectGrants } from './direct-grants.integration.mjs';
 
 const qualification = JSON.parse(
   await readFile(new URL('./qualification.json', import.meta.url), 'utf8'),
@@ -914,6 +915,16 @@ try {
   );
   results.push(
     ...(await qualifyAccessRoutes({
+      runtime,
+      migrator: migrators[0],
+      connect,
+      close,
+      issuer,
+      password,
+    })),
+  );
+  results.push(
+    ...(await qualifyDirectGrants({
       runtime,
       migrator: migrators[0],
       connect,
