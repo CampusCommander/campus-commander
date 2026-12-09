@@ -1351,11 +1351,24 @@ test(
             await timingSignIn('administrator');
             const unitsAnswer = await timingCall('/api/devices/org-units');
             assert.equal(unitsAnswer.status, 200, unitsAnswer.text);
-            const units = JSON.parse(unitsAnswer.text).orgUnits.rows;
-            const total = units.find((unit) => unit.path === '/')?.total;
-            assert.ok(total, 'The org-units answer holds no root row.');
+            const units = JSON.parse(unitsAnswer.text).orgUnits;
+            assert.ok(
+              Array.isArray(units),
+              'The org-units answer lists no rows.',
+            );
+            const subtree = (path) =>
+              units
+                .filter(
+                  (unit) =>
+                    path === '/' ||
+                    unit.path === path ||
+                    unit.path.startsWith(`${path}/`),
+                )
+                .reduce((sum, unit) => sum + unit.devices, 0);
+            const total = subtree('/');
+            assert.ok(total > 0, 'The org-units answer counts no devices.');
             const chosen = units
-              .map((unit) => ({ path: unit.path, devices: unit.total }))
+              .map((unit) => ({ path: unit.path, devices: subtree(unit.path) }))
               .filter((unit) => unit.devices <= total / 4)
               .sort(
                 (left, right) =>
