@@ -1,10 +1,12 @@
 import type {
   CellKeyDownEvent,
+  ColumnState,
+  GridState,
   IServerSideGetRowsParams,
 } from 'ag-grid-community';
 import { signal } from '@angular/core';
 import { TestBed } from '@angular/core/testing';
-import { vi } from 'vitest';
+import { afterEach, vi } from 'vitest';
 import type { DeviceRow } from '@campus/application-contracts';
 import {
   detailsKeyHandler,
@@ -23,6 +25,19 @@ import {
   entitySortFromModel,
 } from '../entity-kit/entity-datasource';
 import { GROUP_LIMIT, deviceDescriptor } from './device-descriptor';
+import {
+  columnLayoutStorageKey,
+  COLUMN_LAYOUT_STORAGE_GLOBAL,
+  resetColumnLayoutDefaults,
+  type EntityColumnLayout,
+} from '../entity-kit/entity-column-layout';
+
+// The kit keeps the default layout for the page life, so each case starts it again.
+afterEach(() => {
+  resetColumnLayoutDefaults();
+  vi.useRealTimers();
+  vi.unstubAllGlobals();
+});
 
 const row: DeviceRow = {
   deviceId: 'synthetic-device-1',
@@ -434,13 +449,52 @@ it('finds a grouped device by its index inside the group', () => {
   expect(detailsTarget({ rowIndex: null, parent: null } as never)).toBeNull();
 });
 
+/** A browser store that records its calls. */
+class LayoutStorage {
+  readonly items = new Map<string, string>();
+  readonly calls: string[] = [];
+
+  getItem(key: string): string | null {
+    this.calls.push(`get ${key}`);
+    return this.items.get(key) ?? null;
+  }
+
+  setItem(key: string, value: string): void {
+    this.calls.push(`set ${key}`);
+    this.items.set(key, value);
+  }
+
+  removeItem(key: string): void {
+    this.calls.push(`remove ${key}`);
+    this.items.delete(key);
+  }
+}
+
 /** The grid the store's resume signal reaches, without starting a real grid. */
-function mounted() {
+function mounted(
+  principal: string | null = null,
+  initial: {
+    state?: GridState | null;
+    saved?: EntityColumnLayout;
+    entries?: Record<string, string>;
+  } = {},
+) {
+  const storage = new LayoutStorage();
+  for (const [key, value] of Object.entries(initial.entries ?? {}))
+    storage.items.set(key, value);
+  if (initial.saved && principal)
+    storage.items.set(
+      columnLayoutStorageKey('devices', principal),
+      JSON.stringify(initial.saved),
+    );
+  vi.stubGlobal(COLUMN_LAYOUT_STORAGE_GLOBAL, storage);
   TestBed.configureTestingModule({
     providers: [
       {
         provide: AuthStore,
-        useValue: { session: signal(null) },
+        useValue: {
+          session: signal(principal ? { identity: { id: principal } } : null),
+        },
       },
       {
         provide: DevicesStore,
@@ -467,6 +521,7 @@ function mounted() {
     provider: {} as never,
     tabId: '6f1c2f0e-4c1e-4b8e-9a51-2b7f0f6d8a10',
   });
+  if (initial.state) fixture.componentRef.setInput('state', initial.state);
   const saveState = vi.fn();
   fixture.componentRef.setInput('saveState', saveState);
   const retryServerSideLoads = vi.fn();
@@ -476,13 +531,75 @@ function mounted() {
   const setRowGroupColumns = vi.fn((ids: string[]) => {
     rowGroups = [...ids];
   });
-  let columnState: Array<{
-    colId: string;
-    sort: 'asc' | 'desc' | null;
-    sortIndex: number | null;
-  }> = [{ colId: 'serialNumber', sort: 'asc', sortIndex: 0 }];
-  const applyColumnState = vi.fn();
+  // The default layout of the device columns, as a real grid reports it.
+  const definition: ColumnState[] = deviceColumnDefs(() => undefined).map(
+    (column) => ({
+      colId: String(column.colId),
+      hide: column.hide === true,
+      width: typeof column.width === 'number' ? column.width : 200,
+      pinned:
+        column.pinned === 'left' || column.pinned === 'right'
+          ? column.pinned
+          : null,
+      sort: null,
+      sortIndex: null,
+    }),
+  );
+  let columnState: ColumnState[] = [
+    { colId: 'serialNumber', sort: 'asc', sortIndex: 0 },
+  ];
+  /** The state of a started grid, for the layout cases. */
+  const setDefinition = () => {
+    columnState = definition.map((column) => ({ ...column }));
+  };
+  /** One column change, as the grid makes it. */
+  const setColumn = (colId: string, values: Partial<ColumnState>) => {
+    columnState = columnState.map((column) =>
+      column.colId === colId ? { ...column, ...values } : column,
+    );
+  };
+  /** A column that AG Grid adds itself, such as the selection column. */
+  const addColumn = (column: ColumnState) => {
+    columnState = [...columnState, { ...column }];
+  };
+  const applyColumnState = vi.fn(
+    (params: {
+      state: ColumnState[];
+      applyOrder?: boolean;
+      defaultState?: ColumnState;
+    }) => {
+      const next = columnState.map((column) => ({ ...column }));
+      for (const item of params.state) {
+        const target = next.find((column) => column.colId === item.colId);
+        if (target) Object.assign(target, item);
+      }
+      if (params.applyOrder) {
+        const order = new Map(
+          params.state.map((item, index) => [item.colId, index] as const),
+        );
+        next.sort(
+          (left, right) =>
+            (order.get(left.colId) ?? Number.MAX_SAFE_INTEGER) -
+            (order.get(right.colId) ?? Number.MAX_SAFE_INTEGER),
+        );
+      }
+      columnState = next;
+    },
+  );
   const refreshServerSide = vi.fn();
+  /**
+   * The Reset Columns call of the grid: it returns the definitions and keeps a width that a
+   * person set (AG Grid behavior).
+   */
+  const resetColumnState = vi.fn(() => {
+    const widths = new Map(
+      columnState.map((column) => [column.colId, column.width]),
+    );
+    columnState = definition.map((column) => ({
+      ...column,
+      width: widths.get(column.colId) ?? column.width,
+    }));
+  });
   const api = {
     setGridOption,
     setFilterModel,
@@ -490,10 +607,11 @@ function mounted() {
     getFilterModel: () => ({}),
     getRowGroupColumns: () => rowGroups.map((id) => ({ getColId: () => id })),
     getColumnState: () => columnState,
-    setSort: (model: typeof columnState) => {
+    setSort: (model: ColumnState[]) => {
       columnState = model;
     },
     applyColumnState,
+    resetColumnState,
     refreshServerSide,
     retryServerSideLoads,
     getGridOption: () => false,
@@ -507,16 +625,26 @@ function mounted() {
     fixture.componentInstance as unknown as {
       options: {
         onColumnRowGroupChanged: () => void;
+        onStateUpdated: (event: { sources: string[] }) => void;
         onGridPreDestroyed: (event: unknown) => void;
         getColumnMenuItems: (params: { defaultItems: string[] }) => string[];
       };
     }
   ).options;
+  /** The grid start, as the grid reports it. */
+  const ready = () => {
+    (
+      fixture.componentInstance as unknown as {
+        ready: (event: { api: typeof api }) => void;
+      }
+    ).ready({ api });
+  };
   return {
     fixture,
     retryServerSideLoads,
     api,
     options,
+    ready,
     load,
     loadPending,
     saveState,
@@ -525,6 +653,13 @@ function mounted() {
     setRowGroupColumns,
     applyColumnState,
     refreshServerSide,
+    storage,
+    setColumn,
+    addColumn,
+    setDefinition,
+    columnState: () => columnState,
+    definition,
+    principal,
   };
 }
 
@@ -791,4 +926,345 @@ it('saves the person sort and grouping while the pending view is on', () => {
     },
     false,
   );
+});
+
+// E4: one save after 300 ms, under the key of the signed-in person.
+it('D G1 saves one entry 300 ms after a column change', () => {
+  const principal = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+  const { ready, options, setColumn, setDefinition, storage } =
+    mounted(principal);
+  setDefinition();
+  ready();
+  setColumn('model', { width: 260, hide: true });
+  vi.useFakeTimers();
+  options.onStateUpdated({ sources: ['columnVisibility', 'columnSizing'] });
+  expect(storage.calls.filter((call) => call.startsWith('set'))).toEqual([]);
+  vi.advanceTimersByTime(299);
+  expect(storage.calls.filter((call) => call.startsWith('set'))).toEqual([]);
+  vi.advanceTimersByTime(1);
+  const writes = storage.calls.filter((call) => call.startsWith('set'));
+  expect(writes).toHaveLength(1);
+  const key = columnLayoutStorageKey('devices', principal);
+  const entry = JSON.parse(storage.items.get(key)!) as {
+    version: number;
+    columns: Record<string, unknown>[];
+  };
+  expect(entry.version).toBe(1);
+  expect(entry.columns.find((item) => item['colId'] === 'model')).toEqual({
+    colId: 'model',
+    hide: true,
+    width: 260,
+    pinned: null,
+  });
+  for (const item of entry.columns)
+    expect(Object.keys(item)).toEqual(['colId', 'hide', 'width', 'pinned']);
+});
+
+// E3: the saved layout opens the grid, before the first row read.
+it('D G2 opens with the saved order, widths, pins, and hidden columns', () => {
+  const principal = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+  const saved: EntityColumnLayout = {
+    version: 1,
+    columns: [
+      { colId: 'assetTag', hide: false, width: 250, pinned: null },
+      { colId: 'serialNumber', hide: true, width: 230, pinned: null },
+      { colId: 'notes', hide: false, width: 300, pinned: 'right' },
+    ],
+  };
+  const { ready, applyColumnState, columnState, setGridOption, setDefinition } =
+    mounted(principal, { saved });
+  setDefinition();
+  const before = datasources(setGridOption).length;
+  ready();
+  expect(applyColumnState).toHaveBeenCalledTimes(1);
+  const call = applyColumnState.mock.calls[0]![0] as {
+    state: ColumnState[];
+    applyOrder: boolean;
+  };
+  expect(call.applyOrder).toBe(true);
+  expect(call.state.slice(0, 3).map((item) => item.colId)).toEqual([
+    'assetTag',
+    'serialNumber',
+    'notes',
+  ]);
+  const state = columnState();
+  expect(state.find((item) => item.colId === 'assetTag')).toMatchObject({
+    hide: false,
+    width: 250,
+    pinned: null,
+  });
+  expect(state.find((item) => item.colId === 'serialNumber')!.hide).toBe(true);
+  expect(state.find((item) => item.colId === 'notes')!.pinned).toBe('right');
+  expect(datasources(setGridOption)).toHaveLength(before + 1);
+});
+
+// Q3 A, E7: Reset Columns clears the entry.
+it('D G7 Reset Columns returns the default layout and removes the entry', () => {
+  const principal = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+  const saved: EntityColumnLayout = {
+    version: 1,
+    columns: [{ colId: 'model', hide: true, width: 260, pinned: null }],
+  };
+  const { ready, api, setDefinition, columnState, storage } = mounted(
+    principal,
+    { saved },
+  );
+  setDefinition();
+  ready();
+  expect(
+    columnState().find((column) => column.colId === 'model'),
+  ).toMatchObject({
+    hide: true,
+    width: 260,
+  });
+  api.resetColumnState();
+  // E7: the saved width returns to the width of the definition.
+  expect(
+    columnState().find((column) => column.colId === 'model'),
+  ).toMatchObject({
+    hide: false,
+    width: 200,
+  });
+  expect(storage.items.has(columnLayoutStorageKey('devices', principal))).toBe(
+    false,
+  );
+});
+
+// E7: a grid that opened from in-memory state still clears the entry at Reset Columns.
+it('D G7 clears the entry after an open from in-memory state', () => {
+  const principal = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+  const saved: EntityColumnLayout = {
+    version: 1,
+    columns: [{ colId: 'model', hide: true, width: 260, pinned: null }],
+  };
+  const { ready, options, api, definition, setDefinition, storage } = mounted(
+    principal,
+    {
+      state: { partialColumnState: true },
+      saved,
+    },
+  );
+  setDefinition();
+  ready();
+  expect(storage.calls.filter((call) => call.startsWith('get'))).toEqual([]);
+  vi.useFakeTimers();
+  api.applyColumnState({ state: definition, applyOrder: true });
+  options.onStateUpdated({ sources: ['columnVisibility'] });
+  vi.advanceTimersByTime(300);
+  expect(storage.items.has(columnLayoutStorageKey('devices', principal))).toBe(
+    false,
+  );
+});
+
+// E2, E8: no layout passes between people, and no principal runs no storage call.
+it('D G8 reads and writes only the key of the signed-in person', () => {
+  const principal = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+  const other = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+  const {
+    ready,
+    applyColumnState,
+    options,
+    setColumn,
+    setDefinition,
+    storage,
+  } = mounted(other, {
+    entries: {
+      [columnLayoutStorageKey('devices', principal)]: JSON.stringify({
+        version: 1,
+        columns: [{ colId: 'model', hide: true, width: 260, pinned: null }],
+      }),
+    },
+  });
+  setDefinition();
+  ready();
+  expect(applyColumnState).not.toHaveBeenCalled();
+  expect(storage.calls.filter((call) => call.startsWith('get'))).toEqual([
+    `get ${columnLayoutStorageKey('devices', other)}`,
+  ]);
+  setColumn('notes', { width: 320 });
+  vi.useFakeTimers();
+  options.onStateUpdated({ sources: ['columnSizing'] });
+  vi.advanceTimersByTime(300);
+  expect(storage.items.has(columnLayoutStorageKey('devices', other))).toBe(
+    true,
+  );
+  expect(storage.calls.filter((call) => call.startsWith('set'))).toEqual([
+    `set ${columnLayoutStorageKey('devices', other)}`,
+  ]);
+});
+
+// E2, E8: without a principal, no storage call runs.
+it('D G8 runs no storage call without a principal', () => {
+  const { ready, options, setColumn, setDefinition, storage } = mounted(null);
+  setDefinition();
+  ready();
+  setColumn('notes', { width: 320 });
+  vi.useFakeTimers();
+  options.onStateUpdated({ sources: ['columnSizing'] });
+  vi.advanceTimersByTime(300);
+  expect(storage.calls).toEqual([]);
+});
+
+// E3: an in-memory state opens and reads no entry.
+it('D G9 opens with the in-memory state and reads no entry', () => {
+  const principal = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+  const { ready, applyColumnState, storage } = mounted(principal, {
+    state: { partialColumnState: true },
+    saved: {
+      version: 1,
+      columns: [{ colId: 'model', hide: true, width: 260, pinned: null }],
+    },
+  });
+  ready();
+  expect(applyColumnState).not.toHaveBeenCalled();
+  expect(storage.calls.filter((call) => call.startsWith('get'))).toEqual([]);
+});
+
+// E5a: a grouped column saves as shown, because the grouping drops at a reload.
+it('D G11 saves a grouped column as shown', () => {
+  const principal = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+  const { ready, api, options, setColumn, setDefinition, storage } =
+    mounted(principal);
+  setDefinition();
+  ready();
+  api.setRowGroupColumns(['model']);
+  setColumn('model', { hide: true });
+  // Another column differs, so the layout differs from the default and writes.
+  setColumn('notes', { width: 320, hide: false });
+  vi.useFakeTimers();
+  options.onStateUpdated({ sources: ['columnVisibility', 'rowGroup'] });
+  vi.advanceTimersByTime(300);
+  const entry = JSON.parse(
+    storage.items.get(columnLayoutStorageKey('devices', principal))!,
+  ) as EntityColumnLayout;
+  expect(entry.columns.find((item) => item.colId === 'model')!.hide).toBe(
+    false,
+  );
+});
+
+// E9: the pending view writes nothing, and leaving it writes once.
+it('D G12 writes nothing in the pending view and once when it ends', () => {
+  const principal = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+  const { fixture, ready, options, setColumn, setDefinition, storage } =
+    mounted(principal);
+  setDefinition();
+  ready();
+  fixture.componentRef.setInput('pendingIds', ['d1']);
+  fixture.detectChanges();
+  setColumn('notes', { width: 320 });
+  vi.useFakeTimers();
+  options.onStateUpdated({ sources: ['columnSizing'] });
+  vi.advanceTimersByTime(300);
+  expect(storage.calls.filter((call) => call.startsWith('set'))).toEqual([]);
+
+  fixture.componentRef.setInput('pendingIds', null);
+  fixture.detectChanges();
+  vi.advanceTimersByTime(300);
+  expect(storage.calls.filter((call) => call.startsWith('set'))).toHaveLength(
+    1,
+  );
+
+  // Show All Selected writes nothing.
+  fixture.componentRef.setInput('selectedView', true);
+  fixture.detectChanges();
+  vi.advanceTimersByTime(300);
+  fixture.componentRef.setInput('selectedView', false);
+  fixture.detectChanges();
+  vi.advanceTimersByTime(300);
+  expect(storage.calls.filter((call) => call.startsWith('set'))).toHaveLength(
+    1,
+  );
+});
+
+// E4: a waiting save runs at once at pagehide and at the grid destroy.
+it('D G15 flushes a waiting save at pagehide and at the grid destroy', () => {
+  const principal = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+  const { ready, options, setColumn, setDefinition, storage } =
+    mounted(principal);
+  setDefinition();
+  ready();
+  const key = columnLayoutStorageKey('devices', principal);
+  setColumn('notes', { width: 320 });
+  options.onStateUpdated({ sources: ['columnSizing'] });
+  window.dispatchEvent(new Event('pagehide'));
+  expect(storage.items.has(key)).toBe(true);
+  expect(
+    (JSON.parse(storage.items.get(key)!) as EntityColumnLayout).columns.find(
+      (item) => item.colId === 'notes',
+    )!.width,
+  ).toBe(320);
+
+  setColumn('notes', { width: 340 });
+  options.onStateUpdated({ sources: ['columnSizing'] });
+  options.onGridPreDestroyed({
+    state: {},
+    api: { getGridOption: () => false },
+  });
+  expect(
+    (JSON.parse(storage.items.get(key)!) as EntityColumnLayout).columns.find(
+      (item) => item.colId === 'notes',
+    )!.width,
+  ).toBe(340);
+});
+
+// R1: a stored service-column item never changes a locked column.
+it('D G10 keeps the selection column at its definition settings', () => {
+  const principal = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+  const saved: EntityColumnLayout = {
+    version: 1,
+    columns: [
+      {
+        colId: 'ag-Grid-SelectionColumn',
+        hide: true,
+        width: 120,
+        pinned: null,
+      },
+      { colId: 'model', hide: true, width: 240, pinned: null },
+    ],
+  };
+  const { ready, setDefinition, addColumn, columnState } = mounted(principal, {
+    saved,
+  });
+  setDefinition();
+  addColumn({
+    colId: 'ag-Grid-SelectionColumn',
+    hide: false,
+    width: 50,
+    pinned: 'left',
+  });
+  ready();
+  expect(
+    columnState().find((column) => column.colId === 'ag-Grid-SelectionColumn'),
+  ).toMatchObject({ hide: false, width: 50, pinned: 'left' });
+  expect(
+    columnState().find((column) => column.colId === 'model'),
+  ).toMatchObject({ hide: true, width: 240 });
+});
+
+// R3, E9: Reset Columns in the pending view writes nothing; leaving it writes once.
+it('D G12 keeps the entry at Reset Columns during the pending view', () => {
+  const principal = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+  const saved: EntityColumnLayout = {
+    version: 1,
+    columns: [{ colId: 'model', hide: true, width: 260, pinned: null }],
+  };
+  const { fixture, ready, api, setDefinition, storage } = mounted(principal, {
+    saved,
+  });
+  setDefinition();
+  ready();
+  const key = columnLayoutStorageKey('devices', principal);
+  expect(storage.items.has(key)).toBe(true);
+
+  fixture.componentRef.setInput('pendingIds', ['d1']);
+  fixture.detectChanges();
+  vi.useFakeTimers();
+  api.resetColumnState();
+  expect(storage.items.get(key)).toBe(JSON.stringify(saved));
+  expect(storage.calls.filter((call) => call.startsWith('remove'))).toEqual([]);
+
+  fixture.componentRef.setInput('pendingIds', null);
+  fixture.detectChanges();
+  vi.advanceTimersByTime(300);
+  expect(storage.items.has(key)).toBe(false);
 });

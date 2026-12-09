@@ -52,13 +52,13 @@ A Refresh against a real installation changes a real customer.
 
 ## The steps
 
-| File                      | Steps                                                                                                                        |
-| ------------------------- | ---------------------------------------------------------------------------------------------------------------------------- |
-| `10-fleet-status.walk.ts` | FS-01 to FS-13: the overview, the trees, the count links, one Read permission each, the failure states, and the direct loads |
-| `20-devices.walk.ts`      | DV-01 to DV-08: columns, filters, details, battery classes, the designed states, selection, paging, and grouping             |
-| `30-users.walk.ts`        | US-01: the user grid, an attribute column, its filter, selection, refresh, and details                                       |
-| `40-live-rows.walk.ts`    | LR-01 and LR-02: a removed device and a removed user leave their grid during a refresh                                       |
-| `50-access.walk.ts`       | AC-01 to AC-03: the roles list and empty card, a role create-edit-delete, and an assignment create and delete                |
+| File                      | Steps                                                                                                                                     |
+| ------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------- |
+| `10-fleet-status.walk.ts` | FS-01 to FS-13: the overview, the trees, the count links, one Read permission each, the failure states, and the direct loads              |
+| `20-devices.walk.ts`      | DV-01 to DV-09: columns, filters, details, battery classes, the designed states, selection, paging, grouping, and the saved column layout |
+| `30-users.walk.ts`        | US-01 and US-02: the user grid, an attribute column, its filter, selection, refresh, details, and the saved column layout                 |
+| `40-live-rows.walk.ts`    | LR-01 and LR-02: a removed device and a removed user leave their grid during a refresh                                                    |
+| `50-access.walk.ts`       | AC-01 to AC-03: the roles list and empty card, a role create-edit-delete, and an assignment create and delete                             |
 
 LR-01 and LR-02 bound the row removal and the count change to 10 seconds after the terminal sync observation.
 The grid reads rows after the sync ends.
@@ -88,23 +88,23 @@ The owner direction of 2026-12-07 applies. Automated checks carry the depth. A b
 
 ## The helpers
 
-| Module                | Contents                                                                                                         |
-| --------------------- | ---------------------------------------------------------------------------------------------------------------- |
-| `env.ts`              | The five variables, the URL guard, the port guard, and the screenshot folder                                     |
-| `session.ts`          | Sign-in as the review administrator, the Google connect, the stored state, and the app reads                     |
-| `walk-test.ts`        | The Playwright test that loads the stored administrator state                                                    |
-| `preconditions.ts`    | The first-run check, the inventory check, and the clean fault and settings state                                 |
-| `mock-control.ts`     | The fault rules, the entity removal and restore, the domain counts, and the one `fetch` call site                |
-| `sync.ts`             | Refresh Devices and Refresh Users, and a bounded wait for the finished sync                                      |
-| `sync-observation.ts` | The verdict on one sync observation against the mark before the click                                            |
-| `queries.ts`          | The application query counts of the devices and the users                                                        |
-| `grid.ts`             | The columns side bar, the column menu, the filter editors, the chips, the selection, the paging, and the details |
-| `order.ts`            | The displayed column order, from the column index or the left edge                                               |
-| `fleet-status.ts`     | The sections, their rows, the count links, the sync lines, the banners, and the trees                            |
-| `job-settings.ts`     | Read the settings, restore the saved defaults, set the Quota wait limit, and restore the value                   |
-| `people.ts`           | An invitation with one permission, accepted in a second context                                                  |
-| `shots.ts`            | The screenshots of a step, named `<step id>-<name>.png`                                                          |
-| `keys.ts`             | Tab movement, and the control that takes focus                                                                   |
+| Module                | Contents                                                                                                                                                                 |
+| --------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `env.ts`              | The five variables, the URL guard, the port guard, and the screenshot folder                                                                                             |
+| `session.ts`          | Sign-in as the review administrator, the Google connect, the stored state, and the app reads                                                                             |
+| `walk-test.ts`        | The Playwright test that loads the stored administrator state                                                                                                            |
+| `preconditions.ts`    | The first-run check, the inventory check, and the clean fault and settings state                                                                                         |
+| `mock-control.ts`     | The fault rules, the entity removal and restore, the domain counts, and the one `fetch` call site                                                                        |
+| `sync.ts`             | Refresh Devices and Refresh Users, and a bounded wait for the finished sync                                                                                              |
+| `sync-observation.ts` | The verdict on one sync observation against the mark before the click                                                                                                    |
+| `queries.ts`          | The application query counts of the devices and the users                                                                                                                |
+| `grid.ts`             | The columns side bar and its move and resize helpers, the saved layout entry, the column menu, the filter editors, the chips, the selection, the paging, and the details |
+| `order.ts`            | The displayed column order, from the column index or the left edge                                                                                                       |
+| `fleet-status.ts`     | The sections, their rows, the count links, the sync lines, the banners, and the trees                                                                                    |
+| `job-settings.ts`     | Read the settings, restore the saved defaults, set the Quota wait limit, and restore the value                                                                           |
+| `people.ts`           | An invitation with one permission, accepted in a second context                                                                                                          |
+| `shots.ts`            | The screenshots of a step, named `<step id>-<name>.png`                                                                                                                  |
+| `keys.ts`             | Tab movement, and the control that takes focus                                                                                                                           |
 
 ## Unit tests
 
