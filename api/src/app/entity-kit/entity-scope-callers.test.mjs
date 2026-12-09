@@ -1,0 +1,163 @@
+/**
+ * The seven scope-clause callers and the feed callbacks of OU slice S1 (S1 design :109, 3.2).
+ *
+ * Each builder passes its values array, so the scoped clause binds the principal and the read
+ * action. The selection reads keep the limit in its own placeholder. The inventory builder
+ * refuses the scoped member, and the feed forwards no ID for it.
+ */
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import {
+  deviceQuerySchema,
+  userQuerySchema,
+} from '@campus/application-contracts';
+import { deviceDescriptor } from '../devices/device-query.ts';
+import { selectionTargetsSql, userDescriptor } from '../users/user-query.ts';
+import { entityFeed } from './entity-stream.ts';
+import {
+  entityDetailSql,
+  entityOrgUnitsSql,
+  entityPageSql,
+  entityRowsByIdSql,
+  entitySelectionIdsSql,
+  entityInventorySql,
+} from './entity-sql.ts';
+
+const customer = 'C0123456';
+const principalId = '11111111-1111-4111-8111-111111111111';
+const scoped = {
+  coverage: 'scoped',
+  principalId,
+  actions: ['devices:read', 'users:read'],
+  revision: 9,
+  coversDomain: false,
+};
+
+const deviceSelection = {
+  terms: [],
+  groups: [],
+  additions: [],
+  exceptions: [],
+};
+const userSelection = { terms: [], additions: [], exceptions: [] };
+
+/** Assert one scoped statement names its two clause values in its own placeholders. */
+function assertClause(statement, action) {
+  const clause = /EXISTS\(SELECT 1 FROM cc\.access_scope_paths ([^)]*)\)/.exec(
+    statement.text,
+  );
+  assert.ok(clause, 'The scoped statement holds the clause.');
+  assert.match(clause[1], /s\.principal_id=\$\d+/);
+  assert.match(clause[1], /s\.action=\$\d+/);
+  assert.match(clause[1], /s\.org_unit_path=[du]\.org_unit_path/);
+  const numbers = [...clause[1].matchAll(/\$(\d+)/g)].map((match) =>
+    Number(match[1]),
+  );
+  assert.equal(numbers.length, 2, 'The clause binds two values.');
+  assert.equal(statement.values[0], customer);
+  assert.equal(statement.values[numbers[0] - 1], principalId);
+  assert.equal(statement.values[numbers[1] - 1], action);
+  assert.ok(
+    !statement.text.includes(principalId),
+    'The text holds no principal.',
+  );
+  assert.ok(!statement.text.includes(action), 'The text holds no action.');
+}
+
+test('Q1: the six statement builders bind the scoped clause', () => {
+  const query = deviceQuerySchema.parse({});
+  const page = entityPageSql(deviceDescriptor, scoped, customer, query);
+  assertClause(page.rows, 'devices:read');
+  assertClause(page.count, 'devices:read');
+  assertClause(
+    entityRowsByIdSql(deviceDescriptor, scoped, customer, [
+      { id: 'd1', version: null },
+    ]),
+    'devices:read',
+  );
+  assertClause(
+    entityDetailSql(deviceDescriptor, scoped, customer, 'd1'),
+    'devices:read',
+  );
+  assertClause(
+    entityOrgUnitsSql(deviceDescriptor, scoped, customer),
+    'devices:read',
+  );
+  assertClause(
+    entitySelectionIdsSql(deviceDescriptor, scoped, customer, deviceSelection),
+    'devices:read',
+  );
+  assertClause(
+    selectionTargetsSql(scoped, customer, userSelection),
+    'users:read',
+  );
+});
+
+test('Q2: the selection reads bind the limit in the LIMIT placeholder', () => {
+  for (const [statement, limitValue] of [
+    [
+      entitySelectionIdsSql(
+        deviceDescriptor,
+        scoped,
+        customer,
+        deviceSelection,
+        42,
+      ),
+      42,
+    ],
+    [selectionTargetsSql(scoped, customer, userSelection, 7), 7],
+  ]) {
+    const limit = /LIMIT \$(\d+)/.exec(statement.text);
+    assert.ok(limit, 'The statement holds a bounded limit.');
+    assert.equal(Number(limit[1]), statement.values.length);
+    assert.equal(statement.values.at(-1), limitValue);
+    const clause = /EXISTS\(SELECT 1 FROM cc\.access_scope_paths [^)]*\)/.exec(
+      statement.text,
+    );
+    const numbers = [...clause[0].matchAll(/\$(\d+)/g)].map((match) =>
+      Number(match[1]),
+    );
+    assert.ok(
+      Math.max(...numbers) < Number(limit[1]),
+      'The scope precedes the limit.',
+    );
+  }
+});
+
+test('Q3: the inventory builder refuses the scoped member', () => {
+  assert.throws(
+    () => entityInventorySql(deviceDescriptor, scoped, customer),
+    TypeError,
+  );
+});
+
+test('F1: the feed rejects a batch event and a full sync event for the scoped member', async () => {
+  const feed = entityFeed(deviceDescriptor, scoped, {
+    seesEveryJob: true,
+    jobFailure: async () => null,
+    sync: async () => null,
+  });
+  await assert.rejects(
+    feed.forward(
+      {
+        type: 'entity-batch',
+        entityType: 'device',
+        ids: ['d1'],
+        removedIds: ['d2'],
+      },
+      false,
+    ),
+    TypeError,
+  );
+  await assert.rejects(
+    feed.forward(
+      {
+        type: 'full-sync',
+        entityType: 'device',
+        sync: { customerId: customer, generation: 1 },
+      },
+      false,
+    ),
+    TypeError,
+  );
+});

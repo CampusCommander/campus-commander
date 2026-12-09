@@ -33,12 +33,14 @@ import { qualifyDeviceWriteConfirm } from './device-write-confirm.integration.mj
 import { qualifyAccessScope } from './access-scope.integration.mjs';
 import { qualifySyncFollowUp } from './sync-follow-up.integration.mjs';
 import { qualifyAccessSaves } from './access-saves.integration.mjs';
+import { qualifyAccessRoutes } from './access-routes.integration.mjs';
 import { qualifyRestoredAccess } from './restore-access.integration.mjs';
 import { qualifyGoogleLifecycle } from './google-lifecycle.integration.mjs';
 import { qualifyGoogleHealth } from './google-health.integration.mjs';
 import { qualifyGoogleConnection } from './google-connection.integration.mjs';
 import { qualifyCustomerSettings } from './customer-settings.integration.mjs';
 import { qualifyAccessRevocation } from './access-revocation.integration.mjs';
+import { qualifyEntityReadScope } from './entity-read-scope.integration.mjs';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
@@ -870,6 +872,16 @@ try {
     })),
   );
   results.push(
+    ...(await qualifyEntityReadScope({
+      runtime,
+      migrator: migrators[0],
+      connect,
+      close,
+      issuer,
+      password,
+    })),
+  );
+  results.push(
     ...(await qualifySyncFollowUp({
       runtime,
       migrator: migrators[0],
@@ -881,6 +893,16 @@ try {
   );
   results.push(
     ...(await qualifyAccessSaves({
+      runtime,
+      migrator: migrators[0],
+      connect,
+      close,
+      issuer,
+      password,
+    })),
+  );
+  results.push(
+    ...(await qualifyAccessRoutes({
       runtime,
       migrator: migrators[0],
       connect,

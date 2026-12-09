@@ -4,6 +4,21 @@ export const reviewIdentities = new Map([
   ['administrator', 'Review administrator'],
   ['review-recipient', 'Review recipient'],
   ['review-observer', 'Review observer'],
+  ['tech-lee', 'Lee Tran'],
+  ['lead-diaz', 'Ana Diaz'],
+]);
+
+/**
+ * The button text after "Sign in as". The three original review identities keep
+ * their lower-case text, and the two scoped identities of S1 design section 3.12
+ * keep their names.
+ */
+const buttonLabels = new Map([
+  ['administrator', 'review administrator'],
+  ['review-recipient', 'review recipient'],
+  ['review-observer', 'review observer'],
+  ['tech-lee', 'Lee Tran'],
+  ['lead-diaz', 'Ana Diaz'],
 ]);
 
 export async function reviewIdentityPage(parameters) {
@@ -51,7 +66,7 @@ export async function reviewIdentityPage(parameters) {
   <p>The review recipient starts without application access. An administrator must confirm the invitation before the recipient can sign in.</p>
   <form action="/authorize" method="get">
     ${fields}
-    ${[...reviewIdentities].map(([subject, label]) => `<button type="submit" name="review_identity" value="${subject}">Sign in as ${label.toLowerCase()}</button>`).join('')}
+    ${[...reviewIdentities].map(([subject]) => `<button type="submit" name="review_identity" value="${subject}">Sign in as ${buttonLabels.get(subject)}</button>`).join('')}
   </form>
 </main></body></html>`;
 }

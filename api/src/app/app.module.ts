@@ -11,6 +11,7 @@ import {
 import { STARTUP_RUNTIME, StartupRuntimeLifecycle } from './startup-runtime';
 import type { StartupRuntime } from './startup-runtime.contract';
 import { AuthModule } from './auth/auth.module';
+import { AccessModule } from './access/access.module';
 import { ConfigurationModule } from './configuration/configuration.module';
 import { DiagnosticsModule } from './diagnostics/diagnostics.module';
 import { DevicesModule } from './devices/devices.module';
@@ -23,6 +24,7 @@ import { UsersModule } from './users/users.module';
   imports: [
     ConfigurationModule,
     AuthModule,
+    AccessModule,
     DiagnosticsModule,
     DevicesModule,
     DriveModule,

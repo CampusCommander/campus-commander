@@ -1,0 +1,841 @@
+import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+import { registerHooks } from 'node:module';
+import { resolve } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { transformSync } from 'esbuild';
+import 'reflect-metadata';
+
+/**
+ * S1-B5: the access routes of S1 design 3.8 and 3.10 read and write through PostgreSQL as the
+ * runtime role. Each check states its preconditions first, and the suite deletes every row that
+ * it adds and restores each row that it changes.
+ *
+ * The service module carries Nest decorators. Transform only those modules, as
+ * `device-actions.integration.mjs` does. Every other module keeps the default loader.
+ */
+const decorator = /(^|\n)\s*@[A-Z][A-Za-z]*\(/;
+registerHooks({
+  load(url, context, nextLoad) {
+    if (
+      url.startsWith('file:') &&
+      url.endsWith('.ts') &&
+      !url.includes('/node_modules/')
+    ) {
+      const file = fileURLToPath(url);
+      const source = readFileSync(file, 'utf8');
+      if (decorator.test(source)) {
+        const transformed = transformSync(source, {
+          loader: 'ts',
+          format: 'esm',
+          target: 'node24',
+          sourcefile: file,
+          tsconfigRaw: { compilerOptions: { experimentalDecorators: true } },
+        });
+        return {
+          format: 'module',
+          source: transformed.code,
+          shortCircuit: true,
+        };
+      }
+    }
+    return nextLoad(url, context);
+  },
+});
+
+const load = async () => {
+  const module = (path) =>
+    import(pathToFileURL(resolve(process.cwd(), path)).href);
+  const service = await module('api/src/app/access/access.service.ts');
+  return { AccessService: service.AccessService };
+};
+
+/** The catalog order and its size, from OU design 7.2. */
+const CATALOG = [
+  'devices:read',
+  'devices:write',
+  'devices:deprovision',
+  'devices:bulk-actions',
+  'devices:commands',
+  'devices:wipe',
+  'devices:status',
+  'devices:export',
+  'users:read',
+  'users:schema-manage',
+  'users:write',
+  'users:bulk-actions',
+  'jobs:read',
+  'jobs:manage',
+];
+
+export async function qualifyAccessRoutes({
+  runtime,
+  migrator,
+  connect,
+  close,
+  issuer,
+  password,
+}) {
+  const connection = (
+    await migrator.query('SELECT * FROM cc.google_connection')
+  ).rows[0];
+  const customer = connection.customer_id;
+  const generation = connection.generation;
+  const results = [];
+  const failures = [];
+  const principals = [];
+  const roles = [];
+  const collections = [];
+  const assignments = [];
+  const correlations = [];
+  const saved = {
+    connection,
+    units: (
+      await migrator.query('SELECT * FROM cc.org_units WHERE customer_id=$1', [
+        customer,
+      ])
+    ).rows,
+    hierarchy:
+      (
+        await migrator.query(
+          'SELECT * FROM cc.org_unit_hierarchy WHERE customer_id=$1',
+          [customer],
+        )
+      ).rows[0] ?? null,
+    entries: (
+      await migrator.query(
+        `SELECT e.collection_id,e.org_unit_id,e.last_known_path
+          FROM cc.org_unit_collection_entries e
+          JOIN cc.org_unit_collections c ON c.collection_id=e.collection_id
+          WHERE c.customer_id=$1`,
+        [customer],
+      )
+    ).rows,
+  };
+  await migrator.query('UPDATE cc.google_connection SET active=true');
+  const sql = (text, values = []) => migrator.query(text, values);
+  const answer = async (client, text, values) =>
+    (await client.query(text, values)).rows[0]?.result;
+  const role = (await runtime.query('SELECT current_user AS name')).rows[0]
+    .name;
+  const check = async (name, body) => {
+    try {
+      await body();
+      results.push(`${name}: pass`);
+    } catch (error) {
+      failures.push(name);
+      const cause = error?.cause?.message
+        ? ` (cause: ${error.cause.message})`
+        : '';
+      results.push(`${name}: FAIL ${error.message}${cause}`);
+    }
+    process.stderr.write(`check ${results.at(-1)}\n`);
+  };
+  const rejects = async (promise, expected = {}) => {
+    try {
+      await promise;
+    } catch (error) {
+      if (expected.code && error.code !== expected.code)
+        throw new Error(
+          `error ${error.code} instead of ${expected.code}: ${error.message}`,
+        );
+      if (expected.detail && error.detail !== expected.detail)
+        throw new Error(
+          `detail ${error.detail} instead of ${expected.detail}: ${error.message}`,
+        );
+      if (expected.message && !expected.message.test(error.message))
+        throw new Error(
+          `message ${error.message} does not match ${expected.message}`,
+        );
+      return error;
+    }
+    throw new Error(`expected a rejection ${JSON.stringify(expected)}`);
+  };
+  const expectHttp = async (promise, status) => {
+    try {
+      await promise;
+    } catch (error) {
+      const actual =
+        typeof error?.getStatus === 'function' ? error.getStatus() : undefined;
+      if (actual !== status)
+        throw new Error(
+          `status ${actual} instead of ${status}: ${error?.message}`,
+        );
+      return {
+        status: actual,
+        body:
+          typeof error.getResponse === 'function' ? error.getResponse() : null,
+      };
+    }
+    throw new Error(`expected HTTP ${status}`);
+  };
+  const count = async (table, where = '', values = []) =>
+    (
+      await sql(
+        `SELECT count(*)::int AS count FROM cc.${table} ${where}`,
+        values,
+      )
+    ).rows[0].count;
+
+  const principal = async (label, { enabled = true } = {}) => {
+    const id = randomUUID();
+    await sql(
+      'INSERT INTO cc.application_principals(id,issuer,subject,display_name,enabled) VALUES($1,$2,$3,$4,$5)',
+      [id, issuer, `s1b5-${label}-${randomUUID()}`, `S1B5 ${label}`, enabled],
+    );
+    principals.push(id);
+    return id;
+  };
+  const platform = { kind: 'platform' };
+  const grant = async (principalId, action) => {
+    await sql(
+      'INSERT INTO cc.application_grants(principal_id,action,scope) VALUES($1,$2,$3)',
+      [principalId, action, JSON.stringify(platform)],
+    );
+  };
+  const platformAdmin = async (label, options) => {
+    const id = await principal(label, options);
+    const actions = (
+      await sql('SELECT action FROM cc.application_actions ORDER BY action')
+    ).rows;
+    for (const { action } of actions) await grant(id, action);
+    return id;
+  };
+  const versionOf = async (principalId) =>
+    (
+      await sql(
+        'SELECT permission_version,scope_revision,enabled FROM cc.application_principals WHERE id=$1',
+        [principalId],
+      )
+    ).rows[0];
+  const sessionOf = async (principalId) => {
+    const row = (
+      await sql(
+        'SELECT display_name,permission_version FROM cc.application_principals WHERE id=$1',
+        [principalId],
+      )
+    ).rows[0];
+    return {
+      identity: {
+        id: principalId,
+        displayName: row.display_name,
+        permissions: ['identity:read'],
+        permissionVersion: row.permission_version,
+        grants: [],
+        preferences: { theme: 'system', navigationCollapsed: false },
+      },
+      expiresAt: '2026-12-01T13:00:00.000Z',
+      csrfToken: 'a'.repeat(64),
+    };
+  };
+  // The card requires the definitions through the S1-B4 save functions (Scope item 9). Each helper
+  // runs the real service as the platform administrator, records the new row for cleanup, and
+  // keeps its correlation for the receipt and event cleanup.
+  const correlation = () => {
+    const id = randomUUID();
+    correlations.push(id);
+    return id;
+  };
+  const roleOf = async (name, actions) => {
+    const created = await service.createRole(
+      await sessionOf(admin),
+      { name, permissions: actions },
+      correlation(),
+    );
+    roles.push(created.role.roleId);
+    return created.role.roleId;
+  };
+  const collectionOf = async (name, entries) => {
+    const created = await service.createCollection(
+      await sessionOf(admin),
+      { name, entries },
+      correlation(),
+    );
+    collections.push(created.collection.collectionId);
+    return created.collection.collectionId;
+  };
+  const assignmentOf = async (principalId, roleId, collectionId) => {
+    const created = await service.createAssignment(
+      await sessionOf(admin),
+      { principalId, roleId, collectionId },
+      correlation(),
+    );
+    assignments.push(created.assignment.assignmentId);
+    return created.assignment.assignmentId;
+  };
+  const publish = async (units, requester) =>
+    answer(migrator, 'SELECT cc.publish_org_units($1,$2,$3,$4) AS result', [
+      customer,
+      generation,
+      JSON.stringify(units),
+      requester,
+    ]);
+  const recompute = (ids) =>
+    sql('SELECT cc.recompute_access_scope($1::uuid[])', [ids]);
+  const unit = (orgUnitId, name, orgUnitPath, parentOrgUnitId) => ({
+    orgUnitId,
+    name,
+    orgUnitPath,
+    parentOrgUnitId,
+  });
+  const entry = (orgUnitId, includeDescendants = false) => ({
+    orgUnitId,
+    includeDescendants,
+  });
+  const connectionCall = (actor, version, action) =>
+    answer(runtime, 'SELECT cc.access_connection($1,$2,$3) AS result', [
+      actor,
+      version,
+      action,
+    ]);
+
+  const { AccessService } = await load();
+  const service = new AccessService(
+    { deployment: { phase: 3 } },
+    {
+      connection: {
+        query: (text, values = []) => runtime.query(text, values),
+      },
+    },
+  );
+
+  const reader = await principal('reader');
+  await grant(reader, 'platform-users:read');
+  const nobody = await principal('nobody');
+  const admin = await platformAdmin('admin');
+  let outsiderName = null;
+  let outsiderCreated = false;
+  // The suite publishes its own small tree, because a fresh database holds no unit after the
+  // earlier suites restore their own empty state. Cleanup restores the saved tree.
+  const ROOT = unit('03s1b5root', 'example.org', '/', null);
+  const A = unit('03s1b5a', 'A', '/S1B5/A', ROOT.orgUnitId);
+  const AB = unit('03s1b5ab', 'B', '/S1B5/A/B', A.orgUnitId);
+  const C = unit('03s1b5c', 'C', '/S1B5/C', ROOT.orgUnitId);
+  const TREE = [ROOT, A, AB, C];
+  await publish(TREE, admin);
+
+  try {
+    await check('D1 connection authority', async () => {
+      const readVersion = (await versionOf(reader)).permission_version;
+      const adminVersion = (await versionOf(admin)).permission_version;
+      // The read action answers the connection; the manage action answers it too.
+      assert.deepEqual(
+        await connectionCall(reader, readVersion, 'platform-users:read'),
+        { customerId: customer, generation, active: true },
+      );
+      assert.deepEqual(
+        await connectionCall(admin, adminVersion, 'platform-users:manage'),
+        { customerId: customer, generation, active: true },
+      );
+      // A caller without the action, a disabled caller, and a stale version answer 42501.
+      await rejects(connectionCall(nobody, 1, 'platform-users:read'), {
+        code: '42501',
+      });
+      const disabled = await platformAdmin('disabled', { enabled: false });
+      await rejects(
+        connectionCall(
+          disabled,
+          (await versionOf(disabled)).permission_version,
+          'platform-users:read',
+        ),
+        { code: '42501' },
+      );
+      const stale = await principal('stale');
+      await grant(stale, 'platform-users:read');
+      const bumped = (await versionOf(stale)).permission_version;
+      await sql(
+        'UPDATE cc.application_principals SET permission_version=permission_version+1 WHERE id=$1',
+        [stale],
+      );
+      await rejects(connectionCall(stale, bumped, 'platform-users:read'), {
+        code: '42501',
+      });
+      // An action outside the two platform-users actions answers 22023.
+      await rejects(connectionCall(admin, adminVersion, 'devices:read'), {
+        code: '22023',
+      });
+    });
+
+    await check('D2 connection privileges', async () => {
+      // The runtime role executes the function, and the answer holds no credential field.
+      const value = await connectionCall(
+        reader,
+        (await versionOf(reader)).permission_version,
+        'platform-users:read',
+      );
+      assert.deepEqual(Object.keys(value).sort(), [
+        'active',
+        'customerId',
+        'generation',
+      ]);
+      assert.equal(role, 'cc-app');
+      // A role with schema usage but no function grant is refused.
+      outsiderName = `cc-s1b5-outsider-${randomUUID().slice(0, 8)}`;
+      const adminSession = await connect('postgres', 'cc-app');
+      let outsider;
+      try {
+        await adminSession.query(
+          `CREATE ROLE "${outsiderName}" LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS PASSWORD '${password}'`,
+        );
+        outsiderCreated = true;
+        await adminSession.query(
+          `GRANT CONNECT ON DATABASE "cc-app" TO "${outsiderName}"`,
+        );
+        await adminSession.query(
+          `GRANT USAGE ON SCHEMA cc TO "${outsiderName}"`,
+        );
+        outsider = await connect(outsiderName, 'cc-app');
+        const denied = await rejects(
+          answer(outsider, 'SELECT cc.access_connection($1,$2,$3) AS result', [
+            reader,
+            1,
+            'platform-users:read',
+          ]),
+          {
+            code: '42501',
+            message: /permission denied for function access_connection/,
+          },
+        );
+        assert.match(denied.message, /access_connection/);
+      } finally {
+        if (outsider !== undefined) await close(outsider);
+      }
+    });
+
+    await check('D3 runtime reads', async () => {
+      // Every read route answers through the runtime role. This proves that no read needs a
+      // grant beyond S1-B1, S1-B4, and index.mjs:202-209.
+      const session = await sessionOf(admin);
+      const unitId = A.orgUnitId;
+      const roleId = await roleOf('S1B5 Runtime Reader', ['devices:read']);
+      const collectionId = await collectionOf('S1B5 Runtime Collection', [
+        entry(unitId, true),
+      ]);
+      await assignmentOf(reader, roleId, collectionId);
+      await recompute([reader]);
+
+      assert.ok((await service.me(session)).scopeRevision >= 1);
+      assert.equal(service.permissions().areas.length, 3);
+      assert.ok((await service.roles()).items.length >= 2);
+      const detail = await service.role(roleId);
+      assert.deepEqual(detail.permissions, ['devices:read']);
+      assert.ok((await service.collections()).items.length >= 1);
+      assert.equal(
+        (await service.collection(collectionId)).collectionId,
+        collectionId,
+      );
+      assert.ok(
+        (await service.assignments({ limit: 100, offset: 0 })).total >= 1,
+      );
+      const units = await service.orgUnits(session);
+      assert.equal(units.units.length, TREE.length);
+      assert.equal(units.hierarchy?.unitCount, TREE.length);
+    });
+
+    await check('D4 role list', async () => {
+      const session = await sessionOf(admin);
+      // The ordering fixtures discriminate the built-in-first term: one ordinary name sorts before
+      // both built-in names, and three ordinary names force a real name order. Deleting the term
+      // puts `Aardvark S1B5` first and the built-in assertion fails.
+      await roleOf('Aardvark S1B5', ['devices:read']);
+      await roleOf('Mango S1B5', ['devices:read']);
+      await roleOf('Zebra S1B5', ['devices:read']);
+      const before = await service.roles();
+      // Built-in roles first, then every other role by name without letter case.
+      const ordinary = before.items.filter((item) => item.builtin === null);
+      const builtins = before.items.filter((item) => item.builtin !== null);
+      assert.deepEqual(
+        before.items.slice(0, builtins.length),
+        builtins,
+        'built-in roles come first',
+      );
+      assert.ok(ordinary.length >= 4);
+      assert.ok(
+        ['Aardvark S1B5', 'Mango S1B5', 'Zebra S1B5'].every((name) =>
+          ordinary.some((item) => item.name === name),
+        ),
+        'the ordering fixtures exist',
+      );
+      assert.ok(
+        ordinary.some(
+          (item) => item.name.toLowerCase() < builtins[0].name.toLowerCase(),
+        ),
+        'an ordinary name sorts before every built-in name',
+      );
+      const names = ordinary.map((item) => item.name.toLowerCase());
+      assert.deepEqual(names, [...names].sort());
+      // A built-in role counts the catalog.
+      for (const builtin of builtins)
+        assert.equal(builtin.permissionCount, CATALOG.length, builtin.name);
+      // The Platform Admin count equals the enabled full platform administrators.
+      const fullAdmins = async () =>
+        (
+          await sql(
+            `SELECT count(*)::int AS count FROM cc.application_principals p WHERE p.enabled AND NOT EXISTS(
+              SELECT 1 FROM cc.application_actions a WHERE NOT EXISTS(
+                SELECT 1 FROM cc.application_grants g WHERE g.principal_id=p.id AND
+                  g.action=a.action AND g.scope='{"kind":"platform"}'::jsonb))`,
+          )
+        ).rows[0].count;
+      const platformAdminRole = before.items.find(
+        (item) => item.builtin === 'platform-admin',
+      );
+      assert.ok(platformAdminRole);
+      assert.equal(platformAdminRole.assignmentCount, await fullAdmins());
+      // A disabled full administrator is not counted; an enabled one is.
+      await platformAdmin('counted');
+      await platformAdmin('not-counted', { enabled: false });
+      const after = await service.roles();
+      assert.equal(
+        after.items.find((item) => item.builtin === 'platform-admin')
+          .assignmentCount,
+        await fullAdmins(),
+      );
+    });
+
+    await check('D5 collection reads', async () => {
+      // The definition comes from the real create, so every entry names a current unit. The
+      // missing entries then come from a real publish that removes their units (Scope item 9).
+      const collectionId = await collectionOf('S1B5 Missing', [
+        entry(A.orgUnitId, true),
+        entry(AB.orgUnitId, false),
+        entry(C.orgUnitId, false),
+      ]);
+      // A present entry counts its subtree; a leaf entry counts itself.
+      const before = await service.collection(collectionId);
+      const byId = (answer) =>
+        Object.fromEntries(
+          answer.entries.map((item) => [item.orgUnitId, item]),
+        );
+      assert.equal(byId(before)[A.orgUnitId].coveredUnitCount, 2);
+      assert.equal(byId(before)[AB.orgUnitId].coveredUnitCount, 1);
+      assert.equal(byId(before)[C.orgUnitId].coveredUnitCount, 1);
+      assert.equal(byId(before)[AB.orgUnitId].missing, false);
+      // A unit deleted through cc.publish_org_units raises missingCount and clears the path.
+      await publish([ROOT, C], admin);
+      const list = await service.collections();
+      const item = list.items.find((row) => row.collectionId === collectionId);
+      assert.equal(item.missingCount, 2);
+      const after = await service.collection(collectionId);
+      const deleted = byId(after)[A.orgUnitId];
+      assert.equal(deleted.missing, true);
+      assert.equal(deleted.orgUnitPath, null);
+      assert.equal(deleted.lastKnownPath, '/S1B5/A');
+      assert.equal(deleted.coveredUnitCount, 0);
+      // The second removed entry answers as the first does.
+      assert.equal(byId(after)[AB.orgUnitId].missing, true);
+      assert.equal(byId(after)[AB.orgUnitId].lastKnownPath, '/S1B5/A/B');
+      assert.equal(byId(after)[AB.orgUnitId].coveredUnitCount, 0);
+      // Restore the tree for the later checks and the cleanup's saved rows.
+      await publish(TREE, admin);
+      await recompute([reader]);
+    });
+
+    await check('D6 assignment page', async () => {
+      const session = await sessionOf(admin);
+      const page = await service.assignments({ limit: 100, offset: 0 });
+      // The full platform administrator answers one read-only row.
+      const platformRow = page.items.find(
+        (row) => row.principal.id === admin && row.source === 'platform-users',
+      );
+      assert.ok(platformRow);
+      assert.equal(platformRow.assignmentId, null);
+      assert.equal(platformRow.role.builtin, 'platform-admin');
+      assert.equal(platformRow.collection, null);
+      // The scoped assignment answers one row of the other kind.
+      const assignmentId = assignments.at(-1);
+      const assignmentRow = page.items.find(
+        (row) => row.assignmentId === assignmentId,
+      );
+      assert.ok(assignmentRow);
+      assert.equal(assignmentRow.source, 'assignment');
+      assert.equal(assignmentRow.collection.name, 'S1B5 Runtime Collection');
+      assert.equal(page.total, page.items.length);
+      // The filter holds for both kinds: a full administrator without an assignment.
+      const filtered = await service.assignments({
+        principalId: admin,
+        limit: 100,
+        offset: 0,
+      });
+      assert.ok(filtered.items.every((row) => row.principal.id === admin));
+      assert.equal(filtered.total, 1);
+      // The page applies offset and limit after the sort.
+      const first = await service.assignments({ limit: 1, offset: 0 });
+      const second = await service.assignments({ limit: 1, offset: 1 });
+      assert.equal(first.total, page.total);
+      assert.equal(second.total, page.total);
+      assert.notDeepEqual(first.items, second.items);
+      assert.deepEqual(first.items[0], page.items[0]);
+      assert.deepEqual(second.items[0], page.items[1]);
+      assert.equal(session.identity.id, admin);
+    });
+
+    await check('D7 me', async () => {
+      // A scoped person answers the coverage entry, the scope revision, and the names.
+      const scoped = await sessionOf(reader);
+      const me = await service.me(scoped);
+      assert.deepEqual(me.assetCoverage, [
+        { action: 'devices:read', coverage: 'scoped' },
+      ]);
+      assert.equal(me.scopeRevision, (await versionOf(reader)).scope_revision);
+      assert.deepEqual(me.assignments, [
+        {
+          roleName: 'S1B5 Runtime Reader',
+          collectionName: 'S1B5 Runtime Collection',
+        },
+      ]);
+      // A person with the full platform grant set answers every action and no assignment row.
+      const full = await service.me(await sessionOf(admin));
+      assert.deepEqual(
+        full.assetCoverage.map((row) => row.action),
+        CATALOG,
+      );
+      assert.ok(full.assetCoverage.every((row) => row.coverage === 'all'));
+      assert.deepEqual(full.assignments, []);
+      // A person without coverage answers no entry.
+      const none = await service.me(await sessionOf(nobody));
+      assert.deepEqual(none.assetCoverage, []);
+      assert.deepEqual(none.assignments, []);
+    });
+
+    await check('D8 saves through PostgreSQL', async () => {
+      const session = await sessionOf(admin);
+      const correlation = () => {
+        const id = randomUUID();
+        correlations.push(id);
+        return id;
+      };
+      // Role: create, save, and a refused delete while one assignment holds it.
+      const createdRole = await service.createRole(
+        session,
+        {
+          name: `S1B5 Created ${randomUUID().slice(0, 8)}`,
+          permissions: ['devices:read'],
+        },
+        correlation(),
+      );
+      roles.push(createdRole.role.roleId);
+      assert.equal(createdRole.role.revision, 1);
+      const savedRole = await service.saveRole(
+        session,
+        createdRole.role.roleId,
+        {
+          expectedRevision: 1,
+          name: 'S1B5 Saved Role',
+          permissions: ['devices:read', 'devices:write'],
+        },
+        correlation(),
+      );
+      assert.equal(savedRole.role.revision, 2);
+      // Collection: create, save, and delete.
+      const unitId = (
+        await sql(
+          'SELECT org_unit_id FROM cc.org_units WHERE customer_id=$1 ORDER BY org_unit_path LIMIT 1',
+          [customer],
+        )
+      ).rows[0].org_unit_id;
+      const createdCollection = await service.createCollection(
+        session,
+        { name: 'S1B5 Created Collection', entries: [entry(unitId)] },
+        correlation(),
+      );
+      collections.push(createdCollection.collection.collectionId);
+      assert.equal(createdCollection.collection.revision, 1);
+      const savedCollection = await service.saveCollection(
+        session,
+        createdCollection.collection.collectionId,
+        {
+          expectedRevision: 1,
+          name: 'S1B5 Saved Collection',
+          entries: [entry(unitId, true)],
+        },
+        correlation(),
+      );
+      assert.equal(savedCollection.collection.revision, 2);
+      // Assignment: create, then a role delete that answers 409 in-use with the real HINT.
+      const createdAssignment = await service.createAssignment(
+        session,
+        {
+          principalId: reader,
+          roleId: createdRole.role.roleId,
+          collectionId: createdCollection.collection.collectionId,
+        },
+        correlation(),
+      );
+      assignments.push(createdAssignment.assignment.assignmentId);
+      const refused = await expectHttp(
+        service.deleteRole(
+          session,
+          createdRole.role.roleId,
+          { expectedRevision: 2 },
+          correlation(),
+        ),
+        409,
+      );
+      assert.deepEqual(refused.body, { reason: 'in-use', assignmentCount: 1 });
+      // Delete the assignment, then the role and the collection.
+      const deletedAssignment = await service.deleteAssignment(
+        session,
+        createdAssignment.assignment.assignmentId,
+        correlation(),
+      );
+      assert.ok(deletedAssignment.receiptId);
+      const deletedRole = await service.deleteRole(
+        session,
+        createdRole.role.roleId,
+        { expectedRevision: 2 },
+        correlation(),
+      );
+      assert.ok(deletedRole.receiptId);
+      const remainingRoles = await service.roles();
+      assert.equal(
+        remainingRoles.items.some(
+          (item) => item.roleId === createdRole.role.roleId,
+        ),
+        false,
+      );
+      const deletedCollection = await service.deleteCollection(
+        session,
+        createdCollection.collection.collectionId,
+        { expectedRevision: 2 },
+        correlation(),
+      );
+      assert.ok(deletedCollection.receiptId);
+    });
+
+    await check('D9 phase 2 refuses before a statement', async () => {
+      const phaseTwo = new AccessService(
+        { deployment: { phase: 2 } },
+        {
+          connection: {
+            query: () => {
+              throw new Error('The phase 2 service ran a statement.');
+            },
+          },
+        },
+      );
+      const session = await sessionOf(admin);
+      await expectHttp(phaseTwo.me(session), 404);
+      await expectHttp(phaseTwo.roles(), 404);
+      await expectHttp(
+        phaseTwo.createRole(
+          session,
+          { name: 'S1B5 Phase Two', permissions: [] },
+          randomUUID(),
+        ),
+        404,
+      );
+    });
+  } finally {
+    if (outsiderCreated) {
+      const adminSession = await connect('postgres', 'cc-app');
+      try {
+        await adminSession.query(
+          `REVOKE CONNECT ON DATABASE "cc-app" FROM "${outsiderName}"`,
+        );
+        await adminSession.query(
+          `REVOKE USAGE ON SCHEMA cc FROM "${outsiderName}"`,
+        );
+        await adminSession.query(`DROP ROLE "${outsiderName}"`);
+      } finally {
+        await close(adminSession);
+      }
+    }
+    await sql(
+      'DELETE FROM cc.access_assignments WHERE principal_id=ANY($1::uuid[]) OR assignment_id=ANY($2::uuid[])',
+      [principals, assignments],
+    );
+    await sql(
+      'DELETE FROM cc.org_unit_collection_entries WHERE collection_id=ANY($1::uuid[])',
+      [collections],
+    );
+    await sql(
+      'DELETE FROM cc.org_unit_collections WHERE collection_id=ANY($1::uuid[])',
+      [collections],
+    );
+    await sql(
+      'DELETE FROM cc.access_role_actions WHERE role_id=ANY($1::uuid[])',
+      [roles],
+    );
+    await sql('DELETE FROM cc.access_roles WHERE role_id=ANY($1::uuid[])', [
+      roles,
+    ]);
+    await sql(
+      'DELETE FROM cc.application_grants WHERE principal_id=ANY($1::uuid[])',
+      [principals],
+    );
+    await sql(
+      'DELETE FROM cc.access_definition_changes WHERE actor_id=ANY($1::uuid[])',
+      [principals],
+    );
+    await sql(
+      'DELETE FROM cc.security_events WHERE actor_id=ANY($1::uuid[]) OR correlation_id=ANY($2::uuid[])',
+      [principals, correlations],
+    );
+    await sql(
+      'DELETE FROM cc.application_access_changes WHERE actor_id=ANY($1::uuid[])',
+      [principals],
+    );
+    await sql(
+      'DELETE FROM cc.application_principals WHERE id=ANY($1::uuid[])',
+      [principals],
+    );
+    await sql('DELETE FROM cc.org_units WHERE customer_id=$1', [customer]);
+    for (const item of saved.units)
+      await sql(
+        `INSERT INTO cc.org_units(customer_id,org_unit_id,org_unit_path,parent_org_unit_id,name,observed_at)
+          VALUES($1,$2,$3,$4,$5,$6)`,
+        [
+          item.customer_id,
+          item.org_unit_id,
+          item.org_unit_path,
+          item.parent_org_unit_id,
+          item.name,
+          item.observed_at,
+        ],
+      );
+    await sql('DELETE FROM cc.org_unit_hierarchy WHERE customer_id=$1', [
+      customer,
+    ]);
+    if (saved.hierarchy)
+      await sql(
+        `INSERT INTO cc.org_unit_hierarchy(customer_id,revision,refreshed_at,unit_count,failure,failed_at)
+          VALUES($1,$2,$3,$4,$5,$6)`,
+        [
+          saved.hierarchy.customer_id,
+          saved.hierarchy.revision,
+          saved.hierarchy.refreshed_at,
+          saved.hierarchy.unit_count,
+          saved.hierarchy.failure,
+          saved.hierarchy.failed_at,
+        ],
+      );
+    for (const item of saved.entries)
+      await sql(
+        'UPDATE cc.org_unit_collection_entries SET last_known_path=$3 WHERE collection_id=$1 AND org_unit_id=$2',
+        [item.collection_id, item.org_unit_id, item.last_known_path],
+      );
+    await sql(`UPDATE cc.google_connection SET active=$1 WHERE singleton`, [
+      saved.connection.active,
+    ]);
+    const remainingChanges = await count(
+      'access_definition_changes',
+      'WHERE actor_id=ANY($1::uuid[])',
+      [principals],
+    );
+    const remainingEvents = await count(
+      'security_events',
+      'WHERE actor_id=ANY($1::uuid[]) OR correlation_id=ANY($2::uuid[])',
+      [principals, correlations],
+    );
+    if (remainingChanges)
+      failures.push(`cleanup: ${remainingChanges} access receipts remain`);
+    if (remainingEvents)
+      failures.push(`cleanup: ${remainingEvents} security events remain`);
+  }
+
+  if (failures.length)
+    throw new Error(`access routes: ${failures.join(' | ')}`);
+  return results;
+}

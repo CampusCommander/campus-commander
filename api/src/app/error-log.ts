@@ -57,14 +57,67 @@ const secretNumbers = new Set<string>();
 let secretsComplete = true;
 
 /**
+ * The mark of one request. The statement layer sets it after a completed statement, and a later
+ * refusal reads it (OU slice S1, design section 3.9). A suppression count covers the async branch
+ * of a replayable transaction and of the principal read of `authenticate`.
+ */
+interface RequestMark {
+  marked: boolean;
+}
+
+interface RequestScopeStore {
+  request: LogRequest;
+  mark: RequestMark;
+  /** How many `withoutMark` callbacks enclose this async branch. The mark stays shared. */
+  suppressed: number;
+}
+
+/**
  * The request of the current async call chain. A warning runs after the body parser, so it reads
  * the parsed request body at the moment it writes, not the empty body of the first middleware.
  */
-const requestScope = new AsyncLocalStorage<{ request: LogRequest }>();
+const requestScope = new AsyncLocalStorage<RequestScopeStore>();
 
-/** Run the rest of one request inside its log scope. */
+/** Run the rest of one request inside its log scope. The request starts unmarked. */
 export function runWithRequest<T>(request: LogRequest, run: () => T): T {
-  return requestScope.run({ request }, run);
+  return requestScope.run(
+    { request, mark: { marked: false }, suppressed: 0 },
+    run,
+  );
+}
+
+/**
+ * Capture the mark of the request in this async call chain. The returned function sets it, and it
+ * does nothing outside a request scope. A caller captures it when it sends a statement, so a pool
+ * callback cannot mark another request (S1 design :213-216).
+ *
+ * The suppression of the dispatching branch is captured here, not read when the statement
+ * completes. A sibling callback of the same request that is still suppressed cannot then exempt
+ * completed work outside its own branch (design section 3.9).
+ */
+export function captureRequestMark(): () => void {
+  const store = requestScope.getStore();
+  if (!store) return () => undefined;
+  const eligible = store.suppressed === 0;
+  return () => {
+    if (eligible) store.mark.marked = true;
+  };
+}
+
+/** True when the request in this async call chain holds one completed statement (EC19). */
+export function requestMarked(): boolean {
+  return requestScope.getStore()?.mark.marked === true;
+}
+
+/**
+ * Run a callback whose statements set no mark (S1 design :213-216). The suppression covers only
+ * the async branch of the callback and keeps the request's mark, so a sibling statement of the
+ * same request stays eligible when it completes (design section 3.9).
+ */
+export function withoutMark<T>(run: () => T | Promise<T>): T | Promise<T> {
+  const store = requestScope.getStore();
+  if (!store) return run();
+  return requestScope.run({ ...store, suppressed: store.suppressed + 1 }, run);
 }
 
 interface Collector {
