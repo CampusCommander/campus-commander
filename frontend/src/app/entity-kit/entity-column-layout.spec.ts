@@ -308,9 +308,7 @@ describe('the check', () => {
     const layout = layoutFromColumnState([column('status', { width: 130 })]);
     storage.items.set(key, JSON.stringify(layout));
     // Without the active columns, the removed attribute keeps the comparison unequal.
-    expect(
-      isDefaultColumnLayout('users', layout, { definitions }),
-    ).toBe(false);
+    expect(isDefaultColumnLayout('users', layout, { definitions })).toBe(false);
     writeColumnLayout(
       'users',
       principal,
@@ -441,9 +439,7 @@ describe('the late attribute set', () => {
     const current = layoutFromColumnState([
       column('serialNumber', { width: 260 }),
     ]);
-    expect(
-      mergeColumnLayout(saved, current, ['attr:two']).columns,
-    ).toEqual([
+    expect(mergeColumnLayout(saved, current, ['attr:two']).columns).toEqual([
       { colId: 'serialNumber', hide: false, width: 260, pinned: null },
       { colId: 'attr:two', hide: true, width: 165, pinned: null },
     ]);

@@ -647,16 +647,11 @@ export class DeviceGrid implements OnInit {
     );
     for (const item of layout.columns)
       if (grouped.has(item.colId)) item.hide = false;
-    writeColumnLayout(
-      DEVICE_GRID_ID,
-      this.principal(),
-      layout,
-      {
-        ...DEVICE_LAYOUT_OPTIONS,
-        // R4: a column that the grid no longer holds leaves the default comparison.
-        active: layout.columns.map((item) => item.colId),
-      },
-    );
+    writeColumnLayout(DEVICE_GRID_ID, this.principal(), layout, {
+      ...DEVICE_LAYOUT_OPTIONS,
+      // R4: a column that the grid no longer holds leaves the default comparison.
+      active: layout.columns.map((item) => item.colId),
+    });
   }
 
   /** A waiting save runs at once, at the grid destroy and at the window pagehide (E4). */

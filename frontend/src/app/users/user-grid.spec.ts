@@ -559,9 +559,7 @@ it('S G10 keeps the selection column at its definition settings', () => {
   });
   ready();
   expect(
-    columnState().find(
-      (column) => column.colId === 'ag-Grid-SelectionColumn',
-    ),
+    columnState().find((column) => column.colId === 'ag-Grid-SelectionColumn'),
   ).toMatchObject({ hide: false, width: 50, pinned: 'left' });
   expect(
     columnState().find((column) => column.colId === 'status'),
@@ -584,9 +582,7 @@ it('S G12 keeps the entry at Reset Columns during the pending view', () => {
   vi.useFakeTimers();
   api.resetColumnState();
   expect(storage.items.get(key)).toBe(JSON.stringify(saved));
-  expect(storage.calls.filter((call) => call.startsWith('remove'))).toEqual(
-    [],
-  );
+  expect(storage.calls.filter((call) => call.startsWith('remove'))).toEqual([]);
 
   fixture.componentRef.setInput('pendingIds', null);
   fixture.detectChanges();

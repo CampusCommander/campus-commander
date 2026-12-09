@@ -236,8 +236,7 @@ export function isDefaultColumnLayout(
   const active = options.active ? new Set(options.active) : null;
   const expected = (defaultColumns.get(gridId) ?? [])
     .filter(
-      (item) =>
-        !omitted.has(item.colId) && (!active || active.has(item.colId)),
+      (item) => !omitted.has(item.colId) && (!active || active.has(item.colId)),
     )
     .map((item) => ({ ...item }));
   const known = new Set(expected.map((item) => item.colId));
