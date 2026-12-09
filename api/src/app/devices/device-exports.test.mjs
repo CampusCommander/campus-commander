@@ -829,9 +829,11 @@ test('A1 the route checks the coverage of the three actions in order and no gran
   // A refusal of either later action answers 403 before any selection or create statement.
   for (const missing of ['devices:bulk-actions', 'devices:export']) {
     reset({
-      actions: ['devices:read', 'devices:bulk-actions', 'devices:export'].filter(
-        (action) => action !== missing,
-      ),
+      actions: [
+        'devices:read',
+        'devices:bulk-actions',
+        'devices:export',
+      ].filter((action) => action !== missing),
     });
     const refused = await post('/api/devices/exports', editRequest());
     assert.equal(

@@ -49,7 +49,9 @@ export const DEVICE_EXPORT_ACTIONS: readonly AssetAction[] = [
 ];
 
 /** A download checks the job visibility and this read action (design section 1). */
-export const DEVICE_EXPORT_FILE_ACTIONS: readonly AssetAction[] = ['devices:read'];
+export const DEVICE_EXPORT_FILE_ACTIONS: readonly AssetAction[] = [
+  'devices:read',
+];
 
 /** The export display ID of the file route. Another prefix names no export job. */
 const exportDisplayId = /^EXP-\d{3,}$/;

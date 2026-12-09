@@ -149,7 +149,10 @@ test('the omitted count defaults to zero and refuses a value that is not a count
   // A receipt of a build before the key parses through the default, so every stored answer reads 0.
   assert.equal(deviceExportReceiptSchema.parse(receipt).omittedCount, 0);
   for (const omittedCount of [0, 50_000]) {
-    const parsed = deviceExportReceiptSchema.parse({ ...receipt, omittedCount });
+    const parsed = deviceExportReceiptSchema.parse({
+      ...receipt,
+      omittedCount,
+    });
     assert.equal(parsed.omittedCount, omittedCount);
   }
   for (const omittedCount of [-1, 1.5, '2']) {
