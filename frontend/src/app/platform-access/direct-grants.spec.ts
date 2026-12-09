@@ -56,6 +56,27 @@ async function openEditor(
       return reviewAnswer(body) ?? new Response('{}', { status: 500 });
     if (path.includes('/receipts'))
       return new Response(JSON.stringify({ items: [], offset: 0, total: 0 }));
+    if (path === '/api/customer')
+      return new Response(
+        JSON.stringify({
+          customer: {
+            customerId: 'C0123456',
+            primaryDomain: 'example.org',
+            settings: { displayName: 'Fixture district' },
+            revision: 1,
+            lastRequestId: null,
+            onboarding: {
+              customerConfirmedAt: new Date().toISOString(),
+              settingsConfirmedAt: null,
+              lastGoogleObservationAt: new Date().toISOString(),
+            },
+          },
+        }),
+      );
+    if (path.startsWith('/api/schools'))
+      return new Response(
+        JSON.stringify({ total: 0, items: [], limit: 20, offset: 0 }),
+      );
     if (path.includes('?offset='))
       return new Response(
         JSON.stringify({ items: [principal], total: 1, offset: 0, limit: 50 }),
@@ -279,6 +300,39 @@ it('sends no asset grant of a district or school scope', async () => {
     action: 'customer:read',
     scope: { kind: 'district', customerId: 'C0123456' },
   });
+});
+
+it('lists no asset action in the Actions for this resource group', async () => {
+  const { fixture, element, click, open } = await openEditor([
+    { action: 'customer:read', scope: { kind: 'platform' } },
+  ]);
+  await open();
+  await click('Choose district or school');
+  await vi.waitFor(() => {
+    fixture.detectChanges();
+    expect(
+      [...element.querySelectorAll('button')].some((item) =>
+        item.textContent?.trim().startsWith('Select district'),
+      ),
+    ).toBe(true);
+  });
+  const choose = [...element.querySelectorAll('button')].find((item) =>
+    item.textContent?.trim().startsWith('Select district'),
+  );
+  choose?.click();
+  fixture.detectChanges();
+  await fixture.whenStable();
+  fixture.detectChanges();
+  const legend = [...element.querySelectorAll('legend')].find(
+    (item) => item.textContent?.trim() === 'Actions for this resource',
+  );
+  expect(legend).toBeDefined();
+  const labels = [
+    ...legend!.closest('fieldset')!.querySelectorAll('mat-checkbox'),
+  ].map((item) => item.textContent?.trim());
+  expect(labels.length).toBeGreaterThan(0);
+  for (const action of ASSET_ACTIONS)
+    expect(labels).not.toContain(assetActionLabels[action]);
 });
 
 it('shows the drafted refusal text and keeps the edits', async () => {
