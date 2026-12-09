@@ -195,6 +195,18 @@ describe('the apply', () => {
     ]);
     expect(state).toEqual([
       { colId: 'model', hide: true, width: 240, pinned: null },
+      {
+        colId: 'ag-Grid-SelectionColumn',
+        hide: false,
+        width: 50,
+        pinned: 'left',
+      },
+      {
+        colId: 'ag-Grid-AutoColumn-orgUnitPath',
+        hide: false,
+        width: 220,
+        pinned: 'left',
+      },
       { colId: 'serialNumber', hide: false, width: 200, pinned: null },
     ]);
   });

@@ -286,7 +286,8 @@ export function columnStateFromLayout(
     });
   }
   for (const column of defaults) {
-    if (named.has(column.colId) || isServiceColumnId(column.colId)) continue;
+    // A service column never takes stored settings, and it keeps its place in the order.
+    if (named.has(column.colId)) continue;
     state.push({
       colId: column.colId,
       hide: column.hide === true,
