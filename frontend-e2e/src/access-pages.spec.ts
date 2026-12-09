@@ -1,0 +1,754 @@
+import { mkdirSync } from 'node:fs';
+import { expect, test, type Page } from '@playwright/test';
+import { installLiveStreams } from './live-streams';
+
+/**
+ * Card S1-F1: the Roles and Access assignments pages.
+ *
+ * The mocked API answers every access route. States 01, 02, 05, 06, 10, and 12 follow the
+ * approved PNGs under `docs/ui/designs/`. B1 checks the focus return, B2 writes the shots,
+ * and B3 checks one request per write.
+ */
+
+const scratch = process.env['ACCESS_SHOTS'] ?? 'test-results/access-shots';
+test.beforeAll(() => mkdirSync(scratch, { recursive: true }));
+test.use({
+  viewport: { width: 1440, height: 900 },
+  timezoneId: 'America/New_York',
+});
+
+const uuid = (n: number) =>
+  `00000000-0000-4000-8000-${String(n).padStart(12, '0')}`;
+
+const grants = [
+  { action: 'platform-users:read', scope: { kind: 'platform' } },
+  { action: 'platform-users:manage', scope: { kind: 'platform' } },
+];
+
+const AREAS = [
+  {
+    area: 'devices',
+    permissions: [
+      ['devices:read', 'Device Read', []],
+      ['devices:write', 'Device Write', ['devices:read']],
+      ['devices:deprovision', 'Device Deprovision', ['devices:read']],
+      ['devices:bulk-actions', 'Device Bulk Actions', ['devices:read']],
+      ['devices:commands', 'Device Commands', ['devices:read']],
+      ['devices:wipe', 'Device Wipe', ['devices:read']],
+      ['devices:status', 'Device Status', ['devices:read']],
+      ['devices:export', 'Device Export', ['devices:read']],
+    ],
+  },
+  {
+    area: 'users',
+    permissions: [
+      ['users:read', 'User Read', []],
+      ['users:schema-manage', 'User Schema Manage', []],
+      ['users:write', 'User Write', ['users:read']],
+      ['users:bulk-actions', 'User Bulk Actions', ['users:read']],
+    ],
+  },
+  {
+    area: 'jobs',
+    permissions: [
+      ['jobs:read', 'Job Read', []],
+      ['jobs:manage', 'Job Manage', ['jobs:read']],
+    ],
+  },
+] as const;
+
+const catalog = {
+  areas: AREAS.map((area) => ({
+    area: area.area,
+    permissions: area.permissions.map(([action, label, includes]) => ({
+      action,
+      label,
+      includes,
+      wholeDomain: action === 'users:schema-manage',
+    })),
+  })),
+};
+
+const BT = [
+  'devices:read',
+  'devices:write',
+  'devices:bulk-actions',
+  'devices:commands',
+  'devices:status',
+  'users:read',
+];
+const TECH_LEAD = ['devices:read', 'users:read', 'jobs:read'];
+
+interface MockState {
+  roles: ReturnType<typeof roleRow>[];
+  details: Record<string, Record<string, unknown>>;
+  assignments: ReturnType<typeof assignmentRow>[];
+  writes: { path: string; body: unknown }[];
+}
+
+function roleRow(
+  n: number,
+  name: string,
+  builtin: 'platform-admin' | 'asset-super-admin' | null,
+  permissionCount: number,
+  assignmentCount: number,
+  revision = 1,
+) {
+  return {
+    roleId: uuid(n),
+    name,
+    builtin,
+    permissionCount,
+    assignmentCount,
+    revision,
+  };
+}
+
+function roleDetail(
+  n: number,
+  name: string,
+  permissions: string[],
+  revision = 1,
+) {
+  return {
+    roleId: uuid(n),
+    name,
+    builtin: null,
+    revision,
+    permissions,
+    coverage: permissions,
+  };
+}
+
+function assignmentRow(
+  n: number | null,
+  principal: number,
+  displayName: string,
+  role: number,
+  roleName: string,
+  builtin: 'platform-admin' | 'asset-super-admin' | null,
+  collection: number | null,
+  collectionName: string | null,
+) {
+  return {
+    assignmentId: n === null ? null : uuid(n),
+    principal: { id: uuid(principal), displayName, enabled: true },
+    role: { roleId: uuid(role), name: roleName, builtin },
+    collection:
+      collection === null
+        ? null
+        : { collectionId: uuid(collection), name: collectionName },
+    source: n === null ? 'platform-users' : 'assignment',
+  };
+}
+
+function initial(): MockState {
+  return {
+    roles: [
+      roleRow(1, 'Asset Super Admin', 'asset-super-admin', 14, 1),
+      roleRow(2, 'Platform Admin', 'platform-admin', 14, 1),
+      roleRow(3, 'Building Technician', null, BT.length, 1, 3),
+      roleRow(4, 'Tech Lead', null, TECH_LEAD.length, 1),
+    ],
+    details: {
+      [uuid(1)]: {
+        roleId: uuid(1),
+        name: 'Asset Super Admin',
+        builtin: 'asset-super-admin',
+        revision: 1,
+        permissions: AREAS.flatMap((area) =>
+          area.permissions.map(([action]) => action),
+        ),
+        coverage: AREAS.flatMap((area) =>
+          area.permissions.map(([action]) => action),
+        ),
+      },
+      [uuid(2)]: {
+        roleId: uuid(2),
+        name: 'Platform Admin',
+        builtin: 'platform-admin',
+        revision: 1,
+        permissions: AREAS.flatMap((area) =>
+          area.permissions.map(([action]) => action),
+        ),
+        coverage: AREAS.flatMap((area) =>
+          area.permissions.map(([action]) => action),
+        ),
+      },
+      [uuid(3)]: roleDetail(3, 'Building Technician', BT, 3),
+      [uuid(4)]: roleDetail(4, 'Tech Lead', TECH_LEAD),
+    },
+    assignments: [
+      assignmentRow(
+        null,
+        10,
+        'admin@example.org',
+        2,
+        'Platform Admin',
+        'platform-admin',
+        null,
+        null,
+      ),
+      assignmentRow(
+        12,
+        11,
+        'park@example.org',
+        1,
+        'Asset Super Admin',
+        'asset-super-admin',
+        null,
+        null,
+      ),
+      assignmentRow(
+        13,
+        12,
+        'diaz@example.org',
+        4,
+        'Tech Lead',
+        null,
+        22,
+        'North Cluster',
+      ),
+      assignmentRow(
+        14,
+        13,
+        'lee@example.org',
+        3,
+        'Building Technician',
+        null,
+        23,
+        'Smith Elementary',
+      ),
+    ],
+    writes: [],
+  };
+}
+
+const collections = [
+  {
+    collectionId: uuid(21),
+    name: 'Jones Middle',
+    entryCount: 2,
+    missingCount: 0,
+    assignmentCount: 1,
+    revision: 1,
+  },
+  {
+    collectionId: uuid(22),
+    name: 'North Cluster',
+    entryCount: 3,
+    missingCount: 0,
+    assignmentCount: 1,
+    revision: 1,
+  },
+  {
+    collectionId: uuid(23),
+    name: 'Smith Elementary',
+    entryCount: 2,
+    missingCount: 0,
+    assignmentCount: 1,
+    revision: 1,
+  },
+];
+
+const people = [
+  ['admin@example.org', 10, true],
+  ['park@example.org', 11, true],
+  ['diaz@example.org', 12, true],
+  ['lee@example.org', 13, true],
+  ['gone@example.org', 14, false],
+] as const;
+
+interface MockOptions {
+  emptyRoles?: boolean;
+  theme?: 'light' | 'dark';
+}
+
+async function signIn(page: Page, options: MockOptions = {}) {
+  await installLiveStreams(page);
+  const state = initial();
+  if (options.emptyRoles)
+    state.roles = state.roles
+      .filter((role) => role.builtin !== null)
+      .map((role) =>
+        role.builtin === 'asset-super-admin'
+          ? { ...role, assignmentCount: 0 }
+          : role,
+      );
+
+  await page.route('**/api/**', async (route) => {
+    const request = route.request();
+    const url = new URL(request.url());
+    const path = url.pathname;
+    const method = request.method();
+    const body = method === 'POST' ? request.postDataJSON() : null;
+    if (path === '/api/application')
+      return route.fulfill({
+        json: {
+          phase: 3,
+          authenticationConfigured: true,
+          version: 'development',
+          build: 'client-review',
+        },
+      });
+    if (path === '/api/auth/session')
+      return route.fulfill({
+        json: {
+          identity: {
+            id: uuid(99),
+            displayName: 'District operator',
+            permissionVersion: 1,
+            permissions: [],
+            grants,
+            preferences: {
+              theme: options.theme ?? 'light',
+              navigationCollapsed: false,
+            },
+          },
+          csrfToken: 'a'.repeat(64),
+          expiresAt: new Date(Date.now() + 3_600_000).toISOString(),
+        },
+      });
+    if (path === '/api/auth/preferences')
+      return route.fulfill({ json: body ?? {} });
+    if (path === '/api/customer')
+      return route.fulfill({ json: { customer: null } });
+    if (path === '/api/jobs/activity')
+      return route.fulfill({ json: { summary: null } });
+    if (path === '/api/access/permissions')
+      return route.fulfill({ json: catalog });
+    if (path === '/api/access/roles' && method === 'GET')
+      return route.fulfill({ json: { items: state.roles } });
+    if (path === '/api/access/roles' && method === 'POST') {
+      state.writes.push({ path, body });
+      const role = {
+        ...roleRow(9, body.name, null, body.permissions.length, 0),
+        roleId: uuid(9),
+      };
+      state.roles.push(role);
+      state.details[role.roleId] = roleDetail(9, role.name, body.permissions);
+      return route.fulfill({
+        status: 201,
+        json: {
+          receiptId: uuid(30),
+          correlationId: uuid(31),
+          role: {
+            roleId: role.roleId,
+            name: role.name,
+            builtin: null,
+            revision: 1,
+            permissions: body.permissions,
+          },
+          affectedPrincipals: 0,
+        },
+      });
+    }
+    const roleMatch = path.match(/^\/api\/access\/roles\/([^/]+)$/);
+    if (roleMatch && method === 'GET') {
+      const detail = state.details[roleMatch[1]];
+      return detail
+        ? route.fulfill({ json: detail })
+        : route.fulfill({ status: 404, json: {} });
+    }
+    if (roleMatch && method === 'POST') {
+      state.writes.push({ path, body });
+      const role = state.roles.find((item) => item.roleId === roleMatch[1]);
+      if (!role) return route.fulfill({ status: 404, json: {} });
+      role.name = body.name;
+      role.permissionCount = body.permissions.length;
+      role.revision += 1;
+      state.details[role.roleId] = roleDetail(
+        9,
+        body.name,
+        body.permissions,
+        role.revision,
+      );
+      state.details[role.roleId] = {
+        ...state.details[role.roleId],
+        roleId: role.roleId,
+        builtin: role.builtin,
+      };
+      return route.fulfill({
+        json: {
+          receiptId: uuid(30),
+          correlationId: uuid(31),
+          role: {
+            roleId: role.roleId,
+            name: role.name,
+            builtin: role.builtin,
+            revision: role.revision,
+            permissions: body.permissions,
+          },
+          affectedPrincipals: 1,
+        },
+      });
+    }
+    const deleteRole = path.match(/^\/api\/access\/roles\/([^/]+)\/delete$/);
+    if (deleteRole && method === 'POST') {
+      state.writes.push({ path, body });
+      state.roles = state.roles.filter((role) => role.roleId !== deleteRole[1]);
+      return route.fulfill({
+        json: {
+          receiptId: uuid(30),
+          correlationId: uuid(31),
+          affectedPrincipals: 1,
+        },
+      });
+    }
+    if (path === '/api/access/collections')
+      return route.fulfill({ json: { items: collections } });
+    if (path === '/api/access/assignments' && method === 'GET') {
+      const offset = Number(url.searchParams.get('offset') ?? 0);
+      const limit = Number(url.searchParams.get('limit') ?? 100);
+      return route.fulfill({
+        json: {
+          total: state.assignments.length,
+          items: state.assignments.slice(offset, offset + limit),
+        },
+      });
+    }
+    if (path === '/api/access/assignments' && method === 'POST') {
+      state.writes.push({ path, body });
+      const principal = people.find(
+        (person) => uuid(person[1]) === body.principalId,
+      );
+      const role = state.roles.find((item) => item.roleId === body.roleId);
+      const collection = collections.find(
+        (item) => item.collectionId === body.collectionId,
+      );
+      const assignmentId = uuid(40);
+      state.assignments.push({
+        assignmentId,
+        principal: {
+          id: body.principalId,
+          displayName: principal?.[0] ?? 'person@example.org',
+          enabled: true,
+        },
+        role: {
+          roleId: body.roleId,
+          name: role?.name ?? 'Role',
+          builtin: role?.builtin ?? null,
+        },
+        collection: collection
+          ? { collectionId: collection.collectionId, name: collection.name }
+          : null,
+        source: 'assignment',
+      });
+      return route.fulfill({
+        status: 201,
+        json: {
+          receiptId: uuid(30),
+          correlationId: uuid(31),
+          assignment: {
+            assignmentId,
+            principalId: body.principalId,
+            roleId: body.roleId,
+            collectionId: body.collectionId,
+          },
+          affectedPrincipals: 1,
+        },
+      });
+    }
+    const deleteAssignment = path.match(
+      /^\/api\/access\/assignments\/([^/]+)\/delete$/,
+    );
+    if (deleteAssignment && method === 'POST') {
+      state.writes.push({ path, body });
+      state.assignments = state.assignments.filter(
+        (item) => item.assignmentId !== deleteAssignment[1],
+      );
+      return route.fulfill({
+        json: {
+          receiptId: uuid(30),
+          correlationId: uuid(31),
+          affectedPrincipals: 1,
+        },
+      });
+    }
+    if (path === '/api/platform-users') {
+      const offset = Number(url.searchParams.get('offset') ?? 0);
+      const limit = Number(url.searchParams.get('limit') ?? 100);
+      const items = people.map(([displayName, id, enabled]) => ({
+        id: uuid(id),
+        issuer: 'https://identity.example.invalid',
+        subject: `subject-${id}`,
+        displayName,
+        enabled,
+        permissionVersion: 1,
+        permissions: [],
+        grants: [],
+      }));
+      return route.fulfill({
+        json: {
+          total: items.length,
+          offset,
+          limit,
+          items: items.slice(offset, offset + limit),
+        },
+      });
+    }
+    return route.fulfill({ status: 404, json: {} });
+  });
+  return state;
+}
+
+async function openRoles(page: Page, options: MockOptions = {}) {
+  const state = await signIn(page, options);
+  await page.clock.setFixedTime(new Date('2026-11-30T14:46:00Z'));
+  await page.goto('/access/roles');
+  await expect(
+    page.getByRole('heading', { name: 'Roles', exact: true }),
+  ).toBeVisible();
+  await expect(
+    page.getByRole('table', { name: 'Roles', exact: true }),
+  ).toBeVisible();
+  await page.evaluate(() => document.fonts.ready);
+  return state;
+}
+
+async function shot(page: Page, name: string) {
+  await page.mouse.move(8, 892);
+  await page.waitForTimeout(300);
+  await page.screenshot({
+    path: `${scratch}/${name}.png`,
+    animations: 'disabled',
+    caret: 'hide',
+  });
+}
+
+const dialog = (page: Page) => page.getByRole('dialog');
+
+async function openBuildingTechnician(page: Page) {
+  await page
+    .getByRole('button', { name: 'Open role Building Technician' })
+    .click();
+  await expect(dialog(page)).toBeVisible();
+  await expect(dialog(page).getByLabel('Role name')).toHaveValue(
+    'Building Technician',
+  );
+}
+
+test('B2 state 01: the roles list', async ({ page }) => {
+  await openRoles(page);
+  const table = page.getByRole('table', { name: 'Roles', exact: true });
+  await expect(table.getByRole('row')).toHaveCount(5);
+  await expect(
+    table.getByRole('row', { name: /Platform Admin/ }),
+  ).toContainText('All');
+  await expect(
+    table.getByRole('row', { name: /Asset Super Admin/ }),
+  ).toContainText('14');
+  await expect(
+    page.getByRole('button', { name: 'Open role Platform Admin' }),
+  ).toHaveCount(0);
+  await shot(page, '01-roles-list');
+});
+
+test('B2 state 02: the role editor', async ({ page }) => {
+  await openRoles(page);
+  await openBuildingTechnician(page);
+  await expect(
+    dialog(page).getByRole('button', { name: 'Save role' }),
+  ).toBeDisabled();
+  await expect(
+    dialog(page).getByRole('button', { name: 'Delete role' }),
+  ).toBeDisabled();
+  await expect(dialog(page)).toContainText(
+    '1 access assignment uses this role',
+  );
+  await shot(page, '02-role-editor');
+});
+
+test('B2 state 05: the access assignments list', async ({ page }) => {
+  await signIn(page);
+  await page.clock.setFixedTime(new Date('2026-11-30T14:46:00Z'));
+  await page.goto('/access/assignments');
+  await expect(
+    page.getByRole('heading', { name: 'Access assignments', exact: true }),
+  ).toBeVisible();
+  const table = page.getByRole('table', {
+    name: 'Access assignments',
+    exact: true,
+  });
+  await expect(table.getByRole('row')).toHaveCount(5);
+  await expect(
+    table.getByRole('row', { name: /admin@example.org/ }).getByRole('button'),
+  ).toHaveCount(0);
+  await expect(
+    table.getByRole('row', { name: /park@example.org/ }),
+  ).toContainText('All assets');
+  await shot(page, '05-assignments-list');
+});
+
+test('B2 state 06: the assignment editor', async ({ page }) => {
+  await signIn(page);
+  await page.clock.setFixedTime(new Date('2026-11-30T14:46:00Z'));
+  await page.goto('/access/assignments');
+  await page.getByRole('button', { name: 'Create access assignment' }).click();
+  await expect(dialog(page)).toBeVisible();
+  await dialog(page).getByRole('combobox', { name: 'Platform user' }).click();
+  await page.getByRole('option', { name: 'lee@example.org' }).click();
+  await dialog(page).getByRole('combobox', { name: 'Role' }).click();
+  await page.getByRole('option', { name: 'Building Technician' }).click();
+  await expect(
+    dialog(page).getByRole('combobox', { name: 'OrgUnit collection' }),
+  ).toBeVisible();
+  await dialog(page)
+    .getByRole('combobox', { name: 'OrgUnit collection' })
+    .click();
+  await page.getByRole('option', { name: 'Jones Middle' }).click();
+  await shot(page, '06-assignment-editor');
+});
+
+test('B2 state 10: the saved note', async ({ page }) => {
+  await openRoles(page);
+  await openBuildingTechnician(page);
+  await dialog(page).getByRole('checkbox', { name: 'Device Write' }).click();
+  await dialog(page).getByRole('button', { name: 'Save role' }).click();
+  await expect(dialog(page)).toHaveCount(0);
+  await expect(page.locator('.saved-note')).toContainText(
+    'Building Technician saved · 1 access assignment uses it',
+  );
+  await expect(page.locator('.saved-note')).not.toContainText('session');
+  await shot(page, '10-access-saved');
+});
+
+test('B2 state 12: the roles empty state', async ({ page }) => {
+  await openRoles(page, { emptyRoles: true });
+  await expect(
+    page.getByRole('heading', { name: 'No custom roles yet' }),
+  ).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Create role' })).toHaveCount(
+    1,
+  );
+  await expect(page.getByRole('button', { name: 'Create role' })).toBeVisible();
+  await shot(page, '12-roles-empty');
+});
+
+test('B2 dark states 01 and 02', async ({ page }) => {
+  await openRoles(page, { theme: 'dark' });
+  await shot(page, '01-roles-list-dark');
+  await openBuildingTechnician(page);
+  await shot(page, '02-role-editor-dark');
+});
+
+test('B1: focus returns to the opener and stays inside the dialog', async ({
+  page,
+}) => {
+  await openRoles(page);
+  const opener = page.getByRole('button', {
+    name: 'Open role Building Technician',
+  });
+  await opener.click();
+  await expect(dialog(page)).toBeVisible();
+  await page.keyboard.press('Escape');
+  await expect(dialog(page)).toHaveCount(0);
+  await expect(opener).toBeFocused();
+
+  await opener.click();
+  await dialog(page).getByRole('button', { name: 'Cancel' }).click();
+  await expect(opener).toBeFocused();
+
+  await opener.click();
+  await expect(dialog(page)).toBeVisible();
+  await expect(dialog(page).getByLabel('Role name')).toHaveValue(
+    'Building Technician',
+  );
+  for (let index = 0; index < 20; index += 1) {
+    await page.keyboard.press('Tab');
+    const inside = await page.evaluate(() =>
+      Boolean(
+        document
+          .querySelector('[role="dialog"]')
+          ?.contains(document.activeElement),
+      ),
+    );
+    expect(inside, `Tab ${index + 1}`).toBe(true);
+  }
+  await dialog(page).getByRole('checkbox', { name: 'Device Write' }).click();
+  await dialog(page).getByRole('button', { name: 'Save role' }).click();
+  await expect(dialog(page)).toHaveCount(0);
+  await expect(opener).toBeFocused();
+});
+
+test('B3: each write sends one request with its body', async ({ page }) => {
+  const state = await openRoles(page);
+  await page.locator('#create-role-toolbar').click();
+  await expect(dialog(page)).toBeVisible();
+  await dialog(page).getByLabel('Role name').fill('Walk Technician');
+  await dialog(page).getByRole('checkbox', { name: 'Device Write' }).click();
+  await dialog(page).getByRole('checkbox', { name: 'User Read' }).click();
+  await dialog(page).getByRole('button', { name: 'Save role' }).click();
+  await expect(
+    page.getByRole('button', { name: 'Open role Walk Technician' }),
+  ).toBeVisible();
+
+  await page.getByRole('button', { name: 'Open role Walk Technician' }).click();
+  await dialog(page).getByLabel('Role name').fill('Walk Technician II');
+  await dialog(page).getByRole('checkbox', { name: 'Device Write' }).click();
+  await dialog(page).getByRole('button', { name: 'Save role' }).click();
+  await expect(
+    page.getByRole('button', { name: 'Open role Walk Technician II' }),
+  ).toBeVisible();
+
+  await page
+    .getByRole('button', { name: 'Open role Walk Technician II' })
+    .click();
+  await dialog(page).getByRole('button', { name: 'Delete role' }).click();
+  await expect(
+    page.getByRole('button', { name: 'Open role Walk Technician II' }),
+  ).toHaveCount(0);
+
+  await page.goto('/access/assignments');
+  await page.getByRole('button', { name: 'Create access assignment' }).click();
+  await dialog(page).getByRole('combobox', { name: 'Platform user' }).click();
+  await page.getByRole('option', { name: 'park@example.org' }).click();
+  await dialog(page).getByRole('combobox', { name: 'Role' }).click();
+  await page.getByRole('option', { name: 'Tech Lead' }).click();
+  await dialog(page)
+    .getByRole('combobox', { name: 'OrgUnit collection' })
+    .click();
+  await page.getByRole('option', { name: 'North Cluster' }).click();
+  await dialog(page)
+    .getByRole('button', { name: 'Create access assignment' })
+    .click();
+  const created = page
+    .getByRole('row', { name: /park@example.org/ })
+    .filter({ hasText: 'North Cluster' });
+  await expect(created).toHaveCount(1);
+  await created
+    .getByRole('button', {
+      name: 'Remove access assignment of park@example.org',
+    })
+    .click();
+  await expect(
+    page
+      .getByRole('row', { name: /park@example.org/ })
+      .filter({ hasText: 'North Cluster' }),
+  ).toHaveCount(0);
+
+  const writes = state.writes;
+  expect(writes.map((write) => write.path)).toEqual([
+    '/api/access/roles',
+    `/api/access/roles/${uuid(9)}`,
+    `/api/access/roles/${uuid(9)}/delete`,
+    '/api/access/assignments',
+    `/api/access/assignments/${uuid(40)}/delete`,
+  ]);
+  expect(writes[0].body).toEqual({
+    name: 'Walk Technician',
+    permissions: ['devices:read', 'devices:write', 'users:read'],
+  });
+  expect(writes[1].body).toEqual({
+    expectedRevision: 1,
+    name: 'Walk Technician II',
+    permissions: ['devices:read', 'users:read'],
+  });
+  expect(writes[2].body).toEqual({ expectedRevision: 2 });
+  expect(writes[3].body).toEqual({
+    principalId: uuid(11),
+    roleId: uuid(4),
+    collectionId: uuid(22),
+  });
+  expect(writes[4].body).toEqual({});
+});

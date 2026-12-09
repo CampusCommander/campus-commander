@@ -40,6 +40,7 @@ function guardResult(
               })),
             },
           }),
+          can: (action: string) => grants.includes(action),
         } as unknown as InstanceType<typeof AuthStore>,
       },
     ],
@@ -116,4 +117,35 @@ it('sends a person without job-settings:read from Job settings to the account pa
   const result = guardResult(['job-settings:manage'], 'job-settings');
   expect(result).toBeInstanceOf(UrlTree);
   expect(result instanceof UrlTree ? result.toString() : '').toBe('/account');
+});
+
+it('declares the Roles and Access assignments pages beside invitations', () => {
+  const paths = shellPaths();
+  expect(paths).toContain('access/roles');
+  expect(paths).toContain('access/assignments');
+  expect(paths.indexOf('access/roles')).toBeGreaterThan(
+    paths.indexOf('invitations'),
+  );
+  expect(paths.indexOf('access/assignments')).toBeGreaterThan(
+    paths.indexOf('access/roles'),
+  );
+  const roles = shellRoute('access/roles');
+  const assignments = shellRoute('access/assignments');
+  expect(roles?.title).toBe('Roles · Campus Commander');
+  expect(assignments?.title).toBe('Access assignments · Campus Commander');
+  expect(roles?.canActivate).toHaveLength(1);
+  expect(assignments?.canActivate).toHaveLength(1);
+});
+
+it('allows each access page with platform-users:read', () => {
+  expect(guardResult(['platform-users:read'], 'access/roles')).toBe(true);
+  expect(guardResult(['platform-users:read'], 'access/assignments')).toBe(true);
+});
+
+it('sends a person without platform-users:read from each access page to the account page', () => {
+  for (const path of ['access/roles', 'access/assignments']) {
+    const result = guardResult(['platform-users:manage'], path);
+    expect(result).toBeInstanceOf(UrlTree);
+    expect(result instanceof UrlTree ? result.toString() : '').toBe('/account');
+  }
 });

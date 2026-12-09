@@ -57,7 +57,8 @@ function configure(
           logout: vi.fn(),
           resume: vi.fn(),
           savePreferences: vi.fn(),
-          can: () => false,
+          can: (action: string) =>
+            grants.some((grant) => grant.action === action),
         },
       },
       {
@@ -154,6 +155,16 @@ describe('Shell header title', () => {
 
   it('shows Your account on the account page', async () => {
     expect(headerTitle(await renderAt('/account'))).toBe('Your account');
+  });
+
+  it('shows Roles on the roles page', async () => {
+    expect(headerTitle(await renderAt('/access/roles'))).toBe('Roles');
+  });
+
+  it('shows Access assignments on the assignments page', async () => {
+    expect(headerTitle(await renderAt('/access/assignments'))).toBe(
+      'Access assignments',
+    );
   });
 });
 
@@ -296,6 +307,39 @@ describe('Shell navigation', () => {
     });
     const fixture = await renderAt('/account');
     expect(nav(fixture, 'Job settings')).toBeNull();
+  });
+
+  it('shows Roles and Access assignments after Platform invitations', async () => {
+    configure({
+      grants: [{ action: 'platform-users:read', scope: { kind: 'platform' } }],
+    });
+    const fixture = await renderAt('/account');
+    expect(nav(fixture, 'Roles')?.getAttribute('href')).toBe('/access/roles');
+    expect(nav(fixture, 'Access assignments')?.getAttribute('href')).toBe(
+      '/access/assignments',
+    );
+    const labels = [
+      ...(fixture.nativeElement as HTMLElement).querySelectorAll(
+        'nav a[aria-label]',
+      ),
+    ].map((candidate) => candidate.getAttribute('aria-label'));
+    expect(labels.indexOf('Roles')).toBe(
+      labels.indexOf('Platform invitations') + 1,
+    );
+    expect(labels.indexOf('Access assignments')).toBe(
+      labels.indexOf('Roles') + 1,
+    );
+  });
+
+  it('hides Roles and Access assignments without the platform-users read grant', async () => {
+    configure({
+      grants: [
+        { action: 'platform-users:manage', scope: { kind: 'platform' } },
+      ],
+    });
+    const fixture = await renderAt('/account');
+    expect(nav(fixture, 'Roles')).toBeNull();
+    expect(nav(fixture, 'Access assignments')).toBeNull();
   });
 });
 
