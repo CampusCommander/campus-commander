@@ -253,15 +253,16 @@ export async function qualifyDirectGrants({
           ),
           { code: '22023', detail: 'asset-grant-refused' },
         );
-        // The full set with enabled false reaches the last administrator rule. The transaction
-        // disables every other full administrator for the length of the call.
+        // The full set with enabled false reaches the last administrator rule. One transaction on
+        // the migrator connection disables every other full administrator, and the review runs on
+        // that connection so it sees the change. The rule then raises before the call returns.
         await sql('BEGIN');
         try {
           await sql(
             'UPDATE cc.application_principals p SET enabled=false WHERE p.id<>$1 AND cc.full_platform_administrator(p.id)',
             [actor],
           );
-          await rejects(review(actor, 1, actor, 1, false, full), {
+          await rejects(review(actor, 1, actor, 1, false, full, migrator), {
             code: '42501',
             detail: 'last-administrator',
           });
