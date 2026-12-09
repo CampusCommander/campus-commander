@@ -3,6 +3,7 @@ import test from 'node:test';
 import {
   cleanRecord,
   eventShape,
+  measureFeedTiming,
   measureGridPageTiming,
   frameIds,
   summarize,
@@ -259,4 +260,289 @@ test('T1 the grid page pass signs in as the identity and times only the two page
     await readFile(join(folder, 'grid-page-timing-tech-lee.json'), 'utf8'),
   );
   assert.deepEqual(written.operations, record.operations);
+});
+
+/**
+ * The fake review stack of the feed pass. The scoped identity answers each row of an odd page
+ * index, so half of the administrator page lies inside its scope. `leak` makes the fake server
+ * deliver the whole batch to the scoped reader, as a stream without a scope guard would.
+ */
+async function feedHarness({ leak = false } = {}) {
+  const { mkdtemp } = await import('node:fs/promises');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const folder = await mkdtemp(join(tmpdir(), 'feed-timing-'));
+  process.env.CC_ENTITY_KIT_TIMING_OUTPUT = folder;
+  const publicOrigin = 'https://cc.example';
+  const customer = 'C0000001';
+  const page = {
+    device: ['device-0', 'device-1', 'device-2', 'device-3', 'device-4', 'device-5'],
+    user: ['user-0', 'user-1', 'user-2', 'user-3', 'user-4', 'user-5'],
+  };
+  const field = { device: 'deviceId', user: 'userId' };
+  const scope = {
+    device: page.device.filter((_, index) => index % 2 === 1),
+    user: page.user.filter((_, index) => index % 2 === 1),
+  };
+  const inside = new Set([...scope.device, ...scope.user]);
+  const json = (body, status = 200) => ({
+    status,
+    text: JSON.stringify(body),
+    headers: {},
+  });
+  const coverage = {
+    administrator: [
+      { action: 'devices:read', coverage: 'all' },
+      { action: 'users:read', coverage: 'all' },
+    ],
+    'tech-lee': [
+      { action: 'devices:read', coverage: 'scoped' },
+      { action: 'users:read', coverage: 'scoped' },
+    ],
+  };
+  let pendingIdentity = null;
+  const calls = [];
+  const signIns = [];
+  const request = async (url, options = {}) => {
+    const target = url instanceof URL ? url : new URL(String(url));
+    const path = target.pathname;
+    calls.push({ path, method: options.method ?? 'GET', cookie: options.cookie });
+    if (path === '/api/auth/login') {
+      pendingIdentity = null;
+      return {
+        status: 303,
+        text: '',
+        headers: {
+          'set-cookie': ['cc-oidc=1; Path=/'],
+          location: 'https://provider.example/authorize?state=1',
+        },
+      };
+    }
+    if (target.origin !== publicOrigin) {
+      pendingIdentity = target.searchParams.get('review_identity');
+      signIns.push(pendingIdentity);
+      return {
+        status: 303,
+        text: '',
+        headers: { location: `${publicOrigin}/api/auth/callback?state=1` },
+      };
+    }
+    if (path === '/api/auth/callback')
+      return {
+        status: 303,
+        text: '',
+        headers: {
+          'set-cookie': [
+            `__Host-cc-session=session-${pendingIdentity}; Path=/`,
+          ],
+          location: `${publicOrigin}/`,
+        },
+      };
+    if (path === '/api/auth/session') {
+      const identity = (options.cookie ?? '').replace(
+        /^__Host-cc-session=session-/,
+        '',
+      );
+      return json({
+        csrfToken: 'a'.repeat(64),
+        identity: { id: 'p-1', assetCoverage: coverage[identity] },
+      });
+    }
+    if (path === '/api/devices/query' || path === '/api/users/query') {
+      const entity = path.includes('devices') ? 'device' : 'user';
+      return json({
+        page: {
+          matching: page[entity].length,
+          rows: page[entity].map((id) => ({ [field[entity]]: id })),
+        },
+      });
+    }
+    if (path === '/api/devices/by-ids' || path === '/api/users/by-ids') {
+      const entity = path.includes('devices') ? 'device' : 'user';
+      const body =
+        typeof options.body === 'string'
+          ? JSON.parse(options.body)
+          : options.body;
+      const asked = body[entity === 'device' ? 'deviceIds' : 'userIds'];
+      const answered = scope[entity].filter((id) => asked.includes(id));
+      return json({ rows: answered.map((id) => ({ [field[entity]]: id })) });
+    }
+    throw new Error(`The feed pass called an unexpected path: ${path}`);
+  };
+  const readers = [];
+  const published = [];
+  const transport = {
+    timeoutMs: 50,
+    async openStatus() {
+      return { status: 200, close() {} };
+    },
+    openReader({ cookie, expected }) {
+      const identity = String(cookie).replace(
+        /^__Host-cc-session=session-/,
+        '',
+      );
+      const state = {
+        matched: { device: 0, user: 0 },
+        waiters: [],
+        status: 200,
+        stream: { destroy() {} },
+        deliver(event) {
+          const ids = frameIds(event);
+          const wanted = expected?.[event.entityType];
+          if (ids === null || !wanted) return;
+          if (ids.length !== wanted.length) return;
+          if (!ids.every((id, index) => id === wanted[index])) return;
+          state.matched[event.entityType] += 1;
+          for (const notify of [...state.waiters]) notify();
+        },
+      };
+      state.identity = identity;
+      readers.push(state);
+      return state;
+    },
+  };
+  const redis = {
+    async publish(channel, payload) {
+      const event = JSON.parse(payload);
+      published.push({ channel, event });
+      for (const reader of readers) {
+        const deliver =
+          leak || reader.identity !== 'tech-lee'
+            ? event
+            : {
+                ...event,
+                ids: event.ids.filter((id) => inside.has(id)),
+              };
+        reader.deliver(deliver);
+      }
+      return 1;
+    },
+  };
+  return {
+    folder,
+    customer,
+    publicOrigin,
+    page,
+    scope,
+    calls,
+    signIns,
+    readers,
+    published,
+    transport,
+    redis,
+    request,
+  };
+}
+
+test('T1 the feed pass signs in as each identity, times the open to 200, and the publish to the frame', async () => {
+  const { readFile } = await import('node:fs/promises');
+  const { join } = await import('node:path');
+  const harness = await feedHarness();
+  const records = await measureFeedTiming({
+    request: harness.request,
+    ca: 'ca',
+    publicOrigin: harness.publicOrigin,
+    redis: harness.redis,
+    customerId: harness.customer,
+    identities: ['administrator', 'tech-lee'],
+    transport: harness.transport,
+  });
+
+  // The pass signs in as each identity once.
+  assert.deepEqual(harness.signIns, ['administrator', 'tech-lee']);
+  // The first page of each entity is read as the administrator, and the scoped by-ids answer
+  // is read as the scoped identity.
+  const queryCalls = harness.calls.filter((call) =>
+    call.path.endsWith('/query'),
+  );
+  assert.equal(queryCalls.length, 2);
+  for (const call of queryCalls)
+    assert.equal(call.cookie, '__Host-cc-session=session-administrator');
+  const byIdCalls = harness.calls.filter((call) => call.path.endsWith('/by-ids'));
+  assert.equal(byIdCalls.length, 2);
+  for (const call of byIdCalls)
+    assert.equal(call.cookie, '__Host-cc-session=session-tech-lee');
+
+  assert.deepEqual(
+    records.map((record) => record.identity),
+    ['administrator', 'tech-lee'],
+  );
+  assert.deepEqual(records[0].entities.devices, {
+    page: 6,
+    inside: 3,
+    outside: 3,
+    skipped: false,
+  });
+  assert.deepEqual(records[1].entities.users, {
+    page: 6,
+    inside: 3,
+    outside: 3,
+    skipped: false,
+  });
+  for (const record of records) {
+    assert.deepEqual(
+      record.operations.map((row) => `${row.operation}/${row.entity}`),
+      [
+        'feed-open/devices',
+        'feed-open/users',
+        'feed-event/devices',
+        'feed-event/users',
+      ],
+    );
+    for (const row of record.operations) {
+      assert.equal(row.samples, 200);
+      assert.equal(row.warmups, 10);
+    }
+    // The record holds no customer, email, URL, or path.
+    assert.equal(JSON.stringify(record).includes(harness.customer), false);
+  }
+  // 2 identities x 2 entities x (10 warm-ups + 200 samples) opens.
+  assert.equal(
+    harness.calls.filter((call) => call.path === '/api/auth/session').length,
+    2,
+  );
+  // 2 identities x 2 entities x (10 warm-ups + 200 samples) publishes.
+  assert.equal(harness.published.length, 2 * 2 * 210);
+  const firstDevice = harness.published.find(
+    (entry) => entry.event.entityType === 'device',
+  );
+  // The batch interleaves the inside IDs first: odd pages first, then even pages.
+  assert.deepEqual(firstDevice.event.ids, [
+    'device-1',
+    'device-0',
+    'device-3',
+    'device-2',
+    'device-5',
+    'device-4',
+  ]);
+  assert.equal(
+    firstDevice.channel,
+    `cc:entity-events:${harness.customer}`,
+  );
+
+  for (const identity of ['administrator', 'tech-lee']) {
+    const written = JSON.parse(
+      await readFile(join(harness.folder, `feed-timing-${identity}.json`), 'utf8'),
+    );
+    assert.deepEqual(
+      written.operations,
+      records.find((record) => record.identity === identity).operations,
+    );
+  }
+});
+
+test('T2 a scoped frame that holds an outside ID fails the pass', async () => {
+  const harness = await feedHarness({ leak: true });
+  await assert.rejects(
+    measureFeedTiming({
+      request: harness.request,
+      ca: 'ca',
+      publicOrigin: harness.publicOrigin,
+      redis: harness.redis,
+      customerId: harness.customer,
+      identities: ['administrator', 'tech-lee'],
+      transport: harness.transport,
+    }),
+    /did not arrive within 50 ms/,
+  );
 });

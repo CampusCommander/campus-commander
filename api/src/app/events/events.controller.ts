@@ -100,6 +100,18 @@ export class EventsController {
           jobFailure: (jobId) =>
             this.devices.jobFailure(request.session, customerId, jobId),
           sync: () => this.devices.sync(request.session),
+          // One in-scope read per batch, and the in-scope count of a scoped feed (S1 design 3.4).
+          inScope: (ids) =>
+            this.devices.scopedIds(device.scope, customerId, ids),
+          count: async (sync) => {
+            const counted = await this.devices.scopedSync(
+              request.session,
+              sync,
+            );
+            // A gate that answers no row ends the stream through `fail`, so no count reaches it.
+            if (!counted) throw new Error('The scoped sync read holds no row.');
+            return counted;
+          },
         }),
       );
     // A caller without users:read, or a customer without a user sync, receives no user event.
@@ -110,6 +122,13 @@ export class EventsController {
           jobFailure: (jobId) =>
             this.devices.jobFailure(request.session, customerId, jobId),
           sync: () => this.users.sync(request.session),
+          inScope: (ids) =>
+            this.users.scopedIds(user.scope, customerId, ids),
+          count: async (sync) => {
+            const counted = await this.users.scopedSync(request.session, sync);
+            if (!counted) throw new Error('The scoped sync read holds no row.');
+            return counted;
+          },
         }),
       );
     const started = await streamEvents<StreamEvent>(response, {
@@ -136,6 +155,8 @@ export class EventsController {
           device: device
             ? {
                 seesEveryJob: deviceEveryJob,
+                // The ping compares the identity coverage with the coverage of the open feed.
+                coverage: device.coverage,
                 current: async (session) =>
                   (
                     await this.deviceFeed(
@@ -151,6 +172,7 @@ export class EventsController {
           users: user
             ? {
                 seesEveryJob: userEveryJob,
+                coverage: user.coverage,
                 current: async (session) =>
                   (
                     await this.userFeed(
@@ -190,8 +212,10 @@ export class EventsController {
       deviceDescriptor,
       {
         sync: (seen) => this.devices.sync(seen),
-        authorize: (seen, action, resource, id) =>
-          this.auth.authorize(seen, action, resource, id),
+        // The coverage of the read action replaces the district grant check (S1 design 3.4).
+        authorize: (seen, action, customer, id) =>
+          this.auth.authorizeCoverage(seen, action, id),
+        scope: (seen) => this.devices.readScope(seen),
       },
       session,
       customerId,
@@ -234,8 +258,10 @@ export class EventsController {
       userDescriptor,
       {
         sync: (seen) => this.users.sync(seen),
-        authorize: (seen, action, resource, id) =>
-          this.auth.authorize(seen, action, resource, id),
+        // The coverage of the read action replaces the district grant check (S1 design 3.4).
+        authorize: (seen, action, customer, id) =>
+          this.auth.authorizeCoverage(seen, action, id),
+        scope: (seen) => this.users.readScope(seen),
       },
       session,
       customerId,

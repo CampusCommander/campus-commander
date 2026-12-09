@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { after, before, test } from 'node:test';
 import { setTimeout as wait } from 'node:timers/promises';
 import {
+  ASSET_ACTIONS,
   entityEventsChannel,
   jobEventsChannel,
 } from '@campus/application-contracts';
@@ -124,15 +125,19 @@ const userSyncState = {
   stale: false,
 };
 
-/** A database whose answers match a needle of the statement text. Every call is recorded. */
+/**
+ * A database whose answers match a needle of the statement text. Every call is recorded. A gate
+ * read of either entity answers a full-access row unless the case names its own gate answer.
+ */
 function database(routes) {
   const calls = [];
+  const table = [...routes, ['cc.entity_read_scope', gateRow()]];
   return {
     calls,
     connection: {
       async query(text, values = []) {
         calls.push([text, values]);
-        for (const [needle, answer] of routes) {
+        for (const [needle, answer] of table) {
           if (text.includes(needle))
             return {
               rows:
@@ -145,6 +150,17 @@ function database(routes) {
   };
 }
 
+/** The gate row of one entity read. Coverage `all` answers full access (S1 design 3.1). */
+const gateRow = (coverage = 'all') => [
+  {
+    customer_id: CUSTOMER,
+    generation: 1,
+    coverage,
+    scope_revision: coverage === 'scoped' ? 7 : 1,
+    covers_domain: coverage === 'all',
+  },
+];
+
 const session = (actions) => ({
   identity: {
     id: ACTOR,
@@ -155,6 +171,10 @@ const session = (actions) => ({
       action,
       scope: { kind: 'district', customerId: CUSTOMER },
     })),
+    // Each asset grant of the case holds the equal coverage entry (S1 design EC2).
+    assetCoverage: actions
+      .filter((action) => ASSET_ACTIONS.includes(action))
+      .map((action) => ({ action, coverage: 'all' })),
     preferences: { theme: 'system', navigationCollapsed: false },
   },
   expiresAt: new Date(Date.now() + 3_600_000).toISOString(),
@@ -245,7 +265,7 @@ before(async () => {
   const { DevicesService } = devicesServiceModule;
   const { UsersService } = usersServiceModule;
   const { AuthService } = authModule;
-  const { authorizeAction } = authzModule;
+  const { authorizeAction, authorizeCoverage } = authzModule;
   const { DeviceEventsService } = eventsModule;
 
   // The real ConfigurationService reads the deployment file, which a unit test does not have.
@@ -271,6 +291,9 @@ before(async () => {
     connection: {
       query: (text, values) => activeDb.connection.query(text, values),
     },
+    // The one gated read of a feed open runs in a transaction, as `DatabaseService` does.
+    transaction: (run) =>
+      run({ query: (text, values) => activeDb.connection.query(text, values) }),
   };
   // The production services decide. Each test names the rows that PostgreSQL answers.
   const jobs = new JobsService(store);
@@ -285,8 +308,8 @@ before(async () => {
       { provide: DevicesService, useValue: devices },
       { provide: UsersService, useValue: users },
       {
-        // The session and the audit store are test doubles. The permission decision,
-        // `authorizeAction`, is the real rule.
+        // The session and the audit store are test doubles. The two permission decisions are the
+        // real rules: `authorizeCoverage` for both entity feeds (S1 design 3.4 item 1).
         provide: AuthService,
         useValue: {
           authorize: (value, action, resource, correlationId) => {
@@ -299,6 +322,18 @@ before(async () => {
               value,
               action,
               resource,
+              correlationId,
+            );
+          },
+          authorizeCoverage: (value, action, correlationId) => {
+            authorizeCalls.push([action]);
+            return authorizeCoverage(
+              {
+                phase: 3,
+                audit: async (...entry) => auditEvents.push(entry),
+              },
+              value,
+              action,
               correlationId,
             );
           },
@@ -441,7 +476,7 @@ test('one stream carries the job feed and the device feed of a caller with devic
   );
   // The device feed opens under devices:read for the customer of the job feed.
   assert.deepEqual(authorizeCalls, [
-    ['devices:read', { kind: 'district', customerId: CUSTOMER }],
+    ['devices:read'],
   ]);
 
   fanout.publish(jobEventsChannel(CUSTOMER), jobChanged);
@@ -733,7 +768,7 @@ test('a caller without users:read receives no user event', async () => {
     [jobEventsChannel(CUSTOMER), entityEventsChannel(CUSTOMER)],
   );
   assert.deepEqual(authorizeCalls, [
-    ['devices:read', { kind: 'district', customerId: CUSTOMER }],
+    ['devices:read'],
   ]);
 
   // A user batch, a user job, and a user sync reach no frame of this stream.
@@ -781,7 +816,7 @@ test('a caller with users:read receives the users feed and no device event', asy
   );
   // The device feed is left out before authorize. The users feed opens under users:read.
   assert.deepEqual(authorizeCalls, [
-    ['users:read', { kind: 'district', customerId: CUSTOMER }],
+    ['users:read'],
   ]);
 
   fanout.publish(entityEventsChannel(CUSTOMER), userBatch);
@@ -855,8 +890,8 @@ test('one stream carries both feeds and each forwards its own entity type', asyn
     ],
   );
   assert.deepEqual(authorizeCalls, [
-    ['devices:read', { kind: 'district', customerId: CUSTOMER }],
-    ['users:read', { kind: 'district', customerId: CUSTOMER }],
+    ['devices:read'],
+    ['users:read'],
   ]);
 
   // A device batch reaches the device feed alone, and a user batch the users feed alone.

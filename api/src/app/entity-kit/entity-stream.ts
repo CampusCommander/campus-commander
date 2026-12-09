@@ -9,15 +9,16 @@
  */
 import { ForbiddenException } from '@nestjs/common';
 import {
+  assetActionSchema,
   entityEventSchema,
   entityEventsChannel,
-  isAuthorized,
-  type Action,
+  type AssetAction,
+  type AssetCoverage,
   type EntityEvent,
   type SessionResponse,
 } from '@campus/application-contracts';
 import type { EntityDescriptor } from './entity-descriptor';
-import { FULL_ACCESS, requireScope, scopeIds, scopeSync } from './entity-scope';
+import { requireScope, scopeClause, scopeIds, scopeSync } from './entity-scope';
 import type { ReadScope } from './entity-scope';
 
 /** The entity channel and its schema. Both entities share one channel (baseline section 3.4). */
@@ -70,7 +71,7 @@ export interface EntityStreamForwarded {
   end?: boolean;
 }
 
-/** The two read callbacks and the job visibility of one feed. */
+/** The two read callbacks, the two scoped reads, and the job visibility of one feed. */
 export interface EntityStreamReads<Sync, Failure> {
   /** True when the caller receives the failure of every job. */
   readonly seesEveryJob: boolean;
@@ -78,6 +79,10 @@ export interface EntityStreamReads<Sync, Failure> {
   jobFailure(jobId: string): Promise<Failure | null>;
   /** The sync state projection of the caller. */
   sync(): Promise<Sync | null>;
+  /** The batch IDs that lie inside the read scope. A scoped feed reads once per batch (N7, EC9). */
+  inScope(ids: readonly string[]): Promise<readonly string[]>;
+  /** The sync state with the in-scope count of a scoped feed (N7, E13). */
+  count(sync: Sync): Promise<Sync>;
 }
 
 /** One feed of the entity channel: its listener and its event mapping. */
@@ -102,19 +107,26 @@ export interface EntityFeedPort<Sync extends EntityFeedSync> {
    * ForbiddenException before `authorize` runs.
    */
   sync(session: SessionResponse): Promise<Sync | null>;
-  /** The audit rule of the read action. A denial writes the audit row of the refusal. */
+  /**
+   * The coverage rule of the read action for the customer. A denial writes the audit row of the
+   * refusal (S1 design 3.4 item 1).
+   */
   authorize(
     session: SessionResponse,
-    action: Action,
-    resource: { readonly kind: 'district'; readonly customerId: string },
+    action: AssetAction,
+    customerId: string,
     correlationId: string,
-  ): Promise<unknown>;
+  ): Promise<AssetCoverage>;
+  /** The read scope of one gated read (S1 design 3.4 item 2, EC11). */
+  scope(session: SessionResponse): Promise<ReadScope | null>;
 }
 
-/** One open feed: the sync state of the customer and the read scope of the request. */
+/** One open feed: the sync state of the customer, the read scope, and the coverage at open. */
 export interface EntityOpenFeed<Sync> {
   readonly sync: Sync;
   readonly scope: ReadScope;
+  /** The coverage that `authorize` answered, so the ping compares against the open coverage. */
+  readonly coverage: AssetCoverage;
 }
 
 /** The session check of one feed ping. */
@@ -133,6 +145,8 @@ export interface EntityStreamPingReads {
   current(session: SessionResponse): Promise<{ customerId: string } | null>;
   /** True when the session holds jobs:read or jobs:manage at platform or district scope. */
   jobVisibility(session: SessionResponse, customerId: string): boolean;
+  /** The coverage that the open feed authorized, so the ping refuses a change of coverage. */
+  coverage: AssetCoverage;
 }
 
 export interface EntityStreamRecheck {
@@ -140,6 +154,30 @@ export interface EntityStreamRecheck {
   allowed: boolean;
   /** The session of this ping when the check succeeded. */
   session: SessionResponse | null;
+}
+
+/**
+ * The in-scope IDs of one batch (S1 design 3.2 and 3.4, EC9). The customer binds as `$1` and the
+ * batch IDs as `$2`; `scopeClause` appends its own values after them. No session value enters the
+ * text. The statement holds no condition on `removed_at`, so a removed row keeps its stored path
+ * (kit gap 9). `FULL_ACCESS` adds no clause.
+ */
+export function entityScopedIdsSql(
+  descriptor: Pick<
+    EntityDescriptor<unknown, unknown>,
+    'from' | 'customerColumn' | 'idColumn' | 'scopeColumn' | 'readAction'
+  >,
+  scope: ReadScope,
+  customerId: string,
+  ids: readonly string[],
+): { text: string; values: unknown[] } {
+  requireScope(scope);
+  const values: unknown[] = [customerId, ids];
+  const scoped = scopeClause(descriptor, scope, values);
+  return {
+    text: `SELECT ${descriptor.idColumn} ${descriptor.from} WHERE ${descriptor.customerColumn}=$1 AND ${descriptor.idColumn}=ANY($2::text[])${scoped ? ` AND ${scoped}` : ''}`,
+    values,
+  };
 }
 
 /**
@@ -152,8 +190,9 @@ export interface EntityStreamRecheck {
  * without either reads null and never throws.
  *
  * Each read runs in the order and the place of the twin that this feed replaces, and the
- * feed catches no read error. N7: the batch ID lists pass through `scopeIds` and the sync
- * states pass through `scopeSync`.
+ * feed catches no read error. N7: one `inScope` read answers the batch IDs of both lists, and
+ * each full sync state passes through `scopeSync`. EC9: a scoped batch without an in-scope ID
+ * sends no frame, and a failed read never forwards an input list or the channel count.
  */
 export function entityFeed<Sync, Failure>(
   descriptor: Pick<EntityDescriptor<unknown, unknown>, 'type' | 'stream'>,
@@ -162,15 +201,6 @@ export function entityFeed<Sync, Failure>(
 ): EntityStreamFeed {
   requireScope(scope);
   const { stream } = descriptor;
-  // The scoped member needs the in-scope ID read and the in-scope count. A later slice supplies
-  // both through the controller (S1 design 3.2 and 3.4), so this feed fails closed and forwards
-  // no ID for the scoped member.
-  const inScope = async (): Promise<never> => {
-    throw new TypeError('The scoped stream read is not built.');
-  };
-  const count = async (): Promise<never> => {
-    throw new TypeError('The scoped stream count is not built.');
-  };
   const finished = (failure: unknown) =>
     stream.schema.parse(
       stream.jobFinishedType
@@ -186,12 +216,27 @@ export function entityFeed<Sync, Failure>(
           : event.entityType;
       if (entityType !== descriptor.type) return null;
       if (event.type === 'entity-batch') {
+        const ids = event.ids ?? [];
+        const removedIds = event.removedIds ?? [];
+        // One in-scope read per batch and scoped session, of both lists together (N7, EC9).
+        const allowed = await scopeIds(scope, [...ids, ...removedIds], reads.inScope);
+        // The feed forwards only input IDs that the answer holds, each list in input order.
+        const held = new Set<string>(allowed);
+        const keep = (list: readonly string[]) =>
+          list.filter((id) => held.has(id));
+        const inside = keep(ids);
+        const removed = keep(removedIds);
+        // The scoped member holds a principal; FULL_ACCESS holds none (slot rule 2).
+        // A scoped batch without an in-scope ID sends no frame. A FULL_ACCESS batch keeps its
+        // base answer.
+        const scoped = 'principalId' in scope;
+        if (scoped && !inside.length && !removed.length) return null;
         return {
           event: stream.schema.parse({
             type: 'entity-batch',
             entityType: descriptor.type,
-            ids: await scopeIds(scope, event.ids ?? [], inScope),
-            removedIds: await scopeIds(scope, event.removedIds ?? [], inScope),
+            ids: inside,
+            removedIds: removed,
           }),
         };
       }
@@ -211,8 +256,8 @@ export function entityFeed<Sync, Failure>(
               entityType: descriptor.type,
               sync: await scopeSync(
                 scope,
-                hideFailures(descriptor, event.sync),
-                count,
+                hideFailures(descriptor, event.sync) as Sync,
+                reads.count,
               ),
             }),
             end: true,
@@ -222,7 +267,7 @@ export function entityFeed<Sync, Failure>(
             event: stream.schema.parse({
               type: 'full-sync',
               entityType: descriptor.type,
-              sync: await scopeSync(scope, event.sync, count),
+              sync: await scopeSync(scope, event.sync as Sync, reads.count),
             }),
           };
         // The projection runs the predicate for each failure requester of the twin.
@@ -233,8 +278,8 @@ export function entityFeed<Sync, Failure>(
             entityType: descriptor.type,
             sync: await scopeSync(
               scope,
-              sync ?? hideFailures(descriptor, event.sync),
-              count,
+              (sync ?? hideFailures(descriptor, event.sync)) as Sync,
+              reads.count,
             ),
           }),
         };
@@ -268,17 +313,19 @@ export function hideFailures<Sync>(
 }
 
 /**
- * Open one entity feed (section 5, the five gate steps; section 6, rule 1).
+ * Open one entity feed (S1 design 3.4 items 1 and 2; section 5, the five gate steps; section 6,
+ * rule 1).
  *
  * It reads the sync state first, so a caller without the read action of the descriptor is
- * left out before the audit rule runs. A state of another customer answers null without
- * `authorize`. It then authorizes the read action for the district. A ForbiddenException
- * from either read answers null, and every other error throws, so a store failure refuses
+ * left out before the coverage rule runs. A state of another customer answers null without
+ * `authorize`. It then authorizes the coverage of the read action for the customer, which writes
+ * the audit row of a denial, and reads the scope of one gated read. A ForbiddenException from
+ * any of the three reads answers null, and every other error throws, so a store failure refuses
  * the stream.
  *
- * It keeps the audit-writing `authorize` rule, so a denial writes its audit row. It does not
- * call `feedReadable`: the no-audit rule runs only for a feed that the stream leaves out.
- * It answers FULL_ACCESS as the scope of the request.
+ * A null scope and an unknown coverage answer null, so the feed never opens on a scope that no
+ * gated read answered. The open feed holds the coverage that `authorize` answered, so the ping
+ * compares against the open coverage (item 4). `openFeed` names no `FULL_ACCESS`.
  */
 export async function openFeed<Sync extends EntityFeedSync>(
   descriptor: Pick<EntityDescriptor<unknown, unknown>, 'readAction'>,
@@ -290,13 +337,19 @@ export async function openFeed<Sync extends EntityFeedSync>(
   try {
     const sync = await port.sync(session);
     if (!sync || sync.customerId !== customerId) return null;
-    await port.authorize(
+    // The descriptor names one asset action, so the coverage rule takes it unchanged.
+    const action = assetActionSchema.parse(descriptor.readAction);
+    const coverage = await port.authorize(
       session,
-      descriptor.readAction,
-      { kind: 'district', customerId },
+      action,
+      customerId,
       correlationId,
     );
-    return { sync, scope: FULL_ACCESS };
+    // An unknown coverage refuses the feed. It never opens as full access.
+    if (coverage !== 'all' && coverage !== 'scoped') return null;
+    const scope = await port.scope(session);
+    if (!scope) return null;
+    return { sync, scope, coverage };
   } catch (error) {
     // A caller without the read action is left out of the feed. Every other failure refuses.
     if (error instanceof ForbiddenException) return null;
@@ -305,9 +358,13 @@ export async function openFeed<Sync extends EntityFeedSync>(
 }
 
 /**
- * The open rule of one entity feed as a check that writes no audit row. `AuthService.authorize`
- * answers the same rule, and it records every denial. A stream that repeats this check on each
- * ping must not write a denial per ping, so the rule reads the grants directly.
+ * The open rule of one entity feed as a check that writes no audit row (S1 design 3.4 item 3).
+ * `authorizeCoverage` answers the same rule, and it records every denial. A stream that repeats
+ * this check on each ping must not write a denial per ping, so the rule reads the identity
+ * coverage alone. It reads no grant, so a district grant without a coverage entry opens nothing.
+ *
+ * The customer decides nothing here: a coverage entry is the whole rule. The parameter keeps its
+ * place, because section 4 fixes the argument order.
  */
 export function feedReadable(
   descriptor: Pick<EntityDescriptor<unknown, unknown>, 'readAction'>,
@@ -315,25 +372,26 @@ export function feedReadable(
   session: SessionResponse,
   customerId: string,
 ): boolean {
+  void customerId;
   return (
     phase === 3 &&
-    isAuthorized(session.identity.grants, descriptor.readAction, {
-      kind: 'district',
-      customerId,
-    })
+    session.identity.assetCoverage.some(
+      (entry) => entry.action === descriptor.readAction,
+    )
   );
 }
 
 /**
  * One ping of one feed. The session must still hold the read action of the entity for the
- * customer, and its job visibility must not change. A changed visibility closes the stream,
- * so the browser reconnects and reads the failures it may now see or no longer see.
+ * customer, its coverage must equal the coverage of the open feed, and its job visibility must
+ * not change. A changed coverage or visibility closes the stream, so the browser reconnects and
+ * reads the rows and the failures it may now see or no longer see (S1 design 3.4 item 4).
  *
- * The ping reads no row of the entity, so it reads no field of the descriptor. The
- * descriptor stays the first argument, as section 4 requires.
+ * It keeps its `current` read before the coverage check. The descriptor stays the first
+ * argument, as section 4 requires.
  */
 export async function recheckFeed(
-  descriptor: Pick<EntityDescriptor<unknown, unknown>, 'type'>,
+  descriptor: Pick<EntityDescriptor<unknown, unknown>, 'type' | 'readAction'>,
   input: {
     auth: EntityStreamAuth;
     reads: EntityStreamPingReads;
@@ -343,8 +401,6 @@ export async function recheckFeed(
     seesEveryJob: boolean;
   },
 ): Promise<EntityStreamRecheck> {
-  // The ping needs no field of the descriptor. It stays the first argument for section 4.
-  void descriptor;
   try {
     const session = await input.auth.authenticate(
       input.cookie,
@@ -353,9 +409,14 @@ export async function recheckFeed(
       { slide: false },
     );
     const current = await input.reads.current(session);
+    // A missing entry refuses, as an entry of another coverage does.
+    const entry = session.identity.assetCoverage.find(
+      (item) => item.action === descriptor.readAction,
+    );
     return {
       allowed:
         current?.customerId === input.customerId &&
+        entry?.coverage === input.reads.coverage &&
         input.reads.jobVisibility(session, input.customerId) ===
           input.seesEveryJob,
       session,

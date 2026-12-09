@@ -83,6 +83,7 @@ import { qualifyAdminSdkMockIntegration } from './admin-sdk-mock-integration.mjs
 import { measureP3PageLatency } from './p3-page-benchmark.mjs';
 import {
   measureEntityKitTiming,
+  measureFeedTiming,
   measureGridPageTiming,
 } from './entity-kit-timing.mjs';
 import { chromium, expect } from '@playwright/test';
@@ -1441,6 +1442,24 @@ test(
               `grid page timing record ${identity}: ${JSON.stringify(record)}\n`,
             );
           }
+          // The feed timing of S1 design section 5 runs after the grid page pass in both
+          // review branches: the open and one batch delivery of both feeds for both
+          // identities. The scoped by-ids answer names the inside IDs of each batch.
+          await timingSignIn('administrator');
+          const feedSync = await timingCall('/api/devices/sync');
+          assert.equal(feedSync.status, 200, feedSync.text);
+          const feedRecords = await measureFeedTiming({
+            request,
+            ca,
+            publicOrigin,
+            redis,
+            customerId: JSON.parse(feedSync.text).sync.customerId,
+            identities: ['administrator', 'tech-lee'],
+          });
+          for (const record of feedRecords)
+            process.stdout.write(
+              `feed timing record ${record.identity}: ${JSON.stringify(record)}\n`,
+            );
           return;
         }
         // A task runner can end this process without its teardown. The
