@@ -1202,7 +1202,11 @@ export async function qualifyReadScopeSwitch({
       database,
       orchestration,
       cache,
-      { async authorizeCoverage() { return undefined; } },
+      {
+        async authorizeCoverage() {
+          return undefined;
+        },
+      },
       {
         async userReadCredential() {
           throw new Error('no Google call');
