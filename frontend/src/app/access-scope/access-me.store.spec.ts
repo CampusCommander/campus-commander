@@ -157,13 +157,38 @@ describe('the me read', () => {
       response: () => (++reads === 1 ? first.response() : second.response()),
     });
     const done = store.ensure();
+    // The initial effect runs before the replacement, so only the replacement can read twice.
+    TestBed.tick();
     // A new sign-in keeps the identity and the scope revision and changes the CSRF token.
     session.set({ ...person(), csrfToken: 'b'.repeat(64) });
     TestBed.tick();
+    first.release(answer(['Old collection']));
+    await done;
+    // The old answer settles through JSON parsing and publishes nothing into the new session.
+    expect(store.names()).toEqual([]);
+    // The mounted caption reads again for the replacement session without a page reopen.
     expect(request).toHaveBeenCalledTimes(2);
+    second.release(answer(['Smith Elementary']));
+    await vi.waitFor(() => expect(store.names()).toEqual(['Smith Elementary']));
+  });
+
+  it('refuses an old answer that lands before the effect aligns a replacement session', async () => {
+    const first = held();
+    const second = held();
+    let reads = 0;
+    const { store, request, session } = setup({
+      response: () => (++reads === 1 ? first.response() : second.response()),
+    });
+    const done = store.ensure();
+    TestBed.tick();
+    // The token changes, but the effect has not aligned the store when the old answer lands.
+    session.set({ ...person(), csrfToken: 'b'.repeat(64) });
     first.release(answer(['Old collection']));
     await done;
     expect(store.names()).toEqual([]);
+    // The effect then aligns the replacement session and reads again.
+    TestBed.tick();
+    expect(request).toHaveBeenCalledTimes(2);
     second.release(answer(['Smith Elementary']));
     await vi.waitFor(() => expect(store.names()).toEqual(['Smith Elementary']));
   });
