@@ -53,6 +53,8 @@ const approvedNavigation = [
   'Schools',
   'Platform access',
   'Platform invitations',
+  'Roles',
+  'Access assignments',
 ];
 
 const sync = {
