@@ -54,6 +54,18 @@
 
     <div class="dlg-main">
       <div class="dlg-body">
+        @if (prerequisitesFailed()) {
+        <section class="editor-error" role="alert">
+          <p>{{ ACCESS_UNAVAILABLE_TEXT }}</p>
+          <button
+            mat-stroked-button
+            type="button"
+            (click)="retryPrerequisites()"
+          >
+            {{ TRY_AGAIN_LABEL }}
+          </button>
+        </section>
+        }
         <div class="stack">
           <mat-form-field appearance="outline" subscriptSizing="dynamic">
             <mat-label>{{ PLATFORM_USER_LABEL }}</mat-label>

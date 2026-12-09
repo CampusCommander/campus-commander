@@ -630,6 +630,7 @@ test('B2 state 06: the assignment editor', async ({ page }) => {
     .getByRole('combobox', { name: 'OrgUnit collection' })
     .click();
   await page.getByRole('option', { name: 'Jones Middle' }).click();
+  await page.locator('#assignment-editor-title').click();
   await shot(page, '06-assignment-editor');
 });
 
@@ -701,6 +702,162 @@ test('B1: focus returns to the opener and stays inside the dialog', async ({
   await dialog(page).getByRole('checkbox', { name: 'Device Write' }).click();
   await dialog(page).getByRole('button', { name: 'Save role' }).click();
   await expect(dialog(page)).toHaveCount(0);
+  await expect(opener).toBeFocused();
+});
+
+const approx = (actual: number, expected: number, label: string) => {
+  expect(Math.abs(actual - expected), label).toBeLessThanOrEqual(1);
+};
+
+const boxOf = async (page: Page, selector: string) => {
+  const box = await page.locator(selector).first().boundingBox();
+  if (!box) throw new Error(`no box for ${selector}`);
+  return box;
+};
+
+const dialogOf = (page: Page) => page.getByRole('dialog');
+
+test('B4: states 01, 02, 06, and 12 keep the approved geometry', async ({
+  page,
+}) => {
+  const state = await openRoles(page);
+  approx((await boxOf(page, '.page-header h1')).y, 196.078125, 'heading y');
+  approx((await boxOf(page, '.filter-row')).y, 278.078125, 'toolbar y');
+  approx((await boxOf(page, '.list-region')).y, 330.078125, 'table y');
+  const table = await boxOf(page, '.list-region');
+  approx(table.x, 264, 'table x');
+  approx(table.width, 1152, 'table width');
+
+  const originalRoles = state.roles;
+  state.roles = state.roles
+    .filter((role) => role.builtin !== null)
+    .map((role) =>
+      role.builtin === 'asset-super-admin'
+        ? { ...role, assignmentCount: 0 }
+        : role,
+    );
+  await page.goto('/access/roles');
+  await expect(
+    page.getByRole('heading', { name: 'No custom roles yet' }),
+  ).toBeVisible();
+  const emptyTable = await boxOf(page, '.list-region');
+  const emptyCard = await boxOf(page, '.empty-card');
+  approx(emptyTable.y, 330.078125, 'empty table y');
+  approx(emptyCard.y, 476.078125, 'empty card y');
+  approx(emptyCard.y - (emptyTable.y + emptyTable.height), 12, 'empty gap');
+
+  state.roles = originalRoles;
+  await page.goto('/access/roles');
+  await expect(
+    page.getByRole('table', { name: 'Roles', exact: true }),
+  ).toBeVisible();
+  await openBuildingTechnician(page);
+  const wide = await boxOf(page, '[role="dialog"]');
+  approx(wide.width, 1120, 'dialog width');
+  expect(
+    await page
+      .locator('.perm-group')
+      .first()
+      .locator('.perm .name')
+      .allTextContents(),
+  ).toEqual([
+    'Device Read',
+    'Device Write',
+    'Device Bulk Actions',
+    'Device Commands',
+    'Device Wipe',
+    'Device Status',
+    'Device Deprovision',
+    'Device Export',
+  ]);
+  expect(
+    await page
+      .locator('.perm-group')
+      .nth(1)
+      .locator('.perm .name')
+      .allTextContents(),
+  ).toEqual([
+    'User Read',
+    'User Write',
+    'User Bulk Actions',
+    'User Schema Manage',
+  ]);
+  approx((await boxOf(page, '.name-row')).y, 168, 'name row y');
+  approx((await boxOf(page, '.perm-groups')).y, 278, 'panels y');
+  approx((await boxOf(page, '.dlg-actions')).y, 811, 'actions y');
+  const save = await boxOf(page, '.dlg-actions button:last-of-type');
+  approx(save.x + save.width, 1256, 'save right');
+  await page.keyboard.press('Escape');
+  await expect(dialogOf(page)).toHaveCount(0);
+
+  await page.goto('/access/assignments');
+  await expect(
+    page.getByRole('table', { name: 'Access assignments', exact: true }),
+  ).toBeVisible();
+  await page.getByRole('button', { name: 'Create access assignment' }).click();
+  await expect(dialogOf(page)).toBeVisible();
+  const small = await boxOf(page, '[role="dialog"]');
+  approx(small.width, 480, 'assignment dialog width');
+  const stack = await boxOf(page, '.stack');
+  approx(stack.y - small.y, 68, 'stack offset');
+  approx(
+    (await boxOf(page, '.stack .mat-mdc-form-field')).y - stack.y,
+    6,
+    'field offset',
+  );
+});
+
+test('B1: the assignment dialog closes, traps focus, and saves', async ({
+  page,
+}) => {
+  await signIn(page);
+  await page.clock.setFixedTime(new Date('2026-11-30T14:46:00Z'));
+  await page.goto('/access/assignments');
+  const opener = page.getByRole('button', { name: 'Create access assignment' });
+  await expect(opener).toBeVisible();
+  await opener.click();
+  await expect(dialog(page)).toBeVisible();
+
+  for (let index = 0; index < 16; index += 1) {
+    await page.keyboard.press('Tab');
+    const inside = await page.evaluate(() =>
+      Boolean(
+        document
+          .querySelector('[role="dialog"]')
+          ?.contains(document.activeElement),
+      ),
+    );
+    expect(inside, `Tab ${index + 1}`).toBe(true);
+  }
+
+  await page.keyboard.press('Escape');
+  await expect(dialog(page)).toHaveCount(0);
+  await expect(opener).toBeFocused();
+
+  await opener.click();
+  await expect(dialog(page)).toBeVisible();
+  await dialog(page).getByRole('button', { name: 'Close' }).click();
+  await expect(dialog(page)).toHaveCount(0);
+  await expect(opener).toBeFocused();
+
+  await opener.click();
+  await dialog(page).getByRole('combobox', { name: 'Platform user' }).click();
+  await page.getByRole('option', { name: 'it.park@example.org' }).click();
+  await dialog(page).getByRole('combobox', { name: 'Role' }).click();
+  await page.getByRole('option', { name: 'Tech Lead' }).click();
+  await dialog(page)
+    .getByRole('combobox', { name: 'OrgUnit collection' })
+    .click();
+  await page.getByRole('option', { name: 'North Cluster' }).click();
+  await dialog(page)
+    .getByRole('button', { name: 'Create access assignment' })
+    .click();
+  await expect(dialog(page)).toHaveCount(0);
+  await expect(
+    page
+      .getByRole('row', { name: /it.park@example.org/ })
+      .filter({ hasText: 'North Cluster' }),
+  ).toHaveCount(1);
   await expect(opener).toBeFocused();
 });
 

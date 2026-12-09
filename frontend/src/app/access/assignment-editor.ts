@@ -15,6 +15,7 @@ import { MatSelectModule } from '@angular/material/select';
 import { AccessStore, type AccessWriteFailure } from './access.store';
 import { AccessHelp } from './access-help';
 import {
+  ACCESS_UNAVAILABLE_TEXT,
   ASSIGNMENT_LIMIT_TEXT,
   ASSIGNMENTS_HELP,
   ASSIGNMENTS_HELP_LABEL,
@@ -25,6 +26,7 @@ import {
   REFUSAL_TEXTS,
   ROLE_LABEL,
   ORG_UNIT_COLLECTION_LABEL,
+  TRY_AGAIN_LABEL,
 } from './access-messages';
 
 /** One choice of the Platform user select. */
@@ -94,6 +96,16 @@ export class AccessAssignmentEditor {
   protected readonly ORG_UNIT_COLLECTION_LABEL = ORG_UNIT_COLLECTION_LABEL;
   protected readonly ASSIGNMENTS_HELP_LABEL = ASSIGNMENTS_HELP_LABEL;
   protected readonly ASSIGNMENTS_HELP = ASSIGNMENTS_HELP;
+  protected readonly ACCESS_UNAVAILABLE_TEXT = ACCESS_UNAVAILABLE_TEXT;
+  protected readonly TRY_AGAIN_LABEL = TRY_AGAIN_LABEL;
+
+  /** A failed select read leaves the editor without its choices (Scope item 9). */
+  protected readonly prerequisitesFailed = computed(
+    () =>
+      this.store.rolesFailed() ||
+      this.store.collectionsFailed() ||
+      this.store.platformUsersFailed(),
+  );
 
   /** A custom role takes a collection; a built-in role sends null (U14). */
   protected readonly needsCollection = computed(
@@ -105,6 +117,7 @@ export class AccessAssignmentEditor {
   protected readonly createDisabled = computed(
     () =>
       this.busy() ||
+      this.prerequisitesFailed() ||
       !this.principalId() ||
       !this.roleId() ||
       (this.needsCollection() && !this.collectionId()),
@@ -161,6 +174,13 @@ export class AccessAssignmentEditor {
       return;
     }
     this.saved.emit();
+  }
+
+  /** Retry each failed select read, keeping the chosen values (Scope item 9). */
+  protected retryPrerequisites(): void {
+    if (this.store.rolesFailed()) void this.store.loadRoles();
+    if (this.store.collectionsFailed()) void this.store.loadCollections();
+    if (this.store.platformUsersFailed()) void this.store.loadPlatformUsers();
   }
 
   /** A refusal keeps the dialog open and every choice (Scope item 7). */

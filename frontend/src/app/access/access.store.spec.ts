@@ -45,9 +45,12 @@ const principal = (n: number, enabled = true) => ({
   grants: [],
 });
 
+type TestSession = ReturnType<typeof sessionFor>;
+
 function setup(
   request: (path: string, body?: unknown) => Promise<Response>,
-  session = signal(sessionFor('actor')),
+  session = signal<TestSession | null>(sessionFor('actor')),
+  interrupted = signal(false),
 ) {
   TestBed.configureTestingModule({
     providers: [
@@ -56,14 +59,14 @@ function setup(
         useValue: {
           request,
           session,
-          interrupted: () => false,
+          interrupted: () => interrupted(),
           metadata: () => ({ phase: 3 }),
           can: () => true,
         },
       },
     ],
   });
-  return { store: TestBed.inject(AccessStore), session };
+  return { store: TestBed.inject(AccessStore), session, interrupted };
 }
 
 it('reads every platform user page until total and keeps the enabled principals', async () => {
@@ -204,4 +207,125 @@ it('sends one assignments read for a total of 1 and of 200', async () => {
   expect(request).toHaveBeenCalledTimes(2);
   expect(store.assignmentRows()).toHaveLength(100);
   expect(store.assignmentTotal()).toBe(200);
+});
+
+it('clears and replays on each consecutive session change', async () => {
+  let reads = 0;
+  const names = ['First', 'Second', 'Third'];
+  const request = vi.fn(async () => {
+    reads += 1;
+    return Response.json({ items: [role(reads, names[reads - 1])] });
+  });
+  const { store, session } = setup(request);
+  await store.loadRoles();
+  expect(store.roles()?.items[0].name).toBe('First');
+  session.set(sessionFor('actor', 2));
+  TestBed.tick();
+  await vi.waitFor(() => expect(store.roles()?.items[0].name).toBe('Second'));
+  session.set(sessionFor('actor', 3, 'third-csrf'));
+  TestBed.tick();
+  await vi.waitFor(() => expect(store.roles()?.items[0].name).toBe('Third'));
+  expect(request).toHaveBeenCalledTimes(3);
+});
+
+it('clears on a null session and replays when the session returns', async () => {
+  const request = vi.fn(async () =>
+    Response.json({ items: [role(1, 'Role 1')] }),
+  );
+  const { store, session } = setup(request);
+  await store.loadRoles();
+  expect(store.roles()).not.toBeNull();
+  session.set(null);
+  TestBed.tick();
+  await vi.waitFor(() => expect(store.roles()).toBeNull());
+  expect(request).toHaveBeenCalledTimes(1);
+  session.set(sessionFor('actor', 2, 'restored'));
+  TestBed.tick();
+  await vi.waitFor(() => expect(request).toHaveBeenCalledTimes(2));
+  await vi.waitFor(() => expect(store.roles()).not.toBeNull());
+});
+
+it('drops the held answers on an interruption and replays on resume', async () => {
+  const request = vi.fn(async () =>
+    Response.json({ items: [role(1, 'Role 1')] }),
+  );
+  const { store, session, interrupted } = setup(request);
+  await store.loadRoles();
+  session.set(null);
+  interrupted.set(true);
+  TestBed.tick();
+  await vi.waitFor(() => expect(store.roles()).toBeNull());
+  session.set(sessionFor('actor', 1, 'after-resume'));
+  interrupted.set(false);
+  TestBed.tick();
+  await vi.waitFor(() => expect(request).toHaveBeenCalledTimes(2));
+  await vi.waitFor(() => expect(store.roles()).not.toBeNull());
+});
+
+it('repeats a read that the interruption fenced when the same session resumes', async () => {
+  let reads = 0;
+  const request = vi.fn(async () => {
+    reads += 1;
+    return Response.json({ items: [role(reads, `Role ${reads}`)] });
+  });
+  const { store, interrupted } = setup(request);
+  await store.loadRoles();
+  interrupted.set(true);
+  TestBed.tick();
+  await store.loadRoles();
+  expect(store.rolesLoading()).toBe(true);
+  interrupted.set(false);
+  TestBed.tick();
+  await vi.waitFor(() => expect(request).toHaveBeenCalledTimes(3));
+  await vi.waitFor(() => expect(store.rolesLoading()).toBe(false));
+  expect(store.roles()?.items[0].name).toBe('Role 3');
+});
+
+it('fences a held append and reads page 1 again when a reset arrives', async () => {
+  const held: { resolve?: (response: Response) => void } = {};
+  let freshRead = false;
+  const request = vi.fn(async (path: string) => {
+    const offset = Number(
+      new URL(path, 'http://localhost').searchParams.get('offset'),
+    );
+    if (offset === 100)
+      return new Promise<Response>((resolve) => {
+        held.resolve = resolve;
+      });
+    if (freshRead)
+      return Response.json({
+        total: 99,
+        items: Array.from({ length: 99 }, (_, index) => assignment(index + 1)),
+      });
+    return Response.json({
+      total: 150,
+      items: Array.from({ length: 100 }, (_, index) => assignment(index)),
+    });
+  });
+  const { store } = setup(request);
+  await store.loadAssignments(0);
+  const append = store.loadMoreAssignments();
+  expect(store.assignmentRows()).toHaveLength(100);
+
+  freshRead = true;
+  const reset = store.loadAssignments(0);
+  held.resolve?.(
+    Response.json({
+      total: 150,
+      items: Array.from({ length: 50 }, (_, index) => assignment(100 + index)),
+    }),
+  );
+  await Promise.all([append, reset]);
+
+  const offsets = request.mock.calls.map((call) =>
+    Number(new URL(call[0], 'http://localhost').searchParams.get('offset')),
+  );
+  expect(offsets).toEqual([0, 100, 0]);
+  expect(store.assignmentRows()).toHaveLength(99);
+  expect(
+    store
+      .assignmentRows()
+      .some((row) => row.assignmentId === assignment(0).assignmentId),
+  ).toBe(false);
+  expect(store.assignmentTotal()).toBe(99);
 });

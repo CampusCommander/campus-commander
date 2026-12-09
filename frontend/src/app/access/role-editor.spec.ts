@@ -70,10 +70,11 @@ const saveAnswer = () =>
 function setup(
   answer: (path: string, body?: unknown) => Promise<Response>,
   assignmentCount = 1,
+  roleAnswer: () => Response = () => Response.json(roleDetail),
 ) {
   const request = vi.fn(async (path: string, body?: unknown) => {
     if (body === undefined && path === `/api/access/roles/${ROLE_ID}`)
-      return Response.json(roleDetail);
+      return roleAnswer();
     return answer(path, body);
   });
   TestBed.configureTestingModule({
@@ -105,16 +106,18 @@ function setup(
 async function openEditor(
   answer: (path: string, body?: unknown) => Promise<Response>,
   assignmentCount = 1,
+  roleAnswer: () => Response = () => Response.json(roleDetail),
 ): Promise<{
   fixture: ComponentFixture<AccessRoleEditor>;
   element: HTMLElement;
   request: ReturnType<typeof vi.fn>;
+  store: InstanceType<typeof AccessStore>;
 }> {
   const {
     request,
     store,
     assignmentCount: count,
-  } = setup(answer, assignmentCount);
+  } = setup(answer, assignmentCount, roleAnswer);
   await store.loadRole(ROLE_ID);
   const fixture = TestBed.createComponent(AccessRoleEditor);
   fixture.componentRef.setInput('mode', 'edit');
@@ -126,7 +129,12 @@ async function openEditor(
   TestBed.tick();
   await fixture.whenStable();
   fixture.detectChanges();
-  return { fixture, element: fixture.nativeElement, request };
+  return {
+    fixture,
+    element: fixture.nativeElement,
+    request,
+    store,
+  };
 }
 
 function checkbox(element: HTMLElement, label: string): HTMLInputElement {
@@ -308,11 +316,11 @@ it('shows each refusal in its place and keeps the inputs', async () => {
       fixture.detectChanges();
       expect(shown(), reason).toContain(text);
     });
-    expect(
-      element.querySelector(
-        'input[type="checkbox"][aria-label="Device Write"]',
-      ),
-    ).not.toBeNull();
+    // The refusal keeps the typed name and the changed permission values.
+    expect(name?.value).toBe('Changed name');
+    expect(checkbox(element, 'Device Write').checked).toBe(false);
+    expect(checkbox(element, 'Device Read').checked).toBe(true);
+    expect(checkbox(element, 'Device Read').disabled).toBe(true);
   }
 });
 
@@ -360,4 +368,109 @@ it('maps a 403, a 404, a limit, and an unknown answer to their texts', async () 
       ).toContain(text);
     });
   }
+});
+
+it('renders the approved permission order and saves in catalog order', async () => {
+  const { fixture, element, request } = await openEditor(async () =>
+    saveAnswer(),
+  );
+  const labels = [...element.querySelectorAll('.perm .name')].map(
+    (item) => item.textContent?.trim() ?? '',
+  );
+  expect(labels.slice(0, 8)).toEqual([
+    'Device Read',
+    'Device Write',
+    'Device Bulk Actions',
+    'Device Commands',
+    'Device Wipe',
+    'Device Status',
+    'Device Deprovision',
+    'Device Export',
+  ]);
+  expect(labels.slice(8, 12)).toEqual([
+    'User Read',
+    'User Write',
+    'User Bulk Actions',
+    'User Schema Manage',
+  ]);
+  checkbox(element, 'Device Deprovision').click();
+  checkbox(element, 'User Schema Manage').click();
+  fixture.detectChanges();
+  await fixture.whenStable();
+  await click(fixture, element, 'Save role');
+  expect(request).toHaveBeenCalledWith(`/api/access/roles/${ROLE_ID}`, {
+    expectedRevision: REVISION,
+    name: 'Building Technician',
+    permissions: [
+      'devices:read',
+      'devices:write',
+      'devices:deprovision',
+      'devices:bulk-actions',
+      'devices:commands',
+      'devices:status',
+      'users:read',
+      'users:schema-manage',
+    ],
+  });
+});
+
+it('freezes the opened revision and invalidates the draft when the role changes', async () => {
+  let reads = 0;
+  const { fixture, element, request, store } = await openEditor(
+    async () => saveAnswer(),
+    0,
+    () => {
+      reads += 1;
+      return Response.json(
+        reads === 1 ? roleDetail : { ...roleDetail, revision: REVISION + 1 },
+      );
+    },
+  );
+  const name = element.querySelector<HTMLInputElement>('input[type="text"]');
+  name!.value = 'Changed name';
+  name!.dispatchEvent(new Event('input'));
+  fixture.detectChanges();
+  expect(button(element, 'Save role').disabled).toBe(false);
+
+  await store.loadRole(ROLE_ID);
+  fixture.detectChanges();
+  await fixture.whenStable();
+  fixture.detectChanges();
+
+  expect(element.querySelector('.dlg-state')?.textContent).toContain(
+    'Someone changed this role after you opened it. Close it and open it again.',
+  );
+  expect(button(element, 'Save role').disabled).toBe(true);
+  expect(button(element, 'Delete role').disabled).toBe(true);
+  expect(name?.value).toBe('Changed name');
+  expect(
+    request.mock.calls.filter((call) => call[1] !== undefined),
+  ).toHaveLength(0);
+});
+
+it('sends no second delete while the first is pending', async () => {
+  const gate: { resolve?: (response: Response) => void } = {};
+  const { fixture, element, request } = await openEditor(
+    () =>
+      new Promise<Response>((resolve) => {
+        gate.resolve = resolve;
+      }),
+    0,
+  );
+  button(element, 'Delete role').click();
+  fixture.detectChanges();
+  expect(button(element, 'Delete role').disabled).toBe(true);
+  button(element, 'Delete role').click();
+  fixture.detectChanges();
+  const writes = () =>
+    request.mock.calls.filter((call) => call[1] !== undefined).length;
+  expect(writes()).toBe(1);
+  gate.resolve?.(
+    Response.json({
+      receiptId: ROLE_ID,
+      correlationId: ROLE_ID,
+      affectedPrincipals: 0,
+    }),
+  );
+  await fixture.whenStable();
 });

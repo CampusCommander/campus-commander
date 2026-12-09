@@ -21,11 +21,11 @@
 }
 
 .page-header h1 {
-  margin-block: 0;
+  margin-block-end: 0;
 }
 
 .subtitle {
-  margin-block: var(--cc-space-xs) 0;
+  margin-block-start: var(--cc-space-xs);
   color: var(--cc-text-secondary);
 }
 
@@ -170,11 +170,7 @@
   height: 16px;
 }
 
-/* The empty card of state 12 (choice 13). */
-.empty-card {
-  margin-block-start: var(--cc-space-md);
-}
-
+/* The empty card of state 12 (choice 13). The page gap sets its distance from the table. */
 .empty-card h2 {
   margin-block-start: 0;
 }

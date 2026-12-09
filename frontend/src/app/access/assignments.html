@@ -48,7 +48,12 @@
     <h2 id="assignments-error-title">{{ ASSIGNMENTS_ERROR_TITLE }}</h2>
     <p role="alert">{{ ACCESS_UNAVAILABLE_TEXT }}</p>
     <div class="error-actions">
-      <button mat-flat-button type="button" (click)="retry()">
+      <button
+        id="assignments-retry"
+        mat-flat-button
+        type="button"
+        (click)="retry()"
+      >
         {{ TRY_AGAIN_LABEL }}
       </button>
     </div>

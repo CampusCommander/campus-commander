@@ -84,9 +84,8 @@ export class AccessAssignments implements OnInit {
   protected readonly loading = computed(
     () => !this.store.assignmentsLoaded() && !this.store.assignmentsFailed(),
   );
-  protected readonly failed = computed(
-    () => !this.store.assignmentsLoaded() && this.store.assignmentsFailed(),
-  );
+  /** A failed list read replaces the table, even when an older page is held (Scope item 9). */
+  protected readonly failed = computed(() => this.store.assignmentsFailed());
 
   /** The role select: every role except Platform Admin (U14). */
   protected readonly roleOptions = computed<readonly AccessRoleOption[]>(() => {
@@ -164,13 +163,13 @@ export class AccessAssignments implements OnInit {
     void this.store.loadAssignments(0);
   }
 
-  /** One delete request; focus moves to the next row's button, else the create button. */
+  /** One delete request; focus moves to the next removable row, else the create button. */
   protected async remove(row: AccessAssignmentRow): Promise<void> {
     if (!this.canManage() || row.source !== 'assignment') return;
     const assignmentId = row.assignmentId;
     if (!assignmentId || this.busyDelete()) return;
     this.deleteFailure.set(null);
-    const index = this.rows().findIndex(
+    const index = this.removableRows().findIndex(
       (item) => item.assignmentId === assignmentId,
     );
     this.busyDelete.set(assignmentId);
@@ -188,6 +187,11 @@ export class AccessAssignments implements OnInit {
     this.focusNextDelete(index);
   }
 
+  /** The rows that hold a delete button, in table order. */
+  private removableRows(): AccessAssignmentRow[] {
+    return this.rows().filter((row) => this.canDelete(row));
+  }
+
   /** The scroll of the table region reads the next page once (U17). */
   protected onScroll(event: Event): void {
     const element = event.target as HTMLElement;
@@ -202,8 +206,13 @@ export class AccessAssignments implements OnInit {
         const buttons = Array.from(
           document.querySelectorAll<HTMLElement>('[data-assignment-delete]'),
         );
-        const target = buttons[Math.min(index, buttons.length - 1)];
-        (target ?? this.createButton)?.focus();
+        const next =
+          index >= 0 && buttons.length
+            ? buttons[Math.min(index, buttons.length - 1)]
+            : null;
+        // The toolbar button renders beside the table, so it is the last-row fallback
+        // even when no editor has opened (Scope item 6).
+        (next ?? document.getElementById('create-assignment-toolbar'))?.focus();
       },
       { injector: this.injector },
     );
@@ -230,6 +239,7 @@ export class AccessAssignments implements OnInit {
         const candidates = [
           target,
           document.getElementById('create-assignment-toolbar'),
+          document.getElementById('assignments-retry'),
         ];
         candidates
           .find((item): item is HTMLElement => !!item?.isConnected)

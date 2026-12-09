@@ -116,6 +116,7 @@
   align-items: center;
   gap: var(--cc-space-sm);
   min-width: 0;
+  max-width: none;
   margin: 0 var(--cc-space-lg) 0 0;
   color: var(--cc-text-secondary);
 }
@@ -127,6 +128,25 @@
 .dlg-actions .mdc-button {
   flex: none;
   white-space: nowrap;
+}
+
+/* A failed read shows its retry in place of the choices (Scope item 9). */
+.editor-error {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: var(--cc-space-lg);
+  padding: var(--cc-space-lg) var(--cc-card-padding);
+  border: 1px solid var(--cc-border);
+  border-inline-start: 4px solid var(--cc-status-error);
+  border-radius: var(--cc-radius-control);
+  background: var(--cc-surface-card);
+}
+
+.editor-error p {
+  max-width: none;
+  margin: 0;
+  color: var(--cc-status-error-text);
 }
 
 /* The role name field of state 02. */

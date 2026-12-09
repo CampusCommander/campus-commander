@@ -272,39 +272,74 @@ export const AccessStore = signalStore(
         }
       };
 
-      const loadAssignments = async (offset = 0): Promise<void> => {
-        remember('assignments', () => loadAssignments(0));
-        if (store.assignmentsLoading()) return;
+      /** The assignment list reads one page at a time. A reset fences the running answer. */
+      let assignmentRead: Promise<void> | null = null;
+      let assignmentReadVersion = 0;
+      let assignmentReset: Promise<void> | null = null;
+
+      const startAssignmentRead = (offset: number): Promise<void> => {
+        const version = ++assignmentReadVersion;
         const token = keyOf();
         patchState(store, {
           assignmentsLoading: true,
           assignmentsFailed: false,
         });
-        try {
-          const response = await auth.request(
-            `/api/access/assignments?offset=${offset}&limit=${ASSIGNMENT_PAGE_SIZE}`,
-          );
-          if (!response.ok) throw new Error();
-          const page: AccessAssignmentPage = accessAssignmentPageSchema.parse(
-            await response.json(),
-          );
-          if (!current(token)) return;
-          patchState(store, {
-            assignmentRows:
-              offset === 0
-                ? page.items
-                : [...store.assignmentRows(), ...page.items],
-            assignmentTotal: page.total,
-            assignmentsLoaded: true,
-            assignmentsLoading: false,
-          });
-        } catch {
-          if (!current(token)) return;
-          patchState(store, {
-            assignmentsFailed: true,
-            assignmentsLoading: false,
-          });
+        const read = (async () => {
+          try {
+            const response = await auth.request(
+              `/api/access/assignments?offset=${offset}&limit=${ASSIGNMENT_PAGE_SIZE}`,
+            );
+            if (!response.ok) throw new Error();
+            const page: AccessAssignmentPage = accessAssignmentPageSchema.parse(
+              await response.json(),
+            );
+            if (version !== assignmentReadVersion || !current(token)) return;
+            patchState(store, {
+              assignmentRows:
+                offset === 0
+                  ? page.items
+                  : [...store.assignmentRows(), ...page.items],
+              assignmentTotal: page.total,
+              assignmentsLoaded: true,
+              assignmentsLoading: false,
+            });
+          } catch {
+            if (version !== assignmentReadVersion || !current(token)) return;
+            patchState(store, {
+              assignmentsFailed: true,
+              assignmentsLoading: false,
+            });
+          }
+        })();
+        assignmentRead = read;
+        void read.finally(() => {
+          if (assignmentRead === read) assignmentRead = null;
+        });
+        return read;
+      };
+
+      const loadAssignments = (offset = 0): Promise<void> => {
+        remember('assignments', () => loadAssignments(0));
+        if (offset === 0) {
+          // A reset clears the list, so a running page read must not publish its answer.
+          // The reset waits for that read, then reads the first page again (U17).
+          if (assignmentRead) {
+            assignmentReadVersion += 1;
+            if (!assignmentReset) {
+              const resetKey = keyOf();
+              const running = assignmentRead;
+              assignmentReset = running.then(() => {
+                assignmentReset = null;
+                if (keyOf() !== resetKey) return;
+                return loadAssignments(0);
+              });
+            }
+            return assignmentReset;
+          }
+          return startAssignmentRead(0);
         }
+        if (assignmentRead || assignmentReset) return Promise.resolve();
+        return startAssignmentRead(offset);
       };
 
       /** The next page, at most one read at a time (U17). */
@@ -432,19 +467,38 @@ export const AccessStore = signalStore(
       };
 
       // A change of the identity, the permission version, or the CSRF token drops the
-      // held answers and repeats the reads that a page began (U18).
+      // held answers and repeats the reads that a page began (U18). A resumed session
+      // with the same key also repeats a read that the interruption fenced.
       patchState(store, { sessionKey: keyOf() });
+      let interruptedBefore = untracked(() => auth.interrupted());
       effect(
         () => {
           const key = keyOf();
+          const interrupted = auth.interrupted();
           const previous = untracked(() => store.sessionKey());
-          if (key === previous) return;
-          // The first run binds the session of the reads that the page begins.
-          if (previous === null) {
-            patchState(store, { sessionKey: key });
-            return;
+          const resumed = untracked(() => interruptedBefore) && !interrupted;
+          interruptedBefore = interrupted;
+          if (key === previous && !resumed) return;
+          if (key !== previous) {
+            // Bind the replacement key with the cleared answers. A null session clears
+            // too, so a later sign-in clears again and replays its page reads.
+            patchState(store, { ...clearedState, sessionKey: key });
+            // A read of the old session must not publish, and a new read may start now.
+            assignmentReadVersion += 1;
+            assignmentRead = null;
+            assignmentReset = null;
+          } else {
+            // The fenced read left its loading flag behind. Keep the held answers and
+            // let the replay replace them.
+            patchState(store, {
+              permissionsLoading: false,
+              rolesLoading: false,
+              roleLoading: false,
+              collectionsLoading: false,
+              platformUsersLoading: false,
+              assignmentsLoading: false,
+            });
           }
-          patchState(store, clearedState);
           if (key === null) return;
           for (const replay of [...replays.values()]) void replay();
         },

@@ -90,12 +90,18 @@ const detail = () => ({
 function setup(options: {
   canManage?: boolean;
   rows?: () => ReturnType<typeof baseRows>;
+  rolesAnswer?: () => Response;
+  permissionsAnswer?: () => Response;
   save?: () => Response;
 }) {
   const request = vi.fn(async (path: string, body?: unknown) => {
-    if (path === '/api/access/permissions') return Response.json(catalog);
+    if (path === '/api/access/permissions')
+      return options.permissionsAnswer?.() ?? Response.json(catalog);
     if (path === '/api/access/roles')
-      return Response.json({ items: options.rows?.() ?? baseRows() });
+      return (
+        options.rolesAnswer?.() ??
+        Response.json({ items: options.rows?.() ?? baseRows() })
+      );
     if (body !== undefined)
       return (
         options.save?.() ??
@@ -195,6 +201,147 @@ it('hides every write control and every custom link without manage', async () =>
   expect(element.textContent).toContain('Building Technician');
 });
 
+async function openBuilding(
+  fixture: ReturnType<typeof TestBed.createComponent<AccessRoles>>,
+  element: HTMLElement,
+): Promise<void> {
+  (
+    element.querySelector(
+      '[aria-label="Open role Building Technician"]',
+    ) as HTMLElement
+  ).click();
+  fixture.detectChanges();
+  await vi.waitFor(() => {
+    fixture.detectChanges();
+    expect(element.querySelector('[role="dialog"]')).not.toBeNull();
+    expect(
+      element.querySelector<HTMLInputElement>('input[type="text"]')?.value,
+    ).toBe('Building Technician');
+  });
+}
+
+function saveButton(element: HTMLElement): HTMLButtonElement {
+  return [...element.querySelectorAll('button')].find(
+    (item) => item.textContent?.trim() === 'Save role',
+  ) as HTMLButtonElement;
+}
+
+it('shows no empty-card button without manage when every row is built-in', async () => {
+  const { element } = await render({
+    canManage: false,
+    rows: () => baseRows().slice(0, 2),
+  });
+  expect(element.textContent).toContain('No custom roles yet');
+  expect(element.querySelector('#create-role-empty')).toBeNull();
+  expect(element.querySelector('#create-role-toolbar')).toBeNull();
+  expect(element.querySelector('[aria-label^="Open role"]')).toBeNull();
+});
+
+it('shows the error card and no saved note when the post-save read fails', async () => {
+  let rolesReads = 0;
+  const { fixture, element } = await render({
+    rolesAnswer: () => {
+      rolesReads += 1;
+      if (rolesReads > 1)
+        return Response.json({ reason: 'unavailable' }, { status: 503 });
+      return Response.json({ items: baseRows() });
+    },
+  });
+  await openBuilding(fixture, element);
+  (
+    element.querySelector(
+      'input[type="checkbox"][aria-label="Device Write"]',
+    ) as HTMLInputElement
+  ).click();
+  fixture.detectChanges();
+  await vi.waitFor(() => {
+    fixture.detectChanges();
+    expect(saveButton(element).disabled).toBe(false);
+  });
+  saveButton(element).click();
+  await vi.waitFor(() => {
+    fixture.detectChanges();
+    expect(element.querySelector('.error-card')).not.toBeNull();
+  });
+  expect(element.querySelector('.saved-note')).toBeNull();
+  expect(element.textContent).not.toContain('1 access assignment uses it');
+});
+
+it('reads the saved count from the fresh row, not the cached one', async () => {
+  let rolesReads = 0;
+  const rowsWithCount = (count: number) =>
+    baseRows().map((item) =>
+      item.roleId === IDS.building ? { ...item, assignmentCount: count } : item,
+    );
+  const { fixture, element } = await render({
+    rolesAnswer: () => {
+      rolesReads += 1;
+      return Response.json({
+        items: rowsWithCount(rolesReads === 1 ? 1 : 2),
+      });
+    },
+  });
+  expect(element.textContent).toContain('Building Technician');
+  await openBuilding(fixture, element);
+  (
+    element.querySelector(
+      'input[type="checkbox"][aria-label="Device Write"]',
+    ) as HTMLInputElement
+  ).click();
+  fixture.detectChanges();
+  await vi.waitFor(() => {
+    fixture.detectChanges();
+    expect(saveButton(element).disabled).toBe(false);
+  });
+  saveButton(element).click();
+  await vi.waitFor(() => {
+    fixture.detectChanges();
+    expect(element.querySelector('.saved-note')?.textContent).toContain(
+      'Building Technician saved · 2 access assignments use it',
+    );
+  });
+  expect(element.querySelector('.saved-note')?.textContent).not.toContain(
+    '1 access assignment uses it',
+  );
+});
+
+it('retries a failed catalog read and keeps the name draft', async () => {
+  let permissionsFail = true;
+  const { fixture, element } = await render({
+    permissionsAnswer: () =>
+      permissionsFail
+        ? Response.json({ reason: 'unavailable' }, { status: 503 })
+        : Response.json(catalog),
+  });
+  await openBuilding(fixture, element);
+  expect(element.querySelector('.editor-error')?.textContent).toContain(
+    'Access settings are unavailable. Try again.',
+  );
+  const name = element.querySelector<HTMLInputElement>('input[type="text"]');
+  name!.value = 'Renamed role';
+  name!.dispatchEvent(new Event('input'));
+  fixture.detectChanges();
+  permissionsFail = false;
+  (
+    [...element.querySelectorAll('button')].find(
+      (item) => item.textContent?.trim() === 'Try again',
+    ) as HTMLButtonElement
+  ).click();
+  fixture.detectChanges();
+  await vi.waitFor(() => {
+    fixture.detectChanges();
+    expect(
+      element.querySelector(
+        'input[type="checkbox"][aria-label="Device Write"]',
+      ),
+    ).not.toBeNull();
+  });
+  expect(
+    element.querySelector<HTMLInputElement>('input[type="text"]')?.value,
+  ).toBe('Renamed role');
+  expect(element.querySelector('.editor-error')).toBeNull();
+});
+
 it('shows the one-line note after a save with the count of the new read', async () => {
   const { fixture, element, request } = await render();
   (
@@ -221,15 +368,15 @@ it('shows the one-line note after a save with the count of the new read', async 
     ) as HTMLButtonElement | undefined;
     expect(save?.disabled).toBe(false);
   });
-  const saveButton = [...element.querySelectorAll('button')].find(
+  const saveControl = [...element.querySelectorAll('button')].find(
     (item) => item.textContent?.trim() === 'Save role',
   ) as HTMLButtonElement;
-  saveButton.click();
+  saveControl.click();
   await vi.waitFor(() => {
     fixture.detectChanges();
     expect(
       request.mock.calls.some((call) => call[1] !== undefined),
-      `save request (disabled ${saveButton.disabled}, calls ${request.mock.calls.length}, state ${element.querySelector('.dlg-state')?.textContent})`,
+      `save request (disabled ${saveControl.disabled}, calls ${request.mock.calls.length}, state ${element.querySelector('.dlg-state')?.textContent})`,
     ).toBe(true);
   });
   await vi.waitFor(() => {

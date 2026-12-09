@@ -80,8 +80,14 @@
           <p class="field-error" id="role-name-error" role="alert">
             {{ error }}
           </p>
-          }
-
+          } @if (catalogFailed()) {
+          <section class="editor-error" role="alert">
+            <p>{{ ACCESS_UNAVAILABLE_TEXT }}</p>
+            <button mat-stroked-button type="button" (click)="retryCatalog()">
+              {{ TRY_AGAIN_LABEL }}
+            </button>
+          </section>
+          } @else {
           <section aria-labelledby="role-permissions-title">
             <h3 id="role-permissions-title" class="list-label">
               {{ PERMISSIONS_LABEL }}
@@ -125,7 +131,15 @@
               }
             </div>
           </section>
+          }
         </div>
+        } @else if (detailFailed()) {
+        <section class="editor-error" role="alert">
+          <p>{{ ACCESS_UNAVAILABLE_TEXT }}</p>
+          <button mat-stroked-button type="button" (click)="retryDetail()">
+            {{ TRY_AGAIN_LABEL }}
+          </button>
+        </section>
         }
       </div>
     </div>

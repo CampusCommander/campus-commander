@@ -96,9 +96,8 @@ export class AccessRoles implements OnInit {
   protected readonly loading = computed(
     () => !this.store.roles() && !this.store.rolesFailed(),
   );
-  protected readonly failed = computed(
-    () => !this.store.roles() && this.store.rolesFailed(),
-  );
+  /** A failed list read replaces the table, even when an older answer is held (Scope item 9). */
+  protected readonly failed = computed(() => this.store.rolesFailed());
   /** Every row is built-in, so the state 12 card replaces the toolbar Create role. */
   protected readonly empty = computed(
     () => !this.roles().some((role) => role.builtin === null),
@@ -152,9 +151,13 @@ export class AccessRoles implements OnInit {
     const opener = this.opener;
     this.opener = null;
     this.editor.set(null);
+    this.note.set('');
     await this.store.loadRoles();
     const row = this.roles().find((item) => item.roleId === role.roleId);
-    this.note.set(savedNoteLine(role.name, row?.assignmentCount ?? 0));
+    // The count comes from the fresh successful read, never from an older answer.
+    if (!this.store.rolesFailed() && row) {
+      this.note.set(savedNoteLine(role.name, row.assignmentCount));
+    }
     this.returnFocus(opener);
   }
 
@@ -169,6 +172,9 @@ export class AccessRoles implements OnInit {
   }
 
   protected retry(): void {
+    // Retry the prerequisite that failed, not only the list.
+    if (this.store.permissionsFailed() || !this.store.permissions())
+      void this.store.loadPermissions();
     void this.store.loadRoles();
   }
 
@@ -180,6 +186,7 @@ export class AccessRoles implements OnInit {
           opener,
           document.getElementById('create-role-toolbar'),
           document.getElementById('create-role-empty'),
+          document.getElementById('roles-retry'),
         ];
         const target = candidates.find(
           (item): item is HTMLElement => !!item?.isConnected,

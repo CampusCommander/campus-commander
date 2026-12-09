@@ -38,6 +38,7 @@ import {
   ROLE_NAME_LABEL,
   SAVE_ROLE_LABEL,
   SPLIT_ACTIONS,
+  TRY_AGAIN_LABEL,
   WHOLE_DOMAIN_LABEL,
   roleUseLine,
 } from './access-messages';
@@ -66,6 +67,38 @@ const AREA_LABELS: Readonly<Record<string, string>> = {
   users: 'Google users',
   jobs: 'Jobs',
 };
+
+/**
+ * The approved display order of the permission rows (mockup :3172-3176). The save body keeps
+ * the catalog order, so the two orders differ on purpose (Scope item 4).
+ */
+const DISPLAY_ORDER: Readonly<Record<string, readonly AssetAction[]>> = {
+  devices: [
+    'devices:read',
+    'devices:write',
+    'devices:bulk-actions',
+    'devices:commands',
+    'devices:wipe',
+    'devices:status',
+    'devices:deprovision',
+    'devices:export',
+  ],
+  users: [
+    'users:read',
+    'users:write',
+    'users:bulk-actions',
+    'users:schema-manage',
+  ],
+  jobs: ['jobs:read', 'jobs:manage'],
+};
+
+/** The revision and values that opened the editor. A later read never replaces them (U7). */
+interface OpenedRole {
+  readonly roleId: string;
+  readonly name: string;
+  readonly coverage: readonly AssetAction[];
+  readonly revision: number;
+}
 
 /**
  * The role editor of state 02 (S1-F1 Scope item 4). The wide dialog holds the name field and
@@ -113,6 +146,10 @@ export class AccessRoleEditor {
   private readonly useCount = signal(0);
   /** The role whose detail filled the editor, so a late answer cannot reset typing. */
   private readonly initializedFor = signal<string | null>(null);
+  /** The opened baseline and revision frozen at the first detail answer (U7). */
+  private readonly opened = signal<OpenedRole | null>(null);
+  /** A later read of the same role holds another revision, so this draft cannot save. */
+  private readonly stale = signal(false);
   private alive = true;
 
   protected readonly CREATE_ROLE_TITLE = CREATE_ROLE_TITLE;
@@ -126,6 +163,8 @@ export class AccessRoleEditor {
   protected readonly ROLES_HELP_LABEL = ROLES_HELP_LABEL;
   protected readonly ROLES_HELP = ROLES_HELP;
   protected readonly WHOLE_DOMAIN_LABEL = WHOLE_DOMAIN_LABEL;
+  protected readonly ACCESS_UNAVAILABLE_TEXT = ACCESS_UNAVAILABLE_TEXT;
+  protected readonly TRY_AGAIN_LABEL = TRY_AGAIN_LABEL;
 
   protected readonly detail = computed(() => {
     const detail = this.store.roleDetail();
@@ -184,9 +223,18 @@ export class AccessRoleEditor {
     const catalog = this.catalog();
     if (!catalog) return [];
     return catalog.areas.map((area) => {
-      const rows = area.permissions.map((permission) =>
-        this.permissionRow(permission),
+      const ordered = DISPLAY_ORDER[area.area] ?? [];
+      const byAction = new Map(
+        area.permissions.map((permission) => [permission.action, permission]),
       );
+      const shown = ordered.flatMap((action) => {
+        const permission = byAction.get(action);
+        return permission ? [permission] : [];
+      });
+      for (const permission of area.permissions) {
+        if (!ordered.includes(permission.action)) shown.push(permission);
+      }
+      const rows = shown.map((permission) => this.permissionRow(permission));
       return {
         key: area.area,
         label: AREA_LABELS[area.area] ?? area.area,
@@ -198,20 +246,36 @@ export class AccessRoleEditor {
   });
 
   protected readonly nameError = computed(() => this.serverNameError());
+  /** The page catalog read failed, so the panels cannot render (Scope item 9). */
+  protected readonly catalogFailed = computed(
+    () => !this.catalog() && this.store.permissionsFailed(),
+  );
+  /** The opened role read failed before it filled the editor (Scope item 9). */
+  protected readonly detailFailed = computed(
+    () => this.mode() === 'edit' && !this.detail() && this.store.roleFailed(),
+  );
   protected readonly stateText = computed(() => {
     const error = this.actionError();
     if (error) return error;
     if (!this.detail() && this.mode() === 'edit')
-      return this.store.roleFailed() ? ACCESS_UNAVAILABLE_TEXT : '';
+      return this.store.roleFailed() || this.catalogFailed()
+        ? ACCESS_UNAVAILABLE_TEXT
+        : '';
     return roleUseLine(this.useCount());
   });
   protected readonly stateError = computed(() => !!this.actionError());
   protected readonly saveDisabled = computed(
-    () => this.busy() || !this.catalog() || !this.changed(),
+    () =>
+      this.busy() ||
+      this.stale() ||
+      !this.catalog() ||
+      (!this.detail() && this.mode() === 'edit') ||
+      !this.changed(),
   );
   protected readonly deleteDisabled = computed(
     () =>
       this.busy() ||
+      this.stale() ||
       this.mode() === 'create' ||
       !this.detail() ||
       this.useCount() > 0,
@@ -227,11 +291,28 @@ export class AccessRoleEditor {
       if (this.mode() === 'create') {
         if (this.initializedFor() === 'create') return;
         this.initializedFor.set('create');
+        this.opened.set(null);
         this.useCount.set(0);
         return;
       }
-      if (!detail || this.initializedFor() === detail.roleId) return;
+      if (!detail) return;
+      if (this.initializedFor() === detail.roleId) {
+        const opened = this.opened();
+        // A later read that holds another revision invalidates this draft. The editor
+        // keeps its inputs and never sends the replacement revision (U7).
+        if (opened && detail.revision !== opened.revision) {
+          this.stale.set(true);
+          this.actionError.set(REFUSAL_TEXTS['revision-changed']);
+        }
+        return;
+      }
       this.initializedFor.set(detail.roleId);
+      this.opened.set({
+        roleId: detail.roleId,
+        name: detail.name,
+        coverage: [...detail.coverage],
+        revision: detail.revision,
+      });
       this.name.set(detail.name);
       this.selected.set(new Set(detail.permissions));
       this.useCount.set(this.assignmentCount());
@@ -268,7 +349,7 @@ export class AccessRoleEditor {
   /** Save role sends one request with the opened revision (U7, U10). */
   protected async save(): Promise<void> {
     if (this.saveDisabled()) return;
-    const detail = this.detail();
+    const opened = this.opened();
     const body = {
       name: this.name().trim(),
       permissions: [...this.saveActions()],
@@ -279,9 +360,9 @@ export class AccessRoleEditor {
     const result =
       this.mode() === 'create'
         ? await this.store.createRole(body)
-        : detail
-          ? await this.store.saveRole(detail.roleId, {
-              expectedRevision: detail.revision,
+        : opened
+          ? await this.store.saveRole(opened.roleId, {
+              expectedRevision: opened.revision,
               ...body,
             })
           : null;
@@ -298,12 +379,12 @@ export class AccessRoleEditor {
   /** Delete role sends one request with the opened revision (U9, U10). */
   protected async deleteRole(): Promise<void> {
     if (this.deleteDisabled()) return;
-    const detail = this.detail();
-    if (!detail) return;
+    const opened = this.opened();
+    if (!opened) return;
     this.busy.set(true);
     this.actionError.set('');
     this.serverNameError.set('');
-    const result = await this.store.deleteRole(detail.roleId, detail.revision);
+    const result = await this.store.deleteRole(opened.roleId, opened.revision);
     if (!this.alive) return;
     this.busy.set(false);
     if (!result.ok) {
@@ -311,6 +392,16 @@ export class AccessRoleEditor {
       return;
     }
     this.deleted.emit();
+  }
+
+  /** Retry the failed catalog read, keeping the name draft (Scope item 9). */
+  protected retryCatalog(): void {
+    void this.store.loadPermissions();
+  }
+
+  /** Retry the failed role read, keeping the draft (Scope item 9). */
+  protected retryDetail(): void {
+    if (this.roleId()) void this.store.loadRole(this.roleId()!);
   }
 
   /** Each refusal shows its text in its place, and the inputs stay (U11). */
@@ -369,13 +460,13 @@ export class AccessRoleEditor {
   /** U8: Save role is enabled only after the name or a permission differs. */
   private changed(): boolean {
     const effective = this.effective();
-    const detail = this.detail();
-    if (this.mode() === 'create' || !detail)
+    const opened = this.opened();
+    if (this.mode() === 'create' || !opened)
       return this.name().trim().length > 0 || effective.size > 0;
-    if (this.name().trim() !== detail.name) return true;
-    const opened = new Set(detail.coverage);
-    if (opened.size !== effective.size) return true;
-    for (const action of effective) if (!opened.has(action)) return true;
+    if (this.name().trim() !== opened.name) return true;
+    const baseline = new Set(opened.coverage);
+    if (baseline.size !== effective.size) return true;
+    for (const action of effective) if (!baseline.has(action)) return true;
     return false;
   }
 }

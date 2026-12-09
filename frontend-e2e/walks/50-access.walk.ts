@@ -156,8 +156,15 @@ test('AC-02 create, edit, and delete a role', async ({ page, context }) => {
       (role) => role.name === 'Walk Technician',
     );
     expect(created).toBeTruthy();
+    const countLine = (count: number) =>
+      count === 0
+        ? 'No access assignment uses it'
+        : count === 1
+          ? '1 access assignment uses it'
+          : `${count} access assignments use it`;
     const note = page.locator('.saved-note');
     await expect(note).toContainText('Walk Technician saved');
+    await expect(note).toContainText(countLine(created?.assignmentCount ?? -1));
     await expect(note).not.toContainText('session');
     await shot(page, 'AC-02', 'saved');
 
@@ -172,6 +179,9 @@ test('AC-02 create, edit, and delete a role', async ({ page, context }) => {
       (role) => role.name === 'Walk Technician',
     );
     expect(saved?.revision).toBe((created?.revision ?? 0) + 1);
+    await expect(page.locator('.saved-note')).toContainText(
+      `Walk Technician saved · ${countLine(saved?.assignmentCount ?? -1)}`,
+    );
 
     await page
       .getByRole('button', { name: 'Open role Walk Technician' })
