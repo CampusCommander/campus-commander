@@ -347,8 +347,8 @@ export async function qualifyReadScopeSwitch({
         : (value ?? 'NULL');
     await sql(
       `INSERT INTO cc.devices(customer_id,device_id,serial_number,model,org_unit_path,last_contact,
-        auto_update_through,status,battery_status,battery_health,last_entity_sync,removed_at)
-        VALUES($1,$2,$3,$4,$5,${stamp(fields.lastContact)},${fields.autoUpdateThrough ?? 'NULL'},$6,$7,$8,${stamp(fields.lastEntitySync ?? 'now')},${stamp(fields.removedAt)})`,
+        auto_update_through,status,battery_status,battery_health,battery_reported_at,last_entity_sync,removed_at)
+        VALUES($1,$2,$3,$4,$5,${stamp(fields.lastContact)},${fields.autoUpdateThrough ?? 'NULL'},$6,$7,$8,${fields.batteryStatus === 'reported' ? 'clock_timestamp()' : 'NULL'},${stamp(fields.lastEntitySync ?? 'now')},${stamp(fields.removedAt)})`,
       [
         customer,
         id,
@@ -1272,12 +1272,15 @@ export async function qualifyReadScopeSwitch({
         };
         await walkUsers(userAnswer);
 
-        const inventoryDevices = await answer(
-          runtime,
-          'SELECT (SELECT count(*)::integer FROM cc.device_sync_state s JOIN cc.devices d ON d.customer_id=s.customer_id WHERE s.customer_id=$1 AND d.removed_at IS NULL AND EXISTS(SELECT 1 FROM cc.access_scope_paths s2 WHERE s2.principal_id=$2 AND s2.action=$3 AND s2.org_unit_path=d.org_unit_path)) AS result',
-          [customer, tech, 'devices:read'],
+        const inventorySql = loaded.entityInventorySql(
+          loaded.deviceDescriptor,
+          scopedScopeShape,
+          customer,
         );
-        assert.equal(Number(inventoryDevices), 2);
+        const inventoryDevices = (
+          await runtime.query(inventorySql.text, inventorySql.values)
+        ).rows[0].device_count;
+        assert.equal(inventoryDevices, 2);
       },
     );
 
