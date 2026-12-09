@@ -13,6 +13,7 @@
         type="button"
         [attr.aria-label]="REFRESH_ORG_UNITS_LABEL"
         [matTooltip]="REFRESH_ORG_UNITS_LABEL"
+        matTooltipClass="cc-tooltip"
         matTooltipPosition="below"
         [disabled]="refreshing()"
         [disabledInteractive]="true"
@@ -42,6 +43,7 @@
   <ul
     class="tree"
     role="tree"
+    tabindex="-1"
     [attr.aria-label]="GOOGLE_ORG_UNITS_LABEL"
     [attr.aria-busy]="refreshing() ? 'true' : null"
     (keydown)="navigate($event)"
@@ -55,6 +57,7 @@
       [attr.aria-posinset]="row.position"
       [attr.aria-setsize]="row.size"
       [attr.aria-expanded]="row.hasChildren ? row.expanded : null"
+      [attr.aria-selected]="row.checked"
       [attr.aria-label]="row.label"
       [style.padding-inline-start.px]="row.indent"
     >
