@@ -392,3 +392,73 @@ it('drops the first editor hierarchy when its answer arrives before the reopen a
   expect(nameField(element).value).toBe('Fresh Cluster');
   expect(element.textContent).toContain('Fresh Smith');
 });
+
+it('opens the editor with one detail read and one hierarchy read for 10,000 units', async () => {
+  // U17: an editor open sends one detail read and one org-units read, never one per unit.
+  const large = [
+    {
+      orgUnitId: 'ou-1',
+      orgUnitPath: '/',
+      name: 'All organization units',
+      parentOrgUnitId: null,
+    },
+    ...Array.from({ length: 9_999 }, (_, index) => ({
+      orgUnitId: `ou-${index + 2}`,
+      orgUnitPath: `/Unit ${index + 1}`,
+      name: `Unit ${index + 1}`,
+      parentOrgUnitId: 'ou-1',
+    })),
+  ];
+  const request = vi.fn(async (path: string) => {
+    if (path === '/api/access/collections')
+      return Response.json({ items: rows() });
+    if (path === `/api/access/collections/${NORTH_ID}`)
+      return collectionDetail('North Cluster');
+    if (path === '/api/access/org-units')
+      return Response.json({
+        hierarchy: {
+          revision: 3,
+          refreshedAt: '2026-11-30T13:21:00Z',
+          unitCount: large.length,
+          failure: null,
+        },
+        units: large,
+      });
+    return Response.json({});
+  });
+  TestBed.configureTestingModule({
+    providers: [
+      {
+        provide: AuthStore,
+        useValue: {
+          request,
+          session: () => ({
+            identity: {
+              id: 'actor',
+              permissionVersion: 1,
+              grants: [],
+              preferences: { theme: 'light', navigationCollapsed: false },
+            },
+            csrfToken: 'session',
+          }),
+          interrupted: () => false,
+          metadata: () => ({ phase: 3 }),
+          can: () => true,
+        },
+      },
+    ],
+  });
+  expect(TestBed.inject(AccessStore)).toBeTruthy();
+  const fixture = TestBed.createComponent(AccessCollections);
+  fixture.detectChanges();
+  await ready(fixture);
+  await openEditor(fixture);
+  expect(
+    request.mock.calls.filter(
+      ([path]) => path === `/api/access/collections/${NORTH_ID}`,
+    ),
+  ).toHaveLength(1);
+  expect(
+    request.mock.calls.filter(([path]) => path === '/api/access/org-units'),
+  ).toHaveLength(1);
+});
