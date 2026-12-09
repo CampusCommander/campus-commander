@@ -192,7 +192,7 @@ function initial(): MockState {
       assignmentRow(
         12,
         11,
-        'park@example.org',
+        'it.park@example.org',
         1,
         'Asset Super Admin',
         'asset-super-admin',
@@ -202,7 +202,7 @@ function initial(): MockState {
       assignmentRow(
         13,
         12,
-        'diaz@example.org',
+        'lead.diaz@example.org',
         4,
         'Tech Lead',
         null,
@@ -212,7 +212,7 @@ function initial(): MockState {
       assignmentRow(
         14,
         13,
-        'lee@example.org',
+        'tech.lee@example.org',
         3,
         'Building Technician',
         null,
@@ -253,9 +253,9 @@ const collections = [
 
 const people = [
   ['admin@example.org', 10, true],
-  ['park@example.org', 11, true],
-  ['diaz@example.org', 12, true],
-  ['lee@example.org', 13, true],
+  ['it.park@example.org', 11, true],
+  ['lead.diaz@example.org', 12, true],
+  ['tech.lee@example.org', 13, true],
   ['gone@example.org', 14, false],
 ] as const;
 
@@ -575,7 +575,7 @@ test('B2 state 05: the access assignments list', async ({ page }) => {
     table.getByRole('row', { name: /admin@example.org/ }).getByRole('button'),
   ).toHaveCount(0);
   await expect(
-    table.getByRole('row', { name: /park@example.org/ }),
+    table.getByRole('row', { name: /it.park@example.org/ }),
   ).toContainText('All assets');
   await shot(page, '05-assignments-list');
 });
@@ -587,7 +587,7 @@ test('B2 state 06: the assignment editor', async ({ page }) => {
   await page.getByRole('button', { name: 'Create access assignment' }).click();
   await expect(dialog(page)).toBeVisible();
   await dialog(page).getByRole('combobox', { name: 'Platform user' }).click();
-  await page.getByRole('option', { name: 'lee@example.org' }).click();
+  await page.getByRole('option', { name: 'tech.lee@example.org' }).click();
   await dialog(page).getByRole('combobox', { name: 'Role' }).click();
   await page.getByRole('option', { name: 'Building Technician' }).click();
   await expect(
@@ -702,7 +702,7 @@ test('B3: each write sends one request with its body', async ({ page }) => {
   await page.goto('/access/assignments');
   await page.getByRole('button', { name: 'Create access assignment' }).click();
   await dialog(page).getByRole('combobox', { name: 'Platform user' }).click();
-  await page.getByRole('option', { name: 'park@example.org' }).click();
+  await page.getByRole('option', { name: 'it.park@example.org' }).click();
   await dialog(page).getByRole('combobox', { name: 'Role' }).click();
   await page.getByRole('option', { name: 'Tech Lead' }).click();
   await dialog(page)
@@ -713,17 +713,17 @@ test('B3: each write sends one request with its body', async ({ page }) => {
     .getByRole('button', { name: 'Create access assignment' })
     .click();
   const created = page
-    .getByRole('row', { name: /park@example.org/ })
+    .getByRole('row', { name: /it.park@example.org/ })
     .filter({ hasText: 'North Cluster' });
   await expect(created).toHaveCount(1);
   await created
     .getByRole('button', {
-      name: 'Remove access assignment of park@example.org',
+      name: 'Remove access assignment of it.park@example.org',
     })
     .click();
   await expect(
     page
-      .getByRole('row', { name: /park@example.org/ })
+      .getByRole('row', { name: /it.park@example.org/ })
       .filter({ hasText: 'North Cluster' }),
   ).toHaveCount(0);
 
