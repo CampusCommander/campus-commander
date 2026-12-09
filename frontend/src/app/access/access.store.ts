@@ -4,14 +4,17 @@ import type * as z from 'zod';
 import {
   accessAssignmentPageSchema,
   accessAssignmentRowSchema,
+  accessCollectionDetailSchema,
   accessCollectionListSchema,
   accessDeleteResultSchema,
+  accessOrgUnitsSchema,
   accessRejectionSchema,
   accessRoleDetailSchema,
   accessRoleListSchema,
   accessRoleRecordSchema,
   accessSaveResultSchema,
   assetPermissionCatalogSchema,
+  orgUnitRefreshSchema,
   platformPrincipalPageSchema,
   type PlatformPrincipal,
   type SessionResponse,
@@ -26,6 +29,15 @@ export type AccessRoleListItem = AccessRoleList['items'][number];
 type AccessRoleDetail = z.infer<typeof accessRoleDetailSchema>;
 export type AccessRoleRecord = z.infer<typeof accessRoleRecordSchema>;
 type AccessCollectionList = z.infer<typeof accessCollectionListSchema>;
+export type AccessCollectionListItem = AccessCollectionList['items'][number];
+export type AccessCollectionDetail = z.infer<
+  typeof accessCollectionDetailSchema
+>;
+export type AccessCollectionEntry = AccessCollectionDetail['entries'][number];
+/** The hierarchy answer of GET /api/access/org-units and the refresh route. */
+export type AccessOrgUnits = z.infer<typeof accessOrgUnitsSchema>;
+export type AccessOrgUnitRow = AccessOrgUnits['units'][number];
+export type AccessOrgUnitRefresh = z.infer<typeof orgUnitRefreshSchema>;
 type AccessAssignmentPage = z.infer<typeof accessAssignmentPageSchema>;
 export type AccessAssignmentRow = z.infer<typeof accessAssignmentRowSchema>;
 type AccessSaveResult = z.infer<typeof accessSaveResultSchema>;
@@ -73,6 +85,14 @@ interface AccessState {
   collections: AccessCollectionList | null;
   collectionsLoading: boolean;
   collectionsFailed: boolean;
+  collectionId: string | null;
+  collectionDetail: AccessCollectionDetail | null;
+  collectionLoading: boolean;
+  collectionFailed: boolean;
+  /** The last hierarchy read of GET /api/access/org-units, replaced by a granted refresh. */
+  orgUnits: AccessOrgUnits | null;
+  orgUnitsLoading: boolean;
+  orgUnitsFailed: boolean;
   platformUsers: PlatformPrincipal[] | null;
   platformUsersLoading: boolean;
   platformUsersFailed: boolean;
@@ -98,6 +118,13 @@ const initialState: AccessState = {
   collections: null,
   collectionsLoading: false,
   collectionsFailed: false,
+  collectionId: null,
+  collectionDetail: null,
+  collectionLoading: false,
+  collectionFailed: false,
+  orgUnits: null,
+  orgUnitsLoading: false,
+  orgUnitsFailed: false,
   platformUsers: null,
   platformUsersLoading: false,
   platformUsersFailed: false,
@@ -216,6 +243,71 @@ export const AccessStore = signalStore(
           if (!current(token, readGeneration) || store.roleId() !== roleId)
             return;
           patchState(store, { roleFailed: true, roleLoading: false });
+        }
+      };
+
+      /** The detail read of the collection editor (Scope item 4). */
+      const loadCollection = async (collectionId: string): Promise<void> => {
+        remember('collection', () => loadCollection(collectionId));
+        const token = keyOf();
+        const readGeneration = generation;
+        patchState(store, {
+          collectionId,
+          collectionDetail: null,
+          collectionLoading: true,
+          collectionFailed: false,
+        });
+        try {
+          const response = await auth.request(
+            `/api/access/collections/${encodeURIComponent(collectionId)}`,
+          );
+          if (!response.ok) throw new Error();
+          const detail = accessCollectionDetailSchema.parse(
+            await response.json(),
+          );
+          if (
+            !current(token, readGeneration) ||
+            store.collectionId() !== collectionId
+          )
+            return;
+          patchState(store, {
+            collectionDetail: detail,
+            collectionLoading: false,
+          });
+        } catch {
+          if (
+            !current(token, readGeneration) ||
+            store.collectionId() !== collectionId
+          )
+            return;
+          patchState(store, {
+            collectionFailed: true,
+            collectionLoading: false,
+          });
+        }
+      };
+
+      /**
+       * One hierarchy read per editor open (Scope item 11). The answer replaces the held
+       * hierarchy, so a null `failure` clears the band (U14).
+       */
+      const loadOrgUnits = async (): Promise<void> => {
+        remember('orgUnits', loadOrgUnits);
+        const token = keyOf();
+        const readGeneration = generation;
+        patchState(store, { orgUnitsLoading: true, orgUnitsFailed: false });
+        try {
+          const response = await auth.request('/api/access/org-units');
+          if (!response.ok) throw new Error();
+          const answer = accessOrgUnitsSchema.parse(await response.json());
+          if (!current(token, readGeneration)) return;
+          patchState(store, {
+            orgUnits: answer,
+            orgUnitsLoading: false,
+          });
+        } catch {
+          if (!current(token, readGeneration)) return;
+          patchState(store, { orgUnitsFailed: true, orgUnitsLoading: false });
         }
       };
 
@@ -457,6 +549,114 @@ export const AccessStore = signalStore(
         }
       };
 
+      /** The collection writes of Scope item 2. Each answers the parsed record or a refusal. */
+      const writeCollection = async (
+        path: string,
+        body: unknown,
+      ): Promise<AccessWriteResult<AccessCollectionDetail>> => {
+        try {
+          const response = await auth.request(path, body);
+          if (!response.ok) return refusal(response);
+          const answer = accessSaveResultSchema.parse(await response.json());
+          if (!('collection' in answer))
+            return {
+              ok: false,
+              reason: 'unavailable',
+              assignmentCount: null,
+            };
+          const record = (
+            answer as Extract<AccessSaveResult, { collection: unknown }>
+          ).collection;
+          return {
+            ok: true,
+            value: {
+              collectionId: record.collectionId,
+              name: record.name,
+              revision: record.revision,
+              entries: record.entries.map((entry) => ({
+                orgUnitId: entry.orgUnitId,
+                orgUnitPath: entry.lastKnownPath,
+                lastKnownPath: entry.lastKnownPath,
+                includeDescendants: entry.includeDescendants,
+                missing: false,
+                coveredUnitCount: 0,
+              })),
+            },
+          };
+        } catch {
+          return { ok: false, reason: 'unavailable', assignmentCount: null };
+        }
+      };
+
+      const createCollection = (input: {
+        name: string;
+        entries: { orgUnitId: string; includeDescendants: boolean }[];
+      }): Promise<AccessWriteResult<AccessCollectionDetail>> =>
+        writeCollection('/api/access/collections', input);
+
+      const saveCollection = (
+        collectionId: string,
+        input: {
+          expectedRevision: number;
+          name: string;
+          entries: { orgUnitId: string; includeDescendants: boolean }[];
+        },
+      ): Promise<AccessWriteResult<AccessCollectionDetail>> =>
+        writeCollection(
+          `/api/access/collections/${encodeURIComponent(collectionId)}`,
+          input,
+        );
+
+      const deleteCollection = async (
+        collectionId: string,
+        expectedRevision: number,
+      ): Promise<AccessWriteResult<AccessDeleteResult>> => {
+        try {
+          const response = await auth.request(
+            `/api/access/collections/${encodeURIComponent(collectionId)}/delete`,
+            { expectedRevision },
+          );
+          if (!response.ok) return refusal(response);
+          return {
+            ok: true,
+            value: accessDeleteResultSchema.parse(await response.json()),
+          };
+        } catch {
+          return { ok: false, reason: 'unavailable', assignmentCount: null };
+        }
+      };
+
+      /**
+       * One manual hierarchy refresh (Scope item 7). A 409, a 403, a 503, and an unreadable
+       * answer each answer a failure, so the editor keeps the last read and shows the band.
+       * A granted answer replaces the held hierarchy and keeps the draft entries.
+       */
+      const refreshOrgUnits = async (): Promise<
+        AccessWriteResult<AccessOrgUnitRefresh>
+      > => {
+        const token = keyOf();
+        const readGeneration = generation;
+        try {
+          const response = await auth.request(
+            '/api/access/org-units/refresh',
+            {},
+          );
+          if (!response.ok)
+            return { ok: false, reason: 'unavailable', assignmentCount: null };
+          const answer = orgUnitRefreshSchema.parse(await response.json());
+          if (!current(token, readGeneration))
+            return { ok: false, reason: 'unavailable', assignmentCount: null };
+          patchState(store, {
+            orgUnits: { hierarchy: answer.hierarchy, units: answer.units },
+            orgUnitsLoading: false,
+            orgUnitsFailed: false,
+          });
+          return { ok: true, value: answer };
+        } catch {
+          return { ok: false, reason: 'unavailable', assignmentCount: null };
+        }
+      };
+
       const createAssignment = async (input: {
         principalId: string;
         roleId: string;
@@ -525,6 +725,8 @@ export const AccessStore = signalStore(
               rolesLoading: false,
               roleLoading: false,
               collectionsLoading: false,
+              collectionLoading: false,
+              orgUnitsLoading: false,
               platformUsersLoading: false,
               assignmentsLoading: false,
             });
@@ -540,12 +742,18 @@ export const AccessStore = signalStore(
         loadRoles,
         loadRole,
         loadCollections,
+        loadCollection,
+        loadOrgUnits,
         loadPlatformUsers,
         loadAssignments,
         loadMoreAssignments,
         createRole,
         saveRole,
         deleteRole,
+        createCollection,
+        saveCollection,
+        deleteCollection,
+        refreshOrgUnits,
         createAssignment,
         deleteAssignment,
       };
