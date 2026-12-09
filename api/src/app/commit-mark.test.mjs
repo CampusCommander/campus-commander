@@ -6,7 +6,7 @@ import { registerHooks } from 'node:module';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 import esbuild from 'esbuild';
-import { requestMarked, runWithRequest } from './error-log.ts';
+import { requestMarked, runWithRequest, withoutMark } from './error-log.ts';
 
 /**
  * The commit mark and the replayable transaction of OU slice S1 (S1 design 3.9, EC20).
@@ -230,6 +230,10 @@ test('M7: two interleaved requests keep separate marks', async () => {
   const held = new Promise((resolve) => {
     release = resolve;
   });
+  let fastFinished;
+  const fastDone = new Promise((resolve) => {
+    fastFinished = resolve;
+  });
   const service = databaseService({
     async query(_text, values) {
       if (values?.[0] === 'a') {
@@ -243,6 +247,13 @@ test('M7: two interleaved requests keep separate marks', async () => {
     const pending = service.connection.query('SELECT $1', ['a']);
     await slowStarted;
     assert.equal(requestMarked(), false, 'The first request waits unmarked.');
+    await fastDone;
+    assert.equal(
+      requestMarked(),
+      false,
+      'The completed statement of the second request marks only that request.',
+    );
+    release();
     await pending;
     assert.equal(requestMarked(), true);
   });
@@ -250,9 +261,34 @@ test('M7: two interleaved requests keep separate marks', async () => {
     await slowStarted;
     await service.connection.query('SELECT $1', ['b']);
     assert.equal(requestMarked(), true, 'The second request is marked alone.');
-    release();
+    fastFinished();
   });
   await Promise.all([slow, fast]);
+});
+
+test('M7: a suppression branch leaves a sibling statement of the same request marked', async () => {
+  let complete;
+  const held = new Promise((resolve) => {
+    complete = resolve;
+  });
+  const service = databaseService({
+    async query() {
+      await held;
+      return { rows: [] };
+    },
+  });
+  await runWithRequest({}, async () => {
+    const pending = service.connection.query('UPDATE example SET value=1');
+    await withoutMark(async () => {
+      complete();
+      await pending;
+    });
+    assert.equal(
+      requestMarked(),
+      true,
+      'A statement sent outside the suppression keeps its mark.',
+    );
+  });
 });
 
 test('M8: a replayable transaction marks right before COMMIT and its statements set no mark', async () => {
@@ -340,6 +376,45 @@ test('M8: a replayable rollback keeps the mark as it stood', async () => {
       /stop/,
     );
     assert.equal(requestMarked(), true, 'A marked request keeps its mark.');
+  });
+});
+
+test('M8: an ordinary statement of a replayable request marks before the rollback', async () => {
+  let transactionStarted;
+  const started = new Promise((resolve) => {
+    transactionStarted = resolve;
+  });
+  let rollback;
+  const held = new Promise((resolve) => {
+    rollback = resolve;
+  });
+  const service = databaseService({
+    query: async () => ({ rows: [] }),
+    connect: async () => clientWith(),
+  });
+  await runWithRequest({}, async () => {
+    const transaction = service.transaction(
+      async (inner) => {
+        await inner.query('UPDATE example SET value=2');
+        transactionStarted();
+        await held;
+        throw new Error('stop');
+      },
+      { replayable: true },
+    );
+    const settled = transaction.catch((error) => {
+      assert.match(error.message, /stop/);
+    });
+    await started;
+    await service.connection.query('UPDATE example SET value=3');
+    assert.equal(
+      requestMarked(),
+      true,
+      'The ordinary statement marks the request while the replayable callback waits.',
+    );
+    rollback();
+    await settled;
+    assert.equal(requestMarked(), true, 'The rollback keeps the mark.');
   });
 });
 

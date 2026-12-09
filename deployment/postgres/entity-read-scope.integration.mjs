@@ -410,16 +410,21 @@ export async function qualifyEntityReadScope({
         const queryQueued = new Promise((resolve) => {
           queued = resolve;
         });
+        let finished;
+        const queuedFinished = new Promise((resolve) => {
+          finished = resolve;
+        });
         try {
           const requestA = loaded.runWithRequest({}, async () => {
             const client = await service.connection.connect();
             started();
             await held;
             client.release();
+            await queuedFinished;
             assert.equal(
               loaded.requestMarked(),
               false,
-              'The holder ran no statement.',
+              'The holder ran no statement and stays unmarked after the queued request completes.',
             );
           });
           await holderStarted;
@@ -433,6 +438,7 @@ export async function qualifyEntityReadScope({
               true,
               'The queued request is marked.',
             );
+            finished();
           });
           await queryQueued;
           release();
