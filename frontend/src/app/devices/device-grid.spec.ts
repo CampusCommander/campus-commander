@@ -558,6 +558,10 @@ function mounted(
       column.colId === colId ? { ...column, ...values } : column,
     );
   };
+  /** A column that AG Grid adds itself, such as the selection column. */
+  const addColumn = (column: ColumnState) => {
+    columnState = [...columnState, { ...column }];
+  };
   const applyColumnState = vi.fn(
     (params: {
       state: ColumnState[];
@@ -651,6 +655,7 @@ function mounted(
     refreshServerSide,
     storage,
     setColumn,
+    addColumn,
     setDefinition,
     columnState: () => columnState,
     definition,
@@ -1200,4 +1205,70 @@ it('D G15 flushes a waiting save at pagehide and at the grid destroy', () => {
       (item) => item.colId === 'notes',
     )!.width,
   ).toBe(340);
+});
+
+// R1: a stored service-column item never changes a locked column.
+it('D G10 keeps the selection column at its definition settings', () => {
+  const principal = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+  const saved: EntityColumnLayout = {
+    version: 1,
+    columns: [
+      {
+        colId: 'ag-Grid-SelectionColumn',
+        hide: true,
+        width: 120,
+        pinned: null,
+      },
+      { colId: 'model', hide: true, width: 240, pinned: null },
+    ],
+  };
+  const { ready, setDefinition, addColumn, columnState } = mounted(principal, {
+    saved,
+  });
+  setDefinition();
+  addColumn({
+    colId: 'ag-Grid-SelectionColumn',
+    hide: false,
+    width: 50,
+    pinned: 'left',
+  });
+  ready();
+  expect(
+    columnState().find(
+      (column) => column.colId === 'ag-Grid-SelectionColumn',
+    ),
+  ).toMatchObject({ hide: false, width: 50, pinned: 'left' });
+  expect(
+    columnState().find((column) => column.colId === 'model'),
+  ).toMatchObject({ hide: true, width: 240 });
+});
+
+// R3, E9: Reset Columns in the pending view writes nothing; leaving it writes once.
+it('D G12 keeps the entry at Reset Columns during the pending view', () => {
+  const principal = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+  const saved: EntityColumnLayout = {
+    version: 1,
+    columns: [{ colId: 'model', hide: true, width: 260, pinned: null }],
+  };
+  const { fixture, ready, api, setDefinition, storage } = mounted(principal, {
+    saved,
+  });
+  setDefinition();
+  ready();
+  const key = columnLayoutStorageKey('devices', principal);
+  expect(storage.items.has(key)).toBe(true);
+
+  fixture.componentRef.setInput('pendingIds', ['d1']);
+  fixture.detectChanges();
+  vi.useFakeTimers();
+  api.resetColumnState();
+  expect(storage.items.get(key)).toBe(JSON.stringify(saved));
+  expect(storage.calls.filter((call) => call.startsWith('remove'))).toEqual(
+    [],
+  );
+
+  fixture.componentRef.setInput('pendingIds', null);
+  fixture.detectChanges();
+  vi.advanceTimersByTime(300);
+  expect(storage.items.has(key)).toBe(false);
 });

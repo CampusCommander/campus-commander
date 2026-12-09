@@ -14,6 +14,7 @@ import {
   resetColumnLayoutDefaults,
   writeColumnLayout,
   type EntityColumnLayout,
+  type EntityColumnLayoutItem,
 } from './entity-column-layout';
 
 /**
@@ -165,6 +166,38 @@ describe('the apply', () => {
       { colId: 'details', hide: false, width: 56, pinned: 'left' },
     ]);
   });
+
+  // R1: a stored service-column item never changes a locked column at restoration.
+  it('U G10 ignores a stored service-column item during restoration', () => {
+    const layout: EntityColumnLayout = {
+      version: 1,
+      columns: [
+        {
+          colId: 'ag-Grid-SelectionColumn',
+          hide: true,
+          width: 120,
+          pinned: null,
+        },
+        {
+          colId: 'ag-Grid-AutoColumn-orgUnitPath',
+          hide: true,
+          width: 120,
+          pinned: null,
+        },
+        { colId: 'model', hide: true, width: 240, pinned: null },
+      ],
+    };
+    const state = columnStateFromLayout(layout, [
+      column('ag-Grid-SelectionColumn', { width: 50, pinned: 'left' }),
+      column('ag-Grid-AutoColumn-orgUnitPath', { width: 220, pinned: 'left' }),
+      column('model'),
+      column('serialNumber'),
+    ]);
+    expect(state).toEqual([
+      { colId: 'model', hide: true, width: 240, pinned: null },
+      { colId: 'serialNumber', hide: false, width: 200, pinned: null },
+    ]);
+  });
 });
 
 describe('the check', () => {
@@ -242,6 +275,39 @@ describe('the check', () => {
         options,
       ),
     ).toBe(false);
+  });
+
+  // R4: a removed attribute leaves the expected layout, so the entry is removed.
+  it('U G6 compares only the columns that the grid holds', () => {
+    const storage = new FakeStorage();
+    const key = columnLayoutStorageKey('users', principal);
+    recordDefaultColumnLayout('users', [
+      column('status', { width: 130 }),
+      column('attr:Student.grade_level', { hide: true, width: 165 }),
+    ]);
+    const definitions: EntityColumnLayoutItem[] = [
+      {
+        colId: 'attr:Student.grade_level',
+        hide: true,
+        width: 165,
+        pinned: null,
+      },
+    ];
+    const layout = layoutFromColumnState([column('status', { width: 130 })]);
+    storage.items.set(key, JSON.stringify(layout));
+    // Without the active columns, the removed attribute keeps the comparison unequal.
+    expect(
+      isDefaultColumnLayout('users', layout, { definitions }),
+    ).toBe(false);
+    writeColumnLayout(
+      'users',
+      principal,
+      layout,
+      { definitions, active: ['status'] },
+      storage,
+    );
+    expect(storage.items.has(key)).toBe(false);
+    expect(storage.calls.filter((call) => call.startsWith('set'))).toEqual([]);
   });
 });
 
@@ -342,5 +408,32 @@ describe('the late attribute set', () => {
       ],
     });
     expect(mergeColumnLayout(null, current)).toEqual(current);
+  });
+
+  // R2: an arriving column takes only its own saved item, never the older static settings.
+  it('U G14 folds only the columns that the caller names', () => {
+    const saved: EntityColumnLayout = {
+      version: 1,
+      columns: [
+        { colId: 'serialNumber', hide: false, width: 200, pinned: null },
+        {
+          colId: 'ag-Grid-SelectionColumn',
+          hide: true,
+          width: 120,
+          pinned: null,
+        },
+        { colId: 'attr:one', hide: false, width: 180, pinned: null },
+        { colId: 'attr:two', hide: true, width: 165, pinned: null },
+      ],
+    };
+    const current = layoutFromColumnState([
+      column('serialNumber', { width: 260 }),
+    ]);
+    expect(
+      mergeColumnLayout(saved, current, ['attr:two']).columns,
+    ).toEqual([
+      { colId: 'serialNumber', hide: false, width: 260, pinned: null },
+      { colId: 'attr:two', hide: true, width: 165, pinned: null },
+    ]);
   });
 });

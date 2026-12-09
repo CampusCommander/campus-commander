@@ -80,6 +80,36 @@ async function customAttribute(page: Page): Promise<string> {
   return attributes[0]!;
 }
 
+/**
+ * A custom attribute column, proved by the `attr:` ID of its header. The column stays shown.
+ * A column without that ID is a static column that the label list does not name, such as
+ * Department or Title. The step hides it again before it tries the next label.
+ */
+async function realAttribute(
+  page: Page,
+): Promise<{ label: string; colId: string }> {
+  const panel = await openColumnsPanel(page);
+  const labels = await panel.getByRole('checkbox').evaluateAll((nodes) =>
+    nodes
+      .map((node) => node.getAttribute('aria-label') ?? '')
+      .filter((label) => label.startsWith('Show '))
+      .map((label) => label.slice('Show '.length)),
+  );
+  await closeColumnsPanel(page);
+  for (const label of labels.filter(
+    (item) => !STATIC_COLUMNS.has(item),
+  )) {
+    await showColumn(page, label);
+    await waitForRows(page, 'users');
+    const header = (await headers(page)).find((item) => item.text === label);
+    if (header?.colId.startsWith('attr:'))
+      return { label, colId: header.colId };
+    await hideColumn(page, label);
+    await settleColumns(page);
+  }
+  throw new Error('The Users grid lists no custom attribute column.');
+}
+
 test.describe('Users walk', () => {
   test('US-01 browse, filter an attribute, select, refresh, and open a user', async ({
     page,
@@ -229,21 +259,14 @@ test.describe('Users walk', () => {
     try {
       // The first load draws the definition layout.
       expect(await columnShown(page, 'Organization unit')).toBe(true);
-      const attribute = await customAttribute(page);
+      // R5: the step binds to a column whose header ID names a custom attribute.
+      const attribute = await realAttribute(page);
 
-      // Hide one shown column, show the attribute column, and widen Status.
-      // The medium review stack lists several attribute columns under one column ID, so this
-      // step does not move one. B2 moves an attribute column with distinct IDs.
+      // Hide one shown column, keep the attribute column shown, and widen Status.
+      // The eng-lead accepted that this step moves no column. B2 covers the attribute move
+      // with distinct attribute IDs.
       await hideColumn(page, 'Organization unit');
-      await showColumn(page, attribute);
       await waitForRows(page, 'users');
-      await expect
-        .poll(
-          async () =>
-            (await headers(page)).some((item) => item.text === attribute),
-          { timeout: 60_000 },
-        )
-        .toBe(true);
       const definitionWidth = await headerWidth(page, 'users', 'status');
 
       await resizeColumn(page, 'users', 'status', 40);
@@ -269,16 +292,16 @@ test.describe('Users walk', () => {
             const hidden = stored?.columns.find(
               (column) => column.colId === 'orgUnitPath',
             );
-            const shown = stored?.columns.some((column) =>
-              column.colId.startsWith('attr:'),
+            const shown = stored?.columns.find(
+              (column) => column.colId === attribute.colId,
             );
-            return `${status?.hide}:${status?.width}:${hidden?.hide}:${shown}`;
+            return `${status?.hide}:${status?.width}:${hidden?.hide}:${shown?.hide}`;
           },
           {
             timeout: 60_000,
           },
         )
-        .toBe(`false:${changedWidth}:true:true`);
+        .toBe(`false:${changedWidth}:true:false`);
       const saved = await layoutEntry(page, 'users');
       expect(saved?.version).toBe(1);
       expect(
@@ -287,16 +310,19 @@ test.describe('Users walk', () => {
       expect(
         saved?.columns.find((column) => column.colId === 'status'),
       ).toMatchObject({ hide: false, width: changedWidth });
-      const attributeEntry = saved?.columns.filter((column) =>
-        column.colId.startsWith('attr:'),
-      );
-      expect(attributeEntry?.length).toBeGreaterThan(0);
+      // The stored item of the attribute column is shown, under its own ID.
+      expect(
+        saved?.columns.find((column) => column.colId === attribute.colId),
+      ).toMatchObject({ colId: attribute.colId, hide: false });
 
       // The reload draws the saved layout.
       await page.reload();
       await waitForRows(page, 'users');
       expect(await columnShown(page, 'Organization unit')).toBe(false);
-      expect(await columnShown(page, attribute)).toBe(true);
+      expect(await columnShown(page, attribute.label)).toBe(true);
+      expect(
+        (await headers(page)).some((item) => item.colId === attribute.colId),
+      ).toBe(true);
       expect(await headerWidth(page, 'users', 'status')).toBe(changedWidth);
       await shot(page, 'US-02', 'reloaded');
 
@@ -308,12 +334,18 @@ test.describe('Users walk', () => {
         .toBeNull();
       await settleColumns(page);
       expect(await columnShown(page, 'Organization unit')).toBe(true);
-      expect(await columnShown(page, attribute)).toBe(false);
+      expect(await columnShown(page, attribute.label)).toBe(false);
+      expect(
+        (await headers(page)).some((item) => item.colId === attribute.colId),
+      ).toBe(false);
 
       await page.reload();
       await waitForRows(page, 'users');
       expect(await layoutEntry(page, 'users')).toBeNull();
       expect(await columnShown(page, 'Organization unit')).toBe(true);
+      expect(
+        (await headers(page)).some((item) => item.colId === attribute.colId),
+      ).toBe(false);
       await shot(page, 'US-02', 'reset');
     } finally {
       // The next step opens with this browser profile.

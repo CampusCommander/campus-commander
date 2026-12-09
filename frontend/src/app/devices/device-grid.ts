@@ -582,15 +582,17 @@ export class DeviceGrid implements OnInit {
   /**
    * E7: Reset Columns returns the column definitions, and it clears the saved layout. The
    * grid reset leaves a width that a person set, so the menu call also returns the recorded
-   * default widths.
+   * default widths. E9: the pending view writes nothing; the reset layout saves once when
+   * that view ends.
    */
   private interceptColumnReset(api: GridApi<DeviceRow>): void {
     const reset = api.resetColumnState.bind(api);
     api.resetColumnState = (): void => {
       reset();
       this.restoreDefaultColumns(api);
-      clearColumnLayout(DEVICE_GRID_ID, this.principal());
       this.savedLayout = null;
+      if (this.pending) return;
+      clearColumnLayout(DEVICE_GRID_ID, this.principal());
     };
   }
 
@@ -649,7 +651,11 @@ export class DeviceGrid implements OnInit {
       DEVICE_GRID_ID,
       this.principal(),
       layout,
-      DEVICE_LAYOUT_OPTIONS,
+      {
+        ...DEVICE_LAYOUT_OPTIONS,
+        // R4: a column that the grid no longer holds leaves the default comparison.
+        active: layout.columns.map((item) => item.colId),
+      },
     );
   }
 

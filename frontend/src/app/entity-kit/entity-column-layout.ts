@@ -37,6 +37,8 @@ export interface EntityColumnLayoutOptions {
 export interface EntityColumnLayoutWriteOptions
   extends EntityColumnLayoutOptions {
   definitions?: readonly EntityColumnLayoutItem[];
+  /** The columns that the grid holds now. A removed column leaves the comparison (E7). */
+  active?: readonly string[];
 }
 
 /** The browser storage of a grid. A spec passes its own store. */
@@ -75,6 +77,11 @@ export function isColumnLayoutChange(
 
 /** The service columns of AG Grid. A layout never holds them. */
 const serviceColumnPrefixes = ['ag-Grid-SelectionColumn', 'ag-Grid-AutoColumn'];
+
+/** True for a service column. Its settings stay at the definition (E5, G10). */
+function isServiceColumnId(colId: string): boolean {
+  return serviceColumnPrefixes.some((prefix) => colId.startsWith(prefix));
+}
 
 const columnLayoutItemSchema = z.strictObject({
   colId: z.string().min(1),
@@ -117,8 +124,7 @@ function browserStorage(): ColumnLayoutStorage | null {
 
 /** One item of a column state. A service column, or a column without a width, holds none. */
 function layoutItem(column: ColumnState): EntityColumnLayoutItem | null {
-  if (serviceColumnPrefixes.some((prefix) => column.colId.startsWith(prefix)))
-    return null;
+  if (isServiceColumnId(column.colId)) return null;
   const width = column.width;
   if (typeof width !== 'number' || !Number.isFinite(width) || width <= 0)
     return null;
@@ -225,12 +231,19 @@ export function isDefaultColumnLayout(
   options: EntityColumnLayoutWriteOptions = {},
 ): boolean {
   const omitted = new Set(options.omit ?? []);
+  // R4: a column that the grid no longer holds leaves the expected layout, so a deleted
+  // attribute never keeps the entry alive.
+  const active = options.active ? new Set(options.active) : null;
   const expected = (defaultColumns.get(gridId) ?? [])
-    .filter((item) => !omitted.has(item.colId))
+    .filter(
+      (item) =>
+        !omitted.has(item.colId) && (!active || active.has(item.colId)),
+    )
     .map((item) => ({ ...item }));
   const known = new Set(expected.map((item) => item.colId));
   for (const definition of options.definitions ?? []) {
     if (omitted.has(definition.colId) || known.has(definition.colId)) continue;
+    if (active && !active.has(definition.colId)) continue;
     // A definition compares only while the layout holds the column. A column that the
     // grid does not hold yet stays out of the default layout.
     if (!layout.columns.some((item) => item.colId === definition.colId))
@@ -260,6 +273,8 @@ export function columnStateFromLayout(
   const named = new Set<string>();
   const state: ColumnState[] = [];
   for (const item of layout.columns) {
+    // R1: a stored service-column item never changes the selection or group column.
+    if (isServiceColumnId(item.colId)) continue;
     const column = current.get(item.colId);
     if (!column || omitted.has(item.colId) || named.has(item.colId)) continue;
     named.add(item.colId);
@@ -271,7 +286,7 @@ export function columnStateFromLayout(
     });
   }
   for (const column of defaults) {
-    if (named.has(column.colId)) continue;
+    if (named.has(column.colId) || isServiceColumnId(column.colId)) continue;
     state.push({
       colId: column.colId,
       hide: column.hide === true,
@@ -285,20 +300,25 @@ export function columnStateFromLayout(
 /**
  * Fold the saved items of the columns that the grid does not hold yet into a current
  * layout (E6). The users grid reads the attribute columns after it starts, so a save before
- * the first attribute set keeps those items.
+ * the first attribute set keeps those items. A caller that names the arriving columns folds
+ * only those, so an older entry never replays over a column that the grid already held (R2).
  */
 export function mergeColumnLayout(
   saved: EntityColumnLayout | null,
   current: EntityColumnLayout,
+  only?: readonly string[],
 ): EntityColumnLayout {
   if (!saved) return current;
+  const wanted = only ? new Set(only) : null;
   const placed = new Set(current.columns.map((item) => item.colId));
   const columns = current.columns.map((item) => ({ ...item }));
   const savedIndex = new Map(
     saved.columns.map((item, index) => [item.colId, index] as const),
   );
   for (const item of saved.columns) {
+    if (isServiceColumnId(item.colId)) continue;
     if (placed.has(item.colId)) continue;
+    if (wanted && !wanted.has(item.colId)) continue;
     placed.add(item.colId);
     // The missing column lands after the nearest saved column that the grid holds, so
     // the saved order survives the first attribute set.

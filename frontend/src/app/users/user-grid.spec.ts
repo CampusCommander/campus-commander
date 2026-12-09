@@ -188,6 +188,10 @@ function mounted(
       column.colId === colId ? { ...column, ...values } : column,
     );
   };
+  /** A column that AG Grid adds itself, such as the selection column. */
+  const addColumn = (column: ColumnState) => {
+    columnState = [...columnState, { ...column }];
+  };
   const applyColumnState = vi.fn(
     (params: {
       state: ColumnState[];
@@ -275,6 +279,7 @@ function mounted(
     applyColumnState,
     storage,
     setColumn,
+    addColumn,
     columnState: () => columnState,
     definition,
   };
@@ -458,4 +463,181 @@ it('S G14 keeps the saved attribute items in a write before the set arrives', ()
   expect(entry.columns.find((item) => item.colId === 'status')!.width).toBe(
     240,
   );
+});
+
+// R2: the startup entry never replaces a change that the person made later.
+it('S G14 keeps the current settings when the attribute set arrives', () => {
+  const saved: EntityColumnLayout = {
+    version: 1,
+    columns: [
+      { colId: 'status', hide: false, width: 240, pinned: null },
+      { colId: 'orgUnitPath', hide: false, width: 210, pinned: null },
+      { colId: gradeLevel.id, hide: false, width: 180, pinned: null },
+    ],
+  };
+  const { fixture, ready, setColumn, columnState } = mounted(principal, {
+    saved,
+  });
+  ready();
+  // The category answer is still on its way. The person widens Status and hides
+  // Organization unit, and the new settings reach storage.
+  setColumn('status', { width: 280 });
+  setColumn('orgUnitPath', { hide: true });
+
+  fixture.componentRef.setInput('attributes', [gradeLevel]);
+  fixture.detectChanges();
+
+  const state = columnState();
+  expect(state.find((column) => column.colId === 'status')).toMatchObject({
+    width: 280,
+    hide: false,
+  });
+  expect(state.find((column) => column.colId === 'orgUnitPath')).toMatchObject({
+    hide: true,
+  });
+  // The arriving attribute still takes its saved item.
+  expect(state.find((column) => column.colId === gradeLevel.id)).toMatchObject({
+    hide: false,
+    width: 180,
+  });
+});
+
+// R2: a later metadata rebuild keeps the settings of a column that the grid held.
+it('S G14 keeps a hidden attribute hidden after a later metadata rebuild', () => {
+  const saved: EntityColumnLayout = {
+    version: 1,
+    columns: [
+      { colId: 'status', hide: false, width: 200, pinned: null },
+      { colId: gradeLevel.id, hide: false, width: 180, pinned: null },
+    ],
+  };
+  const { fixture, ready, setColumn, columnState } = mounted(principal, {
+    saved,
+  });
+  ready();
+  fixture.componentRef.setInput('attributes', [gradeLevel]);
+  fixture.detectChanges();
+  expect(
+    columnState().find((column) => column.colId === gradeLevel.id)!.hide,
+  ).toBe(false);
+
+  // The person hides it, then the category answer changes the label of the same ID.
+  setColumn(gradeLevel.id, { hide: true });
+  fixture.componentRef.setInput('attributes', [
+    { ...gradeLevel, label: 'Grade level (changed)' },
+  ]);
+  fixture.detectChanges();
+
+  expect(
+    columnState().find((column) => column.colId === gradeLevel.id)!.hide,
+  ).toBe(true);
+  expect(
+    columnState().find((column) => column.colId === gradeLevel.id)!.width,
+  ).toBe(180);
+});
+
+// R1: a stored service-column item never changes a locked column.
+it('S G10 keeps the selection column at its definition settings', () => {
+  const saved: EntityColumnLayout = {
+    version: 1,
+    columns: [
+      {
+        colId: 'ag-Grid-SelectionColumn',
+        hide: true,
+        width: 120,
+        pinned: null,
+      },
+      { colId: 'status', hide: true, width: 240, pinned: null },
+    ],
+  };
+  const { ready, addColumn, columnState } = mounted(principal, { saved });
+  addColumn({
+    colId: 'ag-Grid-SelectionColumn',
+    hide: false,
+    width: 50,
+    pinned: 'left',
+  });
+  ready();
+  expect(
+    columnState().find(
+      (column) => column.colId === 'ag-Grid-SelectionColumn',
+    ),
+  ).toMatchObject({ hide: false, width: 50, pinned: 'left' });
+  expect(
+    columnState().find((column) => column.colId === 'status'),
+  ).toMatchObject({ hide: true, width: 240 });
+});
+
+// R3, E9: Reset Columns in the pending view writes nothing; leaving it writes once.
+it('S G12 keeps the entry at Reset Columns during the pending view', () => {
+  const saved: EntityColumnLayout = {
+    version: 1,
+    columns: [{ colId: 'status', hide: true, width: 240, pinned: null }],
+  };
+  const { fixture, ready, api, storage } = mounted(principal, { saved });
+  ready();
+  const key = columnLayoutStorageKey('users', principal);
+  expect(storage.items.has(key)).toBe(true);
+
+  fixture.componentRef.setInput('pendingIds', ['u1']);
+  fixture.detectChanges();
+  vi.useFakeTimers();
+  api.resetColumnState();
+  expect(storage.items.get(key)).toBe(JSON.stringify(saved));
+  expect(storage.calls.filter((call) => call.startsWith('remove'))).toEqual(
+    [],
+  );
+
+  fixture.componentRef.setInput('pendingIds', null);
+  fixture.detectChanges();
+  vi.advanceTimersByTime(300);
+  expect(storage.items.has(key)).toBe(false);
+});
+
+// R4: a removed attribute does not keep the entry after Reset Columns.
+it('S G6 removes the entry after a removed attribute and Reset Columns', () => {
+  const saved: EntityColumnLayout = {
+    version: 1,
+    columns: [
+      { colId: 'status', hide: false, width: 200, pinned: null },
+      { colId: gradeLevel.id, hide: false, width: 180, pinned: null },
+    ],
+  };
+  const { fixture, ready, api, options, storage, setColumn } = mounted(
+    principal,
+    { saved },
+  );
+  ready();
+  fixture.componentRef.setInput('attributes', [gradeLevel]);
+  fixture.detectChanges();
+  const key = columnLayoutStorageKey('users', principal);
+  setColumn('status', { width: 260 });
+  vi.useFakeTimers();
+  options.onStateUpdated({ sources: ['columnSizing'] });
+  vi.advanceTimersByTime(300);
+  expect(storage.items.has(key)).toBe(true);
+
+  // The category answer removes the attribute column.
+  fixture.componentRef.setInput('attributes', [programs]);
+  fixture.detectChanges();
+  api.resetColumnState();
+  // The reset fires a state event, and its save must remove the entry.
+  options.onStateUpdated({ sources: ['columnVisibility'] });
+  vi.advanceTimersByTime(300);
+  expect(storage.items.has(key)).toBe(false);
+
+  // A waiting write at pagehide removes the entry too.
+  api.resetColumnState();
+  options.onStateUpdated({ sources: ['columnVisibility'] });
+  window.dispatchEvent(new Event('pagehide'));
+  expect(storage.items.has(key)).toBe(false);
+
+  // A waiting write at the grid destroy removes the entry too.
+  api.resetColumnState();
+  options.onStateUpdated({ sources: ['columnVisibility'] });
+  options.onGridPreDestroyed({
+    state: { sort: { sortModel: [] }, filter: { model: {} } },
+    api: { getGridOption: () => false },
+  });
+  expect(storage.items.has(key)).toBe(false);
 });

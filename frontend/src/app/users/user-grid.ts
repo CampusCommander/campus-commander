@@ -25,6 +25,7 @@ import {
   type CellEditingStartedEvent,
   type CellKeyDownEvent,
   type ColumnMovedEvent,
+  type ColumnState,
   type FilterModel,
   type FullWidthCellKeyDownEvent,
   type GridApi,
@@ -351,6 +352,8 @@ export class UserGrid implements OnInit {
   private applyingLayout = false;
   /** The first attribute set applied. Until then a save keeps the saved attribute items (E6). */
   private attributesApplied = false;
+  /** The attribute columns that the grid already held. A later rebuild keeps their settings. */
+  private readonly seenAttributes = new Set<string>();
   /** The one waiting column save of this grid (E4). */
   private saveTimer: ReturnType<typeof setTimeout> | null = null;
   /** A reload does not run `onGridPreDestroyed`, so the window closes a waiting save (E4). */
@@ -427,7 +430,9 @@ export class UserGrid implements OnInit {
         // R1-E) and the person's shown/hidden composition (R2-F). The model returns
         // after the new definitions, and its change is not a person's filter.
         const model = this.api.getFilterModel();
-        const visibility = columnVisibility(this.api.getColumnState());
+        // R2: the settings of the columns that the grid already holds survive the rebuild.
+        const previous = this.api.getColumnState();
+        const visibility = columnVisibility(previous);
         this.restoringColumns = true;
         try {
           this.api.setGridOption('columnDefs', this.columnDefs());
@@ -442,8 +447,9 @@ export class UserGrid implements OnInit {
           );
           if (restored.length)
             this.api.applyColumnState({ state: restored, applyOrder: false });
-          // E6: the saved part of the attribute columns applies after the rebuild.
-          this.applySavedLayout();
+          // E6, R2: the saved part applies to the attribute columns that arrive now. Every
+          // column that the grid held keeps its current settings.
+          this.applyAttributeLayout(previous);
           this.attributesApplied = true;
         } finally {
           this.restoringColumns = false;
@@ -612,17 +618,54 @@ export class UserGrid implements OnInit {
   }
 
   /**
+   * E6, R2: after an attribute rebuild and its `restoredVisibilityState`, the saved item of
+   * an attribute column applies only when that column arrives. Every column that the grid
+   * already held keeps the settings that the person set, so an older entry never replaces a
+   * newer change.
+   */
+  private applyAttributeLayout(previous: readonly ColumnState[]): void {
+    const api = this.api;
+    if (!api) return;
+    const current = api.getColumnState();
+    const present = new Set(current.map((column) => column.colId));
+    const arriving = new Set(
+      this.attributes()
+        .map((attribute) => attribute.id)
+        .filter((id) => present.has(id) && !this.seenAttributes.has(id)),
+    );
+    let layout = layoutFromColumnState(
+      previous.filter((column) => present.has(column.colId)),
+      USER_LAYOUT_OPTIONS.omit,
+    );
+    if (this.savedLayout && arriving.size)
+      layout = mergeColumnLayout(this.savedLayout, layout, [...arriving]);
+    const state = columnStateFromLayout(layout, current, USER_LAYOUT_OPTIONS);
+    if (state.length) {
+      this.applyingLayout = true;
+      try {
+        api.applyColumnState({ state, applyOrder: true });
+      } finally {
+        this.applyingLayout = false;
+      }
+    }
+    for (const attribute of this.attributes())
+      this.seenAttributes.add(attribute.id);
+  }
+
+  /**
    * E7: Reset Columns returns the column definitions, and it clears the saved layout. The
    * grid reset leaves a width that a person set, so the menu call also returns the recorded
-   * default widths.
+   * default widths. E9: the pending view writes nothing; the reset layout saves once when
+   * that view ends.
    */
   private interceptColumnReset(api: GridApi<UserRow>): void {
     const reset = api.resetColumnState.bind(api);
     api.resetColumnState = (): void => {
       reset();
       this.restoreDefaultColumns(api);
-      clearColumnLayout(USER_GRID_ID, this.principal());
       this.savedLayout = null;
+      if (this.pending) return;
+      clearColumnLayout(USER_GRID_ID, this.principal());
     };
   }
 
@@ -677,6 +720,8 @@ export class UserGrid implements OnInit {
     writeColumnLayout(USER_GRID_ID, this.principal(), layout, {
       ...USER_LAYOUT_OPTIONS,
       definitions: this.attributeDefinitions(),
+      // R4: a deleted attribute leaves the default comparison.
+      active: current.columns.map((item) => item.colId),
     });
   }
 
