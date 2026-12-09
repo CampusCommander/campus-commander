@@ -38,6 +38,12 @@ import {
 import { ConfigurationService } from '../configuration/configuration.service';
 import { DatabaseService } from '../database/database.service';
 import {
+  ACCESS_COLLECTION_DETAILS_SQL,
+  ACCESS_COLLECTIONS_SQL,
+  collectionDetailsRowSchema,
+  collectionListBaseRowSchema,
+} from './access-collection-list';
+import {
   ACCESS_CONNECTION_SQL,
   ACCESS_UNITS_SQL,
   parseAccessConnection,
@@ -93,19 +99,6 @@ const ROLE_SQL = `SELECT jsonb_build_object('roleId',r.role_id,'name',r.name,'bu
     'permissions',COALESCE((SELECT jsonb_agg(ra.action ORDER BY array_position($2::text[],ra.action))
       FROM cc.access_role_actions ra WHERE ra.role_id=r.role_id),'[]'::jsonb)) AS role
   FROM cc.access_roles r WHERE r.role_id=$1`;
-
-/** GET /api/access/collections: by name without letter case, then by ID. */
-const COLLECTIONS_SQL = `SELECT COALESCE(jsonb_agg(jsonb_build_object(
-    'collectionId',c.collection_id,'name',c.name,
-    'entryCount',(SELECT count(*)::int FROM cc.org_unit_collection_entries e
-      WHERE e.collection_id=c.collection_id),
-    'missingCount',(SELECT count(*)::int FROM cc.org_unit_collection_entries e
-      WHERE e.collection_id=c.collection_id AND NOT EXISTS(SELECT 1 FROM cc.org_units u
-        WHERE u.customer_id=c.customer_id AND u.org_unit_id=e.org_unit_id)),
-    'assignmentCount',(SELECT count(*)::int FROM cc.access_assignments a
-      WHERE a.collection_id=c.collection_id),
-    'revision',c.revision) ORDER BY lower(c.name),c.collection_id),'[]'::jsonb) AS items
-  FROM cc.org_unit_collections c`;
 
 /**
  * GET /api/access/collections/:collectionId: each entry with its current path, its last known
@@ -419,9 +412,30 @@ export class AccessService {
     });
   }
 
+  /**
+   * GET /api/access/collections: the S1-B5 list read, then one more statement for the paths and
+   * device count of every collection. Two statements for any number of collections or entries.
+   */
   async collections() {
-    const row = listRowSchema.parse(await this.row(COLLECTIONS_SQL, []));
-    return accessCollectionListSchema.parse({ items: row.items });
+    const row = collectionListBaseRowSchema.parse(
+      await this.row(ACCESS_COLLECTIONS_SQL, []),
+    );
+    const details = z
+      .array(collectionDetailsRowSchema)
+      .parse(await this.rows(ACCESS_COLLECTION_DETAILS_SQL, []));
+    const byCollection = new Map(
+      details.map((detail) => [detail.collection_id, detail]),
+    );
+    return accessCollectionListSchema.parse({
+      items: row.items.map((item) => {
+        const detail = byCollection.get(item.collectionId);
+        return {
+          ...item,
+          paths: detail?.paths ?? [],
+          deviceCount: detail?.device_count ?? 0,
+        };
+      }),
+    });
   }
 
   async collection(collectionId: string) {

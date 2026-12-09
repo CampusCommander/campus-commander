@@ -13,17 +13,26 @@ import {
   backToGrid,
   cellText,
   chips,
+  chooseMenuItem,
   closeColumnsPanel,
+  columnShown,
   headerIds,
   headers,
+  headerWidth,
+  hideColumn,
+  layoutEntry,
+  layoutKeys,
   nextDetail,
+  openColumnMenu,
   openColumnsPanel,
   openDetails,
   removeChip,
+  resizeColumn,
   rows,
   selectAll,
   selectedTotal,
   selectionScope,
+  settleColumns,
   showAllRows,
   showAllSelected,
   showColumn,
@@ -68,6 +77,47 @@ async function customAttribute(page: Page): Promise<string> {
   if (!attributes.length)
     throw new Error('The Users grid lists no custom attribute column.');
   return attributes[0]!;
+}
+
+/**
+ * A custom attribute column, proved by the `attr:` ID that the Columns panel holds for it.
+ * The category read arrives after the grid starts, so the step waits for the panel rows.
+ */
+async function realAttribute(
+  page: Page,
+): Promise<{ label: string; colId: string }> {
+  const panel = await openColumnsPanel(page);
+  const found: { value: { label: string; colId: string } | null } = {
+    value: null,
+  };
+  await expect
+    .poll(
+      async () => {
+        const rows = await panel
+          .locator('.lgr-columns-row')
+          .evaluateAll((nodes) =>
+            nodes.map((node) => ({
+              colId: node.getAttribute('data-column-id') ?? '',
+              label: (
+                node
+                  .querySelector('input[type="checkbox"]')
+                  ?.getAttribute('aria-label') ?? ''
+              ).replace(/^Show /, ''),
+            })),
+          );
+        found.value = rows.find((row) => row.colId.startsWith('attr:')) ?? null;
+        return found.value?.colId ?? '';
+      },
+      { timeout: 60_000 },
+    )
+    .not.toBe('');
+  await closeColumnsPanel(page);
+  if (!found.value)
+    throw new Error('The Users grid lists no custom attribute column.');
+  const attribute = found.value;
+  await showColumn(page, attribute.label);
+  await waitForRows(page, 'users');
+  return attribute;
 }
 
 test.describe('Users walk', () => {
@@ -202,5 +252,118 @@ test.describe('Users walk', () => {
     expect(await cellText(page, 'users', 0, 'primaryEmail')).toContain('@');
     expect(await rows(page, 'users').count()).toBeGreaterThan(0);
     await shot(page, 'US-01', 'after-refresh');
+  });
+
+  test('US-02 column settings survive a reload, and Reset Columns clears them', async ({
+    page,
+    context,
+  }) => {
+    const env = environment();
+    await prepareStep(page, context, env);
+    await openUsers(page);
+    expect(
+      await layoutKeys(page),
+      'This stack holds a saved grid layout. Restart the mock stack for US-02.',
+    ).toEqual([]);
+
+    try {
+      // The first load draws the definition layout.
+      expect(await columnShown(page, 'Organization unit')).toBe(true);
+      // R5: the step binds to a column whose header ID names a custom attribute.
+      const attribute = await realAttribute(page);
+
+      // Hide one shown column, keep the attribute column shown, and widen Status.
+      // The eng-lead accepted that this step moves no column. B2 covers the attribute move
+      // with distinct attribute IDs.
+      await hideColumn(page, 'Organization unit');
+      await waitForRows(page, 'users');
+      // `resizeColumn` waits until the header stops moving after the hide.
+      await settleColumns(page);
+      const definitionWidth = await headerWidth(page, 'users', 'status');
+
+      await resizeColumn(page, 'users', 'status', 40);
+      await expect
+        .poll(
+          async () =>
+            (await headerWidth(page, 'users', 'status')) - definitionWidth,
+          {
+            timeout: 60_000,
+          },
+        )
+        .toBeGreaterThan(0);
+      const changedWidth = await headerWidth(page, 'users', 'status');
+
+      // The entry holds the four changes, after the 300 ms save.
+      await expect
+        .poll(
+          async () => {
+            const stored = await layoutEntry(page, 'users');
+            const status = stored?.columns.find(
+              (column) => column.colId === 'status',
+            );
+            const hidden = stored?.columns.find(
+              (column) => column.colId === 'orgUnitPath',
+            );
+            const shown = stored?.columns.find(
+              (column) => column.colId === attribute.colId,
+            );
+            return `${status?.hide}:${status?.width}:${hidden?.hide}:${shown?.hide}`;
+          },
+          {
+            timeout: 60_000,
+          },
+        )
+        .toBe(`false:${changedWidth}:true:false`);
+      const saved = await layoutEntry(page, 'users');
+      expect(saved?.version).toBe(1);
+      expect(
+        saved?.columns.find((column) => column.colId === 'orgUnitPath'),
+      ).toMatchObject({ hide: true });
+      expect(
+        saved?.columns.find((column) => column.colId === 'status'),
+      ).toMatchObject({ hide: false, width: changedWidth });
+      // The stored item of the attribute column is shown, under its own ID.
+      expect(
+        saved?.columns.find((column) => column.colId === attribute.colId),
+      ).toMatchObject({ colId: attribute.colId, hide: false });
+
+      // The reload draws the saved layout.
+      await page.reload();
+      await waitForRows(page, 'users');
+      expect(await columnShown(page, 'Organization unit')).toBe(false);
+      expect(await columnShown(page, attribute.label)).toBe(true);
+      expect(await headerWidth(page, 'users', 'status')).toBe(changedWidth);
+      await shot(page, 'US-02', 'reloaded');
+
+      // Reset Columns returns the definition layout and removes the entry.
+      await openColumnMenu(page, 'status');
+      await chooseMenuItem(page, 'Reset Columns');
+      await expect
+        .poll(async () => layoutEntry(page, 'users'), { timeout: 60_000 })
+        .toBeNull();
+      await settleColumns(page);
+      expect(await columnShown(page, 'Organization unit')).toBe(true);
+      expect(await columnShown(page, attribute.label)).toBe(false);
+
+      await page.reload();
+      await waitForRows(page, 'users');
+      expect(await layoutEntry(page, 'users')).toBeNull();
+      expect(await columnShown(page, 'Organization unit')).toBe(true);
+      expect(await columnShown(page, attribute.label)).toBe(false);
+      await shot(page, 'US-02', 'reset');
+    } finally {
+      // The next step opens with this browser profile.
+      if (await layoutEntry(page, 'users')) {
+        await openColumnMenu(page, 'status');
+        await chooseMenuItem(page, 'Reset Columns');
+        await expect
+          .poll(async () => layoutEntry(page, 'users'), { timeout: 60_000 })
+          .toBeNull();
+      }
+      expect(
+        await layoutKeys(page),
+        'US-02 left a saved layout in this browser profile.',
+      ).toEqual([]);
+    }
   });
 });

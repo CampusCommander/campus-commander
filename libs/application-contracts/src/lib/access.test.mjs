@@ -304,6 +304,8 @@ test('X1: each section 8 schema accepts one valid example', () => {
             name: 'Smith Elementary',
             entryCount: 1,
             missingCount: 0,
+            paths: ['/Schools/Smith'],
+            deviceCount: 4,
             assignmentCount: 0,
             revision: 1,
           },
@@ -453,6 +455,59 @@ test('X1: the section 8 schemas refuse the invalid examples of scope item 11', (
   });
   refuse(deleteAccessAssignmentSchema, { assignmentId: IDS.assignment });
   refuse(accessAssignmentQuerySchema, { limit: '101' });
+});
+
+/**
+ * K1: the collection list item is strict and requires `paths` and `deviceCount` within their
+ * limits (S1-B5a Scope items 1 and 6).
+ */
+test('K1: a list item requires paths and deviceCount and refuses the out-of-range values', () => {
+  const item = {
+    collectionId: IDS.collection,
+    name: 'Smith Elementary',
+    entryCount: 1,
+    missingCount: 0,
+    paths: ['/Schools/Smith'],
+    deviceCount: 4,
+    assignmentCount: 0,
+    revision: 1,
+  };
+  const parse = (value) => accessCollectionListSchema.parse({ items: [value] });
+  assert.equal(parse(item).items[0].deviceCount, 4);
+  // The empty answer and the entry maximum are both valid.
+  assert.doesNotThrow(() => parse({ ...item, paths: [], deviceCount: 0 }));
+  assert.doesNotThrow(() =>
+    parse({
+      ...item,
+      paths: Array.from(
+        { length: ACCESS_LIMITS.entries },
+        (_, index) => `/Schools/Unit ${index}`,
+      ),
+    }),
+  );
+  // Each of the two keys is required.
+  const { paths, ...withoutPaths } = item;
+  assert.throws(() => parse(withoutPaths), 'a missing paths key is accepted');
+  const { deviceCount, ...withoutCount } = item;
+  assert.throws(
+    () => parse(withoutCount),
+    'a missing deviceCount key is accepted',
+  );
+  // The count is a whole number of zero or more, and each path is text.
+  assert.throws(() => parse({ ...item, deviceCount: -1 }));
+  assert.throws(() => parse({ ...item, deviceCount: 1.5 }));
+  assert.throws(() => parse({ ...item, deviceCount: '4' }));
+  assert.throws(() => parse({ ...item, paths: [''] }));
+  assert.throws(() => parse({ ...item, paths: [`/${'a'.repeat(4096)}`] }));
+  assert.throws(() =>
+    parse({
+      ...item,
+      paths: Array.from(
+        { length: ACCESS_LIMITS.entries + 1 },
+        (_, index) => `/Schools/Unit ${index}`,
+      ),
+    }),
+  );
 });
 
 /** X2: the reason list of the suite (scope item 11). */
