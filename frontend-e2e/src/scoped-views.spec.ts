@@ -54,31 +54,137 @@ const smithUnits = [
   { path: '/Schools/Smith/Students', devices: 420 },
 ];
 
+/** The Users scenario of the design: 48 staff and 414 students in Smith Elementary. */
 const userUnits = [
-  { path: '/Schools/Smith/Staff', users: 35 },
-  { path: '/Schools/Smith/Students', users: 427 },
+  { path: '/Schools/Smith/Staff', users: 48 },
+  { path: '/Schools/Smith/Students', users: 414 },
 ];
 
-const deviceRow = (index: number) => ({
-  deviceId: `synthetic-scoped-device-${index + 1}`,
-  serialNumber: `C0A1-00${index + 1}`,
-  model: 'Lenovo 100e Gen 4',
-  assetTag: `SMI-00${index + 1}`,
-  orgUnitPath: '/Schools/Smith/Students',
-  lastContact: '2026-11-30T13:18:00.000Z',
-  annotatedLocation: null,
-  annotatedUser: null,
-  notes: null,
-  status: 'ACTIVE',
-  battery: {
+/** The rows of the approved state 07 frame, in serial order (design notes `:106-124`). */
+const frameDevices = [
+  {
+    serialNumber: '02F7KQ1',
+    model: 'Dell Chromebook 3110',
+    assetTag: 'SM-1042',
+    orgUnitPath: '/Schools/Smith/Students',
+    battery: 'Normal',
+    hoursAgo: 2,
+  },
+  {
+    serialNumber: '02R9WD4',
+    model: 'Dell Chromebook 3110',
+    assetTag: 'SM-1047',
+    orgUnitPath: '/Schools/Smith/Students',
+    battery: 'Normal',
+    hoursAgo: 3,
+  },
+  {
+    serialNumber: '03C1NV8',
+    model: 'Dell Chromebook 3100',
+    assetTag: 'SM-0981',
+    orgUnitPath: '/Schools/Smith/Students',
+    battery: 'Replace soon',
+    hoursAgo: 1,
+  },
+  {
+    serialNumber: '03HT6ZP',
+    model: 'Dell Chromebook 3110',
+    assetTag: null,
+    orgUnitPath: '/Schools/Smith/Staff',
+    battery: 'Normal',
+    hoursAgo: 5,
+  },
+  {
+    serialNumber: '03M5LB2',
+    model: 'Dell Chromebook 3100',
+    assetTag: 'SM-0990',
+    orgUnitPath: '/Schools/Smith/Students',
+    battery: 'No battery report',
+    hoursAgo: 2,
+  },
+  {
+    serialNumber: '04B2XJ7',
+    model: 'Dell Chromebook 3110',
+    assetTag: 'SM-1051',
+    orgUnitPath: '/Schools/Smith/Students',
+    battery: 'Normal',
+    hoursAgo: 4,
+  },
+  {
+    serialNumber: '04K8DS3',
+    model: 'Dell Chromebook 11 (3180)',
+    assetTag: 'SM-0712',
+    orgUnitPath: '/Schools/Smith/Students',
+    battery: 'Replace now',
+    hoursAgo: 6,
+  },
+  {
+    serialNumber: '04TQ0RM',
+    model: 'Dell Chromebook 3110',
+    assetTag: 'SM-1055',
+    orgUnitPath: '/Schools/Smith/Staff',
+    battery: 'Normal',
+    hoursAgo: 1,
+  },
+  {
+    serialNumber: '05A6GH9',
+    model: 'Dell Chromebook 3110',
+    assetTag: 'SM-1060',
+    orgUnitPath: '/Schools/Smith/Students',
+    battery: 'Normal',
+    hoursAgo: 2,
+  },
+  {
+    serialNumber: '05D3PW6',
+    model: 'Dell Chromebook 3100',
+    assetTag: 'SM-0995',
+    orgUnitPath: '/Schools/Smith/Students',
+    battery: 'Replace soon',
+    hoursAgo: 3,
+  },
+] as const;
+
+/** The battery answer of a frame row: its class, or no report. */
+function frameBattery(label: string) {
+  if (label === 'No battery report') return { status: 'no-report' };
+  const health =
+    label === 'Replace now'
+      ? 'replace-now'
+      : label === 'Replace soon'
+        ? 'replace-soon'
+        : 'normal';
+  return {
     status: 'reported',
-    health: 'normal',
+    health,
     capacityPercent: 91,
     reportedAt: '2026-11-30T13:00:00.000Z',
-  },
-  lastEntitySync: observedAt,
-  stale: false,
-});
+  };
+}
+
+/** The device rows of page 1: the frame rows first, then a generated tail of the scenario. */
+const deviceRow = (index: number) => {
+  const frame = frameDevices[index];
+  const serialNumber =
+    frame?.serialNumber ?? `MA-${String(index + 1).padStart(5, '0')}`;
+  const hoursAgo = frame?.hoursAgo ?? 1;
+  return {
+    deviceId: `device-${serialNumber}`,
+    serialNumber,
+    model: frame?.model ?? 'Dell Chromebook 3110',
+    assetTag: frame ? frame.assetTag : `SM-${1000 + index}`,
+    orgUnitPath: frame?.orgUnitPath ?? '/Schools/Smith/Students',
+    lastContact: new Date(
+      Date.parse(frozenNow) - hoursAgo * 3_600_000,
+    ).toISOString(),
+    annotatedLocation: null,
+    annotatedUser: null,
+    notes: null,
+    status: 'ACTIVE',
+    battery: frameBattery(frame?.battery ?? 'Normal'),
+    lastEntitySync: observedAt,
+    stale: false,
+  };
+};
 
 const userRow = (index: number) => ({
   userId: `1100000000000000000${index + 1}`,
@@ -228,6 +334,8 @@ interface World {
   theme?: 'light' | 'dark';
   /** Answer the sync reads with no Google connection, so each page draws its first-run card. */
   noSync?: boolean;
+  /** Answer the freshness reads with stale rows, so each page draws its stale banner. */
+  stale?: boolean;
 }
 
 /**
@@ -311,7 +419,9 @@ async function world(page: Page, options: World) {
     }
     if (path === '/api/devices/freshness')
       return route.fulfill({
-        json: { freshness: { stale: 0, refreshing: false } },
+        json: {
+          freshness: { stale: options.stale ? 3 : 0, refreshing: false },
+        },
       });
     if (path === '/api/devices/org-units')
       return route.fulfill({
@@ -398,7 +508,9 @@ async function world(page: Page, options: World) {
     }
     if (path === '/api/users/freshness')
       return route.fulfill({
-        json: { freshness: { stale: 0, refreshing: false } },
+        json: {
+          freshness: { stale: options.stale ? 3 : 0, refreshing: false },
+        },
       });
     if (path === '/api/users/org-units')
       return route.fulfill({
@@ -409,7 +521,18 @@ async function world(page: Page, options: World) {
         },
       });
     if (path === '/api/users/attribute-categories')
-      return route.fulfill({ json: { categories: [] } });
+      return route.fulfill({
+        json: {
+          categories: [],
+          limits: {
+            categories: 0,
+            categoryLimit: 100,
+            attributes: 0,
+            attributeLimit: 100,
+          },
+          observedAt: null,
+        },
+      });
     if (path === '/api/users/fleet-status')
       return route.fulfill({ json: userFleet });
     if (path === '/api/users/selection')
@@ -682,6 +805,50 @@ test.describe('scoped views', () => {
     await expect(
       page.getByRole('button', { name: 'Refresh Users', exact: true }),
     ).toHaveCount(0);
+  });
+
+  test('hides the stale banner full sync control from a scoped person', async ({
+    page,
+  }) => {
+    // Preconditions: coverage `scoped` and stale rows in both entities.
+    await world(page, { scoped: true, stale: true });
+    await page.goto('/devices');
+    await expect(
+      page.getByRole('heading', { name: 'Inventory observation is stale' }),
+    ).toBeVisible();
+    await expect(
+      page.getByRole('button', { name: 'Refresh inventory', exact: true }),
+    ).toHaveCount(0);
+
+    await page.goto('/users');
+    await expect(
+      page.getByRole('heading', { name: 'Directory observation is stale' }),
+    ).toBeVisible();
+    await expect(
+      page.getByRole('button', { name: 'Refresh users', exact: true }),
+    ).toHaveCount(0);
+  });
+
+  test('shows the stale banner full sync control for coverage all', async ({
+    page,
+  }) => {
+    // Preconditions: coverage `all` and stale rows in both entities.
+    await world(page, { scoped: false, stale: true });
+    await page.goto('/devices');
+    await expect(
+      page.getByRole('heading', { name: 'Inventory observation is stale' }),
+    ).toBeVisible();
+    await expect(
+      page.getByRole('button', { name: 'Refresh inventory', exact: true }),
+    ).toBeVisible();
+
+    await page.goto('/users');
+    await expect(
+      page.getByRole('heading', { name: 'Directory observation is stale' }),
+    ).toBeVisible();
+    await expect(
+      page.getByRole('button', { name: 'Refresh users', exact: true }),
+    ).toBeVisible();
   });
 
   test('holds the accessibility bar on the scoped Devices and Fleet Status pages', async ({

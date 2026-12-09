@@ -220,6 +220,21 @@ describe('device fields', () => {
     ]);
   });
 
+  it('keeps an empty scoped list empty and omits the root at the district top', () => {
+    expect(orgUnitOptions([], '', { top: null })).toEqual([]);
+    const units = [
+      { path: '/Schools/Smith/Staff', devices: 35 },
+      { path: '/District Office', devices: 12 },
+    ];
+    const options = orgUnitOptions(units, '', { top: '/' });
+    const labels = options.map((unit) => unit.label);
+    expect(labels).not.toContain('All organization units');
+    expect(labels).toEqual(
+      expect.arrayContaining(['Schools', 'Smith', 'Staff', 'District Office']),
+    );
+    expect(options.find((unit) => unit.label === 'Smith')?.depth).toBe(2);
+  });
+
   it('describes battery data and contact age', () => {
     expect(
       batteryText({

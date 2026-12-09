@@ -54,7 +54,6 @@ const deviceAnswer = (rows: DeviceFleetOrgUnitRow[]): DeviceFleetStatus =>
       deprovisioned: 0,
       otherStatus: 0,
       total: 455,
-      noRecentContact: 0,
     },
     orgUnits: { rows, truncated: false },
     contact: null,
@@ -139,7 +138,7 @@ describe('the organization unit filter options', () => {
       deviceUnitOptions(
         smithPaths.map((path) => ({ path, devices: 0 })),
         '',
-        top,
+        { top },
       ).map((option) => [option.label, option.depth]),
     ).toEqual([
       ['Smith', 0],
@@ -154,13 +153,47 @@ describe('the organization unit filter options', () => {
       userUnitOptions(
         smithPaths.map((path) => ({ path })),
         '',
-        top,
+        { top },
       ).map((option) => [option.label, option.depth]),
     ).toEqual([
       ['Smith', 0],
       ['Staff', 1],
       ['Students', 1],
     ]);
+  });
+
+  it('keeps an empty scoped list empty for both entities', () => {
+    expect(deviceUnitOptions([], '', { top: null })).toEqual([]);
+    expect(userUnitOptions([], '', { top: null })).toEqual([]);
+  });
+
+  it('omits the root for a scoped list whose paths share only the root', () => {
+    const paths = ['/Schools/Smith/Staff', '/District Office'];
+    const top = topUnit(paths);
+    expect(top).toBe('/');
+    const device = deviceUnitOptions(
+      paths.map((path) => ({ path, devices: 0 })),
+      '',
+      { top },
+    );
+    const user = userUnitOptions(
+      paths.map((path) => ({ path })),
+      '',
+      { top },
+    );
+    for (const options of [device, user]) {
+      const labels = options.map((option) => option.label);
+      expect(labels).not.toContain('All organization units');
+      expect(labels).toEqual(
+        expect.arrayContaining([
+          'Schools',
+          'Smith',
+          'Staff',
+          'District Office',
+        ]),
+      );
+      expect(options.find((option) => option.label === 'Smith')?.depth).toBe(2);
+    }
   });
 
   it('keeps the root and every ancestor for coverage all', () => {
@@ -186,7 +219,7 @@ describe('the organization unit filter options', () => {
       deviceUnitOptions(
         smithPaths.map((path) => ({ path, devices: 0 })),
         'staff',
-        top,
+        { top },
       ).map((option) => option.path),
     ).toEqual(['/Schools/Smith/Staff']);
   });
@@ -208,22 +241,54 @@ describe('the scoped device tree', () => {
   });
 
   it('renders the tree from Smith with no root and no Schools row', () => {
-    const tree = orgUnitRows(answer, new Set([top!]), top);
+    const tree = orgUnitRows(answer, new Set([top!]), { top });
     expect(
       tree.filter((row) => row.kind === 'row').map((row) => row.label),
     ).toEqual(['Smith', 'Staff', 'Students']);
   });
 
   it('draws Smith at the left edge with its children one level in', () => {
-    const tree = orgUnitRows(answer, new Set([top!]), top);
+    const tree = orgUnitRows(answer, new Set([top!]), { top });
     expect(
       tree.filter((row) => row.kind === 'row').map((row) => row.depth),
     ).toEqual([0, 1, 1]);
   });
 
   it('keeps the Deprovisioned row', () => {
-    const tree = orgUnitRows(answer, new Set([top!]), top);
+    const tree = orgUnitRows(answer, new Set([top!]), { top });
     expect(tree.find((row) => row.label === 'Deprovisioned')).toBeTruthy();
+  });
+
+  it('drops the aggregated root from a multi-branch scoped tree', () => {
+    const multi: DeviceFleetOrgUnitRow[] = [
+      { path: '/', own: 0, total: 500 },
+      { path: '/Schools/Smith', own: 35, total: 35 },
+      { path: '/District Office', own: 12, total: 12 },
+    ];
+    const scope = {
+      top: topUnit(multi.filter((row) => row.own > 0).map((row) => row.path)),
+    };
+    expect(scope.top).toBe('/');
+    const tree = orgUnitRows(deviceAnswer(multi), new Set(['/']), scope);
+    const labels = tree.map((row) => row.label);
+    expect(labels).not.toContain('All organization units');
+    expect(labels).toEqual(['Smith', 'District Office', 'Deprovisioned']);
+  });
+
+  it('keeps the Deprovisioned row when no scoped unit holds a device', () => {
+    const empty = deviceAnswer([]);
+    empty.devices = {
+      population: 0,
+      total: 3,
+      active: 0,
+      disabled: 0,
+      deprovisioned: 3,
+      otherStatus: 0,
+    };
+    const tree = orgUnitRows(empty, new Set(['/']), { top: null });
+    expect(tree.map((row) => row.label)).toEqual(['Deprovisioned']);
+    expect(tree[0]).toMatchObject({ kind: 'aside', count: 3, depth: 0 });
+    expect(tree[0].link).toContain('/devices?filters=');
   });
 
   it('keeps the root and the whole tree for coverage all', () => {
@@ -249,10 +314,26 @@ describe('the scoped user tree', () => {
 
   it('renders the tree from Smith with no root and no Schools row', () => {
     expect(top).toBe('/Schools/Smith');
-    const tree = userOrgUnitRows(answer, new Set([top!]), top);
+    const tree = userOrgUnitRows(answer, new Set([top!]), { top });
     expect(
       tree.filter((row) => row.kind === 'row').map((row) => row.label),
     ).toEqual(['Smith', 'Staff', 'Students']);
+  });
+
+  it('drops the aggregated root from a multi-branch scoped tree', () => {
+    const multi = [
+      { path: '/', ownUsers: 0, totalUsers: 500 },
+      { path: '/Schools/Smith', ownUsers: 35, totalUsers: 35 },
+      { path: '/District Office', ownUsers: 12, totalUsers: 12 },
+    ];
+    const scope = {
+      top: topUnit(
+        multi.filter((row) => row.ownUsers > 0).map((row) => row.path),
+      ),
+    };
+    expect(scope.top).toBe('/');
+    const tree = userOrgUnitRows(userAnswer(multi), new Set(['/']), scope);
+    expect(tree.map((row) => row.label)).toEqual(['Smith', 'District Office']);
   });
 
   it('keeps the root and the whole tree for coverage all', () => {

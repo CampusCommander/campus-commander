@@ -16,6 +16,7 @@ import { environment } from './lib/env';
 import { appGet, appUrl, openByNavigation, signIn } from './lib/session';
 import { countDevices, countUsers } from './lib/queries';
 import { navigationLinks } from './lib/people';
+import { countInContext } from './lib/scoped-admin-count';
 import { shot } from './lib/shots';
 import { test } from './lib/walk-test';
 
@@ -66,17 +67,13 @@ async function administratorCount(
   browser: Browser,
   kind: 'devices' | 'users',
 ): Promise<number> {
-  const context = await browser.newContext();
-  const page = await context.newPage();
-  try {
+  return countInContext(browser, async (page) => {
     await signIn(page, environment());
     const predicate = { field: 'orgUnitPath', operator: 'within', path: SCOPE };
     return kind === 'devices'
       ? countDevices(page, [predicate])
       : countUsers(page, [predicate]);
-  } finally {
-    await context.close();
-  }
+  });
 }
 
 test('SA-01 scoped Devices', async ({ browser }) => {
@@ -134,23 +131,44 @@ test('SA-02 scoped Fleet Status', async ({ browser }) => {
     await expect(page.locator('header .scope-line')).toContainText(
       `Your access: ${COLLECTION}`,
     );
+    // Neither full sync control shows for a scoped person (Scope item 15).
     await expect(
       page.getByRole('button', { name: 'Refresh Devices', exact: true }),
+    ).toHaveCount(0);
+    await expect(
+      page.getByRole('button', { name: 'Refresh Users', exact: true }),
     ).toHaveCount(0);
     const total = page.getByRole('link', {
       name: `${count} devices in your access`,
     });
     await expect(total).toBeVisible();
-    await expect(
-      page.getByText('Smith', { exact: true }).first(),
-    ).toBeVisible();
+    // The device tree starts at its scoped root, inside its own named table.
+    const deviceTree = page.locator(
+      'table[aria-label="Devices by organization unit"]',
+    );
+    const smith = deviceTree.getByRole('link', {
+      name: `${count} devices in ${SCOPE}`,
+    });
+    await expect(smith).toBeVisible();
+    const labels = await deviceTree.locator('.tree-label').allTextContents();
+    expect(labels[0]).toBe('Smith');
+    expect(labels).not.toContain('All organization units');
+    expect(labels).not.toContain('Schools');
     await shot(page, 'SA-02', 'fleet-status');
-    await total.click();
+    await smith.click();
+    // The landing shows the same count and the expanded Smith subtree predicate.
     await expect(
       page.getByText(`${count} matching devices · ${count} in your access`, {
         exact: true,
       }),
     ).toBeVisible();
+    await expect(
+      page.getByRole('button', {
+        name: 'Organization unit · 3 units',
+        exact: true,
+      }),
+    ).toBeVisible();
+    expect(new URL(page.url()).searchParams.has('filters')).toBe(false);
   } finally {
     await context.close();
   }

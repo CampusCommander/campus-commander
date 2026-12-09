@@ -32,6 +32,18 @@ const answer = (names: (string | null)[], scopeRevision = 1) =>
     { status: 200, headers: { 'content-type': 'application/json' } },
   );
 
+/** One held answer, so a check can settle a read at the moment it chooses. */
+function held() {
+  let release: (value: Response) => void = () => undefined;
+  return {
+    response: () =>
+      new Promise<Response>((resolve) => {
+        release = resolve;
+      }),
+    release: (value: Response) => release(value),
+  };
+}
+
 function setup(
   options: {
     session?: ReturnType<typeof person> | null;
@@ -40,7 +52,9 @@ function setup(
     response?: () => Promise<Response>;
   } = {},
 ) {
-  const session = signal(options.session ?? person());
+  const session = signal<ReturnType<typeof person> | null>(
+    options.session ?? person(),
+  );
   const metadata = () => ({ phase: options.phase ?? 3 });
   const interrupted = signal(false);
   const request = vi.fn(
@@ -117,6 +131,24 @@ describe('the me read', () => {
     expect(request).toHaveBeenCalledTimes(2);
   });
 
+  it('reads again for a new scope revision while the page stays open', async () => {
+    const { store, request, session } = setup();
+    store.ensure();
+    await vi.waitFor(() => expect(store.names()).toEqual(['Smith Elementary']));
+    session.set(person({ scopeRevision: 2 }));
+    TestBed.tick();
+    expect(request).toHaveBeenCalledTimes(2);
+  });
+
+  it('reads again for a new identity while the page stays open', async () => {
+    const { store, request, session } = setup();
+    store.ensure();
+    await vi.waitFor(() => expect(store.names()).toEqual(['Smith Elementary']));
+    session.set(person({ id: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb' }));
+    TestBed.tick();
+    expect(request).toHaveBeenCalledTimes(2);
+  });
+
   it('drops the names of an older scope revision at once', async () => {
     const { store, session } = setup();
     store.ensure();
@@ -147,35 +179,72 @@ describe('the me read', () => {
 
 describe('the session fence', () => {
   it('publishes no names from an answer of an older session', async () => {
-    let release: (value: Response) => void = () => undefined;
-    const { store, session } = setup({
-      response: () =>
-        new Promise<Response>((resolve) => {
-          release = resolve;
-        }),
+    const first = held();
+    const second = held();
+    let reads = 0;
+    const { store, session, request } = setup({
+      response: () => (++reads === 1 ? first.response() : second.response()),
     });
-    store.ensure();
+    const done = store.ensure();
     session.set(person({ id: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb' }));
-    release(answer(['Smith Elementary']));
-    await Promise.resolve();
-    await Promise.resolve();
+    TestBed.tick();
+    expect(request).toHaveBeenCalledTimes(2);
+    first.release(answer(['Smith Elementary']));
+    await done;
     expect(store.names()).toEqual([]);
+    second.release(answer(['North Cluster']));
+    await vi.waitFor(() => expect(store.names()).toEqual(['North Cluster']));
   });
 
   it('publishes no names from an answer of an interrupted session', async () => {
-    let release: (value: Response) => void = () => undefined;
-    const { store, interrupted } = setup({
-      response: () =>
-        new Promise<Response>((resolve) => {
-          release = resolve;
-        }),
+    const first = held();
+    const { store, interrupted } = setup({ response: first.response });
+    const done = store.ensure();
+    interrupted.set(true);
+    first.release(answer(['Smith Elementary']));
+    await done;
+    expect(store.names()).toEqual([]);
+  });
+
+  it('publishes nothing from a read that spans a null session and a same-key restore', async () => {
+    const first = held();
+    const second = held();
+    let reads = 0;
+    const { store, session, request } = setup({
+      response: () => (++reads === 1 ? first.response() : second.response()),
+    });
+    const done = store.ensure();
+    session.set(null);
+    TestBed.tick();
+    session.set(person());
+    TestBed.tick();
+    // The restored session reads again, even though the key is the same.
+    expect(request).toHaveBeenCalledTimes(2);
+    first.release(answer(['Old collection']));
+    await done;
+    expect(store.names()).toEqual([]);
+    second.release(answer(['Smith Elementary']));
+    await vi.waitFor(() => expect(store.names()).toEqual(['Smith Elementary']));
+  });
+
+  it('does not let an obsolete answer clear a newer pending read', async () => {
+    const first = held();
+    const second = held();
+    let reads = 0;
+    const { store, session, request } = setup({
+      response: () => (++reads === 1 ? first.response() : second.response()),
     });
     store.ensure();
-    interrupted.set(true);
-    release(answer(['Smith Elementary']));
+    session.set(person({ scopeRevision: 2 }));
+    TestBed.tick();
+    expect(request).toHaveBeenCalledTimes(2);
+    first.release(answer(['Old collection']));
     await Promise.resolve();
-    await Promise.resolve();
-    expect(store.names()).toEqual([]);
+    // The settled obsolete read leaves the newer read in its slot, so no third read starts.
+    store.ensure();
+    expect(request).toHaveBeenCalledTimes(2);
+    second.release(answer(['North Cluster']));
+    await vi.waitFor(() => expect(store.names()).toEqual(['North Cluster']));
   });
 
   it('publishes no names and no error line when the read fails', async () => {

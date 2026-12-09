@@ -214,6 +214,49 @@ describe('the me read on a page open', () => {
   });
 });
 
+describe('a caption that stays mounted', () => {
+  it('reads and publishes the names of a new identity', async () => {
+    const { open, request, session, me } = setup({});
+    request.mockResolvedValueOnce(meAnswer(['Smith Elementary']));
+    request.mockResolvedValueOnce(meAnswer(['North Cluster']));
+    const caption = open(['devices:read']);
+    await vi.waitFor(() => expect(me.names()).toEqual(['Smith Elementary']));
+    session.update((current) => ({
+      ...current,
+      identity: {
+        ...current.identity,
+        id: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb',
+      },
+    }));
+    TestBed.tick();
+    await vi.waitFor(() => expect(request).toHaveBeenCalledTimes(2));
+    await vi.waitFor(() => expect(me.names()).toEqual(['North Cluster']));
+    caption.render();
+    expect(
+      caption.element.querySelector('.scope-line strong')?.textContent,
+    ).toBe('North Cluster');
+  });
+
+  it('reads and publishes the names of a new scope revision', async () => {
+    const { open, request, session, me } = setup({});
+    request.mockResolvedValueOnce(meAnswer(['Smith Elementary']));
+    request.mockResolvedValueOnce(meAnswer(['North Cluster']));
+    const caption = open(['devices:read']);
+    await vi.waitFor(() => expect(me.names()).toEqual(['Smith Elementary']));
+    session.update((current) => ({
+      ...current,
+      identity: { ...current.identity, scopeRevision: 2 },
+    }));
+    TestBed.tick();
+    await vi.waitFor(() => expect(request).toHaveBeenCalledTimes(2));
+    await vi.waitFor(() => expect(me.names()).toEqual(['North Cluster']));
+    caption.render();
+    expect(
+      caption.element.querySelector('.scope-line strong')?.textContent,
+    ).toBe('North Cluster');
+  });
+});
+
 const deviceAnswer = (): DeviceFleetStatus =>
   ({
     sync: {
@@ -471,6 +514,11 @@ function scopedTrees(): {
           { path: '/Schools', ownUsers: 0, totalUsers: 462 },
           { path: '/Schools/Smith', ownUsers: 0, totalUsers: 462 },
           { path: '/Schools/Smith/Staff', ownUsers: 48, totalUsers: 48 },
+          {
+            path: '/Schools/Smith/Students',
+            ownUsers: 414,
+            totalUsers: 414,
+          },
         ],
         truncated: false,
       },
@@ -511,6 +559,25 @@ describe('the Fleet Status totals', () => {
   });
 });
 
+/** The labels of one named count table, so a check cannot borrow a label from its twin. */
+function treeLabels(
+  element: HTMLElement,
+  name: string,
+): (string | undefined)[] {
+  const table = element.querySelector(`table[aria-label="${name}"]`);
+  return [...(table?.querySelectorAll('.tree-label') ?? [])].map((label) =>
+    label.textContent?.trim(),
+  );
+}
+
+/** The closed-tree height that one named tree region draws. */
+function treeHeight(element: HTMLElement, name: string): string {
+  const region = element.querySelector(
+    `[role="region"][aria-label="${name}"]`,
+  ) as HTMLElement | null;
+  return region?.style.getPropertyValue('--tree-closed-height') ?? '';
+}
+
 describe('the Fleet Status scoped trees', () => {
   it('starts both trees at the top unit and keeps the Deprovisioned row', () => {
     const answers = scopedTrees();
@@ -522,14 +589,48 @@ describe('the Fleet Status scoped trees', () => {
       device: answers.device,
       users: answers.users,
     });
-    const labels = [...element.querySelectorAll('.tree-label')].map((label) =>
-      label.textContent?.trim(),
+    expect(treeLabels(element, 'Devices by organization unit')).toEqual([
+      'Smith',
+      'Staff',
+      'Students',
+      'Deprovisioned',
+    ]);
+    expect(treeLabels(element, 'Users by organization unit')).toEqual([
+      'Smith',
+      'Staff',
+      'Students',
+    ]);
+    expect(treeHeight(element, 'Devices by organization unit rows')).toBe(
+      '185px',
     );
-    for (const label of ['Smith', 'Staff', 'Students'])
-      expect(labels).toContain(label);
-    expect(labels).not.toContain('All organization units');
-    expect(labels).not.toContain('Schools');
-    expect(element.textContent).toContain('Deprovisioned');
+  });
+
+  it('keeps the Deprovisioned row when no scoped unit holds a device', () => {
+    const answer = {
+      ...deviceAnswer(),
+      devices: {
+        population: 0,
+        total: 3,
+        active: 0,
+        disabled: 0,
+        deprovisioned: 3,
+        otherStatus: 0,
+      },
+      orgUnits: { rows: [], truncated: false },
+    } as DeviceFleetStatus;
+    const { element } = setupFleetStatus({
+      coverage: [
+        { action: 'devices:read', coverage: 'scoped' },
+        { action: 'users:read', coverage: 'scoped' },
+      ],
+      device: answer,
+    });
+    expect(treeLabels(element, 'Devices by organization unit')).toEqual([
+      'Deprovisioned',
+    ]);
+    expect(treeHeight(element, 'Devices by organization unit rows')).toBe(
+      '77px',
+    );
   });
 
   it('keeps the root and every ancestor for coverage all', () => {
@@ -542,10 +643,14 @@ describe('the Fleet Status scoped trees', () => {
       device: answers.device,
       users: answers.users,
     });
-    const labels = [...element.querySelectorAll('.tree-label')].map((label) =>
-      label.textContent?.trim(),
-    );
-    expect(labels).toContain('All organization units');
-    expect(labels).toContain('Schools');
+    expect(treeLabels(element, 'Devices by organization unit')).toEqual([
+      'All organization units',
+      'Schools',
+      'Deprovisioned',
+    ]);
+    expect(treeLabels(element, 'Users by organization unit')).toEqual([
+      'All organization units',
+      'Schools',
+    ]);
   });
 });
