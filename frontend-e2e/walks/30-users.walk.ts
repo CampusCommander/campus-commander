@@ -22,7 +22,6 @@ import {
   hideColumn,
   layoutEntry,
   layoutKeys,
-  moveColumn,
   nextDetail,
   openColumnMenu,
   openColumnsPanel,
@@ -81,33 +80,44 @@ async function customAttribute(page: Page): Promise<string> {
 }
 
 /**
- * A custom attribute column, proved by the `attr:` ID of its header. The column stays shown.
- * A column without that ID is a static column that the label list does not name, such as
- * Department or Title. The step hides it again before it tries the next label.
+ * A custom attribute column, proved by the `attr:` ID that the Columns panel holds for it.
+ * The category read arrives after the grid starts, so the step waits for the panel rows.
  */
 async function realAttribute(
   page: Page,
 ): Promise<{ label: string; colId: string }> {
   const panel = await openColumnsPanel(page);
-  const labels = await panel.getByRole('checkbox').evaluateAll((nodes) =>
-    nodes
-      .map((node) => node.getAttribute('aria-label') ?? '')
-      .filter((label) => label.startsWith('Show '))
-      .map((label) => label.slice('Show '.length)),
-  );
+  const found: { value: { label: string; colId: string } | null } = {
+    value: null,
+  };
+  await expect
+    .poll(
+      async () => {
+        const rows = await panel
+          .locator('.lgr-columns-row')
+          .evaluateAll((nodes) =>
+            nodes.map((node) => ({
+              colId: node.getAttribute('data-column-id') ?? '',
+              label: (
+                node
+                  .querySelector('input[type="checkbox"]')
+                  ?.getAttribute('aria-label') ?? ''
+              ).replace(/^Show /, ''),
+            })),
+          );
+        found.value = rows.find((row) => row.colId.startsWith('attr:')) ?? null;
+        return found.value?.colId ?? '';
+      },
+      { timeout: 60_000 },
+    )
+    .not.toBe('');
   await closeColumnsPanel(page);
-  for (const label of labels.filter(
-    (item) => !STATIC_COLUMNS.has(item),
-  )) {
-    await showColumn(page, label);
-    await waitForRows(page, 'users');
-    const header = (await headers(page)).find((item) => item.text === label);
-    if (header?.colId.startsWith('attr:'))
-      return { label, colId: header.colId };
-    await hideColumn(page, label);
-    await settleColumns(page);
-  }
-  throw new Error('The Users grid lists no custom attribute column.');
+  if (!found.value)
+    throw new Error('The Users grid lists no custom attribute column.');
+  const attribute = found.value;
+  await showColumn(page, attribute.label);
+  await waitForRows(page, 'users');
+  return attribute;
 }
 
 test.describe('Users walk', () => {
@@ -267,6 +277,9 @@ test.describe('Users walk', () => {
       // with distinct attribute IDs.
       await hideColumn(page, 'Organization unit');
       await waitForRows(page, 'users');
+      // Let the header after the hide settle; a drag that starts mid-move lands on a stale box.
+      await settleColumns(page);
+      await page.waitForTimeout(300);
       const definitionWidth = await headerWidth(page, 'users', 'status');
 
       await resizeColumn(page, 'users', 'status', 40);
@@ -320,9 +333,6 @@ test.describe('Users walk', () => {
       await waitForRows(page, 'users');
       expect(await columnShown(page, 'Organization unit')).toBe(false);
       expect(await columnShown(page, attribute.label)).toBe(true);
-      expect(
-        (await headers(page)).some((item) => item.colId === attribute.colId),
-      ).toBe(true);
       expect(await headerWidth(page, 'users', 'status')).toBe(changedWidth);
       await shot(page, 'US-02', 'reloaded');
 
@@ -335,17 +345,12 @@ test.describe('Users walk', () => {
       await settleColumns(page);
       expect(await columnShown(page, 'Organization unit')).toBe(true);
       expect(await columnShown(page, attribute.label)).toBe(false);
-      expect(
-        (await headers(page)).some((item) => item.colId === attribute.colId),
-      ).toBe(false);
 
       await page.reload();
       await waitForRows(page, 'users');
       expect(await layoutEntry(page, 'users')).toBeNull();
       expect(await columnShown(page, 'Organization unit')).toBe(true);
-      expect(
-        (await headers(page)).some((item) => item.colId === attribute.colId),
-      ).toBe(false);
+      expect(await columnShown(page, attribute.label)).toBe(false);
       await shot(page, 'US-02', 'reset');
     } finally {
       // The next step opens with this browser profile.

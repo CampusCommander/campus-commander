@@ -692,6 +692,7 @@ export async function resizeColumn(
   delta: number,
 ): Promise<void> {
   await ensureColumnVisible(page, entity, colId);
+  await settleColumns(page);
   const handle = page.locator(
     `.ag-header-cell[col-id="${colId}"] .ag-header-cell-resize`,
   );
