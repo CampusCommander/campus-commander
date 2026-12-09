@@ -34,6 +34,9 @@ const phase3Pages = new Set([
   '/invitation',
   '/invitations',
   '/platform-users',
+  '/access/roles',
+  '/access/collections',
+  '/access/assignments',
   '/google-connection',
   '/customer-settings',
   '/schools',
@@ -56,6 +59,17 @@ const principalRead =
   /^\/api\/platform-users(?:\/[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}(?:\/receipts)?)?$/;
 const principalWrite =
   /^\/api\/platform-users\/[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}\/(?:review|access)$/;
+// Card S1-B5: the access reads and writes. Every write is a POST, and a delete carries the
+// /delete suffix (S1 design :191, :201). Both rules join the readable and writable sets under
+// phase 3 only, and each ID is the lower-case UUID form of the rules above.
+const accessIdPath =
+  '[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}';
+const accessRead = new RegExp(
+  `^/api/access/(?:me|permissions|org-units|roles(?:/${accessIdPath})?|collections(?:/${accessIdPath})?|assignments)$`,
+);
+const accessWrite = new RegExp(
+  `^/api/access/(?:org-units/refresh|roles(?:/${accessIdPath}(?:/delete)?)?|collections(?:/${accessIdPath}(?:/delete)?)?|assignments(?:/${accessIdPath}/delete)?)$`,
+);
 const connectionRead =
   /^\/api\/google-connection(?:\/health|\/credentials|\/drive|\/candidates\/[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12})?$/;
 const connectionWrite =
@@ -231,6 +245,7 @@ export async function proxyApplication(
     (phase === 3 &&
       (invitationReads.has(pathname) ||
         principalRead.test(pathname) ||
+        accessRead.test(pathname) ||
         connectionRead.test(pathname) ||
         driveRead.test(pathname) ||
         customerRead.test(pathname) ||
@@ -252,6 +267,7 @@ export async function proxyApplication(
       (invitationWrites.has(pathname) ||
         invitationChange.test(pathname) ||
         principalWrite.test(pathname) ||
+        accessWrite.test(pathname) ||
         connectionWrite.test(pathname) ||
         driveWrite.test(pathname) ||
         pathname === '/api/customer/settings' ||
@@ -296,6 +312,7 @@ export async function proxyApplication(
           userPreviewBodyLimit
         : phase === 3 &&
             (principalWrite.test(pathname) ||
+              accessWrite.test(pathname) ||
               deviceWrite.test(pathname) ||
               userWrite.test(pathname) ||
               deviceUpdateEdit.test(pathname))

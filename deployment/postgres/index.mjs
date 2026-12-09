@@ -529,6 +529,7 @@ export async function migrate(client, { runtimeRole, migrations } = {}) {
         cc.org_unit_collection_entries, cc.access_assignments TO ${role};
         GRANT EXECUTE ON FUNCTION cc.asset_coverage(uuid,integer,text),
         cc.asset_covers_domain(uuid,integer,text),
+        cc.access_connection(uuid,integer,text),
         cc.publish_sync_org_units(text,text,uuid,uuid,jsonb,text),
         cc.org_unit_refresh_credential(uuid,integer,text,integer),
         cc.refresh_org_units(uuid,integer,text,integer,jsonb,text,uuid),
