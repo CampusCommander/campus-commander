@@ -769,16 +769,22 @@ export async function qualifyReadScopeSwitch({
           message: 'Device read authority is required.',
           noDetail: true,
         });
-        await rejects(readScope(disabledStale, ver(disabledStale) + 1, 'device'), {
-          code: '42501',
-          message: 'Device read authority is required.',
-          noDetail: true,
-        });
-        await rejects(readScope(disabledStale, ver(disabledStale) + 1, 'user'), {
-          code: '42501',
-          message: 'User read authority is required.',
-          noDetail: true,
-        });
+        await rejects(
+          readScope(disabledStale, ver(disabledStale) + 1, 'device'),
+          {
+            code: '42501',
+            message: 'Device read authority is required.',
+            noDetail: true,
+          },
+        );
+        await rejects(
+          readScope(disabledStale, ver(disabledStale) + 1, 'user'),
+          {
+            code: '42501',
+            message: 'User read authority is required.',
+            noDetail: true,
+          },
+        );
         // Only an enabled person at another version carries the DETAIL.
         await rejects(readScope(stale, ver(stale) + 1, 'device'), {
           code: '42501',
@@ -980,9 +986,8 @@ export async function qualifyReadScopeSwitch({
         )
       ).rows[0];
     const storedHeader = async (job) =>
-      (
-        await sql('SELECT target_count FROM cc.jobs WHERE job_id=$1', [job])
-      ).rows[0];
+      (await sql('SELECT target_count FROM cc.jobs WHERE job_id=$1', [job]))
+        .rows[0];
     const storedTargets = async (job) =>
       (
         await sql(
@@ -1004,10 +1009,7 @@ export async function qualifyReadScopeSwitch({
         ];
         const { job } = await refreshDevice(tech, input, 1);
         const stored = await storedJob(job);
-        assert.deepEqual(stored.ids, [
-          's1b7-dev-students',
-          's1b7-dev-smith',
-        ]);
+        assert.deepEqual(stored.ids, ['s1b7-dev-students', 's1b7-dev-smith']);
         assert.equal((await storedHeader(job)).target_count, 2);
         assert.equal(stored.batch_count, 2);
         assert.deepEqual(await storedTargets(job), [
@@ -1052,9 +1054,7 @@ export async function qualifyReadScopeSwitch({
           's1b7-user-jones',
           's1b7-user-smith',
         ]);
-        assert.deepEqual((await storedJob(users.job)).ids, [
-          's1b7-user-jones',
-        ]);
+        assert.deepEqual((await storedJob(users.job)).ids, ['s1b7-user-jones']);
         assert.equal((await storedHeader(users.job)).target_count, 1);
       },
     );
