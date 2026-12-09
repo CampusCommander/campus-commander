@@ -525,6 +525,41 @@ export async function qualifyReadScopeSwitch({
       rootCollection,
       correlation(),
     );
+    // One reader with a different path for each read action (S1 design 3.1 row 4):
+    // devices:read on the Smith tree and users:read on the Jones tree.
+    const splitDevicesRole = await createRole(
+      admin,
+      'S1B7 split devices reader',
+      ['devices:read'],
+      correlation(),
+    );
+    const splitUsersRole = await createRole(
+      admin,
+      'S1B7 split users reader',
+      ['users:read'],
+      correlation(),
+    );
+    const jonesCollection = await createCollection(
+      admin,
+      'S1B7 Jones tree',
+      [entry('s1b7-jones', true)],
+      correlation(),
+    );
+    const split = await principal('split-reader');
+    await createAssignment(
+      admin,
+      split,
+      splitDevicesRole,
+      smithCollection,
+      correlation(),
+    );
+    await createAssignment(
+      admin,
+      split,
+      splitUsersRole,
+      jonesCollection,
+      correlation(),
+    );
 
     const usersOnlyGrant = await principal('users-grant');
     await grant(usersOnlyGrant, 'users:read');
@@ -541,6 +576,7 @@ export async function qualifyReadScopeSwitch({
       devicesOnly,
       jobsReader,
       rootReader,
+      split,
       assetAdmin,
     ])
       versionById.set(actor, (await versionOf(actor)).permission_version);
@@ -700,8 +736,12 @@ export async function qualifyReadScopeSwitch({
     );
 
     await check(
-      'P2 the gate refuses no grant, a disabled person, and a stale version',
+      'P2 the gate refuses no grant, a missing person, a disabled person, and a stale version',
       async () => {
+        const phantom = randomUUID();
+        const disabledStale = await principal('disabled-stale', {
+          enabled: false,
+        });
         await rejects(readScope(noGrant, ver(noGrant), 'device'), {
           code: '42501',
           message: 'Device read authority is required.',
@@ -712,11 +752,34 @@ export async function qualifyReadScopeSwitch({
           message: 'User read authority is required.',
           noDetail: true,
         });
+        // A missing person and a disabled person refuse with the gate text before the
+        // version check, so a stale version adds no DETAIL (S1 design 3.1 item 3).
+        await rejects(readScope(phantom, 1, 'device'), {
+          code: '42501',
+          message: 'Device read authority is required.',
+          noDetail: true,
+        });
+        await rejects(readScope(phantom, 1, 'user'), {
+          code: '42501',
+          message: 'User read authority is required.',
+          noDetail: true,
+        });
         await rejects(readScope(disabled, ver(disabled), 'device'), {
           code: '42501',
           message: 'Device read authority is required.',
           noDetail: true,
         });
+        await rejects(readScope(disabledStale, ver(disabledStale) + 1, 'device'), {
+          code: '42501',
+          message: 'Device read authority is required.',
+          noDetail: true,
+        });
+        await rejects(readScope(disabledStale, ver(disabledStale) + 1, 'user'), {
+          code: '42501',
+          message: 'User read authority is required.',
+          noDetail: true,
+        });
+        // Only an enabled person at another version carries the DETAIL.
         await rejects(readScope(stale, ver(stale) + 1, 'device'), {
           code: '42501',
           message: 'Device read authority is required.',
@@ -871,7 +934,7 @@ export async function qualifyReadScopeSwitch({
       },
     );
 
-    const refreshDevice = async (actor, ids) => {
+    const refreshDevice = async (actor, ids, batchSize = 100) => {
       const job = randomUUID();
       jobs.push(job);
       return answer(
@@ -883,13 +946,13 @@ export async function qualifyReadScopeSwitch({
           customer,
           'device',
           JSON.stringify(ids),
-          100,
+          batchSize,
           job,
           correlation(),
         ],
       ).then((projection) => ({ job, projection }));
     };
-    const refreshUser = async (actor, ids) => {
+    const refreshUser = async (actor, ids, batchSize = 100) => {
       const job = randomUUID();
       jobs.push(job);
       return answer(
@@ -901,18 +964,24 @@ export async function qualifyReadScopeSwitch({
           customer,
           'user',
           JSON.stringify(ids),
-          100,
+          batchSize,
           job,
           correlation(),
         ],
       ).then((projection) => ({ job, projection }));
     };
-    const storedIds = async (job) =>
+    // The header count and the detail row are separate statements, so both are read
+    // (S1 design 3.1 row 4). A batch boundary separates the filtered and unfiltered counts.
+    const storedJob = async (job) =>
       (
         await sql(
-          'SELECT ids,jsonb_array_length(ids) AS target_count,batch_count FROM cc.entity_sync_jobs WHERE job_id=$1',
+          'SELECT ids,batch_count FROM cc.entity_sync_jobs WHERE job_id=$1',
           [job],
         )
+      ).rows[0];
+    const storedHeader = async (job) =>
+      (
+        await sql('SELECT target_count FROM cc.jobs WHERE job_id=$1', [job])
       ).rows[0];
     const storedTargets = async (job) =>
       (
@@ -925,37 +994,68 @@ export async function qualifyReadScopeSwitch({
     await check(
       'P5 the refresh keeps only in-scope IDs in order for both types',
       async () => {
+        // The retained IDs are not in lexical order, and a batch size of one makes the
+        // filtered and unfiltered batch counts differ (S1 design 3.1 row 4).
         const input = [
+          's1b7-dev-students',
           's1b7-dev-jones',
           's1b7-dev-smith',
-          's1b7-dev-students',
           's1b7-dev-root',
         ];
-        const { job } = await refreshDevice(tech, input);
-        const storedJob = await storedIds(job);
-        assert.deepEqual(storedJob.ids, [
-          's1b7-dev-smith',
+        const { job } = await refreshDevice(tech, input, 1);
+        const stored = await storedJob(job);
+        assert.deepEqual(stored.ids, [
           's1b7-dev-students',
+          's1b7-dev-smith',
         ]);
-        assert.equal(storedJob.target_count, 2);
-        assert.equal(storedJob.batch_count, 1);
+        assert.equal((await storedHeader(job)).target_count, 2);
+        assert.equal(stored.batch_count, 2);
         assert.deepEqual(await storedTargets(job), [
           's1b7-dev-smith',
           's1b7-dev-students',
         ]);
         const users = [
+          's1b7-user-students',
           's1b7-user-jones',
           's1b7-user-smith',
-          's1b7-user-students',
           's1b7-user-root',
         ];
-        const { job: userJob } = await refreshUser(tech, users);
-        const storedUsers = await storedIds(userJob);
+        const { job: userJob } = await refreshUser(tech, users, 1);
+        const storedUsers = await storedJob(userJob);
         assert.deepEqual(storedUsers.ids, [
+          's1b7-user-students',
+          's1b7-user-smith',
+        ]);
+        assert.equal((await storedHeader(userJob)).target_count, 2);
+        assert.equal(storedUsers.batch_count, 2);
+        assert.deepEqual(await storedTargets(userJob), [
           's1b7-user-smith',
           's1b7-user-students',
         ]);
-        assert.equal(storedUsers.target_count, 2);
+      },
+    );
+
+    await check(
+      'P5 the refresh keeps only the IDs on the path of its own read action',
+      async () => {
+        // The split reader holds devices:read on Smith and users:read on Jones
+        // (S1 design 3.1 row 4). Each type keeps the IDs of its own action alone.
+        const devices = await refreshDevice(split, [
+          's1b7-dev-jones',
+          's1b7-dev-smith',
+        ]);
+        assert.deepEqual((await storedJob(devices.job)).ids, [
+          's1b7-dev-smith',
+        ]);
+        assert.equal((await storedHeader(devices.job)).target_count, 1);
+        const users = await refreshUser(split, [
+          's1b7-user-jones',
+          's1b7-user-smith',
+        ]);
+        assert.deepEqual((await storedJob(users.job)).ids, [
+          's1b7-user-jones',
+        ]);
+        assert.equal((await storedHeader(users.job)).target_count, 1);
       },
     );
 
@@ -968,8 +1068,10 @@ export async function qualifyReadScopeSwitch({
           message: 'Device read authority is required.',
         });
         const all = ['s1b7-dev-jones', 's1b7-dev-smith', 's1b7-dev-root'];
-        const { job } = await refreshDevice(assetAdmin, all);
-        assert.deepEqual((await storedIds(job)).ids, all);
+        const { job } = await refreshDevice(assetAdmin, all, 1);
+        assert.deepEqual((await storedJob(job)).ids, all);
+        assert.equal((await storedHeader(job)).target_count, all.length);
+        assert.equal((await storedJob(job)).batch_count, all.length);
       },
     );
 
@@ -1118,6 +1220,74 @@ export async function qualifyReadScopeSwitch({
           ),
           { code: '22023' },
         );
+      },
+    );
+
+    await check(
+      'P7 the holder counts follow the users:read path alone',
+      async () => {
+        // The split reader holds devices:read on Smith and users:read on Jones. Only the
+        // Jones users count, so a removed action predicate changes every holder (S1 design 3.7).
+        const scoped = await answer(
+          runtime,
+          'SELECT cc.read_user_attribute_categories($1,$2) AS result',
+          [split, ver(split)],
+        );
+        assert.deepEqual(
+          scoped.categories.map((category) => ({
+            schemaName: category.schemaName,
+            holders: category.holders,
+            fields: category.fields,
+          })),
+          [
+            {
+              schemaName: 'GuardianInfo',
+              holders: 0,
+              fields: [{ fieldName: 'Phone', holders: 0 }],
+            },
+            {
+              schemaName: 'StudentInfo',
+              holders: 1,
+              fields: [{ fieldName: 'GradeLevel', holders: 1 }],
+            },
+          ],
+        );
+      },
+    );
+
+    await check(
+      'P2 the private helper functions refuse direct runtime execution',
+      async () => {
+        // Both helpers are private definers. PUBLIC lost EXECUTE, so the runtime role is
+        // refused, and the owner still runs them (S1 design 3.1 items 2 and 5).
+        const denied = async (text, values) => {
+          const error = await rejects(runtime.query(text, values), {
+            code: '42501',
+          });
+          assert.match(error.message, /permission denied for function/);
+        };
+        await denied('SELECT * FROM cc.entity_domain_reader($1,$2,$3)', [
+          rootReader,
+          ver(rootReader),
+          'device',
+        ]);
+        await denied(
+          'SELECT cc.user_attribute_categories_projection($1,$2,$3) AS result',
+          [customer, tech, 'all'],
+        );
+        const ownerDomain = (
+          await migrator.query(
+            'SELECT * FROM cc.entity_domain_reader($1,$2,$3)',
+            [rootReader, ver(rootReader), 'device'],
+          )
+        ).rows[0];
+        assert.equal(ownerDomain.customer_id, customer);
+        const ownerProjection = await answer(
+          migrator,
+          'SELECT cc.user_attribute_categories_projection($1,$2,$3) AS result',
+          [customer, tech, 'all'],
+        );
+        assert.ok(ownerProjection.categories.length > 0);
       },
     );
 
