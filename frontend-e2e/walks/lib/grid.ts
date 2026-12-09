@@ -8,6 +8,7 @@
  */
 import { expect, type Locator, type Page } from '@playwright/test';
 import { displayOrder } from './order';
+import { tabUntil } from './keys';
 
 /** The entity of one grid. */
 export type Entity = 'devices' | 'users';
@@ -576,4 +577,136 @@ export async function selectGroup(
     .poll(async () => selectedTotal(page), { timeout: 120_000 })
     .toBe(expected);
   return expected;
+}
+
+/** The saved column layout keys in this browser (card E2). */
+export async function layoutKeys(page: Page): Promise<string[]> {
+  return page.evaluate(() =>
+    Object.keys(window.localStorage).filter((key) =>
+      key.startsWith('cc.grid-layout.'),
+    ),
+  );
+}
+
+/** The saved layout of one grid, read from this browser. */
+export async function layoutEntry(
+  page: Page,
+  entity: Entity,
+): Promise<{
+  version: number;
+  columns: {
+    colId: string;
+    hide: boolean;
+    width: number;
+    pinned: string | null;
+  }[];
+} | null> {
+  return page.evaluate((gridId) => {
+    const key = Object.keys(window.localStorage).find((candidate) =>
+      candidate.startsWith(`cc.grid-layout.${gridId}.`),
+    );
+    const value = key ? window.localStorage.getItem(key) : null;
+    return value
+      ? (JSON.parse(value) as {
+          version: number;
+          columns: {
+            colId: string;
+            hide: boolean;
+            width: number;
+            pinned: string | null;
+          }[];
+        })
+      : null;
+  }, entity);
+}
+
+/** Scroll one column into the header viewport, so its header cell renders. */
+export async function ensureColumnVisible(
+  page: Page,
+  entity: Entity,
+  colId: string,
+): Promise<void> {
+  const host = entity === 'devices' ? 'app-device-grid' : 'app-user-grid';
+  await page.evaluate(
+    ({ host, colId }) => {
+      const ng = (
+        window as unknown as {
+          ng?: {
+            getComponent: (element: Element) => {
+              api?: { ensureColumnVisible: (id: string) => void };
+            };
+          };
+        }
+      ).ng;
+      ng?.getComponent(
+        document.querySelector(host) ?? document.body,
+      )?.api?.ensureColumnVisible(colId);
+    },
+    { host, colId },
+  );
+  await expect(page.locator(`.ag-header-cell[col-id="${colId}"]`)).toHaveCount(
+    1,
+  );
+}
+
+/** The width of one rendered header cell. */
+export async function headerWidth(
+  page: Page,
+  entity: Entity,
+  colId: string,
+): Promise<number> {
+  await ensureColumnVisible(page, entity, colId);
+  const box = await page
+    .locator(`.ag-header-cell[col-id="${colId}"]`)
+    .boundingBox();
+  if (!box) throw new Error(`The ${entity} grid draws no header for ${colId}.`);
+  return Math.round(box.width);
+}
+
+/** Move one column with the keyboard, from the Columns side bar. */
+export async function moveColumn(
+  page: Page,
+  name: string,
+  direction: 'up' | 'down',
+): Promise<void> {
+  const panel = await openColumnsPanel(page);
+  await panel.getByRole('searchbox', { name: 'Search columns' }).focus();
+  await tabUntil(
+    page,
+    (info) => info.ariaLabel === `Move ${name} ${direction}`,
+  );
+  const control = page.getByRole('button', {
+    name: `Move ${name} ${direction}`,
+    exact: true,
+  });
+  await expect(control).toBeFocused();
+  await control.press('Enter');
+  await closeColumnsPanel(page);
+}
+
+/** Widen one column by a drag of its header edge. */
+export async function resizeColumn(
+  page: Page,
+  entity: Entity,
+  colId: string,
+  delta: number,
+): Promise<void> {
+  await ensureColumnVisible(page, entity, colId);
+  const handle = page.locator(
+    `.ag-header-cell[col-id="${colId}"] .ag-header-cell-resize`,
+  );
+  const box = await handle.boundingBox();
+  if (!box)
+    throw new Error(`The ${entity} grid draws no resize handle for ${colId}.`);
+  const x = box.x + box.width / 2;
+  const y = box.y + box.height / 2;
+  await page.mouse.move(x, y);
+  await page.mouse.down();
+  await page.mouse.move(x + delta, y, { steps: 8 });
+  await page.mouse.up();
+}
+
+/** Wait until a column move animation stops. */
+export async function settleColumns(page: Page): Promise<void> {
+  await expect(page.locator('.ag-column-moving')).toHaveCount(0);
 }
