@@ -21,6 +21,11 @@ const uuid = (n: number) =>
   `00000000-0000-4000-8000-${String(n).padStart(12, '0')}`;
 
 const grants = [
+  { action: 'devices:read', scope: { kind: 'platform' } },
+  { action: 'users:read', scope: { kind: 'platform' } },
+  { action: 'connection:read', scope: { kind: 'platform' } },
+  { action: 'customer:read', scope: { kind: 'platform' } },
+  { action: 'schools:read', scope: { kind: 'platform' } },
   { action: 'platform-users:read', scope: { kind: 'platform' } },
   { action: 'platform-users:manage', scope: { kind: 'platform' } },
 ];
@@ -257,6 +262,7 @@ const people = [
   ['lead.diaz@example.org', 12, true],
   ['tech.lee@example.org', 13, true],
   ['gone@example.org', 14, false],
+  ['tech.ruiz@example.org', 15, true],
 ] as const;
 
 interface MockOptions {
@@ -296,9 +302,9 @@ async function signIn(page: Page, options: MockOptions = {}) {
         json: {
           identity: {
             id: uuid(99),
-            displayName: 'District operator',
+            displayName: 'Review administrator',
             permissionVersion: 1,
-            permissions: [],
+            permissions: ['diagnostics:read'],
             grants,
             preferences: {
               theme: options.theme ?? 'light',
@@ -312,7 +318,34 @@ async function signIn(page: Page, options: MockOptions = {}) {
     if (path === '/api/auth/preferences')
       return route.fulfill({ json: body ?? {} });
     if (path === '/api/customer')
-      return route.fulfill({ json: { customer: null } });
+      return route.fulfill({
+        json: {
+          customer: {
+            customerId: 'C0123456',
+            primaryDomain: 'example.org',
+            settings: { displayName: 'example.org' },
+            revision: 0,
+            lastRequestId: null,
+            onboarding: {
+              customerConfirmedAt: '2026-11-30T14:00:00Z',
+              settingsConfirmedAt: '2026-11-30T14:00:00Z',
+              lastGoogleObservationAt: '2026-11-30T14:00:00Z',
+            },
+          },
+        },
+      });
+    if (path === '/api/diagnostics' && method === 'GET')
+      return route.fulfill({
+        json: {
+          status: 'ready',
+          observedAt: '2026-11-30T14:46:00Z',
+          checks: [],
+        },
+      });
+    if (path === '/api/google-connection')
+      return route.fulfill({ json: { connection: null } });
+    if (path === '/api/google-connection/health')
+      return route.fulfill({ json: { health: null } });
     if (path === '/api/jobs/activity')
       return route.fulfill({ json: { summary: null } });
     if (path === '/api/access/permissions')
@@ -587,7 +620,7 @@ test('B2 state 06: the assignment editor', async ({ page }) => {
   await page.getByRole('button', { name: 'Create access assignment' }).click();
   await expect(dialog(page)).toBeVisible();
   await dialog(page).getByRole('combobox', { name: 'Platform user' }).click();
-  await page.getByRole('option', { name: 'tech.lee@example.org' }).click();
+  await page.getByRole('option', { name: 'tech.ruiz@example.org' }).click();
   await dialog(page).getByRole('combobox', { name: 'Role' }).click();
   await page.getByRole('option', { name: 'Building Technician' }).click();
   await expect(
