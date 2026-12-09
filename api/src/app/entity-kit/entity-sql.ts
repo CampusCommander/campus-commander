@@ -375,12 +375,14 @@ export function entityInventorySql<P, S>(
   customerId: string,
 ): SqlStatement {
   requireScope(scope);
-  const values: unknown[] = [customerId];
-  if (scope.coverage === 'all')
+  // The slot reads coverage in `entity-scope.ts` only (kit design rule 2 of the slot). A null
+  // clause is the FULL_ACCESS answer, so the branch reads the reader, never the member.
+  if (scopeClause(descriptor, scope, []) === null)
     return {
       text: `SELECT ${descriptor.inventory.countColumn},observed_at FROM ${descriptor.inventory.table} WHERE customer_id=$1`,
-      values,
+      values: [customerId],
     };
+  const values: unknown[] = [customerId];
   // The scoped count reads the scope clause through the WHERE builder, so an unknown coverage
   // throws there and no caller serves the FULL_ACCESS count as a scoped count.
   const where = entityWhere(descriptor, scope, [], values);
