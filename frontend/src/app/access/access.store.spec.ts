@@ -281,6 +281,119 @@ it('repeats a read that the interruption fenced when the same session resumes', 
   expect(store.roles()?.items[0].name).toBe('Role 3');
 });
 
+it('drops a held answer that started before a same-key recovery', async () => {
+  const answers: Array<(response: Response) => void> = [];
+  const request = vi.fn(
+    () =>
+      new Promise<Response>((resolve) => {
+        answers.push(resolve);
+      }),
+  );
+  const { store, interrupted } = setup(request);
+  const before = store.loadRoles();
+  expect(request).toHaveBeenCalledTimes(1);
+
+  interrupted.set(true);
+  TestBed.tick();
+  interrupted.set(false);
+  TestBed.tick();
+  await vi.waitFor(() => expect(request).toHaveBeenCalledTimes(2));
+
+  answers[1](Response.json({ items: [role(2, 'Fresh after resume')] }));
+  await vi.waitFor(() =>
+    expect(store.roles()?.items[0].name).toBe('Fresh after resume'),
+  );
+
+  answers[0](Response.json({ items: [role(1, 'Old before interruption')] }));
+  await before;
+  expect(store.roles()?.items[0].name).toBe('Fresh after resume');
+});
+
+it('drops a held assignment page that started before a same-key recovery', async () => {
+  const answers: Array<(response: Response) => void> = [];
+  const request = vi.fn(
+    () =>
+      new Promise<Response>((resolve) => {
+        answers.push(resolve);
+      }),
+  );
+  const { store, interrupted } = setup(request);
+  const before = store.loadAssignments(0);
+  expect(request).toHaveBeenCalledTimes(1);
+
+  interrupted.set(true);
+  TestBed.tick();
+  interrupted.set(false);
+  TestBed.tick();
+  await vi.waitFor(() => expect(request).toHaveBeenCalledTimes(2));
+
+  answers[1](
+    Response.json({
+      total: 7,
+      items: Array.from({ length: 7 }, (_, index) => assignment(index + 20)),
+    }),
+  );
+  await vi.waitFor(() => expect(store.assignmentRows()).toHaveLength(7));
+
+  answers[0](
+    Response.json({
+      total: 1,
+      items: [assignment(1)],
+    }),
+  );
+  await before;
+  expect(store.assignmentRows()).toHaveLength(7);
+  expect(store.assignmentTotal()).toBe(7);
+});
+
+it('does not run a reset queued before a same-key recovery', async () => {
+  const held: { resolve?: (response: Response) => void } = {};
+  let fresh = false;
+  const request = vi.fn(async (path: string) => {
+    const offset = Number(
+      new URL(path, 'http://localhost').searchParams.get('offset'),
+    );
+    if (offset === 100)
+      return new Promise<Response>((resolve) => {
+        held.resolve = resolve;
+      });
+    return Response.json(
+      fresh
+        ? { total: 1, items: [assignment(500)] }
+        : {
+            total: 150,
+            items: Array.from({ length: 100 }, (_, index) => assignment(index)),
+          },
+    );
+  });
+  const { store, interrupted } = setup(request);
+  await store.loadAssignments(0);
+  const append = store.loadMoreAssignments();
+  const reset = store.loadAssignments(0);
+  expect(store.assignmentRows()).toHaveLength(100);
+
+  interrupted.set(true);
+  TestBed.tick();
+  fresh = true;
+  interrupted.set(false);
+  TestBed.tick();
+  await vi.waitFor(() => expect(store.assignmentRows()).toHaveLength(1));
+
+  held.resolve?.(
+    Response.json({
+      total: 150,
+      items: Array.from({ length: 50 }, (_, index) => assignment(100 + index)),
+    }),
+  );
+  await Promise.all([append, reset]);
+  await Promise.resolve();
+  const offsets = request.mock.calls.map((call) =>
+    Number(new URL(call[0], 'http://localhost').searchParams.get('offset')),
+  );
+  expect(offsets).toEqual([0, 100, 0]);
+  expect(store.assignmentRows()).toHaveLength(1);
+});
+
 it('fences a held append and reads page 1 again when a reset arrives', async () => {
   const held: { resolve?: (response: Response) => void } = {};
   let freshRead = false;

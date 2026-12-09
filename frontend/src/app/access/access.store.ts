@@ -133,8 +133,16 @@ export const AccessStore = signalStore(
       /** The reads that a page began, so a session change can repeat them once. */
       const replays = new Map<string, () => Promise<unknown>>();
       const keyOf = () => sessionKeyOf(auth.session());
-      const current = (token: string | null) =>
-        token === keyOf() && !auth.interrupted();
+      /**
+       * Every fence (a key change or a resume after an interruption) increments the
+       * generation. A read from an older generation never publishes, even when the
+       * identity, permission version, and CSRF token return unchanged.
+       */
+      let generation = 0;
+      const current = (token: string | null, readGeneration: number) =>
+        readGeneration === generation &&
+        token === keyOf() &&
+        !auth.interrupted();
       const remember = (name: string, run: () => Promise<unknown>): void => {
         replays.set(name, run);
       };
@@ -143,6 +151,7 @@ export const AccessStore = signalStore(
         remember('permissions', loadPermissions);
         if (store.permissions() || store.permissionsLoading()) return;
         const token = keyOf();
+        const readGeneration = generation;
         patchState(store, {
           permissionsLoading: true,
           permissionsFailed: false,
@@ -153,13 +162,13 @@ export const AccessStore = signalStore(
           const catalog = assetPermissionCatalogSchema.parse(
             await response.json(),
           );
-          if (!current(token)) return;
+          if (!current(token, readGeneration)) return;
           patchState(store, {
             permissions: catalog,
             permissionsLoading: false,
           });
         } catch {
-          if (!current(token)) return;
+          if (!current(token, readGeneration)) return;
           patchState(store, {
             permissionsFailed: true,
             permissionsLoading: false,
@@ -170,15 +179,16 @@ export const AccessStore = signalStore(
       const loadRoles = async (): Promise<void> => {
         remember('roles', loadRoles);
         const token = keyOf();
+        const readGeneration = generation;
         patchState(store, { rolesLoading: true, rolesFailed: false });
         try {
           const response = await auth.request('/api/access/roles');
           if (!response.ok) throw new Error();
           const roles = accessRoleListSchema.parse(await response.json());
-          if (!current(token)) return;
+          if (!current(token, readGeneration)) return;
           patchState(store, { roles, rolesLoading: false });
         } catch {
-          if (!current(token)) return;
+          if (!current(token, readGeneration)) return;
           patchState(store, { rolesFailed: true, rolesLoading: false });
         }
       };
@@ -186,6 +196,7 @@ export const AccessStore = signalStore(
       const loadRole = async (roleId: string): Promise<void> => {
         remember('role', () => loadRole(roleId));
         const token = keyOf();
+        const readGeneration = generation;
         patchState(store, {
           roleId,
           roleDetail: null,
@@ -198,10 +209,12 @@ export const AccessStore = signalStore(
           );
           if (!response.ok) throw new Error();
           const detail = accessRoleDetailSchema.parse(await response.json());
-          if (!current(token) || store.roleId() !== roleId) return;
+          if (!current(token, readGeneration) || store.roleId() !== roleId)
+            return;
           patchState(store, { roleDetail: detail, roleLoading: false });
         } catch {
-          if (!current(token) || store.roleId() !== roleId) return;
+          if (!current(token, readGeneration) || store.roleId() !== roleId)
+            return;
           patchState(store, { roleFailed: true, roleLoading: false });
         }
       };
@@ -209,6 +222,7 @@ export const AccessStore = signalStore(
       const loadCollections = async (): Promise<void> => {
         remember('collections', loadCollections);
         const token = keyOf();
+        const readGeneration = generation;
         patchState(store, {
           collectionsLoading: true,
           collectionsFailed: false,
@@ -219,13 +233,13 @@ export const AccessStore = signalStore(
           const collections = accessCollectionListSchema.parse(
             await response.json(),
           );
-          if (!current(token)) return;
+          if (!current(token, readGeneration)) return;
           patchState(store, {
             collections,
             collectionsLoading: false,
           });
         } catch {
-          if (!current(token)) return;
+          if (!current(token, readGeneration)) return;
           patchState(store, {
             collectionsFailed: true,
             collectionsLoading: false,
@@ -236,6 +250,7 @@ export const AccessStore = signalStore(
       const loadPlatformUsers = async (): Promise<void> => {
         remember('platformUsers', loadPlatformUsers);
         const token = keyOf();
+        const readGeneration = generation;
         patchState(store, {
           platformUsersLoading: true,
           platformUsersFailed: false,
@@ -252,19 +267,19 @@ export const AccessStore = signalStore(
             const page = platformPrincipalPageSchema.parse(
               await response.json(),
             );
-            if (!current(token)) return;
+            if (!current(token, readGeneration)) return;
             total = page.total;
             users.push(...page.items.filter((item) => item.enabled));
             if (!page.items.length) break;
             offset += page.items.length;
           } while (offset < total);
-          if (!current(token)) return;
+          if (!current(token, readGeneration)) return;
           patchState(store, {
             platformUsers: users,
             platformUsersLoading: false,
           });
         } catch {
-          if (!current(token)) return;
+          if (!current(token, readGeneration)) return;
           patchState(store, {
             platformUsersFailed: true,
             platformUsersLoading: false,
@@ -280,6 +295,7 @@ export const AccessStore = signalStore(
       const startAssignmentRead = (offset: number): Promise<void> => {
         const version = ++assignmentReadVersion;
         const token = keyOf();
+        const readGeneration = generation;
         patchState(store, {
           assignmentsLoading: true,
           assignmentsFailed: false,
@@ -293,7 +309,11 @@ export const AccessStore = signalStore(
             const page: AccessAssignmentPage = accessAssignmentPageSchema.parse(
               await response.json(),
             );
-            if (version !== assignmentReadVersion || !current(token)) return;
+            if (
+              version !== assignmentReadVersion ||
+              !current(token, readGeneration)
+            )
+              return;
             patchState(store, {
               assignmentRows:
                 offset === 0
@@ -304,7 +324,11 @@ export const AccessStore = signalStore(
               assignmentsLoading: false,
             });
           } catch {
-            if (version !== assignmentReadVersion || !current(token)) return;
+            if (
+              version !== assignmentReadVersion ||
+              !current(token, readGeneration)
+            )
+              return;
             patchState(store, {
               assignmentsFailed: true,
               assignmentsLoading: false,
@@ -327,10 +351,12 @@ export const AccessStore = signalStore(
             assignmentReadVersion += 1;
             if (!assignmentReset) {
               const resetKey = keyOf();
+              const resetGeneration = generation;
               const running = assignmentRead;
               assignmentReset = running.then(() => {
                 assignmentReset = null;
-                if (keyOf() !== resetKey) return;
+                if (resetGeneration !== generation || keyOf() !== resetKey)
+                  return;
                 return loadAssignments(0);
               });
             }
@@ -479,14 +505,18 @@ export const AccessStore = signalStore(
           const resumed = untracked(() => interruptedBefore) && !interrupted;
           interruptedBefore = interrupted;
           if (key === previous && !resumed) return;
+          // Every transition fences every read that started before it, including a
+          // resume that restores the identical key (R1).
+          generation += 1;
+          // A read of the old session must not publish, and a new read may start now.
+          // A queued reset from before the fence must not run either.
+          assignmentReadVersion += 1;
+          assignmentRead = null;
+          assignmentReset = null;
           if (key !== previous) {
             // Bind the replacement key with the cleared answers. A null session clears
             // too, so a later sign-in clears again and replays its page reads.
             patchState(store, { ...clearedState, sessionKey: key });
-            // A read of the old session must not publish, and a new read may start now.
-            assignmentReadVersion += 1;
-            assignmentRead = null;
-            assignmentReset = null;
           } else {
             // The fenced read left its loading flag behind. Keep the held answers and
             // let the replay replace them.

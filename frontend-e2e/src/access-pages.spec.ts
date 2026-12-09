@@ -847,6 +847,12 @@ test('B1: the assignment dialog closes, traps focus, and saves', async ({
   await expect(opener).toBeFocused();
 
   await opener.click();
+  await expect(dialog(page)).toBeVisible();
+  await dialog(page).getByRole('button', { name: 'Cancel' }).click();
+  await expect(dialog(page)).toHaveCount(0);
+  await expect(opener).toBeFocused();
+
+  await opener.click();
   await dialog(page).getByRole('combobox', { name: 'Platform user' }).click();
   await page.getByRole('option', { name: 'it.park@example.org' }).click();
   await dialog(page).getByRole('combobox', { name: 'Role' }).click();

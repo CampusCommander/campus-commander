@@ -207,9 +207,7 @@ export class AccessAssignments implements OnInit {
           document.querySelectorAll<HTMLElement>('[data-assignment-delete]'),
         );
         const next =
-          index >= 0 && buttons.length
-            ? buttons[Math.min(index, buttons.length - 1)]
-            : null;
+          index >= 0 && index < buttons.length ? buttons[index] : null;
         // The toolbar button renders beside the table, so it is the last-row fallback
         // even when no editor has opened (Scope item 6).
         (next ?? document.getElementById('create-assignment-toolbar'))?.focus();

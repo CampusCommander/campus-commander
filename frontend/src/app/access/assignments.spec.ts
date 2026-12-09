@@ -373,6 +373,50 @@ it('moves focus to the create button after the last removable row leaves', async
   fixture.nativeElement.remove();
 });
 
+it('moves focus to the create button when the last row leaves and earlier rows remain', async () => {
+  const rows = [
+    row(1, {
+      source: 'platform-users',
+      name: 'admin@example.org',
+      role: 'Platform Admin',
+      builtin: 'platform-admin',
+      collection: null,
+    }),
+    row(2, { name: 'tech@example.org' }),
+    row(3, { name: 'lead@example.org' }),
+  ];
+  let deleted = false;
+  const { fixture, element } = await render([
+    async (path: string, body?: unknown) => {
+      if (body !== undefined) {
+        deleted = true;
+        return Response.json({
+          receiptId: uuid(9),
+          correlationId: uuid(9),
+          affectedPrincipals: 1,
+        });
+      }
+      return page(
+        deleted
+          ? rows.filter((item) => item.principal.id !== uuid(1003))
+          : rows,
+      );
+    },
+  ]);
+  rowButton(rowOf(element, 'lead@example.org'))?.click();
+  TestBed.tick();
+  fixture.detectChanges();
+  await vi.waitFor(() => {
+    fixture.detectChanges();
+    expect(element.textContent).not.toContain('lead@example.org');
+  });
+  TestBed.tick();
+  fixture.detectChanges();
+  expect(rowButton(rowOf(element, 'tech@example.org'))).not.toBeNull();
+  expect(document.activeElement?.id).toBe('create-assignment-toolbar');
+  fixture.nativeElement.remove();
+});
+
 it('queues the post-delete reset while an append is held', async () => {
   const held: { resolve?: (response: Response) => void } = {};
   let deleted = false;
@@ -424,6 +468,138 @@ it('queues the post-delete reset while an append is held', async () => {
     expect(element.querySelectorAll('tbody tr')).toHaveLength(99);
   });
   expect(element.textContent).not.toContain('person-100@example.org');
+  fixture.nativeElement.remove();
+});
+
+it('queues the post-create reset while an append is held and keeps the fresh page', async () => {
+  const held: { resolve?: (response: Response) => void } = {};
+  const principalId = uuid(2011);
+  let created = false;
+  const firstPage = Array.from({ length: 100 }, (_, index) =>
+    row(index + 10, { name: `person-${index}@example.org` }),
+  );
+  const freshPage = [
+    row(999, { name: 'it.park@example.org' }),
+    ...firstPage.slice(0, 99),
+  ];
+  const { fixture, element, request } = await render([
+    async (path: string, body?: unknown) => {
+      if (body !== undefined) {
+        created = true;
+        return Response.json({
+          receiptId: uuid(900),
+          correlationId: uuid(901),
+          assignment: {
+            assignmentId: uuid(999),
+            principalId,
+            roleId: uuid(2),
+            collectionId: null,
+          },
+          affectedPrincipals: 1,
+        });
+      }
+      if (path === '/api/access/roles')
+        return Response.json({
+          items: [
+            {
+              roleId: uuid(2),
+              name: 'Asset Super Admin',
+              builtin: 'asset-super-admin',
+              permissionCount: 14,
+              assignmentCount: 0,
+              revision: 1,
+            },
+          ],
+        });
+      if (path === '/api/access/collections')
+        return Response.json({ items: [] });
+      if (path.startsWith('/api/platform-users'))
+        return Response.json({
+          total: 1,
+          offset: 0,
+          limit: 100,
+          items: [
+            {
+              id: principalId,
+              issuer: 'https://identity.example.invalid',
+              subject: 'subject-11',
+              displayName: 'it.park@example.org',
+              enabled: true,
+              permissionVersion: 1,
+              permissions: [],
+              grants: [],
+            },
+          ],
+        });
+      const offset = Number(
+        new URL(path, 'http://localhost').searchParams.get('offset'),
+      );
+      if (offset === 100)
+        return new Promise<Response>((resolve) => {
+          held.resolve = resolve;
+        });
+      return created ? page(freshPage, 151) : page(firstPage, 150);
+    },
+  ]);
+  const region = element.querySelector('.scroll-region') as HTMLElement;
+  region.dispatchEvent(new Event('scroll'));
+  expect(held.resolve).toBeDefined();
+
+  element.querySelector<HTMLElement>('#create-assignment-toolbar')?.click();
+  fixture.detectChanges();
+  await vi.waitFor(() => {
+    fixture.detectChanges();
+    expect(
+      fixture.debugElement.query(By.directive(AccessAssignmentEditor)),
+    ).not.toBeNull();
+  });
+  const editor = fixture.debugElement.query(
+    By.directive(AccessAssignmentEditor),
+  ).componentInstance as AccessAssignmentEditor;
+  editor.setPrincipal(principalId);
+  editor.setRole(uuid(2));
+  fixture.detectChanges();
+  const dialog = element.querySelector(
+    'app-access-assignment-editor',
+  ) as HTMLElement;
+  const create = [...dialog.querySelectorAll('button')].find(
+    (button) => button.textContent?.trim() === 'Create access assignment',
+  ) as HTMLButtonElement;
+  create.click();
+  await vi.waitFor(() => expect(created).toBe(true));
+
+  const assignmentOffsets = () =>
+    request.mock.calls
+      .filter(
+        (call) =>
+          call[1] === undefined &&
+          call[0].startsWith('/api/access/assignments?'),
+      )
+      .map((call) =>
+        Number(new URL(call[0], 'http://localhost').searchParams.get('offset')),
+      );
+  expect(assignmentOffsets()).toEqual([0, 100]);
+
+  held.resolve?.(
+    page(
+      Array.from({ length: 50 }, (_, index) =>
+        row(110 + index, { name: `person-${100 + index}@example.org` }),
+      ),
+      150,
+    ),
+  );
+  await vi.waitFor(() => {
+    fixture.detectChanges();
+    expect(assignmentOffsets()).toEqual([0, 100, 0]);
+  });
+  await vi.waitFor(() => {
+    fixture.detectChanges();
+    expect(element.querySelectorAll('tbody tr')).toHaveLength(100);
+  });
+  const text = element.textContent ?? '';
+  expect(text).toContain('it.park@example.org');
+  expect(text).not.toContain('person-99@example.org');
+  expect(text).not.toContain('person-100@example.org');
   fixture.nativeElement.remove();
 });
 
