@@ -533,6 +533,7 @@ export async function migrate(client, { runtimeRole, migrations } = {}) {
         cc.publish_sync_org_units(text,text,uuid,uuid,jsonb,text),
         cc.org_unit_refresh_credential(uuid,integer,text,integer),
         cc.refresh_org_units(uuid,integer,text,integer,jsonb,text,uuid),
+        cc.entity_read_scope(uuid,integer,text),
         cc.reserve_sync_follow_up(text,text,uuid,uuid),
         cc.abandon_sync_follow_up(text,text,uuid),
         cc.create_access_role(uuid,integer,text,text[],uuid),

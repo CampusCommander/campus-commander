@@ -1402,3 +1402,22 @@ END;
 $$;
 
 REVOKE ALL ON FUNCTION cc.access_connection(uuid,integer,text) FROM PUBLIC;
+
+-- Section 14: the read scope of the gated reads (S1 design 3.1 item 4, EC1).
+-- The gate runs first, so each gate refusal passes unchanged: 22023 for another type, and 42501
+-- with the gate text. The row carries the connection customer and generation, the coverage of the
+-- read action, the stored scope revision, and the domain answer of the principal.
+CREATE FUNCTION cc.entity_read_scope(p_actor uuid,p_version integer,p_type text)
+RETURNS TABLE(customer_id text,generation integer,coverage text,scope_revision integer,covers_domain boolean)
+LANGUAGE plpgsql STABLE SECURITY DEFINER SET search_path=pg_catalog,cc AS $$
+DECLARE v_connection cc.google_connection; v_action text; v_coverage text;
+BEGIN
+  v_connection:=cc.entity_job_reader(p_actor,p_version,p_type);
+  v_action:=CASE p_type WHEN 'device' THEN 'devices:read' ELSE 'users:read' END;
+  v_coverage:=cc.asset_coverage(p_actor,p_version,v_action);
+  RETURN QUERY SELECT v_connection.customer_id,v_connection.generation,v_coverage,
+    (SELECT p.scope_revision FROM cc.application_principals p WHERE p.id=p_actor),
+    cc.asset_covers_domain(p_actor,p_version,v_action);
+END;
+$$;
+REVOKE ALL ON FUNCTION cc.entity_read_scope(uuid,integer,text) FROM PUBLIC;

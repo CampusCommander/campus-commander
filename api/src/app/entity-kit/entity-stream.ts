@@ -162,6 +162,15 @@ export function entityFeed<Sync, Failure>(
 ): EntityStreamFeed {
   requireScope(scope);
   const { stream } = descriptor;
+  // The scoped member needs the in-scope ID read and the in-scope count. A later slice supplies
+  // both through the controller (S1 design 3.2 and 3.4), so this feed fails closed and forwards
+  // no ID for the scoped member.
+  const inScope = async (): Promise<never> => {
+    throw new TypeError('The scoped stream read is not built.');
+  };
+  const count = async (): Promise<never> => {
+    throw new TypeError('The scoped stream count is not built.');
+  };
   const finished = (failure: unknown) =>
     stream.schema.parse(
       stream.jobFinishedType
@@ -181,8 +190,8 @@ export function entityFeed<Sync, Failure>(
           event: stream.schema.parse({
             type: 'entity-batch',
             entityType: descriptor.type,
-            ids: scopeIds(scope, event.ids ?? []),
-            removedIds: scopeIds(scope, event.removedIds ?? []),
+            ids: await scopeIds(scope, event.ids ?? [], inScope),
+            removedIds: await scopeIds(scope, event.removedIds ?? [], inScope),
           }),
         };
       }
@@ -200,7 +209,11 @@ export function entityFeed<Sync, Failure>(
             event: stream.schema.parse({
               type: 'full-sync',
               entityType: descriptor.type,
-              sync: scopeSync(scope, hideFailures(descriptor, event.sync)),
+              sync: await scopeSync(
+                scope,
+                hideFailures(descriptor, event.sync),
+                count,
+              ),
             }),
             end: true,
           };
@@ -209,7 +222,7 @@ export function entityFeed<Sync, Failure>(
             event: stream.schema.parse({
               type: 'full-sync',
               entityType: descriptor.type,
-              sync: scopeSync(scope, event.sync),
+              sync: await scopeSync(scope, event.sync, count),
             }),
           };
         // The projection runs the predicate for each failure requester of the twin.
@@ -218,9 +231,10 @@ export function entityFeed<Sync, Failure>(
           event: stream.schema.parse({
             type: 'full-sync',
             entityType: descriptor.type,
-            sync: scopeSync(
+            sync: await scopeSync(
               scope,
               sync ?? hideFailures(descriptor, event.sync),
+              count,
             ),
           }),
         };
