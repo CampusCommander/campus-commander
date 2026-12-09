@@ -171,3 +171,46 @@ it('draws the band and an unusable-while-busy tree when the caller reports a fai
   );
   expect(element.textContent).toContain('Read Nov 30, 8:21 AM');
 });
+
+/**
+ * Guard R5 of card S1-F2 Scope item 14: a hierarchy above 200 units draws in the virtual
+ * viewport of 40 px rows, and a smaller hierarchy keeps the plain list.
+ */
+const LARGE: AccessOrgUnitRow[] = [unit('ou-root', '/', 'Root', null)];
+for (let index = 0; index < 200; index += 1)
+  LARGE.push(
+    unit(
+      `ou-${index + 2}`,
+      `/Unit ${index + 1}`,
+      `Unit ${index + 1}`,
+      'ou-root',
+    ),
+  );
+
+it('draws a hierarchy of 201 units in the virtual viewport of 40 px rows', () => {
+  const over = setup(LARGE);
+  expect(
+    over.element.querySelector('cdk-virtual-scroll-viewport'),
+  ).not.toBeNull();
+  expect(over.element.querySelector('ul[role="tree"]')).toBeNull();
+  expect(
+    over.element
+      .querySelector('[data-tree-rows]')
+      ?.getAttribute('data-tree-rows'),
+  ).toBe('201');
+  expect(
+    over.element
+      .querySelector('cdk-virtual-scroll-viewport')
+      ?.getAttribute('itemSize'),
+  ).toBe('40');
+  expect(over.fixture.nativeElement.classList).toContain('tree-virtual');
+});
+
+it('keeps the plain list for a hierarchy of 200 units', () => {
+  const small = setup(LARGE.slice(0, 200));
+  expect(small.element.querySelector('cdk-virtual-scroll-viewport')).toBeNull();
+  expect(small.element.querySelectorAll('li[role="treeitem"]').length).toBe(
+    200,
+  );
+  expect(small.fixture.nativeElement.classList).not.toContain('tree-virtual');
+});
