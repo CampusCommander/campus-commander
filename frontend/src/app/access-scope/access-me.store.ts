@@ -121,7 +121,6 @@ export class AccessMeStore {
   }
 
   private async read(key: string, generation: number): Promise<void> {
-    const token = this.sessionToken();
     let answer: AccessMe | null = null;
     try {
       const response = await this.auth.request('/api/access/me');
@@ -133,7 +132,7 @@ export class AccessMeStore {
     }
     // An answer of an older session, identity, or scope revision publishes nothing.
     if (generation !== this.generation) return;
-    if (!this.currentSession(token) || key !== this.key()) return;
+    if (!this.sessionLive() || key !== this.key()) return;
     this.answer.set(answer === null ? null : { key, names: namesOf(answer) });
   }
 
@@ -144,8 +143,9 @@ export class AccessMeStore {
       : undefined;
   }
 
-  private currentSession(token: string | undefined): boolean {
-    return token === this.sessionToken() && !this.auth.interrupted();
+  /** An interrupted session publishes nothing until the person signs in again. */
+  private sessionLive(): boolean {
+    return !this.auth.interrupted();
   }
 }
 

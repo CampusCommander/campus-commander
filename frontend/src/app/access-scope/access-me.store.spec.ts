@@ -149,6 +149,25 @@ describe('the me read', () => {
     expect(request).toHaveBeenCalledTimes(2);
   });
 
+  it('reads again for a replacement session under the same key', async () => {
+    const first = held();
+    const second = held();
+    let reads = 0;
+    const { store, request, session } = setup({
+      response: () => (++reads === 1 ? first.response() : second.response()),
+    });
+    const done = store.ensure();
+    // A new sign-in keeps the identity and the scope revision and changes the CSRF token.
+    session.set({ ...person(), csrfToken: 'b'.repeat(64) });
+    TestBed.tick();
+    expect(request).toHaveBeenCalledTimes(2);
+    first.release(answer(['Old collection']));
+    await done;
+    expect(store.names()).toEqual([]);
+    second.release(answer(['Smith Elementary']));
+    await vi.waitFor(() => expect(store.names()).toEqual(['Smith Elementary']));
+  });
+
   it('drops the names of an older scope revision at once', async () => {
     const { store, session } = setup();
     store.ensure();
