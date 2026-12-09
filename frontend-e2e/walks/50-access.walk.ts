@@ -332,6 +332,8 @@ test('AC-04 refresh Google OrgUnits', async ({ page, context }) => {
   const root = before.units.find((unit) => unit.parentOrgUnitId === null);
   if (!root)
     throw new Error('The OrgUnit answer of this stack holds no root unit.');
+  // The tree shows the frame's root label, not the domain name of the answer.
+  const rootLabel = 'All organization units';
 
   try {
     await openByNavigation(page, 'OrgUnit collections');
@@ -357,7 +359,7 @@ test('AC-04 refresh Google OrgUnits', async ({ page, context }) => {
       readLabel(after.hierarchy.refreshedAt),
     );
     await expect(
-      dialog(page).getByRole('treeitem', { name: root.name, exact: true }),
+      dialog(page).getByRole('treeitem', { name: rootLabel, exact: true }),
     ).toHaveCount(1);
 
     // A status fault on the read that the reader does not retry shows the band.
@@ -378,8 +380,9 @@ test('AC-04 refresh Google OrgUnits', async ({ page, context }) => {
     await expect(dialog(page)).toContainText(
       readLabel(after.hierarchy.refreshedAt),
     );
-    await expect(dialog(page)).toContainText('Refresh Google OrgUnits');
-    await expect(refresh).toBeEnabled();
+    await expect(
+      dialog(page).getByRole('button', { name: 'Refresh Google OrgUnits' }),
+    ).toBeEnabled();
     await shot(page, 'AC-04', 'refresh-failed', false);
   } finally {
     await clearFaults({ port: env.controlPort });
@@ -432,7 +435,7 @@ test('AC-05 create, edit, and delete an OrgUnit collection', async ({
     await expect(dialog(page)).toBeVisible();
     await dialog(page).getByLabel('Collection name').fill('Walk Collection');
     await dialog(page)
-      .getByRole('checkbox', { name: parent.orgUnitPath })
+      .getByRole('checkbox', { name: parent.orgUnitPath, exact: true })
       .click();
     await dialog(page).getByRole('button', { name: 'Save collection' }).click();
     await expect(dialog(page)).toHaveCount(0);
@@ -456,6 +459,7 @@ test('AC-05 create, edit, and delete an OrgUnit collection', async ({
     await dialog(page)
       .getByRole('checkbox', {
         name: `Include descendants of ${parent.orgUnitPath}`,
+        exact: true,
       })
       .click();
     // The child of the entry shows Included and a disabled box.
