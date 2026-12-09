@@ -8,7 +8,11 @@ import {
   type UserFleetStatus,
 } from '@campus/application-contracts';
 import { countLabel } from '../count-label';
-import { atOrUnder, relativeDepth } from '../access-scope/scoped-units';
+import {
+  inScope,
+  relativeDepth,
+  type ScopeCut,
+} from '../access-scope/scoped-units';
 
 /** How a count row sits in its section: plain, secondary, warning edged, or the section total. */
 export type FleetRowKind = 'row' | 'aside' | 'attention' | 'total';
@@ -101,21 +105,22 @@ interface UnitCount {
  * The tree nodes of a set of counted rows, in path order. An ancestor without its own counted
  * row keeps its aggregated `total`, so `/Carts` holds the count of `/Carts/Library`
  * (section 7.3). A whole-domain tree always holds the root, which counts every row when no root
- * row is answered. A scoped tree stops at `top` and holds no fallback root (choice 23), so the
- * device tree appends that fallback root after the counted rows, as it always has, and the user
- * tree leads with it, because its root is the first row of the frame.
+ * row is answered. A scoped tree stops at its top unit and holds no fallback root (choice 23),
+ * so the device tree appends that fallback root after the counted rows, as it always has, and
+ * the user tree leads with it, because its root is the first row of the frame.
  */
 function unitNodes(
   counted: readonly UnitCount[],
   rootTotal: number,
   rootLeads: boolean,
-  top: string | null,
+  scope: ScopeCut | null,
 ): Map<string, OrgUnitNode> {
   const nodes = new Map<string, OrgUnitNode>();
-  const rows =
-    top === null ? counted : counted.filter((row) => atOrUnder(row.path, top));
+  // A scoped tree keeps its top unit and the units under it. It never holds the root or an
+  // ancestor above the top unit, even when the answer carries an aggregated root row.
+  const rows = counted.filter((row) => inScope(row.path, scope));
   const missingRoot =
-    top === null && !rows.some((row) => row.path === '/' && row.total > 0);
+    scope === null && !rows.some((row) => row.path === '/' && row.total > 0);
   if (missingRoot && rootLeads)
     nodes.set('/', { path: '/', total: rootTotal, children: [] });
   for (const row of rows) {
@@ -140,13 +145,15 @@ function unitRows(
   nodes: Map<string, OrgUnitNode>,
   open: ReadonlySet<string>,
   describe: (node: OrgUnitNode) => { link: string | null; aria: string },
-  top: string | null,
+  scope: ScopeCut | null,
 ): FleetCountRow[] {
   const rows: FleetCountRow[] = [];
   for (const node of nodes.values()) {
     // A scoped tree counts its depth from the top unit, so that unit draws at the left edge.
     const depth =
-      top === null ? depthOf(node.path) : relativeDepth(node.path, top);
+      scope === null
+        ? depthOf(node.path)
+        : relativeDepth(node.path, scope.top ?? '/');
     const visible = isRowVisible(node.path, nodes, open);
     if (!visible) continue;
     const { link, aria } = describe(node);
@@ -173,7 +180,7 @@ function unitRows(
 export function orgUnitRows(
   answer: DeviceFleetStatus,
   open: ReadonlySet<string>,
-  top: string | null = null,
+  scope: ScopeCut | null = null,
 ): FleetCountRow[] {
   const nodes = unitNodes(
     (answer.orgUnits?.rows ?? []).map(
@@ -185,7 +192,7 @@ export function orgUnitRows(
     answer.devices?.population ?? 0,
     // The device tree keeps the base fallback order: the root follows the counted rows.
     false,
-    top,
+    scope,
   );
   const rows = unitRows(
     nodes,
@@ -199,7 +206,7 @@ export function orgUnitRows(
         node.path === '/' ? 'all organization units' : node.path
       }`,
     }),
-    top,
+    scope,
   );
   const devices = answer.devices;
   if (devices) {
@@ -506,7 +513,7 @@ export function batteryRows(answer: DeviceFleetStatus): FleetCountRow[] {
 export function userOrgUnitRows(
   answer: UserFleetStatus,
   open: ReadonlySet<string>,
-  top: string | null = null,
+  scope: ScopeCut | null = null,
 ): FleetCountRow[] {
   const nodes = unitNodes(
     (answer.orgUnits?.rows ?? []).map(
@@ -518,7 +525,7 @@ export function userOrgUnitRows(
     answer.users?.total ?? 0,
     // The user tree starts at its root (composition choice 7).
     true,
-    top,
+    scope,
   );
   return unitRows(
     nodes,
@@ -532,6 +539,6 @@ export function userOrgUnitRows(
         node.path === '/' ? 'all organization units' : node.path
       }`,
     }),
-    top,
+    scope,
   );
 }

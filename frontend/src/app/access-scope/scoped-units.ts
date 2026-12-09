@@ -38,9 +38,31 @@ export function topUnit(paths: readonly string[]): string | null {
   return `/${common.join('/')}`;
 }
 
+/**
+ * The scope cut of a list (choices 12 and 23). Null means coverage `all`: the whole district.
+ *
+ * A scoped cut holds the top unit of the list, or null when no counted path holds rows of its
+ * own. Scoped mode is independent of that path: a scoped list with no top stays empty, and a
+ * scoped list never shows the root or an ancestor above the top unit.
+ */
+export interface ScopeCut {
+  top: string | null;
+}
+
 /** True for the top unit itself and every unit under it. */
 export function atOrUnder(path: string, top: string): boolean {
   return top === '/' || path === top || path.startsWith(`${top}/`);
+}
+
+/**
+ * True when the scope cut shows the path. Coverage `all` shows every path. A scoped cut shows
+ * the top unit and every unit under it, and never the root. A scoped cut without a top shows
+ * nothing, so an empty scoped list stays empty.
+ */
+export function inScope(path: string, scope: ScopeCut | null): boolean {
+  if (scope === null) return true;
+  if (scope.top === null || path === '/') return false;
+  return atOrUnder(path, scope.top);
 }
 
 /** The depth of `path` counted from the top unit, so the top unit is 0. */

@@ -12,7 +12,7 @@ import { MatTableModule } from '@angular/material/table';
 import { RouterLink } from '@angular/router';
 import { countLabel } from '../count-label';
 import { ScopeCaption } from '../access-scope/scope-caption';
-import { topUnit } from '../access-scope/scoped-units';
+import { topUnit, type ScopeCut } from '../access-scope/scoped-units';
 import { deviceDescriptor } from '../devices/device-descriptor';
 import {
   syncFailureText,
@@ -92,22 +92,33 @@ export class FleetStatusPage implements OnInit, OnDestroy {
   } | null>(null);
 
   /**
-   * The top unit of the device tree: the deepest common ancestor of the rows that hold devices of
-   * their own (v2 choice 23). Null for coverage `all`.
+   * The scope cut of the device tree: null for coverage `all`, and the deepest common ancestor
+   * of the rows that hold devices of their own for coverage `scoped` (v2 choice 23). A scoped
+   * tree with no counted row has no top, so it holds no unit row.
    */
-  protected readonly deviceTop = computed(() => {
+  protected readonly deviceScope = computed<ScopeCut | null>(() => {
     if (!this.store.scoped()) return null;
     const rows = this.answer()?.orgUnits?.rows ?? [];
-    return topUnit(rows.filter((row) => row.own > 0).map((row) => row.path));
+    return {
+      top: topUnit(rows.filter((row) => row.own > 0).map((row) => row.path)),
+    };
   });
-  /** The user twin of `deviceTop`. */
-  protected readonly userTop = computed(() => {
+  /** The top unit of the device tree, or null for coverage `all`. */
+  protected readonly deviceTop = computed(
+    () => this.deviceScope()?.top ?? null,
+  );
+  /** The user twin of `deviceScope`. */
+  protected readonly userScope = computed<ScopeCut | null>(() => {
     if (!this.store.userScoped()) return null;
     const rows = this.userAnswer()?.orgUnits?.rows ?? [];
-    return topUnit(
-      rows.filter((row) => row.ownUsers > 0).map((row) => row.path),
-    );
+    return {
+      top: topUnit(
+        rows.filter((row) => row.ownUsers > 0).map((row) => row.path),
+      ),
+    };
   });
+  /** The user twin of `deviceTop`. */
+  protected readonly userTop = computed(() => this.userScope()?.top ?? null);
   /** The organization units that are open. The first frame opens the top unit alone. */
   protected readonly open = computed<ReadonlySet<string>>(() => {
     const top = this.deviceTop();
@@ -249,18 +260,15 @@ export class FleetStatusPage implements OnInit, OnDestroy {
   });
   protected readonly ouRows = computed(() => {
     const answer = this.answer();
-    if (!answer) return [];
-    // A scoped answer with no counted row holds no tree row (choice 23).
-    if (this.store.scoped() && this.deviceTop() === null) return [];
-    return orgUnitRows(answer, this.open(), this.deviceTop());
+    return answer ? orgUnitRows(answer, this.open(), this.deviceScope()) : [];
   });
   /** The closed-frame device tree height, so an open unit scrolls instead of growing the page. */
   protected readonly ouTreeHeight = computed(() => {
     const answer = this.answer();
     if (!answer) return 0;
-    const top = this.deviceTop();
-    if (this.store.scoped() && top === null) return 0;
-    return closedTreeHeight(orgUnitRows(answer, closedOpen(top), top));
+    return closedTreeHeight(
+      orgUnitRows(answer, closedOpen(this.deviceTop()), this.deviceScope()),
+    );
   });
   protected readonly contactRows = computed(() => {
     const answer = this.answer();
@@ -280,18 +288,17 @@ export class FleetStatusPage implements OnInit, OnDestroy {
   });
   protected readonly userOuRows = computed(() => {
     const answer = this.userAnswer();
-    if (!answer) return [];
-    // A scoped answer with no counted row holds no tree row (choice 23).
-    if (this.store.userScoped() && this.userTop() === null) return [];
-    return userOrgUnitRows(answer, this.userOpen(), this.userTop());
+    return answer
+      ? userOrgUnitRows(answer, this.userOpen(), this.userScope())
+      : [];
   });
   /** The closed-frame user tree height, so an open unit scrolls inside the last page row. */
   protected readonly userOuTreeHeight = computed(() => {
     const answer = this.userAnswer();
     if (!answer) return 0;
-    const top = this.userTop();
-    if (this.store.userScoped() && top === null) return 0;
-    return closedTreeHeight(userOrgUnitRows(answer, closedOpen(top), top));
+    return closedTreeHeight(
+      userOrgUnitRows(answer, closedOpen(this.userTop()), this.userScope()),
+    );
   });
   protected readonly deviceStatusMeta = computed(() =>
     this.meta(this.answer()?.devices?.total ?? 0, 0),

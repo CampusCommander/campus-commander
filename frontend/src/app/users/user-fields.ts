@@ -9,7 +9,11 @@ import {
   type UserRow,
   type UserSortField,
 } from '@campus/application-contracts';
-import { atOrUnder, relativeDepth } from '../access-scope/scoped-units';
+import {
+  inScope,
+  relativeDepth,
+  type ScopeCut,
+} from '../access-scope/scoped-units';
 
 export type UserFieldKind =
   | 'text'
@@ -354,11 +358,11 @@ export interface OrgUnitOption {
 export function orgUnitOptions(
   units: readonly { path: string }[],
   search = '',
-  top: string | null = null,
+  scope: ScopeCut | null = null,
 ): OrgUnitOption[] {
   const lower = search.trim().toLowerCase();
   return [...new Set([...orgUnitPaths(units)])]
-    .filter((path) => top === null || atOrUnder(path, top))
+    .filter((path) => inScope(path, scope))
     .filter((path) => path.toLowerCase().includes(lower))
     .map((path) => {
       const parts = path.split('/').filter(Boolean);
@@ -368,7 +372,8 @@ export function orgUnitOptions(
           lower && parts.length
             ? path
             : (parts.at(-1) ?? 'All organization units'),
-        depth: top === null ? parts.length : relativeDepth(path, top),
+        depth:
+          scope === null ? parts.length : relativeDepth(path, scope.top ?? '/'),
       };
     });
 }

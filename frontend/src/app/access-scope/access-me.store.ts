@@ -1,4 +1,11 @@
-import { Injectable, computed, inject, signal } from '@angular/core';
+import {
+  Injectable,
+  computed,
+  effect,
+  inject,
+  signal,
+  untracked,
+} from '@angular/core';
 import { accessMeSchema } from '@campus/application-contracts';
 import { AuthStore } from '../auth.store';
 import { coverageOf } from './asset-coverage';
@@ -15,13 +22,26 @@ interface Published {
   names: readonly string[];
 }
 
+/** One read in flight, the key it belongs to, and the generation that owns it. */
+interface Reading {
+  key: string;
+  generation: number;
+  promise: Promise<void>;
+}
+
+/** The session that the store has aligned to: its caption key and its session token. */
+interface Aligned {
+  key: string | null;
+  token: string | undefined;
+}
+
 /**
  * The collection names of the signed-in person, read once from `GET /api/access/me`.
  *
  * The read runs only while the session holds scoped coverage of a caption action, once per
- * identity and scope revision. A page change sends no second read, and a changed identity or
- * scope revision drops the answer and reads again. An answer of an older session publishes
- * nothing (S1 design :293).
+ * identity and scope revision. A page change sends no second read. A changed identity, scope
+ * revision, or session drops the answer and reads again, even while a caption stays mounted.
+ * An answer of an older session publishes nothing (S1 design :293).
  */
 @Injectable({ providedIn: 'root' })
 export class AccessMeStore {
@@ -29,9 +49,15 @@ export class AccessMeStore {
   /** The published names. A failed read publishes none. */
   private readonly answer = signal<Published | null>(null);
   /** The key the store has aligned to. A changed key drops the answer at once. */
-  private aligned: string | null = null;
+  private aligned: Aligned | null = null;
   /** The read in flight and the key it belongs to. */
-  private reading: { key: string; promise: Promise<void> } | null = null;
+  private reading: Reading | null = null;
+  /**
+   * The ownership generation of the reads. A session loss, a replacement session, a new
+   * identity, or a new scope revision bumps it, so an obsolete answer publishes nothing and
+   * never clears a newer read.
+   */
+  private generation = 0;
 
   /** The distinct collection names of the answer, in answer order. */
   readonly names = computed<readonly string[]>(() => {
@@ -39,26 +65,8 @@ export class AccessMeStore {
     return answer && answer.key === this.key() ? answer.names : [];
   });
 
-  /**
-   * Read the names when the session holds scoped coverage. The pages call this on open, so a
-   * failed read answers on the next page open.
-   */
-  ensure(): void {
-    const key = this.key();
-    if (key !== this.aligned) {
-      this.aligned = key;
-      this.answer.set(null);
-    }
-    if (key === null || this.answer()?.key === key) return;
-    if (this.reading?.key === key) return;
-    const promise = this.read(key).finally(() => {
-      if (this.reading?.key === key) this.reading = null;
-    });
-    this.reading = { key, promise };
-  }
-
   /** The identity and scope revision of the read, or null when no caption needs it. */
-  private key(): string | null {
+  private readonly key = computed<string | null>(() => {
     if (this.auth.metadata()?.phase !== 3) return null;
     const session = this.auth.session();
     if (!session) return null;
@@ -68,9 +76,51 @@ export class AccessMeStore {
     return scoped
       ? `${session.identity.id}:${session.identity.scopeRevision}`
       : null;
+  });
+
+  constructor() {
+    // A mounted caption reads the replacement identity or scope revision at once. The read
+    // itself runs outside the effect, so a failure waits for the next page open.
+    effect(() => {
+      this.key();
+      untracked(() => void this.ensure());
+    });
   }
 
-  private async read(key: string): Promise<void> {
+  /**
+   * Read the names when the session holds scoped coverage. The pages call this on open, so a
+   * failed read answers on the next page open. It returns the read that it starts, if any.
+   */
+  ensure(): Promise<void> | void {
+    const key = this.key();
+    const token = this.sessionToken();
+    if (
+      !this.aligned ||
+      this.aligned.key !== key ||
+      this.aligned.token !== token
+    ) {
+      this.aligned = { key, token };
+      this.generation += 1;
+      this.answer.set(null);
+      this.reading = null;
+    }
+    if (key === null || this.answer()?.key === key) return;
+    if (this.reading) return this.reading.promise;
+    const generation = this.generation;
+    const reading: Reading = {
+      key,
+      generation,
+      promise: Promise.resolve(),
+    };
+    reading.promise = this.read(key, generation).finally(() => {
+      // Only the read that still owns the slot clears it.
+      if (this.reading === reading) this.reading = null;
+    });
+    this.reading = reading;
+    return reading.promise;
+  }
+
+  private async read(key: string, generation: number): Promise<void> {
     const token = this.sessionToken();
     let answer: AccessMe | null = null;
     try {
@@ -81,7 +131,8 @@ export class AccessMeStore {
       // A failed read shows no names and no error line.
       answer = null;
     }
-    // An answer of an older session, or of another identity or scope revision, publishes nothing.
+    // An answer of an older session, identity, or scope revision publishes nothing.
+    if (generation !== this.generation) return;
     if (!this.currentSession(token) || key !== this.key()) return;
     this.answer.set(answer === null ? null : { key, names: namesOf(answer) });
   }

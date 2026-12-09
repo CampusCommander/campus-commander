@@ -155,13 +155,14 @@ export class UserFilter {
   protected readonly activeId = computed(
     () => this.suggestions()[this.active()]?.id ?? null,
   );
-  protected readonly units = computed(() =>
-    orgUnitOptions(
+  protected readonly units = computed(() => {
+    const top = topUnit(this.orgUnits().map((unit) => unit.path));
+    return orgUnitOptions(
       this.orgUnits(),
       this.unitSearch(),
-      this.scoped() ? topUnit(this.orgUnits().map((unit) => unit.path)) : null,
-    ),
-  );
+      this.scoped() ? { top } : null,
+    );
+  });
   protected readonly draft = computed<UserPredicate | null>(() => {
     const field = this.field();
     if (!field) return null;
