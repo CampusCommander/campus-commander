@@ -267,11 +267,11 @@ test('feedReadable asks the read action of its descriptor without an audit row',
 test('each gate statement calls the one gate with the type of its entity', () => {
   assert.equal(
     deviceDescriptor.gateSql,
-    "SELECT r.customer_id,r.generation FROM cc.entity_job_reader($1,$2,'device') r",
+    "SELECT r.customer_id,r.generation,r.coverage,r.scope_revision,r.covers_domain FROM cc.entity_read_scope($1,$2,'device') r",
   );
   assert.equal(
     userDescriptor.gateSql,
-    "SELECT r.customer_id,r.generation FROM cc.entity_job_reader($1,$2,'user') r",
+    "SELECT r.customer_id,r.generation,r.coverage,r.scope_revision,r.covers_domain FROM cc.entity_read_scope($1,$2,'user') r",
   );
   // The value list stays the actor pair, so every route keeps its values.
   assert.equal(deviceDescriptor.gateSql.match(/\$\d/g).join(','), '$1,$2');

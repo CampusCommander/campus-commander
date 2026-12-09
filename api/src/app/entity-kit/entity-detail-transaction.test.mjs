@@ -73,7 +73,17 @@ function doubles(answer) {
 /** The gate answers one reader row; every detail statement answers `detail`. */
 const answerFor = (descriptor, detail) => async (text, values) => {
   if (text === descriptor.gateSql)
-    return { rows: [{ customer_id: customerId, generation: 1 }] };
+    return {
+      rows: [
+        {
+          customer_id: customerId,
+          generation: 1,
+          coverage: 'all',
+          scope_revision: 1,
+          covers_domain: true,
+        },
+      ],
+    };
   return detail(text, values);
 };
 

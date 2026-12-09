@@ -24,7 +24,15 @@ function readClient(rows) {
 }
 
 test('entityRead runs the descriptor gate with the actor values', async () => {
-  const reader = readClient([{ customer_id: 'C1', generation: 7 }]);
+  const reader = readClient([
+    {
+      customer_id: 'C1',
+      generation: 7,
+      coverage: 'all',
+      scope_revision: 1,
+      covers_domain: true,
+    },
+  ]);
   const answer = await entityRead(
     testEntity,
     reader,
@@ -42,7 +50,15 @@ test('entityRead runs the descriptor gate with the actor values', async () => {
 });
 
 test('entityRead hands the read the customer, the generation, and FULL_ACCESS', async () => {
-  const reader = readClient([{ customer_id: 'C9', generation: '3' }]);
+  const reader = readClient([
+    {
+      customer_id: 'C9',
+      generation: '3',
+      coverage: 'all',
+      scope_revision: 1,
+      covers_domain: true,
+    },
+  ]);
   let seen;
   const answer = await entityRead(
     testEntity,

@@ -195,7 +195,7 @@ export const deviceDescriptor: EntityDescriptor<
   row: deviceRow,
   detail: deviceDetail,
   gateSql:
-    "SELECT r.customer_id,r.generation FROM cc.entity_job_reader($1,$2,'device') r",
+    "SELECT r.customer_id,r.generation,r.coverage,r.scope_revision,r.covers_domain FROM cc.entity_read_scope($1,$2,'device') r",
   selectionSelect:
     'd.device_id,d.serial_number,d.org_unit_path,d.annotated_location,d.annotated_user,d.notes,d.status,d.status_observed_at,d.last_entity_sync,d.removed_at',
   detailColumns:

@@ -41,7 +41,7 @@ import { jobReadable } from '../jobs/jobs';
 import { OrchestrationService } from '../orchestration/orchestration.service';
 import { deviceFleetCutoffs, deviceFleetOrgUnits } from './device-fleet-status';
 import { deviceDescriptor, deviceFleetStatusSql } from './device-query';
-import { FULL_ACCESS } from '../entity-kit/entity-scope';
+import { scopeSync } from '../entity-kit/entity-scope';
 import type { ReadScope } from '../entity-kit/entity-scope';
 import { entityRead } from '../entity-kit/entity-read';
 import { entityGroupsSql } from '../entity-kit/entity-sql';
@@ -148,6 +148,51 @@ export class DevicesService {
       );
   }
 
+  /**
+   * The read scope of the session (S1 design 3.3, EC11). It runs one gated read and answers its
+   * scope. A gated read without a row answers null.
+   */
+  async readScope(session: SessionResponse): Promise<ReadScope | null> {
+    return this.read(
+      session,
+      async (_client, _customerId, _generation, scope) => scope,
+      null,
+    );
+  }
+
+  /**
+   * The sync state under the read scope of the session (S1 design 3.6, item 8). A null sync
+   * answers without a statement. A scoped scope counts the in-scope live rows in the same
+   * transaction, so `deviceCount` follows the scope (E13).
+   */
+  async scopedSync(
+    session: SessionResponse,
+    sync: DeviceSyncState | null,
+  ): Promise<DeviceSyncState | null> {
+    if (!sync) return sync;
+    return this.read(
+      session,
+      async (client, customerId, _generation, scope) =>
+        scopeSync(scope, sync, async (state) =>
+          deviceSyncStateSchema.parse({
+            ...state,
+            deviceCount: await this.inScopeCount(client, customerId, scope),
+          }),
+        ),
+      null,
+    );
+  }
+
+  /** The live in-scope rows of the entity, read through the page total builder. */
+  private async inScopeCount(
+    client: PoolClient,
+    customerId: string,
+    scope: ReadScope,
+  ): Promise<number> {
+    const totals = await inventory(deviceDescriptor, scope, client, customerId);
+    return Number(totals.total ?? 0);
+  }
+
   async requestSync(
     session: SessionResponse,
     current: DeviceSyncState,
@@ -196,8 +241,11 @@ export class DevicesService {
     key: DeviceSelectionKey,
     correlationId: string,
   ): Promise<SelectionRefreshAnswer> {
+    // The selection refresh takes the scope of one gated read (S1 design 3.3, EC11).
+    const scope = await this.readScope(session);
+    if (!scope) throw new ConflictException({ reason: 'connection-required' });
     return this.selectionRefresh.request(
-      FULL_ACCESS,
+      scope,
       session,
       customerId,
       key,
@@ -350,12 +398,19 @@ export class DevicesService {
     const answer = await this.read(
       session,
       async (client, customerId, _generation, scope) => {
+        // The sync state follows the scope, and the count reads the same transaction (item 8).
+        const counted = await scopeSync(scope, sync, async (state) =>
+          deviceSyncStateSchema.parse({
+            ...state,
+            deviceCount: await this.inScopeCount(client, customerId, scope),
+          }),
+        );
         const sql = deviceFleetStatusSql(scope, customerId, cutoffs);
         const groups = (await client.query(sql.text, sql.values)).rows;
         const sum = (column: string) =>
           groups.reduce((total, row) => total + Number(row[column] ?? 0), 0);
         return deviceFleetStatusSchema.parse({
-          sync,
+          sync: counted,
           readAt: readAt.toISOString(),
           timeZone,
           cutoffs,

@@ -68,10 +68,14 @@ import {
   userDescriptor,
   userFleetStatusSql,
 } from './user-query';
-import { FULL_ACCESS } from '../entity-kit/entity-scope';
+import { FULL_ACCESS, scopeSync } from '../entity-kit/entity-scope';
 import type { ReadScope } from '../entity-kit/entity-scope';
 import { entityRead } from '../entity-kit/entity-read';
-import { EntityBrowse, EntityNotFoundError } from '../entity-kit/entity-browse';
+import {
+  EntityBrowse,
+  EntityNotFoundError,
+  inventory,
+} from '../entity-kit/entity-browse';
 import { EntityPager } from '../entity-kit/entity-pager';
 import { EntityDomainRefresh } from '../entity-kit/entity-domain-refresh';
 import { EntityRefresh } from '../entity-kit/entity-refresh';
@@ -497,6 +501,51 @@ export class UsersService {
   }
 
   /**
+   * The read scope of the session (S1 design 3.3, EC11). It runs one gated read and answers its
+   * scope. A gated read without a row answers null.
+   */
+  async readScope(session: SessionResponse): Promise<ReadScope | null> {
+    return this.read(
+      session,
+      async (_client, _customerId, _generation, scope) => scope,
+      null,
+    );
+  }
+
+  /**
+   * The sync state under the read scope of the session (S1 design 3.6, item 8). A null sync
+   * answers without a statement. A scoped scope counts the in-scope live rows in the same
+   * transaction, so `userCount` follows the scope (E13).
+   */
+  async scopedSync(
+    session: SessionResponse,
+    sync: UserSyncState | null,
+  ): Promise<UserSyncState | null> {
+    if (!sync) return sync;
+    return this.read(
+      session,
+      async (client, customerId, _generation, scope) =>
+        scopeSync(scope, sync, async (state) =>
+          userSyncStateSchema.parse({
+            ...state,
+            userCount: await this.inScopeCount(client, customerId, scope),
+          }),
+        ),
+      null,
+    );
+  }
+
+  /** The live in-scope rows of the entity, read through the page total builder. */
+  private async inScopeCount(
+    client: PoolClient,
+    customerId: string,
+    scope: ReadScope,
+  ): Promise<number> {
+    const totals = await inventory(userDescriptor, scope, client, customerId);
+    return Number(totals.total ?? 0);
+  }
+
+  /**
    * Refresh Users: start one full user sync. The answer reads the state again, so a failure of
    * another person stays hidden, as the device route answers it.
    */
@@ -551,8 +600,11 @@ export class UsersService {
     key: UserSelectionKey,
     correlationId: string,
   ): Promise<SelectionRefreshAnswer> {
+    // The selection refresh takes the scope of one gated read (S1 design 3.3, EC11).
+    const scope = await this.readScope(session);
+    if (!scope) throw new ConflictException({ reason: 'connection-required' });
     return this.selectionRefresh.request(
-      FULL_ACCESS,
+      scope,
       session,
       customerId,
       key,
@@ -657,12 +709,19 @@ export class UsersService {
     const answer = await this.read(
       session,
       async (client, customerId, _generation, scope) => {
+        // The sync state follows the scope, and the count reads the same transaction (item 8).
+        const counted = await scopeSync(scope, sync, async (state) =>
+          userSyncStateSchema.parse({
+            ...state,
+            userCount: await this.inScopeCount(client, customerId, scope),
+          }),
+        );
         const sql = userFleetStatusSql(scope, customerId);
         const groups = (await client.query(sql.text, sql.values)).rows;
         const sum = (column: string) =>
           groups.reduce((total, row) => total + Number(row[column] ?? 0), 0);
         return userFleetStatusSchema.parse({
-          sync,
+          sync: counted,
           readAt: readAt.toISOString(),
           users: {
             total: sum('users'),

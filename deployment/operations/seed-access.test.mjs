@@ -5,6 +5,7 @@ import {
   ROLE_DEFINITIONS,
   SEED_REFUSALS,
   SEED_SUBJECTS,
+  TIMING_COLLECTION,
   parseSeedArguments,
   seedAccess,
 } from './seed-access.mjs';
@@ -408,4 +409,96 @@ test('G1 each image context admits the one operations runtime file', async () =>
       '!deployment/operations/google-runtime.entry.mjs',
     ]);
   }
+});
+
+test('T2 a collection path seeds one person, one role, one collection, and one assignment', async () => {
+  const client = fakeClient();
+  const answer = await seedAccess(
+    client,
+    options({
+      pairs: [PAIRS[0]],
+      collectionPath: '/Schools/Smith/Students',
+    }),
+  );
+  assert.equal(answer.people.length, 1);
+  assert.deepEqual(
+    answer.roles.map((role) => role.name),
+    ['Building Technician'],
+  );
+  assert.deepEqual(
+    answer.collections.map((collection) => collection.name),
+    [TIMING_COLLECTION],
+  );
+  assert.equal(answer.assignments.length, 1);
+  assert.equal(answer.assignments[0].role, 'Building Technician');
+  assert.equal(answer.assignments[0].collection, TIMING_COLLECTION);
+  const unitQuery = client.statements.find(({ text }) =>
+    text.includes('FROM cc.org_units'),
+  );
+  assert.deepEqual(unitQuery.values[1], ['/Schools/Smith/Students']);
+  const collections = client.statements.filter(({ text }) =>
+    text.includes('cc.create_org_unit_collection'),
+  );
+  assert.equal(collections.length, 1);
+  assert.deepEqual(JSON.parse(collections[0].values[3]), [
+    { orgUnitId: 'ou-smith-students', includeDescendants: true },
+  ]);
+  assert.equal(
+    client.statements.filter(({ text }) =>
+      text.includes('cc.create_access_role'),
+    ).length,
+    1,
+  );
+});
+
+test('T2 a timing seed refuses two pairs, and a missing path writes no access row', async () => {
+  const twoPairs = fakeClient();
+  await assert.rejects(
+    seedAccess(
+      twoPairs,
+      options({ collectionPath: '/Schools/Smith/Students' }),
+    ),
+    (error) => error.message === SEED_REFUSALS.pairs,
+  );
+  assert.equal(sent(twoPairs, /cc\.create_access_role/), false);
+
+  const missing = fakeClient();
+  await assert.rejects(
+    seedAccess(
+      missing,
+      options({ pairs: [PAIRS[0]], collectionPath: '/Schools/Unknown' }),
+    ),
+    (error) => error.message === SEED_REFUSALS.units,
+  );
+  assert.equal(sent(missing, /cc\.create_access_role/), false);
+  assert.equal(sent(missing, /cc\.create_org_unit_collection/), false);
+  assert.equal(sent(missing, /cc\.create_access_assignment/), false);
+  assert.equal(
+    texts(missing).includes('COMMIT'),
+    false,
+    'A refused seed sends no COMMIT.',
+  );
+});
+
+test('T2 the command line takes one optional collection path', () => {
+  const base = [
+    'profile.json',
+    'operator.json',
+    '--mock-control',
+    CONTROL,
+    '--issuer',
+    ISSUER,
+    '--subject',
+    SEED_SUBJECTS[0],
+  ];
+  assert.equal(parseSeedArguments(base).collectionPath, undefined);
+  assert.equal(
+    parseSeedArguments([...base, '--collection-path', '/Schools/Smith'])
+      .collectionPath,
+    '/Schools/Smith',
+  );
+  assert.throws(
+    () => parseSeedArguments([...base, '--collection-path']),
+    (error) => error.message === SEED_REFUSALS.arguments,
+  );
 });

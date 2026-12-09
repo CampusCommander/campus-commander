@@ -3,6 +3,7 @@ import test from 'node:test';
 import {
   cleanRecord,
   eventShape,
+  measureGridPageTiming,
   frameIds,
   summarize,
   timeStreamOperation,
@@ -158,4 +159,104 @@ test('the record guard refuses a customer ID, an email address, a URL, and a pat
   assert.throws(() =>
     cleanRecord({ clean, path: '/home/reviewer/out' }, 'C0exampletenant'),
   );
+});
+
+test('T1 the grid page pass signs in as the identity and times only the two page reads', async () => {
+  const { mkdtemp, readFile } = await import('node:fs/promises');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const folder = await mkdtemp(join(tmpdir(), 'grid-page-timing-'));
+  process.env.CC_ENTITY_KIT_TIMING_OUTPUT = folder;
+  const publicOrigin = 'https://cc.example';
+  const calls = [];
+  const generationKeys = [];
+  const json = (body, status = 200) => ({
+    status,
+    text: JSON.stringify(body),
+    headers: {},
+  });
+  const request = async (url, options = {}) => {
+    const target = url instanceof URL ? url : new URL(String(url));
+    const path = target.pathname;
+    calls.push({ path, method: options.method ?? 'GET' });
+    if (path === '/api/auth/login')
+      return {
+        status: 303,
+        text: '',
+        headers: {
+          'set-cookie': ['cc-oidc=1; Path=/'],
+          location: 'https://provider.example/authorize?state=1',
+        },
+      };
+    if (target.origin !== publicOrigin)
+      return {
+        status: 303,
+        text: '',
+        headers: { location: `${publicOrigin}/api/auth/callback?state=1` },
+      };
+    if (path === '/api/auth/callback')
+      return {
+        status: 303,
+        text: '',
+        headers: {
+          'set-cookie': ['__Host-cc-session=session; Path=/'],
+          location: `${publicOrigin}/`,
+        },
+      };
+    if (path === '/api/auth/session')
+      return json({ csrfToken: 'a'.repeat(64), identity: { id: 'p-1' } });
+    if (path === '/api/devices/sync')
+      return json({ sync: { customerId: 'C0000001' } });
+    if (path === '/api/devices/query' || path === '/api/users/query')
+      return json({ page: { matching: 5, rows: [] } });
+    throw new Error(`The pass called an unexpected path: ${path}`);
+  };
+  const record = await measureGridPageTiming({
+    request,
+    ca: 'ca',
+    publicOrigin,
+    identity: 'tech-lee',
+    redis: {
+      async incr(key) {
+        generationKeys.push(key);
+        return 1;
+      },
+    },
+  });
+  assert.equal(record.identity, 'tech-lee');
+  assert.deepEqual(record.entities, { devices: 5, users: 5 });
+  assert.deepEqual(
+    record.operations.map((row) => `${row.operation}/${row.entity}`),
+    [
+      'grid-page-miss/devices',
+      'grid-page-miss/users',
+      'grid-page-hit/devices',
+      'grid-page-hit/users',
+    ],
+  );
+  for (const row of record.operations) {
+    assert.equal(row.samples, 200);
+    assert.equal(row.warmups, 10);
+  }
+  assert.equal(
+    calls.some((call) => call.path.includes('google-connection')),
+    false,
+    'The pass runs no connection setup.',
+  );
+  assert.equal(
+    calls.some((call) => call.path.endsWith('/sync') && call.method === 'POST'),
+    false,
+    'The pass runs no sync.',
+  );
+  // 2 matching reads, 2 hit warm reads, then 2 operations x 2 entities x
+  // (10 warm-ups + 200 samples).
+  assert.equal(
+    calls.filter((call) => call.path.endsWith('/query')).length,
+    2 + 2 + 2 * 2 * 210,
+  );
+  assert.equal(generationKeys.length, 2 * 210);
+  const written = JSON.parse(
+    await readFile(join(folder, 'grid-page-timing-tech-lee.json'), 'utf8'),
+  );
+  assert.deepEqual(written.operations, record.operations);
 });

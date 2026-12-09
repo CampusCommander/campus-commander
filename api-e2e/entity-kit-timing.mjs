@@ -302,6 +302,180 @@ export async function timeStreamOperation({
 }
 
 /**
+ * Time the single grid page read of one signed-in identity (S1 design section 5).
+ *
+ * The pass signs in as `identity` through the simulated provider, runs no connection setup and no
+ * sync, and times only `grid-page-miss` and `grid-page-hit` of both entities. A scoped person can
+ * read fewer than `PAGE_LIMIT` rows, so the pass asserts no row count; it records the `matching`
+ * count of each entity instead. `cleanRecord` applies.
+ */
+export async function measureGridPageTiming({
+  request,
+  ca,
+  publicOrigin,
+  identity,
+  redis,
+}) {
+  const contracts = await contractsOfTheCommit();
+  const session = { cookie: null, csrfToken: null };
+
+  /** Sign in as the given review identity through the simulated provider. */
+  const signIn = async () => {
+    const start = await request(`${publicOrigin}/api/auth/login`, { ca });
+    assert.equal(start.status, 303, start.text);
+    const cookie = start.headers['set-cookie'][0].split(';')[0];
+    const authorize = new URL(start.headers.location);
+    authorize.searchParams.set('review_identity', identity);
+    const granted = await request(authorize, { ca });
+    assert.equal(granted.status, 303, granted.text);
+    const finish = await request(new URL(granted.headers.location), {
+      ca,
+      cookie,
+    });
+    assert.equal(finish.status, 303, finish.text);
+    const sessionCookie = finish.headers['set-cookie']
+      ?.find((entry) => entry.startsWith('__Host-cc-session='))
+      ?.split(';')[0];
+    assert.ok(sessionCookie, 'The review sign-in returned no session.');
+    const active = JSON.parse(
+      (
+        await request(`${publicOrigin}/api/auth/session`, {
+          ca,
+          cookie: sessionCookie,
+        })
+      ).text,
+    );
+    session.cookie = sessionCookie;
+    session.csrfToken = active.csrfToken;
+  };
+  const headers = () => ({
+    origin: publicOrigin,
+    'x-csrf-token': session.csrfToken,
+  });
+  const call = (path, options = {}) =>
+    request(`${publicOrigin}${path}`, {
+      ca,
+      cookie: session.cookie,
+      ...options,
+      headers: { ...headers(), ...options.headers },
+    });
+  /** One call that repeats its sample after a 401 answer, outside the timed span. */
+  const callWithSignIn = async (path, options) => {
+    for (;;) {
+      const answer = await call(path, options);
+      if (answer.status !== 401) return answer;
+      await signIn();
+    }
+  };
+
+  await signIn();
+  const syncAnswer = await callWithSignIn('/api/devices/sync');
+  assert.equal(syncAnswer.status, 200, syncAnswer.text);
+  const customer = JSON.parse(syncAnswer.text).sync.customerId;
+  assert.equal(typeof customer, 'string');
+  assert.ok(redis, 'A grid page miss needs the query generation key.');
+
+  const queryBody = (entity) =>
+    contracts[entity].query.parse({ limit: PAGE_LIMIT });
+  const pageOf = async (entity) => {
+    const answer = await callWithSignIn(`/api/${PLURAL[entity]}/query`, {
+      method: 'POST',
+      body: queryBody(entity),
+    });
+    assert.equal(answer.status, 200, answer.text);
+    return JSON.parse(answer.text).page;
+  };
+  const matching = {};
+  for (const entity of ENTITIES) {
+    const page = await pageOf(entity);
+    assert.equal(
+      Number.isInteger(page.matching) && page.matching >= 0,
+      true,
+      `The ${PLURAL[entity]} matching count is an integer.`,
+    );
+    assert.ok(
+      page.rows.length <= PAGE_LIMIT,
+      `The ${PLURAL[entity]} page holds at most ${PAGE_LIMIT} rows.`,
+    );
+    matching[entity] = page.matching;
+  }
+
+  const timePage = async (entity) => {
+    for (;;) {
+      const started = process.hrtime.bigint();
+      const answer = await call(`/api/${PLURAL[entity]}/query`, {
+        method: 'POST',
+        body: queryBody(entity),
+      });
+      const elapsed = Number(process.hrtime.bigint() - started) / 1e6;
+      if (answer.status === 401) {
+        await signIn();
+        continue;
+      }
+      assert.equal(answer.status, 200, answer.text);
+      const { page } = JSON.parse(answer.text);
+      assert.equal(
+        page.matching,
+        matching[entity],
+        `${PLURAL[entity]} matching`,
+      );
+      assert.ok(page.rows.length <= PAGE_LIMIT);
+      return elapsed;
+    }
+  };
+
+  const rows = [];
+  for (const operation of ['grid-page-miss', 'grid-page-hit']) {
+    if (operation === 'grid-page-hit')
+      for (const entity of ENTITIES) await pageOf(entity);
+    const taken = { device: [], user: [] };
+    const warmupRounds = WARMUPS * ENTITIES.length;
+    const sampleRounds = SAMPLES * ENTITIES.length;
+    for (let index = 0; index < warmupRounds + sampleRounds; index++) {
+      const entity = ENTITIES[index % ENTITIES.length];
+      if (operation === 'grid-page-miss')
+        await redis.incr(contracts.queryGenerationKey(entity, customer));
+      const elapsed = await timePage(entity);
+      if (index >= warmupRounds) taken[entity].push(elapsed);
+    }
+    for (const entity of ENTITIES) {
+      assert.equal(taken[entity].length, SAMPLES);
+      rows.push({
+        operation,
+        entity: PLURAL[entity],
+        samples: taken[entity].length,
+        warmups: WARMUPS,
+        ...summarize(taken[entity]),
+      });
+    }
+  }
+
+  const record = cleanRecord(
+    {
+      commit: execFileSync('git', ['rev-parse', 'HEAD'], {
+        encoding: 'utf8',
+      }).trim(),
+      date: new Date().toISOString(),
+      nodeVersion: process.version,
+      cpuModel: os.cpus()[0].model,
+      cpuCount: os.cpus().length,
+      identity,
+      entities: { devices: matching.device, users: matching.user },
+      operations: rows,
+    },
+    customer,
+  );
+  const folder = process.env.CC_ENTITY_KIT_TIMING_OUTPUT ?? DEFAULT_OUTPUT;
+  await mkdir(folder, { recursive: true });
+  await writeFile(
+    join(folder, `grid-page-timing-${identity}.json`),
+    `${JSON.stringify(record, null, 2)}\n`,
+    { mode: 0o600 },
+  );
+  return record;
+}
+
+/**
  * Time the seven operations of both entities on a connected review stack, and
  * return the record of design section 8.
  *

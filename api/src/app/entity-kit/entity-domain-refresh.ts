@@ -5,7 +5,7 @@
  * The class takes the descriptor first, as every kit class does (section 4). A domain
  * refresh reads no row of its entity, so the kit reads no field of the descriptor.
  */
-import { HttpException } from '@nestjs/common';
+import { ForbiddenException, HttpException } from '@nestjs/common';
 import type {
   EntityType,
   GoogleHealth,
@@ -60,9 +60,6 @@ export interface DomainRefreshResult<Sync> {
   sync: Sync;
   domain: DomainRefreshAnswer;
 }
-
-/** The scoped form of a domain refresh is the concern of OU slice S1. */
-const scopedFormRefusal = 'The scoped form arrives with OU slice S1.';
 
 /**
  * Refresh Domain: start the full entity sync, then check the domain details. The sync carries
@@ -125,8 +122,11 @@ export class EntityDomainRefresh<Sync extends DomainRefreshSync> {
     correlationId: string,
   ): Promise<DomainRefreshResult<Sync>> {
     requireScope(scope);
-    // A domain refresh covers every unit of its district, or no unit (N6).
-    if (!scopeCoversDomain(scope)) throw new TypeError(scopedFormRefusal);
+    // A domain refresh covers every unit of its district. The refusal comes before the
+    // authorize, before the sync request, and before any statement, and it writes no audit row
+    // (S1 design 3.3, EC10).
+    if (!scopeCoversDomain(scope))
+      throw new ForbiddenException({ reason: 'domain-scope-required' });
     await this.port.authorize(session, current.customerId, correlationId);
     const sync = await this.port.requestSync(session, current, correlationId);
     return { sync, domain: await this.domain(session, sync, correlationId) };
