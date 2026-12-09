@@ -1,0 +1,634 @@
+import AxeBuilder from '@axe-core/playwright';
+import { expect, test, type Page } from '@playwright/test';
+import path from 'node:path';
+import { installLiveStreams } from './live-streams';
+
+const customerId = 'C0123456';
+/** 8:21 AM Eastern, the device sync of state 16. */
+const observedAt = '2026-11-30T13:21:00.000Z';
+/** 8:12 AM Eastern, the user sync of state 16. */
+const userObservedAt = '2026-11-30T13:12:00.000Z';
+/** The scenario instant of the stored design: Monday, November 30, 2026, 9:25 AM Eastern. */
+const frozenNow = '2026-11-30T14:25:00.000Z';
+const readAt = '2026-11-30T14:25:00.000Z';
+
+/** The shot folder of Scope item 14. A run passes SCOPED_SHOTS to keep the shots elsewhere. */
+const shotsDir =
+  process.env['SCOPED_SHOTS'] ??
+  path.join(process.cwd(), 'dist', 'scoped-shots');
+
+type Grant = {
+  action: string;
+  scope: { kind: 'district'; customerId: string } | { kind: 'platform' };
+};
+
+/** The scoped person of notes `:106-124`: Building Technician at Smith Elementary. */
+const scopedGrants: Grant[] = [
+  { action: 'devices:read', scope: { kind: 'district', customerId } },
+  { action: 'devices:write', scope: { kind: 'district', customerId } },
+  { action: 'devices:bulk-actions', scope: { kind: 'district', customerId } },
+  { action: 'users:read', scope: { kind: 'district', customerId } },
+  { action: 'jobs:read', scope: { kind: 'district', customerId } },
+];
+
+/** The whole-domain administrator of B3. */
+const fullGrants: Grant[] = scopedGrants;
+
+const scopedCoverage = [
+  { action: 'devices:read', coverage: 'scoped' },
+  { action: 'users:read', coverage: 'scoped' },
+  { action: 'jobs:read', coverage: 'scoped' },
+];
+
+const fullCoverage = [
+  { action: 'devices:read', coverage: 'all' },
+  { action: 'users:read', coverage: 'all' },
+  { action: 'jobs:read', coverage: 'all' },
+];
+
+/** The units that the scoped read answers: Smith Elementary and its two units. */
+const smithUnits = [
+  { path: '/Schools/Smith/Staff', devices: 35 },
+  { path: '/Schools/Smith/Students', devices: 420 },
+];
+
+const userUnits = [
+  { path: '/Schools/Smith/Staff', users: 35 },
+  { path: '/Schools/Smith/Students', users: 427 },
+];
+
+const deviceRow = (index: number) => ({
+  deviceId: `synthetic-scoped-device-${index + 1}`,
+  serialNumber: `C0A1-00${index + 1}`,
+  model: 'Lenovo 100e Gen 4',
+  assetTag: `SMI-00${index + 1}`,
+  orgUnitPath: '/Schools/Smith/Students',
+  lastContact: '2026-11-30T13:18:00.000Z',
+  annotatedLocation: null,
+  annotatedUser: null,
+  notes: null,
+  status: 'ACTIVE',
+  battery: {
+    status: 'reported',
+    health: 'normal',
+    capacityPercent: 91,
+    reportedAt: '2026-11-30T13:00:00.000Z',
+  },
+  lastEntitySync: observedAt,
+  stale: false,
+});
+
+const userRow = (index: number) => ({
+  userId: `1100000000000000000${index + 1}`,
+  primaryEmail: `person${index + 1}@example.org`,
+  orgUnitPath: '/Schools/Smith/Students',
+  givenName: 'Sam',
+  familyName: `Student ${index + 1}`,
+  fullName: `Sam Student ${index + 1}`,
+  suspended: false,
+  suspensionReason: null,
+  archived: false,
+  lastLoginTime: '2026-11-30T12:00:00.000Z',
+  creationTime: '2025-08-20T12:00:00.000Z',
+  twoStepEnrolled: true,
+  isAdmin: false,
+  isDelegatedAdmin: false,
+  department: null,
+  title: null,
+  aliases: [],
+  customSchemas: {},
+  lastEntitySync: userObservedAt,
+  stale: false,
+  recordVersion: 1,
+});
+
+const deviceSync = {
+  customerId,
+  generation: 1,
+  status: 'ready',
+  observedAt,
+  deviceCount: 455,
+  failure: null,
+  telemetryFailure: null,
+  startedAt: null,
+  checkedAt: null,
+  stale: false,
+};
+
+const userSync = {
+  customerId,
+  generation: 1,
+  status: 'ready',
+  observedAt: userObservedAt,
+  userCount: 462,
+  failure: null,
+  startedAt: null,
+  checkedAt: null,
+  stale: false,
+};
+
+const deviceFleet = {
+  sync: deviceSync,
+  readAt,
+  timeZone: 'America/New_York',
+  cutoffs: {
+    contact7: '2026-11-23T05:00:00.000Z',
+    contact28: '2026-11-02T05:00:00.000Z',
+    contact90: '2026-09-01T04:00:00.000Z',
+    today: '2026-11-30',
+    expirationLater: '2027-11-30',
+  },
+  devices: {
+    population: 455,
+    total: 455,
+    active: 450,
+    disabled: 5,
+    deprovisioned: 0,
+    otherStatus: 0,
+  },
+  orgUnits: {
+    rows: [
+      { path: '/Schools/Smith', own: 455, total: 455 },
+      { path: '/Schools/Smith/Staff', own: 35, total: 35 },
+      { path: '/Schools/Smith/Students', own: 420, total: 420 },
+    ],
+    truncated: false,
+  },
+  contact: null,
+  battery: null,
+  autoUpdate: null,
+};
+
+const userFleet = {
+  sync: userSync,
+  readAt,
+  cutoffs: {
+    contact7: '2026-11-23T05:00:00.000Z',
+    contact28: '2026-11-02T05:00:00.000Z',
+    contact90: '2026-09-01T04:00:00.000Z',
+    today: '2026-11-30',
+    expirationLater: '2027-11-30',
+  },
+  users: {
+    population: 462,
+    total: 462,
+    active: 460,
+    suspended: 2,
+    archived: 0,
+    admins: 3,
+    adminsWithoutTwoStep: 1,
+  },
+  orgUnits: {
+    rows: [
+      { path: '/Schools/Smith', ownUsers: 462, totalUsers: 462 },
+      { path: '/Schools/Smith/Staff', ownUsers: 35, totalUsers: 35 },
+      { path: '/Schools/Smith/Students', ownUsers: 427, totalUsers: 427 },
+    ],
+    truncated: false,
+  },
+};
+
+/** The device answer of a whole-domain administrator, for B3. */
+const fullDeviceFleet = {
+  ...deviceFleet,
+  devices: {
+    population: 4849,
+    total: 4849,
+    active: 4771,
+    disabled: 41,
+    deprovisioned: 37,
+    otherStatus: 0,
+  },
+  orgUnits: {
+    rows: [
+      { path: '/', own: 0, total: 4849 },
+      { path: '/Schools', own: 0, total: 4849 },
+      { path: '/Schools/Smith', own: 455, total: 455 },
+    ],
+    truncated: false,
+  },
+};
+
+interface World {
+  /** The coverage answer of the session. */
+  scoped: boolean;
+  /** The theme preference of the person. */
+  theme?: 'light' | 'dark';
+}
+
+/**
+ * The routes of notes `:106-124` and v2 notes `:121-146`. Every read answers from the stored
+ * scenario, and each request is counted so a check can prove that no full sync runs.
+ */
+async function world(page: Page, options: World) {
+  await page.clock.setFixedTime(new Date(frozenNow));
+  await installLiveStreams(page);
+  const reads = { me: 0, deviceSync: 0, userSync: 0 };
+  await page.route('**/api/**', async (route) => {
+    const request = route.request();
+    const url = new URL(request.url());
+    const path = url.pathname;
+    if (path === '/api/application')
+      return route.fulfill({
+        json: {
+          phase: 3,
+          authenticationConfigured: true,
+          version: 'development',
+          build: 'client-review',
+        },
+      });
+    if (path === '/api/auth/session')
+      return route.fulfill({
+        json: {
+          identity: {
+            id: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
+            displayName: 'Lee Tran',
+            permissionVersion: 1,
+            permissions: [],
+            grants: options.scoped ? scopedGrants : fullGrants,
+            assetCoverage: options.scoped ? scopedCoverage : fullCoverage,
+            preferences: {
+              theme: options.theme ?? 'light',
+              navigationCollapsed: false,
+            },
+          },
+          csrfToken: 'a'.repeat(64),
+          expiresAt: new Date(Date.now() + 3600000).toISOString(),
+        },
+      });
+    if (path === '/api/auth/preferences')
+      return route.fulfill({ json: request.postDataJSON() });
+    if (path === '/api/access/me') {
+      reads.me += 1;
+      return route.fulfill({
+        json: {
+          assetCoverage: options.scoped ? scopedCoverage : fullCoverage,
+          scopeRevision: 1,
+          assignments: [
+            {
+              roleName: 'Building Technician',
+              collectionName: 'Smith Elementary',
+            },
+          ],
+        },
+      });
+    }
+    if (path === '/api/devices/sync')
+      return route.fulfill({ json: { sync: deviceSync } });
+    if (path === '/api/devices/query')
+      return route.fulfill({
+        json: {
+          page: {
+            rows: [deviceRow(0), deviceRow(1), deviceRow(2)],
+            matching: 455,
+            total: 455,
+            observedAt,
+            refreshJobId: null,
+          },
+        },
+      });
+    if (path === '/api/devices/freshness')
+      return route.fulfill({
+        json: { freshness: { stale: 0, refreshing: false } },
+      });
+    if (path === '/api/devices/org-units')
+      return route.fulfill({
+        json: {
+          orgUnits: options.scoped
+            ? smithUnits
+            : [{ path: '/Schools/Smith', devices: 455 }, ...smithUnits],
+        },
+      });
+    if (path === '/api/devices/fleet-status')
+      return route.fulfill({
+        json: options.scoped ? deviceFleet : fullDeviceFleet,
+      });
+    if (path === '/api/devices/selection')
+      return route.fulfill({
+        json: {
+          selection: {
+            terms: [],
+            groups: [],
+            added: 6,
+            excluded: 0,
+            selectedCount: 6,
+            expiredAt: null,
+          },
+        },
+      });
+    if (path === '/api/devices/selection/resolve')
+      return route.fulfill({ json: { selected: {} } });
+    if (path === '/api/devices/domain/refresh') {
+      reads.deviceSync += 1;
+      return route.fulfill({
+        status: 201,
+        json: {
+          refresh: {
+            sync: { ...deviceSync, status: 'running', startedAt: readAt },
+            domain: { status: 'refreshed', reason: null },
+          },
+        },
+      });
+    }
+    if (path === '/api/devices/selection/refresh') {
+      reads.deviceSync += 1;
+      return route.fulfill({
+        status: 201,
+        json: {
+          refresh: {
+            jobId: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb',
+            selected: 6,
+          },
+        },
+      });
+    }
+    if (path === '/api/devices/updates/access')
+      return route.fulfill({
+        json: {
+          state: 'granted',
+          scope:
+            'https://www.googleapis.com/auth/admin.directory.device.chromeos',
+          failure: null,
+          checkedAt: '2026-11-30T13:00:00.000Z',
+        },
+      });
+    if (path === '/api/users/sync')
+      return route.fulfill({ json: { sync: userSync } });
+    if (path === '/api/users/query')
+      return route.fulfill({
+        json: {
+          page: {
+            rows: [userRow(0), userRow(1), userRow(2)],
+            matching: 462,
+            total: 462,
+            observedAt: userObservedAt,
+            refreshJobId: null,
+          },
+        },
+      });
+    if (path === '/api/users/freshness')
+      return route.fulfill({
+        json: { freshness: { stale: 0, refreshing: false } },
+      });
+    if (path === '/api/users/org-units')
+      return route.fulfill({
+        json: {
+          orgUnits: options.scoped
+            ? userUnits
+            : [{ path: '/Schools/Smith', users: 462 }, ...userUnits],
+        },
+      });
+    if (path === '/api/users/attribute-categories')
+      return route.fulfill({ json: { categories: [] } });
+    if (path === '/api/users/fleet-status')
+      return route.fulfill({
+        json: options.scoped
+          ? userFleet
+          : { ...userFleet, users: { ...userFleet.users, total: 4849 } },
+      });
+    if (path === '/api/users/selection')
+      return route.fulfill({
+        json: {
+          selection: {
+            terms: [],
+            groups: [],
+            added: 0,
+            excluded: 0,
+            selectedCount: 0,
+            expiredAt: null,
+          },
+        },
+      });
+    if (path === '/api/users/selection/resolve')
+      return route.fulfill({ json: { selected: {} } });
+    if (path === '/api/users/domain/refresh') {
+      reads.userSync += 1;
+      return route.fulfill({
+        status: 201,
+        json: {
+          refresh: {
+            sync: { ...userSync, status: 'running', startedAt: readAt },
+            domain: { status: 'refreshed', reason: null },
+          },
+        },
+      });
+    }
+    if (path === '/api/customer')
+      return route.fulfill({ json: { customer: null } });
+    if (path === '/api/google-connection')
+      return route.fulfill({ json: { connection: null } });
+    if (path === '/api/google-connection/health')
+      return route.fulfill({ json: { health: null } });
+    return route.fulfill({ status: 404, json: {} });
+  });
+  return reads;
+}
+
+/** Writes one state shot into the folder of Scope item 14. */
+async function shot(page: Page, name: string) {
+  await page.evaluate(() => document.fonts.ready);
+  await page.screenshot({
+    path: path.join(shotsDir, `${name}.png`),
+    fullPage: true,
+    animations: 'disabled',
+    caret: 'hide',
+  });
+}
+
+/** The caption of a page header, read by its text. */
+function caption(page: Page) {
+  return page.locator('header .scope-line');
+}
+
+test.use({
+  viewport: { width: 1440, height: 900 },
+  deviceScaleFactor: 1,
+  timezoneId: 'America/New_York',
+});
+
+test.describe('scoped views', () => {
+  test('renders state 07 and state 16 and the scoped Users page', async ({
+    page,
+  }) => {
+    // Preconditions: coverage `scoped` of devices:read and users:read, and the scenario routes.
+    await world(page, { scoped: true });
+
+    await page.goto('/devices');
+    await expect(
+      page.getByRole('heading', { name: 'Devices', exact: true }),
+    ).toBeVisible();
+    await expect(caption(page)).toHaveText('Your access: Smith Elementary');
+    await expect(
+      page.getByText('455 matching devices · 455 in your access', {
+        exact: true,
+      }),
+    ).toBeVisible();
+    await shot(page, '07-scoped-devices');
+
+    await page.goto('/fleet-status');
+    await expect(
+      page.getByRole('heading', { name: 'Fleet Status', exact: true }),
+    ).toBeVisible();
+    await expect(caption(page)).toHaveText('Your access: Smith Elementary');
+    await expect(
+      page.getByRole('button', { name: 'Refresh Devices', exact: true }),
+    ).toHaveCount(0);
+    await expect(
+      page.getByRole('button', { name: 'Refresh Users', exact: true }),
+    ).toHaveCount(0);
+    await expect(
+      page.getByText('In your access', { exact: true }).first(),
+    ).toBeVisible();
+    await shot(page, '16-scoped-fleet-status');
+
+    await page.goto('/users');
+    await expect(
+      page.getByRole('heading', { name: 'Users', exact: true }),
+    ).toBeVisible();
+    await expect(caption(page)).toHaveText('Your access: Smith Elementary');
+    await expect(
+      page.getByText('462 matching users · 462 in your access', {
+        exact: true,
+      }),
+    ).toBeVisible();
+    await shot(page, '22-scoped-users');
+  });
+
+  test('lists Smith, Staff, and Students as the only unit options', async ({
+    page,
+  }) => {
+    // Preconditions: coverage `scoped` of devices:read, and the Smith Elementary units.
+    await world(page, { scoped: true });
+    await page.goto('/devices');
+    await expect(
+      page.getByRole('heading', { name: 'Devices', exact: true }),
+    ).toBeVisible();
+    await page.getByRole('button', { name: 'Add a filter' }).click();
+    const field = page.getByRole('combobox', { name: 'Filter field' });
+    await field.fill('organization');
+    await page.getByRole('option', { name: 'Organization unit' }).click();
+    const units = page.getByRole('group', { name: 'Organization units' });
+    await expect(units.getByRole('checkbox')).toHaveCount(3);
+    for (const label of ['Smith', 'Staff', 'Students'])
+      await expect(
+        units.getByRole('checkbox', { name: label, exact: true }),
+      ).toBeVisible();
+    await expect(
+      units.getByRole('checkbox', { name: 'All organization units' }),
+    ).toHaveCount(0);
+  });
+
+  test('leaves Refresh Selected alone in the Refresh menu', async ({
+    page,
+  }) => {
+    // Preconditions: coverage `scoped` of devices:read and users:read.
+    await world(page, { scoped: true });
+    await page.goto('/devices');
+    await page.getByRole('button', { name: 'Refresh', exact: true }).click();
+    await expect(page.getByRole('menu')).toBeVisible();
+    await expect(page.getByRole('menuitem')).toHaveCount(1);
+    await expect(
+      page.getByRole('menuitem', { name: 'Refresh Selected' }),
+    ).toBeVisible();
+
+    await page.goto('/users');
+    await page.getByRole('button', { name: 'Refresh', exact: true }).click();
+    await expect(page.getByRole('menu')).toBeVisible();
+    await expect(page.getByRole('menuitem')).toHaveCount(1);
+    await expect(
+      page.getByRole('menuitem', { name: 'Refresh Selected' }),
+    ).toBeVisible();
+  });
+
+  test('keeps the whole-domain pages unchanged for coverage all', async ({
+    page,
+  }) => {
+    // Preconditions: coverage `all` of devices:read and users:read.
+    const reads = await world(page, { scoped: false });
+    await page.goto('/devices');
+    await expect(
+      page.getByRole('heading', { name: 'Devices', exact: true }),
+    ).toBeVisible();
+    await expect(caption(page)).toHaveCount(0);
+    await expect(
+      page.getByText(/matching devices · \d+ in district/),
+    ).toBeVisible();
+    await page.getByRole('button', { name: 'Refresh', exact: true }).click();
+    await expect(
+      page.getByRole('menuitem', { name: 'Refresh Devices' }),
+    ).toBeVisible();
+    await expect(
+      page.getByRole('menuitem', { name: 'Refresh Domain' }),
+    ).toBeVisible();
+
+    await page.goto('/fleet-status');
+    await expect(
+      page.getByRole('heading', { name: 'Fleet Status', exact: true }),
+    ).toBeVisible();
+    await expect(caption(page)).toHaveCount(0);
+    await expect(
+      page.getByRole('button', { name: 'Refresh Devices', exact: true }),
+    ).toBeVisible();
+    await expect(
+      page.getByRole('button', { name: 'Refresh Users', exact: true }),
+    ).toBeVisible();
+    await expect(
+      page.getByText('In district', { exact: true }).first(),
+    ).toBeVisible();
+
+    await page.goto('/users');
+    await expect(
+      page.getByRole('heading', { name: 'Users', exact: true }),
+    ).toBeVisible();
+    await expect(caption(page)).toHaveCount(0);
+    await expect(
+      page.getByText(/matching users · \d+ in district/),
+    ).toBeVisible();
+    await page.getByRole('button', { name: 'Refresh', exact: true }).click();
+    await expect(
+      page.getByRole('menuitem', { name: 'Refresh Users' }),
+    ).toBeVisible();
+    await expect(
+      page.getByRole('menuitem', { name: 'Refresh Domain' }),
+    ).toBeVisible();
+
+    // No me read runs for a whole-domain person.
+    expect(reads.me).toBe(0);
+  });
+
+  test('draws the scoped states in the dark theme', async ({ page }) => {
+    // Preconditions: coverage `scoped` and the dark preference. No PNG exists for the dark theme.
+    await world(page, { scoped: true, theme: 'dark' });
+    await page.goto('/devices');
+    await expect(
+      page.getByRole('heading', { name: 'Devices', exact: true }),
+    ).toBeVisible();
+    await expect(caption(page)).toBeVisible();
+    await shot(page, '07-scoped-devices-dark');
+    await page.goto('/fleet-status');
+    await expect(
+      page.getByRole('heading', { name: 'Fleet Status', exact: true }),
+    ).toBeVisible();
+    await expect(caption(page)).toBeVisible();
+    await shot(page, '16-scoped-fleet-status-dark');
+  });
+
+  test('holds the accessibility bar on the scoped Devices and Fleet Status pages', async ({
+    page,
+  }) => {
+    // Preconditions: coverage `scoped`, the scenario routes, and each page settled.
+    await world(page, { scoped: true });
+    await page.goto('/devices');
+    await expect(caption(page)).toBeVisible();
+    const devices = await new AxeBuilder({ page })
+      .withTags(['wcag2a', 'wcag2aa'])
+      .analyze();
+    expect(devices.violations).toEqual([]);
+    await page.goto('/fleet-status');
+    await expect(caption(page)).toBeVisible();
+    const fleet = await new AxeBuilder({ page })
+      .withTags(['wcag2a', 'wcag2aa'])
+      .analyze();
+    expect(fleet.violations).toEqual([]);
+  });
+});

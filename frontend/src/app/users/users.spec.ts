@@ -107,6 +107,9 @@ function setup(options: {
   request?: ReturnType<typeof vi.fn>;
   /** The signed-in person, for a spec that seeds a retained confirmation. */
   principal?: string;
+  /** The coverage of `users:read`, and whether the person holds the whole domain (S1-F3a). */
+  scoped?: boolean;
+  fullSync?: boolean;
 }) {
   const sync = signal(options.sync);
   const predicates = signal<UserPredicate[]>(options.predicates ?? []);
@@ -170,6 +173,8 @@ function setup(options: {
     refreshing: computed(() => sync()?.status === 'running'),
     refreshStatus: signal(''),
     refreshPending: signal(false),
+    scoped: signal(options.scoped ?? false),
+    fullSync: signal(options.fullSync ?? true),
     selectedCount: computed(() => options.selectedCount ?? 0),
     init: vi.fn().mockResolvedValue(undefined),
     leave: vi.fn(),

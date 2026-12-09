@@ -15,6 +15,7 @@ function setup(
     sync: signal({ stale: false }),
     refreshStatus: signal(''),
     selection: { spec: signal<DeviceSelectionSpec | null>(null) },
+    scoped: signal(false),
   };
   TestBed.configureTestingModule({
     providers: [{ provide: DevicesStore, useValue: store }],

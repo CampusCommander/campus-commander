@@ -91,6 +91,10 @@ function configure(options: Options = {}) {
                 action,
                 scope: { kind: 'district', customerId },
               })),
+              assetCoverage: grants.map((action) => ({
+                action,
+                coverage: 'all' as const,
+              })),
               preferences: { theme: 'light', navigationCollapsed: false },
             },
             csrfToken: 'a'.repeat(64),
@@ -692,6 +696,9 @@ it('removes a Recent row from the open panel at its 24-hour expiry', async () =>
                   action: 'jobs:read',
                   scope: { kind: 'district', customerId },
                 },
+              ],
+              assetCoverage: [
+                { action: 'jobs:read', coverage: 'all' as const },
               ],
               preferences: { theme: 'light', navigationCollapsed: false },
             },

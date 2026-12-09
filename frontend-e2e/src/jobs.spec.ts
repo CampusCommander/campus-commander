@@ -285,6 +285,16 @@ async function signIn(
               action,
               scope: { kind: 'district', customerId },
             })),
+            assetCoverage: grants
+              .filter((action) =>
+                [
+                  'devices:read',
+                  'users:read',
+                  'jobs:read',
+                  'jobs:manage',
+                ].includes(action),
+              )
+              .map((action) => ({ action, coverage: 'all' as const })),
             preferences: { theme: 'light', navigationCollapsed: false },
           },
           csrfToken: 'a'.repeat(64),

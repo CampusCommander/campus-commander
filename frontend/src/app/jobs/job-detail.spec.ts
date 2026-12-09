@@ -606,7 +606,16 @@ function setup(options: SetupOptions = {}) {
     action,
     scope: { kind: 'district', customerId: 'C0123456' },
   }));
-  const session = signal({ identity: { id: person.id, grants } });
+  const session = signal({
+    identity: {
+      id: person.id,
+      grants,
+      assetCoverage: grants.map((grant) => ({
+        action: grant.action,
+        coverage: 'all' as const,
+      })),
+    },
+  });
   TestBed.resetTestingModule();
   TestBed.configureTestingModule({
     imports: [JobDetailPage],
@@ -953,7 +962,11 @@ it('closes the failure panel when a job or a person replaces the data', async ()
   expect(text(element)).toContain('Failure details · C0A1-7F77');
 
   session.set({
-    identity: { id: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb', grants: [] },
+    identity: {
+      id: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb',
+      grants: [],
+      assetCoverage: [],
+    },
   });
   fixture.detectChanges();
   await fixture.whenStable();
@@ -1766,6 +1779,7 @@ it('hides Cancel pending work without the right or without work to stop', () => 
           scope: { kind: 'district', customerId: 'C0123456' },
         },
       ],
+      assetCoverage: [{ action: 'jobs:read', coverage: 'all' as const }],
     },
   });
   fixture.detectChanges();
@@ -1781,6 +1795,7 @@ it('hides Cancel pending work without the right or without work to stop', () => 
           scope: { kind: 'district', customerId: 'C0123456' },
         },
       ],
+      assetCoverage: [{ action: 'jobs:read', coverage: 'all' as const }],
     },
   });
   store.job.set(runningJob({ status: 'awaiting-devices' }));
@@ -1817,6 +1832,7 @@ it('shows the cancel to a jobs:manage holder who did not request the job', () =>
           scope: { kind: 'district', customerId: 'C0123456' },
         },
       ],
+      assetCoverage: [{ action: 'jobs:manage', coverage: 'all' as const }],
     },
   });
   fixture.detectChanges();

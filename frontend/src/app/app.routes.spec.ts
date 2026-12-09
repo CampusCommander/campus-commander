@@ -8,6 +8,7 @@ import {
 } from '@angular/router';
 import { AuthStore } from './auth.store';
 import { routes } from './app.routes';
+import { ASSET_ACTIONS } from '@campus/application-contracts';
 
 function shellPaths(): (string | undefined)[] {
   const shell = routes.find((route) => route.path === '');
@@ -38,6 +39,9 @@ function guardResult(
                 action,
                 scope: { kind: 'platform' },
               })),
+              assetCoverage: ASSET_ACTIONS.filter((action) =>
+                grants.includes(action),
+              ).map((action) => ({ action, coverage: 'all' as const })),
             },
           }),
         } as unknown as InstanceType<typeof AuthStore>,

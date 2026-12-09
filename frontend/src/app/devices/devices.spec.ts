@@ -122,6 +122,9 @@ function setup(options: {
   delegationHref?: string | null;
   /** The Fleet Status answer that a subtree landing expands. */
   fleetAnswer?: DeviceFleetStatus | null;
+  /** The coverage of `devices:read`, and whether the person holds the whole domain (S1-F3a). */
+  scoped?: boolean;
+  fullSync?: boolean;
 }) {
   const sync = signal(options.sync);
   const selectionSpec: DeviceSelectionSpec = {
@@ -178,6 +181,8 @@ function setup(options: {
     refreshing: computed(() => sync()?.status === 'running'),
     refreshStatus: signal(''),
     refreshPending: signal(false),
+    scoped: signal(options.scoped ?? false),
+    fullSync: signal(options.fullSync ?? true),
     init: vi.fn().mockResolvedValue(undefined),
     leave: vi.fn(),
     gridRows: {},
