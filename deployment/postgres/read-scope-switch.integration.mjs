@@ -130,11 +130,8 @@ export async function qualifyReadScopeSwitch({
   issuer,
   password,
 }) {
-  const connection = (
-    await migrator.query('SELECT * FROM cc.google_connection')
-  ).rows[0];
-  const customer = connection.customer_id;
-  const generation = connection.generation;
+  let connection = (await migrator.query('SELECT * FROM cc.google_connection'))
+    .rows[0];
   const results = [];
   const failures = [];
   const principals = [];
@@ -146,6 +143,50 @@ export async function qualifyReadScopeSwitch({
   const categories = [];
   const quote = (name) => `"${String(name).replaceAll('"', '""')}"`;
   const sql = (text, values = []) => migrator.query(text, values);
+  // The suite alone runs after the migrations and no other suite. It takes the connection of the
+  // run, and creates one example connection when the run holds none (S1 design 3.1).
+  let createdConnection = null;
+  if (!connection) {
+    const customerId = 'C0s1b7fixture';
+    const credential = randomUUID();
+    const confirmer = randomUUID();
+    await sql(
+      'INSERT INTO cc.application_principals(id,issuer,subject,display_name) VALUES($1,$2,$3,$4)',
+      [confirmer, issuer, `s1b7-fixture-${randomUUID()}`, 'S1B7 fixture'],
+    );
+    principals.push(confirmer);
+    await sql(
+      'INSERT INTO cc.google_credentials(id,generation,customer_id,envelope,client_id,delegated_subject) VALUES($1,1,$2,NULL,$3,$4)',
+      [credential, customerId, '123456', 'admin@example.org'],
+    );
+    connection = (
+      await sql(
+        `INSERT INTO cc.google_connection(customer_id,credential_id,generation,observation,observed_at,confirmed_by,encryption_key_id)
+         VALUES($1,$2,1,$3::jsonb,clock_timestamp(),$4,$5) RETURNING *`,
+        [
+          customerId,
+          credential,
+          JSON.stringify({
+            customerId,
+            primaryDomain: 'example.org',
+            domains: [
+              {
+                name: 'example.org',
+                primary: true,
+                verified: true,
+                aliases: [],
+              },
+            ],
+          }),
+          confirmer,
+          'fixture-key',
+        ],
+      )
+    ).rows[0];
+    createdConnection = { credential, confirmer, customer: customerId };
+  }
+  const customer = connection.customer_id;
+  const generation = connection.generation;
   const answer = async (client, text, values) =>
     (await client.query(text, values)).rows[0]?.result;
   const rejects = async (promise, expected = {}) => {
@@ -1823,6 +1864,18 @@ export async function qualifyReadScopeSwitch({
       await sql('DELETE FROM cc.user_sync_state WHERE customer_id=$1', [
         customer,
       ]).catch(() => undefined);
+    if (createdConnection) {
+      await sql('DELETE FROM cc.user_sync_state WHERE customer_id=$1', [
+        customer,
+      ]);
+      await sql('DELETE FROM cc.device_sync_state WHERE customer_id=$1', [
+        customer,
+      ]);
+      await sql('DELETE FROM cc.google_connection WHERE singleton');
+      await sql('DELETE FROM cc.google_credentials WHERE id=$1', [
+        createdConnection.credential,
+      ]);
+    }
     // One parameter, referenced as $1: an unreferenced $1 leaves PostgreSQL unable to infer the
     // type (42P18), and the active flag would stay on.
     if (savedConnection)

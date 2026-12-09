@@ -175,10 +175,10 @@ test('T1 the grid page pass signs in as the identity and times only the two page
     text: JSON.stringify(body),
     headers: {},
   });
-  const request = async (url) => {
+  const request = async (url, options = {}) => {
     const target = url instanceof URL ? url : new URL(String(url));
     const path = target.pathname;
-    calls.push({ path, method: 'GET' });
+    calls.push({ path, method: options.method ?? 'GET' });
     if (path === '/api/auth/login')
       return {
         status: 303,
