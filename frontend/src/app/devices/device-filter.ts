@@ -18,6 +18,7 @@ import {
   type DeviceOrgUnit,
   type DevicePredicate,
 } from '@campus/application-contracts';
+import { topUnit } from '../access-scope/scoped-units';
 import {
   AUTO_UPDATE_DATE_OPERATORS,
   BATTERY_LABELS,
@@ -56,6 +57,8 @@ let nextId = 0;
 })
 export class DeviceFilter {
   readonly orgUnits = input<readonly DeviceOrgUnit[]>([]);
+  /** The person reads the devices inside a scope, so the options start at the top unit. */
+  readonly scoped = input(false);
   readonly editing = input<DevicePredicate | null>(null);
   readonly applied = output<DevicePredicate>();
   readonly closed = output<void>();
@@ -126,7 +129,11 @@ export class DeviceFilter {
     () => this.suggestions()[this.active()]?.id ?? null,
   );
   protected readonly units = computed(() =>
-    orgUnitOptions(this.orgUnits(), this.unitSearch()),
+    orgUnitOptions(
+      this.orgUnits(),
+      this.unitSearch(),
+      this.scoped() ? topUnit(this.orgUnits().map((unit) => unit.path)) : null,
+    ),
   );
   protected readonly draft = computed<DevicePredicate | null>(() => {
     const field = this.field();

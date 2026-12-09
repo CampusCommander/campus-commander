@@ -30,6 +30,7 @@ import {
   expandDeviceDrillThrough,
 } from '@campus/application-contracts';
 import { AuthStore } from '../auth.store';
+import { ScopeCaption } from '../access-scope/scope-caption';
 import { DevicesStore } from './devices.store';
 import { FleetStatusStore } from '../fleet-status/fleet-status.store';
 import { DeviceGrid } from './device-grid';
@@ -120,6 +121,7 @@ interface BulkActionNoteGroup {
     DeviceActionSheet,
     DeviceGridRevertDialog,
     DeviceExportImportDialog,
+    ScopeCaption,
   ],
   templateUrl: './devices.html',
   styleUrl: './devices.css',
@@ -152,6 +154,8 @@ export class DevicesPage implements OnInit, OnDestroy {
   });
   /** The grid ID that the export request names (design section 1). */
   protected readonly gridId = DEVICE_GRID_ID;
+  /** The read actions that show the access caption under the subtitle (M1 A). */
+  protected readonly captionActions = ['devices:read'] as const;
   /** The ?job= value that opened the dialog, so a repeat does not reopen it. */
   private openedJob: string | null = null;
   /** The ?filters= value that this page expanded, so a repeat does not replace the chips again. */

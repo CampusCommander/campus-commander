@@ -39,6 +39,7 @@ import {
 } from '../entity-kit/entity-messages';
 import type { GridState } from 'ag-grid-community';
 import { AuthStore } from '../auth.store';
+import { ScopeCaption } from '../access-scope/scope-caption';
 import {
   BULK_ACTIONS_LABEL,
   BULK_SET_ATTRIBUTES_LABEL,
@@ -80,6 +81,7 @@ import { UsersStore } from './users.store';
     MatMenuModule,
     MatTabsModule,
     RouterLink,
+    ScopeCaption,
     UserAttributeBulkDialog,
     UserAttributeCategories,
     UserFilter,
@@ -101,6 +103,8 @@ export class UsersPage implements OnInit, OnDestroy {
   private readonly confirmations = inject(UserAttributeConfirmationStore);
 
   protected readonly editingIndex = signal<number | null>(null);
+  /** The read actions that show the access caption under the subtitle (M1 A). */
+  protected readonly captionActions = ['users:read'] as const;
   /** The selected tab: the Users grid, or the Custom attributes categories (U2). */
   protected readonly tab = signal<'users' | 'attributes'>('users');
   protected readonly CUSTOM_ATTRIBUTES_LABEL = CUSTOM_ATTRIBUTES_LABEL;

@@ -2,6 +2,7 @@
   <header class="page-header">
     <h1>Fleet Status</h1>
     <p class="subtitle">Inventory counts</p>
+    <app-scope-caption [actions]="captionActions" />
   </header>
 
   @if (!store.loaded() && !store.error() && !store.denied()) {
@@ -74,7 +75,7 @@
     <p>Campus Commander has not read devices or users from Google Workspace.</p>
     }
     <div class="empty-actions">
-      @if (deviceUsable()) {
+      @if (deviceUsable() && store.fullSync()) {
       <button
         mat-flat-button
         type="button"
@@ -84,7 +85,7 @@
       >
         {{ store.refreshing() ? 'Refreshing…' : 'Refresh Devices' }}
       </button>
-      } @if (userUsable()) {
+      } @if (userUsable() && store.userFullSync()) {
       <button
         mat-stroked-button
         type="button"
@@ -151,7 +152,7 @@
       }
     </div>
     <div class="actions">
-      @if (deviceUsable()) {
+      @if (deviceUsable() && store.fullSync()) {
       <button
         mat-stroked-button
         type="button"
@@ -161,7 +162,7 @@
       >
         {{ store.refreshing() ? 'Refreshing…' : 'Refresh Devices' }}
       </button>
-      } @if (userUsable()) {
+      } @if (userUsable() && store.userFullSync()) {
       <button
         mat-stroked-button
         type="button"

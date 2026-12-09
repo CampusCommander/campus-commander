@@ -18,6 +18,7 @@ import {
   type UserOrgUnit,
   type UserPredicate,
 } from '@campus/application-contracts';
+import { topUnit } from '../access-scope/scoped-units';
 import {
   ADMIN_ROLE_LABELS,
   DATE_OPERATORS,
@@ -60,6 +61,8 @@ let nextId = 0;
 export class UserFilter {
   readonly attributes = input<readonly UserAttributeColumn[]>([]);
   readonly orgUnits = input<readonly UserOrgUnit[]>([]);
+  /** The person reads the users inside a scope, so the options start at the top unit. */
+  readonly scoped = input(false);
   readonly editing = input<UserPredicate | null>(null);
   readonly applied = output<UserPredicate>();
   readonly closed = output<void>();
@@ -153,7 +156,11 @@ export class UserFilter {
     () => this.suggestions()[this.active()]?.id ?? null,
   );
   protected readonly units = computed(() =>
-    orgUnitOptions(this.orgUnits(), this.unitSearch()),
+    orgUnitOptions(
+      this.orgUnits(),
+      this.unitSearch(),
+      this.scoped() ? topUnit(this.orgUnits().map((unit) => unit.path)) : null,
+    ),
   );
   protected readonly draft = computed<UserPredicate | null>(() => {
     const field = this.field();
