@@ -1405,7 +1405,7 @@ test(
                 configPath,
                 operatorPath,
                 '--mock-control',
-                'http://admin-sdk-mock:8080',
+                `http://${mock.name}:8080`,
                 '--issuer',
                 issuer,
                 '--subject',
