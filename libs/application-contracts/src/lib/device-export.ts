@@ -197,6 +197,8 @@ export const deviceExportReceiptSchema = z.strictObject({
   status: z.literal('accepted'),
   /** The devices in the frozen scope. */
   rows: count,
+  /** The selected devices inside the read scope that the export scope leaves out (OU design E12). */
+  omittedCount: count.default(0),
 });
 export type DeviceExportReceipt = z.infer<typeof deviceExportReceiptSchema>;
 
