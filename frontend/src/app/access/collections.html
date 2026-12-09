@@ -107,6 +107,7 @@
             <button
               type="button"
               class="cat-link"
+              [attr.data-collection-id]="collection.collectionId"
               [attr.aria-label]="openCollectionLabel(collection.name)"
               (click)="open(collection, $event)"
             >

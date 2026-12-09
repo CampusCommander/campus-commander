@@ -628,8 +628,8 @@ export const AccessStore = signalStore(
 
       /**
        * One manual hierarchy refresh (Scope item 7). A 409, a 403, a 503, and an unreadable
-       * answer each answer a failure, so the editor keeps the last read and shows the band.
-       * A granted answer replaces the held hierarchy and keeps the draft entries.
+       * answer each answer a failure. A denied or unavailable answer keeps the held hierarchy
+       * and the read time, so only `granted` publishes the new tree.
        */
       const refreshOrgUnits = async (): Promise<
         AccessWriteResult<AccessOrgUnitRefresh>
@@ -646,11 +646,12 @@ export const AccessStore = signalStore(
           const answer = orgUnitRefreshSchema.parse(await response.json());
           if (!current(token, readGeneration))
             return { ok: false, reason: 'unavailable', assignmentCount: null };
-          patchState(store, {
-            orgUnits: { hierarchy: answer.hierarchy, units: answer.units },
-            orgUnitsLoading: false,
-            orgUnitsFailed: false,
-          });
+          if (answer.state === 'granted')
+            patchState(store, {
+              orgUnits: { hierarchy: answer.hierarchy, units: answer.units },
+              orgUnitsLoading: false,
+              orgUnitsFailed: false,
+            });
           return { ok: true, value: answer };
         } catch {
           return { ok: false, reason: 'unavailable', assignmentCount: null };

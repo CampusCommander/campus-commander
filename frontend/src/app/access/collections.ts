@@ -69,6 +69,8 @@ export class AccessCollections implements OnInit {
     readonly row: AccessCollectionListItem | null;
   } | null>(null);
   private opener: HTMLElement | null = null;
+  /** The collection that the open editor edits, so a save returns focus to its row (B1). */
+  private editedCollectionId: string | null = null;
 
   protected readonly canManage = computed(() =>
     this.auth.can('platform-users:manage', { kind: 'platform' }),
@@ -93,6 +95,7 @@ export class AccessCollections implements OnInit {
   protected open(row: AccessCollectionListItem, event: Event): void {
     if (!this.canManage()) return;
     this.opener = event.currentTarget as HTMLElement | null;
+    this.editedCollectionId = row.collectionId;
     this.editor.set({ mode: 'edit', row });
     void this.store.loadCollection(row.collectionId);
     void this.store.loadOrgUnits();
@@ -101,6 +104,7 @@ export class AccessCollections implements OnInit {
   protected createCollection(event: Event): void {
     if (!this.canManage()) return;
     this.opener = event.currentTarget as HTMLElement | null;
+    this.editedCollectionId = null;
     this.editor.set({ mode: 'create', row: null });
     void this.store.loadOrgUnits();
   }
@@ -108,6 +112,7 @@ export class AccessCollections implements OnInit {
   protected closeEditor(): void {
     const opener = this.opener;
     this.opener = null;
+    this.editedCollectionId = null;
     this.editor.set(null);
     this.returnFocus(opener);
   }
@@ -115,22 +120,35 @@ export class AccessCollections implements OnInit {
   /** A create, a save, or a delete reads the list again and shows no note (Scope item 3). */
   protected async changed(): Promise<void> {
     const opener = this.opener;
+    const collectionId = this.editedCollectionId;
     this.opener = null;
+    this.editedCollectionId = null;
     this.editor.set(null);
     await this.store.loadCollections();
-    this.returnFocus(opener);
+    this.returnFocus(opener, collectionId);
   }
 
   protected retry(): void {
     void this.store.loadCollections();
   }
 
-  private returnFocus(opener: HTMLElement | null): void {
+  private returnFocus(
+    opener: HTMLElement | null,
+    collectionId: string | null = null,
+  ): void {
     afterNextRender(
       () => {
         if (this.editor() !== null) return;
+        // A save or a delete rebuilds the table, so the opener element is gone. Re-find the
+        // row of the same collection, then fall back to the page's primary control (B1).
+        const relinked = collectionId
+          ? document.querySelector<HTMLElement>(
+              `[data-collection-id="${collectionId}"]`,
+            )
+          : null;
         const candidates = [
           opener,
+          relinked,
           document.getElementById('create-collection-toolbar'),
           document.getElementById('collections-retry'),
         ];

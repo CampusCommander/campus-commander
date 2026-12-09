@@ -312,7 +312,8 @@ export class AccessCollectionEditor {
     const result = await this.store.refreshOrgUnits();
     if (!this.alive) return;
     this.refreshing.set(false);
-    this.refreshFailed.set(!result.ok);
+    // A denied or unavailable answer keeps the last read and shows the band (Scope item 7).
+    this.refreshFailed.set(!result.ok || result.value.state !== 'granted');
   }
 
   protected dismiss(): void {
