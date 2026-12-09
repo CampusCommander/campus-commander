@@ -11,6 +11,7 @@ import { UsersStore } from './users.store';
 import { UserAttributeGridDraft } from './user-attribute-grid-draft';
 import {
   columnLayoutStorageKey,
+  COLUMN_LAYOUT_STORAGE_GLOBAL,
   resetColumnLayoutDefaults,
   type EntityColumnLayout,
 } from '../entity-kit/entity-column-layout';
@@ -121,7 +122,7 @@ function mounted(
       columnLayoutStorageKey('users', principal),
       JSON.stringify(initial.saved),
     );
-  vi.stubGlobal('localStorage', storage);
+  vi.stubGlobal(COLUMN_LAYOUT_STORAGE_GLOBAL, storage);
   TestBed.configureTestingModule({
     providers: [
       {

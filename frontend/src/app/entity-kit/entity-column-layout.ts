@@ -45,6 +45,9 @@ type ColumnLayoutStorage = Pick<Storage, 'getItem' | 'setItem' | 'removeItem'>;
 /** The `localStorage` prefix of one layout entry. */
 export const COLUMN_LAYOUT_STORAGE_PREFIX = 'cc.grid-layout.';
 
+/** The browser storage global that holds the layout entries. */
+export const COLUMN_LAYOUT_STORAGE_GLOBAL = 'localStorage';
+
 /** The one save delay of a grid (E4). */
 export const COLUMN_LAYOUT_SAVE_DELAY = 300;
 
@@ -102,7 +105,11 @@ export function columnLayoutStorageKey(
 
 function browserStorage(): ColumnLayoutStorage | null {
   try {
-    return globalThis.localStorage ?? null;
+    const globals = globalThis as unknown as Record<
+      string,
+      ColumnLayoutStorage | undefined
+    >;
+    return globals[COLUMN_LAYOUT_STORAGE_GLOBAL] ?? null;
   } catch {
     return null;
   }

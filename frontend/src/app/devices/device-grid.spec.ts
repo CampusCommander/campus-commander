@@ -27,6 +27,7 @@ import {
 import { GROUP_LIMIT, deviceDescriptor } from './device-descriptor';
 import {
   columnLayoutStorageKey,
+  COLUMN_LAYOUT_STORAGE_GLOBAL,
   resetColumnLayoutDefaults,
   type EntityColumnLayout,
 } from '../entity-kit/entity-column-layout';
@@ -486,7 +487,7 @@ function mounted(
       columnLayoutStorageKey('devices', principal),
       JSON.stringify(initial.saved),
     );
-  vi.stubGlobal('localStorage', storage);
+  vi.stubGlobal(COLUMN_LAYOUT_STORAGE_GLOBAL, storage);
   TestBed.configureTestingModule({
     providers: [
       {
