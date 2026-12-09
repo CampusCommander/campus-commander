@@ -1,5 +1,6 @@
 import * as z from 'zod';
 import { grantsSchema } from './authorization';
+import { ASSET_ACTIONS, assetCoverageEntrySchema } from './access';
 
 export const applicationMetadataSchema = z.strictObject({
   phase: z.union([z.literal(1), z.literal(2), z.literal(3)]),
@@ -63,6 +64,13 @@ export const identitySchema = z.strictObject({
   permissions: z.array(permissionSchema).max(3),
   permissionVersion: z.number().int().positive().default(1),
   grants: grantsSchema.default([]),
+  // The coverage entries of the asset actions, in catalog order (S1 design :206, EC13).
+  assetCoverage: z
+    .array(assetCoverageEntrySchema)
+    .max(ASSET_ACTIONS.length)
+    .default([]),
+  // The scope revision of the query cache key (S1 design N5, EC13).
+  scopeRevision: z.number().int().positive().default(1),
   preferences: preferencesSchema,
 });
 export const sessionResponseSchema = z.strictObject({

@@ -1309,4 +1309,15 @@ describe('the users store', () => {
       userId: '110000000000000000002',
     });
   });
+
+  // E8, G13: another sign-in clears the in-memory grid state. The saved layout stays.
+  it('clears the grid state when a different person signs in', () => {
+    const session = signal(sessionFor('actor'));
+    const store = setup(vi.fn(), session);
+    TestBed.tick();
+    store.gridState.set({ partialColumnState: true });
+    session.set(sessionFor('someone-else'));
+    TestBed.tick();
+    expect(store.gridState()).toBeNull();
+  });
 });

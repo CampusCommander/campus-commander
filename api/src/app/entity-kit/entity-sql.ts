@@ -4,6 +4,7 @@
  * Every builder takes the descriptor first and the scope as a required argument. A missing
  * scope throws, so a forgotten argument fails closed (section 6, rule 3).
  */
+import type { Action } from '@campus/application-contracts';
 import type {
   Add,
   EntityDescriptor,
@@ -149,7 +150,7 @@ export function entityWhere<P, S>(
     ...descriptor.predicateClauses(predicates, add),
     ...(group ? groupingOf(descriptor).clauses(group.by, group.keys, add) : []),
   ];
-  const scoped = scopeClause(descriptor, scope);
+  const scoped = scopeClause(descriptor, scope, values);
   if (scoped) clauses.push(scoped);
   if (selection) clauses.push(selectionClause(descriptor, selection, add));
   return clauses.join(' AND ');
@@ -261,7 +262,7 @@ export function entityRowsByIdSql<P, S>(
     ? `${rowsById.recordVersion} AS record_version,`
     : '';
   const extra = rowsById.extraSelect ? `,${rowsById.extraSelect}` : '';
-  const scoped = scopeClause(descriptor, scope);
+  const scoped = scopeClause(descriptor, scope, values);
   return {
     text: `SELECT ${descriptor.idColumn} AS ${joinId},${rowsById.entryVersion} AS entry_version,${record}${columns}${extra} ${descriptor.from} JOIN unnest($2::text[],$3::bigint[]) AS requested(${joinId},version) ON requested.${joinId}=${descriptor.idColumn} WHERE ${descriptor.customerColumn}=$1${scoped ? ` AND ${scoped}` : ''}`,
     values,
@@ -318,11 +319,12 @@ export function entityDetailSql<P, S>(
   id: string,
 ): SqlStatement {
   requireScope(scope);
-  const scoped = scopeClause(descriptor, scope);
+  const values: unknown[] = [customerId, id];
+  const scoped = scopeClause(descriptor, scope, values);
   const extra = descriptor.detailColumns ? `,${descriptor.detailColumns}` : '';
   return {
     text: `SELECT ${descriptor.selectColumns}${extra} ${descriptor.from} WHERE ${descriptor.customerColumn}=$1 AND ${descriptor.idColumn}=$2${scoped ? ` AND ${scoped}` : ''}`,
-    values: [customerId, id],
+    values,
   };
 }
 
@@ -335,10 +337,11 @@ export function entityOrgUnitsSql<P, S>(
   requireScope(scope);
   const alias = aliasOf(descriptor);
   const path = `${alias}.org_unit_path`;
-  const scoped = scopeClause(descriptor, scope);
+  const values: unknown[] = [customerId];
+  const scoped = scopeClause(descriptor, scope, values);
   return {
     text: `SELECT ${path},count(*)::integer AS ${descriptor.countAlias} ${descriptor.from} WHERE ${descriptor.customerColumn}=$1 AND ${alias}.removed_at IS NULL${scoped ? ` AND ${scoped}` : ''} GROUP BY ${path} ORDER BY ${path} LIMIT 10000`,
-    values: [customerId],
+    values,
   };
 }
 
@@ -352,15 +355,20 @@ export function entityInventorySql(
   descriptor: {
     readonly inventory: EntityInventory;
     readonly scopeColumn?: string;
+    readonly readAction?: Action;
   },
   scope: ReadScope,
   customerId: string,
 ): SqlStatement {
   requireScope(scope);
-  const scoped = scopeClause(descriptor, scope);
+  const values: unknown[] = [customerId];
+  // The scoped page total is a later read (S1 design :170). This builder refuses the scoped
+  // member, so a caller cannot serve the FULL_ACCESS count as a scoped count.
+  if (scopeClause(descriptor, scope, values))
+    throw new TypeError('The scoped page total is not built.');
   return {
-    text: `SELECT ${descriptor.inventory.countColumn},observed_at FROM ${descriptor.inventory.table} WHERE customer_id=$1${scoped ? ` AND ${scoped}` : ''}`,
-    values: [customerId],
+    text: `SELECT ${descriptor.inventory.countColumn},observed_at FROM ${descriptor.inventory.table} WHERE customer_id=$1`,
+    values,
   };
 }
 
@@ -444,7 +452,7 @@ export function entitySelectionIdsSql<P, S>(
   const values: unknown[] = [customerId];
   const add = adder(values);
   const chosen = selectionRowsClause(descriptor, selection, add);
-  const scoped = scopeClause(descriptor, scope);
+  const scoped = scopeClause(descriptor, scope, values);
   values.push(limit);
   return {
     text: `SELECT ${descriptor.selectionSelect} ${descriptor.from} WHERE ${descriptor.customerColumn}=$1${scoped ? ` AND ${scoped}` : ''} AND ${chosen} ORDER BY ${descriptor.idColumn} LIMIT $${values.length}`,

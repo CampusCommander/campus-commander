@@ -14,28 +14,37 @@ import {
   backToGrid,
   cellText,
   chips,
+  chooseMenuItem,
   chooseOperator,
   clearFilters,
+  columnShown,
   deselectAll,
   groupBy,
   groupRowElements,
   groupRows,
   headerIds,
+  headerWidth,
   hideColumn,
   identityValues,
+  layoutEntry,
+  layoutKeys,
+  moveColumn,
   nextDetail,
   nextPage,
+  openColumnMenu,
   openDetails,
   openFilterFromHeader,
   openFilterFromMenu,
   openGroup,
   pageNumber,
   removeChip,
+  resizeColumn,
   rows,
   selectAll,
   selectGroup,
   selectedTotal,
   selectionScope,
+  settleColumns,
   showAllRows,
   showAllSelected,
   showColumn,
@@ -624,6 +633,127 @@ test.describe('Devices walk', () => {
         .toBeGreaterThan(0);
       await deselectAll(page);
       await stopGrouping(page, colId, label);
+    }
+  });
+  test('DV-09 column settings survive a reload, and Reset Columns clears them', async ({
+    page,
+    context,
+  }) => {
+    const env = environment();
+    await prepareStep(page, context, env);
+    await openDevices(page);
+    expect(
+      await layoutKeys(page),
+      'This stack holds a saved grid layout. Restart the mock stack for DV-09.',
+    ).toEqual([]);
+
+    try {
+      // The first load draws the definition layout.
+      expect(await columnShown(page, 'Battery')).toBe(true);
+      expect(await columnShown(page, 'Auto-update expiration')).toBe(false);
+
+      // Hide one shown column, show one optional column, move it, and widen it.
+      await hideColumn(page, 'Battery');
+      await showColumn(page, 'Auto-update expiration');
+      const definitionWidth = await headerWidth(
+        page,
+        'devices',
+        'autoUpdateThrough',
+      );
+      await moveColumn(page, 'Auto-update expiration', 'up');
+      await settleColumns(page);
+      await resizeColumn(page, 'devices', 'autoUpdateThrough', 40);
+      await expect
+        .poll(async () => headerWidth(page, 'devices', 'autoUpdateThrough'), {
+          timeout: 60_000,
+        })
+        .toBeGreaterThan(definitionWidth);
+      const changedWidth = await headerWidth(
+        page,
+        'devices',
+        'autoUpdateThrough',
+      );
+
+      // The entry holds the four changes, after the 300 ms save.
+      await expect
+        .poll(
+          async () => {
+            const stored = await layoutEntry(page, 'devices');
+            const moved = stored?.columns.find(
+              (column) => column.colId === 'autoUpdateThrough',
+            );
+            const hidden = stored?.columns.find(
+              (column) => column.colId === 'battery',
+            );
+            return `${moved?.hide}:${moved?.width}:${hidden?.hide}`;
+          },
+          {
+            timeout: 60_000,
+          },
+        )
+        .toBe(`false:${changedWidth}:true`);
+      const saved = await layoutEntry(page, 'devices');
+      expect(saved?.version).toBe(1);
+      expect(
+        saved?.columns.find((column) => column.colId === 'battery'),
+      ).toMatchObject({ hide: true });
+      expect(
+        saved?.columns.find((column) => column.colId === 'autoUpdateThrough'),
+      ).toMatchObject({ hide: false, width: changedWidth });
+      const changedOrder = await headerIds(page);
+      expect(changedOrder.indexOf('autoUpdateThrough')).toBeGreaterThanOrEqual(
+        0,
+      );
+      expect(changedOrder.indexOf('autoUpdateThrough')).toBeLessThan(
+        changedOrder.indexOf('model'),
+      );
+
+      // The reload draws the saved layout.
+      await page.reload();
+      await waitForRows(page, 'devices');
+      expect(await columnShown(page, 'Battery')).toBe(false);
+      expect(await columnShown(page, 'Auto-update expiration')).toBe(true);
+      expect(await headerWidth(page, 'devices', 'autoUpdateThrough')).toBe(
+        changedWidth,
+      );
+      const reloadedOrder = await headerIds(page);
+      expect(reloadedOrder.indexOf('autoUpdateThrough')).toBeGreaterThanOrEqual(
+        0,
+      );
+      expect(reloadedOrder.indexOf('autoUpdateThrough')).toBeLessThan(
+        reloadedOrder.indexOf('model'),
+      );
+      await shot(page, 'DV-09', 'reloaded');
+
+      // Reset Columns returns the definition layout and removes the entry.
+      await openColumnMenu(page, 'model');
+      await chooseMenuItem(page, 'Reset Columns');
+      await expect
+        .poll(async () => layoutEntry(page, 'devices'), { timeout: 60_000 })
+        .toBeNull();
+      await settleColumns(page);
+      expect(await columnShown(page, 'Battery')).toBe(true);
+      expect(await columnShown(page, 'Auto-update expiration')).toBe(false);
+
+      // The next load draws the definition layout.
+      await page.reload();
+      await waitForRows(page, 'devices');
+      expect(await layoutEntry(page, 'devices')).toBeNull();
+      expect(await columnShown(page, 'Battery')).toBe(true);
+      await shot(page, 'DV-09', 'reset');
+    } finally {
+      // The next step opens with this browser profile.
+      if (await layoutEntry(page, 'devices')) {
+        await openColumnMenu(page, 'model');
+        await chooseMenuItem(page, 'Reset Columns');
+        await expect
+          .poll(async () => layoutEntry(page, 'devices'), { timeout: 60_000 })
+          .toBeNull();
+      }
+      expect(
+        await layoutKeys(page),
+        'DV-09 left a saved layout in this browser profile.',
+      ).toEqual([]);
     }
   });
 });
