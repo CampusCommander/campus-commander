@@ -1380,3 +1380,25 @@ REVOKE ALL ON FUNCTION cc.create_access_role(uuid,integer,text,text[],uuid),
   cc.access_role_answer(uuid),cc.access_collection_answer(uuid),cc.access_assignment_answer(uuid),
   cc.check_collection_entries(jsonb),cc.check_collection_units(jsonb,text,uuid),
   cc.record_access_change(uuid,uuid,text,uuid,jsonb,jsonb,uuid[],text) FROM PUBLIC;
+
+-- Section 13: the connection of the access routes (S1 design 3.10, E10).
+-- The access reads need the connected customer and the generation, and the runtime role holds no
+-- SELECT on cc.google_connection. A caller without the named platform action takes 42501 before
+-- any read. The function reads no credential and writes nothing.
+CREATE FUNCTION cc.access_connection(p_actor uuid,p_version integer,p_action text) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,cc AS $$
+DECLARE connection cc.google_connection;
+BEGIN
+  IF p_action IS NULL OR p_action NOT IN ('platform-users:read','platform-users:manage') THEN
+    RAISE EXCEPTION 'The access action is invalid.' USING ERRCODE='22023';
+  END IF;
+  -- The authority check takes the global access lock first (004-application-invitations.sql:23-34).
+  PERFORM cc.invitation_actor(p_actor,p_version,p_action);
+  SELECT * INTO connection FROM cc.google_connection c WHERE c.singleton;
+  IF NOT FOUND THEN RETURN NULL; END IF;
+  RETURN jsonb_build_object('customerId',connection.customer_id,'generation',connection.generation,
+    'active',connection.active);
+END;
+$$;
+
+REVOKE ALL ON FUNCTION cc.access_connection(uuid,integer,text) FROM PUBLIC;
