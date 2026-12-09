@@ -90,7 +90,7 @@ export function reviewScenario(env = process.env) {
     throw new Error(
       `${REVIEW_SCENARIO_VARIABLE}=${OU_ACCESS_SCENARIO} requires CC_CLIENT_REVIEW_GOOGLE=admin-sdk-mock.`,
     );
-  for (const name of ['CC_MOCK_INTEGRATION', 'CC_ENTITY_KIT_TIMING'])
+  for (const name of ['CC_MOCK_INTEGRATION'])
     if (env[name] !== undefined)
       throw new Error(
         `${REVIEW_SCENARIO_VARIABLE}=${OU_ACCESS_SCENARIO} refuses ${name}.`,

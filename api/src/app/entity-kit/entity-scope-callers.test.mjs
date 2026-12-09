@@ -124,10 +124,24 @@ test('Q2: the selection reads bind the limit in the LIMIT placeholder', () => {
   }
 });
 
-test('Q3: the inventory builder refuses the scoped member', () => {
-  assert.throws(
-    () => entityInventorySql(deviceDescriptor, scoped, customer),
-    TypeError,
+test('Q3: the inventory builder counts the scoped page total with the grid WHERE', () => {
+  const statement = entityInventorySql(deviceDescriptor, scoped, customer);
+  assertClause(statement, 'devices:read');
+  // The statement counts the in-scope live rows through the grid WHERE builder, so the page
+  // total and the grid `matching` read one predicate (S1 design 3.6).
+  assert.match(
+    statement.text,
+    /^SELECT \(SELECT count\(\*\)::integer FROM cc\.device_sync_state s JOIN cc\.devices d ON d\.customer_id=s\.customer_id WHERE s\.customer_id=\$1 AND d\.removed_at IS NULL AND EXISTS\(/,
+  );
+  assert.match(
+    statement.text,
+    /\) AS device_count,observed_at FROM cc\.device_sync_state WHERE customer_id=\$1$/,
+  );
+  const users = entityInventorySql(userDescriptor, scoped, customer);
+  assertClause(users, 'users:read');
+  assert.match(
+    users.text,
+    /\) AS user_count,observed_at FROM cc\.user_sync_state WHERE customer_id=\$1$/,
   );
 });
 

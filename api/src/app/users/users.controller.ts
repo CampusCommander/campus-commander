@@ -35,7 +35,6 @@ import {
   USER_ATTRIBUTE_TARGETS_LIMIT,
 } from './user-attribute-previews';
 import { selectionRefreshStatus } from '../entity-kit/entity-selection-refresh';
-import { FULL_ACCESS } from '../entity-kit/entity-scope';
 import { UsersService } from './users.service';
 
 const userIdSchema = z.string().min(1).max(128);
@@ -73,19 +72,20 @@ export class UsersController {
 
   private async currentFor(session: SessionResponse, correlationId: string) {
     const sync = await this.users.sync(session);
+    // The read check reads the coverage of the session, not a direct grant (S1 design 3.3).
     if (sync)
-      await this.auth.authorize(
-        session,
-        'users:read',
-        { kind: 'district', customerId: sync.customerId },
-        correlationId,
-      );
+      await this.auth.authorizeCoverage(session, 'users:read', correlationId);
     return sync;
   }
 
   @Get('sync')
   async sync(@Req() request: AuthenticatedRequest) {
-    return { sync: await this.current(request) };
+    return {
+      sync: await this.users.scopedSync(
+        request.session,
+        await this.current(request),
+      ),
+    };
   }
 
   /** Refresh Users: start one full user sync. */
@@ -95,10 +95,13 @@ export class UsersController {
     if (!current)
       throw new ConflictException({ reason: 'connection-required' });
     return {
-      sync: await this.users.requestSync(
+      sync: await this.users.scopedSync(
         request.session,
-        current,
-        request.correlationId,
+        await this.users.requestSync(
+          request.session,
+          current,
+          request.correlationId,
+        ),
       ),
     };
   }
@@ -208,15 +211,23 @@ export class UsersController {
     const current = await this.current(request);
     if (!current)
       throw new ConflictException({ reason: 'connection-required' });
-    return {
-      refresh: userDomainRefreshSchema.parse(
-        await this.users.domainRefresh.request(
-          FULL_ACCESS,
-          request.session,
-          current,
-          request.correlationId,
-        ),
+    // The refresh takes the scope of one gated read (S1 design 3.3). A missing scope answers
+    // the same 409 as a missing connection.
+    const scope = await this.users.readScope(request.session);
+    if (!scope) throw new ConflictException({ reason: 'connection-required' });
+    const refresh = userDomainRefreshSchema.parse(
+      await this.users.domainRefresh.request(
+        scope,
+        request.session,
+        current,
+        request.correlationId,
       ),
+    );
+    return {
+      refresh: {
+        ...refresh,
+        sync: await this.users.scopedSync(request.session, refresh.sync),
+      },
     };
   }
 

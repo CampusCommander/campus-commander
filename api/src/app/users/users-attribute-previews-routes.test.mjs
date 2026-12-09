@@ -297,6 +297,13 @@ before(async () => {
           'This action requires additional permission.',
         );
     },
+    async authorizeCoverage(_session, action) {
+      checks.push(action);
+      if (!allowed.has(action))
+        throw new ForbiddenException(
+          'This action requires additional permission.',
+        );
+    },
   };
   const connection = {
     async userReadCredential() {

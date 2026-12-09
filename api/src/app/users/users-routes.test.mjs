@@ -159,8 +159,18 @@ before(async () => {
   };
   // Every route resolves the connection first. The reader answers it for each test.
   respond = async (text, values) => {
-    if (text.includes('cc.entity_job_reader'))
-      return { rows: [{ customer_id: customer, generation: 1 }] };
+    if (text.includes('cc.entity_read_scope'))
+      return {
+        rows: [
+          {
+            customer_id: customer,
+            generation: 1,
+            coverage: 'all',
+            scope_revision: 1,
+            covers_domain: true,
+          },
+        ],
+      };
     return routeRespond(text, values);
   };
   routeRespond = defaultRoute;
@@ -211,6 +221,13 @@ before(async () => {
   orchestrationFake = orchestration;
   const auth = {
     async authorize(_session, action) {
+      checks.push(action);
+      if (!allowed.has(action))
+        throw new ForbiddenException(
+          'This action requires additional permission.',
+        );
+    },
+    async authorizeCoverage(_session, action) {
       checks.push(action);
       if (!allowed.has(action))
         throw new ForbiddenException(

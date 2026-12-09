@@ -34,6 +34,21 @@ export function adder(values: unknown[]): Add {
   };
 }
 
+/**
+ * The descriptor fields that the WHERE builder reads (S1 design 3.6, item 7). Every descriptor
+ * holds them, so a builder can take the fields of its statement alone and the scope rules stay
+ * in one place.
+ */
+export interface EntityWhereDescriptor<P, S> {
+  readonly from: string;
+  readonly customerColumn: string;
+  readonly idColumn: string;
+  readonly predicateClauses: (predicates: readonly P[], add: Add) => string[];
+  readonly grouping?: EntityDescriptor<P, S>['grouping'];
+  readonly scopeColumn?: string;
+  readonly readAction?: Action;
+}
+
 /** The table alias of the descriptor, taken from its ID column. */
 function aliasOf(descriptor: { readonly idColumn: string }): string {
   const [alias] = descriptor.idColumn.split('.');
@@ -52,7 +67,7 @@ export function idKeyOf(
 
 /** The grouping of a grouped entity. Any other entity refuses a grouped read. */
 function groupingOf<P, S>(
-  descriptor: EntityDescriptor<P, S>,
+  descriptor: EntityWhereDescriptor<P, S>,
 ): NonNullable<EntityDescriptor<P, S>['grouping']> {
   const grouping = descriptor.grouping;
   if (!grouping) throw new TypeError('This entity has no grouping.');
@@ -64,7 +79,7 @@ function groupingOf<P, S>(
  * additions select rows. Exceptions remove them. An empty selection selects none.
  */
 export function selectionClause<P, S>(
-  descriptor: EntityDescriptor<P, S>,
+  descriptor: EntityWhereDescriptor<P, S>,
   selection: EntitySelection<P>,
   add: Add,
 ): string {
@@ -98,7 +113,7 @@ export function selectionClause<P, S>(
  * because the statement appends them after the chosen rows.
  */
 export function selectionRowsClause<P, S>(
-  descriptor: EntityDescriptor<P, S>,
+  descriptor: EntityWhereDescriptor<P, S>,
   selection: EntitySelection<P>,
   add: Add,
 ): string {
@@ -134,7 +149,7 @@ export function selectionRowsClause<P, S>(
  * clause and no parameter, so the text and the values equal the pre-kit statement.
  */
 export function entityWhere<P, S>(
-  descriptor: EntityDescriptor<P, S>,
+  descriptor: EntityWhereDescriptor<P, S>,
   scope: ReadScope,
   predicates: readonly P[],
   values: unknown[],
@@ -347,27 +362,30 @@ export function entityOrgUnitsSql<P, S>(
 
 /**
  * The sync state row of the entity: its published count and the time of the observation
- * (design section 6.2, N2). FULL_ACCESS adds no clause, so the text equals the statement of
- * the service at the base commit. The scope slot changes nothing today. OU slice S1 supplies
- * the scoped count.
+ * (design section 6.2, N2). FULL_ACCESS keeps its statement byte for byte, so it equals the
+ * statement of the service at the base commit. The scoped member counts the live in-scope rows
+ * with the grid WHERE builder, so the page total and the grid `matching` read one predicate
+ * (S1 design 3.6, item 7).
  */
-export function entityInventorySql(
-  descriptor: {
+export function entityInventorySql<P, S>(
+  descriptor: EntityWhereDescriptor<P, S> & {
     readonly inventory: EntityInventory;
-    readonly scopeColumn?: string;
-    readonly readAction?: Action;
   },
   scope: ReadScope,
   customerId: string,
 ): SqlStatement {
   requireScope(scope);
   const values: unknown[] = [customerId];
-  // The scoped page total is a later read (S1 design :170). This builder refuses the scoped
-  // member, so a caller cannot serve the FULL_ACCESS count as a scoped count.
-  if (scopeClause(descriptor, scope, values))
-    throw new TypeError('The scoped page total is not built.');
+  if (scope.coverage === 'all')
+    return {
+      text: `SELECT ${descriptor.inventory.countColumn},observed_at FROM ${descriptor.inventory.table} WHERE customer_id=$1`,
+      values,
+    };
+  // The scoped count reads the scope clause through the WHERE builder, so an unknown coverage
+  // throws there and no caller serves the FULL_ACCESS count as a scoped count.
+  const where = entityWhere(descriptor, scope, [], values);
   return {
-    text: `SELECT ${descriptor.inventory.countColumn},observed_at FROM ${descriptor.inventory.table} WHERE customer_id=$1`,
+    text: `SELECT (SELECT count(*)::integer ${descriptor.from} WHERE ${where}) AS ${descriptor.inventory.countColumn},observed_at FROM ${descriptor.inventory.table} WHERE customer_id=$1`,
     values,
   };
 }

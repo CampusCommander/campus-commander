@@ -196,7 +196,7 @@ export const userDescriptor: EntityDescriptor<
   detail: userDetail,
   refreshingFilter: "entity_type='user'",
   gateSql:
-    "SELECT r.customer_id,r.generation FROM cc.entity_job_reader($1,$2,'user') r",
+    "SELECT r.customer_id,r.generation,r.coverage,r.scope_revision,r.covers_domain FROM cc.entity_read_scope($1,$2,'user') r",
   selectionSelect: 'u.user_id,u.removed_at',
   countAlias: 'users',
   inventory: { table: 'cc.user_sync_state', countColumn: 'user_count' },

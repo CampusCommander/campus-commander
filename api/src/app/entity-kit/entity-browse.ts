@@ -20,6 +20,7 @@ import type { ReadClient } from './entity-read';
 import type { EntityPager, EntityRowState, Rows } from './entity-pager';
 import { requireScope } from './entity-scope';
 import type { ReadScope } from './entity-scope';
+import type { EntityWhereDescriptor } from './entity-sql';
 import {
   applySelectionOps,
   changeSelection,
@@ -142,11 +143,13 @@ const rowsOf =
     (await client.query(statement.text, statement.values)).rows;
 
 /**
- * The published inventory of the entity (section 6.2, N2). The scope slot changes nothing
- * today. OU slice S1 supplies the scoped count.
+ * The published inventory of the entity (section 6.2, N2). FULL_ACCESS answers the sync state
+ * row. The scoped member counts the live in-scope rows (S1 design 3.6, item 7).
  */
-export async function inventory(
-  descriptor: { readonly inventory: EntityInventory },
+export async function inventory<P, S>(
+  descriptor: EntityWhereDescriptor<P, S> & {
+    readonly inventory: EntityInventory;
+  },
   scope: ReadScope,
   client: ReadClient,
   customerId: string,

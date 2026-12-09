@@ -33,7 +33,6 @@ import { deviceFleetTimeZoneSchema } from './device-fleet-status';
 import { deviceDescriptor } from './device-query';
 import { EntityDomainRefresh } from '../entity-kit/entity-domain-refresh';
 import { selectionRefreshStatus } from '../entity-kit/entity-selection-refresh';
-import { FULL_ACCESS } from '../entity-kit/entity-scope';
 import { DevicesService } from './devices.service';
 
 const deviceIdSchema = z.string().min(1).max(128);
@@ -83,19 +82,20 @@ export class DevicesController {
 
   private async currentFor(session: SessionResponse, correlationId: string) {
     const sync = await this.devices.sync(session);
+    // The read check reads the coverage of the session, not a direct grant (S1 design 3.3).
     if (sync)
-      await this.auth.authorize(
-        session,
-        'devices:read',
-        { kind: 'district', customerId: sync.customerId },
-        correlationId,
-      );
+      await this.auth.authorizeCoverage(session, 'devices:read', correlationId);
     return sync;
   }
 
   @Get('sync')
   async sync(@Req() request: AuthenticatedRequest) {
-    return { sync: await this.current(request) };
+    return {
+      sync: await this.devices.scopedSync(
+        request.session,
+        await this.current(request),
+      ),
+    };
   }
 
   @Post('sync')
@@ -104,10 +104,13 @@ export class DevicesController {
     if (!current)
       throw new ConflictException({ reason: 'connection-required' });
     return {
-      sync: await this.devices.requestSync(
+      sync: await this.devices.scopedSync(
         request.session,
-        current,
-        request.correlationId,
+        await this.devices.requestSync(
+          request.session,
+          current,
+          request.correlationId,
+        ),
       ),
     };
   }
@@ -230,15 +233,23 @@ export class DevicesController {
     const current = await this.current(request);
     if (!current)
       throw new ConflictException({ reason: 'connection-required' });
-    return {
-      refresh: deviceDomainRefreshSchema.parse(
-        await this.domainRefresh.request(
-          FULL_ACCESS,
-          request.session,
-          current,
-          request.correlationId,
-        ),
+    // The refresh takes the scope of one gated read (S1 design 3.3). A missing scope answers
+    // the same 409 as a missing connection.
+    const scope = await this.devices.readScope(request.session);
+    if (!scope) throw new ConflictException({ reason: 'connection-required' });
+    const refresh = deviceDomainRefreshSchema.parse(
+      await this.domainRefresh.request(
+        scope,
+        request.session,
+        current,
+        request.correlationId,
       ),
+    );
+    return {
+      refresh: {
+        ...refresh,
+        sync: await this.devices.scopedSync(request.session, refresh.sync),
+      },
     };
   }
 
