@@ -89,6 +89,8 @@ export async function qualifyAccessRoutes({
   const collections = [];
   const assignments = [];
   const correlations = [];
+  // Every device row that the C and P fixture adds (S1-B5a Scope item 5).
+  const devices = [];
   const saved = {
     connection,
     units: (
@@ -727,6 +729,322 @@ export async function qualifyAccessRoutes({
         404,
       );
     });
+
+    // ---- C1 to C9 and P1 to P4: the paths and the device count of the list read (S1-B5a) ----
+    // The suite publishes its own small tree for these checks, through cc.publish_org_units as
+    // D5 does. Publishing replaces the D tree; the cleanup restores the saved units and paths.
+    const CROOT = unit('03s1b5ax0', 'S1B5a Root', '/', null);
+    const CS = unit('03s1b5ax1', 'S1B5a School', '/S1B5a', CROOT.orgUnitId);
+    const CG = unit('03s1b5ax2', 'S1B5a Group', '/S1B5a/Group', CS.orgUnitId);
+    const CL = unit(
+      '03s1b5ax3',
+      'S1B5a Leaf',
+      '/S1B5a/Group/Leaf',
+      CG.orgUnitId,
+    );
+    const CG2 = unit(
+      '03s1b5ax4',
+      'S1B5a Group Two',
+      '/S1B5a/Group Two',
+      CS.orgUnitId,
+    );
+    const CL2 = unit(
+      '03s1b5ax5',
+      'S1B5a Leaf Two',
+      '/S1B5a/Group Two/Leaf',
+      CG2.orgUnitId,
+    );
+    const CD = unit(
+      '03s1b5ax6',
+      'S1B5a Deleted',
+      '/S1B5a/Deleted',
+      CS.orgUnitId,
+    );
+    const CJ = unit('03s1b5ax7', 'S1B5a Jones', '/S1B5a/Jones', CS.orgUnitId);
+    const CJA = unit(
+      '03s1b5ax8',
+      'S1B5a Jones Annex',
+      '/S1B5a/Jones Annex',
+      CS.orgUnitId,
+    );
+    const CB = unit('03s1b5ax9', 'S1B5a b', '/S1B5a/b', CS.orgUnitId);
+    const CC = unit('03s1b5axa', 'S1B5a C', '/S1B5a/C', CS.orgUnitId);
+    const CA = unit('03s1b5axb', 'S1B5a a', '/S1B5a/a', CS.orgUnitId);
+    const CTREE = [CROOT, CS, CG, CL, CG2, CL2, CD, CJ, CJA, CB, CC, CA];
+    await publish(CTREE, admin);
+
+    // One path per fixture device: a unit path of CTREE, or a path that no unit holds.
+    const CDEVICES = [
+      { deviceId: 's1b5a-school', path: CS.orgUnitPath },
+      { deviceId: 's1b5a-group', path: CG.orgUnitPath },
+      { deviceId: 's1b5a-leaf-1', path: CL.orgUnitPath },
+      { deviceId: 's1b5a-leaf-2', path: CL.orgUnitPath },
+      { deviceId: 's1b5a-group-two', path: CG2.orgUnitPath },
+      { deviceId: 's1b5a-deleted-1', path: CD.orgUnitPath },
+      { deviceId: 's1b5a-deleted-2', path: CD.orgUnitPath },
+      { deviceId: 's1b5a-jones', path: CJ.orgUnitPath },
+      { deviceId: 's1b5a-jones-lower', path: '/S1B5a/jones' },
+      { deviceId: 's1b5a-jones-annex', path: CJA.orgUnitPath },
+      { deviceId: 's1b5a-jones-new', path: '/S1B5a/Jones/New' },
+      { deviceId: 's1b5a-removed', path: CS.orgUnitPath, removed: true },
+    ];
+    for (const item of CDEVICES) {
+      await sql(
+        `INSERT INTO cc.devices(customer_id,device_id,serial_number,org_unit_path,
+          last_entity_sync,removed_at)
+          VALUES($1,$2,$3,$4,clock_timestamp(),CASE WHEN $5 THEN clock_timestamp() END)`,
+        [
+          customer,
+          item.deviceId,
+          `S1B5a ${item.deviceId}`,
+          item.path,
+          item.removed === true,
+        ],
+      );
+      devices.push(item.deviceId);
+    }
+
+    // The fixture collections, through the real save functions as the other checks do.
+    const ownCollection = await collectionOf('S1B5a Own', [
+      entry(CS.orgUnitId),
+    ]);
+    const subtreeCollection = await collectionOf('S1B5a Subtree', [
+      entry(CS.orgUnitId, true),
+    ]);
+    const overlapCollection = await collectionOf('S1B5a Overlap', [
+      entry(CS.orgUnitId, true),
+      entry(CG.orgUnitId, true),
+      entry(CL.orgUnitId),
+    ]);
+    const jonesCollection = await collectionOf('S1B5a Jones', [
+      entry(CJ.orgUnitId),
+    ]);
+    const jonesTwinCollection = await collectionOf('S1B5a Jones Twin', [
+      entry(CJ.orgUnitId),
+    ]);
+    const emptyCollection = await collectionOf('S1B5a Empty', [
+      entry(CL2.orgUnitId),
+    ]);
+    const deletedCollection = await collectionOf('S1B5a Deleted', [
+      entry(CD.orgUnitId),
+    ]);
+    const staleCollection = await collectionOf('S1B5a Stale', [
+      entry(CS.orgUnitId),
+    ]);
+    const orderCollection = await collectionOf('S1B5a Order', [
+      entry(CB.orgUnitId),
+      entry(CC.orgUnitId),
+      entry(CA.orgUnitId),
+    ]);
+    const nullCollection = await collectionOf('S1B5a Null', [
+      entry(CJ.orgUnitId),
+    ]);
+
+    const listItemOf = async (collectionId) =>
+      (await service.collections()).items.find(
+        (item) => item.collectionId === collectionId,
+      );
+    const liveDevicesIn = (paths) =>
+      CDEVICES.filter(
+        (item) => item.removed !== true && paths.includes(item.path),
+      ).length;
+    const schoolSubtree = [
+      CS.orgUnitPath,
+      CG.orgUnitPath,
+      CL.orgUnitPath,
+      CG2.orgUnitPath,
+      CL2.orgUnitPath,
+      CD.orgUnitPath,
+      CJ.orgUnitPath,
+      CJA.orgUnitPath,
+      CB.orgUnitPath,
+      CC.orgUnitPath,
+      CA.orgUnitPath,
+    ];
+
+    await check('C2 include descendants off', async () => {
+      // Precondition: CS holds one live device, and its children hold more.
+      assert.equal(liveDevicesIn([CS.orgUnitPath]), 1);
+      assert.ok(
+        liveDevicesIn([CG.orgUnitPath]) > 0,
+        'the group holds a device',
+      );
+      const item = await listItemOf(ownCollection);
+      assert.deepEqual(item.paths, [CS.orgUnitPath]);
+      assert.equal(item.deviceCount, 1);
+      assert.ok(
+        item.deviceCount < liveDevicesIn(schoolSubtree),
+        'the child devices are not counted',
+      );
+    });
+
+    await check('C3 include descendants on', async () => {
+      const item = await listItemOf(subtreeCollection);
+      assert.deepEqual(item.paths, [CS.orgUnitPath]);
+      assert.equal(item.deviceCount, liveDevicesIn(schoolSubtree));
+      assert.ok(item.deviceCount > liveDevicesIn([CS.orgUnitPath]));
+    });
+
+    await check('C4 overlap counted once', async () => {
+      const item = await listItemOf(overlapCollection);
+      assert.deepEqual(item.paths, [
+        CS.orgUnitPath,
+        CG.orgUnitPath,
+        CL.orgUnitPath,
+      ]);
+      assert.equal(item.deviceCount, liveDevicesIn(schoolSubtree));
+      // The answer is the distinct count of the school subtree, not the sum over the entries:
+      // the group and the leaf sit inside the school entry.
+      assert.equal(
+        item.deviceCount,
+        new Set(
+          CDEVICES.filter(
+            (device) =>
+              device.removed !== true && schoolSubtree.includes(device.path),
+          ).map((device) => device.deviceId),
+        ).size,
+      );
+    });
+
+    await check('C5 exact path', async () => {
+      // Precondition: CJ holds one live device. A device sits at the lower-case path, at the
+      // sibling unit CJA, and at a path under CJ that no unit holds.
+      const item = await listItemOf(jonesCollection);
+      assert.deepEqual(item.paths, [CJ.orgUnitPath]);
+      assert.equal(item.deviceCount, 1);
+      for (const deviceId of [
+        's1b5a-jones-lower',
+        's1b5a-jones-annex',
+        's1b5a-jones-new',
+      ])
+        assert.ok(
+          CDEVICES.some((device) => device.deviceId === deviceId),
+          `${deviceId} is a fixture`,
+        );
+    });
+
+    await check('C6 live devices only', async () => {
+      // Precondition: one live device and one removed device sit at the path of CS.
+      assert.equal(
+        CDEVICES.filter(
+          (item) => item.path === CS.orgUnitPath && item.removed === true,
+        ).length,
+        1,
+      );
+      const item = await listItemOf(ownCollection);
+      assert.equal(item.deviceCount, 1);
+    });
+
+    await check('C7 per collection', async () => {
+      const first = await listItemOf(jonesCollection);
+      const second = await listItemOf(jonesTwinCollection);
+      assert.equal(first.deviceCount, 1);
+      assert.equal(second.deviceCount, 1);
+      assert.deepEqual(first.paths, second.paths);
+    });
+
+    await check('C8 same units as the recompute', async () => {
+      // A role with devices:read and an assignment per collection write the scope paths of the
+      // same unit rule. The live devices at those paths equal the deviceCount.
+      const roleId = await roleOf('S1B5a Scope Reader', ['devices:read']);
+      const scopeReader = await principal('scope-reader');
+      const scopedDevices = async (assignmentId) =>
+        (
+          await sql(
+            `SELECT count(DISTINCT d.device_id)::int AS count
+              FROM cc.access_scope_paths s
+              JOIN cc.devices d ON d.customer_id=$1 AND d.org_unit_path=s.org_unit_path
+              WHERE s.assignment_id=$2 AND s.action='devices:read' AND d.removed_at IS NULL`,
+            [customer, assignmentId],
+          )
+        ).rows[0].count;
+      for (const collectionId of [
+        ownCollection,
+        subtreeCollection,
+        overlapCollection,
+        jonesCollection,
+      ]) {
+        const assignmentId = await assignmentOf(
+          scopeReader,
+          roleId,
+          collectionId,
+        );
+        await recompute([scopeReader]);
+        const item = await listItemOf(collectionId);
+        assert.equal(
+          await scopedDevices(assignmentId),
+          item.deviceCount,
+          `collection ${item.name}`,
+        );
+      }
+    });
+
+    await check('C1 present units only', async () => {
+      // Precondition: CD holds two live devices, and the collection names CD.
+      const before = await listItemOf(deletedCollection);
+      assert.equal(before.deviceCount, 2);
+      assert.equal(before.missingCount, 0);
+      // cc.publish_org_units removes CD. Its two devices stay at the old path, and the missing
+      // entry covers nothing.
+      await publish(
+        CTREE.filter((item) => item.orgUnitId !== CD.orgUnitId),
+        admin,
+      );
+      const after = await listItemOf(deletedCollection);
+      assert.equal(after.deviceCount, 0);
+      assert.equal(after.missingCount, 1);
+      assert.equal(after.entryCount, 1);
+    });
+
+    await check('C9 empty domain', async () => {
+      const emptyItem = await listItemOf(emptyCollection);
+      assert.deepEqual(emptyItem.paths, [CL2.orgUnitPath]);
+      assert.equal(emptyItem.deviceCount, 0);
+      // The collection of C1 is all missing: no count, and its last known path stays.
+      const missingItem = await listItemOf(deletedCollection);
+      assert.equal(missingItem.deviceCount, 0);
+      assert.deepEqual(missingItem.paths, [CD.orgUnitPath]);
+    });
+
+    await check('P1 current path first', async () => {
+      // The migrator writes a stale last known path on a present entry.
+      await sql(
+        `UPDATE cc.org_unit_collection_entries SET last_known_path=$2
+          WHERE collection_id=$1 AND org_unit_id=$3`,
+        [staleCollection, '/S1B5a/Stale', CS.orgUnitId],
+      );
+      const item = await listItemOf(staleCollection);
+      assert.deepEqual(item.paths, [CS.orgUnitPath]);
+    });
+
+    await check('P2 missing entry path', async () => {
+      // The entry of CD, deleted by C1, shows its last known path and no mark.
+      const item = await listItemOf(deletedCollection);
+      assert.deepEqual(item.paths, [CD.orgUnitPath]);
+      assert.equal(item.missingCount, 1);
+      assert.equal(item.deviceCount, 0);
+    });
+
+    await check('P3 stable order', async () => {
+      // The entries were created as /S1B5a/b, /S1B5a/C, and /S1B5a/a.
+      const item = await listItemOf(orderCollection);
+      assert.deepEqual(item.paths, ['/S1B5a/C', '/S1B5a/a', '/S1B5a/b']);
+    });
+
+    await check('P4 no null element', async () => {
+      // A migrator INSERT of a missing entry with a null last known path adds no element. The
+      // list parse of the service proves the answer still matches the contract.
+      await sql(
+        `INSERT INTO cc.org_unit_collection_entries(collection_id,org_unit_id,
+          include_descendants,last_known_path)
+          VALUES($1,'03s1b5axmissing',false,NULL)`,
+        [nullCollection],
+      );
+      const item = await listItemOf(nullCollection);
+      assert.deepEqual(item.paths, [CJ.orgUnitPath]);
+      assert.equal(item.entryCount, 2);
+      assert.equal(item.missingCount, 1);
+    });
   } finally {
     if (outsiderCreated) {
       const adminSession = await connect('postgres', 'cc-app');
@@ -742,6 +1060,9 @@ export async function qualifyAccessRoutes({
         await close(adminSession);
       }
     }
+    await sql('DELETE FROM cc.devices WHERE device_id=ANY($1::text[])', [
+      devices,
+    ]);
     await sql(
       'DELETE FROM cc.access_assignments WHERE principal_id=ANY($1::uuid[]) OR assignment_id=ANY($2::uuid[])',
       [principals, assignments],
