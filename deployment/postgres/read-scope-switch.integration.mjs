@@ -1823,11 +1823,12 @@ export async function qualifyReadScopeSwitch({
       await sql('DELETE FROM cc.user_sync_state WHERE customer_id=$1', [
         customer,
       ]).catch(() => undefined);
+    // One parameter, referenced as $1: an unreferenced $1 leaves PostgreSQL unable to infer the
+    // type (42P18), and the active flag would stay on.
     if (savedConnection)
-      await sql('UPDATE cc.google_connection SET active=$2 WHERE singleton', [
-        customer,
+      await sql('UPDATE cc.google_connection SET active=$1 WHERE singleton', [
         savedConnection.active,
-      ]).catch(() => undefined);
+      ]);
   }
 
   if (failures.length)
