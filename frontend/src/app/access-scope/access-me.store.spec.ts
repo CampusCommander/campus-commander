@@ -253,13 +253,14 @@ describe('the session fence', () => {
     const { store, session, request } = setup({
       response: () => (++reads === 1 ? first.response() : second.response()),
     });
-    store.ensure();
+    const done = store.ensure();
     session.set(person({ scopeRevision: 2 }));
     TestBed.tick();
     expect(request).toHaveBeenCalledTimes(2);
     first.release(answer(['Old collection']));
-    await Promise.resolve();
-    // The settled obsolete read leaves the newer read in its slot, so no third read starts.
+    // The settled obsolete read runs its own cleanup before the next page open.
+    await done;
+    // It leaves the newer read in its slot, so no third read starts.
     store.ensure();
     expect(request).toHaveBeenCalledTimes(2);
     second.release(answer(['North Cluster']));
