@@ -633,11 +633,12 @@ export async function qualifyReadScopeSwitch({
           '/Schools/Smith/Staff',
           '/Schools/Smith/Students',
         ]);
-        const gate = await answer(
-          runtime,
-          "SELECT customer_id,generation FROM cc.entity_job_reader($1,$2,'device')",
-          [tech, ver(tech)],
-        );
+        const gate = (
+          await runtime.query(
+            "SELECT customer_id,generation FROM cc.entity_job_reader($1,$2,'device')",
+            [tech, ver(tech)],
+          )
+        ).rows[0];
         assert.equal(gate.customer_id, customer);
         assert.equal(gate.generation, generation);
       },
@@ -868,7 +869,7 @@ export async function qualifyReadScopeSwitch({
     const storedIds = async (job) =>
       (
         await sql(
-          'SELECT ids,target_count,batch_count FROM cc.entity_sync_jobs WHERE job_id=$1',
+          'SELECT ids,jsonb_array_length(ids) AS target_count,batch_count FROM cc.entity_sync_jobs WHERE job_id=$1',
           [job],
         )
       ).rows[0];
@@ -934,14 +935,15 @@ export async function qualifyReadScopeSwitch({
     await check(
       'P6 job_reader admits scoped jobs:read and refuses scoped users:read',
       async () => {
-        const admitted = await answer(
-          runtime,
-          'SELECT customer_id FROM cc.job_reader($1,$2)',
-          [jobsReader, ver(jobsReader)],
-        );
+        const admitted = (
+          await runtime.query('SELECT customer_id FROM cc.job_reader($1,$2)', [
+            jobsReader,
+            ver(jobsReader),
+          ])
+        ).rows[0];
         assert.equal(admitted.customer_id, customer);
         await rejects(
-          answer(runtime, 'SELECT customer_id FROM cc.job_reader($1,$2)', [
+          runtime.query('SELECT customer_id FROM cc.job_reader($1,$2)', [
             usersOnly,
             ver(usersOnly),
           ]),
@@ -1023,7 +1025,7 @@ export async function qualifyReadScopeSwitch({
       'P7 the scoped holder counts follow users:read and the rest stays global',
       async () => {
         const global = await answer(
-          runtime,
+          migrator,
           'SELECT cc.user_attribute_categories_projection($1) AS result',
           [customer],
         );
