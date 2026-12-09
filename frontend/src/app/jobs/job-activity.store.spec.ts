@@ -26,6 +26,10 @@ const sessionFor = (id: string, grants = ['jobs:read']) => ({
       action,
       scope: { kind: 'district', customerId },
     })),
+    assetCoverage: grants.map((action) => ({
+      action,
+      coverage: 'all' as const,
+    })),
     preferences: { theme: 'light', navigationCollapsed: false },
   },
   csrfToken: 'a'.repeat(64),

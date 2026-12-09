@@ -1,6 +1,7 @@
 import { signal, type WritableSignal } from '@angular/core';
 import { TestBed } from '@angular/core/testing';
 import type { JobPerson, JobSummary } from '@campus/application-contracts';
+import { ASSET_ACTIONS } from '@campus/application-contracts';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { AuthStore } from '../auth.store';
 import { JOBS_PAGE_SIZE, JobsStore, jobsReadable } from './jobs.store';
@@ -17,6 +18,7 @@ const sessionFor = (id: string) => ({
     permissionVersion: 1,
     permissions: [],
     grants: [{ action: 'jobs:read', scope: { kind: 'district', customerId } }],
+    assetCoverage: [{ action: 'jobs:read', coverage: 'all' as const }],
     preferences: { theme: 'light', navigationCollapsed: false },
   },
   csrfToken: 'a'.repeat(64),
@@ -130,7 +132,17 @@ describe('jobsReadable', () => {
   const auth = (grants: { action: string }[] | null, phase = 3) =>
     ({
       metadata: () => ({ phase }),
-      session: () => (grants === null ? null : { identity: { grants } }),
+      session: () =>
+        grants === null
+          ? null
+          : {
+              identity: {
+                grants,
+                assetCoverage: ASSET_ACTIONS.filter((action) =>
+                  grants.some((grant) => grant.action === action),
+                ).map((action) => ({ action, coverage: 'all' as const })),
+              },
+            },
     }) as unknown as InstanceType<typeof AuthStore>;
 
   it('shows Jobs to a jobs:read holder', () => {
