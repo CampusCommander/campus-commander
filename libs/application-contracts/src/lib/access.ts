@@ -292,6 +292,8 @@ export const accessCollectionListSchema = z.strictObject({
         name: accessNameSchema,
         entryCount: z.number().int().nonnegative(),
         missingCount: z.number().int().nonnegative(),
+        paths: z.array(z.string().min(1).max(4096)).max(ACCESS_LIMITS.entries),
+        deviceCount: z.number().int().nonnegative(),
         assignmentCount: z.number().int().nonnegative(),
         revision: z.number().int().positive(),
       }),
