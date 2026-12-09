@@ -34,7 +34,6 @@ const collections: AccessCollectionOption[] = [
   {
     collectionId: COLLECTION_ID,
     name: 'Jones Middle',
-    summary: { paths: ['/Schools/Jones'], deviceCount: 455 },
   },
 ];
 
@@ -132,7 +131,7 @@ it('hides the collection select for a built-in role and sends a null collection'
   });
 });
 
-it('keeps Create disabled for a custom role with no collection and shows the hint', async () => {
+it('keeps Create disabled for a custom role with no collection', async () => {
   const { fixture, element, instance, request, saved } = await openEditor();
   instance.setPrincipal(PRINCIPAL_ID);
   instance.setRole(TECHNICIAN);
@@ -142,7 +141,6 @@ it('keeps Create disabled for a custom role with no collection and shows the hin
   instance.setCollection(COLLECTION_ID);
   fixture.detectChanges();
   expect(button(element, 'Create access assignment').disabled).toBe(false);
-  expect(element.textContent).toContain('/Schools/Jones · 455 devices');
   button(element, 'Create access assignment').click();
   await vi.waitFor(() => {
     fixture.detectChanges();

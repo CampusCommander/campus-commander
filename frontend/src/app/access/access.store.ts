@@ -31,32 +31,6 @@ export type AccessAssignmentRow = z.infer<typeof accessAssignmentRowSchema>;
 type AccessSaveResult = z.infer<typeof accessSaveResultSchema>;
 type AccessDeleteResult = z.infer<typeof accessDeleteResultSchema>;
 
-/** The collection list item that the API parses from `accessCollectionListSchema`. */
-export type AccessCollectionListItem = AccessCollectionList['items'][number];
-
-/**
- * The two summary keys of a collection list item (S1-F1 Scope item 7). The collection
- * summary card adds them to the shared schema; this page reads them only when both exist.
- */
-export interface AccessCollectionSummary {
-  readonly paths: readonly string[];
-  readonly deviceCount: number;
-}
-
-/** The summary of one collection item, or null while the schema does not carry it. */
-export function collectionSummary(
-  item: AccessCollectionListItem,
-): AccessCollectionSummary | null {
-  const extended = item as AccessCollectionListItem &
-    Partial<AccessCollectionSummary>;
-  if (
-    !Array.isArray(extended.paths) ||
-    typeof extended.deviceCount !== 'number'
-  )
-    return null;
-  return { paths: extended.paths, deviceCount: extended.deviceCount };
-}
-
 /** The reasons of a refused write: the server reasons plus the transport kinds. */
 export type AccessWriteFailureReason =
   | z.infer<typeof accessRejectionSchema>['reason']

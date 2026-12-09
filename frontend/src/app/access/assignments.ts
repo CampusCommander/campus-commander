@@ -12,10 +12,7 @@ import { MatButtonModule } from '@angular/material/button';
 import { AuthStore } from '../auth.store';
 import {
   AccessStore,
-  collectionSummary,
   type AccessAssignmentRow,
-  type AccessCollectionListItem,
-  type AccessCollectionSummary,
 } from './access.store';
 import { AccessHelp } from './access-help';
 import {
@@ -122,7 +119,6 @@ export class AccessAssignments implements OnInit {
     return (list?.items ?? []).map((item) => ({
       collectionId: item.collectionId,
       name: item.name,
-      summary: this.summaryOf(item),
     }));
   });
 
@@ -244,12 +240,6 @@ export class AccessAssignments implements OnInit {
       },
       { injector: this.injector },
     );
-  }
-
-  private summaryOf(
-    item: AccessCollectionListItem,
-  ): AccessCollectionSummary | null {
-    return collectionSummary(item);
   }
 
   private refusalText(reason: string, kind: 'role' | 'assignment'): string {

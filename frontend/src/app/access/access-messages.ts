@@ -100,14 +100,6 @@ export function removeAssignmentLabel(name: string): string {
   return `Remove access assignment of ${name}`;
 }
 
-/** The hint under the collection select (Scope item 7, notes :187). */
-export function collectionHintText(
-  paths: readonly string[],
-  deviceCount: number,
-): string {
-  return `${paths.join(', ')} · ${deviceCount} devices`;
-}
-
 /** The refusal texts of Scope item 9, by reason. */
 export const REFUSAL_TEXTS = {
   'name-taken': 'Another role has this name.',

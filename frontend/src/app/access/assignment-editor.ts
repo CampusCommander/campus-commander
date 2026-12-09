@@ -14,7 +14,6 @@ import { MatFormFieldModule } from '@angular/material/form-field';
 import { MatSelectModule } from '@angular/material/select';
 import {
   AccessStore,
-  type AccessCollectionSummary,
   type AccessWriteFailure,
 } from './access.store';
 import { AccessHelp } from './access-help';
@@ -29,7 +28,6 @@ import {
   REFUSAL_TEXTS,
   ROLE_LABEL,
   ORG_UNIT_COLLECTION_LABEL,
-  collectionHintText,
 } from './access-messages';
 
 /** One choice of the Platform user select. */
@@ -50,13 +48,11 @@ export interface AccessRoleOption {
 export interface AccessCollectionOption {
   readonly collectionId: string;
   readonly name: string;
-  readonly summary: AccessCollectionSummary | null;
 }
 
 /**
  * The assignment editor of state 06 (S1-F1 Scope item 7). The 480 px dialog holds three
- * selects. The collection select shows for a custom role only, and its hint reads the paths
- * and device count of the chosen collection item.
+ * selects. The collection select shows for a custom role only.
  */
 @Component({
   selector: 'app-access-assignment-editor',
@@ -108,18 +104,6 @@ export class AccessAssignmentEditor {
       this.roles().find((role) => role.roleId === this.roleId())
         ?.needsCollection ?? false,
   );
-  private readonly chosenCollection = computed(
-    () =>
-      this.collections().find(
-        (collection) => collection.collectionId === this.collectionId(),
-      ) ?? null,
-  );
-  protected readonly collectionHint = computed(() => {
-    const summary = this.chosenCollection()?.summary;
-    return summary
-      ? collectionHintText(summary.paths, summary.deviceCount)
-      : '';
-  });
   protected readonly stateText = computed(() => this.actionError());
   protected readonly createDisabled = computed(
     () =>
