@@ -5,7 +5,10 @@ import {
 } from '@nestjs/common';
 import {
   identitySchema,
+  ASSET_ACTIONS,
   type Action,
+  type AssetAction,
+  type AssetCoverage,
   type ResourceScope,
   type Permission,
   type Preferences,
@@ -16,12 +19,12 @@ import { z } from 'zod';
 import * as oidc from 'openid-client';
 import { ConfigurationService } from '../configuration/configuration.service';
 import { DatabaseService } from '../database/database.service';
-import { logSwallowedError } from '../error-log';
+import { logSwallowedError, withoutMark } from '../error-log';
 import { CacheService } from '../cache/cache.service';
 import { EnrollmentService } from './enrollment.service';
 import { InvitationService } from './invitation.service';
 import { AccessChangedException } from './access-changed.errors';
-import { authorizeAction } from './authorize-action';
+import { authorizeAction, authorizeCoverage } from './authorize-action';
 import {
   accessChangedEntry,
   accessChangedSeconds,
@@ -93,6 +96,19 @@ export function readCookie(
   if (matches.length !== 1) return undefined;
   const value = matches[0].slice(name.length + 1);
   return /^[a-f0-9]{64}$/.test(value) ? value : undefined;
+}
+
+/**
+ * The coverage entries of an identity, in the catalog order of `ASSET_ACTIONS` (S1 design :206).
+ * A row without the column answers undefined, so the schema default applies.
+ */
+function catalogOrder(entries: unknown): unknown {
+  if (!Array.isArray(entries)) return entries;
+  const position = (entry: unknown) => {
+    const action = (entry as { action?: string } | null)?.action ?? '';
+    return ASSET_ACTIONS.indexOf(action as AssetAction);
+  };
+  return [...entries].sort((left, right) => position(left) - position(right));
 }
 
 @Injectable()
@@ -281,13 +297,18 @@ export class AuthService {
       );
       throw new UnauthorizedException('Your session expired. Sign in again.');
     }
-    const result = await this.database.connection.query(
-      this.configuration.deployment?.phase === 3
-        ? `SELECT p.*, COALESCE((SELECT jsonb_agg(jsonb_build_object('action',g.action,'scope',g.scope) ORDER BY g.action,g.scope)
-            FROM cc.application_grants g WHERE g.principal_id=p.id),'[]'::jsonb) AS grants
+    const result = await withoutMark(() =>
+      this.database.connection.query(
+        this.configuration.deployment?.phase === 3
+          ? `SELECT p.*, COALESCE((SELECT jsonb_agg(jsonb_build_object('action',g.action,'scope',g.scope) ORDER BY g.action,g.scope)
+            FROM cc.application_grants g WHERE g.principal_id=p.id),'[]'::jsonb) AS grants,
+            COALESCE((SELECT jsonb_agg(jsonb_build_object('action',c.action,'coverage',c.coverage))
+              FROM (SELECT a.action,cc.asset_coverage(p.id,p.permission_version,a.action) AS coverage
+                FROM cc.asset_actions a) c WHERE c.coverage IS NOT NULL),'[]'::jsonb) AS asset_coverage
            FROM cc.application_principals p WHERE p.id=$1 AND p.enabled`
-        : 'SELECT * FROM cc.application_principals WHERE id=$1 AND enabled',
-      [session.principalId],
+          : 'SELECT * FROM cc.application_principals WHERE id=$1 AND enabled',
+        [session.principalId],
+      ),
     );
     const principal = result.rows[0];
     if (
@@ -315,6 +336,8 @@ export class AuthService {
       permissions: principal.permissions,
       permissionVersion: principal.permission_version,
       grants: principal.grants ?? [],
+      assetCoverage: catalogOrder(principal.asset_coverage),
+      scopeRevision: principal.scope_revision,
       preferences: principal.preferences,
     });
     if (!identity.permissions.includes(permission)) {
@@ -377,6 +400,27 @@ export class AuthService {
       session,
       action,
       resource,
+      correlationId,
+    );
+  }
+
+  /**
+   * The coverage of one asset action for the session (S1 design :140, :146). It reads only
+   * `assetCoverage`, never the direct grants, and it writes one denial row before its 403.
+   */
+  async authorizeCoverage(
+    session: SessionResponse,
+    action: AssetAction,
+    correlationId: string,
+  ): Promise<AssetCoverage> {
+    return authorizeCoverage(
+      {
+        phase: this.configuration.deployment?.phase,
+        audit: (event, id, actorId, detail) =>
+          this.database.audit(event, id, actorId, detail),
+      },
+      session,
+      action,
       correlationId,
     );
   }
