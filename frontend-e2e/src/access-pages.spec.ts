@@ -10,7 +10,7 @@ import { installLiveStreams } from './live-streams';
  * and B3 checks one request per write.
  */
 
-const scratch = process.env['ACCESS_SHOTS'] ?? 'test-results/access-shots';
+const scratch = process.env['ACCESS_SHOTS'] ?? 'dist/access-shots';
 test.beforeAll(() => mkdirSync(scratch, { recursive: true }));
 test.use({
   viewport: { width: 1440, height: 900 },
