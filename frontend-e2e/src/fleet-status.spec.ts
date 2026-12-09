@@ -619,6 +619,8 @@ test('draws the overview and places the navigation item after Users', async ({
     'Schools',
     'Platform access',
     'Platform invitations',
+    'Roles',
+    'Access assignments',
   ]);
   await expect(
     page.locator('footer a', { hasText: 'Services ready' }),

@@ -1,0 +1,135 @@
+<div class="picker-scrim" aria-hidden="true" (click)="dismiss()"></div>
+<div class="picker-wrap">
+  <section
+    class="dlg"
+    role="dialog"
+    aria-modal="true"
+    aria-labelledby="assignment-editor-title"
+    cdkTrapFocus
+    [cdkTrapFocusAutoCapture]="true"
+    (keydown)="keydown($event)"
+  >
+    <header class="dlg-head">
+      <div class="dlg-titles">
+        <h2 id="assignment-editor-title" tabindex="-1" cdkFocusInitial>
+          {{ CREATE_ASSIGNMENT_LABEL }}
+        </h2>
+      </div>
+      <div class="dlg-tools">
+        <button
+          mat-icon-button
+          type="button"
+          [attr.aria-label]="ASSIGNMENTS_HELP_LABEL"
+          aria-controls="assignment-editor-help"
+          [attr.aria-expanded]="helpOpen()"
+          [class.help-on]="helpOpen()"
+          (click)="helpOpen.set(!helpOpen())"
+        >
+          <span class="material-symbols-outlined" aria-hidden="true">info</span>
+        </button>
+        <button
+          mat-icon-button
+          type="button"
+          [attr.aria-label]="CLOSE_LABEL"
+          (click)="dismiss()"
+        >
+          <span class="material-symbols-outlined" aria-hidden="true"
+            >close</span
+          >
+        </button>
+      </div>
+    </header>
+
+    @if (helpOpen()) {
+    <div class="dlg-help">
+      <app-access-help
+        id="assignment-editor-help"
+        titleId="assignment-editor-help-title"
+        [title]="ASSIGNMENTS_HELP.title"
+        [intro]="ASSIGNMENTS_HELP.intro"
+        [rules]="ASSIGNMENTS_HELP.rules"
+      />
+    </div>
+    }
+
+    <div class="dlg-main">
+      <div class="dlg-body">
+        @if (prerequisitesFailed()) {
+        <section class="editor-error" role="alert">
+          <p>{{ ACCESS_UNAVAILABLE_TEXT }}</p>
+          <button
+            mat-stroked-button
+            type="button"
+            (click)="retryPrerequisites()"
+          >
+            {{ TRY_AGAIN_LABEL }}
+          </button>
+        </section>
+        }
+        <div class="stack">
+          <mat-form-field appearance="outline" subscriptSizing="dynamic">
+            <mat-label>{{ PLATFORM_USER_LABEL }}</mat-label>
+            <mat-select
+              [value]="principalId()"
+              (selectionChange)="setPrincipal($event.value)"
+            >
+              @for (principal of principals(); track principal.id) {
+              <mat-option [value]="principal.id"
+                >{{ principal.displayName }}</mat-option
+              >
+              }
+            </mat-select>
+          </mat-form-field>
+
+          <mat-form-field appearance="outline" subscriptSizing="dynamic">
+            <mat-label>{{ ROLE_LABEL }}</mat-label>
+            <mat-select
+              [value]="roleId()"
+              (selectionChange)="setRole($event.value)"
+            >
+              @for (role of roles(); track role.roleId) {
+              <mat-option [value]="role.roleId">{{ role.name }}</mat-option>
+              }
+            </mat-select>
+          </mat-form-field>
+
+          @if (needsCollection()) {
+          <mat-form-field appearance="outline" subscriptSizing="dynamic">
+            <mat-label>{{ ORG_UNIT_COLLECTION_LABEL }}</mat-label>
+            <mat-select
+              [value]="collectionId()"
+              (selectionChange)="setCollection($event.value)"
+            >
+              @for (collection of collections(); track collection.collectionId)
+              {
+              <mat-option [value]="collection.collectionId"
+                >{{ collection.name }}</mat-option
+              >
+              }
+            </mat-select>
+          </mat-form-field>
+          }
+        </div>
+      </div>
+    </div>
+
+    <footer class="dlg-actions">
+      @if (stateText(); as state) {
+      <p class="dlg-state error" role="status">{{ state }}</p>
+      } @else {
+      <div class="dlg-state"></div>
+      }
+      <button mat-button type="button" (click)="dismiss()">
+        {{ CANCEL_LABEL }}
+      </button>
+      <button
+        mat-flat-button
+        type="button"
+        [disabled]="createDisabled()"
+        (click)="create()"
+      >
+        {{ CREATE_ASSIGNMENT_LABEL }}
+      </button>
+    </footer>
+  </section>
+</div>

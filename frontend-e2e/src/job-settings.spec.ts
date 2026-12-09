@@ -396,6 +396,8 @@ test('draws frame 01, the fresh installation, and places the navigation entry', 
     'Schools',
     'Platform access',
     'Platform invitations',
+    'Roles',
+    'Access assignments',
   ]);
   expect(labels.indexOf('Job settings')).toBe(
     labels.indexOf('Customer settings') + 1,

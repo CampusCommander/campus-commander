@@ -1,0 +1,13 @@
+/*
+ * The assignment editor of state 06 (S1-F1 Scope item 7). The dialog shell and the approved
+ * measurements are in `access-dialog.css` (mockup :2811-2850); this file keeps the one field
+ * per line of choice 8.
+ */
+.dlg .stack .mat-mdc-form-field {
+  width: 100%;
+}
+
+/* A failed select read adds its retry above the fields in the same body. */
+.dlg-body > .editor-error + .stack {
+  margin-block-start: var(--cc-space-lg);
+}
