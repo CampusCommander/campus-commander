@@ -99,6 +99,48 @@ The recorded run published 60,000 devices in 493.6 seconds.
 The run writes `dist/client-review/admin-sdk-mock-run.json` with the tier, the device count, the sync duration, the checked battery, and the mock quota counters.
 [The scale record](admin-sdk-mock.md#scale-observation) holds the numbers and the quota counters.
 
+## Review OrgUnit-scoped access
+
+The `client-review-ou-access` target serves the OrgUnit-scoped scenario of S1 design section 3.12.
+
+```sh
+npm exec -- nx run api-e2e:client-review-ou-access
+```
+
+The harness starts the mock with the tier `empty`, the seed `campus-commander-ou-access`, the district `Example District`, and the domain `example.org`.
+The fixture domain holds these OrgUnits and devices:
+
+| OrgUnit                   | Devices |
+| ------------------------- | ------- |
+| `/Schools/Smith/Students` | 420     |
+| `/Schools/Smith/Staff`    | 35      |
+| `/Schools/Jones/Students` | 380     |
+| `/District Office`        | 12      |
+
+The mock creates `/Schools/Smith` and `/Schools/Jones` as the parents of those units.
+The fixture domain holds 847 devices and no Google user beside the mock administrator.
+
+The harness connects the mock credential as the review administrator.
+It runs the full device sync and the full user sync, then waits for each sync to end `ready`.
+It then runs `deployment/operations/seed-access.mjs` on the review network.
+The seed creates two platform users and the access rows of baseline section 8:
+
+| Person   | Role                | Collection       |
+| -------- | ------------------- | ---------------- |
+| Lee Tran | Building Technician | Smith Elementary |
+| Ana Diaz | Tech Lead           | North Cluster    |
+
+The seed counts 455 devices for Lee Tran and 835 devices for Ana Diaz.
+The banner prints `Review scenario: ou-access` and one line per seeded person.
+
+Sign in as **Lee Tran** or **Ana Diaz** on the simulated provider page.
+
+Building Technician holds Device Export in state 17.
+To review the note box of state 08, an administrator removes Device Export on the Roles page first.
+
+The scripted walks run on the default mock stack (`api-e2e:client-review-mock`).
+This target serves the OrgUnit-scoped review only.
+
 ## Review the features
 
 - **Your account:** Follow the task links. Change the theme and collapse the navigation.

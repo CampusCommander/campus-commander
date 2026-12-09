@@ -90,6 +90,10 @@ import {
   reviewIdentityPage,
 } from './client-review-identity.mjs';
 import { qualificationHeldSignIn } from './qualification-sign-in.mjs';
+import {
+  prepareOuAccessReview,
+  reviewScenario as selectedReviewScenario,
+} from './ou-access-review.mjs';
 
 const docker = (...args) =>
   execFileSync('docker', args, {
@@ -190,6 +194,9 @@ assert.ok(
   !entityKitTiming || !mockIntegration,
   'CC_ENTITY_KIT_TIMING=1 refuses CC_MOCK_INTEGRATION=1.',
 );
+// The review scenario of S1 design section 3.12. An unset variable answers
+// null, and a conflicting run throws before the stack starts.
+const scenario = selectedReviewScenario(process.env);
 const applicationPhase = Number(process.env.CC_AUTH_PHASE ?? 2);
 assert.ok([2, 3].includes(applicationPhase));
 assert.ok(!clientReview || (applicationPhase === 3 && !packaged));
@@ -768,6 +775,7 @@ test(
             names,
             nodeImage,
             ...mockReviewSettings(),
+            scenario,
           })
         : null;
       mockWatch = mock?.watch ?? null;
@@ -1084,6 +1092,27 @@ test(
             confirmation: 'grant-platform-administrator',
           }),
         );
+        // The scenario of S1 design section 3.12 runs after the review
+        // administrator exists: both full syncs, the seed, and two sign-ins.
+        const scenarioRun =
+          scenario === 'ou-access'
+            ? await startup(() =>
+                prepareOuAccessReview({
+                  request,
+                  ca,
+                  publicOrigin,
+                  issuer,
+                  mock,
+                  network,
+                  directory,
+                  configPath,
+                  operatorPath,
+                  secretRoot,
+                  docker,
+                  nodeImage,
+                }),
+              )
+            : null;
         const key = generateKeyPairSync('rsa', { modulusLength: 2048 });
         const sampleKeyPath = mock
           ? mock.keyFile
@@ -1123,6 +1152,7 @@ test(
                 : 'administrator@fixture.invalid',
               googleServices: mock ? 'admin-sdk-mock' : 'synthetic',
               data: 'disposable',
+              ...(scenarioRun ? { scenario } : {}),
               ...(mock
                 ? {
                     googleBackend: `admin-sdk-mock ${mock.version}`,
@@ -1140,6 +1170,27 @@ test(
           { mode: 0o600 },
         );
         process.stdout.write(`\nClient review: ${publicOrigin}\n`);
+        if (scenarioRun) {
+          process.stdout.write(`Review scenario: ${scenario}\n`);
+          for (const person of scenarioRun.seed.people) {
+            const assignment = scenarioRun.seed.assignments.find(
+              (entry) => entry.principalId === person.principalId,
+            );
+            const counted = scenarioRun.seed.counts.find(
+              (entry) => entry.principalId === person.principalId,
+            );
+            assert.ok(assignment, 'The seed answer names no assignment.');
+            assert.ok(counted, 'The seed answer names no device count.');
+            process.stdout.write(
+              `Review person: ${person.displayName}, ${assignment.role}, ${assignment.collection}, ${counted.devices} devices\n`,
+            );
+          }
+          process.stdout.write(
+            `Review seed: ${JSON.stringify(scenarioRun.seed)}\n`,
+          );
+          for (const read of scenarioRun.sessions)
+            process.stdout.write(`Review session: ${JSON.stringify(read)}\n`);
+        }
         if (mock) {
           process.stdout.write(
             `Google backend: admin-sdk-mock ${mock.version}, tier ${mock.tier}, ${mock.deviceCount} devices\n`,
