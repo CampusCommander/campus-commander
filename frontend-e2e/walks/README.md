@@ -58,6 +58,7 @@ A Refresh against a real installation changes a real customer.
 | `20-devices.walk.ts`      | DV-01 to DV-08: columns, filters, details, battery classes, the designed states, selection, paging, and grouping             |
 | `30-users.walk.ts`        | US-01: the user grid, an attribute column, its filter, selection, refresh, and details                                       |
 | `40-live-rows.walk.ts`    | LR-01 and LR-02: a removed device and a removed user leave their grid during a refresh                                       |
+| `50-access.walk.ts`       | AC-01 to AC-03: the roles list and empty card, a role create-edit-delete, and an assignment create and delete                |
 
 LR-01 and LR-02 bound the row removal and the count change to 10 seconds after the terminal sync observation.
 The grid reads rows after the sync ends.
