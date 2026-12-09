@@ -1380,6 +1380,13 @@ test(
                       : 0),
               )[0];
             assert.ok(chosen, 'No unit subtree fits the timing quarter.');
+            const mockAddress = docker(
+              'inspect',
+              '-f',
+              `{{(index .NetworkSettings.Networks "${network}").IPAddress}}`,
+              mock.name,
+            ).trim();
+            assert.match(mockAddress, /^\d+\.\d+\.\d+\.\d+$/);
             process.stdout.write(
               `grid page timing unit: ${chosen.path} with ${chosen.devices} devices\n`,
             );
@@ -1389,6 +1396,10 @@ test(
                 '--rm',
                 '--network',
                 network,
+                // The control API accepts its own name only, and the scenario alias does
+                // not exist here, so the seed reaches the mock under that name.
+                '--add-host',
+                `admin-sdk-mock:${mockAddress}`,
                 '--user',
                 `${process.getuid()}:${process.getgid()}`,
                 '--workdir',
@@ -1405,7 +1416,7 @@ test(
                 configPath,
                 operatorPath,
                 '--mock-control',
-                `http://${mock.name}:8080`,
+                'http://admin-sdk-mock:8080',
                 '--issuer',
                 issuer,
                 '--subject',
