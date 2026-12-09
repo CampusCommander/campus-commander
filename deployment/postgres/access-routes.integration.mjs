@@ -784,6 +784,7 @@ export async function qualifyAccessRoutes({
       { deviceId: 's1b5a-deleted-2', path: CD.orgUnitPath },
       { deviceId: 's1b5a-jones', path: CJ.orgUnitPath },
       { deviceId: 's1b5a-jones-lower', path: '/S1B5a/jones' },
+      { deviceId: 's1b5a-jones-lower-2', path: '/S1B5a/jones' },
       { deviceId: 's1b5a-jones-annex', path: CJA.orgUnitPath },
       { deviceId: 's1b5a-jones-new', path: '/S1B5a/Jones/New' },
       { deviceId: 's1b5a-removed', path: CS.orgUnitPath, removed: true },
