@@ -1,0 +1,11 @@
+/*
+ * The assignment editor of state 06 (S1-F1 Scope item 7). The dialog shell is in
+ * `access-dialog.css`; this file adds the 480 px form measurements of choice 8.
+ */
+.dlg .dlg-body {
+  padding-block-start: var(--cc-space-xs);
+}
+
+.dlg .stack .mat-mdc-form-field {
+  width: 100%;
+}

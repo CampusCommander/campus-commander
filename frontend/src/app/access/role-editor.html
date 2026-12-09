@@ -1,0 +1,164 @@
+<div class="picker-scrim" aria-hidden="true" (click)="dismiss()"></div>
+<div class="picker-wrap">
+  <section
+    class="dlg is-wide"
+    role="dialog"
+    aria-modal="true"
+    aria-labelledby="role-editor-title"
+    [attr.aria-describedby]="subtitle() ? 'role-editor-sub' : null"
+    cdkTrapFocus
+    [cdkTrapFocusAutoCapture]="true"
+    (keydown)="keydown($event)"
+  >
+    <header class="dlg-head">
+      <div class="dlg-titles">
+        <h2 id="role-editor-title" tabindex="-1" cdkFocusInitial>
+          {{ title() }}
+        </h2>
+        @if (subtitle(); as sub) {
+        <p class="dlg-sub" id="role-editor-sub">{{ sub }}</p>
+        }
+      </div>
+      <div class="dlg-tools">
+        <button
+          mat-icon-button
+          type="button"
+          [attr.aria-label]="ROLES_HELP_LABEL"
+          aria-controls="role-editor-help"
+          [attr.aria-expanded]="helpOpen()"
+          [class.help-on]="helpOpen()"
+          (click)="helpOpen.set(!helpOpen())"
+        >
+          <span class="material-symbols-outlined" aria-hidden="true">info</span>
+        </button>
+        <button
+          mat-icon-button
+          type="button"
+          [attr.aria-label]="CLOSE_LABEL"
+          (click)="dismiss()"
+        >
+          <span class="material-symbols-outlined" aria-hidden="true"
+            >close</span
+          >
+        </button>
+      </div>
+    </header>
+
+    @if (helpOpen()) {
+    <div class="dlg-help">
+      <app-access-help
+        id="role-editor-help"
+        titleId="role-editor-help-title"
+        [title]="ROLES_HELP.title"
+        [intro]="ROLES_HELP.intro"
+        [rules]="ROLES_HELP.rules"
+      />
+    </div>
+    }
+
+    <div class="dlg-main">
+      <div class="dlg-body">
+        @if (mode() === 'create' || detail()) {
+        <div class="dstep">
+          <div class="name-row">
+            <mat-form-field appearance="outline" subscriptSizing="dynamic">
+              <mat-label>{{ ROLE_NAME_LABEL }}</mat-label>
+              <input
+                matInput
+                type="text"
+                autocomplete="off"
+                [value]="name()"
+                [attr.aria-invalid]="nameError() ? 'true' : null"
+                [attr.aria-describedby]="
+                  nameError() ? 'role-name-error' : null
+                "
+                (input)="setName($event)"
+              />
+            </mat-form-field>
+          </div>
+          @if (nameError(); as error) {
+          <p class="field-error" id="role-name-error" role="alert">
+            {{ error }}
+          </p>
+          }
+
+          <section aria-labelledby="role-permissions-title">
+            <h3 id="role-permissions-title" class="list-label">
+              {{ PERMISSIONS_LABEL }}
+            </h3>
+            <div class="perm-groups">
+              @for (panel of panels(); track panel.key) {
+              <div class="perm-group">
+                <h4 class="perm-head">
+                  {{ panel.label }}
+                  <span class="count"
+                    >{{ panel.checked }} of {{ panel.total }}</span
+                  >
+                </h4>
+                <ul class="perm-list">
+                  @for (row of panel.rows; track row.action) {
+                  <li class="perm">
+                    <mat-checkbox
+                      [checked]="row.checked"
+                      [disabled]="row.locked"
+                      [aria-label]="row.label"
+                      (change)="toggle(row.action, $event.checked)"
+                    />
+                    <div class="txt">
+                      <span class="name">{{ row.label }}</span>
+                      @if (row.wholeDomain) {
+                      <span class="why">
+                        <span
+                          class="material-symbols-outlined"
+                          aria-hidden="true"
+                          >public</span
+                        >{{ WHOLE_DOMAIN_LABEL }}
+                      </span>
+                      } @else if (row.why) {
+                      <span class="why">{{ row.why }}</span>
+                      }
+                    </div>
+                  </li>
+                  }
+                </ul>
+              </div>
+              }
+            </div>
+          </section>
+        </div>
+        }
+      </div>
+    </div>
+
+    <footer class="dlg-actions">
+      @if (mode() === 'edit') {
+      <button
+        mat-stroked-button
+        type="button"
+        class="destructive"
+        [disabled]="deleteDisabled()"
+        (click)="deleteRole()"
+      >
+        {{ DELETE_ROLE_LABEL }}
+      </button>
+      } @if (stateText(); as state) {
+      <p class="dlg-state" [class.error]="stateError()" role="status">
+        {{ state }}
+      </p>
+      } @else {
+      <div class="dlg-state"></div>
+      }
+      <button mat-button type="button" (click)="dismiss()">
+        {{ CANCEL_LABEL }}
+      </button>
+      <button
+        mat-flat-button
+        type="button"
+        [disabled]="saveDisabled()"
+        (click)="save()"
+      >
+        {{ SAVE_ROLE_LABEL }}
+      </button>
+    </footer>
+  </section>
+</div>

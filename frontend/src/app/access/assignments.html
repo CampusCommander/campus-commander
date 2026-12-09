@@ -1,0 +1,145 @@
+<div class="settings-page">
+  <header class="page-header">
+    <h1>{{ ASSIGNMENTS_TITLE }}</h1>
+    <p class="subtitle">{{ SETTINGS_SUBTITLE }}</p>
+  </header>
+
+  <div class="filter-row">
+    <div class="actions">
+      @if (canManage() && !loading() && !failed()) {
+      <button
+        id="create-assignment-toolbar"
+        mat-flat-button
+        type="button"
+        (click)="openEditor($event)"
+      >
+        <span class="material-symbols-outlined" aria-hidden="true">add</span>
+        {{ CREATE_ASSIGNMENT_LABEL }}
+      </button>
+      }
+    </div>
+    <div class="actions">
+      <button
+        mat-icon-button
+        type="button"
+        [attr.aria-label]="ASSIGNMENTS_HELP_LABEL"
+        aria-controls="assignments-help-page"
+        [attr.aria-expanded]="helpOpen()"
+        [class.help-on]="helpOpen()"
+        (click)="helpOpen.set(!helpOpen())"
+      >
+        <span class="material-symbols-outlined" aria-hidden="true">info</span>
+      </button>
+    </div>
+  </div>
+
+  @if (helpOpen()) {
+  <app-access-help
+    id="assignments-help-page"
+    titleId="assignments-help-title"
+    [title]="ASSIGNMENTS_HELP.title"
+    [intro]="ASSIGNMENTS_HELP.intro"
+    [rules]="ASSIGNMENTS_HELP.rules"
+  />
+  } @if (loading()) {
+  <p class="loading" role="status">{{ ASSIGNMENTS_LOADING_TEXT }}</p>
+  } @else if (failed()) {
+  <section class="card error-card" aria-labelledby="assignments-error-title">
+    <h2 id="assignments-error-title">{{ ASSIGNMENTS_ERROR_TITLE }}</h2>
+    <p role="alert">{{ ACCESS_UNAVAILABLE_TEXT }}</p>
+    <div class="error-actions">
+      <button mat-flat-button type="button" (click)="retry()">
+        {{ TRY_AGAIN_LABEL }}
+      </button>
+    </div>
+  </section>
+  } @else { @if (deleteFailure(); as failure) {
+  <section class="action-note failure-note" role="alert">
+    <span class="material-symbols-outlined" aria-hidden="true">error</span>
+    <span>{{ failure.text }}</span>
+  </section>
+  }
+
+  <div class="list-region scroll-region" (scroll)="onScroll($event)">
+    <table class="cat-grid" [attr.aria-label]="TABLE_ASSIGNMENTS">
+      <colgroup>
+        <col style="width: 320px" />
+        <col style="width: 260px" />
+        <col style="width: 260px" />
+        <col />
+        <col style="width: 64px" />
+      </colgroup>
+      <thead>
+        <tr>
+          <th scope="col" aria-sort="ascending">
+            <span class="th-in"
+              ><span>{{ COLUMN_PLATFORM_USER }}</span
+              ><span
+                class="sort-icon material-symbols-outlined"
+                aria-hidden="true"
+                >arrow_upward</span
+              ></span
+            >
+            <span class="rz" aria-hidden="true"></span>
+          </th>
+          <th scope="col">
+            <span class="th-in"><span>{{ COLUMN_ROLE }}</span></span>
+            <span class="rz" aria-hidden="true"></span>
+          </th>
+          <th scope="col">
+            <span class="th-in"
+              ><span>{{ COLUMN_ORG_UNIT_COLLECTION }}</span></span
+            >
+            <span class="rz" aria-hidden="true"></span>
+          </th>
+          <th aria-hidden="true"></th>
+          <th aria-hidden="true"></th>
+        </tr>
+      </thead>
+      <tbody>
+        @for (row of rows(); track row.assignmentId ?? row.principal.id) {
+        <tr>
+          <td>{{ row.principal.displayName }}</td>
+          <td>{{ row.role.name }}</td>
+          <td>
+            @if (isAllAssets(row)) {
+            <span class="with-icon"
+              ><span class="material-symbols-outlined" aria-hidden="true"
+                >public</span
+              ><span>All assets</span></span
+            >
+            } @else { {{ row.collection?.name }} }
+          </td>
+          <td aria-hidden="true"></td>
+          <td class="act">
+            @if (canDelete(row)) {
+            <button
+              mat-icon-button
+              type="button"
+              [attr.aria-label]="removeAssignmentLabel(row.principal.displayName)"
+              [attr.data-assignment-delete]="''"
+              [attr.data-assignment-for]="row.assignmentId"
+              [disabled]="busyDelete() === row.assignmentId"
+              (click)="remove(row)"
+            >
+              <span class="material-symbols-outlined" aria-hidden="true"
+                >delete</span
+              >
+            </button>
+            }
+          </td>
+        </tr>
+        }
+      </tbody>
+    </table>
+  </div>
+  } @if (editorOpen()) {
+  <app-access-assignment-editor
+    [principals]="principalOptions()"
+    [roles]="roleOptions()"
+    [collections]="collectionOptions()"
+    (closed)="closeEditor()"
+    (saved)="saved()"
+  />
+  }
+</div>
