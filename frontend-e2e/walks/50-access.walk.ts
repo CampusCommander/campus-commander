@@ -1,5 +1,5 @@
 /**
- * The access steps of the review walk: AC-01 to AC-03.
+ * The access steps of the review walk: AC-01 to AC-05.
  *
  * Each step is one Playwright test whose title starts with its ID, so `--grep AC-02` runs one
  * step on a running stack. Every expected count comes from an application read of the same step.
@@ -11,6 +11,7 @@ import { environment } from './lib/env';
 import { appGet, appPost, openByNavigation } from './lib/session';
 import { prepareStep } from './lib/preconditions';
 import { shot } from './lib/shots';
+import { addFault, clearFaults, listFaults } from './lib/mock-control';
 
 /** The message of a stack that already holds a custom role. */
 const RESTART =
@@ -47,6 +48,36 @@ interface AssignmentPage {
   items: AssignmentRow[];
 }
 
+/** One row of `GET /api/access/collections`. */
+interface CollectionRow {
+  collectionId: string;
+  name: string;
+  entryCount: number;
+  missingCount: number;
+  paths: string[];
+  deviceCount: number;
+  assignmentCount: number;
+  revision: number;
+}
+
+/** One unit of `GET /api/access/org-units`. */
+interface OrgUnitRow {
+  orgUnitId: string;
+  orgUnitPath: string;
+  name: string;
+  parentOrgUnitId: string | null;
+}
+
+/** The read time of the tree head, in the browser time zone of the walk. */
+function readLabel(iso: string): string {
+  return `Read ${new Intl.DateTimeFormat('en-US', {
+    month: 'short',
+    day: 'numeric',
+    hour: 'numeric',
+    minute: '2-digit',
+  }).format(new Date(iso))}`;
+}
+
 const dialog = (page: Page) => page.getByRole('dialog');
 
 async function readRoles(page: Page): Promise<RoleList> {
@@ -70,6 +101,21 @@ async function signedInId(page: Page): Promise<string> {
   const body = answer.body as { identity?: { id?: string } };
   expect(body.identity?.id).toBeTruthy();
   return body.identity?.id ?? '';
+}
+
+/** Delete one collection through the application route. */
+async function removeCollection(page: Page, name: string): Promise<void> {
+  const answer = await appGet(page, '/api/access/collections');
+  expect(answer.status).toBe(200);
+  const items = (answer.body as { items?: CollectionRow[] }).items ?? [];
+  const row = items.find((item) => item.name === name);
+  if (!row) return;
+  const deleted = await appPost(
+    page,
+    `/api/access/collections/${encodeURIComponent(row.collectionId)}/delete`,
+    { expectedRevision: row.revision },
+  );
+  expect(deleted.status).toBe(200);
 }
 
 /** Delete one role through the application route. */
@@ -266,5 +312,189 @@ test('AC-03 assign Asset Super Admin and remove it', async ({
       (item) => item.builtin === 'asset-super-admin',
     );
     if (role) await removeAssignment(page, other.id, role.roleId);
+  }
+});
+
+test('AC-04 refresh Google OrgUnits', async ({ page, context }) => {
+  const env = environment();
+  await prepareStep(page, context, env);
+  const list = await appGet(page, '/api/access/collections');
+  expect(list.status).toBe(200);
+  const items = (list.body as { items?: CollectionRow[] }).items ?? [];
+  if (items.some((item) => item.name === 'Walk Collection'))
+    throw new Error(`This stack already holds Walk Collection. ${RESTART}`);
+  const stored = await appGet(page, '/api/access/org-units');
+  expect(stored.status).toBe(200);
+  const before = stored.body as {
+    hierarchy: { refreshedAt: string; failure: string | null };
+    units: OrgUnitRow[];
+  };
+  const root = before.units.find((unit) => unit.parentOrgUnitId === null);
+  if (!root)
+    throw new Error('The OrgUnit answer of this stack holds no root unit.');
+
+  try {
+    await openByNavigation(page, 'OrgUnit collections');
+    await page.locator('#create-collection-toolbar').click();
+    await expect(dialog(page)).toBeVisible();
+    const refresh = dialog(page).getByRole('button', {
+      name: 'Refresh Google OrgUnits',
+    });
+
+    // One granted read: the read time takes the stored value of the next answer.
+    await refresh.click();
+    await expect
+      .poll(async () => {
+        const answer = await appGet(page, '/api/access/org-units');
+        return (answer.body as { hierarchy: { refreshedAt: string } }).hierarchy
+          .refreshedAt;
+      })
+      .not.toBe(before.hierarchy.refreshedAt);
+    const granted = await appGet(page, '/api/access/org-units');
+    const after = granted.body as typeof before;
+    expect(after.hierarchy.failure).toBeNull();
+    await expect(dialog(page)).toContainText(
+      readLabel(after.hierarchy.refreshedAt),
+    );
+    await expect(
+      dialog(page).getByRole('treeitem', { name: root.name, exact: true }),
+    ).toHaveCount(1);
+
+    // A status fault on the read that the reader does not retry shows the band.
+    await addFault(
+      { port: env.controlPort },
+      {
+        kind: 'status',
+        method: 'directory.orgunits.list',
+        status: 403,
+        reason: 'forbidden',
+        count: 5,
+      },
+    );
+    await refresh.click();
+    await expect(dialog(page).getByRole('alert')).toContainText(
+      'Reading the OrgUnits from Google failed. The last read stays in use.',
+    );
+    await expect(dialog(page)).toContainText(
+      readLabel(after.hierarchy.refreshedAt),
+    );
+    await expect(dialog(page)).toContainText('Refresh Google OrgUnits');
+    await expect(refresh).toBeEnabled();
+    await shot(page, 'AC-04', 'refresh-failed', false);
+  } finally {
+    await clearFaults({ port: env.controlPort });
+    expect(await listFaults({ port: env.controlPort })).toEqual([]);
+    const answer = await appPost(page, '/api/access/org-units/refresh', {});
+    expect(answer.status).toBe(200);
+    expect(
+      (answer.body as { hierarchy: { failure: string | null } }).hierarchy
+        .failure,
+    ).toBeNull();
+  }
+});
+
+test('AC-05 create, edit, and delete an OrgUnit collection', async ({
+  page,
+  context,
+}) => {
+  const env = environment();
+  await prepareStep(page, context, env);
+  const unitsAnswer = await appGet(page, '/api/access/org-units');
+  expect(unitsAnswer.status).toBe(200);
+  const units = (unitsAnswer.body as { units?: OrgUnitRow[] }).units ?? [];
+  const parents = new Set(
+    units.map((unit) => unit.parentOrgUnitId).filter(Boolean),
+  );
+  // A unit with a child, so Include descendants covers a row the step can see.
+  const parent = units.find(
+    (unit) =>
+      unit.parentOrgUnitId !== null &&
+      unit.orgUnitPath !== '/' &&
+      parents.has(unit.orgUnitId),
+  );
+  const child = units.find(
+    (unit) => unit.parentOrgUnitId === parent?.orgUnitId,
+  );
+  if (!parent || !child)
+    throw new Error(
+      'The OrgUnit hierarchy of this stack holds no parent unit.',
+    );
+
+  try {
+    await openByNavigation(page, 'OrgUnit collections');
+    const table = page.getByRole('table', {
+      name: 'OrgUnit collections',
+      exact: true,
+    });
+    await expect(table).toBeVisible();
+
+    await page.locator('#create-collection-toolbar').click();
+    await expect(dialog(page)).toBeVisible();
+    await dialog(page).getByLabel('Collection name').fill('Walk Collection');
+    await dialog(page)
+      .getByRole('checkbox', { name: parent.orgUnitPath })
+      .click();
+    await dialog(page).getByRole('button', { name: 'Save collection' }).click();
+    await expect(dialog(page)).toHaveCount(0);
+    const created = (await appGet(page, '/api/access/collections')).body as {
+      items: CollectionRow[];
+    };
+    const row = created.items.find((item) => item.name === 'Walk Collection');
+    expect(row?.entryCount).toBe(1);
+    expect(row?.paths).toEqual([parent.orgUnitPath]);
+    const listRow = table
+      .getByRole('row')
+      .filter({ hasText: 'Walk Collection' });
+    await expect(listRow).toContainText('1');
+    await expect(listRow).toContainText(parent.orgUnitPath);
+    await shot(page, 'AC-05', 'list');
+
+    await page
+      .getByRole('button', { name: 'Open collection Walk Collection' })
+      .click();
+    await expect(dialog(page)).toBeVisible();
+    await dialog(page)
+      .getByRole('checkbox', {
+        name: `Include descendants of ${parent.orgUnitPath}`,
+      })
+      .click();
+    // The child of the entry shows Included and a disabled box.
+    const childRow = dialog(page)
+      .getByRole('treeitem', { name: child.name, exact: true })
+      .filter({ hasText: 'Included' });
+    await expect(childRow).toHaveCount(1);
+    await expect(
+      dialog(page).getByRole('checkbox', {
+        name: child.orgUnitPath,
+        exact: true,
+      }),
+    ).toBeDisabled();
+    await shot(page, 'AC-05', 'editor', false);
+    await dialog(page).getByRole('button', { name: 'Save collection' }).click();
+    await expect(dialog(page)).toHaveCount(0);
+    const saved = (await appGet(page, '/api/access/collections')).body as {
+      items: CollectionRow[];
+    };
+    const savedRow = saved.items.find(
+      (item) => item.name === 'Walk Collection',
+    );
+    expect(savedRow?.revision).toBe((row?.revision ?? 0) + 1);
+
+    await page
+      .getByRole('button', { name: 'Open collection Walk Collection' })
+      .click();
+    await expect(dialog(page)).toBeVisible();
+    await expect(
+      dialog(page).getByRole('button', { name: 'Delete collection' }),
+    ).toBeEnabled();
+    await dialog(page)
+      .getByRole('button', { name: 'Delete collection' })
+      .click();
+    await expect(dialog(page)).toHaveCount(0);
+    await expect(
+      table.getByRole('row').filter({ hasText: 'Walk Collection' }),
+    ).toHaveCount(0);
+  } finally {
+    await removeCollection(page, 'Walk Collection');
   }
 });

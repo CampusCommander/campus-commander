@@ -213,6 +213,7 @@ export async function openByNavigation(
     | 'Fleet Status'
     | 'Job settings'
     | 'Roles'
+    | 'OrgUnit collections'
     | 'Access assignments',
 ): Promise<void> {
   await page.getByRole('link', { name, exact: true }).click();
