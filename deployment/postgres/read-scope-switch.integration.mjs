@@ -1056,8 +1056,8 @@ export async function qualifyReadScopeSwitch({
             },
             {
               schemaName: 'StudentInfo',
-              holders: 1,
-              fields: [{ fieldName: 'GradeLevel', holders: 1 }],
+              holders: 2,
+              fields: [{ fieldName: 'GradeLevel', holders: 2 }],
             },
           ],
         );
@@ -1067,7 +1067,7 @@ export async function qualifyReadScopeSwitch({
           global.categories.find(
             (category) => category.schemaName === 'StudentInfo',
           ).holders,
-          3,
+          4,
         );
         await rejects(
           answer(
