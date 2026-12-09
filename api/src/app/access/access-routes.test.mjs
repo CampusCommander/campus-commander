@@ -259,6 +259,17 @@ const readAnswers = [
       },
     ],
   ],
+  // The second statement of the list read: the paths and the device count of every collection.
+  [
+    'AS device_count',
+    [
+      {
+        collection_id: COLLECTION_ID,
+        paths: ['/Schools/Smith'],
+        device_count: 3,
+      },
+    ],
+  ],
   [
     "'coveredUnitCount'",
     [
@@ -615,6 +626,21 @@ test('the seven read routes other than me answer 200 with the contract schema (D
     const answer = await call(method, path);
     assert.equal(answer.status, 200, path);
   }
+  // The collections list runs the S1-B5 read and the one statement of this card.
+  assert.equal(statements(db, 'AS device_count').length, 1);
+  const collections = await call('GET', '/api/access/collections');
+  assert.deepEqual(collections.body.items, [
+    {
+      collectionId: COLLECTION_ID,
+      name: 'Smith Elementary',
+      entryCount: 1,
+      missingCount: 0,
+      paths: ['/Schools/Smith'],
+      deviceCount: 3,
+      assignmentCount: 1,
+      revision: 2,
+    },
+  ]);
   // me reads without any grant (S1), and the catalog route runs no statement.
   const me = await call('GET', '/api/access/me');
   assert.equal(me.status, 200);
@@ -709,6 +735,61 @@ test('H3: a person without platform-users:read gets 403 on each read and no stat
     ]);
     assert.equal(db.calls.length, 0, path);
   }
+});
+
+/** S2: the read grant stays ahead of the list read's first statement (this card's guard S2). */
+test('S2 (S1-B5a): the collections list answers 403 without platform-users:read and runs no statement', async () => {
+  const db = happyDatabase();
+  arrange(db, []);
+  const answer = await call('GET', '/api/access/collections');
+  assert.equal(answer.status, 403);
+  assert.deepEqual(auditEvents, [
+    ['access-denied', answer.correlationId, ACTOR, READ],
+  ]);
+  assert.equal(db.calls.length, 0);
+});
+
+/** S1: the list read keeps a fixed number of statements (this card's guard S1). */
+test('S1 (S1-B5a): the list read of 1 collection and of 500 collections sends the same number of statements', async () => {
+  const uuidAt = (index) =>
+    `${String(index).padStart(8, '0')}-0000-4000-8000-000000000000`;
+  const listAnswer = (count) => ({
+    items: Array.from({ length: count }, (_, index) => ({
+      collectionId: uuidAt(index),
+      name: `Collection ${index}`,
+      entryCount: 1,
+      missingCount: 0,
+      assignmentCount: 0,
+      revision: 1,
+    })),
+  });
+  const detailsAnswer = (count) =>
+    Array.from({ length: count }, (_, index) => ({
+      collection_id: uuidAt(index),
+      paths: [`/Schools/Collection ${index}`],
+      device_count: index % 4,
+    }));
+  const run = async (count) => {
+    const db = database([
+      ["'missingCount'", listAnswer(count)],
+      ['AS device_count', detailsAnswer(count)],
+    ]);
+    arrange(db, [READ]);
+    const answer = await call('GET', '/api/access/collections');
+    assert.equal(answer.status, 200);
+    assert.equal(answer.body.items.length, count);
+    assert.ok(
+      answer.body.items.every(
+        (item, index) =>
+          item.deviceCount === index % 4 && item.paths.length === 1,
+      ),
+    );
+    return db.calls.length;
+  };
+  const one = await run(1);
+  // The S1-B5 read and the one statement of this card.
+  assert.equal(one, 2);
+  assert.equal(await run(500), one);
 });
 
 test('H4: a person with only platform-users:read gets 403 on each POST route and no statement runs', async () => {
