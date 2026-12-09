@@ -281,6 +281,33 @@ function mounted(
 
 const principal = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
 
+// E4: one save after 300 ms, under the key of the signed-in person.
+it('S G1 saves one entry 300 ms after a column change', () => {
+  const { ready, options, setColumn, storage } = mounted(principal);
+  ready();
+  setColumn('status', { width: 260, hide: true });
+  vi.useFakeTimers();
+  options.onStateUpdated({ sources: ['columnVisibility', 'columnSizing'] });
+  expect(storage.calls.filter((call) => call.startsWith('set'))).toEqual([]);
+  vi.advanceTimersByTime(299);
+  expect(storage.calls.filter((call) => call.startsWith('set'))).toEqual([]);
+  vi.advanceTimersByTime(1);
+  const writes = storage.calls.filter((call) => call.startsWith('set'));
+  expect(writes).toHaveLength(1);
+  const entry = JSON.parse(
+    storage.items.get(columnLayoutStorageKey('users', principal))!,
+  ) as { version: number; columns: Record<string, unknown>[] };
+  expect(entry.version).toBe(1);
+  expect(entry.columns.find((item) => item['colId'] === 'status')).toEqual({
+    colId: 'status',
+    hide: true,
+    width: 260,
+    pinned: null,
+  });
+  for (const item of entry.columns)
+    expect(Object.keys(item)).toEqual(['colId', 'hide', 'width', 'pinned']);
+});
+
 it('S G2 opens with the saved order, widths, pins, and hidden columns', () => {
   const saved: EntityColumnLayout = {
     version: 1,
