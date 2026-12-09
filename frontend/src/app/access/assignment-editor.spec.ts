@@ -34,6 +34,14 @@ const collections: AccessCollectionOption[] = [
   {
     collectionId: COLLECTION_ID,
     name: 'Jones Middle',
+    paths: ['/Schools/Jones'],
+    deviceCount: 455,
+  },
+  {
+    collectionId: '77777777-7777-4777-8777-777777777777',
+    name: 'North Cluster',
+    paths: ['/Schools/Smith', '/Schools/Jones'],
+    deviceCount: 512,
   },
 ];
 
@@ -129,6 +137,23 @@ it('hides the collection select for a built-in role and sends a null collection'
     roleId: SUPER_ADMIN,
     collectionId: null,
   });
+});
+
+it('shows the paths and the device count of the chosen collection and changes with the choice (U15h)', async () => {
+  const { fixture, element, instance } = await openEditor();
+  instance.setPrincipal(PRINCIPAL_ID);
+  instance.setRole(TECHNICIAN);
+  fixture.detectChanges();
+  const hint = () =>
+    element.querySelector('mat-hint')?.textContent?.trim() ?? '';
+  // No hint while no collection is chosen.
+  expect(hint()).toBe('');
+  instance.setCollection(COLLECTION_ID);
+  fixture.detectChanges();
+  expect(hint()).toBe('/Schools/Jones · 455 devices');
+  instance.setCollection('77777777-7777-4777-8777-777777777777');
+  fixture.detectChanges();
+  expect(hint()).toBe('/Schools/Smith, /Schools/Jones · 512 devices');
 });
 
 it('keeps Create disabled for a custom role with no collection', async () => {

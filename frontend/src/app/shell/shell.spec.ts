@@ -166,6 +166,12 @@ describe('Shell header title', () => {
       'Access assignments',
     );
   });
+
+  it('shows OrgUnit collections on the collections page', async () => {
+    expect(headerTitle(await renderAt('/access/collections'))).toBe(
+      'OrgUnit collections',
+    );
+  });
 });
 
 describe('Shell activity button', () => {
@@ -309,12 +315,15 @@ describe('Shell navigation', () => {
     expect(nav(fixture, 'Job settings')).toBeNull();
   });
 
-  it('shows Roles and Access assignments after Platform invitations', async () => {
+  it('shows Roles, OrgUnit collections, and Access assignments after Platform invitations', async () => {
     configure({
       grants: [{ action: 'platform-users:read', scope: { kind: 'platform' } }],
     });
     const fixture = await renderAt('/account');
     expect(nav(fixture, 'Roles')?.getAttribute('href')).toBe('/access/roles');
+    expect(nav(fixture, 'OrgUnit collections')?.getAttribute('href')).toBe(
+      '/access/collections',
+    );
     expect(nav(fixture, 'Access assignments')?.getAttribute('href')).toBe(
       '/access/assignments',
     );
@@ -326,12 +335,15 @@ describe('Shell navigation', () => {
     expect(labels.indexOf('Roles')).toBe(
       labels.indexOf('Platform invitations') + 1,
     );
-    expect(labels.indexOf('Access assignments')).toBe(
+    expect(labels.indexOf('OrgUnit collections')).toBe(
       labels.indexOf('Roles') + 1,
+    );
+    expect(labels.indexOf('Access assignments')).toBe(
+      labels.indexOf('OrgUnit collections') + 1,
     );
   });
 
-  it('hides Roles and Access assignments without the platform-users read grant', async () => {
+  it('hides Roles, OrgUnit collections, and Access assignments without the platform-users read grant', async () => {
     configure({
       grants: [
         { action: 'platform-users:manage', scope: { kind: 'platform' } },
@@ -339,6 +351,7 @@ describe('Shell navigation', () => {
     });
     const fixture = await renderAt('/account');
     expect(nav(fixture, 'Roles')).toBeNull();
+    expect(nav(fixture, 'OrgUnit collections')).toBeNull();
     expect(nav(fixture, 'Access assignments')).toBeNull();
   });
 });
