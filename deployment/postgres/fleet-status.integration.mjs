@@ -1275,7 +1275,10 @@ export async function qualifyFleetStatus({ runtime, migrator, issuer }) {
             { provide: DevicesService, useValue: service },
             {
               provide: FixtureAuthService,
-              useValue: { authorize: () => undefined },
+              useValue: {
+                authorize: () => undefined,
+                authorizeCoverage: () => undefined,
+              },
             },
             { provide: FixtureGoogleConnectionService, useValue: {} },
           ],

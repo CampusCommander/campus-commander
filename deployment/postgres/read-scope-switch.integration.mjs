@@ -288,9 +288,9 @@ export async function qualifyReadScopeSwitch({
       name,
       permissions,
       correlation,
-    ]).then((role) => {
-      roles.push(role.roleId);
-      return role.roleId;
+    ]).then((saved) => {
+      roles.push(saved.role.roleId);
+      return saved.role.roleId;
     });
   const createCollection = (actor, name, entries, correlation) =>
     saveCall('create_org_unit_collection', [
@@ -299,9 +299,9 @@ export async function qualifyReadScopeSwitch({
       name,
       JSON.stringify(entries),
       correlation,
-    ]).then((collection) => {
-      collections.push(collection.collectionId);
-      return collection.collectionId;
+    ]).then((saved) => {
+      collections.push(saved.collection.collectionId);
+      return saved.collection.collectionId;
     });
   const createAssignment = (
     actor,
@@ -317,9 +317,9 @@ export async function qualifyReadScopeSwitch({
       roleId,
       collectionId,
       correlation,
-    ]).then((assignment) => {
-      assignments.push(assignment.assignmentId);
-      return assignment.assignmentId;
+    ]).then((saved) => {
+      assignments.push(saved.assignment.assignmentId);
+      return saved.assignment.assignmentId;
     });
   const entry = (orgUnitId, includeDescendants = false) => ({
     orgUnitId,
@@ -401,14 +401,8 @@ export async function qualifyReadScopeSwitch({
     const assetRole = (
       await sql("SELECT role_id FROM cc.access_roles WHERE builtin='asset-super-admin'")
     ).rows[0].role_id;
-    const assetCollection = await createCollection(
-      admin,
-      'S1B7 every unit',
-      [entry('s1b7-root', true)],
-      correlation(),
-    );
     const assetAdmin = await principal('asset-admin');
-    await createAssignment(admin, assetAdmin, assetRole, assetCollection, correlation());
+    await createAssignment(admin, assetAdmin, assetRole, null, correlation());
 
     const techRole = await createRole(
       admin,
@@ -471,6 +465,18 @@ export async function qualifyReadScopeSwitch({
     await grant(stale, 'devices:read');
     const disabled = await principal('disabled', { enabled: false });
     await grant(disabled, 'devices:read');
+
+    const versionById = new Map();
+    for (const actor of [
+      tech,
+      usersOnly,
+      devicesOnly,
+      jobsReader,
+      rootReader,
+      assetAdmin,
+    ])
+      versionById.set(actor, (await versionOf(actor)).permission_version);
+    const ver = (id) => versionById.get(id) ?? 1;
 
     await sql(
       'INSERT INTO cc.device_sync_state(customer_id) VALUES($1) ON CONFLICT(customer_id) DO NOTHING',
@@ -581,7 +587,7 @@ export async function qualifyReadScopeSwitch({
     await check(
       'P1 a scoped assignment answers scoped, the stored revision, and no domain coverage',
       async () => {
-        const scope = await readScope(tech, 1, 'device');
+        const scope = await readScope(tech, ver(tech), 'device');
         assert.deepEqual(scope, {
           customer_id: customer,
           generation,
@@ -607,7 +613,7 @@ export async function qualifyReadScopeSwitch({
     await check(
       'P1 an Asset Super Admin answers all and whole-domain coverage',
       async () => {
-        const scope = await readScope(assetAdmin, 1, 'device');
+        const scope = await readScope(assetAdmin, ver(assetAdmin), 'device');
         assert.deepEqual(scope, {
           customer_id: customer,
           generation,
@@ -621,27 +627,27 @@ export async function qualifyReadScopeSwitch({
     await check(
       'P2 the gate refuses no grant, a disabled person, and a stale version',
       async () => {
-        await rejects(readScope(noGrant, 1, 'device'), {
+        await rejects(readScope(noGrant, ver(noGrant), 'device'), {
           code: '42501',
           message: 'Device read authority is required.',
           noDetail: true,
         });
-        await rejects(readScope(noGrant, 1, 'user'), {
+        await rejects(readScope(noGrant, ver(noGrant), 'user'), {
           code: '42501',
           message: 'User read authority is required.',
           noDetail: true,
         });
-        await rejects(readScope(disabled, 1, 'device'), {
+        await rejects(readScope(disabled, ver(disabled), 'device'), {
           code: '42501',
           message: 'Device read authority is required.',
           noDetail: true,
         });
-        await rejects(readScope(stale, 2, 'device'), {
+        await rejects(readScope(stale, ver(stale) + 1, 'device'), {
           code: '42501',
           message: 'Device read authority is required.',
           detail: 'permission-version',
         });
-        await rejects(readScope(tech, 1, 'group'), { code: '22023' });
+        await rejects(readScope(tech, ver(tech), 'group'), { code: '22023' });
       },
     );
 
@@ -664,7 +670,7 @@ export async function qualifyReadScopeSwitch({
             answer(
               runtime,
               'SELECT cc.request_device_sync($1,$2,$3,$4,$5,$6) AS result',
-              [actor, 1, customer, generation, randomUUID(), correlation()],
+              [actor, ver(actor), customer, generation, randomUUID(), correlation()],
             ),
             {
               code: '42501',
@@ -702,7 +708,7 @@ export async function qualifyReadScopeSwitch({
           answer(
             runtime,
             'SELECT cc.request_device_sync($1,$2,$3,$4,$5,$6) AS result',
-            [tech, 1, customer, generation, deviceJob, correlation()],
+            [tech, ver(tech), customer, generation, deviceJob, correlation()],
           ),
           {
             code: '42501',
@@ -714,7 +720,7 @@ export async function qualifyReadScopeSwitch({
           answer(
             runtime,
             'SELECT cc.abandon_device_sync($1,$2,$3,$4,$5) AS result',
-            [tech, 1, customer, deviceJob, 'orchestration-unavailable'],
+            [tech, ver(tech), customer, deviceJob, 'orchestration-unavailable'],
           ),
           {
             code: '42501',
@@ -726,7 +732,7 @@ export async function qualifyReadScopeSwitch({
           answer(
             runtime,
             'SELECT cc.request_user_sync($1,$2,$3,$4,$5,$6) AS result',
-            [tech, 1, customer, generation, userJob, correlation()],
+            [tech, ver(tech), customer, generation, userJob, correlation()],
           ),
           {
             code: '42501',
@@ -738,7 +744,7 @@ export async function qualifyReadScopeSwitch({
           answer(
             runtime,
             'SELECT cc.abandon_user_sync($1,$2,$3,$4,$5) AS result',
-            [tech, 1, customer, userJob, 'orchestration-unavailable'],
+            [tech, ver(tech), customer, userJob, 'orchestration-unavailable'],
           ),
           {
             code: '42501',
@@ -759,25 +765,25 @@ export async function qualifyReadScopeSwitch({
           const started = await answer(
             runtime,
             'SELECT cc.request_device_sync($1,$2,$3,$4,$5,$6) AS result',
-            [actor, 1, customer, generation, deviceJob, correlation()],
+            [actor, ver(actor), customer, generation, deviceJob, correlation()],
           );
           assert.ok(started, 'The device sync request answers a state.');
           const abandoned = await answer(
             runtime,
             'SELECT cc.abandon_device_sync($1,$2,$3,$4,$5) AS result',
-            [actor, 1, customer, deviceJob, 'orchestration-unavailable'],
+            [actor, ver(actor), customer, deviceJob, 'orchestration-unavailable'],
           );
           assert.ok(abandoned !== undefined, 'The abandon answers a state.');
           const users = await answer(
             runtime,
             'SELECT cc.request_user_sync($1,$2,$3,$4,$5,$6) AS result',
-            [actor, 1, customer, generation, userJob, correlation()],
+            [actor, ver(actor), customer, generation, userJob, correlation()],
           );
           assert.ok(users, 'The user sync request answers a state.');
           await answer(
             runtime,
             'SELECT cc.abandon_user_sync($1,$2,$3,$4,$5) AS result',
-            [actor, 1, customer, userJob, 'orchestration-unavailable'],
+            [actor, ver(actor), customer, userJob, 'orchestration-unavailable'],
           );
         }
       },
@@ -789,7 +795,7 @@ export async function qualifyReadScopeSwitch({
       return answer(
         runtime,
         'SELECT cc.create_entity_sync_job($1,$2,$3,$4,$5,$6,$7,$8) AS result',
-        [actor, 1, customer, 'device', JSON.stringify(ids), 100, job, correlation()],
+        [actor, ver(actor), customer, 'device', JSON.stringify(ids), 100, job, correlation()],
       ).then((projection) => ({ job, projection }));
     };
     const refreshUser = async (actor, ids) => {
@@ -798,7 +804,7 @@ export async function qualifyReadScopeSwitch({
       return answer(
         runtime,
         'SELECT cc.create_entity_sync_job($1,$2,$3,$4,$5,$6,$7,$8) AS result',
-        [actor, 1, customer, 'user', JSON.stringify(ids), 100, job, correlation()],
+        [actor, ver(actor), customer, 'user', JSON.stringify(ids), 100, job, correlation()],
       ).then((projection) => ({ job, projection }));
     };
     const storedIds = async (job) =>
@@ -864,11 +870,11 @@ export async function qualifyReadScopeSwitch({
         const admitted = await answer(
           runtime,
           'SELECT cc.job_reader($1,$2) AS result',
-          [jobsReader, 1],
+          [jobsReader, ver(jobsReader)],
         );
         assert.equal(admitted.customer_id, customer);
         await rejects(
-          answer(runtime, 'SELECT cc.job_reader($1,$2) AS result', [usersOnly, 1]),
+          answer(runtime, 'SELECT cc.job_reader($1,$2) AS result', [usersOnly, ver(usersOnly)]),
           { code: '42501', message: 'Job read authority is required.' },
         );
       },
@@ -923,7 +929,7 @@ export async function qualifyReadScopeSwitch({
         const admitted = await answer(
           runtime,
           'SELECT cc.user_read_credential($1,$2,$3,$4) AS result',
-          [usersOnly, 1, customer, generation],
+          [usersOnly, ver(usersOnly), customer, generation],
         );
         assert.equal(admitted.customerId, customer);
         assert.equal(admitted.generation, generation);
@@ -931,7 +937,7 @@ export async function qualifyReadScopeSwitch({
           answer(
             runtime,
             'SELECT cc.user_read_credential($1,$2,$3,$4) AS result',
-            [devicesOnly, 1, customer, generation],
+            [devicesOnly, ver(devicesOnly), customer, generation],
           ),
           { code: '42501', message: 'User read authority is required.' },
         );
@@ -1033,7 +1039,7 @@ export async function qualifyReadScopeSwitch({
         id,
         displayName: 'S1B7 reader',
         permissions: [],
-        permissionVersion: 1,
+        permissionVersion: ver(id),
         grants: [],
         preferences: {},
       },
@@ -1144,7 +1150,7 @@ export async function qualifyReadScopeSwitch({
         assert.equal(answerValue.battery.noReport, 1);
         assert.equal(answerValue.autoUpdate.later, 1);
         assert.equal(answerValue.autoUpdate.noData, 1);
-        const scope = await readScope(tech, 1, 'device');
+        const scope = await readScope(tech, ver(tech), 'device');
         const scopedScopeShape = {
           coverage: 'scoped',
           principalId: tech,
@@ -1218,7 +1224,7 @@ export async function qualifyReadScopeSwitch({
           userAnswer.orgUnits.rows.map((row) => row.path),
           ['/Schools/Smith', '/Schools/Smith/Students'],
         );
-        const userScope = await readScope(tech, 1, 'user');
+        const userScope = await readScope(tech, ver(tech), 'user');
         const userScoped = {
           coverage: 'scoped',
           principalId: tech,
