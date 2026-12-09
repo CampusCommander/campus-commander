@@ -101,6 +101,9 @@ export const ASSIGNMENT_DEFINITIONS = [
 /** The identity pairs of the review scenario, in pair order. */
 export const SEED_SUBJECTS = ['tech-lee', 'lead-diaz'];
 
+/** The one collection name of a timing seed with `--collection-path` (S1 design section 5). */
+export const TIMING_COLLECTION = 'Timing scope';
+
 const CONNECTION_SQL =
   'SELECT customer_id FROM cc.google_connection WHERE singleton';
 const LOCK_SQL = 'SELECT pg_advisory_xact_lock(7240173008::bigint)';
@@ -157,6 +160,7 @@ export function parseSeedArguments(argv) {
         'mock-control': { type: 'string' },
         issuer: { type: 'string', multiple: true },
         subject: { type: 'string', multiple: true },
+        'collection-path': { type: 'string' },
       },
     });
   } catch {
@@ -164,6 +168,7 @@ export function parseSeedArguments(argv) {
   }
   const [configPath, operatorPath, ...extra] = parsed.positionals;
   const mockControl = parsed.values['mock-control'];
+  const collectionPath = parsed.values['collection-path'];
   if (!configPath || !operatorPath || extra.length || !mockControl)
     throw new SeedRefusal(SEED_REFUSALS.arguments);
   let control;
@@ -188,6 +193,7 @@ export function parseSeedArguments(argv) {
     operatorPath,
     mockControl: `${control.origin}${control.pathname.replace(/\/+$/, '')}`,
     pairs,
+    ...(collectionPath === undefined ? {} : { collectionPath }),
   };
 }
 
@@ -226,10 +232,14 @@ export async function seedAccess(
     phase,
     mockControl,
     fetch: fetchImpl = globalThis.fetch,
+    collectionPath,
   } = {},
 ) {
   if (phase !== 3) throw new SeedRefusal(SEED_REFUSALS.phase);
   checkPairShape(pairs);
+  // A timing seed takes one identity pair, one role, and one collection (S1 design section 5).
+  if (collectionPath !== undefined && pairs.length !== 1)
+    throw new SeedRefusal(SEED_REFUSALS.pairs);
   for (const pair of pairs)
     if (pair.issuer !== configuredIssuer)
       throw new SeedRefusal(SEED_REFUSALS.issuer);
@@ -258,14 +268,13 @@ export async function seedAccess(
       if (existing.rowCount) throw new SeedRefusal(SEED_REFUSALS.identity);
     }
 
-    const unitAnswer = await client.query(UNITS_SQL, [
-      customerId,
-      BASELINE_PATHS,
-    ]);
+    const unitPaths =
+      collectionPath === undefined ? BASELINE_PATHS : [collectionPath];
+    const unitAnswer = await client.query(UNITS_SQL, [customerId, unitPaths]);
     const unitIds = new Map(
       unitAnswer.rows.map((row) => [row.org_unit_path, row.org_unit_id]),
     );
-    for (const path of BASELINE_PATHS)
+    for (const path of unitPaths)
       if (!unitIds.has(path)) throw new SeedRefusal(SEED_REFUSALS.units);
 
     const people = [];
@@ -282,8 +291,19 @@ export async function seedAccess(
       people.push({ subject: pair.subject, displayName, principalId });
     }
 
+    const roleDefinitions =
+      collectionPath === undefined ? ROLE_DEFINITIONS : [ROLE_DEFINITIONS[0]];
+    const collectionDefinitions =
+      collectionPath === undefined
+        ? COLLECTION_DEFINITIONS
+        : [{ name: TIMING_COLLECTION, paths: [collectionPath] }];
+    const assignmentDefinitions =
+      collectionPath === undefined
+        ? ASSIGNMENT_DEFINITIONS
+        : [{ person: 0, role: 0, collection: 0 }];
+
     const roles = [];
-    for (const definition of ROLE_DEFINITIONS) {
+    for (const definition of roleDefinitions) {
       const saved = await client.query(ROLE_SQL, [
         actorId,
         actorVersion,
@@ -295,7 +315,7 @@ export async function seedAccess(
     }
 
     const collections = [];
-    for (const definition of COLLECTION_DEFINITIONS) {
+    for (const definition of collectionDefinitions) {
       const entries = definition.paths.map((path) => ({
         orgUnitId: unitIds.get(path),
         includeDescendants: true,
@@ -311,7 +331,7 @@ export async function seedAccess(
     }
 
     const assignments = [];
-    for (const definition of ASSIGNMENT_DEFINITIONS) {
+    for (const definition of assignmentDefinitions) {
       if (definition.person >= people.length) continue;
       const principalId = people[definition.person].principalId;
       const roleId = roles[definition.role].roleId;
@@ -408,6 +428,9 @@ async function main() {
       configuredIssuer: config.applicationAuth.issuer,
       phase: config.phase,
       mockControl: options.mockControl,
+      ...(options.collectionPath === undefined
+        ? {}
+        : { collectionPath: options.collectionPath }),
     });
     process.stdout.write(`${JSON.stringify(answer)}\n`);
   } catch (error) {

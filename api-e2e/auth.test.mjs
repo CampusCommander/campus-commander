@@ -81,7 +81,10 @@ import {
 } from './admin-sdk-mock-fixture.mjs';
 import { qualifyAdminSdkMockIntegration } from './admin-sdk-mock-integration.mjs';
 import { measureP3PageLatency } from './p3-page-benchmark.mjs';
-import { measureEntityKitTiming } from './entity-kit-timing.mjs';
+import {
+  measureEntityKitTiming,
+  measureGridPageTiming,
+} from './entity-kit-timing.mjs';
 import { chromium, expect } from '@playwright/test';
 import { auditAccessibility as auditPageAccessibility } from './accessibility.mjs';
 import { qualifyInvitationBrowser } from './invitations-browser.mjs';
@@ -1285,19 +1288,143 @@ test(
           }
           return;
         }
-        // The EK-Q0 timing run of the shared entity kit. It records the seven
-        // operations of both entity grids, then ends the run.
+        // The EK-Q0 timing run of the shared entity kit. Without a review scenario it
+        // records the seven operations of both entity grids. The S1 grid page pass then
+        // times one scoped identity against one generated school subtree (S1 design
+        // section 5). With the ou-access scenario it times the seeded grid page only.
         if (entityKitTiming) {
-          const record = await measureEntityKitTiming({
-            request,
-            ca,
-            publicOrigin,
-            redis,
-            mock,
-          });
-          process.stdout.write(
-            `entity kit timing record: ${JSON.stringify(record)}\n`,
-          );
+          const timingSession = { cookie: null, csrfToken: null };
+          const timingCall = (path, options = {}) =>
+            request(`${publicOrigin}${path}`, {
+              ca,
+              cookie: timingSession.cookie,
+              ...options,
+              headers: {
+                origin: publicOrigin,
+                'x-csrf-token': timingSession.csrfToken,
+                ...options.headers,
+              },
+            });
+          const timingSignIn = async (identity) => {
+            const start = await request(`${publicOrigin}/api/auth/login`, {
+              ca,
+            });
+            assert.equal(start.status, 303, start.text);
+            const cookie = start.headers['set-cookie'][0].split(';')[0];
+            const authorize = new URL(start.headers.location);
+            authorize.searchParams.set('review_identity', identity);
+            const granted = await request(authorize, { ca });
+            assert.equal(granted.status, 303, granted.text);
+            const finish = await request(new URL(granted.headers.location), {
+              ca,
+              cookie,
+            });
+            assert.equal(finish.status, 303, finish.text);
+            const sessionCookie = finish.headers['set-cookie']
+              ?.find((entry) => entry.startsWith('__Host-cc-session='))
+              ?.split(';')[0];
+            assert.ok(sessionCookie, 'The review sign-in returned no session.');
+            const active = JSON.parse(
+              (
+                await request(`${publicOrigin}/api/auth/session`, {
+                  ca,
+                  cookie: sessionCookie,
+                })
+              ).text,
+            );
+            timingSession.cookie = sessionCookie;
+            timingSession.csrfToken = active.csrfToken;
+          };
+          if (scenario !== 'ou-access') {
+            const record = await measureEntityKitTiming({
+              request,
+              ca,
+              publicOrigin,
+              redis,
+              mock,
+            });
+            process.stdout.write(
+              `entity kit timing record: ${JSON.stringify(record)}\n`,
+            );
+            // Choose one generated subtree: the most devices within a quarter of the
+            // domain, ties by path. The seed scopes `tech-lee` to it.
+            await timingSignIn('administrator');
+            const unitsAnswer = await timingCall('/api/devices/org-units');
+            assert.equal(unitsAnswer.status, 200, unitsAnswer.text);
+            const units = JSON.parse(unitsAnswer.text);
+            const subtree = (path) =>
+              units
+                .filter(
+                  (unit) =>
+                    path === '/' ||
+                    unit.path === path ||
+                    unit.path.startsWith(`${path}/`),
+                )
+                .reduce((sum, unit) => sum + unit.devices, 0);
+            const total = subtree('/');
+            const chosen = units
+              .map((unit) => ({ path: unit.path, devices: subtree(unit.path) }))
+              .filter((unit) => unit.devices <= total / 4)
+              .sort(
+                (left, right) =>
+                  right.devices - left.devices ||
+                  (left.path < right.path
+                    ? -1
+                    : left.path > right.path
+                      ? 1
+                      : 0),
+              )[0];
+            assert.ok(chosen, 'No unit subtree fits the timing quarter.');
+            process.stdout.write(
+              `grid page timing unit: ${chosen.path} with ${chosen.devices} devices\n`,
+            );
+            const seed = JSON.parse(
+              docker(
+                'run',
+                '--rm',
+                '--network',
+                network,
+                '--user',
+                `${process.getuid()}:${process.getgid()}`,
+                '--workdir',
+                '/app',
+                '-v',
+                `${process.cwd()}:/app:ro`,
+                '-v',
+                `${directory}:${directory}:ro`,
+                '-v',
+                `${secretRoot}:/run/secrets:ro`,
+                nodeImage,
+                'node',
+                'deployment/operations/seed-access.mjs',
+                configPath,
+                operatorPath,
+                '--mock-control',
+                'http://admin-sdk-mock:8080',
+                '--issuer',
+                issuer,
+                '--subject',
+                'tech-lee',
+                '--collection-path',
+                chosen.path,
+              ),
+            );
+            process.stdout.write(
+              `grid page timing seed: ${JSON.stringify(seed.counts)}\n`,
+            );
+          }
+          for (const identity of ['administrator', 'tech-lee']) {
+            const record = await measureGridPageTiming({
+              request,
+              ca,
+              publicOrigin,
+              identity,
+              redis,
+            });
+            process.stdout.write(
+              `grid page timing record ${identity}: ${JSON.stringify(record)}\n`,
+            );
+          }
           return;
         }
         // A task runner can end this process without its teardown. The

@@ -580,7 +580,10 @@ export async function qualifyReadScopeSwitch({
     categories.push('s1b7-student-info', 's1b7-guardian-info');
     await sql(
       `INSERT INTO cc.user_attribute_categories(customer_id,schema_id,schema_name,display_name,fields,read_at)
-        VALUES($1,$2,'StudentInfo','Student Info',$3,clock_timestamp())`,
+        VALUES($1,$2,'StudentInfo','Student Info',$3,clock_timestamp())
+        ON CONFLICT(customer_id,schema_name) DO UPDATE SET
+          schema_id=EXCLUDED.schema_id,display_name=EXCLUDED.display_name,
+          fields=EXCLUDED.fields,read_at=EXCLUDED.read_at`,
       [
         customer,
         's1b7-student-info',
@@ -589,7 +592,10 @@ export async function qualifyReadScopeSwitch({
     );
     await sql(
       `INSERT INTO cc.user_attribute_categories(customer_id,schema_id,schema_name,display_name,fields,read_at)
-        VALUES($1,$2,'GuardianInfo','Guardian Info',$3,clock_timestamp())`,
+        VALUES($1,$2,'GuardianInfo','Guardian Info',$3,clock_timestamp())
+        ON CONFLICT(customer_id,schema_name) DO UPDATE SET
+          schema_id=EXCLUDED.schema_id,display_name=EXCLUDED.display_name,
+          fields=EXCLUDED.fields,read_at=EXCLUDED.read_at`,
       [
         customer,
         's1b7-guardian-info',
@@ -608,7 +614,7 @@ export async function qualifyReadScopeSwitch({
         type === 'device'
           ? 'SELECT cc.read_device_sync($1,$2) AS result'
           : 'SELECT cc.read_user_sync($1,$2) AS result',
-        [actor, 1],
+        [actor, ver(actor)],
       );
 
     await check(
@@ -630,7 +636,7 @@ export async function qualifyReadScopeSwitch({
         const gate = await answer(
           runtime,
           "SELECT cc.entity_job_reader($1,$2,'device') AS result",
-          [tech, 1],
+          [tech, ver(tech)],
         );
         assert.equal(gate.customer_id, customer);
         assert.equal(gate.generation, generation);
@@ -950,14 +956,14 @@ export async function qualifyReadScopeSwitch({
         const answerValue = await answer(
           runtime,
           'SELECT cc.read_google_drive_access($1,$2) AS result',
-          [tech, 1],
+          [tech, ver(tech)],
         );
         assert.equal(answerValue.customerId, customer);
         await rejects(
           answer(
             runtime,
             'SELECT cc.read_google_drive_access($1,$2) AS result',
-            [usersOnly, 1],
+            [usersOnly, ver(usersOnly)],
           ),
           { code: '42501', message: 'Device read authority is required.' },
         );
@@ -1240,7 +1246,7 @@ export async function qualifyReadScopeSwitch({
         assert.equal(answerValue.devices.disabled, 1);
         assert.deepEqual(
           answerValue.orgUnits.rows.map((row) => row.path),
-          ['/Schools/Smith', '/Schools/Smith/Students'],
+          ['/', '/Schools', '/Schools/Smith', '/Schools/Smith/Students'],
         );
         assert.equal(answerValue.contact.days0to7, 1);
         assert.equal(answerValue.contact.never, 1);
@@ -1358,12 +1364,35 @@ export async function qualifyReadScopeSwitch({
               { section: 'autoUpdate', key: 'noData' },
               read.autoUpdate.noData,
             ],
-            ...read.orgUnits.rows.map((row) => [
-              `orgUnits ${row.path}`,
-              { section: 'orgUnits', path: row.path },
-              row.total,
-            ]),
           ];
+          // The root row links to the population entry, so its count is the active count.
+          const rootLink = deviceFleetStatusLink(read, {
+            section: 'orgUnits',
+            path: '/',
+          });
+          if (read.devices.population === 0)
+            assert.equal(rootLink, null, 'The root row holds no link at zero.');
+          else {
+            assert.ok(rootLink, 'The root row holds a link.');
+            const rootUrl = new URL(rootLink, 'http://localhost');
+            const rootEntries = deviceDrillThroughSchema.parse(
+              JSON.parse(rootUrl.searchParams.get('filters')),
+            );
+            const rootPredicates = expandDeviceDrillThrough(
+              rootEntries,
+              read.orgUnits,
+            );
+            assert.ok(rootPredicates, 'The root link expands over the answer.');
+            assert.equal(
+              await linkCount(
+                loaded.deviceDescriptor,
+                scopedScopeShape,
+                rootPredicates,
+              ),
+              read.devices.population,
+              'The root link counts the population.',
+            );
+          }
           for (const [label, key, count] of checks) {
             const link = deviceFleetStatusLink(read, key);
             if (count === 0) {
@@ -1387,6 +1416,49 @@ export async function qualifyReadScopeSwitch({
               `${label} counts ${count}.`,
             );
           }
+          // A non-root unit links to the population devices within it, not to its row total.
+          const populationInPath = async (path) =>
+            (
+              await runtime.query(
+                `SELECT count(*)::integer AS n FROM cc.devices d
+                  WHERE d.customer_id=$1 AND d.removed_at IS NULL
+                    AND d.status IN ('ACTIVE','DISABLED')
+                    AND (d.org_unit_path=$2 OR d.org_unit_path LIKE $2||'/%')
+                    AND EXISTS(SELECT 1 FROM cc.access_scope_paths s
+                      WHERE s.principal_id=$3 AND s.action='devices:read'
+                        AND s.org_unit_path=d.org_unit_path)`,
+                [customer, path, tech],
+              )
+            ).rows[0].n;
+          for (const row of read.orgUnits.rows.filter(
+            (unit) => unit.path !== '/',
+          )) {
+            const link = deviceFleetStatusLink(read, {
+              section: 'orgUnits',
+              path: row.path,
+            });
+            const expected = await populationInPath(row.path);
+            if (expected === 0) {
+              assert.equal(link, null, `${row.path} holds no link at zero.`);
+              continue;
+            }
+            assert.ok(link, `${row.path} holds a link.`);
+            const url = new URL(link, 'http://localhost');
+            const entries = deviceDrillThroughSchema.parse(
+              JSON.parse(url.searchParams.get('filters')),
+            );
+            const predicates = expandDeviceDrillThrough(entries, read.orgUnits);
+            assert.ok(predicates, `${row.path} expands over the answer.`);
+            assert.equal(
+              await linkCount(
+                loaded.deviceDescriptor,
+                scopedScopeShape,
+                predicates,
+              ),
+              expected,
+              `${row.path} counts its active devices.`,
+            );
+          }
         };
         await walk(answerValue);
 
@@ -1400,7 +1472,7 @@ export async function qualifyReadScopeSwitch({
         assert.equal(userAnswer.users.admins, 1);
         assert.deepEqual(
           userAnswer.orgUnits.rows.map((row) => row.path),
-          ['/Schools/Smith', '/Schools/Smith/Students'],
+          ['/', '/Schools', '/Schools/Smith', '/Schools/Smith/Students'],
         );
         const userScope = await readScope(tech, ver(tech), 'user');
         const userScoped = {
