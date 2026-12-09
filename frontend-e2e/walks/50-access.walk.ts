@@ -221,6 +221,7 @@ test('AC-03 assign Asset Super Admin and remove it', async ({
       name: 'Access assignments',
       exact: true,
     });
+    await expect(table).toBeVisible();
     const platformRows = table
       .getByRole('row')
       .filter({ hasText: 'Platform Admin' });
