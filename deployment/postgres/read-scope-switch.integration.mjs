@@ -161,9 +161,7 @@ export async function qualifyReadScopeSwitch({
           `message ${error.message} instead of ${expected.message}`,
         );
       if (expected.detail && error.detail !== expected.detail)
-        throw new Error(
-          `detail ${error.detail} instead of ${expected.detail}`,
-        );
+        throw new Error(`detail ${error.detail} instead of ${expected.detail}`);
       if (expected.noDetail && error.detail !== undefined)
         throw new Error(`detail ${error.detail} instead of none`);
       return error;
@@ -231,9 +229,10 @@ export async function qualifyReadScopeSwitch({
       ])
     ).rows[0] ?? null;
   const savedCategories = (
-    await sql('SELECT * FROM cc.user_attribute_categories WHERE customer_id=$1', [
-      customer,
-    ])
+    await sql(
+      'SELECT * FROM cc.user_attribute_categories WHERE customer_id=$1',
+      [customer],
+    )
   ).rows;
   await sql('UPDATE cc.google_connection SET active=true');
 
@@ -342,9 +341,7 @@ export async function qualifyReadScopeSwitch({
     ).rows.map((row) => row.org_unit_path);
   const device = async (id, path, fields = {}) => {
     const stamp = (value) =>
-      value === 'now'
-        ? 'clock_timestamp()'
-        : (value ?? 'NULL');
+      value === 'now' ? 'clock_timestamp()' : (value ?? 'NULL');
     await sql(
       `INSERT INTO cc.devices(customer_id,device_id,serial_number,model,org_unit_path,last_contact,
         auto_update_through,status,battery_status,battery_health,battery_reported_at,last_entity_sync,removed_at)
@@ -363,9 +360,7 @@ export async function qualifyReadScopeSwitch({
   };
   const user = async (id, path, fields = {}) => {
     const stamp = (value) =>
-      value === 'now'
-        ? 'clock_timestamp()'
-        : (value ?? 'NULL');
+      value === 'now' ? 'clock_timestamp()' : (value ?? 'NULL');
     await sql(
       `INSERT INTO cc.users(customer_id,user_id,primary_email,org_unit_path,full_name,suspended,
         archived,two_step_enrolled,is_admin,last_entity_sync,removed_at,custom_schemas)
@@ -399,7 +394,9 @@ export async function qualifyReadScopeSwitch({
     await publish(UNITS, admin);
 
     const assetRole = (
-      await sql("SELECT role_id FROM cc.access_roles WHERE builtin='asset-super-admin'")
+      await sql(
+        "SELECT role_id FROM cc.access_roles WHERE builtin='asset-super-admin'",
+      )
     ).rows[0].role_id;
     const assetAdmin = await principal('asset-admin');
     await createAssignment(admin, assetAdmin, assetRole, null, correlation());
@@ -417,7 +414,13 @@ export async function qualifyReadScopeSwitch({
       correlation(),
     );
     const tech = await principal('technician');
-    await createAssignment(admin, tech, techRole, smithCollection, correlation());
+    await createAssignment(
+      admin,
+      tech,
+      techRole,
+      smithCollection,
+      correlation(),
+    );
 
     const usersRole = await createRole(
       admin,
@@ -426,7 +429,13 @@ export async function qualifyReadScopeSwitch({
       correlation(),
     );
     const usersOnly = await principal('users-only');
-    await createAssignment(admin, usersOnly, usersRole, smithCollection, correlation());
+    await createAssignment(
+      admin,
+      usersOnly,
+      usersRole,
+      smithCollection,
+      correlation(),
+    );
     const devicesRole = await createRole(
       admin,
       'S1B7 devices reader',
@@ -434,7 +443,13 @@ export async function qualifyReadScopeSwitch({
       correlation(),
     );
     const devicesOnly = await principal('devices-only');
-    await createAssignment(admin, devicesOnly, devicesRole, smithCollection, correlation());
+    await createAssignment(
+      admin,
+      devicesOnly,
+      devicesRole,
+      smithCollection,
+      correlation(),
+    );
     const jobsRole = await createRole(
       admin,
       'S1B7 jobs reader',
@@ -442,7 +457,13 @@ export async function qualifyReadScopeSwitch({
       correlation(),
     );
     const jobsReader = await principal('jobs-reader');
-    await createAssignment(admin, jobsReader, jobsRole, smithCollection, correlation());
+    await createAssignment(
+      admin,
+      jobsReader,
+      jobsRole,
+      smithCollection,
+      correlation(),
+    );
     const rootRole = await createRole(
       admin,
       'S1B7 root reader',
@@ -456,7 +477,13 @@ export async function qualifyReadScopeSwitch({
       correlation(),
     );
     const rootReader = await principal('root-reader');
-    await createAssignment(admin, rootReader, rootRole, rootCollection, correlation());
+    await createAssignment(
+      admin,
+      rootReader,
+      rootRole,
+      rootCollection,
+      correlation(),
+    );
 
     const usersOnlyGrant = await principal('users-grant');
     await grant(usersOnlyGrant, 'users:read');
@@ -487,11 +514,11 @@ export async function qualifyReadScopeSwitch({
       [customer],
     );
 
-    const fresh = "clock_timestamp()";
+    const fresh = 'clock_timestamp()';
     const old = "clock_timestamp()-interval '400 days'";
     await device('s1b7-dev-smith', '/Schools/Smith', {
       lastContact: 'now',
-      autoUpdateThrough: "clock_timestamp()::date+365",
+      autoUpdateThrough: 'clock_timestamp()::date+365',
       status: 'ACTIVE',
       batteryStatus: 'reported',
       batteryHealth: 'normal',
@@ -506,7 +533,7 @@ export async function qualifyReadScopeSwitch({
       status: 'ACTIVE',
       batteryStatus: 'reported',
       batteryHealth: 'replace-soon',
-      autoUpdateThrough: "clock_timestamp()::date-1",
+      autoUpdateThrough: 'clock_timestamp()::date-1',
       lastEntitySync: old,
     });
     await device('s1b7-dev-root', '/', {
@@ -670,7 +697,14 @@ export async function qualifyReadScopeSwitch({
             answer(
               runtime,
               'SELECT cc.request_device_sync($1,$2,$3,$4,$5,$6) AS result',
-              [actor, ver(actor), customer, generation, randomUUID(), correlation()],
+              [
+                actor,
+                ver(actor),
+                customer,
+                generation,
+                randomUUID(),
+                correlation(),
+              ],
             ),
             {
               code: '42501',
@@ -681,13 +715,7 @@ export async function qualifyReadScopeSwitch({
             answer(
               runtime,
               'SELECT cc.abandon_device_sync($1,$2,$3,$4,$5) AS result',
-              [
-                actor,
-                1,
-                customer,
-                randomUUID(),
-                'orchestration-unavailable',
-              ],
+              [actor, 1, customer, randomUUID(), 'orchestration-unavailable'],
             ),
             {
               code: '42501',
@@ -771,7 +799,13 @@ export async function qualifyReadScopeSwitch({
           const abandoned = await answer(
             runtime,
             'SELECT cc.abandon_device_sync($1,$2,$3,$4,$5) AS result',
-            [actor, ver(actor), customer, deviceJob, 'orchestration-unavailable'],
+            [
+              actor,
+              ver(actor),
+              customer,
+              deviceJob,
+              'orchestration-unavailable',
+            ],
           );
           assert.ok(abandoned !== undefined, 'The abandon answers a state.');
           const users = await answer(
@@ -795,7 +829,16 @@ export async function qualifyReadScopeSwitch({
       return answer(
         runtime,
         'SELECT cc.create_entity_sync_job($1,$2,$3,$4,$5,$6,$7,$8) AS result',
-        [actor, ver(actor), customer, 'device', JSON.stringify(ids), 100, job, correlation()],
+        [
+          actor,
+          ver(actor),
+          customer,
+          'device',
+          JSON.stringify(ids),
+          100,
+          job,
+          correlation(),
+        ],
       ).then((projection) => ({ job, projection }));
     };
     const refreshUser = async (actor, ids) => {
@@ -804,14 +847,24 @@ export async function qualifyReadScopeSwitch({
       return answer(
         runtime,
         'SELECT cc.create_entity_sync_job($1,$2,$3,$4,$5,$6,$7,$8) AS result',
-        [actor, ver(actor), customer, 'user', JSON.stringify(ids), 100, job, correlation()],
+        [
+          actor,
+          ver(actor),
+          customer,
+          'user',
+          JSON.stringify(ids),
+          100,
+          job,
+          correlation(),
+        ],
       ).then((projection) => ({ job, projection }));
     };
     const storedIds = async (job) =>
       (
-        await sql('SELECT ids,target_count,batch_count FROM cc.entity_sync_jobs WHERE job_id=$1', [
-          job,
-        ])
+        await sql(
+          'SELECT ids,target_count,batch_count FROM cc.entity_sync_jobs WHERE job_id=$1',
+          [job],
+        )
       ).rows[0];
     const storedTargets = async (job) =>
       (
@@ -832,14 +885,22 @@ export async function qualifyReadScopeSwitch({
         ];
         const { job } = await refreshDevice(tech, input);
         const storedJob = await storedIds(job);
-        assert.deepEqual(storedJob.ids, ['s1b7-dev-smith', 's1b7-dev-students']);
+        assert.deepEqual(storedJob.ids, [
+          's1b7-dev-smith',
+          's1b7-dev-students',
+        ]);
         assert.equal(storedJob.target_count, 2);
         assert.equal(storedJob.batch_count, 1);
         assert.deepEqual(await storedTargets(job), [
           's1b7-dev-smith',
           's1b7-dev-students',
         ]);
-        const users = ['s1b7-user-jones', 's1b7-user-smith', 's1b7-user-students', 's1b7-user-root'];
+        const users = [
+          's1b7-user-jones',
+          's1b7-user-smith',
+          's1b7-user-students',
+          's1b7-user-root',
+        ];
         const { job: userJob } = await refreshUser(tech, users);
         const storedUsers = await storedIds(userJob);
         assert.deepEqual(storedUsers.ids, [
@@ -874,7 +935,10 @@ export async function qualifyReadScopeSwitch({
         );
         assert.equal(admitted.customer_id, customer);
         await rejects(
-          answer(runtime, 'SELECT cc.job_reader($1,$2) AS result', [usersOnly, ver(usersOnly)]),
+          answer(runtime, 'SELECT cc.job_reader($1,$2) AS result', [
+            usersOnly,
+            ver(usersOnly),
+          ]),
           { code: '42501', message: 'Job read authority is required.' },
         );
       },
@@ -890,10 +954,11 @@ export async function qualifyReadScopeSwitch({
         );
         assert.equal(answerValue.customerId, customer);
         await rejects(
-          answer(runtime, 'SELECT cc.read_google_drive_access($1,$2) AS result', [
-            usersOnly,
-            1,
-          ]),
+          answer(
+            runtime,
+            'SELECT cc.read_google_drive_access($1,$2) AS result',
+            [usersOnly, 1],
+          ),
           { code: '42501', message: 'Device read authority is required.' },
         );
         const scratch = await openScratch();
@@ -916,7 +981,11 @@ export async function qualifyReadScopeSwitch({
             'SELECT cc.read_google_drive_access($1,$2) AS result',
             [actor, 1],
           );
-          assert.equal(setup, null, 'A district grant passes before the first connection.');
+          assert.equal(
+            setup,
+            null,
+            'A district grant passes before the first connection.',
+          );
         } finally {
           await closeScratch(scratch);
         }
@@ -985,8 +1054,9 @@ export async function qualifyReadScopeSwitch({
         assert.deepEqual(scoped.limits, global.limits);
         assert.equal(scoped.observedAt, global.observedAt);
         assert.equal(
-          global.categories.find((category) => category.schemaName === 'StudentInfo')
-            .holders,
+          global.categories.find(
+            (category) => category.schemaName === 'StudentInfo',
+          ).holders,
           3,
         );
         await rejects(
@@ -1028,7 +1098,8 @@ export async function qualifyReadScopeSwitch({
       },
       async swap(key, expected, value) {
         const current = cacheState.entries.get(key) ?? null;
-        const matches = expected === null ? current === null : current === expected;
+        const matches =
+          expected === null ? current === null : current === expected;
         if (!matches) return false;
         cacheState.entries.set(key, value);
         return true;
@@ -1071,13 +1142,21 @@ export async function qualifyReadScopeSwitch({
         return randomUUID();
       },
     };
-    const devicesService = new loaded.DevicesService(database, orchestration, cache);
+    const devicesService = new loaded.DevicesService(
+      database,
+      orchestration,
+      cache,
+    );
     const usersService = new loaded.UsersService(
       database,
       orchestration,
       cache,
       { async authorizeCoverage() {} },
-      { async userReadCredential() { throw new Error('no Google call'); } },
+      {
+        async userReadCredential() {
+          throw new Error('no Google call');
+        },
+      },
     );
     const techSession = sessionFor(tech);
     const adminSession = sessionFor(assetAdmin);
@@ -1085,27 +1164,37 @@ export async function qualifyReadScopeSwitch({
     await check(
       'P8 a scoped detail read answers 404 outside the scope and 200 inside',
       async () => {
-        const inside = await devicesService.device(techSession, 's1b7-dev-smith');
-        assert.equal(inside.deviceId, 's1b7-dev-smith');
-        const refused = await devicesService.device(techSession, 's1b7-dev-jones').then(
-          () => null,
-          (error) => error,
+        const inside = await devicesService.device(
+          techSession,
+          's1b7-dev-smith',
         );
+        assert.equal(inside.deviceId, 's1b7-dev-smith');
+        const refused = await devicesService
+          .device(techSession, 's1b7-dev-jones')
+          .then(
+            () => null,
+            (error) => error,
+          );
         assert.ok(refused instanceof NotFoundException, String(refused));
         assert.equal(refused.getStatus(), 404);
         assert.deepEqual(refused.getResponse(), {
           reason: loaded.deviceDescriptor.notFound,
         });
-        const insideUser = await usersService.user(techSession, 's1b7-user-smith');
-        assert.equal(insideUser.userId, 's1b7-user-smith');
-        const refusedUser = await usersService.user(
+        const insideUser = await usersService.user(
           techSession,
-          's1b7-user-jones',
-        ).then(
-          () => null,
-          (error) => error,
+          's1b7-user-smith',
         );
-        assert.ok(refusedUser instanceof NotFoundException, String(refusedUser));
+        assert.equal(insideUser.userId, 's1b7-user-smith');
+        const refusedUser = await usersService
+          .user(techSession, 's1b7-user-jones')
+          .then(
+            () => null,
+            (error) => error,
+          );
+        assert.ok(
+          refusedUser instanceof NotFoundException,
+          String(refusedUser),
+        );
         assert.deepEqual(refusedUser.getResponse(), {
           reason: loaded.userDescriptor.notFound,
         });
@@ -1116,12 +1205,21 @@ export async function qualifyReadScopeSwitch({
       (
         await runtime.query(
           ...(() => {
-            const statement = loaded.entityPageSql(descriptor, scope, customer, {
-              predicates,
-              sort: { field: descriptor.type === 'device' ? 'serialNumber' : 'fullName', direction: 'asc' },
-              offset: 0,
-              limit: 1,
-            });
+            const statement = loaded.entityPageSql(
+              descriptor,
+              scope,
+              customer,
+              {
+                predicates,
+                sort: {
+                  field:
+                    descriptor.type === 'device' ? 'serialNumber' : 'fullName',
+                  direction: 'asc',
+                },
+                offset: 0,
+                limit: 1,
+              },
+            );
             return [statement.count.text, statement.count.values];
           })(),
         )
@@ -1160,26 +1258,106 @@ export async function qualifyReadScopeSwitch({
         };
         const walk = async (read) => {
           const checks = [
-            ['devices.population', { section: 'devices', key: 'population' }, read.devices.population],
-            ['devices.total', { section: 'devices', key: 'total' }, read.devices.total],
-            ['devices.active', { section: 'devices', key: 'active' }, read.devices.active],
-            ['devices.disabled', { section: 'devices', key: 'disabled' }, read.devices.disabled],
-            ['devices.deprovisioned', { section: 'devices', key: 'deprovisioned' }, read.devices.deprovisioned],
-            ['contact.days0to7', { section: 'contact', key: 'days0to7' }, read.contact.days0to7],
-            ['contact.days8to28', { section: 'contact', key: 'days8to28' }, read.contact.days8to28],
-            ['contact.days29to90', { section: 'contact', key: 'days29to90' }, read.contact.days29to90],
-            ['contact.over90', { section: 'contact', key: 'over90' }, read.contact.over90],
-            ['contact.never', { section: 'contact', key: 'never' }, read.contact.never],
-            ['contact.noRecentContact', { section: 'contact', key: 'noRecentContact' }, read.contact.noRecentContact],
-            ['battery.normal', { section: 'battery', key: 'normal' }, read.battery.normal],
-            ['battery.replaceSoon', { section: 'battery', key: 'replaceSoon' }, read.battery.replaceSoon],
-            ['battery.replaceNow', { section: 'battery', key: 'replaceNow' }, read.battery.replaceNow],
-            ['battery.noReport', { section: 'battery', key: 'noReport' }, read.battery.noReport],
-            ['battery.unavailable', { section: 'battery', key: 'unavailable' }, read.battery.unavailable],
-            ['autoUpdate.expired', { section: 'autoUpdate', key: 'expired' }, read.autoUpdate.expired],
-            ['autoUpdate.within12Months', { section: 'autoUpdate', key: 'within12Months' }, read.autoUpdate.within12Months],
-            ['autoUpdate.later', { section: 'autoUpdate', key: 'later' }, read.autoUpdate.later],
-            ['autoUpdate.noData', { section: 'autoUpdate', key: 'noData' }, read.autoUpdate.noData],
+            [
+              'devices.population',
+              { section: 'devices', key: 'population' },
+              read.devices.population,
+            ],
+            [
+              'devices.total',
+              { section: 'devices', key: 'total' },
+              read.devices.total,
+            ],
+            [
+              'devices.active',
+              { section: 'devices', key: 'active' },
+              read.devices.active,
+            ],
+            [
+              'devices.disabled',
+              { section: 'devices', key: 'disabled' },
+              read.devices.disabled,
+            ],
+            [
+              'devices.deprovisioned',
+              { section: 'devices', key: 'deprovisioned' },
+              read.devices.deprovisioned,
+            ],
+            [
+              'contact.days0to7',
+              { section: 'contact', key: 'days0to7' },
+              read.contact.days0to7,
+            ],
+            [
+              'contact.days8to28',
+              { section: 'contact', key: 'days8to28' },
+              read.contact.days8to28,
+            ],
+            [
+              'contact.days29to90',
+              { section: 'contact', key: 'days29to90' },
+              read.contact.days29to90,
+            ],
+            [
+              'contact.over90',
+              { section: 'contact', key: 'over90' },
+              read.contact.over90,
+            ],
+            [
+              'contact.never',
+              { section: 'contact', key: 'never' },
+              read.contact.never,
+            ],
+            [
+              'contact.noRecentContact',
+              { section: 'contact', key: 'noRecentContact' },
+              read.contact.noRecentContact,
+            ],
+            [
+              'battery.normal',
+              { section: 'battery', key: 'normal' },
+              read.battery.normal,
+            ],
+            [
+              'battery.replaceSoon',
+              { section: 'battery', key: 'replaceSoon' },
+              read.battery.replaceSoon,
+            ],
+            [
+              'battery.replaceNow',
+              { section: 'battery', key: 'replaceNow' },
+              read.battery.replaceNow,
+            ],
+            [
+              'battery.noReport',
+              { section: 'battery', key: 'noReport' },
+              read.battery.noReport,
+            ],
+            [
+              'battery.unavailable',
+              { section: 'battery', key: 'unavailable' },
+              read.battery.unavailable,
+            ],
+            [
+              'autoUpdate.expired',
+              { section: 'autoUpdate', key: 'expired' },
+              read.autoUpdate.expired,
+            ],
+            [
+              'autoUpdate.within12Months',
+              { section: 'autoUpdate', key: 'within12Months' },
+              read.autoUpdate.within12Months,
+            ],
+            [
+              'autoUpdate.later',
+              { section: 'autoUpdate', key: 'later' },
+              read.autoUpdate.later,
+            ],
+            [
+              'autoUpdate.noData',
+              { section: 'autoUpdate', key: 'noData' },
+              read.autoUpdate.noData,
+            ],
             ...read.orgUnits.rows.map((row) => [
               `orgUnits ${row.path}`,
               { section: 'orgUnits', path: row.path },
@@ -1234,11 +1412,31 @@ export async function qualifyReadScopeSwitch({
         };
         const walkUsers = async (read) => {
           const checks = [
-            ['users.total', { section: 'users', key: 'total' }, read.users.total],
-            ['users.active', { section: 'users', key: 'active' }, read.users.active],
-            ['users.suspended', { section: 'users', key: 'suspended' }, read.users.suspended],
-            ['users.archived', { section: 'users', key: 'archived' }, read.users.archived],
-            ['users.admins', { section: 'users', key: 'admins' }, read.users.admins],
+            [
+              'users.total',
+              { section: 'users', key: 'total' },
+              read.users.total,
+            ],
+            [
+              'users.active',
+              { section: 'users', key: 'active' },
+              read.users.active,
+            ],
+            [
+              'users.suspended',
+              { section: 'users', key: 'suspended' },
+              read.users.suspended,
+            ],
+            [
+              'users.archived',
+              { section: 'users', key: 'archived' },
+              read.users.archived,
+            ],
+            [
+              'users.admins',
+              { section: 'users', key: 'admins' },
+              read.users.admins,
+            ],
             [
               'users.adminsWithoutTwoStep',
               { section: 'users', key: 'adminsWithoutTwoStep' },
@@ -1292,24 +1490,24 @@ export async function qualifyReadScopeSwitch({
           deviceQuerySchema.parse({ limit: 50 }),
           randomUUID(),
         );
-        assert.deepEqual(
-          page.rows.map((row) => row.deviceId).sort(),
-          ['s1b7-dev-smith', 's1b7-dev-students'],
-        );
+        assert.deepEqual(page.rows.map((row) => row.deviceId).sort(), [
+          's1b7-dev-smith',
+          's1b7-dev-students',
+        ]);
         assert.equal(page.total, 2);
         const groups = await devicesService.groups(
           techSession,
           deviceQuerySchema.parse({ group: { by: ['orgUnitPath'], keys: [] } }),
         );
-        assert.deepEqual(
-          groups.groups.map((group) => group.key).sort(),
-          ['/Schools/Smith', '/Schools/Smith/Students'],
-        );
+        assert.deepEqual(groups.groups.map((group) => group.key).sort(), [
+          '/Schools/Smith',
+          '/Schools/Smith/Students',
+        ]);
         const units = await devicesService.orgUnits(techSession);
-        assert.deepEqual(
-          units.map((unit) => unit.path).sort(),
-          ['/Schools/Smith', '/Schools/Smith/Students'],
-        );
+        assert.deepEqual(units.map((unit) => unit.path).sort(), [
+          '/Schools/Smith',
+          '/Schools/Smith/Students',
+        ]);
         const freshness = await devicesService.freshness(
           techSession,
           deviceQuerySchema.parse({}),
@@ -1319,11 +1517,14 @@ export async function qualifyReadScopeSwitch({
           adminSession,
           deviceQuerySchema.parse({}),
         );
-        assert.ok(adminFreshness.stale >= 1, 'The out-of-scope device is stale.');
+        assert.ok(
+          adminFreshness.stale >= 1,
+          'The out-of-scope device is stale.',
+        );
 
-        const adminRow = (await devicesService.rowsById(adminSession, [
-          's1b7-dev-jones',
-        ]))[0];
+        const adminRow = (
+          await devicesService.rowsById(adminSession, ['s1b7-dev-jones'])
+        )[0];
         const recordVersion = (
           await sql(
             'SELECT record_version FROM cc.devices WHERE customer_id=$1 AND device_id=$2',
@@ -1340,12 +1541,13 @@ export async function qualifyReadScopeSwitch({
           'A cached full-access entry stays out of the scoped read.',
         );
         assert.equal(
-          (await devicesService.rowsById(techSession, ['s1b7-dev-smith'])).length,
+          (await devicesService.rowsById(techSession, ['s1b7-dev-smith']))
+            .length,
           1,
         );
-        const adminUser = (await usersService.rowsById(adminSession, [
-          's1b7-user-jones',
-        ]))[0];
+        const adminUser = (
+          await usersService.rowsById(adminSession, ['s1b7-user-jones'])
+        )[0];
         const userVersion = (
           await sql(
             'SELECT record_version FROM cc.users WHERE customer_id=$1 AND user_id=$2',
@@ -1382,16 +1584,16 @@ export async function qualifyReadScopeSwitch({
           userQuerySchema.parse({ limit: 50 }),
           randomUUID(),
         );
-        assert.deepEqual(
-          userPage.rows.map((row) => row.userId).sort(),
-          ['s1b7-user-smith', 's1b7-user-students'],
-        );
+        assert.deepEqual(userPage.rows.map((row) => row.userId).sort(), [
+          's1b7-user-smith',
+          's1b7-user-students',
+        ]);
         assert.equal(userPage.total, 2);
         const userUnits = await usersService.orgUnits(techSession);
-        assert.deepEqual(
-          userUnits.map((unit) => unit.path).sort(),
-          ['/Schools/Smith', '/Schools/Smith/Students'],
-        );
+        assert.deepEqual(userUnits.map((unit) => unit.path).sort(), [
+          '/Schools/Smith',
+          '/Schools/Smith/Students',
+        ]);
         const userFreshness = await usersService.freshness(
           techSession,
           userQuerySchema.parse({}),
@@ -1419,9 +1621,16 @@ export async function qualifyReadScopeSwitch({
         const counted = await devicesService.scopedSync(techSession, sync);
         assert.equal(counted.deviceCount, 2);
         const all = await devicesService.scopedSync(adminSession, sync);
-        assert.equal(all.deviceCount, sync.deviceCount, 'FULL_ACCESS runs no count.');
+        assert.equal(
+          all.deviceCount,
+          sync.deviceCount,
+          'FULL_ACCESS runs no count.',
+        );
         const userSyncValue = await deviceSync(tech, 'user');
-        const countedUsers = await usersService.scopedSync(techSession, userSyncValue);
+        const countedUsers = await usersService.scopedSync(
+          techSession,
+          userSyncValue,
+        );
         assert.equal(countedUsers.userCount, 2);
       },
     );
@@ -1431,58 +1640,66 @@ export async function qualifyReadScopeSwitch({
         () => undefined,
       );
     if (assignments.length)
-      await sql('DELETE FROM cc.access_assignments WHERE assignment_id=ANY($1::uuid[])', [
-        assignments,
-      ]).catch(() => undefined);
+      await sql(
+        'DELETE FROM cc.access_assignments WHERE assignment_id=ANY($1::uuid[])',
+        [assignments],
+      ).catch(() => undefined);
     if (collections.length)
-      await sql('DELETE FROM cc.org_unit_collections WHERE collection_id=ANY($1::uuid[])', [
-        collections,
-      ]).catch(() => undefined);
+      await sql(
+        'DELETE FROM cc.org_unit_collections WHERE collection_id=ANY($1::uuid[])',
+        [collections],
+      ).catch(() => undefined);
     if (roles.length) {
-      await sql('DELETE FROM cc.access_role_actions WHERE role_id=ANY($1::uuid[])', [
-        roles,
-      ]).catch(() => undefined);
+      await sql(
+        'DELETE FROM cc.access_role_actions WHERE role_id=ANY($1::uuid[])',
+        [roles],
+      ).catch(() => undefined);
       await sql('DELETE FROM cc.access_roles WHERE role_id=ANY($1::uuid[])', [
         roles,
       ]).catch(() => undefined);
     }
     if (principals.length) {
-      await sql('DELETE FROM cc.application_access_changes WHERE principal_id=ANY($1::uuid[])', [
-        principals,
-      ]).catch(() => undefined);
-      await sql('DELETE FROM cc.access_definition_changes WHERE actor_id=ANY($1::uuid[])', [
-        principals,
-      ]).catch(() => undefined);
+      await sql(
+        'DELETE FROM cc.application_access_changes WHERE principal_id=ANY($1::uuid[])',
+        [principals],
+      ).catch(() => undefined);
+      await sql(
+        'DELETE FROM cc.access_definition_changes WHERE actor_id=ANY($1::uuid[])',
+        [principals],
+      ).catch(() => undefined);
       await sql(
         'DELETE FROM cc.security_events WHERE actor_id=ANY($1::uuid[]) OR correlation_id=ANY($2::uuid[])',
         [principals, correlations],
       ).catch(() => undefined);
-      await sql('DELETE FROM cc.application_grants WHERE principal_id=ANY($1::uuid[])', [
-        principals,
-      ]).catch(() => undefined);
-      await sql('DELETE FROM cc.application_principals WHERE id=ANY($1::uuid[])', [
-        principals,
-      ]).catch(() => undefined);
+      await sql(
+        'DELETE FROM cc.application_grants WHERE principal_id=ANY($1::uuid[])',
+        [principals],
+      ).catch(() => undefined);
+      await sql(
+        'DELETE FROM cc.application_principals WHERE id=ANY($1::uuid[])',
+        [principals],
+      ).catch(() => undefined);
     }
     if (categories.length)
       await sql(
         'DELETE FROM cc.user_attribute_categories WHERE customer_id=$1 AND schema_id=ANY($2::text[])',
         [customer, categories],
       ).catch(() => undefined);
-    await sql('DELETE FROM cc.user_attribute_category_state WHERE customer_id=$1', [
-      customer,
-    ]).catch(() => undefined);
-    await sql('DELETE FROM cc.devices WHERE customer_id=$1 AND device_id LIKE $2', [
-      customer,
-      's1b7-%',
-    ]).catch(() => undefined);
+    await sql(
+      'DELETE FROM cc.user_attribute_category_state WHERE customer_id=$1',
+      [customer],
+    ).catch(() => undefined);
+    await sql(
+      'DELETE FROM cc.devices WHERE customer_id=$1 AND device_id LIKE $2',
+      [customer, 's1b7-%'],
+    ).catch(() => undefined);
     await sql('DELETE FROM cc.users WHERE customer_id=$1 AND user_id LIKE $2', [
       customer,
       's1b7-%',
     ]).catch(() => undefined);
-    await sql('DELETE FROM cc.org_units WHERE customer_id=$1', [customer]).catch(
-      () => undefined,
-    );
+    await sql('DELETE FROM cc.org_units WHERE customer_id=$1', [
+      customer,
+    ]).catch(() => undefined);
     await sql('DELETE FROM cc.org_unit_hierarchy WHERE customer_id=$1', [
       customer,
     ]).catch(() => undefined);
@@ -1531,10 +1748,10 @@ export async function qualifyReadScopeSwitch({
         customer,
       ]).catch(() => undefined);
     if (savedConnection)
-      await sql(
-        'UPDATE cc.google_connection SET active=$2 WHERE singleton',
-        [customer, savedConnection.active],
-      ).catch(() => undefined);
+      await sql('UPDATE cc.google_connection SET active=$2 WHERE singleton', [
+        customer,
+        savedConnection.active,
+      ]).catch(() => undefined);
   }
 
   if (failures.length)
