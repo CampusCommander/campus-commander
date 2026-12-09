@@ -12,10 +12,7 @@ import { CdkTrapFocus } from '@angular/cdk/a11y';
 import { MatButtonModule } from '@angular/material/button';
 import { MatFormFieldModule } from '@angular/material/form-field';
 import { MatSelectModule } from '@angular/material/select';
-import {
-  AccessStore,
-  type AccessWriteFailure,
-} from './access.store';
+import { AccessStore, type AccessWriteFailure } from './access.store';
 import { AccessHelp } from './access-help';
 import {
   ASSIGNMENT_LIMIT_TEXT,

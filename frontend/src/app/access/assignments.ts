@@ -10,10 +10,7 @@ import {
 } from '@angular/core';
 import { MatButtonModule } from '@angular/material/button';
 import { AuthStore } from '../auth.store';
-import {
-  AccessStore,
-  type AccessAssignmentRow,
-} from './access.store';
+import { AccessStore, type AccessAssignmentRow } from './access.store';
 import { AccessHelp } from './access-help';
 import {
   ACCESS_UNAVAILABLE_TEXT,
