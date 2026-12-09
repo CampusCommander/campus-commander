@@ -112,6 +112,21 @@
   overflow-y: auto;
 }
 
+/* The virtual viewport of a large hierarchy takes the pane height and its own scrolling. */
+:host(.tree-virtual) {
+  height: 100%;
+}
+
+:host(.tree-virtual) .pane {
+  height: 100%;
+}
+
+cdk-virtual-scroll-viewport.tree {
+  flex: 1 1 auto;
+  padding: 0;
+  min-height: 0;
+}
+
 .node {
   display: flex;
   align-items: center;

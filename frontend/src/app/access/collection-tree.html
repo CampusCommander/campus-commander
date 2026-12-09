@@ -40,10 +40,68 @@
   </p>
   }
 
+  <!-- One row, drawn by the plain list and by the virtual viewport of a large hierarchy. -->
+  <ng-template #rowNode let-row>
+    <span class="twist">
+      @if (row.hasChildren) {
+      <button
+        type="button"
+        class="twist-button"
+        tabindex="-1"
+        [attr.aria-label]="(row.expanded ? 'Collapse ' : 'Expand ') + row.label"
+        (click)="toggleRow(row)"
+      >
+        <span class="material-symbols-outlined" aria-hidden="true"
+          >{{ row.expanded ? 'expand_more' : 'chevron_right' }}</span
+        >
+      </button>
+      }
+    </span>
+    <mat-checkbox
+      [checked]="row.checked"
+      [disabled]="row.disabled"
+      [aria-label]="row.checkName"
+      (change)="toggle(row, $event.checked)"
+    />
+    <span class="label">{{ row.label }}</span>
+    @if (row.covered) {
+    <span class="tag">{{ 'Included' }}</span>
+    }
+  </ng-template>
+
+  @if (virtual()) {
+  <cdk-virtual-scroll-viewport
+    class="tree"
+    itemSize="40"
+    role="tree"
+    tabindex="-1"
+    [attr.data-tree-rows]="rows().length"
+    [attr.aria-label]="GOOGLE_ORG_UNITS_LABEL"
+    [attr.aria-busy]="refreshing() ? 'true' : null"
+    (keydown)="navigate($event)"
+  >
+    <div
+      class="node"
+      role="treeitem"
+      *cdkVirtualFor="let row of rows(); trackBy: trackRow"
+      [attr.data-ou-id]="row.unit.orgUnitId"
+      [attr.aria-level]="row.level"
+      [attr.aria-posinset]="row.position"
+      [attr.aria-setsize]="row.size"
+      [attr.aria-expanded]="row.hasChildren ? row.expanded : null"
+      [attr.aria-selected]="row.checked"
+      [attr.aria-label]="row.label"
+      [style.padding-inline-start.px]="row.indent"
+    >
+      <ng-container *ngTemplateOutlet="rowNode; context: { $implicit: row }" />
+    </div>
+  </cdk-virtual-scroll-viewport>
+  } @else {
   <ul
     class="tree"
     role="tree"
     tabindex="-1"
+    [attr.data-tree-rows]="rows().length"
     [attr.aria-label]="GOOGLE_ORG_UNITS_LABEL"
     [attr.aria-busy]="refreshing() ? 'true' : null"
     (keydown)="navigate($event)"
@@ -61,32 +119,9 @@
       [attr.aria-label]="row.label"
       [style.padding-inline-start.px]="row.indent"
     >
-      <span class="twist">
-        @if (row.hasChildren) {
-        <button
-          type="button"
-          class="twist-button"
-          tabindex="-1"
-          [attr.aria-label]="(row.expanded ? 'Collapse ' : 'Expand ') + row.label"
-          (click)="toggleRow(row)"
-        >
-          <span class="material-symbols-outlined" aria-hidden="true"
-            >{{ row.expanded ? 'expand_more' : 'chevron_right' }}</span
-          >
-        </button>
-        }
-      </span>
-      <mat-checkbox
-        [checked]="row.checked"
-        [disabled]="row.disabled"
-        [aria-label]="row.checkName"
-        (change)="toggle(row, $event.checked)"
-      />
-      <span class="label">{{ row.label }}</span>
-      @if (row.covered) {
-      <span class="tag">{{ 'Included' }}</span>
-      }
+      <ng-container *ngTemplateOutlet="rowNode; context: { $implicit: row }" />
     </li>
     }
   </ul>
+  }
 </section>

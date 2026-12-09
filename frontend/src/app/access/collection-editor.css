@@ -25,6 +25,8 @@
   display: grid;
   flex: 1;
   grid-template-columns: 400px minmax(0, 1fr);
+  /* A definite row height lets the virtual tree of a large hierarchy fill the pane. */
+  grid-template-rows: minmax(0, 1fr);
   gap: var(--cc-space-lg);
   align-items: start;
   min-height: 0;

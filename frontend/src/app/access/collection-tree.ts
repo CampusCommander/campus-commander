@@ -8,7 +8,8 @@ import {
   output,
   signal,
 } from '@angular/core';
-import { DatePipe } from '@angular/common';
+import { DatePipe, NgTemplateOutlet } from '@angular/common';
+import { ScrollingModule } from '@angular/cdk/scrolling';
 import { MatButtonModule } from '@angular/material/button';
 import { MatCheckboxModule } from '@angular/material/checkbox';
 import { MatIconModule } from '@angular/material/icon';
@@ -54,8 +55,11 @@ interface TreeRow {
  */
 @Component({
   selector: 'app-collection-tree',
+  host: { '[class.tree-virtual]': 'virtual()' },
   imports: [
     DatePipe,
+    NgTemplateOutlet,
+    ScrollingModule,
     MatButtonModule,
     MatCheckboxModule,
     MatIconModule,
@@ -80,6 +84,12 @@ export class CollectionTree {
   private readonly element = inject<ElementRef<HTMLElement>>(ElementRef);
   /** Every branch starts expanded, so this holds the branches the person closed. */
   private readonly collapsed = signal<ReadonlySet<string>>(new Set());
+  /**
+   * A hierarchy above 200 rows draws in a virtual viewport of 40 px rows, so an editor open of
+   * 10,000 units keeps its p95 under 1,000 ms (Scope item 14). A smaller hierarchy keeps the
+   * plain list of the approved frames.
+   */
+  protected readonly virtual = computed(() => this.units().length > 200);
 
   protected readonly GOOGLE_ORG_UNITS_LABEL = GOOGLE_ORG_UNITS_LABEL;
   protected readonly REFRESH_ORG_UNITS_LABEL = REFRESH_ORG_UNITS_LABEL;
@@ -178,6 +188,9 @@ export class CollectionTree {
     if (this.refreshing()) return;
     this.refresh.emit();
   }
+
+  protected trackRow = (_index: number, row: TreeRow): string =>
+    row.unit.orgUnitId;
 
   protected toggle(row: TreeRow, checked: boolean): void {
     if (row.disabled) return;
