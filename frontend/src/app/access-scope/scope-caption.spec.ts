@@ -282,9 +282,15 @@ const userAnswer = (): UserFleetStatus =>
 function setupFleetStatus(options: {
   coverage?: Entry[];
   names?: (string | null)[];
+  device?: DeviceFleetStatus;
+  users?: UserFleetStatus;
 }) {
-  const state = signal<DeviceFleetStatus | null>(deviceAnswer());
-  const userState = signal<UserFleetStatus | null>(userAnswer());
+  const state = signal<DeviceFleetStatus | null>(
+    options.device ?? deviceAnswer(),
+  );
+  const userState = signal<UserFleetStatus | null>(
+    options.users ?? userAnswer(),
+  );
   const store = {
     answer: state,
     sync: () => state()?.sync ?? null,
@@ -433,5 +439,113 @@ describe('the Fleet Status header', () => {
     );
     expect(labels).toContain('Refresh Devices');
     expect(labels).toContain('Refresh Users');
+  });
+});
+
+/** The status counts of a scoped answer, with the same totals as the whole district. */
+function scopedTrees(): {
+  device: DeviceFleetStatus;
+  users: UserFleetStatus;
+} {
+  const device = deviceAnswer();
+  const users = userAnswer();
+  return {
+    device: {
+      ...device,
+      orgUnits: {
+        rows: [
+          { path: '/', own: 0, total: 455 },
+          { path: '/Schools', own: 0, total: 455 },
+          { path: '/Schools/Smith', own: 0, total: 455 },
+          { path: '/Schools/Smith/Staff', own: 35, total: 35 },
+          { path: '/Schools/Smith/Students', own: 420, total: 420 },
+        ],
+        truncated: false,
+      },
+    },
+    users: {
+      ...users,
+      orgUnits: {
+        rows: [
+          { path: '/', ownUsers: 0, totalUsers: 462 },
+          { path: '/Schools', ownUsers: 0, totalUsers: 462 },
+          { path: '/Schools/Smith', ownUsers: 0, totalUsers: 462 },
+          { path: '/Schools/Smith/Staff', ownUsers: 48, totalUsers: 48 },
+        ],
+        truncated: false,
+      },
+    },
+  };
+}
+
+describe('the Fleet Status totals', () => {
+  it('labels both totals In your access for a scoped person', () => {
+    const { element } = setupFleetStatus({
+      coverage: [
+        { action: 'devices:read', coverage: 'scoped' },
+        { action: 'users:read', coverage: 'scoped' },
+      ],
+    });
+    const names = [...element.querySelectorAll('a.count-link')].map((link) =>
+      link.getAttribute('aria-label'),
+    );
+    expect(names).toContain('455 devices in your access');
+    expect(names).toContain('462 users in your access');
+    expect(element.textContent).toContain('In your access');
+    expect(element.textContent).not.toContain('In district');
+  });
+
+  it('keeps In district for coverage all', () => {
+    const { element } = setupFleetStatus({
+      coverage: [
+        { action: 'devices:read', coverage: 'all' },
+        { action: 'users:read', coverage: 'all' },
+      ],
+    });
+    const names = [...element.querySelectorAll('a.count-link')].map((link) =>
+      link.getAttribute('aria-label'),
+    );
+    expect(names).toContain('455 devices in district');
+    expect(element.textContent).toContain('In district');
+    expect(element.textContent).not.toContain('In your access');
+  });
+});
+
+describe('the Fleet Status scoped trees', () => {
+  it('starts both trees at the top unit and keeps the Deprovisioned row', () => {
+    const answers = scopedTrees();
+    const { element } = setupFleetStatus({
+      coverage: [
+        { action: 'devices:read', coverage: 'scoped' },
+        { action: 'users:read', coverage: 'scoped' },
+      ],
+      device: answers.device,
+      users: answers.users,
+    });
+    const labels = [...element.querySelectorAll('.tree-label')].map((label) =>
+      label.textContent?.trim(),
+    );
+    for (const label of ['Smith', 'Staff', 'Students'])
+      expect(labels).toContain(label);
+    expect(labels).not.toContain('All organization units');
+    expect(labels).not.toContain('Schools');
+    expect(element.textContent).toContain('Deprovisioned');
+  });
+
+  it('keeps the root and every ancestor for coverage all', () => {
+    const answers = scopedTrees();
+    const { element } = setupFleetStatus({
+      coverage: [
+        { action: 'devices:read', coverage: 'all' },
+        { action: 'users:read', coverage: 'all' },
+      ],
+      device: answers.device,
+      users: answers.users,
+    });
+    const labels = [...element.querySelectorAll('.tree-label')].map((label) =>
+      label.textContent?.trim(),
+    );
+    expect(labels).toContain('All organization units');
+    expect(labels).toContain('Schools');
   });
 });

@@ -26,6 +26,8 @@ type Grant = {
 const scopedGrants: Grant[] = [
   { action: 'devices:read', scope: { kind: 'district', customerId } },
   { action: 'devices:write', scope: { kind: 'district', customerId } },
+  { action: 'devices:commands', scope: { kind: 'district', customerId } },
+  { action: 'devices:status', scope: { kind: 'district', customerId } },
   { action: 'devices:bulk-actions', scope: { kind: 'district', customerId } },
   { action: 'users:read', scope: { kind: 'district', customerId } },
   { action: 'jobs:read', scope: { kind: 'district', customerId } },
@@ -141,48 +143,58 @@ const deviceFleet = {
   devices: {
     population: 455,
     total: 455,
-    active: 450,
-    disabled: 5,
+    active: 449,
+    disabled: 6,
     deprovisioned: 0,
     otherStatus: 0,
   },
   orgUnits: {
     rows: [
-      { path: '/Schools/Smith', own: 455, total: 455 },
+      { path: '/Schools/Smith', own: 0, total: 455 },
       { path: '/Schools/Smith/Staff', own: 35, total: 35 },
       { path: '/Schools/Smith/Students', own: 420, total: 420 },
     ],
     truncated: false,
   },
-  contact: null,
-  battery: null,
-  autoUpdate: null,
+  contact: {
+    days0to7: 371,
+    days8to28: 52,
+    days29to90: 21,
+    over90: 8,
+    never: 3,
+    noRecentContact: 32,
+  },
+  battery: {
+    normal: 318,
+    replaceSoon: 61,
+    replaceNow: 27,
+    noReport: 45,
+    unavailable: 4,
+  },
+  autoUpdate: {
+    expired: 38,
+    within12Months: 71,
+    later: 336,
+    noData: 10,
+  },
 };
 
 const userFleet = {
   sync: userSync,
   readAt,
-  cutoffs: {
-    contact7: '2026-11-23T05:00:00.000Z',
-    contact28: '2026-11-02T05:00:00.000Z',
-    contact90: '2026-09-01T04:00:00.000Z',
-    today: '2026-11-30',
-    expirationLater: '2027-11-30',
-  },
   users: {
-    population: 462,
     total: 462,
-    active: 460,
-    suspended: 2,
-    archived: 0,
-    admins: 3,
+    active: 451,
+    suspended: 7,
+    archived: 4,
+    admins: 2,
     adminsWithoutTwoStep: 1,
   },
   orgUnits: {
     rows: [
-      { path: '/Schools/Smith', ownUsers: 462, totalUsers: 462 },
-      { path: '/Schools/Smith/Staff', ownUsers: 35, totalUsers: 35 },
-      { path: '/Schools/Smith/Students', ownUsers: 427, totalUsers: 427 },
+      { path: '/Schools/Smith', ownUsers: 0, totalUsers: 462 },
+      { path: '/Schools/Smith/Staff', ownUsers: 48, totalUsers: 48 },
+      { path: '/Schools/Smith/Students', ownUsers: 414, totalUsers: 414 },
     ],
     truncated: false,
   },
@@ -214,6 +226,8 @@ interface World {
   scoped: boolean;
   /** The theme preference of the person. */
   theme?: 'light' | 'dark';
+  /** Answer the sync reads with no Google connection, so each page draws its first-run card. */
+  noSync?: boolean;
 }
 
 /**
@@ -274,12 +288,19 @@ async function world(page: Page, options: World) {
       });
     }
     if (path === '/api/devices/sync')
-      return route.fulfill({ json: { sync: deviceSync } });
-    if (path === '/api/devices/query')
+      return route.fulfill({
+        json: { sync: options.noSync ? null : deviceSync },
+      });
+    if (path === '/api/devices/query') {
+      const body = request.postDataJSON() as { offset: number; limit: number };
+      const rows = Array.from(
+        { length: Math.min(body.limit, 455 - body.offset) },
+        (_, index) => deviceRow(body.offset + index),
+      );
       return route.fulfill({
         json: {
           page: {
-            rows: [deviceRow(0), deviceRow(1), deviceRow(2)],
+            rows,
             matching: 455,
             total: 455,
             observedAt,
@@ -287,6 +308,7 @@ async function world(page: Page, options: World) {
           },
         },
       });
+    }
     if (path === '/api/devices/freshness')
       return route.fulfill({
         json: { freshness: { stale: 0, refreshing: false } },
@@ -309,9 +331,9 @@ async function world(page: Page, options: World) {
           selection: {
             terms: [],
             groups: [],
-            added: 6,
+            added: 0,
             excluded: 0,
-            selectedCount: 6,
+            selectedCount: 0,
             expiredAt: null,
           },
         },
@@ -353,12 +375,19 @@ async function world(page: Page, options: World) {
         },
       });
     if (path === '/api/users/sync')
-      return route.fulfill({ json: { sync: userSync } });
-    if (path === '/api/users/query')
+      return route.fulfill({
+        json: { sync: options.noSync ? null : userSync },
+      });
+    if (path === '/api/users/query') {
+      const body = request.postDataJSON() as { offset: number; limit: number };
+      const rows = Array.from(
+        { length: Math.min(body.limit, 462 - body.offset) },
+        (_, index) => userRow(body.offset + index),
+      );
       return route.fulfill({
         json: {
           page: {
-            rows: [userRow(0), userRow(1), userRow(2)],
+            rows,
             matching: 462,
             total: 462,
             observedAt: userObservedAt,
@@ -366,6 +395,7 @@ async function world(page: Page, options: World) {
           },
         },
       });
+    }
     if (path === '/api/users/freshness')
       return route.fulfill({
         json: { freshness: { stale: 0, refreshing: false } },
@@ -381,11 +411,7 @@ async function world(page: Page, options: World) {
     if (path === '/api/users/attribute-categories')
       return route.fulfill({ json: { categories: [] } });
     if (path === '/api/users/fleet-status')
-      return route.fulfill({
-        json: options.scoped
-          ? userFleet
-          : { ...userFleet, users: { ...userFleet.users, total: 4849 } },
-      });
+      return route.fulfill({ json: userFleet });
     if (path === '/api/users/selection')
       return route.fulfill({
         json: {
@@ -435,9 +461,14 @@ async function shot(page: Page, name: string) {
   });
 }
 
-/** The caption of a page header, read by its text. */
+/** The caption of a page header, read by its text. The glyph is decoration. */
 function caption(page: Page) {
   return page.locator('header .scope-line');
+}
+
+/** The collection names of the caption line. */
+function captionNames(page: Page) {
+  return caption(page).locator('strong');
 }
 
 test.use({
@@ -457,19 +488,20 @@ test.describe('scoped views', () => {
     await expect(
       page.getByRole('heading', { name: 'Devices', exact: true }),
     ).toBeVisible();
-    await expect(caption(page)).toHaveText('Your access: Smith Elementary');
+    await expect(caption(page)).toContainText('Your access:');
+    await expect(captionNames(page)).toHaveText('Smith Elementary');
     await expect(
       page.getByText('455 matching devices · 455 in your access', {
         exact: true,
       }),
     ).toBeVisible();
-    await shot(page, '07-scoped-devices');
 
     await page.goto('/fleet-status');
     await expect(
       page.getByRole('heading', { name: 'Fleet Status', exact: true }),
     ).toBeVisible();
-    await expect(caption(page)).toHaveText('Your access: Smith Elementary');
+    await expect(caption(page)).toContainText('Your access:');
+    await expect(captionNames(page)).toHaveText('Smith Elementary');
     await expect(
       page.getByRole('button', { name: 'Refresh Devices', exact: true }),
     ).toHaveCount(0);
@@ -477,7 +509,10 @@ test.describe('scoped views', () => {
       page.getByRole('button', { name: 'Refresh Users', exact: true }),
     ).toHaveCount(0);
     await expect(
-      page.getByText('In your access', { exact: true }).first(),
+      page.getByRole('link', { name: '455 devices in your access' }),
+    ).toBeVisible();
+    await expect(
+      page.getByRole('link', { name: '462 users in your access' }),
     ).toBeVisible();
     await shot(page, '16-scoped-fleet-status');
 
@@ -485,7 +520,8 @@ test.describe('scoped views', () => {
     await expect(
       page.getByRole('heading', { name: 'Users', exact: true }),
     ).toBeVisible();
-    await expect(caption(page)).toHaveText('Your access: Smith Elementary');
+    await expect(caption(page)).toContainText('Your access:');
+    await expect(captionNames(page)).toHaveText('Smith Elementary');
     await expect(
       page.getByText('462 matching users · 462 in your access', {
         exact: true,
@@ -516,6 +552,8 @@ test.describe('scoped views', () => {
     await expect(
       units.getByRole('checkbox', { name: 'All organization units' }),
     ).toHaveCount(0);
+    // The approved frame of state 07 draws this editor open over the grid.
+    await shot(page, '07-scoped-devices');
   });
 
   test('leaves Refresh Selected alone in the Refresh menu', async ({
@@ -611,6 +649,39 @@ test.describe('scoped views', () => {
     ).toBeVisible();
     await expect(caption(page)).toBeVisible();
     await shot(page, '16-scoped-fleet-status-dark');
+  });
+
+  test('leaves the first-run cards without a full sync control', async ({
+    page,
+  }) => {
+    // Preconditions: coverage `scoped` of devices:read and users:read, and no Google connection.
+    await world(page, { scoped: true, noSync: true });
+    await page.goto('/devices');
+    await expect(
+      page.getByRole('heading', { name: 'Devices', exact: true }),
+    ).toBeVisible();
+    await expect(
+      page.getByRole('button', { name: 'Refresh inventory', exact: true }),
+    ).toHaveCount(0);
+
+    await page.goto('/users');
+    await expect(
+      page.getByRole('heading', { name: 'Users', exact: true }),
+    ).toBeVisible();
+    await expect(
+      page.getByRole('button', { name: 'Refresh users', exact: true }),
+    ).toHaveCount(0);
+
+    await page.goto('/fleet-status');
+    await expect(
+      page.getByRole('heading', { name: 'Fleet Status', exact: true }),
+    ).toBeVisible();
+    await expect(
+      page.getByRole('button', { name: 'Refresh Devices', exact: true }),
+    ).toHaveCount(0);
+    await expect(
+      page.getByRole('button', { name: 'Refresh Users', exact: true }),
+    ).toHaveCount(0);
   });
 
   test('holds the accessibility bar on the scoped Devices and Fleet Status pages', async ({
