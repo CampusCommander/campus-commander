@@ -944,42 +944,6 @@ export async function qualifyAccessRoutes({
       assert.deepEqual(first.paths, second.paths);
     });
 
-    await check('C8 same units as the recompute', async () => {
-      // A role with devices:read and an assignment per collection write the scope paths of the
-      // same unit rule. The live devices at those paths equal the deviceCount.
-      const roleId = await roleOf('S1B5a Scope Reader', ['devices:read']);
-      const scopeReader = await principal('scope-reader');
-      const scopedDevices = async (assignmentId) =>
-        (
-          await sql(
-            `SELECT count(DISTINCT d.device_id)::int AS count
-              FROM cc.access_scope_paths s
-              JOIN cc.devices d ON d.customer_id=$1 AND d.org_unit_path=s.org_unit_path
-              WHERE s.assignment_id=$2 AND s.action='devices:read' AND d.removed_at IS NULL`,
-            [customer, assignmentId],
-          )
-        ).rows[0].count;
-      for (const collectionId of [
-        ownCollection,
-        subtreeCollection,
-        overlapCollection,
-        jonesCollection,
-      ]) {
-        const assignmentId = await assignmentOf(
-          scopeReader,
-          roleId,
-          collectionId,
-        );
-        await recompute([scopeReader]);
-        const item = await listItemOf(collectionId);
-        assert.equal(
-          await scopedDevices(assignmentId),
-          item.deviceCount,
-          `collection ${item.name}`,
-        );
-      }
-    });
-
     await check('C1 present units only', async () => {
       // Precondition: CD holds two live devices, and the collection names CD.
       const before = await listItemOf(deletedCollection);
@@ -1045,6 +1009,70 @@ export async function qualifyAccessRoutes({
       assert.deepEqual(item.paths, [CJ.orgUnitPath]);
       assert.equal(item.entryCount, 2);
       assert.equal(item.missingCount, 1);
+    });
+
+    await check('C8 same units as the recompute', async () => {
+      // A role with devices:read and an assignment for each fixture collection writes the scope
+      // paths of the same unit rule. The live devices at those paths equal the deviceCount.
+      // This check runs after C1 and P4 so that it covers all ten collections in their final
+      // states: the Deleted collection after the publication removes its unit, and the Null
+      // collection after the missing entry with a null last known path exists.
+      const roleId = await roleOf('S1B5a Scope Reader', ['devices:read']);
+      const scopeReader = await principal('scope-reader');
+      const scopedDevices = async (assignmentId) =>
+        (
+          await sql(
+            `SELECT count(DISTINCT d.device_id)::int AS count
+              FROM cc.access_scope_paths s
+              JOIN cc.devices d ON d.customer_id=$1 AND d.org_unit_path=s.org_unit_path
+              WHERE s.assignment_id=$2 AND s.action='devices:read' AND d.removed_at IS NULL`,
+            [customer, assignmentId],
+          )
+        ).rows[0].count;
+      const collectionsUnderTest = [
+        ownCollection,
+        subtreeCollection,
+        overlapCollection,
+        jonesCollection,
+        jonesTwinCollection,
+        emptyCollection,
+        deletedCollection,
+        staleCollection,
+        orderCollection,
+        nullCollection,
+      ];
+      const assignmentsOf = new Map();
+      for (const collectionId of collectionsUnderTest)
+        assignmentsOf.set(
+          collectionId,
+          await assignmentOf(scopeReader, roleId, collectionId),
+        );
+      await recompute([scopeReader]);
+      const comparedNames = [];
+      for (const collectionId of collectionsUnderTest) {
+        const item = await listItemOf(collectionId);
+        assert.ok(item, `the list holds collection ${collectionId}`);
+        assert.equal(
+          await scopedDevices(assignmentsOf.get(collectionId)),
+          item.deviceCount,
+          `collection ${item.name}`,
+        );
+        comparedNames.push(item.name);
+      }
+      // The assignment comparison covers every fixture collection, including the all-missing
+      // Deleted collection and the no-device Empty and Order collections.
+      assert.deepEqual(comparedNames.sort(), [
+        'S1B5a Deleted',
+        'S1B5a Empty',
+        'S1B5a Jones',
+        'S1B5a Jones Twin',
+        'S1B5a Null',
+        'S1B5a Order',
+        'S1B5a Overlap',
+        'S1B5a Own',
+        'S1B5a Stale',
+        'S1B5a Subtree',
+      ]);
     });
   } finally {
     if (outsiderCreated) {
