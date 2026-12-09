@@ -71,6 +71,9 @@ interface OrgUnitRow {
 /** The read time of the tree head, in the browser time zone of the walk. */
 function readLabel(iso: string): string {
   return `Read ${new Intl.DateTimeFormat('en-US', {
+    // The walk browser runs America/New_York (playwright.walk.config.mts). Pin the same
+    // zone here, so a UTC host formats the same text as the browser (R7).
+    timeZone: 'America/New_York',
     month: 'short',
     day: 'numeric',
     hour: 'numeric',

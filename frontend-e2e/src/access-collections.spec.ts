@@ -125,6 +125,13 @@ interface MockOptions {
   missingEntry?: boolean;
   grants?: { action: string; scope: object }[];
   theme?: 'light' | 'dark';
+  /** The hierarchy answer. The virtual keyboard check supplies 301 units. */
+  units?: {
+    orgUnitId: string;
+    orgUnitPath: string;
+    name: string;
+    parentOrgUnitId: string | null;
+  }[];
 }
 
 function initial(options: MockOptions = {}): MockState {
@@ -414,7 +421,7 @@ async function signIn(page: Page, options: MockOptions = {}) {
       return route.fulfill({
         json: {
           hierarchy: { ...hierarchy, failure: state.storedFailure },
-          units,
+          units: options.units ?? units,
         },
       });
     }
@@ -433,7 +440,7 @@ async function signIn(page: Page, options: MockOptions = {}) {
             failure:
               state.refresh === 'granted' ? null : 'directory-unavailable',
           },
-          units,
+          units: options.units ?? units,
           state: state.refresh,
         },
       });
@@ -817,6 +824,40 @@ test('B4 Space on a tree checkbox adds and removes an entry', async ({
     dialog(page).getByRole('row', { name: '/District Office' }),
   ).toHaveCount(0);
   await expect(dialog(page)).toContainText('2 OrgUnits');
+});
+
+test('B4 End moves keyboard focus to the last row of a virtual hierarchy', async ({
+  page,
+}) => {
+  // 301 units cross the 200-row threshold, so the tree draws in the virtual viewport.
+  const large = [
+    {
+      orgUnitId: 'ou-root',
+      orgUnitPath: '/',
+      name: 'All organization units',
+      parentOrgUnitId: null,
+    },
+    ...Array.from({ length: 300 }, (_, index) => ({
+      orgUnitId: `ou-${index + 2}`,
+      orgUnitPath: `/Unit ${String(index + 1).padStart(3, '0')}`,
+      name: `Unit ${String(index + 1).padStart(3, '0')}`,
+      parentOrgUnitId: 'ou-root',
+    })),
+  ];
+  await openCollections(page, { units: large });
+  await page.getByRole('button', { name: 'Create OrgUnit collection' }).click();
+  const viewport = dialog(page).locator('cdk-virtual-scroll-viewport');
+  await expect(viewport).toBeVisible();
+  const root = dialog(page).getByRole('checkbox', {
+    name: 'All organization units',
+  });
+  await root.focus();
+  await page.keyboard.press('End');
+  const last = dialog(page).getByRole('checkbox', { name: '/Unit 300' });
+  await expect(last).toBeFocused();
+  await expect
+    .poll(() => viewport.evaluate((node) => node.scrollTop))
+    .toBeGreaterThan(0);
 });
 
 test('B4 the keyboard path reaches each control of the page', async ({
