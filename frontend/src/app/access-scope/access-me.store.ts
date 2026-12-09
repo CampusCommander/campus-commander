@@ -79,10 +79,11 @@ export class AccessMeStore {
   });
 
   constructor() {
-    // A mounted caption reads the replacement identity or scope revision at once. The read
-    // itself runs outside the effect, so a failure waits for the next page open.
+    // A mounted caption reads the replacement identity, scope revision, or session at once.
+    // The read itself runs outside the effect, so a failure waits for the next page open.
     effect(() => {
       this.key();
+      this.sessionToken();
       untracked(() => void this.ensure());
     });
   }
@@ -112,7 +113,7 @@ export class AccessMeStore {
       generation,
       promise: Promise.resolve(),
     };
-    reading.promise = this.read(key, generation).finally(() => {
+    reading.promise = this.read(key, token, generation).finally(() => {
       // Only the read that still owns the slot clears it.
       if (this.reading === reading) this.reading = null;
     });
@@ -120,7 +121,11 @@ export class AccessMeStore {
     return reading.promise;
   }
 
-  private async read(key: string, generation: number): Promise<void> {
+  private async read(
+    key: string,
+    token: string | undefined,
+    generation: number,
+  ): Promise<void> {
     let answer: AccessMe | null = null;
     try {
       const response = await this.auth.request('/api/access/me');
@@ -130,9 +135,15 @@ export class AccessMeStore {
       // A failed read shows no names and no error line.
       answer = null;
     }
-    // An answer of an older session, identity, or scope revision publishes nothing.
+    // An answer of an older session, identity, or scope revision publishes nothing. The
+    // token fence refuses a replacement session before the effect aligns to that session.
     if (generation !== this.generation) return;
-    if (!this.sessionLive() || key !== this.key()) return;
+    if (
+      token !== this.sessionToken() ||
+      !this.sessionLive() ||
+      key !== this.key()
+    )
+      return;
     this.answer.set(answer === null ? null : { key, names: namesOf(answer) });
   }
 
