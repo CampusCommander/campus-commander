@@ -684,6 +684,39 @@ export async function moveColumn(
   await closeColumnsPanel(page);
 }
 
+/**
+ * Wait until the rendered box of one header stops moving and resizing.
+ *
+ * A column change and the closing Columns side bar move the headers.
+ * A drag that starts before the box settles lands on a stale edge.
+ */
+async function settleHeader(
+  page: Page,
+  entity: Entity,
+  colId: string,
+): Promise<void> {
+  await ensureColumnVisible(page, entity, colId);
+  const handle = page.locator(
+    `.ag-header-cell[col-id="${colId}"] .ag-header-cell-resize`,
+  );
+  let previous = '';
+  await expect
+    .poll(
+      async () => {
+        const box = await handle.boundingBox();
+        if (!box) return false;
+        const current = [box.x, box.y, box.width, box.height]
+          .map((value) => value.toFixed(2))
+          .join(':');
+        const settled = current === previous;
+        previous = current;
+        return settled;
+      },
+      { timeout: 60_000, intervals: [100, 100, 100, 250, 500] },
+    )
+    .toBe(true);
+}
+
 /** Widen one column by a drag of its header edge. */
 export async function resizeColumn(
   page: Page,
@@ -693,6 +726,7 @@ export async function resizeColumn(
 ): Promise<void> {
   await ensureColumnVisible(page, entity, colId);
   await settleColumns(page);
+  await settleHeader(page, entity, colId);
   const handle = page.locator(
     `.ag-header-cell[col-id="${colId}"] .ag-header-cell-resize`,
   );

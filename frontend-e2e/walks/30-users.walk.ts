@@ -277,9 +277,8 @@ test.describe('Users walk', () => {
       // with distinct attribute IDs.
       await hideColumn(page, 'Organization unit');
       await waitForRows(page, 'users');
-      // Let the header after the hide settle; a drag that starts mid-move lands on a stale box.
+      // `resizeColumn` waits until the header stops moving after the hide.
       await settleColumns(page);
-      await page.waitForTimeout(300);
       const definitionWidth = await headerWidth(page, 'users', 'status');
 
       await resizeColumn(page, 'users', 'status', 40);
