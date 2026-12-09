@@ -635,7 +635,7 @@ export async function qualifyReadScopeSwitch({
         ]);
         const gate = await answer(
           runtime,
-          "SELECT cc.entity_job_reader($1,$2,'device') AS result",
+          "SELECT customer_id,generation FROM cc.entity_job_reader($1,$2,'device')",
           [tech, ver(tech)],
         );
         assert.equal(gate.customer_id, customer);
@@ -936,12 +936,12 @@ export async function qualifyReadScopeSwitch({
       async () => {
         const admitted = await answer(
           runtime,
-          'SELECT cc.job_reader($1,$2) AS result',
+          'SELECT customer_id FROM cc.job_reader($1,$2)',
           [jobsReader, ver(jobsReader)],
         );
         assert.equal(admitted.customer_id, customer);
         await rejects(
-          answer(runtime, 'SELECT cc.job_reader($1,$2) AS result', [
+          answer(runtime, 'SELECT customer_id FROM cc.job_reader($1,$2)', [
             usersOnly,
             ver(usersOnly),
           ]),
@@ -1028,15 +1028,17 @@ export async function qualifyReadScopeSwitch({
           [customer],
         );
         const whole = await answer(
-          runtime,
+          migrator,
           'SELECT cc.user_attribute_categories_projection($1,$2,$3) AS result',
           [customer, tech, 'all'],
         );
         assert.deepEqual(whole, global);
+        // The runtime reads the scoped answer through the definer function, which selects the
+        // coverage of the actor (S1 design 3.7). The overload stays off the runtime grant.
         const scoped = await answer(
           runtime,
-          'SELECT cc.user_attribute_categories_projection($1,$2,$3) AS result',
-          [customer, tech, 'scoped'],
+          'SELECT cc.read_user_attribute_categories($1,$2) AS result',
+          [tech, ver(tech)],
         );
         assert.deepEqual(
           scoped.categories.map((category) => ({
@@ -1067,7 +1069,7 @@ export async function qualifyReadScopeSwitch({
         );
         await rejects(
           answer(
-            runtime,
+            migrator,
             'SELECT cc.user_attribute_categories_projection($1,$2,$3) AS result',
             [customer, tech, 'ou'],
           ),

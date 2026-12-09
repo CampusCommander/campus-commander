@@ -1685,7 +1685,7 @@ CREATE OR REPLACE FUNCTION cc.create_entity_sync_job(p_actor uuid,p_version inte
   p_batch_size integer,p_job uuid,p_correlation uuid) RETURNS jsonb
 LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,cc AS $$
 DECLARE connection cc.google_connection; job cc.entity_sync_jobs; now_at timestamptz;
-  action text; coverage text; kept jsonb;
+  read_action text; coverage text; kept jsonb;
 BEGIN
   connection:=cc.entity_job_reader(p_actor,p_version,p_type);
   IF connection.customer_id IS DISTINCT FROM p_customer OR connection.active IS NOT TRUE THEN
@@ -1715,13 +1715,13 @@ BEGIN
   -- A scoped refresh keeps the IDs whose stored row of the type and the customer lies on a
   -- scope path of the actor and the read action, in input order. An empty list refuses with the
   -- gate text (S1 design 3.1 row 4).
-  action:=CASE p_type WHEN 'device' THEN 'devices:read' ELSE 'users:read' END;
-  coverage:=cc.asset_coverage(p_actor,p_version,action);
+  read_action:=CASE p_type WHEN 'device' THEN 'devices:read' ELSE 'users:read' END;
+  coverage:=cc.asset_coverage(p_actor,p_version,read_action);
   IF coverage='scoped' THEN
     SELECT COALESCE(jsonb_agg(e.value ORDER BY e.ord),'[]'::jsonb) INTO kept
     FROM jsonb_array_elements(p_ids) WITH ORDINALITY AS e(value,ord)
     WHERE EXISTS(SELECT 1 FROM cc.access_scope_paths s
-      WHERE s.principal_id=p_actor AND s.action=action AND s.org_unit_path=
+      WHERE s.principal_id=p_actor AND s.action=read_action AND s.org_unit_path=
         CASE p_type WHEN 'user' THEN (SELECT u.org_unit_path FROM cc.users u
           WHERE u.customer_id=p_customer AND u.user_id=e.value#>>'{}')
         ELSE (SELECT d.org_unit_path FROM cc.devices d
