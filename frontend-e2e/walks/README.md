@@ -109,11 +109,13 @@ The owner direction of 2026-12-07 applies. Automated checks carry the depth. A b
 | `job-settings.ts`     | Read the settings, restore the saved defaults, set the Quota wait limit, and restore the value                                                                           |
 | `people.ts`           | An invitation with one permission, accepted in a second context                                                                                                          |
 | `shots.ts`            | The screenshots of a step, named `<step id>-<name>.png`                                                                                                                  |
+| `scope-subtree.ts`    | The organization-unit subtree of one path, and the chip name that the Devices grid renders for it                                                                        |
 | `keys.ts`             | Tab movement, and the control that takes focus                                                                                                                           |
 
 ## Unit tests
 
 `npm exec -- nx run frontend-e2e:test` runs the tests of the port guard, the URL guard, the
-argument check, the report, the sync observation, and the displayed column order.
+argument check, the report, the sync observation, the displayed column order, and the
+organization-unit subtree.
 The tests reach no stack.
 A stubbed `fetch` records the calls of each guard case.

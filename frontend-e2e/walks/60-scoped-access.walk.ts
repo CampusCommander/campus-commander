@@ -4,7 +4,7 @@
  * Each step opens a new browser context and signs in as the scoped person of the OU-scoped review
  * stack. Each step runs on a fresh `api-e2e:client-review-ou-access` stack only. No step changes
  * data, and no step answers a route. Every expected count comes from an administrator query of the
- * same predicate.
+ * same predicate, and the subtree comes from the administrator Fleet Status answer of the step.
  */
 import {
   expect,
@@ -15,8 +15,10 @@ import {
 import { environment } from './lib/env';
 import { appGet, appUrl, openByNavigation, signIn } from './lib/session';
 import { countDevices, countUsers } from './lib/queries';
-import { navigationLinks } from './lib/people';
+import { navigationLinks, waitForNavigation } from './lib/people';
 import { countInContext } from './lib/scoped-admin-count';
+import { readDevices } from './lib/fleet-status';
+import { orgUnitChipLabel, subtreePaths } from './lib/scope-subtree';
 import { shot } from './lib/shots';
 import { test } from './lib/walk-test';
 
@@ -39,9 +41,9 @@ async function scopedPerson(browser: Browser): Promise<ScopedContext> {
   const page = await context.newPage();
   await page.goto(appUrl(environment(), '/api/auth/login'));
   await page.getByRole('button', { name: `Sign in as ${PERSON}` }).click();
-  await expect(page.getByRole('heading', { level: 1 })).toBeVisible({
-    timeout: 60_000,
-  });
+  // The redirect renders the page before the application shell. Wait for the navigation and its
+  // links, so the navigation read of a step sees the signed-in shell.
+  await waitForNavigation(page);
   const answer = await appGet(page, '/api/access/me');
   if (answer.status !== 200)
     throw new Error(
@@ -62,17 +64,39 @@ async function scopedPerson(browser: Browser): Promise<ScopedContext> {
   return { context, page };
 }
 
-/** The count that an administrator reads for the scope of the scoped person. */
-async function administratorCount(
+/** What an administrator reads for the scope of the scoped person. */
+interface ScopeRead {
+  /** The unit paths at or below the scope, from the administrator Fleet Status answer. */
+  subtree: string[];
+  /** The count of the entity kind that the same scope holds. */
+  count: number;
+}
+
+/**
+ * The subtree and the count that an administrator reads for the scope of the scoped person.
+ *
+ * The answer holds the `in` predicate of the subtree, which is the predicate that the Devices
+ * drill-through expands from `within` (`expandDeviceDrillThrough`). The subtree comes from the
+ * administrator read of the same step, so neither the paths nor the count are fixed values.
+ */
+async function administratorRead(
   browser: Browser,
   kind: 'devices' | 'users',
-): Promise<number> {
+): Promise<ScopeRead> {
   return countInContext(browser, async (page) => {
     await signIn(page, environment());
-    const predicate = { field: 'orgUnitPath', operator: 'within', path: SCOPE };
-    return kind === 'devices'
-      ? countDevices(page, [predicate])
-      : countUsers(page, [predicate]);
+    const fleet = await readDevices(page);
+    const subtree = subtreePaths(fleet.orgUnits?.rows ?? [], SCOPE);
+    if (subtree.length === 0)
+      throw new Error(
+        `${STACK_MESSAGE} The administrator Fleet Status answer holds no organization unit under ${SCOPE}.`,
+      );
+    const predicate = { field: 'orgUnitPath', operator: 'in', values: subtree };
+    const count =
+      kind === 'devices'
+        ? await countDevices(page, [predicate])
+        : await countUsers(page, [predicate]);
+    return { subtree, count };
   });
 }
 
@@ -86,7 +110,7 @@ test('SA-01 scoped Devices', async ({ browser }) => {
       'Jobs',
       'Your account',
     ]);
-    const count = await administratorCount(browser, 'devices');
+    const { count } = await administratorRead(browser, 'devices');
     await openByNavigation(page, 'Devices');
     await expect(page.locator('header .scope-line')).toContainText(
       `Your access: ${COLLECTION}`,
@@ -126,7 +150,7 @@ test('SA-01 scoped Devices', async ({ browser }) => {
 test('SA-02 scoped Fleet Status', async ({ browser }) => {
   const { context, page } = await scopedPerson(browser);
   try {
-    const count = await administratorCount(browser, 'devices');
+    const { count, subtree } = await administratorRead(browser, 'devices');
     await openByNavigation(page, 'Fleet Status');
     await expect(page.locator('header .scope-line')).toContainText(
       `Your access: ${COLLECTION}`,
@@ -156,7 +180,7 @@ test('SA-02 scoped Fleet Status', async ({ browser }) => {
     expect(labels).not.toContain('Schools');
     await shot(page, 'SA-02', 'fleet-status');
     await smith.click();
-    // The landing shows the same count and the expanded Smith subtree predicate.
+    // The landing shows the same count and the chip names the expanded Smith subtree.
     await expect(
       page.getByText(`${count} matching devices · ${count} in your access`, {
         exact: true,
@@ -164,7 +188,7 @@ test('SA-02 scoped Fleet Status', async ({ browser }) => {
     ).toBeVisible();
     await expect(
       page.getByRole('button', {
-        name: 'Organization unit · 3 units',
+        name: orgUnitChipLabel(subtree),
         exact: true,
       }),
     ).toBeVisible();
@@ -177,16 +201,24 @@ test('SA-02 scoped Fleet Status', async ({ browser }) => {
 test('SA-03 scoped Users', async ({ browser }) => {
   const { context, page } = await scopedPerson(browser);
   try {
-    const count = await administratorCount(browser, 'users');
+    const { count } = await administratorRead(browser, 'users');
     await openByNavigation(page, 'Users');
     await expect(page.locator('header .scope-line')).toContainText(
       `Your access: ${COLLECTION}`,
     );
     await expect(
-      page.getByText(
-        `${count.toLocaleString('en-US')} matching users · ${count.toLocaleString('en-US')} in your access`,
-        { exact: true },
-      ),
+      page.getByRole('heading', { name: 'Users', level: 1, exact: true }),
+    ).toBeVisible();
+    // The review fixture holds no user in Lee Tran's scope, so the administrator read answers
+    // zero and the page shows the empty directory in place of the grid status line.
+    expect(count).toBe(0);
+    await expect(
+      page.getByRole('heading', { name: 'No users in this directory' }),
+    ).toBeVisible();
+    await expect(
+      page.getByText('Google Workspace returned no users for this customer.', {
+        exact: true,
+      }),
     ).toBeVisible();
     await shot(page, 'SA-03', 'users');
   } finally {
