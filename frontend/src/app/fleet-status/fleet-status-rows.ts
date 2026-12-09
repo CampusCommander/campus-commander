@@ -8,6 +8,11 @@ import {
   type UserFleetStatus,
 } from '@campus/application-contracts';
 import { countLabel } from '../count-label';
+import {
+  inScope,
+  relativeDepth,
+  type ScopeCut,
+} from '../access-scope/scoped-units';
 
 /** How a count row sits in its section: plain, secondary, warning edged, or the section total. */
 export type FleetRowKind = 'row' | 'aside' | 'attention' | 'total';
@@ -99,20 +104,26 @@ interface UnitCount {
 /**
  * The tree nodes of a set of counted rows, in path order. An ancestor without its own counted
  * row keeps its aggregated `total`, so `/Carts` holds the count of `/Carts/Library`
- * (section 7.3). The tree always holds the root, which counts every row when no root row is
- * answered. The device tree appends that fallback root after the counted rows, as it always
- * has. The user tree leads with it, because its root is the first row of the frame.
+ * (section 7.3). A whole-domain tree always holds the root, which counts every row when no root
+ * row is answered. A scoped tree stops at its top unit and holds no fallback root (choice 23),
+ * so the device tree appends that fallback root after the counted rows, as it always has, and
+ * the user tree leads with it, because its root is the first row of the frame.
  */
 function unitNodes(
   counted: readonly UnitCount[],
   rootTotal: number,
   rootLeads: boolean,
+  scope: ScopeCut | null,
 ): Map<string, OrgUnitNode> {
   const nodes = new Map<string, OrgUnitNode>();
-  const missingRoot = !counted.some((row) => row.path === '/' && row.total > 0);
+  // A scoped tree keeps its top unit and the units under it. It never holds the root or an
+  // ancestor above the top unit, even when the answer carries an aggregated root row.
+  const rows = counted.filter((row) => inScope(row.path, scope));
+  const missingRoot =
+    scope === null && !rows.some((row) => row.path === '/' && row.total > 0);
   if (missingRoot && rootLeads)
     nodes.set('/', { path: '/', total: rootTotal, children: [] });
-  for (const row of counted) {
+  for (const row of rows) {
     if (row.total <= 0) continue;
     nodes.set(row.path, { path: row.path, total: row.total, children: [] });
   }
@@ -134,10 +145,15 @@ function unitRows(
   nodes: Map<string, OrgUnitNode>,
   open: ReadonlySet<string>,
   describe: (node: OrgUnitNode) => { link: string | null; aria: string },
+  scope: ScopeCut | null,
 ): FleetCountRow[] {
   const rows: FleetCountRow[] = [];
   for (const node of nodes.values()) {
-    const depth = depthOf(node.path);
+    // A scoped tree counts its depth from the top unit, so that unit draws at the left edge.
+    const depth =
+      scope === null
+        ? depthOf(node.path)
+        : relativeDepth(node.path, scope.top ?? '/');
     const visible = isRowVisible(node.path, nodes, open);
     if (!visible) continue;
     const { link, aria } = describe(node);
@@ -164,6 +180,7 @@ function unitRows(
 export function orgUnitRows(
   answer: DeviceFleetStatus,
   open: ReadonlySet<string>,
+  scope: ScopeCut | null = null,
 ): FleetCountRow[] {
   const nodes = unitNodes(
     (answer.orgUnits?.rows ?? []).map(
@@ -175,16 +192,22 @@ export function orgUnitRows(
     answer.devices?.population ?? 0,
     // The device tree keeps the base fallback order: the root follows the counted rows.
     false,
+    scope,
   );
-  const rows = unitRows(nodes, open, (node) => ({
-    link: deviceFleetStatusLink(answer, {
-      section: 'orgUnits',
-      path: node.path,
+  const rows = unitRows(
+    nodes,
+    open,
+    (node) => ({
+      link: deviceFleetStatusLink(answer, {
+        section: 'orgUnits',
+        path: node.path,
+      }),
+      aria: `${countLabel(node.total, 'device', 'devices')} in ${
+        node.path === '/' ? 'all organization units' : node.path
+      }`,
     }),
-    aria: `${countLabel(node.total, 'device', 'devices')} in ${
-      node.path === '/' ? 'all organization units' : node.path
-    }`,
-  }));
+    scope,
+  );
   const devices = answer.devices;
   if (devices) {
     const aside: FleetCountRow[] = [
@@ -236,9 +259,13 @@ const deviceStatusDefinitions = [
 
 /**
  * The Devices status rows (composition choice 3): the three status counts, Other status above 0
- * without a link (E3), and In district as the total row.
+ * without a link (E3), and the total row. The total reads `In district`, or `In your access` for
+ * a scoped person (v2 choice 22).
  */
-export function deviceStatusRows(answer: DeviceFleetStatus): FleetCountRow[] {
+export function deviceStatusRows(
+  answer: DeviceFleetStatus,
+  scoped = false,
+): FleetCountRow[] {
   const devices = answer.devices;
   if (!devices) return [];
   const rows = deviceStatusDefinitions.map(
@@ -274,13 +301,15 @@ export function deviceStatusRows(answer: DeviceFleetStatus): FleetCountRow[] {
     });
   rows.push({
     key: 'total',
-    label: 'In district',
+    label: scoped ? 'In your access' : 'In district',
     depth: 0,
     toggle: false,
     open: false,
     count: devices.total,
     link: deviceFleetStatusLink(answer, { section: 'devices', key: 'total' }),
-    aria: `${countLabel(devices.total, 'device', 'devices')} in district`,
+    aria: `${countLabel(devices.total, 'device', 'devices')} in ${
+      scoped ? 'your access' : 'district'
+    }`,
     kind: 'total',
     groupStart: false,
   });
@@ -329,10 +358,14 @@ const userStatusDefinitions = [
 ] as const;
 
 /**
- * The Users status rows (composition choices 3 and 4): the three status counts, In district as the
- * total row, and the two admin counts as aside rows outside the status sum (V3-1 A).
+ * The Users status rows (composition choices 3 and 4): the three status counts, the total row, and
+ * the two admin counts as aside rows outside the status sum (V3-1 A). The total reads
+ * `In district`, or `In your access` for a scoped person (v2 choice 22).
  */
-export function userStatusRows(answer: UserFleetStatus): FleetCountRow[] {
+export function userStatusRows(
+  answer: UserFleetStatus,
+  scoped = false,
+): FleetCountRow[] {
   const users = answer.users;
   if (!users) return [];
   const rows = userStatusDefinitions.map(
@@ -351,13 +384,15 @@ export function userStatusRows(answer: UserFleetStatus): FleetCountRow[] {
   );
   rows.push({
     key: 'total',
-    label: 'In district',
+    label: scoped ? 'In your access' : 'In district',
     depth: 0,
     toggle: false,
     open: false,
     count: users.total,
     link: userFleetStatusLink(answer, { section: 'users', key: 'total' }),
-    aria: `${countLabel(users.total, 'user', 'users')} in district`,
+    aria: `${countLabel(users.total, 'user', 'users')} in ${
+      scoped ? 'your access' : 'district'
+    }`,
     kind: 'total',
     groupStart: false,
   });
@@ -478,6 +513,7 @@ export function batteryRows(answer: DeviceFleetStatus): FleetCountRow[] {
 export function userOrgUnitRows(
   answer: UserFleetStatus,
   open: ReadonlySet<string>,
+  scope: ScopeCut | null = null,
 ): FleetCountRow[] {
   const nodes = unitNodes(
     (answer.orgUnits?.rows ?? []).map(
@@ -489,14 +525,20 @@ export function userOrgUnitRows(
     answer.users?.total ?? 0,
     // The user tree starts at its root (composition choice 7).
     true,
+    scope,
   );
-  return unitRows(nodes, open, (node) => ({
-    link: userFleetStatusLink(answer, {
-      section: 'orgUnits',
-      path: node.path,
+  return unitRows(
+    nodes,
+    open,
+    (node) => ({
+      link: userFleetStatusLink(answer, {
+        section: 'orgUnits',
+        path: node.path,
+      }),
+      aria: `${countLabel(node.total, 'user', 'users')} in ${
+        node.path === '/' ? 'all organization units' : node.path
+      }`,
     }),
-    aria: `${countLabel(node.total, 'user', 'users')} in ${
-      node.path === '/' ? 'all organization units' : node.path
-    }`,
-  }));
+    scope,
+  );
 }

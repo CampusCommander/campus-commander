@@ -92,6 +92,11 @@ function setup(
     userLoaded?: boolean;
     userError?: string;
     userDenied?: boolean;
+    /** The coverage of each read action, and whether the person holds the whole domain (S1-F3a). */
+    scoped?: boolean;
+    fullSync?: boolean;
+    userScoped?: boolean;
+    userFullSync?: boolean;
   } = {},
 ) {
   const state = signal<DeviceFleetStatus | null>(
@@ -127,6 +132,10 @@ function setup(
       () => userStarting() || userState()?.sync?.status === 'running',
     ),
     userReadable: signal(options.userReadable ?? false),
+    scoped: signal(options.scoped ?? false),
+    fullSync: signal(options.fullSync ?? true),
+    userScoped: signal(options.userScoped ?? false),
+    userFullSync: signal(options.userFullSync ?? true),
     init: vi.fn().mockResolvedValue(undefined),
     initUsers: vi.fn().mockResolvedValue(undefined),
     leave: vi.fn(),

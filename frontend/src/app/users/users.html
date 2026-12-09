@@ -2,6 +2,7 @@
   <header class="page-header">
     <h1>Users</h1>
     <p class="subtitle">Google Workspace accounts</p>
+    <app-scope-caption [actions]="captionActions" />
   </header>
 
   <!--
@@ -51,7 +52,7 @@
     >
       <h2 id="users-stale-title">{{ banner()!.title }}</h2>
       <p>{{ banner()!.body }}</p>
-      @if (!banner()!.refreshing) {
+      @if (!banner()!.refreshing && store.fullSync()) {
       <button
         mat-stroked-button
         type="button"
@@ -108,11 +109,11 @@
       <a mat-stroked-button routerLink="/google-connection"
         >Open Google connection</a
       >
-      }
+      } @if (store.fullSync()) {
       <button mat-flat-button type="button" (click)="refresh()">
         Refresh users
       </button>
-      }
+      } }
     </section>
     } @else if (published() && !landingPending()) {
     <div class="filter-row">
@@ -142,6 +143,7 @@
         <app-user-filter
           [attributes]="store.attributes()"
           [orgUnits]="store.orgUnits()"
+          [scoped]="store.scoped()"
           [editing]="editing()"
           (applied)="apply($event)"
           (closed)="editorClosed()"
@@ -196,6 +198,7 @@
             >
             }
           </button>
+          @if (store.fullSync()) {
           <button
             mat-menu-item
             type="button"
@@ -217,6 +220,7 @@
             <span class="refresh-menu-support">{{ refreshDomainSupport }}</span>
             }
           </button>
+          }
         </mat-menu>
         @if (canSetAttributes()) {
         <button

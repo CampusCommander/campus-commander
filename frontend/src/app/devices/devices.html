@@ -2,6 +2,7 @@
   <header class="page-header">
     <h1>Devices</h1>
     <p class="subtitle">ChromeOS inventory</p>
+    <app-scope-caption [actions]="captionActions" />
   </header>
 
   @if (store.offline()) {
@@ -20,7 +21,7 @@
   >
     <h2 id="devices-stale-title">{{ banner()!.title }}</h2>
     <p>{{ banner()!.body }}</p>
-    @if (!banner()!.refreshing) {
+    @if (!banner()!.refreshing && store.fullSync()) {
     <button
       mat-stroked-button
       type="button"
@@ -65,10 +66,11 @@
       {{ sync()?.status === 'failed' ? failureText() : 'Refresh inventory to
       read ChromeOS devices from Google Workspace.' }}
     </p>
+    @if (store.fullSync()) {
     <button mat-flat-button type="button" (click)="refresh()">
       Refresh inventory
     </button>
-    }
+    } }
   </section>
   } @else {
   <div class="filter-row">
@@ -97,6 +99,7 @@
       } @if (store.predicates().length < 20 || editing()) {
       <app-device-filter
         [orgUnits]="store.orgUnits()"
+        [scoped]="store.scoped()"
         [editing]="editing()"
         (applied)="apply($event)"
         (closed)="editorClosed()"
@@ -149,6 +152,7 @@
           <span class="refresh-menu-support">{{ refreshSelectedSupport }}</span>
           }
         </button>
+        @if (store.fullSync()) {
         <button
           mat-menu-item
           type="button"
@@ -170,6 +174,7 @@
           <span class="refresh-menu-support">{{ refreshDomainSupport }}</span>
           }
         </button>
+        }
       </mat-menu>
       <button
         #bulkButton
