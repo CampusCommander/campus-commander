@@ -84,7 +84,7 @@ const forwardWith = (seesEveryJob, reads) =>
 
 test('the users feed forwards a user batch with its entity type and user IDs', async () => {
   const forward = forwardWith(false, {
-    jobFailure: async () => null,
+    visibleJob: async () => null,
     sync: async () => null,
   });
 
@@ -115,20 +115,19 @@ test('the users feed forwards a user batch with its entity type and user IDs', a
 test('a job-finished user event carries the failure that the caller may see', async () => {
   const reads = [];
   const forward = forwardWith(false, {
-    jobFailure: async (jobId) => {
+    visibleJob: async (jobId) => {
       reads.push(jobId);
       return null;
     },
     sync: async () => null,
   });
 
-  assert.deepEqual(await forward(finished(), false), {
-    event: { type: 'job-finished', entityType: 'user', failure: null },
-  });
+  // A hidden job sends no frame at all, so the stream stays open.
+  assert.equal(await forward(finished(), false), null);
   assert.deepEqual(reads, [JOB_ID], 'The feed reads the visible failure once.');
 
   const everyJob = forwardWith(true, {
-    jobFailure: async () => {
+    visibleJob: async () => {
       throw new Error('A jobs holder reads no failure.');
     },
     sync: async () => null,
@@ -137,7 +136,7 @@ test('a job-finished user event carries the failure that the caller may see', as
     event: { type: 'job-finished', entityType: 'user', failure: 'quota' },
   });
   // A failed read sends its final event with no failure and ends the stream.
-  assert.deepEqual(await forward(finished(), true), {
+  assert.deepEqual(await everyJob(finished(), true), {
     event: { type: 'job-finished', entityType: 'user', failure: null },
     end: true,
   });
@@ -146,7 +145,7 @@ test('a job-finished user event carries the failure that the caller may see', as
 test('a full-sync event carries the sync state of the caller', async () => {
   const state = syncState(CUSTOMER, 'quota');
   const everyJob = forwardWith(true, {
-    jobFailure: async () => null,
+    visibleJob: async () => null,
     sync: async () => null,
   });
   assert.deepEqual(
@@ -161,7 +160,7 @@ test('a full-sync event carries the sync state of the caller', async () => {
 
   const projected = syncState(CUSTOMER, null);
   const forward = forwardWith(false, {
-    jobFailure: async () => null,
+    visibleJob: async () => null,
     sync: async () => projected,
   });
   assert.deepEqual(
@@ -176,7 +175,7 @@ test('a full-sync event carries the sync state of the caller', async () => {
 
   // A failed read sends the event state without its failure and ends the stream.
   const failed = forwardWith(false, {
-    jobFailure: async () => null,
+    visibleJob: async () => null,
     sync: async () => {
       throw new Error('store down');
     },

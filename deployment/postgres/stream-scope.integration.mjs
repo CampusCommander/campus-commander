@@ -400,7 +400,8 @@ export async function qualifyStreamScope({ runtime, migrator, issuer }) {
       .filter(
         (chunk) =>
           chunk.startsWith('event: entity-') ||
-          chunk.startsWith('event: full-sync'),
+          chunk.startsWith('event: full-sync') ||
+          chunk.startsWith('event: job-finished'),
       )
       .map((chunk) => {
         const [head, data] = chunk.split('\n');
@@ -1265,6 +1266,110 @@ export async function qualifyStreamScope({ runtime, migrator, issuer }) {
             );
           } finally {
             stream.sink.disconnect();
+          }
+        },
+      );
+
+      // The scoped person receives the finished frame of a job that it requested and sees,
+      // and no frame of a job that the administrator requested (S1 design 3.4; OU design 10.4).
+      await check(
+        'P11 a scoped person receives the finished frames of own in-scope jobs and no administrator frame',
+        async () => {
+          const jobs = [];
+          /** Create and finish one refresh job over the runtime role, as the worker does. */
+          const finishedJob = async (actor, type, ids) => {
+            const jobId = randomUUID();
+            const created = await saveCall('create_entity_sync_job', [
+              actor,
+              await versionOf(actor),
+              customer,
+              type,
+              JSON.stringify(ids),
+              100,
+              jobId,
+              correlation(),
+            ]);
+            assert.equal(created.jobId, jobId);
+            const finished = await saveCall('finish_entity_sync_batch', [
+              customer,
+              jobId,
+              0,
+              'quota',
+            ]);
+            assert.equal(finished.finishedAt === null, false);
+            jobs.push(jobId);
+            return finished;
+          };
+          // The unit of the shared fixture is a collection that the P6 check saves over (Smith to
+          // Jones), so the in-scope IDs of this point in the run are the Jones rows.
+          const deviceJob = await finishedJob(support, 'device', [
+            's1b9-dev-outside',
+          ]);
+          const userJob = await finishedJob(support, 'user', [
+            's1b9-user-outside',
+          ]);
+          // The platform administrator holds the three actions at platform scope: both entity
+          // reads for the feeds and the job read for every job of the customer.
+          const administrator = await principal('administrator');
+          for (const action of ['devices:read', 'users:read', 'jobs:read'])
+            await grant(administrator, action);
+          const adminJob = await finishedJob(administrator, 'device', [
+            's1b9-dev-outside',
+          ]);
+          // The P6 save replaces the unit, so this check reads the scoped session again: the read of a
+          // job compares the session's permission version with the stored one.
+          const scopedSession = await sessionOf(support);
+          const scoped = await openStream(scopedSession);
+          const adminSession = await sessionOf(administrator);
+          const every = await openStream(adminSession);
+          try {
+            await publish({ type: 'job-finished', job: deviceJob });
+            await publish({ type: 'job-finished', job: userJob });
+            await until(
+              () =>
+                frames(scoped.sink).length >= 2 &&
+                frames(every.sink).length >= 2,
+            );
+            const scopedFrames = frames(scoped.sink);
+            assert.deepEqual(scopedFrames[0].data, {
+              type: 'job-finished',
+              failure: 'quota',
+            });
+            assert.deepEqual(scopedFrames[1].data, {
+              type: 'job-finished',
+              entityType: 'user',
+              failure: 'quota',
+            });
+            assert.deepEqual(
+              frames(every.sink)
+                .slice(0, 2)
+                .map((frame) => frame.data.failure),
+              ['quota', 'quota'],
+            );
+            // The job of the administrator reaches the administrator alone. The later batch is
+            // the barrier: it is the next frame of the scoped stream.
+            await publish({ type: 'job-finished', job: adminJob });
+            await until(() => frames(every.sink).length >= 3);
+            assert.deepEqual(frames(every.sink)[2].data, {
+              type: 'job-finished',
+              failure: 'quota',
+            });
+            await publish(batchEvent('device', ['s1b9-dev-outside'], []));
+            await until(() => frames(scoped.sink).length >= 3);
+            const after = frames(scoped.sink);
+            assert.equal(
+              after.length,
+              3,
+              'The administrator job sends no frame.',
+            );
+            assert.equal(after[2].name, 'entity-batch');
+            assert.equal(scoped.sink.ended, false, 'The stream stays open.');
+          } finally {
+            scoped.sink.disconnect();
+            every.sink.disconnect();
+            await sql('DELETE FROM cc.jobs WHERE job_id=ANY($1::uuid[])', [
+              jobs,
+            ]);
           }
         },
       );

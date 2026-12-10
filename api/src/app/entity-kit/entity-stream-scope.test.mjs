@@ -77,7 +77,7 @@ function reads({
     calls,
     reads: {
       seesEveryJob,
-      jobFailure: async () => null,
+      visibleJob: async () => null,
       sync,
       inScope: async (ids) => {
         calls.inScope.push([...ids]);
