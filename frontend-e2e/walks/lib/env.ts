@@ -19,6 +19,10 @@ export const CONTROL_PORT_VARIABLE = 'CC_MOCK_CONTROL_PORT';
 export const KEY_FILE_VARIABLE = 'CC_MOCK_KEY_FILE';
 /** The variable that names the delegated administrator. Banner line `Delegated admin email:`. */
 export const ADMIN_EMAIL_VARIABLE = 'CC_MOCK_ADMIN_EMAIL';
+/** The variable that names the published Google port of the mock. Banner line `Mock Google port:`. */
+export const GOOGLE_PORT_VARIABLE = 'CC_MOCK_GOOGLE_PORT';
+/** The variable that names the CA certificate file of the mock. Banner line `Mock CA file:`. */
+export const CA_FILE_VARIABLE = 'CC_MOCK_CA_FILE';
 /** The variable that names the screenshot and report folder. It has no banner line. */
 export const SHOTS_VARIABLE = 'CC_WALK_SHOTS';
 
@@ -28,6 +32,8 @@ export const BANNER_LINE: Record<string, string> = {
   [CONTROL_PORT_VARIABLE]: 'Mock control URL:',
   [KEY_FILE_VARIABLE]: 'Mock service-account file to import:',
   [ADMIN_EMAIL_VARIABLE]: 'Delegated admin email:',
+  [GOOGLE_PORT_VARIABLE]: 'Mock Google port:',
+  [CA_FILE_VARIABLE]: 'Mock CA file:',
   [SHOTS_VARIABLE]: 'none',
 };
 

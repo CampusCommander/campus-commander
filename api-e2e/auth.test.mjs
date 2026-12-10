@@ -1165,6 +1165,7 @@ test(
                     deviceCount: mock.deviceCount,
                     customerId: mock.customerId,
                     controlUrl: mock.controlUrl,
+                    googlePort: mock.googlePort,
                     caFile: mock.caFile,
                   }
                 : {}),
@@ -1206,6 +1207,8 @@ test(
             `Mock service-account file to import: ${mock.keyFile}\n`,
           );
           process.stdout.write(`Mock control URL: ${mock.controlUrl}\n`);
+          process.stdout.write(`Mock Google port: ${mock.googlePort}\n`);
+          process.stdout.write(`Mock CA file: ${mock.caFile}\n`);
           process.stdout.write(
             'Every Google call goes to the local mock. Do not upload real credentials.\n',
           );
