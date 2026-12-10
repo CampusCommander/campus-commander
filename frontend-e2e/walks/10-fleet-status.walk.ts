@@ -69,6 +69,7 @@ import {
   navigationLinks,
   revokeRead,
   waitForInviterConfirmation,
+  waitForNavigation,
 } from './lib/people';
 import { prepareStep } from './lib/preconditions';
 import { runStep } from './lib/cleanup';
@@ -1006,12 +1007,13 @@ test.describe('Fleet Status walk', () => {
           exact: true,
         }),
       ).toBeVisible({ timeout: 120_000 });
+      await waitForNavigation(usersPerson.page);
       const usersNav = await navigationLinks(usersPerson.page);
       expect(usersNav).toEqual(['Users', 'Fleet Status', 'Your account']);
       await openFleetStatus(usersPerson.page);
       await expect(
-        usersPerson.page.getByText('Your access: Walk Domain'),
-      ).toBeVisible();
+        usersPerson.page.locator('header .scope-line'),
+      ).toContainText('Your access: Walk Domain');
       await expect
         .poll(
           async () => (await sectionHeadings(usersPerson.page)).join(' | '),
@@ -1026,10 +1028,16 @@ test.describe('Fleet Status walk', () => {
       expect(await headerFailed(usersPerson.page, 'Users')).toBe(false);
       // State 16 hides both Refresh buttons for a scoped person.
       await expect(
-        usersPerson.page.getByRole('button', { name: 'Refresh Users' }),
+        usersPerson.page.getByRole('button', {
+          name: 'Refresh Users',
+          exact: true,
+        }),
       ).toHaveCount(0);
       await expect(
-        usersPerson.page.getByRole('button', { name: 'Refresh Devices' }),
+        usersPerson.page.getByRole('button', {
+          name: 'Refresh Devices',
+          exact: true,
+        }),
       ).toHaveCount(0);
       await shot(usersPerson.page, 'FS-09', 'users-only-person');
       const usersCount = await countOf(
@@ -1084,6 +1092,7 @@ test.describe('Fleet Status walk', () => {
           exact: true,
         }),
       ).toBeVisible({ timeout: 120_000 });
+      await waitForNavigation(devicesPerson.page);
       const devicesNav = await navigationLinks(devicesPerson.page);
       expect(devicesNav).toEqual([
         'Devices',
@@ -1093,8 +1102,8 @@ test.describe('Fleet Status walk', () => {
       ]);
       await openFleetStatus(devicesPerson.page);
       await expect(
-        devicesPerson.page.getByText('Your access: Walk Domain'),
-      ).toBeVisible();
+        devicesPerson.page.locator('header .scope-line'),
+      ).toContainText('Your access: Walk Domain');
       await expect
         .poll(
           async () => (await sectionHeadings(devicesPerson.page)).join(' | '),
@@ -1110,10 +1119,16 @@ test.describe('Fleet Status walk', () => {
       ).toEqual(['Devices']);
       expect(await headerFailed(devicesPerson.page, 'Devices')).toBe(false);
       await expect(
-        devicesPerson.page.getByRole('button', { name: 'Refresh Devices' }),
+        devicesPerson.page.getByRole('button', {
+          name: 'Refresh Devices',
+          exact: true,
+        }),
       ).toHaveCount(0);
       await expect(
-        devicesPerson.page.getByRole('button', { name: 'Refresh Users' }),
+        devicesPerson.page.getByRole('button', {
+          name: 'Refresh Users',
+          exact: true,
+        }),
       ).toHaveCount(0);
       await shot(devicesPerson.page, 'FS-09', 'devices-only-person');
       await devicesPerson.context.close();
