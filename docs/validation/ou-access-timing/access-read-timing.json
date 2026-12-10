@@ -1,6 +1,6 @@
 {
-  "commit": "5bb93cf2e6cbf36a72a4e6963f4834531ffdbffb",
-  "date": "2026-12-10T21:36:38.246Z",
+  "commit": "d6069f5521971ea29a674139696976f9a670e5e6",
+  "date": "2026-12-10T22:49:15.599Z",
   "nodeVersion": "v24.19.0",
   "cpuModel": "AMD Ryzen 9 9950X3D 16-Core Processor",
   "cpuCount": 32,
@@ -25,50 +25,50 @@
       "identity": "administrator",
       "samples": 200,
       "warmups": 10,
-      "p95Ms": 128.1,
-      "medianMs": 111.48,
-      "minMs": 4.64,
-      "maxMs": 155.13
+      "p95Ms": 123.02,
+      "medianMs": 109.44,
+      "minMs": 4.34,
+      "maxMs": 147.89
     },
     {
       "operation": "access-collections",
       "identity": "administrator",
       "samples": 200,
       "warmups": 10,
-      "p95Ms": 18.42,
-      "medianMs": 15.5,
-      "minMs": 14.03,
-      "maxMs": 59.41
+      "p95Ms": 18.38,
+      "medianMs": 15.54,
+      "minMs": 14.22,
+      "maxMs": 57.5
     },
     {
       "operation": "access-assignments",
       "identity": "administrator",
       "samples": 200,
       "warmups": 10,
-      "p95Ms": 3.87,
-      "medianMs": 3.25,
-      "minMs": 2.93,
-      "maxMs": 46.69
+      "p95Ms": 3.86,
+      "medianMs": 3.14,
+      "minMs": 2.87,
+      "maxMs": 41.72
     },
     {
       "operation": "access-org-units",
       "identity": "administrator",
       "samples": 200,
       "warmups": 10,
-      "p95Ms": 6.19,
-      "medianMs": 5.33,
-      "minMs": 4.53,
-      "maxMs": 43.64
+      "p95Ms": 6.07,
+      "medianMs": 4.75,
+      "minMs": 4.41,
+      "maxMs": 43.09
     },
     {
       "operation": "access-me",
       "identity": "administrator",
       "samples": 200,
       "warmups": 10,
-      "p95Ms": 3.14,
-      "medianMs": 2.88,
-      "minMs": 2.56,
-      "maxMs": 3.39
+      "p95Ms": 3.3,
+      "medianMs": 2.86,
+      "minMs": 2.53,
+      "maxMs": 41.92
     },
     {
       "operation": "access-me",
@@ -76,10 +76,10 @@
       "samples": 200,
       "warmups": 10,
       "assignments": 50,
-      "p95Ms": 3.75,
-      "medianMs": 3.35,
-      "minMs": 3.07,
-      "maxMs": 43.57
+      "p95Ms": 3.73,
+      "medianMs": 3.38,
+      "minMs": 3.12,
+      "maxMs": 5.69
     }
   ]
 }
