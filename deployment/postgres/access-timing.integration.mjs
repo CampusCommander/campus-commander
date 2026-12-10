@@ -20,8 +20,10 @@ import { cleanRecord, summarize } from '../../api-e2e/entity-kit-timing.mjs';
  * `CC_ACCESS_TIMING=1`, and 1 warm-up and 3 samples without it, so the integration target runs
  * each path once. The record is written only with the variable set.
  *
- * The fixture runs through the S1 save functions of `access-saves.integration.mjs`, and the suite
- * deletes every row that it adds and publishes the earlier tree again afterwards.
+ * The fixture runs through the S1 save functions of `access-saves.integration.mjs`. It snapshots
+ * every shared row that the fixture can change, restores each one, and asserts the restore in a
+ * read-back after success and after an injected failure. The timing span holds only the statement
+ * or the service call: the payloads and the service arguments are prepared before the clock.
  */
 const DEFAULTS = { warmups: 1, samples: 3 };
 const FULL_RUN = { warmups: 10, samples: 200 };
@@ -152,6 +154,13 @@ function unitTree(leafPath) {
   return units;
 }
 
+// The publish samples send these payloads. The construction and the serialization happen once,
+// outside every timed span, so a sample measures only the publish statement (S1 design section 5).
+const FIXTURE_TREE = JSON.stringify(unitTree(FIXTURE_LEAF_PATH));
+const RENAME_TREES = RENAMED_PATHS.map((path) =>
+  JSON.stringify(unitTree(path)),
+);
+
 export async function qualifyAccessTiming({
   runtime,
   migrator,
@@ -176,38 +185,90 @@ export async function qualifyAccessTiming({
   const collections = [];
   const assignments = [];
   const correlations = [];
-  const saved = {
-    units: (
-      await migrator.query('SELECT * FROM cc.org_units WHERE customer_id=$1', [
-        customer,
-      ])
-    ).rows,
-    hierarchy:
-      (
-        await migrator.query(
-          'SELECT * FROM cc.org_unit_hierarchy WHERE customer_id=$1',
-          [customer],
-        )
-      ).rows[0] ?? null,
-    // An access save requests a follow-up sync naming its actor (039:465-467), and both state
-    // tables hold the requester with a foreign key to the principal. The fixture restores both
-    // marks, so the principals can go.
-    deviceMarks:
-      (
-        await migrator.query(
-          'SELECT follow_up_by,follow_up_after FROM cc.device_sync_state WHERE customer_id=$1',
-          [customer],
-        )
-      ).rows[0] ?? null,
-    userMarks:
-      (
-        await migrator.query(
-          'SELECT follow_up_by,follow_up_after FROM cc.user_sync_state WHERE customer_id=$1',
-          [customer],
-        )
-      ).rows[0] ?? null,
-  };
   const sql = (text, values = []) => migrator.query(text, values);
+  /**
+   * Every shared row that a publish or a save of the fixture can change: the tree, the hierarchy,
+   * the entry paths, the scope and the counters of every custom-role holder, both sync-state rows,
+   * and the active mark of the connection. The instance keeps timestamps as text, because the
+   * `pg` driver drops the microseconds of a `timestamptz` when it parses it into a Date.
+   */
+  const shared = async () => {
+    const holders = (
+      await sql(
+        `SELECT DISTINCT a.principal_id
+           FROM cc.access_assignments a
+           JOIN cc.access_roles r ON r.role_id=a.role_id
+          WHERE r.builtin IS NULL
+          ORDER BY a.principal_id`,
+      )
+    ).rows.map((row) => row.principal_id);
+    return {
+      units: (
+        await sql(
+          `SELECT customer_id,org_unit_id,org_unit_path,parent_org_unit_id,name,
+                  observed_at::text AS observed_at
+             FROM cc.org_units WHERE customer_id=$1 ORDER BY org_unit_id`,
+          [customer],
+        )
+      ).rows,
+      hierarchy:
+        (
+          await sql(
+            `SELECT customer_id,revision,refreshed_at::text AS refreshed_at,unit_count,
+                    failure,failed_at::text AS failed_at
+               FROM cc.org_unit_hierarchy WHERE customer_id=$1`,
+            [customer],
+          )
+        ).rows[0] ?? null,
+      entries: (
+        await sql(
+          `SELECT e.collection_id,e.org_unit_id,e.include_descendants,e.last_known_path
+             FROM cc.org_unit_collection_entries e
+             JOIN cc.org_unit_collections c ON c.collection_id=e.collection_id
+            WHERE c.customer_id=$1
+            ORDER BY e.collection_id,e.org_unit_id`,
+          [customer],
+        )
+      ).rows,
+      holders,
+      scopePaths: holders.length
+        ? (
+            await sql(
+              `SELECT principal_id,action,org_unit_path,assignment_id
+                 FROM cc.access_scope_paths
+                WHERE principal_id=ANY($1::uuid[])
+                ORDER BY principal_id,action,org_unit_path,assignment_id`,
+              [holders],
+            )
+          ).rows
+        : [],
+      principals: holders.length
+        ? (
+            await sql(
+              `SELECT id,permission_version,scope_revision
+                 FROM cc.application_principals
+                WHERE id=ANY($1::uuid[]) ORDER BY id`,
+              [holders],
+            )
+          ).rows
+        : [],
+      device:
+        (
+          await sql(
+            'SELECT follow_up_by,follow_up_after::text AS follow_up_after FROM cc.device_sync_state WHERE customer_id=$1',
+            [customer],
+          )
+        ).rows[0] ?? null,
+      user:
+        (
+          await sql(
+            'SELECT follow_up_by,follow_up_after::text AS follow_up_after FROM cc.user_sync_state WHERE customer_id=$1',
+            [customer],
+          )
+        ).rows[0] ?? null,
+    };
+  };
+  const saved = await shared();
   const answer = async (client, text, values) =>
     (await client.query(text, values)).rows[0]?.result;
   const check = async (name, body) => {
@@ -286,11 +347,11 @@ export async function qualifyAccessTiming({
     assignments.push(id);
     return id;
   };
-  const publish = async (units, requester) =>
+  const publish = async (payload, requester) =>
     answer(migrator, 'SELECT cc.publish_org_units($1,$2,$3,$4) AS result', [
       customer,
       generation,
-      JSON.stringify(units),
+      payload,
       requester,
     ]);
   const revision = async () =>
@@ -325,11 +386,22 @@ export async function qualifyAccessTiming({
     return id;
   };
 
-  /** One operation: `sample` inside the timed span, `after` outside it. */
-  const run = async (operation, countsOf, sample, after) => {
+  /**
+   * One operation: `prepare` before the clock, `sample` inside it, and `after` outside it. A
+   * sample measures only its statement or service call (S1 design section 5). `record` false
+   * keeps a control operation out of the JSON record.
+   */
+  const run = async (
+    operation,
+    countsOf,
+    sample,
+    after,
+    { prepare, record = true } = {},
+  ) => {
     const { warmups, samples } = counts();
     const taken = [];
     for (let index = 0; index < warmups + samples; index += 1) {
+      if (prepare) await prepare(index);
       const started = process.hrtime.bigint();
       await sample(index);
       const elapsed = Number(process.hrtime.bigint() - started) / 1e6;
@@ -349,7 +421,7 @@ export async function qualifyAccessTiming({
       warmups,
       ...summary,
     };
-    timing.push(row);
+    if (record) timing.push(row);
     return row;
   };
 
@@ -390,9 +462,10 @@ export async function qualifyAccessTiming({
   for (let index = 1; index <= PERSON_COUNT; index += 1)
     persons.push(await principal(`school ${index}`));
 
+  let suiteError = null;
   try {
     // One publish builds the whole tree, outside every timed span.
-    await publish(unitTree(FIXTURE_LEAF_PATH), administrator);
+    await publish(FIXTURE_TREE, administrator);
     const rootRole = await roleOf(ROOT_ROLE_NAME, ROOT_ACTIONS);
     const schoolRole = await roleOf(ROLE_NAME, SCHOOL_ACTIONS);
     const rootCollection = await collectionOf(ROOT_COLLECTION_NAME, [
@@ -436,13 +509,14 @@ export async function qualifyAccessTiming({
       'P2 the publish of one renamed unit steps the revision by one',
       async () => {
         let before = await revision();
-        const tree = (index) =>
-          unitTree(RENAMED_PATHS[index % RENAMED_PATHS.length]);
         await run(
           'publish-rename',
           `units ${UNIT_COUNT}, renamed 1`,
           async (index) => {
-            await publish(tree(index), administrator);
+            await publish(
+              RENAME_TREES[index % RENAME_TREES.length],
+              administrator,
+            );
           },
           async (index) => {
             const after = await revision();
@@ -470,42 +544,48 @@ export async function qualifyAccessTiming({
         ])
       ).rows[0].revision;
       let before = await versions(persons);
-      let saved = null;
+      // The alternating permissions and the correlation identifiers are prepared before the
+      // clock starts, so a sample measures only the service call (S1 design section 5).
+      const prepared = Array.from(
+        { length: counts().warmups + counts().samples },
+        (_, index) => ({
+          permissions:
+            index % 2 === 0
+              ? [...SCHOOL_ACTIONS, TOGGLED_ACTION]
+              : [...SCHOOL_ACTIONS],
+          correlation: correlation(),
+        }),
+      );
+      let savedRole = null;
       await run(
         'role-save',
         `persons ${PERSON_COUNT}, actions ${SCHOOL_ACTIONS.length + 1}`,
         async (index) => {
-          const permissions =
-            index % 2 === 0
-              ? [...SCHOOL_ACTIONS, TOGGLED_ACTION]
-              : [...SCHOOL_ACTIONS];
-          saved = await service.saveRole(
+          const item = prepared[index];
+          savedRole = await service.saveRole(
             session,
             schoolRole,
             {
               expectedRevision,
               name: ROLE_NAME,
-              permissions,
+              permissions: item.permissions,
             },
-            correlation(),
+            item.correlation,
           );
         },
         async (index) => {
-          const permissions =
-            index % 2 === 0
-              ? [...SCHOOL_ACTIONS, TOGGLED_ACTION]
-              : [...SCHOOL_ACTIONS];
+          const { permissions } = prepared[index];
           assert.deepEqual(
-            [...saved.role.permissions].sort(),
+            [...savedRole.role.permissions].sort(),
             [...permissions].sort(),
             'The service answers the saved role.',
           );
           assert.equal(
-            saved.affectedPrincipals,
+            savedRole.affectedPrincipals,
             PERSON_COUNT,
             'The save reaches every assignee.',
           );
-          expectedRevision = saved.role.revision;
+          expectedRevision = savedRole.role.revision;
           const after = await versions(persons);
           for (let person = 0; person < persons.length; person += 1)
             for (const field of ['permission_version', 'scope_revision'])
@@ -561,6 +641,25 @@ export async function qualifyAccessTiming({
       },
     );
 
+    await check('P5 the write clock excludes prepared work', async () => {
+      // Preconditions: a 20 ms preparation before each sample and an empty timed sample.
+      const row = await run(
+        'preparation-control',
+        'prepared delay 20 ms',
+        async () => {},
+        null,
+        {
+          prepare: () => new Promise((resolve) => setTimeout(resolve, 20)),
+          record: false,
+        },
+      );
+      assert.equal(row.samples, counts().samples);
+      assert.ok(
+        row.p95Ms < 10,
+        `The recorded p95 is ${row.p95Ms} ms, so preparation fell inside the clock.`,
+      );
+    });
+
     await check(
       'the fixture leaves the root scope and the 50 assignees',
       async () => {
@@ -606,8 +705,11 @@ export async function qualifyAccessTiming({
         { mode: 0o600 },
       );
     }
+  } catch (error) {
+    suiteError = error;
   } finally {
     try {
+      // The rows that the fixture added go first, in foreign-key order.
       await sql(
         'DELETE FROM cc.access_scope_paths WHERE principal_id=ANY($1::uuid[])',
         [principals],
@@ -648,7 +750,7 @@ export async function qualifyAccessTiming({
         [principals],
       );
       // The saves above requested follow-up syncs naming a person. Clear both marks before the
-      // person rows go, then restore the marks the earlier suites left.
+      // person rows go, then restore or remove the state rows that the earlier suites left.
       await sql(
         'UPDATE cc.device_sync_state SET follow_up_by=NULL,follow_up_after=NULL WHERE customer_id=$1',
         [customer],
@@ -661,29 +763,30 @@ export async function qualifyAccessTiming({
         'DELETE FROM cc.application_principals WHERE id=ANY($1::uuid[])',
         [principals],
       );
-      if (saved.deviceMarks)
+      if (saved.device)
         await sql(
-          'UPDATE cc.device_sync_state SET follow_up_by=$2,follow_up_after=$3 WHERE customer_id=$1',
-          [
-            customer,
-            saved.deviceMarks.follow_up_by,
-            saved.deviceMarks.follow_up_after,
-          ],
+          'UPDATE cc.device_sync_state SET follow_up_by=$2,follow_up_after=$3::timestamptz WHERE customer_id=$1',
+          [customer, saved.device.follow_up_by, saved.device.follow_up_after],
         );
-      if (saved.userMarks)
+      else
+        await sql('DELETE FROM cc.device_sync_state WHERE customer_id=$1', [
+          customer,
+        ]);
+      if (saved.user)
         await sql(
-          'UPDATE cc.user_sync_state SET follow_up_by=$2,follow_up_after=$3 WHERE customer_id=$1',
-          [
-            customer,
-            saved.userMarks.follow_up_by,
-            saved.userMarks.follow_up_after,
-          ],
+          'UPDATE cc.user_sync_state SET follow_up_by=$2,follow_up_after=$3::timestamptz WHERE customer_id=$1',
+          [customer, saved.user.follow_up_by, saved.user.follow_up_after],
         );
+      else
+        await sql('DELETE FROM cc.user_sync_state WHERE customer_id=$1', [
+          customer,
+        ]);
+      // The tree and its hierarchy, with the timestamps that the snapshot read as text.
       await sql('DELETE FROM cc.org_units WHERE customer_id=$1', [customer]);
       for (const item of saved.units)
         await sql(
           `INSERT INTO cc.org_units(customer_id,org_unit_id,org_unit_path,parent_org_unit_id,name,observed_at)
-            VALUES($1,$2,$3,$4,$5,$6)`,
+            VALUES($1,$2,$3,$4,$5,$6::timestamptz)`,
           [
             item.customer_id,
             item.org_unit_id,
@@ -699,7 +802,7 @@ export async function qualifyAccessTiming({
       if (saved.hierarchy)
         await sql(
           `INSERT INTO cc.org_unit_hierarchy(customer_id,revision,refreshed_at,unit_count,failure,failed_at)
-            VALUES($1,$2,$3,$4,$5,$6)`,
+            VALUES($1,$2,$3::timestamptz,$4,$5,$6::timestamptz)`,
           [
             saved.hierarchy.customer_id,
             saved.hierarchy.revision,
@@ -709,28 +812,99 @@ export async function qualifyAccessTiming({
             saved.hierarchy.failed_at,
           ],
         );
+      // The entry paths that the publish refreshed for the earlier collections.
+      for (const item of saved.entries)
+        await sql(
+          'UPDATE cc.org_unit_collection_entries SET include_descendants=$3,last_known_path=$4 WHERE collection_id=$1 AND org_unit_id=$2',
+          [
+            item.collection_id,
+            item.org_unit_id,
+            item.include_descendants,
+            item.last_known_path,
+          ],
+        );
+      // The scope and the counters of every holder outside the fixture. A publish recomputes
+      // every custom-role holder, so a restore of the tree alone leaves their scope empty.
+      if (saved.holders.length) {
+        await sql(
+          'DELETE FROM cc.access_scope_paths WHERE principal_id=ANY($1::uuid[])',
+          [saved.holders],
+        );
+        for (const item of saved.scopePaths)
+          await sql(
+            'INSERT INTO cc.access_scope_paths(principal_id,action,org_unit_path,assignment_id) VALUES($1,$2,$3,$4)',
+            [
+              item.principal_id,
+              item.action,
+              item.org_unit_path,
+              item.assignment_id,
+            ],
+          );
+        for (const item of saved.principals)
+          await sql(
+            'UPDATE cc.application_principals SET permission_version=$2,scope_revision=$3 WHERE id=$1',
+            [item.id, item.permission_version, item.scope_revision],
+          );
+      }
       await sql('UPDATE cc.google_connection SET active=$1 WHERE singleton', [
         connection.active,
       ]);
-      const remainingUnits = await count(
-        'org_units',
-        'WHERE org_unit_id LIKE $1',
-        ['timing-%'],
-      );
-      if (remainingUnits)
-        failures.push(`cleanup: ${remainingUnits} timed units remain`);
-      const remainingPrincipals = await count(
-        'application_principals',
-        'WHERE id=ANY($1::uuid[])',
-        [principals],
-      );
-      if (remainingPrincipals)
-        failures.push(`cleanup: ${remainingPrincipals} persons remain`);
+      // A successful run leaves no row of this suite behind.
+      const remaining = {
+        units: await count('org_units', 'WHERE org_unit_id LIKE $1', [
+          'timing-%',
+        ]),
+        principals: await count(
+          'application_principals',
+          'WHERE id=ANY($1::uuid[])',
+          [principals],
+        ),
+        roles: await count('access_roles', 'WHERE role_id=ANY($1::uuid[])', [
+          roles,
+        ]),
+        collections: await count(
+          'org_unit_collections',
+          'WHERE collection_id=ANY($1::uuid[])',
+          [collections],
+        ),
+        assignments: await count(
+          'access_assignments',
+          'WHERE assignment_id=ANY($1::uuid[])',
+          [assignments],
+        ),
+        changes: await count(
+          'access_definition_changes',
+          'WHERE actor_id=ANY($1::uuid[])',
+          [principals],
+        ),
+        events: await count(
+          'security_events',
+          'WHERE actor_id=ANY($1::uuid[]) OR correlation_id=ANY($2::uuid[])',
+          [principals, correlations],
+        ),
+        accessChanges: await count(
+          'application_access_changes',
+          'WHERE actor_id=ANY($1::uuid[])',
+          [principals],
+        ),
+      };
+      for (const [name, rows] of Object.entries(remaining))
+        if (rows) failures.push(`cleanup: ${rows} ${name} remain`);
     } catch (error) {
       failures.push(`cleanup: ${error.message}`);
     }
   }
 
+  // The read-back of the shared rows runs after success and after an injected failure alike.
+  await check('P6 the fixture restores the shared state', async () => {
+    assert.deepEqual(
+      await shared(),
+      saved,
+      'The shared rows match the snapshot of the suite start.',
+    );
+  });
+
+  if (suiteError) failures.push(`suite: ${suiteError.message}`);
   if (failures.length)
     throw new Error(`access timing: ${failures.join(' | ')}`);
   return results;
