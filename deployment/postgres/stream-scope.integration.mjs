@@ -1306,11 +1306,16 @@ export async function qualifyStreamScope({ runtime, migrator, issuer }) {
           const userJob = await finishedJob(support, 'user', [
             's1b9-user-inside',
           ]);
-          const adminJob = await finishedJob(admin, 'device', [
+          // The platform administrator holds the three actions at platform scope: both entity
+          // reads for the feeds and the job read for every job of the customer.
+          const administrator = await principal('administrator');
+          for (const action of ['devices:read', 'users:read', 'jobs:read'])
+            await grant(administrator, action);
+          const adminJob = await finishedJob(administrator, 'device', [
             's1b9-dev-inside',
           ]);
           const scoped = await openStream(supportSession);
-          const adminSession = await sessionOf(admin);
+          const adminSession = await sessionOf(administrator);
           const every = await openStream(adminSession);
           try {
             await publish({ type: 'job-finished', job: deviceJob });
