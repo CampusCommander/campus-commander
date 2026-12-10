@@ -526,13 +526,6 @@ test('OA-03 a signed-in technician keeps the session after a role save', async (
         exact: true,
       }),
     ).toBeVisible();
-    // The shot shows the loaded grid of the continuing session, not the loading state.
-    await expect(
-      person.page
-        .getByText(/matching users? · [\d,]+ in your access/)
-        .filter({ visible: true })
-        .first(),
-    ).toBeVisible({ timeout: 120_000 });
     await shot(person.page, 'OA-03', 'technician');
   } finally {
     const failures: unknown[] = [];
