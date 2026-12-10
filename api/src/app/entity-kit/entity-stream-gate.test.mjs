@@ -8,7 +8,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { ForbiddenException } from '@nestjs/common';
-import { isAuthorized } from '@campus/application-contracts';
+import { ASSET_ACTIONS } from '@campus/application-contracts';
 import { deviceDescriptor } from '../devices/device-query.ts';
 import { userDescriptor } from '../users/user-query.ts';
 import { feedReadable, openFeed } from './entity-stream.ts';
@@ -27,6 +27,10 @@ const session = (grants = []) => ({
     permissions: ['identity:read'],
     permissionVersion: 1,
     grants,
+    // Each asset grant of the case holds the equal coverage entry (S1 design EC2).
+    assetCoverage: grants
+      .filter((grant) => ASSET_ACTIONS.includes(grant.action))
+      .map((grant) => ({ action: grant.action, coverage: 'all' })),
     preferences: { theme: 'system', navigationCollapsed: false },
   },
   expiresAt: new Date(Date.now() + 3_600_000).toISOString(),
@@ -38,15 +42,19 @@ const district = (action, customerId = CUSTOMER) => ({
 });
 
 /**
- * One open-feed port. `authorize` answers the grants of the session, as `AuthService.authorize`
- * does, and both reads record their order.
+ * One open-feed port. `authorize` answers the coverage entry of the session, as
+ * `AuthService.authorizeCoverage` does, `scope` answers one gated read, and all three reads
+ * record their order.
  */
 function port({
   syncState = { customerId: CUSTOMER },
   syncError = null,
   authorizeError = null,
+  coverage = 'all',
+  scopeState = FULL_ACCESS,
+  scopeError = null,
 } = {}) {
-  const calls = { order: [], sync: [], authorize: [] };
+  const calls = { order: [], sync: [], authorize: [], scope: [] };
   return {
     calls,
     port: {
@@ -56,12 +64,21 @@ function port({
         if (syncError) throw syncError;
         return typeof syncState === 'function' ? syncState(seen) : syncState;
       },
-      async authorize(seen, action, resource, correlationId) {
+      async authorize(seen, action, customerId, correlationId) {
         calls.order.push('authorize');
-        calls.authorize.push([action, resource, correlationId]);
+        calls.authorize.push([action, customerId, correlationId]);
         if (authorizeError) throw authorizeError;
-        if (!isAuthorized(seen.identity.grants, action, resource))
+        if (
+          !seen.identity.assetCoverage.some((entry) => entry.action === action)
+        )
           throw new ForbiddenException();
+        return coverage;
+      },
+      async scope(seen) {
+        calls.order.push('scope');
+        calls.scope.push(seen);
+        if (scopeError) throw scopeError;
+        return typeof scopeState === 'function' ? scopeState(seen) : scopeState;
       },
     },
   };
@@ -82,12 +99,13 @@ test('openFeed answers FULL_ACCESS and reads the sync state before authorize', a
   assert.deepEqual(opened, {
     sync: { customerId: CUSTOMER },
     scope: FULL_ACCESS,
+    coverage: 'all',
   });
   assert.equal(opened.scope, FULL_ACCESS);
-  // The order of the two reads decides which denial leaves the feed out.
-  assert.deepEqual(probe.calls.order, ['sync', 'authorize']);
+  // The sync read comes first, then the coverage rule, then the one gated read of the scope.
+  assert.deepEqual(probe.calls.order, ['sync', 'authorize', 'scope']);
   assert.deepEqual(probe.calls.authorize, [
-    ['devices:read', { kind: 'district', customerId: CUSTOMER }, CORRELATION],
+    ['devices:read', CUSTOMER, CORRELATION],
   ]);
 });
 
@@ -105,7 +123,7 @@ test('each descriptor asks the read action of its own entity', async () => {
   );
   assert.equal(device.scope, FULL_ACCESS);
   assert.deepEqual(deviceProbe.calls.authorize, [
-    ['devices:read', { kind: 'district', customerId: CUSTOMER }, CORRELATION],
+    ['devices:read', CUSTOMER, CORRELATION],
   ]);
 
   const userProbe = port();
@@ -118,7 +136,7 @@ test('each descriptor asks the read action of its own entity', async () => {
   );
   assert.equal(user.scope, FULL_ACCESS);
   assert.deepEqual(userProbe.calls.authorize, [
-    ['users:read', { kind: 'district', customerId: CUSTOMER }, CORRELATION],
+    ['users:read', CUSTOMER, CORRELATION],
   ]);
 
   // A session with only the other action opens neither feed.
@@ -239,7 +257,8 @@ test('feedReadable asks the read action of its descriptor without an audit row',
     ),
     true,
   );
-  assert.equal(feedReadable(userDescriptor, 3, users, OTHER), false);
+  // The coverage entry is the whole rule, so the customer decides nothing here (S1 design 3.4).
+  assert.equal(feedReadable(userDescriptor, 3, users, OTHER), true);
   // jobs:read and jobs:manage open no entity feed.
   assert.equal(
     feedReadable(

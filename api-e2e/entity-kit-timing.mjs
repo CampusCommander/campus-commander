@@ -24,6 +24,8 @@ export const PAGE_LIMIT = 100;
 export const ROW_LIMIT = 500;
 export const STREAM_LIMIT = 100;
 export const STREAM_READERS = 20;
+/** The most IDs of each half of one feed batch (S1 design section 5). */
+export const FEED_LIMIT = 50;
 export const OPERATIONS = [
   'grid-page-miss',
   'grid-page-hit',
@@ -114,15 +116,18 @@ export function cleanRecord(record, customer) {
 /** The contracts of the commit under test, loaded as a harness file loads them. */
 async function contractsOfTheCommit() {
   await import('../libs/application-contracts/test-register.mjs');
-  const [cache, devices, users] = await Promise.all([
+  const [cache, devices, users, exports] = await Promise.all([
     import('../libs/application-contracts/src/lib/entity-cache.ts'),
     import('../libs/application-contracts/src/lib/devices.ts'),
     import('../libs/application-contracts/src/lib/users.ts'),
+    import('../libs/application-contracts/src/lib/device-export.ts'),
   ]);
   return {
     entityEventSchema: cache.entityEventSchema,
     entityEventsChannel: cache.entityEventsChannel,
     queryGenerationKey: cache.queryGenerationKey,
+    deviceExportRequest: exports.deviceExportRequestSchema,
+    deviceExportReceipt: exports.deviceExportReceiptSchema,
     device: {
       query: devices.deviceQuerySchema,
       byIds: devices.deviceByIdsSchema,
@@ -138,10 +143,21 @@ async function contractsOfTheCommit() {
   };
 }
 
-/** One HTTP frame parser over one open event stream. */
-function openEventStream({ ca, publicOrigin, cookie, expected }) {
+/**
+ * One HTTP frame parser over one open event stream. `refuseOutside` marks a scoped
+ * reader: a batch frame that holds one ID outside `expected` latches a violation,
+ * and no later matching frame can clear it (Scope 12, T2).
+ */
+function openEventStream({
+  ca,
+  publicOrigin,
+  cookie,
+  expected,
+  refuseOutside,
+}) {
   const state = {
     matched: { device: 0, user: 0 },
+    violations: [],
     waiters: [],
     status: null,
     error: null,
@@ -179,8 +195,21 @@ function openEventStream({ ca, publicOrigin, cookie, expected }) {
           const entityType = event?.entityType;
           if (entityType !== 'device' && entityType !== 'user') continue;
           const ids = frameIds(event);
-          if (ids === null || ids.length !== expected[entityType].length)
-            continue;
+          if (ids === null) continue;
+          // One scoped frame with one outside ID refuses the whole run, even when a
+          // matching frame follows it. The violation never counts as a match.
+          if (refuseOutside === true) {
+            const allowed = expected?.[entityType];
+            if (
+              !Array.isArray(allowed) ||
+              ids.some((id) => !allowed.includes(id))
+            ) {
+              state.violations.push({ entityType, ids });
+              for (const notify of [...state.waiters]) notify();
+              continue;
+            }
+          }
+          if (ids.length !== expected[entityType].length) continue;
           if (!ids.every((id, index) => id === expected[entityType][index]))
             continue;
           state.matched[entityType] += 1;
@@ -200,8 +229,51 @@ function openEventStream({ ca, publicOrigin, cookie, expected }) {
   return state;
 }
 
+/**
+ * Open one `GET /api/events` and answer at the response status (S1 design
+ * section 5). The caller stops its clock at the answer and closes the stream.
+ * `transport.openStatus` replaces this call in the unit test.
+ */
+function openStatusStream({ ca, publicOrigin, cookie }) {
+  const target = new URL(`${publicOrigin}/api/events`);
+  let stream;
+  return new Promise((resolve, reject) => {
+    stream = https.request(
+      {
+        hostname: target.hostname,
+        port: target.port,
+        path: `${target.pathname}${target.search}`,
+        method: 'GET',
+        ca,
+        headers: { cookie, accept: 'text/event-stream' },
+      },
+      (response) => {
+        // The open ends the measured span. The status is the whole answer.
+        response.resume();
+        resolve({
+          status: response.statusCode,
+          close: () => stream.destroy(),
+        });
+      },
+    );
+    stream.on('error', reject);
+    stream.end();
+  });
+}
+
+/** The error of a scoped reader that received one ID outside the open scope. */
+function scopeViolationError(state) {
+  const violation = state.violations?.[0];
+  return new Error(
+    `The scoped ${violation?.entityType ?? 'entity'} stream held an ID outside the scope.`,
+  );
+}
+
 /** Resolve when the stream holds one more matching frame of the entity type. */
 function waitForBatch(state, entityType, target, timeoutMs) {
+  // A latched violation refuses the run before any later matching frame counts.
+  if (state.violations?.length)
+    return Promise.reject(scopeViolationError(state));
   if (state.matched[entityType] >= target) return Promise.resolve();
   return new Promise((resolve, reject) => {
     const finish = () => {
@@ -210,6 +282,11 @@ function waitForBatch(state, entityType, target, timeoutMs) {
       if (index >= 0) state.waiters.splice(index, 1);
     };
     const settle = () => {
+      if (state.violations?.length) {
+        finish();
+        reject(scopeViolationError(state));
+        return;
+      }
       if (state.matched[entityType] < target) return;
       finish();
       resolve();
@@ -256,6 +333,10 @@ export async function timeStreamSample({
  * exactly `STREAM_READERS`. The group opens before the first round and closes
  * after the last one, outside every timed span.
  *
+ * `entities` names the entities of the round; it defaults to `ENTITIES`, so a
+ * caller that times one entity alone keeps the warm-up and sample counts of
+ * `WARMUPS` and `SAMPLES` for it.
+ *
  * `openStream`, `closeStream`, `makeEvent`, and `publish` are injected so the
  * unit test runs this whole operation without a network or Redis.
  */
@@ -265,7 +346,8 @@ export async function timeStreamOperation({
   closeStream,
   makeEvent,
   publish,
-  entityOf = (index) => ENTITIES[index % ENTITIES.length],
+  entities = ENTITIES,
+  entityOf = (index) => entities[index % entities.length],
   warmups = WARMUPS,
   samples = SAMPLES,
   timeoutMs = STREAM_TIMEOUT_MS,
@@ -277,13 +359,17 @@ export async function timeStreamOperation({
         ? STREAM_READERS
         : null;
   assert.ok(readers !== null, `Unknown stream operation ${operation}.`);
+  assert.ok(
+    entities.length > 0,
+    'A stream operation names at least one entity.',
+  );
   const group = [];
   const taken = { device: [], user: [] };
   try {
     for (let index = 0; index < readers; index += 1)
       group.push(await openStream(index));
-    const warmupRounds = warmups * ENTITIES.length;
-    const sampleRounds = samples * ENTITIES.length;
+    const warmupRounds = warmups * entities.length;
+    const sampleRounds = samples * entities.length;
     for (let index = 0; index < warmupRounds + sampleRounds; index += 1) {
       const entity = entityOf(index);
       const elapsed = await timeStreamSample({
@@ -295,10 +381,55 @@ export async function timeStreamOperation({
       });
       if (index >= warmupRounds) taken[entity].push(elapsed);
     }
+    // A violation that lands after its matching frame still refuses the run: the
+    // latch is checked for every reader before the operation answers.
+    for (const state of group) {
+      if (state.violations?.length) throw scopeViolationError(state);
+    }
     return taken;
   } finally {
     for (const state of group) closeStream(state);
   }
+}
+
+/**
+ * Sign in as one review identity through the simulated provider, and set the session cookie and CSRF
+ * token of the given session object (S1 design section 5). The passes call this outside every timed
+ * span.
+ */
+async function signInReviewIdentity({
+  request,
+  ca,
+  publicOrigin,
+  identity,
+  session,
+}) {
+  const start = await request(`${publicOrigin}/api/auth/login`, { ca });
+  assert.equal(start.status, 303, start.text);
+  const cookie = start.headers['set-cookie'][0].split(';')[0];
+  const authorize = new URL(start.headers.location);
+  authorize.searchParams.set('review_identity', identity);
+  const granted = await request(authorize, { ca });
+  assert.equal(granted.status, 303, granted.text);
+  const finish = await request(new URL(granted.headers.location), {
+    ca,
+    cookie,
+  });
+  assert.equal(finish.status, 303, finish.text);
+  const sessionCookie = finish.headers['set-cookie']
+    ?.find((entry) => entry.startsWith('__Host-cc-session='))
+    ?.split(';')[0];
+  assert.ok(sessionCookie, 'The review sign-in returned no session.');
+  const active = JSON.parse(
+    (
+      await request(`${publicOrigin}/api/auth/session`, {
+        ca,
+        cookie: sessionCookie,
+      })
+    ).text,
+  );
+  session.cookie = sessionCookie;
+  session.csrfToken = active.csrfToken;
 }
 
 /**
@@ -320,34 +451,8 @@ export async function measureGridPageTiming({
   const session = { cookie: null, csrfToken: null };
 
   /** Sign in as the given review identity through the simulated provider. */
-  const signIn = async () => {
-    const start = await request(`${publicOrigin}/api/auth/login`, { ca });
-    assert.equal(start.status, 303, start.text);
-    const cookie = start.headers['set-cookie'][0].split(';')[0];
-    const authorize = new URL(start.headers.location);
-    authorize.searchParams.set('review_identity', identity);
-    const granted = await request(authorize, { ca });
-    assert.equal(granted.status, 303, granted.text);
-    const finish = await request(new URL(granted.headers.location), {
-      ca,
-      cookie,
-    });
-    assert.equal(finish.status, 303, finish.text);
-    const sessionCookie = finish.headers['set-cookie']
-      ?.find((entry) => entry.startsWith('__Host-cc-session='))
-      ?.split(';')[0];
-    assert.ok(sessionCookie, 'The review sign-in returned no session.');
-    const active = JSON.parse(
-      (
-        await request(`${publicOrigin}/api/auth/session`, {
-          ca,
-          cookie: sessionCookie,
-        })
-      ).text,
-    );
-    session.cookie = sessionCookie;
-    session.csrfToken = active.csrfToken;
-  };
+  const signIn = () =>
+    signInReviewIdentity({ request, ca, publicOrigin, identity, session });
   const headers = () => ({
     origin: publicOrigin,
     'x-csrf-token': session.csrfToken,
@@ -473,6 +578,460 @@ export async function measureGridPageTiming({
     { mode: 0o600 },
   );
   return record;
+}
+
+/** The export pass sends three warm-ups and forty samples, so `summarize` reads sample 38 as p95. */
+export const EXPORT_WARMUPS = 3;
+export const EXPORT_SAMPLES = 40;
+
+/**
+ * Time the synchronous part of one export: `POST /api/devices/exports`, which answers the receipt
+ * with its row and omitted counts (R5, S1 design section 5). The pass signs in as `identity` through
+ * the simulated provider like `measureGridPageTiming`, selects every device of one new tab once
+ * before the first warm-up, and times only the export request. A scoped person exports the devices
+ * inside the read scope, so `expectedRows` names the grid `matching` count of the same identity and
+ * every receipt must answer that count and no omitted device. `cleanRecord` applies.
+ */
+export async function measureExportTiming({
+  request,
+  ca,
+  publicOrigin,
+  identity,
+  expectedRows,
+}) {
+  const contracts = await contractsOfTheCommit();
+  const session = { cookie: null, csrfToken: null };
+
+  /** Sign in as the given review identity through the simulated provider. */
+  const signIn = () =>
+    signInReviewIdentity({ request, ca, publicOrigin, identity, session });
+  const headers = () => ({
+    origin: publicOrigin,
+    'x-csrf-token': session.csrfToken,
+  });
+  const call = (path, options = {}) =>
+    request(`${publicOrigin}${path}`, {
+      ca,
+      cookie: session.cookie,
+      ...options,
+      headers: { ...headers(), ...options.headers },
+    });
+  /** One call that repeats its sample after a 401 answer, outside the timed span. */
+  const callWithSignIn = async (path, options) => {
+    for (;;) {
+      const answer = await call(path, options);
+      if (answer.status !== 401) return answer;
+      await signIn();
+    }
+  };
+
+  await signIn();
+  const syncAnswer = await callWithSignIn('/api/devices/sync');
+  assert.equal(syncAnswer.status, 200, syncAnswer.text);
+  const customer = JSON.parse(syncAnswer.text).sync.customerId;
+  assert.equal(typeof customer, 'string');
+
+  // One new tab holds the selection of the whole grid, outside every timed span.
+  const tabId = randomUUID();
+  const selectionBody = contracts.device.selectionChange.parse({
+    gridId: PLURAL.device,
+    tabId,
+    ops: [{ op: 'selectAll', predicates: [] }],
+  });
+  const selectionAnswer = await callWithSignIn('/api/devices/selection/ops', {
+    method: 'POST',
+    body: selectionBody,
+  });
+  assert.equal(selectionAnswer.status, 200, selectionAnswer.text);
+
+  // The edit template of the grid sort names no column, so the request schema parses it.
+  const exportBody = contracts.deviceExportRequest.parse({
+    gridId: PLURAL.device,
+    tabId,
+    purpose: 'edit',
+    format: 'csv',
+    sort: { field: 'serialNumber', direction: 'asc' },
+    columns: [],
+  });
+  const timeExport = async () => {
+    for (;;) {
+      const started = process.hrtime.bigint();
+      const answer = await call('/api/devices/exports', {
+        method: 'POST',
+        body: exportBody,
+      });
+      const elapsed = Number(process.hrtime.bigint() - started) / 1e6;
+      if (answer.status === 401) {
+        await signIn();
+        continue;
+      }
+      assert.equal(answer.status, 201, answer.text);
+      const receipt = contracts.deviceExportReceipt.parse(
+        JSON.parse(answer.text),
+      );
+      assert.equal(
+        receipt.rows,
+        expectedRows,
+        `The export kept ${receipt.rows} rows, not ${expectedRows}.`,
+      );
+      assert.equal(
+        receipt.omittedCount,
+        0,
+        `The export left out ${receipt.omittedCount} devices.`,
+      );
+      return elapsed;
+    }
+  };
+
+  const taken = [];
+  for (let index = 0; index < EXPORT_WARMUPS + EXPORT_SAMPLES; index += 1) {
+    const elapsed = await timeExport();
+    if (index >= EXPORT_WARMUPS) taken.push(elapsed);
+  }
+  assert.equal(taken.length, EXPORT_SAMPLES);
+
+  const summary = summarize(taken);
+  const record = cleanRecord(
+    {
+      commit: execFileSync('git', ['rev-parse', 'HEAD'], {
+        encoding: 'utf8',
+      }).trim(),
+      date: new Date().toISOString(),
+      nodeVersion: process.version,
+      cpuModel: os.cpus()[0].model,
+      cpuCount: os.cpus().length,
+      identity,
+      rows: expectedRows,
+      omittedCount: 0,
+      warmups: EXPORT_WARMUPS,
+      samples: taken.length,
+      ...summary,
+    },
+    customer,
+  );
+  const folder = process.env.CC_ENTITY_KIT_TIMING_OUTPUT ?? DEFAULT_OUTPUT;
+  await mkdir(folder, { recursive: true });
+  await writeFile(
+    join(folder, `export-timing-${identity}.json`),
+    `${JSON.stringify(record, null, 2)}\n`,
+    { mode: 0o600 },
+  );
+  return record;
+}
+
+/**
+ * Time the feed open and one batch delivery of both entities for each review identity (S1
+ * design section 5, R5, EC12).
+ *
+ * The first administrator page of each entity names the batch candidates. The scoped
+ * identity's `by-ids` answer names the IDs inside its scope, and the rest of the page lies
+ * outside. The batch interleaves up to `FEED_LIMIT` IDs of each half, inside first.
+ *
+ * `feed-open` times `GET /api/events` to its response status. `feed-event` opens one reader
+ * and times one publish to the matching frame at `stream-1`. The administrator expects the
+ * whole batch, and the scoped identity expects the inside IDs in batch order, so a frame that
+ * holds an outside ID matches nothing and fails the pass. An entity without an inside ID or
+ * without an outside ID is skipped and recorded with its counts. The device entity must run.
+ *
+ * `cleanRecord` applies, so the record holds no customer, email, URL, or path. `transport`
+ * defaults to the real HTTPS calls, so the unit test runs the whole pass without a network.
+ */
+export async function measureFeedTiming({
+  request,
+  ca,
+  publicOrigin,
+  redis,
+  customerId,
+  identities,
+  transport = {},
+}) {
+  const contracts = await contractsOfTheCommit();
+  const openStatus = transport.openStatus ?? openStatusStream;
+  const openReader = transport.openReader ?? openEventStream;
+  const timeoutMs = transport.timeoutMs ?? STREAM_TIMEOUT_MS;
+  assert.ok(
+    Array.isArray(identities) && identities.length > 0,
+    'The feed timing names at least one identity.',
+  );
+  const sessions = new Map();
+
+  /** Sign in as the given review identity through the simulated provider. */
+  const signIn = async (identity) => {
+    const start = await request(`${publicOrigin}/api/auth/login`, { ca });
+    assert.equal(start.status, 303, start.text);
+    const cookie = start.headers['set-cookie'][0].split(';')[0];
+    const authorize = new URL(start.headers.location);
+    authorize.searchParams.set('review_identity', identity);
+    const granted = await request(authorize, { ca });
+    assert.equal(granted.status, 303, granted.text);
+    const finish = await request(new URL(granted.headers.location), {
+      ca,
+      cookie,
+    });
+    assert.equal(finish.status, 303, finish.text);
+    const sessionCookie = finish.headers['set-cookie']
+      ?.find((entry) => entry.startsWith('__Host-cc-session='))
+      ?.split(';')[0];
+    assert.ok(sessionCookie, 'The review sign-in returned no session.');
+    const active = JSON.parse(
+      (
+        await request(`${publicOrigin}/api/auth/session`, {
+          ca,
+          cookie: sessionCookie,
+        })
+      ).text,
+    );
+    assert.ok(
+      Array.isArray(active.identity?.assetCoverage),
+      'The session names no asset coverage.',
+    );
+    sessions.set(identity, {
+      cookie: sessionCookie,
+      csrfToken: active.csrfToken,
+      coverage: active.identity.assetCoverage,
+    });
+  };
+  const call = (identity, path, options = {}) => {
+    const session = sessions.get(identity);
+    return request(`${publicOrigin}${path}`, {
+      ca,
+      cookie: session.cookie,
+      ...options,
+      headers: {
+        origin: publicOrigin,
+        'x-csrf-token': session.csrfToken,
+        ...options.headers,
+      },
+    });
+  };
+  /** One call that repeats its sample after a 401 answer, outside the timed span. */
+  const callWithSignIn = async (identity, path, options) => {
+    for (;;) {
+      const answer = await call(identity, path, options);
+      if (answer.status !== 401) return answer;
+      await signIn(identity);
+    }
+  };
+
+  for (const identity of identities) await signIn(identity);
+
+  // The scoped identity is the one whose coverage holds a scoped entry. It names the inside
+  // IDs of each batch (S1 design section 5).
+  const scopedIdentity = identities.find((identity) =>
+    sessions
+      .get(identity)
+      .coverage.some((entry) => entry.coverage === 'scoped'),
+  );
+  assert.ok(
+    scopedIdentity,
+    'No identity of the feed timing holds a scoped coverage.',
+  );
+
+  // The first administrator page names the batch candidates.
+  const pageIds = {};
+  for (const entity of ENTITIES) {
+    const answer = await callWithSignIn(
+      'administrator',
+      `/api/${PLURAL[entity]}/query`,
+      {
+        method: 'POST',
+        body: contracts[entity].query.parse({ limit: ROW_LIMIT }),
+      },
+    );
+    assert.equal(answer.status, 200, answer.text);
+    const { page } = JSON.parse(answer.text);
+    pageIds[entity] = page.rows.map((row) => String(row[ID_FIELD[entity]]));
+  }
+  // The scoped by-ids answer names the inside IDs, and the rest of the page lies outside.
+  const batches = {};
+  for (const entity of ENTITIES) {
+    const answer = await callWithSignIn(
+      scopedIdentity,
+      `/api/${PLURAL[entity]}/by-ids`,
+      {
+        method: 'POST',
+        body: contracts[entity].byIds.parse(
+          entity === 'device'
+            ? { deviceIds: pageIds[entity] }
+            : { userIds: pageIds[entity] },
+        ),
+      },
+    );
+    assert.equal(answer.status, 200, answer.text);
+    const { rows } = JSON.parse(answer.text);
+    const answered = new Set(rows.map((row) => String(row[ID_FIELD[entity]])));
+    const inside = pageIds[entity]
+      .filter((id) => answered.has(id))
+      .slice(0, FEED_LIMIT);
+    const outside = pageIds[entity]
+      .filter((id) => !answered.has(id))
+      .slice(0, FEED_LIMIT);
+    // Interleave the two halves, inside first, so the inside IDs keep their batch order.
+    const ids = [];
+    for (
+      let index = 0;
+      index < Math.max(inside.length, outside.length);
+      index++
+    ) {
+      if (index < inside.length) ids.push(inside[index]);
+      if (index < outside.length) ids.push(outside[index]);
+    }
+    batches[entity] = {
+      inside,
+      outside,
+      ids,
+      counts: {
+        page: pageIds[entity].length,
+        inside: inside.length,
+        outside: outside.length,
+      },
+    };
+  }
+  assert.ok(
+    batches.device.inside.length && batches.device.outside.length,
+    'The device batch needs one inside ID and one outside ID for the feed timing.',
+  );
+
+  const channel = contracts.entityEventsChannel(customerId);
+  const publish = (event) => redis.publish(channel, JSON.stringify(event));
+  const records = [];
+
+  for (const identity of identities) {
+    const session = sessions.get(identity);
+    const skipped = {};
+    for (const entity of ENTITIES)
+      if (!batches[entity].inside.length || !batches[entity].outside.length)
+        skipped[entity] = true;
+    const timed = ENTITIES.filter((entity) => !skipped[entity]);
+    assert.ok(timed.length > 0, `The ${identity} feed timing times no entity.`);
+    // The administrator receives the whole batch. The scoped identity receives the inside IDs.
+    const expected = {};
+    for (const entity of ENTITIES)
+      expected[entity] =
+        identity === scopedIdentity
+          ? batches[entity].inside
+          : batches[entity].ids;
+
+    const rows = [];
+    // The feed open: one `GET /api/events` timed to its response status.
+    const opened = { device: [], user: [] };
+    const warmupRounds = WARMUPS * timed.length;
+    const sampleRounds = SAMPLES * timed.length;
+    for (let index = 0; index < warmupRounds + sampleRounds; index++) {
+      const entity = timed[index % timed.length];
+      const started = process.hrtime.bigint();
+      const answer = await openStatus({
+        ca,
+        publicOrigin,
+        cookie: session.cookie,
+      });
+      const elapsed = Number(process.hrtime.bigint() - started) / 1e6;
+      answer.close();
+      assert.equal(answer.status, 200, 'The event stream did not open.');
+      if (index >= warmupRounds) opened[entity].push(elapsed);
+    }
+    for (const entity of timed) {
+      assert.equal(opened[entity].length, SAMPLES);
+      rows.push({
+        operation: 'feed-open',
+        entity: PLURAL[entity],
+        samples: opened[entity].length,
+        warmups: WARMUPS,
+        ...summarize(opened[entity]),
+      });
+    }
+
+    // The batch delivery: one reader, one publish, and the matching frame.
+    const wanted = {};
+    for (const entity of ENTITIES) wanted[entity] = expected[entity];
+    const openReady = async () => {
+      const state = openReader({
+        ca,
+        publicOrigin,
+        cookie: session.cookie,
+        expected: wanted,
+        // Only the scoped identity answers a scope violation. The administrator
+        // expects the whole batch, so an unexpected ID there is not a leak.
+        refuseOutside: identity === scopedIdentity,
+      });
+      try {
+        const deadline = Date.now() + 30_000;
+        while (state.status === null) {
+          assert.ok(
+            Date.now() < deadline,
+            'An open event stream did not answer within 30 s.',
+          );
+          await delay(50);
+        }
+        assert.equal(state.status, 200);
+        return state;
+      } catch (error) {
+        state.stream.destroy();
+        throw error;
+      }
+    };
+    const taken = await timeStreamOperation({
+      operation: 'stream-1',
+      openStream: openReady,
+      closeStream: (state) => state.stream.destroy(),
+      makeEvent: (entity) =>
+        eventShape(contracts.entityEventSchema, {
+          jobId: randomUUID(),
+          entityType: entity,
+          ids: batches[entity].ids,
+        }),
+      publish,
+      entities: timed,
+      timeoutMs,
+    });
+    for (const entity of timed) {
+      assert.equal(taken[entity].length, SAMPLES);
+      rows.push({
+        operation: 'feed-event',
+        entity: PLURAL[entity],
+        samples: taken[entity].length,
+        warmups: WARMUPS,
+        inside: batches[entity].inside.length,
+        outside: batches[entity].outside.length,
+        ...summarize(taken[entity]),
+      });
+    }
+
+    const record = cleanRecord(
+      {
+        commit: execFileSync('git', ['rev-parse', 'HEAD'], {
+          encoding: 'utf8',
+        }).trim(),
+        date: new Date().toISOString(),
+        nodeVersion: process.version,
+        cpuModel: os.cpus()[0].model,
+        cpuCount: os.cpus().length,
+        identity,
+        scopedIdentity,
+        entities: {
+          devices: {
+            ...batches.device.counts,
+            skipped: skipped.device === true,
+          },
+          users: {
+            ...batches.user.counts,
+            skipped: skipped.user === true,
+          },
+        },
+        operations: rows,
+      },
+      customerId,
+    );
+    const folder = process.env.CC_ENTITY_KIT_TIMING_OUTPUT ?? DEFAULT_OUTPUT;
+    await mkdir(folder, { recursive: true });
+    await writeFile(
+      join(folder, `feed-timing-${identity}.json`),
+      `${JSON.stringify(record, null, 2)}\n`,
+      { mode: 0o600 },
+    );
+    records.push(record);
+  }
+  return records;
 }
 
 /**

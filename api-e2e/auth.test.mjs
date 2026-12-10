@@ -83,7 +83,9 @@ import { qualifyAdminSdkMockIntegration } from './admin-sdk-mock-integration.mjs
 import { measureP3PageLatency } from './p3-page-benchmark.mjs';
 import {
   measureEntityKitTiming,
+  measureExportTiming,
   measureGridPageTiming,
+  measureFeedTiming,
 } from './entity-kit-timing.mjs';
 import { chromium, expect } from '@playwright/test';
 import { auditAccessibility as auditPageAccessibility } from './accessibility.mjs';
@@ -1429,6 +1431,7 @@ test(
               `grid page timing seed: ${JSON.stringify(seed.counts)}\n`,
             );
           }
+          const gridRecords = {};
           for (const identity of ['administrator', 'tech-lee']) {
             const record = await measureGridPageTiming({
               request,
@@ -1437,10 +1440,43 @@ test(
               identity,
               redis,
             });
+            gridRecords[identity] = record;
             process.stdout.write(
               `grid page timing record ${identity}: ${JSON.stringify(record)}\n`,
             );
           }
+          // The export pass follows every grid pass of the run, so no export run loads a grid
+          // sample. Each identity exports the device matching count of its own grid pass.
+          for (const identity of ['administrator', 'tech-lee']) {
+            const record = await measureExportTiming({
+              request,
+              ca,
+              publicOrigin,
+              identity,
+              expectedRows: gridRecords[identity].entities.devices,
+            });
+            process.stdout.write(
+              `export timing record ${identity}: ${JSON.stringify(record)}\n`,
+            );
+          }
+          // The feed timing of S1 design section 5 runs after the grid page pass in both
+          // review branches: the open and one batch delivery of both feeds for both
+          // identities. The scoped by-ids answer names the inside IDs of each batch.
+          await timingSignIn('administrator');
+          const feedSync = await timingCall('/api/devices/sync');
+          assert.equal(feedSync.status, 200, feedSync.text);
+          const feedRecords = await measureFeedTiming({
+            request,
+            ca,
+            publicOrigin,
+            redis,
+            customerId: JSON.parse(feedSync.text).sync.customerId,
+            identities: ['administrator', 'tech-lee'],
+          });
+          for (const record of feedRecords)
+            process.stdout.write(
+              `feed timing record ${record.identity}: ${JSON.stringify(record)}\n`,
+            );
           return;
         }
         // A task runner can end this process without its teardown. The

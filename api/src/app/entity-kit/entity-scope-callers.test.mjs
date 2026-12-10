@@ -145,33 +145,66 @@ test('Q3: the inventory builder counts the scoped page total with the grid WHERE
   );
 });
 
-test('F1: the feed rejects a batch event and a full sync event for the scoped member', async () => {
+test('F1: the feed forwards the in-scope IDs and the in-scope count of the scoped member', async () => {
+  const asked = [];
   const feed = entityFeed(deviceDescriptor, scoped, {
-    seesEveryJob: true,
+    seesEveryJob: false,
     jobFailure: async () => null,
     sync: async () => null,
+    // One read answers both lists. The removed row keeps its stored path (kit gap 9, EC9).
+    inScope: async (ids) => {
+      asked.push(ids);
+      return ids.filter((id) => id === 'd1' || id === 'd3');
+    },
+    count: async (state) => ({ ...state, deviceCount: 1 }),
   });
-  await assert.rejects(
-    feed.forward(
+  assert.deepEqual(
+    await feed.forward(
       {
         type: 'entity-batch',
         entityType: 'device',
-        ids: ['d1'],
-        removedIds: ['d2'],
+        ids: ['d1', 'd2'],
+        removedIds: ['d3', 'd4'],
       },
       false,
     ),
-    TypeError,
+    {
+      event: {
+        type: 'entity-batch',
+        entityType: 'device',
+        ids: ['d1'],
+        removedIds: ['d3'],
+      },
+    },
   );
-  await assert.rejects(
-    feed.forward(
-      {
+  assert.deepEqual(
+    asked,
+    [['d1', 'd2', 'd3', 'd4']],
+    'The scoped batch runs one read of both lists.',
+  );
+  const state = {
+    customerId: customer,
+    generation: 1,
+    status: 'ready',
+    observedAt: new Date(Date.now() - 60_000).toISOString(),
+    deviceCount: 9,
+    failure: null,
+    telemetryFailure: null,
+    startedAt: new Date(Date.now() - 120_000).toISOString(),
+    checkedAt: new Date(Date.now() - 60_000).toISOString(),
+    stale: false,
+  };
+  assert.deepEqual(
+    await feed.forward(
+      { type: 'full-sync', entityType: 'device', sync: state },
+      false,
+    ),
+    {
+      event: {
         type: 'full-sync',
         entityType: 'device',
-        sync: { customerId: customer, generation: 1 },
+        sync: { ...state, deviceCount: 1 },
       },
-      false,
-    ),
-    TypeError,
+    },
   );
 });

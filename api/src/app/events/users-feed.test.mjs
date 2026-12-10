@@ -3,6 +3,7 @@ import { EventEmitter } from 'node:events';
 import test from 'node:test';
 import { setTimeout as wait } from 'node:timers/promises';
 import {
+  ASSET_ACTIONS,
   entityEventSchema,
   entityEventsChannel,
 } from '@campus/application-contracts';
@@ -21,6 +22,10 @@ const session = (grants = []) => ({
     permissions: ['identity:read'],
     permissionVersion: 1,
     grants,
+    // Each asset grant of the case holds the equal coverage entry (S1 design EC2).
+    assetCoverage: grants
+      .filter((grant) => ASSET_ACTIONS.includes(grant.action))
+      .map((grant) => ({ action: grant.action, coverage: 'all' })),
     preferences: { theme: 'system', navigationCollapsed: false },
   },
   expiresAt: new Date(Date.now() + 3_600_000).toISOString(),
@@ -81,6 +86,8 @@ function probe({
         users: users
           ? {
               seesEveryJob: false,
+              // The coverage that the open feed authorized (S1 design 3.4 item 4).
+              coverage: 'all',
               async current(seen) {
                 calls.usersCurrent.push(seen);
                 return value(usersCustomer, seen);

@@ -91,6 +91,10 @@ let createResult;
 let jobs;
 /** Whether the store answers a read of the artifact. */
 let storeFails;
+/** The read scope that `DevicesService.readScope` answers (S1 design 3.3, EC11). */
+let readScopeAnswer;
+/** The error that `DevicesService.readScope` raises, if any. */
+let readScopeFails;
 /** The number of artifact reads of the current test. */
 let reads;
 /** Whether the flow starter refuses. */
@@ -105,6 +109,13 @@ let driveCalls;
 let driveSubjectAnswer;
 /** The refusal that the Drive exchange raises, if any. */
 let driveFails;
+/** The kit symbols that A2 compares its statement against (S1 design 3.2, rule 2). */
+let FULL_ACCESS;
+let entitySelectionOrderedIdsSql;
+let parseSelection;
+let deviceDescriptor;
+/** The route's coverage authorizer, whose answers the A1 guard varies. */
+let auth;
 
 before(async () => {
   const [
@@ -130,6 +141,15 @@ before(async () => {
   const { AuthService } = authModule;
   const { AuthGuard } = guardModule;
   const { ApplicationExceptionFilter, securityHeaders } = securityModule;
+
+  const scopeModule = await import('../entity-kit/entity-scope.ts');
+  const sqlModule = await import('../entity-kit/entity-sql.ts');
+  const selectionModule = await import('../entity-kit/entity-selection.ts');
+  const queryModule = await import('./device-query.ts');
+  FULL_ACCESS = scopeModule.FULL_ACCESS;
+  entitySelectionOrderedIdsSql = sqlModule.entitySelectionOrderedIdsSql;
+  parseSelection = selectionModule.parseSelection;
+  deviceDescriptor = queryModule.deviceDescriptor;
 
   checks = [];
   allowed = new Set();
@@ -205,9 +225,16 @@ before(async () => {
         throw new ForbiddenException({ reason: 'forbidden' });
       return connected;
     },
+    // The gated read of the route, which answers the caller's scope or null (S1 design 3.3).
+    readScope: async () => {
+      if (readScopeFails) throw readScopeFails;
+      return readScopeAnswer;
+    },
   };
-  const auth = {
-    authorize: async (_session, action) => {
+  // The route reads the coverage of each export action, never a direct grant. No `authorize` method
+  // exists, so a route that falls back to the district check fails this suite (S1 design 3.3).
+  auth = {
+    authorizeCoverage: async (_session, action) => {
       checks.push(action);
       if (!allowed.has(action))
         throw new ForbiddenException(
@@ -289,9 +316,17 @@ function reset({
   selectionRows = ['d1', 'd2'];
   storeFails = false;
   startFails = false;
+  readScopeAnswer = FULL_ACCESS;
+  readScopeFails = null;
   createResult = {
     outcome: 'created',
-    receipt: { jobId, displayId: 'EXP-001', status: 'accepted', rows: 2 },
+    receipt: {
+      jobId,
+      displayId: 'EXP-001',
+      status: 'accepted',
+      rows: 2,
+      omittedCount: 0,
+    },
   };
 }
 
@@ -368,6 +403,7 @@ test('an edit export freezes the selection in grid order and starts its flow', a
     displayId: 'EXP-001',
     status: 'accepted',
     rows: 2,
+    omittedCount: 0,
   });
   assert.deepEqual(
     checks,
@@ -771,6 +807,165 @@ test('an unavailable artifact answers 503 without a download header', async () =
   assert.equal(answer.status, 503, JSON.stringify(answer.body));
   assert.deepEqual(answer.body, { reason: 'storage-unavailable' });
   assert.equal(answer.headers.get('content-disposition'), null);
+});
+
+test('A1 the route checks the coverage of the three actions in order and no grant', async () => {
+  // Preconditions: a person with coverage of all three actions and a current selection.
+  reset();
+  const answer = await post('/api/devices/exports', editRequest());
+  assert.equal(answer.status, 201, JSON.stringify(answer.body));
+  assert.deepEqual(
+    checks,
+    ['devices:read', 'devices:bulk-actions', 'devices:export'],
+    'The route checks the three export actions in that order.',
+  );
+  // The fake holds no `authorize` method, so a route that fell back to the district grant check
+  // throws here instead of answering.
+  assert.equal(
+    Object.hasOwn(auth, 'authorize'),
+    false,
+    'The route holds no district grant check.',
+  );
+  // A refusal of either later action answers 403 before any selection or create statement.
+  for (const missing of ['devices:bulk-actions', 'devices:export']) {
+    reset({
+      actions: [
+        'devices:read',
+        'devices:bulk-actions',
+        'devices:export',
+      ].filter((action) => action !== missing),
+    });
+    const refused = await post('/api/devices/exports', editRequest());
+    assert.equal(
+      refused.status,
+      403,
+      `${missing}: ${JSON.stringify(refused.body)}`,
+    );
+    assert.equal(statementCount(), 0, `${missing} reads no selection.`);
+    assert.equal(starts.length, 0, `${missing} starts no flow.`);
+  }
+  // The file route checks the read action alone, so a person without the bulk action downloads.
+  reset({ actions: ['devices:read'] });
+  jobs.set('EXP-001', finishedJob());
+  const download = await get('/api/devices/exports/EXP-001/file');
+  assert.equal(download.status, 200, JSON.stringify(download.body));
+  assert.deepEqual(
+    checks,
+    ['devices:read'],
+    'The file route checks devices:read only.',
+  );
+});
+
+test('A2 the selection reads under the caller scope and never widens', async () => {
+  // Preconditions: one scoped member with the three actions, then FULL_ACCESS, and two selected rows.
+  const scoped = {
+    coverage: 'scoped',
+    principalId: actor,
+    actions: ['devices:read', 'devices:bulk-actions', 'devices:export'],
+    revision: 4,
+    coversDomain: false,
+  };
+  const sort = { field: 'serialNumber', direction: 'asc' };
+  reset();
+  readScopeAnswer = scoped;
+  const scopedAnswer = await post('/api/devices/exports', editRequest());
+  assert.equal(scopedAnswer.status, 201, JSON.stringify(scopedAnswer.body));
+  const scopedSelection = selectionStatement();
+  assert.ok(scopedSelection, 'A scoped export resolves its selection.');
+  assert.match(
+    scopedSelection.text,
+    /cc\.access_scope_paths/,
+    'The scoped selection holds the scope clause.',
+  );
+  assert.ok(
+    scopedSelection.values.includes(actor),
+    'The scoped clause binds the principal ID.',
+  );
+  assert.ok(
+    scopedSelection.values.includes('devices:read'),
+    'The scoped clause binds the read action.',
+  );
+
+  // With FULL_ACCESS the selection is the kit statement, with the same text and values.
+  reset();
+  const fullAnswer = await post('/api/devices/exports', editRequest());
+  assert.equal(fullAnswer.status, 201, JSON.stringify(fullAnswer.body));
+  const { state } = parseSelection(deviceDescriptor, selectionRaw);
+  const expected = entitySelectionOrderedIdsSql(
+    deviceDescriptor,
+    FULL_ACCESS,
+    customer,
+    state,
+    sort,
+    50_001,
+  );
+  const fullSelection = selectionStatement();
+  assert.equal(fullSelection.text, expected.text);
+  assert.deepEqual(fullSelection.values, expected.values);
+});
+
+test('A3 a read scope of null answers 409 before any selection statement', async () => {
+  // Preconditions: all three actions, a current selection, and a gated read without a row.
+  reset();
+  readScopeAnswer = null;
+  const answer = await post('/api/devices/exports', editRequest());
+  assert.equal(answer.status, 409, JSON.stringify(answer.body));
+  assert.deepEqual(answer.body, { reason: 'connection-required' });
+  assert.equal(
+    statementCount(),
+    0,
+    'A null scope reads no selection and creates no job.',
+  );
+  assert.equal(starts.length, 0);
+});
+
+test('A3 a refused read scope answers its own error and writes nothing', async () => {
+  reset();
+  readScopeFails = new ForbiddenException({
+    reason: 'permission-version',
+    detail: 'permission-version',
+  });
+  const answer = await post('/api/devices/exports', editRequest());
+  assert.equal(answer.status, 403, JSON.stringify(answer.body));
+  assert.equal(answer.body.reason, 'permission-version');
+  assert.equal(statementCount(), 0, 'A refused scope reads no selection.');
+  assert.equal(starts.length, 0);
+});
+
+test('A4 the route answers the omitted count of the function receipt', async () => {
+  // Preconditions: a function receipt that names a left-out count, then one without the key.
+  reset();
+  createResult = {
+    outcome: 'created',
+    receipt: {
+      jobId,
+      displayId: 'EXP-001',
+      status: 'accepted',
+      rows: 40,
+      omittedCount: 12,
+    },
+  };
+  const counted = await post('/api/devices/exports', editRequest());
+  assert.equal(counted.status, 201, JSON.stringify(counted.body));
+  assert.equal(counted.body.rows, 40);
+  assert.equal(
+    counted.body.omittedCount,
+    12,
+    'The route answers the count of the receipt.',
+  );
+
+  reset();
+  createResult = {
+    outcome: 'created',
+    receipt: { jobId, displayId: 'EXP-001', status: 'accepted', rows: 2 },
+  };
+  const legacy = await post('/api/devices/exports', editRequest());
+  assert.equal(legacy.status, 201, JSON.stringify(legacy.body));
+  assert.equal(
+    legacy.body.omittedCount,
+    0,
+    'A receipt without the key answers 0 through the schema default.',
+  );
 });
 
 /** The number of database statements of the current test. */
