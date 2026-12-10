@@ -1038,6 +1038,8 @@ describe('DeviceExportImportDialog', () => {
       displayId: 'EXP-001',
       purpose: 'edit',
       format: 'csv',
+      // A job detail carries no count, so another display ID answers 0 (choice 26).
+      omittedCount: 0,
     });
     store.close();
     await render();
@@ -1276,6 +1278,8 @@ describe('DeviceExportImportDialog', () => {
       displayId: 'EXP-001',
       purpose: 'edit',
       format: 'csv',
+      // The held receipt answers no count key, so it parses to 0 (S1-B8 default).
+      omittedCount: 0,
     });
   });
 });

@@ -172,7 +172,9 @@
               }
             </ol>
           </section>
-          @if (showFailure()) {
+          @if (omittedLine(); as omitted) {
+          <p class="note">{{ omitted }}</p>
+          } @if (showFailure()) {
           <div class="action-note error" role="alert">
             <p>{{ failureText() }}</p>
           </div>
@@ -236,6 +238,9 @@
               }
             </div>
           </div>
+          @if (omittedLine(); as omitted) {
+          <p class="note">{{ omitted }}</p>
+          }
         </div>
         } } @case ('import') {
         <div class="step">

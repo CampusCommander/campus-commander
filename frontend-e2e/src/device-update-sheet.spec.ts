@@ -240,6 +240,8 @@ async function mockApi(page: Page, options: ApiOptions = {}) {
               .filter((grant) =>
                 [
                   'devices:read',
+                  'devices:bulk-actions',
+                  'devices:export',
                   'users:read',
                   'jobs:read',
                   'jobs:manage',

@@ -275,6 +275,8 @@ async function signIn(page: Page, options: Options = {}) {
               .filter((grant) =>
                 [
                   'devices:read',
+                  'devices:bulk-actions',
+                  'devices:export',
                   'users:read',
                   'jobs:read',
                   'jobs:manage',

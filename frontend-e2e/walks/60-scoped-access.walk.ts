@@ -1,5 +1,5 @@
 /**
- * The scoped access steps of the review walk: SA-01 to SA-03.
+ * The scoped access steps of the review walk: SA-01 to SA-04.
  *
  * Each step opens a new browser context and signs in as the scoped person of the OU-scoped review
  * stack. Each step runs on a fresh `api-e2e:client-review-ou-access` stack only. No step changes
@@ -19,6 +19,7 @@ import { navigationLinks, waitForNavigation } from './lib/people';
 import { countInContext } from './lib/scoped-admin-count';
 import { readDevices } from './lib/fleet-status';
 import { orgUnitChipLabel, subtreePaths } from './lib/scope-subtree';
+import { deselectAll, selectAll } from './lib/grid';
 import { shot } from './lib/shots';
 import { test } from './lib/walk-test';
 
@@ -223,5 +224,79 @@ test('SA-03 scoped Users', async ({ browser }) => {
     await shot(page, 'SA-03', 'users');
   } finally {
     await context.close();
+  }
+});
+
+test('SA-04 scoped Export entry', async ({ browser }) => {
+  const { context, page } = await scopedPerson(browser);
+  /** Every API request of the step, so the step proves that it starts no export. */
+  const requests: { method: string; path: string }[] = [];
+  page.on('request', (request) => {
+    const path = new URL(request.url()).pathname;
+    if (path.startsWith('/api/'))
+      requests.push({ method: request.method(), path });
+  });
+  try {
+    // Precondition: the me read lists coverage of the two entries of this step.
+    const answer = await appGet(page, '/api/access/me');
+    if (answer.status !== 200)
+      throw new Error(
+        `${STACK_MESSAGE} /api/access/me answered ${answer.status}.`,
+      );
+    const coverage =
+      (
+        answer.body as {
+          assetCoverage?: { action: string; coverage: string }[];
+        }
+      ).assetCoverage ?? [];
+    for (const action of ['devices:export', 'devices:bulk-actions'])
+      if (!coverage.some((entry) => entry.action === action))
+        throw new Error(
+          `${STACK_MESSAGE} /api/access/me lists ${JSON.stringify(coverage)}.`,
+        );
+
+    const { count } = await administratorRead(browser, 'devices');
+    await openByNavigation(page, 'Devices');
+    const selected = await selectAll(page, count);
+    // State 17 draws no permission note box above the grid.
+    await expect(page.locator('.action-note')).toHaveCount(0);
+
+    await page.getByRole('button', { name: 'Bulk Actions' }).click();
+    await expect(page.getByRole('menuitem', { name: 'Export' })).toBeEnabled();
+    await expect(page.getByRole('menuitem', { name: 'Reports' })).toBeEnabled();
+    await shot(page, 'SA-04', 'menu');
+
+    await page.getByRole('menuitem', { name: 'Export' }).click();
+    const dialog = page.getByRole('dialog');
+    await expect(
+      dialog.getByRole('heading', { name: 'Export devices' }),
+    ).toBeVisible();
+    await expect(
+      dialog.getByRole('button', {
+        name: `Export ${selected.toLocaleString('en-US')} devices`,
+      }),
+    ).toBeVisible();
+    await shot(page, 'SA-04', 'export');
+
+    await page.keyboard.press('Escape');
+    await expect(page.getByRole('dialog')).toHaveCount(0);
+    // Closing the dialog returns focus to the Bulk Actions button (UI-09).
+    await expect(
+      page.getByRole('button', { name: 'Bulk Actions' }),
+    ).toBeFocused();
+
+    // The step starts no export: no request writes an export job.
+    expect(
+      requests.filter(
+        (request) =>
+          request.method === 'POST' && request.path === '/api/devices/exports',
+      ),
+    ).toEqual([]);
+  } finally {
+    try {
+      await deselectAll(page);
+    } finally {
+      await context.close();
+    }
   }
 });

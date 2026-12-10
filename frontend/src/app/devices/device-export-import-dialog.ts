@@ -62,6 +62,7 @@ import {
   exportFailureText,
   exportFileFactList,
   exportLimitText,
+  exportOmittedText,
 } from './device-export-messages';
 import {
   CANCEL_IMPORT_LABEL,
@@ -251,6 +252,14 @@ export class DeviceExportImportDialog {
   protected readonly DOWNLOAD_CSV_LABEL = DOWNLOAD_CSV_LABEL;
   protected readonly EXPORT_CLOSING_LINE = EXPORT_CLOSING_LINE;
   protected readonly EXPORT_CANCELLED_LINE = EXPORT_CANCELLED_LINE;
+
+  /**
+   * The omitted line of the started export (V2-1 A, choice 26). The count comes from the export
+   * receipt, and the empty string renders no line.
+   */
+  protected readonly omittedLine = computed(() =>
+    exportOmittedText(this.store.omittedCount()),
+  );
 
   protected readonly step = this.store.step;
   protected readonly title = computed(() => {

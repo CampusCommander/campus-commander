@@ -38,12 +38,14 @@ const fullGrants: Grant[] = scopedGrants;
 
 const scopedCoverage = [
   { action: 'devices:read', coverage: 'scoped' },
+  { action: 'devices:bulk-actions', coverage: 'scoped' },
   { action: 'users:read', coverage: 'scoped' },
   { action: 'jobs:read', coverage: 'scoped' },
 ];
 
 const fullCoverage = [
   { action: 'devices:read', coverage: 'all' },
+  { action: 'devices:bulk-actions', coverage: 'all' },
   { action: 'users:read', coverage: 'all' },
   { action: 'jobs:read', coverage: 'all' },
 ];

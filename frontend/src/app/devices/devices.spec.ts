@@ -13,6 +13,7 @@ import type {
   DeviceWriteAccess,
 } from '@campus/application-contracts';
 import {
+  ASSET_ACTIONS,
   DEVICE_WRITE_ACCESS_DENIED_MESSAGE,
   GOOGLE_CAPABILITIES,
   GOOGLE_SETUP_SCOPES,
@@ -218,7 +219,19 @@ function setup(options: {
       {
         provide: AuthStore,
         useValue: {
-          session: signal(null),
+          // The session identity answers the coverage of every action of `actions`, in
+          // ASSET_ACTIONS order, so the coverage reads of the Bulk Actions trigger and the
+          // Export and Reports entries answer like the grants.
+          session: signal({
+            identity: {
+              id: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
+              permissionVersion: 1,
+              grants: [],
+              assetCoverage: ASSET_ACTIONS.filter((action) =>
+                actions.has(action),
+              ).map((action) => ({ action, coverage: 'all' as const })),
+            },
+          }),
           metadata: signal({ phase: 3 }),
           can: (action: string) => actions.has(action),
           request: options.request ?? vi.fn(),

@@ -88,6 +88,8 @@ async function signIn(page: Page, options: SessionOptions = {}) {
               .filter((grant) =>
                 [
                   'devices:read',
+                  'devices:bulk-actions',
+                  'devices:export',
                   'users:read',
                   'jobs:read',
                   'jobs:manage',
