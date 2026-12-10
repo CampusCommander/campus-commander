@@ -3,6 +3,7 @@ import { EventEmitter } from 'node:events';
 import test from 'node:test';
 import { setTimeout as wait } from 'node:timers/promises';
 import {
+  ASSET_ACTIONS,
   entityEventSchema,
   entityEventsChannel,
   jobEventSchema,
@@ -25,6 +26,10 @@ const session = (grants = []) => ({
     permissions: ['identity:read'],
     permissionVersion: 1,
     grants,
+    // Each asset grant of the case holds the equal coverage entry (S1 design EC2).
+    assetCoverage: grants
+      .filter((grant) => ASSET_ACTIONS.includes(grant.action))
+      .map((grant) => ({ action: grant.action, coverage: 'all' })),
     preferences: { theme: 'system', navigationCollapsed: false },
   },
   expiresAt: new Date(Date.now() + 3_600_000).toISOString(),
@@ -46,6 +51,7 @@ function ping({
   deviceCustomer = { customerId: CUSTOMER },
   opened = false,
   visibility = opened,
+  coverage = 'all',
   canOpen = false,
   failure = null,
 } = {}) {
@@ -82,6 +88,8 @@ function ping({
         device: device
           ? {
               seesEveryJob: opened,
+              // The coverage that the open feed authorized (S1 design 3.4 item 4).
+              coverage,
               async current(seen) {
                 calls.current.push(seen);
                 return value(deviceCustomer, seen);
@@ -189,10 +197,10 @@ test('a ping closes the stream when the device probe fails', async () => {
   assert.deepEqual(checked, { allowed: false, session: null });
 });
 
-test('the device open rule needs the deployment phase and devices:read for the customer', () => {
+test('the device open rule needs the deployment phase and the devices:read coverage', () => {
   const reader = session([district('devices:read')]);
   assert.equal(feedReadable(deviceDescriptor, 3, reader, CUSTOMER), true);
-  // A platform grant covers every customer.
+  // A platform grant holds the same coverage entry.
   assert.equal(
     feedReadable(
       deviceDescriptor,
@@ -202,8 +210,9 @@ test('the device open rule needs the deployment phase and devices:read for the c
     ),
     true,
   );
-  // A grant for another customer does not open this customer's device feed.
-  assert.equal(feedReadable(deviceDescriptor, 3, reader, OTHER), false);
+  // The coverage entry is the whole rule, so the customer decides nothing here (S1 design 3.4
+  // item 3).
+  assert.equal(feedReadable(deviceDescriptor, 3, reader, OTHER), true);
   assert.equal(
     feedReadable(
       deviceDescriptor,
@@ -213,7 +222,7 @@ test('the device open rule needs the deployment phase and devices:read for the c
     ),
     false,
   );
-  // jobs:manage does not open the device feed either.
+  // jobs:manage holds no asset coverage.
   assert.equal(
     feedReadable(
       deviceDescriptor,
@@ -223,7 +232,11 @@ test('the device open rule needs the deployment phase and devices:read for the c
     ),
     false,
   );
-  // Authorization applies in phase 3 only, as `authorizeAction` decides it.
+  // A district grant without a coverage entry opens nothing.
+  const granted = session([district('devices:read')]);
+  granted.identity.assetCoverage = [];
+  assert.equal(feedReadable(deviceDescriptor, 3, granted, CUSTOMER), false);
+  // Authorization applies in phase 3 only, as `authorizeCoverage` decides it.
   assert.equal(feedReadable(deviceDescriptor, 2, reader, CUSTOMER), false);
   assert.equal(
     feedReadable(deviceDescriptor, undefined, reader, CUSTOMER),
