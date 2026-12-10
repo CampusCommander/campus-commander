@@ -165,14 +165,14 @@ test('U1 the scoped ID builder binds the customer, the batch IDs, and the scope 
 
 test('U2 a scoped batch runs one in-scope read and forwards only the answered IDs in input order', async () => {
   const probe = reads({
-    // The answer names every input ID but one, in another order, plus one ID that no list
+    // The answer names every input ID but two, in another order, plus one ID that no list
     // holds. A reversed or unfiltered forward cannot match this answer.
-    inScope: async () => ['d5', 'd3', 'd1', 'x9'],
+    inScope: async () => ['d7', 'd5', 'd3', 'd1', 'x9'],
   });
   const forward = entityFeed(deviceDescriptor, scoped(), probe.reads).forward;
 
   const forwarded = await forward(
-    batchEvent(['d1', 'd2', 'd5'], ['d3', 'd4']),
+    batchEvent(['d1', 'd2', 'd5'], ['d3', 'd4', 'd7']),
     false,
   );
 
@@ -181,11 +181,11 @@ test('U2 a scoped batch runs one in-scope read and forwards only the answered ID
       type: 'entity-batch',
       entityType: 'device',
       ids: ['d1', 'd5'],
-      removedIds: ['d3'],
+      removedIds: ['d3', 'd7'],
     },
   });
   // One read, with the IDs of `ids` followed by the IDs of `removedIds`, in input order.
-  assert.deepEqual(probe.calls.inScope, [['d1', 'd2', 'd5', 'd3', 'd4']]);
+  assert.deepEqual(probe.calls.inScope, [['d1', 'd2', 'd5', 'd3', 'd4', 'd7']]);
   // Rows the answer does not name keep their exclusion, and the answer-only ID adds nothing.
   assert.ok(!forwarded.event.ids.includes('d2'));
   assert.ok(!forwarded.event.ids.includes('d4'));
