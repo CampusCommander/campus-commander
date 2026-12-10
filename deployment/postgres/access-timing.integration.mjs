@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { mkdir, writeFile } from 'node:fs/promises';
 import { registerHooks } from 'node:module';
 import os from 'node:os';
@@ -508,6 +508,37 @@ export async function qualifyAccessTiming({
           before = after;
         },
       );
+    });
+
+    await check('P4 the counts switch decides the samples and the record', async () => {
+      // Preconditions: the switch of this run, and the rows that the three operations wrote.
+      const full = process.env.CC_ACCESS_TIMING === '1';
+      const expected = full ? FULL_RUN : DEFAULTS;
+      assert.deepEqual(
+        counts(),
+        expected,
+        `The counts switch answers ${JSON.stringify(counts())}.`,
+      );
+      assert.deepEqual(
+        timing.map((row) => row.operation),
+        ['recompute-root', 'publish-rename', 'role-save'],
+        'The suite times the three writes of section 5.',
+      );
+      for (const row of timing) {
+        assert.equal(row.warmups, expected.warmups, `${row.operation} warm-ups.`);
+        assert.equal(row.samples, expected.samples, `${row.operation} samples.`);
+      }
+      if (!full)
+        assert.equal(
+          existsSync(
+            join(
+              process.env.CC_ENTITY_KIT_TIMING_OUTPUT ?? 'dist/client-review',
+              'access-write-timing.json',
+            ),
+          ),
+          false,
+          'The suite writes no record without the switch.',
+        );
     });
 
     await check('the fixture leaves the root scope and the 50 assignees', async () => {
