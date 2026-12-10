@@ -32,6 +32,33 @@ export async function qualifyDeviceExportImport({
     runtime.query(text, values).then((r) => r.rows[0].result);
   const admin = (text, values = []) =>
     migrator.query(text, values).then((r) => r.rows);
+  // S1 design 3.7: the review refuses a proposal with an asset action, and these checks change asset
+  // grants. The fixture statement replaces the production access call. One transaction takes the
+  // global access lock, replaces the grant rows of the target, sets enabled, and advances the
+  // permission version. Every assertion of the checks stays.
+  const changeAccess = async (client, target, enabled, next) => {
+    await client.query('BEGIN');
+    try {
+      await client.query('SELECT pg_advisory_xact_lock(7240173008)');
+      await client.query(
+        'DELETE FROM cc.application_grants WHERE principal_id=$1',
+        [target],
+      );
+      for (const grant of next)
+        await client.query(
+          'INSERT INTO cc.application_grants(principal_id,action,scope) VALUES($1,$2,$3)',
+          [target, grant.action, JSON.stringify(grant.scope)],
+        );
+      await client.query(
+        'UPDATE cc.application_principals SET enabled=$2,permission_version=permission_version+1 WHERE id=$1',
+        [target, enabled],
+      );
+      await client.query('COMMIT');
+    } catch (error) {
+      await client.query('ROLLBACK').catch(() => undefined);
+      throw error;
+    }
+  };
   const rejects = async (promise, code, detail) => {
     try {
       await promise;
@@ -3636,21 +3663,6 @@ export async function qualifyDeviceExportImport({
             { action: 'devices:write', scope: district() },
             { action: 'devices:bulk-actions', scope: district() },
           ];
-          const changeAccess = async (target, version, enabled, next) => {
-            await migrator.query(
-              'SELECT cc.change_platform_access($1,$2,$3,$4,$5,$6,$7,$8) AS result',
-              [
-                platformAdmin.id,
-                platformAdmin.permission_version,
-                target,
-                version,
-                enabled,
-                JSON.stringify(next),
-                randomUUID(),
-                '[]',
-              ],
-            );
-          };
           const target = await principal(
             grants.map(({ action, scope }) => [action, scope]),
           );
@@ -3687,18 +3699,18 @@ export async function qualifyDeviceExportImport({
           try {
             // The enabled state changes during the wait.
             const first = await duringWait(1);
-            await changeAccess(target, 1, false, grants);
+            await changeAccess(migrator, target, false, grants);
             await holder.query('COMMIT');
             assert.equal((await first.pending).outcome, 'not-found');
             assert.equal((await planDetail(plan.jobId)).plan_state, 'open');
             // Enable the person again, so the next call reaches the header wait.
-            await changeAccess(target, 2, true, [
+            await changeAccess(migrator, target, true, [
               ...grants,
               { action: 'devices:status', scope: district() },
             ]);
             // The permission version changes during the wait.
             const second = await duringWait(3);
-            await changeAccess(target, 3, true, [
+            await changeAccess(migrator, target, true, [
               ...grants,
               { action: 'devices:status', scope: district() },
               { action: 'devices:commands', scope: district() },
@@ -3709,7 +3721,7 @@ export async function qualifyDeviceExportImport({
             // A grant leaves and the caller holds the current version. Any grant change bumps the
             // version as well, so a grant change during a wait refuses through the version check.
             // The grant check answers a caller whose version is current.
-            await changeAccess(target, 4, true, [
+            await changeAccess(migrator, target, true, [
               { action: 'devices:read', scope: district() },
               { action: 'devices:write', scope: district() },
             ]);
@@ -3736,7 +3748,7 @@ export async function qualifyDeviceExportImport({
               'not-found',
             );
             // Control: the authority stays valid, and the plan cancels.
-            await changeAccess(target, 5, true, grants);
+            await changeAccess(migrator, target, true, grants);
             const control = await planCancel(
               target,
               6,
@@ -3777,26 +3789,6 @@ export async function qualifyDeviceExportImport({
             { action: 'devices:write', scope: district() },
             { action: 'devices:bulk-actions', scope: district() },
           ];
-          const changeAccess = (
-            client,
-            target,
-            version,
-            enabled,
-            next = grants,
-          ) =>
-            client.query(
-              'SELECT cc.change_platform_access($1,$2,$3,$4,$5,$6,$7,$8) AS result',
-              [
-                platformAdmin.id,
-                platformAdmin.permission_version,
-                target,
-                version,
-                enabled,
-                JSON.stringify(next),
-                randomUUID(),
-                '[]',
-              ],
-            );
           const makeTarget = () =>
             principal(grants.map(({ action, scope }) => [action, scope]));
           // The plan state, the header revision, the publications, and the audit rows of one plan.
@@ -3910,7 +3902,7 @@ export async function qualifyDeviceExportImport({
             label: 'the requester wait',
             lock: lockRequester,
             during: ({ holder, target }) =>
-              changeAccess(holder, target, 1, false),
+              changeAccess(holder, target, false, grants),
             expected: 'not-found',
           });
           // A permission version that changes during the connection wait refuses the call.
@@ -3918,7 +3910,7 @@ export async function qualifyDeviceExportImport({
             label: 'the connection wait',
             lock: lockConnection,
             during: ({ target }) =>
-              changeAccess(migrator, target, 1, true, [
+              changeAccess(migrator, target, true, [
                 ...grants,
                 { action: 'devices:status', scope: district() },
               ]),
@@ -3931,7 +3923,7 @@ export async function qualifyDeviceExportImport({
             label: 'the connection wait grant',
             lock: lockConnection,
             during: async ({ target }) => {
-              await changeAccess(migrator, target, 1, true, grants.slice(0, 2));
+              await changeAccess(migrator, target, true, grants.slice(0, 2));
               await migrator.query(
                 'UPDATE cc.application_principals SET permission_version=1 WHERE id=$1',
                 [target],

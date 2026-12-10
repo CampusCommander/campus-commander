@@ -312,6 +312,11 @@ async function signIn(page: Page, options: MockOptions = {}) {
             permissionVersion: 1,
             permissions: ['diagnostics:read'],
             grants,
+            // The merged readers gate navigation on coverage, not grants (S1 design :206).
+            assetCoverage: [
+              { action: 'devices:read', coverage: 'all' },
+              { action: 'users:read', coverage: 'all' },
+            ],
             preferences: {
               theme: options.theme ?? 'light',
               navigationCollapsed: false,

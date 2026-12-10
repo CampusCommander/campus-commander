@@ -62,13 +62,17 @@ import {
 import {
   IDENTITY,
   acceptInvitation,
+  assertWalkGrantsAbsent,
   confirmInvitation,
   createInvitation,
+  grantRead,
   navigationLinks,
+  revokeReads,
   waitForInviterConfirmation,
+  waitForNavigation,
 } from './lib/people';
 import { prepareStep } from './lib/preconditions';
-import { runStep } from './lib/cleanup';
+import { cleanupAll, runStep } from './lib/cleanup';
 
 /** The seven sections of the overview, in the order of the walkthrough. */
 const OVERVIEW = [
@@ -978,134 +982,188 @@ test.describe('Fleet Status walk', () => {
     await expect
       .poll(async () => (await readSync(page, 'users'))?.status)
       .toBe('ready');
-
-    const usersLink = await createInvitation(
-      page,
-      env,
-      IDENTITY.usersReader,
-      'View users',
-    );
-    const usersPerson = await acceptInvitation(
-      browser,
-      env,
-      usersLink,
-      IDENTITY.usersReader.button,
-    );
-    await confirmInvitation(page, IDENTITY.usersReader);
-    await waitForInviterConfirmation(usersPerson.page);
-    await usersPerson.page
-      .getByRole('link', { name: 'Sign in to Campus Commander' })
-      .click();
-    await usersPerson.page
-      .getByRole('button', { name: IDENTITY.usersReader.button })
-      .click();
-    await expect(
-      usersPerson.page.getByRole('heading', {
-        name: 'Your account',
-        exact: true,
-      }),
-    ).toBeVisible({ timeout: 120_000 });
-    const usersNav = await navigationLinks(usersPerson.page);
-    expect(usersNav).toEqual(['Users', 'Fleet Status', 'Your account']);
-    await openFleetStatus(usersPerson.page);
-    await expect
-      .poll(async () => (await sectionHeadings(usersPerson.page)).join(' | '), {
-        timeout: 120_000,
-      })
-      .toBe('Users status | Users by organization unit');
-    expect(
-      (await headerLines(usersPerson.page)).map((line) => line.name),
-    ).toEqual(['Users']);
-    expect(await headerFailed(usersPerson.page, 'Users')).toBe(false);
-    await expect(
-      usersPerson.page.getByRole('button', { name: 'Refresh Users' }),
-    ).toBeVisible();
-    await expect(
-      usersPerson.page.getByRole('button', { name: 'Refresh Devices' }),
-    ).toHaveCount(0);
-    await shot(usersPerson.page, 'FS-09', 'users-only-person');
-    const usersCount = await countOf(
-      usersPerson.page,
-      'Users status',
-      'Admins without 2-step verification',
-    );
-    await usersPerson.page
-      .getByRole('link', { name: /admins without 2-step verification/ })
-      .first()
-      .click();
-    await expect
-      .poll(async () => (await chips(usersPerson.page)).length, {
-        timeout: 120_000,
-      })
-      .toBe(3);
-    expect(await chips(usersPerson.page)).toEqual([
-      'Status · Active',
-      'Admin role · Super admin, Delegated admin',
-      '2-step verification · Not enrolled',
-    ]);
-    expect((await statusCounts(usersPerson.page, 'users')).matching).toBe(
-      usersCount,
-    );
-    expect(await headerIds(usersPerson.page)).not.toContain('adminRole');
-    await shot(usersPerson.page, 'FS-09', 'users-only-landing');
-    await usersPerson.context.close();
-
-    const devicesLink = await createInvitation(
-      page,
-      env,
-      IDENTITY.devicesReader,
-      'View devices',
-    );
-    const devicesPerson = await acceptInvitation(
-      browser,
-      env,
-      devicesLink,
-      IDENTITY.devicesReader.button,
-    );
-    await confirmInvitation(page, IDENTITY.devicesReader);
-    await waitForInviterConfirmation(devicesPerson.page);
-    await devicesPerson.page
-      .getByRole('link', { name: 'Sign in to Campus Commander' })
-      .click();
-    await devicesPerson.page
-      .getByRole('button', { name: IDENTITY.devicesReader.button })
-      .click();
-    await expect(
-      devicesPerson.page.getByRole('heading', {
-        name: 'Your account',
-        exact: true,
-      }),
-    ).toBeVisible({ timeout: 120_000 });
-    const devicesNav = await navigationLinks(devicesPerson.page);
-    expect(devicesNav).toEqual([
-      'Devices',
-      'Fleet Status',
-      'Jobs',
-      'Your account',
-    ]);
-    await openFleetStatus(devicesPerson.page);
-    await expect
-      .poll(
-        async () => (await sectionHeadings(devicesPerson.page)).join(' | '),
-        {
-          timeout: 120_000,
-        },
-      )
-      .toBe(
-        'Devices status | Devices by organization unit | No recent contact | Battery | Auto-update expiration',
+    await assertWalkGrantsAbsent(page);
+    let failure: unknown = null;
+    try {
+      const usersLink = await createInvitation(page, env, IDENTITY.usersReader);
+      const usersPerson = await acceptInvitation(
+        browser,
+        env,
+        usersLink,
+        IDENTITY.usersReader.button,
       );
-    expect(
-      (await headerLines(devicesPerson.page)).map((line) => line.name),
-    ).toEqual(['Devices']);
-    expect(await headerFailed(devicesPerson.page, 'Devices')).toBe(false);
-    await expect(
-      devicesPerson.page.getByRole('button', { name: 'Refresh Devices' }),
-    ).toBeVisible();
-    await expect(
-      devicesPerson.page.getByRole('button', { name: 'Refresh Users' }),
-    ).toHaveCount(0);
-    await shot(devicesPerson.page, 'FS-09', 'devices-only-person');
-    await devicesPerson.context.close();
+      await confirmInvitation(page, IDENTITY.usersReader);
+      // S1 design 3.7: the read comes from one access assignment on the root OrgUnit.
+      await grantRead(page, IDENTITY.usersReader, 'users');
+      await waitForInviterConfirmation(usersPerson.page);
+      await usersPerson.page
+        .getByRole('link', { name: 'Sign in to Campus Commander' })
+        .click();
+      await usersPerson.page
+        .getByRole('button', { name: IDENTITY.usersReader.button })
+        .click();
+      await expect(
+        usersPerson.page.getByRole('heading', {
+          name: 'Your account',
+          exact: true,
+        }),
+      ).toBeVisible({ timeout: 120_000 });
+      await waitForNavigation(usersPerson.page);
+      const usersNav = await navigationLinks(usersPerson.page);
+      expect(usersNav).toEqual(['Users', 'Fleet Status', 'Your account']);
+      await openFleetStatus(usersPerson.page);
+      await expect(
+        usersPerson.page.locator('header .scope-line'),
+      ).toContainText('Your access: Walk Domain');
+      await expect
+        .poll(
+          async () => (await sectionHeadings(usersPerson.page)).join(' | '),
+          {
+            timeout: 120_000,
+          },
+        )
+        .toBe('Users status | Users by organization unit');
+      expect(
+        (await headerLines(usersPerson.page)).map((line) => line.name),
+      ).toEqual(['Users']);
+      expect(await headerFailed(usersPerson.page, 'Users')).toBe(false);
+      // State 16 hides both Refresh buttons for a scoped person.
+      await expect(
+        usersPerson.page.getByRole('button', {
+          name: 'Refresh Users',
+          exact: true,
+        }),
+      ).toHaveCount(0);
+      await expect(
+        usersPerson.page.getByRole('button', { name: 'Refresh Devices' }),
+      ).toHaveCount(0);
+      await shot(usersPerson.page, 'FS-09', 'users-only-person');
+      const usersCount = await countOf(
+        usersPerson.page,
+        'Users status',
+        'Admins without 2-step verification',
+      );
+      await usersPerson.page
+        .getByRole('link', { name: /admins without 2-step verification/ })
+        .first()
+        .click();
+      await expect
+        .poll(async () => (await chips(usersPerson.page)).length, {
+          timeout: 120_000,
+        })
+        .toBe(3);
+      expect(await chips(usersPerson.page)).toEqual([
+        'Status · Active',
+        'Admin role · Super admin, Delegated admin',
+        '2-step verification · Not enrolled',
+      ]);
+      const scopedLine = usersPerson.page
+        .getByText(/matching users? · [\d,]+ in your access/)
+        .filter({ visible: true })
+        .first();
+      await expect(scopedLine).toBeVisible({ timeout: 120_000 });
+      const scopedText = (await scopedLine.innerText())
+        .replace(/\s+/g, ' ')
+        .trim();
+      const matching = Number(
+        scopedText.match(/([\d,]+) matching users?/)![1]!.replaceAll(',', ''),
+      );
+      expect(matching).toBe(usersCount);
+      expect(await headerIds(usersPerson.page)).not.toContain('adminRole');
+      await shot(usersPerson.page, 'FS-09', 'users-only-landing');
+      await usersPerson.context.close();
+
+      const devicesLink = await createInvitation(
+        page,
+        env,
+        IDENTITY.devicesReader,
+      );
+      const devicesPerson = await acceptInvitation(
+        browser,
+        env,
+        devicesLink,
+        IDENTITY.devicesReader.button,
+      );
+      await confirmInvitation(page, IDENTITY.devicesReader);
+      await grantRead(page, IDENTITY.devicesReader, 'devices');
+      await waitForInviterConfirmation(devicesPerson.page);
+      await devicesPerson.page
+        .getByRole('link', { name: 'Sign in to Campus Commander' })
+        .click();
+      await devicesPerson.page
+        .getByRole('button', { name: IDENTITY.devicesReader.button })
+        .click();
+      await expect(
+        devicesPerson.page.getByRole('heading', {
+          name: 'Your account',
+          exact: true,
+        }),
+      ).toBeVisible({ timeout: 120_000 });
+      await waitForNavigation(devicesPerson.page);
+      const devicesNav = await navigationLinks(devicesPerson.page);
+      expect(devicesNav).toEqual([
+        'Devices',
+        'Fleet Status',
+        'Jobs',
+        'Your account',
+      ]);
+      await openFleetStatus(devicesPerson.page);
+      await expect(
+        devicesPerson.page.locator('header .scope-line'),
+      ).toContainText('Your access: Walk Domain');
+      await expect
+        .poll(
+          async () => (await sectionHeadings(devicesPerson.page)).join(' | '),
+          {
+            timeout: 120_000,
+          },
+        )
+        .toBe(
+          'Devices status | Devices by organization unit | No recent contact | Battery | Auto-update expiration',
+        );
+      expect(
+        (await headerLines(devicesPerson.page)).map((line) => line.name),
+      ).toEqual(['Devices']);
+      expect(await headerFailed(devicesPerson.page, 'Devices')).toBe(false);
+      await expect(
+        devicesPerson.page.getByRole('button', {
+          name: 'Refresh Devices',
+          exact: true,
+        }),
+      ).toHaveCount(0);
+      await expect(
+        devicesPerson.page.getByRole('button', { name: 'Refresh Users' }),
+      ).toHaveCount(0);
+      await shot(devicesPerson.page, 'FS-09', 'devices-only-person');
+      await devicesPerson.context.close();
+    } catch (error) {
+      failure = error;
+    }
+    // Remove each grant even when the other removal fails. A restoration failure propagates
+    // through the cleanup pattern of the walk.
+    const cleanupErrors = await cleanupAll([
+      [
+        'Users reader read grant',
+        () =>
+          revokeReads(page, [
+            { person: IDENTITY.usersReader, entity: 'users' },
+          ]),
+      ],
+      [
+        'Devices reader read grant',
+        () =>
+          revokeReads(page, [
+            { person: IDENTITY.devicesReader, entity: 'devices' },
+          ]),
+      ],
+    ]);
+    if (failure && cleanupErrors.length)
+      throw new AggregateError(
+        [failure, ...cleanupErrors],
+        'The FS-09 step and a read grant restore failed.',
+      );
+    if (failure) throw failure;
+    if (cleanupErrors.length) throw cleanupErrors[0];
   });
 
   test('FS-10 a quota failure at the one-minute limit', async ({

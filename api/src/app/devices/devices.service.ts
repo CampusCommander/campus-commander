@@ -646,23 +646,27 @@ export class DevicesService {
   }
 
   /**
-   * The failure of one job, as the caller may see it. The predicate decides, so a caller without
-   * the job read reads null for another person's job. A missing header row reads as null.
+   * The failure of one job that the caller can see (S1 design 3.1 and 3.4; OU design 10.4).
+   * The predicate decides, so a caller without the job read reads null for another person's
+   * job. A missing header row and a hidden job both answer null, and the feed sends no frame.
    */
-  async jobFailure(
+  async visibleJob(
     session: SessionResponse,
     customerId: string,
     jobId: string,
-  ): Promise<DeviceSyncFailure | null> {
+  ): Promise<{ readonly failure: DeviceSyncFailure | null } | null> {
     try {
       const row = (
         await this.database.connection.query(
-          `SELECT CASE WHEN cc.job_visible($1,$2,$3,j.requested_by) THEN j.failure END AS failure
-            FROM cc.jobs j WHERE j.customer_id=$3 AND j.job_id=$4`,
+          `SELECT j.failure FROM cc.jobs j WHERE j.customer_id=$3 AND j.job_id=$4
+            AND cc.job_visible($1,$2,$3,j.requested_by)`,
           [...this.actor(session), customerId, jobId],
         )
       ).rows[0];
-      return deviceSyncFailureSchema.nullable().parse(row?.['failure'] ?? null);
+      if (!row) return null;
+      return {
+        failure: deviceSyncFailureSchema.nullable().parse(row['failure']),
+      };
     } catch (error) {
       translate(error);
     }

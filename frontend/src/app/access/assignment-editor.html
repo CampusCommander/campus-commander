@@ -107,6 +107,9 @@
               >
               }
             </mat-select>
+            @if (collectionHint(); as hint) {
+            <mat-hint>{{ hint }}</mat-hint>
+            }
           </mat-form-field>
           }
         </div>

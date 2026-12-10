@@ -76,6 +76,11 @@ p {
   border-radius: var(--cc-radius-control);
   padding: var(--cc-card-padding);
 }
+/* A tooltip over a page control stays on one line, as the approved frames draw it. */
+.cc-tooltip .mat-mdc-tooltip-surface {
+  max-width: none;
+  white-space: nowrap;
+}
 /* The Devices toolbar menus are overlay content. Open each menu 4 px from its button. */
 .devices-toolbar-menu {
   margin-block-start: var(--cc-space-xs);

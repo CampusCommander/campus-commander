@@ -635,6 +635,7 @@ test('draws the overview and places the navigation item after Users', async ({
     'Platform access',
     'Platform invitations',
     'Roles',
+    'OrgUnit collections',
     'Access assignments',
   ]);
   await expect(

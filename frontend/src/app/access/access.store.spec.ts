@@ -69,6 +69,63 @@ function setup(
   return { store: TestBed.inject(AccessStore), session, interrupted };
 }
 
+/**
+ * A response whose headers arrive at once and whose JSON body stays open until `send`.
+ * `reading` settles when the consumer starts reading the body, so a test can change the
+ * session or the editor lifetime between the header fence and the body fence.
+ */
+function streamedAnswer(status = 200) {
+  let controller: ReadableStreamDefaultController<Uint8Array> | null = null;
+  let markReading: () => void = () => undefined;
+  const reading = new Promise<void>((resolve) => {
+    markReading = resolve;
+  });
+  const response = new Response(
+    new ReadableStream<Uint8Array>({
+      start(streamController) {
+        controller = streamController;
+      },
+      pull() {
+        markReading();
+      },
+    }),
+    { status, headers: { 'content-type': 'application/json' } },
+  );
+  return {
+    response,
+    reading,
+    send(body: unknown) {
+      if (!controller) throw new Error('the body did not start');
+      controller.enqueue(new TextEncoder().encode(JSON.stringify(body)));
+      controller.close();
+    },
+  };
+}
+
+const collectionRecord = (name = 'North Cluster') => ({
+  collectionId: uuid(2),
+  name,
+  revision: 2,
+  entries: [
+    {
+      orgUnitId: 'ou-6',
+      includeDescendants: true,
+      lastKnownPath: '/Schools/Smith',
+    },
+  ],
+});
+
+const grantedRefresh = {
+  hierarchy: {
+    revision: 4,
+    refreshedAt: '2026-11-30T15:04:00Z',
+    unitCount: 0,
+    failure: null,
+  },
+  units: [],
+  state: 'granted',
+};
+
 it('reads every platform user page until total and keeps the enabled principals', async () => {
   const pages = [
     {
@@ -137,6 +194,363 @@ it('reads the next assignment page once while a read runs', async () => {
   expect(store.assignmentRows()).toHaveLength(150);
   await store.loadMoreAssignments();
   expect(reads).toBe(2);
+});
+
+it('drops a valid collection, org-units, and refresh answer of an older session', async () => {
+  const held: Array<(response: Response) => void> = [];
+  const request = vi.fn(
+    () =>
+      new Promise<Response>((resolve) => {
+        held.push(resolve);
+      }),
+  );
+  const { store, session } = setup(request, signal(sessionFor('first')));
+  const detail = store.loadCollection(uuid(2));
+  const units = store.loadOrgUnits();
+  const refresh = store.refreshOrgUnits();
+  expect(held).toHaveLength(3);
+  session.set(sessionFor('second', 1, 'other'));
+  TestBed.tick();
+  // The new session replays the two page reads.
+  expect(held).toHaveLength(5);
+  // The valid answers of the older session publish nothing.
+  held[0](
+    Response.json({
+      collectionId: uuid(2),
+      name: 'Late',
+      revision: 1,
+      entries: [],
+    }),
+  );
+  held[1](
+    Response.json({
+      hierarchy: {
+        revision: 3,
+        refreshedAt: '2026-11-30T13:21:00Z',
+        unitCount: 0,
+        failure: null,
+      },
+      units: [],
+    }),
+  );
+  held[2](
+    Response.json({
+      hierarchy: {
+        revision: 4,
+        refreshedAt: '2026-11-30T15:04:00Z',
+        unitCount: 0,
+        failure: null,
+      },
+      units: [],
+      state: 'granted',
+    }),
+  );
+  await Promise.all([detail, units, refresh]);
+  expect(store.collectionDetail()).toBeNull();
+  expect(store.orgUnits()).toBeNull();
+  expect(await refresh).toBeNull();
+});
+
+it('sends the collection writes with their contract bodies', async () => {
+  const sent: { path: string; body: unknown }[] = [];
+  const request = vi.fn(async (path: string, body?: unknown) => {
+    sent.push({ path, body });
+    if (path === '/api/access/collections')
+      return Response.json(
+        {
+          receiptId: uuid(30),
+          correlationId: uuid(31),
+          collection: {
+            collectionId: uuid(3),
+            name: 'Walk',
+            revision: 1,
+            entries: [
+              {
+                orgUnitId: 'ou-4',
+                includeDescendants: false,
+                lastKnownPath: '/Schools/Jones',
+              },
+            ],
+          },
+          affectedPrincipals: 0,
+        },
+        { status: 201 },
+      );
+    if (path.endsWith('/delete'))
+      return Response.json({
+        receiptId: uuid(30),
+        correlationId: uuid(31),
+        affectedPrincipals: 1,
+      });
+    return Response.json({
+      receiptId: uuid(30),
+      correlationId: uuid(31),
+      collection: {
+        collectionId: uuid(2),
+        name: 'North Cluster',
+        revision: 2,
+        entries: [
+          {
+            orgUnitId: 'ou-6',
+            includeDescendants: true,
+            lastKnownPath: '/Schools/Smith',
+          },
+        ],
+      },
+      affectedPrincipals: 1,
+    });
+  });
+  const { store } = setup(request);
+  expect(
+    await store.createCollection({
+      name: 'Walk',
+      entries: [{ orgUnitId: 'ou-4', includeDescendants: false }],
+    }),
+  ).toMatchObject({ ok: true });
+  expect(
+    await store.saveCollection(uuid(2), {
+      expectedRevision: 7,
+      name: 'North Cluster',
+      entries: [{ orgUnitId: 'ou-6', includeDescendants: true }],
+    }),
+  ).toMatchObject({ ok: true });
+  expect(await store.deleteCollection(uuid(2), 7)).toMatchObject({ ok: true });
+  expect(sent).toEqual([
+    {
+      path: '/api/access/collections',
+      body: {
+        name: 'Walk',
+        entries: [{ orgUnitId: 'ou-4', includeDescendants: false }],
+      },
+    },
+    {
+      path: `/api/access/collections/${uuid(2)}`,
+      body: {
+        expectedRevision: 7,
+        name: 'North Cluster',
+        entries: [{ orgUnitId: 'ou-6', includeDescendants: true }],
+      },
+    },
+    {
+      path: `/api/access/collections/${uuid(2)}/delete`,
+      body: { expectedRevision: 7 },
+    },
+  ]);
+});
+
+it('answers a failure for a refused or unreadable refresh', async () => {
+  for (const response of [
+    Response.json({ reason: 'in-use' }, { status: 409 }),
+    Response.json({}, { status: 403 }),
+    Response.json({}, { status: 503 }),
+    Response.json({ state: 'granted' }),
+  ]) {
+    TestBed.resetTestingModule();
+    const request = vi.fn(async () => response.clone());
+    const { store } = setup(request);
+    const result = await store.refreshOrgUnits();
+    expect(result?.ok).toBe(false);
+    expect(store.orgUnits()).toBeNull();
+  }
+});
+
+it('keeps the held hierarchy on a denied refresh and replaces it on a granted one', async () => {
+  let answer = 'denied';
+  const request = vi.fn(async () =>
+    Response.json({
+      hierarchy: {
+        revision: answer === 'granted' ? 4 : 3,
+        refreshedAt:
+          answer === 'granted'
+            ? '2026-11-30T15:04:00Z'
+            : '2026-11-30T15:00:00Z',
+        unitCount: 0,
+        failure: answer === 'granted' ? null : 'directory-unavailable',
+      },
+      units: [],
+      state: answer,
+    }),
+  );
+  const { store } = setup(request);
+  await store.refreshOrgUnits();
+  expect(store.orgUnits()).toBeNull();
+  answer = 'granted';
+  await store.refreshOrgUnits();
+  expect(store.orgUnits()?.hierarchy?.revision).toBe(4);
+});
+
+it('fences a valid create, save, and delete answer across a session change', async () => {
+  const held: Array<(response: Response) => void> = [];
+  const request = vi.fn(
+    () =>
+      new Promise<Response>((resolve) => {
+        held.push(resolve);
+      }),
+  );
+  const { store, session } = setup(request, signal(sessionFor('first')));
+  const create = store.createCollection({
+    name: 'Walk',
+    entries: [{ orgUnitId: 'ou-4', includeDescendants: false }],
+  });
+  const save = store.saveCollection(uuid(2), {
+    expectedRevision: 7,
+    name: 'North Cluster',
+    entries: [{ orgUnitId: 'ou-6', includeDescendants: true }],
+  });
+  const remove = store.deleteCollection(uuid(2), 7);
+  expect(held).toHaveLength(3);
+  session.set(sessionFor('first', 2));
+  TestBed.tick();
+  const record = {
+    collectionId: uuid(2),
+    name: 'North Cluster',
+    revision: 2,
+    entries: [
+      {
+        orgUnitId: 'ou-6',
+        includeDescendants: true,
+        lastKnownPath: '/Schools/Smith',
+      },
+    ],
+  };
+  const receipt = { receiptId: uuid(30), correlationId: uuid(31) };
+  held[0](
+    Response.json(
+      { ...receipt, collection: record, affectedPrincipals: 0 },
+      { status: 201 },
+    ),
+  );
+  held[1](
+    Response.json({ ...receipt, collection: record, affectedPrincipals: 0 }),
+  );
+  held[2](Response.json({ ...receipt, affectedPrincipals: 0 }));
+  expect(await create).toBeNull();
+  expect(await save).toBeNull();
+  expect(await remove).toBeNull();
+});
+
+it('fences a valid create, save, and delete body that settles after a session change', async () => {
+  const answers = [streamedAnswer(201), streamedAnswer(), streamedAnswer()];
+  const request = vi.fn(async (path: string) =>
+    path === '/api/access/collections'
+      ? answers[0].response
+      : path.endsWith('/delete')
+        ? answers[2].response
+        : answers[1].response,
+  );
+  const { store, session } = setup(request, signal(sessionFor('first')));
+  const create = store.createCollection({
+    name: 'Walk',
+    entries: [{ orgUnitId: 'ou-4', includeDescendants: false }],
+  });
+  const save = store.saveCollection(uuid(2), {
+    expectedRevision: 7,
+    name: 'North Cluster',
+    entries: [{ orgUnitId: 'ou-6', includeDescendants: true }],
+  });
+  const remove = store.deleteCollection(uuid(2), 7);
+  // The headers have arrived and the bodies are being read. The session changes now.
+  await Promise.all(answers.map((answer) => answer.reading));
+  session.set(sessionFor('first', 2));
+  TestBed.tick();
+  const receipt = { receiptId: uuid(30), correlationId: uuid(31) };
+  answers[0].send({
+    ...receipt,
+    collection: collectionRecord(),
+    affectedPrincipals: 0,
+  });
+  answers[1].send({
+    ...receipt,
+    collection: collectionRecord(),
+    affectedPrincipals: 0,
+  });
+  answers[2].send({ ...receipt, affectedPrincipals: 0 });
+  expect(await create).toBeNull();
+  expect(await save).toBeNull();
+  expect(await remove).toBeNull();
+});
+
+it('fences a create, save, and delete refusal that settles after a session change', async () => {
+  const answers = [
+    streamedAnswer(409),
+    streamedAnswer(409),
+    streamedAnswer(409),
+  ];
+  const request = vi.fn(async (path: string) =>
+    path === '/api/access/collections'
+      ? answers[0].response
+      : path.endsWith('/delete')
+        ? answers[2].response
+        : answers[1].response,
+  );
+  const { store, session } = setup(request, signal(sessionFor('first')));
+  const create = store.createCollection({
+    name: 'Walk',
+    entries: [{ orgUnitId: 'ou-4', includeDescendants: false }],
+  });
+  const save = store.saveCollection(uuid(2), {
+    expectedRevision: 7,
+    name: 'North Cluster',
+    entries: [{ orgUnitId: 'ou-6', includeDescendants: true }],
+  });
+  const remove = store.deleteCollection(uuid(2), 7);
+  await Promise.all(answers.map((answer) => answer.reading));
+  session.set(sessionFor('first', 2));
+  TestBed.tick();
+  for (const answer of answers)
+    answer.send({ reason: 'in-use', assignmentCount: 2 });
+  expect(await create).toBeNull();
+  expect(await save).toBeNull();
+  expect(await remove).toBeNull();
+});
+
+it('answers a current-session collection write whose body settles later', async () => {
+  const answer = streamedAnswer(201);
+  const request = vi.fn(async () => answer.response);
+  const { store } = setup(request);
+  const create = store.createCollection({
+    name: 'Walk',
+    entries: [{ orgUnitId: 'ou-4', includeDescendants: false }],
+  });
+  await answer.reading;
+  answer.send({
+    receiptId: uuid(30),
+    correlationId: uuid(31),
+    collection: collectionRecord(),
+    affectedPrincipals: 0,
+  });
+  expect(await create).toMatchObject({
+    ok: true,
+    value: { collectionId: uuid(2), name: 'North Cluster' },
+  });
+});
+
+it('fences a granted refresh body that settles after a session change', async () => {
+  const answer = streamedAnswer();
+  const request = vi.fn(async () => answer.response);
+  const { store, session } = setup(request, signal(sessionFor('first')));
+  store.openCollectionEditor();
+  const refresh = store.refreshOrgUnits();
+  await answer.reading;
+  session.set(sessionFor('second', 1, 'other'));
+  TestBed.tick();
+  answer.send(grantedRefresh);
+  expect(await refresh).toBeNull();
+  expect(store.orgUnits()).toBeNull();
+});
+
+it('fences a granted refresh body that settles after its editor closes and another opens', async () => {
+  const answer = streamedAnswer();
+  const request = vi.fn(async () => answer.response);
+  const { store } = setup(request);
+  store.openCollectionEditor();
+  const refresh = store.refreshOrgUnits();
+  await answer.reading;
+  store.closeCollectionEditor();
+  store.openCollectionEditor();
+  answer.send(grantedRefresh);
+  expect(await refresh).toBeNull();
+  expect(store.orgUnits()).toBeNull();
 });
 
 it('drops an older session answer and reads again after the session changes', async () => {

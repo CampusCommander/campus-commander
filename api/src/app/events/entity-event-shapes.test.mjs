@@ -161,7 +161,7 @@ async function openStream() {
     { customer: async () => CUSTOMER, visible: async () => true },
     {
       jobVisibility: () => true,
-      jobFailure: async () => null,
+      visibleJob: async () => null,
       sync: async () => deviceSync,
       // Both feeds open under the coverage of the read action, on the scope of one gated read.
       readScope: async () => FULL_ACCESS,
@@ -263,7 +263,7 @@ test('a full sync reaches the feed of its own entity alone', async (t) => {
 });
 
 test('each forward function returns null for the event of the other entity', async () => {
-  const reads = { jobFailure: async () => null, sync: async () => null };
+  const reads = { visibleJob: async () => null, sync: async () => null };
   const forwardDevice = entityFeed(deviceDescriptor, FULL_ACCESS, {
     seesEveryJob: true,
     ...reads,

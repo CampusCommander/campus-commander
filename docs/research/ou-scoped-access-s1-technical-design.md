@@ -88,7 +88,7 @@ Three more gates test a direct asset grant on S1 paths. S1-B7 moves each to cove
 - `cc.read_google_drive_access` (`deployment/postgres/migrations/017-jobs.sql:417-431`) admits coverage of `devices:read`. The Sheet export reads it first (`api/src/app/drive/drive.service.ts:211-225`). Its branch before the first connection stays.
 - `cc.user_read_credential` (`deployment/postgres/migrations/021-user-api.sql:218-237`) admits coverage of `users:read`. The category refresh reads it (`api/src/app/users/users.service.ts:169-185`).
 
-The interim job visibility stays until S3. `cc.job_visible` (`deployment/postgres/migrations/017-jobs.sql:120-133`) and `seesEveryJob` (`api/src/app/jobs/jobs.ts:1519-1531`) keep their grant tests. Other grant tests serve a write (S2), a job (S3), or a non-asset action (default 14).
+The interim job visibility stays until S3. `cc.job_visible` (`deployment/postgres/migrations/017-jobs.sql:120-133`) and `seesEveryJob` (`api/src/app/jobs/jobs.ts:1519-1531`) keep their grant tests. Other grant tests serve a write (S2), a job (S3), or a non-asset action (default 14). The device and user feeds send a `job-finished` event only for a job that `cc.job_visible` shows. Owner ruling, 2026-12-09: "A person who doent have platform admin, or Jobs/Audit permissions should only see their own jobs."
 
 Kit gap 13: an S1-B7 Postgres test proves that the four device callers refuse `users:read` alone. They sit at `deployment/postgres/migrations/016-device-inventory.sql:182`, `:193`, `:227`, and `:258`. The test covers a grant and an assignment.
 

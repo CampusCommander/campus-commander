@@ -2031,3 +2031,66 @@ BEGIN
     'credentialId',connection.credential_id,'envelope',encrypted);
 END;
 $$;
+
+-- Section 17: the direct asset grant refusals (S1 design 3.7, OU design Q8).
+-- An asset action comes from an access assignment. The review accepts a proposed set with an
+-- asset action only when the set is every action at platform scope, which keeps the Platform
+-- Administrator preset. The invitation check accepts no asset action, because an invitation
+-- holds at most 11 grants and never holds the full platform set.
+CREATE OR REPLACE FUNCTION cc.review_platform_access(p_actor uuid,p_version integer,p_target uuid,p_target_version integer,
+  p_enabled boolean,p_grants jsonb) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,cc AS $$
+DECLARE current_principal jsonb; proposed_grants jsonb;
+BEGIN
+  PERFORM cc.invitation_actor(p_actor,p_version,'platform-users:manage');
+  current_principal:=cc.platform_principal(p_target);
+  IF current_principal IS NULL OR p_target_version IS NULL OR
+    (current_principal->>'permissionVersion')::integer<>p_target_version OR p_enabled IS NULL THEN
+    RAISE EXCEPTION 'The principal changed. Refresh its current access.' USING DETAIL='conflict';
+  END IF;
+  IF NOT cc.access_grants_allowed(p_actor,p_grants) OR NOT cc.access_grants_allowed(p_actor,current_principal->'grants') THEN
+    RAISE EXCEPTION 'The change exceeds current delegation authority.' USING ERRCODE='42501', DETAIL='delegation';
+  END IF;
+  IF EXISTS(SELECT 1 FROM jsonb_array_elements(p_grants) AS g JOIN cc.asset_actions a ON a.action=g->>'action') AND NOT (
+    NOT EXISTS(SELECT 1 FROM cc.application_actions a WHERE NOT EXISTS(
+      SELECT 1 FROM jsonb_array_elements(p_grants) AS g WHERE g->>'action'=a.action AND g->'scope'='{"kind":"platform"}'::jsonb
+    )) AND NOT EXISTS(SELECT 1 FROM jsonb_array_elements(p_grants) AS g WHERE g->'scope'<>'{"kind":"platform"}'::jsonb)
+  ) THEN
+    RAISE EXCEPTION 'Device, user, and job permissions come from access assignments.' USING ERRCODE='22023', DETAIL='asset-grant-refused';
+  END IF;
+  IF EXISTS(SELECT 1 FROM jsonb_array_elements(p_grants) g WHERE g->'scope'->>'kind'='school' AND
+    (NOT (current_principal->'grants' @> jsonb_build_array(g)) OR (p_enabled AND NOT (current_principal->>'enabled')::boolean)) AND
+    cc.school_effective_ids((g->'scope'->>'schoolId')::uuid) IS NULL) THEN
+    RAISE EXCEPTION 'Refresh and verify the school scope before granting access.' USING DETAIL='school-unavailable';
+  END IF;
+  SELECT COALESCE(jsonb_agg(g ORDER BY g->>'action',g->'scope'),'[]'::jsonb) INTO proposed_grants FROM jsonb_array_elements(p_grants) AS g;
+  IF (current_principal->>'enabled')::boolean=p_enabled AND current_principal->'grants'=proposed_grants THEN
+    RAISE EXCEPTION 'Select an access change before review.' USING DETAIL='unchanged';
+  END IF;
+  IF cc.full_platform_administrator(p_target) AND (
+    NOT p_enabled OR EXISTS(SELECT 1 FROM cc.application_actions a WHERE NOT EXISTS(
+      SELECT 1 FROM jsonb_array_elements(proposed_grants) AS g WHERE g->>'action'=a.action AND g->'scope'='{"kind":"platform"}'::jsonb
+    ))
+  ) AND NOT EXISTS(SELECT 1 FROM cc.application_principals p WHERE p.id<>p_target AND cc.full_platform_administrator(p.id)) THEN
+    RAISE EXCEPTION 'Keep one enabled platform administrator.' USING ERRCODE='42501', DETAIL='last-administrator';
+  END IF;
+  RETURN jsonb_build_object('current',current_principal,'proposed',jsonb_build_object('enabled',p_enabled,'grants',proposed_grants),
+    'actorVersion',p_version,'targetVersion',p_target_version,'schoolRevisions',cc.school_grant_revisions(proposed_grants),
+    'invitationsToRevoke',COALESCE((SELECT jsonb_agg(jsonb_build_object('id',id,'label',label) ORDER BY id) FROM cc.application_invitations WHERE created_by=p_target AND status IN ('issued','redeeming','pending')),'[]'::jsonb));
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION cc.invitation_grants_allowed(p_actor uuid, p_grants jsonb) RETURNS boolean
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, cc AS $$
+  SELECT jsonb_typeof(p_grants)='array' AND jsonb_array_length(p_grants)<=11 AND
+    (SELECT count(DISTINCT g->>'action') FROM jsonb_array_elements(p_grants) AS g)=jsonb_array_length(p_grants) AND NOT EXISTS (
+    SELECT 1 FROM jsonb_array_elements(p_grants) AS g WHERE
+      jsonb_typeof(g) <> 'object' OR g - ARRAY['action','scope'] <> '{}'::jsonb OR
+      g->'scope' IS DISTINCT FROM '{"kind":"platform"}'::jsonb OR NOT EXISTS (
+        SELECT 1 FROM cc.application_grants a
+          WHERE a.principal_id=p_actor AND a.action=g->>'action' AND a.scope=g->'scope'
+      ) OR EXISTS (
+        SELECT 1 FROM cc.asset_actions a WHERE a.action=g->>'action'
+      )
+  );
+$$;

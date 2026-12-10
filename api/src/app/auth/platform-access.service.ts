@@ -1,4 +1,5 @@
 import {
+  BadRequestException,
   ConflictException,
   ForbiddenException,
   Injectable,
@@ -45,6 +46,13 @@ export class PlatformAccessService {
       if (code === '42501')
         throw new ForbiddenException(
           rejection.success ? rejection.data : { reason: 'forbidden' },
+        );
+      // The review refuses a direct asset grant outside the full platform set (S1 design 3.7).
+      if (code === '22023' && detail === 'asset-grant-refused')
+        throw new BadRequestException(
+          rejection.success
+            ? rejection.data
+            : { reason: 'asset-grant-refused' },
         );
       if (code === 'P0001')
         throw new ConflictException(

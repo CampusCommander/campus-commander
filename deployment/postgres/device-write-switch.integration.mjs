@@ -1236,24 +1236,15 @@ export async function qualifyDeviceWriteSwitch({
             'advisory',
             'The begin reaches the global access lock before the preview row.',
           );
-          // The production access function revokes the two write grants and advances the version.
+          // S1 design 3.7: the review refuses this asset grant proposal, so the fixture statement revokes
+          // the two write grants and advances the permission version. The begin then refuses.
           await holder.query(
-            'SELECT cc.change_platform_access($1,$2,$3,$4,$5,$6,$7,$8) AS result',
-            [
-              administrator.id,
-              administrator.version,
-              actor.id,
-              actor.version,
-              true,
-              JSON.stringify([
-                {
-                  action: 'jobs:read',
-                  scope: { kind: 'district', customerId: customer },
-                },
-              ]),
-              randomUUID(),
-              JSON.stringify([]),
-            ],
+            "DELETE FROM cc.application_grants WHERE principal_id=$1 AND action IN ('devices:write','devices:bulk-actions')",
+            [actor.id],
+          );
+          await holder.query(
+            'UPDATE cc.application_principals SET permission_version=permission_version+1 WHERE id=$1',
+            [actor.id],
           );
           await holder.query('COMMIT');
           const answer = await pending;
