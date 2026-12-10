@@ -2607,7 +2607,9 @@ export class DeviceExportImportStore {
                 : exportFormatOf(detail.data),
             // Only the receipt holds the count, so a job of another display ID answers 0.
             omittedCount:
-              known?.displayId === detail.data.displayId ? known.omittedCount : 0,
+              known?.displayId === detail.data.displayId
+                ? known.omittedCount
+                : 0,
           });
         }
       }

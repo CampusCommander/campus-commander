@@ -192,19 +192,23 @@ function setup(options: {
           interrupted: () => false,
           can: (action: string) => (options.grants ?? []).includes(action),
           // The scope caption of the page reads its collection names once.
-          request: vi.fn(async () =>
-            new Response(
-              JSON.stringify({
-                assetCoverage: [],
-                scopeRevision: 1,
-                assignments: [],
-              }),
-              { status: 200 },
-            ),
+          request: vi.fn(
+            async () =>
+              new Response(
+                JSON.stringify({
+                  assetCoverage: [],
+                  scopeRevision: 1,
+                  assignments: [],
+                }),
+                { status: 200 },
+              ),
           ),
         },
       },
-      { provide: GoogleHealthStore, useValue: { delegationHref: signal(null) } },
+      {
+        provide: GoogleHealthStore,
+        useValue: { delegationHref: signal(null) },
+      },
       { provide: DeviceWriteAccessStore, useValue: writeAccess },
     ],
   });

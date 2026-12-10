@@ -88,14 +88,54 @@ const deviceSync = {
 
 /** The eight rows of the approved state 17 frame, in serial order (v2 notes `:148-158`). */
 const frameRows = [
-  { serial: '02F7KQ1', model: 'Dell Chromebook 3110', asset: 'SM-1042', battery: 'normal' },
-  { serial: '02R9WD4', model: 'Dell Chromebook 3110', asset: 'SM-1047', battery: 'normal' },
-  { serial: '03C1NV8', model: 'Dell Chromebook 3100', asset: 'SM-0981', battery: 'replace-soon' },
-  { serial: '03M5LB2', model: 'Dell Chromebook 3100', asset: 'SM-0990', battery: 'no-report' },
-  { serial: '04B2XJ7', model: 'Dell Chromebook 3110', asset: 'SM-1051', battery: 'normal' },
-  { serial: '04K8DS3', model: 'Dell Chromebook 11 (3180)', asset: 'SM-0712', battery: 'replace-now' },
-  { serial: '05A6GH9', model: 'Dell Chromebook 3110', asset: 'SM-1060', battery: 'normal' },
-  { serial: '05D3PW6', model: 'Dell Chromebook 3100', asset: 'SM-0995', battery: 'replace-soon' },
+  {
+    serial: '02F7KQ1',
+    model: 'Dell Chromebook 3110',
+    asset: 'SM-1042',
+    battery: 'normal',
+  },
+  {
+    serial: '02R9WD4',
+    model: 'Dell Chromebook 3110',
+    asset: 'SM-1047',
+    battery: 'normal',
+  },
+  {
+    serial: '03C1NV8',
+    model: 'Dell Chromebook 3100',
+    asset: 'SM-0981',
+    battery: 'replace-soon',
+  },
+  {
+    serial: '03M5LB2',
+    model: 'Dell Chromebook 3100',
+    asset: 'SM-0990',
+    battery: 'no-report',
+  },
+  {
+    serial: '04B2XJ7',
+    model: 'Dell Chromebook 3110',
+    asset: 'SM-1051',
+    battery: 'normal',
+  },
+  {
+    serial: '04K8DS3',
+    model: 'Dell Chromebook 11 (3180)',
+    asset: 'SM-0712',
+    battery: 'replace-now',
+  },
+  {
+    serial: '05A6GH9',
+    model: 'Dell Chromebook 3110',
+    asset: 'SM-1060',
+    battery: 'normal',
+  },
+  {
+    serial: '05D3PW6',
+    model: 'Dell Chromebook 3100',
+    asset: 'SM-0995',
+    battery: 'replace-soon',
+  },
 ] as const;
 
 /** The battery answer of a frame row: its class, or no report. */
@@ -297,7 +337,9 @@ async function world(page: Page, options: World) {
       });
     }
     if (path === '/api/devices/freshness')
-      return route.fulfill({ json: { freshness: { stale: 0, refreshing: false } } });
+      return route.fulfill({
+        json: { freshness: { stale: 0, refreshing: false } },
+      });
     if (path === '/api/devices/org-units')
       return route.fulfill({
         json: { orgUnits: options.scoped === false ? smithUnits : smithUnits },
@@ -338,10 +380,7 @@ async function world(page: Page, options: World) {
           driveImport: { available: true },
         },
       });
-    if (
-      path === '/api/devices/exports' &&
-      request.method() === 'POST'
-    ) {
+    if (path === '/api/devices/exports' && request.method() === 'POST') {
       return route.fulfill({
         status: 202,
         json: {
@@ -427,7 +466,9 @@ async function startExport(page: Page) {
     dialog.getByRole('heading', { name: 'Export devices' }),
   ).toBeVisible();
   await dialog.getByRole('button', { name: 'Export 122 devices' }).click();
-  await expect(dialog.getByText(`Job ${displayId}`, { exact: false })).toBeVisible();
+  await expect(
+    dialog.getByText(`Job ${displayId}`, { exact: false }),
+  ).toBeVisible();
   return dialog;
 }
 
@@ -490,7 +531,9 @@ test.describe('the export omitted line', () => {
     await page.getByRole('menuitem', { name: 'Export' }).click();
     const dialog = page.getByRole('dialog');
     await dialog.getByRole('button', { name: 'Export 122 devices' }).click();
-    await expect(dialog.getByText(`Job ${displayId}`, { exact: false })).toBeVisible();
+    await expect(
+      dialog.getByText(`Job ${displayId}`, { exact: false }),
+    ).toBeVisible();
     await expect(dialog.locator('.note')).toHaveCount(0);
   });
 

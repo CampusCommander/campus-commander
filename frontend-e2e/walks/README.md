@@ -59,7 +59,7 @@ A Refresh against a real installation changes a real customer.
 | `30-users.walk.ts`         | US-01 and US-02: the user grid, an attribute column, its filter, selection, refresh, details, and the saved column layout                 |
 | `40-live-rows.walk.ts`     | LR-01 and LR-02: a removed device and a removed user leave their grid during a refresh                                                    |
 | `50-access.walk.ts`        | AC-01 to AC-03: the roles list and empty card, a role create-edit-delete, and an assignment create and delete                             |
-| `60-scoped-access.walk.ts` | SA-01 to SA-04: the scoped Devices, Fleet Status, and Users pages, the caption, the counts, the unit options, the job entry, and Export  |
+| `60-scoped-access.walk.ts` | SA-01 to SA-04: the scoped Devices, Fleet Status, and Users pages, the caption, the counts, the unit options, the job entry, and Export   |
 
 SA-01 to SA-04 run on a fresh `api-e2e:client-review-ou-access` stack only.
 Each step opens a new context and signs in as the scoped person of that stack.
