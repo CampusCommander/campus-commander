@@ -4,14 +4,17 @@ import type * as z from 'zod';
 import {
   accessAssignmentPageSchema,
   accessAssignmentRowSchema,
+  accessCollectionDetailSchema,
   accessCollectionListSchema,
   accessDeleteResultSchema,
+  accessOrgUnitsSchema,
   accessRejectionSchema,
   accessRoleDetailSchema,
   accessRoleListSchema,
   accessRoleRecordSchema,
   accessSaveResultSchema,
   assetPermissionCatalogSchema,
+  orgUnitRefreshSchema,
   platformPrincipalPageSchema,
   type PlatformPrincipal,
   type SessionResponse,
@@ -26,6 +29,15 @@ export type AccessRoleListItem = AccessRoleList['items'][number];
 type AccessRoleDetail = z.infer<typeof accessRoleDetailSchema>;
 export type AccessRoleRecord = z.infer<typeof accessRoleRecordSchema>;
 type AccessCollectionList = z.infer<typeof accessCollectionListSchema>;
+export type AccessCollectionListItem = AccessCollectionList['items'][number];
+export type AccessCollectionDetail = z.infer<
+  typeof accessCollectionDetailSchema
+>;
+export type AccessCollectionEntry = AccessCollectionDetail['entries'][number];
+/** The hierarchy answer of GET /api/access/org-units and the refresh route. */
+export type AccessOrgUnits = z.infer<typeof accessOrgUnitsSchema>;
+export type AccessOrgUnitRow = AccessOrgUnits['units'][number];
+export type AccessOrgUnitRefresh = z.infer<typeof orgUnitRefreshSchema>;
 type AccessAssignmentPage = z.infer<typeof accessAssignmentPageSchema>;
 export type AccessAssignmentRow = z.infer<typeof accessAssignmentRowSchema>;
 type AccessSaveResult = z.infer<typeof accessSaveResultSchema>;
@@ -73,6 +85,14 @@ interface AccessState {
   collections: AccessCollectionList | null;
   collectionsLoading: boolean;
   collectionsFailed: boolean;
+  collectionId: string | null;
+  collectionDetail: AccessCollectionDetail | null;
+  collectionLoading: boolean;
+  collectionFailed: boolean;
+  /** The last hierarchy read of GET /api/access/org-units, replaced by a granted refresh. */
+  orgUnits: AccessOrgUnits | null;
+  orgUnitsLoading: boolean;
+  orgUnitsFailed: boolean;
   platformUsers: PlatformPrincipal[] | null;
   platformUsersLoading: boolean;
   platformUsersFailed: boolean;
@@ -98,6 +118,13 @@ const initialState: AccessState = {
   collections: null,
   collectionsLoading: false,
   collectionsFailed: false,
+  collectionId: null,
+  collectionDetail: null,
+  collectionLoading: false,
+  collectionFailed: false,
+  orgUnits: null,
+  orgUnitsLoading: false,
+  orgUnitsFailed: false,
   platformUsers: null,
   platformUsersLoading: false,
   platformUsersFailed: false,
@@ -145,6 +172,23 @@ export const AccessStore = signalStore(
         !auth.interrupted();
       const remember = (name: string, run: () => Promise<unknown>): void => {
         replays.set(name, run);
+      };
+      /**
+       * The lifetime of the open collection editor. Each open and each close increments it, so
+       * a hierarchy read, a refresh, or a replay of a closed editor publishes nothing (R2).
+       */
+      let editorGeneration = 0;
+      const editorCurrent = (token: number) => token === editorGeneration;
+      const clearEditorState = (): void => {
+        patchState(store, {
+          collectionId: null,
+          collectionDetail: null,
+          collectionLoading: false,
+          collectionFailed: false,
+          orgUnits: null,
+          orgUnitsLoading: false,
+          orgUnitsFailed: false,
+        });
       };
 
       const loadPermissions = async (): Promise<void> => {
@@ -216,6 +260,76 @@ export const AccessStore = signalStore(
           if (!current(token, readGeneration) || store.roleId() !== roleId)
             return;
           patchState(store, { roleFailed: true, roleLoading: false });
+        }
+      };
+
+      /** The detail read of the collection editor (Scope item 4). */
+      const loadCollection = async (collectionId: string): Promise<void> => {
+        remember('collection', () => loadCollection(collectionId));
+        const token = keyOf();
+        const readGeneration = generation;
+        const editor = editorGeneration;
+        patchState(store, {
+          collectionId,
+          collectionDetail: null,
+          collectionLoading: true,
+          collectionFailed: false,
+        });
+        try {
+          const response = await auth.request(
+            `/api/access/collections/${encodeURIComponent(collectionId)}`,
+          );
+          if (!response.ok) throw new Error();
+          const detail = accessCollectionDetailSchema.parse(
+            await response.json(),
+          );
+          if (
+            !current(token, readGeneration) ||
+            !editorCurrent(editor) ||
+            store.collectionId() !== collectionId
+          )
+            return;
+          patchState(store, {
+            collectionDetail: detail,
+            collectionLoading: false,
+          });
+        } catch {
+          if (
+            !current(token, readGeneration) ||
+            !editorCurrent(editor) ||
+            store.collectionId() !== collectionId
+          )
+            return;
+          patchState(store, {
+            collectionFailed: true,
+            collectionLoading: false,
+          });
+        }
+      };
+
+      /**
+       * One hierarchy read per editor open (Scope item 11). The answer replaces the held
+       * hierarchy, so a null `failure` clears the band (U14). An answer that arrives after the
+       * editor closed, or after a later editor opened, publishes nothing (R2).
+       */
+      const loadOrgUnits = async (): Promise<void> => {
+        remember('orgUnits', loadOrgUnits);
+        const token = keyOf();
+        const readGeneration = generation;
+        const editor = editorGeneration;
+        patchState(store, { orgUnitsLoading: true, orgUnitsFailed: false });
+        try {
+          const response = await auth.request('/api/access/org-units');
+          if (!response.ok) throw new Error();
+          const answer = accessOrgUnitsSchema.parse(await response.json());
+          if (!current(token, readGeneration) || !editorCurrent(editor)) return;
+          patchState(store, {
+            orgUnits: answer,
+            orgUnitsLoading: false,
+          });
+        } catch {
+          if (!current(token, readGeneration) || !editorCurrent(editor)) return;
+          patchState(store, { orgUnitsFailed: true, orgUnitsLoading: false });
         }
       };
 
@@ -457,6 +571,150 @@ export const AccessStore = signalStore(
         }
       };
 
+      /**
+       * The collection writes of Scope item 2. Each answers the parsed record or a refusal, and
+       * null when a session change fenced its answer (R1). An older answer publishes nothing.
+       */
+      const writeCollection = async (
+        path: string,
+        body: unknown,
+      ): Promise<AccessWriteResult<AccessCollectionDetail> | null> => {
+        const token = keyOf();
+        const writeGeneration = generation;
+        try {
+          const response = await auth.request(path, body);
+          if (!current(token, writeGeneration)) return null;
+          if (!response.ok) {
+            // A refusal body settles asynchronously, so fence again after the decode.
+            const result = await refusal(response);
+            if (!current(token, writeGeneration)) return null;
+            return result;
+          }
+          const answer = accessSaveResultSchema.parse(await response.json());
+          // The body settles after the headers, so the fence holds after the decode too.
+          if (!current(token, writeGeneration)) return null;
+          if (!('collection' in answer))
+            return {
+              ok: false,
+              reason: 'unavailable',
+              assignmentCount: null,
+            };
+          const record = (
+            answer as Extract<AccessSaveResult, { collection: unknown }>
+          ).collection;
+          return {
+            ok: true,
+            value: {
+              collectionId: record.collectionId,
+              name: record.name,
+              revision: record.revision,
+              entries: record.entries.map((entry) => ({
+                orgUnitId: entry.orgUnitId,
+                orgUnitPath: entry.lastKnownPath,
+                lastKnownPath: entry.lastKnownPath,
+                includeDescendants: entry.includeDescendants,
+                missing: false,
+                coveredUnitCount: 0,
+              })),
+            },
+          };
+        } catch {
+          if (!current(token, writeGeneration)) return null;
+          return { ok: false, reason: 'unavailable', assignmentCount: null };
+        }
+      };
+
+      const createCollection = (input: {
+        name: string;
+        entries: { orgUnitId: string; includeDescendants: boolean }[];
+      }): Promise<AccessWriteResult<AccessCollectionDetail> | null> =>
+        writeCollection('/api/access/collections', input);
+
+      const saveCollection = (
+        collectionId: string,
+        input: {
+          expectedRevision: number;
+          name: string;
+          entries: { orgUnitId: string; includeDescendants: boolean }[];
+        },
+      ): Promise<AccessWriteResult<AccessCollectionDetail> | null> =>
+        writeCollection(
+          `/api/access/collections/${encodeURIComponent(collectionId)}`,
+          input,
+        );
+
+      const deleteCollection = async (
+        collectionId: string,
+        expectedRevision: number,
+      ): Promise<AccessWriteResult<AccessDeleteResult> | null> => {
+        const token = keyOf();
+        const writeGeneration = generation;
+        try {
+          const response = await auth.request(
+            `/api/access/collections/${encodeURIComponent(collectionId)}/delete`,
+            { expectedRevision },
+          );
+          if (!current(token, writeGeneration)) return null;
+          if (!response.ok) {
+            // A refusal body settles asynchronously, so fence again after the decode.
+            const result = await refusal(response);
+            if (!current(token, writeGeneration)) return null;
+            return result;
+          }
+          const answer = accessDeleteResultSchema.parse(await response.json());
+          // The body settles after the headers, so the fence holds after the decode too.
+          if (!current(token, writeGeneration)) return null;
+          return {
+            ok: true,
+            value: answer,
+          };
+        } catch {
+          if (!current(token, writeGeneration)) return null;
+          return { ok: false, reason: 'unavailable', assignmentCount: null };
+        }
+      };
+
+      /**
+       * One manual hierarchy refresh (Scope item 7). A 409, a 403, a 503, and an unreadable
+       * answer each answer a failure. A denied or unavailable answer keeps the held hierarchy
+       * and the read time, so only `granted` publishes the new tree.
+       */
+      const refreshOrgUnits =
+        async (): Promise<AccessWriteResult<AccessOrgUnitRefresh> | null> => {
+          const token = keyOf();
+          const readGeneration = generation;
+          const editor = editorGeneration;
+          try {
+            const response = await auth.request(
+              '/api/access/org-units/refresh',
+              {},
+            );
+            if (!current(token, readGeneration) || !editorCurrent(editor))
+              return null;
+            if (!response.ok)
+              return {
+                ok: false,
+                reason: 'unavailable',
+                assignmentCount: null,
+              };
+            const answer = orgUnitRefreshSchema.parse(await response.json());
+            // The body settles after the headers, so the fence holds after the decode too.
+            if (!current(token, readGeneration) || !editorCurrent(editor))
+              return null;
+            if (answer.state === 'granted')
+              patchState(store, {
+                orgUnits: { hierarchy: answer.hierarchy, units: answer.units },
+                orgUnitsLoading: false,
+                orgUnitsFailed: false,
+              });
+            return { ok: true, value: answer };
+          } catch {
+            if (!current(token, readGeneration) || !editorCurrent(editor))
+              return null;
+            return { ok: false, reason: 'unavailable', assignmentCount: null };
+          }
+        };
+
       const createAssignment = async (input: {
         principalId: string;
         roleId: string;
@@ -492,6 +750,23 @@ export const AccessStore = signalStore(
         }
       };
 
+      /** Open one collection editor lifetime and drop the data of the previous one (R2). */
+      const openCollectionEditor = (): void => {
+        editorGeneration += 1;
+        clearEditorState();
+      };
+
+      /**
+       * Close the editor lifetime. A held hierarchy read, a held refresh, and the replay
+       * registrations of the closed editor publish nothing (Scope rule 6, R2).
+       */
+      const closeCollectionEditor = (): void => {
+        editorGeneration += 1;
+        replays.delete('collection');
+        replays.delete('orgUnits');
+        clearEditorState();
+      };
+
       // A change of the identity, the permission version, or the CSRF token drops the
       // held answers and repeats the reads that a page began (U18). A resumed session
       // with the same key also repeats a read that the interruption fenced.
@@ -525,6 +800,8 @@ export const AccessStore = signalStore(
               rolesLoading: false,
               roleLoading: false,
               collectionsLoading: false,
+              collectionLoading: false,
+              orgUnitsLoading: false,
               platformUsersLoading: false,
               assignmentsLoading: false,
             });
@@ -540,12 +817,20 @@ export const AccessStore = signalStore(
         loadRoles,
         loadRole,
         loadCollections,
+        loadCollection,
+        loadOrgUnits,
+        openCollectionEditor,
+        closeCollectionEditor,
         loadPlatformUsers,
         loadAssignments,
         loadMoreAssignments,
         createRole,
         saveRole,
         deleteRole,
+        createCollection,
+        saveCollection,
+        deleteCollection,
+        refreshOrgUnits,
         createAssignment,
         deleteAssignment,
       };

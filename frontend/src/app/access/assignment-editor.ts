@@ -43,10 +43,12 @@ export interface AccessRoleOption {
   readonly needsCollection: boolean;
 }
 
-/** One choice of the OrgUnit collection select. */
+/** One choice of the OrgUnit collection select. The hint reads its paths and device count. */
 export interface AccessCollectionOption {
   readonly collectionId: string;
   readonly name: string;
+  readonly paths: readonly string[];
+  readonly deviceCount: number;
 }
 
 /**
@@ -114,6 +116,17 @@ export class AccessAssignmentEditor {
         ?.needsCollection ?? false,
   );
   protected readonly stateText = computed(() => this.actionError());
+  /**
+   * The hint under the collection select (U15h). It names the paths and the device count of
+   * the chosen list item, and shows nothing while no collection is chosen.
+   */
+  protected readonly collectionHint = computed(() => {
+    const chosen = this.collections().find(
+      (collection) => collection.collectionId === this.collectionId(),
+    );
+    if (!chosen) return '';
+    return `${chosen.paths.join(', ')} · ${chosen.deviceCount} devices`;
+  });
   protected readonly createDisabled = computed(
     () =>
       this.busy() ||
