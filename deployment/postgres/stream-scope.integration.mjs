@@ -1300,11 +1300,13 @@ export async function qualifyStreamScope({ runtime, migrator, issuer }) {
             jobs.push(jobId);
             return finished;
           };
+          // The unit of the shared fixture is a collection that the P6 check saves over (Smith to
+          // Jones), so the in-scope IDs of this point in the run are the Jones rows.
           const deviceJob = await finishedJob(support, 'device', [
-            's1b9-dev-inside',
+            's1b9-dev-outside',
           ]);
           const userJob = await finishedJob(support, 'user', [
-            's1b9-user-inside',
+            's1b9-user-outside',
           ]);
           // The platform administrator holds the three actions at platform scope: both entity
           // reads for the feeds and the job read for every job of the customer.
@@ -1312,9 +1314,12 @@ export async function qualifyStreamScope({ runtime, migrator, issuer }) {
           for (const action of ['devices:read', 'users:read', 'jobs:read'])
             await grant(administrator, action);
           const adminJob = await finishedJob(administrator, 'device', [
-            's1b9-dev-inside',
+            's1b9-dev-outside',
           ]);
-          const scoped = await openStream(supportSession);
+          // The P6 save replaces the unit, so this check reads the scoped session again: the read of a
+          // job compares the session's permission version with the stored one.
+          const scopedSession = await sessionOf(support);
+          const scoped = await openStream(scopedSession);
           const adminSession = await sessionOf(administrator);
           const every = await openStream(adminSession);
           try {
@@ -1349,7 +1354,7 @@ export async function qualifyStreamScope({ runtime, migrator, issuer }) {
               type: 'job-finished',
               failure: 'quota',
             });
-            await publish(batchEvent('device', ['s1b9-dev-inside'], []));
+            await publish(batchEvent('device', ['s1b9-dev-outside'], []));
             await until(() => frames(scoped.sink).length >= 3);
             const after = frames(scoped.sink);
             assert.equal(
