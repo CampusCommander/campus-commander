@@ -211,6 +211,10 @@ test('captures the Platform access editor and the invitation form', async ({
   await expect(
     page.getByRole('heading', { name: 'Invite a platform user' }),
   ).toBeVisible();
+  await page
+    .locator('fieldset')
+    .first()
+    .evaluate((element) => element.scrollIntoView({ block: 'start' }));
   await page.screenshot({
     path: join(folder, 'invitations.png'),
     animations: 'disabled',
