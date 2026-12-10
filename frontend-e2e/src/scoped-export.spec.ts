@@ -87,17 +87,6 @@ const deviceSync = {
 };
 
 /** The eight rows of the approved state 17 frame, in serial order (v2 notes `:148-158`). */
-const frameSerials = [
-  '02F7KQ1',
-  '02R9WD4',
-  '03C1NV8',
-  '03M5LB2',
-  '04B2XJ7',
-  '04K8DS3',
-  '05A6GH9',
-  '05D3PW6',
-];
-
 const frameRows = [
   { serial: '02F7KQ1', model: 'Dell Chromebook 3110', asset: 'SM-1042', battery: 'normal' },
   { serial: '02R9WD4', model: 'Dell Chromebook 3110', asset: 'SM-1047', battery: 'normal' },
@@ -521,10 +510,10 @@ test.describe('the export omitted line', () => {
       '2 selected devices are outside your access and are left out of the export.',
     );
     await shot(page, '17-scoped-export-file');
-    await expect(
-      (await new AxeBuilder({ page }).withTags(['wcag2a', 'wcag2aa']).analyze())
-        .violations,
-    ).toEqual([]);
+    const fileAxe = await new AxeBuilder({ page })
+      .withTags(['wcag2a', 'wcag2aa'])
+      .analyze();
+    expect(fileAxe.violations).toEqual([]);
 
     // The singular line: a receipt that answers one device.
     await page.unroute('**/api/**');
@@ -551,9 +540,9 @@ test.describe('the export omitted line', () => {
       ),
     ).toBeVisible();
     await shot(page, '17-scoped-export-omitted-dark');
-    await expect(
-      (await new AxeBuilder({ page }).withTags(['wcag2a', 'wcag2aa']).analyze())
-        .violations,
-    ).toEqual([]);
+    const darkAxe = await new AxeBuilder({ page })
+      .withTags(['wcag2a', 'wcag2aa'])
+      .analyze();
+    expect(darkAxe.violations).toEqual([]);
   });
 });
