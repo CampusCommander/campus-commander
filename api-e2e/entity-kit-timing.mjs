@@ -1610,7 +1610,9 @@ export async function measureScopedReadTiming({
   };
   const verifyOrgUnits = (answer, entity) => {
     assert.equal(answer.status, 200, answer.text);
-    const units = contracts.orgUnits[entity].parse(JSON.parse(answer.text));
+    // The route answers the list inside `orgUnits` (devices.controller.ts, users.controller.ts).
+    const { orgUnits } = JSON.parse(answer.text);
+    const units = contracts.orgUnits[entity].parse(orgUnits);
     unitCounts[entity] = units.length;
   };
   const verifyFleetStatus = (answer, entity) => {
@@ -1649,7 +1651,12 @@ export async function measureScopedReadTiming({
       verify: (answer) => verifyOrgUnits(answer, entity),
     }),
     'scoped-fleet-status': (entity) => ({
-      path: `/api/${PLURAL[entity]}/fleet-status`,
+      // The device route parses a required `timeZone` (device-fleet-status.ts). The user route
+      // takes no query parameter.
+      path:
+        entity === 'device'
+          ? `/api/${PLURAL[entity]}/fleet-status?timeZone=UTC`
+          : `/api/${PLURAL[entity]}/fleet-status`,
       verify: (answer) => verifyFleetStatus(answer, entity),
     }),
     'scoped-selection-change': (entity) => ({

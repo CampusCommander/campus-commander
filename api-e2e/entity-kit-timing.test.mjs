@@ -1122,18 +1122,23 @@ function scopedReadHarness({ leak = false, drop = false } = {}) {
       });
     }
     if (path === `/api/${plural[entity]}/org-units`)
-      return json(
-        entity === 'device'
-          ? [
-              { path: '/Schools/Smith', devices: 3 },
-              { path: '/Schools/Jones', devices: 3 },
-            ]
-          : [
-              { path: '/Schools/Smith', users: 3 },
-              { path: '/Schools/Jones', users: 3 },
-            ],
-      );
-    if (path === `/api/${plural[entity]}/fleet-status`)
+      return json({
+        orgUnits:
+          entity === 'device'
+            ? [
+                { path: '/Schools/Smith', devices: 3 },
+                { path: '/Schools/Jones', devices: 3 },
+              ]
+            : [
+                { path: '/Schools/Smith', users: 3 },
+                { path: '/Schools/Jones', users: 3 },
+              ],
+      });
+    if (path.startsWith(`/api/${plural[entity]}/fleet-status`)) {
+      // The device route refuses a missing zone (device-fleet-status.ts).
+      const zone = new URL(`${publicOrigin}${path}`).searchParams.get('timeZone');
+      if (entity === 'device' && !zone)
+        return json({ reason: 'invalid-time-zone' }, 400);
       return json(
         entity === 'device'
           ? {
@@ -1154,6 +1159,7 @@ function scopedReadHarness({ leak = false, drop = false } = {}) {
               orgUnits: null,
             },
       );
+    }
     if (path === `/api/${plural[entity]}/selection/ops`)
       return json({ selection: { selectedCount: matching } });
     if (path === `/api/${plural[entity]}/selection/resolve`) {
