@@ -1136,7 +1136,9 @@ function scopedReadHarness({ leak = false, drop = false } = {}) {
       });
     if (path.startsWith(`/api/${plural[entity]}/fleet-status`)) {
       // The device route refuses a missing zone (device-fleet-status.ts).
-      const zone = new URL(`${publicOrigin}${path}`).searchParams.get('timeZone');
+      const zone = new URL(`${publicOrigin}${path}`).searchParams.get(
+        'timeZone',
+      );
       if (entity === 'device' && !zone)
         return json({ reason: 'invalid-time-zone' }, 400);
       return json(
