@@ -83,6 +83,7 @@ import { qualifyAdminSdkMockIntegration } from './admin-sdk-mock-integration.mjs
 import { measureP3PageLatency } from './p3-page-benchmark.mjs';
 import {
   measureEntityKitTiming,
+  measureExportTiming,
   measureGridPageTiming,
 } from './entity-kit-timing.mjs';
 import { chromium, expect } from '@playwright/test';
@@ -1429,6 +1430,7 @@ test(
               `grid page timing seed: ${JSON.stringify(seed.counts)}\n`,
             );
           }
+          const gridRecords = {};
           for (const identity of ['administrator', 'tech-lee']) {
             const record = await measureGridPageTiming({
               request,
@@ -1437,8 +1439,23 @@ test(
               identity,
               redis,
             });
+            gridRecords[identity] = record;
             process.stdout.write(
               `grid page timing record ${identity}: ${JSON.stringify(record)}\n`,
+            );
+          }
+          // The export pass follows every grid pass of the run, so no export run loads a grid
+          // sample. Each identity exports the device matching count of its own grid pass.
+          for (const identity of ['administrator', 'tech-lee']) {
+            const record = await measureExportTiming({
+              request,
+              ca,
+              publicOrigin,
+              identity,
+              expectedRows: gridRecords[identity].entities.devices,
+            });
+            process.stdout.write(
+              `export timing record ${identity}: ${JSON.stringify(record)}\n`,
             );
           }
           return;

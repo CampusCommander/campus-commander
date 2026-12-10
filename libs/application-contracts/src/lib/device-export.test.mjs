@@ -120,6 +120,7 @@ test('the export receipt carries the job, its display ID, and the row count', ()
     displayId: 'EXP-001',
     status: 'accepted',
     rows: 48,
+    omittedCount: 0,
   };
   assert.deepEqual(deviceExportReceiptSchema.parse(receipt), receipt);
   assert.equal(
@@ -136,6 +137,31 @@ test('the export receipt carries the job, its display ID, and the row count', ()
       .success,
     false,
   );
+});
+
+test('the omitted count defaults to zero and refuses a value that is not a count', () => {
+  const receipt = {
+    jobId: '0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0',
+    displayId: 'EXP-001',
+    status: 'accepted',
+    rows: 48,
+  };
+  // A receipt of a build before the key parses through the default, so every stored answer reads 0.
+  assert.equal(deviceExportReceiptSchema.parse(receipt).omittedCount, 0);
+  for (const omittedCount of [0, 50_000]) {
+    const parsed = deviceExportReceiptSchema.parse({
+      ...receipt,
+      omittedCount,
+    });
+    assert.equal(parsed.omittedCount, omittedCount);
+  }
+  for (const omittedCount of [-1, 1.5, '2']) {
+    assert.equal(
+      deviceExportReceiptSchema.safeParse({ ...receipt, omittedCount }).success,
+      false,
+      `The omitted count refuses ${JSON.stringify(omittedCount)}.`,
+    );
+  }
 });
 
 test('the report field IDs are the eleven grid fields with their grid labels', () => {

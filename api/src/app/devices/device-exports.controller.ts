@@ -13,7 +13,7 @@ import type { Response } from 'express';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import type {
-  Action,
+  AssetAction,
   DeviceExportReceipt,
   DeviceSyncState,
 } from '@campus/application-contracts';
@@ -25,7 +25,6 @@ import {
   deviceExportInput,
 } from './device-exports';
 import { DeviceExportsService } from './device-exports.service';
-import { requireDeviceActions } from './device-updates-actions';
 import { DevicesService } from './devices.service';
 
 /**
@@ -42,22 +41,21 @@ export class DeviceExportsController {
   ) {}
 
   /**
-   * Resolve the connected customer, then run one person check per action in order. The caller must
-   * hold every action at the customer's district scope, and the first refusal stops the request.
+   * Resolve the connected customer, then run one coverage check per action in order (S1 design 3.3).
+   * The first refusal stops the request, and the route reads no direct grant.
    */
   private async current(
     request: AuthenticatedRequest,
-    actions: readonly Action[],
+    actions: readonly AssetAction[],
   ): Promise<DeviceSyncState> {
     const sync = await this.devices.sync(request.session);
     if (!sync) throw new ConflictException({ reason: 'connection-required' });
-    await requireDeviceActions(
-      this.auth,
-      request.session,
-      sync.customerId,
-      request.correlationId,
-      actions,
-    );
+    for (const action of actions)
+      await this.auth.authorizeCoverage(
+        request.session,
+        action,
+        request.correlationId,
+      );
     return sync;
   }
 
@@ -68,9 +66,14 @@ export class DeviceExportsController {
   ): Promise<DeviceExportReceipt> {
     const input = deviceExportInput(body);
     const current = await this.current(request, DEVICE_EXPORT_ACTIONS);
+    // The selection reads under the caller's read scope, so a gated read without a row refuses
+    // before any selection statement (S1 design 3.3, EC11).
+    const scope = await this.devices.readScope(request.session);
+    if (!scope) throw new ConflictException({ reason: 'connection-required' });
     return this.exports.request(
       request.session,
       current,
+      scope,
       input,
       request.correlationId,
       request.headers.cookie,
