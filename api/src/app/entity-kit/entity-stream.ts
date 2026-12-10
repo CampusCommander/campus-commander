@@ -75,8 +75,13 @@ export interface EntityStreamForwarded {
 export interface EntityStreamReads<Sync, Failure> {
   /** True when the caller receives the failure of every job. */
   readonly seesEveryJob: boolean;
-  /** The failure of one job, as the caller may see it. A missing header row reads null. */
-  jobFailure(jobId: string): Promise<Failure | null>;
+  /**
+   * The failure of one job that the caller can see (S1 design 3.1 and 3.4; OU design 10.4).
+   * A hidden job and a missing header row answer null, and the feed then sends no frame.
+   */
+  visibleJob(
+    jobId: string,
+  ): Promise<{ readonly failure: Failure | null } | null>;
   /** The sync state projection of the caller. */
   sync(): Promise<Sync | null>;
   /** The batch IDs that lie inside the read scope. A scoped feed reads once per batch (N7, EC9). */
@@ -184,6 +189,11 @@ export function entityScopedIdsSql(
  * One feed of one entity. The mapping never carries a job ID, a job record, or a requester,
  * and it never carries a failure that the caller cannot see.
  *
+ * A `job-finished` event reaches only a caller that sees its job. A holder of every job keeps
+ * the base frame, and every other caller receives a frame only when `visibleJob` answers a row.
+ * That caller's failed read, timed-out read, hidden job, and missing job ID send no frame
+ * (S1 design 3.4; OU design 10.4).
+ *
  * Fix 3: an event whose entity type differs from the descriptor type reads null here, and
  * this is the only entity filter of the stream. The entity type of an event is
  * `job.entityType` for `job-finished` and `entityType` for every other event. An event
@@ -245,12 +255,19 @@ export function entityFeed<Sync, Failure>(
         };
       }
       if (event.type === 'job-finished') {
-        if (failed) return { event: finished(null), end: true };
         const job = event.job ?? {};
-        const failure = reads.seesEveryJob
-          ? (job.failure ?? null)
-          : await reads.jobFailure(job.jobId ?? '');
-        return { event: finished(failure) };
+        // A holder of every job keeps the base answers of either path, with no read.
+        if (reads.seesEveryJob)
+          return failed
+            ? { event: finished(null), end: true }
+            : { event: finished(job.failure ?? null) };
+        // A caller that reads its own jobs receives a frame only for a job that it may see.
+        // A failed read and a missing job ID send no frame, so the stream fails closed (S1
+        // design 3.4; OU design 10.4). The feed catches no read error, so a rejected or
+        // timed-out read reaches `fail`, which ends the stream.
+        if (failed || !job.jobId) return null;
+        const visible = await reads.visibleJob(job.jobId);
+        return visible ? { event: finished(visible.failure) } : null;
       }
       if (event.type === 'full-sync') {
         if (failed)

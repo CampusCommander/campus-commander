@@ -93,7 +93,7 @@ const jobChanged = {
 const feedOf = (descriptor, reads = {}) =>
   entityFeed(descriptor, FULL_ACCESS, {
     seesEveryJob: false,
-    jobFailure: async () => 'quota',
+    visibleJob: async () => ({ failure: 'quota' }),
     sync: async () => null,
     ...reads,
   });
@@ -149,7 +149,7 @@ const USER_SCHEMA_CHANGE = '{"type":"schema-change","entityType":"user"}';
 test('the feed refuses a missing scope', () => {
   const reads = {
     seesEveryJob: true,
-    jobFailure: async () => null,
+    visibleJob: async () => null,
     sync: async () => null,
   };
   // The scope is a required argument, so a forgotten scope fails closed.
@@ -230,7 +230,7 @@ test('the device frames keep their base literals', async () => {
     DEVICE_FULL_SYNC_FAILED,
   );
   assert.equal(
-    JSON.stringify((await feed.forward(deviceFinished, true)).event),
+    JSON.stringify((await everyJob.forward(deviceFinished, true)).event),
     DEVICE_JOB_FAILED,
   );
   assert.equal(
@@ -258,7 +258,7 @@ test('the user frames keep their base literals', async () => {
     USER_FULL_SYNC_FAILED,
   );
   assert.equal(
-    JSON.stringify((await feed.forward(userFinished, true)).event),
+    JSON.stringify((await everyJob.forward(userFinished, true)).event),
     USER_JOB_FAILED,
   );
   assert.equal(
@@ -268,6 +268,8 @@ test('the user frames keep their base literals', async () => {
 });
 
 test('a failed read sends its frame and then ends the stream', async () => {
+  // A holder of every job keeps the base answer of the failed job path.
+  const everyJob = (descriptor) => feedOf(descriptor, { seesEveryJob: true });
   const cases = [
     [deviceDescriptor, deviceFinished, DEVICE_JOB_FAILED],
     [deviceDescriptor, deviceFullSync, DEVICE_FULL_SYNC_FAILED],
@@ -275,17 +277,25 @@ test('a failed read sends its frame and then ends the stream', async () => {
     [userDescriptor, userFullSync, USER_FULL_SYNC_FAILED],
   ];
   for (const [descriptor, event, frame] of cases) {
-    const forwarded = await feedOf(descriptor).forward(event, true);
+    const feed =
+      event.type === 'job-finished' ? everyJob(descriptor) : feedOf(descriptor);
+    const forwarded = await feed.forward(event, true);
     assert.equal(forwarded.end, true);
     assert.equal(JSON.stringify(forwarded.event), frame);
   }
+  // A caller that reads its own jobs receives no job-finished frame after a failed read.
+  assert.equal(
+    await feedOf(deviceDescriptor).forward(deviceFinished, true),
+    null,
+  );
+  assert.equal(await feedOf(userDescriptor).forward(userFinished, true), null);
 });
 
 test('an extra event carries no read, and a failed read ends the stream', async () => {
   const reads = { seesEveryJob: true, sync: async () => null };
   const feed = feedOf(userDescriptor, {
     ...reads,
-    jobFailure: async () => assert.fail('The extra event reads no failure.'),
+    visibleJob: async () => assert.fail('The extra event reads no failure.'),
   });
   assert.equal(
     JSON.stringify((await feed.forward(schemaChange, false)).event),
@@ -326,7 +336,12 @@ test('each forwarded event passes the stream schema of its own entity', async ()
     (await feedOf(deviceDescriptor).forward(deviceBatch, false)).event,
     (await feedOf(deviceDescriptor).forward(deviceFinished, false)).event,
     (await feedOf(deviceDescriptor).forward(deviceFullSync, false)).event,
-    (await feedOf(deviceDescriptor).forward(deviceFinished, true)).event,
+    (
+      await feedOf(deviceDescriptor, { seesEveryJob: true }).forward(
+        deviceFinished,
+        true,
+      )
+    ).event,
     (await feedOf(deviceDescriptor).forward(deviceFullSync, true)).event,
   ];
   for (const frame of deviceFrames)
@@ -362,12 +377,12 @@ test('each forwarded event passes the stream schema of its own entity', async ()
   );
 });
 
-test('the job failure read runs in the place of its twin', async () => {
+test('the visible job read runs in the place of its twin', async () => {
   const asked = [];
   const feed = feedOf(deviceDescriptor, {
-    jobFailure: async (jobId) => {
+    visibleJob: async (jobId) => {
       asked.push(jobId);
-      return 'quota';
+      return { failure: 'quota' };
     },
   });
   const forwarded = await feed.forward(deviceFinished, false);
@@ -376,7 +391,7 @@ test('the job failure read runs in the place of its twin', async () => {
   // A holder of jobs:read reads the failure of the event and runs no read.
   const everyJob = feedOf(deviceDescriptor, {
     seesEveryJob: true,
-    jobFailure: async () => assert.fail('A jobs holder reads no failure.'),
+    visibleJob: async () => assert.fail('A jobs holder reads no failure.'),
   });
   assert.equal(
     JSON.stringify((await everyJob.forward(deviceFinished, false)).event),
@@ -408,20 +423,18 @@ test('the sync read runs once when the caller reads its own jobs', async () => {
 
 test('a failed read runs no read and catches no read error', async () => {
   const feed = feedOf(deviceDescriptor, {
-    jobFailure: async () => assert.fail('The failed frame runs no read.'),
+    visibleJob: async () => assert.fail('The failed frame runs no read.'),
     sync: async () => assert.fail('The failed frame runs no read.'),
   });
-  assert.equal(
-    JSON.stringify((await feed.forward(deviceFinished, true)).event),
-    DEVICE_JOB_FAILED,
-  );
+  // A caller that reads its own jobs receives no job-finished frame after a failed read.
+  assert.equal(await feed.forward(deviceFinished, true), null);
   assert.equal(
     JSON.stringify((await feed.forward(deviceFullSync, true)).event),
     DEVICE_FULL_SYNC_FAILED,
   );
   // A read error escapes the feed. `streamEvents` handles a timed-out read.
   const failing = feedOf(deviceDescriptor, {
-    jobFailure: async () => {
+    visibleJob: async () => {
       throw new Error('store down');
     },
   });
