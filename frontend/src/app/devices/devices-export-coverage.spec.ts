@@ -327,18 +327,26 @@ describe('the write entries keep their grants', () => {
   });
 
   /**
-   * The isolated cases of U4: the read and bulk grants alone open the menu and satisfy the
-   * shared prerequisites, so only the write grant of the named entry can refuse it. Each
-   * target gate has its own check, because a combined drop can fail through another entry.
+   * The isolated cases of U4: the read and bulk grants open the menu and satisfy the shared
+   * prerequisites, so only the write grant of the named entry can refuse it. Each case also
+   * carries the target's scoped coverage, so a grant-to-coverage substitution in the caller
+   * enables the entry and fails this check (S1 design :183). Each target gate has its own
+   * check, because a combined drop can fail through another entry.
    */
-  it.each(['Update device', 'Send command', 'Change status', 'Import'])(
-    'keeps %s disabled when only its own write grant is missing (U4)',
-    async (name) => {
+  it.each([
+    { name: 'Update device', action: 'devices:write' },
+    { name: 'Send command', action: 'devices:commands' },
+    { name: 'Change status', action: 'devices:status' },
+    { name: 'Import', action: 'devices:write' },
+  ] as const)(
+    'keeps $name disabled when only its own write grant is missing (U4)',
+    async ({ name, action }) => {
       const { menuItem, openBulk } = setup({
         grants: ['devices:read', 'devices:bulk-actions'],
         coverage: [
           { action: 'devices:read', coverage: 'scoped' },
           { action: 'devices:bulk-actions', coverage: 'scoped' },
+          { action, coverage: 'scoped' },
         ],
       });
       await openBulk();
