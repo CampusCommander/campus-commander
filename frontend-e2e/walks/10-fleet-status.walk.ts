@@ -67,12 +67,12 @@ import {
   createInvitation,
   grantRead,
   navigationLinks,
-  revokeRead,
+  revokeReads,
   waitForInviterConfirmation,
   waitForNavigation,
 } from './lib/people';
 import { prepareStep } from './lib/preconditions';
-import { runStep } from './lib/cleanup';
+import { cleanupAll, runStep } from './lib/cleanup';
 
 /** The seven sections of the overview, in the order of the walkthrough. */
 const OVERVIEW = [
@@ -983,6 +983,7 @@ test.describe('Fleet Status walk', () => {
       .poll(async () => (await readSync(page, 'users'))?.status)
       .toBe('ready');
     await assertWalkGrantsAbsent(page);
+    let failure: unknown = null;
     try {
       const usersLink = await createInvitation(page, env, IDENTITY.usersReader);
       const usersPerson = await acceptInvitation(
@@ -1034,10 +1035,7 @@ test.describe('Fleet Status walk', () => {
         }),
       ).toHaveCount(0);
       await expect(
-        usersPerson.page.getByRole('button', {
-          name: 'Refresh Devices',
-          exact: true,
-        }),
+        usersPerson.page.getByRole('button', { name: 'Refresh Devices' }),
       ).toHaveCount(0);
       await shot(usersPerson.page, 'FS-09', 'users-only-person');
       const usersCount = await countOf(
@@ -1134,27 +1132,38 @@ test.describe('Fleet Status walk', () => {
         }),
       ).toHaveCount(0);
       await expect(
-        devicesPerson.page.getByRole('button', {
-          name: 'Refresh Users',
-          exact: true,
-        }),
+        devicesPerson.page.getByRole('button', { name: 'Refresh Users' }),
       ).toHaveCount(0);
       await shot(devicesPerson.page, 'FS-09', 'devices-only-person');
       await devicesPerson.context.close();
-    } finally {
-      // Remove each grant even when the other removal fails.
-      const grants = [
-        { person: IDENTITY.usersReader, entity: 'users' as const },
-        { person: IDENTITY.devicesReader, entity: 'devices' as const },
-      ];
-      for (const grant of grants) {
-        try {
-          await revokeRead(page, grant.person, grant.entity);
-        } catch {
-          // Keep the other removal. The step already holds its verdict.
-        }
-      }
+    } catch (error) {
+      failure = error;
     }
+    // Remove each grant even when the other removal fails. A restoration failure propagates
+    // through the cleanup pattern of the walk.
+    const cleanupErrors = await cleanupAll([
+      [
+        'Users reader read grant',
+        () =>
+          revokeReads(page, [
+            { person: IDENTITY.usersReader, entity: 'users' },
+          ]),
+      ],
+      [
+        'Devices reader read grant',
+        () =>
+          revokeReads(page, [
+            { person: IDENTITY.devicesReader, entity: 'devices' },
+          ]),
+      ],
+    ]);
+    if (failure && cleanupErrors.length)
+      throw new AggregateError(
+        [failure, ...cleanupErrors],
+        'The FS-09 step and a read grant restore failed.',
+      );
+    if (failure) throw failure;
+    if (cleanupErrors.length) throw cleanupErrors[0];
   });
 
   test('FS-10 a quota failure at the one-minute limit', async ({

@@ -25,51 +25,12 @@ export async function qualifyDirectGrants({
   const principals = [];
   const invitations = [];
   const correlations = [];
+  const credentials = [];
+  const connections = [];
+  const subjects = [];
   const platform = { kind: 'platform' };
   const sql = (text, values = []) => migrator.query(text, values);
-  // The suite alone runs after the migrations and no other suite. It takes the connection of the
-  // run, and creates one example connection when the run holds none.
-  let createdConnection = null;
-  if (!connection) {
-    const customerId = 'C0s1b11fixture';
-    const credential = randomUUID();
-    const confirmer = randomUUID();
-    await sql(
-      'INSERT INTO cc.application_principals(id,issuer,subject,display_name) VALUES($1,$2,$3,$4)',
-      [confirmer, issuer, `s1b11-fixture-${randomUUID()}`, 'S1B11 fixture'],
-    );
-    principals.push(confirmer);
-    await sql(
-      'INSERT INTO cc.google_credentials(id,generation,customer_id,envelope,client_id,delegated_subject) VALUES($1,1,$2,NULL,$3,$4)',
-      [credential, customerId, '123456', 'admin@example.org'],
-    );
-    connection = (
-      await sql(
-        `INSERT INTO cc.google_connection(customer_id,credential_id,generation,observation,observed_at,confirmed_by,encryption_key_id)
-         VALUES($1,$2,1,$3::jsonb,clock_timestamp(),$4,$5) RETURNING *`,
-        [
-          customerId,
-          credential,
-          JSON.stringify({
-            customerId,
-            primaryDomain: 'example.org',
-            domains: [
-              {
-                name: 'example.org',
-                primary: true,
-                verified: true,
-                aliases: [],
-              },
-            ],
-          }),
-          confirmer,
-          'fixture-key',
-        ],
-      )
-    ).rows[0];
-    createdConnection = { credential, confirmer, customer: customerId };
-  }
-  const customer = connection.customer_id;
+  let customer = connection?.customer_id;
   const answer = async (client, text, values) =>
     (await client.query(text, values)).rows[0]?.result;
   const rejects = async (promise, expected = {}) => {
@@ -111,11 +72,13 @@ export async function qualifyDirectGrants({
     ).rows[0].count;
   const principal = async (label, { enabled = true } = {}) => {
     const id = randomUUID();
+    const subject = `s1b11-${label}-${randomUUID()}`;
     await sql(
       'INSERT INTO cc.application_principals(id,issuer,subject,display_name,enabled) VALUES($1,$2,$3,$4,$5)',
-      [id, issuer, `s1b11-${label}-${randomUUID()}`, `S1B11 ${label}`, enabled],
+      [id, issuer, subject, `S1B11 ${label}`, enabled],
     );
     principals.push(id);
+    subjects.push(subject);
     return id;
   };
   const grant = async (principalId, action, scope = platform) =>
@@ -193,7 +156,156 @@ export async function qualifyDirectGrants({
     );
   };
 
+  const cleanupOwned = async ({
+    principals: ownedPrincipals,
+    invitations: ownedInvitations,
+    credentials: ownedCredentials,
+    connections: ownedConnections,
+  }) => {
+    const errors = [];
+    const attempt = async (label, text, values) => {
+      try {
+        await sql(text, values);
+      } catch (error) {
+        errors.push(`${label}: ${error.message}`);
+      }
+    };
+    await attempt(
+      'access changes',
+      'DELETE FROM cc.application_access_changes WHERE actor_id=ANY($1::uuid[]) OR principal_id=ANY($1::uuid[])',
+      [ownedPrincipals],
+    );
+    await attempt(
+      'security events',
+      'DELETE FROM cc.security_events WHERE actor_id=ANY($1::uuid[]) OR target_id=ANY($1::uuid[])',
+      [ownedPrincipals],
+    );
+    await attempt(
+      'invitations',
+      'DELETE FROM cc.application_invitations WHERE created_by=ANY($1::uuid[]) OR id=ANY($2::uuid[])',
+      [ownedPrincipals, ownedInvitations],
+    );
+    await attempt(
+      'grants',
+      'DELETE FROM cc.application_grants WHERE principal_id=ANY($1::uuid[])',
+      [ownedPrincipals],
+    );
+    if (ownedConnections.length)
+      await attempt(
+        'connections',
+        'DELETE FROM cc.google_connection WHERE customer_id=ANY($1::text[])',
+        [ownedConnections],
+      );
+    if (ownedCredentials.length)
+      await attempt(
+        'credentials',
+        'DELETE FROM cc.google_credentials WHERE id=ANY($1::uuid[])',
+        [ownedCredentials],
+      );
+    await attempt(
+      'principals',
+      'DELETE FROM cc.application_principals WHERE id=ANY($1::uuid[])',
+      [ownedPrincipals],
+    );
+    return errors;
+  };
+  const leftovers = async () => {
+    const problems = [];
+    const expectZero = async (label, text, values) => {
+      try {
+        const count = (await sql(text, values)).rows[0].count;
+        if (count !== 0) problems.push(`${label}: ${count} rows remain`);
+      } catch (error) {
+        problems.push(`${label}: ${error.message}`);
+      }
+    };
+    await expectZero(
+      'principals',
+      'SELECT count(*)::int AS count FROM cc.application_principals WHERE id=ANY($1::uuid[])',
+      [principals],
+    );
+    await expectZero(
+      'principal subjects',
+      'SELECT count(*)::int AS count FROM cc.application_principals WHERE subject=ANY($1::text[])',
+      [subjects],
+    );
+    await expectZero(
+      'grants',
+      'SELECT count(*)::int AS count FROM cc.application_grants WHERE principal_id=ANY($1::uuid[])',
+      [principals],
+    );
+    await expectZero(
+      'invitations',
+      'SELECT count(*)::int AS count FROM cc.application_invitations WHERE id=ANY($1::uuid[]) OR created_by=ANY($2::uuid[])',
+      [invitations, principals],
+    );
+    await expectZero(
+      'access changes',
+      'SELECT count(*)::int AS count FROM cc.application_access_changes WHERE actor_id=ANY($1::uuid[]) OR principal_id=ANY($1::uuid[])',
+      [principals],
+    );
+    await expectZero(
+      'security events',
+      'SELECT count(*)::int AS count FROM cc.security_events WHERE actor_id=ANY($1::uuid[]) OR target_id=ANY($1::uuid[])',
+      [principals],
+    );
+    if (connections.length)
+      await expectZero(
+        'connections',
+        'SELECT count(*)::int AS count FROM cc.google_connection WHERE customer_id=ANY($1::text[])',
+        [connections],
+      );
+    if (credentials.length)
+      await expectZero(
+        'credentials',
+        'SELECT count(*)::int AS count FROM cc.google_credentials WHERE id=ANY($1::uuid[])',
+        [credentials],
+      );
+    return problems;
+  };
+
+  let failure = null;
   try {
+    if (!connection) {
+      // The suite alone runs after the migrations and no other suite. It takes the connection of
+      // the run, and creates one example connection when the run holds none. Each write is owned
+      // as it succeeds, so a later setup failure still restores the database.
+      const customerId = 'C0s1b11fixture';
+      const credential = randomUUID();
+      const confirmer = await principal('fixture');
+      await sql(
+        'INSERT INTO cc.google_credentials(id,generation,customer_id,envelope,client_id,delegated_subject) VALUES($1,1,$2,NULL,$3,$4)',
+        [credential, customerId, '123456', 'admin@example.org'],
+      );
+      credentials.push(credential);
+      connection = (
+        await sql(
+          `INSERT INTO cc.google_connection(customer_id,credential_id,generation,observation,observed_at,confirmed_by,encryption_key_id)
+           VALUES($1,$2,1,$3::jsonb,clock_timestamp(),$4,$5) RETURNING *`,
+          [
+            customerId,
+            credential,
+            JSON.stringify({
+              customerId,
+              primaryDomain: 'example.org',
+              domains: [
+                {
+                  name: 'example.org',
+                  primary: true,
+                  verified: true,
+                  aliases: [],
+                },
+              ],
+            }),
+            confirmer,
+            'fixture-key',
+          ],
+        )
+      ).rows[0];
+      connections.push(customerId);
+      customer = connection.customer_id;
+    }
+
     await check(
       'P1 the review refuses an asset action at platform or district scope, alone or beside customer:read',
       async () => {
@@ -202,12 +314,20 @@ export async function qualifyDirectGrants({
         const target = await principal('p1-target');
         const proposals = [
           [{ action: 'devices:read', scope: platform }],
+          [{ action: 'users:write', scope: platform }],
+          [{ action: 'jobs:manage', scope: platform }],
           [
             { action: 'customer:read', scope: platform },
             { action: 'devices:read', scope: platform },
           ],
-          [{ action: 'users:write', scope: platform }],
-          [{ action: 'jobs:manage', scope: platform }],
+          [
+            { action: 'customer:read', scope: platform },
+            { action: 'users:write', scope: platform },
+          ],
+          [
+            { action: 'customer:read', scope: platform },
+            { action: 'jobs:manage', scope: platform },
+          ],
           [
             {
               action: 'devices:read',
@@ -283,6 +403,18 @@ export async function qualifyDirectGrants({
           [{ action: 'devices:read', scope: platform }],
           [{ action: 'users:write', scope: platform }],
           [{ action: 'jobs:manage', scope: platform }],
+          [
+            { action: 'customer:read', scope: platform },
+            { action: 'devices:read', scope: platform },
+          ],
+          [
+            { action: 'customer:read', scope: platform },
+            { action: 'users:write', scope: platform },
+          ],
+          [
+            { action: 'customer:read', scope: platform },
+            { action: 'jobs:manage', scope: platform },
+          ],
           [
             {
               action: 'devices:read',
@@ -461,7 +593,17 @@ export async function qualifyDirectGrants({
             ],
           );
           invitations.push(id);
+          subjects.push(`s1b11-${label}`);
           return id;
+        };
+        const adopt = async (subject) => {
+          const row = (
+            await sql(
+              'SELECT id FROM cc.application_principals WHERE subject=$1',
+              [subject],
+            )
+          ).rows[0];
+          if (row) principals.push(row.id);
         };
         const assetId = await pending('p7-asset', [
           { action: 'devices:read', scope: platform },
@@ -472,21 +614,37 @@ export async function qualifyDirectGrants({
             [assetId],
           )
         ).rows[0];
-        await rejects(
-          sql('SELECT cc.confirm_invitation($1,$2,$3,$4,$5,$6)', [
-            actor,
-            1,
-            assetId,
-            1,
-            `s1b11-p7-asset`,
-            randomUUID(),
-          ]),
-          { code: '42501' },
-        );
+        try {
+          await rejects(
+            sql('SELECT cc.confirm_invitation($1,$2,$3,$4,$5,$6)', [
+              actor,
+              1,
+              assetId,
+              1,
+              `s1b11-p7-asset`,
+              randomUUID(),
+            ]),
+            { code: '42501' },
+          );
+        } finally {
+          // An unexpected success still names its principal, so cleanup owns it.
+          await adopt('s1b11-p7-asset');
+        }
         assert.equal(
           await count('application_principals', 'WHERE subject=$1', [
             's1b11-p7-asset',
           ]),
+          0,
+        );
+        assert.equal(
+          (
+            await sql(
+              `SELECT count(*)::int AS count FROM cc.application_grants g
+                 JOIN cc.application_principals p ON p.id=g.principal_id
+                WHERE p.subject=$1`,
+              ['s1b11-p7-asset'],
+            )
+          ).rows[0].count,
           0,
         );
         assert.deepEqual(
@@ -508,6 +666,7 @@ export async function qualifyDirectGrants({
           )
         ).rows[0].principal;
         principals.push(principalId);
+        subjects.push('s1b11-p7-control');
         assert.deepEqual(await grantsOf(principalId), [
           { action: 'customer:read', scope: platform },
         ]);
@@ -541,43 +700,84 @@ export async function qualifyDirectGrants({
         samples.sort((left, right) => left - right);
         const p50 = samples[Math.ceil(0.5 * samples.length) - 1];
         const p95 = samples[Math.ceil(0.95 * samples.length) - 1];
-        results.push(
-          `T1 review of the full set: p50 ${p50.toFixed(1)} ms, p95 ${p95.toFixed(1)} ms: pass`,
-        );
+        const measurement = `T1 review of the full set: p50 ${p50.toFixed(1)} ms, p95 ${p95.toFixed(1)} ms`;
+        assert.ok(p95 < 1000, `${measurement}: p95 is 1,000 ms or more`);
+        results.push(`${measurement}: pass`);
         process.stderr.write(`check ${results.at(-1)}\n`);
-        assert.ok(p95 < 1000, `p95 ${p95.toFixed(1)} ms`);
       },
     );
 
-    return [...results, ...failures.map((name) => `FAILED ${name}`)];
-  } finally {
-    await sql(
-      'DELETE FROM cc.application_access_changes WHERE actor_id=ANY($1::uuid[]) OR principal_id=ANY($1::uuid[])',
-      [principals],
-    ).catch(() => undefined);
-    await sql(
-      'DELETE FROM cc.security_events WHERE actor_id=ANY($1::uuid[]) OR target_id=ANY($1::uuid[])',
-      [principals],
-    ).catch(() => undefined);
-    await sql(
-      'DELETE FROM cc.application_invitations WHERE created_by=ANY($1::uuid[]) OR id=ANY($2::uuid[])',
-      [principals, invitations],
-    ).catch(() => undefined);
-    await sql(
-      'DELETE FROM cc.application_grants WHERE principal_id=ANY($1::uuid[])',
-      [principals],
-    ).catch(() => undefined);
-    if (createdConnection) {
-      await sql('DELETE FROM cc.google_connection WHERE customer_id=$1', [
-        createdConnection.customer,
-      ]).catch(() => undefined);
-      await sql('DELETE FROM cc.google_credentials WHERE id=$1', [
-        createdConnection.credential,
-      ]).catch(() => undefined);
-    }
-    await sql(
-      'DELETE FROM cc.application_principals WHERE id=ANY($1::uuid[])',
-      [principals],
-    ).catch(() => undefined);
+    await check(
+      'C1 a failed check still clears the rows that it wrote',
+      async () => {
+        const own = {
+          principals: [],
+          invitations: [],
+          credentials: [],
+          connections: [],
+        };
+        let rehearsed = null;
+        const id = randomUUID();
+        const subject = `s1b11-c1-${randomUUID()}`;
+        principals.push(id);
+        subjects.push(subject);
+        try {
+          await sql(
+            'INSERT INTO cc.application_principals(id,issuer,subject,display_name) VALUES($1,$2,$3,$4)',
+            [id, issuer, subject, 'S1B11 C1'],
+          );
+          own.principals.push(id);
+          throw new Error('rehearsed assertion failure');
+        } catch (error) {
+          rehearsed = error;
+        }
+        assert.match(rehearsed?.message ?? '', /rehearsed assertion failure/);
+        const errors = await cleanupOwned(own);
+        assert.deepEqual(errors, []);
+        assert.equal(
+          (
+            await sql(
+              'SELECT count(*)::int AS count FROM cc.application_principals WHERE id=ANY($1::uuid[])',
+              [own.principals],
+            )
+          ).rows[0].count,
+          0,
+        );
+      },
+    );
+  } catch (error) {
+    failure = error;
   }
+  const cleanupErrors = await cleanupOwned({
+    principals,
+    invitations,
+    credentials,
+    connections,
+  });
+  const leftoverProblems = await leftovers();
+  if (!cleanupErrors.length && !leftoverProblems.length) {
+    results.push(
+      'C2 the suite leaves no fixture principal, grant, invitation, receipt, event, connection, or credential: pass',
+    );
+    process.stderr.write(`check ${results.at(-1)}\n`);
+  }
+  const cleanupProblems = [
+    ...cleanupErrors.map((line) => `CLEANUP FAILED ${line}`),
+    ...leftoverProblems.map((line) => `LEFTOVER ${line}`),
+  ];
+  const assertionProblems = failures.map((name) => `FAILED ${name}`);
+  const problems = [...assertionProblems, ...cleanupProblems];
+  if (failure) {
+    if (problems.length)
+      throw new AggregateError(
+        [failure, ...problems.map((line) => new Error(line))],
+        `Direct grant qualification failed and cleanup reported: ${problems.join('; ')}`,
+      );
+    throw failure;
+  }
+  if (problems.length)
+    throw new Error(
+      `Direct grant qualification failed:\n${[...results, ...problems].join('\n')}`,
+    );
+  return results;
 }

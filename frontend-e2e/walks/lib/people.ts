@@ -108,13 +108,21 @@ function readAction(entity: 'users' | 'devices'): string {
   return entity === 'users' ? 'users:read' : 'devices:read';
 }
 
-/** The principal of one sign-in ID, from the platform user list. */
-async function principalId(page: Page, signInId: string): Promise<string> {
+/** The principal of one sign-in ID, or null when the list answers without it. */
+async function findPrincipal(
+  page: Page,
+  signInId: string,
+): Promise<PrincipalRow | null> {
   const listed = await read<PageOf<PrincipalRow>>(
     page,
     '/api/platform-users?offset=0&limit=100',
   );
-  const principal = listed.items.find((item) => item.subject === signInId);
+  return listed.items.find((item) => item.subject === signInId) ?? null;
+}
+
+/** The principal of one sign-in ID. A read failure or an absent row rejects. */
+async function principalId(page: Page, signInId: string): Promise<string> {
+  const principal = await findPrincipal(page, signInId);
   if (!principal)
     throw new Error(`The platform user ${signInId} is missing from the list.`);
   return principal.id;
@@ -136,14 +144,14 @@ export async function assertWalkGrantsAbsent(page: Page): Promise<void> {
     );
 }
 
-/** The one Walk Domain collection, created on the root OrgUnit when it is absent. */
+/** The one Walk Domain collection on the root OrgUnit, and whether this call created it. */
 async function ensureCollection(
   page: Page,
   orgUnitId: string,
-): Promise<string> {
+): Promise<CollectionRow & { created: boolean }> {
   const collections = await readCollections(page);
   const existing = collections.items.find((item) => item.name === WALK_DOMAIN);
-  if (existing) return existing.collectionId;
+  if (existing) return { ...existing, created: false };
   const answer = await post(
     page,
     '/api/access/collections',
@@ -153,17 +161,17 @@ async function ensureCollection(
   const collection = (answer.body as SaveAnswer).collection;
   if (!collection)
     throw new Error('The collection create answered no collection.');
-  return collection.collectionId;
+  return { ...collection, created: true };
 }
 
-/** The one role of an entity grant, created when it is absent. */
+/** The one role of an entity grant, and whether this call created it. */
 async function ensureRole(
   page: Page,
   entity: 'users' | 'devices',
-): Promise<string> {
+): Promise<RoleRow & { created: boolean }> {
   const roles = await readRoles(page);
   const existing = roles.items.find((item) => item.name === roleName(entity));
-  if (existing) return existing.roleId;
+  if (existing) return { ...existing, created: false };
   const answer = await post(
     page,
     '/api/access/roles',
@@ -172,12 +180,36 @@ async function ensureRole(
   );
   const role = (answer.body as SaveAnswer).role;
   if (!role) throw new Error('The role create answered no role.');
-  return role.roleId;
+  return { ...role, created: true };
+}
+
+/** Delete one collection with its revision. */
+async function deleteCollection(
+  page: Page,
+  collection: CollectionRow,
+): Promise<void> {
+  await post(
+    page,
+    `/api/access/collections/${encodeURIComponent(collection.collectionId)}/delete`,
+    { expectedRevision: collection.revision },
+  );
+}
+
+/** Delete one role with its revision. */
+async function deleteRole(page: Page, role: RoleRow): Promise<void> {
+  await post(
+    page,
+    `/api/access/roles/${encodeURIComponent(role.roleId)}/delete`,
+    { expectedRevision: role.revision },
+  );
 }
 
 /**
  * Grant one read action to one person through an access assignment on the root OrgUnit
  * (S1 design 3.7, S1-Q3 option 1).
+ *
+ * A failed role or assignment write removes the collection and the role that this call created,
+ * so a partial setup leaves no row for the next run to find.
  */
 export async function grantRead(
   page: Page,
@@ -191,79 +223,157 @@ export async function grantRead(
     throw new Error(
       'The access hierarchy holds no root OrgUnit. Refresh it before the walk.',
     );
-  const collectionId = await ensureCollection(page, root.orgUnitId);
-  const roleId = await ensureRole(page, entity);
-  const assignments = await readAssignments(page);
-  if (
-    assignments.items.some(
-      (row) =>
-        row.assignmentId &&
-        row.principal.id === principal &&
-        row.role.roleId === roleId,
+  const collection = await ensureCollection(page, root.orgUnitId);
+  let role: (RoleRow & { created: boolean }) | null = null;
+  try {
+    role = await ensureRole(page, entity);
+    const roleId = role.roleId;
+    const assignments = await readAssignments(page);
+    if (
+      assignments.items.some(
+        (row) =>
+          row.assignmentId &&
+          row.principal.id === principal &&
+          row.role.roleId === roleId,
+      )
     )
-  )
-    return;
-  await post(
-    page,
-    '/api/access/assignments',
-    { principalId: principal, roleId, collectionId },
-    201,
-  );
+      return;
+    await post(
+      page,
+      '/api/access/assignments',
+      {
+        principalId: principal,
+        roleId,
+        collectionId: collection.collectionId,
+      },
+      201,
+    );
+  } catch (error) {
+    const cleanup: Error[] = [];
+    if (role?.created) {
+      try {
+        await deleteRole(page, role);
+      } catch (cleanupError) {
+        cleanup.push(cleanupError as Error);
+      }
+    }
+    if (collection.created) {
+      try {
+        await deleteCollection(page, collection);
+      } catch (cleanupError) {
+        cleanup.push(cleanupError as Error);
+      }
+    }
+    if (cleanup.length)
+      throw new AggregateError(
+        [error, ...cleanup],
+        `The ${entity} read grant failed and its partial setup restore failed.`,
+      );
+    throw error;
+  }
 }
 
 /**
  * Delete the assignment, the role, and the Walk Domain collection of one read grant. The
  * collection stays while another assignment still uses it.
+ *
+ * Each row is attempted even when another operation fails. An absent principal answers a
+ * successful list read, while a failed list read rejects. Collected errors propagate.
  */
 export async function revokeRead(
   page: Page,
   person: { name: string; signInId: string },
   entity: 'users' | 'devices',
 ): Promise<void> {
-  let principal: string;
+  const errors: Error[] = [];
+  let principal: string | null = null;
   try {
-    principal = await principalId(page, person.signInId);
-  } catch {
-    return;
+    principal = (await findPrincipal(page, person.signInId))?.id ?? null;
+  } catch (error) {
+    errors.push(error as Error);
   }
-  const role = (await readRoles(page)).items.find(
-    (item) => item.name === roleName(entity),
-  );
-  if (!role) return;
-  const assignments = await readAssignments(page);
-  const assignment = assignments.items.find(
-    (row) =>
-      row.assignmentId &&
-      row.principal.id === principal &&
-      row.role.roleId === role.roleId,
-  );
-  if (assignment?.assignmentId)
-    await post(
-      page,
-      `/api/access/assignments/${encodeURIComponent(assignment.assignmentId)}/delete`,
-      {},
+  let role: RoleRow | undefined;
+  try {
+    role = (await readRoles(page)).items.find(
+      (item) => item.name === roleName(entity),
     );
-  await post(
-    page,
-    `/api/access/roles/${encodeURIComponent(role.roleId)}/delete`,
-    { expectedRevision: role.revision },
-  );
-  const remaining = await readAssignments(page);
-  const collection = (await readCollections(page)).items.find(
-    (item) => item.name === WALK_DOMAIN,
-  );
-  if (!collection) return;
-  const inUse = remaining.items.some(
-    (row) =>
-      row.assignmentId &&
-      row.collection?.collectionId === collection.collectionId,
-  );
-  if (!inUse)
-    await post(
-      page,
-      `/api/access/collections/${encodeURIComponent(collection.collectionId)}/delete`,
-      { expectedRevision: collection.revision },
+  } catch (error) {
+    errors.push(error as Error);
+  }
+  if (role) {
+    const currentRole = role;
+    if (principal) {
+      try {
+        const assignments = await readAssignments(page);
+        const assignment = assignments.items.find(
+          (row) =>
+            row.assignmentId &&
+            row.principal.id === principal &&
+            row.role.roleId === currentRole.roleId,
+        );
+        if (assignment?.assignmentId)
+          await post(
+            page,
+            `/api/access/assignments/${encodeURIComponent(assignment.assignmentId)}/delete`,
+            {},
+          );
+      } catch (error) {
+        errors.push(error as Error);
+      }
+    }
+    try {
+      await deleteRole(page, role);
+    } catch (error) {
+      errors.push(error as Error);
+    }
+  }
+  try {
+    const remaining = await readAssignments(page);
+    const collection = (await readCollections(page)).items.find(
+      (item) => item.name === WALK_DOMAIN,
     );
+    if (collection) {
+      const inUse = remaining.items.some(
+        (row) =>
+          row.assignmentId &&
+          row.collection?.collectionId === collection.collectionId,
+      );
+      if (!inUse) await deleteCollection(page, collection);
+    }
+  } catch (error) {
+    errors.push(error as Error);
+  }
+  if (errors.length)
+    throw new AggregateError(
+      errors,
+      `The ${entity} read grant restore failed.`,
+    );
+}
+
+/** Run both reader restorations and propagate every collected failure. */
+export async function revokeReads(
+  page: Page,
+  grants: readonly {
+    person: { name: string; signInId: string };
+    entity: 'users' | 'devices';
+  }[],
+): Promise<void> {
+  const errors: Error[] = [];
+  for (const grant of grants) {
+    try {
+      await revokeRead(page, grant.person, grant.entity);
+    } catch (error) {
+      errors.push(
+        new Error(
+          `The ${grant.person.name} read grant restore failed: ${
+            (error as Error)?.message ?? String(error)
+          }`,
+        ),
+      );
+    }
+  }
+  if (errors.length)
+    throw new AggregateError(errors, 'A read grant restore failed.');
 }
 
 /** The sign-in ID of one invited person. The mock provider serves these three identities. */

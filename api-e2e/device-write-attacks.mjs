@@ -2688,7 +2688,7 @@ async function runCatalog(context) {
           [session.identityId],
         )
       ).rows.map((row) => row.action);
-    const holds = async (session, action) =>
+    const rowsOf = async (session, action) =>
       (
         await db.query(
           `SELECT 1 FROM cc.access_assignments a
@@ -2696,64 +2696,76 @@ async function runCatalog(context) {
             WHERE a.principal_id=$1 AND ra.action=$2`,
           [session.identityId, action],
         )
-      ).rowCount === 1;
-    /** Invite one review identity with no permission and grant devices:read by assignment. */
-    const inviteReader = async (identity, label) => {
-      const created = await apiJson(
-        admin,
-        '/api/auth/invitations',
-        {
-          method: 'POST',
-          body: {
-            label,
-            expectedSubject: identity,
-            expiresInHours: 1,
-            grants: [],
-          },
-        },
-        [201],
-      );
-      const token = new URL(created.url).hash.slice(1);
-      const redeemed = await request(
-        `${publicOrigin}/api/auth/invitations/redeem`,
-        {
-          ca,
-          method: 'POST',
-          body: { token },
-          headers: { origin: publicOrigin },
-        },
-      );
-      assert.ok([200, 201].includes(redeemed.status), redeemed.text);
-      const login = cookieValue(redeemed.headers, '__Host-cc-login');
-      const authorize = new URL(bodyOf(redeemed).url);
-      authorize.searchParams.set('review_identity', identity);
-      const granted = await request(authorize, { ca, cookie: login });
-      assert.equal(granted.status, 303, granted.text);
-      const finish = await request(
-        new URL(granted.headers.location, publicOrigin),
-        { ca, cookie: login },
-      );
-      assert.equal(finish.status, 303, finish.text);
-      const invitations = await apiJson(admin, '/api/auth/invitations');
-      const invitation = invitations.find((one) => one.id === created.id);
-      assert.ok(invitation, 'The invitation is missing from the list.');
-      await apiJson(
-        admin,
-        `/api/auth/invitations/${created.id}/confirm`,
-        {
-          method: 'POST',
-          body: { version: invitation.version, subject: identity },
-        },
-        [200, 201],
-      );
+      ).rowCount;
+    const holds = async (session, action) =>
+      (await rowsOf(session, action)) === 1;
+    /** Find one review identity in the platform user list, or answer null when it is absent. */
+    const findPrincipal = async (identity) => {
       const principals = await apiJson(
         admin,
         '/api/platform-users?offset=0&limit=100',
       );
-      const principal = principals.items.find(
-        (one) => one.subject === identity,
-      );
-      assert.ok(principal, `The platform user ${identity} is missing.`);
+      return principals.items.find((one) => one.subject === identity) ?? null;
+    };
+    /**
+     * Grant devices:read to one review identity by assignment.
+     *
+     * An absent identity is invited with no permission first. An existing identity is never
+     * invited, because the duplicate-identity refusal would come before the assignment probe.
+     */
+    const inviteReader = async (identity, label) => {
+      let principal = await findPrincipal(identity);
+      if (!principal) {
+        const created = await apiJson(
+          admin,
+          '/api/auth/invitations',
+          {
+            method: 'POST',
+            body: {
+              label,
+              expectedSubject: identity,
+              expiresInHours: 1,
+              grants: [],
+            },
+          },
+          [201],
+        );
+        const token = new URL(created.url).hash.slice(1);
+        const redeemed = await request(
+          `${publicOrigin}/api/auth/invitations/redeem`,
+          {
+            ca,
+            method: 'POST',
+            body: { token },
+            headers: { origin: publicOrigin },
+          },
+        );
+        assert.ok([200, 201].includes(redeemed.status), redeemed.text);
+        const login = cookieValue(redeemed.headers, '__Host-cc-login');
+        const authorize = new URL(bodyOf(redeemed).url);
+        authorize.searchParams.set('review_identity', identity);
+        const granted = await request(authorize, { ca, cookie: login });
+        assert.equal(granted.status, 303, granted.text);
+        const finish = await request(
+          new URL(granted.headers.location, publicOrigin),
+          { ca, cookie: login },
+        );
+        assert.equal(finish.status, 303, finish.text);
+        const invitations = await apiJson(admin, '/api/auth/invitations');
+        const invitation = invitations.find((one) => one.id === created.id);
+        assert.ok(invitation, 'The invitation is missing from the list.');
+        await apiJson(
+          admin,
+          `/api/auth/invitations/${created.id}/confirm`,
+          {
+            method: 'POST',
+            body: { version: invitation.version, subject: identity },
+          },
+          [200, 201],
+        );
+        principal = await findPrincipal(identity);
+        assert.ok(principal, `The platform user ${identity} is missing.`);
+      }
       const already = (await assignments()).some(
         (row) =>
           row.assignmentId &&
@@ -2786,14 +2798,20 @@ async function runCatalog(context) {
     rec.check(
       'A holds devices:read without jobs:read',
       (await holds(readerA, 'devices:read')) &&
-        !(await holds(readerA, 'jobs:read')),
-      rec.observations['actions.review-recipient'],
+        (await rowsOf(readerA, 'jobs:read')) === 0,
+      {
+        actions: rec.observations['actions.review-recipient'],
+        jobsReadRows: await rowsOf(readerA, 'jobs:read'),
+      },
     );
     rec.check(
       'B holds devices:read without jobs:read',
       (await holds(readerB, 'devices:read')) &&
-        !(await holds(readerB, 'jobs:read')),
-      rec.observations['actions.review-observer'],
+        (await rowsOf(readerB, 'jobs:read')) === 0,
+      {
+        actions: rec.observations['actions.review-observer'],
+        jobsReadRows: await rowsOf(readerB, 'jobs:read'),
+      },
     );
     // U2: the organization unit tree asks for every update action, so a person
     // who holds devices:read alone is refused, and the refusal comes from the
