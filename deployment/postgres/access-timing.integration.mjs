@@ -646,7 +646,7 @@ export async function qualifyAccessTiming({
       const row = await run(
         'preparation-control',
         'prepared delay 20 ms',
-        async () => {},
+        async () => undefined,
         null,
         {
           prepare: () => new Promise((resolve) => setTimeout(resolve, 20)),
