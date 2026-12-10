@@ -192,18 +192,20 @@ export async function qualifyAccessTiming({
     // An access save requests a follow-up sync naming its actor (039:465-467), and both state
     // tables hold the requester with a foreign key to the principal. The fixture restores both
     // marks, so the principals can go.
-    deviceMarks: (
-      await migrator.query(
-        'SELECT follow_up_by,follow_up_after FROM cc.device_sync_state WHERE customer_id=$1',
-        [customer],
-      )
-    ).rows[0] ?? null,
-    userMarks: (
-      await migrator.query(
-        'SELECT follow_up_by,follow_up_after FROM cc.user_sync_state WHERE customer_id=$1',
-        [customer],
-      )
-    ).rows[0] ?? null,
+    deviceMarks:
+      (
+        await migrator.query(
+          'SELECT follow_up_by,follow_up_after FROM cc.device_sync_state WHERE customer_id=$1',
+          [customer],
+        )
+      ).rows[0] ?? null,
+    userMarks:
+      (
+        await migrator.query(
+          'SELECT follow_up_by,follow_up_after FROM cc.user_sync_state WHERE customer_id=$1',
+          [customer],
+        )
+      ).rows[0] ?? null,
   };
   const sql = (text, values = []) => migrator.query(text, values);
   const answer = async (client, text, values) =>
@@ -408,50 +410,57 @@ export async function qualifyAccessTiming({
       [person0, ...persons],
     ]);
 
-    await check('P1 the recompute of one root collection writes 60,000 rows', async () => {
-      await run(
-        'recompute-root',
-        `units ${UNIT_COUNT}, actions ${ROOT_ACTIONS.length}, persons 1`,
-        () => sql('SELECT cc.recompute_access_scope($1::uuid[])', [[person0]]),
-        async () => {
-          const rows = await pathRows(person0, 'devices:read');
-          assert.equal(rows, UNIT_COUNT, 'The root scope holds its units.');
-          const every = await count(
-            'access_scope_paths',
-            'WHERE principal_id=$1',
-            [person0],
-          );
-          assert.equal(every, ROOT_PATH_ROWS, 'P0 holds 60,000 path rows.');
-        },
-      );
-    });
+    await check(
+      'P1 the recompute of one root collection writes 60,000 rows',
+      async () => {
+        await run(
+          'recompute-root',
+          `units ${UNIT_COUNT}, actions ${ROOT_ACTIONS.length}, persons 1`,
+          () =>
+            sql('SELECT cc.recompute_access_scope($1::uuid[])', [[person0]]),
+          async () => {
+            const rows = await pathRows(person0, 'devices:read');
+            assert.equal(rows, UNIT_COUNT, 'The root scope holds its units.');
+            const every = await count(
+              'access_scope_paths',
+              'WHERE principal_id=$1',
+              [person0],
+            );
+            assert.equal(every, ROOT_PATH_ROWS, 'P0 holds 60,000 path rows.');
+          },
+        );
+      },
+    );
 
-    await check('P2 the publish of one renamed unit steps the revision by one', async () => {
-      let before = await revision();
-      const tree = (index) =>
-        unitTree(RENAMED_PATHS[index % RENAMED_PATHS.length]);
-      await run(
-        'publish-rename',
-        `units ${UNIT_COUNT}, renamed 1`,
-        async (index) => {
-          await publish(tree(index), administrator);
-        },
-        async (index) => {
-          const after = await revision();
-          assert.equal(
-            after,
-            before + 1,
-            `The sample stepped the revision from ${before} to ${after}.`,
-          );
-          assert.equal(
-            await leafPath(),
-            RENAMED_PATHS[index % RENAMED_PATHS.length],
-            'The renamed path is stored.',
-          );
-          before = after;
-        },
-      );
-    });
+    await check(
+      'P2 the publish of one renamed unit steps the revision by one',
+      async () => {
+        let before = await revision();
+        const tree = (index) =>
+          unitTree(RENAMED_PATHS[index % RENAMED_PATHS.length]);
+        await run(
+          'publish-rename',
+          `units ${UNIT_COUNT}, renamed 1`,
+          async (index) => {
+            await publish(tree(index), administrator);
+          },
+          async (index) => {
+            const after = await revision();
+            assert.equal(
+              after,
+              before + 1,
+              `The sample stepped the revision from ${before} to ${after}.`,
+            );
+            assert.equal(
+              await leafPath(),
+              RENAMED_PATHS[index % RENAMED_PATHS.length],
+              'The renamed path is stored.',
+            );
+            before = after;
+          },
+        );
+      },
+    );
 
     await check('P3 the role save reaches all 50 assignees', async () => {
       const session = await sessionOf(administrator);
@@ -510,52 +519,67 @@ export async function qualifyAccessTiming({
       );
     });
 
-    await check('P4 the counts switch decides the samples and the record', async () => {
-      // Preconditions: the switch of this run, and the rows that the three operations wrote.
-      const full = process.env.CC_ACCESS_TIMING === '1';
-      const expected = full ? FULL_RUN : DEFAULTS;
-      assert.deepEqual(
-        counts(),
-        expected,
-        `The counts switch answers ${JSON.stringify(counts())}.`,
-      );
-      assert.deepEqual(
-        timing.map((row) => row.operation),
-        ['recompute-root', 'publish-rename', 'role-save'],
-        'The suite times the three writes of section 5.',
-      );
-      for (const row of timing) {
-        assert.equal(row.warmups, expected.warmups, `${row.operation} warm-ups.`);
-        assert.equal(row.samples, expected.samples, `${row.operation} samples.`);
-      }
-      if (!full)
-        assert.equal(
-          existsSync(
-            join(
-              process.env.CC_ENTITY_KIT_TIMING_OUTPUT ?? 'dist/client-review',
-              'access-write-timing.json',
-            ),
-          ),
-          false,
-          'The suite writes no record without the switch.',
+    await check(
+      'P4 the counts switch decides the samples and the record',
+      async () => {
+        // Preconditions: the switch of this run, and the rows that the three operations wrote.
+        const full = process.env.CC_ACCESS_TIMING === '1';
+        const expected = full ? FULL_RUN : DEFAULTS;
+        assert.deepEqual(
+          counts(),
+          expected,
+          `The counts switch answers ${JSON.stringify(counts())}.`,
         );
-    });
+        assert.deepEqual(
+          timing.map((row) => row.operation),
+          ['recompute-root', 'publish-rename', 'role-save'],
+          'The suite times the three writes of section 5.',
+        );
+        for (const row of timing) {
+          assert.equal(
+            row.warmups,
+            expected.warmups,
+            `${row.operation} warm-ups.`,
+          );
+          assert.equal(
+            row.samples,
+            expected.samples,
+            `${row.operation} samples.`,
+          );
+        }
+        if (!full)
+          assert.equal(
+            existsSync(
+              join(
+                process.env.CC_ENTITY_KIT_TIMING_OUTPUT ?? 'dist/client-review',
+                'access-write-timing.json',
+              ),
+            ),
+            false,
+            'The suite writes no record without the switch.',
+          );
+      },
+    );
 
-    await check('the fixture leaves the root scope and the 50 assignees', async () => {
-      assert.equal(
-        await count('access_scope_paths', 'WHERE principal_id=$1', [person0]),
-        ROOT_PATH_ROWS,
-      );
-      const held = await versions(persons);
-      assert.equal(held.length, PERSON_COUNT);
-      assert.equal(
-        await count('access_assignments', 'WHERE role_id=$1', [schoolRole]),
-        PERSON_COUNT,
-      );
-    });
+    await check(
+      'the fixture leaves the root scope and the 50 assignees',
+      async () => {
+        assert.equal(
+          await count('access_scope_paths', 'WHERE principal_id=$1', [person0]),
+          ROOT_PATH_ROWS,
+        );
+        const held = await versions(persons);
+        assert.equal(held.length, PERSON_COUNT);
+        assert.equal(
+          await count('access_assignments', 'WHERE role_id=$1', [schoolRole]),
+          PERSON_COUNT,
+        );
+      },
+    );
 
     if (process.env.CC_ACCESS_TIMING === '1') {
-      const version = (await sql('SELECT version() AS version')).rows[0].version;
+      const version = (await sql('SELECT version() AS version')).rows[0]
+        .version;
       const record = cleanRecord(
         {
           commit: execFileSync('git', ['rev-parse', 'HEAD'], {
@@ -584,9 +608,10 @@ export async function qualifyAccessTiming({
     }
   } finally {
     try {
-      await sql('DELETE FROM cc.access_scope_paths WHERE principal_id=ANY($1::uuid[])', [
-        principals,
-      ]);
+      await sql(
+        'DELETE FROM cc.access_scope_paths WHERE principal_id=ANY($1::uuid[])',
+        [principals],
+      );
       await sql(
         'DELETE FROM cc.access_assignments WHERE principal_id=ANY($1::uuid[]) OR assignment_id=ANY($2::uuid[])',
         [principals, assignments],
@@ -599,15 +624,17 @@ export async function qualifyAccessTiming({
         'DELETE FROM cc.org_unit_collections WHERE collection_id=ANY($1::uuid[])',
         [collections],
       );
-      await sql('DELETE FROM cc.access_role_actions WHERE role_id=ANY($1::uuid[])', [
-        roles,
-      ]);
+      await sql(
+        'DELETE FROM cc.access_role_actions WHERE role_id=ANY($1::uuid[])',
+        [roles],
+      );
       await sql('DELETE FROM cc.access_roles WHERE role_id=ANY($1::uuid[])', [
         roles,
       ]);
-      await sql('DELETE FROM cc.application_grants WHERE principal_id=ANY($1::uuid[])', [
-        principals,
-      ]);
+      await sql(
+        'DELETE FROM cc.application_grants WHERE principal_id=ANY($1::uuid[])',
+        [principals],
+      );
       await sql(
         'DELETE FROM cc.access_definition_changes WHERE actor_id=ANY($1::uuid[])',
         [principals],
@@ -630,9 +657,10 @@ export async function qualifyAccessTiming({
         'UPDATE cc.user_sync_state SET follow_up_by=NULL,follow_up_after=NULL WHERE customer_id=$1',
         [customer],
       );
-      await sql('DELETE FROM cc.application_principals WHERE id=ANY($1::uuid[])', [
-        principals,
-      ]);
+      await sql(
+        'DELETE FROM cc.application_principals WHERE id=ANY($1::uuid[])',
+        [principals],
+      );
       if (saved.deviceMarks)
         await sql(
           'UPDATE cc.device_sync_state SET follow_up_by=$2,follow_up_after=$3 WHERE customer_id=$1',
@@ -665,7 +693,9 @@ export async function qualifyAccessTiming({
             item.observed_at,
           ],
         );
-      await sql('DELETE FROM cc.org_unit_hierarchy WHERE customer_id=$1', [customer]);
+      await sql('DELETE FROM cc.org_unit_hierarchy WHERE customer_id=$1', [
+        customer,
+      ]);
       if (saved.hierarchy)
         await sql(
           `INSERT INTO cc.org_unit_hierarchy(customer_id,revision,refreshed_at,unit_count,failure,failed_at)
@@ -682,9 +712,11 @@ export async function qualifyAccessTiming({
       await sql('UPDATE cc.google_connection SET active=$1 WHERE singleton', [
         connection.active,
       ]);
-      const remainingUnits = await count('org_units', 'WHERE org_unit_id LIKE $1', [
-        'timing-%',
-      ]);
+      const remainingUnits = await count(
+        'org_units',
+        'WHERE org_unit_id LIKE $1',
+        ['timing-%'],
+      );
       if (remainingUnits)
         failures.push(`cleanup: ${remainingUnits} timed units remain`);
       const remainingPrincipals = await count(
@@ -699,6 +731,7 @@ export async function qualifyAccessTiming({
     }
   }
 
-  if (failures.length) throw new Error(`access timing: ${failures.join(' | ')}`);
+  if (failures.length)
+    throw new Error(`access timing: ${failures.join(' | ')}`);
   return results;
 }

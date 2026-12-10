@@ -1523,7 +1523,8 @@ export async function measureScopedReadTiming({
   const customer = JSON.parse(syncAnswer.text).sync.customerId;
   assert.equal(typeof customer, 'string');
 
-  const pageBody = (entity) => contracts[entity].query.parse({ limit: ROW_LIMIT });
+  const pageBody = (entity) =>
+    contracts[entity].query.parse({ limit: ROW_LIMIT });
   const pageOf = async (owner, entity) => {
     const answer = await owner.callWithSignIn(`/api/${PLURAL[entity]}/query`, {
       method: 'POST',
@@ -1575,7 +1576,10 @@ export async function measureScopedReadTiming({
     false,
     'The device entity of the scoped read timing holds no row for the identity.',
   );
-  assert.ok(timed.length > 0, `The ${identity} scoped read timing times no entity.`);
+  assert.ok(
+    timed.length > 0,
+    `The ${identity} scoped read timing times no entity.`,
+  );
 
   const tabIds = { device: randomUUID(), user: randomUUID() };
   const resolveIds = {};
@@ -1675,9 +1679,7 @@ export async function measureScopedReadTiming({
       const started = process.hrtime.bigint();
       const answer = await own.call(
         step.path,
-        step.body === undefined
-          ? {}
-          : { method: 'POST', body: step.body },
+        step.body === undefined ? {} : { method: 'POST', body: step.body },
       );
       const elapsed = Number(process.hrtime.bigint() - started) / 1e6;
       if (answer.status === 401) {
@@ -1851,9 +1853,7 @@ export async function measureScopedStreamTiming({
       {
         method: 'POST',
         body: contracts[entity].byIds.parse(
-          entity === 'device'
-            ? { deviceIds: pageIds }
-            : { userIds: pageIds },
+          entity === 'device' ? { deviceIds: pageIds } : { userIds: pageIds },
         ),
       },
     );
@@ -1871,7 +1871,11 @@ export async function measureScopedStreamTiming({
       .slice(0, FEED_LIMIT);
     // Interleave the two halves, inside first, so the inside IDs keep their order.
     const ids = [];
-    for (let index = 0; index < Math.max(inside.length, outside.length); index++) {
+    for (
+      let index = 0;
+      index < Math.max(inside.length, outside.length);
+      index++
+    ) {
       if (index < inside.length) ids.push(inside[index]);
       if (index < outside.length) ids.push(outside[index]);
     }
@@ -1879,7 +1883,11 @@ export async function measureScopedStreamTiming({
       inside,
       outside,
       ids,
-      counts: { page: pageIds.length, inside: inside.length, outside: outside.length },
+      counts: {
+        page: pageIds.length,
+        inside: inside.length,
+        outside: outside.length,
+      },
     };
   }
   const timed = ENTITIES.filter(
@@ -2051,7 +2059,11 @@ export async function measureAccessReadTiming({
 
   // Roles: the list includes the two built-in roles (E4, default 18).
   const rolesBefore = access.roleList.parse(await read('/api/access/roles'));
-  for (let index = rolesBefore.items.length; index < access.limits.roles; index++)
+  for (
+    let index = rolesBefore.items.length;
+    index < access.limits.roles;
+    index++
+  )
     await create(
       '/api/access/roles',
       access.createRole.parse({
@@ -2233,11 +2245,7 @@ export async function measureAccessReadTiming({
   for (const [operation, path] of plan) {
     const taken = [];
     for (let index = 0; index < WARMUPS + SAMPLES; index += 1) {
-      const elapsed = await timeRead(
-        administrator,
-        path,
-        verify[operation],
-      );
+      const elapsed = await timeRead(administrator, path, verify[operation]);
       if (index >= WARMUPS) taken.push(elapsed);
     }
     assert.equal(taken.length, SAMPLES);

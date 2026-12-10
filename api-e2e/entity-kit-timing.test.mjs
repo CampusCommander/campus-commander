@@ -1092,9 +1092,13 @@ function scopedReadHarness({ leak = false, drop = false } = {}) {
       return json({ sync: { customerId: customer } });
     const entity = entityOfPath(path);
     if (entity === undefined)
-      throw new Error(`The scoped read pass called an unexpected path: ${path}`);
+      throw new Error(
+        `The scoped read pass called an unexpected path: ${path}`,
+      );
     const scoped = identity !== 'administrator';
-    const readable = scoped ? inside[entity] : [...inside[entity], ...outside[entity]];
+    const readable = scoped
+      ? inside[entity]
+      : [...inside[entity], ...outside[entity]];
     const matching = scoped ? inside[entity].length : readable.length;
     if (path === `/api/${plural[entity]}/query`)
       return json({
@@ -1120,8 +1124,14 @@ function scopedReadHarness({ leak = false, drop = false } = {}) {
     if (path === `/api/${plural[entity]}/org-units`)
       return json(
         entity === 'device'
-          ? [{ path: '/Schools/Smith', devices: 3 }, { path: '/Schools/Jones', devices: 3 }]
-          : [{ path: '/Schools/Smith', users: 3 }, { path: '/Schools/Jones', users: 3 }],
+          ? [
+              { path: '/Schools/Smith', devices: 3 },
+              { path: '/Schools/Jones', devices: 3 },
+            ]
+          : [
+              { path: '/Schools/Smith', users: 3 },
+              { path: '/Schools/Jones', users: 3 },
+            ],
       );
     if (path === `/api/${plural[entity]}/fleet-status`)
       return json(
@@ -1228,7 +1238,9 @@ test('T1 the scoped read pass times the five operations of both entities and fai
   });
   assert.equal(record.entities.users.skipped, false);
   // The by-ids body holds the inside IDs, then the outside IDs of the administrator page.
-  const byIds = harness.calls.filter((call) => call.path === '/api/devices/by-ids');
+  const byIds = harness.calls.filter(
+    (call) => call.path === '/api/devices/by-ids',
+  );
   assert.ok(byIds.length > 0);
   const bodyRows = record.operations.find(
     (row) => row.operation === 'scoped-row-reads' && row.entity === 'devices',
@@ -1290,8 +1302,16 @@ test('T2 a scoped read sample covers its request only, with 200 samples for each
   );
   // Every sample spans exactly one request: no setup read and no 401 repeat adds time.
   for (const row of record.operations) {
-    assert.equal(row.minMs, 4, `${row.operation}/${row.entity} starts at the request.`);
-    assert.equal(row.maxMs, 4, `${row.operation}/${row.entity} ends at the request.`);
+    assert.equal(
+      row.minMs,
+      4,
+      `${row.operation}/${row.entity} starts at the request.`,
+    );
+    assert.equal(
+      row.maxMs,
+      4,
+      `${row.operation}/${row.entity} ends at the request.`,
+    );
     assert.equal(row.samples, 200);
     assert.equal(row.warmups, 10);
   }
@@ -1371,8 +1391,14 @@ test('T4 every scoped reader holds its own session, and an outside frame at a re
   const { randomUUID } = await import('node:crypto');
   const publicOrigin = 'https://cc.example';
   const customer = 'C0exampletenant';
-  const inside = { device: ['device-1', 'device-2', 'device-3'], user: ['user-1', 'user-2', 'user-3'] };
-  const outside = { device: ['device-4', 'device-5'], user: ['user-4', 'user-5'] };
+  const inside = {
+    device: ['device-1', 'device-2', 'device-3'],
+    user: ['user-1', 'user-2', 'user-3'],
+  };
+  const outside = {
+    device: ['device-4', 'device-5'],
+    user: ['user-4', 'user-5'],
+  };
   const plural = { device: 'devices', user: 'users' };
   const idField = { device: 'deviceId', user: 'userId' };
   const bodyField = { device: 'deviceIds', user: 'userIds' };
@@ -1381,7 +1407,11 @@ test('T4 every scoped reader holds its own session, and an outside frame at a re
   let issued = 0;
   let sessions = null;
   const opened = [];
-  const json = (body) => ({ status: 200, text: JSON.stringify(body), headers: {} });
+  const json = (body) => ({
+    status: 200,
+    text: JSON.stringify(body),
+    headers: {},
+  });
   const identityOf = (cookie) => {
     const match = /__Host-cc-session=session-([a-z-]+)/.exec(cookie ?? '');
     return match ? match[1] : 'anonymous';
@@ -1413,18 +1443,26 @@ test('T4 every scoped reader holds its own session, and an outside frame at a re
         text: '',
         headers: {
           // Each sign-in issues its own session token, as the server issues one.
-          'set-cookie': [`__Host-cc-session=session-${chosen}~${(issued += 1)}; Path=/`],
+          'set-cookie': [
+            `__Host-cc-session=session-${chosen}~${(issued += 1)}; Path=/`,
+          ],
           location: `${publicOrigin}/`,
         },
       };
     if (path === '/api/auth/session')
-      return json({ csrfToken: 'a'.repeat(64), identity: { id: randomUUID() } });
-    if (path === '/api/devices/sync') return json({ sync: { customerId: customer } });
+      return json({
+        csrfToken: 'a'.repeat(64),
+        identity: { id: randomUUID() },
+      });
+    if (path === '/api/devices/sync')
+      return json({ sync: { customerId: customer } });
     const entity = Object.keys(plural).find((name) =>
       path.startsWith(`/api/${plural[name]}/`),
     );
     const scoped = identityOf(options.cookie) !== 'administrator';
-    const rows = scoped ? inside[entity] : [...inside[entity], ...outside[entity]];
+    const rows = scoped
+      ? inside[entity]
+      : [...inside[entity], ...outside[entity]];
     if (path === `/api/${plural[entity]}/query`)
       return json({
         page: {
@@ -1434,10 +1472,14 @@ test('T4 every scoped reader holds its own session, and an outside frame at a re
       });
     if (path === `/api/${plural[entity]}/by-ids`) {
       const sent = JSON.parse(JSON.stringify(options.body));
-      const answered = sent[bodyField[entity]].filter((id) => rows.includes(id));
+      const answered = sent[bodyField[entity]].filter((id) =>
+        rows.includes(id),
+      );
       return json({ rows: answered.map((id) => ({ [idField[entity]]: id })) });
     }
-    throw new Error(`The scoped stream pass called an unexpected path: ${path}`);
+    throw new Error(
+      `The scoped stream pass called an unexpected path: ${path}`,
+    );
   };
   const transport = () => ({
     timeoutMs: 100,
@@ -1478,19 +1520,17 @@ test('T4 every scoped reader holds its own session, and an outside frame at a re
     },
   });
   sessions = [2];
-  const record = await withClock(
-    { nanos: 0n, step: 1_000_000n },
-    () =>
-      measureScopedStreamTiming({
-        request,
-        ca: 'ca',
-        publicOrigin,
-        redis: fakeRedis(false),
-        customerId: customer,
-        identity: 'tech-lee',
-        sessions,
-        transport: transport(),
-      }),
+  const record = await withClock({ nanos: 0n, step: 1_000_000n }, () =>
+    measureScopedStreamTiming({
+      request,
+      ca: 'ca',
+      publicOrigin,
+      redis: fakeRedis(false),
+      customerId: customer,
+      identity: 'tech-lee',
+      sessions,
+      transport: transport(),
+    }),
   );
   // One sign-in per reader, and every reader carries its own cookie.
   const readerCookies = opened.map((reader) => reader.cookie);
@@ -1531,14 +1571,45 @@ test('T5 the access read pass reaches each E4 limit before its first timed sampl
   const publicOrigin = 'https://cc.example';
   const customer = 'C0exampletenant';
   const units = [
-    { orgUnitId: 'unit-1', orgUnitPath: '/Schools/Smith', name: 'Smith', parentOrgUnitId: null },
-    { orgUnitId: 'unit-2', orgUnitPath: '/Schools/Jones', name: 'Jones', parentOrgUnitId: null },
+    {
+      orgUnitId: 'unit-1',
+      orgUnitPath: '/Schools/Smith',
+      name: 'Smith',
+      parentOrgUnitId: null,
+    },
+    {
+      orgUnitId: 'unit-2',
+      orgUnitPath: '/Schools/Jones',
+      name: 'Jones',
+      parentOrgUnitId: null,
+    },
   ];
   const state = {
     roles: [
-      { roleId: randomUUID(), name: 'Platform Admin', builtin: 'platform-admin', permissionCount: 14, assignmentCount: 0, revision: 1 },
-      { roleId: randomUUID(), name: 'Asset Super Admin', builtin: 'asset-super-admin', permissionCount: 14, assignmentCount: 0, revision: 1 },
-      { roleId: randomUUID(), name: 'Building Technician', builtin: null, permissionCount: 7, assignmentCount: 1, revision: 1 },
+      {
+        roleId: randomUUID(),
+        name: 'Platform Admin',
+        builtin: 'platform-admin',
+        permissionCount: 14,
+        assignmentCount: 0,
+        revision: 1,
+      },
+      {
+        roleId: randomUUID(),
+        name: 'Asset Super Admin',
+        builtin: 'asset-super-admin',
+        permissionCount: 14,
+        assignmentCount: 0,
+        revision: 1,
+      },
+      {
+        roleId: randomUUID(),
+        name: 'Building Technician',
+        builtin: null,
+        permissionCount: 7,
+        assignmentCount: 1,
+        revision: 1,
+      },
     ],
     collections: [],
     assignments: [],
@@ -1556,7 +1627,11 @@ test('T5 the access read pass reaches each E4 limit before its first timed sampl
   const writes = [];
   const reads = [];
   let chosen = null;
-  const json = (body, status = 200) => ({ status, text: JSON.stringify(body), headers: {} });
+  const json = (body, status = 200) => ({
+    status,
+    text: JSON.stringify(body),
+    headers: {},
+  });
   const identityOf = (cookie) => {
     const match = /__Host-cc-session=session-([a-z-]+)/.exec(cookie ?? '');
     return match ? match[1] : 'anonymous';
@@ -1574,11 +1649,21 @@ test('T5 the access read pass reaches each E4 limit before its first timed sampl
     }));
   const assignmentRows = (principalId) =>
     state.assignments
-      .filter((item) => principalId === undefined || item.principalId === principalId)
+      .filter(
+        (item) => principalId === undefined || item.principalId === principalId,
+      )
       .map((item) => ({
         assignmentId: item.assignmentId,
-        principal: { id: item.principalId, displayName: 'Lee Tran', enabled: true },
-        role: { roleId: item.roleId, name: 'Building Technician', builtin: null },
+        principal: {
+          id: item.principalId,
+          displayName: 'Lee Tran',
+          enabled: true,
+        },
+        role: {
+          roleId: item.roleId,
+          name: 'Building Technician',
+          builtin: null,
+        },
         collection: {
           collectionId: item.collectionId,
           name: 'Timing collection',
@@ -1617,7 +1702,8 @@ test('T5 the access read pass reaches each E4 limit before its first timed sampl
       };
     if (path === '/api/auth/session')
       return json({ csrfToken: 'a'.repeat(64), identity: { id: scopedId } });
-    if (path === '/api/devices/sync') return json({ sync: { customerId: customer } });
+    if (path === '/api/devices/sync')
+      return json({ sync: { customerId: customer } });
     const method = options.method ?? 'GET';
     if (method === 'POST') {
       writes.push(path);
@@ -1635,14 +1721,20 @@ test('T5 the access read pass reaches each E4 limit before its first timed sampl
           assignmentCount: 0,
           revision: 1,
         });
-        return json({ receiptId: randomUUID(), correlationId: randomUUID() }, 201);
+        return json(
+          { receiptId: randomUUID(), correlationId: randomUUID() },
+          201,
+        );
       }
       if (path === '/api/access/collections') {
         state.collections.push({
           collectionId: randomUUID(),
           name: body.name,
         });
-        return json({ receiptId: randomUUID(), correlationId: randomUUID() }, 201);
+        return json(
+          { receiptId: randomUUID(), correlationId: randomUUID() },
+          201,
+        );
       }
       if (path === '/api/access/assignments') {
         if (failures.assignments > 0 && state.assignments.length >= 10) {
@@ -1657,7 +1749,10 @@ test('T5 the access read pass reaches each E4 limit before its first timed sampl
           roleId: body.roleId,
           collectionId: body.collectionId,
         });
-        return json({ receiptId: randomUUID(), correlationId: randomUUID() }, 201);
+        return json(
+          { receiptId: randomUUID(), correlationId: randomUUID() },
+          201,
+        );
       }
       throw new Error(`The access read pass wrote an unexpected path: ${path}`);
     }
@@ -1744,10 +1839,28 @@ test('T5 a limit answer before the E4 maximum, or a short list after it, fails t
   const customer = 'C0exampletenant';
   let chosen = null;
   const roles = [
-    { roleId: randomUUID(), name: 'Platform Admin', builtin: 'platform-admin', permissionCount: 14, assignmentCount: 0, revision: 1 },
-    { roleId: randomUUID(), name: 'Building Technician', builtin: null, permissionCount: 7, assignmentCount: 1, revision: 1 },
+    {
+      roleId: randomUUID(),
+      name: 'Platform Admin',
+      builtin: 'platform-admin',
+      permissionCount: 14,
+      assignmentCount: 0,
+      revision: 1,
+    },
+    {
+      roleId: randomUUID(),
+      name: 'Building Technician',
+      builtin: null,
+      permissionCount: 7,
+      assignmentCount: 1,
+      revision: 1,
+    },
   ];
-  const json = (body, status = 200) => ({ status, text: JSON.stringify(body), headers: {} });
+  const json = (body, status = 200) => ({
+    status,
+    text: JSON.stringify(body),
+    headers: {},
+  });
   const request = async (url, options = {}) => {
     const target = url instanceof URL ? url : new URL(String(url));
     const path = `${target.pathname}${target.search}`;
@@ -1782,7 +1895,8 @@ test('T5 a limit answer before the E4 maximum, or a short list after it, fails t
         csrfToken: 'a'.repeat(64),
         identity: { id: randomUUID() },
       });
-    if (path === '/api/devices/sync') return json({ sync: { customerId: customer } });
+    if (path === '/api/devices/sync')
+      return json({ sync: { customerId: customer } });
     if (path === '/api/access/roles' && (options.method ?? 'GET') === 'POST')
       return json({ reason: 'limit-reached' }, 400);
     if (path === '/api/access/roles') return json({ items: roles });
@@ -1801,7 +1915,14 @@ test('T5 a limit answer before the E4 maximum, or a short list after it, fails t
 
   // A list that stays short after the setup fails the pass.
   const short = [
-    { roleId: randomUUID(), name: 'Platform Admin', builtin: 'platform-admin', permissionCount: 14, assignmentCount: 0, revision: 1 },
+    {
+      roleId: randomUUID(),
+      name: 'Platform Admin',
+      builtin: 'platform-admin',
+      permissionCount: 14,
+      assignmentCount: 0,
+      revision: 1,
+    },
   ];
   const shortRequest = async (url, options = {}) => {
     const target = url instanceof URL ? url : new URL(String(url));
@@ -1831,10 +1952,17 @@ test('T5 a limit answer before the E4 maximum, or a short list after it, fails t
         },
       };
     if (path === '/api/auth/session')
-      return json({ csrfToken: 'a'.repeat(64), identity: { id: randomUUID() } });
-    if (path === '/api/devices/sync') return json({ sync: { customerId: customer } });
+      return json({
+        csrfToken: 'a'.repeat(64),
+        identity: { id: randomUUID() },
+      });
+    if (path === '/api/devices/sync')
+      return json({ sync: { customerId: customer } });
     if (path === '/api/access/roles' && (options.method ?? 'GET') === 'POST')
-      return json({ receiptId: randomUUID(), correlationId: randomUUID() }, 201);
+      return json(
+        { receiptId: randomUUID(), correlationId: randomUUID() },
+        201,
+      );
     // The list never grows past one row.
     if (path === '/api/access/roles') return json({ items: short });
     throw new Error(`The access read pass reached an unexpected path: ${path}`);
@@ -1870,7 +1998,8 @@ test('T6 each new record passes the record guard and refuses a customer, a mail 
   ])
     assert.throws(() => cleanRecord({ clean, ...value }, customer));
   // The three records of the timing run hold none of those values.
-  const folder = process.env.CC_ENTITY_KIT_TIMING_OUTPUT ?? 'dist/client-review';
+  const folder =
+    process.env.CC_ENTITY_KIT_TIMING_OUTPUT ?? 'dist/client-review';
   const { readdir, readFile } = await import('node:fs/promises');
   const { join } = await import('node:path');
   const names = (await readdir(folder)).filter(
