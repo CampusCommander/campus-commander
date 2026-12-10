@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
+import https from 'node:https';
 import test from 'node:test';
 import {
   cleanRecord,
@@ -382,10 +384,23 @@ async function feedHarness({ leak = false } = {}) {
   };
   const readers = [];
   const published = [];
+  // The feed-open transport calls of the pass. The controlled clock advances by
+  // the step of one open, so the measured span must equal it.
+  const opens = [];
+  const closes = [];
+  const clock = { nanos: 0n };
+  const openStep = 3_000_000n;
   const transport = {
     timeoutMs: 50,
-    async openStatus() {
-      return { status: 200, close: () => undefined };
+    async openStatus({ cookie }) {
+      opens.push(cookie);
+      clock.nanos += openStep;
+      return {
+        status: 200,
+        close: () => {
+          closes.push(cookie);
+        },
+      };
     },
     openReader({ cookie, expected }) {
       const identity = String(cookie).replace(
@@ -439,9 +454,184 @@ async function feedHarness({ leak = false } = {}) {
     signIns,
     readers,
     published,
+    opens,
+    closes,
+    clock,
+    openStep,
     transport,
     redis,
     request,
+  };
+}
+
+/**
+ * The production frame parser over a fake HTTPS transport. The server emits the whole
+ * outside-containing batch first and the matching scoped frame second, so only a
+ * latched violation refuses the run (Scope 12, T2). It makes no network call.
+ */
+async function productionFeedHarness({ leak }) {
+  const { mkdtemp } = await import('node:fs/promises');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  process.env.CC_ENTITY_KIT_TIMING_OUTPUT = await mkdtemp(
+    join(tmpdir(), 'feed-parser-'),
+  );
+  const publicOrigin = 'https://cc.example';
+  const customer = 'C0000001';
+  const page = {
+    device: [
+      'device-0',
+      'device-1',
+      'device-2',
+      'device-3',
+      'device-4',
+      'device-5',
+    ],
+    user: ['user-0', 'user-1', 'user-2', 'user-3', 'user-4', 'user-5'],
+  };
+  const field = { device: 'deviceId', user: 'userId' };
+  const scope = {
+    device: page.device.filter((_, index) => index % 2 === 1),
+    user: page.user.filter((_, index) => index % 2 === 1),
+  };
+  const inside = new Set([...scope.device, ...scope.user]);
+  const coverage = {
+    administrator: [
+      { action: 'devices:read', coverage: 'all' },
+      { action: 'users:read', coverage: 'all' },
+    ],
+    'tech-lee': [
+      { action: 'devices:read', coverage: 'scoped' },
+      { action: 'users:read', coverage: 'scoped' },
+    ],
+  };
+  const json = (body, status = 200) => ({
+    status,
+    text: JSON.stringify(body),
+    headers: {},
+  });
+  let pendingIdentity = null;
+  const request = async (url, options = {}) => {
+    const target = url instanceof URL ? url : new URL(String(url));
+    const path = target.pathname;
+    if (path === '/api/auth/login') {
+      pendingIdentity = null;
+      return {
+        status: 303,
+        text: '',
+        headers: {
+          'set-cookie': ['cc-oidc=1; Path=/'],
+          location: 'https://provider.example/authorize?state=1',
+        },
+      };
+    }
+    if (target.origin !== publicOrigin) {
+      pendingIdentity = target.searchParams.get('review_identity');
+      return {
+        status: 303,
+        text: '',
+        headers: { location: `${publicOrigin}/api/auth/callback?state=1` },
+      };
+    }
+    if (path === '/api/auth/callback')
+      return {
+        status: 303,
+        text: '',
+        headers: {
+          'set-cookie': [
+            `__Host-cc-session=session-${pendingIdentity}; Path=/`,
+          ],
+          location: `${publicOrigin}/`,
+        },
+      };
+    if (path === '/api/auth/session') {
+      const identity = String(options.cookie ?? '').replace(
+        /^__Host-cc-session=session-/,
+        '',
+      );
+      return json({
+        csrfToken: 'a'.repeat(64),
+        identity: { id: 'p-1', assetCoverage: coverage[identity] },
+      });
+    }
+    if (path === '/api/devices/query' || path === '/api/users/query') {
+      const entity = path.includes('devices') ? 'device' : 'user';
+      return json({
+        page: {
+          matching: page[entity].length,
+          rows: page[entity].map((id) => ({ [field[entity]]: id })),
+        },
+      });
+    }
+    if (path === '/api/devices/by-ids' || path === '/api/users/by-ids') {
+      const entity = path.includes('devices') ? 'device' : 'user';
+      return json({
+        rows: scope[entity].map((id) => ({ [field[entity]]: id })),
+      });
+    }
+    throw new Error(`The feed pass called an unexpected path: ${path}`);
+  };
+  const store = [];
+  const counts = { outside: 0, matching: 0 };
+  const previous = https.request;
+  https.request = (options, callback) => {
+    const response = new EventEmitter();
+    response.statusCode = 200;
+    response.setEncoding = () => undefined;
+    const stream = new EventEmitter();
+    const entry = {
+      response,
+      scoped: String(options.headers.cookie).endsWith('tech-lee'),
+    };
+    stream.end = () => {
+      store.push(entry);
+      callback(response);
+    };
+    stream.destroy = () => {
+      const index = store.indexOf(entry);
+      if (index >= 0) store.splice(index, 1);
+      response.removeAllListeners();
+    };
+    return stream;
+  };
+  const redis = {
+    async publish(channel, payload) {
+      const event = JSON.parse(payload);
+      for (const entry of store) {
+        const emit = (frame) =>
+          entry.response.emit(
+            'data',
+            `event: entity-batch\ndata: ${JSON.stringify(frame)}\n\n`,
+          );
+        if (!entry.scoped) {
+          emit(event);
+          continue;
+        }
+        // The violating frame comes first, and the matching scoped frame follows it.
+        if (leak) {
+          emit(event);
+          counts.outside += 1;
+        }
+        emit({ ...event, ids: event.ids.filter((id) => inside.has(id)) });
+        counts.matching += 1;
+      }
+      return store.length;
+    },
+  };
+  return {
+    request,
+    redis,
+    customer,
+    publicOrigin,
+    store,
+    counts,
+    transport: {
+      timeoutMs: 100,
+      openStatus: async () => ({ status: 200, close: () => undefined }),
+    },
+    restore: () => {
+      https.request = previous;
+    },
   };
 }
 
@@ -449,15 +639,24 @@ test('T1 the feed pass signs in as each identity, times the open to 200, and the
   const { readFile } = await import('node:fs/promises');
   const { join } = await import('node:path');
   const harness = await feedHarness();
-  const records = await measureFeedTiming({
-    request: harness.request,
-    ca: 'ca',
-    publicOrigin: harness.publicOrigin,
-    redis: harness.redis,
-    customerId: harness.customer,
-    identities: ['administrator', 'tech-lee'],
-    transport: harness.transport,
-  });
+  // A controlled clock: the only advance is the step of one feed open, so every
+  // feed-open sample must measure the awaited transport call, not an immediate answer.
+  const realHrtime = process.hrtime.bigint;
+  process.hrtime.bigint = () => harness.clock.nanos;
+  let records;
+  try {
+    records = await measureFeedTiming({
+      request: harness.request,
+      ca: 'ca',
+      publicOrigin: harness.publicOrigin,
+      redis: harness.redis,
+      customerId: harness.customer,
+      identities: ['administrator', 'tech-lee'],
+      transport: harness.transport,
+    });
+  } finally {
+    process.hrtime.bigint = realHrtime;
+  }
 
   // The pass signs in as each identity once.
   assert.deepEqual(harness.signIns, ['administrator', 'tech-lee']);
@@ -475,6 +674,34 @@ test('T1 the feed pass signs in as each identity, times the open to 200, and the
   assert.equal(byIdCalls.length, 2);
   for (const call of byIdCalls)
     assert.equal(call.cookie, '__Host-cc-session=session-tech-lee');
+
+  // The feed-open transport: every open of both identity cookies is closed, and the
+  // measured span equals the controlled step of the awaited call.
+  assert.equal(harness.opens.length, 2 * 2 * 210);
+  assert.equal(harness.closes.length, harness.opens.length);
+  for (const identity of ['administrator', 'tech-lee']) {
+    const cookie = `__Host-cc-session=session-${identity}`;
+    assert.equal(
+      harness.opens.filter((value) => value === cookie).length,
+      2 * 210,
+    );
+    assert.equal(
+      harness.closes.filter((value) => value === cookie).length,
+      2 * 210,
+    );
+  }
+  for (const record of records) {
+    for (const row of record.operations.filter(
+      (entry) => entry.operation === 'feed-open',
+    )) {
+      assert.equal(
+        row.minMs,
+        3,
+        'The measured span starts before the open call.',
+      );
+      assert.equal(row.maxMs, 3, 'The measured span ends after the open call.');
+    }
+  }
 
   assert.deepEqual(
     records.map((record) => record.identity),
@@ -558,4 +785,54 @@ test('T2 a scoped frame that holds an outside ID fails the pass', async () => {
     }),
     /did not arrive within 50 ms/,
   );
+});
+
+test('T2 the production parser refuses an outside frame even when a matching frame follows', async () => {
+  const leak = await productionFeedHarness({ leak: true });
+  try {
+    await assert.rejects(
+      measureFeedTiming({
+        request: leak.request,
+        ca: 'ca',
+        publicOrigin: leak.publicOrigin,
+        redis: leak.redis,
+        customerId: leak.customer,
+        identities: ['administrator', 'tech-lee'],
+        transport: leak.transport,
+      }),
+      /outside the scope/,
+    );
+    // The matching frames did arrive after the violating ones, and the latch refused them.
+    assert.ok(leak.counts.outside > 0, 'The violation frames were delivered.');
+    assert.ok(
+      leak.counts.matching > 0,
+      'A matching frame followed the violation.',
+    );
+    assert.equal(leak.store.length, 0, 'Every reader closed.');
+  } finally {
+    leak.restore();
+  }
+
+  // The clean control: the same parser and transport, without a violating frame.
+  const clean = await productionFeedHarness({ leak: false });
+  try {
+    const records = await measureFeedTiming({
+      request: clean.request,
+      ca: 'ca',
+      publicOrigin: clean.publicOrigin,
+      redis: clean.redis,
+      customerId: clean.customer,
+      identities: ['administrator', 'tech-lee'],
+      transport: clean.transport,
+    });
+    assert.deepEqual(
+      records.map((record) => record.identity),
+      ['administrator', 'tech-lee'],
+    );
+    assert.equal(clean.counts.outside, 0);
+    assert.ok(clean.counts.matching > 0, 'The matching frames were delivered.');
+    assert.equal(clean.store.length, 0, 'Every reader closed.');
+  } finally {
+    clean.restore();
+  }
 });

@@ -297,6 +297,46 @@ test('C1 the controller wires both ports and both feeds to the scoped reads', as
   assert.equal(stream.calls.scopedSync[0][0], 'device');
   assert.equal(stream.calls.scopedSync[0][1], scopedReader);
   assert.deepEqual(stream.calls.scopedSync[0][2], deviceSync);
+
+  // The users feed wires its own two readers to the users service, not to the device one.
+  const userFeed = stream.listeners[2];
+  assert.ok(userFeed, 'The users feed subscribes.');
+  userFeed.event({
+    type: 'entity-batch',
+    entityType: 'user',
+    ids: ['u1', 'u2'],
+    removedIds: ['u3', 'u4'],
+  });
+  await until(() => frames(stream.response).length >= 3);
+  assert.deepEqual(frames(stream.response)[2], {
+    name: 'entity-batch',
+    data: {
+      type: 'entity-batch',
+      entityType: 'user',
+      ids: ['u1'],
+      removedIds: ['u3'],
+    },
+  });
+  assert.equal(stream.calls.scopedIds.length, 2);
+  const [userEntity, userScopeState, userCustomer, userIds] =
+    stream.calls.scopedIds[1];
+  assert.equal(userEntity, 'user');
+  // The users feed holds the user scope that the gated read answered.
+  assert.equal(userScopeState, userScope);
+  assert.equal(userCustomer, CUSTOMER);
+  assert.deepEqual(userIds, ['u1', 'u2', 'u3', 'u4']);
+
+  userFeed.event({
+    type: 'full-sync',
+    entityType: 'user',
+    sync: userSync,
+  });
+  await until(() => frames(stream.response).length >= 4);
+  assert.equal(frames(stream.response)[3].data.sync.userCount, 1);
+  assert.equal(stream.calls.scopedSync.length, 2);
+  assert.equal(stream.calls.scopedSync[1][0], 'user');
+  assert.equal(stream.calls.scopedSync[1][1], scopedReader);
+  assert.deepEqual(stream.calls.scopedSync[1][2], userSync);
 });
 
 test('C2 a session without a coverage entry receives the job feed alone after one denial row', async (t) => {

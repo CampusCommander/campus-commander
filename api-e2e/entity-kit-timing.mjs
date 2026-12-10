@@ -140,10 +140,21 @@ async function contractsOfTheCommit() {
   };
 }
 
-/** One HTTP frame parser over one open event stream. */
-function openEventStream({ ca, publicOrigin, cookie, expected }) {
+/**
+ * One HTTP frame parser over one open event stream. `refuseOutside` marks a scoped
+ * reader: a batch frame that holds one ID outside `expected` latches a violation,
+ * and no later matching frame can clear it (Scope 12, T2).
+ */
+function openEventStream({
+  ca,
+  publicOrigin,
+  cookie,
+  expected,
+  refuseOutside,
+}) {
   const state = {
     matched: { device: 0, user: 0 },
+    violations: [],
     waiters: [],
     status: null,
     error: null,
@@ -181,8 +192,21 @@ function openEventStream({ ca, publicOrigin, cookie, expected }) {
           const entityType = event?.entityType;
           if (entityType !== 'device' && entityType !== 'user') continue;
           const ids = frameIds(event);
-          if (ids === null || ids.length !== expected[entityType].length)
-            continue;
+          if (ids === null) continue;
+          // One scoped frame with one outside ID refuses the whole run, even when a
+          // matching frame follows it. The violation never counts as a match.
+          if (refuseOutside === true) {
+            const allowed = expected?.[entityType];
+            if (
+              !Array.isArray(allowed) ||
+              ids.some((id) => !allowed.includes(id))
+            ) {
+              state.violations.push({ entityType, ids });
+              for (const notify of [...state.waiters]) notify();
+              continue;
+            }
+          }
+          if (ids.length !== expected[entityType].length) continue;
           if (!ids.every((id, index) => id === expected[entityType][index]))
             continue;
           state.matched[entityType] += 1;
@@ -234,8 +258,19 @@ function openStatusStream({ ca, publicOrigin, cookie }) {
   });
 }
 
+/** The error of a scoped reader that received one ID outside the open scope. */
+function scopeViolationError(state) {
+  const violation = state.violations?.[0];
+  return new Error(
+    `The scoped ${violation?.entityType ?? 'entity'} stream held an ID outside the scope.`,
+  );
+}
+
 /** Resolve when the stream holds one more matching frame of the entity type. */
 function waitForBatch(state, entityType, target, timeoutMs) {
+  // A latched violation refuses the run before any later matching frame counts.
+  if (state.violations?.length)
+    return Promise.reject(scopeViolationError(state));
   if (state.matched[entityType] >= target) return Promise.resolve();
   return new Promise((resolve, reject) => {
     const finish = () => {
@@ -244,6 +279,11 @@ function waitForBatch(state, entityType, target, timeoutMs) {
       if (index >= 0) state.waiters.splice(index, 1);
     };
     const settle = () => {
+      if (state.violations?.length) {
+        finish();
+        reject(scopeViolationError(state));
+        return;
+      }
       if (state.matched[entityType] < target) return;
       finish();
       resolve();
@@ -337,6 +377,11 @@ export async function timeStreamOperation({
         timeoutMs,
       });
       if (index >= warmupRounds) taken[entity].push(elapsed);
+    }
+    // A violation that lands after its matching frame still refuses the run: the
+    // latch is checked for every reader before the operation answers.
+    for (const state of group) {
+      if (state.violations?.length) throw scopeViolationError(state);
     }
     return taken;
   } finally {
@@ -749,6 +794,9 @@ export async function measureFeedTiming({
         publicOrigin,
         cookie: session.cookie,
         expected: wanted,
+        // Only the scoped identity answers a scope violation. The administrator
+        // expects the whole batch, so an unexpected ID there is not a leak.
+        refuseOutside: identity === scopedIdentity,
       });
       try {
         const deadline = Date.now() + 30_000;
