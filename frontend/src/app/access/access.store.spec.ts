@@ -471,7 +471,11 @@ it('fences a valid create, save, and delete body that settles after a session ch
 });
 
 it('fences a create, save, and delete refusal that settles after a session change', async () => {
-  const answers = [streamedAnswer(409), streamedAnswer(409), streamedAnswer(409)];
+  const answers = [
+    streamedAnswer(409),
+    streamedAnswer(409),
+    streamedAnswer(409),
+  ];
   const request = vi.fn(async (path: string) =>
     path === '/api/access/collections'
       ? answers[0].response
