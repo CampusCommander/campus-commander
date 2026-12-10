@@ -2629,15 +2629,93 @@ async function runCatalog(context) {
   await runAttack('S14', 'The retained-failure sequence', async (rec) => {
     const [deviceId] = takeDevices(1);
     const device = await db.device(deviceId);
-    /** Grant one review identity devices:read at platform scope through an invitation. */
-    const inviteReader = async (identity, label) => {
-      const already = await db.row(
-        `SELECT 1 FROM cc.application_grants g
-           JOIN cc.application_principals p ON p.id=g.principal_id
-          WHERE p.subject=$1 AND g.action='devices:read'`,
-        [identity],
+    // S1 design 3.7: an invitation holds no asset action. One collection on the root OrgUnit
+    // with Include descendants, one role with devices:read, and one assignment for each reader
+    // grant the read that the invitation granted at the base.
+    const walkDomain = 'S14 Domain';
+    const deviceReadRole = 'S14 Device Read';
+    const orgUnits = await apiJson(admin, '/api/access/org-units');
+    const root = orgUnits.units.find((unit) => unit.parentOrgUnitId === null);
+    assert.ok(root, 'The access hierarchy holds no root OrgUnit.');
+    const collectionList = await apiJson(admin, '/api/access/collections');
+    const existingCollection = collectionList.items.find(
+      (item) => item.name === walkDomain,
+    );
+    const collectionId = existingCollection
+      ? existingCollection.collectionId
+      : (
+          await apiJson(
+            admin,
+            '/api/access/collections',
+            {
+              method: 'POST',
+              body: {
+                name: walkDomain,
+                entries: [
+                  { orgUnitId: root.orgUnitId, includeDescendants: true },
+                ],
+              },
+            },
+            [201],
+          )
+        ).collection.collectionId;
+    const roleList = await apiJson(admin, '/api/access/roles');
+    const existingRole = roleList.items.find(
+      (item) => item.name === deviceReadRole,
+    );
+    const roleId = existingRole
+      ? existingRole.roleId
+      : (
+          await apiJson(
+            admin,
+            '/api/access/roles',
+            {
+              method: 'POST',
+              body: { name: deviceReadRole, permissions: ['devices:read'] },
+            },
+            [201],
+          )
+        ).role.roleId;
+    const assignments = async () =>
+      (await apiJson(admin, '/api/access/assignments?offset=0&limit=100'))
+        .items;
+    const grantedActions = async (session) =>
+      (
+        await db.query(
+          `SELECT ra.action FROM cc.access_assignments a
+             JOIN cc.access_role_actions ra ON ra.role_id=a.role_id
+            WHERE a.principal_id=$1 ORDER BY ra.action`,
+          [session.identityId],
+        )
+      ).rows.map((row) => row.action);
+    const rowsOf = async (session, action) =>
+      (
+        await db.query(
+          `SELECT 1 FROM cc.access_assignments a
+             JOIN cc.access_role_actions ra ON ra.role_id=a.role_id
+            WHERE a.principal_id=$1 AND ra.action=$2`,
+          [session.identityId, action],
+        )
+      ).rowCount;
+    const holds = async (session, action) =>
+      (await rowsOf(session, action)) === 1;
+    /** Find one review identity in the platform user list, or answer null when it is absent. */
+    const findPrincipal = async (identity) => {
+      const principals = await apiJson(
+        admin,
+        '/api/platform-users?offset=0&limit=100',
       );
-      if (already === undefined) {
+      return principals.items.find((one) => one.subject === identity) ?? null;
+    };
+    /**
+     * Grant devices:read to one review identity by assignment.
+     *
+     * An absent identity is invited with no permission first. An existing identity is never
+     * invited, because the duplicate-identity refusal would come before the assignment probe.
+     */
+    const inviteReader = async (identity, label) => {
+      let principal = await findPrincipal(identity);
+      if (!principal) {
         const created = await apiJson(
           admin,
           '/api/auth/invitations',
@@ -2647,7 +2725,7 @@ async function runCatalog(context) {
               label,
               expectedSubject: identity,
               expiresInHours: 1,
-              grants: [{ action: 'devices:read', scope: { kind: 'platform' } }],
+              grants: [],
             },
           },
           [201],
@@ -2685,16 +2763,32 @@ async function runCatalog(context) {
           },
           [200, 201],
         );
+        principal = await findPrincipal(identity);
+        assert.ok(principal, `The platform user ${identity} is missing.`);
       }
+      const already = (await assignments()).some(
+        (row) =>
+          row.assignmentId &&
+          row.principal.id === principal.id &&
+          row.role.roleId === roleId,
+      );
+      if (!already)
+        await apiJson(
+          admin,
+          '/api/access/assignments',
+          {
+            method: 'POST',
+            body: {
+              principalId: principal.id,
+              roleId,
+              collectionId,
+            },
+          },
+          [201],
+        );
+      // The assignment create steps the permission version, so the reader signs in after it.
       const session = await sessions.signIn(identity);
-      const actions = (
-        await db.query(
-          `SELECT g.action FROM cc.application_grants g
-            WHERE g.principal_id=$1 ORDER BY g.action`,
-          [session.identityId],
-        )
-      ).rows.map((row) => row.action);
-      rec.observe(`actions.${identity}`, actions);
+      rec.observe(`actions.${identity}`, await grantedActions(session));
       return session;
     };
     const readerA = await inviteReader('review-recipient', 'Review recipient');
@@ -2703,35 +2797,21 @@ async function runCatalog(context) {
     const readerB = await inviteReader('review-observer', 'Review observer');
     rec.check(
       'A holds devices:read without jobs:read',
-      (
-        await db.query(
-          `SELECT 1 FROM cc.application_grants WHERE principal_id=$1 AND action='jobs:read'`,
-          [readerA.identityId],
-        )
-      ).rowCount === 0 &&
-        (
-          await db.query(
-            `SELECT 1 FROM cc.application_grants WHERE principal_id=$1 AND action='devices:read'`,
-            [readerA.identityId],
-          )
-        ).rowCount === 1,
-      rec.observations['actions.review-recipient'],
+      (await holds(readerA, 'devices:read')) &&
+        (await rowsOf(readerA, 'jobs:read')) === 0,
+      {
+        actions: rec.observations['actions.review-recipient'],
+        jobsReadRows: await rowsOf(readerA, 'jobs:read'),
+      },
     );
     rec.check(
       'B holds devices:read without jobs:read',
-      (
-        await db.query(
-          `SELECT 1 FROM cc.application_grants WHERE principal_id=$1 AND action='jobs:read'`,
-          [readerB.identityId],
-        )
-      ).rowCount === 0 &&
-        (
-          await db.query(
-            `SELECT 1 FROM cc.application_grants WHERE principal_id=$1 AND action='devices:read'`,
-            [readerB.identityId],
-          )
-        ).rowCount === 1,
-      rec.observations['actions.review-observer'],
+      (await holds(readerB, 'devices:read')) &&
+        (await rowsOf(readerB, 'jobs:read')) === 0,
+      {
+        actions: rec.observations['actions.review-observer'],
+        jobsReadRows: await rowsOf(readerB, 'jobs:read'),
+      },
     );
     // U2: the organization unit tree asks for every update action, so a person
     // who holds devices:read alone is refused, and the refusal comes from the

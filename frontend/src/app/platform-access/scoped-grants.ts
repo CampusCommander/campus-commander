@@ -15,7 +15,6 @@ import { DatePipe } from '@angular/common';
 import { MatButtonModule } from '@angular/material/button';
 import { MatCheckboxModule } from '@angular/material/checkbox';
 import {
-  actionSchema,
   actionScopeKinds,
   grantsForPreset,
   type Action,
@@ -25,7 +24,7 @@ import {
 import { AuthStore } from '../auth.store';
 import { CustomerStore } from '../customer-settings/customer.store';
 import { SchoolsStore } from '../schools/schools.store';
-import { actionLabels } from '../action-labels';
+import { actionLabels, grantEditorActions } from '../action-labels';
 
 export function sameResource(left: ResourceScope, right: ResourceScope) {
   if (left.kind !== right.kind) return false;
@@ -60,7 +59,7 @@ export class ScopedGrants {
   private readonly element = inject<ElementRef<HTMLElement>>(ElementRef);
   private readonly injector = inject(Injector);
   readonly selectedActions = computed(() =>
-    actionSchema.options.filter((action) => {
+    grantEditorActions.filter((action: Action) => {
       const scope = this.selected();
       return scope && actionScopeKinds[action].includes(scope.kind);
     }),

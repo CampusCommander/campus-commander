@@ -101,7 +101,6 @@ export function createInvitationScreen(options = {}) {
 
   const recipient = element({ role: 'textbox', label: 'Recipient name' });
   const signInId = element({ role: 'textbox', label: 'Sign-in ID' });
-  const permission = element({ role: 'checkbox', name: 'View devices' });
   const createButton = element({
     role: 'button',
     name: 'Create invitation',
@@ -123,7 +122,7 @@ export function createInvitationScreen(options = {}) {
       element({ role: 'heading', name: 'Platform invitations', level: 1 }),
       element({
         role: 'form',
-        children: [recipient, signInId, permission, createButton],
+        children: [recipient, signInId, createButton],
       }),
       linkField,
       element({ role: 'button', name: 'Refresh invitations' }),

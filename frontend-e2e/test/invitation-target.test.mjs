@@ -52,7 +52,7 @@ test('the link read answers the new value when the field changes after a delay',
     linkDelayMs: 40,
   });
   assert.equal(
-    await createInvitation(screen.page, ENVIRONMENT, PERSON, 'View devices'),
+    await createInvitation(screen.page, ENVIRONMENT, PERSON),
     CREATED,
   );
 });
@@ -64,7 +64,7 @@ test('the link read waits for the first link when the page shows none before the
     linkDelayMs: 30,
   });
   assert.equal(
-    await createInvitation(screen.page, ENVIRONMENT, PERSON, 'View devices'),
+    await createInvitation(screen.page, ENVIRONMENT, PERSON),
     CREATED,
   );
 });

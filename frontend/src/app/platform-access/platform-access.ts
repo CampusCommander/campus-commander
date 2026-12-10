@@ -11,6 +11,7 @@ import { FormsModule } from '@angular/forms';
 import { MatButtonModule } from '@angular/material/button';
 import { MatCheckboxModule } from '@angular/material/checkbox';
 import {
+  ASSET_ACTIONS,
   actionSchema,
   grantsForPreset,
   grantsSchema,
@@ -27,8 +28,12 @@ import {
   type PlatformPrincipal,
 } from '@campus/application-contracts';
 import { AuthStore } from '../auth.store';
-import { actionLabels } from '../action-labels';
+import { actionLabels, grantEditorActions } from '../action-labels';
 import { ScopedGrants } from './scoped-grants';
+
+/** An action of the asset catalog comes from an access assignment (S1 design 3.7). */
+const isAssetAction = (action: Action) =>
+  (ASSET_ACTIONS as readonly Action[]).includes(action);
 
 @Component({
   selector: 'app-platform-access',
@@ -51,6 +56,7 @@ export class PlatformAccess implements OnInit, OnDestroy {
     'diagnostics:run': 'Run installation diagnostics',
   };
   protected readonly actions = actionSchema.options;
+  protected readonly editorActions = grantEditorActions;
   protected readonly principals = signal<PlatformPrincipal[]>([]);
   protected readonly total = signal(0);
   protected readonly offset = signal(0);
@@ -94,7 +100,13 @@ export class PlatformAccess implements OnInit, OnDestroy {
       : undefined;
   }
   protected scopedCapacity() {
-    return 256 - this.actions.filter((action) => this.chosen[action]).length;
+    return 256 - this.reviewPlatformActions().length;
+  }
+  /** The platform grants that the review body sends (S1-Q3 option 1). */
+  private reviewPlatformActions(): Action[] {
+    if (this.actions.every((action) => this.chosen[action]))
+      return [...this.actions];
+    return grantEditorActions.filter((action: Action) => this.chosen[action]);
   }
   protected changeScopedGrants(grants: Grant[]) {
     this.scopedGrants.set(grants);
@@ -168,7 +180,10 @@ export class PlatformAccess implements OnInit, OnDestroy {
       void this.loadReceipts();
       this.enabled = principal.enabled;
       this.scopedGrants.set(
-        principal.grants.filter((grant) => grant.scope.kind !== 'platform'),
+        principal.grants.filter(
+          (grant: Grant) =>
+            grant.scope.kind !== 'platform' && !isAssetAction(grant.action),
+        ),
       );
       this.chosen = Object.fromEntries(
         principal.grants
@@ -225,9 +240,10 @@ export class PlatformAccess implements OnInit, OnDestroy {
     try {
       const grants = [
         ...this.scopedGrants(),
-        ...this.actions
-          .filter((action) => this.chosen[action])
-          .map((action) => ({ action, scope: { kind: 'platform' as const } })),
+        ...this.reviewPlatformActions().map((action) => ({
+          action,
+          scope: { kind: 'platform' as const },
+        })),
       ];
       if (!grantsSchema.safeParse(grants).success) {
         this.error.set(
@@ -313,6 +329,8 @@ export class PlatformAccess implements OnInit, OnDestroy {
         'You can only assign permissions that you hold. Check your selections.',
       'last-administrator':
         'At least one platform administrator must keep full access. Assign another administrator before removing these permissions.',
+      'asset-grant-refused':
+        'Device, user, and job permissions come from Access assignments. Remove them, or use the platform administrator preset.',
       forbidden:
         'Your current access does not permit this change. Reload your session or contact a platform administrator.',
     }[reason];
@@ -348,7 +366,8 @@ export class PlatformAccess implements OnInit, OnDestroy {
       this.selected.set(result.principal);
       this.scopedGrants.set(
         result.principal.grants.filter(
-          (grant) => grant.scope.kind !== 'platform',
+          (grant: Grant) =>
+            grant.scope.kind !== 'platform' && !isAssetAction(grant.action),
         ),
       );
       this.principals.update((items) =>

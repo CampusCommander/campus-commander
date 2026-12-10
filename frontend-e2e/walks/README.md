@@ -107,7 +107,7 @@ The owner direction of 2026-12-07 applies. Automated checks carry the depth. A b
 | `order.ts`            | The displayed column order, from the column index or the left edge                                                                                                       |
 | `fleet-status.ts`     | The sections, their rows, the count links, the sync lines, the banners, and the trees                                                                                    |
 | `job-settings.ts`     | Read the settings, restore the saved defaults, set the Quota wait limit, and restore the value                                                                           |
-| `people.ts`           | An invitation with one permission, accepted in a second context                                                                                                          |
+| `people.ts`           | An invitation without a permission, accepted in a second context, and one read assignment                                                                                |
 | `shots.ts`            | The screenshots of a step, named `<step id>-<name>.png`                                                                                                                  |
 | `scope-subtree.ts`    | The organization-unit subtree of one path, and the chip name that the Devices grid renders for it                                                                        |
 | `keys.ts`             | Tab movement, and the control that takes focus                                                                                                                           |
