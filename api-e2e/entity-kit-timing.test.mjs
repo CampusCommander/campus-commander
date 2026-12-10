@@ -1299,7 +1299,9 @@ test('T1 the scoped read pass times the five operations of both entities and fai
 test('T2 a scoped read sample covers its request only, with 200 samples for each run entity', async () => {
   const folder = await recordFolder('scoped-read-clock-');
   const harness = scopedReadHarness();
-  harness.unauthorized(1);
+  // The 21st by-ids request is the first recorded sample of scoped-row-reads: ten warm-up
+  // rounds of two entities come first. A 401 there proves the span leaves out the repeat.
+  harness.unauthorized(21);
   const record = await withClock(harness.clock, () =>
     measureScopedReadTiming({
       request: harness.request,
