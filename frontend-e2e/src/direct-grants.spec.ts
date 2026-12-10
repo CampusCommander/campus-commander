@@ -67,6 +67,10 @@ async function fixture(page: Page) {
           permissions: ['identity:read'],
           preferences: { theme: 'light', navigationCollapsed: false },
           grants: fullSet(),
+          assetCoverage: ASSET_ACTIONS.map((action) => ({
+            action,
+            coverage: 'all' as const,
+          })),
         },
         csrfToken: 'a'.repeat(64),
         expiresAt: new Date(Date.now() + 3600000).toISOString(),
