@@ -1,6 +1,6 @@
 {
-  "commit": "16a7381e283d51cee7541027337994941b45ba0c",
-  "date": "2026-12-10T19:47:01.988Z",
+  "commit": "5bb93cf2e6cbf36a72a4e6963f4834531ffdbffb",
+  "date": "2026-12-10T21:35:06.390Z",
   "nodeVersion": "v24.19.0",
   "cpuModel": "AMD Ryzen 9 9950X3D 16-Core Processor",
   "cpuCount": 32,
@@ -15,40 +15,40 @@
       "entity": "devices",
       "samples": 200,
       "warmups": 10,
-      "p95Ms": 25.77,
-      "medianMs": 21.51,
-      "minMs": 19.63,
-      "maxMs": 70.22
+      "p95Ms": 24.02,
+      "medianMs": 21.62,
+      "minMs": 19.16,
+      "maxMs": 56.33
     },
     {
       "operation": "grid-page-miss",
       "entity": "users",
       "samples": 200,
       "warmups": 10,
-      "p95Ms": 24.51,
-      "medianMs": 21.23,
-      "minMs": 19.29,
-      "maxMs": 71.13
+      "p95Ms": 25.08,
+      "medianMs": 21.05,
+      "minMs": 19.11,
+      "maxMs": 62.77
     },
     {
       "operation": "grid-page-hit",
       "entity": "devices",
       "samples": 200,
       "warmups": 10,
-      "p95Ms": 9.9,
-      "medianMs": 8.27,
-      "minMs": 7.24,
-      "maxMs": 52.82
+      "p95Ms": 11.19,
+      "medianMs": 8.36,
+      "minMs": 7.4,
+      "maxMs": 46.22
     },
     {
       "operation": "grid-page-hit",
       "entity": "users",
       "samples": 200,
       "warmups": 10,
-      "p95Ms": 10.41,
-      "medianMs": 8.76,
-      "minMs": 7.67,
-      "maxMs": 46.21
+      "p95Ms": 10.96,
+      "medianMs": 8.79,
+      "minMs": 7.84,
+      "maxMs": 16.59
     }
   ]
 }

@@ -1,6 +1,6 @@
 {
-  "commit": "16a7381e283d51cee7541027337994941b45ba0c",
-  "date": "2026-12-10T19:46:47.131Z",
+  "commit": "5bb93cf2e6cbf36a72a4e6963f4834531ffdbffb",
+  "date": "2026-12-10T21:34:51.492Z",
   "nodeVersion": "v24.19.0",
   "cpuModel": "AMD Ryzen 9 9950X3D 16-Core Processor",
   "cpuCount": 32,
@@ -16,110 +16,110 @@
       "entity": "devices",
       "samples": 200,
       "warmups": 10,
-      "p95Ms": 26.26,
-      "medianMs": 22.43,
-      "minMs": 20.24,
-      "maxMs": 60.33
+      "p95Ms": 26.58,
+      "medianMs": 21.55,
+      "minMs": 19.66,
+      "maxMs": 54.1
     },
     {
       "operation": "grid-page-miss",
       "entity": "users",
       "samples": 200,
       "warmups": 10,
-      "p95Ms": 28.14,
-      "medianMs": 21.77,
-      "minMs": 19.82,
-      "maxMs": 60.52
+      "p95Ms": 25.77,
+      "medianMs": 20.77,
+      "minMs": 19.2,
+      "maxMs": 59.14
     },
     {
       "operation": "grid-page-hit",
       "entity": "devices",
       "samples": 200,
       "warmups": 10,
-      "p95Ms": 11.15,
+      "p95Ms": 10.29,
+      "medianMs": 8.54,
+      "minMs": 7.46,
+      "maxMs": 14.03
+    },
+    {
+      "operation": "grid-page-hit",
+      "entity": "users",
+      "samples": 200,
+      "warmups": 10,
+      "p95Ms": 10.68,
       "medianMs": 9.01,
-      "minMs": 7.57,
-      "maxMs": 48.03
-    },
-    {
-      "operation": "grid-page-hit",
-      "entity": "users",
-      "samples": 200,
-      "warmups": 10,
-      "p95Ms": 11.28,
-      "medianMs": 9.6,
-      "minMs": 8.24,
-      "maxMs": 48.04
+      "minMs": 7.98,
+      "maxMs": 55.57
     },
     {
       "operation": "row-reads",
       "entity": "devices",
       "samples": 200,
       "warmups": 10,
-      "p95Ms": 18.06,
-      "medianMs": 15.39,
-      "minMs": 13.83,
-      "maxMs": 59.66
+      "p95Ms": 19.18,
+      "medianMs": 16.04,
+      "minMs": 14.57,
+      "maxMs": 57.05
     },
     {
       "operation": "row-reads",
       "entity": "users",
       "samples": 200,
       "warmups": 10,
-      "p95Ms": 20.73,
-      "medianMs": 17.94,
-      "minMs": 16.43,
-      "maxMs": 46.56
+      "p95Ms": 20.49,
+      "medianMs": 18.2,
+      "minMs": 16.51,
+      "maxMs": 52.85
     },
     {
       "operation": "selection-change",
       "entity": "devices",
       "samples": 200,
       "warmups": 10,
-      "p95Ms": 7.81,
-      "medianMs": 6.21,
-      "minMs": 4.63,
-      "maxMs": 49.6
+      "p95Ms": 6.87,
+      "medianMs": 6.13,
+      "minMs": 5.5,
+      "maxMs": 41.56
     },
     {
       "operation": "selection-change",
       "entity": "users",
       "samples": 200,
       "warmups": 10,
-      "p95Ms": 7.61,
-      "medianMs": 5.87,
-      "minMs": 4.93,
-      "maxMs": 43.41
+      "p95Ms": 6.53,
+      "medianMs": 5.83,
+      "minMs": 5.23,
+      "maxMs": 44.33
     },
     {
       "operation": "selection-resolve",
       "entity": "devices",
-      "samples": 200,
-      "warmups": 10,
-      "p95Ms": 5.36,
-      "medianMs": 4.6,
-      "minMs": 4.01,
-      "maxMs": 45.65
-    },
-    {
-      "operation": "selection-resolve",
-      "entity": "users",
       "samples": 200,
       "warmups": 10,
       "p95Ms": 5.21,
-      "medianMs": 4.52,
-      "minMs": 3.92,
-      "maxMs": 42.05
+      "medianMs": 4.57,
+      "minMs": 4.05,
+      "maxMs": 43.29
+    },
+    {
+      "operation": "selection-resolve",
+      "entity": "users",
+      "samples": 200,
+      "warmups": 10,
+      "p95Ms": 5.04,
+      "medianMs": 4.51,
+      "minMs": 4.07,
+      "maxMs": 8.31
     },
     {
       "operation": "stream-1",
       "entity": "devices",
       "samples": 200,
       "warmups": 10,
-      "p95Ms": 0.98,
-      "medianMs": 0.89,
+      "p95Ms": 1.05,
+      "medianMs": 0.88,
       "minMs": 0.79,
-      "maxMs": 1.17
+      "maxMs": 2.86
     },
     {
       "operation": "stream-1",
@@ -127,29 +127,29 @@
       "samples": 200,
       "warmups": 10,
       "p95Ms": 1,
-      "medianMs": 0.86,
-      "minMs": 0.76,
-      "maxMs": 2.04
+      "medianMs": 0.84,
+      "minMs": 0.74,
+      "maxMs": 1.27
     },
     {
       "operation": "stream-20",
       "entity": "devices",
       "samples": 200,
       "warmups": 10,
-      "p95Ms": 3.36,
-      "medianMs": 2.36,
-      "minMs": 1.84,
-      "maxMs": 43.43
+      "p95Ms": 3.03,
+      "medianMs": 2.23,
+      "minMs": 1.74,
+      "maxMs": 6.9
     },
     {
       "operation": "stream-20",
       "entity": "users",
       "samples": 200,
       "warmups": 10,
-      "p95Ms": 3.13,
-      "medianMs": 2.37,
-      "minMs": 1.84,
-      "maxMs": 4.37
+      "p95Ms": 3.29,
+      "medianMs": 2.21,
+      "minMs": 1.67,
+      "maxMs": 41.45
     }
   ]
 }

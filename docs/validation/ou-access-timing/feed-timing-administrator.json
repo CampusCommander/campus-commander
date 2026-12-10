@@ -1,6 +1,6 @@
 {
-  "commit": "16a7381e283d51cee7541027337994941b45ba0c",
-  "date": "2026-12-10T19:47:16.944Z",
+  "commit": "5bb93cf2e6cbf36a72a4e6963f4834531ffdbffb",
+  "date": "2026-12-10T21:35:21.994Z",
   "nodeVersion": "v24.19.0",
   "cpuModel": "AMD Ryzen 9 9950X3D 16-Core Processor",
   "cpuCount": 32,
@@ -26,10 +26,10 @@
       "entity": "devices",
       "samples": 200,
       "warmups": 10,
-      "p95Ms": 9.6,
-      "medianMs": 8.1,
-      "minMs": 7.29,
-      "maxMs": 52.94
+      "p95Ms": 10.36,
+      "medianMs": 9.18,
+      "minMs": 7.86,
+      "maxMs": 48.22
     },
     {
       "operation": "feed-event",
@@ -38,10 +38,10 @@
       "warmups": 10,
       "inside": 50,
       "outside": 50,
-      "p95Ms": 1.01,
-      "medianMs": 0.83,
-      "minMs": 0.76,
-      "maxMs": 8.22
+      "p95Ms": 1.1,
+      "medianMs": 0.96,
+      "minMs": 0.84,
+      "maxMs": 8.69
     }
   ]
 }

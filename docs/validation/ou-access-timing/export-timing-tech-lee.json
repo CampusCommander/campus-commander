@@ -1,6 +1,6 @@
 {
-  "commit": "16a7381e283d51cee7541027337994941b45ba0c",
-  "date": "2026-12-10T19:47:14.717Z",
+  "commit": "5bb93cf2e6cbf36a72a4e6963f4834531ffdbffb",
+  "date": "2026-12-10T21:35:19.493Z",
   "nodeVersion": "v24.19.0",
   "cpuModel": "AMD Ryzen 9 9950X3D 16-Core Processor",
   "cpuCount": 32,
@@ -9,8 +9,8 @@
   "omittedCount": 0,
   "warmups": 3,
   "samples": 40,
-  "p95Ms": 54.99,
-  "medianMs": 36.94,
-  "minMs": 33.41,
-  "maxMs": 81.7
+  "p95Ms": 49.92,
+  "medianMs": 38.03,
+  "minMs": 34.19,
+  "maxMs": 61.09
 }

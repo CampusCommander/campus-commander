@@ -1,6 +1,6 @@
 {
-  "commit": "16a7381e283d51cee7541027337994941b45ba0c",
-  "date": "2026-12-10T19:47:38.929Z",
+  "commit": "5bb93cf2e6cbf36a72a4e6963f4834531ffdbffb",
+  "date": "2026-12-10T21:35:44.936Z",
   "nodeVersion": "v24.19.0",
   "cpuModel": "AMD Ryzen 9 9950X3D 16-Core Processor",
   "cpuCount": 32,
@@ -27,10 +27,10 @@
       "warmups": 10,
       "inside": 500,
       "outside": 0,
-      "p95Ms": 17.22,
-      "medianMs": 15.05,
-      "minMs": 13.59,
-      "maxMs": 72.41
+      "p95Ms": 17.42,
+      "medianMs": 15.24,
+      "minMs": 14.1,
+      "maxMs": 57.07
     },
     {
       "operation": "scoped-row-reads",
@@ -39,10 +39,10 @@
       "warmups": 10,
       "inside": 500,
       "outside": 0,
-      "p95Ms": 20.06,
-      "medianMs": 17.44,
-      "minMs": 15.95,
-      "maxMs": 74.58
+      "p95Ms": 21.27,
+      "medianMs": 17.58,
+      "minMs": 16.03,
+      "maxMs": 60.86
     },
     {
       "operation": "scoped-org-units",
@@ -52,10 +52,10 @@
       "inside": 500,
       "outside": 0,
       "units": 99,
-      "p95Ms": 7.22,
-      "medianMs": 6.38,
-      "minMs": 5.23,
-      "maxMs": 9.45
+      "p95Ms": 8,
+      "medianMs": 6.88,
+      "minMs": 5.78,
+      "maxMs": 48.69
     },
     {
       "operation": "scoped-org-units",
@@ -65,10 +65,10 @@
       "inside": 500,
       "outside": 0,
       "units": 72,
-      "p95Ms": 6.76,
-      "medianMs": 6,
-      "minMs": 5.23,
-      "maxMs": 46.05
+      "p95Ms": 7.73,
+      "medianMs": 6.57,
+      "minMs": 5.39,
+      "maxMs": 46.33
     },
     {
       "operation": "scoped-fleet-status",
@@ -77,10 +77,10 @@
       "warmups": 10,
       "inside": 500,
       "outside": 0,
-      "p95Ms": 12.68,
-      "medianMs": 11.32,
-      "minMs": 10.25,
-      "maxMs": 51.66
+      "p95Ms": 12.79,
+      "medianMs": 11.46,
+      "minMs": 10.51,
+      "maxMs": 53.46
     },
     {
       "operation": "scoped-fleet-status",
@@ -89,10 +89,10 @@
       "warmups": 10,
       "inside": 500,
       "outside": 0,
-      "p95Ms": 8.3,
-      "medianMs": 7.34,
-      "minMs": 6.37,
-      "maxMs": 53.89
+      "p95Ms": 8.32,
+      "medianMs": 7.39,
+      "minMs": 6.62,
+      "maxMs": 44.46
     },
     {
       "operation": "scoped-selection-change",
@@ -101,10 +101,10 @@
       "warmups": 10,
       "inside": 500,
       "outside": 0,
-      "p95Ms": 6.52,
-      "medianMs": 5.78,
-      "minMs": 5.11,
-      "maxMs": 46.74
+      "p95Ms": 8.91,
+      "medianMs": 6.62,
+      "minMs": 5.72,
+      "maxMs": 54.46
     },
     {
       "operation": "scoped-selection-change",
@@ -113,10 +113,10 @@
       "warmups": 10,
       "inside": 500,
       "outside": 0,
-      "p95Ms": 6.3,
-      "medianMs": 5.5,
-      "minMs": 4.92,
-      "maxMs": 43.11
+      "p95Ms": 8.47,
+      "medianMs": 6.31,
+      "minMs": 5.26,
+      "maxMs": 44.81
     },
     {
       "operation": "scoped-selection-resolve",
@@ -125,10 +125,10 @@
       "warmups": 10,
       "inside": 500,
       "outside": 0,
-      "p95Ms": 6.03,
-      "medianMs": 4.6,
-      "minMs": 3.84,
-      "maxMs": 46.46
+      "p95Ms": 6.05,
+      "medianMs": 5.18,
+      "minMs": 4.05,
+      "maxMs": 47.83
     },
     {
       "operation": "scoped-selection-resolve",
@@ -137,10 +137,10 @@
       "warmups": 10,
       "inside": 500,
       "outside": 0,
-      "p95Ms": 5.8,
-      "medianMs": 4.55,
-      "minMs": 3.86,
-      "maxMs": 7.03
+      "p95Ms": 5.88,
+      "medianMs": 5.01,
+      "minMs": 3.98,
+      "maxMs": 56.52
     }
   ]
 }

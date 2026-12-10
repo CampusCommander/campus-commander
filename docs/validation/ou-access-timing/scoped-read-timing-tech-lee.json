@@ -1,6 +1,6 @@
 {
-  "commit": "16a7381e283d51cee7541027337994941b45ba0c",
-  "date": "2026-12-10T19:47:46.193Z",
+  "commit": "5bb93cf2e6cbf36a72a4e6963f4834531ffdbffb",
+  "date": "2026-12-10T21:35:52.566Z",
   "nodeVersion": "v24.19.0",
   "cpuModel": "AMD Ryzen 9 9950X3D 16-Core Processor",
   "cpuCount": 32,
@@ -27,10 +27,10 @@
       "warmups": 10,
       "inside": 500,
       "outside": 0,
-      "p95Ms": 13.77,
-      "medianMs": 11.99,
-      "minMs": 10.79,
-      "maxMs": 54.78
+      "p95Ms": 15.68,
+      "medianMs": 12.79,
+      "minMs": 11.66,
+      "maxMs": 56.73
     },
     {
       "operation": "scoped-org-units",
@@ -40,10 +40,10 @@
       "inside": 500,
       "outside": 0,
       "units": 1,
-      "p95Ms": 4.57,
-      "medianMs": 4.01,
-      "minMs": 3.52,
-      "maxMs": 44.77
+      "p95Ms": 4.54,
+      "medianMs": 4.07,
+      "minMs": 3.68,
+      "maxMs": 46.65
     },
     {
       "operation": "scoped-fleet-status",
@@ -52,10 +52,10 @@
       "warmups": 10,
       "inside": 500,
       "outside": 0,
-      "p95Ms": 6.58,
-      "medianMs": 5.81,
-      "minMs": 5.24,
-      "maxMs": 45.65
+      "p95Ms": 7.83,
+      "medianMs": 6.35,
+      "minMs": 5.39,
+      "maxMs": 48.7
     },
     {
       "operation": "scoped-selection-change",
@@ -64,10 +64,10 @@
       "warmups": 10,
       "inside": 500,
       "outside": 0,
-      "p95Ms": 5.67,
-      "medianMs": 4.8,
-      "minMs": 4,
-      "maxMs": 43.13
+      "p95Ms": 5.65,
+      "medianMs": 4.86,
+      "minMs": 4.12,
+      "maxMs": 45.32
     },
     {
       "operation": "scoped-selection-resolve",
@@ -76,10 +76,10 @@
       "warmups": 10,
       "inside": 500,
       "outside": 0,
-      "p95Ms": 5.75,
-      "medianMs": 4.8,
-      "minMs": 4.2,
-      "maxMs": 48.33
+      "p95Ms": 5.59,
+      "medianMs": 4.93,
+      "minMs": 4.27,
+      "maxMs": 42.09
     }
   ]
 }
