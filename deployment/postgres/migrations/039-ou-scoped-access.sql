@@ -2032,7 +2032,7 @@ BEGIN
 END;
 $$;
 
--- Section 17: the direct asset refusals (S1 design 3.7, OU design Q8).
+-- Section 17: the direct asset grant refusals (S1 design 3.7, OU design Q8).
 -- An asset action comes from an access assignment. The review accepts a proposed set with an
 -- asset action only when the set is every action at platform scope, which keeps the Platform
 -- Administrator preset. The invitation check accepts no asset action, because an invitation
