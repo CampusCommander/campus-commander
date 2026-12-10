@@ -78,6 +78,11 @@ const session = {
       action,
       scope: { kind: 'district', customerId: CUSTOMER },
     })),
+    // Each asset grant of the fixture holds the equal coverage entry (S1 design EC2).
+    assetCoverage: [
+      { action: 'devices:read', coverage: 'all' },
+      { action: 'users:read', coverage: 'all' },
+    ],
     preferences: { theme: 'system', navigationCollapsed: false },
   },
   expiresAt: '2026-12-06T13:00:00.000Z',
@@ -158,9 +163,18 @@ async function openStream() {
       jobVisibility: () => true,
       jobFailure: async () => null,
       sync: async () => deviceSync,
+      // Both feeds open under the coverage of the read action, on the scope of one gated read.
+      readScope: async () => FULL_ACCESS,
+      scopedIds: async (ids) => ids,
+      scopedSync: async (_session, sync) => sync,
     },
-    { sync: async () => userSync },
-    { authorize: async () => undefined },
+    {
+      sync: async () => userSync,
+      readScope: async () => FULL_ACCESS,
+      scopedIds: async (ids) => ids,
+      scopedSync: async (_session, sync) => sync,
+    },
+    { authorizeCoverage: async () => 'all' },
     {
       fanout: {
         async listen(customerId, listener) {

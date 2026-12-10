@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { ASSET_ACTIONS } from '@campus/application-contracts';
 import {
   entityFeed,
   hideFailures,
@@ -63,6 +64,10 @@ const session = (grants = []) => ({
     permissions: ['identity:read'],
     permissionVersion: 1,
     grants,
+    // Each asset grant of the case holds the equal coverage entry (S1 design EC2).
+    assetCoverage: grants
+      .filter((grant) => ASSET_ACTIONS.includes(grant.action))
+      .map((grant) => ({ action: grant.action, coverage: 'all' })),
     preferences: { theme: 'system', navigationCollapsed: false },
   },
   expiresAt: new Date(Date.now() + 3_600_000).toISOString(),
@@ -199,6 +204,7 @@ function ping({
   currentCustomer = { customerId: CUSTOMER },
   visibility = false,
   seesEveryJob = false,
+  coverage = 'all',
   failure = null,
 } = {}) {
   const calls = { authenticate: [], current: [], jobVisibility: [] };
@@ -216,6 +222,8 @@ function ping({
           },
         },
         reads: {
+          // The coverage that the open feed authorized (S1 design 3.4 item 4).
+          coverage,
           async current(seen) {
             calls.current.push(seen);
             return value(currentCustomer, seen);

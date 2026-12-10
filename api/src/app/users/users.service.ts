@@ -71,6 +71,7 @@ import {
 import { FULL_ACCESS, scopeSync } from '../entity-kit/entity-scope';
 import type { ReadScope } from '../entity-kit/entity-scope';
 import { entityRead } from '../entity-kit/entity-read';
+import { entityScopedIdsSql } from '../entity-kit/entity-stream';
 import {
   EntityBrowse,
   EntityNotFoundError,
@@ -533,6 +534,35 @@ export class UsersService {
         ),
       null,
     );
+  }
+
+  /**
+   * The IDs of one batch that lie inside the scope (S1 design 3.2 and 3.4, EC9). It runs the
+   * scoped ID builder once on the pool and answers the returned IDs. The scope path table of each
+   * action is the authority of the read, so it runs no gate. A store error reads through
+   * `translate` as every other read does.
+   */
+  async scopedIds(
+    scope: ReadScope,
+    customerId: string,
+    ids: readonly string[],
+  ): Promise<readonly string[]> {
+    const statement = entityScopedIdsSql(
+      userDescriptor,
+      scope,
+      customerId,
+      ids,
+    );
+    try {
+      const answer = await this.database.connection.query(
+        statement.text,
+        statement.values,
+      );
+      // The builder selects one ID column, so the row holds the ID alone.
+      return answer.rows.map((row) => String(Object.values(row)[0]));
+    } catch (error) {
+      translate(error);
+    }
   }
 
   /** The live in-scope rows of the entity, read through the page total builder. */

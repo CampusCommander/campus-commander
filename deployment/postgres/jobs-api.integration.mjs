@@ -4,11 +4,13 @@ import { randomBytes, randomUUID } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { ForbiddenException } from '@nestjs/common';
 // The production Nest classes read decorator metadata. The API build emits it; this target transpiles
 // the sources with esbuild, which does not, so the harness supplies the tokens itself.
 import 'reflect-metadata';
 import { createClient } from 'redis';
 import {
+  ASSET_ACTIONS,
   entityEventsChannel,
   jobEventsChannel,
 } from '@campus/application-contracts';
@@ -119,6 +121,10 @@ export async function qualifyJobsApi({ runtime, migrator, issuer }) {
       permissions: ['identity:read'],
       permissionVersion: 1,
       grants,
+      // Each asset grant of the fixture holds the equal coverage entry (S1 design EC2).
+      assetCoverage: grants
+        .filter((grant) => ASSET_ACTIONS.includes(grant.action))
+        .map((grant) => ({ action: grant.action, coverage: 'all' })),
       preferences: { theme: 'system', navigationCollapsed: false },
     },
     expiresAt: '2026-10-06T13:00:00.000Z',
@@ -321,6 +327,15 @@ export async function qualifyJobsApi({ runtime, migrator, issuer }) {
       if (!allowed)
         throw Object.assign(new Error('forbidden'), { status: 403 });
     },
+    // The coverage rule of the two entity feeds (S1 design 3.4 item 1). It reads the identity
+    // coverage alone, so the stand-in answers the entry that `cc.asset_coverage` produced.
+    async authorizeCoverage(streamSession, action) {
+      const entry = streamSession.identity.assetCoverage.find(
+        (item) => item.action === action,
+      );
+      if (!entry) throw new ForbiddenException('forbidden');
+      return entry.coverage;
+    },
   };
   const jobsService = new JobsService({
     connection: { query: (text, values) => runtime.query(text, values) },
@@ -341,19 +356,15 @@ export async function qualifyJobsApi({ runtime, migrator, issuer }) {
     batchCancel: { cancel: () => unusedPipeline('cancel') },
     batchReconcile: { reconcile: () => unusedPipeline('reconcile') },
   });
-  const devicesService = new DevicesService(
-    { connection: { query: (text, values) => runtime.query(text, values) } },
-    {},
-    {},
-  );
+  const runtimeStore = () => ({
+    connection: { query: (text, values) => runtime.query(text, values) },
+    // The scoped read opens one transaction through `transaction(run)` (design 3.2).
+    transaction: (run) =>
+      run({ query: (text, values) => runtime.query(text, values) }),
+  });
+  const devicesService = new DevicesService(runtimeStore(), {}, {});
   // The users feed reads its sync state through the users service (design card K9).
-  const usersService = new UsersService(
-    { connection: { query: (text, values) => runtime.query(text, values) } },
-    {},
-    {},
-    streamAuth,
-    {},
-  );
+  const usersService = new UsersService(runtimeStore(), {}, {}, streamAuth, {});
   /** One SSE response stand-in. The production controller writes its frames here. */
   const sseSink = () => {
     const emitter = new EventEmitter();
