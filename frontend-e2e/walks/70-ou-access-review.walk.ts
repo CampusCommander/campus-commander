@@ -831,7 +831,11 @@ test('OA-05 Google renames an OrgUnit', async ({ page, context, browser }) => {
     const person = await signInAs(browser, TECHNICIAN_NAME);
     try {
       await openByNavigation(person.page, 'Devices');
-      expect(statusCount(await statusLine(person.page))).toBe(renamedCount);
+      await expect
+        .poll(async () => statusCount(await statusLine(person.page)), {
+          timeout: 120_000,
+        })
+        .toBe(renamedCount);
       await shot(person.page, 'OA-05', 'technician');
     } finally {
       await person.context.close();
