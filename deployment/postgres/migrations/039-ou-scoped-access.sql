@@ -2094,3 +2094,64 @@ LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, cc AS $$
       )
   );
 $$;
+
+-- Section 18: the user sync answer of a session change (S1 design 3.9).
+-- The request answers the visible projection, so a failure of another person stays hidden.
+CREATE OR REPLACE FUNCTION cc.request_user_sync(p_actor uuid,p_version integer,p_customer text,p_generation integer,
+  p_id uuid,p_correlation uuid) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,cc AS $$
+DECLARE connection cc.google_connection; prior cc.user_sync_state; header record; now_at timestamptz;
+BEGIN
+  connection:=cc.entity_domain_reader(p_actor,p_version,'user');
+  IF connection.customer_id IS DISTINCT FROM p_customer OR connection.generation IS DISTINCT FROM p_generation OR
+    connection.active IS NOT TRUE THEN
+    RAISE EXCEPTION 'The Google connection changed.' USING DETAIL='connection-changed';
+  END IF;
+  IF p_id IS NULL OR p_correlation IS NULL THEN
+    RAISE EXCEPTION 'The sync identifier is required.' USING ERRCODE='22023';
+  END IF;
+  -- S1 (B2b round 2): the first request of a customer creates the state row, and the customer key of that
+  -- row takes the connection KEY SHARE lock. The requester principal row locks before the state insert.
+  PERFORM 1 FROM cc.application_principals p WHERE p.id=p_actor FOR KEY SHARE;
+  INSERT INTO cc.user_sync_state(customer_id) VALUES(p_customer) ON CONFLICT(customer_id) DO NOTHING;
+  SELECT * INTO prior FROM cc.user_sync_state WHERE customer_id=p_customer FOR UPDATE;
+  -- S1: the sync state row locks first. The customer-scoped header of the sync it replaces locks second,
+  -- and a missing header rejects at once.
+  IF prior.sync_id IS NOT NULL THEN
+    SELECT * INTO header FROM cc.jobs j WHERE j.job_id=prior.sync_id AND j.customer_id=p_customer FOR UPDATE;
+    IF NOT FOUND THEN
+      RAISE EXCEPTION 'The user sync expired or changed.' USING DETAIL='user-sync-changed';
+    END IF;
+  END IF;
+  -- S1: the new header references the requester and the replaced sync actor, and the header and the
+  -- publications reference the connection row. The principal rows lock before the connection row.
+  PERFORM 1 FROM cc.application_principals p WHERE p.id=prior.sync_actor FOR KEY SHARE;
+  PERFORM 1 FROM cc.google_connection c WHERE c.customer_id=p_customer FOR KEY SHARE;
+  now_at:=clock_timestamp();
+  connection:=cc.entity_domain_reader(p_actor,p_version,'user');
+  IF connection.customer_id IS DISTINCT FROM p_customer OR connection.generation IS DISTINCT FROM p_generation OR
+    connection.active IS NOT TRUE THEN
+    RAISE EXCEPTION 'The Google connection changed.' USING DETAIL='connection-changed';
+  END IF;
+  IF prior.sync_id IS NOT NULL AND prior.sync_expires_at>now_at THEN
+    RAISE EXCEPTION 'A user sync is running.' USING DETAIL='user-sync-running';
+  END IF;
+  -- The header records every Refresh Users with its requester. The sync ID is the header ID. The entity
+  -- column routes cancellation, purge, and retention to the user state row.
+  INSERT INTO cc.jobs(job_id,display_id,customer_id,kind,scope_kind,entity_type,status,requested_by,generation,
+    correlation_id,created_at,started_at)
+  VALUES(p_id,cc.job_display_id('REF',nextval('cc.job_number_ref')),p_customer,'inventory-refresh','all-devices',
+    'user','running',p_actor,p_generation,p_correlation,now_at,now_at);
+  UPDATE cc.user_sync_state SET
+    failure=CASE WHEN prior.sync_id IS NOT NULL THEN 'interrupted' ELSE failure END,
+    failure_requested_by=CASE WHEN prior.sync_id IS NOT NULL THEN prior.sync_actor ELSE failure_requested_by END,
+    checked_at=CASE WHEN prior.sync_id IS NOT NULL THEN prior.sync_expires_at ELSE checked_at END,
+    sync_id=p_id,sync_actor=p_actor,sync_generation=p_generation,sync_attempt=NULL,
+    sync_started_at=now_at,sync_expires_at=now_at+interval '2 minutes',correlation_id=p_correlation
+  WHERE customer_id=p_customer;
+  -- A request that replaces an expired sync closes its header as interrupted.
+  IF prior.sync_id IS NOT NULL THEN PERFORM cc.close_refresh_job(prior.sync_id,'interrupted'); END IF;
+  PERFORM cc.record_job_change(p_id,true);
+  RETURN cc.visible_user_sync(p_actor,p_version,p_customer);
+END;
+$$;

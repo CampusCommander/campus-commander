@@ -21,6 +21,19 @@ interface AuthState {
   interruptedPrincipalId: string | null;
 }
 
+/**
+ * True when one answer is a 409 whose reason is `access-reloaded`. The caller reloads the identity
+ * and repeats the request once (S1 design 3.5, EC7).
+ */
+async function accessReloaded(response: Response): Promise<boolean> {
+  if (response.status !== 409) return false;
+  const answer: unknown = await response
+    .clone()
+    .json()
+    .catch(() => null);
+  return (answer as { reason?: unknown } | null)?.reason === 'access-reloaded';
+}
+
 export const AuthStore = signalStore(
   { providedIn: 'root' },
   withState<AuthState>({
@@ -142,6 +155,13 @@ export const AuthStore = signalStore(
     /**
      * One request to Campus Commander. A JSON body posts as `application/json`; a `raw` body
      * posts as its own content type, for the raw CSV upload of design section 4.
+     *
+     * A 409 answer whose reason is `access-reloaded` reloads the identity and repeats the request
+     * once (S1 design 3.5, EC7). This one entry point covers every caller, and the repeat relies on
+     * the replay eligibility of S1 design 3.9. The repeat sends the bytes and the headers of the
+     * first send. It runs only when the identity read answers the same person in the same session
+     * lifetime, so a new sign-in or another person never receives the repeated write. No other
+     * answer repeats, and a restore that answers false sends nothing more.
      */
     async request(
       path: string,
@@ -156,38 +176,85 @@ export const AuthStore = signalStore(
         return Response.json({ code: 'access-changed' }, { status: 401 });
       const requestedSession = store.session();
       const hasBody = body !== undefined || options.raw !== undefined;
-      const response = await fetch(path, {
-        method: hasBody ? 'POST' : 'GET',
-        credentials: 'same-origin',
-        signal: AbortSignal.timeout(options.timeoutMs ?? 45000),
-        headers: hasBody
-          ? {
-              'content-type': options.contentType ?? 'application/json',
-              'x-csrf-token': store.session()?.csrfToken ?? '',
-            }
-          : {},
-        ...(hasBody ? { body: options.raw ?? JSON.stringify(body) } : {}),
-      });
+      // The caller may change its object while the identity read runs, so the first send keeps
+      // its own bytes. A `raw` body is immutable.
+      const sentBody = hasBody
+        ? (options.raw ?? JSON.stringify(body))
+        : undefined;
+      const timeoutMs = options.timeoutMs ?? 45000;
+      // The caller may change its own object and options while the identity read runs, so the
+      // first send keeps its bytes, content type, and timeout.
+      const contentType = options.contentType ?? 'application/json';
+      const send = (session: typeof requestedSession) =>
+        fetch(path, {
+          method: hasBody ? 'POST' : 'GET',
+          credentials: 'same-origin',
+          signal: AbortSignal.timeout(timeoutMs),
+          headers: hasBody
+            ? {
+                'content-type': contentType,
+                'x-csrf-token': session?.csrfToken ?? '',
+              }
+            : {},
+          ...(hasBody ? { body: sentBody } : {}),
+        });
+      // The session whose CSRF token the last send carried. The 401 branch answers for it.
+      let sendingSession = requestedSession;
+      let response = await send(sendingSession);
+      if (await accessReloaded(response)) {
+        const restored = await this.restore();
+        const current = store.session();
+        if (
+          restored &&
+          current &&
+          requestedSession &&
+          current.identity.id === requestedSession.identity.id &&
+          current.csrfToken === requestedSession.csrfToken
+        ) {
+          // The same person in the same session lifetime continues on the new access.
+          sendingSession = current;
+          response = await send(current);
+        } else if (
+          restored &&
+          current &&
+          requestedSession &&
+          current.identity.id !== requestedSession.identity.id
+        ) {
+          // Another person now holds this tab's session. The request is not repeated under that
+          // person, and the tab closes the work of the person who started it.
+          patchState(store, {
+            session: null,
+            interrupted: false,
+            interruptedPrincipalId: null,
+            error:
+              'You signed in with a different account. The previous form has been closed.',
+          });
+          await router.navigateByUrl('/login');
+        }
+        // A same-person entry with another CSRF token is another sign-in, not a continuation.
+        // The request is not repeated under the new session lifetime.
+      }
       if (
         response.status === 401 &&
         !store.interrupted() &&
         (!store.session() ||
-          store.session()?.csrfToken === requestedSession?.csrfToken)
+          store.session()?.csrfToken === sendingSession?.csrfToken)
       ) {
-        if (store.metadata()?.phase === 3 && requestedSession) {
+        if (store.metadata()?.phase === 3 && sendingSession) {
           const result = await response
             .clone()
             .json()
             .catch(() => null);
+          const session = sendingSession;
           if (
             store.interrupted() ||
-            store.session()?.csrfToken !== requestedSession.csrfToken
+            store.session()?.csrfToken !== session.csrfToken
           )
             return response;
           patchState(store, {
             session: null,
             interrupted: true,
-            interruptedPrincipalId: requestedSession.identity.id,
+            interruptedPrincipalId: session.identity.id,
             error:
               result?.code === 'access-changed'
                 ? 'Your application access changed. Your form values remain in this tab.'

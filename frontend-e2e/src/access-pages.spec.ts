@@ -1,5 +1,9 @@
 import { mkdirSync } from 'node:fs';
 import { expect, test, type Page } from '@playwright/test';
+import {
+  GOOGLE_HEALTH_CAPABILITY_IDS,
+  type GoogleHealthCapability,
+} from '@campus/application-contracts';
 import { installLiveStreams } from './live-streams';
 
 /**
@@ -271,6 +275,30 @@ const people = [
   ['tech.ruiz@example.org', 15, true],
 ] as const;
 
+/**
+ * The connected customer whose checks are stale, so the footer reads `Google results are out of
+ * date` as the approved mockup does. The shell reads one capability result for every contract
+ * capability.
+ */
+const health = () => ({
+  connectionState: 'active' as const,
+  customerId: 'C0123456',
+  generation: 1,
+  observedAt: '2026-11-30T14:46:00Z',
+  backgroundFailure: null,
+  check: null,
+  capabilities: GOOGLE_HEALTH_CAPABILITY_IDS.map(
+    (capability: GoogleHealthCapability) => ({
+      capability,
+      scopeVerified: true,
+      failure: null,
+      checkedAt: '2026-11-30T14:31:00Z',
+      lastSucceededAt: '2026-11-30T14:31:00Z',
+      correlationId: null,
+    }),
+  ),
+});
+
 interface MockOptions {
   emptyRoles?: boolean;
   theme?: 'light' | 'dark';
@@ -356,7 +384,7 @@ async function signIn(page: Page, options: MockOptions = {}) {
     if (path === '/api/google-connection')
       return route.fulfill({ json: { connection: null } });
     if (path === '/api/google-connection/health')
-      return route.fulfill({ json: { health: null } });
+      return route.fulfill({ json: { health: health() } });
     if (path === '/api/jobs/activity')
       return route.fulfill({ json: { summary: null } });
     if (path === '/api/access/permissions')
@@ -654,7 +682,9 @@ test('B2 state 10: the saved note', async ({ page }) => {
   await expect(page.locator('.saved-note')).toContainText(
     'Building Technician saved · 1 access assignment uses it',
   );
-  await expect(page.locator('.saved-note')).not.toContainText('session');
+  await expect(page.locator('.saved-note')).toContainText(
+    'Signed-in people keep their session. Their next request uses the new permissions.',
+  );
   await shot(page, '10-access-saved');
 });
 

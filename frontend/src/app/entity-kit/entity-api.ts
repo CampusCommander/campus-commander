@@ -20,8 +20,6 @@ export interface EntityRequestInput {
  * One request of an entity store (N11). The path is the descriptor's route plus the caller's
  * rest of the path. A failed send reports the offline state and answers null, as the store
  * `call` methods do.
- *
- * OU slice S1 adds the single repeat of a 409 `access-reloaded` answer here.
  */
 export async function entityRequest<TRow>(
   descriptor: EntityDescriptor<TRow>,

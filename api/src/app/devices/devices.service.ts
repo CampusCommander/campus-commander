@@ -37,6 +37,7 @@ import {
 } from '@campus/application-contracts';
 import { CacheService } from '../cache/cache.service';
 import { DatabaseService } from '../database/database.service';
+import { logSwallowedError } from '../error-log';
 import { jobReadable } from '../jobs/jobs';
 import { OrchestrationService } from '../orchestration/orchestration.service';
 import { deviceFleetCutoffs, deviceFleetOrgUnits } from './device-fleet-status';
@@ -248,15 +249,21 @@ export class DevicesService {
         correlationId,
       });
     } catch {
-      await this.result(
-        'SELECT cc.abandon_device_sync($1,$2,$3,$4,$5) AS result',
-        [
-          ...this.actor(session),
-          current.customerId,
-          syncId,
-          'orchestration-unavailable',
-        ],
-      );
+      // A refused abandon keeps the 503 of the start failure. The unclaimed sync expires after
+      // two minutes, as at the base (S1 design 3.9, scope item 6).
+      try {
+        await this.result(
+          'SELECT cc.abandon_device_sync($1,$2,$3,$4,$5) AS result',
+          [
+            ...this.actor(session),
+            current.customerId,
+            syncId,
+            'orchestration-unavailable',
+          ],
+        );
+      } catch (error) {
+        logSwallowedError('DevicesService', error, correlationId);
+      }
       throw new ServiceUnavailableException({
         reason: 'orchestration-unavailable',
       });

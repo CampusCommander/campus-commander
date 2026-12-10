@@ -114,8 +114,9 @@ export async function qualifyAccessRevocation({
     throw error;
   }
   const rejected = await pending;
-  assert.equal(rejected.status, 401);
-  assert.equal(JSON.parse(rejected.text).code, 'access-changed');
+  // The save holds no commit mark, so the filter names the access change (S1 design 3.9, EC19).
+  assert.equal(rejected.status, 409);
+  assert.deepEqual(JSON.parse(rejected.text), { reason: 'access-reloaded' });
   assert.deepEqual(
     (
       await migrator.query(
@@ -126,6 +127,23 @@ export async function qualifyAccessRevocation({
     previous,
   );
   assert.equal(await auditCount(), beforeCount);
+  // The same request continues on the new version (Q1). One row commits and one audit row follows.
+  const repeated = await request(`${publicOrigin}/api/auth/preferences`, {
+    ca,
+    cookie,
+    method: 'POST',
+    body: proposed,
+    headers: { origin: publicOrigin, 'x-csrf-token': session.csrfToken },
+  });
+  // The preferences route answers a created write (201) as it does without contention.
+  assert.equal(repeated.status, 201, repeated.text);
+  assert.equal(await auditCount(), beforeCount + 1);
+  // The remaining checks read the session refusal, which only a disabled person keeps
+  // (S1 design 3.9): a session of an enabled person now continues.
+  await migrator.query(
+    'UPDATE cc.application_principals SET enabled=false WHERE id=$1',
+    [principalId],
+  );
   const revokedEntry = async (key) => {
     const value = JSON.parse(await redis.get(key));
     assert.equal(value.accessChanged, true);
@@ -229,6 +247,11 @@ export async function qualifyAccessRevocation({
     ).status,
     401,
   );
+  // The person is enabled again for the checks that follow (S1 design 3.9).
+  await migrator.query(
+    'UPDATE cc.application_principals SET enabled=true WHERE id=$1',
+    [principalId],
+  );
   setSubject('invited-platform-user');
   try {
     const result = await login();
@@ -255,8 +278,8 @@ export async function qualifyAccessRevocation({
         recordedAt: new Date().toISOString(),
         checks: [
           'preference write waits behind a concurrent permission-version change',
-          'stale preference update and success audit both rejected',
-          'concurrent and later requests read the same access-changed reason',
+          'the refused save answers the access reload, and the same save then commits once',
+          'concurrent and later requests of a disabled person read the same access-changed reason',
           'the revoked session entry expires and then reports no session',
           'both API replicas reject previous sessions',
           'restored Redis sessions cannot restore revoked access',

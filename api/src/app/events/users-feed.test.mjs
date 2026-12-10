@@ -26,6 +26,7 @@ const session = (grants = []) => ({
     assetCoverage: grants
       .filter((grant) => ASSET_ACTIONS.includes(grant.action))
       .map((grant) => ({ action: grant.action, coverage: 'all' })),
+    scopeRevision: 1,
     preferences: { theme: 'system', navigationCollapsed: false },
   },
   expiresAt: new Date(Date.now() + 3_600_000).toISOString(),
@@ -82,6 +83,11 @@ function probe({
         correlationId: 'correlation-1',
         customerId: CUSTOMER,
         everyJob: false,
+        // The counters of the session that opened the stream (S1 design 3.4 item 5).
+        opening: {
+          permissionVersion: next.identity.permissionVersion,
+          scopeRevision: next.identity.scopeRevision,
+        },
         device: null,
         users: users
           ? {
@@ -136,7 +142,11 @@ test('a ping keeps both feeds open while the job feed and the users feed hold', 
 test('a ping closes the stream after a revoke of users:read', async () => {
   const ping = probe({ users: true, usersCustomer: null });
 
-  assert.deepEqual(await ping.run(), { allowed: false, session: null });
+  assert.deepEqual(await ping.run(), {
+    allowed: false,
+    session: null,
+    accessChanged: false,
+  });
   // The protected user sync read denies the revoked caller, as `userFeed` answers it.
   assert.equal(ping.calls.usersCurrent.length, 1);
 });
@@ -147,7 +157,7 @@ test('a ping closes the stream when the users sync belongs to another customer',
       users: true,
       usersCustomer: { customerId: OTHER },
     }).run(),
-    { allowed: false, session: null },
+    { allowed: false, session: null, accessChanged: false },
   );
 });
 
@@ -155,13 +165,18 @@ test('a ping closes the stream when the job visibility of the users feed changes
   assert.deepEqual(await probe({ users: true, visibility: true }).run(), {
     allowed: false,
     session: null,
+    accessChanged: false,
   });
 });
 
 test('a ping closes a job-only stream when the caller can now read users', async () => {
   const ping = probe({ canOpenUsers: true });
 
-  assert.deepEqual(await ping.run(), { allowed: false, session: null });
+  assert.deepEqual(await ping.run(), {
+    allowed: false,
+    session: null,
+    accessChanged: false,
+  });
   // The session of the job feed decides the probe, so the stream reads no second session.
   assert.equal(ping.calls.authenticate.length, 1);
   assert.equal(ping.calls.canOpenUsers.length, 1);
@@ -184,7 +199,7 @@ test('a ping closes the stream when the users probe fails', async () => {
         throw new Error('user-store-unavailable');
       },
     }).run(),
-    { allowed: false, session: null },
+    { allowed: false, session: null, accessChanged: false },
   );
 });
 

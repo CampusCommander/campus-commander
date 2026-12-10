@@ -30,6 +30,7 @@ const session = (grants = []) => ({
     assetCoverage: grants
       .filter((grant) => ASSET_ACTIONS.includes(grant.action))
       .map((grant) => ({ action: grant.action, coverage: 'all' })),
+    scopeRevision: 1,
     preferences: { theme: 'system', navigationCollapsed: false },
   },
   expiresAt: new Date(Date.now() + 3_600_000).toISOString(),
@@ -85,6 +86,11 @@ function ping({
         correlationId: 'correlation-1',
         customerId: CUSTOMER,
         everyJob,
+        // The counters of the session that opened the stream (S1 design 3.4 item 5).
+        opening: {
+          permissionVersion: next.identity.permissionVersion,
+          scopeRevision: next.identity.scopeRevision,
+        },
         device: device
           ? {
               seesEveryJob: opened,
@@ -134,7 +140,11 @@ test('a ping closes the stream when the job feed refuses', async () => {
 
   const checked = await probe.run(false);
 
-  assert.deepEqual(checked, { allowed: false, session: null });
+  assert.deepEqual(checked, {
+    allowed: false,
+    session: null,
+    accessChanged: false,
+  });
   // The job feed decides first, so the device feed is not read.
   assert.deepEqual(probe.calls.current, []);
   assert.deepEqual(probe.calls.canOpen, []);
@@ -145,7 +155,11 @@ test('a ping closes the stream when the job visibility of an open device feed ch
 
   const checked = await probe.run(false);
 
-  assert.deepEqual(checked, { allowed: false, session: null });
+  assert.deepEqual(checked, {
+    allowed: false,
+    session: null,
+    accessChanged: false,
+  });
 });
 
 test('a ping closes the stream when devices:read was removed from an open device feed', async () => {
@@ -153,7 +167,11 @@ test('a ping closes the stream when devices:read was removed from an open device
 
   const checked = await probe.run(false);
 
-  assert.deepEqual(checked, { allowed: false, session: null });
+  assert.deepEqual(checked, {
+    allowed: false,
+    session: null,
+    accessChanged: false,
+  });
 });
 
 test('a ping closes a job-only stream when the caller can now read the device feed', async () => {
@@ -161,7 +179,11 @@ test('a ping closes a job-only stream when the caller can now read the device fe
 
   const checked = await probe.run(false);
 
-  assert.deepEqual(checked, { allowed: false, session: null });
+  assert.deepEqual(checked, {
+    allowed: false,
+    session: null,
+    accessChanged: false,
+  });
   // The session of the job feed decides the probe, so the stream reads no second session.
   assert.equal(probe.calls.authenticate.length, 1);
   assert.equal(probe.calls.canOpen.length, 1);
@@ -184,7 +206,11 @@ test('a ping closes the stream when the session check fails', async () => {
     false,
   );
 
-  assert.deepEqual(checked, { allowed: false, session: null });
+  assert.deepEqual(checked, {
+    allowed: false,
+    session: null,
+    accessChanged: false,
+  });
 });
 
 test('a ping closes the stream when the device probe fails', async () => {
@@ -194,7 +220,11 @@ test('a ping closes the stream when the device probe fails', async () => {
     },
   }).run(false);
 
-  assert.deepEqual(checked, { allowed: false, session: null });
+  assert.deepEqual(checked, {
+    allowed: false,
+    session: null,
+    accessChanged: false,
+  });
 });
 
 test('the device open rule needs the deployment phase and the devices:read coverage', () => {

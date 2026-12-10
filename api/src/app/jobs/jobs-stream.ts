@@ -21,12 +21,20 @@ export interface JobStreamRecheck {
   allowed: boolean;
   /** The session of this ping when the check succeeded. */
   session: SessionResponse | null;
+  /**
+   * True when the opening counters of the stream no longer match the session (S1 design 3.4
+   * item 5). The caller then writes the `access-changed` frame before it closes the stream.
+   */
+  accessChanged: boolean;
 }
 
 /**
  * One ping of the jobs stream (section 3.3). The session and both read actions must still hold for the
  * customer that opened the stream. A removed `jobs:read` or `jobs:manage` closes the stream of a
  * holder of every job.
+ *
+ * The opening `permissionVersion` and `scopeRevision` decide first (S1 design 3.4 item 5): a changed
+ * counter answers `accessChanged` before `jobs.customer` runs and before every visibility test.
  */
 export async function recheckJobStream(input: {
   auth: JobStreamAuth;
@@ -35,6 +43,8 @@ export async function recheckJobStream(input: {
   correlationId: string;
   customerId: string;
   everyJob: boolean;
+  /** The counters of the session that opened the stream. */
+  opening: { permissionVersion: number; scopeRevision: number };
 }): Promise<JobStreamRecheck> {
   try {
     const session = await input.auth.authenticate(
@@ -43,14 +53,20 @@ export async function recheckJobStream(input: {
       input.correlationId,
       { slide: false },
     );
+    if (
+      session.identity.permissionVersion !== input.opening.permissionVersion ||
+      session.identity.scopeRevision !== input.opening.scopeRevision
+    )
+      return { allowed: false, session: null, accessChanged: true };
     const customerId = await input.jobs.customer(session);
     return {
       allowed:
         customerId === input.customerId &&
         seesEveryJob(session, input.customerId) === input.everyJob,
       session,
+      accessChanged: false,
     };
   } catch {
-    return { allowed: false, session: null };
+    return { allowed: false, session: null, accessChanged: false };
   }
 }

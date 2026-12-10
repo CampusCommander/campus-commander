@@ -6,9 +6,14 @@ import { pathToFileURL } from 'node:url';
 import 'pg';
 import 'zod';
 import { AppModule } from './app/app.module';
+import { DatabaseService } from './app/database/database.service';
 import { startupFailure } from './app/error-log';
 import { previewBodyError, previewBodyParser } from './app/request-body';
-import { ApplicationExceptionFilter, securityHeaders } from './app/security';
+import {
+  ApplicationExceptionFilter,
+  principalVersions,
+  securityHeaders,
+} from './app/security';
 import type {
   StartupRuntime,
   StartupRuntimeModule,
@@ -38,7 +43,14 @@ async function bootstrap() {
   app.use(securityHeaders);
   app.use(previewBodyParser);
   app.use(previewBodyError);
-  app.useGlobalFilters(new ApplicationExceptionFilter());
+  // The version reader answers the 409 `access-reloaded` of a request that lost its access
+  // mid-flight (S1 design 3.9, EC19).
+  app.useGlobalFilters(
+    new ApplicationExceptionFilter(
+      undefined,
+      principalVersions(app.get(DatabaseService)),
+    ),
+  );
   const port = Number(process.env.PORT ?? 3000);
   await app.listen(port, '0.0.0.0');
   Logger.log(

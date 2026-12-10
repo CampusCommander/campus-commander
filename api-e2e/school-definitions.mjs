@@ -318,15 +318,17 @@ export async function qualifySchoolDefinitionsApi({
     });
     assert.equal(change.affectedPrincipalCount, 1);
     await post(`reviews/${change.id}/confirm`, { confirmed: true });
-    const revoked = await scoped.get(`${root}/${a}`);
-    assert.equal(revoked.status(), 401, await revoked.text());
-    assert.equal((await revoked.json()).code, 'access-changed');
+    // The scoped session continues on the new version (Q1, S1 design 3.9). The read answers the
+    // renamed school, and the page keeps its session instead of showing the recovery control.
+    const continued = await scoped.get(`${root}/${a}`);
+    assert.equal(continued.status(), 200, await continued.text());
+    assert.equal((await continued.json()).name, 'Renamed school');
     await page
       .getByRole('button', { name: 'Refresh school', exact: true })
       .click();
     await expect(
       page.getByRole('button', { name: 'Recheck access', exact: true }),
-    ).toBeVisible();
+    ).toHaveCount(0);
   } finally {
     setSubject('administrator');
     await migrator.query('UPDATE cc.school_reference_state SET failure=NULL');

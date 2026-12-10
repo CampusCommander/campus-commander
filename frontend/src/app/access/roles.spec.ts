@@ -387,6 +387,8 @@ it('shows the one-line note after a save with the count of the new read', async 
     ).toContain('Building Technician saved · 1 access assignment uses it');
   });
   const note = element.querySelector('.saved-note')?.textContent ?? '';
-  expect(note).not.toContain('session');
+  expect(note).toContain(
+    'Signed-in people keep their session. Their next request uses the new permissions.',
+  );
   expect(note).not.toContain('Job');
 });

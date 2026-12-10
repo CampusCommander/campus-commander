@@ -49,6 +49,7 @@ import { AuthService } from '../auth/auth.service';
 import { GoogleConnectionService } from '../auth/google-connection.service';
 import { CacheService } from '../cache/cache.service';
 import { DatabaseService } from '../database/database.service';
+import { logSwallowedError } from '../error-log';
 import { OrchestrationService } from '../orchestration/orchestration.service';
 import { UserAttributeCategoriesRoute } from './user-attribute-categories';
 import {
@@ -576,8 +577,9 @@ export class UsersService {
   }
 
   /**
-   * Refresh Users: start one full user sync. The answer reads the state again, so a failure of
-   * another person stays hidden, as the device route answers it.
+   * Refresh Users: start one full user sync. The answer is the visible projection of the request
+   * function, so a failure of another person stays hidden, as the device route answers it (S1
+   * design 3.9).
    */
   async requestSync(
     session: SessionResponse,
@@ -585,15 +587,17 @@ export class UsersService {
     correlationId: string,
   ): Promise<UserSyncState> {
     const syncId = randomUUID();
-    await this.result(
-      'SELECT cc.request_user_sync($1,$2,$3,$4,$5,$6) AS result',
-      [
-        ...this.actor(session),
-        current.customerId,
-        current.generation,
-        syncId,
-        correlationId,
-      ],
+    const started = userSyncStateSchema.parse(
+      await this.result(
+        'SELECT cc.request_user_sync($1,$2,$3,$4,$5,$6) AS result',
+        [
+          ...this.actor(session),
+          current.customerId,
+          current.generation,
+          syncId,
+          correlationId,
+        ],
+      ),
     );
     try {
       await this.orchestration.startUserSync({
@@ -602,24 +606,25 @@ export class UsersService {
         correlationId,
       });
     } catch {
-      await this.result(
-        'SELECT cc.abandon_user_sync($1,$2,$3,$4,$5) AS result',
-        [
-          ...this.actor(session),
-          current.customerId,
-          syncId,
-          'orchestration-unavailable',
-        ],
-      );
+      // A refused abandon keeps the 503 of the start failure. The unclaimed sync expires after
+      // two minutes, as at the base (S1 design 3.9, scope item 6).
+      try {
+        await this.result(
+          'SELECT cc.abandon_user_sync($1,$2,$3,$4,$5) AS result',
+          [
+            ...this.actor(session),
+            current.customerId,
+            syncId,
+            'orchestration-unavailable',
+          ],
+        );
+      } catch (error) {
+        logSwallowedError('UsersService', error, correlationId);
+      }
       throw new ServiceUnavailableException({
         reason: 'orchestration-unavailable',
       });
     }
-    const started = await this.sync(session);
-    if (!started)
-      throw new ServiceUnavailableException({
-        reason: 'user-store-unavailable',
-      });
     return started;
   }
 

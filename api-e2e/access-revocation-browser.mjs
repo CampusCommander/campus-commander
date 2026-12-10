@@ -2,7 +2,6 @@ import { evidenceSecurity } from './evidence-security.mjs';
 import { expect } from '@playwright/test';
 import { writeFile } from 'node:fs/promises';
 import { execFileSync } from 'node:child_process';
-import { changeApplicationAccess } from '../deployment/bootstrap/application-access.mjs';
 import { openPlatformUsers } from './browser-recovery.mjs';
 import {
   qualificationBrowserStep,
@@ -83,22 +82,17 @@ export async function qualifyAccessRevocationBrowser({
       }),
     ).toBeEnabled();
     const changeVersion = async () => {
-      const principal = (
-        await migrator.query(
-          'SELECT issuer,permission_version FROM cc.application_principals WHERE id=$1',
-          [session.identity.id],
-        )
-      ).rows[0];
-      await changeApplicationAccess(
-        migrator,
-        {
-          action: 'confirm-platform-administrator',
-          principalId: session.identity.id,
-          expectedVersion: principal.permission_version,
-          confirmation: 'grant-platform-administrator',
-        },
-        principal.issuer,
-        3,
+      // A disabled person keeps the session refusal that this flow reads (S1 design 3.9). An
+      // enabled person continues on the new version.
+      await migrator.query(
+        'UPDATE cc.application_principals SET enabled=false WHERE id=$1',
+        [session.identity.id],
+      );
+    };
+    const enablePerson = async () => {
+      await migrator.query(
+        'UPDATE cc.application_principals SET enabled=true WHERE id=$1',
+        [session.identity.id],
       );
     };
     await changeVersion();
@@ -143,6 +137,7 @@ export async function qualifyAccessRevocationBrowser({
       ).toBeVisible();
       return popup;
     };
+    await enablePerson();
     const popup = await signIn(invitations);
     await invitations
       .getByRole('button', { name: 'Recheck access', exact: true })
@@ -194,6 +189,7 @@ export async function qualifyAccessRevocationBrowser({
       invitations.getByRole('region', { name: 'Restore application access' }),
     ).toBeVisible();
     setSubject(target.subject);
+    await enablePerson();
     const other = await signIn(invitations);
     await invitations
       .getByRole('button', { name: 'Recheck access', exact: true })

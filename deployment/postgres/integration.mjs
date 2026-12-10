@@ -44,6 +44,7 @@ import { qualifyEntityReadScope } from './entity-read-scope.integration.mjs';
 import { qualifyReadScopeSwitch } from './read-scope-switch.integration.mjs';
 import { qualifyStreamScope } from './stream-scope.integration.mjs';
 import { qualifyExportScope } from './export-scope.integration.mjs';
+import { qualifySessionContinuation } from './session-continuation.integration.mjs';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
@@ -907,6 +908,16 @@ try {
   );
   results.push(
     ...(await qualifyStreamScope({
+      runtime,
+      migrator: migrators[0],
+      connect,
+      close,
+      issuer,
+      password,
+    })),
+  );
+  results.push(
+    ...(await qualifySessionContinuation({
       runtime,
       migrator: migrators[0],
       connect,

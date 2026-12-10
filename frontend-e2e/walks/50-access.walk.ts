@@ -214,7 +214,9 @@ test('AC-02 create, edit, and delete a role', async ({ page, context }) => {
     const note = page.locator('.saved-note');
     await expect(note).toContainText('Walk Technician saved');
     await expect(note).toContainText(countLine(created?.assignmentCount ?? -1));
-    await expect(note).not.toContainText('session');
+    await expect(note).toContainText(
+      'Signed-in people keep their session. Their next request uses the new permissions.',
+    );
     await shot(page, 'AC-02', 'saved');
 
     await page

@@ -119,8 +119,10 @@ export async function qualifySchoolReferencesApi({
       [actor],
     );
     const denied = await revoked;
-    assert.equal(denied.status(), 401, await denied.text());
-    assert.equal((await denied.json()).code, 'access-changed');
+    // The session continues at the new version (S1 design 3.9). The refresh already read the
+    // state, so its own refusal keeps 403 and is not the session refusal (S1 design EC19).
+    assert.equal(denied.status(), 403, await denied.text());
+    assert.notEqual((await denied.json()).code, 'access-changed');
     const retained = (
       await migrator.query('SELECT observation FROM cc.school_reference_state')
     ).rows[0].observation;
