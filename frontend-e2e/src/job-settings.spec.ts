@@ -185,6 +185,19 @@ async function signIn(page: Page, options: Options = {}): Promise<Control> {
             permissionVersion: 1,
             permissions: ['diagnostics:read'],
             grants: control.grants,
+            assetCoverage: control.grants
+              .filter((grant) =>
+                [
+                  'devices:read',
+                  'users:read',
+                  'jobs:read',
+                  'jobs:manage',
+                ].includes(grant.action),
+              )
+              .map((grant) => ({
+                action: grant.action,
+                coverage: 'all' as const,
+              })),
             preferences: {
               theme: options.theme ?? 'light',
               navigationCollapsed: false,

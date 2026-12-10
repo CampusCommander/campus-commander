@@ -33,6 +33,7 @@ import {
   restoreEntity,
 } from '../walks/lib/mock-control.ts';
 import { displayOrder } from '../walks/lib/order.ts';
+import { countInContext } from '../walks/lib/scoped-admin-count.ts';
 import { observeSync } from '../walks/lib/sync-observation.ts';
 
 /** A stubbed `fetch` that records each address it receives. */
@@ -464,4 +465,53 @@ test('the report-only path removes a domain from a stored result', () => {
   const report = readFileSync(path.join(folder, 'REPORT.md'), 'utf8');
   assert.doesNotMatch(report, /example\.org/);
   assert.match(report, /\[domain\]/);
+});
+
+/** A browser whose context reports a close to the page, as a real browser does. */
+function fakeCountBrowser(delayMs) {
+  const state = { closed: false, settled: false };
+  const browser = {
+    async newContext() {
+      return {
+        async newPage() {
+          return {
+            async count() {
+              await new Promise((resolve) => setTimeout(resolve, delayMs));
+              assert.equal(
+                state.closed,
+                false,
+                'the context closed before the count read settled',
+              );
+              state.settled = true;
+              return 7;
+            },
+          };
+        },
+        async close() {
+          state.closed = true;
+        },
+      };
+    },
+  };
+  return { browser, state };
+}
+
+test('the scoped count awaits its read before the context closes', async () => {
+  // A read that returns without awaiting enters finally at once and cancels the count.
+  const { browser, state } = fakeCountBrowser(20);
+  const count = await countInContext(browser, (page) => page.count());
+  assert.equal(count, 7);
+  assert.equal(state.settled, true);
+  assert.equal(state.closed, true);
+});
+
+test('the scoped count closes its context when the read fails', async () => {
+  const { browser, state } = fakeCountBrowser(1);
+  await assert.rejects(
+    countInContext(browser, async () => {
+      throw new Error('count failed');
+    }),
+    /count failed/,
+  );
+  assert.equal(state.closed, true);
 });

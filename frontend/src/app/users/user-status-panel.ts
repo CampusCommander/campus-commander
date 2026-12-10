@@ -15,7 +15,8 @@ import { userDescriptor } from './user-descriptor';
       @if (store.page(); as page) {
         <p>
           {{ countLabel(page.matching, 'matching user', 'matching users') }} ·
-          {{ count(page.total) }} in district
+          {{ count(page.total) }} in
+          {{ store.scoped() ? 'your access' : 'district' }}
         </p>
         <p>
           @if (store.offline()) {

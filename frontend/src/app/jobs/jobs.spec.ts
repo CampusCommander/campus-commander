@@ -120,6 +120,10 @@ function setup(options: {
             identity: {
               id: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
               grants,
+              assetCoverage: grants.map((grant) => ({
+                action: grant.action,
+                coverage: 'all' as const,
+              })),
             },
           }),
         },
