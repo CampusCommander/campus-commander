@@ -1421,3 +1421,469 @@ BEGIN
 END;
 $$;
 REVOKE ALL ON FUNCTION cc.entity_read_scope(uuid,integer,text) FROM PUBLIC;
+-- Section 15: the read scope switch (S1 design 3.1 to 3.3, 3.6, 3.7).
+-- The gate answers coverage for the read action, and the four domain sync functions refuse a
+-- scope without whole-domain coverage. The selection refresh job keeps the IDs inside the scope,
+-- the three other gates admit coverage, and the holder counts follow the users:read scope.
+-- Every replacement keeps its signature and its grant. Only the two new overloads are private.
+CREATE OR REPLACE FUNCTION cc.entity_job_reader(p_actor uuid,p_version integer,p_type text) RETURNS cc.google_connection
+LANGUAGE plpgsql STABLE SECURITY DEFINER SET search_path=pg_catalog,cc AS $$
+DECLARE connection cc.google_connection; required text; refusal text; coverage text;
+BEGIN
+  required:=CASE p_type WHEN 'device' THEN 'devices:read' WHEN 'user' THEN 'users:read' END;
+  IF required IS NULL THEN
+    RAISE EXCEPTION 'The entity type is invalid.' USING ERRCODE='22023';
+  END IF;
+  refusal:=CASE p_type WHEN 'user' THEN 'User read authority is required.'
+    ELSE 'Device read authority is required.' END;
+  SELECT * INTO connection FROM cc.google_connection WHERE singleton;
+  -- A missing or disabled principal refuses with the gate text. The version check follows it, so
+  -- only a stale version carries the DETAIL (S1 design 3.1 item 3).
+  IF NOT EXISTS(SELECT 1 FROM cc.application_principals p WHERE p.id=p_actor AND p.enabled) THEN
+    RAISE EXCEPTION '%',refusal USING ERRCODE='42501';
+  END IF;
+  IF NOT EXISTS(SELECT 1 FROM cc.application_principals p
+      WHERE p.id=p_actor AND p.permission_version=p_version) THEN
+    RAISE EXCEPTION '%',refusal USING ERRCODE='42501',DETAIL='permission-version';
+  END IF;
+  -- The coverage answer is the grant test now: an unknown action, a missing path, and a missing
+  -- grant all answer null, and every answer other than all or scoped refuses (S1 design 3.1).
+  coverage:=cc.asset_coverage(p_actor,p_version,required);
+  IF COALESCE(coverage IN ('all','scoped'),false) IS NOT TRUE THEN
+    RAISE EXCEPTION '%',refusal USING ERRCODE='42501';
+  END IF;
+  RETURN connection;
+END;
+$$;
+
+-- The domain answer, called by the four sync functions. Only SECURITY DEFINER callers run it.
+CREATE FUNCTION cc.entity_domain_reader(p_actor uuid,p_version integer,p_type text) RETURNS cc.google_connection
+LANGUAGE plpgsql STABLE SECURITY DEFINER SET search_path=pg_catalog,cc AS $$
+DECLARE connection cc.google_connection; action text; refusal text;
+BEGIN
+  connection:=cc.entity_job_reader(p_actor,p_version,p_type);
+  action:=CASE p_type WHEN 'device' THEN 'devices:read' WHEN 'user' THEN 'users:read' END;
+  refusal:=CASE p_type WHEN 'user' THEN 'User read authority is required.'
+    ELSE 'Device read authority is required.' END;
+  -- A whole-domain refresh needs coverage that covers the domain (default 16).
+  IF cc.asset_covers_domain(p_actor,p_version,action) IS NOT TRUE THEN
+    RAISE EXCEPTION '%',refusal USING ERRCODE='42501',DETAIL='domain-scope-required';
+  END IF;
+  RETURN connection;
+END;
+$$;
+REVOKE ALL ON FUNCTION cc.entity_domain_reader(uuid,integer,text) FROM PUBLIC;
+
+-- The four domain sync functions, each copied from the body in force with its gate call
+-- replaced. No other line changes (S1 design 3.1 table rows 2 and 3).
+CREATE OR REPLACE FUNCTION cc.request_device_sync(p_actor uuid,p_version integer,p_customer text,p_generation integer,
+  p_id uuid,p_correlation uuid) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,cc AS $$
+DECLARE connection cc.google_connection; prior cc.device_sync_state; header record; now_at timestamptz;
+BEGIN
+  connection:=cc.entity_domain_reader(p_actor,p_version,'device');
+  IF connection.customer_id IS DISTINCT FROM p_customer OR connection.generation IS DISTINCT FROM p_generation OR
+    connection.active IS NOT TRUE THEN
+    RAISE EXCEPTION 'The Google connection changed.' USING DETAIL='connection-changed';
+  END IF;
+  IF p_id IS NULL OR p_correlation IS NULL THEN
+    RAISE EXCEPTION 'The sync identifier is required.' USING ERRCODE='22023';
+  END IF;
+  -- An unclaimed sync expires quickly. A worker claim extends the lease while pages stage.
+  -- S1 (B2b round 2): the first request of a customer creates the state row, and the customer key of that
+  -- row takes the connection KEY SHARE lock. The requester principal row therefore locks before the state
+  -- insert, as the credential functions take a principal row before the connection row (007
+  -- cc.google_connection_actor).
+  PERFORM 1 FROM cc.application_principals p WHERE p.id=p_actor FOR KEY SHARE;
+  INSERT INTO cc.device_sync_state(customer_id) VALUES(p_customer) ON CONFLICT(customer_id) DO NOTHING;
+  SELECT * INTO prior FROM cc.device_sync_state WHERE customer_id=p_customer FOR UPDATE;
+  -- S1: the sync state row locks first. The customer-scoped header of the sync it replaces locks second,
+  -- and a missing header rejects at once (B2b round 2, R1-F2). The purge keeps the header that the state
+  -- names (017 cc.purge_jobs), so an expired sync stays replaceable.
+  IF prior.sync_id IS NOT NULL THEN
+    SELECT * INTO header FROM cc.jobs j WHERE j.job_id=prior.sync_id AND j.customer_id=p_customer FOR UPDATE;
+    IF NOT FOUND THEN
+      RAISE EXCEPTION 'The device sync expired or changed.' USING DETAIL='device-sync-changed';
+    END IF;
+  END IF;
+  -- S1 (R1-F2): the new header and the state reference the requester and the replaced sync actor, and the
+  -- header and the publications reference the connection row. The actor of the replaced sync locks here.
+  -- A new state row has no sync actor, and an existing state row took no connection lock at the insert
+  -- above. This principal lock therefore precedes every connection lock as well. No insert or update below
+  -- then waits. The clock reads after these waits, and the authority, the connection, and the replaced
+  -- lease revalidate on fresh reads.
+  PERFORM 1 FROM cc.application_principals p WHERE p.id=prior.sync_actor FOR KEY SHARE;
+  PERFORM 1 FROM cc.google_connection c WHERE c.customer_id=p_customer FOR KEY SHARE;
+  now_at:=clock_timestamp();
+  connection:=cc.entity_domain_reader(p_actor,p_version,'device');
+  IF connection.customer_id IS DISTINCT FROM p_customer OR connection.generation IS DISTINCT FROM p_generation OR
+    connection.active IS NOT TRUE THEN
+    RAISE EXCEPTION 'The Google connection changed.' USING DETAIL='connection-changed';
+  END IF;
+  IF prior.sync_id IS NOT NULL AND prior.sync_expires_at>now_at THEN
+    RAISE EXCEPTION 'A device sync is running.' USING DETAIL='device-sync-running';
+  END IF;
+  -- The header records every Refresh all with its requester. The sync ID is the header ID.
+  INSERT INTO cc.jobs(job_id,display_id,customer_id,kind,scope_kind,status,requested_by,generation,
+    correlation_id,created_at,started_at)
+  VALUES(p_id,cc.job_display_id('REF',nextval('cc.job_number_ref')),p_customer,'inventory-refresh','all-devices',
+    'running',p_actor,p_generation,p_correlation,now_at,now_at);
+  UPDATE cc.device_sync_state SET
+    failure=CASE WHEN prior.sync_id IS NOT NULL THEN 'interrupted' ELSE failure END,
+    failure_requested_by=CASE WHEN prior.sync_id IS NOT NULL THEN prior.sync_actor ELSE failure_requested_by END,
+    checked_at=CASE WHEN prior.sync_id IS NOT NULL THEN prior.sync_expires_at ELSE checked_at END,
+    sync_id=p_id,sync_actor=p_actor,sync_generation=p_generation,sync_attempt=NULL,
+    sync_started_at=now_at,sync_expires_at=now_at+interval '2 minutes',correlation_id=p_correlation
+  WHERE customer_id=p_customer;
+  -- A request that replaces an expired sync closes its header as interrupted.
+  IF prior.sync_id IS NOT NULL THEN PERFORM cc.close_refresh_job(prior.sync_id,'interrupted'); END IF;
+  PERFORM cc.record_job_change(p_id,true);
+  RETURN cc.visible_device_sync(p_actor,p_version,p_customer);
+END;
+$$;
+CREATE OR REPLACE FUNCTION cc.abandon_device_sync(p_actor uuid,p_version integer,p_customer text,p_id uuid,p_failure text) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,cc AS $$
+DECLARE pending cc.device_sync_state; header record; now_at timestamptz;
+BEGIN
+  PERFORM cc.entity_domain_reader(p_actor,p_version,'device');
+  IF p_failure IS DISTINCT FROM 'orchestration-unavailable' THEN
+    RAISE EXCEPTION 'Only an undispatched sync can be abandoned.' USING ERRCODE='22023';
+  END IF;
+  -- S2: a null identifier never matches a state row or a header.
+  IF p_customer IS NULL OR p_id IS NULL THEN
+    RAISE EXCEPTION 'The sync identifier is required.' USING ERRCODE='22023';
+  END IF;
+  SELECT * INTO pending FROM cc.device_sync_state WHERE customer_id=p_customer FOR UPDATE;
+  -- S1: the state row locks first, the header second, and the clock third.
+  -- The header type stays dynamic here, because 016 runs before 017 creates cc.jobs.
+  SELECT * INTO header FROM cc.jobs j WHERE j.job_id=p_id AND j.customer_id=p_customer FOR UPDATE;
+  -- S3: a superseded call changes nothing. A missing scoped header returns at once.
+  IF NOT FOUND THEN
+    RETURN cc.visible_device_sync(p_actor,p_version,p_customer);
+  END IF;
+  now_at:=clock_timestamp();
+  IF pending.sync_id IS DISTINCT FROM p_id OR pending.sync_attempt IS NOT NULL OR
+    header.status<>'running' OR header.finished_at IS NOT NULL THEN
+    RETURN cc.visible_device_sync(p_actor,p_version,p_customer);
+  END IF;
+  -- S1 (B2b round 2): the state write references the failure requester, and the closure publication
+  -- references the connection row. Those rows lock here, the principal row before the connection row, as
+  -- the credential functions take them (007 cc.google_connection_actor), so no write below waits. The
+  -- state and header locks hold every value that the fence read, and the clock reads again after these
+  -- waits.
+  PERFORM 1 FROM cc.application_principals p WHERE p.id=pending.sync_actor FOR KEY SHARE;
+  PERFORM 1 FROM cc.google_connection c WHERE c.customer_id=p_customer FOR KEY SHARE;
+  now_at:=clock_timestamp();
+  UPDATE cc.device_sync_state SET failure=p_failure,failure_requested_by=sync_actor,checked_at=now_at,
+    sync_id=NULL,sync_actor=NULL,sync_generation=NULL,sync_attempt=NULL,sync_expires_at=NULL
+  WHERE customer_id=p_customer;
+  PERFORM cc.close_refresh_job(p_id,'orchestration-unavailable');
+  RETURN cc.visible_device_sync(p_actor,p_version,p_customer);
+END;
+$$;
+CREATE OR REPLACE FUNCTION cc.request_user_sync(p_actor uuid,p_version integer,p_customer text,p_generation integer,
+  p_id uuid,p_correlation uuid) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,cc AS $$
+DECLARE connection cc.google_connection; prior cc.user_sync_state; header record; now_at timestamptz;
+BEGIN
+  connection:=cc.entity_domain_reader(p_actor,p_version,'user');
+  IF connection.customer_id IS DISTINCT FROM p_customer OR connection.generation IS DISTINCT FROM p_generation OR
+    connection.active IS NOT TRUE THEN
+    RAISE EXCEPTION 'The Google connection changed.' USING DETAIL='connection-changed';
+  END IF;
+  IF p_id IS NULL OR p_correlation IS NULL THEN
+    RAISE EXCEPTION 'The sync identifier is required.' USING ERRCODE='22023';
+  END IF;
+  -- S1 (B2b round 2): the first request of a customer creates the state row, and the customer key of that
+  -- row takes the connection KEY SHARE lock. The requester principal row locks before the state insert.
+  PERFORM 1 FROM cc.application_principals p WHERE p.id=p_actor FOR KEY SHARE;
+  INSERT INTO cc.user_sync_state(customer_id) VALUES(p_customer) ON CONFLICT(customer_id) DO NOTHING;
+  SELECT * INTO prior FROM cc.user_sync_state WHERE customer_id=p_customer FOR UPDATE;
+  -- S1: the sync state row locks first. The customer-scoped header of the sync it replaces locks second,
+  -- and a missing header rejects at once.
+  IF prior.sync_id IS NOT NULL THEN
+    SELECT * INTO header FROM cc.jobs j WHERE j.job_id=prior.sync_id AND j.customer_id=p_customer FOR UPDATE;
+    IF NOT FOUND THEN
+      RAISE EXCEPTION 'The user sync expired or changed.' USING DETAIL='user-sync-changed';
+    END IF;
+  END IF;
+  -- S1: the new header references the requester and the replaced sync actor, and the header and the
+  -- publications reference the connection row. The principal rows lock before the connection row.
+  PERFORM 1 FROM cc.application_principals p WHERE p.id=prior.sync_actor FOR KEY SHARE;
+  PERFORM 1 FROM cc.google_connection c WHERE c.customer_id=p_customer FOR KEY SHARE;
+  now_at:=clock_timestamp();
+  connection:=cc.entity_domain_reader(p_actor,p_version,'user');
+  IF connection.customer_id IS DISTINCT FROM p_customer OR connection.generation IS DISTINCT FROM p_generation OR
+    connection.active IS NOT TRUE THEN
+    RAISE EXCEPTION 'The Google connection changed.' USING DETAIL='connection-changed';
+  END IF;
+  IF prior.sync_id IS NOT NULL AND prior.sync_expires_at>now_at THEN
+    RAISE EXCEPTION 'A user sync is running.' USING DETAIL='user-sync-running';
+  END IF;
+  -- The header records every Refresh Users with its requester. The sync ID is the header ID. The entity
+  -- column routes cancellation, purge, and retention to the user state row.
+  INSERT INTO cc.jobs(job_id,display_id,customer_id,kind,scope_kind,entity_type,status,requested_by,generation,
+    correlation_id,created_at,started_at)
+  VALUES(p_id,cc.job_display_id('REF',nextval('cc.job_number_ref')),p_customer,'inventory-refresh','all-devices',
+    'user','running',p_actor,p_generation,p_correlation,now_at,now_at);
+  UPDATE cc.user_sync_state SET
+    failure=CASE WHEN prior.sync_id IS NOT NULL THEN 'interrupted' ELSE failure END,
+    failure_requested_by=CASE WHEN prior.sync_id IS NOT NULL THEN prior.sync_actor ELSE failure_requested_by END,
+    checked_at=CASE WHEN prior.sync_id IS NOT NULL THEN prior.sync_expires_at ELSE checked_at END,
+    sync_id=p_id,sync_actor=p_actor,sync_generation=p_generation,sync_attempt=NULL,
+    sync_started_at=now_at,sync_expires_at=now_at+interval '2 minutes',correlation_id=p_correlation
+  WHERE customer_id=p_customer;
+  -- A request that replaces an expired sync closes its header as interrupted.
+  IF prior.sync_id IS NOT NULL THEN PERFORM cc.close_refresh_job(prior.sync_id,'interrupted'); END IF;
+  PERFORM cc.record_job_change(p_id,true);
+  RETURN cc.user_sync_projection(p_customer);
+END;
+$$;
+CREATE OR REPLACE FUNCTION cc.abandon_user_sync(p_actor uuid,p_version integer,p_customer text,p_id uuid,p_failure text)
+RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,cc AS $$
+DECLARE pending cc.user_sync_state; header record; now_at timestamptz;
+BEGIN
+  PERFORM cc.entity_domain_reader(p_actor,p_version,'user');
+  -- S1: the gate reads before the locks. The abandon repeats it after the waits below, so a
+  -- revocation that lands during a wait refuses the write (review round 1, R3).
+  IF p_failure IS DISTINCT FROM 'orchestration-unavailable' THEN
+    RAISE EXCEPTION 'Only an undispatched sync can be abandoned.' USING ERRCODE='22023';
+  END IF;
+  -- A null identifier never matches a state row or a header.
+  IF p_customer IS NULL OR p_id IS NULL THEN
+    RAISE EXCEPTION 'The sync identifier is required.' USING ERRCODE='22023';
+  END IF;
+  SELECT * INTO pending FROM cc.user_sync_state WHERE customer_id=p_customer FOR UPDATE;
+  -- The state row locks first, the scoped header second, and the clock third.
+  SELECT * INTO header FROM cc.jobs j WHERE j.job_id=p_id AND j.customer_id=p_customer FOR UPDATE;
+  -- A superseded call changes nothing. A missing scoped header returns at once.
+  IF NOT FOUND THEN
+    RETURN cc.visible_user_sync(p_actor,p_version,p_customer);
+  END IF;
+  now_at:=clock_timestamp();
+  IF pending.sync_id IS DISTINCT FROM p_id OR pending.sync_attempt IS NOT NULL OR
+    header.status<>'running' OR header.finished_at IS NOT NULL THEN
+    RETURN cc.visible_user_sync(p_actor,p_version,p_customer);
+  END IF;
+  PERFORM 1 FROM cc.application_principals p WHERE p.id=pending.sync_actor FOR KEY SHARE;
+  PERFORM 1 FROM cc.google_connection c WHERE c.customer_id=p_customer FOR KEY SHARE;
+  now_at:=clock_timestamp();
+  -- S1: the gates read again after every wait and before the writes. A revocation that committed
+  -- during a wait refuses this call with 42501 (R3).
+  PERFORM cc.entity_domain_reader(p_actor,p_version,'user');
+  UPDATE cc.user_sync_state SET failure=p_failure,failure_requested_by=sync_actor,checked_at=now_at,
+    sync_id=NULL,sync_actor=NULL,sync_generation=NULL,sync_attempt=NULL,sync_expires_at=NULL
+  WHERE customer_id=p_customer;
+  PERFORM cc.close_refresh_job(p_id,'orchestration-unavailable');
+  RETURN cc.visible_user_sync(p_actor,p_version,p_customer);
+END;
+$$;
+
+-- The selection refresh job keeps only the in-scope IDs (S1 design 3.1 table row 4).
+CREATE OR REPLACE FUNCTION cc.create_entity_sync_job(p_actor uuid,p_version integer,p_customer text,p_type text,p_ids jsonb,
+  p_batch_size integer,p_job uuid,p_correlation uuid) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,cc AS $$
+DECLARE connection cc.google_connection; job cc.entity_sync_jobs; now_at timestamptz;
+  read_action text; coverage text; kept jsonb;
+BEGIN
+  connection:=cc.entity_job_reader(p_actor,p_version,p_type);
+  IF connection.customer_id IS DISTINCT FROM p_customer OR connection.active IS NOT TRUE THEN
+    RAISE EXCEPTION 'The Google connection changed.' USING DETAIL='connection-changed';
+  END IF;
+  IF p_job IS NULL OR p_correlation IS NULL OR jsonb_typeof(p_ids) IS DISTINCT FROM 'array' OR
+    p_batch_size IS NULL OR p_batch_size NOT BETWEEN 1 AND 1000 THEN
+    RAISE EXCEPTION 'The job is invalid.' USING ERRCODE='22023';
+  END IF;
+  -- Entity IDs travel into Google request paths. Only plain identifiers enter a job.
+  IF jsonb_array_length(p_ids)=0 OR EXISTS(SELECT 1 FROM jsonb_array_elements(p_ids) e
+      WHERE jsonb_typeof(e.value)<>'string' OR (e.value#>>'{}')!~'^[A-Za-z0-9_-]{1,128}$') THEN
+    RAISE EXCEPTION 'The job IDs are invalid.' USING ERRCODE='22023';
+  END IF;
+  -- S1 (B2b round 2, class of R1-F2): the header and the detail row reference the requester and the
+  -- connection row, and the publication references the connection row. Those rows lock here, the principal
+  -- row before the connection row, as the credential functions take them (007 cc.google_connection_actor),
+  -- so no insert below waits. The clock reads after these waits, and the authority and the connection
+  -- revalidate on a fresh read. The job records the generation of that read.
+  PERFORM 1 FROM cc.application_principals p WHERE p.id=p_actor FOR KEY SHARE;
+  PERFORM 1 FROM cc.google_connection c WHERE c.customer_id=p_customer FOR KEY SHARE;
+  now_at:=clock_timestamp();
+  connection:=cc.entity_job_reader(p_actor,p_version,p_type);
+  IF connection.customer_id IS DISTINCT FROM p_customer OR connection.active IS NOT TRUE THEN
+    RAISE EXCEPTION 'The Google connection changed.' USING DETAIL='connection-changed';
+  END IF;
+  -- A scoped refresh keeps the IDs whose stored row of the type and the customer lies on a
+  -- scope path of the actor and the read action, in input order. An empty list refuses with the
+  -- gate text (S1 design 3.1 row 4).
+  read_action:=CASE p_type WHEN 'device' THEN 'devices:read' ELSE 'users:read' END;
+  coverage:=cc.asset_coverage(p_actor,p_version,read_action);
+  IF coverage='scoped' THEN
+    SELECT COALESCE(jsonb_agg(e.value ORDER BY e.ord),'[]'::jsonb) INTO kept
+    FROM jsonb_array_elements(p_ids) WITH ORDINALITY AS e(value,ord)
+    WHERE EXISTS(SELECT 1 FROM cc.access_scope_paths s
+      WHERE s.principal_id=p_actor AND s.action=read_action AND s.org_unit_path=
+        CASE p_type WHEN 'user' THEN (SELECT u.org_unit_path FROM cc.users u
+          WHERE u.customer_id=p_customer AND u.user_id=e.value#>>'{}')
+        ELSE (SELECT d.org_unit_path FROM cc.devices d
+          WHERE d.customer_id=p_customer AND d.device_id=e.value#>>'{}') END);
+    IF jsonb_array_length(kept)=0 THEN
+      RAISE EXCEPTION '%',CASE p_type WHEN 'user' THEN 'User read authority is required.'
+        ELSE 'Device read authority is required.' END USING ERRCODE='42501';
+    END IF;
+    p_ids:=kept;
+  END IF;
+  -- The header lands first. The refresh detail row shares its identity.
+  INSERT INTO cc.jobs(job_id,display_id,customer_id,kind,scope_kind,entity_type,status,requested_by,generation,
+    target_count,correlation_id,created_at,started_at)
+  VALUES(p_job,cc.job_display_id('REF',nextval('cc.job_number_ref')),p_customer,'inventory-refresh','devices',
+    p_type,'running',p_actor,connection.generation,jsonb_array_length(p_ids),p_correlation,now_at,now_at);
+  INSERT INTO cc.entity_sync_jobs(job_id,customer_id,entity_type,generation,ids,batch_size,batch_count,requested_by,correlation_id)
+  VALUES(p_job,p_customer,p_type,connection.generation,p_ids,p_batch_size,
+    ceil(jsonb_array_length(p_ids)::numeric/p_batch_size)::integer,p_actor,p_correlation)
+  RETURNING * INTO job;
+  -- Each requested ID records its OrgUnit path at creation (section 1.3). The entity type picks the
+  -- inventory. A device ID in a user refresh has no user row, so its path stays null.
+  INSERT INTO cc.job_targets(job_id,device_id,org_unit_path,observed_at)
+  SELECT p_job,e.value#>>'{}',CASE p_type WHEN 'user' THEN u.org_unit_path ELSE d.org_unit_path END,now_at
+  FROM jsonb_array_elements(p_ids) e
+  LEFT JOIN cc.users u ON p_type='user' AND u.customer_id=p_customer AND u.user_id=e.value#>>'{}'
+  LEFT JOIN cc.devices d ON p_type='device' AND d.customer_id=p_customer AND d.device_id=e.value#>>'{}';
+  -- The header names the distinct target paths at creation (section 1.2).
+  UPDATE cc.jobs SET target_org_unit_paths=(SELECT COALESCE(array_agg(DISTINCT t.org_unit_path)
+      FILTER (WHERE t.org_unit_path IS NOT NULL),'{}'::text[]) FROM cc.job_targets t WHERE t.job_id=p_job)
+  WHERE job_id=p_job;
+  PERFORM cc.record_job_change(p_job,true);
+  RETURN cc.entity_sync_job_projection(job);
+END;
+$$;
+
+-- The three other gates admit coverage and keep their principal checks (S1 design 3.1).
+CREATE OR REPLACE FUNCTION cc.job_reader(p_actor uuid,p_version integer) RETURNS cc.google_connection
+LANGUAGE plpgsql STABLE SECURITY DEFINER SET search_path=pg_catalog,cc AS $$
+DECLARE connection cc.google_connection;
+  coverage_read text; coverage_manage text; coverage_devices text;
+BEGIN
+  SELECT * INTO connection FROM cc.google_connection WHERE singleton;
+  IF NOT EXISTS(SELECT 1 FROM cc.application_principals p
+      WHERE p.id=p_actor AND p.enabled AND p.permission_version=p_version) THEN
+    RAISE EXCEPTION 'Job read authority is required.' USING ERRCODE='42501';
+  END IF;
+  -- Coverage replaces the direct grant test, and the three actions stay (S1 design 3.1).
+  coverage_read:=cc.asset_coverage(p_actor,p_version,'jobs:read');
+  coverage_manage:=cc.asset_coverage(p_actor,p_version,'jobs:manage');
+  coverage_devices:=cc.asset_coverage(p_actor,p_version,'devices:read');
+  IF NOT (COALESCE(coverage_read IN ('all','scoped'),false) OR
+      COALESCE(coverage_manage IN ('all','scoped'),false) OR
+      COALESCE(coverage_devices IN ('all','scoped'),false)) THEN
+    RAISE EXCEPTION 'Job read authority is required.' USING ERRCODE='42501';
+  END IF;
+  RETURN connection;
+END;
+$$;
+CREATE OR REPLACE FUNCTION cc.read_google_drive_access(p_actor uuid,p_version integer) RETURNS jsonb
+LANGUAGE plpgsql STABLE SECURITY DEFINER SET search_path=pg_catalog,cc AS $$
+DECLARE connection cc.google_connection; settings cc.google_drive_settings; drive jsonb;
+  coverage text;
+BEGIN
+  SELECT * INTO connection FROM cc.google_connection WHERE singleton;
+  IF NOT EXISTS(SELECT 1 FROM cc.application_principals p
+      WHERE p.id=p_actor AND p.enabled AND p.permission_version=p_version) THEN
+    RAISE EXCEPTION 'Device read authority is required.' USING ERRCODE='42501';
+  END IF;
+  -- A device reader reads the facts at coverage of devices:read. A district grant passes before
+  -- the first connection, because the answer is then `setup` (S1 design 3.1, EC2).
+  coverage:=cc.asset_coverage(p_actor,p_version,'devices:read');
+  IF COALESCE(coverage IN ('all','scoped'),false) IS NOT TRUE AND NOT (
+      connection.customer_id IS NULL AND EXISTS(SELECT 1 FROM cc.application_grants g
+        WHERE g.principal_id=p_actor AND g.action='devices:read' AND g.scope->>'kind'='district')) THEN
+    RAISE EXCEPTION 'Device read authority is required.' USING ERRCODE='42501';
+  END IF;
+  IF connection.customer_id IS NULL THEN RETURN NULL; END IF;
+  SELECT * INTO settings FROM cc.google_drive_settings WHERE singleton;
+  SELECT jsonb_build_object('failure',r.failure,'checkedAt',r.checked_at)
+    INTO drive FROM cc.google_capability_health r
+    WHERE r.customer_id=connection.customer_id AND r.generation=connection.generation AND r.capability='drive-files';
+  RETURN jsonb_build_object('customerId',connection.customer_id,'generation',connection.generation,
+    'settings',CASE WHEN settings.singleton IS NULL THEN NULL ELSE
+      jsonb_build_object('pickerApiKey',settings.picker_api_key,'projectNumber',settings.project_number) END,
+    'driveFiles',drive);
+END;
+$$;
+CREATE OR REPLACE FUNCTION cc.user_read_credential(p_actor uuid,p_version integer,p_customer text,p_generation integer)
+RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,cc AS $$
+DECLARE connection cc.google_connection; encrypted jsonb; coverage text;
+BEGIN
+  PERFORM pg_advisory_xact_lock(7240173008);
+  IF NOT EXISTS(SELECT 1 FROM cc.application_principals p
+      WHERE p.id=p_actor AND p.enabled AND p.permission_version=p_version) THEN
+    RAISE EXCEPTION 'User read authority is required.' USING ERRCODE='42501';
+  END IF;
+  -- Coverage of users:read replaces the direct grant test (S1 design 3.1).
+  coverage:=cc.asset_coverage(p_actor,p_version,'users:read');
+  IF COALESCE(coverage IN ('all','scoped'),false) IS NOT TRUE THEN
+    RAISE EXCEPTION 'User read authority is required.' USING ERRCODE='42501';
+  END IF;
+  connection:=cc.google_current_generation(p_customer,p_generation);
+  SELECT envelope INTO encrypted FROM cc.google_credentials WHERE id=connection.credential_id;
+  RETURN jsonb_build_object('customerId',p_customer,'generation',p_generation,
+    'credentialId',connection.credential_id,'envelope',encrypted);
+END;
+$$;
+
+-- The holder counts follow the users:read scope (S1 design 3.7, EC21).
+CREATE FUNCTION cc.user_attribute_categories_projection(p_customer text,p_actor uuid,p_coverage text) RETURNS jsonb
+LANGUAGE plpgsql STABLE SECURITY DEFINER SET search_path=pg_catalog,cc AS $$
+DECLARE answer jsonb;
+BEGIN
+  -- Coverage all answers the one-argument answer exactly (S1 design 3.7).
+  IF p_coverage='all' THEN RETURN cc.user_attribute_categories_projection(p_customer); END IF;
+  IF p_coverage IS DISTINCT FROM 'scoped' THEN
+    RAISE EXCEPTION 'The read coverage is invalid.' USING ERRCODE='22023';
+  END IF;
+  -- Each category and field holder counts only the live users on a users:read scope path of the
+  -- actor. The definitions, the limits object, and the observed time stay global (B5).
+  WITH scoped_user AS (
+    SELECT u.user_id,u.custom_schemas FROM cc.users u
+    WHERE u.customer_id=p_customer AND u.removed_at IS NULL AND
+      EXISTS(SELECT 1 FROM cc.access_scope_paths s WHERE s.principal_id=p_actor AND
+        s.action='users:read' AND s.org_unit_path=u.org_unit_path)
+  ), category AS (
+    SELECT c.schema_id,c.schema_name,c.display_name,c.etag,c.fields,c.read_at,
+      (SELECT count(*) FROM scoped_user u WHERE
+        EXISTS(SELECT 1 FROM jsonb_array_elements(c.fields) f WHERE
+          cc.user_attribute_has_value(u.custom_schemas->c.schema_name->(f->>'fieldName')))) AS holders
+    FROM cc.user_attribute_categories c WHERE c.customer_id=p_customer
+  )
+  SELECT jsonb_build_object(
+    'categories',COALESCE((SELECT jsonb_agg(jsonb_build_object(
+      'schemaId',x.schema_id,'schemaName',x.schema_name,'displayName',x.display_name,'etag',x.etag,
+      'fields',(SELECT jsonb_agg(f.field||jsonb_build_object('holders',
+          (SELECT count(*) FROM scoped_user u WHERE
+            cc.user_attribute_has_value(u.custom_schemas->x.schema_name->(f.field->>'fieldName'))))
+        ORDER BY f.ord)
+        FROM jsonb_array_elements(x.fields) WITH ORDINALITY AS f(field,ord)),
+      'holders',x.holders,'readAt',x.read_at) ORDER BY x.display_name,x.schema_name)
+      FROM category x),'[]'::jsonb),
+    'limits',jsonb_build_object('categories',(SELECT count(*) FROM category),
+      'categoryLimit',100,
+      'attributes',COALESCE((SELECT sum(jsonb_array_length(x.fields)) FROM category x),0),
+      'attributeLimit',100),
+    'observedAt',COALESCE((SELECT s.read_at FROM cc.user_attribute_category_state s
+      WHERE s.customer_id=p_customer),(SELECT max(x.read_at) FROM category x)))
+  INTO answer;
+  RETURN answer;
+END;
+$$;
+REVOKE ALL ON FUNCTION cc.user_attribute_categories_projection(text,uuid,text) FROM PUBLIC;
+CREATE OR REPLACE FUNCTION cc.read_user_attribute_categories(p_actor uuid,p_version integer) RETURNS jsonb
+LANGUAGE plpgsql STABLE SECURITY DEFINER SET search_path=pg_catalog,cc AS $$
+DECLARE connection cc.google_connection; coverage text;
+BEGIN
+  connection:=cc.entity_job_reader(p_actor,p_version,'user');
+  IF connection.customer_id IS NULL THEN RETURN NULL; END IF;
+  -- The gate admits coverage all or scoped only, so the projection takes one of the two forms.
+  coverage:=cc.asset_coverage(p_actor,p_version,'users:read');
+  RETURN cc.user_attribute_categories_projection(connection.customer_id,p_actor,coverage);
+END;
+$$;

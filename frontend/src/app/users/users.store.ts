@@ -30,6 +30,11 @@ import {
 } from '@campus/application-contracts';
 import { z } from 'zod';
 import type { GridState } from 'ag-grid-community';
+import {
+  covered,
+  coverageOf,
+  wholeDomain,
+} from '../access-scope/asset-coverage';
 import { AuthStore } from '../auth.store';
 import { CustomerStore } from '../customer-settings/customer.store';
 import { entityRequest, refreshHeldRows } from '../entity-kit/entity-api';
@@ -60,13 +65,12 @@ import {
   type UserAttributeColumn,
 } from './user-fields';
 
+/**
+ * The Users entry needs coverage of `users:read` (S1 design :283). A scoped person reads the
+ * users inside the scope, so both coverage answers open the page and neither reads `grants`.
+ */
 export function usersReadable(auth: InstanceType<typeof AuthStore>): boolean {
-  return (
-    auth.metadata()?.phase === 3 &&
-    !!auth
-      .session()
-      ?.identity.grants.some((grant) => grant.action === 'users:read')
-  );
+  return covered(auth, 'users:read');
 }
 
 /** Whether the session holds the User Schema Manage permission (U4). */
@@ -197,6 +201,12 @@ export class UsersStore {
 
   readonly sync = signal<UserSyncState | null>(null);
   readonly readable = computed(() => usersReadable(this.auth));
+  /** The session reads the users inside a scope, so the page shows the access caption. */
+  readonly scoped = computed(
+    () => coverageOf(this.auth, 'users:read') === 'scoped',
+  );
+  /** The session covers the whole domain, so it may start a full sync (default 16). */
+  readonly fullSync = computed(() => wholeDomain(this.auth, 'users:read'));
   readonly syncLoaded = signal(false);
   /** The status read failed. The page offers a retry while this holds text. */
   readonly statusError = signal('');

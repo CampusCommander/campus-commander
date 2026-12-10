@@ -182,6 +182,9 @@ export async function qualifyUserApiHttp({
     async authorize() {
       return undefined;
     },
+    async authorizeCoverage() {
+      return undefined;
+    },
   };
   const google = {
     async userReadCredential() {

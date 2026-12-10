@@ -16,6 +16,7 @@ function setup(
     categoriesRecovery: signal(false),
     attributes: signal([]),
     selection: { spec: signal(null) },
+    scoped: signal(false),
   };
   TestBed.configureTestingModule({
     providers: [provideRouter([]), { provide: UsersStore, useValue: store }],

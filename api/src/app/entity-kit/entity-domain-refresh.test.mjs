@@ -116,11 +116,17 @@ test('a domain refresh refuses a missing, undefined, or null scope', async () =>
   assert.deepEqual(calls, [], 'A refused scope starts no read.');
 });
 
-test('a scope that does not cover the domain fails closed before authorize', async () => {
+test('a scope that does not cover the domain answers 403 before authorize', async () => {
   const { calls, refresh } = fakes(deviceDescriptor);
   await assert.rejects(
     refresh.request({ coverage: 'ou' }, session, current, correlationId),
-    /The scoped form arrives with OU slice S1/,
+    (error) => {
+      assert.equal(error.getStatus(), 403);
+      assert.deepEqual(error.getResponse(), {
+        reason: 'domain-scope-required',
+      });
+      return true;
+    },
   );
   assert.deepEqual(calls, [], 'A scoped request starts no read.');
 });

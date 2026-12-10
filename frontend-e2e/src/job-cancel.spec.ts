@@ -690,6 +690,9 @@ async function signIn(
               },
             ],
             preferences: { theme, navigationCollapsed: false },
+            assetCoverage: ['jobs:read', 'jobs:manage', 'devices:read'].map(
+              (action) => ({ action, coverage: 'all' as const }),
+            ),
           },
           csrfToken: 'a'.repeat(64),
           expiresAt: new Date(Date.now() + 3_600_000).toISOString(),

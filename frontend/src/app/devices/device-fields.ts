@@ -15,6 +15,11 @@ import {
   type DeviceSyncFailure,
   type GoogleFailure,
 } from '@campus/application-contracts';
+import {
+  inScope,
+  relativeDepth,
+  type ScopeCut,
+} from '../access-scope/scoped-units';
 
 // The grid and the export share one copy of the battery text, the status text, and the labels.
 export { BATTERY_LABELS, DEVICE_STATUS_LABELS, batteryText, statusText };
@@ -214,9 +219,14 @@ export function suggestions(text: string): {
   };
 }
 
+/**
+ * The Organization unit filter options. A scoped person sees the top in-scope unit and every unit
+ * under it, with no root and no ancestor above it (notes choices 12 and 23).
+ */
 export function orgUnitOptions(
   units: readonly DeviceOrgUnit[],
   search = '',
+  scope: ScopeCut | null = null,
 ): OrgUnitOption[] {
   const paths = new Set<string>(['/']);
   for (const unit of units) {
@@ -226,6 +236,7 @@ export function orgUnitOptions(
   }
   const lower = search.trim().toLowerCase();
   return [...paths]
+    .filter((path) => inScope(path, scope))
     .sort((a, b) => a.localeCompare(b))
     .filter((path) => path.toLowerCase().includes(lower))
     .map((path) => {
@@ -237,7 +248,8 @@ export function orgUnitOptions(
           lower && parts.length
             ? path
             : (parts.at(-1) ?? 'All organization units'),
-        depth: parts.length,
+        depth:
+          scope === null ? parts.length : relativeDepth(path, scope.top ?? '/'),
       };
     });
 }

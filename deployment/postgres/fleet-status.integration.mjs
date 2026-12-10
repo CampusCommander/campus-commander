@@ -652,7 +652,7 @@ export async function qualifyFleetStatus({ runtime, migrator, issuer }) {
       async () => {
         answerAtHand = await answer();
         assert.equal(statements.length, 2, 'The gate and one statement ran.');
-        assert.match(statements[0], /cc\.entity_job_reader/);
+        assert.match(statements[0], /cc\.entity_read_scope/);
         assert.match(statements[1], /AS no_recent_contact/);
         const population =
           answerAtHand.devices.population - sum(baseline, 'population');
@@ -1167,7 +1167,7 @@ export async function qualifyFleetStatus({ runtime, migrator, issuer }) {
         assert.equal(refused.getStatus(), 403);
         assert.deepEqual(refused.getResponse(), { reason: 'forbidden' });
         assert.equal(statements.length, 1, 'Only the gate ran.');
-        assert.match(statements[0], /cc\.entity_job_reader/);
+        assert.match(statements[0], /cc\.entity_read_scope/);
         assert.equal(
           statements.some((text) => text.includes('AS no_recent_contact')),
           false,
@@ -1275,7 +1275,10 @@ export async function qualifyFleetStatus({ runtime, migrator, issuer }) {
             { provide: DevicesService, useValue: service },
             {
               provide: FixtureAuthService,
-              useValue: { authorize: () => undefined },
+              useValue: {
+                authorize: () => undefined,
+                authorizeCoverage: () => undefined,
+              },
             },
             { provide: FixtureGoogleConnectionService, useValue: {} },
           ],
@@ -1566,7 +1569,7 @@ export async function qualifyFleetStatus({ runtime, migrator, issuer }) {
           2,
           'The gate and one statement ran.',
         );
-        assert.match(fixture.statements[0], /cc\.entity_job_reader/);
+        assert.match(fixture.statements[0], /cc\.entity_read_scope/);
         assert.match(fixture.statements[1], /AS suspended_users/);
         assert.deepEqual(userFleetStatusSchema.parse(read), read);
         assert.deepEqual(read.users, {
@@ -1773,7 +1776,7 @@ export async function qualifyFleetStatus({ runtime, migrator, issuer }) {
         assert.equal(refused.getStatus(), 403);
         assert.deepEqual(refused.getResponse(), { reason: 'forbidden' });
         assert.equal(fixture.statements.length, 1, 'Only the gate ran.');
-        assert.match(fixture.statements[0], /cc\.entity_job_reader/);
+        assert.match(fixture.statements[0], /cc\.entity_read_scope/);
         assert.equal(
           fixture.statements.some((text) =>
             text.includes('AS suspended_users'),

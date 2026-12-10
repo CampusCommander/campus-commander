@@ -124,8 +124,18 @@ before(async () => {
   defaultRoute = async (text) => {
     if (text.includes('cc.read_device_sync'))
       return { rows: [{ result: syncState }] };
-    if (text.includes('cc.entity_job_reader'))
-      return { rows: [{ customer_id: customer, generation: 1 }] };
+    if (text.includes('cc.entity_read_scope'))
+      return {
+        rows: [
+          {
+            customer_id: customer,
+            generation: 1,
+            coverage: 'all',
+            scope_revision: 1,
+            covers_domain: true,
+          },
+        ],
+      };
     if (text.includes('AS no_recent_contact')) return { rows: [group] };
     return { rows: [] };
   };
@@ -172,6 +182,13 @@ before(async () => {
   };
   const auth = {
     async authorize(_session, action) {
+      checks.push(action);
+      if (!allowed.has(action))
+        throw new ForbiddenException(
+          'This action requires additional permission.',
+        );
+    },
+    async authorizeCoverage(_session, action) {
       checks.push(action);
       if (!allowed.has(action))
         throw new ForbiddenException(
@@ -338,7 +355,7 @@ test('a caller with devices:read reads the Fleet Status object itself', async ()
   assert.deepEqual(checks, ['devices:read']);
   assert.equal(statements.length, 3, JSON.stringify(statements));
   assert.match(statements[0].text, /cc\.read_device_sync/);
-  assert.match(statements[1].text, /cc\.entity_job_reader/);
+  assert.match(statements[1].text, /cc\.entity_read_scope/);
   assert.match(statements[2].text, /AS no_recent_contact/);
 });
 

@@ -86,14 +86,15 @@ test('S1 the switch refuses every conflicting run and answers null unset', () =>
       { ...SCENARIO_ENV, CC_MOCK_INTEGRATION: '1' },
       /refuses CC_MOCK_INTEGRATION/,
     ],
-    [
-      { ...SCENARIO_ENV, CC_ENTITY_KIT_TIMING: '1' },
-      /refuses CC_ENTITY_KIT_TIMING/,
-    ],
     [{ ...SCENARIO_ENV, CC_MOCK_TIER: 'small' }, /refuses CC_MOCK_TIER/],
   ];
   for (const [env, message] of cases)
     assert.throws(() => reviewScenario(env), { message });
+  // The timing pass runs this scenario, so the scenario accepts its switch (S1 design 5).
+  assert.equal(
+    reviewScenario({ ...SCENARIO_ENV, CC_ENTITY_KIT_TIMING: '1' }),
+    'ou-access',
+  );
 });
 
 test('S2 only the scenario target sets the review scenario', async () => {
