@@ -260,11 +260,12 @@ test('OA-01 seeded Roles, OrgUnit collections, and Access assignments', async ({
   const roleTable = page.getByRole('table', { name: 'Roles', exact: true });
   await expect(roleTable.getByRole('row')).toHaveCount(roles.length + 1);
   for (const role of roles) {
-    const row = roleTable
-      .getByRole('row')
-      .filter({
-        has: page.getByRole('cell', { name: role.name, exact: true }),
-      });
+    // A custom role's first cell holds its Open button, so the row carries the button name.
+    const row = role.builtin
+      ? roleTable.getByRole('row').filter({ hasText: role.name })
+      : roleTable.getByRole('row').filter({
+          has: page.getByRole('button', { name: `Open role ${role.name}` }),
+        });
     await expect(row).toHaveCount(1);
     const cells = row.getByRole('cell');
     await expect(cells.nth(2)).toHaveText(
@@ -352,9 +353,10 @@ test('OA-01 seeded Roles, OrgUnit collections, and Access assignments', async ({
     await expect(row).toHaveCount(1);
     const cells = row.getByRole('cell');
     await expect(cells.nth(1)).toHaveText(assignment.role.name);
-    await expect(cells.nth(2)).toHaveText(
-      assignment.collection ? assignment.collection.name : 'All assets',
-    );
+    // The All assets cell carries the globe icon of the whole-domain row.
+    if (assignment.collection)
+      await expect(cells.nth(2)).toHaveText(assignment.collection.name);
+    else await expect(cells.nth(2)).toContainText('All assets');
     if (assignment.role.builtin === 'platform-admin')
       await expect(row.getByRole('button')).toHaveCount(0);
     else
@@ -802,7 +804,11 @@ test('OA-05 Google renames an OrgUnit', async ({ page, context, browser }) => {
     const listRow = page
       .getByRole('table', { name: 'OrgUnit collections', exact: true })
       .getByRole('row')
-      .filter({ hasText: TECHNICIAN_COLLECTION });
+      .filter({
+        has: page.getByRole('button', {
+          name: `Open collection ${TECHNICIAN_COLLECTION}`,
+        }),
+      });
     await expect(listRow).toContainText(RENAMED_SMITH_PATH);
 
     // The E9 follow-up syncs end, and the count of the renamed subtree is the first count.
