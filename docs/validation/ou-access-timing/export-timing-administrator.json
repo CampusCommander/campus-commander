@@ -1,0 +1,16 @@
+{
+  "commit": "16a7381e283d51cee7541027337994941b45ba0c",
+  "date": "2026-12-10T19:47:12.966Z",
+  "nodeVersion": "v24.19.0",
+  "cpuModel": "AMD Ryzen 9 9950X3D 16-Core Processor",
+  "cpuCount": 32,
+  "identity": "administrator",
+  "rows": 7000,
+  "omittedCount": 0,
+  "warmups": 3,
+  "samples": 40,
+  "p95Ms": 100.79,
+  "medianMs": 84.14,
+  "minMs": 78.65,
+  "maxMs": 123.64
+}

@@ -1,0 +1,155 @@
+{
+  "commit": "16a7381e283d51cee7541027337994941b45ba0c",
+  "date": "2026-12-10T19:46:47.131Z",
+  "nodeVersion": "v24.19.0",
+  "cpuModel": "AMD Ryzen 9 9950X3D 16-Core Processor",
+  "cpuCount": 32,
+  "mockVersion": "0.6.0",
+  "tier": "medium",
+  "entities": {
+    "devices": 7000,
+    "users": 6703
+  },
+  "operations": [
+    {
+      "operation": "grid-page-miss",
+      "entity": "devices",
+      "samples": 200,
+      "warmups": 10,
+      "p95Ms": 26.26,
+      "medianMs": 22.43,
+      "minMs": 20.24,
+      "maxMs": 60.33
+    },
+    {
+      "operation": "grid-page-miss",
+      "entity": "users",
+      "samples": 200,
+      "warmups": 10,
+      "p95Ms": 28.14,
+      "medianMs": 21.77,
+      "minMs": 19.82,
+      "maxMs": 60.52
+    },
+    {
+      "operation": "grid-page-hit",
+      "entity": "devices",
+      "samples": 200,
+      "warmups": 10,
+      "p95Ms": 11.15,
+      "medianMs": 9.01,
+      "minMs": 7.57,
+      "maxMs": 48.03
+    },
+    {
+      "operation": "grid-page-hit",
+      "entity": "users",
+      "samples": 200,
+      "warmups": 10,
+      "p95Ms": 11.28,
+      "medianMs": 9.6,
+      "minMs": 8.24,
+      "maxMs": 48.04
+    },
+    {
+      "operation": "row-reads",
+      "entity": "devices",
+      "samples": 200,
+      "warmups": 10,
+      "p95Ms": 18.06,
+      "medianMs": 15.39,
+      "minMs": 13.83,
+      "maxMs": 59.66
+    },
+    {
+      "operation": "row-reads",
+      "entity": "users",
+      "samples": 200,
+      "warmups": 10,
+      "p95Ms": 20.73,
+      "medianMs": 17.94,
+      "minMs": 16.43,
+      "maxMs": 46.56
+    },
+    {
+      "operation": "selection-change",
+      "entity": "devices",
+      "samples": 200,
+      "warmups": 10,
+      "p95Ms": 7.81,
+      "medianMs": 6.21,
+      "minMs": 4.63,
+      "maxMs": 49.6
+    },
+    {
+      "operation": "selection-change",
+      "entity": "users",
+      "samples": 200,
+      "warmups": 10,
+      "p95Ms": 7.61,
+      "medianMs": 5.87,
+      "minMs": 4.93,
+      "maxMs": 43.41
+    },
+    {
+      "operation": "selection-resolve",
+      "entity": "devices",
+      "samples": 200,
+      "warmups": 10,
+      "p95Ms": 5.36,
+      "medianMs": 4.6,
+      "minMs": 4.01,
+      "maxMs": 45.65
+    },
+    {
+      "operation": "selection-resolve",
+      "entity": "users",
+      "samples": 200,
+      "warmups": 10,
+      "p95Ms": 5.21,
+      "medianMs": 4.52,
+      "minMs": 3.92,
+      "maxMs": 42.05
+    },
+    {
+      "operation": "stream-1",
+      "entity": "devices",
+      "samples": 200,
+      "warmups": 10,
+      "p95Ms": 0.98,
+      "medianMs": 0.89,
+      "minMs": 0.79,
+      "maxMs": 1.17
+    },
+    {
+      "operation": "stream-1",
+      "entity": "users",
+      "samples": 200,
+      "warmups": 10,
+      "p95Ms": 1,
+      "medianMs": 0.86,
+      "minMs": 0.76,
+      "maxMs": 2.04
+    },
+    {
+      "operation": "stream-20",
+      "entity": "devices",
+      "samples": 200,
+      "warmups": 10,
+      "p95Ms": 3.36,
+      "medianMs": 2.36,
+      "minMs": 1.84,
+      "maxMs": 43.43
+    },
+    {
+      "operation": "stream-20",
+      "entity": "users",
+      "samples": 200,
+      "warmups": 10,
+      "p95Ms": 3.13,
+      "medianMs": 2.37,
+      "minMs": 1.84,
+      "maxMs": 4.37
+    }
+  ]
+}

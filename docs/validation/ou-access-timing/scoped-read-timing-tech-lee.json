@@ -1,0 +1,85 @@
+{
+  "commit": "16a7381e283d51cee7541027337994941b45ba0c",
+  "date": "2026-12-10T19:47:46.193Z",
+  "nodeVersion": "v24.19.0",
+  "cpuModel": "AMD Ryzen 9 9950X3D 16-Core Processor",
+  "cpuCount": 32,
+  "identity": "tech-lee",
+  "entities": {
+    "devices": {
+      "matching": 921,
+      "inside": 500,
+      "outside": 0,
+      "skipped": false
+    },
+    "users": {
+      "matching": 0,
+      "inside": 0,
+      "outside": 500,
+      "skipped": true
+    }
+  },
+  "operations": [
+    {
+      "operation": "scoped-row-reads",
+      "entity": "devices",
+      "samples": 200,
+      "warmups": 10,
+      "inside": 500,
+      "outside": 0,
+      "p95Ms": 13.77,
+      "medianMs": 11.99,
+      "minMs": 10.79,
+      "maxMs": 54.78
+    },
+    {
+      "operation": "scoped-org-units",
+      "entity": "devices",
+      "samples": 200,
+      "warmups": 10,
+      "inside": 500,
+      "outside": 0,
+      "units": 1,
+      "p95Ms": 4.57,
+      "medianMs": 4.01,
+      "minMs": 3.52,
+      "maxMs": 44.77
+    },
+    {
+      "operation": "scoped-fleet-status",
+      "entity": "devices",
+      "samples": 200,
+      "warmups": 10,
+      "inside": 500,
+      "outside": 0,
+      "p95Ms": 6.58,
+      "medianMs": 5.81,
+      "minMs": 5.24,
+      "maxMs": 45.65
+    },
+    {
+      "operation": "scoped-selection-change",
+      "entity": "devices",
+      "samples": 200,
+      "warmups": 10,
+      "inside": 500,
+      "outside": 0,
+      "p95Ms": 5.67,
+      "medianMs": 4.8,
+      "minMs": 4,
+      "maxMs": 43.13
+    },
+    {
+      "operation": "scoped-selection-resolve",
+      "entity": "devices",
+      "samples": 200,
+      "warmups": 10,
+      "inside": 500,
+      "outside": 0,
+      "p95Ms": 5.75,
+      "medianMs": 4.8,
+      "minMs": 4.2,
+      "maxMs": 48.33
+    }
+  ]
+}

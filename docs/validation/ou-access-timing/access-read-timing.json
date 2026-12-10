@@ -1,0 +1,85 @@
+{
+  "commit": "16a7381e283d51cee7541027337994941b45ba0c",
+  "date": "2026-12-10T19:48:33.444Z",
+  "nodeVersion": "v24.19.0",
+  "cpuModel": "AMD Ryzen 9 9950X3D 16-Core Processor",
+  "cpuCount": 32,
+  "scopedIdentity": "tech-lee",
+  "limits": {
+    "roles": 200,
+    "collections": 500,
+    "entries": 500,
+    "assignmentsPerPrincipal": 50
+  },
+  "counts": {
+    "roles": 200,
+    "collections": 500,
+    "entries": 500,
+    "assignments": 50,
+    "assignmentsEveryPrincipal": 51,
+    "orgUnits": 175
+  },
+  "operations": [
+    {
+      "operation": "access-roles",
+      "identity": "administrator",
+      "samples": 200,
+      "warmups": 10,
+      "p95Ms": 135.76,
+      "medianMs": 114.33,
+      "minMs": 5.17,
+      "maxMs": 169.57
+    },
+    {
+      "operation": "access-collections",
+      "identity": "administrator",
+      "samples": 200,
+      "warmups": 10,
+      "p95Ms": 18.52,
+      "medianMs": 16.15,
+      "minMs": 14.92,
+      "maxMs": 55.07
+    },
+    {
+      "operation": "access-assignments",
+      "identity": "administrator",
+      "samples": 200,
+      "warmups": 10,
+      "p95Ms": 4.28,
+      "medianMs": 3.46,
+      "minMs": 2.95,
+      "maxMs": 45.52
+    },
+    {
+      "operation": "access-org-units",
+      "identity": "administrator",
+      "samples": 200,
+      "warmups": 10,
+      "p95Ms": 6.42,
+      "medianMs": 5.61,
+      "minMs": 4.81,
+      "maxMs": 52.66
+    },
+    {
+      "operation": "access-me",
+      "identity": "administrator",
+      "samples": 200,
+      "warmups": 10,
+      "p95Ms": 4.17,
+      "medianMs": 3.04,
+      "minMs": 2.66,
+      "maxMs": 44.74
+    },
+    {
+      "operation": "access-me",
+      "identity": "tech-lee",
+      "samples": 200,
+      "warmups": 10,
+      "assignments": 50,
+      "p95Ms": 4,
+      "medianMs": 3.57,
+      "minMs": 3.19,
+      "maxMs": 47.49
+    }
+  ]
+}

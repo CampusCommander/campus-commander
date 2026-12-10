@@ -1,0 +1,47 @@
+{
+  "commit": "16a7381e283d51cee7541027337994941b45ba0c",
+  "date": "2026-12-10T19:47:19.608Z",
+  "nodeVersion": "v24.19.0",
+  "cpuModel": "AMD Ryzen 9 9950X3D 16-Core Processor",
+  "cpuCount": 32,
+  "identity": "tech-lee",
+  "scopedIdentity": "tech-lee",
+  "entities": {
+    "devices": {
+      "page": 500,
+      "inside": 50,
+      "outside": 50,
+      "skipped": false
+    },
+    "users": {
+      "page": 500,
+      "inside": 0,
+      "outside": 50,
+      "skipped": true
+    }
+  },
+  "operations": [
+    {
+      "operation": "feed-open",
+      "entity": "devices",
+      "samples": 200,
+      "warmups": 10,
+      "p95Ms": 11.43,
+      "medianMs": 9.58,
+      "minMs": 8.24,
+      "maxMs": 51.65
+    },
+    {
+      "operation": "feed-event",
+      "entity": "devices",
+      "samples": 200,
+      "warmups": 10,
+      "inside": 50,
+      "outside": 50,
+      "p95Ms": 2.79,
+      "medianMs": 1.69,
+      "minMs": 1.39,
+      "maxMs": 49.71
+    }
+  ]
+}
