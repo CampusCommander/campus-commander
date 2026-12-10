@@ -334,13 +334,13 @@ describe('the write entries keep their grants', () => {
    * check, because a combined drop can fail through another entry.
    */
   it.each([
-    { name: 'Update device', action: 'devices:write' },
-    { name: 'Send command', action: 'devices:commands' },
-    { name: 'Change status', action: 'devices:status' },
-    { name: 'Import', action: 'devices:write' },
+    ['Update device', 'devices:write'],
+    ['Send command', 'devices:commands'],
+    ['Change status', 'devices:status'],
+    ['Import', 'devices:write'],
   ] as const)(
-    'keeps $name disabled when only its own write grant is missing (U4)',
-    async ({ name, action }) => {
+    'keeps %s disabled when only its own write grant is missing (U4)',
+    async (name, action) => {
       const { menuItem, openBulk } = setup({
         grants: ['devices:read', 'devices:bulk-actions'],
         coverage: [
