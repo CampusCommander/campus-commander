@@ -30,6 +30,7 @@ import {
   expandDeviceDrillThrough,
 } from '@campus/application-contracts';
 import { AuthStore } from '../auth.store';
+import { covered } from '../access-scope/asset-coverage';
 import { ScopeCaption } from '../access-scope/scope-caption';
 import { DevicesStore } from './devices.store';
 import { FleetStatusStore } from '../fleet-status/fleet-status.store';
@@ -312,6 +313,19 @@ export class DevicesPage implements OnInit, OnDestroy {
   protected readonly canExportAction = computed(() =>
     this.authorized('devices:export'),
   );
+  /**
+   * The coverage that the Bulk Actions trigger and the Export and Reports entries read
+   * (S1 design :135). A scoped person holds no grant, so coverage opens these three.
+   */
+  protected readonly readCovered = computed(() =>
+    covered(this.auth, 'devices:read'),
+  );
+  protected readonly bulkCovered = computed(() =>
+    covered(this.auth, 'devices:bulk-actions'),
+  );
+  protected readonly exportCovered = computed(() =>
+    covered(this.auth, 'devices:export'),
+  );
   /** The three actions of Update device. Without them every grid cell stays read-only. */
   protected readonly gridEditable = computed(
     () => this.canRead() && this.canWrite() && this.canBulk(),
@@ -385,12 +399,17 @@ export class DevicesPage implements OnInit, OnDestroy {
       export: exportEntryNote({
         ...shared,
         entry: 'export',
-        canEntry: this.canExportAction(),
+        // Only coverage opens Export and Reports (S1 design :135, :183).
+        canRead: this.readCovered(),
+        canBulk: this.bulkCovered(),
+        canEntry: this.exportCovered(),
       }),
       report: exportEntryNote({
         ...shared,
         entry: 'report',
-        canEntry: this.canExportAction(),
+        canRead: this.readCovered(),
+        canBulk: this.bulkCovered(),
+        canEntry: this.exportCovered(),
       }),
       import: exportEntryNote({
         ...shared,

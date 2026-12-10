@@ -181,7 +181,7 @@
         mat-stroked-button
         type="button"
         [matMenuTriggerFor]="bulkMenu"
-        [disabled]="!canBulk()"
+        [disabled]="!bulkCovered()"
         [attr.aria-describedby]="describedBy()['update'] ?? null"
         (menuOpened)="bulkMenuOpen.set(true)"
         (menuClosed)="bulkMenuOpen.set(false)"

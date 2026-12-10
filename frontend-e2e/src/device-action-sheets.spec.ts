@@ -521,6 +521,8 @@ async function mockApi(page: Page, options: ApiOptions = {}) {
                   actions.includes(grant.action) &&
                   [
                     'devices:read',
+                    'devices:bulk-actions',
+                    'devices:export',
                     'users:read',
                     'jobs:read',
                     'jobs:manage',

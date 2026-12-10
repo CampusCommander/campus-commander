@@ -72,6 +72,18 @@ export function exportActionLabel(count: number): string {
   return `Export ${count.toLocaleString('en-US')} ${count === 1 ? 'device' : 'devices'}`;
 }
 
+/**
+ * The omitted line of the export dialog (S1-Q4 A, choice 26). The export receipt answers how
+ * many selected devices its scope left out, so the line needs no read. Zero shows no line.
+ */
+export function exportOmittedText(count: number): string {
+  if (count === 0) return '';
+  const devices = count.toLocaleString('en-US');
+  return count === 1
+    ? `${devices} selected device is outside your access and is left out of the export.`
+    : `${devices} selected devices are outside your access and are left out of the export.`;
+}
+
 export const CREATE_REPORT_LABEL = 'Create report';
 export const DOWNLOAD_CSV_LABEL = 'Download CSV';
 export const START_VALIDATION_LABEL = 'Start validation';

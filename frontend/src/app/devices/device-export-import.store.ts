@@ -134,6 +134,8 @@ export interface ActiveExportJob {
   purpose: JobExportPurpose;
   /** The format of the job, so its phase list names the right last phase (states 02 and 03). */
   format: DeviceExportFormat;
+  /** The selected devices that the export scope left out, from the receipt (S1-B8, E12). */
+  omittedCount: number;
 }
 
 /** One read of the report: the answer, or the sentence that replaced it (R4). */
@@ -186,6 +188,15 @@ export class DeviceExportImportStore {
   readonly activeJobs = signal<
     Readonly<Record<JobExportPurpose, ActiveExportJob | null>>
   >({ edit: null, report: null });
+  /**
+   * The omitted count of the export that the dialog shows. Only the receipt holds the count, so
+   * it answers for the retained job of this purpose while its display ID is the shown one
+   * (V2-1 A, choice 26). Done, a new identity, and a new configure step answer 0.
+   */
+  readonly omittedCount = computed(() => {
+    const active = this.activeJobs()[this.purpose()];
+    return active?.displayId === this.displayId() ? active.omittedCount : 0;
+  });
   /** The tab's own import, so Import returns to a running validation or an open plan. */
   readonly activeImport = signal<string | null>(null);
 
@@ -1206,6 +1217,8 @@ export class DeviceExportImportStore {
         displayId: receipt.data.displayId,
         purpose: request.purpose,
         format: request.format,
+        // Only the receipt holds the count (S1-B8, choice 26).
+        omittedCount: receipt.data.omittedCount,
       });
       if (!sameEntry()) return true;
       this.step.set('monitor');
@@ -2592,6 +2605,9 @@ export class DeviceExportImportStore {
               known?.displayId === detail.data.displayId
                 ? known.format
                 : exportFormatOf(detail.data),
+            // Only the receipt holds the count, so a job of another display ID answers 0.
+            omittedCount:
+              known?.displayId === detail.data.displayId ? known.omittedCount : 0,
           });
         }
       }
