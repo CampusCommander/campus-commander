@@ -721,7 +721,7 @@ test('a failed job read ends the stream', async () => {
   assert.deepEqual(fanout.feeds, [], 'Both feeds leave the stream.');
 });
 
-test('a failed device read sends its final event and ends the stream', async () => {
+test('a failed device read sends no job-finished frame and ends the stream', async () => {
   const db = database([
     ['cc.job_reader', [{ customer_id: CUSTOMER }]],
     ['cc.read_device_sync', [{ result: syncState() }]],
@@ -741,11 +741,13 @@ test('a failed device read sends its final event and ends the stream', async () 
 
   fanout.publish(entityEventsChannel(CUSTOMER), finishedJob);
 
-  assert.deepEqual(await stream.next(), {
-    type: 'job-finished',
-    data: { type: 'job-finished', failure: null },
-  });
+  // The read fails, so the caller that reads its own jobs receives no frame of that job.
   assert.equal(await stream.end(), true, 'The failed read ends the stream.');
+  assert.deepEqual(
+    stream.frames,
+    [],
+    'The stream sends no job-finished frame and no null failure.',
+  );
   assert.deepEqual(fanout.feeds, [], 'Both feeds leave the stream.');
 });
 

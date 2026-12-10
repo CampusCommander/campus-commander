@@ -97,8 +97,8 @@ export class EventsController {
       feeds.push(
         entityFeed(deviceDescriptor, device.scope, {
           seesEveryJob: deviceEveryJob,
-          jobFailure: (jobId) =>
-            this.devices.jobFailure(request.session, customerId, jobId),
+          visibleJob: (jobId) =>
+            this.devices.visibleJob(request.session, customerId, jobId),
           sync: () => this.devices.sync(request.session),
           // One in-scope read per batch, and the in-scope count of a scoped feed (S1 design 3.4).
           inScope: (ids) =>
@@ -119,8 +119,8 @@ export class EventsController {
       feeds.push(
         entityFeed(userDescriptor, user.scope, {
           seesEveryJob: userEveryJob,
-          jobFailure: (jobId) =>
-            this.devices.jobFailure(request.session, customerId, jobId),
+          visibleJob: (jobId) =>
+            this.devices.visibleJob(request.session, customerId, jobId),
           sync: () => this.users.sync(request.session),
           inScope: (ids) => this.users.scopedIds(user.scope, customerId, ids),
           count: async (sync) => {

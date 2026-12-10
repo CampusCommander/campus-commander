@@ -2255,10 +2255,13 @@ export async function qualifyJobsApi({ runtime, migrator, issuer }) {
           assert.equal(cThree.data.sync.failure, 'network-failure');
           assert.equal(cThree.data.sync.telemetryFailure, 'quota');
 
-          // The job failure of B reaches B and C, never A. This is DevicesService.jobFailure.
-          await admin("UPDATE cc.jobs SET failure='quota' WHERE job_id=$1", [
-            job.job_id,
-          ]);
+          // P1, P2 (S1 design 3.4; OU design 10.4): the recorded failure of B's job reaches B,
+          // C receives the event failure, and A receives no frame. The recorded failure differs
+          // from the event failure, so the answer of each caller names its own path.
+          await admin(
+            "UPDATE cc.jobs SET failure='network-failure' WHERE job_id=$1",
+            [job.job_id],
+          );
           await publish(entityEventsChannel(customer), {
             type: 'job-finished',
             job: {
@@ -2275,23 +2278,59 @@ export async function qualifyJobsApi({ runtime, migrator, issuer }) {
           });
           await until(
             () =>
-              streamFrames(aStream.sink).length >= 4 &&
               streamFrames(bStream.sink).length >= 4 &&
               streamFrames(cStream.sink).length >= 4,
           );
-          const [, , , aFinished] = streamFrames(aStream.sink);
-          const [, , , bFinished] = streamFrames(bStream.sink);
-          const [, , , cFinished] = streamFrames(cStream.sink);
-          assert.equal(aFinished.data.failure, null);
-          assert.equal(bFinished.data.failure, 'quota');
-          assert.equal(cFinished.data.failure, 'quota');
-          for (const frame of [aFinished, bFinished, cFinished])
+          const bFinished = streamFrames(bStream.sink)[3];
+          const cFinished = streamFrames(cStream.sink)[3];
+          assert.equal(
+            bFinished.data.failure,
+            'network-failure',
+            'The requester reads the recorded failure through the visible job read.',
+          );
+          assert.equal(
+            cFinished.data.failure,
+            'quota',
+            'A jobs:read holder reads the event failure and runs no read.',
+          );
+          for (const frame of [bFinished, cFinished])
             assert.deepEqual(Object.keys(frame.data).sort(), [
               'failure',
               'type',
             ]);
 
-          // A job-finished event without a header row reads as a null failure.
+          // A later full-sync event reaches every stream, so the wait counts one frame that all
+          // receive. A's fourth frame is that sync: it carries no job-finished frame of B's job.
+          const barrier = stepThree;
+          await publish(entityEventsChannel(customer), {
+            type: 'full-sync',
+            entityType: 'device',
+            sync: barrier,
+          });
+          await until(
+            () =>
+              streamFrames(aStream.sink).length >= 4 &&
+              streamFrames(bStream.sink).length >= 5 &&
+              streamFrames(cStream.sink).length >= 5,
+          );
+          const aBarrier = streamFrames(aStream.sink)[3];
+          assert.equal(
+            aBarrier.name,
+            'full-sync',
+            'A receives no job-finished frame for a job that it cannot see.',
+          );
+          assert.deepEqual(
+            streamFrames(aStream.sink).filter(
+              (frame) => frame.name === 'job-finished',
+            ),
+            [],
+            'No job-finished frame reaches A.',
+          );
+          assert.equal(streamFrames(bStream.sink)[4].name, 'full-sync');
+          assert.equal(streamFrames(cStream.sink)[4].name, 'full-sync');
+
+          // A job-finished event for a job ID without a cc.jobs row reaches C alone, and a later
+          // full-sync event is the next frame of every other stream.
           await publish(entityEventsChannel(customer), {
             type: 'job-finished',
             job: {
@@ -2306,21 +2345,242 @@ export async function qualifyJobsApi({ runtime, migrator, issuer }) {
               finishedAt: new Date().toISOString(),
             },
           });
+          await until(() => streamFrames(cStream.sink).length >= 6);
+          const cMissing = streamFrames(cStream.sink)[5];
+          assert.deepEqual(cMissing.data, {
+            type: 'job-finished',
+            failure: 'quota',
+          });
+          await publish(entityEventsChannel(customer), {
+            type: 'full-sync',
+            entityType: 'device',
+            sync: barrier,
+          });
           await until(
             () =>
               streamFrames(aStream.sink).length >= 5 &&
-              streamFrames(bStream.sink).length >= 5,
+              streamFrames(bStream.sink).length >= 6 &&
+              streamFrames(cStream.sink).length >= 7,
           );
           assert.equal(
-            streamFrames(aStream.sink)[4].data.failure,
-            null,
-            'A missing job row never carries a failure.',
+            streamFrames(aStream.sink)[4].name,
+            'full-sync',
+            'The missing row sends no frame to A.',
           );
-          assert.equal(streamFrames(bStream.sink)[4].data.failure, null);
+          assert.deepEqual(
+            streamFrames(bStream.sink)[5].data.failure,
+            undefined,
+            'The missing row sends no frame to B.',
+          );
+          assert.equal(streamFrames(bStream.sink)[5].name, 'full-sync');
+          assert.equal(streamFrames(cStream.sink)[6].name, 'full-sync');
         } finally {
           aStream.sink.disconnect();
           bStream.sink.disconnect();
           cStream.sink.disconnect();
+        }
+      },
+    );
+
+    await check(
+      'P3 a dropped job-finished frame leaves the stream open, and the next batch is its next frame',
+      async () => {
+        await reset();
+        const readGrant = { action: 'devices:read', scope: district() };
+        // A reads devices alone and B requests the job, so the job is hidden from A.
+        const a = await principal(`stream-p3-a-${randomUUID()}`, [
+          ['devices:read', district()],
+        ]);
+        const b = await principal(`stream-p3-b-${randomUUID()}`, [
+          ['devices:read', district()],
+        ]);
+        await admin(
+          `UPDATE cc.device_sync_state SET observed_at=clock_timestamp(),device_count=0,
+          sync_id=NULL,sync_actor=NULL,sync_generation=NULL,sync_attempt=NULL,sync_expires_at=NULL,
+          failure=NULL,failure_requested_by=NULL,telemetry_failure=NULL,
+          telemetry_failure_requested_by=NULL WHERE customer_id=$1`,
+          [customer],
+        );
+        const job = await header({
+          requestedBy: b,
+          status: 'completed',
+          failure: 'quota',
+        });
+        const stream = await openStream(a, [readGrant]);
+        try {
+          await publish(entityEventsChannel(customer), {
+            type: 'job-finished',
+            job: {
+              jobId: job.job_id,
+              customerId: customer,
+              entityType: 'device',
+              batchCount: 1,
+              completedBatches: 0,
+              failedBatches: 1,
+              failure: 'quota',
+              createdAt: new Date(job.created_at).toISOString(),
+              finishedAt: new Date().toISOString(),
+            },
+          });
+          await publish(entityEventsChannel(customer), {
+            type: 'entity-batch',
+            jobId: job.job_id,
+            entityType: 'device',
+            batch: 0,
+            batchCount: 1,
+            ids: ['s1b9a-p3-device'],
+            removedIds: [],
+          });
+          await until(() => streamFrames(stream.sink).length >= 1);
+          await sleep(100);
+          const frames = streamFrames(stream.sink);
+          // The hidden job sends no frame, so the batch is A's first frame and the stream lives.
+          assert.equal(frames.length, 1, 'Only the batch frame arrives.');
+          assert.equal(frames[0].name, 'entity-batch');
+          assert.deepEqual(frames[0].data.ids, ['s1b9a-p3-device']);
+          assert.equal(stream.sink.ended, false, 'The stream stays open.');
+        } finally {
+          stream.sink.disconnect();
+          await admin('DELETE FROM cc.jobs WHERE job_id=$1', [job.job_id]);
+        }
+      },
+    );
+
+    await check(
+      'P4 a stale permission version drops the job-finished frame of the requester own job',
+      async () => {
+        await reset();
+        const readGrant = { action: 'devices:read', scope: district() };
+        const b = await principal(`stream-p4-b-${randomUUID()}`, [
+          ['devices:read', district()],
+        ]);
+        const version = (
+          await adminRow(
+            'SELECT permission_version FROM cc.application_principals WHERE id=$1',
+            [b],
+          )
+        ).permission_version;
+        await admin(
+          `UPDATE cc.device_sync_state SET observed_at=clock_timestamp(),device_count=0,
+          sync_id=NULL,sync_actor=NULL,sync_generation=NULL,sync_attempt=NULL,sync_expires_at=NULL,
+          failure=NULL,failure_requested_by=NULL,telemetry_failure=NULL,
+          telemetry_failure_requested_by=NULL WHERE customer_id=$1`,
+          [customer],
+        );
+        const job = await header({
+          requestedBy: b,
+          status: 'completed',
+          failure: 'quota',
+        });
+        const event = {
+          type: 'job-finished',
+          job: {
+            jobId: job.job_id,
+            customerId: customer,
+            entityType: 'device',
+            batchCount: 1,
+            completedBatches: 0,
+            failedBatches: 1,
+            failure: 'quota',
+            createdAt: new Date(job.created_at).toISOString(),
+            finishedAt: new Date().toISOString(),
+          },
+        };
+        const stream = await openStream(b, [readGrant]);
+        try {
+          // The session holds the stored version, so B's own job reaches B.
+          await publish(entityEventsChannel(customer), event);
+          await until(() => streamFrames(stream.sink).length >= 1);
+          assert.equal(streamFrames(stream.sink)[0].data.failure, 'quota');
+          // The stored version moves past the session version. The predicate then refuses.
+          await admin(
+            'UPDATE cc.application_principals SET permission_version=permission_version+1 WHERE id=$1',
+            [b],
+          );
+          await publish(entityEventsChannel(customer), event);
+          await publish(entityEventsChannel(customer), {
+            type: 'entity-batch',
+            jobId: job.job_id,
+            entityType: 'device',
+            batch: 0,
+            batchCount: 1,
+            ids: ['s1b9a-p4-device'],
+            removedIds: [],
+          });
+          await until(() => streamFrames(stream.sink).length >= 2);
+          const frames = streamFrames(stream.sink);
+          assert.equal(
+            frames.length,
+            2,
+            'The stale version sends no job-finished frame.',
+          );
+          assert.equal(frames[1].name, 'entity-batch');
+          assert.equal(stream.sink.ended, false, 'The stream stays open.');
+        } finally {
+          stream.sink.disconnect();
+          await admin(
+            'UPDATE cc.application_principals SET permission_version=$2 WHERE id=$1',
+            [b, version],
+          );
+          await admin('DELETE FROM cc.jobs WHERE job_id=$1', [job.job_id]);
+        }
+      },
+    );
+
+    await check(
+      'T1 the visible job read keeps its p95 under a second for a visible and a hidden job',
+      async () => {
+        await reset();
+        const readerId = await principal(`stream-t1-${randomUUID()}`, [
+          ['devices:read', district()],
+        ]);
+        const otherId = await principal(`stream-t1-other-${randomUUID()}`, [
+          ['devices:read', district()],
+        ]);
+        const visible = await header({
+          requestedBy: readerId,
+          status: 'completed',
+          failure: 'quota',
+        });
+        const hidden = await header({
+          requestedBy: otherId,
+          status: 'completed',
+          failure: 'quota',
+        });
+        const reader = session(readerId, [
+          { action: 'devices:read', scope: district() },
+        ]);
+        const sample = async (jobId) => {
+          const started = process.hrtime.bigint();
+          await devicesService.visibleJob(reader, customer, jobId);
+          return Number(process.hrtime.bigint() - started) / 1_000_000;
+        };
+        const percentile = (list, fraction) => {
+          const sorted = [...list].sort((left, right) => left - right);
+          return sorted[Math.ceil(fraction * sorted.length) - 1];
+        };
+        const report = (list) =>
+          `p50=${percentile(list, 0.5).toFixed(2)}ms p95=${percentile(list, 0.95).toFixed(2)}ms`;
+        try {
+          // Three warm-ups of each read, then forty samples of each.
+          for (let index = 0; index < 3; index += 1) {
+            await sample(visible.job_id);
+            await sample(hidden.job_id);
+          }
+          const visibleMs = [];
+          const hiddenMs = [];
+          for (let index = 0; index < 40; index += 1)
+            visibleMs.push(await sample(visible.job_id));
+          for (let index = 0; index < 40; index += 1)
+            hiddenMs.push(await sample(hidden.job_id));
+          const line = `T1 visible ${report(visibleMs)} hidden ${report(hiddenMs)}`;
+          process.stdout.write(`${line}\n`);
+          assert.ok(percentile(visibleMs, 0.95) < 1_000, line);
+          assert.ok(percentile(hiddenMs, 0.95) < 1_000, line);
+        } finally {
+          await admin('DELETE FROM cc.jobs WHERE job_id=ANY($1::uuid[])', [
+            [visible.job_id, hidden.job_id],
+          ]);
         }
       },
     );

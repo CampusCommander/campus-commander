@@ -162,7 +162,7 @@ async function open({
   const listeners = [];
   const devices = {
     jobVisibility: () => false,
-    jobFailure: async () => null,
+    visibleJob: async () => null,
     sync: async () => deviceSyncState,
     readScope: async (seen) => {
       calls.readScope.push(['device', seen]);

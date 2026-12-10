@@ -149,7 +149,7 @@ test('F1: the feed forwards the in-scope IDs and the in-scope count of the scope
   const asked = [];
   const feed = entityFeed(deviceDescriptor, scoped, {
     seesEveryJob: false,
-    jobFailure: async () => null,
+    visibleJob: async () => null,
     sync: async () => null,
     // One read answers both lists. The removed row keeps its stored path (kit gap 9, EC9).
     inScope: async (ids) => {

@@ -45,7 +45,7 @@ const batch = {
   removedIds: ['d2'],
 };
 const reads = (overrides = {}) => ({
-  jobFailure: async () => null,
+  visibleJob: async () => null,
   sync: async () => null,
   ...overrides,
 });
@@ -75,14 +75,13 @@ test('an entity batch loses the job ID and the batch counters', async () => {
   );
 });
 
-test('a caller without jobs:read reads the failure of another job as null', async () => {
+test('a caller without jobs:read receives no frame for a job that it cannot see', async () => {
   const forwarded = await forwardWith(
     false,
-    reads({ jobFailure: async () => null }),
+    reads({ visibleJob: async () => null }),
   )({ type: 'job-finished', job }, false);
-  assert.deepEqual(forwarded, {
-    event: { type: 'job-finished', failure: null },
-  });
+  // A hidden job sends no job-finished frame, so the stream stays open.
+  assert.equal(forwarded, null);
 });
 
 test('a caller without jobs:read receives the failure of its own job', async () => {
@@ -90,9 +89,9 @@ test('a caller without jobs:read receives the failure of its own job', async () 
   const forwarded = await forwardWith(
     false,
     reads({
-      jobFailure: async (jobId) => {
+      visibleJob: async (jobId) => {
         asked = jobId;
-        return 'quota';
+        return { failure: 'quota' };
       },
     }),
   )({ type: 'job-finished', job }, false);
@@ -107,7 +106,7 @@ test('a holder of jobs:read receives the job failure without a read', async () =
   const forwarded = await forwardWith(
     true,
     reads({
-      jobFailure: async () => {
+      visibleJob: async () => {
         read += 1;
         return null;
       },
@@ -119,19 +118,17 @@ test('a holder of jobs:read receives the job failure without a read', async () =
   });
 });
 
-test('a failed job read sends a null failure and ends the stream', async () => {
+test('a failed job read sends no frame and ends the stream', async () => {
   const forwarded = await forwardWith(
     false,
     reads({
-      jobFailure: async () => {
+      visibleJob: async () => {
         throw new Error('store down');
       },
     }),
   )({ type: 'job-finished', job }, true);
-  assert.deepEqual(forwarded, {
-    event: { type: 'job-finished', failure: null },
-    end: true,
-  });
+  // A failed read without seesEveryJob forwards no frame, and `fail` ends the stream.
+  assert.equal(forwarded, null);
 });
 
 test('a full sync of a caller without jobs:read reads its own projection', async () => {
