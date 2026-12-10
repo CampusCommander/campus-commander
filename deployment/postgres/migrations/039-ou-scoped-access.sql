@@ -2093,3 +2093,4 @@ LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, cc AS $$
         SELECT 1 FROM cc.asset_actions a WHERE a.action=g->>'action'
       )
   );
+$$;
