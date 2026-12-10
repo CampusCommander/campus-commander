@@ -45,11 +45,19 @@ const load = async () => {
     import(pathToFileURL(resolve(process.cwd(), path)).href);
   const devices = await module('api/src/app/devices/devices.service.ts');
   const exports = await module('api/src/app/devices/device-exports.ts');
+  const controller = await module(
+    'api/src/app/devices/device-exports.controller.ts',
+  );
   const query = await module('api/src/app/devices/device-query.ts');
   const selection = await module('api/src/app/entity-kit/entity-selection.ts');
+  const auth = await module('api/src/app/auth/auth.service.ts');
+  const database = await module('api/src/app/database/database.service.ts');
   return {
     DevicesService: devices.DevicesService,
     DeviceExports: exports.DeviceExports,
+    DeviceExportsController: controller.DeviceExportsController,
+    AuthService: auth.AuthService,
+    DatabaseService: database.DatabaseService,
     deviceDescriptor: query.deviceDescriptor,
     selectionStorageKey: selection.selectionStorageKey,
   };
@@ -122,18 +130,15 @@ const unitId = (value) => ID_BY_PATH.get(value) ?? value;
  * The export scope of S1 design 3.3 and OU design E12: the coverage of the three export actions, the
  * kept list that follows the stored device paths, and the left-out count of the receipt. Every check
  * states its preconditions first. The suite builds its fixtures through the S1 save functions of 039
- * Section 12, deletes every row that it adds, and restores every row that it changes.
+ * Section 12. It runs in its own migrated database, so the hierarchy publish and the sync changes
+ * cannot disturb the qualification database. The suite deletes every row that it adds and restores
+ * every row that it changes inside that database before it drops the database (R2).
  */
 export async function qualifyExportScope({
-  runtime,
-  migrator,
-  connect,
-  close,
+  migrator: sharedMigrator,
   issuer,
   password,
 }) {
-  let connection = (await migrator.query('SELECT * FROM cc.google_connection'))
-    .rows[0];
   const results = [];
   const failures = [];
   const principals = [];
@@ -143,9 +148,79 @@ export async function qualifyExportScope({
   const correlations = [];
   const jobs = [];
   const quote = (name) => `"${String(name).replaceAll('"', '""')}"`;
+  const options = (user, database) => ({
+    host: sharedMigrator.connectionParameters.host,
+    port: sharedMigrator.connectionParameters.port,
+    user,
+    database,
+    password,
+    connectionTimeoutMillis: 5000,
+  });
+  // P11: the qualification database of the run, before and after. The suite provisions its own
+  // database below, so every one of these rows must stay byte-identical. The list covers the
+  // hierarchy and sync state of R2 and the rows that hierarchy publication can touch.
+  const sharedSnapshot = async () => {
+    const snapshot = {};
+    for (const table of [
+      'google_connection',
+      'device_sync_state',
+      'user_sync_state',
+      'org_units',
+      'org_unit_hierarchy',
+      'org_unit_collection_entries',
+      'access_scope_paths',
+    ])
+      snapshot[table] = (
+        await sharedMigrator.query(
+          `SELECT to_jsonb(t) AS row FROM cc.${table} t ORDER BY to_jsonb(t)::text`,
+        )
+      ).rows.map((row) => row.row);
+    return snapshot;
+  };
+  const savedShared = await sharedSnapshot();
+  // The fixture database: owner cc-migrator, runtime role cc-app, the same migrations as the run.
+  // A check failure still reaches closeFixture, so the database never outlives the suite.
+  const fixtureName = `cc-s1b8-${randomUUID()}`;
+  const databaseAdmin = new pg.Client(options('postgres', 'postgres'));
+  await databaseAdmin.connect();
+  await databaseAdmin.query(
+    `CREATE DATABASE ${quote(fixtureName)} OWNER "cc-migrator" ENCODING 'UTF8' TEMPLATE template0`,
+  );
+  await databaseAdmin.query(
+    `GRANT CONNECT ON DATABASE ${quote(fixtureName)} TO "cc-app"`,
+  );
+  const migrator = new pg.Client(options('cc-migrator', fixtureName));
+  await migrator.connect();
+  await migrate(migrator, { runtimeRole: 'cc-app' });
+  const runtime = new pg.Client(options('cc-app', fixtureName));
+  await runtime.connect();
+  const fixtureClients = new Set([migrator, runtime]);
+  const connect = async (user) => {
+    const client = new pg.Client(options(user, fixtureName));
+    await client.connect();
+    fixtureClients.add(client);
+    return client;
+  };
+  const close = async (client) => {
+    fixtureClients.delete(client);
+    await client.end().catch(() => undefined);
+  };
+  const closeFixture = async () => {
+    await Promise.allSettled(
+      [...fixtureClients].map((client) => client.end().catch(() => undefined)),
+    );
+    fixtureClients.clear();
+    await databaseAdmin
+      .query(`DROP DATABASE IF EXISTS ${quote(fixtureName)} WITH (FORCE)`)
+      .catch(() => undefined);
+    await databaseAdmin.end().catch(() => undefined);
+  };
+  process.stderr.write(`fixture database ${fixtureName}\n`);
+  // The fresh database holds no connection, so the suite creates one example connection and every
+  // row below (S1 design 3.1).
+  let connection = (await migrator.query('SELECT * FROM cc.google_connection'))
+    .rows[0];
   const sql = (text, values = []) => migrator.query(text, values);
-  // The suite alone runs after the migrations and no other suite. It takes the connection of the
-  // run, and creates one example connection when the run holds none (S1 design 3.1).
   let createdConnection = null;
   if (!connection) {
     const customerId = 'C0s1b8fixture';
@@ -211,8 +286,14 @@ export async function qualifyExportScope({
     }
     throw new Error(`expected a rejection ${JSON.stringify(expected)}`);
   };
+  // The R2 probe sets CC_S1B8_FORCE_FAILURE to a check-name prefix. The named check fails before
+  // its body runs, so the probe can show that a failed assertion still drops the fixture database
+  // and leaves the qualification rows unchanged.
+  const forcedFailure = process.env.CC_S1B8_FORCE_FAILURE ?? null;
   const check = async (name, body) => {
     try {
+      if (forcedFailure && name.startsWith(forcedFailure))
+        throw new Error(`forced failure: ${name}`);
       await body();
       results.push(`${name}: pass`);
     } catch (error) {
@@ -753,7 +834,8 @@ export async function qualifyExportScope({
       'P6 the count is computed inside the read scope and never names a device of it',
       async () => {
         // Preconditions: read on U1 and U2, the three actions on U1, and one U3 device outside the
-        // read scope. The services run over the runtime role as the S1-B7 suite runs them.
+        // read scope. The real controller runs the real AuthService, DevicesService, and
+        // DeviceExports over the runtime role, so the route boundary is the object under test (R1).
         const tabId = randomUUID();
         const picker = await scopedPerson('P6', [
           [['devices:read'], [U1, U2]],
@@ -828,6 +910,24 @@ export async function qualifyExportScope({
           },
           cache,
         );
+        // The real session carries the three coverage answers computed by the SQL function, so the
+        // real controller authorizes through the real AuthService and the real audit path.
+        const assetCoverage = [];
+        for (const action of [
+          'devices:read',
+          'devices:bulk-actions',
+          'devices:export',
+        ]) {
+          const coverage = (
+            await sql('SELECT cc.asset_coverage($1,$2,$3) AS result', [
+              picker,
+              version,
+              action,
+            ])
+          ).rows[0].result;
+          assert.equal(coverage, 'scoped', `${action} coverage: ${coverage}`);
+          assetCoverage.push({ action, coverage });
+        }
         const session = {
           identity: {
             id: picker,
@@ -835,12 +935,32 @@ export async function qualifyExportScope({
             permissions: [],
             permissionVersion: version,
             grants: [],
+            assetCoverage,
             preferences: {},
           },
           expiresAt: new Date(Date.now() + 60 * 60 * 1000).toISOString(),
           csrfToken: 'a'.repeat(64),
         };
-        const current = { customerId: customer, generation };
+        const appDatabase = new loaded.DatabaseService({
+          deployment: undefined,
+        });
+        appDatabase.pool = {
+          query: (text, values) => runtime.query(text, values),
+        };
+        const authService = new loaded.AuthService(
+          { deployment: { phase: 3 } },
+          appDatabase,
+          {},
+          {},
+          {},
+        );
+        const controller = new loaded.DeviceExportsController(
+          devicesService,
+          exportsService,
+          authService,
+        );
+        // The fixture is inside a scoped read, so a FULL_ACCESS mutation at the controller call
+        // widens this selection and fails the counts below.
         const scope = await devicesService.readScope(session);
         assert.equal(scope?.coverage, 'scoped', JSON.stringify(scope));
         const runExport = async (state) => {
@@ -848,10 +968,8 @@ export async function qualifyExportScope({
             ...state,
             changedAt: new Date().toISOString(),
           });
-          const receipt = await exportsService.request(
-            session,
-            current,
-            scope,
+          const receipt = await controller.create(
+            { session, correlationId: randomUUID(), headers: {} },
             {
               gridId: 'devices',
               tabId,
@@ -860,7 +978,6 @@ export async function qualifyExportScope({
               sort: { field: 'serialNumber', direction: 'asc' },
               columns: [],
             },
-            randomUUID(),
           );
           jobs.push(receipt.jobId);
           return receipt;
@@ -1288,7 +1405,23 @@ export async function qualifyExportScope({
       await sql('UPDATE cc.google_connection SET active=$1 WHERE singleton', [
         savedConnection.active,
       ]);
+    // The last statement of the existing finally, so the fixture database is dropped on the pass
+    // path and on the failure path alike.
+    await closeFixture();
   }
+
+  // P11: every qualification row of the seven shared tables reads back unchanged. The suite used
+  // only its own database, so any difference is a leak of the shared fixture (R2).
+  const sharedAfter = await sharedSnapshot();
+  if (JSON.stringify(sharedAfter) === JSON.stringify(savedShared))
+    results.push('P11 the qualification database is unchanged: pass');
+  else {
+    failures.push('P11 the qualification database is unchanged');
+    results.push(
+      'P11 the qualification database is unchanged: FAIL a shared row changed',
+    );
+  }
+  process.stderr.write(`check ${results.at(-1)}\n`);
 
   if (failures.length) throw new Error(`export scope: ${failures.join(' | ')}`);
   return results;
