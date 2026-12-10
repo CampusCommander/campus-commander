@@ -584,8 +584,15 @@ export const AccessStore = signalStore(
         try {
           const response = await auth.request(path, body);
           if (!current(token, writeGeneration)) return null;
-          if (!response.ok) return refusal(response);
+          if (!response.ok) {
+            // A refusal body settles asynchronously, so fence again after the decode.
+            const result = await refusal(response);
+            if (!current(token, writeGeneration)) return null;
+            return result;
+          }
           const answer = accessSaveResultSchema.parse(await response.json());
+          // The body settles after the headers, so the fence holds after the decode too.
+          if (!current(token, writeGeneration)) return null;
           if (!('collection' in answer))
             return {
               ok: false,
@@ -648,10 +655,18 @@ export const AccessStore = signalStore(
             { expectedRevision },
           );
           if (!current(token, writeGeneration)) return null;
-          if (!response.ok) return refusal(response);
+          if (!response.ok) {
+            // A refusal body settles asynchronously, so fence again after the decode.
+            const result = await refusal(response);
+            if (!current(token, writeGeneration)) return null;
+            return result;
+          }
+          const answer = accessDeleteResultSchema.parse(await response.json());
+          // The body settles after the headers, so the fence holds after the decode too.
+          if (!current(token, writeGeneration)) return null;
           return {
             ok: true,
-            value: accessDeleteResultSchema.parse(await response.json()),
+            value: answer,
           };
         } catch {
           if (!current(token, writeGeneration)) return null;
@@ -683,6 +698,9 @@ export const AccessStore = signalStore(
                 assignmentCount: null,
               };
             const answer = orgUnitRefreshSchema.parse(await response.json());
+            // The body settles after the headers, so the fence holds after the decode too.
+            if (!current(token, readGeneration) || !editorCurrent(editor))
+              return null;
             if (answer.state === 'granted')
               patchState(store, {
                 orgUnits: { hierarchy: answer.hierarchy, units: answer.units },

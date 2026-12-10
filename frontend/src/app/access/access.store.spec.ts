@@ -69,6 +69,63 @@ function setup(
   return { store: TestBed.inject(AccessStore), session, interrupted };
 }
 
+/**
+ * A response whose headers arrive at once and whose JSON body stays open until `send`.
+ * `reading` settles when the consumer starts reading the body, so a test can change the
+ * session or the editor lifetime between the header fence and the body fence.
+ */
+function streamedAnswer(status = 200) {
+  let controller: ReadableStreamDefaultController<Uint8Array> | null = null;
+  let markReading: () => void = () => undefined;
+  const reading = new Promise<void>((resolve) => {
+    markReading = resolve;
+  });
+  const response = new Response(
+    new ReadableStream<Uint8Array>({
+      start(streamController) {
+        controller = streamController;
+      },
+      pull() {
+        markReading();
+      },
+    }),
+    { status, headers: { 'content-type': 'application/json' } },
+  );
+  return {
+    response,
+    reading,
+    send(body: unknown) {
+      if (!controller) throw new Error('the body did not start');
+      controller.enqueue(new TextEncoder().encode(JSON.stringify(body)));
+      controller.close();
+    },
+  };
+}
+
+const collectionRecord = (name = 'North Cluster') => ({
+  collectionId: uuid(2),
+  name,
+  revision: 2,
+  entries: [
+    {
+      orgUnitId: 'ou-6',
+      includeDescendants: true,
+      lastKnownPath: '/Schools/Smith',
+    },
+  ],
+});
+
+const grantedRefresh = {
+  hierarchy: {
+    revision: 4,
+    refreshedAt: '2026-11-30T15:04:00Z',
+    unitCount: 0,
+    failure: null,
+  },
+  units: [],
+  state: 'granted',
+};
+
 it('reads every platform user page until total and keeps the enabled principals', async () => {
   const pages = [
     {
@@ -370,6 +427,126 @@ it('fences a valid create, save, and delete answer across a session change', asy
   expect(await create).toBeNull();
   expect(await save).toBeNull();
   expect(await remove).toBeNull();
+});
+
+it('fences a valid create, save, and delete body that settles after a session change', async () => {
+  const answers = [streamedAnswer(201), streamedAnswer(), streamedAnswer()];
+  const request = vi.fn(async (path: string) =>
+    path === '/api/access/collections'
+      ? answers[0].response
+      : path.endsWith('/delete')
+        ? answers[2].response
+        : answers[1].response,
+  );
+  const { store, session } = setup(request, signal(sessionFor('first')));
+  const create = store.createCollection({
+    name: 'Walk',
+    entries: [{ orgUnitId: 'ou-4', includeDescendants: false }],
+  });
+  const save = store.saveCollection(uuid(2), {
+    expectedRevision: 7,
+    name: 'North Cluster',
+    entries: [{ orgUnitId: 'ou-6', includeDescendants: true }],
+  });
+  const remove = store.deleteCollection(uuid(2), 7);
+  // The headers have arrived and the bodies are being read. The session changes now.
+  await Promise.all(answers.map((answer) => answer.reading));
+  session.set(sessionFor('first', 2));
+  TestBed.tick();
+  const receipt = { receiptId: uuid(30), correlationId: uuid(31) };
+  answers[0].send({
+    ...receipt,
+    collection: collectionRecord(),
+    affectedPrincipals: 0,
+  });
+  answers[1].send({
+    ...receipt,
+    collection: collectionRecord(),
+    affectedPrincipals: 0,
+  });
+  answers[2].send({ ...receipt, affectedPrincipals: 0 });
+  expect(await create).toBeNull();
+  expect(await save).toBeNull();
+  expect(await remove).toBeNull();
+});
+
+it('fences a create, save, and delete refusal that settles after a session change', async () => {
+  const answers = [streamedAnswer(409), streamedAnswer(409), streamedAnswer(409)];
+  const request = vi.fn(async (path: string) =>
+    path === '/api/access/collections'
+      ? answers[0].response
+      : path.endsWith('/delete')
+        ? answers[2].response
+        : answers[1].response,
+  );
+  const { store, session } = setup(request, signal(sessionFor('first')));
+  const create = store.createCollection({
+    name: 'Walk',
+    entries: [{ orgUnitId: 'ou-4', includeDescendants: false }],
+  });
+  const save = store.saveCollection(uuid(2), {
+    expectedRevision: 7,
+    name: 'North Cluster',
+    entries: [{ orgUnitId: 'ou-6', includeDescendants: true }],
+  });
+  const remove = store.deleteCollection(uuid(2), 7);
+  await Promise.all(answers.map((answer) => answer.reading));
+  session.set(sessionFor('first', 2));
+  TestBed.tick();
+  for (const answer of answers)
+    answer.send({ reason: 'in-use', assignmentCount: 2 });
+  expect(await create).toBeNull();
+  expect(await save).toBeNull();
+  expect(await remove).toBeNull();
+});
+
+it('answers a current-session collection write whose body settles later', async () => {
+  const answer = streamedAnswer(201);
+  const request = vi.fn(async () => answer.response);
+  const { store } = setup(request);
+  const create = store.createCollection({
+    name: 'Walk',
+    entries: [{ orgUnitId: 'ou-4', includeDescendants: false }],
+  });
+  await answer.reading;
+  answer.send({
+    receiptId: uuid(30),
+    correlationId: uuid(31),
+    collection: collectionRecord(),
+    affectedPrincipals: 0,
+  });
+  expect(await create).toMatchObject({
+    ok: true,
+    value: { collectionId: uuid(2), name: 'North Cluster' },
+  });
+});
+
+it('fences a granted refresh body that settles after a session change', async () => {
+  const answer = streamedAnswer();
+  const request = vi.fn(async () => answer.response);
+  const { store, session } = setup(request, signal(sessionFor('first')));
+  store.openCollectionEditor();
+  const refresh = store.refreshOrgUnits();
+  await answer.reading;
+  session.set(sessionFor('second', 1, 'other'));
+  TestBed.tick();
+  answer.send(grantedRefresh);
+  expect(await refresh).toBeNull();
+  expect(store.orgUnits()).toBeNull();
+});
+
+it('fences a granted refresh body that settles after its editor closes and another opens', async () => {
+  const answer = streamedAnswer();
+  const request = vi.fn(async () => answer.response);
+  const { store } = setup(request);
+  store.openCollectionEditor();
+  const refresh = store.refreshOrgUnits();
+  await answer.reading;
+  store.closeCollectionEditor();
+  store.openCollectionEditor();
+  answer.send(grantedRefresh);
+  expect(await refresh).toBeNull();
+  expect(store.orgUnits()).toBeNull();
 });
 
 it('drops an older session answer and reads again after the session changes', async () => {
