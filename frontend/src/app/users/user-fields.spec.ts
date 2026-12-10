@@ -300,6 +300,21 @@ describe('the organization unit filter', () => {
     ]);
   });
 
+  it('keeps an empty scoped list empty and omits the root at the district top', () => {
+    expect(orgUnitOptions([], '', { top: null })).toEqual([]);
+    const mixed = [
+      { path: '/Schools/Smith/Staff' },
+      { path: '/District Office' },
+    ];
+    const options = orgUnitOptions(mixed, '', { top: '/' });
+    const labels = options.map((option) => option.label);
+    expect(labels).not.toContain('All organization units');
+    expect(labels).toEqual(
+      expect.arrayContaining(['Schools', 'Smith', 'Staff', 'District Office']),
+    );
+    expect(options.find((option) => option.label === 'Smith')?.depth).toBe(2);
+  });
+
   it('chooses the units inside a chosen unit', () => {
     expect(withUnit([], units, '/Students', true)).toEqual([
       '/Students/High School',

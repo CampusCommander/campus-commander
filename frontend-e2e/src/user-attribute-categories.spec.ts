@@ -235,6 +235,19 @@ async function signIn(page: Page, options: MockOptions = {}) {
             permissionVersion: 1,
             permissions: [],
             grants,
+            assetCoverage: grants
+              .filter((grant) =>
+                [
+                  'devices:read',
+                  'users:read',
+                  'jobs:read',
+                  'jobs:manage',
+                ].includes(grant.action),
+              )
+              .map((grant) => ({
+                action: grant.action,
+                coverage: 'all' as const,
+              })),
             preferences: {
               theme: options.theme ?? 'light',
               navigationCollapsed: false,

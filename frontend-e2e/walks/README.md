@@ -52,13 +52,18 @@ A Refresh against a real installation changes a real customer.
 
 ## The steps
 
-| File                      | Steps                                                                                                                                     |
-| ------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------- |
-| `10-fleet-status.walk.ts` | FS-01 to FS-13: the overview, the trees, the count links, one Read permission each, the failure states, and the direct loads              |
-| `20-devices.walk.ts`      | DV-01 to DV-09: columns, filters, details, battery classes, the designed states, selection, paging, grouping, and the saved column layout |
-| `30-users.walk.ts`        | US-01 and US-02: the user grid, an attribute column, its filter, selection, refresh, details, and the saved column layout                 |
-| `40-live-rows.walk.ts`    | LR-01 and LR-02: a removed device and a removed user leave their grid during a refresh                                                    |
-| `50-access.walk.ts`       | AC-01 to AC-03: the roles list and empty card, a role create-edit-delete, and an assignment create and delete                             |
+| File                       | Steps                                                                                                                                     |
+| -------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------- |
+| `10-fleet-status.walk.ts`  | FS-01 to FS-13: the overview, the trees, the count links, one Read permission each, the failure states, and the direct loads              |
+| `20-devices.walk.ts`       | DV-01 to DV-09: columns, filters, details, battery classes, the designed states, selection, paging, grouping, and the saved column layout |
+| `30-users.walk.ts`         | US-01 and US-02: the user grid, an attribute column, its filter, selection, refresh, details, and the saved column layout                 |
+| `40-live-rows.walk.ts`     | LR-01 and LR-02: a removed device and a removed user leave their grid during a refresh                                                    |
+| `50-access.walk.ts`        | AC-01 to AC-03: the roles list and empty card, a role create-edit-delete, and an assignment create and delete                             |
+| `60-scoped-access.walk.ts` | SA-01 to SA-03: the scoped Devices, Fleet Status, and Users pages, the caption, the scoped counts, the unit options, and the job entry    |
+
+SA-01 to SA-03 run on a fresh `api-e2e:client-review-ou-access` stack only.
+Each step opens a new context and signs in as the scoped person of that stack.
+They answer no route, and they change no data.
 
 LR-01 and LR-02 bound the row removal and the count change to 10 seconds after the terminal sync observation.
 The grid reads rows after the sync ends.
@@ -104,11 +109,13 @@ The owner direction of 2026-12-07 applies. Automated checks carry the depth. A b
 | `job-settings.ts`     | Read the settings, restore the saved defaults, set the Quota wait limit, and restore the value                                                                           |
 | `people.ts`           | An invitation with one permission, accepted in a second context                                                                                                          |
 | `shots.ts`            | The screenshots of a step, named `<step id>-<name>.png`                                                                                                                  |
+| `scope-subtree.ts`    | The organization-unit subtree of one path, and the chip name that the Devices grid renders for it                                                                        |
 | `keys.ts`             | Tab movement, and the control that takes focus                                                                                                                           |
 
 ## Unit tests
 
 `npm exec -- nx run frontend-e2e:test` runs the tests of the port guard, the URL guard, the
-argument check, the report, the sync observation, and the displayed column order.
+argument check, the report, the sync observation, the displayed column order, and the
+organization-unit subtree.
 The tests reach no stack.
 A stubbed `fetch` records the calls of each guard case.

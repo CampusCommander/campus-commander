@@ -37,6 +37,7 @@ const sessionFor = (id: string) => ({
     id,
     permissionVersion: 1,
     grants: [{ action: 'devices:read', scope: { kind: 'platform' } }],
+    assetCoverage: [{ action: 'devices:read', coverage: 'all' as const }],
   },
   csrfToken: 'session',
 });

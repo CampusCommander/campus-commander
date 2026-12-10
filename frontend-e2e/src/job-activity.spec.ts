@@ -232,6 +232,10 @@ async function signIn(page: Page, state: State) {
               action,
               scope: { kind: 'district', customerId },
             })),
+            assetCoverage: ['jobs:read', 'devices:read'].map((action) => ({
+              action,
+              coverage: 'all' as const,
+            })),
             preferences: { theme: 'light', navigationCollapsed: false },
           },
           csrfToken: 'a'.repeat(64),

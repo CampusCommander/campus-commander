@@ -154,6 +154,19 @@ async function mockApi(
             permissionVersion: 1,
             permissions: [],
             grants,
+            assetCoverage: grants
+              .filter((grant) =>
+                [
+                  'devices:read',
+                  'users:read',
+                  'jobs:read',
+                  'jobs:manage',
+                ].includes(grant.action),
+              )
+              .map((grant) => ({
+                action: grant.action,
+                coverage: 'all' as const,
+              })),
             preferences: { theme: 'system', navigationCollapsed: false },
           },
           csrfToken: 'a'.repeat(64),

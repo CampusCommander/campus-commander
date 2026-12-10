@@ -18,6 +18,7 @@ import {
   type UserFleetStatus,
   type UserSyncState,
 } from '@campus/application-contracts';
+import { coverageOf, wholeDomain } from '../access-scope/asset-coverage';
 import { AuthStore } from '../auth.store';
 import { refreshStartFailureText } from '../entity-kit/entity-messages';
 import { deviceDescriptor } from '../devices/device-descriptor';
@@ -74,6 +75,14 @@ export class FleetStatusStore {
     () => this.starting() || this.refreshing(),
   );
   readonly readable = computed(() => devicesReadable(this.auth));
+  /**
+   * The two coverage answers of the page (S1-Q1 A, S1-Q2 A, V2-2 A). `scoped` shows the access
+   * caption and the `In your access` totals. `fullSync` shows a control that starts a full sync.
+   */
+  readonly scoped = computed(
+    () => coverageOf(this.auth, 'devices:read') === 'scoped',
+  );
+  readonly fullSync = computed(() => wholeDomain(this.auth, 'devices:read'));
 
   /** The user answer of `GET /api/users/fleet-status` (Scope 2). */
   readonly userAnswer = signal<UserFleetStatus | null>(null);
@@ -99,6 +108,12 @@ export class FleetStatusStore {
     () => this.userStarting() || this.userRefreshing(),
   );
   readonly userReadable = computed(() => usersReadable(this.auth));
+  /** The user twin of `scoped`. */
+  readonly userScoped = computed(
+    () => coverageOf(this.auth, 'users:read') === 'scoped',
+  );
+  /** The user twin of `fullSync`. */
+  readonly userFullSync = computed(() => wholeDomain(this.auth, 'users:read'));
 
   private feed: LiveFeedSubscription | null = null;
   /** The page is mounted. */

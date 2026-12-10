@@ -9,6 +9,11 @@ import {
   type UserRow,
   type UserSortField,
 } from '@campus/application-contracts';
+import {
+  inScope,
+  relativeDepth,
+  type ScopeCut,
+} from '../access-scope/scoped-units';
 
 export type UserFieldKind =
   | 'text'
@@ -346,12 +351,18 @@ export interface OrgUnitOption {
   depth: number;
 }
 
+/**
+ * The Organization unit filter options. A scoped person sees the top in-scope unit and every unit
+ * under it, with no root and no ancestor above it (notes choices 12 and 23).
+ */
 export function orgUnitOptions(
   units: readonly { path: string }[],
   search = '',
+  scope: ScopeCut | null = null,
 ): OrgUnitOption[] {
   const lower = search.trim().toLowerCase();
   return [...new Set([...orgUnitPaths(units)])]
+    .filter((path) => inScope(path, scope))
     .filter((path) => path.toLowerCase().includes(lower))
     .map((path) => {
       const parts = path.split('/').filter(Boolean);
@@ -361,7 +372,8 @@ export function orgUnitOptions(
           lower && parts.length
             ? path
             : (parts.at(-1) ?? 'All organization units'),
-        depth: parts.length,
+        depth:
+          scope === null ? parts.length : relativeDepth(path, scope.top ?? '/'),
       };
     });
 }

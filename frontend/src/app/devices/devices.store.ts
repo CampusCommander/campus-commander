@@ -29,6 +29,11 @@ import {
   type DeviceSyncState,
 } from '@campus/application-contracts';
 import type { GridState } from 'ag-grid-community';
+import {
+  covered,
+  coverageOf,
+  wholeDomain,
+} from '../access-scope/asset-coverage';
 import { AuthStore } from '../auth.store';
 import { CustomerStore } from '../customer-settings/customer.store';
 import { entityRequest, refreshHeldRows } from '../entity-kit/entity-api';
@@ -58,13 +63,12 @@ import {
 } from './device-descriptor';
 import { samePredicates } from './device-filter-model';
 
+/**
+ * The Devices entry needs coverage of `devices:read` (S1 design :283). A scoped person reads the
+ * devices inside the scope, so both coverage answers open the page and neither reads `grants`.
+ */
 export function devicesReadable(auth: InstanceType<typeof AuthStore>): boolean {
-  return (
-    auth.metadata()?.phase === 3 &&
-    !!auth
-      .session()
-      ?.identity.grants.some((grant) => grant.action === 'devices:read')
-  );
+  return covered(auth, 'devices:read');
 }
 
 const defaultView = (): DeviceView => ({
@@ -263,6 +267,12 @@ export class DevicesStore {
   /** The next refresh request replaces the answer of an earlier one. */
   private refreshSequence = 0;
   readonly readable = computed(() => devicesReadable(this.auth));
+  /** The session reads the devices inside a scope, so the page shows the access caption. */
+  readonly scoped = computed(
+    () => coverageOf(this.auth, 'devices:read') === 'scoped',
+  );
+  /** The session covers the whole domain, so it may start a full sync (default 16). */
+  readonly fullSync = computed(() => wholeDomain(this.auth, 'devices:read'));
   /** This store's place on the tab's shared connection. The last store to leave closes it. */
   private readonly feed = new EntityFeed(deviceDescriptor, {
     feeds: this.feeds,
