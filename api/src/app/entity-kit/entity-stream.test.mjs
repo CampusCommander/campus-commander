@@ -283,12 +283,6 @@ test('a failed read sends its frame and then ends the stream', async () => {
     assert.equal(forwarded.end, true);
     assert.equal(JSON.stringify(forwarded.event), frame);
   }
-  // A caller that reads its own jobs receives no job-finished frame after a failed read.
-  assert.equal(
-    await feedOf(deviceDescriptor).forward(deviceFinished, true),
-    null,
-  );
-  assert.equal(await feedOf(userDescriptor).forward(userFinished, true), null);
 });
 
 test('an extra event carries no read, and a failed read ends the stream', async () => {

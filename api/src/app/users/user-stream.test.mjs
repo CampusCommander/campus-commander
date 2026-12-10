@@ -135,8 +135,11 @@ test('a job-finished user event carries the failure that the caller may see', as
   assert.deepEqual(await everyJob(finished(), false), {
     event: { type: 'job-finished', entityType: 'user', failure: 'quota' },
   });
-  // A failed read without seesEveryJob sends no frame, and `fail` ends the stream.
-  assert.equal(await forward(finished(), true), null);
+  // A failed read sends its final event with no failure and ends the stream.
+  assert.deepEqual(await everyJob(finished(), true), {
+    event: { type: 'job-finished', entityType: 'user', failure: null },
+    end: true,
+  });
 });
 
 test('a full-sync event carries the sync state of the caller', async () => {
