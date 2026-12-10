@@ -2746,11 +2746,18 @@ async function runCatalog(context) {
         },
         [200, 201],
       );
-      const session = await sessions.signIn(identity);
+      const principals = await apiJson(
+        admin,
+        '/api/platform-users?offset=0&limit=100',
+      );
+      const principal = principals.items.find(
+        (one) => one.subject === identity,
+      );
+      assert.ok(principal, `The platform user ${identity} is missing.`);
       const already = (await assignments()).some(
         (row) =>
           row.assignmentId &&
-          row.principal.id === session.identityId &&
+          row.principal.id === principal.id &&
           row.role.roleId === roleId,
       );
       if (!already)
@@ -2760,13 +2767,15 @@ async function runCatalog(context) {
           {
             method: 'POST',
             body: {
-              principalId: session.identityId,
+              principalId: principal.id,
               roleId,
               collectionId,
             },
           },
           [201],
         );
+      // The assignment create steps the permission version, so the reader signs in after it.
+      const session = await sessions.signIn(identity);
       rec.observe(`actions.${identity}`, await grantedActions(session));
       return session;
     };
