@@ -36,7 +36,7 @@ export async function qualifyDeviceExportImport({
   // grants. The fixture statement replaces the production access call. One transaction takes the
   // global access lock, replaces the grant rows of the target, sets enabled, and advances the
   // permission version. Every assertion of the checks stays.
-  const changeAccess = async (client, target, enabled, next = []) => {
+  const changeAccess = async (client, target, enabled, next) => {
     await client.query('BEGIN');
     try {
       await client.query('SELECT pg_advisory_xact_lock(7240173008)');
@@ -3901,7 +3901,8 @@ export async function qualifyDeviceExportImport({
           await caseRun({
             label: 'the requester wait',
             lock: lockRequester,
-            during: ({ holder, target }) => changeAccess(holder, target, false),
+            during: ({ holder, target }) =>
+              changeAccess(holder, target, false, grants),
             expected: 'not-found',
           });
           // A permission version that changes during the connection wait refuses the call.
