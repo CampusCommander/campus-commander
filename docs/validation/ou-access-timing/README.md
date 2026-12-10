@@ -2,10 +2,10 @@
 
 ## Result
 
-All 51 gated operations pass the owner gate of 1,000 ms. The slowest p95 is 123.02 ms at access-roles as administrator.
-The scoped stream times one batch of 100 IDs at two session counts. The p95 is 6.77 ms at 20 sessions and 27.08 ms at 100 sessions.
+All 51 gated operations pass the owner gate of 1,000 ms. The slowest p95 is 137.15 ms at access-roles as administrator.
+The scoped stream times one batch of 100 IDs at two session counts. The p95 is 7.05 ms at 20 sessions and 31.33 ms at 100 sessions.
 
-The three writes of section 5 stay outside the gate. Their p95 values are 1241.42 ms at recompute-root, 2024.69 ms at publish-rename, and 345.49 ms at role-save.
+The three writes of section 5 stay outside the gate. Their p95 values are 1204.06 ms at recompute-root, 2101.54 ms at publish-rename, and 250.19 ms at role-save.
 The three read checks of the build keep their p95 under 1,000 ms.
 
 ## Method
@@ -26,18 +26,18 @@ The access reads run at the E4 maxima of 200 roles, 500 collections, and 50 assi
 
 | Record                                | Commit     | Date       | Mock                         | Entities                   | Node     | CPU                                   |
 | ------------------------------------- | ---------- | ---------- | ---------------------------- | -------------------------- | -------- | ------------------------------------- |
-| entity-kit-timing.json                | `d6069f55` | 2026-12-10 | admin-sdk-mock 0.6.0, medium | 7,000 devices, 6,703 users | v24.19.0 | AMD Ryzen 9 9950X3D 16-Core Processor |
-| grid-page-timing-administrator.json   | `d6069f55` | 2026-12-10 | admin-sdk-mock 0.6.0, medium | 7,000 devices, 6,703 users | v24.19.0 | AMD Ryzen 9 9950X3D 16-Core Processor |
-| grid-page-timing-tech-lee.json        | `d6069f55` | 2026-12-10 | admin-sdk-mock 0.6.0, medium | 7,000 devices, 6,703 users | v24.19.0 | AMD Ryzen 9 9950X3D 16-Core Processor |
-| export-timing-administrator.json      | `d6069f55` | 2026-12-10 | admin-sdk-mock 0.6.0, medium | 7,000 devices, 6,703 users | v24.19.0 | AMD Ryzen 9 9950X3D 16-Core Processor |
-| export-timing-tech-lee.json           | `d6069f55` | 2026-12-10 | admin-sdk-mock 0.6.0, medium | 7,000 devices, 6,703 users | v24.19.0 | AMD Ryzen 9 9950X3D 16-Core Processor |
-| feed-timing-administrator.json        | `d6069f55` | 2026-12-10 | admin-sdk-mock 0.6.0, medium | 7,000 devices, 6,703 users | v24.19.0 | AMD Ryzen 9 9950X3D 16-Core Processor |
-| feed-timing-tech-lee.json             | `d6069f55` | 2026-12-10 | admin-sdk-mock 0.6.0, medium | 7,000 devices, 6,703 users | v24.19.0 | AMD Ryzen 9 9950X3D 16-Core Processor |
-| scoped-read-timing-administrator.json | `d6069f55` | 2026-12-10 | admin-sdk-mock 0.6.0, medium | 7,000 devices, 6,703 users | v24.19.0 | AMD Ryzen 9 9950X3D 16-Core Processor |
-| scoped-read-timing-tech-lee.json      | `d6069f55` | 2026-12-10 | admin-sdk-mock 0.6.0, medium | 7,000 devices, 6,703 users | v24.19.0 | AMD Ryzen 9 9950X3D 16-Core Processor |
-| scoped-stream-timing-tech-lee.json    | `d6069f55` | 2026-12-10 | admin-sdk-mock 0.6.0, medium | 7,000 devices, 6,703 users | v24.19.0 | AMD Ryzen 9 9950X3D 16-Core Processor |
-| access-read-timing.json               | `d6069f55` | 2026-12-10 | admin-sdk-mock 0.6.0, medium | 7,000 devices, 6,703 users | v24.19.0 | AMD Ryzen 9 9950X3D 16-Core Processor |
-| access-write-timing.json              | `d6069f55` | 2026-12-10 | Postgres 18.6                | 10000 units, 51 persons    | v24.19.0 | AMD Ryzen 9 9950X3D 16-Core Processor |
+| entity-kit-timing.json                | `a652f09c` | 2026-12-10 | admin-sdk-mock 0.6.0, medium | 7,000 devices, 6,703 users | v24.19.0 | AMD Ryzen 9 9950X3D 16-Core Processor |
+| grid-page-timing-administrator.json   | `a652f09c` | 2026-12-10 | admin-sdk-mock 0.6.0, medium | 7,000 devices, 6,703 users | v24.19.0 | AMD Ryzen 9 9950X3D 16-Core Processor |
+| grid-page-timing-tech-lee.json        | `a652f09c` | 2026-12-10 | admin-sdk-mock 0.6.0, medium | 7,000 devices, 6,703 users | v24.19.0 | AMD Ryzen 9 9950X3D 16-Core Processor |
+| export-timing-administrator.json      | `a652f09c` | 2026-12-10 | admin-sdk-mock 0.6.0, medium | 7,000 devices, 6,703 users | v24.19.0 | AMD Ryzen 9 9950X3D 16-Core Processor |
+| export-timing-tech-lee.json           | `a652f09c` | 2026-12-10 | admin-sdk-mock 0.6.0, medium | 7,000 devices, 6,703 users | v24.19.0 | AMD Ryzen 9 9950X3D 16-Core Processor |
+| feed-timing-administrator.json        | `a652f09c` | 2026-12-10 | admin-sdk-mock 0.6.0, medium | 7,000 devices, 6,703 users | v24.19.0 | AMD Ryzen 9 9950X3D 16-Core Processor |
+| feed-timing-tech-lee.json             | `a652f09c` | 2026-12-10 | admin-sdk-mock 0.6.0, medium | 7,000 devices, 6,703 users | v24.19.0 | AMD Ryzen 9 9950X3D 16-Core Processor |
+| scoped-read-timing-administrator.json | `a652f09c` | 2026-12-10 | admin-sdk-mock 0.6.0, medium | 7,000 devices, 6,703 users | v24.19.0 | AMD Ryzen 9 9950X3D 16-Core Processor |
+| scoped-read-timing-tech-lee.json      | `a652f09c` | 2026-12-10 | admin-sdk-mock 0.6.0, medium | 7,000 devices, 6,703 users | v24.19.0 | AMD Ryzen 9 9950X3D 16-Core Processor |
+| scoped-stream-timing-tech-lee.json    | `a652f09c` | 2026-12-10 | admin-sdk-mock 0.6.0, medium | 7,000 devices, 6,703 users | v24.19.0 | AMD Ryzen 9 9950X3D 16-Core Processor |
+| access-read-timing.json               | `a652f09c` | 2026-12-10 | admin-sdk-mock 0.6.0, medium | 7,000 devices, 6,703 users | v24.19.0 | AMD Ryzen 9 9950X3D 16-Core Processor |
+| access-write-timing.json              | `a652f09c` | 2026-12-10 | Postgres 18.6                | 10000 units, 51 persons    | v24.19.0 | AMD Ryzen 9 9950X3D 16-Core Processor |
 
 The commit column names the timing head. Later commits touch only this folder and `docs/document-index.csv`.
 
@@ -45,79 +45,79 @@ The commit column names the timing head. Later commits touch only this folder an
 
 | Operation                | Entity  | Identity      | Record                                | p50 ms | p95 ms | Result |
 | ------------------------ | ------- | ------------- | ------------------------------------- | -----: | -----: | ------ |
-| grid-page-miss           | devices | administrator | entity-kit-timing.json                |  22.54 |  26.87 | Pass   |
-| grid-page-miss           | users   | administrator | entity-kit-timing.json                |  21.87 |  26.88 | Pass   |
-| grid-page-hit            | devices | administrator | entity-kit-timing.json                |   8.31 |   9.63 | Pass   |
-| grid-page-hit            | users   | administrator | entity-kit-timing.json                |   8.71 |  10.57 | Pass   |
-| row-reads                | devices | administrator | entity-kit-timing.json                |  15.05 |  17.31 | Pass   |
-| row-reads                | users   | administrator | entity-kit-timing.json                |  17.69 |  20.51 | Pass   |
-| selection-change         | devices | administrator | entity-kit-timing.json                |   5.84 |   7.11 | Pass   |
-| selection-change         | users   | administrator | entity-kit-timing.json                |   5.55 |   6.77 | Pass   |
-| selection-resolve        | devices | administrator | entity-kit-timing.json                |   4.26 |    5.2 | Pass   |
-| selection-resolve        | users   | administrator | entity-kit-timing.json                |    4.2 |   5.11 | Pass   |
-| stream-1                 | devices | administrator | entity-kit-timing.json                |    0.9 |   1.08 | Pass   |
-| stream-1                 | users   | administrator | entity-kit-timing.json                |   0.87 |   1.08 | Pass   |
-| stream-20                | devices | administrator | entity-kit-timing.json                |   2.13 |   3.26 | Pass   |
-| stream-20                | users   | administrator | entity-kit-timing.json                |   2.15 |   3.11 | Pass   |
-| grid-page-miss           | devices | administrator | grid-page-timing-administrator.json   |  20.63 |  24.38 | Pass   |
-| grid-page-miss           | users   | administrator | grid-page-timing-administrator.json   |  20.32 |  23.52 | Pass   |
-| grid-page-hit            | devices | administrator | grid-page-timing-administrator.json   |      8 |  10.16 | Pass   |
-| grid-page-hit            | users   | administrator | grid-page-timing-administrator.json   |   8.38 |  10.29 | Pass   |
-| grid-page-miss           | devices | tech-lee      | grid-page-timing-tech-lee.json        |   10.2 |  12.43 | Pass   |
-| grid-page-miss           | users   | tech-lee      | grid-page-timing-tech-lee.json        |   5.69 |   7.26 | Pass   |
-| grid-page-hit            | devices | tech-lee      | grid-page-timing-tech-lee.json        |   7.52 |   9.23 | Pass   |
-| grid-page-hit            | users   | tech-lee      | grid-page-timing-tech-lee.json        |   5.49 |   6.71 | Pass   |
-| export-receipt           | devices | administrator | export-timing-administrator.json      |   82.4 |  97.52 | Pass   |
-| export-receipt           | devices | tech-lee      | export-timing-tech-lee.json           |  37.52 |   58.9 | Pass   |
-| feed-open                | devices | administrator | feed-timing-administrator.json        |   7.98 |   9.66 | Pass   |
-| feed-event               | devices | administrator | feed-timing-administrator.json        |   0.88 |   1.03 | Pass   |
-| feed-open                | devices | tech-lee      | feed-timing-tech-lee.json             |   8.03 |   9.76 | Pass   |
-| feed-event               | devices | tech-lee      | feed-timing-tech-lee.json             |   1.47 |    1.8 | Pass   |
-| scoped-row-reads         | devices | administrator | scoped-read-timing-administrator.json |  15.71 |  18.32 | Pass   |
-| scoped-row-reads         | users   | administrator | scoped-read-timing-administrator.json |  17.87 |  20.37 | Pass   |
-| scoped-org-units         | devices | administrator | scoped-read-timing-administrator.json |   6.09 |   7.35 | Pass   |
-| scoped-org-units         | users   | administrator | scoped-read-timing-administrator.json |   5.74 |   6.96 | Pass   |
-| scoped-fleet-status      | devices | administrator | scoped-read-timing-administrator.json |   11.2 |  12.89 | Pass   |
-| scoped-fleet-status      | users   | administrator | scoped-read-timing-administrator.json |   7.13 |   8.47 | Pass   |
-| scoped-selection-change  | devices | administrator | scoped-read-timing-administrator.json |   5.65 |   6.98 | Pass   |
-| scoped-selection-change  | users   | administrator | scoped-read-timing-administrator.json |   5.47 |   6.69 | Pass   |
-| scoped-selection-resolve | devices | administrator | scoped-read-timing-administrator.json |   4.06 |   4.74 | Pass   |
-| scoped-selection-resolve | users   | administrator | scoped-read-timing-administrator.json |   4.03 |   4.72 | Pass   |
-| scoped-row-reads         | devices | tech-lee      | scoped-read-timing-tech-lee.json      |  11.83 |  14.21 | Pass   |
-| scoped-org-units         | devices | tech-lee      | scoped-read-timing-tech-lee.json      |   4.03 |    4.7 | Pass   |
-| scoped-fleet-status      | devices | tech-lee      | scoped-read-timing-tech-lee.json      |   5.57 |    7.3 | Pass   |
-| scoped-selection-change  | devices | tech-lee      | scoped-read-timing-tech-lee.json      |   4.61 |   6.05 | Pass   |
-| scoped-selection-resolve | devices | tech-lee      | scoped-read-timing-tech-lee.json      |   4.54 |   5.58 | Pass   |
-| scoped-stream-20         | devices | tech-lee      | scoped-stream-timing-tech-lee.json    |   5.79 |   6.77 | Pass   |
-| scoped-stream-100        | devices | tech-lee      | scoped-stream-timing-tech-lee.json    |  23.86 |  27.08 | Pass   |
-| access-roles             | -       | administrator | access-read-timing.json               | 109.44 | 123.02 | Pass   |
-| access-collections       | -       | administrator | access-read-timing.json               |  15.54 |  18.38 | Pass   |
-| access-assignments       | -       | administrator | access-read-timing.json               |   3.14 |   3.86 | Pass   |
-| access-org-units         | -       | administrator | access-read-timing.json               |   4.75 |   6.07 | Pass   |
-| access-me                | -       | administrator | access-read-timing.json               |   2.86 |    3.3 | Pass   |
-| access-me                | -       | tech-lee      | access-read-timing.json               |   3.38 |   3.73 | Pass   |
+| grid-page-miss           | devices | administrator | entity-kit-timing.json                |  23.05 |  27.42 | Pass   |
+| grid-page-miss           | users   | administrator | entity-kit-timing.json                |  22.16 |   27.7 | Pass   |
+| grid-page-hit            | devices | administrator | entity-kit-timing.json                |   9.43 |  11.97 | Pass   |
+| grid-page-hit            | users   | administrator | entity-kit-timing.json                |   9.85 |   11.5 | Pass   |
+| row-reads                | devices | administrator | entity-kit-timing.json                |  15.38 |  18.34 | Pass   |
+| row-reads                | users   | administrator | entity-kit-timing.json                |  17.72 |   20.2 | Pass   |
+| selection-change         | devices | administrator | entity-kit-timing.json                |    6.8 |   8.51 | Pass   |
+| selection-change         | users   | administrator | entity-kit-timing.json                |   6.49 |   8.22 | Pass   |
+| selection-resolve        | devices | administrator | entity-kit-timing.json                |   4.96 |   6.07 | Pass   |
+| selection-resolve        | users   | administrator | entity-kit-timing.json                |   4.82 |   6.12 | Pass   |
+| stream-1                 | devices | administrator | entity-kit-timing.json                |   0.89 |   1.09 | Pass   |
+| stream-1                 | users   | administrator | entity-kit-timing.json                |   0.85 |   1.02 | Pass   |
+| stream-20                | devices | administrator | entity-kit-timing.json                |   2.24 |   3.28 | Pass   |
+| stream-20                | users   | administrator | entity-kit-timing.json                |   2.25 |   3.03 | Pass   |
+| grid-page-miss           | devices | administrator | grid-page-timing-administrator.json   |  21.35 |  26.19 | Pass   |
+| grid-page-miss           | users   | administrator | grid-page-timing-administrator.json   |  21.12 |  24.44 | Pass   |
+| grid-page-hit            | devices | administrator | grid-page-timing-administrator.json   |   7.83 |  10.33 | Pass   |
+| grid-page-hit            | users   | administrator | grid-page-timing-administrator.json   |   8.37 |  10.97 | Pass   |
+| grid-page-miss           | devices | tech-lee      | grid-page-timing-tech-lee.json        |  10.56 |  12.95 | Pass   |
+| grid-page-miss           | users   | tech-lee      | grid-page-timing-tech-lee.json        |   5.97 |   7.32 | Pass   |
+| grid-page-hit            | devices | tech-lee      | grid-page-timing-tech-lee.json        |   8.05 |  10.01 | Pass   |
+| grid-page-hit            | users   | tech-lee      | grid-page-timing-tech-lee.json        |   5.97 |   7.06 | Pass   |
+| export-receipt           | devices | administrator | export-timing-administrator.json      |   86.4 | 103.87 | Pass   |
+| export-receipt           | devices | tech-lee      | export-timing-tech-lee.json           |  37.16 |  59.65 | Pass   |
+| feed-open                | devices | administrator | feed-timing-administrator.json        |   8.81 |   10.1 | Pass   |
+| feed-event               | devices | administrator | feed-timing-administrator.json        |   0.92 |   1.29 | Pass   |
+| feed-open                | devices | tech-lee      | feed-timing-tech-lee.json             |    9.3 |  10.87 | Pass   |
+| feed-event               | devices | tech-lee      | feed-timing-tech-lee.json             |   1.54 |    1.8 | Pass   |
+| scoped-row-reads         | devices | administrator | scoped-read-timing-administrator.json |  15.41 |   18.1 | Pass   |
+| scoped-row-reads         | users   | administrator | scoped-read-timing-administrator.json |  17.76 |  20.17 | Pass   |
+| scoped-org-units         | devices | administrator | scoped-read-timing-administrator.json |    6.1 |   7.07 | Pass   |
+| scoped-org-units         | users   | administrator | scoped-read-timing-administrator.json |   5.76 |   6.63 | Pass   |
+| scoped-fleet-status      | devices | administrator | scoped-read-timing-administrator.json |  11.64 |  14.42 | Pass   |
+| scoped-fleet-status      | users   | administrator | scoped-read-timing-administrator.json |   7.68 |   8.97 | Pass   |
+| scoped-selection-change  | devices | administrator | scoped-read-timing-administrator.json |   6.03 |   6.79 | Pass   |
+| scoped-selection-change  | users   | administrator | scoped-read-timing-administrator.json |   5.76 |   6.57 | Pass   |
+| scoped-selection-resolve | devices | administrator | scoped-read-timing-administrator.json |   4.65 |   5.15 | Pass   |
+| scoped-selection-resolve | users   | administrator | scoped-read-timing-administrator.json |   4.52 |   5.11 | Pass   |
+| scoped-row-reads         | devices | tech-lee      | scoped-read-timing-tech-lee.json      |  13.16 |  17.03 | Pass   |
+| scoped-org-units         | devices | tech-lee      | scoped-read-timing-tech-lee.json      |    4.2 |   4.79 | Pass   |
+| scoped-fleet-status      | devices | tech-lee      | scoped-read-timing-tech-lee.json      |   6.09 |   6.96 | Pass   |
+| scoped-selection-change  | devices | tech-lee      | scoped-read-timing-tech-lee.json      |   4.94 |   5.86 | Pass   |
+| scoped-selection-resolve | devices | tech-lee      | scoped-read-timing-tech-lee.json      |    5.4 |   6.42 | Pass   |
+| scoped-stream-20         | devices | tech-lee      | scoped-stream-timing-tech-lee.json    |   5.76 |   7.05 | Pass   |
+| scoped-stream-100        | devices | tech-lee      | scoped-stream-timing-tech-lee.json    |  24.14 |  31.33 | Pass   |
+| access-roles             | -       | administrator | access-read-timing.json               |    114 | 137.15 | Pass   |
+| access-collections       | -       | administrator | access-read-timing.json               |   17.1 |  20.55 | Pass   |
+| access-assignments       | -       | administrator | access-read-timing.json               |   3.88 |   4.92 | Pass   |
+| access-org-units         | -       | administrator | access-read-timing.json               |   5.43 |   6.45 | Pass   |
+| access-me                | -       | administrator | access-read-timing.json               |   3.32 |    4.1 | Pass   |
+| access-me                | -       | tech-lee      | access-read-timing.json               |   4.24 |   5.33 | Pass   |
 
 ## Writes
 
 | Operation      | Samples |  p50 ms |  p95 ms | Counts                           | Result   |
 | -------------- | ------: | ------: | ------: | -------------------------------- | -------- |
-| recompute-root |     200 |   964.7 | 1241.42 | 10000 units, 6 actions, 1 person | Recorded |
-| publish-rename |     200 | 1722.94 | 2024.69 | 10000 units, 1 renamed unit      | Recorded |
-| role-save      |     200 |  230.74 |  345.49 | 50 assignees, 3 actions          | Recorded |
+| recompute-root |     200 |  937.94 | 1204.06 | 10000 units, 6 actions, 1 person | Recorded |
+| publish-rename |     200 | 1714.86 | 2101.54 | 10000 units, 1 renamed unit      | Recorded |
+| role-save      |     200 |  211.18 |  250.19 | 50 assignees, 3 actions          | Recorded |
 
 ## Read checks of the build
 
 The Postgres suite prints a line for each of its three read timing checks. These are its lines:
 
 ```
-T1 visible p50=0.53ms p95=0.61ms hidden p50=0.54ms p95=0.58ms
-T1 the continuation and the version read keep p95 under 1,000 ms: pass (authenticate p50 2.5 ms, p95 2.7 ms; principalVersions p50 0.5 ms, p95 0.5 ms; 40 samples each)
-T1 review of the full set: p50 1.9 ms, p95 2.0 ms: pass
+T1 visible p50=0.58ms p95=0.66ms hidden p50=0.56ms p95=0.63ms
+T1 the continuation and the version read keep p95 under 1,000 ms: pass (authenticate p50 2.5 ms, p95 2.9 ms; principalVersions p50 0.5 ms, p95 0.6 ms; 40 samples each)
+T1 review of the full set: p50 2.0 ms, p95 2.1 ms: pass
 ```
 
 ## Mutations
 
-Each T guard was dropped in a scratch copy at `5bb93cf2`. The timing tool and its test file are unchanged since that head. Each P guard was dropped in a scratch copy at `d6069f55`.
+Each T guard was dropped in a scratch copy at `5bb93cf2`. The timing tool and its test file are unchanged since that head. Each P guard was dropped in a scratch copy at `a652f09c`.
 The scratch copies live outside the repository. The worktree files are unchanged by the mutations.
 
 | Guard                       | Mutation in the scratch copy                                                       | Check that failed                                                                                                                                                             |
@@ -149,8 +149,8 @@ The T1, T2, and T3 mutations ran in one pass. The T3 mutation also failed T4, wh
 - The access reads run last, because their new assignments change the scope of the scoped identity.
 - The three writes are recorded only. The design rule of section 5 keeps them outside the read gate.
 - The write fixture sits in the Postgres suite. Its numbers come from one Postgres container, not from the review stack.
-- The quiet window held no empty machine. At the start, `docker ps` listed 13 containers: `cc-s1v1-fix-pg`, the seven `cc-phase2-*` containers, two `cc7-*` containers, `cc-export-review-7b9727b3`, `cc-b9-redis-fb647affe6a2`, and `cc-b9dev-f701a7a7`. The load average was 1.02 on 32 cores. At the end, `docker ps` listed 6 containers and the load average was 1.90 on 32 cores.
+- The machine held other containers at the start of the timing runs. `docker ps` listed 6 containers: `cc-s1v1-fix-pg`, two `cc7-*` containers, `cc-export-review-7b9727b3`, `cc-b9-redis-fb647affe6a2`, and `cc-b9dev-f701a7a7`. The load average was 3.33 on 32 cores. At the end, `docker ps` listed the same 6 containers and the load average was 2.45 on 32 cores.
 - The safety guard blocked the removal and the stop of the disposable `cc-s1v1-fix-pg` container. The container remains running.
 - `prettier --write` collapsed the `sessions` array of `scoped-stream-timing-tech-lee.json` onto one line. No number changed.
 - No live Google call runs in either timing run. Both use the pinned mock stack.
-- The slowest write p95 is 2024.69 ms at publish-rename.
+- The slowest write p95 is 2101.54 ms at publish-rename.
