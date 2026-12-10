@@ -5,8 +5,11 @@ import test from 'node:test';
 import {
   cleanRecord,
   eventShape,
-  measureFeedTiming,
+  EXPORT_SAMPLES,
+  EXPORT_WARMUPS,
+  measureExportTiming,
   measureGridPageTiming,
+  measureFeedTiming,
   frameIds,
   summarize,
   timeStreamOperation,
@@ -262,6 +265,174 @@ test('T1 the grid page pass signs in as the identity and times only the two page
     await readFile(join(folder, 'grid-page-timing-tech-lee.json'), 'utf8'),
   );
   assert.deepEqual(written.operations, record.operations);
+});
+
+/**
+ * The fake stack of the export pass. It answers the sign-in flow, the sync, the one selection call,
+ * and the export route, and records every call with its body. The export answer varies so a refusal
+ * test can name one wrong part.
+ */
+function exportPassFake({
+  publicOrigin = 'https://cc.example',
+  status = 201,
+  rows = 5,
+  omittedCount = 0,
+} = {}) {
+  const calls = [];
+  const json = (body, code = 200) => ({
+    status: code,
+    text: JSON.stringify(body),
+    headers: {},
+  });
+  const request = async (url, options = {}) => {
+    const target = url instanceof URL ? url : new URL(String(url));
+    const path = target.pathname;
+    calls.push({ path, method: options.method ?? 'GET', body: options.body });
+    if (path === '/api/auth/login')
+      return {
+        status: 303,
+        text: '',
+        headers: {
+          'set-cookie': ['cc-oidc=1; Path=/'],
+          location: 'https://provider.example/authorize?state=1',
+        },
+      };
+    if (target.origin !== publicOrigin)
+      return {
+        status: 303,
+        text: '',
+        headers: { location: `${publicOrigin}/api/auth/callback?state=1` },
+      };
+    if (path === '/api/auth/callback')
+      return {
+        status: 303,
+        text: '',
+        headers: {
+          'set-cookie': ['__Host-cc-session=session; Path=/'],
+          location: `${publicOrigin}/`,
+        },
+      };
+    if (path === '/api/auth/session')
+      return json({ csrfToken: 'a'.repeat(64), identity: { id: 'p-1' } });
+    if (path === '/api/devices/sync')
+      return json({ sync: { customerId: 'C0000001' } });
+    if (path === '/api/devices/selection/ops')
+      return json({ selection: { spec: { terms: [] } } });
+    if (path === '/api/devices/exports')
+      return {
+        status,
+        text:
+          status === 201
+            ? JSON.stringify({
+                jobId: '0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0',
+                displayId: 'EXP-001',
+                status: 'accepted',
+                rows,
+                omittedCount,
+              })
+            : 'The export route failed.',
+        headers: {},
+      };
+    throw new Error(`The pass called an unexpected path: ${path}`);
+  };
+  return { request, calls, publicOrigin };
+}
+
+test('T1 the export pass selects once and times only the export request', async () => {
+  const { mkdtemp, readFile } = await import('node:fs/promises');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const folder = await mkdtemp(join(tmpdir(), 'export-timing-'));
+  process.env.CC_ENTITY_KIT_TIMING_OUTPUT = folder;
+  const fake = exportPassFake({ rows: 5 });
+  const record = await measureExportTiming({
+    request: fake.request,
+    ca: 'ca',
+    publicOrigin: fake.publicOrigin,
+    identity: 'tech-lee',
+    expectedRows: 5,
+  });
+  assert.equal(record.identity, 'tech-lee');
+  assert.equal(record.rows, 5);
+  assert.equal(record.omittedCount, 0);
+  assert.equal(record.warmups, EXPORT_WARMUPS);
+  assert.equal(record.samples, EXPORT_SAMPLES);
+  assert.equal(typeof record.p95Ms, 'number');
+  assert.equal(typeof record.medianMs, 'number');
+  const selections = fake.calls.filter(
+    (call) => call.path === '/api/devices/selection/ops',
+  );
+  const exports = fake.calls.filter(
+    (call) => call.path === '/api/devices/exports',
+  );
+  assert.equal(selections.length, 1, 'The pass sets the selection once.');
+  assert.equal(
+    exports.length,
+    EXPORT_WARMUPS + EXPORT_SAMPLES,
+    'The pass sends three warm-ups and forty samples.',
+  );
+  assert.deepEqual(selections[0].body.ops, [
+    { op: 'selectAll', predicates: [] },
+  ]);
+  assert.equal(selections[0].body.gridId, 'devices');
+  assert.deepEqual(
+    {
+      gridId: exports[0].body.gridId,
+      tabId: exports[0].body.tabId,
+      purpose: exports[0].body.purpose,
+      format: exports[0].body.format,
+      sort: exports[0].body.sort,
+      columns: exports[0].body.columns,
+    },
+    {
+      gridId: 'devices',
+      tabId: selections[0].body.tabId,
+      purpose: 'edit',
+      format: 'csv',
+      sort: { field: 'serialNumber', direction: 'asc' },
+      columns: [],
+    },
+  );
+  assert.ok(
+    fake.calls.indexOf(selections[0]) < fake.calls.indexOf(exports[0]),
+    'The selection lands before the first export.',
+  );
+  const written = JSON.parse(
+    await readFile(join(folder, 'export-timing-tech-lee.json'), 'utf8'),
+  );
+  assert.deepEqual(written, record);
+});
+
+test('T1 the export pass refuses another status, another row count, and a left-out device', async () => {
+  const { mkdtemp } = await import('node:fs/promises');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  process.env.CC_ENTITY_KIT_TIMING_OUTPUT = await mkdtemp(
+    join(tmpdir(), 'export-timing-refusal-'),
+  );
+  const run = (fake) =>
+    measureExportTiming({
+      request: fake.request,
+      ca: 'ca',
+      publicOrigin: fake.publicOrigin,
+      identity: 'tech-lee',
+      expectedRows: 5,
+    });
+  await assert.rejects(
+    () => run(exportPassFake({ status: 500 })),
+    /The export route failed/,
+    'A status other than 201 ends the run.',
+  );
+  await assert.rejects(
+    () => run(exportPassFake({ rows: 4 })),
+    /The export kept 4 rows, not 5/,
+    'Another row count ends the run.',
+  );
+  await assert.rejects(
+    () => run(exportPassFake({ omittedCount: 1 })),
+    /The export left out 1 devices/,
+    'A left-out device ends the run.',
+  );
 });
 
 /**

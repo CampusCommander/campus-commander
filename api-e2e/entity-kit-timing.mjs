@@ -116,15 +116,18 @@ export function cleanRecord(record, customer) {
 /** The contracts of the commit under test, loaded as a harness file loads them. */
 async function contractsOfTheCommit() {
   await import('../libs/application-contracts/test-register.mjs');
-  const [cache, devices, users] = await Promise.all([
+  const [cache, devices, users, exports] = await Promise.all([
     import('../libs/application-contracts/src/lib/entity-cache.ts'),
     import('../libs/application-contracts/src/lib/devices.ts'),
     import('../libs/application-contracts/src/lib/users.ts'),
+    import('../libs/application-contracts/src/lib/device-export.ts'),
   ]);
   return {
     entityEventSchema: cache.entityEventSchema,
     entityEventsChannel: cache.entityEventsChannel,
     queryGenerationKey: cache.queryGenerationKey,
+    deviceExportRequest: exports.deviceExportRequestSchema,
+    deviceExportReceipt: exports.deviceExportReceiptSchema,
     device: {
       query: devices.deviceQuerySchema,
       byIds: devices.deviceByIdsSchema,
@@ -390,6 +393,46 @@ export async function timeStreamOperation({
 }
 
 /**
+ * Sign in as one review identity through the simulated provider, and set the session cookie and CSRF
+ * token of the given session object (S1 design section 5). The passes call this outside every timed
+ * span.
+ */
+async function signInReviewIdentity({
+  request,
+  ca,
+  publicOrigin,
+  identity,
+  session,
+}) {
+  const start = await request(`${publicOrigin}/api/auth/login`, { ca });
+  assert.equal(start.status, 303, start.text);
+  const cookie = start.headers['set-cookie'][0].split(';')[0];
+  const authorize = new URL(start.headers.location);
+  authorize.searchParams.set('review_identity', identity);
+  const granted = await request(authorize, { ca });
+  assert.equal(granted.status, 303, granted.text);
+  const finish = await request(new URL(granted.headers.location), {
+    ca,
+    cookie,
+  });
+  assert.equal(finish.status, 303, finish.text);
+  const sessionCookie = finish.headers['set-cookie']
+    ?.find((entry) => entry.startsWith('__Host-cc-session='))
+    ?.split(';')[0];
+  assert.ok(sessionCookie, 'The review sign-in returned no session.');
+  const active = JSON.parse(
+    (
+      await request(`${publicOrigin}/api/auth/session`, {
+        ca,
+        cookie: sessionCookie,
+      })
+    ).text,
+  );
+  session.cookie = sessionCookie;
+  session.csrfToken = active.csrfToken;
+}
+
+/**
  * Time the single grid page read of one signed-in identity (S1 design section 5).
  *
  * The pass signs in as `identity` through the simulated provider, runs no connection setup and no
@@ -408,34 +451,8 @@ export async function measureGridPageTiming({
   const session = { cookie: null, csrfToken: null };
 
   /** Sign in as the given review identity through the simulated provider. */
-  const signIn = async () => {
-    const start = await request(`${publicOrigin}/api/auth/login`, { ca });
-    assert.equal(start.status, 303, start.text);
-    const cookie = start.headers['set-cookie'][0].split(';')[0];
-    const authorize = new URL(start.headers.location);
-    authorize.searchParams.set('review_identity', identity);
-    const granted = await request(authorize, { ca });
-    assert.equal(granted.status, 303, granted.text);
-    const finish = await request(new URL(granted.headers.location), {
-      ca,
-      cookie,
-    });
-    assert.equal(finish.status, 303, finish.text);
-    const sessionCookie = finish.headers['set-cookie']
-      ?.find((entry) => entry.startsWith('__Host-cc-session='))
-      ?.split(';')[0];
-    assert.ok(sessionCookie, 'The review sign-in returned no session.');
-    const active = JSON.parse(
-      (
-        await request(`${publicOrigin}/api/auth/session`, {
-          ca,
-          cookie: sessionCookie,
-        })
-      ).text,
-    );
-    session.cookie = sessionCookie;
-    session.csrfToken = active.csrfToken;
-  };
+  const signIn = () =>
+    signInReviewIdentity({ request, ca, publicOrigin, identity, session });
   const headers = () => ({
     origin: publicOrigin,
     'x-csrf-token': session.csrfToken,
@@ -557,6 +574,145 @@ export async function measureGridPageTiming({
   await mkdir(folder, { recursive: true });
   await writeFile(
     join(folder, `grid-page-timing-${identity}.json`),
+    `${JSON.stringify(record, null, 2)}\n`,
+    { mode: 0o600 },
+  );
+  return record;
+}
+
+/** The export pass sends three warm-ups and forty samples, so `summarize` reads sample 38 as p95. */
+export const EXPORT_WARMUPS = 3;
+export const EXPORT_SAMPLES = 40;
+
+/**
+ * Time the synchronous part of one export: `POST /api/devices/exports`, which answers the receipt
+ * with its row and omitted counts (R5, S1 design section 5). The pass signs in as `identity` through
+ * the simulated provider like `measureGridPageTiming`, selects every device of one new tab once
+ * before the first warm-up, and times only the export request. A scoped person exports the devices
+ * inside the read scope, so `expectedRows` names the grid `matching` count of the same identity and
+ * every receipt must answer that count and no omitted device. `cleanRecord` applies.
+ */
+export async function measureExportTiming({
+  request,
+  ca,
+  publicOrigin,
+  identity,
+  expectedRows,
+}) {
+  const contracts = await contractsOfTheCommit();
+  const session = { cookie: null, csrfToken: null };
+
+  /** Sign in as the given review identity through the simulated provider. */
+  const signIn = () =>
+    signInReviewIdentity({ request, ca, publicOrigin, identity, session });
+  const headers = () => ({
+    origin: publicOrigin,
+    'x-csrf-token': session.csrfToken,
+  });
+  const call = (path, options = {}) =>
+    request(`${publicOrigin}${path}`, {
+      ca,
+      cookie: session.cookie,
+      ...options,
+      headers: { ...headers(), ...options.headers },
+    });
+  /** One call that repeats its sample after a 401 answer, outside the timed span. */
+  const callWithSignIn = async (path, options) => {
+    for (;;) {
+      const answer = await call(path, options);
+      if (answer.status !== 401) return answer;
+      await signIn();
+    }
+  };
+
+  await signIn();
+  const syncAnswer = await callWithSignIn('/api/devices/sync');
+  assert.equal(syncAnswer.status, 200, syncAnswer.text);
+  const customer = JSON.parse(syncAnswer.text).sync.customerId;
+  assert.equal(typeof customer, 'string');
+
+  // One new tab holds the selection of the whole grid, outside every timed span.
+  const tabId = randomUUID();
+  const selectionBody = contracts.device.selectionChange.parse({
+    gridId: PLURAL.device,
+    tabId,
+    ops: [{ op: 'selectAll', predicates: [] }],
+  });
+  const selectionAnswer = await callWithSignIn('/api/devices/selection/ops', {
+    method: 'POST',
+    body: selectionBody,
+  });
+  assert.equal(selectionAnswer.status, 200, selectionAnswer.text);
+
+  // The edit template of the grid sort names no column, so the request schema parses it.
+  const exportBody = contracts.deviceExportRequest.parse({
+    gridId: PLURAL.device,
+    tabId,
+    purpose: 'edit',
+    format: 'csv',
+    sort: { field: 'serialNumber', direction: 'asc' },
+    columns: [],
+  });
+  const timeExport = async () => {
+    for (;;) {
+      const started = process.hrtime.bigint();
+      const answer = await call('/api/devices/exports', {
+        method: 'POST',
+        body: exportBody,
+      });
+      const elapsed = Number(process.hrtime.bigint() - started) / 1e6;
+      if (answer.status === 401) {
+        await signIn();
+        continue;
+      }
+      assert.equal(answer.status, 201, answer.text);
+      const receipt = contracts.deviceExportReceipt.parse(
+        JSON.parse(answer.text),
+      );
+      assert.equal(
+        receipt.rows,
+        expectedRows,
+        `The export kept ${receipt.rows} rows, not ${expectedRows}.`,
+      );
+      assert.equal(
+        receipt.omittedCount,
+        0,
+        `The export left out ${receipt.omittedCount} devices.`,
+      );
+      return elapsed;
+    }
+  };
+
+  const taken = [];
+  for (let index = 0; index < EXPORT_WARMUPS + EXPORT_SAMPLES; index += 1) {
+    const elapsed = await timeExport();
+    if (index >= EXPORT_WARMUPS) taken.push(elapsed);
+  }
+  assert.equal(taken.length, EXPORT_SAMPLES);
+
+  const summary = summarize(taken);
+  const record = cleanRecord(
+    {
+      commit: execFileSync('git', ['rev-parse', 'HEAD'], {
+        encoding: 'utf8',
+      }).trim(),
+      date: new Date().toISOString(),
+      nodeVersion: process.version,
+      cpuModel: os.cpus()[0].model,
+      cpuCount: os.cpus().length,
+      identity,
+      rows: expectedRows,
+      omittedCount: 0,
+      warmups: EXPORT_WARMUPS,
+      samples: taken.length,
+      ...summary,
+    },
+    customer,
+  );
+  const folder = process.env.CC_ENTITY_KIT_TIMING_OUTPUT ?? DEFAULT_OUTPUT;
+  await mkdir(folder, { recursive: true });
+  await writeFile(
+    join(folder, `export-timing-${identity}.json`),
     `${JSON.stringify(record, null, 2)}\n`,
     { mode: 0o600 },
   );
