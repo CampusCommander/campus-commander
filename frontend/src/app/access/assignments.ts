@@ -115,6 +115,8 @@ export class AccessAssignments implements OnInit {
     return (list?.items ?? []).map((item) => ({
       collectionId: item.collectionId,
       name: item.name,
+      paths: item.paths,
+      deviceCount: item.deviceCount,
     }));
   });
 
