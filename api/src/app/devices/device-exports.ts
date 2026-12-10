@@ -13,7 +13,7 @@ import {
   deviceExportReceiptSchema,
   deviceExportRequestSchema,
   jobDisplayIdSchema,
-  type Action,
+  type AssetAction,
   type DeviceExportReceipt,
   type DeviceExportRequest,
   type DeviceSelectionKey,
@@ -22,7 +22,7 @@ import {
   type SessionResponse,
 } from '@campus/application-contracts';
 import { deviceDescriptor } from './device-query';
-import { FULL_ACCESS } from '../entity-kit/entity-scope';
+import type { ReadScope } from '../entity-kit/entity-scope';
 import { entitySelectionOrderedIdsSql } from '../entity-kit/entity-sql';
 import {
   hasSelection,
@@ -41,15 +41,17 @@ import { logSwallowedError } from '../error-log';
 /** An export of either purpose holds at most this many devices (design section 5). */
 export const MAX_EXPORT_TARGETS = 50_000;
 
-/** Every export request checks these actions at the connected customer's district scope. */
-export const DEVICE_EXPORT_ACTIONS: readonly Action[] = [
+/** Every export request checks the coverage of these actions (S1 design 3.3, OU design E12). */
+export const DEVICE_EXPORT_ACTIONS: readonly AssetAction[] = [
   'devices:read',
   'devices:bulk-actions',
   'devices:export',
 ];
 
 /** A download checks the job visibility and this read action (design section 1). */
-export const DEVICE_EXPORT_FILE_ACTIONS: readonly Action[] = ['devices:read'];
+export const DEVICE_EXPORT_FILE_ACTIONS: readonly AssetAction[] = [
+  'devices:read',
+];
 
 /** The export display ID of the file route. Another prefix names no export job. */
 const exportDisplayId = /^EXP-\d{3,}$/;
@@ -179,12 +181,15 @@ export class DeviceExports {
 
   /**
    * Freeze the selection into one export job and start its flow (design section 5). An expired
-   * selection refuses the export, and the export never widens to every device. A selection that
-   * resolves to no device still creates the job, because an empty scope writes the header row.
+   * selection refuses the export, and the export never widens to every device. The selection reads
+   * under the caller's read scope, so a device outside it is never a target (S1 design 3.3, EC11).
+   * A selection that resolves to no device still creates the job, because an empty scope writes the
+   * header row.
    */
   async request(
     session: SessionResponse,
     current: DeviceSyncState,
+    scope: ReadScope,
     input: DeviceExportRequest,
     correlationId: string,
     cookie?: string,
@@ -206,7 +211,7 @@ export class DeviceExports {
     // One query asks for one row above the limit, so a scope above it is refused without a count.
     const sql = entitySelectionOrderedIdsSql(
       deviceDescriptor,
-      FULL_ACCESS,
+      scope,
       current.customerId,
       state,
       input.sort,

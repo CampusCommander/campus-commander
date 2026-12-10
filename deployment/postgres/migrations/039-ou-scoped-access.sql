@@ -1887,3 +1887,147 @@ BEGIN
   RETURN cc.user_attribute_categories_projection(connection.customer_id,p_actor,coverage);
 END;
 $$;
+
+-- Section 16: the export scope (S1 design 3.3, OU design E12).
+-- One export job, its detail row, and its frozen targets, in one transaction. The caller resolves the
+-- selection in grid order and passes the device IDs as one JSON array. A person without coverage of the
+-- three export actions receives no job. Otherwise the job keeps only the selected devices inside the
+-- export scope, and its receipt names the count it left out. The targets stay one row per device, as at
+-- the base (OU design B16: a read scope can exceed an export scope).
+CREATE OR REPLACE FUNCTION cc.create_device_export_job(p_actor uuid,p_version integer,p_customer text,
+  p_purpose text,p_format text,p_sort_field text,p_sort_direction text,p_columns text[],p_devices jsonb,
+  p_correlation uuid,p_drive_subject text DEFAULT NULL) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,cc AS $$
+DECLARE job cc.jobs; connection cc.google_connection; now_at timestamptz; number bigint; bad integer;
+  read_coverage text; bulk_coverage text; export_coverage text; kept jsonb;
+BEGIN
+  p_columns:=COALESCE(p_columns,'{}'::text[]);
+  -- S2: every input holds a value of its domain, or the call rejects before any lock or write.
+  IF p_actor IS NULL OR p_version IS NULL OR p_customer IS NULL OR p_correlation IS NULL OR
+    p_purpose IS NULL OR p_purpose NOT IN ('edit','report') OR
+    p_format IS NULL OR p_format NOT IN ('csv','sheet') OR
+    (p_drive_subject IS NOT NULL AND char_length(p_drive_subject) NOT BETWEEN 3 AND 254) OR
+    p_sort_field IS NULL OR p_sort_field NOT IN ('serialNumber','status','model','assetTag','annotatedUser',
+      'orgUnitPath','battery','lastContact','annotatedLocation','notes','autoUpdateThrough') OR
+    p_sort_direction IS NULL OR p_sort_direction NOT IN ('asc','desc') OR
+    p_devices IS NULL OR jsonb_typeof(p_devices)<>'array' OR jsonb_array_length(p_devices)>50000 THEN
+    RAISE EXCEPTION 'The export request is invalid.' USING ERRCODE='22023';
+  END IF;
+  -- A report export names its columns, and an edit export names none (design section 1).
+  IF (p_purpose='report')<>(cardinality(p_columns)>0) THEN
+    RAISE EXCEPTION 'The export columns are invalid.' USING ERRCODE='22023';
+  END IF;
+  -- A Sheet export writes the edit template and runs as one person (design section 6, ruling 1). A CSV
+  -- export carries no subject.
+  IF (p_format='sheet')<>(p_drive_subject IS NOT NULL) OR (p_format='sheet' AND p_purpose<>'edit') THEN
+    RAISE EXCEPTION 'The export request is invalid.' USING ERRCODE='22023';
+  END IF;
+  IF EXISTS(SELECT 1 FROM unnest(p_columns) c WHERE c NOT IN ('serialNumber','status','model','assetTag',
+      'annotatedUser','orgUnitPath','battery','lastContact','annotatedLocation','notes','autoUpdateThrough')) OR
+    (SELECT count(DISTINCT c) FROM unnest(p_columns) c)<>cardinality(p_columns) THEN
+    RAISE EXCEPTION 'The export columns are invalid.' USING ERRCODE='22023';
+  END IF;
+  -- Each target is a device ID, once, in grid order.
+  SELECT count(*) INTO bad FROM jsonb_array_elements(p_devices) e
+    WHERE jsonb_typeof(e) IS DISTINCT FROM 'string' OR char_length(e #>> '{}') NOT BETWEEN 1 AND 128;
+  IF bad>0 OR (SELECT count(DISTINCT e #>> '{}') FROM jsonb_array_elements(p_devices) e)
+      <>jsonb_array_length(p_devices) THEN
+    RAISE EXCEPTION 'The export targets are invalid.' USING ERRCODE='22023';
+  END IF;
+  -- Rule G: the global access lock comes first, so the authority check and the writes hold it and an
+  -- access change cannot commit between the check and the insert. The connection row locks next, before
+  -- the check, so the check runs after the last blocking lock and before the first write.
+  PERFORM pg_advisory_xact_lock(7240173008);
+  SELECT * INTO connection FROM cc.google_connection c WHERE c.customer_id=p_customer FOR KEY SHARE;
+  IF connection.customer_id IS NULL THEN
+    RETURN jsonb_build_object('outcome','connection-changed');
+  END IF;
+  -- The principal check runs before the coverage answer, so the coverage function never raises its
+  -- version text here.
+  IF NOT EXISTS(SELECT 1 FROM cc.application_principals p
+      WHERE p.id=p_actor AND p.enabled AND p.permission_version=p_version) THEN
+    RETURN jsonb_build_object('outcome','forbidden');
+  END IF;
+  -- The three export actions decide the export scope (S1 design 3.3, OU design E12). Each answer is
+  -- coverage all or scoped, or the caller receives no job.
+  read_coverage:=cc.asset_coverage(p_actor,p_version,'devices:read');
+  bulk_coverage:=cc.asset_coverage(p_actor,p_version,'devices:bulk-actions');
+  export_coverage:=cc.asset_coverage(p_actor,p_version,'devices:export');
+  IF read_coverage IS NULL OR read_coverage NOT IN ('all','scoped') OR
+    bulk_coverage IS NULL OR bulk_coverage NOT IN ('all','scoped') OR
+    export_coverage IS NULL OR export_coverage NOT IN ('all','scoped') THEN
+    RETURN jsonb_build_object('outcome','forbidden');
+  END IF;
+  -- Coverage all of the three actions reaches every selected device, so the kept list is the input and
+  -- the function reads no device row. Otherwise one statement keeps each selected device whose stored
+  -- path lies in the scope of every action with coverage scoped, in input order. A missing device row
+  -- fails each such action, and an action with coverage all adds no condition.
+  IF read_coverage='all' AND bulk_coverage='all' AND export_coverage='all' THEN
+    kept:=p_devices;
+  ELSE
+    SELECT COALESCE(jsonb_agg(e.value ORDER BY e.ordinal),'[]'::jsonb) INTO kept
+    FROM jsonb_array_elements(p_devices) WITH ORDINALITY e(value,ordinal)
+    WHERE (read_coverage='all' OR EXISTS(SELECT 1 FROM cc.devices d
+        JOIN cc.access_scope_paths s ON s.principal_id=p_actor AND s.action='devices:read' AND
+          s.org_unit_path=d.org_unit_path
+        WHERE d.customer_id=p_customer AND d.device_id=e.value #>> '{}'))
+      AND (bulk_coverage='all' OR EXISTS(SELECT 1 FROM cc.devices d
+        JOIN cc.access_scope_paths s ON s.principal_id=p_actor AND s.action='devices:bulk-actions' AND
+          s.org_unit_path=d.org_unit_path
+        WHERE d.customer_id=p_customer AND d.device_id=e.value #>> '{}'))
+      AND (export_coverage='all' OR EXISTS(SELECT 1 FROM cc.devices d
+        JOIN cc.access_scope_paths s ON s.principal_id=p_actor AND s.action='devices:export' AND
+          s.org_unit_path=d.org_unit_path
+        WHERE d.customer_id=p_customer AND d.device_id=e.value #>> '{}'));
+  END IF;
+  now_at:=clock_timestamp();
+  number:=nextval('cc.job_number_exp');
+  INSERT INTO cc.jobs(job_id,display_id,customer_id,kind,scope_kind,status,requested_by,generation,
+    target_count,correlation_id)
+  VALUES(gen_random_uuid(),cc.job_display_id('EXP',number),p_customer,'device-export','rows','running',
+    p_actor,connection.generation,jsonb_array_length(kept),p_correlation)
+  RETURNING * INTO job;
+  INSERT INTO cc.device_export_jobs(job_id,purpose,format,report_columns,sort_field,sort_direction,
+    drive_subject)
+    VALUES(job.job_id,p_purpose,p_format,p_columns,p_sort_field,p_sort_direction,p_drive_subject);
+  INSERT INTO cc.device_export_targets(job_id,ordinal,device_id)
+    SELECT job.job_id,(e.ordinal-1)::integer,e.value #>> '{}'
+    FROM jsonb_array_elements(kept) WITH ORDINALITY e(value,ordinal);
+  PERFORM cc.record_job_change(job.job_id,true);
+  RETURN jsonb_build_object('outcome','created','receipt',jsonb_build_object('jobId',job.job_id,
+    'displayId',job.display_id,'status','accepted','rows',job.target_count,
+    'omittedCount',jsonb_array_length(p_devices)-jsonb_array_length(kept)));
+END;
+$$;
+
+-- The credential read of a Sheet export submission (design sections 1 and 6). A Sheet export needs
+-- coverage of the three export actions, and `cc.device_write_credential` checks the update actions
+-- instead, so the route that runs the token exchange reads the envelope through this check. The
+-- credential read names no device, so it runs no path test. The caller opens the envelope, mints one
+-- `drive.file` token for the person, and keeps no copy of either.
+CREATE OR REPLACE FUNCTION cc.device_export_credential(p_actor uuid,p_version integer,p_customer text,
+  p_generation integer) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,cc AS $$
+DECLARE connection cc.google_connection; encrypted jsonb; read_coverage text; bulk_coverage text;
+  export_coverage text;
+BEGIN
+  PERFORM pg_advisory_xact_lock(7240173008);
+  IF NOT EXISTS(SELECT 1 FROM cc.application_principals p
+      WHERE p.id=p_actor AND p.enabled AND p.permission_version=p_version) THEN
+    RAISE EXCEPTION 'Export devices requires permission.' USING ERRCODE='42501';
+  END IF;
+  -- The three export actions need coverage all or scoped (S1 design 3.3, OU design E12).
+  read_coverage:=cc.asset_coverage(p_actor,p_version,'devices:read');
+  bulk_coverage:=cc.asset_coverage(p_actor,p_version,'devices:bulk-actions');
+  export_coverage:=cc.asset_coverage(p_actor,p_version,'devices:export');
+  IF read_coverage IS NULL OR read_coverage NOT IN ('all','scoped') OR
+    bulk_coverage IS NULL OR bulk_coverage NOT IN ('all','scoped') OR
+    export_coverage IS NULL OR export_coverage NOT IN ('all','scoped') THEN
+    RAISE EXCEPTION 'Export devices requires permission.' USING ERRCODE='42501';
+  END IF;
+  connection:=cc.google_current_generation(p_customer,p_generation);
+  SELECT envelope INTO encrypted FROM cc.google_credentials WHERE id=connection.credential_id;
+  RETURN jsonb_build_object('customerId',p_customer,'generation',p_generation,
+    'credentialId',connection.credential_id,'envelope',encrypted);
+END;
+$$;
