@@ -5,10 +5,7 @@
   "cpuModel": "AMD Ryzen 9 9950X3D 16-Core Processor",
   "cpuCount": 32,
   "identity": "tech-lee",
-  "sessions": [
-    20,
-    100
-  ],
+  "sessions": [20, 100],
   "entities": {
     "devices": {
       "page": 500,
