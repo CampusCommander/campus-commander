@@ -14,8 +14,8 @@ The read tool is `api-e2e/entity-kit-timing.mjs`. It runs behind the `CC_ENTITY_
 The target uses tier medium and admin-sdk-mock 0.6.0, with 7,000 devices and 6,703 users.
 The scoped identity holds one Building Technician assignment on the subtree One to One. Its page holds 921 devices and 0 users.
 
-Each scoped read operation takes 10 warm-up rounds and 200 timed samples. The p95 is sample 190 of the sorted 200 samples.
-The export receipt takes 3 warm-up rounds and 40 samples. Its p95 is sample 38 of the sorted 40 samples.
+Each read operation takes 10 warm-up rounds and 200 timed samples. The p95 is sample 190 of the sorted 200 samples.
+The export receipt is the exception. It takes 3 warm-up rounds and 40 samples. Its p95 is sample 38 of the sorted 40 samples.
 
 The write tool is `deployment/postgres/access-timing.integration.mjs`. It runs on the `deployment:postgres-integration` target with `CC_ACCESS_TIMING=1`.
 Each write takes 10 warm-ups and 200 samples. A run without the variable takes 1 warm-up and 3 samples.
