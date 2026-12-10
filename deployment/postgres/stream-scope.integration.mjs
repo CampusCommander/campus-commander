@@ -200,6 +200,11 @@ export async function qualifyStreamScope({ runtime, migrator, issuer }) {
   const savedConnection = (
     await sql('SELECT * FROM cc.google_connection WHERE singleton')
   ).rows[0];
+  // A prior suite may disconnect the shared connection. The save functions read the current
+  // generation of an active connection, so the fixture connects it and the cleanup restores
+  // the saved state.
+  if (savedConnection && savedConnection.active !== true)
+    await sql('UPDATE cc.google_connection SET active=true WHERE singleton');
 
   /** One principal of the fixture, with the actions that the case names. */
   const principal = async (label) => {
