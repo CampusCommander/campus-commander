@@ -87,6 +87,8 @@ const RENAMED_PATHS = [
   '/Schools/School 1/Group 1/Leaf renamed A',
   '/Schools/School 1/Group 1/Leaf renamed B',
 ];
+/** The path of the fixture tree. Every sample moves the leaf off it, so every sample changes. */
+const FIXTURE_LEAF_PATH = '/Schools/School 1/Group 1/Leaf 1';
 const UNIT_COUNT = 10000;
 const PERSON_COUNT = 50;
 const ROOT_PATH_ROWS = UNIT_COUNT * ROOT_ACTIONS.length;
@@ -187,6 +189,21 @@ export async function qualifyAccessTiming({
           [customer],
         )
       ).rows[0] ?? null,
+    // An access save requests a follow-up sync naming its actor (039:465-467), and both state
+    // tables hold the requester with a foreign key to the principal. The fixture restores both
+    // marks, so the principals can go.
+    deviceMarks: (
+      await migrator.query(
+        'SELECT follow_up_by,follow_up_after FROM cc.device_sync_state WHERE customer_id=$1',
+        [customer],
+      )
+    ).rows[0] ?? null,
+    userMarks: (
+      await migrator.query(
+        'SELECT follow_up_by,follow_up_after FROM cc.user_sync_state WHERE customer_id=$1',
+        [customer],
+      )
+    ).rows[0] ?? null,
   };
   const sql = (text, values = []) => migrator.query(text, values);
   const answer = async (client, text, values) =>
@@ -293,11 +310,13 @@ export async function qualifyAccessTiming({
       principalId,
       action,
     ]);
-  const versions = (ids) =>
-    sql(
-      'SELECT id,permission_version,scope_revision FROM cc.application_principals WHERE id=ANY($1::uuid[]) ORDER BY id',
-      [ids],
-    );
+  const versions = async (ids) =>
+    (
+      await sql(
+        'SELECT id,permission_version,scope_revision FROM cc.application_principals WHERE id=ANY($1::uuid[]) ORDER BY id',
+        [ids],
+      )
+    ).rows;
   const correlation = () => {
     const id = randomUUID();
     correlations.push(id);
@@ -371,7 +390,7 @@ export async function qualifyAccessTiming({
 
   try {
     // One publish builds the whole tree, outside every timed span.
-    await publish(unitTree(RENAMED_PATHS[0]), administrator);
+    await publish(unitTree(FIXTURE_LEAF_PATH), administrator);
     const rootRole = await roleOf(ROOT_ROLE_NAME, ROOT_ACTIONS);
     const schoolRole = await roleOf(ROLE_NAME, SCHOOL_ACTIONS);
     const rootCollection = await collectionOf(ROOT_COLLECTION_NAME, [
@@ -570,9 +589,37 @@ export async function qualifyAccessTiming({
         'DELETE FROM cc.application_access_changes WHERE actor_id=ANY($1::uuid[])',
         [principals],
       );
+      // The saves above requested follow-up syncs naming a person. Clear both marks before the
+      // person rows go, then restore the marks the earlier suites left.
+      await sql(
+        'UPDATE cc.device_sync_state SET follow_up_by=NULL,follow_up_after=NULL WHERE customer_id=$1',
+        [customer],
+      );
+      await sql(
+        'UPDATE cc.user_sync_state SET follow_up_by=NULL,follow_up_after=NULL WHERE customer_id=$1',
+        [customer],
+      );
       await sql('DELETE FROM cc.application_principals WHERE id=ANY($1::uuid[])', [
         principals,
       ]);
+      if (saved.deviceMarks)
+        await sql(
+          'UPDATE cc.device_sync_state SET follow_up_by=$2,follow_up_after=$3 WHERE customer_id=$1',
+          [
+            customer,
+            saved.deviceMarks.follow_up_by,
+            saved.deviceMarks.follow_up_after,
+          ],
+        );
+      if (saved.userMarks)
+        await sql(
+          'UPDATE cc.user_sync_state SET follow_up_by=$2,follow_up_after=$3 WHERE customer_id=$1',
+          [
+            customer,
+            saved.userMarks.follow_up_by,
+            saved.userMarks.follow_up_after,
+          ],
+        );
       await sql('DELETE FROM cc.org_units WHERE customer_id=$1', [customer]);
       for (const item of saved.units)
         await sql(
