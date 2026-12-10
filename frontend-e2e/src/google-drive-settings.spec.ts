@@ -161,6 +161,19 @@ async function fixture(page: Page, overrides: Partial<State> = {}) {
           permissionVersion: 1,
           permissions: ['identity:read', 'diagnostics:read', 'diagnostics:run'],
           grants,
+          assetCoverage: grants
+            .filter((grant) =>
+              [
+                'devices:read',
+                'users:read',
+                'jobs:read',
+                'jobs:manage',
+              ].includes(grant.action),
+            )
+            .map((grant) => ({
+              action: grant.action,
+              coverage: 'all' as const,
+            })),
           preferences: preferences(),
         },
         csrfToken: 'a'.repeat(64),

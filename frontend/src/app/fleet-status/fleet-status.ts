@@ -11,6 +11,8 @@ import { MatIconModule } from '@angular/material/icon';
 import { MatTableModule } from '@angular/material/table';
 import { RouterLink } from '@angular/router';
 import { countLabel } from '../count-label';
+import { ScopeCaption } from '../access-scope/scope-caption';
+import { topUnit, type ScopeCut } from '../access-scope/scoped-units';
 import { deviceDescriptor } from '../devices/device-descriptor';
 import {
   syncFailureText,
@@ -43,8 +45,13 @@ interface SectionMeta {
   label: string;
 }
 
-/** The open set of the closed frame: the root alone, so one level of units shows. */
-const CLOSED_TREE_OPEN: ReadonlySet<string> = new Set(['/']);
+/**
+ * The open set of a tree that the person has not toggled: the root of a whole-domain tree, and
+ * the top unit of a scoped tree (v2 choice 23).
+ */
+function closedOpen(top: string | null): ReadonlySet<string> {
+  return new Set([top ?? '/']);
+}
 
 /**
  * The box height of the closed tree: the 1 px top border, the 40 px header, and one 36 px row
@@ -57,7 +64,13 @@ function closedTreeHeight(rows: readonly FleetCountRow[]): number {
 
 @Component({
   selector: 'app-fleet-status',
-  imports: [RouterLink, MatButtonModule, MatIconModule, MatTableModule],
+  imports: [
+    RouterLink,
+    MatButtonModule,
+    MatIconModule,
+    MatTableModule,
+    ScopeCaption,
+  ],
   templateUrl: './fleet-status.html',
   styleUrl: './fleet-status.css',
 })
@@ -65,10 +78,59 @@ export class FleetStatusPage implements OnInit, OnDestroy {
   protected readonly store = inject(FleetStatusStore);
   /** The two columns of every section count table. */
   protected readonly columns = ['label', 'count'];
-  /** The organization units that are open. The root starts open, so one level shows. */
-  protected readonly open = signal<ReadonlySet<string>>(new Set(['/']));
+  /** The read actions that show the access caption under the subtitle (M1 A). */
+  protected readonly captionActions = ['devices:read', 'users:read'] as const;
+  /** The open rows of the device tree, and the top unit that the set belongs to. */
+  private readonly openState = signal<{
+    top: string | null;
+    rows: ReadonlySet<string>;
+  } | null>(null);
+  /** The open rows of the user tree, and the top unit that the set belongs to. */
+  private readonly userOpenState = signal<{
+    top: string | null;
+    rows: ReadonlySet<string>;
+  } | null>(null);
+
+  /**
+   * The scope cut of the device tree: null for coverage `all`, and the deepest common ancestor
+   * of the rows that hold devices of their own for coverage `scoped` (v2 choice 23). A scoped
+   * tree with no counted row has no top, so it holds no unit row.
+   */
+  protected readonly deviceScope = computed<ScopeCut | null>(() => {
+    if (!this.store.scoped()) return null;
+    const rows = this.answer()?.orgUnits?.rows ?? [];
+    return {
+      top: topUnit(rows.filter((row) => row.own > 0).map((row) => row.path)),
+    };
+  });
+  /** The top unit of the device tree, or null for coverage `all`. */
+  protected readonly deviceTop = computed(
+    () => this.deviceScope()?.top ?? null,
+  );
+  /** The user twin of `deviceScope`. */
+  protected readonly userScope = computed<ScopeCut | null>(() => {
+    if (!this.store.userScoped()) return null;
+    const rows = this.userAnswer()?.orgUnits?.rows ?? [];
+    return {
+      top: topUnit(
+        rows.filter((row) => row.ownUsers > 0).map((row) => row.path),
+      ),
+    };
+  });
+  /** The user twin of `deviceTop`. */
+  protected readonly userTop = computed(() => this.userScope()?.top ?? null);
+  /** The organization units that are open. The first frame opens the top unit alone. */
+  protected readonly open = computed<ReadonlySet<string>>(() => {
+    const top = this.deviceTop();
+    const state = this.openState();
+    return state && state.top === top ? state.rows : closedOpen(top);
+  });
   /** The user tree keeps its own open rows, so one tree opens alone (frame 02). */
-  protected readonly userOpen = signal<ReadonlySet<string>>(new Set(['/']));
+  protected readonly userOpen = computed<ReadonlySet<string>>(() => {
+    const top = this.userTop();
+    const state = this.userOpenState();
+    return state && state.top === top ? state.rows : closedOpen(top);
+  });
 
   protected readonly sync = this.store.sync;
   protected readonly answer = this.store.answer;
@@ -194,16 +256,19 @@ export class FleetStatusPage implements OnInit, OnDestroy {
 
   protected readonly deviceStatusRows = computed(() => {
     const answer = this.answer();
-    return answer ? deviceStatusRows(answer) : [];
+    return answer ? deviceStatusRows(answer, this.store.scoped()) : [];
   });
   protected readonly ouRows = computed(() => {
     const answer = this.answer();
-    return answer ? orgUnitRows(answer, this.open()) : [];
+    return answer ? orgUnitRows(answer, this.open(), this.deviceScope()) : [];
   });
   /** The closed-frame device tree height, so an open unit scrolls instead of growing the page. */
   protected readonly ouTreeHeight = computed(() => {
     const answer = this.answer();
-    return answer ? closedTreeHeight(orgUnitRows(answer, CLOSED_TREE_OPEN)) : 0;
+    if (!answer) return 0;
+    return closedTreeHeight(
+      orgUnitRows(answer, closedOpen(this.deviceTop()), this.deviceScope()),
+    );
   });
   protected readonly contactRows = computed(() => {
     const answer = this.answer();
@@ -219,18 +284,21 @@ export class FleetStatusPage implements OnInit, OnDestroy {
   });
   protected readonly userStatusRows = computed(() => {
     const answer = this.userAnswer();
-    return answer ? userStatusRows(answer) : [];
+    return answer ? userStatusRows(answer, this.store.userScoped()) : [];
   });
   protected readonly userOuRows = computed(() => {
     const answer = this.userAnswer();
-    return answer ? userOrgUnitRows(answer, this.userOpen()) : [];
+    return answer
+      ? userOrgUnitRows(answer, this.userOpen(), this.userScope())
+      : [];
   });
   /** The closed-frame user tree height, so an open unit scrolls inside the last page row. */
   protected readonly userOuTreeHeight = computed(() => {
     const answer = this.userAnswer();
-    return answer
-      ? closedTreeHeight(userOrgUnitRows(answer, CLOSED_TREE_OPEN))
-      : 0;
+    if (!answer) return 0;
+    return closedTreeHeight(
+      userOrgUnitRows(answer, closedOpen(this.userTop()), this.userScope()),
+    );
   });
   protected readonly deviceStatusMeta = computed(() =>
     this.meta(this.answer()?.devices?.total ?? 0, 0),
@@ -291,22 +359,20 @@ export class FleetStatusPage implements OnInit, OnDestroy {
 
   /** Opens or closes one organization unit. The toggle keeps focus (UI-09). */
   protected toggle(path: string): void {
-    this.open.update((current) => {
-      const next = new Set(current);
-      if (next.has(path)) next.delete(path);
-      else next.add(path);
-      return next;
-    });
+    const top = this.deviceTop();
+    const next = new Set(this.open());
+    if (next.has(path)) next.delete(path);
+    else next.add(path);
+    this.openState.set({ top, rows: next });
   }
 
   /** The user tree toggles its own rows, apart from the device tree (frame 02). */
   protected toggleUser(path: string): void {
-    this.userOpen.update((current: ReadonlySet<string>) => {
-      const next = new Set(current);
-      if (next.has(path)) next.delete(path);
-      else next.add(path);
-      return next;
-    });
+    const top = this.userTop();
+    const next = new Set(this.userOpen());
+    if (next.has(path)) next.delete(path);
+    else next.add(path);
+    this.userOpenState.set({ top, rows: next });
   }
 
   protected refresh(): void {

@@ -14,6 +14,7 @@ import {
   type JobList,
   type JobPerson,
 } from '@campus/application-contracts';
+import { covered } from '../access-scope/asset-coverage';
 import { AuthStore } from '../auth.store';
 import { jobFilterQuery, sameFilters, type JobFilter } from './job-fields';
 import { JobReader, type JobRevisions } from './job-reader';
@@ -25,15 +26,16 @@ export const JOBS_PAGE_SIZE = 50;
 
 export type { JobEventSource } from './job-stream';
 
-/** The Jobs navigation item and route need jobs:read, jobs:manage, or devices:read (design 2.1). */
+/**
+ * The Jobs entry and route need coverage of `jobs:read`, `jobs:manage`, or `devices:read`
+ * (design 2.1, S1 design :283). A scoped person reads the jobs inside the scope; no gate reads
+ * `grants`.
+ */
 export function jobsReadable(auth: InstanceType<typeof AuthStore>): boolean {
-  if (auth.metadata()?.phase !== 3) return false;
-  const grants = auth.session()?.identity.grants ?? [];
-  return grants.some(
-    (grant) =>
-      grant.action === 'jobs:read' ||
-      grant.action === 'jobs:manage' ||
-      grant.action === 'devices:read',
+  return (
+    covered(auth, 'jobs:read') ||
+    covered(auth, 'jobs:manage') ||
+    covered(auth, 'devices:read')
   );
 }
 

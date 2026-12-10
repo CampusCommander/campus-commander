@@ -20,7 +20,8 @@ import { deviceDescriptor } from './device-descriptor';
               'matching devices'
             )
           }}
-          · {{ count(page.total) }} in district
+          · {{ count(page.total) }} in
+          {{ store.scoped() ? 'your access' : 'district' }}
         </p>
         <p>
           @if (store.offline()) {

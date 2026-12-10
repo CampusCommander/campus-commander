@@ -232,6 +232,19 @@ async function signIn(page: Page, options: SignInOptions = {}) {
             permissionVersion: 1,
             permissions: ['diagnostics:read'],
             grants,
+            assetCoverage: grants
+              .filter((grant) =>
+                [
+                  'devices:read',
+                  'users:read',
+                  'jobs:read',
+                  'jobs:manage',
+                ].includes(grant.action),
+              )
+              .map((grant) => ({
+                action: grant.action,
+                coverage: 'all' as const,
+              })),
             preferences: { theme: 'light', navigationCollapsed: false },
           },
           csrfToken: 'a'.repeat(64),

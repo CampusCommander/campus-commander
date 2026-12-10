@@ -22,6 +22,10 @@ const sessionFor = (actions: string[], id = actor) => ({
       action,
       scope: { kind: 'district', customerId },
     })),
+    assetCoverage: actions.map((action) => ({
+      action,
+      coverage: 'all' as const,
+    })),
     preferences: { theme: 'light', navigationCollapsed: false },
   },
   csrfToken: 'a'.repeat(64),

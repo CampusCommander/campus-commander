@@ -444,6 +444,22 @@ export async function waitForInviterConfirmation(page: Page): Promise<void> {
     .toBe(true);
 }
 
+/**
+ * Wait for the signed-in application shell: the navigation landmark and its links.
+ *
+ * The sign-in redirect renders the page before the shell, so a read of `navigationLinks` at once
+ * answers an empty list. A step waits on this landmark before it reads the links.
+ */
+export async function waitForNavigation(page: Page): Promise<void> {
+  const navigation = page.getByRole('navigation', {
+    name: 'Application navigation',
+  });
+  await expect(navigation).toBeVisible({ timeout: 60_000 });
+  await expect
+    .poll(() => navigation.getByRole('link').count(), { timeout: 60_000 })
+    .toBeGreaterThan(0);
+}
+
 /** Answer the navigation links of one page, in draw order. */
 export async function navigationLinks(page: Page): Promise<string[]> {
   return page.evaluate(() => {

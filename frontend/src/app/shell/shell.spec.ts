@@ -3,6 +3,7 @@ import type { ComponentFixture } from '@angular/core/testing';
 import { TestBed } from '@angular/core/testing';
 import { Router, provideRouter } from '@angular/router';
 import { afterEach, vi } from 'vitest';
+import { ASSET_ACTIONS } from '@campus/application-contracts';
 import { AuthStore } from '../auth.store';
 import { CustomerStore } from '../customer-settings/customer.store';
 import { DevicesStore } from '../devices/devices.store';
@@ -40,6 +41,9 @@ function configure(
                     permissionVersion: 1,
                     permissions: [],
                     grants,
+                    assetCoverage: ASSET_ACTIONS.filter((action) =>
+                      grants.some((grant) => grant.action === action),
+                    ).map((action) => ({ action, coverage: 'all' as const })),
                     preferences: {
                       theme: 'light',
                       navigationCollapsed: false,

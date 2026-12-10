@@ -19,6 +19,10 @@ const sessionFor = (id: string, grants = ['devices:read']) => ({
     id,
     permissionVersion: 1,
     grants: grants.map((action) => ({ action, scope: { kind: 'platform' } })),
+    assetCoverage: grants.map((action) => ({
+      action,
+      coverage: 'all' as const,
+    })),
     preferences: { theme: 'light', navigationCollapsed: false },
   },
   csrfToken: 'session',
