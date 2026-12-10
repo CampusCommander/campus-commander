@@ -155,6 +155,15 @@
       ><span class="nav-label">Roles</span>
     </a>
     <a
+      routerLink="/access/collections"
+      routerLinkActive="active"
+      ariaCurrentWhenActive="page"
+      aria-label="OrgUnit collections"
+    >
+      <mat-icon fontSet="material-symbols-outlined">account_tree</mat-icon
+      ><span class="nav-label">OrgUnit collections</span>
+    </a>
+    <a
       routerLink="/access/assignments"
       routerLinkActive="active"
       ariaCurrentWhenActive="page"
@@ -177,6 +186,7 @@
       : router.url.startsWith('/platform-users') ? 'Platform access' :
       router.url.startsWith('/invitations') ? 'Platform invitations' :
       router.url.startsWith('/access/roles') ? 'Roles' :
+      router.url.startsWith('/access/collections') ? 'OrgUnit collections' :
       router.url.startsWith('/access/assignments') ? 'Access assignments' :
       router.url.startsWith('/diagnostics') ? 'Diagnostics' : 'Your account'
       }}</span

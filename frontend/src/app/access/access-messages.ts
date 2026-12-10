@@ -138,6 +138,90 @@ export const ROLES_HELP = {
   ],
 } as const;
 
+/**
+ * The user-visible strings of the OrgUnit collections page and editor (S1-F2 Scope items 3 to 9).
+ * The page title and the help label are the mockup's. The drafted strings of the notes and the
+ * v2 notes keep their text. A refusal text of Scope item 9 is marked `card`.
+ */
+export const ORG_UNIT_COLLECTIONS_TITLE = 'OrgUnit collections';
+export const COLLECTIONS_LOADING_TEXT = 'Loading OrgUnit collections';
+export const COLLECTIONS_ERROR_TITLE = 'OrgUnit collections are unavailable';
+export const CREATE_COLLECTION_LABEL = 'Create OrgUnit collection';
+export const COLLECTIONS_HELP_LABEL = 'OrgUnit collections help';
+export const TABLE_COLLECTIONS = 'OrgUnit collections';
+
+/** The collection list columns of Scope item 3 (mockup :3296). */
+export const COLUMN_ORG_UNITS = 'OrgUnits';
+export const COLUMN_PATHS = 'Paths';
+
+/** The collection editor of Scope items 4 to 7 (mockup :3343-3368, v2 mockup :3985-3998). */
+export const EDIT_COLLECTION_TITLE = 'Edit OrgUnit collection';
+export const COLLECTION_NAME_LABEL = 'Collection name';
+export const GOOGLE_ORG_UNITS_LABEL = 'Google OrgUnits';
+export const IN_THIS_COLLECTION_LABEL = 'In this collection';
+export const COLUMN_ORG_UNIT = 'OrgUnit';
+export const COLUMN_INCLUDE_DESCENDANTS = 'Include descendants';
+export const COLUMN_REMOVE = 'Remove';
+export const DELETE_COLLECTION_LABEL = 'Delete collection';
+export const SAVE_COLLECTION_LABEL = 'Save collection';
+export const REFRESH_ORG_UNITS_LABEL = 'Refresh Google OrgUnits';
+export const REFRESH_PROGRESS_LABEL = 'Reading OrgUnits from Google';
+export const REFRESH_FAILED_TEXT =
+  'Reading the OrgUnits from Google failed. The last read stays in use.';
+export const MISSING_ORG_UNIT_TEXT = 'This OrgUnit no longer exists in Google';
+/** The root label of `device-fields.ts:239`. The tree keeps it. */
+export const ROOT_ORG_UNIT_LABEL = 'All organization units';
+
+/** The three forms of the entry count of the entries pane head (mockup :3366). */
+export function collectionEntryCount(count: number): string {
+  return `${count} ${count === 1 ? 'OrgUnit' : 'OrgUnits'}`;
+}
+
+/** The three forms of the collection use line (Scope item 4, mockup :3317). */
+export function collectionUseLine(count: number): string {
+  if (count === 0) return 'No access assignment uses this collection';
+  if (count === 1) return '1 access assignment uses this collection';
+  return `${count} access assignments use this collection`;
+}
+
+/** The accessible name of a collection link (Scope item 3). */
+export function openCollectionLabel(name: string): string {
+  return `Open collection ${name}`;
+}
+
+/**
+ * The refusal texts of Scope item 9, by reason. `in-use` shows the use line instead of a text,
+ * so this map holds the reasons that add a line of their own.
+ */
+export const COLLECTION_REFUSAL_TEXTS = {
+  'name-taken': 'Another collection has this name.',
+  'name-invalid': 'Enter a name of 1 to 100 characters.',
+  'collection-empty': 'Choose at least one OrgUnit.',
+  'entry-unknown':
+    'A chosen OrgUnit no longer exists in Google. Refresh Google OrgUnits, then save again.',
+  'revision-changed':
+    'Someone changed this collection after you opened it. Close it and open it again.',
+  'not-found': 'This OrgUnit collection no longer exists.',
+  forbidden: 'You need the platform-users:manage permission to change access.',
+  unavailable: ACCESS_UNAVAILABLE_TEXT,
+} as const;
+
+/** The collection limit refusal (Scope item 9). */
+export const COLLECTION_LIMIT_TEXT = `Campus Commander holds ${ACCESS_LIMITS.collections} OrgUnit collections, the maximum.`;
+
+/** The help aside of Scope item 8. */
+export const COLLECTIONS_HELP = {
+  title: 'OrgUnit collections',
+  intro:
+    'An OrgUnit collection names the OrgUnits that an access assignment covers.',
+  rules: [
+    'Include descendants adds each OrgUnit inside the chosen OrgUnit, also OrgUnits that Google adds later.',
+    'An OrgUnit that Google deletes grants nothing. Its row keeps its last known path.',
+    'A collection that an access assignment uses cannot be deleted.',
+    'Refresh Google OrgUnits reads the OrgUnit tree from Google again.',
+  ],
+} as const;
+
 export const ASSIGNMENTS_HELP = {
   title: 'Access assignments',
   intro: 'An access assignment grants one role to one platform user.',

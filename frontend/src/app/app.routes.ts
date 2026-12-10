@@ -238,6 +238,22 @@ export const routes: Routes = [
           import('./access/roles').then((m) => m.AccessRoles),
       },
       {
+        path: 'access/collections',
+        title: 'OrgUnit collections · Campus Commander',
+        canActivate: [
+          () => {
+            const auth = inject(AuthStore);
+            const router = inject(Router);
+            return (
+              auth.can('platform-users:read', { kind: 'platform' }) ||
+              router.parseUrl('/account')
+            );
+          },
+        ],
+        loadComponent: () =>
+          import('./access/collections').then((m) => m.AccessCollections),
+      },
+      {
         path: 'access/assignments',
         title: 'Access assignments · Campus Commander',
         canActivate: [

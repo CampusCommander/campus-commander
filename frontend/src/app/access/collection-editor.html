@@ -1,0 +1,203 @@
+<div class="picker-scrim" aria-hidden="true" (click)="dismiss()"></div>
+<div class="picker-wrap">
+  <section
+    class="dlg is-wide is-collection"
+    role="dialog"
+    aria-modal="true"
+    aria-labelledby="collection-editor-title"
+    [attr.aria-describedby]="subtitle() ? 'collection-editor-sub' : null"
+    cdkTrapFocus
+    [cdkTrapFocusAutoCapture]="true"
+    (keydown)="keydown($event)"
+  >
+    <header class="dlg-head">
+      <div class="dlg-titles">
+        <h2 id="collection-editor-title" tabindex="-1" cdkFocusInitial>
+          {{ title() }}
+        </h2>
+        @if (subtitle(); as sub) {
+        <p class="dlg-sub" id="collection-editor-sub">{{ sub }}</p>
+        }
+      </div>
+      <div class="dlg-tools">
+        <button
+          mat-icon-button
+          type="button"
+          [attr.aria-label]="COLLECTIONS_HELP_LABEL"
+          aria-controls="collection-editor-help"
+          [attr.aria-expanded]="helpOpen()"
+          [class.help-on]="helpOpen()"
+          (click)="helpOpen.set(!helpOpen())"
+        >
+          <span class="material-symbols-outlined" aria-hidden="true">info</span>
+        </button>
+        <button
+          mat-icon-button
+          type="button"
+          [attr.aria-label]="CLOSE_LABEL"
+          (click)="dismiss()"
+        >
+          <span class="material-symbols-outlined" aria-hidden="true"
+            >close</span
+          >
+        </button>
+      </div>
+    </header>
+
+    @if (helpOpen()) {
+    <div class="dlg-help">
+      <app-access-help
+        id="collection-editor-help"
+        titleId="collection-editor-help-title"
+        [title]="COLLECTIONS_HELP.title"
+        [intro]="COLLECTIONS_HELP.intro"
+        [rules]="COLLECTIONS_HELP.rules"
+      />
+    </div>
+    }
+
+    <div class="dlg-main">
+      <div class="dlg-body">
+        @if (mode() === 'create' || detail()) {
+        <div class="dstep">
+          <div class="name-row">
+            <mat-form-field appearance="outline" subscriptSizing="dynamic">
+              <mat-label>{{ COLLECTION_NAME_LABEL }}</mat-label>
+              <input
+                matInput
+                type="text"
+                autocomplete="off"
+                [value]="name()"
+                [attr.aria-invalid]="nameError() ? 'true' : null"
+                [attr.aria-describedby]="
+                  nameError() ? 'collection-name-error' : null
+                "
+                (input)="setName($event)"
+              />
+            </mat-form-field>
+          </div>
+          @if (nameError(); as error) {
+          <p class="field-error" id="collection-name-error" role="alert">
+            {{ error }}
+          </p>
+          }
+
+          <div class="coll-panes">
+            <app-collection-tree
+              [units]="units()"
+              [entries]="entries()"
+              [refreshedAt]="readTime()"
+              [refreshing]="refreshing()"
+              [failed]="failed()"
+              (toggled)="toggleUnit($event)"
+              (refresh)="refreshOrgUnits()"
+            />
+
+            <section class="pane" aria-labelledby="collection-entries-title">
+              <div class="pane-head">
+                <h3 class="pane-title" id="collection-entries-title">
+                  {{ IN_THIS_COLLECTION_LABEL }}
+                </h3>
+                <span class="count">{{ entryCount() }}</span>
+              </div>
+              <div class="entries-scroll">
+                <table class="entries">
+                  <colgroup>
+                    <col />
+                    <col class="e2" />
+                    <col class="e3" />
+                  </colgroup>
+                  <thead>
+                    <tr>
+                      <th scope="col">{{ COLUMN_ORG_UNIT }}</th>
+                      <th scope="col" class="center">
+                        {{ COLUMN_INCLUDE_DESCENDANTS }}
+                      </th>
+                      <th scope="col">
+                        <span class="visually-hidden">{{ COLUMN_REMOVE }}</span>
+                      </th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    @for (row of entryRows(); track row.orgUnitId) {
+                    <tr [class.is-missing]="row.missing">
+                      <td>
+                        <span class="path">{{ row.path }}</span>
+                        @if (row.missing) {
+                        <span class="entry-line"
+                          ><span
+                            class="material-symbols-outlined"
+                            aria-hidden="true"
+                            >error</span
+                          ><span>{{ MISSING_ORG_UNIT_TEXT }}</span></span
+                        >
+                        }
+                      </td>
+                      <td class="center">
+                        <mat-checkbox
+                          [checked]="row.includeDescendants"
+                          [disabled]="row.missing"
+                          [aria-label]="'Include descendants of ' + row.path"
+                          (change)="setInclude(row.orgUnitId, $event.checked)"
+                        />
+                      </td>
+                      <td>
+                        <div class="cell-action">
+                          <button
+                            mat-icon-button
+                            type="button"
+                            [attr.aria-label]="'Remove ' + row.path"
+                            (click)="remove(row.orgUnitId)"
+                          >
+                            <span
+                              class="material-symbols-outlined"
+                              aria-hidden="true"
+                              >close</span
+                            >
+                          </button>
+                        </div>
+                      </td>
+                    </tr>
+                    }
+                  </tbody>
+                </table>
+              </div>
+            </section>
+          </div>
+        </div>
+        }
+      </div>
+    </div>
+
+    <footer class="dlg-actions">
+      @if (mode() === 'edit') {
+      <button
+        mat-stroked-button
+        type="button"
+        class="destructive"
+        [disabled]="deleteDisabled()"
+        (click)="deleteCollection()"
+      >
+        {{ DELETE_COLLECTION_LABEL }}
+      </button>
+      } @if (stateText(); as state) {
+      <p class="dlg-state" [class.error]="stateError()" role="status">
+        {{ state }}
+      </p>
+      } @else {
+      <div class="dlg-state"></div>
+      }
+      <button mat-button type="button" (click)="dismiss()">
+        {{ CANCEL_LABEL }}
+      </button>
+      <button
+        mat-flat-button
+        type="button"
+        [disabled]="saveDisabled()"
+        (click)="save()"
+      >
+        {{ SAVE_COLLECTION_LABEL }}
+      </button>
+    </footer>
+  </section>
+</div>

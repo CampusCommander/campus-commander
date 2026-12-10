@@ -1,0 +1,180 @@
+/*
+ * The collection editor of states 04, 09, and 13 to 15 (S1-F2 Scope items 4, 6, and 10).
+ * The two panes, the entries table, and the missing row follow the approved mockup
+ * (docs/ui/designs/2026-11-30-ou-access.html:2853-2878) and the 804 px dialog of its
+ * version 2 (docs/ui/designs/2026-12-08-ou-access-v2-notes.md:116).
+ * Every value is a token of `theme/tokens.css`.
+ */
+.dlg.is-collection {
+  height: 804px;
+  max-height: 100%;
+}
+
+.dlg.is-collection .dlg-body {
+  overflow: hidden;
+}
+
+.dlg.is-collection .dlg-body .dstep {
+  flex: 1;
+  min-height: 0;
+}
+
+/* The tree beside the entries. Each pane keeps its height inside the body and scrolls
+   inside (Scope item 4). */
+.coll-panes {
+  display: grid;
+  flex: 1;
+  grid-template-columns: 400px minmax(0, 1fr);
+  /* A definite row height lets the virtual tree of a large hierarchy fill the pane. */
+  grid-template-rows: minmax(0, 1fr);
+  gap: var(--cc-space-lg);
+  align-items: start;
+  min-height: 0;
+}
+
+.pane {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  max-height: 100%;
+  border: 1px solid var(--cc-border);
+  border-radius: var(--cc-radius-control);
+  background: var(--cc-surface-card);
+  overflow: hidden;
+}
+
+.pane-head {
+  display: flex;
+  flex: none;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--cc-space-sm);
+  min-height: 41px;
+  margin: 0;
+  padding: 0 var(--cc-space-lg);
+  border-block-end: 1px solid var(--cc-border);
+  font-size: 14px;
+  line-height: 20px;
+  font-weight: 500;
+}
+
+.pane-head .pane-title {
+  margin: 0;
+  font: inherit;
+}
+
+.pane-head .count {
+  color: var(--cc-text-secondary);
+  font-size: 12px;
+  line-height: 16px;
+  font-weight: 400;
+  font-variant-numeric: tabular-nums;
+}
+
+.entries-scroll {
+  min-height: 0;
+  overflow-y: auto;
+}
+
+.entries {
+  width: 100%;
+  border-collapse: collapse;
+  table-layout: fixed;
+}
+
+.entries th {
+  height: 36px;
+  padding: 0 var(--cc-space-md);
+  border-block-end: 1px solid var(--cc-border);
+  color: var(--cc-text-secondary);
+  font-size: 12px;
+  line-height: 16px;
+  font-weight: 500;
+  text-align: start;
+  white-space: nowrap;
+}
+
+.entries td {
+  padding: 4px var(--cc-space-md);
+  border-block-start: 1px solid var(--cc-border);
+  vertical-align: middle;
+}
+
+.entries tbody tr:first-child td {
+  border-block-start: 0;
+}
+
+.entries th:first-child,
+.entries td:first-child {
+  padding-inline-start: var(--cc-space-lg);
+}
+
+.entries col.e2 {
+  width: 180px;
+}
+
+.entries col.e3 {
+  width: 64px;
+}
+
+.entries .center {
+  text-align: center;
+}
+
+.entries .mat-mdc-checkbox .mdc-form-field {
+  justify-content: center;
+}
+
+.entries .path {
+  display: block;
+  min-height: 20px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.entries .entry-line {
+  display: flex;
+  align-items: center;
+  gap: var(--cc-space-xs);
+  color: var(--cc-status-error-text);
+  font-size: 12px;
+  line-height: 16px;
+}
+
+.entries .entry-line .material-symbols-outlined {
+  flex: none;
+  font-size: 16px;
+  width: 16px;
+  height: 16px;
+}
+
+/* The missing entry of state 09 keeps its last known path in a tinted row (choice 9). */
+.entries tr.is-missing td {
+  background: color-mix(in srgb, var(--cc-status-error) 6%, transparent);
+}
+
+.entries tr.is-missing .path {
+  color: var(--cc-text-secondary);
+}
+
+.entries .cell-action {
+  display: flex;
+  justify-content: center;
+}
+
+.entries .cell-action .mat-mdc-icon-button {
+  color: var(--cc-text-secondary);
+}
+
+.visually-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  padding: 0;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+  border: 0;
+}
