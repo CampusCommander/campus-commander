@@ -1,5 +1,6 @@
 import { DOCUMENT } from '@angular/common';
-import { Injectable, inject } from '@angular/core';
+import { Injectable, Injector, inject } from '@angular/core';
+import { AuthStore } from '../auth.store';
 import { JobStream, type JobEventSource } from './job-stream';
 
 /**
@@ -12,6 +13,7 @@ const STREAM_EVENTS = [
   'job-finished',
   'full-sync',
   'schema-change',
+  'access-changed',
 ] as const;
 
 /** One store that follows a feed. */
@@ -71,8 +73,11 @@ interface Feed {
 @Injectable({ providedIn: 'root' })
 export class LiveFeeds {
   private readonly doc = inject(DOCUMENT);
+  private readonly injector = inject(Injector);
   private readonly feeds = new Map<string, Feed>();
   private hidden = false;
+  /** The access reload of the `access-changed` frame in flight. A later frame starts no second. */
+  private restoring: Promise<boolean> | undefined;
   /** Milliseconds before a closed connection reopens. */
   reopenDelay = 5000;
   /** Milliseconds that a doubled reopen wait never exceeds. */
@@ -115,6 +120,13 @@ export class LiveFeeds {
           for (const item of created.subscribers) item.opened(replaced);
         },
         changed: (name, data) => {
+          // The frame names a change of the caller's access. It reaches no subscriber: the
+          // service reloads the identity and restarts the connection instead (S1 design 3.4
+          // item 8, EC16).
+          if (name === 'access-changed') {
+            this.reloadAccess(created);
+            return;
+          }
           for (const item of created.subscribers) {
             if (item.events.includes(name)) item.changed(data);
           }
@@ -151,6 +163,27 @@ export class LiveFeeds {
         else feed.stream.resume();
       },
     };
+  }
+
+  /**
+   * The identity reload of one `access-changed` frame (S1 design 3.4 item 8, EC16). One restore
+   * runs at a time, so a second frame of the same feed starts no second one. When it answers true
+   * and the tab still follows the feed, the connection restarts, and each subscriber reads the
+   * rows again through `opened(true)` (N10).
+   */
+  private reloadAccess(feed: Feed): void {
+    if (this.restoring) return;
+    this.restoring = this.injector
+      .get(AuthStore)
+      .restore()
+      .catch(() => false);
+    void this.restoring.then((restored) => {
+      this.restoring = undefined;
+      if (!restored) return;
+      if (this.feeds.get(feed.url) !== feed) return;
+      if (this.hidden) return;
+      feed.stream.restart();
+    });
   }
 
   private release(feed: Feed, subscriber: LiveFeedHandlers): void {

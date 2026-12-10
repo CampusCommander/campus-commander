@@ -130,10 +130,16 @@ export async function qualifyPlatformAccessApi({
     (await (await admin.get(`${target}/receipts?offset=20`)).json()).items,
     [],
   );
+  // An enabled person at a new version continues on the new access (S1-B10): the next request
+  // carries the new version and the new grants, and the session is not invalidated.
+  const continued = await recipient.get(`${publicOrigin}/api/auth/session`);
+  assert.equal(continued.status(), 200);
+  const continuedSession = await continued.json();
   assert.equal(
-    (await recipient.get(`${publicOrigin}/api/auth/session`)).status(),
-    401,
+    continuedSession.identity.permissionVersion,
+    result.principal.permissionVersion,
   );
+  assert.deepEqual(continuedSession.identity.grants, grants);
   assert.equal(
     (
       await admin.post(`${target}/access`, { headers, data: confirmed })
@@ -181,7 +187,7 @@ export async function qualifyPlatformAccessApi({
           'review preserves state and exposes exact grant changes',
           'confirmation and actor revision required',
           'exact grants, permission version, and durable receipt returned',
-          'previous recipient session rejected after grant change',
+          'previous recipient session continues on the new grants',
           'stale confirmation denied',
           'last platform administrator disable denied',
           'principal disable and enable preserve stable identity',

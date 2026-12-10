@@ -30,6 +30,8 @@ import {
   accessChangedSeconds,
   readSessionEntry,
   sessionSchema,
+  type Session,
+  type SessionEntry,
 } from './session-entry';
 import { retainSession } from './session-retention';
 
@@ -311,10 +313,7 @@ export class AuthService {
       ),
     );
     const principal = result.rows[0];
-    if (
-      !principal ||
-      principal.permission_version !== session.permissionVersion
-    ) {
+    if (!principal) {
       // Keep the reason readable by every request with this cookie until the entry expires.
       await this.cache.swap(
         key('session', token),
@@ -330,6 +329,17 @@ export class AuthService {
       );
       throw new AccessChangedException();
     }
+    // An enabled person at another version continues on the new access (Q1, S1 design 3.9). The
+    // entry keeps every other key, and `replace` keeps the remaining TTL, so a ping with
+    // `slide: false` extends nothing. A continuation writes no audit row.
+    if (principal.permission_version !== session.permissionVersion)
+      await this.continueSession(
+        token,
+        raw,
+        session,
+        principal.permission_version,
+        correlationId,
+      );
     const identity = identitySchema.parse({
       id: principal.id,
       displayName: principal.display_name,
@@ -363,6 +373,48 @@ export class AuthService {
       csrfToken: session.csrfToken,
       expiresAt: new Date(session.expiresAt).toISOString(),
     };
+  }
+
+  /**
+   * Keep the session of an enabled person whose permission version moved (Q1, S1 design 3.9).
+   * The cache write follows the principal read, which sets no mark. A `replace` that finds
+   * another value reads the entry once: the same principal at the new version continues, and an
+   * `access-changed` entry keeps the base path. Every other value ends the session.
+   */
+  private async continueSession(
+    token: string,
+    raw: string,
+    session: Session,
+    permissionVersion: number,
+    correlationId: string,
+  ) {
+    const entry = JSON.stringify({ ...session, permissionVersion });
+    if (await this.cache.replace(key('session', token), raw, entry)) return;
+    const current = await this.cache.get(key('session', token));
+    if (!current)
+      throw new UnauthorizedException('Your session expired. Sign in again.');
+    let stored: SessionEntry;
+    try {
+      stored = readSessionEntry(current);
+    } catch {
+      // A value this server cannot read ends the session. Every other value answers the same
+      // refusal, so a malformed entry never reaches the exception filter.
+      throw new UnauthorizedException('Your session expired. Sign in again.');
+    }
+    if (stored.kind === 'access-changed') {
+      await this.database.audit(
+        'access-denied',
+        correlationId,
+        stored.principalId,
+        'permission-version',
+      );
+      throw new AccessChangedException();
+    }
+    if (
+      stored.session.principalId !== session.principalId ||
+      stored.session.permissionVersion !== permissionVersion
+    )
+      throw new UnauthorizedException('Your session expired. Sign in again.');
   }
 
   /**
@@ -450,24 +502,30 @@ export class AuthService {
     correlationId: string,
   ) {
     try {
-      await this.database.transaction(async (client) => {
-        const changed = await client.query(
-          'UPDATE cc.application_principals SET preferences=$1 WHERE id=$2 AND enabled AND permission_version=$3 RETURNING id',
-          [
-            preferences,
+      // The one S1 caller of the replayable transaction (S1 design 3.9): the callback uses only
+      // its client, and the zero-row UPDATE rolls back before any audit row. The outer `catch`
+      // keeps the `access-denied` row, which sets no mark.
+      await this.database.transaction(
+        async (client) => {
+          const changed = await client.query(
+            'UPDATE cc.application_principals SET preferences=$1 WHERE id=$2 AND enabled AND permission_version=$3 RETURNING id',
+            [
+              preferences,
+              session.identity.id,
+              session.identity.permissionVersion,
+            ],
+          );
+          if (changed.rowCount !== 1) throw new AccessChangedException();
+          await this.database.audit(
+            'preferences-changed',
+            correlationId,
             session.identity.id,
-            session.identity.permissionVersion,
-          ],
-        );
-        if (changed.rowCount !== 1) throw new AccessChangedException();
-        await this.database.audit(
-          'preferences-changed',
-          correlationId,
-          session.identity.id,
-          undefined,
-          client,
-        );
-      });
+            undefined,
+            client,
+          );
+        },
+        { replayable: true },
+      );
     } catch (error) {
       if (error instanceof AccessChangedException) {
         await this.database.audit(

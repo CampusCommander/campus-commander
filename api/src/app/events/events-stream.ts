@@ -26,6 +26,8 @@ export interface EventStreamRecheck {
   allowed: boolean;
   /** The session of this ping when the check succeeded. */
   session: SessionResponse | null;
+  /** True when a counter of the opening session changed (S1 design 3.4 items 5 to 8). */
+  accessChanged: boolean;
 }
 
 /**
@@ -52,6 +54,8 @@ export async function recheckEventStream(input: {
   canOpenDevice(session: SessionResponse): Promise<boolean>;
   /** The open rule of the users feed. It runs only while the users feed is left out. */
   canOpenUsers?(session: SessionResponse): Promise<boolean>;
+  /** The counters of the session that opened the stream (S1 design 3.4 item 5). */
+  opening: { permissionVersion: number; scopeRevision: number };
 }): Promise<EventStreamRecheck> {
   try {
     const job = await recheckJobStream({
@@ -61,9 +65,15 @@ export async function recheckEventStream(input: {
       correlationId: input.correlationId,
       customerId: input.customerId,
       everyJob: input.everyJob,
+      opening: input.opening,
     });
     const session = job.session;
-    if (!job.allowed || !session) return { allowed: false, session: null };
+    // A changed counter answers before every feed check, so no feed read runs (S1 design 3.4
+    // item 6).
+    if (job.accessChanged)
+      return { allowed: false, session: null, accessChanged: true };
+    if (!job.allowed || !session)
+      return { allowed: false, session: null, accessChanged: false };
     let current = session;
     if (input.device) {
       const checked = await recheckFeed(deviceDescriptor, {
@@ -74,7 +84,8 @@ export async function recheckEventStream(input: {
         customerId: input.customerId,
         seesEveryJob: input.device.seesEveryJob,
       });
-      if (!checked.allowed) return { allowed: false, session: null };
+      if (!checked.allowed)
+        return { allowed: false, session: null, accessChanged: false };
       current = checked.session ?? current;
     }
     if (input.users) {
@@ -86,21 +97,22 @@ export async function recheckEventStream(input: {
         customerId: input.customerId,
         seesEveryJob: input.users.seesEveryJob,
       });
-      if (!checked.allowed) return { allowed: false, session: null };
+      if (!checked.allowed)
+        return { allowed: false, session: null, accessChanged: false };
       current = checked.session ?? current;
     }
     // A feed that the stream leaves out closes it when the caller can now open it, so the browser
     // reconnects and receives both feeds.
     if (!input.device && (await input.canOpenDevice(current)))
-      return { allowed: false, session: null };
+      return { allowed: false, session: null, accessChanged: false };
     if (
       !input.users &&
       input.canOpenUsers &&
       (await input.canOpenUsers(current))
     )
-      return { allowed: false, session: null };
-    return { allowed: true, session: current };
+      return { allowed: false, session: null, accessChanged: false };
+    return { allowed: true, session: current, accessChanged: false };
   } catch {
-    return { allowed: false, session: null };
+    return { allowed: false, session: null, accessChanged: false };
   }
 }

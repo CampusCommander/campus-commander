@@ -12,6 +12,8 @@ const session = (grants = []) => ({
     permissions: ['identity:read'],
     permissionVersion: 1,
     grants,
+    assetCoverage: [],
+    scopeRevision: 1,
     preferences: { theme: 'system', navigationCollapsed: false },
   },
   expiresAt: '2026-10-06T13:00:00.000Z',
@@ -50,6 +52,11 @@ function ping({
         correlationId: 'correlation-1',
         customerId: CUSTOMER,
         everyJob,
+        // The counters of the session that opened the stream (S1 design 3.4 item 5).
+        opening: {
+          permissionVersion: next.identity.permissionVersion,
+          scopeRevision: next.identity.scopeRevision,
+        },
         ...overrides,
       }),
   };
@@ -89,7 +96,11 @@ test('a ping closes the stream when the session check fails', async () => {
   const checked = await ping({ failure: new Error('session-expired') }).run(
     true,
   );
-  assert.deepEqual(checked, { allowed: false, session: null });
+  assert.deepEqual(checked, {
+    allowed: false,
+    session: null,
+    accessChanged: false,
+  });
 });
 
 test('a ping closes the stream when the read actions were removed', async () => {
@@ -99,5 +110,9 @@ test('a ping closes the stream when the read actions were removed', async () => 
       throw Object.assign(new Error('forbidden'), { code: '42501' });
     },
   }).run(false);
-  assert.deepEqual(checked, { allowed: false, session: null });
+  assert.deepEqual(checked, {
+    allowed: false,
+    session: null,
+    accessChanged: false,
+  });
 });

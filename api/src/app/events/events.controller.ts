@@ -18,7 +18,11 @@ import { AuthGuard, type AuthenticatedRequest } from '../auth/auth.guard';
 import { AuthService } from '../auth/auth.service';
 import { ConfigurationService } from '../configuration/configuration.service';
 import { DeviceEventsService } from '../devices/device-events.service';
-import { streamEvents, type StreamFeed } from '../devices/device-events';
+import {
+  streamEvents,
+  streamFrame,
+  type StreamFeed,
+} from '../devices/device-events';
 import { deviceDescriptor } from '../devices/device-query';
 import { DevicesService } from '../devices/devices.service';
 import {
@@ -55,6 +59,12 @@ export class EventsController {
     @Req() request: AuthenticatedRequest,
     @Res() response: Response,
   ): Promise<void> {
+    // The counters of the session that opens this stream decide the `access-changed` frame of a
+    // later ping (S1 design 3.4 items 5 to 8). They read before the first feed opens.
+    const opening = {
+      permissionVersion: request.session.identity.permissionVersion,
+      scopeRevision: request.session.identity.scopeRevision,
+    };
     // The job feed opens under the open rule of the Jobs stream, and its refusal is this route's.
     const customerId = await this.jobs.customer(request.session);
     const everyJob = seesEveryJob(request.session, customerId);
@@ -151,6 +161,7 @@ export class EventsController {
           correlationId: request.correlationId,
           customerId,
           everyJob,
+          opening,
           device: device
             ? {
                 seesEveryJob: deviceEveryJob,
@@ -187,6 +198,13 @@ export class EventsController {
           canOpenUsers: (session) => this.canOpenUsers(session, customerId),
         });
         if (checked.session) request.session = checked.session;
+        // A changed counter writes the frame that names the change, and the stream then ends so
+        // the browser reloads the identity and its rows (S1 design 3.4 items 6 and 7, EC16).
+        if (checked.accessChanged) {
+          if (!response.writableEnded)
+            response.write(streamFrame({ type: 'access-changed' }));
+          return false;
+        }
         return checked.allowed;
       },
     });
