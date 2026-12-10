@@ -1059,9 +1059,18 @@ test.describe('Fleet Status walk', () => {
         'Admin role · Super admin, Delegated admin',
         '2-step verification · Not enrolled',
       ]);
-      expect((await statusCounts(usersPerson.page, 'users')).matching).toBe(
-        usersCount,
+      const scopedLine = usersPerson.page
+        .getByText(/matching users? · [\d,]+ in your access/)
+        .filter({ visible: true })
+        .first();
+      await expect(scopedLine).toBeVisible({ timeout: 120_000 });
+      const scopedText = (await scopedLine.innerText())
+        .replace(/\s+/g, ' ')
+        .trim();
+      const matching = Number(
+        scopedText.match(/([\d,]+) matching users?/)![1]!.replaceAll(',', ''),
       );
+      expect(matching).toBe(usersCount);
       expect(await headerIds(usersPerson.page)).not.toContain('adminRole');
       await shot(usersPerson.page, 'FS-09', 'users-only-landing');
       await usersPerson.context.close();
