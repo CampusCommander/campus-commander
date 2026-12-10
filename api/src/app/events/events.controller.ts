@@ -122,8 +122,7 @@ export class EventsController {
           jobFailure: (jobId) =>
             this.devices.jobFailure(request.session, customerId, jobId),
           sync: () => this.users.sync(request.session),
-          inScope: (ids) =>
-            this.users.scopedIds(user.scope, customerId, ids),
+          inScope: (ids) => this.users.scopedIds(user.scope, customerId, ids),
           count: async (sync) => {
             const counted = await this.users.scopedSync(request.session, sync);
             if (!counted) throw new Error('The scoped sync read holds no row.');

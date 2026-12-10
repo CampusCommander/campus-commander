@@ -286,7 +286,11 @@ test('C1 the controller wires both ports and both feeds to the scoped reads', as
   assert.deepEqual(ids, ['d1', 'd2', 'd3', 'd4']);
 
   // The full sync reads the count through the service of its own entity.
-  deviceFeed.event({ type: 'full-sync', entityType: 'device', sync: deviceSync });
+  deviceFeed.event({
+    type: 'full-sync',
+    entityType: 'device',
+    sync: deviceSync,
+  });
   await until(() => frames(stream.response).length >= 2);
   assert.equal(frames(stream.response)[1].data.sync.deviceCount, 2);
   assert.equal(stream.calls.scopedSync.length, 1);
@@ -300,7 +304,10 @@ test('C2 a session without a coverage entry receives the job feed alone after on
   // as `cc.asset_coverage` answers for a person without scope paths.
   const reader = session({
     grants: [
-      { action: 'devices:read', scope: { kind: 'district', customerId: CUSTOMER } },
+      {
+        action: 'devices:read',
+        scope: { kind: 'district', customerId: CUSTOMER },
+      },
     ],
   });
   const stream = await open({
@@ -314,7 +321,11 @@ test('C2 a session without a coverage entry receives the job feed alone after on
     stream.calls.authorize.map(([action]) => action),
     ['devices:read'],
   );
-  assert.deepEqual(stream.calls.readScope, [], 'No scope opens the refused feed.');
+  assert.deepEqual(
+    stream.calls.readScope,
+    [],
+    'No scope opens the refused feed.',
+  );
   assert.equal(stream.listeners.length, 1, 'Only the job feed subscribes.');
   // Exactly one audit row names the action of the refusal.
   assert.equal(stream.calls.audit.length, 1);
@@ -342,7 +353,11 @@ test('C3 a scoped session opens both feeds without a grant and writes no audit r
   t.after(() => stream.response.disconnect());
 
   // Both entity feeds subscribe, so both open under coverage `scoped`.
-  assert.equal(stream.listeners.length, 3, 'The job feed and both entity feeds.');
+  assert.equal(
+    stream.listeners.length,
+    3,
+    'The job feed and both entity feeds.',
+  );
   assert.deepEqual(stream.calls.audit, [], 'An open feed writes no audit row.');
   assert.deepEqual(
     stream.calls.authorize.map(([action]) => action),

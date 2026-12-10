@@ -119,7 +119,10 @@ test('U1 the scoped ID builder binds the customer, the batch IDs, and the scope 
   );
   // The customer is $1 and the batch IDs are $2. The scope clause appends its own values.
   assert.match(statement.text, /^SELECT d\.device_id FROM /);
-  assert.match(statement.text, /WHERE s\.customer_id=\$1 AND d\.device_id=ANY\(\$2::text\[\]\) AND EXISTS\(/);
+  assert.match(
+    statement.text,
+    /WHERE s\.customer_id=\$1 AND d\.device_id=ANY\(\$2::text\[\]\) AND EXISTS\(/,
+  );
   assert.equal(statement.values[0], CUSTOMER);
   assert.equal(statement.values[1], ids);
   assert.equal(statement.values[2], ACTOR);
@@ -143,7 +146,10 @@ test('U1 the scoped ID builder binds the customer, the batch IDs, and the scope 
   const all = entityScopedIdsSql(deviceDescriptor, FULL_ACCESS, CUSTOMER, ids);
   assert.equal(all.values.length, 2);
   assert.ok(!all.text.includes('EXISTS'));
-  assert.match(all.text, /WHERE s\.customer_id=\$1 AND d\.device_id=ANY\(\$2::text\[\]\)$/);
+  assert.match(
+    all.text,
+    /WHERE s\.customer_id=\$1 AND d\.device_id=ANY\(\$2::text\[\]\)$/,
+  );
   // A scope without the read action refuses before it builds a statement.
   assert.throws(
     () =>
@@ -193,7 +199,11 @@ test('U3 full access runs no in-scope read and no count, and keeps each base fra
       throw new Error('FULL_ACCESS reads no count.');
     },
   });
-  const forward = entityFeed(deviceDescriptor, FULL_ACCESS, probe.reads).forward;
+  const forward = entityFeed(
+    deviceDescriptor,
+    FULL_ACCESS,
+    probe.reads,
+  ).forward;
   const batch = batchEvent(['d1'], ['d2']);
 
   assert.deepEqual(await forward(batch, false), {
@@ -260,7 +270,9 @@ test('U4 a scoped batch without an in-scope ID sends no frame, and full access k
 
 test('U5 each full sync branch sends the count of the scoped read, never the channel count', async () => {
   // The channel names 9 devices. The in-scope read answers 2, and the channel count stays out.
-  const probe = reads({ count: async (state) => ({ ...state, deviceCount: 2 }) });
+  const probe = reads({
+    count: async (state) => ({ ...state, deviceCount: 2 }),
+  });
   const feed = entityFeed(deviceDescriptor, scoped(), probe.reads);
   const sync = syncState(9);
 
@@ -454,7 +466,13 @@ test('U7 the open feed authorizes the customer ID after the sync read and holds 
     },
   });
   assert.equal(
-    await openFeed(deviceDescriptor, denied.port, reader, CUSTOMER, CORRELATION),
+    await openFeed(
+      deviceDescriptor,
+      denied.port,
+      reader,
+      CUSTOMER,
+      CORRELATION,
+    ),
     null,
   );
   assert.deepEqual(denied.calls.order, ['sync', 'authorize']);
@@ -481,14 +499,26 @@ test('U8 a null scope, a refused scope, and an unknown coverage each answer null
     },
   });
   assert.equal(
-    await openFeed(deviceDescriptor, refused.port, reader, CUSTOMER, CORRELATION),
+    await openFeed(
+      deviceDescriptor,
+      refused.port,
+      reader,
+      CUSTOMER,
+      CORRELATION,
+    ),
     null,
   );
 
   // An unknown coverage never opens the feed as full access.
   const unknown = port({ authorize: async () => 'partial' });
   assert.equal(
-    await openFeed(deviceDescriptor, unknown.port, reader, CUSTOMER, CORRELATION),
+    await openFeed(
+      deviceDescriptor,
+      unknown.port,
+      reader,
+      CUSTOMER,
+      CORRELATION,
+    ),
     null,
   );
   assert.deepEqual(unknown.calls.order, ['sync', 'authorize']);
@@ -501,13 +531,7 @@ test('U8 a null scope, a refused scope, and an unknown coverage each answer null
   });
   await assert.rejects(
     () =>
-      openFeed(
-        deviceDescriptor,
-        failed.port,
-        reader,
-        CUSTOMER,
-        CORRELATION,
-      ),
+      openFeed(deviceDescriptor, failed.port, reader, CUSTOMER, CORRELATION),
     /device-store-unavailable/,
   );
 });
@@ -520,9 +544,15 @@ test('U9 the no-audit rule reads the identity coverage alone', () => {
   // A district grant without the coverage entry opens nothing.
   const withoutEntry = session([]);
   withoutEntry.identity.grants = [
-    { action: 'devices:read', scope: { kind: 'district', customerId: CUSTOMER } },
+    {
+      action: 'devices:read',
+      scope: { kind: 'district', customerId: CUSTOMER },
+    },
   ];
-  assert.equal(feedReadable(deviceDescriptor, 3, withoutEntry, CUSTOMER), false);
+  assert.equal(
+    feedReadable(deviceDescriptor, 3, withoutEntry, CUSTOMER),
+    false,
+  );
 
   // Another action opens nothing.
   assert.equal(feedReadable(userDescriptor, 3, granted, CUSTOMER), false);
@@ -538,7 +568,10 @@ test('U9 the no-audit rule reads the identity coverage alone', () => {
   );
   // Outside phase 3 the rule answers false.
   assert.equal(feedReadable(deviceDescriptor, 2, granted, CUSTOMER), false);
-  assert.equal(feedReadable(deviceDescriptor, undefined, granted, CUSTOMER), false);
+  assert.equal(
+    feedReadable(deviceDescriptor, undefined, granted, CUSTOMER),
+    false,
+  );
   // Every asset action of the catalog holds a coverage entry of its own.
   for (const action of ASSET_ACTIONS)
     assert.equal(
@@ -553,7 +586,10 @@ test('U9 the no-audit rule reads the identity coverage alone', () => {
 });
 
 /** One ping of the device feed with the coverage of the open feed. */
-function ping({ next = session([{ action: 'devices:read', coverage: 'all' }]), coverage = 'all' } = {}) {
+function ping({
+  next = session([{ action: 'devices:read', coverage: 'all' }]),
+  coverage = 'all',
+} = {}) {
   return recheckFeed(deviceDescriptor, {
     auth: {
       async authenticate() {
@@ -584,15 +620,15 @@ test('U10 the ping refuses each change of coverage and keeps the stream while it
 
   // A scoped entry on an open full-access feed refuses.
   assert.equal(
-    (await ping({ next: session([{ action: 'devices:read', coverage: 'scoped' }]) }))
-      .allowed,
+    (
+      await ping({
+        next: session([{ action: 'devices:read', coverage: 'scoped' }]),
+      })
+    ).allowed,
     false,
   );
   // An open scoped feed refuses when the entry turns to `all`.
-  assert.equal(
-    (await ping({ coverage: 'scoped' })).allowed,
-    false,
-  );
+  assert.equal((await ping({ coverage: 'scoped' })).allowed, false);
   // A missing entry refuses.
   assert.equal((await ping({ next: session([]) })).allowed, false);
   // Another action holds no entry of the read action.

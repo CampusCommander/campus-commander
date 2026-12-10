@@ -316,7 +316,10 @@ export async function timeStreamOperation({
         ? STREAM_READERS
         : null;
   assert.ok(readers !== null, `Unknown stream operation ${operation}.`);
-  assert.ok(entities.length > 0, 'A stream operation names at least one entity.');
+  assert.ok(
+    entities.length > 0,
+    'A stream operation names at least one entity.',
+  );
   const group = [];
   const taken = { device: [], user: [] };
   try {
@@ -655,9 +658,7 @@ export async function measureFeedTiming({
     );
     assert.equal(answer.status, 200, answer.text);
     const { rows } = JSON.parse(answer.text);
-    const answered = new Set(
-      rows.map((row) => String(row[ID_FIELD[entity]])),
-    );
+    const answered = new Set(rows.map((row) => String(row[ID_FIELD[entity]])));
     const inside = pageIds[entity]
       .filter((id) => answered.has(id))
       .slice(0, FEED_LIMIT);
@@ -666,7 +667,11 @@ export async function measureFeedTiming({
       .slice(0, FEED_LIMIT);
     // Interleave the two halves, inside first, so the inside IDs keep their batch order.
     const ids = [];
-    for (let index = 0; index < Math.max(inside.length, outside.length); index++) {
+    for (
+      let index = 0;
+      index < Math.max(inside.length, outside.length);
+      index++
+    ) {
       if (index < inside.length) ids.push(inside[index]);
       if (index < outside.length) ids.push(outside[index]);
     }
@@ -702,7 +707,9 @@ export async function measureFeedTiming({
     const expected = {};
     for (const entity of ENTITIES)
       expected[entity] =
-        identity === scopedIdentity ? batches[entity].inside : batches[entity].ids;
+        identity === scopedIdentity
+          ? batches[entity].inside
+          : batches[entity].ids;
 
     const rows = [];
     // The feed open: one `GET /api/events` timed to its response status.

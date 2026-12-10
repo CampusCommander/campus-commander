@@ -55,13 +55,7 @@ registerHooks({
 const load = async () => {
   const module = (path) =>
     import(pathToFileURL(resolve(process.cwd(), path)).href);
-  const [
-    streams,
-    devices,
-    users,
-    controller,
-    authorize,
-  ] = await Promise.all([
+  const [streams, devices, users, controller, authorize] = await Promise.all([
     module('api/src/app/devices/device-events.ts'),
     module('api/src/app/devices/devices.service.ts'),
     module('api/src/app/users/users.service.ts'),
@@ -414,7 +408,10 @@ export async function qualifyStreamScope({ runtime, migrator, issuer }) {
     return { sink, cookie };
   };
   const publish = async (event) => {
-    await publisher.publish(entityEventsChannel(customer), JSON.stringify(event));
+    await publisher.publish(
+      entityEventsChannel(customer),
+      JSON.stringify(event),
+    );
   };
   const batchEvent = (entityType, ids, removedIds) => ({
     type: 'entity-batch',
@@ -525,12 +522,11 @@ export async function qualifyStreamScope({ runtime, migrator, issuer }) {
     // --- The fixture. The publish writes the tree, and the S1 save functions write the role,
     // --- the collection, and the assignment that fills `cc.access_scope_paths`.
     const admin = await platformAdmin('admin');
-    await answer(migrator, 'SELECT cc.publish_org_units($1,$2,$3,$4) AS result', [
-      customer,
-      generation,
-      JSON.stringify(UNITS),
-      admin,
-    ]);
+    await answer(
+      migrator,
+      'SELECT cc.publish_org_units($1,$2,$3,$4) AS result',
+      [customer, generation, JSON.stringify(UNITS), admin],
+    );
 
     const support = await principal('support');
     const role = (
@@ -576,7 +572,10 @@ export async function qualifyStreamScope({ runtime, migrator, issuer }) {
     });
     // The platform actions of the save functions, and no asset read.
     const reader = await principal('reader');
-    await grant(reader, 'jobs:read', { kind: 'district', customerId: customer });
+    await grant(reader, 'jobs:read', {
+      kind: 'district',
+      customerId: customer,
+    });
 
     await device('s1b9-dev-inside', SMITH);
     await device('s1b9-dev-descendant', STUDENTS);
@@ -797,7 +796,9 @@ export async function qualifyStreamScope({ runtime, migrator, issuer }) {
           await until(() => frames(scoped.sink).length >= 1);
           await until(() => frames(every.sink).length >= 1);
           // The scoped stream holds the row that moved in, in input order.
-          assert.deepEqual(frames(scoped.sink)[0].data.ids, ['s1b9-dev-move-in']);
+          assert.deepEqual(frames(scoped.sink)[0].data.ids, [
+            's1b9-dev-move-in',
+          ]);
           // The administrator stream holds both rows, so the batch itself reached the channel.
           assert.deepEqual(frames(every.sink)[0].data.ids, [
             's1b9-dev-move-out',
@@ -827,7 +828,9 @@ export async function qualifyStreamScope({ runtime, migrator, issuer }) {
           );
           await publish(batchEvent('device', ['s1b9-dev-inside'], []));
           await until(() => frames(scoped.sink).length >= 1);
-          assert.deepEqual(frames(scoped.sink)[0].data.ids, ['s1b9-dev-inside']);
+          assert.deepEqual(frames(scoped.sink)[0].data.ids, [
+            's1b9-dev-inside',
+          ]);
         } finally {
           scoped.sink.disconnect();
           every.sink.disconnect();
@@ -882,23 +885,17 @@ export async function qualifyStreamScope({ runtime, migrator, issuer }) {
             collection,
             1,
             'S1B9 Smith',
-            JSON.stringify([{ orgUnitId: 's1b9-jones', includeDescendants: true }]),
+            JSON.stringify([
+              { orgUnitId: 's1b9-jones', includeDescendants: true },
+            ]),
             correlation(),
           ]);
           assert.equal(saved.collection.revision, 2);
           await publish(
-            batchEvent(
-              'device',
-              ['s1b9-dev-inside', 's1b9-dev-outside'],
-              [],
-            ),
+            batchEvent('device', ['s1b9-dev-inside', 's1b9-dev-outside'], []),
           );
           await publish(
-            batchEvent(
-              'user',
-              ['s1b9-user-inside', 's1b9-user-outside'],
-              [],
-            ),
+            batchEvent('user', ['s1b9-user-inside', 's1b9-user-outside'], []),
           );
           await until(() => frames(scoped.sink).length >= 2);
           await until(() => frames(every.sink).length >= 2);
@@ -933,8 +930,16 @@ export async function qualifyStreamScope({ runtime, migrator, issuer }) {
           await publish(batchEvent('device', ['s1b9-dev-inside'], []));
           await sleep(300);
           assert.deepEqual(frames(stream.sink), []);
-          assert.equal(stream.sink.ended, false, 'The job-only stream stays open.');
-          assert.equal(auditRows.length, before, 'No audit row after the open.');
+          assert.equal(
+            stream.sink.ended,
+            false,
+            'The job-only stream stays open.',
+          );
+          assert.equal(
+            auditRows.length,
+            before,
+            'No audit row after the open.',
+          );
         } finally {
           stream.sink.disconnect();
         }
@@ -1071,7 +1076,6 @@ export async function qualifyStreamScope({ runtime, migrator, issuer }) {
       ]).catch(() => undefined);
   }
 
-  if (failures.length)
-    throw new Error(`stream scope: ${failures.join(' | ')}`);
+  if (failures.length) throw new Error(`stream scope: ${failures.join(' | ')}`);
   return results;
 }

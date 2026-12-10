@@ -276,7 +276,14 @@ async function feedHarness({ leak = false } = {}) {
   const publicOrigin = 'https://cc.example';
   const customer = 'C0000001';
   const page = {
-    device: ['device-0', 'device-1', 'device-2', 'device-3', 'device-4', 'device-5'],
+    device: [
+      'device-0',
+      'device-1',
+      'device-2',
+      'device-3',
+      'device-4',
+      'device-5',
+    ],
     user: ['user-0', 'user-1', 'user-2', 'user-3', 'user-4', 'user-5'],
   };
   const field = { device: 'deviceId', user: 'userId' };
@@ -306,7 +313,11 @@ async function feedHarness({ leak = false } = {}) {
   const request = async (url, options = {}) => {
     const target = url instanceof URL ? url : new URL(String(url));
     const path = target.pathname;
-    calls.push({ path, method: options.method ?? 'GET', cookie: options.cookie });
+    calls.push({
+      path,
+      method: options.method ?? 'GET',
+      cookie: options.cookie,
+    });
     if (path === '/api/auth/login') {
       pendingIdentity = null;
       return {
@@ -374,7 +385,7 @@ async function feedHarness({ leak = false } = {}) {
   const transport = {
     timeoutMs: 50,
     async openStatus() {
-      return { status: 200, close() {} };
+      return { status: 200, close: () => undefined };
     },
     openReader({ cookie, expected }) {
       const identity = String(cookie).replace(
@@ -385,7 +396,7 @@ async function feedHarness({ leak = false } = {}) {
         matched: { device: 0, user: 0 },
         waiters: [],
         status: 200,
-        stream: { destroy() {} },
+        stream: { destroy: () => undefined },
         deliver(event) {
           const ids = frameIds(event);
           const wanted = expected?.[event.entityType];
@@ -458,7 +469,9 @@ test('T1 the feed pass signs in as each identity, times the open to 200, and the
   assert.equal(queryCalls.length, 2);
   for (const call of queryCalls)
     assert.equal(call.cookie, '__Host-cc-session=session-administrator');
-  const byIdCalls = harness.calls.filter((call) => call.path.endsWith('/by-ids'));
+  const byIdCalls = harness.calls.filter((call) =>
+    call.path.endsWith('/by-ids'),
+  );
   assert.equal(byIdCalls.length, 2);
   for (const call of byIdCalls)
     assert.equal(call.cookie, '__Host-cc-session=session-tech-lee');
@@ -515,14 +528,14 @@ test('T1 the feed pass signs in as each identity, times the open to 200, and the
     'device-5',
     'device-4',
   ]);
-  assert.equal(
-    firstDevice.channel,
-    `cc:entity-events:${harness.customer}`,
-  );
+  assert.equal(firstDevice.channel, `cc:entity-events:${harness.customer}`);
 
   for (const identity of ['administrator', 'tech-lee']) {
     const written = JSON.parse(
-      await readFile(join(harness.folder, `feed-timing-${identity}.json`), 'utf8'),
+      await readFile(
+        join(harness.folder, `feed-timing-${identity}.json`),
+        'utf8',
+      ),
     );
     assert.deepEqual(
       written.operations,

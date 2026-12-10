@@ -219,7 +219,11 @@ export function entityFeed<Sync, Failure>(
         const ids = event.ids ?? [];
         const removedIds = event.removedIds ?? [];
         // One in-scope read per batch and scoped session, of both lists together (N7, EC9).
-        const allowed = await scopeIds(scope, [...ids, ...removedIds], reads.inScope);
+        const allowed = await scopeIds(
+          scope,
+          [...ids, ...removedIds],
+          reads.inScope,
+        );
         // The feed forwards only input IDs that the answer holds, each list in input order.
         const held = new Set<string>(allowed);
         const keep = (list: readonly string[]) =>

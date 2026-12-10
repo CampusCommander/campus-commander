@@ -68,7 +68,9 @@ function port({
         calls.order.push('authorize');
         calls.authorize.push([action, customerId, correlationId]);
         if (authorizeError) throw authorizeError;
-        if (!seen.identity.assetCoverage.some((entry) => entry.action === action))
+        if (
+          !seen.identity.assetCoverage.some((entry) => entry.action === action)
+        )
           throw new ForbiddenException();
         return coverage;
       },

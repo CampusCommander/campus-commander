@@ -475,9 +475,7 @@ test('one stream carries the job feed and the device feed of a caller with devic
     [jobEventsChannel(CUSTOMER), entityEventsChannel(CUSTOMER)],
   );
   // The device feed opens under devices:read for the customer of the job feed.
-  assert.deepEqual(authorizeCalls, [
-    ['devices:read'],
-  ]);
+  assert.deepEqual(authorizeCalls, [['devices:read']]);
 
   fanout.publish(jobEventsChannel(CUSTOMER), jobChanged);
   assert.deepEqual(await stream.next(), {
@@ -767,9 +765,7 @@ test('a caller without users:read receives no user event', async () => {
     fanout.feeds.map((feed) => feed.channel),
     [jobEventsChannel(CUSTOMER), entityEventsChannel(CUSTOMER)],
   );
-  assert.deepEqual(authorizeCalls, [
-    ['devices:read'],
-  ]);
+  assert.deepEqual(authorizeCalls, [['devices:read']]);
 
   // A user batch, a user job, and a user sync reach no frame of this stream.
   fanout.publish(entityEventsChannel(CUSTOMER), userBatch);
@@ -815,9 +811,7 @@ test('a caller with users:read receives the users feed and no device event', asy
     [jobEventsChannel(CUSTOMER), entityEventsChannel(CUSTOMER)],
   );
   // The device feed is left out before authorize. The users feed opens under users:read.
-  assert.deepEqual(authorizeCalls, [
-    ['users:read'],
-  ]);
+  assert.deepEqual(authorizeCalls, [['users:read']]);
 
   fanout.publish(entityEventsChannel(CUSTOMER), userBatch);
   assert.deepEqual(
@@ -889,10 +883,7 @@ test('one stream carries both feeds and each forwards its own entity type', asyn
       entityEventsChannel(CUSTOMER),
     ],
   );
-  assert.deepEqual(authorizeCalls, [
-    ['devices:read'],
-    ['users:read'],
-  ]);
+  assert.deepEqual(authorizeCalls, [['devices:read'], ['users:read']]);
 
   // A device batch reaches the device feed alone, and a user batch the users feed alone.
   fanout.publish(entityEventsChannel(CUSTOMER), userBatch);
