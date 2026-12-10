@@ -54,6 +54,7 @@ const approvedNavigation = [
   'Platform access',
   'Platform invitations',
   'Roles',
+  'OrgUnit collections',
   'Access assignments',
 ];
 

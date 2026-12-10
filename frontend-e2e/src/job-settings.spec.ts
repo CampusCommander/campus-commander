@@ -397,6 +397,7 @@ test('draws frame 01, the fresh installation, and places the navigation entry', 
     'Platform access',
     'Platform invitations',
     'Roles',
+    'OrgUnit collections',
     'Access assignments',
   ]);
   expect(labels.indexOf('Job settings')).toBe(
