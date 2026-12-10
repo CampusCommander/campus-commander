@@ -1038,6 +1038,7 @@ function scopedReadHarness({ leak = false, drop = false } = {}) {
   const signIns = [];
   let chosen = null;
   let unauthorized = 0;
+  let byIdsSeen = 0;
   const json = (body, status = 200) => ({
     status,
     text: JSON.stringify(body),
@@ -1110,10 +1111,10 @@ function scopedReadHarness({ leak = false, drop = false } = {}) {
     if (path === `/api/${plural[entity]}/by-ids`) {
       const sent = JSON.parse(JSON.stringify(options.body));
       const ids = sent[bodyField[entity]];
-      if (unauthorized > 0) {
-        unauthorized -= 1;
+      byIdsSeen += 1;
+      // The named by-ids request answers 401 once. The pass signs in again and repeats it.
+      if (byIdsSeen === unauthorized)
         return { status: 401, text: 'Unauthorized', headers: {} };
-      }
       const answered = ids.filter((id) => readable.includes(id));
       if (leak) answered.push(outside[entity][0]);
       if (drop) answered.splice(0, 1);
