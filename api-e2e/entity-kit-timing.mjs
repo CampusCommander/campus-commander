@@ -116,11 +116,13 @@ export function cleanRecord(record, customer) {
 /** The contracts of the commit under test, loaded as a harness file loads them. */
 async function contractsOfTheCommit() {
   await import('../libs/application-contracts/test-register.mjs');
-  const [cache, devices, users, exports] = await Promise.all([
+  const [cache, devices, users, exports, fleet, access] = await Promise.all([
     import('../libs/application-contracts/src/lib/entity-cache.ts'),
     import('../libs/application-contracts/src/lib/devices.ts'),
     import('../libs/application-contracts/src/lib/users.ts'),
     import('../libs/application-contracts/src/lib/device-export.ts'),
+    import('../libs/application-contracts/src/lib/fleet-status.ts'),
+    import('../libs/application-contracts/src/lib/access.ts'),
   ]);
   return {
     entityEventSchema: cache.entityEventSchema,
@@ -128,6 +130,25 @@ async function contractsOfTheCommit() {
     queryGenerationKey: cache.queryGenerationKey,
     deviceExportRequest: exports.deviceExportRequestSchema,
     deviceExportReceipt: exports.deviceExportReceiptSchema,
+    orgUnits: {
+      device: devices.deviceOrgUnitsSchema,
+      user: users.userOrgUnitsSchema,
+    },
+    fleetStatus: {
+      device: fleet.deviceFleetStatusSchema,
+      user: fleet.userFleetStatusSchema,
+    },
+    access: {
+      limits: access.ACCESS_LIMITS,
+      me: access.accessMeSchema,
+      roleList: access.accessRoleListSchema,
+      createRole: access.createAccessRoleSchema,
+      collectionList: access.accessCollectionListSchema,
+      createCollection: access.createOrgUnitCollectionSchema,
+      orgUnits: access.accessOrgUnitsSchema,
+      assignmentPage: access.accessAssignmentPageSchema,
+      createAssignment: access.createAccessAssignmentSchema,
+    },
     device: {
       query: devices.deviceQuerySchema,
       byIds: devices.deviceByIdsSchema,
@@ -351,14 +372,23 @@ export async function timeStreamOperation({
   warmups = WARMUPS,
   samples = SAMPLES,
   timeoutMs = STREAM_TIMEOUT_MS,
+  readers: readerCount,
 }) {
+  // S1 design section 5 and EC12 name their own session count. Without one, the
+  // operation name decides it, so stream-1 opens one reader and stream-20 opens 20.
   const readers =
-    operation === 'stream-1'
-      ? 1
-      : operation === 'stream-20'
-        ? STREAM_READERS
-        : null;
+    readerCount !== undefined
+      ? readerCount
+      : operation === 'stream-1'
+        ? 1
+        : operation === 'stream-20'
+          ? STREAM_READERS
+          : null;
   assert.ok(readers !== null, `Unknown stream operation ${operation}.`);
+  assert.ok(
+    Number.isInteger(readers) && readers > 0,
+    `The stream operation ${operation} opens at least one reader.`,
+  );
   assert.ok(
     entities.length > 0,
     'A stream operation names at least one entity.',
@@ -1389,6 +1419,881 @@ export async function measureEntityKitTiming({
   await mkdir(folder, { recursive: true });
   await writeFile(
     join(folder, 'entity-kit-timing.json'),
+    `${JSON.stringify(record, null, 2)}\n`,
+    { mode: 0o600 },
+  );
+  return record;
+}
+
+/**
+ * The five scoped read operations of S1 design section 5, in table order. The
+ * entities alternate as `measureEntityKitTiming` alternates its own operations.
+ */
+export const SCOPED_READ_OPERATIONS = [
+  'scoped-row-reads',
+  'scoped-org-units',
+  'scoped-fleet-status',
+  'scoped-selection-change',
+  'scoped-selection-resolve',
+];
+
+/** The open scoped sessions of EC12. */
+export const SCOPED_SESSIONS = [20, 100];
+
+/**
+ * One signed-in review session of the scoped passes: the cookie and CSRF token,
+ * a sign-in, one call, and one call that repeats after a 401 answer outside the
+ * caller's timed span.
+ */
+function reviewSession({ request, ca, publicOrigin, identity }) {
+  const session = { cookie: null, csrfToken: null };
+  const signIn = () =>
+    signInReviewIdentity({ request, ca, publicOrigin, identity, session });
+  const call = (path, options = {}) =>
+    request(`${publicOrigin}${path}`, {
+      ca,
+      cookie: session.cookie,
+      ...options,
+      headers: {
+        origin: publicOrigin,
+        'x-csrf-token': session.csrfToken,
+        ...options.headers,
+      },
+    });
+  /** One call that repeats its sample after a 401 answer, outside the timed span. */
+  const callWithSignIn = async (path, options) => {
+    for (;;) {
+      const answer = await call(path, options);
+      if (answer.status !== 401) return answer;
+      await signIn();
+    }
+  };
+  return { identity, session, signIn, call, callWithSignIn };
+}
+
+/** The reason of one refusal body, or null when the answer carries none. */
+function refusalReason(answer) {
+  try {
+    const body = JSON.parse(answer.text);
+    return typeof body?.reason === 'string' ? body.reason : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Time the five scoped read operations of S1 design section 5 for one review
+ * identity: `scoped-row-reads`, `scoped-org-units`, `scoped-fleet-status`,
+ * `scoped-selection-change`, and `scoped-selection-resolve`.
+ *
+ * The pass signs in through the simulated provider, reads the customer as
+ * `measureGridPageTiming` reads it, and runs no connection setup and no sync.
+ * Setup stays outside every timed span: the identity's own page with `limit`
+ * `ROW_LIMIT` names the inside IDs, and the `administrator` page names the
+ * outside IDs that the identity's page lacks. The by-ids body holds the inside
+ * IDs, then the outside IDs, to `ROW_LIMIT` IDs in all.
+ *
+ * Every sample checks its own answer, so an outside row or a missing inside row
+ * fails the pass. An entity whose identity page holds no row is skipped and
+ * recorded with its counts, and the device entity must run.
+ *
+ * `cleanRecord` applies, so the record holds no customer, email, URL, or path.
+ */
+export async function measureScopedReadTiming({
+  request,
+  ca,
+  publicOrigin,
+  identity,
+}) {
+  const contracts = await contractsOfTheCommit();
+  const own = reviewSession({ request, ca, publicOrigin, identity });
+  const administrator = reviewSession({
+    request,
+    ca,
+    publicOrigin,
+    identity: 'administrator',
+  });
+
+  await own.signIn();
+  await administrator.signIn();
+
+  // The customer of the record guard. The pass reads it and starts no sync.
+  const syncAnswer = await own.callWithSignIn('/api/devices/sync');
+  assert.equal(syncAnswer.status, 200, syncAnswer.text);
+  const customer = JSON.parse(syncAnswer.text).sync.customerId;
+  assert.equal(typeof customer, 'string');
+
+  const pageBody = (entity) => contracts[entity].query.parse({ limit: ROW_LIMIT });
+  const pageOf = async (owner, entity) => {
+    const answer = await owner.callWithSignIn(`/api/${PLURAL[entity]}/query`, {
+      method: 'POST',
+      body: pageBody(entity),
+    });
+    assert.equal(answer.status, 200, answer.text);
+    return JSON.parse(answer.text).page;
+  };
+
+  const pageIds = {};
+  const adminIds = {};
+  const matching = {};
+  for (const entity of ENTITIES) {
+    const page = await pageOf(own, entity);
+    assert.ok(
+      Number.isInteger(page.matching) && page.matching >= 0,
+      `The ${PLURAL[entity]} matching count is an integer.`,
+    );
+    matching[entity] = page.matching;
+    pageIds[entity] = page.rows.map((row) => String(row[ID_FIELD[entity]]));
+    const adminPage = await pageOf(administrator, entity);
+    adminIds[entity] = adminPage.rows.map((row) =>
+      String(row[ID_FIELD[entity]]),
+    );
+  }
+
+  // The inside IDs come first, then the outside IDs of the administrator page.
+  const inside = {};
+  const outside = {};
+  const bodyIds = {};
+  for (const entity of ENTITIES) {
+    const own_ = new Set(pageIds[entity]);
+    inside[entity] = pageIds[entity];
+    outside[entity] = adminIds[entity]
+      .filter((id) => !own_.has(id))
+      .slice(0, Math.max(0, ROW_LIMIT - inside[entity].length));
+    bodyIds[entity] = [...inside[entity], ...outside[entity]].slice(
+      0,
+      ROW_LIMIT,
+    );
+  }
+
+  const skipped = {};
+  for (const entity of ENTITIES)
+    if (inside[entity].length === 0) skipped[entity] = true;
+  const timed = ENTITIES.filter((entity) => !skipped[entity]);
+  assert.equal(
+    skipped.device === true,
+    false,
+    'The device entity of the scoped read timing holds no row for the identity.',
+  );
+  assert.ok(timed.length > 0, `The ${identity} scoped read timing times no entity.`);
+
+  const tabIds = { device: randomUUID(), user: randomUUID() };
+  const resolveIds = {};
+  for (const entity of ENTITIES)
+    resolveIds[entity] = inside[entity].slice(0, STREAM_LIMIT);
+  const unitCounts = { device: null, user: null };
+
+  const verifyRowReads = (answer, entity) => {
+    assert.equal(answer.status, 200, answer.text);
+    const { rows } = JSON.parse(answer.text);
+    assert.equal(
+      rows.length,
+      inside[entity].length,
+      `The ${PLURAL[entity]} by-ids answer holds ${rows.length} rows, not ${inside[entity].length}.`,
+    );
+    const returned = new Set(rows.map((row) => String(row[ID_FIELD[entity]])));
+    for (const id of inside[entity])
+      assert.ok(
+        returned.has(id),
+        `An inside ${entity} row is missing from the answer.`,
+      );
+    for (const id of outside[entity])
+      assert.equal(
+        returned.has(id),
+        false,
+        `An outside ${entity} row is in the answer.`,
+      );
+  };
+  const verifyOrgUnits = (answer, entity) => {
+    assert.equal(answer.status, 200, answer.text);
+    const units = contracts.orgUnits[entity].parse(JSON.parse(answer.text));
+    unitCounts[entity] = units.length;
+  };
+  const verifyFleetStatus = (answer, entity) => {
+    assert.equal(answer.status, 200, answer.text);
+    contracts.fleetStatus[entity].parse(JSON.parse(answer.text));
+  };
+  const verifySelectionChange = (answer, entity) => {
+    assert.equal(answer.status, 200, answer.text);
+    const { selection } = JSON.parse(answer.text);
+    assert.equal(
+      selection.selectedCount,
+      matching[entity],
+      `The ${PLURAL[entity]} selection holds ${selection.selectedCount} rows, not ${matching[entity]}.`,
+    );
+  };
+  const verifySelectionResolve = (answer, entity) => {
+    assert.equal(answer.status, 200, answer.text);
+    const { selected } = JSON.parse(answer.text);
+    assert.equal(Object.keys(selected).length, resolveIds[entity].length);
+    for (const id of resolveIds[entity])
+      assert.equal(selected[id], true, `A ${entity} row is not selected.`);
+  };
+
+  const steps = {
+    'scoped-row-reads': (entity) => ({
+      path: `/api/${PLURAL[entity]}/by-ids`,
+      body: contracts[entity].byIds.parse(
+        entity === 'device'
+          ? { deviceIds: bodyIds[entity] }
+          : { userIds: bodyIds[entity] },
+      ),
+      verify: (answer) => verifyRowReads(answer, entity),
+    }),
+    'scoped-org-units': (entity) => ({
+      path: `/api/${PLURAL[entity]}/org-units`,
+      verify: (answer) => verifyOrgUnits(answer, entity),
+    }),
+    'scoped-fleet-status': (entity) => ({
+      path: `/api/${PLURAL[entity]}/fleet-status`,
+      verify: (answer) => verifyFleetStatus(answer, entity),
+    }),
+    'scoped-selection-change': (entity) => ({
+      path: `/api/${PLURAL[entity]}/selection/ops`,
+      body: contracts[entity].selectionChange.parse({
+        gridId: PLURAL[entity],
+        tabId: tabIds[entity],
+        ops: [{ op: 'selectAll', predicates: [] }],
+      }),
+      verify: (answer) => verifySelectionChange(answer, entity),
+    }),
+    'scoped-selection-resolve': (entity) => ({
+      path: `/api/${PLURAL[entity]}/selection/resolve`,
+      body: contracts[entity].selectionResolve.parse({
+        gridId: PLURAL[entity],
+        tabId: tabIds[entity],
+        rowIds: resolveIds[entity],
+        ...(entity === 'device' ? { groupRoutes: [] } : {}),
+      }),
+      verify: (answer) => verifySelectionResolve(answer, entity),
+    }),
+  };
+
+  /** One timed sample: the span covers the request only, never a 401 repeat. */
+  const timeStep = async (step) => {
+    for (;;) {
+      const started = process.hrtime.bigint();
+      const answer = await own.call(
+        step.path,
+        step.body === undefined
+          ? {}
+          : { method: 'POST', body: step.body },
+      );
+      const elapsed = Number(process.hrtime.bigint() - started) / 1e6;
+      if (answer.status === 401) {
+        await own.signIn();
+        continue;
+      }
+      step.verify(answer);
+      return elapsed;
+    }
+  };
+
+  const rows = [];
+  for (const operation of SCOPED_READ_OPERATIONS) {
+    const taken = { device: [], user: [] };
+    const warmupRounds = WARMUPS * timed.length;
+    const sampleRounds = SAMPLES * timed.length;
+    for (let index = 0; index < warmupRounds + sampleRounds; index += 1) {
+      const entity = timed[index % timed.length];
+      const elapsed = await timeStep(steps[operation](entity));
+      if (index >= warmupRounds) taken[entity].push(elapsed);
+    }
+    for (const entity of timed) {
+      assert.equal(taken[entity].length, SAMPLES);
+      rows.push({
+        operation,
+        entity: PLURAL[entity],
+        samples: taken[entity].length,
+        warmups: WARMUPS,
+        inside: inside[entity].length,
+        outside: outside[entity].length,
+        ...(operation === 'scoped-org-units'
+          ? { units: unitCounts[entity] }
+          : {}),
+        ...summarize(taken[entity]),
+      });
+    }
+    process.stdout.write(
+      `scoped read timing: ${operation} done, ${rows.length} rows\n`,
+    );
+  }
+
+  const entities = {};
+  for (const entity of ENTITIES)
+    entities[PLURAL[entity]] = {
+      matching: matching[entity],
+      inside: inside[entity].length,
+      outside: outside[entity].length,
+      skipped: skipped[entity] === true,
+    };
+  const record = cleanRecord(
+    {
+      commit: execFileSync('git', ['rev-parse', 'HEAD'], {
+        encoding: 'utf8',
+      }).trim(),
+      date: new Date().toISOString(),
+      nodeVersion: process.version,
+      cpuModel: os.cpus()[0].model,
+      cpuCount: os.cpus().length,
+      identity,
+      entities,
+      operations: rows,
+    },
+    customer,
+  );
+  const folder = process.env.CC_ENTITY_KIT_TIMING_OUTPUT ?? DEFAULT_OUTPUT;
+  await mkdir(folder, { recursive: true });
+  await writeFile(
+    join(folder, `scoped-read-timing-${identity}.json`),
+    `${JSON.stringify(record, null, 2)}\n`,
+    { mode: 0o600 },
+  );
+  return record;
+}
+
+/** Open one scoped reader and answer at its response status, before any timed span. */
+async function openScopedReader({
+  ca,
+  publicOrigin,
+  cookie,
+  expected,
+  refuseOutside,
+  timeoutMs = STREAM_TIMEOUT_MS,
+}) {
+  const state = openEventStream({
+    ca,
+    publicOrigin,
+    cookie,
+    expected,
+    refuseOutside,
+  });
+  const deadline = Date.now() + timeoutMs;
+  try {
+    while (state.status === null) {
+      assert.ok(
+        Date.now() < deadline,
+        `An open scoped event stream did not answer within ${timeoutMs} ms.`,
+      );
+      await delay(50);
+    }
+    assert.equal(state.status, 200, 'The scoped event stream did not open.');
+    return state;
+  } catch (error) {
+    state.stream.destroy();
+    throw error;
+  }
+}
+
+/**
+ * Time the stream of S1 design section 5 and EC12 at each open scoped session
+ * count: one batch of `FEED_LIMIT` inside IDs and `FEED_LIMIT` outside IDs,
+ * interleaved, timed from the publish to the matching frame at every reader.
+ *
+ * Each reader holds its own session, so the pass signs in once per reader before
+ * the first round. The group opens outside every timed span. A frame that holds
+ * one outside ID at any reader fails the pass, and an open answer other than 200
+ * stops it with the session count and the answer.
+ *
+ * `cleanRecord` applies, so the record holds no customer, email, URL, or path.
+ * `transport.openReader` and `transport.timeoutMs` replace the real reader and
+ * its timeout, so the unit test runs the whole pass without a network.
+ */
+export async function measureScopedStreamTiming({
+  request,
+  ca,
+  publicOrigin,
+  redis,
+  customerId,
+  identity,
+  sessions = SCOPED_SESSIONS,
+  transport = {},
+}) {
+  const contracts = await contractsOfTheCommit();
+  const timeoutMs = transport.timeoutMs ?? STREAM_TIMEOUT_MS;
+  const openReader = transport.openReader ?? openScopedReader;
+  assert.ok(
+    Array.isArray(sessions) && sessions.length > 0,
+    'The scoped stream timing names at least one session count.',
+  );
+  for (const count of sessions)
+    assert.ok(
+      Number.isInteger(count) && count > 0,
+      'A scoped session count is a positive integer.',
+    );
+  const scoped = reviewSession({ request, ca, publicOrigin, identity });
+  const administrator = reviewSession({
+    request,
+    ca,
+    publicOrigin,
+    identity: 'administrator',
+  });
+  await scoped.signIn();
+  await administrator.signIn();
+
+  // The administrator page names the candidates, and the scoped by-ids answer
+  // names the inside IDs. The rest of the page lies outside the scope.
+  const batches = {};
+  for (const entity of ENTITIES) {
+    const answer = await administrator.callWithSignIn(
+      `/api/${PLURAL[entity]}/query`,
+      {
+        method: 'POST',
+        body: contracts[entity].query.parse({ limit: ROW_LIMIT }),
+      },
+    );
+    assert.equal(answer.status, 200, answer.text);
+    const pageIds = JSON.parse(answer.text).page.rows.map((row) =>
+      String(row[ID_FIELD[entity]]),
+    );
+    const scopedAnswer = await scoped.callWithSignIn(
+      `/api/${PLURAL[entity]}/by-ids`,
+      {
+        method: 'POST',
+        body: contracts[entity].byIds.parse(
+          entity === 'device'
+            ? { deviceIds: pageIds }
+            : { userIds: pageIds },
+        ),
+      },
+    );
+    assert.equal(scopedAnswer.status, 200, scopedAnswer.text);
+    const answered = new Set(
+      JSON.parse(scopedAnswer.text).rows.map((row) =>
+        String(row[ID_FIELD[entity]]),
+      ),
+    );
+    const inside = pageIds
+      .filter((id) => answered.has(id))
+      .slice(0, FEED_LIMIT);
+    const outside = pageIds
+      .filter((id) => !answered.has(id))
+      .slice(0, FEED_LIMIT);
+    // Interleave the two halves, inside first, so the inside IDs keep their order.
+    const ids = [];
+    for (let index = 0; index < Math.max(inside.length, outside.length); index++) {
+      if (index < inside.length) ids.push(inside[index]);
+      if (index < outside.length) ids.push(outside[index]);
+    }
+    batches[entity] = {
+      inside,
+      outside,
+      ids,
+      counts: { page: pageIds.length, inside: inside.length, outside: outside.length },
+    };
+  }
+  const timed = ENTITIES.filter(
+    (entity) =>
+      batches[entity].inside.length > 0 && batches[entity].outside.length > 0,
+  );
+  assert.ok(
+    timed.includes('device'),
+    'The device batch needs one inside ID and one outside ID for the scoped stream timing.',
+  );
+
+  const expected = {};
+  for (const entity of ENTITIES) expected[entity] = batches[entity].inside;
+  const channel = contracts.entityEventsChannel(customerId);
+  const publish = (event) => redis.publish(channel, JSON.stringify(event));
+  const rows = [];
+
+  for (const count of sessions) {
+    // One session per reader (guard T4): every reader carries its own cookie.
+    const cookies = [];
+    for (let index = 0; index < count; index += 1) {
+      const reader = { cookie: null, csrfToken: null };
+      await signInReviewIdentity({
+        request,
+        ca,
+        publicOrigin,
+        identity,
+        session: reader,
+      });
+      cookies.push(reader.cookie);
+    }
+    const taken = await timeStreamOperation({
+      operation: `scoped-stream-${count}`,
+      readers: count,
+      openStream: async (index) => {
+        try {
+          return await openReader({
+            ca,
+            publicOrigin,
+            cookie: cookies[index],
+            expected,
+            refuseOutside: true,
+            timeoutMs,
+          });
+        } catch (error) {
+          throw new Error(
+            `The ${count}-session scoped reader answered: ${error.message}`,
+          );
+        }
+      },
+      closeStream: (state) => state.stream.destroy(),
+      makeEvent: (entity) =>
+        eventShape(contracts.entityEventSchema, {
+          jobId: randomUUID(),
+          entityType: entity,
+          ids: batches[entity].ids,
+        }),
+      publish,
+      entities: timed,
+      timeoutMs,
+    });
+    for (const entity of timed) {
+      assert.equal(taken[entity].length, SAMPLES);
+      rows.push({
+        operation: `scoped-stream-${count}`,
+        entity: PLURAL[entity],
+        sessions: count,
+        samples: taken[entity].length,
+        warmups: WARMUPS,
+        inside: batches[entity].inside.length,
+        outside: batches[entity].outside.length,
+        ...summarize(taken[entity]),
+      });
+    }
+    process.stdout.write(
+      `scoped stream timing: scoped-stream-${count} done, ${rows.length} rows\n`,
+    );
+  }
+
+  const entities = {};
+  for (const entity of ENTITIES)
+    entities[PLURAL[entity]] = {
+      ...batches[entity].counts,
+      skipped: !timed.includes(entity),
+    };
+  const record = cleanRecord(
+    {
+      commit: execFileSync('git', ['rev-parse', 'HEAD'], {
+        encoding: 'utf8',
+      }).trim(),
+      date: new Date().toISOString(),
+      nodeVersion: process.version,
+      cpuModel: os.cpus()[0].model,
+      cpuCount: os.cpus().length,
+      identity,
+      sessions,
+      entities,
+      operations: rows,
+    },
+    customerId,
+  );
+  const folder = process.env.CC_ENTITY_KIT_TIMING_OUTPUT ?? DEFAULT_OUTPUT;
+  await mkdir(folder, { recursive: true });
+  await writeFile(
+    join(folder, `scoped-stream-timing-${identity}.json`),
+    `${JSON.stringify(record, null, 2)}\n`,
+    { mode: 0o600 },
+  );
+  return record;
+}
+
+/**
+ * Time the access reads of S1 design section 5 at the E4 maxima of the OU design:
+ * `access-roles`, `access-collections`, `access-assignments` with `limit` 100,
+ * `access-org-units`, and `access-me`, and then `access-me` as `scopedIdentity`.
+ *
+ * Setup runs as the `administrator` through the access write routes and the
+ * contract schemas of the commit under test, outside every timed span: roles until
+ * the list holds `ACCESS_LIMITS.roles`, collections until the list holds
+ * `ACCESS_LIMITS.collections`, and assignments of the scoped identity until it
+ * holds `ACCESS_LIMITS.assignmentsPerPrincipal`. Each collection holds one unit of
+ * `GET /api/access/org-units`, in list order, with Include descendants. A
+ * `limit-reached` answer before the count stops the pass.
+ *
+ * The new assignments change the scope of the scoped identity, so the pass runs
+ * after every scoped pass of the run. `cleanRecord` applies, so the record holds
+ * no customer, email, URL, or path.
+ */
+export async function measureAccessReadTiming({
+  request,
+  ca,
+  publicOrigin,
+  scopedIdentity,
+}) {
+  const contracts = await contractsOfTheCommit();
+  const access = contracts.access;
+  const administrator = reviewSession({
+    request,
+    ca,
+    publicOrigin,
+    identity: 'administrator',
+  });
+  await administrator.signIn();
+
+  // The customer of the record guard. The pass reads it and starts no sync.
+  const syncAnswer = await administrator.callWithSignIn('/api/devices/sync');
+  assert.equal(syncAnswer.status, 200, syncAnswer.text);
+  const customer = JSON.parse(syncAnswer.text).sync.customerId;
+  assert.equal(typeof customer, 'string');
+
+  const read = async (path) => {
+    const answer = await administrator.callWithSignIn(path);
+    assert.equal(answer.status, 200, answer.text);
+    return JSON.parse(answer.text);
+  };
+  /** One access write of the setup. A limit answer before the count stops the pass. */
+  const create = async (path, body, limit) => {
+    const answer = await administrator.callWithSignIn(path, {
+      method: 'POST',
+      body,
+    });
+    if (refusalReason(answer) === 'limit-reached')
+      throw new Error(
+        `The ${limit} limit answered limit-reached before the E4 maximum.`,
+      );
+    assert.equal(answer.status, 201, answer.text);
+    return answer;
+  };
+
+  // Roles: the list includes the two built-in roles (E4, default 18).
+  const rolesBefore = access.roleList.parse(await read('/api/access/roles'));
+  for (let index = rolesBefore.items.length; index < access.limits.roles; index++)
+    await create(
+      '/api/access/roles',
+      access.createRole.parse({
+        name: `Timing role ${index}`,
+        permissions: ['devices:read'],
+      }),
+      'role',
+    );
+  const roles = access.roleList.parse(await read('/api/access/roles'));
+  assert.equal(
+    roles.items.length,
+    access.limits.roles,
+    'The role list does not hold the E4 maximum after the setup.',
+  );
+
+  // Collections: each holds one unit of the list, in list order, with descendants.
+  const units = access.orgUnits.parse(await read('/api/access/org-units'));
+  assert.ok(units.units.length > 0, 'The hierarchy holds no OrgUnit.');
+  const collectionsBefore = access.collectionList.parse(
+    await read('/api/access/collections'),
+  );
+  for (
+    let index = collectionsBefore.items.length;
+    index < access.limits.collections;
+    index++
+  )
+    await create(
+      '/api/access/collections',
+      access.createCollection.parse({
+        name: `Timing collection ${index}`,
+        entries: [
+          {
+            orgUnitId: units.units[index % units.units.length].orgUnitId,
+            includeDescendants: true,
+          },
+        ],
+      }),
+      'collection',
+    );
+  const collections = access.collectionList.parse(
+    await read('/api/access/collections'),
+  );
+  assert.equal(
+    collections.items.length,
+    access.limits.collections,
+    'The collection list does not hold the E4 maximum after the setup.',
+  );
+
+  // Assignments of the scoped identity, on distinct collections (E4, 50).
+  const scoped = reviewSession({
+    request,
+    ca,
+    publicOrigin,
+    identity: scopedIdentity,
+  });
+  await scoped.signIn();
+  const sessionAnswer = await scoped.callWithSignIn('/api/auth/session');
+  assert.equal(sessionAnswer.status, 200, sessionAnswer.text);
+  const scopedId = JSON.parse(sessionAnswer.text).identity?.id;
+  assert.equal(
+    typeof scopedId,
+    'string',
+    'The scoped identity of the access read timing holds no principal ID.',
+  );
+  const buildingTechnician = roles.items.find(
+    (role) => role.name === 'Building Technician',
+  );
+  assert.ok(
+    buildingTechnician,
+    'The role list holds no Building Technician role.',
+  );
+  const minePath = `/api/access/assignments?limit=100&principalId=${scopedId}`;
+  const mineBefore = access.assignmentPage.parse(await read(minePath));
+  // A collection that the scoped identity already holds is no new assignment.
+  const heldCollections = new Set(
+    mineBefore.items
+      .map((row) => row.collection?.collectionId)
+      .filter((value) => typeof value === 'string'),
+  );
+  const fresh = collections.items.filter(
+    (item) => !heldCollections.has(item.collectionId),
+  );
+  assert.ok(
+    fresh.length >= access.limits.assignmentsPerPrincipal - mineBefore.total,
+    'The collection list names too few collections for the scoped assignments.',
+  );
+  let held = mineBefore.total;
+  while (held < access.limits.assignmentsPerPrincipal) {
+    await create(
+      '/api/access/assignments',
+      access.createAssignment.parse({
+        principalId: scopedId,
+        roleId: buildingTechnician.roleId,
+        collectionId: fresh[held % fresh.length].collectionId,
+      }),
+      'assignment',
+    );
+    held += 1;
+  }
+  const mine = access.assignmentPage.parse(await read(minePath));
+  assert.equal(
+    mine.total,
+    access.limits.assignmentsPerPrincipal,
+    'The scoped identity does not hold the E4 assignment maximum after the setup.',
+  );
+
+  // The counts every timed read must keep.
+  const everyAssignment = access.assignmentPage.parse(
+    await read('/api/access/assignments?limit=100'),
+  );
+  const counts = {
+    roles: roles.items.length,
+    collections: collections.items.length,
+    entries: collections.items.reduce((sum, item) => sum + item.entryCount, 0),
+    assignments: mine.total,
+    assignmentsEveryPrincipal: everyAssignment.total,
+    orgUnits: units.units.length,
+  };
+
+  const verify = {
+    'access-roles': (answer) => {
+      assert.equal(answer.status, 200, answer.text);
+      const value = access.roleList.parse(JSON.parse(answer.text));
+      assert.equal(value.items.length, counts.roles);
+    },
+    'access-collections': (answer) => {
+      assert.equal(answer.status, 200, answer.text);
+      const value = access.collectionList.parse(JSON.parse(answer.text));
+      assert.equal(value.items.length, counts.collections);
+    },
+    'access-assignments': (answer) => {
+      assert.equal(answer.status, 200, answer.text);
+      const value = access.assignmentPage.parse(JSON.parse(answer.text));
+      assert.equal(value.total, counts.assignmentsEveryPrincipal);
+    },
+    'access-org-units': (answer) => {
+      assert.equal(answer.status, 200, answer.text);
+      const value = access.orgUnits.parse(JSON.parse(answer.text));
+      assert.equal(value.units.length, counts.orgUnits);
+    },
+    'access-me': (answer) => {
+      assert.equal(answer.status, 200, answer.text);
+      access.me.parse(JSON.parse(answer.text));
+    },
+  };
+  const plan = [
+    ['access-roles', '/api/access/roles'],
+    ['access-collections', '/api/access/collections'],
+    ['access-assignments', '/api/access/assignments?limit=100'],
+    ['access-org-units', '/api/access/org-units'],
+    ['access-me', '/api/access/me'],
+  ];
+  /** One timed sample: the span covers the request only, never a 401 repeat. */
+  const timeRead = async (owner, path, check) => {
+    for (;;) {
+      const started = process.hrtime.bigint();
+      const answer = await owner.call(path);
+      const elapsed = Number(process.hrtime.bigint() - started) / 1e6;
+      if (answer.status === 401) {
+        await owner.signIn();
+        continue;
+      }
+      check(answer);
+      return elapsed;
+    }
+  };
+  /** The scoped read answers the assignment maximum that the setup reached. */
+  const verifyScopedMe = (answer) => {
+    assert.equal(answer.status, 200, answer.text);
+    const value = access.me.parse(JSON.parse(answer.text));
+    assert.equal(
+      value.assignments.length,
+      counts.assignments,
+      'The scoped access read does not answer the E4 assignment maximum.',
+    );
+  };
+
+  const rows = [];
+  for (const [operation, path] of plan) {
+    const taken = [];
+    for (let index = 0; index < WARMUPS + SAMPLES; index += 1) {
+      const elapsed = await timeRead(
+        administrator,
+        path,
+        verify[operation],
+      );
+      if (index >= WARMUPS) taken.push(elapsed);
+    }
+    assert.equal(taken.length, SAMPLES);
+    rows.push({
+      operation,
+      identity: 'administrator',
+      samples: taken.length,
+      warmups: WARMUPS,
+      ...summarize(taken),
+    });
+    process.stdout.write(
+      `access read timing: ${operation} done, ${rows.length} rows\n`,
+    );
+  }
+  // The access read of the scoped identity runs last: its new assignments changed
+  // its scope (S1 design section 5).
+  const scopedTaken = [];
+  for (let index = 0; index < WARMUPS + SAMPLES; index += 1) {
+    const elapsed = await timeRead(scoped, '/api/access/me', verifyScopedMe);
+    if (index >= WARMUPS) scopedTaken.push(elapsed);
+  }
+  assert.equal(scopedTaken.length, SAMPLES);
+  rows.push({
+    operation: 'access-me',
+    identity: scopedIdentity,
+    samples: scopedTaken.length,
+    warmups: WARMUPS,
+    assignments: counts.assignments,
+    ...summarize(scopedTaken),
+  });
+
+  const record = cleanRecord(
+    {
+      commit: execFileSync('git', ['rev-parse', 'HEAD'], {
+        encoding: 'utf8',
+      }).trim(),
+      date: new Date().toISOString(),
+      nodeVersion: process.version,
+      cpuModel: os.cpus()[0].model,
+      cpuCount: os.cpus().length,
+      scopedIdentity,
+      limits: {
+        roles: access.limits.roles,
+        collections: access.limits.collections,
+        entries: access.limits.entries,
+        assignmentsPerPrincipal: access.limits.assignmentsPerPrincipal,
+      },
+      counts,
+      operations: rows,
+    },
+    customer,
+  );
+  const folder = process.env.CC_ENTITY_KIT_TIMING_OUTPUT ?? DEFAULT_OUTPUT;
+  await mkdir(folder, { recursive: true });
+  await writeFile(
+    join(folder, 'access-read-timing.json'),
     `${JSON.stringify(record, null, 2)}\n`,
     { mode: 0o600 },
   );
