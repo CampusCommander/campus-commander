@@ -325,4 +325,24 @@ describe('the write entries keep their grants', () => {
     // No note box renders for a person who holds no grant (state 17).
     expect(element.querySelector('.action-note')).toBeNull();
   });
+
+  /**
+   * The isolated cases of U4: the read and bulk grants alone open the menu and satisfy the
+   * shared prerequisites, so only the write grant of the named entry can refuse it. Each
+   * target gate has its own check, because a combined drop can fail through another entry.
+   */
+  it.each(['Update device', 'Send command', 'Change status', 'Import'])(
+    'keeps %s disabled when only its own write grant is missing (U4)',
+    async (name) => {
+      const { menuItem, openBulk } = setup({
+        grants: ['devices:read', 'devices:bulk-actions'],
+        coverage: [
+          { action: 'devices:read', coverage: 'scoped' },
+          { action: 'devices:bulk-actions', coverage: 'scoped' },
+        ],
+      });
+      await openBulk();
+      expect(menuItem(name)?.disabled).toBe(true);
+    },
+  );
 });

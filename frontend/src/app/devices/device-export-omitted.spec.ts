@@ -131,20 +131,29 @@ function setup(options: {
   omittedCount?: number;
   /** The detail that a later job read answers, for the another-display-ID check. */
   nextDetail?: JobDetail;
+  /** Hold the second detail answer, so the shown display ID fence is observable alone. */
+  holdNextDetail?: boolean;
 }) {
   const session = signal<{ identity: { id: string } }>({
     identity: { id: person.id },
   });
   let detailReads = 0;
+  let releaseHold: () => void = () => undefined;
+  const hold = new Promise<void>((resolve) => {
+    releaseHold = resolve;
+  });
   const request = vi.fn(async (path: string) => {
     if (path === '/api/google/drive') return response(sheetAccessAvailable);
     if (path.startsWith('/api/jobs/')) {
-      detailReads += 1;
-      return response(
-        detailReads === 1
+      // Capture the read index before any await: a shared counter re-read after it lets
+      // read 1 continue into read 2's hold.
+      const read = ++detailReads;
+      const body =
+        read === 1
           ? (options.detail ?? exportDetail())
-          : (options.nextDetail ?? options.detail ?? exportDetail()),
-      );
+          : (options.nextDetail ?? options.detail ?? exportDetail());
+      if (options.holdNextDetail && read === 2) await hold;
+      return response(body);
     }
     return receipt(options.omittedCount);
   });
@@ -204,6 +213,7 @@ function setup(options: {
     notes,
     text,
     request,
+    releaseNextDetail: () => releaseHold(),
   };
 }
 
@@ -285,10 +295,11 @@ describe('the store publishes the receipt count', () => {
     expect(store.omittedCount()).toBe(2);
   });
 
-  it('answers 0 for another display ID and for a new identity (U6)', async () => {
-    const { store, session, fixture, render, primary } = setup({
+  it('answers 0 for another display ID before its detail settles (U6)', async () => {
+    const { store, render, primary, releaseNextDetail } = setup({
       omittedCount: 2,
       nextDetail: finishedDetail('EXP-002'),
+      holdNextDetail: true,
     });
     store.openExport(48);
     await render();
@@ -296,11 +307,27 @@ describe('the store publishes the receipt count', () => {
     await render();
     expect(store.omittedCount()).toBe(2);
 
-    // Another job of another display ID retains no count, because only its receipt holds one.
+    // The detail read of EXP-002 is held. The shown display ID alone answers 0, so the
+    // retained job of EXP-001 cannot supply its count to another display ID.
     store.openJob('EXP-002');
-    await render();
     expect(store.displayId()).toBe('EXP-002');
     expect(store.omittedCount()).toBe(0);
+
+    // The detail retains EXP-002 without a count, because only its receipt holds one.
+    releaseNextDetail();
+    await render();
+    expect(store.omittedCount()).toBe(0);
+  });
+
+  it('answers 0 on a new identity while the receipt count is still 2 (U6)', async () => {
+    const { store, session, fixture, render, primary } = setup({
+      omittedCount: 2,
+    });
+    store.openExport(48);
+    await render();
+    primary()?.click();
+    await render();
+    expect(store.omittedCount()).toBe(2);
 
     // A new identity releases every retained job of the earlier person.
     session.set({ identity: { id: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb' } });

@@ -138,6 +138,20 @@ const frameRows = [
   },
 ] as const;
 
+/**
+ * The rest of page 1. The scenario selects the 100 rows of the page and 22 more (v2 notes
+ * `:151`), so the built footer reads the approved count of the page. These rows sit below the
+ * eight rows of the frame and the viewport.
+ */
+const pageFill = Array.from({ length: 100 - frameRows.length }, (_, index) => ({
+  serial: `06A${String(index + 1).padStart(4, '0')}`,
+  model: index % 3 === 0 ? 'Dell Chromebook 3100' : 'Dell Chromebook 3110',
+  asset: `SM-${1100 + index}`,
+  battery: index % 4 === 0 ? 'replace-soon' : 'normal',
+}));
+
+const pageRows = [...frameRows, ...pageFill];
+
 /** The battery answer of a frame row: its class, or no report. */
 function frameBattery(label: string) {
   if (label === 'no-report') return { status: 'no-report' };
@@ -149,7 +163,7 @@ function frameBattery(label: string) {
   };
 }
 
-const frameDevices = frameRows.map((row, index) => ({
+const pageDevices = pageRows.map((row, index) => ({
   deviceId: `device-${row.serial}`,
   serialNumber: row.serial,
   model: row.model,
@@ -323,7 +337,7 @@ async function world(page: Page, options: World) {
         selection?: unknown;
       };
       // The frame rows answer the first page; a later page is empty.
-      const rows = body.offset === 0 ? frameDevices.slice(0, body.limit) : [];
+      const rows = body.offset === 0 ? pageDevices.slice(0, body.limit) : [];
       return route.fulfill({
         json: {
           page: devicePageSchema.parse({
@@ -486,6 +500,10 @@ test.describe('the export omitted line', () => {
     // 420 matching and 455 total devices, and a receipt that answers an omitted count of 2.
     await world(page, { scoped: true, omittedCount: 2 });
     await openDevices(page);
+    // The page holds 100 selected rows, so the built footer reads the approved count.
+    await expect(
+      page.getByText('Selected on current page: 100', { exact: true }),
+    ).toBeVisible();
 
     const dialog = await startExport(page);
     const step = dialog.locator('.step');
