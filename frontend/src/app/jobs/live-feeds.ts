@@ -1,7 +1,11 @@
 import { DOCUMENT } from '@angular/common';
 import { Injectable, Injector, inject } from '@angular/core';
 import { AuthStore } from '../auth.store';
-import { JobStream, type JobEventSource } from './job-stream';
+import {
+  JobStream,
+  type JobEventSource,
+  type StreamOpenReason,
+} from './job-stream';
 
 /**
  * Every frame name of the one stream (`GET /api/events`). The stream carries the frame names
@@ -25,8 +29,10 @@ export interface LiveFeedHandlers {
   /**
    * Every open, including an open that this subscriber joined late.
    * `replaced` is true when the open belongs to a connection that replaced an earlier one.
+   * `reason` names the first open after a restart, such as `access-changed`. A later native
+   * reconnect of the same connection opens without a reason.
    */
-  opened: (replaced: boolean) => void;
+  opened: (replaced: boolean, reason?: StreamOpenReason) => void;
   /** One message of a requested event. */
   changed: (data: string) => void;
   /** Every close or lost connection. */
@@ -56,6 +62,8 @@ interface Feed {
   stream: JobStream;
   settle: () => void;
   ready: Promise<void>;
+  /** An access reload finished while the tab was hidden. The next visible open reports it. */
+  access: boolean;
 }
 
 /**
@@ -108,6 +116,7 @@ export class LiveFeeds {
         stream: null as unknown as JobStream,
         settle,
         ready,
+        access: false,
       };
       created.stream = new JobStream({
         open: () => created.owner.open(),
@@ -116,8 +125,13 @@ export class LiveFeeds {
         timeout: () => this.timeout,
         events: () => STREAM_EVENTS,
         settled: () => created.settle(),
-        opened: (replaced) => {
-          for (const item of created.subscribers) item.opened(replaced);
+        opened: (replaced, reason) => {
+          for (const item of created.subscribers) {
+            // An ordinary open keeps its one argument, so a subscriber reads the reason only
+            // when a restart supplied one.
+            if (reason) item.opened(replaced, reason);
+            else item.opened(replaced);
+          }
         },
         changed: (name, data) => {
           // The frame names a change of the caller's access. It reaches no subscriber: the
@@ -154,6 +168,8 @@ export class LiveFeeds {
       close: () => this.release(feed as Feed, subscriber),
       restart: () => {
         if (this.feeds.get(url) !== feed) return;
+        // A new person needs a new stream. An access reload of the earlier person ends here.
+        feed.access = false;
         if (this.hidden) feed.stream.stop();
         else feed.stream.restart();
       },
@@ -181,8 +197,13 @@ export class LiveFeeds {
       this.restoring = undefined;
       if (!restored) return;
       if (this.feeds.get(feed.url) !== feed) return;
-      if (this.hidden) return;
-      feed.stream.restart();
+      // A hidden tab holds no connection. The reason waits for its next visible open.
+      if (this.hidden) {
+        feed.access = true;
+        return;
+      }
+      // The restart names its reason, so each subscriber reloads the rows of the new access.
+      feed.stream.restart('access-changed');
     });
   }
 
@@ -206,7 +227,11 @@ export class LiveFeeds {
     this.hidden = hidden;
     for (const feed of this.feeds.values()) {
       if (hidden) feed.stream.stop();
-      else feed.stream.start();
+      else if (feed.access) {
+        // The access reload lost its restart while hidden. This open reports it once.
+        feed.access = false;
+        feed.stream.restart('access-changed');
+      } else feed.stream.start();
     }
   };
 }

@@ -9,6 +9,9 @@ const CLOSED = 2;
 /** Whether a connection may open. `retry` waits again. `stop` leaves it closed. */
 export type StreamGate = 'open' | 'retry' | 'stop';
 
+/** Why a connection opened. `access-changed` marks the open after an access reload. */
+export type StreamOpenReason = 'access-changed';
+
 export interface JobStreamOptions {
   /** Opens one stream to the feed. */
   open: () => JobEventSource;
@@ -34,8 +37,10 @@ export interface JobStreamOptions {
   /**
    * Every stream open, first or after a reconnect, resynchronizes the reader (section 3.4).
    * `replaced` is true when this open belongs to a connection that replaced an earlier one.
+   * `reason` names the first open after a restart, such as `access-changed`. A later native
+   * reconnect of the same connection opens without a reason.
    */
-  opened: (replaced: boolean) => void;
+  opened: (replaced: boolean, reason?: StreamOpenReason) => void;
   /** One message payload of a requested event. */
   changed: (name: string, data: string) => void;
   /** Every close or lost connection. Live updates end until the next open. */
@@ -62,6 +67,11 @@ export class JobStream {
   private attempt = 0;
   /** The connections that this stream has opened. A later one replaced an earlier one. */
   private sources = 0;
+  /**
+   * The restart reason that the next successful open reports, such as `access-changed`.
+   * A replacement that closes before it opens keeps the reason for the open that follows.
+   */
+  private pending: StreamOpenReason | undefined;
 
   constructor(private readonly options: JobStreamOptions) {}
 
@@ -90,7 +100,9 @@ export class JobStream {
   }
 
   /** Replaces the open stream, as a new person needs a new session cookie. */
-  restart(): void {
+  restart(reason?: StreamOpenReason): void {
+    // The reason belongs to this restart, so a restart without one clears an undelivered one.
+    this.pending = reason;
     this.close();
     clearTimeout(this.reopenTimer);
     this.reopenTimer = undefined;
@@ -148,6 +160,7 @@ export class JobStream {
       return;
     }
     if (result === 'retry') {
+      // The pending reason waits for the open that this retry reaches.
       this.scheduleReopen();
       return;
     }
@@ -166,7 +179,12 @@ export class JobStream {
       this.isOpen = true;
       this.attempts = 0;
       this.watch();
-      this.options.opened(replaced);
+      // The reason belongs to the first open after its restart. A native reconnect of this
+      // same connection opens on the ordinary path.
+      const reason = this.pending;
+      this.pending = undefined;
+      if (reason) this.options.opened(replaced, reason);
+      else this.options.opened(replaced);
     });
     stream.addEventListener('ping', () => {
       if (current()) this.watch();

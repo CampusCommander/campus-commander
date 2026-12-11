@@ -55,6 +55,7 @@ import {
 } from '../entity-kit/entity-selection';
 import { ConnectionStore } from '../google-connection/connection.store';
 import { LiveFeeds } from '../jobs/live-feeds';
+import type { StreamOpenReason } from '../jobs/job-stream';
 import {
   DEVICE_GRID_ID,
   GROUP_LIMIT,
@@ -277,7 +278,7 @@ export class DevicesStore {
   private readonly feed = new EntityFeed(deviceDescriptor, {
     feeds: this.feeds,
     open: () => this.eventSource('/api/events'),
-    opened: (replaced) => this.onStreamOpen(replaced),
+    opened: (replaced, reason) => this.onStreamOpen(replaced, reason),
     event: (event) => this.applyEvent(event),
     frame: (data) => this.onEvent(data),
     closed: () => {
@@ -893,13 +894,15 @@ export class DevicesStore {
    * A shared connection opened. The status read before the subscription answers for the first
    * open of a replaced connection; a client that replaces the connection reads the status before
    * it follows the device events again (S1 to S5, D12). A native reconnect reuses the connection.
+   * An `access-changed` open reloads the grid, because the sync status did not change (N10).
    */
-  private onStreamOpen(replaced: boolean): void {
+  private onStreamOpen(replaced: boolean, reason?: StreamOpenReason): void {
     const first = !this.streamOpened;
     this.streamOpened = true;
     const generation = ++this.openGeneration;
+    const access = reason === 'access-changed';
     // A first open after the subscription read has the status it needs. Every other open reads.
-    const read = !(first && this.dropped === null) && replaced;
+    const read = !(first && this.dropped === null) && (replaced || access);
     if (read) {
       this.holding = true;
       // This open answers for the status itself. An admission that is still in flight is obsolete.
@@ -908,13 +911,20 @@ export class DevicesStore {
       // The open's read is the current decision for this person. No handover answers for it.
       this.recoveryEpoch = null;
     }
-    void this.afterOpen(generation, first, read);
+    if (access) {
+      // The new access changed the rows and counts, not the sync status. The grid reloads on
+      // the path that a completed full sync uses (N10).
+      this.dropped = null;
+      this.revision.update((value) => value + 1);
+    }
+    void this.afterOpen(generation, first, read, access);
   }
 
   private async afterOpen(
     generation: number,
     first: boolean,
     read: boolean,
+    access: boolean,
   ): Promise<void> {
     // Only a first open with no closed stream behind it has missed no event.
     if (first && this.dropped === null) {
@@ -935,7 +945,7 @@ export class DevicesStore {
       }
       this.clearStatusRetry();
     }
-    await this.reconcile();
+    await this.reconcile(access);
     if (generation !== this.openGeneration) return;
     this.releaseHeld();
   }
@@ -1021,8 +1031,10 @@ export class DevicesStore {
   /**
    * After a reconnect: a status read after the open, every held row, and the counts (D12).
    * A closed feed loses events, so any held row can have changed. Its stale tag is not enough.
+   * An access-changed open already reloaded the grid on its own path. Its status read still
+   * answers the denial gate and keeps the sync state current.
    */
-  private async reconcile(): Promise<void> {
+  private async reconcile(access = false): Promise<void> {
     // The reopen read ran before this stream subscribed, so a full sync can end unseen in between.
     // This read runs after the open. It compares against the status from before the drop.
     const baseline = this.dropped;
@@ -1046,6 +1058,8 @@ export class DevicesStore {
       this.dropped = { state: before };
       return;
     }
+    // The access-changed open reloaded the grid before this read. A second loader would race it.
+    if (access) return;
     if (ended) {
       this.revision.update((value) => value + 1);
       return;
