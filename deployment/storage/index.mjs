@@ -5,11 +5,6 @@ import { resolve } from 'node:path';
 
 const uuid =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
-const DAY_MS = 86_400_000;
-const MAX_RETENTION_DAYS = 3660;
-
-/** The retention of an export file, an import upload, a report, and a plan (design section 4). */
-export const ARTIFACT_RETENTION_DAYS = 30;
 
 function identity(value) {
   if (typeof value !== 'string' || !uuid.test(value))
@@ -37,47 +32,6 @@ function match(row, expected) {
       'Artifact publication identity or integrity metadata differs.',
     );
   }
-}
-
-/**
- * Resolve the stored retention. The caller passes a day count to keep the artifact that many
- * days, or an explicit deadline. No retention leaves the column null.
- */
-function retention({ retentionDays = null, retentionUntil = null }) {
-  if (retentionDays !== null) {
-    if (
-      retentionUntil !== null ||
-      !Number.isInteger(retentionDays) ||
-      retentionDays < 1 ||
-      retentionDays > MAX_RETENTION_DAYS
-    )
-      throw new Error('Invalid artifact retention.');
-    return new Date(Date.now() + retentionDays * DAY_MS).toISOString();
-  }
-  if (retentionUntil === null) return null;
-  if (
-    typeof retentionUntil !== 'string' ||
-    Number.isNaN(Date.parse(retentionUntil))
-  )
-    throw new Error('Invalid artifact retention.');
-  return new Date(retentionUntil).toISOString();
-}
-
-/**
- * Remove each expired artifact that the store accepts. A referenced artifact, a current writer,
- * and a failed removal wait for the next sweep. Returns the number of removed artifacts.
- */
-export async function purgeRows(rows, remove) {
-  let removed = 0;
-  for (const row of rows) {
-    try {
-      if (await remove({ artifactId: row.id, attemptId: row.attempt_id }))
-        removed += 1;
-    } catch {
-      // A racing writer or a failed removal leaves the artifact for the next sweep.
-    }
-  }
-  return removed;
 }
 
 /**
@@ -291,14 +245,6 @@ async function initializeStore({ pool, root, backend = 'local' }) {
       return true;
     });
   }
-  async function purgeExpired() {
-    if (closed) return 0;
-    const { rows } = await pool.query(
-      `SELECT id, attempt_id FROM cc.artifacts
-        WHERE retention_until <= now() ORDER BY retention_until`,
-    );
-    return purgeRows(rows, remove);
-  }
 
   return {
     async checkHealth() {
@@ -342,8 +288,6 @@ async function initializeStore({ pool, root, backend = 'local' }) {
         schemaVersion,
         expectedSizeBytes,
         expectedSha256,
-        retentionUntil = null,
-        retentionDays = null,
       },
       source,
     ) {
@@ -357,7 +301,6 @@ async function initializeStore({ pool, root, backend = 'local' }) {
         !/^[a-f0-9]{64}$/.test(expectedSha256)
       )
         throw new Error('Invalid artifact integrity metadata.');
-      const expires = retention({ retentionDays, retentionUntil });
       const row = {
         id: artifactId,
         attempt_id: attemptId,
@@ -393,10 +336,10 @@ async function initializeStore({ pool, root, backend = 'local' }) {
         }
         await client.query(
           `INSERT INTO cc.artifacts(id,attempt_id,backend,locator,schema_version,size_bytes,sha256,retention_until,active)
-          VALUES ($1,$2,$3,$4,$5,$6,$7,$8,true)
+          VALUES ($1,$2,$3,$4,$5,$6,$7,NULL,true)
           ON CONFLICT (id) DO UPDATE SET attempt_id=EXCLUDED.attempt_id, backend=EXCLUDED.backend, locator=EXCLUDED.locator,
             schema_version=EXCLUDED.schema_version,size_bytes=EXCLUDED.size_bytes,sha256=EXCLUDED.sha256,
-            retention_until=EXCLUDED.retention_until, active=true`,
+            retention_until=NULL, active=true`,
           [
             artifactId,
             attemptId,
@@ -405,7 +348,6 @@ async function initializeStore({ pool, root, backend = 'local' }) {
             schemaVersion,
             expectedSizeBytes,
             expectedSha256,
-            expires,
           ],
         );
         await client.query('COMMIT');
@@ -486,8 +428,6 @@ async function initializeStore({ pool, root, backend = 'local' }) {
         attemptId = randomUUID(),
         schemaVersion,
         maxBytes,
-        retentionUntil = null,
-        retentionDays = null,
       },
       source,
     ) {
@@ -500,7 +440,6 @@ async function initializeStore({ pool, root, backend = 'local' }) {
         maxBytes < 0
       )
         throw new Error('Invalid artifact stream metadata.');
-      const expires = retention({ retentionDays, retentionUntil });
       const row = {
         id: artifactId,
         attempt_id: attemptId,
@@ -534,11 +473,11 @@ async function initializeStore({ pool, root, backend = 'local' }) {
         }
         await client.query(
           `INSERT INTO cc.artifacts(id,attempt_id,backend,locator,schema_version,size_bytes,sha256,retention_until,active)
-          VALUES ($1,$2,$3,$4,$5,NULL,NULL,$6,true)
+          VALUES ($1,$2,$3,$4,$5,NULL,NULL,NULL,true)
           ON CONFLICT (id) DO UPDATE SET attempt_id=EXCLUDED.attempt_id, backend=EXCLUDED.backend, locator=EXCLUDED.locator,
             schema_version=EXCLUDED.schema_version,size_bytes=NULL,sha256=NULL,
-            retention_until=EXCLUDED.retention_until, active=true`,
-          [artifactId, attemptId, backend, row.locator, schemaVersion, expires],
+            retention_until=NULL, active=true`,
+          [artifactId, attemptId, backend, row.locator, schemaVersion],
         );
         await client.query('COMMIT');
         reserved = true;
@@ -598,8 +537,6 @@ async function initializeStore({ pool, root, backend = 'local' }) {
         attemptId = randomUUID(),
         schemaVersion,
         maxBytes,
-        retentionUntil = null,
-        retentionDays = null,
       },
       source,
     ) {
@@ -614,7 +551,6 @@ async function initializeStore({ pool, root, backend = 'local' }) {
         maxBytes < 0
       )
         throw new Error('Invalid artifact stream metadata.');
-      const expires = retention({ retentionDays, retentionUntil });
       const row = {
         id: artifactId,
         attempt_id: attemptId,
@@ -642,11 +578,11 @@ async function initializeStore({ pool, root, backend = 'local' }) {
       }
       await client.query(
         `INSERT INTO cc.artifacts(id,attempt_id,backend,locator,schema_version,size_bytes,sha256,retention_until,active)
-          VALUES ($1,$2,$3,$4,$5,NULL,NULL,$6,true)
+          VALUES ($1,$2,$3,$4,$5,NULL,NULL,NULL,true)
           ON CONFLICT (id) DO UPDATE SET attempt_id=EXCLUDED.attempt_id, backend=EXCLUDED.backend, locator=EXCLUDED.locator,
             schema_version=EXCLUDED.schema_version,size_bytes=NULL,sha256=NULL,
-            retention_until=EXCLUDED.retention_until, active=true`,
-        [artifactId, attemptId, backend, row.locator, schemaVersion, expires],
+            retention_until=NULL, active=true`,
+        [artifactId, attemptId, backend, row.locator, schemaVersion],
       );
       let written = false;
       try {
@@ -763,7 +699,6 @@ async function initializeStore({ pool, root, backend = 'local' }) {
       await directory.sync();
       return true;
     },
-    purgeExpired,
     async close() {
       if (!closed) {
         closed = true;

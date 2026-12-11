@@ -178,7 +178,7 @@ const jobSql = `SELECT j.job_id,j.display_id,j.status,i.mode,i.source_name,i.sou
   WHERE j.customer_id=$3 AND j.display_id=$4 AND j.kind='device-import'`;
 
 /** The newest ready artifact of one job. The upload links it there; a revalidation moves it. */
-const sourceArtifactSql = `SELECT a.id,a.size_bytes,a.retention_until FROM cc.artifacts a
+const sourceArtifactSql = `SELECT a.id,a.size_bytes FROM cc.artifacts a
   WHERE a.job_id=$1::text AND a.publication_state='ready' ORDER BY a.created_at DESC LIMIT 1`;
 
 /** One job and the uploaded file that the same transaction links to it (design section 6). A Drive
@@ -515,7 +515,7 @@ export class DeviceImports {
   /**
    * Revalidate the stored file of a named job (state 19). The new job carries the requester of the
    * request, the mode and the file of the named job, and the status permissions that the requester
-   * holds now. A file past its retention answers 410.
+   * holds now. A job whose file row is gone answers 410.
    */
   async revalidate(
     session: SessionResponse,
@@ -529,15 +529,7 @@ export class DeviceImports {
         String(job['job_id']),
       ])
     ).rows[0];
-    const expiresAt = artifact ? measuredAt(artifact['retention_until']) : null;
-    if (
-      !artifact ||
-      (expiresAt !== null && Date.parse(expiresAt) <= this.clock())
-    )
-      throw new GoneException({
-        reason: 'source-expired',
-        ...(expiresAt === null ? {} : { expiresAt }),
-      });
+    if (!artifact) throw new GoneException({ reason: 'source-expired' });
     return this.createImport(
       session,
       current,

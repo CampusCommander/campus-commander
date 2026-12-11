@@ -478,7 +478,6 @@ export async function migrate(client, { runtimeRole, migrations } = {}) {
         cc.publish_job_batch_result(text,uuid,integer,uuid,integer,text,jsonb,boolean,timestamptz,jsonb),
         cc.release_job_batch(text,uuid,integer,uuid),
         cc.record_job_batch_failure(text,uuid,integer,uuid,text,text),
-        cc.mark_job_batch_result_retention(),
         cc.start_job_batch_polls(text) TO ${role}`);
     }
     if (migrations.some(({ id }) => id === '035-job-settings')) {

@@ -287,7 +287,6 @@ export async function qualifyDeviceExportImport({
     sizeBytes: 4096,
     rows,
     columns,
-    expiresAt: new Date(Date.now() + 30 * 24 * 3600 * 1000).toISOString(),
   });
   /** The file of a finished Sheet export (design section 6): an ID, a name, rows, and columns only. */
   const sheetFile = (rows = 3, columns = 10) => ({
@@ -749,7 +748,7 @@ export async function qualifyDeviceExportImport({
               schemaVersion: manifest.schemaVersion,
               sizeBytes: staged.at(-1).length,
               sha256: 'e'.repeat(64),
-              expiresAt: '2026-12-06T00:00:00.000Z',
+              expiresAt: null,
             };
           },
           async publish() {
@@ -1582,7 +1581,7 @@ export async function qualifyDeviceExportImport({
         assert.equal(detail.file_row_count, 3);
         assert.equal(detail.file_column_count, 10);
         assert.equal(Number(detail.file_size_bytes), 4096);
-        assert.notEqual(detail.file_expires_at, null);
+        assert.equal(detail.file_expires_at, null);
         // A repeat answers the stored status and writes nothing.
         const revision = header.revision;
         const repeat = await finishExport(
@@ -4046,7 +4045,7 @@ export async function qualifyDeviceExportImport({
       );
 
       await check(
-        'S5 the purge keeps write jobs and removes the lines and targets after 30 days',
+        'S5 the purge keeps every job, target, and line row after 30 days',
         async () => {
           await deviceFixture('S5-1');
           const exported = await createExport({
@@ -4109,11 +4108,10 @@ export async function qualifyDeviceExportImport({
              WHERE job_id=$1`,
             [recent.jobId],
           );
-          const purged = await result('SELECT cc.purge_jobs($1,$2) AS result', [
+          await result('SELECT cc.purge_jobs($1,$2) AS result', [
             customer,
             10000,
           ]);
-          assert.ok(purged >= 2, `the purge removed ${purged} jobs`);
           const lineRows = async (table, jobId) =>
             (
               await admin(
@@ -4123,14 +4121,14 @@ export async function qualifyDeviceExportImport({
             )[0].rows;
           assert.equal(
             await lineRows('device_export_targets', exported.receipt.jobId),
-            0,
+            1,
           );
           for (const table of [
             'device_import_changes',
             'device_import_rejections',
             'device_import_warnings',
           ])
-            assert.equal(await lineRows(table, imported.jobId), 0, table);
+            assert.equal(await lineRows(table, imported.jobId), 1, table);
           // The header and the plan state stay, and a 29-day report stays whole.
           assert.equal(
             (
@@ -4329,7 +4327,7 @@ export async function qualifyDeviceExportImport({
       );
 
       await check(
-        'a file that is unfinished, stale, missing, or another size answers no link',
+        'a file that is unfinished, missing, or another size answers no link, and a file past its retention links',
         async () => {
           const importer = await principal(importGrants());
           const before = await jobCount();
@@ -4337,11 +4335,6 @@ export async function qualifyDeviceExportImport({
             [
               'an unfinished upload',
               await seedArtifact({ state: 'staging' }),
-              2048,
-            ],
-            [
-              'a file past its retention',
-              await seedArtifact({ retention: '-1 day' }),
               2048,
             ],
             ['a missing file', randomUUID(), 2048],
@@ -4361,6 +4354,20 @@ export async function qualifyDeviceExportImport({
             await jobCount(),
             before,
             'a refused link creates no job',
+          );
+          // Design section 5.2 keeps every file, so a past retention links.
+          const kept = await seedArtifact({ retention: '-1 day' });
+          const linked = await createImport({
+            actor: importer,
+            artifactId: kept,
+            sizeBytes: 2048,
+          });
+          assert.equal(linked.outcome, 'created');
+          jobs.push(linked.receipt.jobId);
+          assert.equal(
+            (await artifactRow(kept)).job_id,
+            linked.receipt.jobId,
+            'the kept file links',
           );
         },
       );
@@ -5333,10 +5340,7 @@ export async function qualifyDeviceExportImport({
           assert.equal(Number(csvRow.file_size_bytes), csvFile.sizeBytes);
           assert.equal(csvRow.file_row_count, csvFile.rows);
           assert.equal(csvRow.file_column_count, csvFile.columns);
-          assert.equal(
-            csvRow.file_expires_at.getTime(),
-            new Date(csvFile.expiresAt).getTime(),
-          );
+          assert.equal(csvRow.file_expires_at, null);
           assert.equal(csvRow.spreadsheet_id, null);
           assert.equal(
             (await jobRow(csv.receipt.jobId)).phase,
@@ -5585,7 +5589,7 @@ export async function qualifyDeviceExportImport({
       );
 
       await check(
-        'S4 a source store that waits past its lease or its retention writes nothing',
+        'S4 a source store that waits past its lease writes nothing, and a past retention stores',
         async () => {
           const holder = await raceClient('postgres');
           const writer = await raceClient('cc-app');
@@ -5759,42 +5763,40 @@ export async function qualifyDeviceExportImport({
                 lapsedPublications,
                 `${sourceType} past its lease`,
               );
-              // The retention ends while the call waits on the artifact lock.
-              const expired = await create();
-              jobs.push(expired.receipt.jobId);
-              const expiredLease = randomUUID();
-              const expiredClaim = await claimImport(
-                expired.receipt.jobId,
-                expiredLease,
+              // A past retention no longer refuses the store (design section 5.2).
+              const kept = await create();
+              jobs.push(kept.receipt.jobId);
+              const keptLease = randomUUID();
+              const keptClaim = await claimImport(
+                kept.receipt.jobId,
+                keptLease,
               );
-              assert.equal(expiredClaim.outcome, 'claimed');
-              const expiredArtifact = await seedDriveArtifact(1024);
+              assert.equal(keptClaim.outcome, 'claimed');
+              const keptArtifact = await seedDriveArtifact(1024);
               await migrator.query(
-                "UPDATE cc.artifacts SET retention_until=clock_timestamp()+interval '1500 milliseconds' WHERE id=$1",
-                [expiredArtifact],
+                "UPDATE cc.artifacts SET retention_until=clock_timestamp()-interval '1 day' WHERE id=$1",
+                [keptArtifact],
               );
-              const expiredBefore = await jobRow(expired.receipt.jobId);
-              const expiredPublications = await publications(
-                expired.receipt.jobId,
-              );
-              const expiredCall = await storeWhileWaiting(
-                expired.receipt.jobId,
-                expiredLease,
-                expiredClaim.attempt,
-                expiredArtifact,
-                `the ${sourceType} store past its retention`,
+              const keptCall = await storeWhileWaiting(
+                kept.receipt.jobId,
+                keptLease,
+                keptClaim.attempt,
+                keptArtifact,
+                `the ${sourceType} store with a past retention`,
               );
               assert.equal(
-                (await expiredCall).error?.code,
-                '22023',
-                sourceType,
+                (await keptCall).value?.outcome,
+                'stored',
+                `${sourceType} stores a file past its old retention`,
               );
-              await refusesWrite(
-                expired.receipt.jobId,
-                expiredArtifact,
-                expiredBefore.revision,
-                expiredPublications,
-                `${sourceType} past its retention`,
+              assert.equal(
+                (
+                  await admin('SELECT job_id FROM cc.artifacts WHERE id=$1', [
+                    keptArtifact,
+                  ])
+                )[0].job_id,
+                kept.receipt.jobId,
+                `${sourceType} links the kept file`,
               );
             }
           } catch (error) {
