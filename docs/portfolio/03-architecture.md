@@ -3,7 +3,7 @@
 > Consolidated reference, subject to the 2026-09-17 owner reset.
 > [Current work](../current-work.md) controls execution. [Workflow gaps](../workflow-gaps.md) identifies disputed scope and missing decisions.
 
-**Status:** current planning baseline, revised 2026-09-05. See [05](05-decisions-and-open-questions.md) for decision status.
+**Status:** current planning baseline, revised 2026-09-05. See [05](05-decisions-and-open-questions.md) for decision status. On 2026-12-11 the [job execution technical design](../research/job-execution-technical-design.md#15-superseded-designs) superseded the job sections of this document where they conflict.
 
 This document integrates the [contractor review](../reviews/2026-09-04-contractor-report.md) and subsequent owner decisions.
 The [technical review](../reviews/2026-09-04-technical-change-instructions.md) preserves rationale and detailed change boundaries.
