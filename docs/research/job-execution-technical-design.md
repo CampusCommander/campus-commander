@@ -207,7 +207,7 @@ The row holds what the workflow needs [R11] and what the job visibility predicat
 | Column                   | Rule                                                                             | Source                                    |
 | ------------------------ | -------------------------------------------------------------------------------- | ----------------------------------------- |
 | `job_id`                 | `uuid` primary key. Names the `{jobId}` folder.                                  | R6                                        |
-| `display_id`             | The display ID with its prefix, for example `UPD-001`. Unchanged rule.           | Today, `mig/017-jobs.sql:16`              |
+| `display_id`             | The display ID with its prefix, for example `UPD-001`. Unchanged rule.           | Today, `mig/017-jobs.sql:17`              |
 | `customer_id`            | The customer.                                                                    | R11                                       |
 | `type`                   | The job type of section 7.                                                       | Flow                                      |
 | `workflow`               | The Kestra flow ID of the type.                                                  | Flow, R11                                 |
@@ -626,8 +626,6 @@ The previews follow the same rule after this change.
 Step 8 keeps the approval rule of `docs/portfolio/03-architecture.md:199`: changed targets or values invalidate approval.
 An in-grid edit list follows the same steps, with the edit list in place of the Redis selection.
 
-- A running execution holds some entities [Answer 4, Approval]. The grid cell of such an entity shows the pending marker over the cached value. The marker comes from the jobConfig data and the batch state of each running execution. Section 13 holds its read path.
-
 ### 8.1 Lost-update guard
 
 Today the edit preview reads each device from Google first (`api/src/app/devices/device-updates.controller.ts:140`).
@@ -643,7 +641,7 @@ No guard step runs. The last write that reaches Google wins [Answer 2, J2].
 - The Jobs page and the job page read the job, its executions, and the step and batch counts. Per-item detail comes from the batchResults files through the J17 cache.
 - No new event type exists. `job-changed` and `entity-batch` keep their contracts (`libs/application-contracts/src/lib/jobs.ts:662`, `libs/application-contracts/src/lib/entity-cache.ts:110`).
 - A scheduled job shows one row per execution on the job page. The layout needs a mockup [Q2].
-- Schedules keep the current view and edit permissions. No new permission exists [Answer 5].
+- A running execution holds some entities [Answer 4, Approval]. The grid cell of such an entity shows the pending marker over the cached value. The marker comes from the jobConfig data and the batch state of each running execution. Section 13 holds its read path.
 
 ## 10. Authorization
 
@@ -657,6 +655,7 @@ Authorization does not change.
 - The preview and confirm apply the person's OU coverage to the selection, as today. jobConfig holds only covered targets.
 - A scheduled execution runs for the schedule creator. The `begin` step revalidates the creator's grants and coverage. A failed check ends the execution with `permission-changed` (today's code, `mig/017-jobs.sql:44-48`).
 - Step endpoints keep the worker dispatch token (`kestra/job-batch.yaml:30`).
+- Schedules keep the current view and edit permissions. No new permission exists [Answer 5].
 
 ## 11. Audit hook
 
