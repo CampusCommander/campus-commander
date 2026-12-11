@@ -167,14 +167,17 @@ Every `path:line` citation of this section names `165e9aba`.
 
 ### Completion item 1
 
-| Part                                         | Evidence at `165e9aba`                                                                                                                                                                   | State                     |
-| -------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------- |
-| Case 1: 455 devices and three Smith OrgUnits | Walk step SA-01 (`frontend-e2e/walks/60-scoped-access.walk.ts:104`). The seed counts 455 devices (`deployment/operations/seed-access.mjs:129-131`, `docs/testing/client-review.md:133`). | Built. Owner walk pending |
-| Case 3: the rename of `/Schools/Smith`       | Walk step OA-05 (`frontend-e2e/walks/70-ou-access-review.walk.ts:762`).                                                                                                                  | Built. Owner walk pending |
-| States 13 to 15: refresh the OrgUnits        | Walk steps AC-04 (`frontend-e2e/walks/50-access.walk.ts:323`) and OA-05 (`frontend-e2e/walks/70-ou-access-review.walk.ts:762`).                                                          | Built. Owner walk pending |
-| State 16: in-scope Fleet Status counts       | Walk step SA-02 (`frontend-e2e/walks/60-scoped-access.walk.ts:151`).                                                                                                                     | Built. Owner walk pending |
-| State 17: the omitted line of an export      | Walk step OA-04 (`frontend-e2e/walks/70-ou-access-review.walk.ts:581`).                                                                                                                  | Built. Owner walk pending |
-| Live read-only checks L1 to L3               | No live check has run                                                                                                                                                                    | Owed                      |
+| Part                                         | Evidence at `165e9aba`                                                                                                                                                                   | State                                                         |
+| -------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------- |
+| Case 1: 455 devices and three Smith OrgUnits | Walk step SA-01 (`frontend-e2e/walks/60-scoped-access.walk.ts:104`). The seed counts 455 devices (`deployment/operations/seed-access.mjs:129-131`, `docs/testing/client-review.md:133`). | Approved 2026-12-11 ([S1 sign-off](#s1-sign-off--2026-12-11)) |
+| Case 3: the rename of `/Schools/Smith`       | Walk step OA-05 (`frontend-e2e/walks/70-ou-access-review.walk.ts:762`).                                                                                                                  | Approved 2026-12-11 ([S1 sign-off](#s1-sign-off--2026-12-11)) |
+| States 13 to 15: refresh the OrgUnits        | Walk steps AC-04 (`frontend-e2e/walks/50-access.walk.ts:323`) and OA-05 (`frontend-e2e/walks/70-ou-access-review.walk.ts:762`).                                                          | Approved 2026-12-11 ([S1 sign-off](#s1-sign-off--2026-12-11)) |
+| State 16: in-scope Fleet Status counts       | Walk step SA-02 (`frontend-e2e/walks/60-scoped-access.walk.ts:151`).                                                                                                                     | Approved 2026-12-11 ([S1 sign-off](#s1-sign-off--2026-12-11)) |
+| State 17: the omitted line of an export      | Walk step OA-04 (`frontend-e2e/walks/70-ou-access-review.walk.ts:581`).                                                                                                                  | Approved 2026-12-11 ([S1 sign-off](#s1-sign-off--2026-12-11)) |
+| Live read-only checks L1 to L3               | No live check has run                                                                                                                                                                    | Owed                                                          |
+
+The owner approved the five completion cases on 2026-12-11. Owner, in the main chat: "Yes, as built with the items below."
+The Evidence column keeps the build evidence, and the record claims no owner walk run.
 
 The [timing record](../validation/ou-access-timing/README.md) states:
 
