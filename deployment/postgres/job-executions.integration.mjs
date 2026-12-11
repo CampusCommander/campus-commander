@@ -1,0 +1,2320 @@
+import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
+
+/**
+ * Job execution slice 3: the schema of design sections 4.1 to 4.4, the status and write-once
+ * triggers of section 4, and the seven state functions of design section 6.2.
+ *
+ * Guards of the card, each with one check:
+ * G1  a function of another customer is refused with 22023 and writes nothing
+ * G2  a repeated Kestra execution answers the same row and writes nothing
+ * G3  a one-off job takes one start execution and refuses a schedule trigger
+ * G4  a schedule trigger needs an enabled schedule that is not past its end date
+ * G5  a job without a type refuses an execution
+ * G6  a lower or other attempt answers stale and leaves the batch row byte-identical
+ * G7  a repeated finish of a terminal batch answers done and keeps batches_done
+ * G8  every terminal status of every table refuses a further transition, also as the owner
+ * G9  every write-once column refuses a change, also as the owner, in the five tables
+ * G10 a step with open batches cannot become succeeded
+ * G11 a success status with an open step raises, and a failure status closes the open children
+ * G12 each state change raises the revision and adds one publication, with status_changed set
+ * G13 the runtime role holds no table privilege, holds the seven functions, and PUBLIC holds none
+ * G14 no table or new job column holds an entity ID, an entity value, JSON, or an array
+ * G15 the schedule shapes, bounds, minute precision, zone, and one schedule per job
+ */
+export async function qualifyJobExecutions({ runtime, migrator }) {
+  const results = [];
+  const failures = [];
+  const jobs = [];
+  const principals = [];
+  const seeded = { connection: false, credential: null, principal: null };
+  const issuer = 'https://jobs-execution.example.test';
+  const timezone = 'America/New_York';
+  const otherCustomer = 'C0othercustomer';
+  const admin = (text, values = []) =>
+    migrator.query(text, values).then((answer) => answer.rows);
+  const adminRow = (text, values = []) =>
+    migrator.query(text, values).then((answer) => answer.rows[0]);
+  const runtimeRow = (text, values = []) =>
+    runtime.query(text, values).then((answer) => answer.rows[0]);
+  const call = (text, values = []) =>
+    runtimeRow(text, values).then((row) => row.result);
+  const check = async (name, body) => {
+    try {
+      await body();
+      results.push(`${name}: pass`);
+    } catch (error) {
+      failures.push(name);
+      results.push(
+        `${name}: FAIL ${error.code ? `${error.code} ` : ''}${error.message} [${(
+          error.stack ?? ''
+        )
+          .split('\n')
+          .slice(1, 4)
+          .map((line) => line.trim())
+          .join(' | ')}]`,
+      );
+    }
+    await clean();
+    process.stderr.write(`check ${results.at(-1)}\n`);
+  };
+  const rejectCode = (promise, code) =>
+    assert.rejects(promise, (error) => {
+      assert.equal(
+        error.code,
+        code,
+        `expected SQLSTATE ${code}, got ${error.code}: ${error.message}`,
+      );
+      return true;
+    });
+
+  // The suite takes the connection of the run, and creates one example connection when it runs
+  // alone, as direct-grants.integration.mjs:269-304 does.
+  let connection = (
+    await adminRow('SELECT customer_id FROM cc.google_connection LIMIT 1')
+  )?.customer_id;
+  const requester = await principal('requester');
+  if (!connection) {
+    connection = 'C0jobexecfixture';
+    const credential = randomUUID();
+    await admin(
+      'INSERT INTO cc.google_credentials(id,generation,customer_id,envelope,client_id,delegated_subject) VALUES($1,6001,$2,NULL,$3,$4)',
+      [credential, connection, '123456', 'admin@example.org'],
+    );
+    seeded.credential = credential;
+    await admin(
+      `INSERT INTO cc.google_connection(customer_id,credential_id,generation,observation,observed_at,confirmed_by,encryption_key_id)
+       VALUES($1,$2,6001,$3::jsonb,clock_timestamp(),$4,'fixture-key')`,
+      [
+        connection,
+        credential,
+        JSON.stringify({
+          customerId: connection,
+          primaryDomain: 'example.org',
+          domains: [
+            {
+              name: 'example.org',
+              primary: true,
+              verified: true,
+              aliases: [],
+            },
+          ],
+        }),
+        requester,
+      ],
+    );
+    seeded.connection = true;
+  }
+  const customerId = connection;
+
+  async function principal(label) {
+    const id = randomUUID();
+    await admin(
+      'INSERT INTO cc.application_principals(id,issuer,subject,display_name) VALUES($1,$2,$3,$4)',
+      [id, issuer, id, `Jobs execution ${label}`],
+    );
+    principals.push(id);
+    if (!seeded.principal) seeded.principal = id;
+    return id;
+  }
+
+  let display = 990000;
+  const makeJob = async ({ typed = true } = {}) => {
+    const jobId = randomUUID();
+    display += 1;
+    await admin(
+      `INSERT INTO cc.jobs(job_id,display_id,customer_id,kind,scope_kind,status,requested_by,
+        generation,correlation_id,target_count,type,workflow,config_path)
+       VALUES($1,$2,$3,'device-update','devices','accepted',$4,1,$5,1,$6,$7,$8)`,
+      [
+        jobId,
+        `UPD-${display}`,
+        customerId,
+        requester,
+        randomUUID(),
+        typed ? 'deviceUpdate' : null,
+        typed ? 'device_update' : null,
+        typed ? `${jobId}/jobConfig.json` : null,
+      ],
+    );
+    jobs.push(jobId);
+    return jobId;
+  };
+
+  const startDate = new Date().toISOString().slice(0, 10);
+  const scheduleInsert = (jobId, over = {}) =>
+    admin(
+      `INSERT INTO cc.job_schedules(schedule_id,job_id,frequency,weekdays,week_interval,week_anchor,
+        month_edge,month_weekday,month_weekday_position,run_time,timezone,start_date,end_date,enabled,
+        kestra_flow_id,created_by,created_at,changed_at)
+       VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,
+         COALESCE($17::timestamptz,clock_timestamp()),COALESCE($18::timestamptz,clock_timestamp()))`,
+      [
+        over.schedule_id ?? randomUUID(),
+        jobId,
+        over.frequency ?? 'daily',
+        over.weekdays ?? null,
+        over.week_interval ?? null,
+        over.week_anchor ?? null,
+        over.month_edge ?? null,
+        over.month_weekday ?? null,
+        over.month_weekday_position ?? null,
+        over.run_time ?? '08:30',
+        over.timezone ?? timezone,
+        over.start_date === undefined ? startDate : over.start_date,
+        over.end_date ?? null,
+        over.enabled ?? true,
+        over.kestra_flow_id ?? 'schedule_daily',
+        over.created_by ?? requester,
+        over.created_at ?? null,
+        over.changed_at ?? null,
+      ],
+    );
+
+  const createExecution = (jobId, options = {}) =>
+    call('SELECT cc.create_job_execution($1,$2,$3,$4,$5) AS result', [
+      options.customer ?? customerId,
+      jobId,
+      options.trigger ?? 'start',
+      options.kestra ?? `kestra-${randomUUID()}`,
+      options.steps ?? ['split'],
+    ]);
+  const startStep = (executionId, step, items = null, customer = customerId) =>
+    call('SELECT cc.start_job_execution_step($1,$2,$3,$4) AS result', [
+      customer,
+      executionId,
+      step,
+      items,
+    ]);
+  const claimBatch = (
+    executionId,
+    step,
+    batch,
+    attempt,
+    customer = customerId,
+  ) =>
+    call('SELECT cc.claim_job_execution_batch($1,$2,$3,$4,$5) AS result', [
+      customer,
+      executionId,
+      step,
+      batch,
+      attempt,
+    ]);
+  const finishBatch = (
+    executionId,
+    step,
+    batch,
+    attempt,
+    status,
+    success,
+    failure,
+    customer = customerId,
+  ) =>
+    call(
+      'SELECT cc.finish_job_execution_batch($1,$2,$3,$4,$5,$6,$7,$8) AS result',
+      [customer, executionId, step, batch, attempt, status, success, failure],
+    );
+  const finishStep = (executionId, step, status, customer = customerId) =>
+    call('SELECT cc.finish_job_execution_step($1,$2,$3,$4) AS result', [
+      customer,
+      executionId,
+      step,
+      status,
+    ]);
+  const setAwaiting = (executionId, awaiting, customer = customerId) =>
+    call('SELECT cc.set_job_execution_awaiting($1,$2,$3) AS result', [
+      customer,
+      executionId,
+      awaiting,
+    ]);
+  const finalizeExecution = (
+    executionId,
+    status,
+    success,
+    failure,
+    code = null,
+    customer = customerId,
+  ) =>
+    call('SELECT cc.finalize_job_execution($1,$2,$3,$4,$5,$6) AS result', [
+      customer,
+      executionId,
+      status,
+      success,
+      failure,
+      code,
+    ]);
+
+  const executionText = (id) =>
+    adminRow(
+      'SELECT to_jsonb(e)::text AS row FROM cc.job_executions e WHERE e.execution_id=$1',
+      [id],
+    ).then((row) => row.row);
+  const stepText = (id, step) =>
+    adminRow(
+      'SELECT to_jsonb(s)::text AS row FROM cc.job_execution_steps s WHERE s.execution_id=$1 AND s.step_name=$2',
+      [id, step],
+    ).then((row) => row.row);
+  const batchText = (id, step, batch) =>
+    adminRow(
+      'SELECT to_jsonb(b)::text AS row FROM cc.job_execution_batches b WHERE b.execution_id=$1 AND b.step_name=$2 AND b.batch=$3',
+      [id, step, batch],
+    ).then((row) => row.row);
+  const revisionOf = async (jobId) =>
+    Number(
+      (
+        await adminRow(
+          'SELECT revision::int AS revision FROM cc.jobs WHERE job_id=$1',
+          [jobId],
+        )
+      ).revision,
+    );
+  const publicationsOf = async (jobId) =>
+    Number(
+      (
+        await adminRow(
+          'SELECT count(*)::int AS count FROM cc.job_publications WHERE job_id=$1',
+          [jobId],
+        )
+      ).count,
+    );
+  const stateOf = async (jobId) => ({
+    revision: await revisionOf(jobId),
+    publications: await publicationsOf(jobId),
+  });
+  const lastPublication = (jobId) =>
+    adminRow(
+      `SELECT status_changed FROM cc.job_publications WHERE job_id=$1
+        ORDER BY publication_id DESC LIMIT 1`,
+      [jobId],
+    );
+  const assertChange = async (jobId, before, statusChanged) => {
+    assert.equal(
+      await revisionOf(jobId),
+      before.revision + 1,
+      'revision raised',
+    );
+    assert.equal(
+      await publicationsOf(jobId),
+      before.publications + 1,
+      'one publication added',
+    );
+    assert.equal(
+      (await lastPublication(jobId)).status_changed,
+      statusChanged,
+      'the publication status_changed flag',
+    );
+  };
+  const assertNoWrite = async (jobId, row, before, text) => {
+    assert.deepEqual(
+      await stateOf(jobId),
+      before,
+      'the job revision and outbox',
+    );
+    if (row) assert.equal(await row(), text, 'the row is unchanged');
+  };
+
+  async function clean() {
+    for (const jobId of jobs.splice(0))
+      await admin('DELETE FROM cc.jobs WHERE job_id=$1', [jobId]).catch(
+        () => undefined,
+      );
+  }
+
+  try {
+    // -------------------------------------------------------------------------------------------
+    // The tables, their constraints, and their write-once triggers.
+    // -------------------------------------------------------------------------------------------
+    await check(
+      'the execution table holds its state, identity, folder, failure, and cancel rules',
+      async () => {
+        const jobId = await makeJob();
+        let numbers = 0;
+        const insert = (over = {}) => {
+          numbers += 1;
+          const executionId = over.execution_id ?? randomUUID();
+          return admin(
+            `INSERT INTO cc.job_executions(execution_id,job_id,number,trigger,kestra_execution_id,
+              status,folder_path,finished_at,started_at,success_count,failure_count,failure,
+              cancel_requested_at,cancel_requested_by)
+             VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)`,
+            [
+              executionId,
+              over.job_id ?? jobId,
+              over.number ?? numbers,
+              over.trigger ?? 'start',
+              over.kestra_execution_id ?? randomUUID(),
+              over.status ?? 'queued',
+              over.folder_path ?? `${over.job_id ?? jobId}/${executionId}`,
+              over.finished_at ?? null,
+              over.started_at ?? null,
+              over.success_count ?? 0,
+              over.failure_count ?? 0,
+              over.failure ?? null,
+              over.cancel_requested_at ?? null,
+              over.cancel_requested_by ?? null,
+            ],
+          );
+        };
+        await insert();
+        await rejectCode(insert({ number: 0 }), '23514');
+        await rejectCode(insert({ trigger: 'bogus' }), '23514');
+        await rejectCode(
+          insert({ folder_path: `${jobId}/${randomUUID()}` }),
+          '23514',
+        );
+        await rejectCode(insert({ finished_at: new Date() }), '23514');
+        await rejectCode(
+          insert({ status: 'running', started_at: null }),
+          '23514',
+        );
+        await rejectCode(
+          insert({
+            status: 'completed',
+            started_at: new Date(),
+            finished_at: new Date(),
+            failure_count: 1,
+          }),
+          '23514',
+        );
+        await rejectCode(
+          insert({
+            status: 'completed-with-errors',
+            started_at: new Date(),
+            finished_at: new Date(),
+            success_count: 0,
+            failure_count: 1,
+          }),
+          '23514',
+        );
+        await rejectCode(
+          insert({ status: 'cancelled', finished_at: new Date() }),
+          '23514',
+        );
+        await rejectCode(insert({ cancel_requested_at: new Date() }), '23514');
+        await rejectCode(insert({ failure: 'not-a-code' }), '23514');
+        const running = await adminRow(
+          'SELECT status,started_at FROM cc.job_executions WHERE job_id=$1 AND status=$2',
+          [jobId, 'running'],
+        );
+        assert.equal(running, undefined, 'no refused row lands');
+        // The same kestra execution ID takes one row.
+        const kestra = randomUUID();
+        await insert({ kestra_execution_id: kestra });
+        await rejectCode(insert({ kestra_execution_id: kestra }), '23505');
+        // The execution number is unique within its job.
+        await rejectCode(insert({ number: 1 }), '23505');
+      },
+    );
+
+    await check(
+      'the step and batch tables hold their count rules',
+      async () => {
+        const jobId = await makeJob();
+        const { executionId } = await createExecution(jobId, {
+          steps: ['split'],
+        });
+        const step = (over = {}) =>
+          admin(
+            `INSERT INTO cc.job_execution_steps(execution_id,step_name,position,status,
+              batch_count,batches_done)
+             VALUES($1,$2,$3,$4,$5,$6)`,
+            [
+              executionId,
+              over.step_name ?? 'stepOne',
+              over.position ?? 0,
+              over.status ?? 'pending',
+              over.batch_count ?? null,
+              over.batches_done ?? null,
+            ],
+          );
+        await rejectCode(step({ batch_count: 2 }), '23514');
+        await rejectCode(
+          step({ step_name: 'stepTwo', batch_count: 2, batches_done: 3 }),
+          '23514',
+        );
+        await rejectCode(
+          step({
+            step_name: 'stepThree',
+            status: 'succeeded',
+            batch_count: 2,
+            batches_done: 1,
+          }),
+          '23514',
+        );
+        await rejectCode(step({ step_name: 'Bad' }), '23514');
+        await rejectCode(
+          step({ step_name: 'stepFour', position: -1 }),
+          '23514',
+        );
+        await step({ step_name: 'extra', status: 'pending' });
+        const batch = (over = {}) =>
+          admin(
+            `INSERT INTO cc.job_execution_batches(execution_id,step_name,batch,status,attempt,
+              item_count,success_count,failure_count)
+             VALUES($1,$2,$3,$4,$5,$6,$7,$8)`,
+            [
+              executionId,
+              over.step_name ?? 'extra',
+              over.batch ?? 0,
+              over.status ?? 'pending',
+              over.attempt ?? null,
+              over.item_count ?? 2,
+              over.success_count ?? 0,
+              over.failure_count ?? 0,
+            ],
+          );
+        await batch();
+        await rejectCode(batch({ batch: -1 }), '23514');
+        await rejectCode(batch({ batch: 1, item_count: 0 }), '23514');
+        await rejectCode(
+          batch({
+            batch: 1,
+            status: 'succeeded',
+            attempt: 0,
+            success_count: 1,
+          }),
+          '23514',
+        );
+        await rejectCode(
+          batch({ batch: 1, success_count: 2, failure_count: 1 }),
+          '23514',
+        );
+        await rejectCode(batch({ batch: 1, status: 'running' }), '23514');
+        await batch({
+          batch: 1,
+          status: 'succeeded',
+          attempt: 0,
+          success_count: 2,
+          failure_count: 0,
+        });
+        await rejectCode(
+          batch({ batch: 2, step_name: 'no-such-step' }),
+          '23503',
+        );
+      },
+    );
+
+    await check(
+      'the job model columns move together, stay write-once, and keep the config path',
+      async () => {
+        const jobId = await makeJob();
+        await rejectCode(
+          admin('UPDATE cc.jobs SET workflow=$2 WHERE job_id=$1', [
+            jobId,
+            'other_flow',
+          ]),
+          '22023',
+        );
+        await rejectCode(
+          admin('UPDATE cc.jobs SET config_path=$2 WHERE job_id=$1', [
+            jobId,
+            `${jobId}/other.json`,
+          ]),
+          '22023',
+        );
+        await rejectCode(
+          admin('UPDATE cc.jobs SET type=$2 WHERE job_id=$1', [
+            jobId,
+            'deviceExport',
+          ]),
+          '22023',
+        );
+        const plain = await makeJob({ typed: false });
+        await rejectCode(
+          admin('UPDATE cc.jobs SET type=$2 WHERE job_id=$1', [
+            plain,
+            'deviceSync',
+          ]),
+          '23514',
+        );
+        await rejectCode(
+          admin(
+            'UPDATE cc.jobs SET type=$2,workflow=$3,config_path=$4 WHERE job_id=$1',
+            [plain, 'deviceSync', 'device_sync', `${plain}/wrong.json`],
+          ),
+          '23514',
+        );
+        await admin(
+          'UPDATE cc.jobs SET type=$2,workflow=$3,config_path=$4 WHERE job_id=$1',
+          [plain, 'deviceSync', 'device_sync', `${plain}/jobConfig.json`],
+        );
+        const stored = await adminRow(
+          'SELECT type,workflow,config_path FROM cc.jobs WHERE job_id=$1',
+          [plain],
+        );
+        assert.deepEqual(stored, {
+          type: 'deviceSync',
+          workflow: 'device_sync',
+          config_path: `${plain}/jobConfig.json`,
+        });
+        await rejectCode(
+          admin(
+            'UPDATE cc.jobs SET type=$2,workflow=$3,config_path=$4 WHERE job_id=$1',
+            [plain, 'deviceExport', 'device_export', `${plain}/jobConfig.json`],
+          ),
+          '22023',
+        );
+      },
+    );
+
+    await check(
+      'the schedule table holds each rule kind, its fields, and every bound',
+      async () => {
+        const daily = await makeJob();
+        const weekly = await makeJob();
+        const first = await makeJob();
+        const last = await makeJob();
+        const thirdWednesday = await makeJob();
+        const lastSunday = await makeJob();
+        await scheduleInsert(daily);
+        await scheduleInsert(weekly, {
+          frequency: 'weekly',
+          weekdays: [1, 3, 5],
+          week_interval: 2,
+          week_anchor: startDate,
+          kestra_flow_id: 'schedule_weekly',
+        });
+        await scheduleInsert(first, {
+          frequency: 'monthly-day',
+          month_edge: 'first',
+          kestra_flow_id: 'schedule_first_day',
+        });
+        await scheduleInsert(last, {
+          frequency: 'monthly-day',
+          month_edge: 'last',
+          kestra_flow_id: 'schedule_last_day',
+        });
+        await scheduleInsert(thirdWednesday, {
+          frequency: 'monthly-weekday',
+          month_weekday: 3,
+          month_weekday_position: '3',
+          kestra_flow_id: 'schedule_third_wednesday',
+        });
+        await scheduleInsert(lastSunday, {
+          frequency: 'monthly-weekday',
+          month_weekday: 7,
+          month_weekday_position: 'last',
+          kestra_flow_id: 'schedule_last_sunday',
+        });
+        const stored = await admin(
+          `SELECT frequency,weekdays,week_interval,week_anchor,month_edge,month_weekday,
+            month_weekday_position,start_date FROM cc.job_schedules ORDER BY kestra_flow_id`,
+        );
+        assert.deepEqual(
+          stored.map((row) => ({
+            frequency: row.frequency,
+            weekdays: row.weekdays,
+            week_interval: row.week_interval,
+            week_anchor:
+              row.week_anchor === null
+                ? null
+                : row.week_anchor.toISOString().slice(0, 10),
+            month_edge: row.month_edge,
+            month_weekday: row.month_weekday,
+            month_weekday_position: row.month_weekday_position,
+          })),
+          [
+            {
+              frequency: 'daily',
+              weekdays: null,
+              week_interval: null,
+              week_anchor: null,
+              month_edge: null,
+              month_weekday: null,
+              month_weekday_position: null,
+            },
+            {
+              frequency: 'monthly-day',
+              weekdays: null,
+              week_interval: null,
+              week_anchor: null,
+              month_edge: 'first',
+              month_weekday: null,
+              month_weekday_position: null,
+            },
+            {
+              frequency: 'monthly-day',
+              weekdays: null,
+              week_interval: null,
+              week_anchor: null,
+              month_edge: 'last',
+              month_weekday: null,
+              month_weekday_position: null,
+            },
+            {
+              frequency: 'monthly-weekday',
+              weekdays: null,
+              week_interval: null,
+              week_anchor: null,
+              month_edge: null,
+              month_weekday: 7,
+              month_weekday_position: 'last',
+            },
+            {
+              frequency: 'monthly-weekday',
+              weekdays: null,
+              week_interval: null,
+              week_anchor: null,
+              month_edge: null,
+              month_weekday: 3,
+              month_weekday_position: '3',
+            },
+            {
+              frequency: 'weekly',
+              weekdays: [1, 3, 5],
+              week_interval: 2,
+              week_anchor: startDate,
+              month_edge: null,
+              month_weekday: null,
+              month_weekday_position: null,
+            },
+          ],
+        );
+        // The schema stores no day-of-month number.
+        assert.equal(
+          (
+            await adminRow(
+              `SELECT count(*)::int AS count FROM information_schema.columns
+                WHERE table_schema='cc' AND table_name='job_schedules' AND
+                  column_name='month_day'`,
+            )
+          ).count,
+          0,
+          'no month_day column exists',
+        );
+        // One schedule per job.
+        await rejectCode(scheduleInsert(daily), '23505');
+        const shapes = await makeJob();
+        // weekly: one or more ISO weekdays, a week interval, and an anchor date.
+        await rejectCode(
+          scheduleInsert(shapes, {
+            frequency: 'weekly',
+            weekdays: [0],
+            week_interval: 2,
+            week_anchor: startDate,
+          }),
+          '23514',
+        );
+        await rejectCode(
+          scheduleInsert(shapes, {
+            frequency: 'weekly',
+            weekdays: [8],
+            week_interval: 2,
+            week_anchor: startDate,
+          }),
+          '23514',
+        );
+        await rejectCode(
+          scheduleInsert(shapes, {
+            frequency: 'weekly',
+            weekdays: [2, 2],
+            week_interval: 2,
+            week_anchor: startDate,
+          }),
+          '23514',
+        );
+        await rejectCode(
+          scheduleInsert(shapes, {
+            frequency: 'weekly',
+            weekdays: [],
+            week_interval: 2,
+            week_anchor: startDate,
+          }),
+          '23514',
+        );
+        await rejectCode(
+          scheduleInsert(shapes, {
+            frequency: 'weekly',
+            week_interval: 2,
+            week_anchor: startDate,
+          }),
+          '23514',
+        );
+        await rejectCode(
+          scheduleInsert(shapes, {
+            frequency: 'weekly',
+            weekdays: [1],
+            week_anchor: startDate,
+          }),
+          '23514',
+        );
+        await rejectCode(
+          scheduleInsert(shapes, {
+            frequency: 'weekly',
+            weekdays: [1],
+            week_interval: 0,
+            week_anchor: startDate,
+          }),
+          '23514',
+        );
+        await rejectCode(
+          scheduleInsert(shapes, {
+            frequency: 'weekly',
+            weekdays: [1],
+            week_interval: 2,
+          }),
+          '23514',
+        );
+        await rejectCode(
+          scheduleInsert(shapes, {
+            frequency: 'weekly',
+            weekdays: [1],
+            week_interval: 2,
+            week_anchor: startDate,
+            month_edge: 'first',
+          }),
+          '23514',
+        );
+        // monthly-day: first or last only.
+        await rejectCode(
+          scheduleInsert(shapes, { frequency: 'monthly-day' }),
+          '23514',
+        );
+        await rejectCode(
+          scheduleInsert(shapes, {
+            frequency: 'monthly-day',
+            month_edge: 'middle',
+          }),
+          '23514',
+        );
+        await rejectCode(
+          scheduleInsert(shapes, {
+            frequency: 'monthly-day',
+            month_edge: 'first',
+            month_weekday: 3,
+          }),
+          '23514',
+        );
+        // monthly-weekday: an ISO weekday and an ordinal 1 to 5 or last.
+        await rejectCode(
+          scheduleInsert(shapes, {
+            frequency: 'monthly-weekday',
+            month_weekday_position: '3',
+          }),
+          '23514',
+        );
+        await rejectCode(
+          scheduleInsert(shapes, {
+            frequency: 'monthly-weekday',
+            month_weekday: 3,
+          }),
+          '23514',
+        );
+        await rejectCode(
+          scheduleInsert(shapes, {
+            frequency: 'monthly-weekday',
+            month_weekday: 0,
+            month_weekday_position: '3',
+          }),
+          '23514',
+        );
+        await rejectCode(
+          scheduleInsert(shapes, {
+            frequency: 'monthly-weekday',
+            month_weekday: 8,
+            month_weekday_position: '3',
+          }),
+          '23514',
+        );
+        await rejectCode(
+          scheduleInsert(shapes, {
+            frequency: 'monthly-weekday',
+            month_weekday: 3,
+            month_weekday_position: '0',
+          }),
+          '23514',
+        );
+        await rejectCode(
+          scheduleInsert(shapes, {
+            frequency: 'monthly-weekday',
+            month_weekday: 3,
+            month_weekday_position: '6',
+          }),
+          '23514',
+        );
+        await rejectCode(
+          scheduleInsert(shapes, {
+            frequency: 'monthly-weekday',
+            month_weekday: 3,
+            month_weekday_position: 'first',
+          }),
+          '23514',
+        );
+        await rejectCode(
+          scheduleInsert(shapes, {
+            frequency: 'monthly-weekday',
+            month_weekday: 3,
+            month_weekday_position: '3',
+            weekdays: [1],
+          }),
+          '23514',
+        );
+        // daily holds none of the other fields.
+        await rejectCode(scheduleInsert(shapes, { weekdays: [1] }), '23514');
+        await rejectCode(scheduleInsert(shapes, { week_interval: 2 }), '23514');
+        await rejectCode(
+          scheduleInsert(shapes, {
+            month_weekday: 3,
+            month_weekday_position: '3',
+          }),
+          '23514',
+        );
+        // The start date is required, and the end date cannot precede it.
+        await rejectCode(scheduleInsert(shapes, { start_date: null }), '23502');
+        await rejectCode(
+          scheduleInsert(shapes, { end_date: '2000-01-01' }),
+          '23514',
+        );
+        // Minute precision, the IANA zone, and the posix/ and right/ copies.
+        await rejectCode(
+          scheduleInsert(shapes, { run_time: '08:30:15' }),
+          '23514',
+        );
+        await rejectCode(
+          scheduleInsert(shapes, { run_time: '08:30:00.5' }),
+          '23514',
+        );
+        await rejectCode(
+          scheduleInsert(shapes, { timezone: 'Not/AZone' }),
+          '23514',
+        );
+        await rejectCode(
+          scheduleInsert(shapes, { timezone: 'posix/America/New_York' }),
+          '23514',
+        );
+        await rejectCode(
+          scheduleInsert(shapes, { timezone: 'right/America/New_York' }),
+          '23514',
+        );
+        await rejectCode(
+          scheduleInsert(shapes, {
+            created_at: '2000-01-01T00:00:00Z',
+            changed_at: '1999-01-01T00:00:00Z',
+          }),
+          '23514',
+        );
+        // The schedule identity columns are write-once.
+        const scheduleId = stored.length
+          ? (
+              await adminRow(
+                'SELECT schedule_id FROM cc.job_schedules WHERE job_id=$1',
+                [daily],
+              )
+            ).schedule_id
+          : null;
+        for (const statement of [
+          'UPDATE cc.job_schedules SET schedule_id=$2 WHERE schedule_id=$1',
+          'UPDATE cc.job_schedules SET job_id=$2 WHERE schedule_id=$1',
+          'UPDATE cc.job_schedules SET created_by=$2 WHERE schedule_id=$1',
+          'UPDATE cc.job_schedules SET created_at=clock_timestamp() WHERE schedule_id=$1',
+        ])
+          await rejectCode(
+            admin(
+              statement,
+              statement.includes('$2')
+                ? [scheduleId, randomUUID()]
+                : [scheduleId],
+            ),
+            '22023',
+          );
+        await admin(
+          'UPDATE cc.job_schedules SET enabled=false,changed_by=$2,changed_at=clock_timestamp() WHERE schedule_id=$1',
+          [scheduleId, requester],
+        );
+        assert.equal(
+          (
+            await adminRow(
+              'SELECT enabled FROM cc.job_schedules WHERE schedule_id=$1',
+              [scheduleId],
+            )
+          ).enabled,
+          false,
+        );
+        // The week fields of a weekly rule are mutable, and the same rule is refused when it fails
+        // its bounds again.
+        await rejectCode(
+          admin(
+            'UPDATE cc.job_schedules SET week_interval=0 WHERE schedule_id=$1',
+            [scheduleId],
+          ),
+          '23514',
+        );
+      },
+    );
+
+    // -------------------------------------------------------------------------------------------
+    // The status graph of every table, through the functions and as the owner role.
+    // -------------------------------------------------------------------------------------------
+    await check(
+      'the execution status graph refuses every transition out of a terminal row, also as the owner',
+      async () => {
+        const terminal = {};
+        const completed = await makeJob();
+        const completedRun = await createExecution(completed, {
+          steps: ['split'],
+        });
+        await startStep(completedRun.executionId, 'split');
+        await finishStep(completedRun.executionId, 'split', 'succeeded');
+        await finalizeExecution(completedRun.executionId, 'completed', 2, 0);
+        terminal.completed = completedRun.executionId;
+        const errors = await makeJob();
+        const errorsRun = await createExecution(errors, { steps: ['split'] });
+        await startStep(errorsRun.executionId, 'split');
+        await finishStep(errorsRun.executionId, 'split', 'succeeded');
+        await finalizeExecution(
+          errorsRun.executionId,
+          'completed-with-errors',
+          3,
+          2,
+        );
+        terminal['completed-with-errors'] = errorsRun.executionId;
+        const failed = await makeJob();
+        const failedRun = await createExecution(failed);
+        await finalizeExecution(
+          failedRun.executionId,
+          'failed',
+          0,
+          2,
+          'network-failure',
+        );
+        terminal.failed = failedRun.executionId;
+        const review = await makeJob();
+        const reviewRun = await createExecution(review, { steps: ['split'] });
+        await startStep(reviewRun.executionId, 'split');
+        await finalizeExecution(reviewRun.executionId, 'needs-review', 1, 1);
+        terminal['needs-review'] = reviewRun.executionId;
+        const cancelled = await makeJob();
+        const cancelledRun = await createExecution(cancelled);
+        await admin(
+          `UPDATE cc.job_executions SET cancel_requested_at=clock_timestamp(),
+            cancel_requested_by=$2 WHERE execution_id=$1`,
+          [cancelledRun.executionId, requester],
+        );
+        await finalizeExecution(cancelledRun.executionId, 'cancelled', 0, 0);
+        terminal.cancelled = cancelledRun.executionId;
+        for (const [status, executionId] of Object.entries(terminal)) {
+          const target = status === 'needs-review' ? 'failed' : 'needs-review';
+          const before = await executionText(executionId);
+          await rejectCode(
+            admin(
+              'UPDATE cc.job_executions SET status=$2 WHERE execution_id=$1',
+              [executionId, target],
+            ),
+            '22023',
+          );
+          assert.equal(
+            await executionText(executionId),
+            before,
+            `${status} holds its row`,
+          );
+          // A terminal row never changes, even without a status change.
+          await rejectCode(
+            admin(
+              'UPDATE cc.job_executions SET finished_at=clock_timestamp() WHERE execution_id=$1',
+              [executionId],
+            ),
+            '22023',
+          );
+          assert.equal(
+            await executionText(executionId),
+            before,
+            `${status} holds its time`,
+          );
+        }
+        // The non-terminal edges hold their own graph.
+        const fresh = await makeJob();
+        const freshRun = await createExecution(fresh);
+        await rejectCode(
+          admin(
+            "UPDATE cc.job_executions SET status='completed',finished_at=clock_timestamp() WHERE execution_id=$1",
+            [freshRun.executionId],
+          ),
+          '22023',
+        );
+        await rejectCode(
+          admin(
+            "UPDATE cc.job_executions SET status='awaiting-devices' WHERE execution_id=$1",
+            [freshRun.executionId],
+          ),
+          '22023',
+        );
+        await startStep(freshRun.executionId, 'split');
+        await rejectCode(
+          admin(
+            "UPDATE cc.job_executions SET status='queued',started_at=NULL WHERE execution_id=$1",
+            [freshRun.executionId],
+          ),
+          '22023',
+        );
+      },
+    );
+
+    await check(
+      'the step status graph refuses every transition out of a terminal row, also as the owner',
+      async () => {
+        const jobId = await makeJob();
+        const { executionId } = await createExecution(jobId, {
+          steps: ['split', 'updateApiData', 'cancelledStep', 'skippedStep'],
+        });
+        await startStep(executionId, 'split');
+        await finishStep(executionId, 'split', 'succeeded');
+        await startStep(executionId, 'updateApiData');
+        await finishStep(executionId, 'updateApiData', 'failed');
+        await finishStep(executionId, 'cancelledStep', 'cancelled');
+        await finishStep(executionId, 'skippedStep', 'skipped');
+        for (const [step, status] of [
+          ['split', 'succeeded'],
+          ['updateApiData', 'failed'],
+          ['cancelledStep', 'cancelled'],
+          ['skippedStep', 'skipped'],
+        ]) {
+          const before = await stepText(executionId, step);
+          await rejectCode(
+            admin(
+              'UPDATE cc.job_execution_steps SET status=$3 WHERE execution_id=$1 AND step_name=$2',
+              [executionId, step, 'pending'],
+            ),
+            '22023',
+          );
+          assert.equal(await stepText(executionId, step), before, status);
+          await rejectCode(
+            admin(
+              'UPDATE cc.job_execution_steps SET finished_at=clock_timestamp() WHERE execution_id=$1 AND step_name=$2',
+              [executionId, step],
+            ),
+            '22023',
+          );
+          assert.equal(await stepText(executionId, step), before, status);
+        }
+        const fresh = await makeJob();
+        const freshRun = await createExecution(fresh, {
+          steps: ['split', 'updateApiData'],
+        });
+        await rejectCode(
+          admin(
+            "UPDATE cc.job_execution_steps SET status='succeeded' WHERE execution_id=$1 AND step_name='split'",
+            [freshRun.executionId],
+          ),
+          '22023',
+        );
+        await startStep(freshRun.executionId, 'split');
+        await rejectCode(
+          admin(
+            "UPDATE cc.job_execution_steps SET status='skipped' WHERE execution_id=$1 AND step_name='split'",
+            [freshRun.executionId],
+          ),
+          '22023',
+        );
+      },
+    );
+
+    await check(
+      'the batch status graph refuses every transition out of a terminal row, also as the owner',
+      async () => {
+        const jobId = await makeJob();
+        const { executionId } = await createExecution(jobId, {
+          steps: ['split'],
+        });
+        await startStep(executionId, 'split', [2, 2, 2]);
+        await claimBatch(executionId, 'split', 0, 0);
+        await finishBatch(executionId, 'split', 0, 0, 'succeeded', 2, 0);
+        await claimBatch(executionId, 'split', 1, 0);
+        await finishBatch(executionId, 'split', 1, 0, 'failed', 0, 2);
+        await claimBatch(executionId, 'split', 2, 0);
+        await finishBatch(executionId, 'split', 2, 0, 'cancelled', 0, 0);
+        for (const batch of [0, 1, 2]) {
+          const before = await batchText(executionId, 'split', batch);
+          await rejectCode(
+            admin(
+              'UPDATE cc.job_execution_batches SET status=$3 WHERE execution_id=$1 AND step_name=$2 AND batch=$4',
+              [executionId, 'split', 'pending', batch],
+            ),
+            '22023',
+          );
+          assert.equal(await batchText(executionId, 'split', batch), before);
+          await rejectCode(
+            admin(
+              'UPDATE cc.job_execution_batches SET finished_at=clock_timestamp() WHERE execution_id=$1 AND step_name=$2 AND batch=$3',
+              [executionId, 'split', batch],
+            ),
+            '22023',
+          );
+          assert.equal(await batchText(executionId, 'split', batch), before);
+        }
+        const fresh = await makeJob();
+        const freshRun = await createExecution(fresh, { steps: ['split'] });
+        await startStep(freshRun.executionId, 'split', [2]);
+        await rejectCode(
+          admin(
+            "UPDATE cc.job_execution_batches SET status='succeeded' WHERE execution_id=$1 AND step_name='split' AND batch=0",
+            [freshRun.executionId],
+          ),
+          '22023',
+        );
+        await claimBatch(freshRun.executionId, 'split', 0, 1);
+        await rejectCode(
+          admin(
+            "UPDATE cc.job_execution_batches SET status='pending' WHERE execution_id=$1 AND step_name='split' AND batch=0",
+            [freshRun.executionId],
+          ),
+          '22023',
+        );
+        await rejectCode(
+          admin(
+            'UPDATE cc.job_execution_batches SET attempt=0 WHERE execution_id=$1 AND step_name=$2 AND batch=0',
+            [freshRun.executionId, 'split'],
+          ),
+          '22023',
+        );
+      },
+    );
+
+    // -------------------------------------------------------------------------------------------
+    // The write-once columns of the five tables, as the owner role.
+    // -------------------------------------------------------------------------------------------
+    await check(
+      'the write-once columns of the five tables refuse a change, also as the owner',
+      async () => {
+        const jobId = await makeJob();
+        const otherJob = await makeJob();
+        const { executionId } = await createExecution(jobId, {
+          steps: ['split'],
+        });
+        await startStep(executionId, 'split', [2]);
+        await claimBatch(executionId, 'split', 0, 1);
+        const untouched = await makeJob();
+        const untouchedRun = await createExecution(untouched);
+        await admin(
+          `UPDATE cc.job_executions SET cancel_requested_at=clock_timestamp(),
+            cancel_requested_by=$2 WHERE execution_id=$1`,
+          [untouchedRun.executionId, requester],
+        );
+        for (const [statement, values] of [
+          [
+            'UPDATE cc.job_executions SET execution_id=$2 WHERE execution_id=$1',
+            [executionId, randomUUID()],
+          ],
+          [
+            'UPDATE cc.job_executions SET job_id=$2 WHERE execution_id=$1',
+            [executionId, otherJob],
+          ],
+          [
+            'UPDATE cc.job_executions SET number=$2 WHERE execution_id=$1',
+            [executionId, 99],
+          ],
+          [
+            'UPDATE cc.job_executions SET trigger=$2 WHERE execution_id=$1',
+            [executionId, 'schedule'],
+          ],
+          [
+            'UPDATE cc.job_executions SET kestra_execution_id=$2 WHERE execution_id=$1',
+            [executionId, randomUUID()],
+          ],
+          [
+            'UPDATE cc.job_executions SET folder_path=$2 WHERE execution_id=$1',
+            [executionId, 'x'],
+          ],
+          [
+            'UPDATE cc.job_executions SET started_at=clock_timestamp() WHERE execution_id=$1',
+            [executionId],
+          ],
+          [
+            'UPDATE cc.job_executions SET cancel_requested_at=NULL,cancel_requested_by=NULL WHERE execution_id=$1',
+            [untouchedRun.executionId],
+          ],
+          [
+            'UPDATE cc.job_executions SET cancel_requested_by=$2 WHERE execution_id=$1',
+            [untouchedRun.executionId, otherJob],
+          ],
+        ])
+          await rejectCode(admin(statement, values), '22023');
+        for (const [statement, values] of [
+          [
+            'UPDATE cc.job_execution_steps SET execution_id=$2 WHERE execution_id=$1',
+            [executionId, randomUUID()],
+          ],
+          [
+            'UPDATE cc.job_execution_steps SET step_name=$2 WHERE execution_id=$1',
+            [executionId, 'other'],
+          ],
+          [
+            'UPDATE cc.job_execution_steps SET position=9 WHERE execution_id=$1',
+            [executionId],
+          ],
+          [
+            'UPDATE cc.job_execution_steps SET batch_count=9 WHERE execution_id=$1',
+            [executionId],
+          ],
+          [
+            'UPDATE cc.job_execution_steps SET started_at=clock_timestamp() WHERE execution_id=$1',
+            [executionId],
+          ],
+          [
+            'UPDATE cc.job_execution_batches SET execution_id=$2 WHERE execution_id=$1',
+            [executionId, randomUUID()],
+          ],
+          [
+            'UPDATE cc.job_execution_batches SET step_name=$2 WHERE execution_id=$1',
+            [executionId, 'other'],
+          ],
+          [
+            'UPDATE cc.job_execution_batches SET batch=9 WHERE execution_id=$1',
+            [executionId],
+          ],
+          [
+            'UPDATE cc.job_execution_batches SET item_count=9 WHERE execution_id=$1',
+            [executionId],
+          ],
+          [
+            'UPDATE cc.job_execution_batches SET started_at=clock_timestamp() WHERE execution_id=$1',
+            [executionId],
+          ],
+        ])
+          await rejectCode(admin(statement, values), '22023');
+      },
+    );
+
+    // -------------------------------------------------------------------------------------------
+    // The create function: G2, G3, G4, G5, and the step insert.
+    // -------------------------------------------------------------------------------------------
+    await check('create refuses a job without a type', async () => {
+      const plain = await makeJob({ typed: false });
+      await rejectCode(createExecution(plain), '22023');
+      assert.equal(
+        (
+          await adminRow(
+            'SELECT count(*)::int AS count FROM cc.job_executions WHERE job_id=$1',
+            [plain],
+          )
+        ).count,
+        0,
+      );
+    });
+
+    await check(
+      'create answers a repeated Kestra execution with the same row and one execution',
+      async () => {
+        const jobId = await makeJob();
+        const kestra = `kestra-${randomUUID()}`;
+        const first = await createExecution(jobId, {
+          kestra,
+          steps: ['split', 'updateApiData'],
+        });
+        assert.equal(first.number, 1);
+        assert.equal(first.folderPath, `${jobId}/${first.executionId}`);
+        assert.equal(first.publication.statusChanged, true);
+        const before = await stateOf(jobId);
+        const second = await createExecution(jobId, {
+          kestra,
+          steps: ['split', 'updateApiData'],
+        });
+        assert.equal(second.executionId, first.executionId);
+        assert.equal(second.number, first.number);
+        assert.equal(second.folderPath, first.folderPath);
+        assert.equal(second.publication, null);
+        await assertNoWrite(jobId, null, before);
+        assert.equal(
+          (
+            await adminRow(
+              'SELECT count(*)::int AS count FROM cc.job_executions WHERE job_id=$1',
+              [jobId],
+            )
+          ).count,
+          1,
+        );
+        // A second job cannot take the Kestra execution of the first.
+        const otherJob = await makeJob();
+        await rejectCode(createExecution(otherJob, { kestra }), '22023');
+      },
+    );
+
+    await check(
+      'create refuses a second execution of a one-off job and a schedule trigger',
+      async () => {
+        const jobId = await makeJob();
+        const first = await createExecution(jobId, { trigger: 'start' });
+        assert.equal(first.number, 1);
+        const before = await stateOf(jobId);
+        await rejectCode(createExecution(jobId, { trigger: 'start' }), '22023');
+        await rejectCode(
+          createExecution(jobId, { trigger: 'schedule' }),
+          '22023',
+        );
+        await assertNoWrite(jobId, null, before);
+      },
+    );
+
+    await check(
+      'create takes the schedule trigger only while the schedule is enabled and not past its end date',
+      async () => {
+        const jobId = await makeJob();
+        await scheduleInsert(jobId);
+        await admin(
+          'UPDATE cc.job_schedules SET start_date=(clock_timestamp() AT TIME ZONE $2)::date, end_date=(clock_timestamp() AT TIME ZONE $2)::date WHERE job_id=$1',
+          [jobId, timezone],
+        );
+        const first = await createExecution(jobId, { trigger: 'schedule' });
+        const second = await createExecution(jobId, { trigger: 'schedule' });
+        assert.equal(first.number, 1);
+        assert.equal(second.number, 2);
+        await rejectCode(createExecution(jobId, { trigger: 'start' }), '22023');
+        await admin(
+          'UPDATE cc.job_schedules SET enabled=false WHERE job_id=$1',
+          [jobId],
+        );
+        await rejectCode(
+          createExecution(jobId, { trigger: 'schedule' }),
+          '22023',
+        );
+        await admin(
+          `UPDATE cc.job_schedules SET enabled=true,
+            start_date=(clock_timestamp() AT TIME ZONE $2)::date - 2,
+            end_date=(clock_timestamp() AT TIME ZONE $2)::date - 1 WHERE job_id=$1`,
+          [jobId, timezone],
+        );
+        await rejectCode(
+          createExecution(jobId, { trigger: 'schedule' }),
+          '22023',
+        );
+      },
+    );
+
+    await check(
+      'create inserts one pending step per entry with its order, and the folder path',
+      async () => {
+        const jobId = await makeJob();
+        const created = await createExecution(jobId, {
+          steps: ['split', 'updateApiData', 'finalize'],
+        });
+        const execution = await adminRow(
+          'SELECT status,current_step,started_at,finished_at,folder_path,success_count,failure_count FROM cc.job_executions WHERE execution_id=$1',
+          [created.executionId],
+        );
+        assert.deepEqual(execution, {
+          status: 'queued',
+          current_step: null,
+          started_at: null,
+          finished_at: null,
+          folder_path: `${jobId}/${created.executionId}`,
+          success_count: 0,
+          failure_count: 0,
+        });
+        const steps = await admin(
+          'SELECT step_name,position,status,batch_count,batches_done FROM cc.job_execution_steps WHERE execution_id=$1 ORDER BY position',
+          [created.executionId],
+        );
+        assert.deepEqual(steps, [
+          {
+            step_name: 'split',
+            position: 0,
+            status: 'pending',
+            batch_count: null,
+            batches_done: null,
+          },
+          {
+            step_name: 'updateApiData',
+            position: 1,
+            status: 'pending',
+            batch_count: null,
+            batches_done: null,
+          },
+          {
+            step_name: 'finalize',
+            position: 2,
+            status: 'pending',
+            batch_count: null,
+            batches_done: null,
+          },
+        ]);
+        await rejectCode(
+          createExecution(jobId, {
+            kestra: `kestra-${randomUUID()}`,
+            steps: ['split', 'split'],
+          }),
+          '22023',
+        );
+        await rejectCode(
+          createExecution(jobId, {
+            kestra: `kestra-${randomUUID()}`,
+            steps: [],
+          }),
+          '22023',
+        );
+      },
+    );
+
+    // -------------------------------------------------------------------------------------------
+    // The step, batch, awaiting, and finalize functions.
+    // -------------------------------------------------------------------------------------------
+    await check(
+      'start moves a pending step and the queued execution to running and answers a repeat',
+      async () => {
+        const jobId = await makeJob();
+        const { executionId } = await createExecution(jobId, {
+          steps: ['split', 'updateApiData'],
+        });
+        const before = await stateOf(jobId);
+        const started = await startStep(executionId, 'split');
+        assert.equal(started.outcome, 'running');
+        assert.equal(started.statusChanged, true);
+        await assertChange(jobId, before, true);
+        let execution = await adminRow(
+          'SELECT status,current_step,started_at FROM cc.job_executions WHERE execution_id=$1',
+          [executionId],
+        );
+        assert.equal(execution.status, 'running');
+        assert.equal(execution.current_step, 'split');
+        assert.notEqual(execution.started_at, null);
+        const state = await stateOf(jobId);
+        const repeat = await startStep(executionId, 'split');
+        assert.equal(repeat.outcome, 'running');
+        assert.equal(repeat.publication, null);
+        await assertNoWrite(jobId, null, state);
+        // A step with batches inserts one pending batch per item count.
+        const beforeBatches = await stateOf(jobId);
+        const second = await startStep(executionId, 'updateApiData', [2, 1]);
+        assert.equal(second.statusChanged, false);
+        await assertChange(jobId, beforeBatches, false);
+        const step = await adminRow(
+          'SELECT status,batch_count,batches_done,started_at FROM cc.job_execution_steps WHERE execution_id=$1 AND step_name=$2',
+          [executionId, 'updateApiData'],
+        );
+        assert.equal(step.status, 'running');
+        assert.equal(step.batch_count, 2);
+        assert.equal(step.batches_done, 0);
+        assert.notEqual(step.started_at, null);
+        const batches = await admin(
+          'SELECT batch,item_count,status,attempt FROM cc.job_execution_batches WHERE execution_id=$1 AND step_name=$2 ORDER BY batch',
+          [executionId, 'updateApiData'],
+        );
+        assert.deepEqual(batches, [
+          { batch: 0, item_count: 2, status: 'pending', attempt: null },
+          { batch: 1, item_count: 1, status: 'pending', attempt: null },
+        ]);
+        const repeated = await startStep(executionId, 'updateApiData', [2, 1]);
+        assert.equal(repeated.outcome, 'running');
+        assert.equal(repeated.publication, null);
+        await rejectCode(
+          startStep(executionId, 'updateApiData', [3, 1]),
+          '22023',
+        );
+        await rejectCode(startStep(executionId, 'finalize'), '22023');
+      },
+    );
+
+    await check(
+      'claim fences the attempt, answers done with its counts, and carries cancelRequested',
+      async () => {
+        const jobId = await makeJob();
+        const { executionId } = await createExecution(jobId, {
+          steps: ['split'],
+        });
+        await startStep(executionId, 'split', [2, 3]);
+        const before = await stateOf(jobId);
+        const claimed = await claimBatch(executionId, 'split', 0, 1);
+        assert.equal(claimed.outcome, 'running');
+        assert.equal(claimed.cancelRequested, false);
+        await assertChange(jobId, before, false);
+        let row = await batchText(executionId, 'split', 0);
+        let parsed = JSON.parse(row);
+        assert.equal(parsed.status, 'running');
+        assert.equal(parsed.attempt, 1);
+        assert.notEqual(parsed.started_at, null);
+        const running = await batchText(executionId, 'split', 0);
+        assert.equal(
+          (await claimBatch(executionId, 'split', 0, 1)).outcome,
+          'running',
+        );
+        assert.equal(await batchText(executionId, 'split', 0), running);
+        assert.equal(
+          (await claimBatch(executionId, 'split', 0, 0)).outcome,
+          'stale',
+        );
+        assert.equal(await batchText(executionId, 'split', 0), running);
+        assert.equal(
+          (await claimBatch(executionId, 'split', 0, 2)).outcome,
+          'running',
+        );
+        parsed = JSON.parse(await batchText(executionId, 'split', 0));
+        assert.equal(parsed.attempt, 2);
+        // A cancel request marks every later answer.
+        await admin(
+          `UPDATE cc.job_executions SET cancel_requested_at=clock_timestamp(),
+            cancel_requested_by=$2 WHERE execution_id=$1`,
+          [executionId, requester],
+        );
+        const cancelled = await claimBatch(executionId, 'split', 1, 0);
+        assert.equal(cancelled.outcome, 'running');
+        assert.equal(cancelled.cancelRequested, true);
+        const terminal = await finishBatch(
+          executionId,
+          'split',
+          1,
+          0,
+          'succeeded',
+          3,
+          0,
+        );
+        assert.equal(terminal.outcome, 'succeeded');
+        assert.equal(terminal.cancelRequested, true);
+        const done = await claimBatch(executionId, 'split', 1, 0);
+        assert.equal(done.outcome, 'done');
+        assert.equal(done.successCount, 3);
+        assert.equal(done.failureCount, 0);
+        assert.equal(done.cancelRequested, true);
+      },
+    );
+
+    await check(
+      'finish fences the attempt, answers stale or done, and raises batches_done once',
+      async () => {
+        const jobId = await makeJob();
+        const { executionId } = await createExecution(jobId, {
+          steps: ['split'],
+        });
+        await startStep(executionId, 'split', [2, 1]);
+        await claimBatch(executionId, 'split', 0, 1);
+        await claimBatch(executionId, 'split', 0, 2);
+        const running = await batchText(executionId, 'split', 0);
+        const before = await stateOf(jobId);
+        assert.equal(
+          (await finishBatch(executionId, 'split', 0, 1, 'succeeded', 2, 0))
+            .outcome,
+          'stale',
+        );
+        assert.equal(await batchText(executionId, 'split', 0), running);
+        assert.equal(
+          (await finishBatch(executionId, 'split', 0, 3, 'succeeded', 2, 0))
+            .outcome,
+          'stale',
+        );
+        assert.equal(await batchText(executionId, 'split', 0), running);
+        await assertNoWrite(jobId, null, before);
+        const finished = await finishBatch(
+          executionId,
+          'split',
+          0,
+          2,
+          'succeeded',
+          2,
+          0,
+        );
+        assert.equal(finished.outcome, 'succeeded');
+        assert.equal(finished.successCount, 2);
+        assert.equal(finished.failureCount, 0);
+        await assertChange(jobId, before, false);
+        const doneRow = await batchText(executionId, 'split', 0);
+        const step = await adminRow(
+          'SELECT batches_done FROM cc.job_execution_steps WHERE execution_id=$1 AND step_name=$2',
+          [executionId, 'split'],
+        );
+        assert.equal(step.batches_done, 1);
+        const state = await stateOf(jobId);
+        const repeat = await finishBatch(
+          executionId,
+          'split',
+          0,
+          2,
+          'succeeded',
+          2,
+          0,
+        );
+        assert.equal(repeat.outcome, 'done');
+        assert.equal(repeat.successCount, 2);
+        assert.equal(repeat.failureCount, 0);
+        assert.equal(await batchText(executionId, 'split', 0), doneRow);
+        assert.equal(
+          (
+            await adminRow(
+              'SELECT batches_done FROM cc.job_execution_steps WHERE execution_id=$1 AND step_name=$2',
+              [executionId, 'split'],
+            )
+          ).batches_done,
+          1,
+        );
+        await assertNoWrite(jobId, null, state);
+        // A failed batch keeps its counts and the step count rises.
+        await claimBatch(executionId, 'split', 1, 0);
+        await finishBatch(executionId, 'split', 1, 0, 'failed', 0, 1);
+        assert.equal(
+          (
+            await adminRow(
+              'SELECT batches_done FROM cc.job_execution_steps WHERE execution_id=$1 AND step_name=$2',
+              [executionId, 'split'],
+            )
+          ).batches_done,
+          2,
+        );
+      },
+    );
+
+    await check(
+      'finish step holds its transitions and refuses a succeeded step with an open batch',
+      async () => {
+        const jobId = await makeJob();
+        const { executionId } = await createExecution(jobId, {
+          steps: ['split', 'updateApiData', 'finalize', 'extra'],
+        });
+        await startStep(executionId, 'split', [2]);
+        await claimBatch(executionId, 'split', 0, 0);
+        // The table CHECK holds batches_done = batch_count for a succeeded step.
+        await rejectCode(
+          finishStep(executionId, 'split', 'succeeded'),
+          '23514',
+        );
+        const state = await stateOf(jobId);
+        await finishBatch(executionId, 'split', 0, 0, 'cancelled', 0, 0);
+        const before = await stateOf(jobId);
+        const succeeded = await finishStep(executionId, 'split', 'succeeded');
+        assert.equal(succeeded.outcome, 'succeeded');
+        await assertChange(jobId, before, false);
+        assert.notEqual(state.revision, before.revision);
+        await startStep(executionId, 'updateApiData');
+        assert.equal(
+          (await finishStep(executionId, 'updateApiData', 'failed')).outcome,
+          'failed',
+        );
+        assert.equal(
+          (await finishStep(executionId, 'finalize', 'skipped')).outcome,
+          'skipped',
+        );
+        assert.equal(
+          (await finishStep(executionId, 'extra', 'cancelled')).outcome,
+          'cancelled',
+        );
+        // A terminal step refuses another transition.
+        await rejectCode(finishStep(executionId, 'split', 'failed'), '22023');
+        // A pending step cannot succeed.
+        const next = await makeJob();
+        const nextRun = await createExecution(next, { steps: ['split'] });
+        await rejectCode(
+          finishStep(nextRun.executionId, 'split', 'succeeded'),
+          '22023',
+        );
+      },
+    );
+
+    await check(
+      'awaiting moves the running execution to awaiting-devices and back once',
+      async () => {
+        const jobId = await makeJob();
+        const { executionId } = await createExecution(jobId, {
+          steps: ['split'],
+        });
+        await startStep(executionId, 'split');
+        const before = await stateOf(jobId);
+        const awaiting = await setAwaiting(executionId, true);
+        assert.equal(awaiting.outcome, 'awaiting-devices');
+        await assertChange(jobId, before, true);
+        const row = await adminRow(
+          'SELECT status,started_at FROM cc.job_executions WHERE execution_id=$1',
+          [executionId],
+        );
+        assert.equal(row.status, 'awaiting-devices');
+        assert.notEqual(row.started_at, null);
+        const state = await stateOf(jobId);
+        const repeated = await setAwaiting(executionId, true);
+        assert.equal(repeated.outcome, 'awaiting-devices');
+        assert.equal(repeated.publication, null);
+        await assertNoWrite(jobId, null, state);
+        const back = await setAwaiting(executionId, false);
+        assert.equal(back.outcome, 'running');
+        assert.equal(
+          (
+            await adminRow(
+              'SELECT status FROM cc.job_executions WHERE execution_id=$1',
+              [executionId],
+            )
+          ).status,
+          'running',
+        );
+        const settled = await stateOf(jobId);
+        const repeatBack = await setAwaiting(executionId, false);
+        assert.equal(repeatBack.outcome, 'running');
+        assert.equal(repeatBack.publication, null);
+        await assertNoWrite(jobId, null, settled);
+        // An awaiting execution takes a terminal status.
+        await setAwaiting(executionId, true);
+        const review = await finalizeExecution(
+          executionId,
+          'needs-review',
+          1,
+          1,
+        );
+        assert.equal(review.outcome, 'done');
+        await rejectCode(setAwaiting(executionId, false), '22023');
+      },
+    );
+
+    await check(
+      'finalize refuses a success status with an open step and closes the children on a failure',
+      async () => {
+        const open = await makeJob();
+        const openRun = await createExecution(open, { steps: ['split'] });
+        await startStep(openRun.executionId, 'split', [2, 1]);
+        await claimBatch(openRun.executionId, 'split', 0, 0);
+        await rejectCode(
+          finalizeExecution(openRun.executionId, 'completed', 2, 0),
+          '22023',
+        );
+        await rejectCode(
+          finalizeExecution(openRun.executionId, 'completed-with-errors', 3, 2),
+          '22023',
+        );
+        const failed = await finalizeExecution(
+          openRun.executionId,
+          'failed',
+          0,
+          3,
+          'network-failure',
+        );
+        assert.equal(failed.outcome, 'done');
+        const batches = await admin(
+          'SELECT batch,status,finished_at FROM cc.job_execution_batches WHERE execution_id=$1 ORDER BY batch',
+          [openRun.executionId],
+        );
+        assert.equal(batches[0].status, 'failed');
+        assert.equal(batches[1].status, 'cancelled');
+        assert.ok(batches.every((row) => row.finished_at !== null));
+        const steps = await admin(
+          'SELECT step_name,status FROM cc.job_execution_steps WHERE execution_id=$1',
+          [openRun.executionId],
+        );
+        assert.deepEqual(steps, [{ step_name: 'split', status: 'failed' }]);
+        const execution = await adminRow(
+          'SELECT status,success_count,failure_count,failure,finished_at,current_step FROM cc.job_executions WHERE execution_id=$1',
+          [openRun.executionId],
+        );
+        assert.equal(execution.status, 'failed');
+        assert.equal(execution.success_count, 0);
+        assert.equal(execution.failure_count, 3);
+        assert.equal(execution.failure, 'network-failure');
+        assert.notEqual(execution.finished_at, null);
+        assert.equal(execution.current_step, null);
+      },
+    );
+
+    await check(
+      'finalize holds the completed and completed-with-errors counts and the failure code',
+      async () => {
+        const jobId = await makeJob();
+        const first = await createExecution(jobId, { steps: ['split'] });
+        await startStep(first.executionId, 'split');
+        await finishStep(first.executionId, 'split', 'succeeded');
+        const completed = await finalizeExecution(
+          first.executionId,
+          'completed',
+          2,
+          0,
+        );
+        assert.equal(completed.outcome, 'done');
+        const storedCompleted = await adminRow(
+          'SELECT status,success_count,failure_count,failure,finished_at FROM cc.job_executions WHERE execution_id=$1',
+          [first.executionId],
+        );
+        assert.equal(storedCompleted.status, 'completed');
+        assert.equal(storedCompleted.success_count, 2);
+        assert.equal(storedCompleted.failure_count, 0);
+        assert.equal(storedCompleted.failure, null);
+        assert.notEqual(storedCompleted.finished_at, null);
+        const secondJob = await makeJob();
+        const second = await createExecution(secondJob, {
+          kestra: `kestra-${randomUUID()}`,
+          steps: ['split'],
+        });
+        await startStep(second.executionId, 'split');
+        await finishStep(second.executionId, 'split', 'succeeded');
+        const withErrors = await finalizeExecution(
+          second.executionId,
+          'completed-with-errors',
+          3,
+          2,
+        );
+        assert.equal(withErrors.outcome, 'done');
+        const stored = await adminRow(
+          'SELECT status,success_count,failure_count FROM cc.job_executions WHERE execution_id=$1',
+          [second.executionId],
+        );
+        assert.deepEqual(stored, {
+          status: 'completed-with-errors',
+          success_count: 3,
+          failure_count: 2,
+        });
+        // The counts of the two statuses hold.
+        const thirdJob = await makeJob();
+        const third = await createExecution(thirdJob, {
+          kestra: `kestra-${randomUUID()}`,
+          steps: ['split'],
+        });
+        await startStep(third.executionId, 'split');
+        await finishStep(third.executionId, 'split', 'succeeded');
+        await rejectCode(
+          finalizeExecution(third.executionId, 'completed', 2, 1),
+          '22023',
+        );
+        await rejectCode(
+          finalizeExecution(
+            third.executionId,
+            'completed',
+            2,
+            0,
+            'network-failure',
+          ),
+          '22023',
+        );
+        await rejectCode(
+          finalizeExecution(third.executionId, 'completed-with-errors', 0, 2),
+          '22023',
+        );
+        await rejectCode(
+          finalizeExecution(third.executionId, 'completed-with-errors', 2, 0),
+          '22023',
+        );
+        await rejectCode(
+          finalizeExecution(third.executionId, 'failed', 0, 1, 'not-a-code'),
+          '22023',
+        );
+      },
+    );
+
+    await check(
+      'finalize cancels the open children with a cancel request and refuses one without',
+      async () => {
+        const jobId = await makeJob();
+        const plain = await createExecution(jobId, { steps: ['split'] });
+        await rejectCode(
+          finalizeExecution(plain.executionId, 'cancelled', 0, 0),
+          '22023',
+        );
+        const cancelledJob = await makeJob();
+        const cancelled = await createExecution(cancelledJob, {
+          kestra: `kestra-${randomUUID()}`,
+          steps: ['split', 'finalize'],
+        });
+        await startStep(cancelled.executionId, 'split', [2, 1]);
+        await claimBatch(cancelled.executionId, 'split', 0, 0);
+        await admin(
+          `UPDATE cc.job_executions SET cancel_requested_at=clock_timestamp(),
+            cancel_requested_by=$2 WHERE execution_id=$1`,
+          [cancelled.executionId, requester],
+        );
+        const result = await finalizeExecution(
+          cancelled.executionId,
+          'cancelled',
+          0,
+          0,
+        );
+        assert.equal(result.outcome, 'done');
+        const batches = await admin(
+          'SELECT batch,status FROM cc.job_execution_batches WHERE execution_id=$1 ORDER BY batch',
+          [cancelled.executionId],
+        );
+        assert.deepEqual(
+          batches.map(({ status }) => status),
+          ['cancelled', 'cancelled'],
+        );
+        const steps = await admin(
+          'SELECT step_name,status FROM cc.job_execution_steps WHERE execution_id=$1 ORDER BY position',
+          [cancelled.executionId],
+        );
+        assert.deepEqual(
+          steps.map(({ status }) => status),
+          ['cancelled', 'cancelled'],
+        );
+        const execution = await adminRow(
+          'SELECT status,cancel_requested_by FROM cc.job_executions WHERE execution_id=$1',
+          [cancelled.executionId],
+        );
+        assert.equal(execution.status, 'cancelled');
+        assert.equal(execution.cancel_requested_by, requester);
+      },
+    );
+
+    await check(
+      'finalize answers a repeated summary with done and refuses another set of values',
+      async () => {
+        const jobId = await makeJob();
+        const { executionId } = await createExecution(jobId, {
+          steps: ['split'],
+        });
+        await startStep(executionId, 'split');
+        await finishStep(executionId, 'split', 'succeeded');
+        await finalizeExecution(executionId, 'failed', 1, 2, 'network-failure');
+        const before = await stateOf(jobId);
+        const repeat = await finalizeExecution(
+          executionId,
+          'failed',
+          1,
+          2,
+          'network-failure',
+        );
+        assert.equal(repeat.outcome, 'done');
+        assert.equal(repeat.publication, null);
+        await assertNoWrite(jobId, null, before);
+        await rejectCode(
+          finalizeExecution(executionId, 'failed', 1, 2, 'interrupted'),
+          '22023',
+        );
+        await rejectCode(
+          finalizeExecution(executionId, 'needs-review', 1, 2),
+          '22023',
+        );
+        await rejectCode(
+          finalizeExecution(executionId, 'failed', 2, 2, 'network-failure'),
+          '22023',
+        );
+        await assertNoWrite(jobId, null, before);
+      },
+    );
+
+    // -------------------------------------------------------------------------------------------
+    // G12: every state change raises the revision and adds one publication.
+    // -------------------------------------------------------------------------------------------
+    await check(
+      'each state change raises the revision by one and adds one publication with status_changed',
+      async () => {
+        const jobId = await makeJob();
+        const kestra = `kestra-${randomUUID()}`;
+        let state = await stateOf(jobId);
+        const created = await createExecution(jobId, {
+          kestra,
+          steps: ['split'],
+        });
+        assert.equal(created.publication.statusChanged, true);
+        await assertChange(jobId, state, true);
+        state = await stateOf(jobId);
+        assert.equal(
+          (await startStep(created.executionId, 'split', [2])).statusChanged,
+          true,
+        );
+        await assertChange(jobId, state, true);
+        state = await stateOf(jobId);
+        await claimBatch(created.executionId, 'split', 0, 1);
+        await assertChange(jobId, state, false);
+        state = await stateOf(jobId);
+        await finishBatch(
+          created.executionId,
+          'split',
+          0,
+          1,
+          'succeeded',
+          2,
+          0,
+        );
+        await assertChange(jobId, state, false);
+        state = await stateOf(jobId);
+        await finishStep(created.executionId, 'split', 'succeeded');
+        await assertChange(jobId, state, false);
+        state = await stateOf(jobId);
+        await setAwaiting(created.executionId, true);
+        await assertChange(jobId, state, true);
+        state = await stateOf(jobId);
+        await setAwaiting(created.executionId, false);
+        await assertChange(jobId, state, true);
+        state = await stateOf(jobId);
+        await finalizeExecution(created.executionId, 'completed', 2, 0);
+        await assertChange(jobId, state, true);
+        // The no-write answers add nothing.
+        state = await stateOf(jobId);
+        const repeated = await createExecution(jobId, {
+          kestra,
+          steps: ['split'],
+        });
+        assert.equal(repeated.executionId, created.executionId);
+        assert.equal(repeated.publication, null);
+        await assertNoWrite(jobId, null, state);
+      },
+    );
+
+    // -------------------------------------------------------------------------------------------
+    // G1: the customer fence of every function.
+    // -------------------------------------------------------------------------------------------
+    await check(
+      'each function refuses another customer with 22023 and writes nothing',
+      async () => {
+        const jobId = await makeJob();
+        const { executionId } = await createExecution(jobId, {
+          steps: ['split', 'updateApiData'],
+        });
+        await startStep(executionId, 'split', [2]);
+        await claimBatch(executionId, 'split', 0, 1);
+        const before = await stateOf(jobId);
+        const rows = {
+          execution: await executionText(executionId),
+          step: await stepText(executionId, 'split'),
+          batch: await batchText(executionId, 'split', 0),
+        };
+        await rejectCode(
+          createExecution(jobId, { customer: otherCustomer, steps: ['split'] }),
+          '22023',
+        );
+        await rejectCode(
+          startStep(executionId, 'updateApiData', null, otherCustomer),
+          '22023',
+        );
+        await rejectCode(
+          claimBatch(executionId, 'split', 0, 2, otherCustomer),
+          '22023',
+        );
+        await rejectCode(
+          finishBatch(
+            executionId,
+            'split',
+            0,
+            1,
+            'failed',
+            0,
+            2,
+            otherCustomer,
+          ),
+          '22023',
+        );
+        await rejectCode(
+          finishStep(executionId, 'updateApiData', 'failed', otherCustomer),
+          '22023',
+        );
+        await rejectCode(
+          setAwaiting(executionId, true, otherCustomer),
+          '22023',
+        );
+        await rejectCode(
+          finalizeExecution(
+            executionId,
+            'failed',
+            0,
+            2,
+            'network-failure',
+            otherCustomer,
+          ),
+          '22023',
+        );
+        await assertNoWrite(jobId, null, before);
+        assert.deepEqual(
+          {
+            execution: await executionText(executionId),
+            step: await stepText(executionId, 'split'),
+            batch: await batchText(executionId, 'split', 0),
+          },
+          rows,
+        );
+      },
+    );
+
+    // -------------------------------------------------------------------------------------------
+    // G13: the grants.
+    // -------------------------------------------------------------------------------------------
+    await check(
+      'the runtime role holds no table privilege, holds the seven functions, and PUBLIC holds none',
+      async () => {
+        const tables = {
+          job_executions: 'status',
+          job_execution_steps: 'status',
+          job_execution_batches: 'status',
+          job_schedules: 'enabled',
+        };
+        for (const [table, column] of Object.entries(tables)) {
+          for (const statement of [
+            `SELECT count(*) FROM cc.${table}`,
+            `UPDATE cc.${table} SET ${column}=${column}`,
+            `DELETE FROM cc.${table}`,
+          ])
+            await rejectCode(runtime.query(statement), '42501');
+          await rejectCode(
+            runtime.query(
+              `INSERT INTO cc.${table}(${column}) VALUES(${column === 'enabled' ? 'true' : "'queued'"})`,
+            ),
+            '42501',
+          );
+        }
+        const granted = [
+          'cc.create_job_execution(text,uuid,text,text,text[])',
+          'cc.start_job_execution_step(text,uuid,text,integer[])',
+          'cc.claim_job_execution_batch(text,uuid,text,integer,integer)',
+          'cc.finish_job_execution_batch(text,uuid,text,integer,integer,text,integer,integer)',
+          'cc.finish_job_execution_step(text,uuid,text,text)',
+          'cc.set_job_execution_awaiting(text,uuid,boolean)',
+          'cc.finalize_job_execution(text,uuid,text,integer,integer,text)',
+        ];
+        const privateFunctions = [
+          'cc.enforce_job_model_update()',
+          'cc.enforce_job_execution_update()',
+          'cc.enforce_job_execution_step_update()',
+          'cc.enforce_job_execution_batch_update()',
+          'cc.enforce_job_schedule_update()',
+          'cc.job_weekdays_valid(smallint[])',
+          'cc.job_timezone_valid(text)',
+        ];
+        for (const signature of granted)
+          assert.equal(
+            (
+              await adminRow(
+                'SELECT has_function_privilege($1,$2,$3) AS granted',
+                ['cc-app', signature, 'EXECUTE'],
+              )
+            ).granted,
+            true,
+            `${signature} is executable by the runtime role`,
+          );
+        for (const signature of privateFunctions)
+          assert.equal(
+            (
+              await adminRow(
+                'SELECT has_function_privilege($1,$2,$3) AS granted',
+                ['cc-app', signature, 'EXECUTE'],
+              )
+            ).granted,
+            false,
+            `${signature} stays private`,
+          );
+        for (const signature of [...granted, ...privateFunctions]) {
+          const row = await adminRow(
+            `SELECT COALESCE(bool_or(a.grantee=0),false) AS public_grant
+              FROM pg_proc p LEFT JOIN aclexplode(p.proacl) a ON true
+              WHERE p.oid=to_regprocedure($1)`,
+            [signature],
+          );
+          assert.equal(row.public_grant, false, `${signature} grants PUBLIC`);
+        }
+      },
+    );
+
+    // -------------------------------------------------------------------------------------------
+    // G14: no entity column.
+    // -------------------------------------------------------------------------------------------
+    await check(
+      'no table or new job column holds an entity ID, an entity value, JSON, or an array',
+      async () => {
+        const columns = await admin(
+          `SELECT table_name,column_name,data_type FROM information_schema.columns
+            WHERE table_schema='cc' AND (
+              table_name IN ('job_executions','job_execution_steps','job_execution_batches',
+                'job_schedules') OR
+              (table_name='jobs' AND column_name IN ('type','workflow','config_path')))
+            ORDER BY table_name,column_name`,
+        );
+        assert.ok(columns.length > 0, 'the tables hold columns');
+        const arrays = columns.filter(({ data_type }) => data_type === 'ARRAY');
+        assert.deepEqual(
+          arrays.map(({ column_name }) => column_name),
+          ['weekdays'],
+        );
+        assert.deepEqual(
+          columns
+            .filter(({ data_type }) => ['json', 'jsonb'].includes(data_type))
+            .map(({ column_name }) => column_name),
+          [],
+        );
+        const named = columns
+          .filter(({ column_name }) =>
+            /(device|user|org_unit|entity|target|item_id)/.test(column_name),
+          )
+          .map(({ table_name, column_name }) => `${table_name}.${column_name}`);
+        assert.deepEqual(named, []);
+        // The four tables and the three new job columns exist.
+        assert.deepEqual(
+          [...new Set(columns.map(({ table_name }) => table_name))].sort(),
+          [
+            'job_execution_batches',
+            'job_execution_steps',
+            'job_executions',
+            'job_schedules',
+            'jobs',
+          ],
+        );
+        assert.deepEqual(
+          columns
+            .filter(({ table_name }) => table_name === 'jobs')
+            .map(({ column_name }) => column_name)
+            .sort(),
+          ['config_path', 'type', 'workflow'],
+        );
+      },
+    );
+
+    // -------------------------------------------------------------------------------------------
+    // The legal transitions of every table, through the functions.
+    // -------------------------------------------------------------------------------------------
+    await check(
+      'each legal execution transition moves once through the functions',
+      async () => {
+        const jobId = await makeJob();
+        const queued = await createExecution(jobId, { steps: ['split'] });
+        assert.equal(
+          (
+            await adminRow(
+              'SELECT status FROM cc.job_executions WHERE execution_id=$1',
+              [queued.executionId],
+            )
+          ).status,
+          'queued',
+        );
+        await startStep(queued.executionId, 'split');
+        assert.equal(
+          (
+            await adminRow(
+              'SELECT status FROM cc.job_executions WHERE execution_id=$1',
+              [queued.executionId],
+            )
+          ).status,
+          'running',
+        );
+        await finishStep(queued.executionId, 'split', 'succeeded');
+        await finalizeExecution(queued.executionId, 'completed', 0, 0);
+        const failedJob = await makeJob();
+        const failed = await createExecution(failedJob, {
+          kestra: `kestra-${randomUUID()}`,
+        });
+        await finalizeExecution(
+          failed.executionId,
+          'failed',
+          0,
+          1,
+          'network-failure',
+        );
+        const cancelledJob = await makeJob();
+        const cancelled = await createExecution(cancelledJob, {
+          kestra: `kestra-${randomUUID()}`,
+        });
+        await admin(
+          `UPDATE cc.job_executions SET cancel_requested_at=clock_timestamp(),
+            cancel_requested_by=$2 WHERE execution_id=$1`,
+          [cancelled.executionId, requester],
+        );
+        await finalizeExecution(cancelled.executionId, 'cancelled', 0, 0);
+        const statuses = await admin(
+          'SELECT status FROM cc.job_executions WHERE job_id=ANY($1::uuid[]) ORDER BY job_id,number',
+          [[jobId, failedJob, cancelledJob]],
+        );
+        assert.deepEqual(statuses.map(({ status }) => status).sort(), [
+          'cancelled',
+          'completed',
+          'failed',
+        ]);
+      },
+    );
+
+    return results;
+  } finally {
+    await clean();
+    if (seeded.connection) {
+      await admin('DELETE FROM cc.google_connection WHERE customer_id=$1', [
+        connection,
+      ]).catch(() => undefined);
+      await admin('DELETE FROM cc.google_credentials WHERE id=$1', [
+        seeded.credential,
+      ]).catch(() => undefined);
+    }
+    for (const id of principals.splice(0).reverse()) {
+      await admin('DELETE FROM cc.application_grants WHERE principal_id=$1', [
+        id,
+      ]).catch(() => undefined);
+      await admin('DELETE FROM cc.application_principals WHERE id=$1', [
+        id,
+      ]).catch(() => undefined);
+    }
+    if (failures.length > 0)
+      process.stderr.write(
+        `job executions: ${failures.length} failing checks\n`,
+      );
+  }
+}
