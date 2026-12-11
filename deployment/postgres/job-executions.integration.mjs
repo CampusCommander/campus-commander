@@ -1458,7 +1458,7 @@ export async function qualifyJobExecutions({ runtime, migrator }) {
         assert.equal(started.outcome, 'running');
         assert.equal(started.statusChanged, true);
         await assertChange(jobId, before, true);
-        let execution = await adminRow(
+        const execution = await adminRow(
           'SELECT status,current_step,started_at FROM cc.job_executions WHERE execution_id=$1',
           [executionId],
         );
@@ -1515,7 +1515,7 @@ export async function qualifyJobExecutions({ runtime, migrator }) {
         assert.equal(claimed.outcome, 'running');
         assert.equal(claimed.cancelRequested, false);
         await assertChange(jobId, before, false);
-        let row = await batchText(executionId, 'split', 0);
+        const row = await batchText(executionId, 'split', 0);
         let parsed = JSON.parse(row);
         assert.equal(parsed.status, 'running');
         assert.equal(parsed.attempt, 1);
