@@ -554,17 +554,19 @@ test('OA-03 a signed-in technician keeps the session after a role save', async (
     const failures: unknown[] = [];
     await attempt(failures, async () => {
       if (!changed) return;
-      await openByNavigation(page, 'Roles');
-      await page
-        .getByRole('button', { name: `Open role ${TECHNICIAN_ROLE}` })
-        .click();
-      await expect(dialog(page)).toBeVisible();
-      const status = dialog(page).getByRole('checkbox', {
-        name: 'Device Status',
-      });
-      if (!(await status.isChecked())) await status.click();
-      await dialog(page).getByRole('button', { name: 'Save role' }).click();
-      await expect(dialog(page)).toHaveCount(0);
+      // The accepted save can leave the editor open, so the restore uses the API alone.
+      // It sends the complete opened list at the current revision and reads the list back.
+      const current = await readRole(page, role.roleId);
+      const answer = await appPost(
+        page,
+        `/api/access/roles/${encodeURIComponent(role.roleId)}`,
+        {
+          expectedRevision: current.revision,
+          name: before.name,
+          permissions: [...before.permissions],
+        },
+      );
+      expect(answer.status).toBe(200);
       const restored = await readRole(page, role.roleId);
       expect([...restored.permissions].sort()).toEqual(
         [...before.permissions].sort(),
@@ -909,10 +911,22 @@ test('OA-05 Google renames an OrgUnit', async ({ page, context, browser }) => {
         failures.push(error);
       }
     }
+    // A failed index flush throws after the rename reached the mock, so the rename-back
+    // result alone decides the refresh. The refresh runs even when that flush failed.
+    let renameBackLanded = false;
     await attempt(failures, async () => {
       if (!renamed) return;
-      const answer = await renameOrgUnit(RENAMED_SMITH_PATH, 'Smith');
-      expect(answer.status).toBe(200);
+      try {
+        const answer = await renameOrgUnit(RENAMED_SMITH_PATH, 'Smith');
+        expect(answer.status).toBe(200);
+        renameBackLanded = true;
+      } catch (error) {
+        renameBackLanded = (error as { written?: unknown }).written === true;
+        throw error;
+      }
+    });
+    await attempt(failures, async () => {
+      if (!renameBackLanded) return;
       await refreshHierarchy(page);
     });
     await attempt(failures, async () => {

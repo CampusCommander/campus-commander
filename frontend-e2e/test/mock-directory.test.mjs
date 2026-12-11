@@ -1,5 +1,5 @@
 /**
- * Unit tests of the guarded OrgUnit writes of the walk.
+ * Unit tests of the guarded OrgUnit writes and the restoration callers of the walk.
  *
  * The tests reach no stack. A stubbed control API and a stubbed request record each call, so a
  * guard case proves that it stops before the network. `mock-directory.ts` holds no browser call,
@@ -13,6 +13,9 @@ import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:https';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import ts from 'typescript';
+import vm from 'node:vm';
 
 import {
   DirectoryWriteError,
@@ -496,4 +499,286 @@ test('a refused Google write with a failed flush reports that nothing landed', a
       return true;
     },
   );
+});
+
+/**
+ * Caller regressions of the OA-03 and OA-05 restoration blocks.
+ *
+ * Each test reads the walk source, takes the `finally` block of one step, and runs that
+ * block with controlled doubles. The block is the caller: a failed editor-close
+ * observation, or a rename-back whose index flush fails, must not suppress the restore.
+ */
+const walkPath = path.join(
+  path.dirname(fileURLToPath(import.meta.url)),
+  '../walks/70-ou-access-review.walk.ts',
+);
+const source = ts.createSourceFile(
+  walkPath,
+  readFileSync(walkPath, 'utf8'),
+  ts.ScriptTarget.Latest,
+  true,
+);
+
+/** The `finally` block of one step, with the shared `attempt` helper. */
+function finallyBlock(prefix) {
+  const call = source.statements
+    .filter(
+      (node) =>
+        ts.isExpressionStatement(node) && ts.isCallExpression(node.expression),
+    )
+    .map((node) => node.expression)
+    .find((node) => node.arguments[0]?.text?.startsWith(prefix));
+  assert.ok(call, `The walk holds no ${prefix} step.`);
+  const callback = call.arguments[1];
+  assert.ok(
+    ts.isArrowFunction(callback) && ts.isBlock(callback.body),
+    `The ${prefix} step holds no block callback.`,
+  );
+  const block = callback.body.statements.find((node) =>
+    ts.isTryStatement(node),
+  )?.finallyBlock;
+  assert.ok(block, `The ${prefix} step holds no finally block.`);
+  const attempt = source.statements.find(
+    (node) => ts.isFunctionDeclaration(node) && node.name?.text === 'attempt',
+  );
+  assert.ok(attempt, 'The walk holds no attempt helper.');
+  return { attempt, block };
+}
+
+/** Compile one `finally` block, with the declarations that its callback scope holds. */
+function runFinally(prefix, prelude, sandbox) {
+  const { attempt, block } = finallyBlock(prefix);
+  const text = [
+    attempt.getText(source),
+    `async function run() {`,
+    prelude,
+    block.getText(source),
+    `return restoreFailure;`,
+    `}`,
+    `run();`,
+  ].join('\n');
+  const emitted = ts.transpileModule(text, {
+    compilerOptions: {
+      module: ts.ModuleKind.CommonJS,
+      target: ts.ScriptTarget.ES2022,
+    },
+  }).outputText;
+  return vm.runInNewContext(emitted, sandbox);
+}
+
+/** The assertion stub of the two blocks, with the matchers they use. */
+function statusExpect(actual) {
+  return {
+    toBe(expected) {
+      if (actual !== expected)
+        throw new Error(
+          `expected ${String(expected)} (received ${String(actual)})`,
+        );
+    },
+    toEqual(expected) {
+      // The block runs in a VM realm, so compare by value, not by prototype identity.
+      assert.deepEqual(
+        JSON.parse(JSON.stringify(actual)),
+        JSON.parse(JSON.stringify(expected)),
+      );
+    },
+    toContain(expected) {
+      assert.ok(
+        actual.includes(expected),
+        `expected ${JSON.stringify(actual)} to contain ${JSON.stringify(expected)}`,
+      );
+    },
+  };
+}
+
+/** An in-memory role store and the calls of one OA-03 restoration. */
+function roleStack(saveStatus = 200) {
+  const calls = [];
+  const state = {
+    role: {
+      roleId: 'role-1',
+      name: 'Building Technician',
+      revision: 4,
+      permissions: ['devices:read'],
+    },
+  };
+  const sandbox = () => ({
+    page: {},
+    role: { roleId: state.role.roleId },
+    before: {
+      name: 'Building Technician',
+      permissions: ['devices:read', 'devices:status'],
+    },
+    changed: true,
+    person: { context: { close: async () => calls.push('close-person') } },
+    expect: statusExpect,
+    readRole: async () => ({
+      ...state.role,
+      permissions: [...state.role.permissions],
+    }),
+    appPost: async (_page, pathName, body) => {
+      calls.push({ pathName, body });
+      if (saveStatus !== 200) return { status: saveStatus };
+      state.role = {
+        ...state.role,
+        revision: state.role.revision + 1,
+        name: body.name,
+        permissions: [...body.permissions],
+      };
+      return { status: 200 };
+    },
+  });
+  return { calls, state, sandbox };
+}
+
+test('OA-03 restores an accepted role save while the editor stays open', async () => {
+  const { calls, state, sandbox } = roleStack();
+  const failure = await runFinally(
+    'OA-03 ',
+    'let restoreFailure = null;',
+    sandbox(),
+  );
+
+  assert.equal(failure, null, String(failure?.message ?? failure));
+  const save = calls.find((call) => typeof call === 'object');
+  assert.deepEqual(JSON.parse(JSON.stringify(save)), {
+    pathName: '/api/access/roles/role-1',
+    body: {
+      expectedRevision: 4,
+      name: 'Building Technician',
+      permissions: ['devices:read', 'devices:status'],
+    },
+  });
+  assert.deepEqual(state.role.permissions, ['devices:read', 'devices:status']);
+  assert.ok(calls.includes('close-person'));
+});
+
+test('OA-03 reports a refused role restoration', async () => {
+  const { calls, state, sandbox } = roleStack(409);
+  const failure = await runFinally(
+    'OA-03 ',
+    'let restoreFailure = null;',
+    sandbox(),
+  );
+
+  assert.ok(failure, 'The refused restoration did not fail the step.');
+  assert.match(String(failure.message ?? failure), /expected 200/);
+  assert.deepEqual(state.role.permissions, ['devices:read']);
+  assert.ok(calls.includes('close-person'));
+});
+
+/** The in-memory Directory transport of one OA-05 rename-back. */
+function directoryTransport({ flushStatus = 200, patchStatus = 200 } = {}) {
+  const calls = [];
+  let mockPath = '/Schools/Smith Elementary';
+  const transport = {
+    settings: {
+      controlUrl: 'http://127.0.0.1:4100',
+      googlePort: '4443',
+      caFile: 'unused',
+      ca: 'stub-ca',
+      adminEmail: 'admin@example.org',
+    },
+    customerId: 'C0123456',
+    fetchImpl: async (url) => {
+      if (url.endsWith('/tokens'))
+        return {
+          status: 200,
+          text: async () => JSON.stringify({ access_token: 'mock-token' }),
+        };
+      calls.push('index-flush');
+      return { status: flushStatus, text: async () => '{}' };
+    },
+    requestImpl: (options, callback) => {
+      const request = new EventEmitter();
+      request.end = (payload) => {
+        calls.push('rename-back');
+        if (patchStatus === 200)
+          mockPath = `/Schools/${JSON.parse(payload).name}`;
+        const response = new EventEmitter();
+        response.statusCode = patchStatus;
+        process.nextTick(() => {
+          callback(response);
+          response.emit('data', '{}');
+          response.emit('end');
+        });
+      };
+      request.destroy = (error) => request.emit('error', error);
+      return request;
+    },
+  };
+  return { transport, calls, path: () => mockPath };
+}
+
+/** The sandbox of one OA-05 restoration over the in-memory Directory transport. */
+function hierarchySandbox(directory) {
+  const calls = [];
+  return {
+    calls,
+    sandbox: {
+      page: {},
+      env: { controlPort: '4100' },
+      faultAdded: true,
+      renamed: true,
+      RENAMED_SMITH_PATH: '/Schools/Smith Elementary',
+      TECHNICIAN_COLLECTION: 'Smith Elementary',
+      SMITH_PATH: '/Schools/Smith',
+      expect: statusExpect,
+      clearFaults: async () => calls.push('clear-faults'),
+      listFaults: async () => [],
+      syncMark: async (_page, entity) => {
+        calls.push(`sync-mark:${entity}`);
+        return { observedAt: 'mark' };
+      },
+      renameOrgUnit: (from, name) =>
+        renameOrgUnit(from, name, directory.transport),
+      refreshHierarchy: async () => {
+        calls.push('refresh-hierarchy');
+      },
+      waitForSync: async (_page, entity) => calls.push(`wait-sync:${entity}`),
+      readCollections: async () => {
+        calls.push('read-collections');
+        return [{ name: 'Smith Elementary', paths: ['/Schools/Smith'] }];
+      },
+    },
+  };
+}
+
+const PRELUDE =
+  'let restoreFailure = null; let deviceMark = null; let userMark = null;';
+
+test('OA-05 refreshes the hierarchy after a rename-back flush failure', async () => {
+  const directory = directoryTransport({ flushStatus: 500 });
+  const { calls, sandbox } = hierarchySandbox(directory);
+  const failure = await runFinally('OA-05 ', PRELUDE, sandbox);
+
+  assert.ok(
+    calls.includes('refresh-hierarchy'),
+    'The failed rename-back flush suppressed the hierarchy refresh.',
+  );
+  assert.ok(failure, 'The flush failure was not propagated.');
+  assert.match(String(failure.message ?? failure), /index\/flush/);
+  assert.equal(directory.path(), '/Schools/Smith');
+  assert.deepEqual(calls.slice(-2), ['wait-sync:users', 'read-collections']);
+});
+
+test('OA-05 refreshes the hierarchy after a successful rename-back flush', async () => {
+  const directory = directoryTransport();
+  const { calls, sandbox } = hierarchySandbox(directory);
+  const failure = await runFinally('OA-05 ', PRELUDE, sandbox);
+
+  assert.equal(failure, null, String(failure?.message ?? failure));
+  assert.ok(calls.includes('refresh-hierarchy'));
+  assert.equal(directory.path(), '/Schools/Smith');
+});
+
+test('OA-05 does not refresh when the rename-back is refused', async () => {
+  const directory = directoryTransport({ patchStatus: 409 });
+  const { calls, sandbox } = hierarchySandbox(directory);
+  const failure = await runFinally('OA-05 ', PRELUDE, sandbox);
+
+  assert.ok(failure, 'The refused rename-back did not fail the step.');
+  assert.match(String(failure.message ?? failure), /expected 200/);
+  assert.ok(!calls.includes('refresh-hierarchy'));
+  assert.equal(directory.path(), '/Schools/Smith Elementary');
 });
