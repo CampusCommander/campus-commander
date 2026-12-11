@@ -16,7 +16,7 @@ Reading guide:
 
 ## 1. Approval rulings
 
-The owner answered batch question 2, the entity kit, on 2026-11-29 (`docs/current-work.md:729`):
+The owner answered batch question 2, the entity kit, on 2026-11-29 (`docs/current-work.md:744`):
 
 <!-- prettier-ignore -->
 > 2) After
@@ -461,14 +461,14 @@ The D14 record holds this amendment now, in its [amendment of 2026-12-06](../sup
 13. No Postgres check refuses a grant of `users:read` alone at the four device callers of the gate.
     S1 changes the gate, so its tests add that check (`deployment/postgres/migrations/016-device-inventory.sql:182`, `:193`, `:227`, `:258` at `dea8995`).
 
-The [OU technical design](ou-scoped-access-technical-design.md) cites these kit symbols now.
+The [OU technical design](ou-scoped-access-technical-design.md) cites these kit symbols now. The S1 build merged every card that S1 design section 7 names for these items.
 
 ## 12. Engineering choices, owner questions, risks, and follow-ups
 
 | No. | Choice                                                                         | Reason                                                                                                                    |
 | --- | ------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------- |
 | EC1 | The one read gate is the existing `cc.entity_job_reader` (`019:105-124`).      | It already answers both entity types with the checks and messages of both old gates. A new name changes more tests.       |
-| EC2 | EK-B4 edits `016`, `019`, and `021` in place and drops the two old gates.      | Development data is disposable (`AGENTS.md:27-28`). Card B10f split the existing `017` file (`docs/current-work.md:724`). |
+| EC2 | EK-B4 edits `016`, `019`, and `021` in place and drops the two old gates.      | Development data is disposable (`AGENTS.md:27-28`). Card B10f split the existing `017` file (`docs/current-work.md:739`). |
 | EC3 | Each slice query file keeps its entity parts and exports its descriptor.       | The smallest move. The Fleet Status statements stay there (D3).                                                           |
 | EC4 | Callers outside the gated read pass `FULL_ACCESS` until S1 or S2.              | No new gate statement enters those paths, so no route test changes.                                                       |
 | EC5 | The device refreshing statement keeps its form without an entity type filter.  | The Devices banner shows a running user refresh today. A change is visible, and Q3 forbids it.                            |

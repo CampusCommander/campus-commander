@@ -2,7 +2,7 @@
 
 Technical design addendum · Campus Commander · 2026-12-07
 
-Status: a design for review. The owner authorized the build: on 2026-12-06 he chose "A" (the shared entity kit, then OrgUnit-scoped access), and on 2026-12-08 he wrote "Go ahead with this work". On 2026-12-08 the owner answered S1-Q1 to S1-Q5 (section 8) and approved the added states 13 to 17.
+Status: a design for review. The owner authorized the build: on 2026-12-06 he chose "A" (the shared entity kit, then OrgUnit-scoped access), and on 2026-12-08 he wrote "Go ahead with this work". On 2026-12-08 the owner answered S1-Q1 to S1-Q5 (section 8) and approved the added states 13 to 17. The S1 build merged on 2026-12-10. S1 waits for the owner review.
 
 Repository base: `6b7130329c3daeeb0677195eb513712444d4d242`. Every `path:line` citation names this commit.
 
@@ -108,11 +108,19 @@ The slot sits in `api/src/app/entity-kit/entity-scope.ts:9-60`. `FULL_ACCESS` st
 
 Rule 5 holds: no statement builder changes its signature (`docs/research/shared-entity-kit-technical-design.md:210`). The builders pass their `values` array at the seven `scopeClause` calls: `api/src/app/entity-kit/entity-sql.ts:152`, `:264`, `:321`, `:338`, `:360`, `:447`, and `api/src/app/users/user-query.ts:320`. `selectionTargetsSql` calls `scopeClause` before it pushes the limit (`api/src/app/users/user-query.ts:319-320`). So `LIMIT` keeps its parameter, and the `FULL_ACCESS` text stays.
 
+Amended after the build: every `path:line` citation of an amended paragraph names `165e9aba`.
+At `6b71303` the limit came first.
+The read scope additions moved `scopeClause` above the push (`api/src/app/users/user-query.ts:319-320`).
+
 Port changes and their reasons:
 
 1. `scopeIds` and `scopeSync` turn asynchronous. The feed holds no row path (`api/src/app/entity-kit/entity-stream.ts:184-185`), and E13 needs the in-scope count.
 2. `EntityStreamReads` gains `inScope(ids)` and `count()` (`api/src/app/entity-kit/entity-stream.ts:74-81`). Each controller supplies both.
 3. `EntityFeedPort.authorize` takes the customer ID instead of the district resource. The port gains `scope(session)` (`api/src/app/entity-kit/entity-stream.ts:98-112`).
+
+Amended after the build: `count` takes the sync (`api/src/app/entity-kit/entity-stream.ts:90`, `api/src/app/entity-kit/entity-scope.ts:107-118`).
+`authorizeCoverage` takes no customer.
+The port keeps the argument, and `openFeed` compares the customer (`api/src/app/entity-kit/entity-stream.ts:360`).
 
 Paths at the feed (kit gap 3): `inScope` runs one statement per batch and scoped session. It reads the IDs of `ids` and `removedIds` together. The new builder `entityScopedIdsSql` holds `customer_id=$1 AND <id column>=ANY($2) AND <scope clause>`, with no condition on `removed_at`.
 
@@ -137,6 +145,10 @@ Rule 1 keeps its two producers, and callers outside the gated read take the scop
 | `api/src/app/devices/device-updates.ts:553`     | Write preview     | S2    | None  | `FULL_ACCESS` stays until S2.                                                                                                                                               |
 | `api/src/app/users/users.service.ts:448`        | Write preview     | S2    | None  | `FULL_ACCESS` stays until S2.                                                                                                                                               |
 
+Amended after the build: before S1 the export routes refused a scoped person through `requireDeviceActions`.
+Both routes now check coverage (`api/src/app/devices/device-exports.controller.ts:54`).
+A device stays in an export only inside the scope of the three export actions (`039` Section 16, `deployment/postgres/migrations/039-ou-scoped-access.sql:1891-1896`).
+
 The refusal comes before `authorize` and before the sync request (`api/src/app/entity-kit/entity-domain-refresh.ts:127-131`). S1-B7 also moves the two read checks `currentFor` to coverage (`api/src/app/devices/devices.controller.ts:84-92`, `api/src/app/users/users.controller.ts:74-82`). They call the new `AuthService.authorizeCoverage`, which S1-B6 adds beside `authorize` (`api/src/app/auth/auth.service.ts:365`).
 
 ### 3.4 The stream (kit gap 11, E7, N10)
@@ -151,6 +163,10 @@ The refusal comes before `authorize` and before the sync request (`api/src/app/e
 6. `recheckEventStream` returns that answer before its feed checks (`api/src/app/events/events-stream.ts:56-66`). The controller writes `{ type: 'access-changed' }`, then closes. The ping runs every 25 seconds (`libs/application-contracts/src/lib/entity-cache.ts:40`).
 7. Three guards each receive the frame. The first holds the job feed alone. The second gains coverage with an omitted feed (`api/src/app/events/events-stream.ts:94-101`). The third loses coverage with an open feed (`:68-91`).
 8. Browser: `access-changed` joins the frame list (`frontend/src/app/jobs/live-feeds.ts:9-15`). The client calls `restore()` (`frontend/src/app/auth.store.ts:60`), then reconnects. The new connection calls the one reload entry point `opened(true)` (`frontend/src/app/entity-kit/entity-feed.ts:19-20`, `frontend/src/app/jobs/live-feeds.ts:114-115`), so each store reloads its rows (N10).
+
+Amended after the build: the open feed keeps the coverage that `port.authorize` answered.
+The ping compares the identity coverage entries (`recheckFeed`, `api/src/app/entity-kit/entity-stream.ts:414-448`), because only the five readers read `coverage`.
+The controller writes the frame in its ping callback (`api/src/app/events/events.controller.ts:205`), and `streamEvents` stays unchanged.
 
 ### 3.5 The browser request path (kit gap 10, N11, E5)
 
@@ -186,6 +202,10 @@ OU design section 7 holds the tables, the effective scope, the hierarchy refresh
 - Invitations (Q8, B1): `createInvitationSchema` admits platform grants of every action (`libs/application-contracts/src/lib/invitations.ts:5-22`). `cc.invitation_grants_allowed` gains the refusal of each asset action (`deployment/postgres/migrations/004-application-invitations.sql:50-61`). An invitation holds at most 11 grants (`deployment/postgres/migrations/004-application-invitations.sql:52`), so it never holds the full platform set. The create check (`:70-72`) and the confirmation check (`:156-158`) both call the function. So a pending invitation with an asset action fails at confirmation with the built refusal. No invitation state, page, or step changes (`AGENTS.md:8`). S1-B11 owns both refusals and the editor change of S1-Q3 option 1.
 - Built grant presets (notes point 8, `docs/ui/designs/2026-11-30-ou-access-notes.md:208`): the four presets stay (`libs/application-contracts/src/lib/authorization.ts:112-143`). Only `platform-administrator` holds asset actions. The asset labels of `frontend/src/app/action-labels.ts:15-28` take the catalog labels of OU design section 7.2 (Q4). One name then holds for one permission.
 
+Amended after the build: the platform access service maps 400 `asset-grant-refused` (`api/src/app/auth/platform-access.service.ts:51-55`).
+Both invitation routes keep the built 403.
+The platform list of the Platform access page lists no asset action (`frontend/src/app/platform-access/platform-access.html:194`).
+
 ### 3.8 Contracts and the edge
 
 The edge admits only `GET`, `HEAD`, and `POST` (`deployment/bootstrap/application-edge.mjs:283-287`). The client sends only `GET` and `POST` (`frontend/src/app/auth.store.ts:160`). The API holds no `@Put` and no `@Delete` route at the base. So every access write is a `POST`, and no edge method rule changes.
@@ -199,6 +219,11 @@ The edge admits only `GET`, `HEAD`, and `POST` (`deployment/bootstrap/applicatio
 | `DELETE /api/access/assignments/:assignmentId` | `POST /api/access/assignments/:assignmentId/delete` with `{}`                           |
 
 The precedents are the invitation revoke and the platform access save (`deployment/bootstrap/application-edge.mjs:53-58`). Every other route and answer of OU design section 8 stays.
+
+Amended after the build: the access write routes answer 200 with a body (`api/src/app/access/access.controller.ts:117`, `:134`, `:158`, `:201`, `:218`, `:259`).
+The creates answer 201 (`:102`, `:186`, `:244`).
+The refusals add 409 `limit-reached` (`libs/application-contracts/src/lib/access.ts:400`).
+The collection list adds `paths` and `deviceCount` (`libs/application-contracts/src/lib/access.ts:295-296`).
 
 - Body cap: the `/api/access` write family joins the 98,304-byte branch (`deployment/bootstrap/application-edge.mjs:297-305`). The default cap is 4,096 bytes (`:313`). The worst body is a collection save of 500 entries (E4), each with a 128-character `orgUnitId` (EC6). Each entry takes 171 bytes, and the entries with their commas take 85,999 bytes. A 100-code-point name escaped as surrogate pairs adds 1,200 bytes, and the other keys add 54. The body reaches 87,253 bytes, under 98,304.
 - Pages: `phase3Pages` gains `/access/roles`, `/access/collections`, and `/access/assignments` (`deployment/bootstrap/application-edge.mjs:33-44`). The routes sit beside `platform-users` (`frontend/src/app/app.routes.ts:191`).
@@ -232,6 +257,8 @@ The precedents are the invitation revoke and the platform access save (`deployme
 | Re-checks in `finally` (`api/src/app/auth/google-connection.controller.ts:68-75`, `:104-111`, `api/src/app/auth/school-references.controller.ts:41-48`)                                                                         | The service work                                                                                           | 403 stays. Their `authenticate` continues after a version change                                                                                                                                                           |
 | S2 writes: attribute preview (`api/src/app/users/users.service.ts:276-324`), update preview (`api/src/app/devices/device-import-execute.ts:98-105`), write confirmation (`api/src/app/devices/device-write-confirm.ts:105-110`) | Earlier statements complete                                                                                | 403 stays. No S2 workflow changes                                                                                                                                                                                          |
 
+Amended after the build: a rejected abandon is logged, and both sync requests keep 503 (`api/src/app/devices/devices.service.ts:251-270`, `api/src/app/users/users.service.ts:608-627`).
+
 ### 3.10 Hierarchy refresh (default 3, E8 to E10)
 
 - Sync path: both full syncs read the tree with `readOrgUnitTree` (`libs/google-connection/src/lib/devices.ts:770`) before their finish calls (`worker/src/device-sync.ts:431-436`, `worker/src/user-sync.ts:153-158`). They publish through the lease wrapper `cc.publish_sync_org_units`, which calls `cc.publish_org_units` (EC17). A failed tree read records `failure`, and the sync continues (E8).
@@ -242,6 +269,8 @@ The precedents are the invitation revoke and the platform access save (`deployme
 - Running sync: a running sync of that entity keeps the mark (`deployment/postgres/migrations/016-device-inventory.sql:232-234`). It started before the mark, so its finish leaves the mark. The first tick after its finish reserves the follow-up.
 - A failed start calls `cc.abandon_sync_follow_up`. It closes the sync as `cc.abandon_device_sync` does and restores the mark with a five-minute delay (EC18). S1-B3 owns both functions and the tick step.
 - Recompute at 10,000 units (`docs/research/ou-scoped-access-technical-design.md:415`): the save or refresh transaction runs `cc.recompute_access_scope`. S1-V1 records it outside the read gate (section 5).
+
+Amended after the build: the E9 step runs in `JobService.tick` (`api/src/app/jobs/job-service.ts:215-236`), not in `api/src/app/jobs/job-service.process.ts`.
 
 ### 3.11 Pages
 
@@ -273,6 +302,11 @@ The precedents are the invitation revoke and the platform access save (`deployme
 - E15: the seed refuses unless the mock control answer of `GET /domains` lists the stored customer ID (`frontend-e2e/walks/README.md:43`).
 - Scenario data: the review mock serves one fixture domain with the units and devices of baseline section 8 (EC15). The mock configuration lists its domains (`admin-sdk-mock.json:8-11`). The tier `medium` default stays for every other run (`api-e2e/project.json:39`). The administrator runs one full device sync and one full user sync before the seed, because collections name hierarchy units.
 
+Amended after the build: the review stack never reads the root `admin-sdk-mock.json`.
+`startAdminSdkMock` (`api-e2e/admin-sdk-mock-fixture.mjs:380`) calls `writeMockConfiguration` for the configuration (`:393`).
+The harness runs both syncs as the review administrator, then the seed.
+The seed reads each unit ID by path (`deployment/operations/seed-access.mjs:275-278`).
+
 ## 4. Tests
 
 - The kit snapshot files and the entity suites stay byte-unchanged (`docs/research/shared-entity-kit-technical-design.md:361-397`). The named exceptions and adapters follow. Each hand-off lists its changed lines.
@@ -292,6 +326,18 @@ The precedents are the invitation revoke and the platform access save (`deployme
 - Guard tests fail when a scratch copy drops their guard (`docs/research/shared-entity-kit-technical-design.md:626-640`). Each hand-off names the scratch run.
 - Each access read route answers 403 without `platform-users:read`, and each access write without `platform-users:manage` (`docs/research/ou-scoped-access-technical-design.md:245`). `GET /api/access/me` answers any signed-in person (`:255`).
 - A detail read outside the scope answers 404 for a device and a user (default 7). Each new Postgres suite registers in `deployment/postgres/integration.mjs:1-30`, because the target runs that driver alone.
+
+Amended after the build: `deployment/postgres/fleet-status.integration.mjs` also names `cc.entity_read_scope` in its four gate matchers (`:655`, `:1170`, `:1572`, `:1779`).
+This item answers the line `:314`.
+
+Amended after the build: three PostgreSQL checks keep their partial district asset sets through fixture statements, and every assertion stays.
+Walk step FS-09 and attack S14 use one assignment on the root OrgUnit with Include descendants.
+This item answers the line `:318`.
+The fixture statements sit in `deployment/postgres/device-export-import.integration.mjs:35-63`, `deployment/postgres/device-write-switch.integration.mjs:1239-1251`, and `deployment/postgres/job-batch-cancel-reconcile.integration.mjs:882-894`.
+The root assignment sits in `frontend-e2e/walks/10-fleet-status.walk.ts:996-997`, `frontend-e2e/walks/lib/people.ts:158`, and `api-e2e/device-write-attacks.mjs:2644-2655`.
+
+Amended after the build: the three harness calls of `:323` sit in `api-e2e/auth.test.mjs` at their `165e9aba` lines.
+`qualifyAccessRevocation` sits at `:3027`, `qualifyAccessRevocationBrowser` at `:3072`, and `qualifySchoolReferencesApi` at `:3114`.
 
 | Card         | Nx targets                                                                                                                      | Guard tests                                                                                                                        |
 | ------------ | ------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------- |
@@ -356,6 +402,13 @@ One read-only `qa` card, S1-L1, runs L1 to L3 of OU design section 12.2 under th
 | 11  | Coverage in `openFeed`, `recheckFeed`, and `feedReadable`, with the denial audit row (3.4)                                                                                                                                                                                                                                             | S1-B9                   |
 | 12  | Export, selection refresh, and domain refresh in S1. Write previews in S2 (3.3)                                                                                                                                                                                                                                                        | S1-B7, S1-B8            |
 | 13  | Postgres check of `users:read` alone at the four device callers (3.1)                                                                                                                                                                                                                                                                  | S1-B7                   |
+
+Amended after the build: the kit gap 7 check at `165e9aba` finds every cited symbol.
+`entityWhere` moved to `api/src/app/entity-kit/entity-sql.ts:151` from `:135`.
+`scopeClause` moved to `api/src/app/entity-kit/entity-scope.ts:43` from `:27`.
+`queryCacheHash` stays at `api/src/app/entity-kit/entity-pager.ts:76`.
+`cc.entity_job_reader` stays at `deployment/postgres/migrations/016-device-inventory.sql:139`, and `039` Section 15 replaces its body (`deployment/postgres/migrations/039-ou-scoped-access.sql:1429`).
+The 10,000-unit cap stays at `libs/google-connection/src/lib/devices.ts:108`, and the mock pin stays at `package.json:16`.
 
 ## 8. Owner questions
 

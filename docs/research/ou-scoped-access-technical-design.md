@@ -2,7 +2,7 @@
 
 Technical design · Campus Commander · 2026-11-30
 
-Status: on 2026-11-30 the owner approved the mockup and answered every question. Owner, in the main chat: "approve, all A for everything". It authorizes no build card.
+Status: on 2026-11-30 the owner approved the mockup and answered every question. Owner, in the main chat: "approve, all A for everything". The owner authorized the S1 build on 2026-12-06 ("A") and on 2026-12-08 ("Go ahead with this work"). S1 is built and waits for the owner review.
 
 On 2026-11-30 the owner answered the seven baseline questions. Each question takes option 1 ([section 14.1](#141-baseline-questions-answered-2026-11-30)).
 Later that day he chose option 1 (A) of Q8 to Q11, M1, and M2 ([section 14.2](#142-new-questions-answered-2026-11-30)). He accepted three stated defaults ([section 14.3](#143-engineering-defaults)).
@@ -142,9 +142,9 @@ Scenario data: [baseline section 8](ou-scoped-access-planning-baseline.md#8-scen
 | Read gates                      | `cc.entity_job_reader`, changed to coverage                                              | `016-device-inventory.sql:139-158` at `dea8995`                                                                                                             |
 | Grid scope clause and cache key | One `scopeClause` in the shared entity kit (K1). The key adds the scope revision         | `entityWhere` (`api/src/app/entity-kit/entity-sql.ts:135`), `scopeClause` (`entity-scope.ts:27`), and `queryCacheHash` (`entity-pager.ts:76`), at `dea8995` |
 | Session continuation and reload | `AuthService.authenticate`, and an `access-changed` stream event                         | `api/src/app/auth/auth.service.ts:290-307`, `api/src/app/events/events-stream.ts`                                                                           |
-| Write gates and previews        | `cc.write_capable`, `cc.device_writer`, and the user write gates, changed                | `017-jobs.sql:2215-2228`, `018-device-write-access.sql:4-19`, `028`, `029`                                                                                  |
-| Per-item check at a batch claim | `cc.screen_job_batch_scope` (new)                                                        | The revalidation of `017-jobs.sql:2238` and `wj:1026-1032`                                                                                                  |
-| Job visibility                  | `cc.job_visible`, changed signature                                                      | `017-jobs.sql:549-561`                                                                                                                                      |
+| Write gates and previews        | `cc.write_capable`, `cc.device_writer`, and the user write gates, changed                | `017-device-write-jobs.sql:171-184` at `165e9aba`, `018-device-write-access.sql:4-19`, `028`, `029`                                                         |
+| Per-item check at a batch claim | `cc.screen_job_batch_scope` (new)                                                        | The revalidation of `017-device-write-jobs.sql:194` at `165e9aba` and `wj:1026-1032`                                                                        |
+| Job visibility                  | `cc.job_visible`, changed signature                                                      | `017-jobs.sql:120-133` at `165e9aba`                                                                                                                        |
 | Development seed                | `seed-access.mjs` (new) in `deployment/operations/`                                      | The operator commands of `deployment/operations/cli.mjs`                                                                                                    |
 
 ## 6. External API usage
@@ -331,20 +331,20 @@ Frontend routes sit beside the built `platform-users` route (`frontend/src/app/a
 | Read gates, grid rows, counts, groups, OU filter, selection | `cc.entity_job_reader` (`016:139-158`), and `entityWhere`, `entityOrgUnitsSql`, `entitySelectionIdsSql`, and `entitySelectedInSql` (`api/src/app/entity-kit/entity-sql.ts`) at `dea8995` | Coverage not null, then `scopeClause` on `org_unit_path` for coverage `scoped`        | S1    |
 | Details, fresh reads, and refreshes                         | District grant                                                                                                                                                                           | HTTP 404 outside scope (default 7). In-scope IDs only. Rule 6 for the domain          | S1    |
 | Stream `entity-batch` and sync state                        | Every ID and the domain `deviceCount`                                                                                                                                                    | In-scope IDs only. The in-scope count for coverage `scoped` (E13)                     | S1    |
-| Export and Reports                                          | Three export actions (`017:953-955`)                                                                                                                                                     | Targets inside the Device Export scope only (E12)                                     | S1    |
-| Update, command, and status previews                        | `cc.write_capable` (`017:2215-2228`)                                                                                                                                                     | `excluded` with `outside-write-scope` per target (default 8)                          | S2    |
+| Export and Reports                                          | Three export actions (`017-device-file-jobs.sql:200-202` at `165e9aba`)                                                                                                                  | Targets inside the Device Export scope only (E12)                                     | S1    |
+| Update, command, and status previews                        | `cc.write_capable` (`017-device-write-jobs.sql:171-184` at `165e9aba`)                                                                                                                   | `excluded` with `outside-write-scope` per target (default 8)                          | S2    |
 | OU picker, move, and confirmation                           | Live tree (`api/src/app/devices/device-org-unit-tree.ts:46-50`), version, and digest                                                                                                     | `writable` per entry (E11). 400 `destination-outside-scope`. 409 `scope-changed` (E6) | S2    |
 | Import validation                                           | Field rules (`worker/src/device-import.ts`)                                                                                                                                              | Rejected row "Outside your access" for the device or the new OrgUnit (default 9)      | S2    |
 | User attribute previews and jobs                            | `028:18`, `:53`, `:151`, `:471`, `029:105`                                                                                                                                               | Per-user scope of `users:write`                                                       | S2    |
-| Batch claim                                                 | Whole-job revalidation (`017:2238`)                                                                                                                                                      | Section 10.3                                                                          | S2    |
-| Jobs, artifacts, and cancel                                 | `cc.job_visible` (`017:549-561`) and its callers in `017`, `020`, `021`, `026`, `029`                                                                                                    | Section 10.4. Artifacts follow their job                                              | S3    |
+| Batch claim                                                 | Whole-job revalidation (`017-device-write-jobs.sql:194` at `165e9aba`)                                                                                                                   | Section 10.3                                                                          | S2    |
+| Jobs, artifacts, and cancel                                 | `cc.job_visible` (`017-jobs.sql:120-133` at `165e9aba`) and its callers in `017`, `020`, `021`, `026`, `029`                                                                             | Section 10.4. Artifacts follow their job                                              | S3    |
 
 Each `kind: 'district'` test of an asset action moves to coverage. [Baseline section 4.1](ou-scoped-access-planning-baseline.md#41-code-paths-and-sql-that-the-workflow-touches) counts 23 migration files and 12 API files.
 
 ### 10.3 Per-item check at a batch claim (Q2)
 
 1. The revalidation stops the whole job only when the confirmer is disabled or holds the job action nowhere.
-   The version equality of `017:2238` leaves the revalidation, because every access save increments the version.
+   The version equality of `017-device-write-jobs.sql:194` at `165e9aba` leaves the revalidation, because every access save increments the version.
 2. After a `claimed` answer (`fo:297-306`), the runner reads the input file and calls `cc.screen_job_batch_scope`.
 3. The call passes each operation number, entity ID, input path, and destination path. It answers the operation numbers outside scope.
 4. An item is outside scope when its input path or its current inventory path leaves the confirmer's scope (E14).
@@ -361,7 +361,7 @@ User kinds keep their current scheduler until their fan-out slice (`fo:100`). Th
 2. The viewer holds coverage `all` for `jobs:read` or `jobs:manage`.
 3. One assignment grants `jobs:read` or `jobs:manage`, and every path of a non-empty `p_paths` lies in its scope paths.
 
-`cc.jobs.target_org_unit_paths` (`017-jobs.sql:33`) holds the distinct target paths. S3 sets it on every job kind (default 17).
+`cc.jobs.target_org_unit_paths` (`017-jobs.sql:27` at `165e9aba`) holds the distinct target paths. S3 sets it on every job kind (default 17).
 A schema definition job keeps an empty list, so only its requester and full asset holders see it.
 The job stream keeps `seesEveryJob` for coverage `all`. Cancel uses the same test with `jobs:manage` (B24). This replaces the interim rule B23.
 

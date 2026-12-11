@@ -138,8 +138,8 @@ Sign in as **Lee Tran** or **Ana Diaz** on the simulated provider page.
 Building Technician holds Device Export in state 17.
 To review the note box of state 08, an administrator removes Device Export on the Roles page first.
 
-The scripted walks run on the default mock stack (`api-e2e:client-review-mock`).
-This target serves the OrgUnit-scoped review only.
+The SA and OA walk steps run on this target, on a fresh stack each time.
+Every other walk step runs on the default mock stack (`api-e2e:client-review-mock`).
 
 ## Review the features
 
