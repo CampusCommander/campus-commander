@@ -138,6 +138,7 @@ test('the release identifies its SQL migration by content checksum', async () =>
       '037-job-batch-cancel-reconcile',
       '038-device-write-switch',
       '039-ou-scoped-access',
+      '040-job-executions',
     ],
   );
   for (const migration of migrations)
