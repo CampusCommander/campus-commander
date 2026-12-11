@@ -390,7 +390,11 @@
     </div>
     } @if (noMatches()) {
     <div class="grid-message" role="status">
+      @if (store.fullSync()) {
       <h2>No devices match these filters</h2>
+      } @else {
+      <h2>No matching devices in your assigned organization units.</h2>
+      }
       <p>Check the serial or asset tag, or clear the current filters.</p>
       <button mat-flat-button type="button" (click)="clear()">
         Clear filters
@@ -398,8 +402,12 @@
     </div>
     } @else if (emptyInventory()) {
     <div class="grid-message" role="status">
+      @if (store.fullSync()) {
       <h2>No devices in this inventory</h2>
       <p>Google Workspace returned no ChromeOS devices for this customer.</p>
+      } @else {
+      <h2>No devices in your assigned organization units.</h2>
+      }
     </div>
     }
     <app-device-grid
