@@ -18,7 +18,12 @@ Each expected count comes from the same step: an application read, the control A
    | `CC_MOCK_CONTROL_PORT` | The port digits at the end of the line | `Mock control URL:`                    |
    | `CC_MOCK_KEY_FILE`     | The mock credential file               | `Mock service-account file to import:` |
    | `CC_MOCK_ADMIN_EMAIL`  | The delegated administrator            | `Delegated admin email:`               |
+   | `CC_MOCK_GOOGLE_PORT`  | The published Google port of the mock  | `Mock Google port:`                    |
+   | `CC_MOCK_CA_FILE`      | The CA certificate file of the mock    | `Mock CA file:`                        |
    | `CC_WALK_SHOTS`        | The report and screenshot folder       | none                                   |
+
+   `CC_MOCK_GOOGLE_PORT` and `CC_MOCK_CA_FILE` are required by OA-02 and OA-05 only.
+   Every other step reads neither value.
 
 3. Run the walk: `npm exec -- nx run frontend-e2e:client-review-walk`.
 4. Read `REPORT.md` in `CC_WALK_SHOTS`.
@@ -52,18 +57,23 @@ A Refresh against a real installation changes a real customer.
 
 ## The steps
 
-| File                       | Steps                                                                                                                                                                     |
-| -------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `10-fleet-status.walk.ts`  | FS-01 to FS-13: the overview, the trees, the count links, one Read permission each, the failure states, and the direct loads                                              |
-| `20-devices.walk.ts`       | DV-01 to DV-09: columns, filters, details, battery classes, the designed states, selection, paging, grouping, and the saved column layout                                 |
-| `30-users.walk.ts`         | US-01 and US-02: the user grid, an attribute column, its filter, selection, refresh, details, and the saved column layout                                                 |
-| `40-live-rows.walk.ts`     | LR-01 and LR-02: a removed device and a removed user leave their grid during a refresh                                                                                    |
-| `50-access.walk.ts`        | AC-01 to AC-05: the roles list and empty card, a role create-edit-delete, an assignment create and delete, an OrgUnit collection create-rename-delete, and a tree refresh |
-| `60-scoped-access.walk.ts` | SA-01 to SA-04: the scoped Devices, Fleet Status, and Users pages, the caption, the counts, the unit options, the job entry, and Export                                   |
+| File                          | Steps                                                                                                                                                                                                                    |
+| ----------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `10-fleet-status.walk.ts`     | FS-01 to FS-13: the overview, the trees, the count links, one Read permission each, the failure states, and the direct loads                                                                                             |
+| `20-devices.walk.ts`          | DV-01 to DV-09: columns, filters, details, battery classes, the designed states, selection, paging, grouping, and the saved column layout                                                                                |
+| `30-users.walk.ts`            | US-01 and US-02: the user grid, an attribute column, its filter, selection, refresh, details, and the saved column layout                                                                                                |
+| `40-live-rows.walk.ts`        | LR-01 and LR-02: a removed device and a removed user leave their grid during a refresh                                                                                                                                   |
+| `50-access.walk.ts`           | AC-01 to AC-05: the roles list and empty card, a role create-edit-delete, an assignment create and delete, an OrgUnit collection create-rename-delete, and a tree refresh                                                |
+| `60-scoped-access.walk.ts`    | SA-01 to SA-04: the scoped Devices, Fleet Status, and Users pages, the caption, the counts, the unit options, the job entry, and Export                                                                                  |
+| `70-ou-access-review.walk.ts` | OA-01 to OA-05: the seeded access pages, a missing collection entry, a role save while a person is signed in, a second assignment that reloads the open page, the export omitted line, and a Google rename of an OrgUnit |
 
 SA-01 to SA-04 run on a fresh `api-e2e:client-review-ou-access` stack only.
 Each step opens a new context and signs in as the scoped person of that stack.
 They answer no route, and they change no data.
+
+OA-01 to OA-05 run on a fresh `api-e2e:client-review-ou-access` stack only, after the SA steps.
+OA-02 and OA-05 change the mock hierarchy through `lib/mock-directory.ts`, and each step restores its rows and units in `finally`.
+A failed restoration fails the step.
 
 LR-01 and LR-02 bound the row removal and the count change to 10 seconds after the terminal sync observation.
 The grid reads rows after the sync ends.
@@ -100,6 +110,8 @@ The owner direction of 2026-12-07 applies. Automated checks carry the depth. A b
 | `walk-test.ts`        | The Playwright test that loads the stored administrator state                                                                                                            |
 | `preconditions.ts`    | The first-run check, the inventory check, and the clean fault and settings state                                                                                         |
 | `mock-control.ts`     | The fault rules, the entity removal and restore, the domain counts, and the one `fetch` call site                                                                        |
+| `mock-directory.ts`   | The guarded OrgUnit insert, rename, and delete of the mock, with the token, the CA, and the index flush                                                                  |
+| `review-person.ts`    | The names of the seeded review people, and the sign-in of one person in a new context                                                                                    |
 | `sync.ts`             | Refresh Devices and Refresh Users, and a bounded wait for the finished sync                                                                                              |
 | `sync-observation.ts` | The verdict on one sync observation against the mark before the click                                                                                                    |
 | `queries.ts`          | The application query counts of the devices and the users                                                                                                                |
@@ -115,7 +127,7 @@ The owner direction of 2026-12-07 applies. Automated checks carry the depth. A b
 ## Unit tests
 
 `npm exec -- nx run frontend-e2e:test` runs the tests of the port guard, the URL guard, the
-argument check, the report, the sync observation, the displayed column order, and the
-organization-unit subtree.
+argument check, the report, the sync observation, the displayed column order, the
+organization-unit subtree, and the guarded OrgUnit writes of the mock.
 The tests reach no stack.
 A stubbed `fetch` records the calls of each guard case.
