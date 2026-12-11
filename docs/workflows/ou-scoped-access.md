@@ -1,7 +1,7 @@
 # OrgUnit-scoped resource access
 
 Status: on 2026-11-30 the owner approved the screens and answered every question. Owner, in the main chat: "approve, all A for everything".
-The owner authorized the S1 build on 2026-12-06 ("A": the shared entity kit, then OrgUnit-scoped access) and on 2026-12-08 ("Go ahead with this work"). The S1 design addendum merged on 2026-12-07 (OU6). On 2026-12-08 the owner answered its five questions and approved the added states 13 to 17 ([answers](#owner-answers--2026-12-08)).
+The owner authorized the S1 build on 2026-12-06 ("A") and on 2026-12-08 ("Go ahead with this work"). The S1 design addendum merged on 2026-12-07 (OU6). On 2026-12-08 the owner answered its five questions and approved the added states 13 to 17 ([answers](#owner-answers--2026-12-08)). The S1 build merged on 2026-12-10 and waits for the owner review ([S1 build](#s1-build--2026-12-10)).
 
 Source: the owner's direction of 2026-11-29 and his answers of 2026-11-30 and 2026-12-08, quoted below.
 Design: the approved [OrgUnit-scoped access mockup](../ui/designs/2026-11-30-ou-access.html), states 01 to 12, and its [notes](../ui/designs/2026-11-30-ou-access-notes.md). The [version 2 mockup](../ui/designs/2026-12-08-ou-access-v2.html) adds states 13 to 17. The screens outrank this record on composition.
@@ -156,3 +156,68 @@ The added states close these design gaps:
 | E8: a failed hierarchy read keeps the last hierarchy         | 15         |
 | E12: the export answers the left-out count                   | 17         |
 | S1 design section 3.6: Fleet Status under scope              | 16         |
+
+## S1 build — 2026-12-10
+
+Status: S1 is built and waits for the owner review. The owner has not signed off S1.
+The [S1 design](../research/ou-scoped-access-s1-technical-design.md) holds the plan.
+Its "Amended after the build" notes name each statement that the build changed.
+PRs #382 to #385, #387 to #389, #391, #392, and #394 to #405 hold the S1 build.
+Every `path:line` citation of this section names `165e9aba`.
+
+### Completion item 1
+
+| Part                                         | Evidence at `165e9aba`                                                                                                                                                                   | State                     |
+| -------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------- |
+| Case 1: 455 devices and three Smith OrgUnits | Walk step SA-01 (`frontend-e2e/walks/60-scoped-access.walk.ts:104`). The seed counts 455 devices (`deployment/operations/seed-access.mjs:129-131`, `docs/testing/client-review.md:133`). | Built. Owner walk pending |
+| Case 3: the rename of `/Schools/Smith`       | Walk step OA-05 (`frontend-e2e/walks/70-ou-access-review.walk.ts:762`).                                                                                                                  | Built. Owner walk pending |
+| States 13 to 15: refresh the OrgUnits        | Walk steps AC-04 (`frontend-e2e/walks/50-access.walk.ts:323`) and OA-05 (`frontend-e2e/walks/70-ou-access-review.walk.ts:762`).                                                          | Built. Owner walk pending |
+| State 16: in-scope Fleet Status counts       | Walk step SA-02 (`frontend-e2e/walks/60-scoped-access.walk.ts:151`).                                                                                                                     | Built. Owner walk pending |
+| State 17: the omitted line of an export      | Walk step OA-04 (`frontend-e2e/walks/70-ou-access-review.walk.ts:581`).                                                                                                                  | Built. Owner walk pending |
+| Live read-only checks L1 to L3               | No live check has run                                                                                                                                                                    | Owed                      |
+
+The [timing record](../validation/ou-access-timing/README.md) states:
+
+> All 51 gated operations pass the owner gate of 1,000 ms. The slowest p95 is 137.15 ms at access-roles as administrator.
+
+### Waits for the owner review
+
+1. A person without coverage `all` of an entity read sees no full sync control of that entity.
+   This includes a root collection with Include descendants, which the server admits to a domain refresh (default 16).
+   `wholeDomain` (`frontend/src/app/access-scope/asset-coverage.ts:22-25`) gates the four `fullSync` controls (`frontend/src/app/devices/devices.store.ts:276`, `frontend/src/app/users/users.store.ts:210`, `frontend/src/app/fleet-status/fleet-status.store.ts:85`, `:116`).
+2. The scope caption joins the collection names with a comma (`joined`, `frontend/src/app/access-scope/scope-caption.ts:55`).
+   No frame draws a caption with two names.
+3. Only the export receipt holds the omitted count.
+   A page reload loses the line of a running export.
+   `omittedCount` (`frontend/src/app/devices/device-export-import.store.ts:191-199`, `:1221`, `:2608-2612`) reads the receipt (`libs/application-contracts/src/lib/device-export.ts:201`).
+4. Update device, Send command, Change status, and Import stay disabled for a scoped person without a direct grant.
+   No note box explains them. S2 changes the write gates.
+   `actionNotes`, `authorized`, and `holdsActionPermission` (`frontend/src/app/devices/devices.ts:370-379`, `:381-420`, `:495-500`) read the grants, and S1 design `:183` keeps the write gates on grants.
+5. The Reports dialog shows the same omitted line as the Export dialog.
+   The Reports entry reads `actionNotes` (`frontend/src/app/devices/devices.ts:381-420`).
+   The dialog shows the line (`frontend/src/app/devices/device-export-import-dialog.html:175-176`, `:241-242`).
+6. The Roles saved note adds the session sentence of state 10.
+   The text follows the approved state 10 text.
+   `frontend/src/app/access/roles.html:67-70` holds the sentence, and the v1 notes `:532` holds the approved text.
+
+The drafted strings of the v1 notes, the v2 notes, and this record wait for the owner's wording approval.
+
+### Differences from the approved frames
+
+1. State 17 counts two devices that moved to another school.
+   They lie outside the read scope, so neither reaches the export.
+   `039` Section 16 (`deployment/postgres/migrations/039-ou-scoped-access.sql:1891-1896`) drops each selected device outside the three export scopes.
+   The line shows when the read scope exceeds the export scope (v2 notes `:151-155`, `:255`).
+2. States 04 and 09 predate S1-Q5, and the build shows the refresh button in both.
+   `REFRESH_ORG_UNITS_LABEL` (`frontend/src/app/access/collection-tree.html:14-15`) draws the button.
+3. Frames 01 to 12 draw no Fleet Status entry, and the build shows it.
+   The v2 approval covers states 16 and 17 only (default 4).
+
+### Gaps
+
+1. A scoped person whose scope holds no Google user reads "Google Workspace returned no users for this customer."
+   The text is false when users exist outside the scope.
+   `emptyDirectory` (`frontend/src/app/users/users.ts:127-132`) shows the card, and the text sits at `frontend/src/app/users/users.html:345-348`.
+2. The live checks L1 to L3 have not run (S1 design section 6).
+3. Job visibility keeps the interim rule until S3 (S1 design 3.1).
+   The running job line of state 10 ships in S2 (EC14).

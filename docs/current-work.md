@@ -1,6 +1,6 @@
 # Current work
 
-Updated: 2026-12-08.
+Updated: 2026-12-11.
 
 ## Authorized now
 
@@ -333,6 +333,21 @@ The Devices selection fence is recorded, not active.
 The Users provider drops the late answers of an earlier person, and the Devices provider keeps them.
 
 The S1 design addendum and its card plan come next (`docs/workflows/ou-scoped-access.md:72` at `dea8995`).
+
+### OrgUnit-scoped access S1 (built 2026-12-10, waits for the owner review)
+
+The [record](workflows/ou-scoped-access.md) and the [S1 design](research/ou-scoped-access-s1-technical-design.md) define the slice.
+
+On 2026-11-30 the owner approved the screens of [OrgUnit-scoped resource access](workflows/ou-scoped-access.md) (gap G03) and answered its questions. Owner, in the main chat: "approve, all A for everything".
+The shared entity kit merged on 2026-12-06, and the S1 design addendum merged on 2026-12-07 (OU6). On 2026-12-08 the owner answered the S1 questions and approved the added states 13 to 17 ([answers](workflows/ou-scoped-access.md#owner-answers--2026-12-08)). Owner, in the main chat: "Approve A all". The owner authorized the S1 build on 2026-12-06 ("A") and on 2026-12-08 ("Go ahead with this work").
+
+PRs #382 to #385, #387 to #389, #391, #392, and #394 to #405 hold the S1 build.
+`main` was `165e9aba` after the last S1 build PR.
+The [timing record](validation/ou-access-timing/README.md) holds the S1 timing.
+The scripted walk steps of the changed flows sit in `frontend-e2e/walks/70-ou-access-review.walk.ts`.
+
+The live checks L1 to L3 are owed. The owner review of Completion item 1 comes next.
+[The S1 build section](workflows/ou-scoped-access.md#s1-build--2026-12-10) lists what waits for the owner review.
 
 ### Google users slice S3 Attribute values (signed off 2026-11-28)
 
@@ -739,9 +754,6 @@ The application data layer stays in the `deployment` project for now (owner answ
 The workflow file is the only description of those decisions. Do not restate them here.
 The remaining items are screen compositions and control details. Settle them against Figma when that workflow is built.
 Implementation of platform access is not authorized.
-
-On 2026-11-30 the owner approved the screens of [OrgUnit-scoped resource access](workflows/ou-scoped-access.md) (gap G03) and answered its questions. Owner, in the main chat: "approve, all A for everything".
-The shared entity kit merged on 2026-12-06, and the S1 design addendum merged on 2026-12-07 (OU6). On 2026-12-08 the owner answered the S1 questions and approved the added states 13 to 17 ([answers](workflows/ou-scoped-access.md#owner-answers--2026-12-08)). Owner, in the main chat: "Approve A all". The owner authorized the S1 build on 2026-12-06 ("A") and on 2026-12-08 ("Go ahead with this work").
 
 Saved column layouts in all grids are recorded, not active. The owner asked for a backlog item on 2026-12-06.
 The Fleet Status sign-off records the request. A reload or a new session still turns an optional Users column off.
