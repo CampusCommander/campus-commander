@@ -217,7 +217,7 @@ test('reloads the identity, the rows, and the stream for the frame', async ({
   await streams.waitForOpen('/api/events');
   const sessionBefore = sent.session;
   const syncBefore = sent.sync;
-  const byIdsBefore = sent.byIds;
+  const queryBefore = sent.query;
   const streamsBefore = await streams.constructedCount('/api/events');
 
   // The restored access answers another version and the rows that it permits.
@@ -235,8 +235,9 @@ test('reloads the identity, the rows, and the stream for the frame', async ({
     .toBe(streamsBefore + 1);
   await expect.poll(() => sent.session).toBe(sessionBefore + 1);
   await expect.poll(() => sent.sync).toBeGreaterThan(syncBefore);
-  // The page reads its rows again under the restored access, and the grid shows them.
-  await expect.poll(() => sent.byIds).toBeGreaterThan(byIdsBefore);
+  // The page reloads the grid rows through the path that a completed full sync uses (N10),
+  // because the new access changed the rows, not the sync status.
+  await expect.poll(() => sent.query).toBeGreaterThan(queryBefore);
   await expect(
     page.getByRole('gridcell', { name: 'C0A1-9001', exact: true }),
   ).toBeVisible();
