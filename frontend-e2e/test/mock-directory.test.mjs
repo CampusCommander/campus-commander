@@ -7,12 +7,15 @@
  */
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { execFileSync } from 'node:child_process';
 import { EventEmitter } from 'node:events';
-import { mkdtempSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:https';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 
 import {
+  DirectoryWriteError,
   deleteOrgUnit,
   directorySettings,
   insertOrgUnit,
@@ -201,6 +204,7 @@ test('an insert names the Google host, pins loopback, and passes the CA', async 
   assert.equal(options.port, 4443);
   assert.equal(options.ca, CA);
   assert.equal(options.servername, 'admin.googleapis.com');
+  assert.equal(options.rejectUnauthorized, true);
   assert.equal(options.headers.host, 'admin.googleapis.com');
   assert.equal(options.headers.authorization, 'Bearer mock-token');
   assert.equal(
@@ -279,5 +283,217 @@ test('each write reads the customer from the control API before its token', asyn
       'http://127.0.0.1:4100/domains/C0123456/tokens',
       'http://127.0.0.1:4100/domains/C0123456/index/flush',
     ],
+  );
+});
+
+/** Generate a CA and two server identities for the TLS boundary tests. */
+function tlsFixture() {
+  const folder = mkdtempSync(path.join(tmpdir(), 'mock-directory-tls-'));
+  const openssl = (...args) =>
+    execFileSync('openssl', args, { cwd: folder, stdio: 'ignore' });
+  openssl(
+    'req',
+    '-x509',
+    '-newkey',
+    'rsa:2048',
+    '-nodes',
+    '-days',
+    '1',
+    '-subj',
+    '/CN=mock directory test CA',
+    '-keyout',
+    'ca.key',
+    '-out',
+    'ca.pem',
+  );
+  writeFileSync(
+    path.join(folder, 'server.cnf'),
+    '[server]\nsubjectAltName=DNS:admin.googleapis.com\nextendedKeyUsage=serverAuth\n',
+  );
+  openssl(
+    'req',
+    '-new',
+    '-newkey',
+    'rsa:2048',
+    '-nodes',
+    '-subj',
+    '/CN=admin.googleapis.com',
+    '-keyout',
+    'server.key',
+    '-out',
+    'server.csr',
+  );
+  openssl(
+    'x509',
+    '-req',
+    '-in',
+    'server.csr',
+    '-CA',
+    'ca.pem',
+    '-CAkey',
+    'ca.key',
+    '-CAcreateserial',
+    '-days',
+    '1',
+    '-extfile',
+    'server.cnf',
+    '-extensions',
+    'server',
+    '-out',
+    'server.pem',
+  );
+  openssl(
+    'req',
+    '-x509',
+    '-newkey',
+    'rsa:2048',
+    '-nodes',
+    '-days',
+    '1',
+    '-subj',
+    '/CN=admin.googleapis.com',
+    '-addext',
+    'subjectAltName=DNS:admin.googleapis.com',
+    '-keyout',
+    'untrusted.key',
+    '-out',
+    'untrusted.pem',
+  );
+  const identity = (name) => ({
+    key: readFileSync(path.join(folder, `${name}.key`)),
+    cert: readFileSync(path.join(folder, `${name}.pem`)),
+  });
+  return {
+    ca: readFileSync(path.join(folder, 'ca.pem'), 'utf8'),
+    trusted: identity('server'),
+    untrusted: identity('untrusted'),
+  };
+}
+
+/**
+ * Insert one unit through the real HTTPS transport against a loopback server.
+ *
+ * The inherited bypass is set for the call, as the walk runner sets it for Playwright.
+ */
+async function insertAgainst(identity, ca) {
+  const received = [];
+  const server = createServer(identity, (request, response) => {
+    received.push({ method: request.method, path: request.url });
+    request.resume();
+    response.writeHead(200, { 'content-type': 'application/json' });
+    response.end('{}');
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const previous = process.env.NODE_TLS_REJECT_UNAUTHORIZED;
+  process.env.NODE_TLS_REJECT_UNAUTHORIZED = '0';
+  try {
+    const outcome = await insertOrgUnit('Walk Annex', '/Schools/Jones', {
+      settings: settings({ googlePort: String(server.address().port), ca }),
+      customerId: CUSTOMER,
+      fetchImpl: fakeFetch([]),
+    }).then(
+      (answer) => ({ answer }),
+      (error) => ({ error }),
+    );
+    return { outcome, received };
+  } finally {
+    if (previous === undefined) delete process.env.NODE_TLS_REJECT_UNAUTHORIZED;
+    else process.env.NODE_TLS_REJECT_UNAUTHORIZED = previous;
+    server.closeAllConnections();
+    await new Promise((resolve) => server.close(resolve));
+  }
+}
+
+test('an untrusted certificate is refused under the runner TLS bypass', async () => {
+  const fixture = tlsFixture();
+  const { outcome, received } = await insertAgainst(
+    fixture.untrusted,
+    fixture.ca,
+  );
+  assert.ok(outcome.error, 'The untrusted certificate was accepted.');
+  assert.match(
+    String(outcome.error.code ?? outcome.error.message),
+    /SELF_SIGNED|UNABLE_TO_VERIFY/,
+  );
+  assert.deepEqual(received, [], 'The untrusted server received the write.');
+});
+
+test('the mock CA certificate is accepted under the runner TLS bypass', async () => {
+  const fixture = tlsFixture();
+  const { outcome, received } = await insertAgainst(
+    fixture.trusted,
+    fixture.ca,
+  );
+  if (outcome.error) throw outcome.error;
+  assert.equal(outcome.answer.status, 200);
+  assert.deepEqual(received, [
+    {
+      method: 'POST',
+      path: `/admin/directory/v1/customer/${CUSTOMER}/orgunits`,
+    },
+  ]);
+});
+
+test('a failed index flush still reports that the write reached the mock', async () => {
+  const control = [];
+  const google = [];
+  const fetchImpl = async (url) => {
+    control.push(url);
+    if (url.endsWith('/tokens'))
+      return controlAnswer(200, { access_token: 'mock-token' });
+    return controlAnswer(500, {});
+  };
+  await assert.rejects(
+    insertOrgUnit('Walk Annex', '/Schools/Jones', {
+      settings: settings(),
+      customerId: CUSTOMER,
+      fetchImpl,
+      requestImpl: fakeRequest(google),
+    }),
+    (error) => {
+      assert.ok(error instanceof DirectoryWriteError);
+      assert.equal(error.status, 200);
+      assert.equal(error.written, true);
+      assert.match(error.message, /POST index\/flush/);
+      return true;
+    },
+  );
+  assert.equal(google.length, 1, 'The mock Google write was not sent.');
+  assert.equal(control.filter((url) => url.endsWith('/index/flush')).length, 1);
+});
+
+test('a refused Google write with a failed flush reports that nothing landed', async () => {
+  const fetchImpl = async (url) => {
+    if (url.endsWith('/tokens'))
+      return controlAnswer(200, { access_token: 'mock-token' });
+    return controlAnswer(500, {});
+  };
+  const refusedRequest = (options, callback) => {
+    const call = new EventEmitter();
+    call.end = () => {
+      const response = new EventEmitter();
+      response.statusCode = 409;
+      process.nextTick(() => {
+        callback(response);
+        response.emit('data', Buffer.from('{}'));
+        response.emit('end');
+      });
+    };
+    call.destroy = (error) => call.emit('error', error);
+    return call;
+  };
+  await assert.rejects(
+    insertOrgUnit('Walk Annex', '/Schools/Jones', {
+      settings: settings(),
+      customerId: CUSTOMER,
+      fetchImpl,
+      requestImpl: refusedRequest,
+    }),
+    (error) => {
+      assert.ok(error instanceof DirectoryWriteError);
+      assert.equal(error.status, 409);
+      assert.equal(error.written, false);
+      return true;
+    },
   );
 });
