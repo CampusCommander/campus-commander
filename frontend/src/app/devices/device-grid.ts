@@ -190,6 +190,28 @@ interface DeviceGridConflictView {
       display: block;
       height: 100%;
     }
+    /* The approved grid keeps the last row clear of the horizontal scrollbar. In a
+       browser with overlay scrollbars AG Grid draws the bar as an absolute overlay
+       at the body edge, over the row text. Move that bar 16 px down into the status
+       bar's top padding, and keep its surfaces transparent, so the last row reads
+       as the approved frames draw it. The bar stays hit-testable, so the pointer
+       keeps a horizontal control. */
+    :host ::ng-deep .ag-body-horizontal-scroll.ag-scrollbar-invisible {
+      transform: translateY(16px);
+    }
+    :host ::ng-deep .ag-root-wrapper,
+    :host ::ng-deep .ag-root-wrapper-body,
+    :host ::ng-deep .ag-root {
+      overflow: visible;
+    }
+    :host ::ng-deep .ag-body-horizontal-scroll-viewport,
+    :host ::ng-deep .ag-body-horizontal-scroll-container {
+      background: transparent;
+    }
+    :host ::ng-deep .lgr-status-bar {
+      position: relative;
+      z-index: 0;
+    }
     :host ::ng-deep .device-code {
       font-family: 'Roboto Mono', monospace;
     }
