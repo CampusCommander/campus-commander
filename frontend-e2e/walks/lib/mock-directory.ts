@@ -35,6 +35,26 @@ export interface DirectoryAnswer {
   body: unknown;
 }
 
+/**
+ * The error of a write whose Google call answered but whose index flush failed.
+ *
+ * A 2xx Google answer means the write reached the mock. The caller must restore the entity
+ * even though this call threw, so `written` carries that fact to the cleanup block.
+ */
+export class DirectoryWriteError extends Error {
+  /** The status of the Google answer. */
+  readonly status: number;
+  /** True when the Google answer is 2xx, so the write reached the mock. */
+  readonly written: boolean;
+
+  constructor(message: string, status: number, cause?: unknown) {
+    super(message, cause === undefined ? undefined : { cause });
+    this.name = 'DirectoryWriteError';
+    this.status = status;
+    this.written = status >= 200 && status < 300;
+  }
+}
+
 /** The values that one write needs, read from the start banner. */
 export interface DirectorySettings {
   controlUrl: string;
@@ -215,6 +235,9 @@ function googleCall(
       method: call.method,
       ca: settings.ca,
       servername: GOOGLE_HOST,
+      // The runner exports NODE_TLS_REJECT_UNAUTHORIZED=0 to its child. An explicit
+      // true keeps certificate verification on, so only the mock CA is trusted.
+      rejectUnauthorized: true,
       lookup: pinToLoopback,
       headers: {
         host: GOOGLE_HOST,
@@ -287,7 +310,15 @@ async function directoryWrite(
     token,
     body,
   });
-  await flushIndex(settings, customerId, fetchImpl);
+  try {
+    await flushIndex(settings, customerId, fetchImpl);
+  } catch (error) {
+    throw new DirectoryWriteError(
+      error instanceof Error ? error.message : String(error),
+      answer.status,
+      error,
+    );
+  }
   return answer;
 }
 

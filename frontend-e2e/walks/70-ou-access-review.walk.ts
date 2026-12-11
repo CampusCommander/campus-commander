@@ -235,6 +235,20 @@ async function attempt(
   }
 }
 
+/**
+ * True when a failed directory write left the resource in the mock.
+ *
+ * `mock-directory.ts` marks a write whose index flush failed, because the Google call
+ * answered 2xx before the flush threw. The cleanup must still restore that resource.
+ */
+function writeLanded(error: unknown): boolean {
+  return (
+    typeof error === 'object' &&
+    error !== null &&
+    (error as { written?: unknown }).written === true
+  );
+}
+
 test('OA-01 seeded Roles, OrgUnit collections, and Access assignments', async ({
   page,
   context,
@@ -382,9 +396,16 @@ test('OA-02 a collection entry whose OrgUnit Google removed', async ({
   let restoreFailure: unknown = null;
   try {
     // Insert the empty unit, refresh the hierarchy, and name it in one collection.
-    const insertedAnswer = await insertOrgUnit('Walk Annex', JONES_PATH);
+    const insertedAnswer = await insertOrgUnit('Walk Annex', JONES_PATH).catch(
+      (error) => {
+        // A failed index flush still leaves the unit in the mock. Mark it owned, so the
+        // cleanup deletes it (README rule 7).
+        if (writeLanded(error)) inserted = true;
+        throw error;
+      },
+    );
+    inserted = insertedAnswer.status === 200;
     expect(insertedAnswer.status).toBe(200);
-    inserted = true;
     const firstRefresh = await refreshHierarchy(page);
     expect(firstRefresh.failure).toBeNull();
     const units = await readOrgUnits(page);
@@ -486,8 +507,10 @@ test('OA-03 a signed-in technician keeps the session after a role save', async (
     await expect(status).toBeChecked();
     await status.click();
     await dialog(page).getByRole('button', { name: 'Save role' }).click();
-    await expect(dialog(page)).toHaveCount(0);
+    // The save may land even when the dialog-close assertion fails. Mark ownership at the
+    // click, so the cleanup restores the seeded permission list.
     changed = true;
+    await expect(dialog(page)).toHaveCount(0);
 
     // The saved note of state 10 reads the count of the roles answer.
     const savedRoles = await readRoles(page);
@@ -575,6 +598,7 @@ test('OA-04 a second assignment reloads the open page, then the export omitted l
 
   const person = await signInAs(browser, TECHNICIAN_NAME);
   let assignmentId: string | null = null;
+  let createAttempted = false;
   let selected = false;
   let restoreFailure: unknown = null;
   try {
@@ -621,6 +645,9 @@ test('OA-04 a second assignment reloads the open page, then the export omitted l
     await dialog(page)
       .getByRole('button', { name: 'Create access assignment' })
       .click();
+    // The create may land before its dialog closes or its row is read. Mark ownership at the
+    // click, so the cleanup resolves and deletes the assignment.
+    createAttempted = true;
     await expect(dialog(page)).toHaveCount(0);
     const created = (await readAssignments(page)).find(
       (item) =>
@@ -702,10 +729,24 @@ test('OA-04 a second assignment reloads the open page, then the export omitted l
       if (selected) await deselectAll(person.page);
     });
     await attempt(failures, async () => {
-      if (!assignmentId) return;
+      if (!createAttempted) return;
+      let ownedId = assignmentId;
+      if (!ownedId) {
+        // The create can land before its row read. Resolve the assignment from the answer
+        // in cleanup, so the ownership window closes even when the read or the dialog fails.
+        const rows = await readAssignments(page);
+        ownedId =
+          rows.find(
+            (item) =>
+              item.principal.displayName === TECHNICIAN_NAME &&
+              item.role.name === READ_ROLE &&
+              item.collection?.name === JONES_COLLECTION,
+          )?.assignmentId ?? null;
+      }
+      if (!ownedId) return;
       const answer = await appPost(
         page,
-        `/api/access/assignments/${encodeURIComponent(assignmentId)}/delete`,
+        `/api/access/assignments/${encodeURIComponent(ownedId)}/delete`,
         {},
       );
       expect(answer.status).toBe(200);
@@ -736,9 +777,17 @@ test('OA-05 Google renames an OrgUnit', async ({ page, context, browser }) => {
   let restoreFailure: unknown = null;
   try {
     // Rename the unit in the mock, and hold the next OrgUnit read for five seconds.
-    const renamedAnswer = await renameOrgUnit(SMITH_PATH, 'Smith Elementary');
+    const renamedAnswer = await renameOrgUnit(
+      SMITH_PATH,
+      'Smith Elementary',
+    ).catch((error) => {
+      // A failed index flush still leaves the rename in the mock. Mark it owned, so the
+      // cleanup renames the unit back (README rule 7).
+      if (writeLanded(error)) renamed = true;
+      throw error;
+    });
+    renamed = renamedAnswer.status === 200;
     expect(renamedAnswer.status).toBe(200);
-    renamed = true;
     await addFault(
       { port: env.controlPort },
       { kind: 'hang', method: 'directory.orgunits.list', ms: 5000, count: 1 },
@@ -850,13 +899,24 @@ test('OA-05 Google renames an OrgUnit', async ({ page, context, browser }) => {
       await clearFaults({ port: env.controlPort });
       expect(await listFaults({ port: env.controlPort })).toEqual([]);
     });
+    // A sync mark observes the restoration, and its read can fail. Record the failure and
+    // keep going: the rename-back must not depend on the observation (README rule 7).
+    if (renamed) {
+      try {
+        deviceMark = await syncMark(page, 'devices');
+        userMark = await syncMark(page, 'users');
+      } catch (error) {
+        failures.push(error);
+      }
+    }
     await attempt(failures, async () => {
       if (!renamed) return;
-      deviceMark = await syncMark(page, 'devices');
-      userMark = await syncMark(page, 'users');
       const answer = await renameOrgUnit(RENAMED_SMITH_PATH, 'Smith');
       expect(answer.status).toBe(200);
       await refreshHierarchy(page);
+    });
+    await attempt(failures, async () => {
+      if (!renamed) return;
       if (deviceMark) await waitForSync(page, 'devices', deviceMark, 300_000);
       if (userMark) await waitForSync(page, 'users', userMark, 300_000);
       const restored = (await readCollections(page)).find(
