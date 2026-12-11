@@ -21,7 +21,7 @@ Earlier owner words that set the model:
 
 - "Access is scoped by OrgUnits or a collection of OrgUnuits" (`pa:767`).
 - "A role is a collection of permissions. Like `devices-read`, `users-read`. Is saved as a role named `Librarian`s. A collection of orgUnits /devices/schools/smith/lib1, /devices/schools/smith/lib2 with a name like Smith Elementary. Note: An orgUnit collection is the best representation of a school in google workspace meta. Then you Make the Assignment, mSmith@school.edu is assigned Libraries and Smith Elementary. So Mrs. Smith can now read Devices and Users scoped by the orgUnit collection." (`pa:848`).
-- Jobs: "But we need to scope it. Platform Admins can see all jobs, Users can see their jobs, and we will have a permission so we can create a role such as "Job Viewer" that can see job status. If we can come up with a scoping mechanism. Id like to have "You can view jobs of a selection or group of users" like a manager who has techs he looks after." (`wg:155`).
+- Jobs: "But we need to scope it. Platform Admins can see all jobs, Users can see their jobs, and we will have a permission so we can create a role such as "Job Viewer" that can see job status. If we can come up with a scoping mechanism. Id like to have "You can view jobs of a selection or group of users" like a manager who has techs he looks after." (`wg:157`).
 
 Reading:
 
@@ -29,7 +29,7 @@ Reading:
 2. It does not mean delegated access administration. Only Platform Admin manages users, roles, collections, and assignments (`pa:626-629`).
 3. The model is owner-confirmed: roles, OrgUnit collections, and access assignments (`wg:56`). None of it exists in code.
 4. Today every grant of a device or user action has platform or district scope (`libs/application-contracts/src/lib/authorization.ts:55-66`). Every platform user is therefore a district-wide operator (AR-14).
-5. This workflow builds the confirmed model and its enforcement. It also closes the deferred job-visibility mechanism (D5, `wg:189`).
+5. This workflow builds the confirmed model and its enforcement. It also closes the deferred job-visibility mechanism (D5, `wg:191`).
 
 ## 2. Binding decisions already recorded
 
@@ -58,9 +58,9 @@ Each line was read at `a3038d3`.
 | B19 | Deletion of an assigned role or collection is blocked.                                                                                                                                                                       | `pa:933-937`                                                         |
 | B20 | Asset Super Admin is a fixed built-in role with full asset access. Platform Admin holds full asset access through it.                                                                                                        | `pa:586-597`, `pa:610-611`                                           |
 | B21 | Platform Users, Platform Roles and Permissions, OrgUnit Collections, and Access Assignments are four separate Settings pages.                                                                                                | `pa:957-965`                                                         |
-| B22 | Jobs visibility: the scoping mechanism waits for the platform-access design. The single administrator sees every job until then.                                                                                             | `wg:189`, `docs/workflows/update-device-annotated-location.md:93-94` |
+| B22 | Jobs visibility: the scoping mechanism waits for the platform-access design. The single administrator sees every job until then.                                                                                             | `wg:191`, `docs/workflows/update-device-annotated-location.md:93-94` |
 | B23 | Interim rule: holders of `jobs:read` at platform or district scope see every job. Other callers see their own jobs.                                                                                                          | `docs/workflows/update-device-annotated-location.md:120`             |
-| B24 | Cancel: the requester, a holder of `jobs:manage`, or a platform administrator cancels a job.                                                                                                                                 | `wg:232`                                                             |
+| B24 | Cancel: the requester, a holder of `jobs:manage`, or a platform administrator cancels a job.                                                                                                                                 | `wg:234`                                                             |
 | B25 | Enforce permission on searches, counts, details, selection, preview, confirmation, dispatch, export, artifacts, audit, and SSE. Increment the permission version when grants change. Revalidate queued work before dispatch. | `docs/portfolio/03-architecture.md:176-177`                          |
 | B26 | Use stable Google entity IDs in references. OU path is a searchable attribute.                                                                                                                                               | `docs/portfolio/02-domain-model.md:112`                              |
 | B27 | School creation and the built invitation workflow are disputed. Do not expand or replace them.                                                                                                                               | `AGENTS.md:8`                                                        |

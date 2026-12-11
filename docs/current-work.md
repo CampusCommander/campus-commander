@@ -1,6 +1,6 @@
 # Current work
 
-Updated: 2026-12-11.
+Updated: 2026-12-11. The active workflow is the [job execution redesign](#active-workflow-job-execution-redesign).
 
 ## Authorized now
 
@@ -496,7 +496,7 @@ Nine follow-ups sit in the `swe` board triage. None blocks slice S1:
 
 ### Batch update through export and import (record proposed 2026-10-26)
 
-This is the active workflow. The [record](workflows/batch-update-export-import.md) and its [technical design](research/batch-update-export-import-technical-design.md) define it.
+The [record](workflows/batch-update-export-import.md) and its [technical design](research/batch-update-export-import-technical-design.md) define it.
 The record quotes the owner's answers D1 to D4 and his import modes direction (D5).
 It also quotes his answers on the defaults and the universal job cancel (D6).
 
@@ -821,3 +821,46 @@ Phase 3 has substantial implementation, but the owner rejected its UI and disput
 No phase acceptance or feature approval follows from this audit.
 Historical builds, PRs, reports, and Jira statuses remain point-in-time records.
 Use the working Git revision when describing current source. Do not describe an older published candidate as current UI.
+
+## Active workflow: job execution redesign
+
+Status: on 2026-12-11 the owner approved the [job execution technical design](research/job-execution-technical-design.md). Owner: "That is correct go ahead".
+No slice of the redesign is built.
+
+Source: the owner's job concept, his decisions A to F, and his eight answers, all of 2026-12-11.
+[Design section 2](research/job-execution-technical-design.md#2-owner-sources) quotes each one.
+The owner placed Jobs before Audit planning. Owner:
+
+<!-- prettier-ignore -->
+> Before we move on to audit we need to get Jobs squared away.
+
+Design: the [technical design](research/job-execution-technical-design.md) holds the backend.
+No approved frame draws the schedule screens (gap G28) or the pending cell marker of answer 4 ([design section 13](research/job-execution-technical-design.md#13-open-items)).
+
+Replaces: the [fan-out design addendum](superpowers/specs/2026-11-29-job-fan-out-fan-in-design.md) and the job sections of the [architecture](portfolio/03-architecture.md), where they conflict.
+[Design section 15](research/job-execution-technical-design.md#15-superseded-designs) lists the replaced parts.
+
+Exclusions:
+
+- Audit planning. It starts after the Jobs work ([next item](#next-audit-planning)).
+- The schedule screens. They wait for owner-approved mockups (gap G28).
+- Smart sync, the rule-based dynamic lists. The owner placed it after v0 (gap G29).
+
+Completion:
+
+1. Every job type of [design section 7](research/job-execution-technical-design.md#7-job-types) runs on the pattern of design section 6.
+2. The slices of [design section 14](research/job-execution-technical-design.md#14-delivery-slices) merge. The schedule screens wait for their mockups.
+3. The owner signs off the redesign.
+
+### Next: Audit planning
+
+Audit planning comes after the Jobs work. The owner asked for a planning session before any Audit build.
+His Audit statement of 2026-12-10:
+
+<!-- prettier-ignore -->
+> The audit is a record of any changes made to an entity. What changed, who changed it, when it was changed. This will also record platform changes. Who logged in/out. Who gave permissions to whom. Who made any platform changes.  As you can see without a strong system archetecture this data can absolutly blow up. We will need to make a robust design and avoid fast naive implementations.  Most likle for entity changes. We will need an index of entities to jobs.  Since we never delete the results of the jobs(they are stored as flat files) if we need to recover the history of a device we can rebuild it from the job files.  No need to duplicate data.  The index stays in postgress so we can present a list of jobs that changes the device along with any data we keep on the job in postgress. Then for details we get that from the job file.  This is just off the cuff thinking. When it is time to do this work we can have a planning session to assess our options. That time isnt untill the current inflight work is done.
+
+His statement on the Audit permission, 2026-12-10:
+
+<!-- prettier-ignore -->
+> we explained what audit means. Someone with audit access can see job results and security events. think of it as a platform wide read-access

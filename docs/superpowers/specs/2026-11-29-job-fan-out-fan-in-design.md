@@ -4,7 +4,7 @@ Status: proposed, 2026-11-29, revision 2. The owner answered the seven questions
 He authorized the build on 2026-11-29. The direction record quotes his words (section "Build authorization"). He signed off the first slice on 2026-12-04 (direction record, section "First slice sign-off").
 Revision 2 corrects the findings of the first review, B01 to B12 of card `t_6564b8f8`.
 
-Direction: [job fan-out and fan-in](../../research/job-fan-out-fan-in-direction.md), rules J1 to J18.
+Direction: [job fan-out and fan-in](../../research/job-fan-out-fan-in-direction.md), rules J1 to J18. On 2026-12-11 the [job execution technical design](../../research/job-execution-technical-design.md#15-superseded-designs) superseded this addendum where they conflict.
 Repository base: `origin/main` at `a3038d3`.
 
 This addendum replaces these parts of earlier designs:
