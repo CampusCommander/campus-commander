@@ -11,6 +11,8 @@ Each command writes its output under the ignored `dist/kestra-job-execution-spik
 The files are `s1.json`, `s2.json`, `s3.json`, `s3sizing.json`, `s4.json`, and
 `s4schedule.json`.
 The runner prints the result path when it finishes.
+The runner and the flow list are in
+[the spike README](../../deployment/kestra/spikes/job-execution/README.md).
 
 | Question | Command | Observed run time |
 | --- | --- | --- |
