@@ -695,7 +695,8 @@ test('OA-04 a second assignment reloads the open page, then the export omitted l
     const failures: unknown[] = [];
     await attempt(failures, async () => {
       const openDialog = dialog(person.page);
-      if (await openDialog.count()) await openDialog.getByLabel('Close').click();
+      if (await openDialog.count())
+        await openDialog.getByLabel('Close').click();
     });
     await attempt(failures, async () => {
       if (selected) await deselectAll(person.page);
