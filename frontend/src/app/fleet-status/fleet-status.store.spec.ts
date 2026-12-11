@@ -94,6 +94,8 @@ function setup(
           request,
           metadata: () => ({ phase: 3 }),
           session,
+          // The access reload of the `access-changed` frame (S1 design 3.4 item 8).
+          restore: vi.fn().mockResolvedValue(true),
         },
       },
     ],
@@ -873,6 +875,38 @@ it('reloads both counts on a replaced connection', async () => {
   opened[1].open();
   await vi.waitFor(() => expect(userReadsOf(request)).toBe(2));
   expect(countReads(request)).toBe(2);
+});
+
+it('reloads both counts on an access-changed restart (G3)', async () => {
+  const devices = answer();
+  const users = userAnswer();
+  const request = vi.fn(async (path: string) =>
+    String(path).startsWith('/api/users/fleet-status')
+      ? Response.json(users)
+      : Response.json(devices),
+  );
+  const store = setup(request, bothReads);
+  const opened = streams(store);
+  await Promise.all([store.init(), store.initUsers()]);
+  opened[0].open();
+  expect(countReads(request)).toBe(1);
+  expect(userReadsOf(request)).toBe(1);
+
+  // The answers of the new access hold the added OrgUnit.
+  if (devices.devices) {
+    devices.devices.population = 512;
+    devices.devices.total = 512;
+  }
+  if (users.users) users.users.total = 512;
+  opened[0].send('access-changed', { type: 'access-changed' });
+  await vi.waitFor(() => expect(opened).toHaveLength(2));
+  opened[1].open();
+  await vi.waitFor(() => expect(countReads(request)).toBe(2));
+  await vi.waitFor(() => expect(userReadsOf(request)).toBe(2));
+  // The count line follows the answer of the new access.
+  await vi.waitFor(() => expect(store.answer()?.devices?.total).toBe(512));
+  await vi.waitFor(() => expect(store.userAnswer()?.users?.total).toBe(512));
+  store.leave();
 });
 
 it('refreshes the user counts through the built user sync route', async () => {

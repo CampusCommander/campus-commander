@@ -56,6 +56,7 @@ import {
 } from '../entity-kit/entity-selection';
 import { ConnectionStore } from '../google-connection/connection.store';
 import { LiveFeeds } from '../jobs/live-feeds';
+import type { StreamOpenReason } from '../jobs/job-stream';
 import { USER_GRID_ID, userDescriptor, type UserView } from './user-descriptor';
 import { samePredicates } from './user-filter-model';
 import {
@@ -286,8 +287,8 @@ export class UsersStore {
   private readonly feed = new EntityFeed(userDescriptor, {
     feeds: this.feeds,
     open: () => this.eventSource('/api/events'),
-    opened: (replaced) => {
-      if (this.follows()) void this.onStreamOpen(replaced);
+    opened: (replaced, reason) => {
+      if (this.follows()) void this.onStreamOpen(replaced, reason);
     },
     event: (event) => {
       if (this.follows()) this.applyEvent(event);
@@ -821,24 +822,40 @@ export class UsersStore {
    * A connection opened. A first open after a fresh status read is current. Any
    * open that can have missed a completion reconciles: a later open, a replacement
    * connection, an interrupted first connection, or a first open while a sync runs (R3).
+   * An `access-changed` open reloads the grid, because the sync status did not change (N10).
    */
-  private async onStreamOpen(replaced: boolean): Promise<void> {
+  private async onStreamOpen(
+    replaced: boolean,
+    reason?: StreamOpenReason,
+  ): Promise<void> {
     const first = !this.streamOpened;
     this.streamOpened = true;
+    const access = reason === 'access-changed';
+    if (access) {
+      // The new access changed the rows and counts, not the sync status. The grid reloads on
+      // the path that a completed full sync uses (N10).
+      this.revision.update((value) => value + 1);
+    }
     const interrupted = this.streamInterrupted;
     this.streamInterrupted = false;
     if (!first) {
       // A gap can hide a schema change. The list reads again before the reconcile (K16).
       void this.loadCategories();
-      await this.reconcile();
+      await this.reconcile(access);
       return;
     }
-    if (!replaced && !interrupted && this.sync()?.status !== 'running') return;
+    if (
+      !replaced &&
+      !interrupted &&
+      this.sync()?.status !== 'running' &&
+      !access
+    )
+      return;
     void this.loadCategories();
-    await this.reconcile();
+    await this.reconcile(access);
   }
 
-  private async reconcile(): Promise<void> {
+  private async reconcile(access = false): Promise<void> {
     const epoch = this.epoch;
     const before = this.sync();
     const read = await this.loadSync();
@@ -847,6 +864,8 @@ export class UsersStore {
     const ended =
       (before?.status === 'running' && after?.status !== 'running') ||
       before?.observedAt !== after?.observedAt;
+    // The access-changed open reloaded the grid before this read. A second loader would race it.
+    if (access) return;
     if (ended) {
       this.revision.update((value) => value + 1);
       return;

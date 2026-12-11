@@ -15,11 +15,21 @@ import type { JobEventSource } from './job-stream';
 /** A document whose visibility a test sets. */
 class FakeDocument {
   visibilityState: DocumentVisibilityState = 'visible';
-  addEventListener(): void {
-    /* No test hides the tab in this spec. */
+  private readonly listeners = new Set<() => void>();
+
+  addEventListener(_type: 'visibilitychange', listener: () => void): void {
+    this.listeners.add(listener);
   }
-  removeEventListener(): void {
-    /* No listener leaves. */
+  removeEventListener(_type: 'visibilitychange', listener: () => void): void {
+    this.listeners.delete(listener);
+  }
+  hide(): void {
+    this.visibilityState = 'hidden';
+    for (const listener of this.listeners) listener();
+  }
+  show(): void {
+    this.visibilityState = 'visible';
+    for (const listener of this.listeners) listener();
   }
 }
 
@@ -64,16 +74,17 @@ function follower(sources: FakeSource[]) {
 }
 
 function setup(restore: () => Promise<boolean>) {
+  const doc = new FakeDocument();
   TestBed.configureTestingModule({
     providers: [
       {
         provide: DOCUMENT,
-        useValue: new FakeDocument() as unknown as Document,
+        useValue: doc as unknown as Document,
       },
       { provide: AuthStore, useValue: { restore } },
     ],
   });
-  return TestBed.inject(LiveFeeds);
+  return { feeds: TestBed.inject(LiveFeeds), doc };
 }
 
 const frame = (name: string) =>
@@ -85,7 +96,7 @@ afterEach(() => {
 
 it('reloads the identity once and restarts the connection for every subscriber', async () => {
   const restore = vi.fn().mockResolvedValue(true);
-  const feeds = setup(restore);
+  const { feeds } = setup(restore);
   const sources: FakeSource[] = [];
   const one = follower(sources);
   const two = follower(sources);
@@ -106,8 +117,9 @@ it('reloads the identity once and restarts the connection for every subscriber',
   expect(two.changed).not.toHaveBeenCalled();
 
   sources[1]?.emit('open');
-  expect(one.opened).toHaveBeenCalledWith(true);
-  expect(two.opened).toHaveBeenCalledWith(true);
+  // The reason reaches every subscriber, so each store reloads the rows of the new access.
+  expect(one.opened).toHaveBeenCalledWith(true, 'access-changed');
+  expect(two.opened).toHaveBeenCalledWith(true, 'access-changed');
 });
 
 it('starts no second reload while one is in flight', async () => {
@@ -118,7 +130,7 @@ it('starts no second reload while one is in flight', async () => {
         resolveRestore = resolve;
       }),
   );
-  const feeds = setup(restore);
+  const { feeds } = setup(restore);
   const sources: FakeSource[] = [];
   const one = follower(sources);
   feeds.subscribe('/api/events', one.handlers);
@@ -133,4 +145,92 @@ it('starts no second reload while one is in flight', async () => {
   await Promise.resolve();
   // A reload that answers false leaves the reopen rule as it stands.
   expect(sources).toHaveLength(1);
+});
+
+it('starts one restart for two frames that arrive during one restore (G5)', async () => {
+  const resolvers: ((value: boolean) => void)[] = [];
+  const restore = vi.fn(
+    () =>
+      new Promise<boolean>((resolve) => {
+        resolvers.push(resolve);
+      }),
+  );
+  const { feeds } = setup(restore);
+  const sources: FakeSource[] = [];
+  const one = follower(sources);
+  feeds.subscribe('/api/events', one.handlers);
+  sources[0]?.emit('open');
+  one.opened.mockClear();
+
+  sources[0]?.emit('access-changed', frame('access-changed'));
+  sources[0]?.emit('access-changed', frame('access-changed'));
+  // The second frame joins the reload in flight; it starts no second identity read.
+  expect(restore).toHaveBeenCalledTimes(1);
+  resolvers[0]?.(true);
+  await Promise.resolve();
+  await Promise.resolve();
+  await Promise.resolve();
+
+  // One restore, so one restart; each subscriber reads its rows once.
+  expect(sources).toHaveLength(2);
+  sources[1]?.emit('open');
+  expect(one.opened).toHaveBeenCalledTimes(1);
+  expect(one.opened).toHaveBeenCalledWith(true, 'access-changed');
+});
+
+it('reports the access reason on its first open, not on a native reconnect (G4)', async () => {
+  const restore = vi.fn().mockResolvedValue(true);
+  const { feeds } = setup(restore);
+  const sources: FakeSource[] = [];
+  const one = follower(sources);
+  feeds.subscribe('/api/events', one.handlers);
+  sources[0]?.emit('open');
+  one.opened.mockClear();
+
+  sources[0]?.emit('access-changed', frame('access-changed'));
+  await Promise.resolve();
+  await Promise.resolve();
+  sources[1]?.emit('open');
+  expect(one.opened).toHaveBeenCalledWith(true, 'access-changed');
+
+  // The browser retries this same connection itself. Its open is ordinary.
+  if (!sources[1]) throw new Error('the restart opened no connection');
+  sources[1].readyState = 0;
+  sources[1].emit('error');
+  sources[1].readyState = 1;
+  sources[1].emit('open');
+  expect(one.opened).toHaveBeenCalledTimes(2);
+  expect(one.opened).toHaveBeenLastCalledWith(true);
+});
+
+it('keeps the access reason for the first open after a hidden tab returns (G4)', async () => {
+  let resolveRestore: (value: boolean) => void = () => undefined;
+  const restore = vi.fn(
+    () =>
+      new Promise<boolean>((resolve) => {
+        resolveRestore = resolve;
+      }),
+  );
+  const { feeds, doc } = setup(restore);
+  const sources: FakeSource[] = [];
+  const one = follower(sources);
+  feeds.subscribe('/api/events', one.handlers);
+  sources[0]?.emit('open');
+  one.opened.mockClear();
+
+  sources[0]?.emit('access-changed', frame('access-changed'));
+  // The tab hides while the identity reload is in flight.
+  doc.hide();
+  resolveRestore(true);
+  await Promise.resolve();
+  await Promise.resolve();
+  await Promise.resolve();
+  // The reload finished while hidden. The tab holds no connection and starts none.
+  expect(sources).toHaveLength(1);
+
+  doc.show();
+  expect(sources).toHaveLength(2);
+  sources[1]?.emit('open');
+  expect(one.opened).toHaveBeenCalledTimes(1);
+  expect(one.opened).toHaveBeenCalledWith(true, 'access-changed');
 });

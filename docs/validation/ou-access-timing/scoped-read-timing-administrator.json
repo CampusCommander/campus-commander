@@ -1,0 +1,146 @@
+{
+  "commit": "a652f09c8c3bca6f89e51fe2256c57f1bc3ad618",
+  "date": "2026-12-10T23:22:45.933Z",
+  "nodeVersion": "v24.19.0",
+  "cpuModel": "AMD Ryzen 9 9950X3D 16-Core Processor",
+  "cpuCount": 32,
+  "identity": "administrator",
+  "entities": {
+    "devices": {
+      "matching": 7000,
+      "inside": 500,
+      "outside": 0,
+      "skipped": false
+    },
+    "users": {
+      "matching": 6703,
+      "inside": 500,
+      "outside": 0,
+      "skipped": false
+    }
+  },
+  "operations": [
+    {
+      "operation": "scoped-row-reads",
+      "entity": "devices",
+      "samples": 200,
+      "warmups": 10,
+      "inside": 500,
+      "outside": 0,
+      "p95Ms": 18.1,
+      "medianMs": 15.41,
+      "minMs": 14.14,
+      "maxMs": 58.72
+    },
+    {
+      "operation": "scoped-row-reads",
+      "entity": "users",
+      "samples": 200,
+      "warmups": 10,
+      "inside": 500,
+      "outside": 0,
+      "p95Ms": 20.17,
+      "medianMs": 17.76,
+      "minMs": 16.02,
+      "maxMs": 67.07
+    },
+    {
+      "operation": "scoped-org-units",
+      "entity": "devices",
+      "samples": 200,
+      "warmups": 10,
+      "inside": 500,
+      "outside": 0,
+      "units": 99,
+      "p95Ms": 7.07,
+      "medianMs": 6.1,
+      "minMs": 5.12,
+      "maxMs": 48.86
+    },
+    {
+      "operation": "scoped-org-units",
+      "entity": "users",
+      "samples": 200,
+      "warmups": 10,
+      "inside": 500,
+      "outside": 0,
+      "units": 72,
+      "p95Ms": 6.63,
+      "medianMs": 5.76,
+      "minMs": 5.24,
+      "maxMs": 9.99
+    },
+    {
+      "operation": "scoped-fleet-status",
+      "entity": "devices",
+      "samples": 200,
+      "warmups": 10,
+      "inside": 500,
+      "outside": 0,
+      "p95Ms": 14.42,
+      "medianMs": 11.64,
+      "minMs": 10.37,
+      "maxMs": 56.21
+    },
+    {
+      "operation": "scoped-fleet-status",
+      "entity": "users",
+      "samples": 200,
+      "warmups": 10,
+      "inside": 500,
+      "outside": 0,
+      "p95Ms": 8.97,
+      "medianMs": 7.68,
+      "minMs": 6.81,
+      "maxMs": 13.58
+    },
+    {
+      "operation": "scoped-selection-change",
+      "entity": "devices",
+      "samples": 200,
+      "warmups": 10,
+      "inside": 500,
+      "outside": 0,
+      "p95Ms": 6.79,
+      "medianMs": 6.03,
+      "minMs": 5.14,
+      "maxMs": 47.18
+    },
+    {
+      "operation": "scoped-selection-change",
+      "entity": "users",
+      "samples": 200,
+      "warmups": 10,
+      "inside": 500,
+      "outside": 0,
+      "p95Ms": 6.57,
+      "medianMs": 5.76,
+      "minMs": 4.96,
+      "maxMs": 10.39
+    },
+    {
+      "operation": "scoped-selection-resolve",
+      "entity": "devices",
+      "samples": 200,
+      "warmups": 10,
+      "inside": 500,
+      "outside": 0,
+      "p95Ms": 5.15,
+      "medianMs": 4.65,
+      "minMs": 4.15,
+      "maxMs": 9.03
+    },
+    {
+      "operation": "scoped-selection-resolve",
+      "entity": "users",
+      "samples": 200,
+      "warmups": 10,
+      "inside": 500,
+      "outside": 0,
+      "p95Ms": 5.11,
+      "medianMs": 4.52,
+      "minMs": 4.07,
+      "maxMs": 49.47
+    }
+  ]
+}

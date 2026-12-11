@@ -72,6 +72,7 @@ import { changeApplicationAccess } from '../bootstrap/application-access.mjs';
 import { qualifyInvitations } from './invitations.integration.mjs';
 import { qualifyPlatformAccess } from './platform-access.integration.mjs';
 import { qualifyDirectGrants } from './direct-grants.integration.mjs';
+import { qualifyAccessTiming } from './access-timing.integration.mjs';
 
 const qualification = JSON.parse(
   await readFile(new URL('./qualification.json', import.meta.url), 'utf8'),
@@ -958,6 +959,18 @@ try {
   );
   results.push(
     ...(await qualifyDirectGrants({
+      runtime,
+      migrator: migrators[0],
+      connect,
+      close,
+      issuer,
+      password,
+    })),
+  );
+  // The write timing of S1 design section 5 runs after the access suites: it publishes a
+  // 10,000-unit tree and restores the earlier tree before the later checks.
+  results.push(
+    ...(await qualifyAccessTiming({
       runtime,
       migrator: migrators[0],
       connect,

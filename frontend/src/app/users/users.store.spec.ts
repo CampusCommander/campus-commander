@@ -177,6 +177,8 @@ function setup(
         metadata: () => ({ phase: 3 }),
         session,
         interrupted: () => false,
+        // The access reload of the `access-changed` frame (S1 design 3.4 item 8).
+        restore: vi.fn().mockResolvedValue(true),
       },
     },
     {
@@ -434,6 +436,85 @@ describe('the users store', () => {
     await vi.waitFor(() => expect(opened).toHaveLength(2));
     opened[1].open();
     await vi.waitFor(() => expect(reads).toBe(2));
+    store.leave();
+  });
+
+  it('reloads the grid rows and counts on an access-changed restart (G2)', async () => {
+    let rows = page();
+    const request = vi.fn((path: string) => {
+      if (path === '/api/users/query')
+        return Promise.resolve(Response.json({ page: rows }));
+      return Promise.resolve(Response.json(answers[path] ?? {}));
+    });
+    const store = setup(request);
+    const opened = streams(store);
+    await store.init();
+    opened[0].open();
+    await store.rows(0, 100);
+    expect(store.page()?.matching).toBe(96);
+    const before = store.revision();
+
+    opened[0].send('access-changed', { type: 'access-changed' });
+    await vi.waitFor(() => expect(opened).toHaveLength(2));
+    opened[1].open();
+    await vi.waitFor(() => expect(store.revision()).toBe(before + 1));
+
+    // The sync status did not change. The grid still reloads, and the count line follows
+    // the answer of the new access.
+    expect(store.sync()?.observedAt).toBe(sync('ready').observedAt);
+    rows = page({ matching: 512, total: 512 });
+    await store.rows(0, 100);
+    expect(store.page()).toMatchObject({ matching: 512, total: 512 });
+    expect(store.revision()).toBe(before + 1);
+    store.leave();
+  });
+
+  it('reloads once when the restarted connection retries natively (G4)', async () => {
+    let reads = 0;
+    const request = vi.fn((path: string) => {
+      if (path === '/api/users/sync') reads++;
+      return Promise.resolve(Response.json(answers[path] ?? {}));
+    });
+    const store = setup(request);
+    const opened = streams(store);
+    await store.init();
+    opened[0].open();
+    await store.rows(0, 100);
+    const before = store.revision();
+
+    opened[0].send('access-changed', { type: 'access-changed' });
+    await vi.waitFor(() => expect(opened).toHaveLength(2));
+    opened[1].open();
+    await vi.waitFor(() => expect(store.revision()).toBe(before + 1));
+    const statusReads = reads;
+
+    // The browser retries the restarted connection itself: CONNECTING, then open on the
+    // same source. The reason ended with its first open, so this one reloads no grid.
+    opened[1].readyState = 0;
+    opened[1].send('error', {});
+    opened[1].open();
+    await vi.waitFor(() => expect(reads).toBe(statusReads + 1));
+    expect(store.revision()).toBe(before + 1);
+    store.leave();
+  });
+
+  it('reloads the grid when the restarted connection fails before it opens (G2)', async () => {
+    const request = answer();
+    const store = setup(request);
+    const opened = streams(store);
+    await store.init();
+    opened[0].open();
+    await store.rows(0, 100);
+    const before = store.revision();
+
+    opened[0].send('access-changed', { type: 'access-changed' });
+    await vi.waitFor(() => expect(opened).toHaveLength(2));
+    // The replacement closes before its first open. The reopen still answers for the restart.
+    opened[1].readyState = 2;
+    opened[1].send('error', {});
+    await vi.waitFor(() => expect(opened).toHaveLength(3));
+    opened[2].open();
+    await vi.waitFor(() => expect(store.revision()).toBe(before + 1));
     store.leave();
   });
 
