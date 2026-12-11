@@ -1,0 +1,16 @@
+id: s4_api
+namespace: campus.spike
+# S4 API deploy check. The runner replaces the id with a UUID job ID.
+triggers:
+  - id: everyMinute
+    type: io.kestra.plugin.core.trigger.Schedule
+    cron: '*/1 * * * *'
+    timezone: America/New_York
+tasks:
+  - id: mark
+    type: io.kestra.plugin.core.http.Request
+    uri: '{{ envs.cc_worker_base_url }}/missed'
+    method: POST
+    contentType: application/json
+    body: |
+      {{ {"executionId": execution.id, "step": "api"} | json }}

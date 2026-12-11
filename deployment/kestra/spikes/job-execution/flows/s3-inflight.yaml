@@ -1,0 +1,19 @@
+id: s3_inflight
+namespace: campus.spike
+# S3 in-flight call. The mock holds this request for 20 seconds.
+inputs:
+  - id: caseId
+    type: STRING
+tasks:
+  - id: slow
+    type: io.kestra.plugin.core.http.Request
+    uri: '{{ envs.cc_worker_base_url }}/slow'
+    method: POST
+    contentType: application/json
+    body: |
+      {{ {"caseId": inputs.caseId, "executionId": execution.id, "ms": 20000, "step": "slow"} | json }}
+    timeout: PT2M
+    options:
+      timeout:
+        connectTimeout: PT3S
+        readIdleTimeout: PT2M

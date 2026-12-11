@@ -1,0 +1,76 @@
+id: s1_job_finally
+namespace: campus.spike
+# S1 acceptance check for a flow-level finally block on 1.3.37.
+# It repeats s1_job and adds one finally task that calls the same endpoint.
+inputs:
+  - id: jobId
+    type: STRING
+tasks:
+  - id: begin
+    type: io.kestra.plugin.core.http.Request
+    uri: '{{ envs.cc_worker_base_url }}/begin'
+    method: POST
+    contentType: application/json
+    body: |
+      {{ {"jobId": inputs.jobId, "executionId": execution.id, "step": "begin"} | json }}
+  - id: split
+    type: io.kestra.plugin.core.http.Request
+    uri: '{{ envs.cc_worker_base_url }}/split'
+    method: POST
+    contentType: application/json
+    body: |
+      {{ {"jobId": inputs.jobId, "executionId": execution.id, "step": "split"} | json }}
+  - id: batches
+    type: io.kestra.plugin.core.flow.ForEach
+    values: '{{ outputs.split.body }}'
+    concurrencyLimit: 2
+    tasks:
+      - id: updateApiData
+        type: io.kestra.plugin.core.http.Request
+        uri: '{{ envs.cc_worker_base_url }}/updateApiData'
+        method: POST
+        contentType: application/json
+        body: |
+          {{ {"jobId": inputs.jobId, "executionId": execution.id, "batch": taskrun.value, "step": "updateApiData"} | json }}
+        retry:
+          type: constant
+          interval: PT1S
+          maxAttempts: 2
+          warningOnRetry: false
+      - id: verifyApiData
+        type: io.kestra.plugin.core.http.Request
+        uri: '{{ envs.cc_worker_base_url }}/verifyApiData'
+        method: POST
+        contentType: application/json
+        body: |
+          {{ {"jobId": inputs.jobId, "executionId": execution.id, "batch": taskrun.value, "step": "verifyApiData"} | json }}
+      - id: updateEntityCache
+        type: io.kestra.plugin.core.http.Request
+        uri: '{{ envs.cc_worker_base_url }}/updateEntityCache'
+        method: POST
+        contentType: application/json
+        body: |
+          {{ {"jobId": inputs.jobId, "executionId": execution.id, "batch": taskrun.value, "step": "updateEntityCache"} | json }}
+  - id: finalize
+    type: io.kestra.plugin.core.http.Request
+    uri: '{{ envs.cc_worker_base_url }}/finalize'
+    method: POST
+    contentType: application/json
+    body: |
+      {{ {"jobId": inputs.jobId, "executionId": execution.id, "failed": false, "step": "finalize"} | json }}
+errors:
+  - id: finalizeFailed
+    type: io.kestra.plugin.core.http.Request
+    uri: '{{ envs.cc_worker_base_url }}/finalize'
+    method: POST
+    contentType: application/json
+    body: |
+      {{ {"jobId": inputs.jobId, "executionId": execution.id, "failed": true, "step": "finalize"} | json }}
+finally:
+  - id: finalizeFinally
+    type: io.kestra.plugin.core.http.Request
+    uri: '{{ envs.cc_worker_base_url }}/finallyProbe'
+    method: POST
+    contentType: application/json
+    body: |
+      {{ {"jobId": inputs.jobId, "executionId": execution.id, "step": "finally"} | json }}

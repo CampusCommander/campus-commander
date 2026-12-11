@@ -1,0 +1,17 @@
+id: s4_missed_none
+namespace: campus.spike
+# S4 missed-run case NONE.
+triggers:
+  - id: everyMinute
+    type: io.kestra.plugin.core.trigger.Schedule
+    cron: '*/1 * * * *'
+    timezone: America/New_York
+    recoverMissedSchedules: NONE
+tasks:
+  - id: mark
+    type: io.kestra.plugin.core.http.Request
+    uri: '{{ envs.cc_worker_base_url }}/missed'
+    method: POST
+    contentType: application/json
+    body: |
+      {{ {"executionId": execution.id, "case": "NONE"} | json }}

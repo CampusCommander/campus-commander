@@ -1,0 +1,69 @@
+id: s1_job_allow_failure
+namespace: campus.spike
+# S1 failure run with allowFailure on the ForEach.
+# The forced 500 on batch 2 must not fail the execution.
+inputs:
+  - id: jobId
+    type: STRING
+tasks:
+  - id: begin
+    type: io.kestra.plugin.core.http.Request
+    uri: '{{ envs.cc_worker_base_url }}/begin'
+    method: POST
+    contentType: application/json
+    body: |
+      {{ {"jobId": inputs.jobId, "executionId": execution.id, "step": "begin"} | json }}
+  - id: split
+    type: io.kestra.plugin.core.http.Request
+    uri: '{{ envs.cc_worker_base_url }}/split'
+    method: POST
+    contentType: application/json
+    body: |
+      {{ {"jobId": inputs.jobId, "executionId": execution.id, "step": "split"} | json }}
+  - id: batches
+    type: io.kestra.plugin.core.flow.ForEach
+    values: '{{ outputs.split.body }}'
+    concurrencyLimit: 2
+    allowFailure: true
+    tasks:
+      - id: updateApiData
+        type: io.kestra.plugin.core.http.Request
+        uri: '{{ envs.cc_worker_base_url }}/updateApiData'
+        method: POST
+        contentType: application/json
+        body: |
+          {{ {"jobId": inputs.jobId, "executionId": execution.id, "batch": taskrun.value, "step": "updateApiData"} | json }}
+        retry:
+          type: constant
+          interval: PT1S
+          maxAttempts: 2
+          warningOnRetry: false
+      - id: verifyApiData
+        type: io.kestra.plugin.core.http.Request
+        uri: '{{ envs.cc_worker_base_url }}/verifyApiData'
+        method: POST
+        contentType: application/json
+        body: |
+          {{ {"jobId": inputs.jobId, "executionId": execution.id, "batch": taskrun.value, "step": "verifyApiData"} | json }}
+      - id: updateEntityCache
+        type: io.kestra.plugin.core.http.Request
+        uri: '{{ envs.cc_worker_base_url }}/updateEntityCache'
+        method: POST
+        contentType: application/json
+        body: |
+          {{ {"jobId": inputs.jobId, "executionId": execution.id, "batch": taskrun.value, "step": "updateEntityCache"} | json }}
+  - id: finalize
+    type: io.kestra.plugin.core.http.Request
+    uri: '{{ envs.cc_worker_base_url }}/finalize'
+    method: POST
+    contentType: application/json
+    body: |
+      {{ {"jobId": inputs.jobId, "executionId": execution.id, "failed": false, "step": "finalize"} | json }}
+errors:
+  - id: finalizeFailed
+    type: io.kestra.plugin.core.http.Request
+    uri: '{{ envs.cc_worker_base_url }}/finalize'
+    method: POST
+    contentType: application/json
+    body: |
+      {{ {"jobId": inputs.jobId, "executionId": execution.id, "failed": true, "step": "finalize"} | json }}

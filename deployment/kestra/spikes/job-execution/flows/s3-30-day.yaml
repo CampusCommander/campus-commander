@@ -1,0 +1,19 @@
+id: s3_30_day
+namespace: campus.spike
+# S3 maximum-duration validation. The flow is uploaded, not started.
+tasks:
+  - id: pollLoop
+    type: io.kestra.plugin.core.flow.LoopUntil
+    condition: '{{ fromJson(outputs.poll.body).done }}'
+    checkFrequency:
+      interval: PT1H
+      maxDuration: P30D
+      maxIterations: 720
+    tasks:
+      - id: poll
+        type: io.kestra.plugin.core.http.Request
+        uri: '{{ envs.cc_worker_base_url }}/poll'
+        method: POST
+        contentType: application/json
+        body: |
+          {{ {"executionId": execution.id, "round": taskrun.iteration, "step": "poll"} | json }}

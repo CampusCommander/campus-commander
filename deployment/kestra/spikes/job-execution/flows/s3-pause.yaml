@@ -1,0 +1,18 @@
+id: s3_pause
+namespace: campus.spike
+# S3 pause flow. pauseDuration is the 1.3.37 property that replaces the
+# deprecated delay property.
+inputs:
+  - id: caseId
+    type: STRING
+tasks:
+  - id: wait
+    type: io.kestra.plugin.core.flow.Pause
+    pauseDuration: PT2M
+  - id: afterPause
+    type: io.kestra.plugin.core.http.Request
+    uri: '{{ envs.cc_worker_base_url }}/afterPause'
+    method: POST
+    contentType: application/json
+    body: |
+      {{ {"caseId": inputs.caseId, "executionId": execution.id, "step": "afterPause"} | json }}

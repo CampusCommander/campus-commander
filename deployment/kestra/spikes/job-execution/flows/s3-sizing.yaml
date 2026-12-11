@@ -1,0 +1,19 @@
+id: s3_sizing
+namespace: campus.spike
+# S3 sizing run. Sixty loop rounds at a one-second interval.
+# The mock never answers done, so maxIterations ends the loop.
+tasks:
+  - id: pollLoop
+    type: io.kestra.plugin.core.flow.LoopUntil
+    condition: '{{ fromJson(outputs.poll.body).done }}'
+    checkFrequency:
+      interval: PT1S
+      maxIterations: 60
+    tasks:
+      - id: poll
+        type: io.kestra.plugin.core.http.Request
+        uri: '{{ envs.cc_worker_base_url }}/poll'
+        method: POST
+        contentType: application/json
+        body: |
+          {{ {"executionId": execution.id, "round": taskrun.iteration, "step": "poll"} | json }}
