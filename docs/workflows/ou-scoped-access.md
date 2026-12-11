@@ -1,7 +1,7 @@
 # OrgUnit-scoped resource access
 
 Status: on 2026-11-30 the owner approved the screens and answered every question. Owner, in the main chat: "approve, all A for everything".
-The owner authorized the S1 build on 2026-12-06 ("A") and on 2026-12-08 ("Go ahead with this work"). The S1 design addendum merged on 2026-12-07 (OU6). On 2026-12-08 the owner answered its five questions and approved the added states 13 to 17 ([answers](#owner-answers--2026-12-08)). The S1 build merged on 2026-12-10 and waits for the owner review ([S1 build](#s1-build--2026-12-10)).
+The owner authorized the S1 build on 2026-12-06 ("A": the shared entity kit, then OrgUnit-scoped access) and on 2026-12-08 ("Go ahead with this work"). The S1 design addendum merged on 2026-12-07 (OU6). On 2026-12-08 the owner answered its five questions and approved the added states 13 to 17 ([answers](#owner-answers--2026-12-08)). The S1 build merged on 2026-12-10 and waits for the owner review ([S1 build](#s1-build--2026-12-10)).
 
 Source: the owner's direction of 2026-11-29 and his answers of 2026-11-30 and 2026-12-08, quoted below.
 Design: the approved [OrgUnit-scoped access mockup](../ui/designs/2026-11-30-ou-access.html), states 01 to 12, and its [notes](../ui/designs/2026-11-30-ou-access-notes.md). The [version 2 mockup](../ui/designs/2026-12-08-ou-access-v2.html) adds states 13 to 17. The screens outrank this record on composition.
@@ -179,6 +179,7 @@ Every `path:line` citation of this section names `165e9aba`.
 The [timing record](../validation/ou-access-timing/README.md) states:
 
 > All 51 gated operations pass the owner gate of 1,000 ms. The slowest p95 is 137.15 ms at access-roles as administrator.
+> The scoped stream times one batch of 100 IDs at two session counts. The p95 is 7.05 ms at 20 sessions and 31.33 ms at 100 sessions.
 
 ### Waits for the owner review
 
@@ -205,9 +206,9 @@ The drafted strings of the v1 notes, the v2 notes, and this record wait for the 
 ### Differences from the approved frames
 
 1. State 17 counts two devices that moved to another school.
-   They lie outside the read scope, so neither reaches the export.
+   They lie outside the read scope, so the receipt counts neither.
    `039` Section 16 (`deployment/postgres/migrations/039-ou-scoped-access.sql:1891-1896`) drops each selected device outside the three export scopes.
-   The line shows when the read scope exceeds the export scope (v2 notes `:151-155`, `:255`).
+   The line shows only when the read scope exceeds the export scope (v2 notes `:151-155`, `:255`).
 2. States 04 and 09 predate S1-Q5, and the build shows the refresh button in both.
    `REFRESH_ORG_UNITS_LABEL` (`frontend/src/app/access/collection-tree.html:14-15`) draws the button.
 3. Frames 01 to 12 draw no Fleet Status entry, and the build shows it.

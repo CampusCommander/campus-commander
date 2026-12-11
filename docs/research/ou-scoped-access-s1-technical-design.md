@@ -2,7 +2,7 @@
 
 Technical design addendum · Campus Commander · 2026-12-07
 
-Status: a design for review. The owner authorized the build on 2026-12-06 ("A") and on 2026-12-08 ("Go ahead with this work"). On 2026-12-08 the owner answered S1-Q1 to S1-Q5 (section 8) and approved the added states 13 to 17. The S1 build merged on 2026-12-10. S1 waits for the owner review.
+Status: a design for review. The owner authorized the build: on 2026-12-06 he chose "A" (the shared entity kit, then OrgUnit-scoped access), and on 2026-12-08 he wrote "Go ahead with this work". On 2026-12-08 the owner answered S1-Q1 to S1-Q5 (section 8) and approved the added states 13 to 17. The S1 build merged on 2026-12-10. S1 waits for the owner review.
 
 Repository base: `6b7130329c3daeeb0677195eb513712444d4d242`. Every `path:line` citation names this commit.
 
@@ -303,7 +303,7 @@ Amended after the build: the E9 step runs in `JobService.tick` (`api/src/app/job
 - Scenario data: the review mock serves one fixture domain with the units and devices of baseline section 8 (EC15). The mock configuration lists its domains (`admin-sdk-mock.json:8-11`). The tier `medium` default stays for every other run (`api-e2e/project.json:39`). The administrator runs one full device sync and one full user sync before the seed, because collections name hierarchy units.
 
 Amended after the build: the review stack never reads the root `admin-sdk-mock.json`.
-`startAdminSdkMock` writes its own configuration (`api-e2e/admin-sdk-mock-fixture.mjs:310`, `:325`).
+`startAdminSdkMock` (`api-e2e/admin-sdk-mock-fixture.mjs:380`) calls `writeMockConfiguration` for the configuration (`:393`).
 The harness runs both syncs as the review administrator, then the seed.
 The seed reads each unit ID by path (`deployment/operations/seed-access.mjs:275-278`).
 
@@ -333,7 +333,8 @@ This item answers the line `:314`.
 Amended after the build: three PostgreSQL checks keep their partial district asset sets through fixture statements, and every assertion stays.
 Walk step FS-09 and attack S14 use one assignment on the root OrgUnit with Include descendants.
 This item answers the line `:318`.
-Find the three checks with `git diff 8ef1eec6 4da9d500 -- deployment/postgres`.
+The fixture statements sit in `deployment/postgres/device-export-import.integration.mjs:35-63`, `deployment/postgres/device-write-switch.integration.mjs:1239-1251`, and `deployment/postgres/job-batch-cancel-reconcile.integration.mjs:882-894`.
+The root assignment sits in `frontend-e2e/walks/10-fleet-status.walk.ts:996-997`, `frontend-e2e/walks/lib/people.ts:158`, and `api-e2e/device-write-attacks.mjs:2644-2655`.
 
 Amended after the build: the three harness calls of `:323` sit in `api-e2e/auth.test.mjs` at their `165e9aba` lines.
 `qualifyAccessRevocation` sits at `:3027`, `qualifyAccessRevocationBrowser` at `:3072`, and `qualifySchoolReferencesApi` at `:3114`.
