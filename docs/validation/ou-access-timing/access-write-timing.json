@@ -1,0 +1,40 @@
+{
+  "commit": "a652f09c8c3bca6f89e51fe2256c57f1bc3ad618",
+  "date": "2026-12-10T23:40:34.856Z",
+  "nodeVersion": "v24.19.0",
+  "cpuModel": "AMD Ryzen 9 9950X3D 16-Core Processor",
+  "cpuCount": 32,
+  "postgresVersion": "PostgreSQL 18.6 (Debian 18.6-1.pgdg13+2) on x86_64-pc-linux-gnu",
+  "units": 10000,
+  "persons": 51,
+  "actions": 6,
+  "operations": [
+    {
+      "operation": "recompute-root",
+      "samples": 200,
+      "warmups": 10,
+      "p95Ms": 1204.06,
+      "medianMs": 937.94,
+      "minMs": 836.99,
+      "maxMs": 1296.9
+    },
+    {
+      "operation": "publish-rename",
+      "samples": 200,
+      "warmups": 10,
+      "p95Ms": 2101.54,
+      "medianMs": 1714.86,
+      "minMs": 1594.73,
+      "maxMs": 2366.34
+    },
+    {
+      "operation": "role-save",
+      "samples": 200,
+      "warmups": 10,
+      "p95Ms": 250.19,
+      "medianMs": 211.18,
+      "minMs": 154.18,
+      "maxMs": 285.65
+    }
+  ]
+}

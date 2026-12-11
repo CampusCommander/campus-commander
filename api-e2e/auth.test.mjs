@@ -1477,6 +1477,49 @@ test(
             process.stdout.write(
               `feed timing record ${record.identity}: ${JSON.stringify(record)}\n`,
             );
+          // The scoped passes of S1 design section 5 belong to the medium branch only. The
+          // `ou-access` branch keeps its own passes and its own order.
+          if (scenario !== 'ou-access') {
+            // The scoped reads: by-ids with the inside and the outside IDs, the two OU
+            // lists, the two Fleet Status counts, and the selection change and resolve,
+            // for each identity.
+            const scopedTiming = await import('./entity-kit-timing.mjs');
+            for (const identity of ['administrator', 'tech-lee']) {
+              const record = await scopedTiming.measureScopedReadTiming({
+                request,
+                ca,
+                publicOrigin,
+                identity,
+              });
+              process.stdout.write(
+                `scoped read timing record ${identity}: ${JSON.stringify(record)}\n`,
+              );
+            }
+            // The scoped stream of EC12: one batch at 20 and at 100 open scoped
+            // sessions, each reader with its own session.
+            const streamRecord = await scopedTiming.measureScopedStreamTiming({
+              request,
+              ca,
+              publicOrigin,
+              redis,
+              customerId: JSON.parse(feedSync.text).sync.customerId,
+              identity: 'tech-lee',
+            });
+            process.stdout.write(
+              `scoped stream timing record tech-lee: ${JSON.stringify(streamRecord)}\n`,
+            );
+            // The access reads at the E4 maxima run last: their new assignments
+            // change the scope of the scoped identity (S1 design section 5).
+            const accessRecord = await scopedTiming.measureAccessReadTiming({
+              request,
+              ca,
+              publicOrigin,
+              scopedIdentity: 'tech-lee',
+            });
+            process.stdout.write(
+              `access read timing record: ${JSON.stringify(accessRecord)}\n`,
+            );
+          }
           return;
         }
         // A task runner can end this process without its teardown. The
