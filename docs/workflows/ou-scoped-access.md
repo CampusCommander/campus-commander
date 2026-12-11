@@ -246,6 +246,9 @@ The owner answered the empty Users question with the text for a limited person. 
 The two alternatives fill `{users}` and `{matching users}`: "No users in your assigned organization units." and "No matching users in your assigned organization units."
 The eng-lead applies the same pattern to Devices, because the owner text uses placeholders.
 
+The owner confirmed the four limited headings. Owner, in the main chat: "That proposed copy reads well."
+The confirmation covers the empty and no-match headings of Users and Devices for a limited person.
+
 The owner accepted the slow admin saves. Owner, in the main chat: "That is just fine."
 The three writes stay outside the 1,000 ms read gate: recompute-root 1204.06 ms, publish-rename 2101.54 ms, and role-save 250.19 ms (`docs/validation/ou-access-timing/README.md:8`).
 
