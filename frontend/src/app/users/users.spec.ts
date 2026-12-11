@@ -244,6 +244,12 @@ const button = (fixture: ReturnType<typeof render>, label: string) =>
     (element) => element.textContent?.includes(label),
   );
 
+/** The one empty or no-match card of the grid region. */
+const messageBlock = (fixture: ReturnType<typeof render>) =>
+  (fixture.nativeElement as HTMLElement).querySelector<HTMLElement>(
+    '.grid-message',
+  )!;
+
 /** The two view tabs of the page. */
 const viewTabs = (fixture: ReturnType<typeof render>) =>
   [
@@ -406,6 +412,71 @@ describe('the Users page', () => {
     setup({ sync: ready(), page: { matching: 0, total: 0, observedAt: null } });
     const fixture = render();
     expect(text(fixture)).toContain('No users in this directory');
+  });
+
+  it('shows the whole-domain empty directory text and Google sentence (S1-F4 guard)', () => {
+    setup({
+      sync: ready(),
+      fullSync: true,
+      page: { matching: 0, total: 0, observedAt: null },
+    });
+    const fixture = render();
+    const message = messageBlock(fixture);
+    expect(message.querySelector('h2')?.textContent?.trim()).toBe(
+      'No users in this directory',
+    );
+    expect(message.querySelector('p')?.textContent?.trim()).toBe(
+      'Google Workspace returned no users for this customer.',
+    );
+  });
+
+  it('shows the whole-domain no-match text (S1-F4 guard)', () => {
+    setup({
+      sync: ready(),
+      fullSync: true,
+      predicates: [{ field: 'fullName', operator: 'contains', value: 'zz' }],
+      page: { matching: 0, total: 450, observedAt: null },
+    });
+    const fixture = render();
+    const message = messageBlock(fixture);
+    expect(message.querySelector('h2')?.textContent?.trim()).toBe(
+      'No users match these filters',
+    );
+    expect(message.querySelector('p')?.textContent?.trim()).toBe(
+      'Check the name or email, or clear the current filters.',
+    );
+  });
+
+  it('names the assigned organization units in a limited person empty directory (S1-F4)', () => {
+    setup({
+      sync: ready(),
+      fullSync: false,
+      page: { matching: 0, total: 0, observedAt: null },
+    });
+    const fixture = render();
+    const message = messageBlock(fixture);
+    expect(message.querySelector('h2')?.textContent?.trim()).toBe(
+      'No users in your assigned organization units.',
+    );
+    expect(message.querySelector('p')).toBeNull();
+  });
+
+  it('names the assigned organization units when a limited person has no match (S1-F4)', () => {
+    setup({
+      sync: ready(),
+      fullSync: false,
+      predicates: [{ field: 'fullName', operator: 'contains', value: 'zz' }],
+      page: { matching: 0, total: 450, observedAt: null },
+    });
+    const fixture = render();
+    const message = messageBlock(fixture);
+    expect(message.querySelector('h2')?.textContent?.trim()).toBe(
+      'No matching users in your assigned organization units.',
+    );
+    expect(message.querySelector('p')?.textContent?.trim()).toBe(
+      'Check the name or email, or clear the current filters.',
+    );
+    expect(button(fixture, 'Clear filters')).toBeDefined();
   });
 
   it('shows one chip for each filter and removes it', () => {

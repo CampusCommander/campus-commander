@@ -211,16 +211,18 @@ test('SA-03 scoped Users', async ({ browser }) => {
       page.getByRole('heading', { name: 'Users', level: 1, exact: true }),
     ).toBeVisible();
     // The review fixture holds no user in Lee Tran's scope, so the administrator read answers
-    // zero and the page shows the empty directory in place of the grid status line.
+    // zero and the page shows the scoped empty directory in place of the grid status line.
     expect(count).toBe(0);
     await expect(
-      page.getByRole('heading', { name: 'No users in this directory' }),
+      page.getByRole('heading', {
+        name: 'No users in your assigned organization units.',
+      }),
     ).toBeVisible();
     await expect(
       page.getByText('Google Workspace returned no users for this customer.', {
         exact: true,
       }),
-    ).toBeVisible();
+    ).toHaveCount(0);
     await shot(page, 'SA-03', 'users');
   } finally {
     await context.close();

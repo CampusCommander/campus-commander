@@ -335,7 +335,11 @@
       </div>
       } } @if (noMatches()) {
       <div class="grid-message" role="status">
+        @if (store.fullSync()) {
         <h2>No users match these filters</h2>
+        } @else {
+        <h2>No matching users in your assigned organization units.</h2>
+        }
         <p>Check the name or email, or clear the current filters.</p>
         <button mat-flat-button type="button" (click)="clear()">
           Clear filters
@@ -343,8 +347,12 @@
       </div>
       } @else if (emptyDirectory()) {
       <div class="grid-message" role="status">
+        @if (store.fullSync()) {
         <h2>No users in this directory</h2>
         <p>Google Workspace returned no users for this customer.</p>
+        } @else {
+        <h2>No users in your assigned organization units.</h2>
+        }
       </div>
       }
       <app-user-grid

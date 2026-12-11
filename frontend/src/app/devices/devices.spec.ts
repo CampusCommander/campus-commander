@@ -378,6 +378,71 @@ it('shows no matches when filters exclude every device', () => {
   );
 });
 
+it('keeps the whole-domain empty inventory text and Google sentence (S1-F4 guard)', () => {
+  const { element } = setup({
+    sync: ready(),
+    fullSync: true,
+    page: { matching: 0, total: 0, observedAt: '2026-10-05T12:00:00.000Z' },
+  });
+  const message = element.querySelector<HTMLElement>('.grid-message')!;
+  expect(message.querySelector('h2')?.textContent?.trim()).toBe(
+    'No devices in this inventory',
+  );
+  expect(message.querySelector('p')?.textContent?.trim()).toBe(
+    'Google Workspace returned no ChromeOS devices for this customer.',
+  );
+});
+
+it('keeps the whole-domain no-match text (S1-F4 guard)', () => {
+  const { element } = setup({
+    sync: ready(),
+    fullSync: true,
+    predicates: [
+      { field: 'serialNumber', operator: 'equals', value: 'ZZ-NOT-FOUND' },
+    ],
+    page: { matching: 0, total: 450, observedAt: '2026-10-05T12:00:00.000Z' },
+  });
+  const message = element.querySelector<HTMLElement>('.grid-message')!;
+  expect(message.querySelector('h2')?.textContent?.trim()).toBe(
+    'No devices match these filters',
+  );
+  expect(message.querySelector('p')?.textContent?.trim()).toBe(
+    'Check the serial or asset tag, or clear the current filters.',
+  );
+});
+
+it('names the assigned organization units in a limited person empty inventory (S1-F4)', () => {
+  const { element } = setup({
+    sync: ready(),
+    fullSync: false,
+    page: { matching: 0, total: 0, observedAt: '2026-10-05T12:00:00.000Z' },
+  });
+  const message = element.querySelector<HTMLElement>('.grid-message')!;
+  expect(message.querySelector('h2')?.textContent?.trim()).toBe(
+    'No devices in your assigned organization units.',
+  );
+  expect(message.querySelector('p')).toBeNull();
+});
+
+it('names the assigned organization units when a limited person has no match (S1-F4)', () => {
+  const { element, button } = setup({
+    sync: ready(),
+    fullSync: false,
+    predicates: [
+      { field: 'serialNumber', operator: 'equals', value: 'ZZ-NOT-FOUND' },
+    ],
+    page: { matching: 0, total: 450, observedAt: '2026-10-05T12:00:00.000Z' },
+  });
+  const message = element.querySelector<HTMLElement>('.grid-message')!;
+  expect(message.querySelector('h2')?.textContent?.trim()).toBe(
+    'No matching devices in your assigned organization units.',
+  );
+  expect(message.querySelector('p')?.textContent?.trim()).toBe(
+    'Check the serial or asset tag, or clear the current filters.',
+  );
+  expect(button('Clear filters')).toBeDefined();
+});
+
 const twoChips: DevicePredicate[] = [
   { field: 'assetTag', operator: 'startsWith', value: 'HS-04' },
   { field: 'model', operator: 'contains', value: 'Lenovo' },
