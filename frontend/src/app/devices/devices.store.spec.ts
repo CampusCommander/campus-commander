@@ -57,6 +57,8 @@ function setup(
         metadata: () => ({ phase: 3 }),
         session,
         interrupted: () => false,
+        // The access reload of the `access-changed` frame (S1 design 3.4 item 8).
+        restore: vi.fn().mockResolvedValue(true),
       },
     },
     {
@@ -1387,6 +1389,132 @@ describe('reconcile after the stream closed', () => {
     opened[1].open();
     await vi.waitFor(() => expect(store.revision()).toBe(before + 1));
     expect(store.sync()?.status).toBe('ready');
+  });
+});
+
+describe('reopen after an access change', () => {
+  /** The store, its streams, and the row answer that the next query returns. */
+  function openStore(doc?: unknown) {
+    const counts = { ...page };
+    const request = routes({
+      '/api/devices/sync': () => Response.json({ sync: state('ready') }),
+      '/api/devices/query': () => Response.json({ page: counts }),
+      '/api/devices/freshness': () =>
+        Response.json({ freshness: { stale: 0, refreshing: false } }),
+    });
+    const store = setup(request, undefined, doc);
+    const opened = streams(store);
+    return { request, store, opened, counts };
+  }
+
+  it('reloads the grid rows and counts on an access-changed restart (G1, G5)', async () => {
+    const { store, opened, counts } = openStore();
+    await store.init();
+    opened[0].open();
+    await store.rows(0, 100);
+    expect(store.page()?.matching).toBe(96);
+    const before = store.revision();
+
+    // Two frames in a row: one identity reload runs at a time, so one restart follows.
+    opened[0].send('access-changed', { type: 'access-changed' });
+    opened[0].send('access-changed', { type: 'access-changed' });
+    await vi.waitFor(() => expect(opened).toHaveLength(2));
+    opened[1].open();
+    await vi.waitFor(() => expect(store.revision()).toBe(before + 1));
+
+    // The sync status did not change. The grid still reloads, and the count line follows
+    // the answer of the new access.
+    expect(store.sync()?.observedAt).toBe(state('ready').observedAt);
+    counts.matching = 455;
+    counts.total = 455;
+    await store.rows(0, 100);
+    expect(store.page()).toMatchObject({ matching: 455, total: 455 });
+    expect(store.revision()).toBe(before + 1);
+  });
+
+  it('reloads no grid on an ordinary reconnect with an unchanged status (G4)', async () => {
+    const { request, store, opened } = openStore();
+    await store.init();
+    opened[0].open();
+    await store.rows(0, 100);
+    const reads = statusReads(request);
+    const before = store.revision();
+    opened[0].fail(2);
+    await vi.waitFor(() => expect(opened).toHaveLength(2));
+    opened[1].open();
+    await vi.waitFor(() => expect(statusReads(request)).toBe(reads + 2));
+    expect(store.revision()).toBe(before);
+  });
+
+  it('reloads once when the restarted connection retries natively (G4)', async () => {
+    const { request, store, opened } = openStore();
+    await store.init();
+    opened[0].open();
+    await store.rows(0, 100);
+    const before = store.revision();
+
+    opened[0].send('access-changed', { type: 'access-changed' });
+    await vi.waitFor(() => expect(opened).toHaveLength(2));
+    opened[1].open();
+    await vi.waitFor(() => expect(store.revision()).toBe(before + 1));
+    const reads = statusReads(request);
+
+    // The browser retries the restarted connection itself: CONNECTING, then open on the
+    // same source. The reason ended with its first open, so this one reloads no grid.
+    opened[1].fail(0);
+    opened[1].open();
+    await vi.waitFor(() => expect(statusReads(request)).toBe(reads + 2));
+    expect(store.revision()).toBe(before + 1);
+  });
+
+  it('reloads the grid when the restarted connection fails before it opens (G1)', async () => {
+    const { store, opened } = openStore();
+    await store.init();
+    opened[0].open();
+    await store.rows(0, 100);
+    const before = store.revision();
+
+    opened[0].send('access-changed', { type: 'access-changed' });
+    await vi.waitFor(() => expect(opened).toHaveLength(2));
+    // The replacement closes before its first open. The reopen still answers for the restart.
+    opened[1].fail(2);
+    await vi.waitFor(() => expect(opened).toHaveLength(3));
+    opened[2].open();
+    await vi.waitFor(() => expect(store.revision()).toBe(before + 1));
+  });
+
+  it('reloads the grid when the restore completes while the tab is hidden', async () => {
+    const doc = new FakeDocument();
+    const { store, opened } = openStore(doc);
+    const auth = TestBed.inject(AuthStore) as unknown as {
+      restore: () => Promise<boolean>;
+    };
+    let resolveRestore: (value: boolean) => void = () => undefined;
+    auth.restore = vi.fn(
+      () =>
+        new Promise<boolean>((resolve) => {
+          resolveRestore = resolve;
+        }),
+    );
+    await store.init();
+    opened[0].open();
+    await store.rows(0, 100);
+    const before = store.revision();
+
+    opened[0].send('access-changed', { type: 'access-changed' });
+    // The tab hides while the identity reload is in flight. The reload finishes hidden.
+    doc.hide();
+    resolveRestore(true);
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(opened).toHaveLength(1);
+
+    // The visible tab restarts with the reason, and the grid reloads once.
+    doc.show();
+    await vi.waitFor(() => expect(opened).toHaveLength(2));
+    opened[1].open();
+    await vi.waitFor(() => expect(store.revision()).toBe(before + 1));
   });
 });
 

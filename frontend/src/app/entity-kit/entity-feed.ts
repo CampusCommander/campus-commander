@@ -1,4 +1,4 @@
-import type { JobEventSource } from '../jobs/job-stream';
+import type { JobEventSource, StreamOpenReason } from '../jobs/job-stream';
 import type {
   LiveFeedHandlers,
   LiveFeedSubscription,
@@ -17,7 +17,7 @@ export interface EntityFeedInput<TEvent extends EntityStreamEvent> {
   /** Opens a connection for this store. The store keeps its EventSource factory. */
   readonly open: () => JobEventSource;
   /** Every open, with the flag of a connection that replaced an earlier one (N10). */
-  readonly opened: (replaced: boolean) => void;
+  readonly opened: (replaced: boolean, reason?: StreamOpenReason) => void;
   /** One event of this entity, parsed with the descriptor schema. */
   readonly event: (event: TEvent) => void;
   /**
@@ -79,8 +79,8 @@ export class EntityFeed<
     return {
       open: () => this.input.open(),
       events: this.descriptor.events,
-      opened: (replaced) => {
-        if (current()) this.input.opened(replaced);
+      opened: (replaced, reason) => {
+        if (current()) this.input.opened(replaced, reason);
       },
       changed: (data) => {
         if (!current()) return;

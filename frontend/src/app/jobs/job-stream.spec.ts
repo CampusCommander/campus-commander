@@ -104,3 +104,46 @@ it('ignores a lost connection of a replaced stream', () => {
   expect(opened).toHaveBeenCalledTimes(2);
   stream.stop();
 });
+
+it('reports a restart reason on its first open only (G4)', () => {
+  const first = new FakeSource();
+  const second = new FakeSource();
+  const { stream, opened } = streamOf([first, second]);
+  stream.start();
+  first.emit('open');
+  opened.mockClear();
+
+  stream.restart('access-changed');
+  second.emit('open');
+  expect(opened).toHaveBeenCalledWith(true, 'access-changed');
+
+  // The browser retries this same connection: CONNECTING, then open on the same source.
+  // The reason ended with its first open, so this open follows the ordinary path.
+  second.readyState = 0;
+  second.emit('error');
+  second.readyState = 1;
+  second.emit('open');
+  expect(opened).toHaveBeenCalledTimes(2);
+  expect(opened).toHaveBeenLastCalledWith(true);
+  stream.stop();
+});
+
+it('keeps a restart reason for the open after a replacement that never opened', () => {
+  vi.useFakeTimers();
+  const first = new FakeSource();
+  const replacement = new FakeSource();
+  const next = new FakeSource();
+  const { stream, opened } = streamOf([first, replacement, next]);
+  stream.start();
+  first.emit('open');
+  opened.mockClear();
+
+  stream.restart('access-changed');
+  // The replacement closes before its first open. The reopen still answers for the restart.
+  replacement.readyState = 2;
+  replacement.emit('error');
+  vi.advanceTimersByTime(5000);
+  next.emit('open');
+  expect(opened).toHaveBeenCalledWith(true, 'access-changed');
+  stream.stop();
+});
