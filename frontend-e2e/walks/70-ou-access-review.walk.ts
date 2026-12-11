@@ -676,7 +676,9 @@ test('OA-04 a second assignment reloads the open page, then the export omitted l
     const displayId = /Job (EXP-\d+)/.exec(subtitle)?.[1];
     if (!displayId)
       throw new Error(`The export dialog names no job: ${subtitle}`);
-    await exportDialog.getByRole('button', { name: 'Close' }).click();
+    // The dialog carries an icon Close in its header and a text Close in its footer. The
+    // header control exists in every state; its label tells it apart from the footer control.
+    await exportDialog.getByLabel('Close').click();
     await expect(dialog(person.page)).toHaveCount(0);
 
     await expect
@@ -692,8 +694,8 @@ test('OA-04 a second assignment reloads the open page, then the export omitted l
   } finally {
     const failures: unknown[] = [];
     await attempt(failures, async () => {
-      if (await dialog(person.page).count())
-        await person.page.getByRole('button', { name: 'Close' }).click();
+      const openDialog = dialog(person.page);
+      if (await openDialog.count()) await openDialog.getByLabel('Close').click();
     });
     await attempt(failures, async () => {
       if (selected) await deselectAll(person.page);
