@@ -3,11 +3,14 @@
 -- Every object here is new or replaces a definition whose body names `cc.entity_sync_jobs` or
 -- `cc.entity_sync_batches`. No existing migration changes.
 --
--- The two sync types ride the slice 5 start and cancel path unchanged. Eng-lead family ruling
--- 2026-12-12 item 1: this card inserts the rows of its own types in `cc.job_type_kinds` and never
--- replaces `cc.create_job` or `cc.request_job_execution_cancel`. The read grant of the type is its
--- `start_permissions` entry, so the grant check of `cc.create_job` runs after its principal-row
--- lock and refuses a person who lost the read grant while the call waited (guard G2).
+-- The two sync types ride the slice 5 start and cancel path. Eng-lead family ruling 2026-12-12
+-- item 1 with the eng-lead acceptance of 2026-12-12 14:50: this card inserts the rows of its own
+-- types in `cc.job_type_kinds`, never replaces `cc.request_job_execution_cancel`, and replaces
+-- `cc.create_job` only to admit the effective asset coverage of the type. The read grant of the
+-- type is its `start_permissions` entry, and its `coverage_action` names the read coverage that
+-- admits the start. After its last blocking lock the body repeats the read gate and the active
+-- connection check, so a person who lost the read grant while the call waited is refused
+-- (guard G2).
 --
 -- Conventions follow 040 and 042: SECURITY DEFINER with the fixed search path, the customer fence
 -- before every other read, errors raise SQLSTATE 22023, and the read refusal raises 42501 with the
@@ -204,9 +207,8 @@ END;
 $$;
 
 -- Review round 1, R7. `cc.finalize_job_execution` records the failure of a new-model job on its
--- execution row and leaves `cc.jobs.failure` null, and the runtime role reads no execution row
--- directly (040:711). The visible job read of the API answers the failure through this function,
--- under the customer fence of the job.
+-- execution row and leaves `cc.jobs.failure` null. The visible job read of the API answers that
+-- failure through this function, under the customer fence and the visibility predicate of the job.
 CREATE FUNCTION cc.job_execution_failure(p_customer text,p_job uuid) RETURNS text
 LANGUAGE sql STABLE SECURITY DEFINER SET search_path=pg_catalog,cc AS $$
   SELECT COALESCE(j.failure,(SELECT e.failure FROM cc.job_executions e
@@ -227,10 +229,11 @@ LANGUAGE sql STABLE SECURITY DEFINER SET search_path=pg_catalog,cc AS $$
         e.status IN ('completed','completed-with-errors','failed','needs-review','cancelled')));
 $$;
 
--- The released selected-refresh SQL path stays in place until the full-sync card (`jsync-b`) and
--- the jobs-read slice rewrite their fixtures: `cc.entity_sync_jobs`, `cc.entity_sync_batches`, the
--- four batch functions, `cc.close_refresh_job`, `cc.purge_jobs`, and `cc.request_job_cancel` keep
--- their released definitions. No production caller reaches them after this change:
+-- The released selected-refresh SQL path stays in place by the eng-lead ruling of 2026-12-12
+-- 12:00: one cleanup card after the full-sync card (`jsync-b`) drops `cc.entity_sync_jobs`,
+-- `cc.entity_sync_batches`, the four batch functions, `cc.close_refresh_job`, `cc.purge_jobs`, and
+-- `cc.request_job_cancel` together with the legacy fixtures that use them. They keep their released
+-- definitions here. No production caller reaches them for a by-ID sync after this change:
 -- `api/src/app/entity-kit/entity-refresh.ts` starts `deviceSync` and `userSync` through `JobStart`,
 -- `api/src/app/entity-kit/entity-sql.ts` reads `cc.sync_jobs_running`, and the worker serves no
 -- `/dispatch/entity-sync-batch` route. Departure from design 4.6, recorded in the card handoff:
