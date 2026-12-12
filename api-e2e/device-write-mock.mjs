@@ -470,8 +470,24 @@ export async function qualifyDeviceWritesOnMock({
         row !== undefined &&
         row.status === 'failed' &&
         !wanted.includes('failed')
-      )
-        assert.fail(`${label}: the execution failed with ${row.failure}.`);
+      ) {
+        const steps = (
+          await migrator.query(
+            `SELECT step_name,position,status,batch_count,batches_done
+               FROM cc.job_execution_steps WHERE execution_id=$1 ORDER BY position`,
+            [row.execution_id],
+          )
+        ).rows;
+        let file;
+        try {
+          file = await resultsOf(row);
+        } catch (error) {
+          file = { missing: error.message };
+        }
+        assert.fail(
+          `${label}: the execution failed with ${row.failure}. Steps ${JSON.stringify(steps)} Results ${JSON.stringify(file)}`,
+        );
+      }
       assert.ok(
         Date.now() < deadline,
         `${label}: the execution stayed ${row?.status ?? 'absent'} with ${JSON.stringify(row ?? null)}.`,
@@ -500,7 +516,7 @@ export async function qualifyDeviceWritesOnMock({
       typeof artifactsRoot === 'string',
       'The device write battery needs the artifacts location.',
     );
-    const path = join(artifactsRoot, row.folder_path, 'results.json');
+    const path = join(artifactsRoot, 'jobs', row.folder_path, 'results.json');
     const deadline = Date.now() + 15_000;
     let text;
     for (;;) {
@@ -1533,6 +1549,12 @@ export async function qualifyDeviceWritesOnMock({
   // edited device from Google before it compares. A direct mock PATCH after the grid read makes the
   // row a conflict: the lagged list hides the change and the single-device GET returns it.
   {
+    // Apply every waiting list before-image first: an earlier job of this battery wrote this device,
+    // and the mock list holds the earliest write of the search window, so the grid value of the
+    // direct PATCH below is the current value (search delay 300 s).
+    await control(`/domains/${mock.customerId}/index/flush`, {
+      method: 'POST',
+    });
     const target = deviceIds[0];
     const serialNumber = (await byIds([target]))[0].serialNumber;
     const token = await mockToken(mock, writeScope);

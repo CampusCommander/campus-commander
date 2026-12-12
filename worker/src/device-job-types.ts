@@ -674,9 +674,10 @@ function pushOutcome(
     });
     return;
   }
-  // A pending item made no request, so its outcome is ambiguous, not a definite answer.
+  // A pending item made no request and an ambiguous answer might have landed: both are unknown
+  // to the results file, so `verifyApiData` reads them back (design 5.6, guards G3 and G4).
   const code =
-    outcome.outcome === 'pending'
+    outcome.outcome === 'pending' || outcome.outcome === 'unknown'
       ? 'unknown'
       : (outcome.outcomeReason ?? 'unknown');
   arrays.failure.push({ [deviceId]: failureValue(code, outcome) });

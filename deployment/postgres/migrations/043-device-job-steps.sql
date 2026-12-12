@@ -80,7 +80,7 @@ CREATE FUNCTION cc.apply_device_job_values(p_customer text,p_execution uuid,p_ba
   p_entities jsonb) RETURNS jsonb
 LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,cc AS $$
 DECLARE job cc.jobs; execution cc.job_executions; job_key uuid; bad integer; applied integer;
-  published jsonb:='[]'::jsonb; publication jsonb;
+  batch_count integer; published jsonb:='[]'::jsonb; publication jsonb;
 BEGIN
   -- Every element holds a value of its domain, or the call rejects before any lock:
   --   {"deviceId":"...","observedAt":"<timestamp>","values":{"annotatedLocation":null,...}}
@@ -203,8 +203,15 @@ BEGIN
   FROM published_rows p;
   applied:=jsonb_array_length(p_entities);
   -- One publication names the devices whose cache row changed and the batch. The revision advances
-  -- once, in the same transaction (design 9).
+  -- once, in the same transaction (design 9). `batchCount` is the batch count of the cache step of
+  -- this execution: a new-model job has no `cc.jobs.batch_count`, so the element of 038 leaves it
+  -- null and the step row supplies it.
   publication:=cc.record_job_change(job.job_id,false,published,'[]'::jsonb,p_batch);
+  IF jsonb_array_length(published)>0 THEN
+    SELECT st.batch_count INTO batch_count FROM cc.job_execution_steps st
+      WHERE st.execution_id=p_execution AND st.step_name='updateEntityCache';
+    publication:=publication||jsonb_build_object('batchCount',batch_count);
+  END IF;
   RETURN jsonb_build_object('applied',applied,'publication',publication);
 END;
 $$;

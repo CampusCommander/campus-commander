@@ -446,6 +446,43 @@ export async function qualifyDeviceJobSteps({ runtime, migrator }) {
   );
 
   await check(
+    'the cache apply refuses an execution of another customer',
+    async () => {
+      await makeDevice('dev-8', { notes: null });
+      const jobId = await makeJob();
+      const begun = await createExecution(jobId);
+      await rejectCode(
+        call(
+          'SELECT cc.apply_device_job_values($1,$2,$3,$4::jsonb) AS result',
+          [
+            otherCustomer,
+            begun.executionId,
+            0,
+            JSON.stringify([
+              {
+                deviceId: 'dev-8',
+                observedAt: '2026-12-02T00:00:00.000Z',
+                values: { notes: 'x' },
+              },
+            ]),
+          ],
+        ),
+        '22023',
+      );
+      // The fence sits before the device lock, so the row of the real customer is untouched.
+      assert.equal(
+        (
+          await adminRow(
+            'SELECT notes FROM cc.devices WHERE customer_id=$1 AND device_id=$2',
+            [customerId, 'dev-8'],
+          )
+        ).notes,
+        null,
+      );
+    },
+  );
+
+  await check(
     'G7: the cache apply writes the newer observation only',
     async () => {
       await makeDevice('dev-1', {
@@ -462,12 +499,17 @@ export async function qualifyDeviceJobSteps({ runtime, migrator }) {
         action: 'disable',
       });
       const begun = await createExecution(jobId);
+      // The frame begins the cache step with its one batch before it applies the successes.
+      await call(
+        'SELECT cc.start_job_execution_step($1,$2,$3,$4::integer[]) AS result',
+        [customerId, begun.executionId, 'updateEntityCache', [2]],
+      );
       const answer = await call(
         'SELECT cc.apply_device_job_values($1,$2,$3,$4::jsonb) AS result',
         [
           customerId,
           begun.executionId,
-          2,
+          0,
           JSON.stringify([
             {
               deviceId: 'dev-1',
@@ -512,6 +554,8 @@ export async function qualifyDeviceJobSteps({ runtime, migrator }) {
         answer.publication.publicationId,
         Number(publication.publication_id),
       );
+      // The entity-batch event names the batch count of the cache step, not of the job row.
+      assert.equal(answer.publication.batchCount, 1);
     },
   );
 

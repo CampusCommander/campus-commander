@@ -292,6 +292,49 @@ test('updateApiData fails an item that Google answers with another value', async
   assert.equal(arrays.failure[0].d1.error, 'value-differs');
 });
 
+test('updateApiData marks a lost answer unknown so the read-back settles it', async () => {
+  const lost = {
+    kind: 'transient',
+    status: 0,
+    reason: 'ETIMEDOUT',
+    attempts: { quota: 0, transient: 0 },
+    body: null,
+  };
+  const reader = readerOf({
+    patchDevices: {
+      succeeded: new Map(),
+      failed: new Map([['d1', lost]]),
+    },
+    deviceStates: [
+      {
+        deviceId: 'd1',
+        status: 'found',
+        device: observation({ annotatedLocation: 'Room 12' }),
+      },
+    ],
+  });
+  const { dependencies } = dependenciesOf({ reader });
+  const [update] = deviceJobTypes(dependencies);
+  const arrays = await update.handlers.updateApiData.sendRound(
+    [updateItems[0]],
+    contextOf(),
+  );
+  // The results file carries `unknown`, not the internal ambiguity reason: the verify step
+  // filters on that code (design 5.6, guard G3).
+  assert.deepEqual(arrays.failure, [
+    { d1: { error: 'unknown', googleStatus: null, googleReason: 'ETIMEDOUT' } },
+  ]);
+  const verified = await update.handlers.verifyApiData.verify(
+    arrays,
+    [updateItems[0]],
+    contextOf({ step: 'verifyApiData' }),
+  );
+  assert.deepEqual(verified.success, [
+    { d1: { annotatedLocation: 'Room 12', observedAt: stamp.toISOString() } },
+  ]);
+  assert.deepEqual(verified.failure, []);
+});
+
 test('updateApiData opens the credential of the round', async () => {
   const reader = readerOf({
     patchDevices: { succeeded: new Map(), failed: new Map() },

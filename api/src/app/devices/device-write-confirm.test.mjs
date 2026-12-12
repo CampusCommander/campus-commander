@@ -503,6 +503,17 @@ test('G13: a target without an eligible field is no item of the job', async () =
   assert.deepEqual(input.data, {
     devices: [{ d1: { notes: { before: null, requested: 'New note' } } }],
   });
+  // The read asks the database for eligible rows only: a target or field with another disposition
+  // never reaches the jobConfig (guard G13).
+  const targetRead = database.calls.find((call) =>
+    call.text.includes('FROM cc.device_update_preview_targets t'),
+  );
+  assert.match(targetRead.text, /t\.disposition='eligible'/);
+  const fieldRead = database.calls.find((call) =>
+    call.text.includes('FROM cc.device_update_target_fields f'),
+  );
+  assert.match(fieldRead.text, /t\.disposition='eligible'/);
+  assert.match(fieldRead.text, /f\.disposition='eligible'/);
 });
 
 test('a status action creates the deviceStatus job with the frozen action', async () => {
