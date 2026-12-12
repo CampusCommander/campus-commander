@@ -32,6 +32,7 @@ import type {
   JobStepContext,
   JobTypeDefinition,
 } from './job-types';
+import { finishedFailure } from './job-types';
 
 /**
  * The sync-by-ID job types of design 7.2 (`deviceSync` and `userSync`, design 2.4 answer 7).
@@ -859,52 +860,17 @@ function userCache(dependencies: SyncJobDependencies): JobCacheStep {
 /* The finish event                                                                               */
 /* --------------------------------------------------------------------------------------------- */
 
-/** The failure codes that `job-finished` may carry (`deviceSyncFailureSchema`). */
-const finishedFailureCodes: ReadonlySet<string> = new Set([
-  'credential-rejected',
-  'delegation-not-authorized',
-  'api-not-enabled',
-  'policy-restricted',
-  'network-failure',
-  'scope-mismatch',
-  'permission-denied',
-  'quota',
-  'provider-unavailable',
-  'invalid-response',
-  'wrong-customer',
-  'request-failed',
-  'key-unavailable',
-  'interrupted',
-  'orchestration-unavailable',
-]);
-
 /**
  * `job-finished` after `finalize` records the summary (eng-lead ruling 6). Its failure is null for
  * `completed`, the one Google code when every failure entry holds one code, and `request-failed`
- * otherwise.
+ * otherwise. The finalize step records the same code on the execution row (review round 2, R7).
  */
 function finishedHook(
   dependencies: SyncJobDependencies,
   type: EntityType,
 ): (context: JobFinishedContext) => Promise<void> {
   return async (context) => {
-    const codes = new Set<string | null>(
-      context.failure.map((item) => {
-        const [, value] = entryOf(item);
-        return typeof value.error === 'string' ? value.error : null;
-      }),
-    );
-    const one = codes.size === 1 ? [...codes][0] : undefined;
-    // A stopped execution reports the one refusal code of the contract. A cancel has no code of
-    // its own, so it reports `interrupted`, as the released runner did.
-    const failure =
-      context.status === 'completed'
-        ? null
-        : context.status === 'cancelled'
-          ? 'interrupted'
-          : typeof one === 'string' && finishedFailureCodes.has(one)
-            ? one
-            : 'request-failed';
+    const failure = finishedFailure(context.status, context.failure);
     const job: EntitySyncJob = entitySyncJobSchema.parse({
       jobId: context.jobId,
       customerId: context.customerId,

@@ -47,6 +47,7 @@ import { qualifyExportScope } from './export-scope.integration.mjs';
 import { qualifySessionContinuation } from './session-continuation.integration.mjs';
 import { qualifyJobExecutions } from './job-executions.integration.mjs';
 import { qualifyJobSyncById } from './job-sync-by-id.integration.mjs';
+import { qualifyJobSyncStream } from './job-sync-stream.integration.mjs';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
@@ -996,6 +997,14 @@ try {
       runtime,
       migrator: migrators[0],
       second: migrators[1],
+      issuer,
+    })),
+  );
+  // The completion reason of a real sync run through both entity feeds (review round 2, R7).
+  results.push(
+    ...(await qualifyJobSyncStream({
+      runtime,
+      migrator: migrators[0],
       issuer,
     })),
   );

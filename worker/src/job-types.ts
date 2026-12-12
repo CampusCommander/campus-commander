@@ -1,3 +1,4 @@
+import { deviceSyncFailureSchema } from '@campus/application-contracts';
 import type { JobStepName } from '@campus/job-files';
 
 /**
@@ -13,6 +14,33 @@ export interface JobItemValue {
 
 /** One entry of a job data or result array: one object keyed by the entity ID (design 5.3). */
 export type JobItem = Readonly<Record<string, JobItemValue>>;
+
+/**
+ * The one failure code of a terminal execution (design 5.5, the `job-finished` event): null for a
+ * completed execution, `interrupted` for a cancel, the single Google code when every failure entry
+ * holds one, and `request-failed` otherwise. The finalize step records this code on the execution
+ * row, so the visible job read answers the reason that the event carries (review round 2, R7).
+ */
+export function finishedFailure(
+  status: string,
+  failure: readonly JobItem[],
+): string | null {
+  const codes = new Set<string | null>(
+    failure.map((item) => {
+      const value: JobItemValue | undefined = Object.values(item)[0];
+      return typeof value?.error === 'string' ? value.error : null;
+    }),
+  );
+  const one = codes.size === 1 ? [...codes][0] : undefined;
+  return status === 'completed'
+    ? null
+    : status === 'cancelled'
+      ? 'interrupted'
+      : typeof one === 'string' &&
+          deviceSyncFailureSchema.safeParse(one).success
+        ? one
+        : 'request-failed';
+}
 
 /** The two arrays of one batchResults file (design 5.5). */
 export interface JobStepArrays {

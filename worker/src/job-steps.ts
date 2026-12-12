@@ -19,6 +19,7 @@ import type {
   JobStepContext,
   JobTypeDefinition,
 } from './job-types';
+import { finishedFailure } from './job-types';
 
 /**
  * The step endpoint frame of the job execution design (sections 5 to 7, 9, 14 slice 4). Kestra
@@ -518,14 +519,10 @@ export class JobStepFrame implements JobStepRunner {
     );
     const resultCount = resultView?.batchCount ?? dataCount;
     const path = resultsPath(request.jobId, request.executionId);
-    // The file is written once (G8). A replay sends its code: interrupted for an errors branch (R1).
+    // The file is written once (G8). A replay records the code that the winner's file derives.
     if (await this.options.store.exists(path)) {
       const file = await this.readResults(path);
-      const summary = await this.summarize(
-        request,
-        file,
-        request.failed === true ? 'interrupted' : null,
-      );
+      const summary = await this.summarize(request, file);
       // Review round 1, R8. An earlier finalize can write results.json and fail its summary. The
       // call that completes the summary runs the finish hook, including this recovery path, and an
       // ordinary replay of a final execution runs none. A hook failure changes no answer.
@@ -559,7 +556,6 @@ export class JobStepFrame implements JobStepRunner {
     }
     let arrays: JobStepArrays;
     let status: string;
-    let cause: 'interrupted' | null = null;
     let completedBatches = 0;
     let failedBatches = 0;
     if (request.failed === true) {
@@ -575,7 +571,6 @@ export class JobStepFrame implements JobStepRunner {
       completedBatches = failed.completedBatches;
       failedBatches = failed.failedBatches;
       status = 'failed';
-      cause = 'interrupted';
     } else {
       for (let batch = 0; batch < dataCount; batch += 1)
         if (
@@ -640,12 +635,9 @@ export class JobStepFrame implements JobStepRunner {
       if (!(error instanceof JobFileExistsError)) throw error;
       file = await this.readResults(path);
     }
-    // A lost-write call tries its own code, then the other code on a repeat refusal (R1).
-    const summary = await this.summarize(
-      request,
-      file,
-      file === written ? cause : null,
-    );
+    // A lost-write call reads the winner's file and records the reason that file derives, so the
+    // execution row and the `job-finished` event hold one reason (review round 2, R7).
+    const summary = await this.summarize(request, file);
     // The finish event of the type runs once, after the summary that completes the execution
     // (eng-lead ruling 6). A replay of finalize writes no second event, and a hook failure changes
     // no answer.
@@ -1123,33 +1115,27 @@ export class JobStepFrame implements JobStepRunner {
   }
 
   /**
-   * Calls the final summary with the file values. The SQL repeat rule compares the failure code
-   * (040:667-672) and the file carries none, so a repeat refusal tries the other frame code.
+   * Calls the final summary with the file values. The execution row records the same failure code
+   * that the `job-finished` event carries, so the visible job read answers that reason (review
+   * round 2, R7). The file is write-once, so a replay derives the same code and the SQL repeat
+   * rule answers done.
    */
   private async summarize(
     request: JobStepFinalizeRequest,
     file: ResultsFile,
-    code: 'interrupted' | null,
   ): Promise<{ finalized: boolean }> {
+    const failure = finishedFailure(file.status, file.failure);
     // The SQL function names the written status only when this call wrote the summary; the repeat
     // answer carries no status (040:667-672). The finish hook runs on the first success only.
-    const write = async (value: string | null) => {
-      const answer = await this.state('cc.finalize_job_execution', [
-        request.customerId,
-        request.executionId,
-        file.status,
-        file.success.length,
-        file.failure.length,
-        value,
-      ]);
-      return typeof answer['status'] === 'string';
-    };
-    try {
-      return { finalized: await write(code) };
-    } catch (error) {
-      if (systemCode(error) !== '22023') throw error;
-      return { finalized: await write(code === null ? 'interrupted' : null) };
-    }
+    const answer = await this.state('cc.finalize_job_execution', [
+      request.customerId,
+      request.executionId,
+      file.status,
+      file.success.length,
+      file.failure.length,
+      failure,
+    ]);
+    return { finalized: typeof answer['status'] === 'string' };
   }
 
   private refusal(request: JobStepRequest, error: unknown): JobStepError {
