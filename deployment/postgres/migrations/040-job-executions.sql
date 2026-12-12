@@ -397,10 +397,20 @@ BEGIN
     RAISE EXCEPTION 'The execution step does not exist.' USING ERRCODE='22023';
   END IF;
   IF step.status='running' THEN
-    SELECT array_agg(b.item_count ORDER BY b.batch) INTO stored FROM cc.job_execution_batches b
-      WHERE b.execution_id=p_execution AND b.step_name=p_step;
-    IF stored IS NOT DISTINCT FROM p_batch_items THEN
-      RETURN jsonb_build_object('outcome','running','statusChanged',false,'publication',NULL);
+    -- A running step answers a repeat of its own start only. The stored batch_count tells an
+    -- unbatched start from an empty batch list: array_agg is NULL for a step with no batch rows,
+    -- so the empty list needs its own comparison. A NULL start over an empty-list start refuses.
+    IF step.batch_count IS NULL THEN
+      IF p_batch_items IS NULL THEN
+        RETURN jsonb_build_object('outcome','running','statusChanged',false,'publication',NULL);
+      END IF;
+    ELSE
+      SELECT COALESCE(array_agg(b.item_count ORDER BY b.batch),ARRAY[]::integer[]) INTO stored
+        FROM cc.job_execution_batches b
+        WHERE b.execution_id=p_execution AND b.step_name=p_step;
+      IF p_batch_items IS NOT NULL AND stored=p_batch_items THEN
+        RETURN jsonb_build_object('outcome','running','statusChanged',false,'publication',NULL);
+      END IF;
     END IF;
     RAISE EXCEPTION 'The execution step already runs.' USING ERRCODE='22023';
   END IF;
