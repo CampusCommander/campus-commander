@@ -363,18 +363,12 @@ export class JobStepFrame implements JobStepRunner {
     if (await this.options.store.exists(finalPath))
       return await this.finishFromFile(request, finalPath);
     const items = await this.batchItems(request, definition);
-    if (claim['cancelRequested'] === true) {
-      const arrays: JobStepArrays = {
-        success: [],
-        failure: items.map((item) => ({
-          [entityId(item)]: { error: 'cancelled' },
-        })),
-      };
-      return await this.finishBatch(request, arrays, 'cancelled');
-    }
     const rounds = handler.rounds(items, config.options);
     const outcomes = new Map<string, { ok: boolean; item: JobItem }>();
     const cancelled = new Set<string>();
+    // The first claim answers a cancel request before any unsent round. Recorded round files
+    // still supply their outcomes: a cancel changes only the items that were never sent (R2).
+    let cancelledNow = claim['cancelRequested'] === true;
     for (const [index, group] of rounds.entries()) {
       const roundPath = batchResultsRoundPath(
         request.jobId,
@@ -388,12 +382,15 @@ export class JobStepFrame implements JobStepRunner {
         recordArrays(outcomes, await this.readArrays(roundPath));
         continue;
       }
-      // The round probe reads the cancel request before each unsent round (guard G5).
-      const probe = await this.claim(request);
-      const probed = recordedAnswer(probe);
-      if (probed) return probed;
-      if (probe['outcome'] === 'stale') return zeroAnswer();
-      if (probe['cancelRequested'] === true) {
+      if (!cancelledNow) {
+        // The round probe reads the cancel request before each unsent round (guard G5).
+        const probe = await this.claim(request);
+        const probed = recordedAnswer(probe);
+        if (probed) return probed;
+        if (probe['outcome'] === 'stale') return zeroAnswer();
+        cancelledNow = probe['cancelRequested'] === true;
+      }
+      if (cancelledNow) {
         for (const later of rounds.slice(index))
           for (const item of later) cancelled.add(entityId(item));
         break;
@@ -403,7 +400,7 @@ export class JobStepFrame implements JobStepRunner {
       recordArrays(outcomes, sent);
     }
     const arrays = assemble(items, outcomes, cancelled);
-    return await this.finishBatch(request, arrays, outcomeOf(arrays));
+    return await this.finishBatch(request, arrays, outcomeOf);
   }
 
   private async cacheBatch(
@@ -433,14 +430,14 @@ export class JobStepFrame implements JobStepRunner {
     if (!('publication' in claim)) throw new JobStepError(409, 'step-busy');
     // An existing cache result finishes the batch without a second apply (guard G15).
     if (await this.options.store.exists(finalPath))
-      return await this.finishFromFile(request, finalPath, 'succeeded');
+      return await this.finishFromFile(request, finalPath, () => 'succeeded');
     const input = await this.readArrays(inputPath);
     const applied = await handler.apply(input.success, context);
     const arrays: JobStepArrays = {
       success: applied.success,
       failure: [...input.failure, ...applied.failure],
     };
-    return await this.finishBatch(request, arrays, 'succeeded');
+    return await this.finishBatch(request, arrays, () => 'succeeded');
   }
 
   private async finalize(
@@ -457,15 +454,15 @@ export class JobStepFrame implements JobStepRunner {
     const dataStep = definition.steps[0];
     if (dataStep === undefined) throw new JobStepError(409, 'step-unknown');
     const path = resultsPath(request.jobId, request.executionId);
-    // The file is written once. A later call answers its status and counts (guard G8).
+    // The file is written once. A later call answers its status and counts (guard G8). The
+    // failure code is part of the repeat rule of `cc.finalize_job_execution`, so a replay sends
+    // the recorded code: `interrupted` for an errors-branch summary, null otherwise (R1).
     if (await this.options.store.exists(path)) {
       const file = await this.readResults(path);
-      await this.finalSummary(
+      await this.summarize(
         request,
-        file.status,
-        file.success.length,
-        file.failure.length,
-        null,
+        file,
+        request.failed === true ? 'interrupted' : null,
       );
       return {
         status: file.status,
@@ -479,7 +476,7 @@ export class JobStepFrame implements JobStepRunner {
       dataView?.batchCount ?? Math.ceil(items.length / config.batchSize);
     let arrays: JobStepArrays;
     let status: string;
-    let cause: string | null = null;
+    let cause: 'interrupted' | null = null;
     if (request.failed === true) {
       arrays = await this.failedResults(
         request,
@@ -557,14 +554,10 @@ export class JobStepFrame implements JobStepRunner {
       if (!(error instanceof JobFileExistsError)) throw error;
       file = await this.readResults(path);
     }
-    const code = file === written ? cause : null;
-    await this.finalSummary(
-      request,
-      file.status,
-      file.success.length,
-      file.failure.length,
-      code,
-    );
+    // A call that lost the file race does not know the summary the winner recorded, so it tries
+    // the code of its own call shape first. `summarize` falls back to the other code on a repeat
+    // refusal, which keeps both the existing-file and the concurrent-file paths replayable (R1).
+    await this.summarize(request, file, file === written ? cause : null);
     return {
       status: file.status,
       successCount: file.success.length,
@@ -798,16 +791,16 @@ export class JobStepFrame implements JobStepRunner {
   private async finishFromFile(
     request: JobStepBatchRequest,
     path: string,
-    status?: 'succeeded' | 'cancelled',
+    statusFor?: (arrays: JobStepArrays) => 'succeeded' | 'cancelled',
   ): Promise<JobStepBatchAnswer> {
     const arrays = await this.readArrays(path);
-    return await this.finishBatch(request, arrays, status ?? outcomeOf(arrays));
+    return await this.finishBatch(request, arrays, statusFor ?? outcomeOf);
   }
 
   private async finishBatch(
     request: JobStepBatchRequest,
     arrays: JobStepArrays,
-    status: 'succeeded' | 'cancelled',
+    statusFor: (arrays: JobStepArrays) => 'succeeded' | 'cancelled',
   ): Promise<JobStepBatchAnswer> {
     const path = batchResultsPath(
       request.jobId,
@@ -815,7 +808,18 @@ export class JobStepFrame implements JobStepRunner {
       request.step,
       request.batch,
     );
-    if (!(await this.options.store.exists(path))) {
+    // The claim is the attempt fence of slice 3 (design 4.3). Read it again before the canonical
+    // file write: a superseded attempt must not publish the write-once batch result (R3).
+    const fence = await this.claim(request);
+    const recorded = recordedAnswer(fence);
+    if (recorded) return recorded;
+    if (fence['outcome'] === 'stale') return zeroAnswer();
+    // An existing canonical file supplies the persisted counts, in either completion order of two
+    // overlapping attempts. The file is write-once, so a lost write keeps its bytes (R3).
+    let canonical = arrays;
+    if (await this.options.store.exists(path)) {
+      canonical = await this.readArrays(path);
+    } else {
       try {
         await this.options.store.writeJson(
           path,
@@ -824,9 +828,10 @@ export class JobStepFrame implements JobStepRunner {
         );
       } catch (error) {
         if (!(error instanceof JobFileExistsError)) throw error;
-        return await this.finishFromFile(request, path);
+        canonical = await this.readArrays(path);
       }
     }
+    const status = statusFor(canonical);
     const answer = await this.state('cc.finish_job_execution_batch', [
       request.customerId,
       request.executionId,
@@ -834,21 +839,22 @@ export class JobStepFrame implements JobStepRunner {
       request.batch,
       request.attempt,
       status,
-      arrays.success.length,
-      arrays.failure.length,
+      canonical.success.length,
+      canonical.failure.length,
     ]);
-    if (answer['outcome'] === 'done' || answer['outcome'] === 'stale') {
-      const outcome = answer['outcome'];
+    if (answer['outcome'] === 'done') {
       return {
-        outcome,
+        outcome: 'done',
         successCount: Number(answer['successCount']),
         failureCount: Number(answer['failureCount']),
       };
     }
+    // The stale answer of the SQL function holds no counts, so answer numeric zeros (R4).
+    if (answer['outcome'] === 'stale') return zeroAnswer();
     return {
       outcome: status,
-      successCount: arrays.success.length,
-      failureCount: arrays.failure.length,
+      successCount: canonical.success.length,
+      failureCount: canonical.failure.length,
     };
   }
 
@@ -894,6 +900,43 @@ export class JobStepFrame implements JobStepRunner {
     )
       throw new Error('The job results file is invalid.');
     return value as unknown as ResultsFile;
+  }
+
+  /**
+   * Calls the final summary with the values of the results file. `cc.finalize_job_execution`
+   * compares the failure code on a terminal repeat (040:667-672), and a results file carries no
+   * code, so a call that did not write the file does not know the recorded code. The frame only
+   * ever records `interrupted` (errors branch) or null, so a repeat refusal falls back to the
+   * other code. A terminal execution never changes on either answer, so the fallback is safe.
+   */
+  private async summarize(
+    request: JobStepFinalizeRequest,
+    file: ResultsFile,
+    code: 'interrupted' | null,
+  ): Promise<void> {
+    try {
+      await this.finalSummary(
+        request,
+        file.status,
+        file.success.length,
+        file.failure.length,
+        code,
+      );
+    } catch (error) {
+      if (systemCode(error) !== '22023') throw error;
+      const alternate = code === null ? 'interrupted' : null;
+      try {
+        await this.finalSummary(
+          request,
+          file.status,
+          file.success.length,
+          file.failure.length,
+          alternate,
+        );
+      } catch {
+        throw error;
+      }
+    }
   }
 
   private async finalSummary(
