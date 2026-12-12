@@ -131,6 +131,9 @@ async function start(over = {}) {
     location,
     installerBatchConcurrency: over.installerBatchConcurrency ?? 6,
     workflows: over.workflows ?? new Map([[TYPE, WORKFLOW]]),
+    ...(over.maximumJobConfigBytes === undefined
+      ? {}
+      : { maximumJobConfigBytes: over.maximumJobConfigBytes }),
   });
   const input = {
     session,
@@ -285,6 +288,39 @@ test('G10: jobConfig holds the exact design 5.3 key set and the row batch size',
   // The batch size is the row value, never a constant.
   assert.equal(value.batchSize, 250);
   assert.equal(value.correlationId, CORRELATION);
+});
+
+test('R4: a supported jobConfig above 64 MiB writes under the shared contract cap', async () => {
+  // A supported device confirmation can exceed the old 64 MiB cap: the preview permits long field
+  // values and many targets. The writer now takes the shared batch input bound, and the worker
+  // reads the same bound (review round 1 R4).
+  const wide = 'x'.repeat(65 * 1024 * 1024);
+  const { service, input, location } = await start({
+    input: {
+      data: { devices: [{ d1: { notes: { before: wide, requested: null } } }] },
+    },
+  });
+  assert.equal(service.maximumJobConfigBytes, module.MAXIMUM_JOB_CONFIG_BYTES);
+  assert.ok(service.maximumJobConfigBytes > 64 * 1024 * 1024);
+  assert.ok(service.jobConfigBytes(input, CREATED_ON) > 64 * 1024 * 1024);
+  const answer = await service.start(input);
+  const { text, value } = await jobConfig(location, answer.jobId);
+  assert.ok(Buffer.byteLength(text, 'utf8') > 64 * 1024 * 1024);
+  assert.equal(value.data.devices[0].d1.notes.before.length, wide.length);
+});
+
+test('a jobConfig above the configured cap answers 503 and starts nothing', async () => {
+  // The cap is injectable, so the refusal path stays cheap to exercise. A confirmation checks the
+  // same bytes before its commit and answers 413 instead (review round 1 R4).
+  const { service, input, events } = await start({
+    maximumJobConfigBytes: 256,
+  });
+  await assert.rejects(service.start(input), (error) => {
+    assert.equal(error.getStatus(), 503);
+    assert.deepEqual(error.getResponse(), { reason: 'job-store-unavailable' });
+    return true;
+  });
+  assert.deepEqual(events, ['create']);
 });
 
 test('the start answers the job, its display ID, and the Kestra execution', async () => {

@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { DeviceWriteConfirm } from './device-write-confirm.ts';
+import { JobStart } from '../jobs/job-start.ts';
 
 const actor = '11111111-1111-4111-8111-111111111111';
 const customer = 'C0123456';
@@ -102,6 +103,12 @@ const jobStartOf = (over = {}) => {
   const calls = { create: [], launch: [] };
   return {
     calls,
+    // The capacity surface of the production `JobStart` (review round 1 R4). A test pins the bytes
+    // and the cap, so the refusal check is deterministic without a large jobConfig.
+    maximumJobConfigBytes: over.maximumJobConfigBytes ?? 256 * 1024 * 1024,
+    jobConfigBytes:
+      over.jobConfigBytes ??
+      ((input) => Buffer.byteLength(JSON.stringify(input), 'utf8')),
     async create(client, input) {
       calls.create.push({ client, input });
       if (over.create instanceof Error) throw over.create;
@@ -470,6 +477,112 @@ test('an update action creates the deviceUpdate job and launches it after the co
   assert.equal(jobStart.calls.launch.length, 1);
   assert.equal(jobStart.calls.launch[0].input, input);
   assert.equal(jobStart.calls.launch[0].creation.jobId, jobId);
+});
+
+test('R4: a jobConfig above the cap is refused before the job row and the link', async () => {
+  const database = databaseOf([
+    begin({ outcome: 'ready' }),
+    preview('annotated-location'),
+    settings(),
+    changes([{ field: 'notes', mode: 'replace', value: 'New note' }]),
+    fields([
+      {
+        ordinal: 0,
+        field: 'notes',
+        baseline_value: null,
+        requested_value: 'New note',
+      },
+    ]),
+    targets([targetOf(0, 'd1')]),
+  ]);
+  const jobStart = jobStartOf({
+    jobConfigBytes: () => 8_000,
+    maximumJobConfigBytes: 4_096,
+  });
+  await assert.rejects(
+    new DeviceWriteConfirm(
+      database,
+      plannerOf([]),
+      storageOf(),
+      jobStart,
+    ).confirm(requestOf()),
+    (error) => {
+      assert.equal(error.getStatus(), 413);
+      assert.deepEqual(error.getResponse(), { reason: 'selection-too-large' });
+      return true;
+    },
+  );
+  // The refusal ran inside the transaction, before `cc.create_job` and the preview link.
+  assert.deepEqual(jobStart.calls.create, []);
+  assert.deepEqual(jobStart.calls.launch, []);
+  assert.equal(
+    database.calls.some((call) => call.text.includes('cc.create_job')),
+    false,
+  );
+  assert.equal(
+    database.calls.some((call) => call.text.includes('cc.link_device_write_job')),
+    false,
+  );
+  assert.deepEqual(database.steps, ['begin', 'rollback']);
+});
+
+test('R4: a supported confirmation above 64 MiB passes the capacity check and commits', async () => {
+  // The preview domain permits long field values. The confirmation now measures the jobConfig
+  // with the production `JobStart` function and the shared contract cap, so a supported input that
+  // the old 64 MiB writer refused reaches `cc.create_job` and the link (review round 1 R4). The
+  // matching writer and worker-load regressions are the 65 MiB tests of `job-start.test.mjs` and
+  // `job-steps.test.mjs`.
+  const wide = 'x'.repeat(65 * 1024 * 1024);
+  const database = databaseOf([
+    begin({ outcome: 'ready' }),
+    preview('annotated-location'),
+    settings(),
+    changes([{ field: 'notes', mode: 'set', value: wide }]),
+    fields([
+      {
+        ordinal: 0,
+        field: 'notes',
+        baseline_value: null,
+        requested_value: wide,
+      },
+    ]),
+    targets([targetOf(0, 'd1')]),
+    link(),
+    finish({ outcome: 'created', receipt: receiptOf() }),
+  ]);
+  const production = new JobStart({
+    database,
+    orchestration: { startJobExecution: async () => ({ id: 'kestra' }) },
+    location: '/unused',
+    installerBatchConcurrency: 4,
+  });
+  const jobStart = jobStartOf({
+    maximumJobConfigBytes: production.maximumJobConfigBytes,
+    jobConfigBytes: (input, createdOn) =>
+      production.jobConfigBytes(input, createdOn),
+  });
+  const result = await new DeviceWriteConfirm(
+    database,
+    plannerOf([]),
+    storageOf(),
+    jobStart,
+  ).confirm(requestOf());
+  assert.equal(result.existing, false);
+  assert.equal(jobStart.calls.create.length, 1);
+  const input = jobStart.calls.create[0].input;
+  assert.ok(
+    production.jobConfigBytes(input, createdOn) > 64 * 1024 * 1024,
+    'the supported confirmation writes above 64 MiB',
+  );
+  assert.ok(
+    production.jobConfigBytes(input, createdOn) <=
+      production.maximumJobConfigBytes,
+  );
+  assert.equal(input.data.devices[0].d1.notes.requested, wide);
+  assert.equal(
+    database.calls.some((call) => call.text.includes('cc.link_device_write_job')),
+    true,
+  );
 });
 
 test('G13: a target without an eligible field is no item of the job', async () => {

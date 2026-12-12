@@ -1,3 +1,4 @@
+import { JOB_BATCH_INPUT_MAX_BYTES } from '@campus/application-contracts';
 import {
   JobFileExistsError,
   JobFileNotFoundError,
@@ -29,7 +30,12 @@ import type {
 /** The batched step names of the frame. `begin`, `split`, and `finalize` are frame steps. */
 export type JobBatchedStepName = Exclude<JobStepName, 'split' | 'finalize'>;
 
-const maximumJobConfigBytes = 64 * 1024 * 1024;
+/**
+ * The jobConfig cap. Review R4 aligns the reader with the API writer: both use the largest one-batch
+ * input bound of the shared contracts, so a raised bound moves the writer and the reader together.
+ * A file above the cap answers 503 and the batch retries, as a storage fault does.
+ */
+const maximumJobConfigBytes = JOB_BATCH_INPUT_MAX_BYTES;
 const maximumBatchFileBytes = 64 * 1024 * 1024;
 const maximumResultsFileBytes = 256 * 1024 * 1024;
 

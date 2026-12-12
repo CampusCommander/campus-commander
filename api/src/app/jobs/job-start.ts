@@ -6,6 +6,7 @@ import {
   ServiceUnavailableException,
 } from '@nestjs/common';
 import { randomUUID } from 'node:crypto';
+import { JOB_BATCH_INPUT_MAX_BYTES } from '@campus/application-contracts';
 import {
   createJobFileStore,
   jobConfigPath,
@@ -29,8 +30,15 @@ import { JOB_WORKFLOWS } from './job-workflows';
  * switch runs `create` inside its own transaction.
  */
 
-/** The jobConfig size cap of the step frame (`worker/src/job-steps.ts`, design 5.3). */
-const maximumJobConfigBytes = 64 * 1024 * 1024;
+/**
+ * The jobConfig size cap of the step frame (`worker/src/job-steps.ts`, design 5.3). Review round 1
+ * R4: the old 64 MiB cap refused a supported preview after its confirmation committed. The cap is
+ * now the largest one-batch input of the shared contracts, so the API writer and the worker reader
+ * derive it from one place and a raised bound moves both together (the precedent of the batch input
+ * bound, `api/src/app/jobs/job-planner.ts:163`). A confirmation above it is refused before the job
+ * row commits.
+ */
+export const MAXIMUM_JOB_CONFIG_BYTES = JOB_BATCH_INPUT_MAX_BYTES;
 
 /**
  * The principal of one start, as a route holds it. `cc.create_job` reads the ID and the permission
@@ -82,6 +90,8 @@ export interface JobStartOptions {
   /** The workflow of each job type. The production registry is empty. */
   workflows?: ReadonlyMap<string, string>;
   store?: (location: string) => Promise<JobFileStore>;
+  /** The jobConfig cap. A test lowers it; the production default is the shared contract bound. */
+  maximumJobConfigBytes?: number;
 }
 
 /** One query surface, so `create` runs on the caller's transaction client. */
@@ -157,6 +167,8 @@ export class JobStart {
   private readonly installerBatchConcurrency: number | null;
   private readonly workflows: ReadonlyMap<string, string>;
   private readonly store: (location: string) => Promise<JobFileStore>;
+  /** The cap of one jobConfig write and read. The confirmation checks it before its commit. */
+  readonly maximumJobConfigBytes: number;
 
   constructor(options: JobStartOptions) {
     this.database = options.database;
@@ -166,6 +178,8 @@ export class JobStart {
     this.workflows = options.workflows ?? JOB_WORKFLOWS;
     this.store =
       options.store ?? ((location) => createJobFileStore({ location }));
+    this.maximumJobConfigBytes =
+      options.maximumJobConfigBytes ?? MAXIMUM_JOB_CONFIG_BYTES;
   }
 
   /**
@@ -283,7 +297,10 @@ export class JobStart {
     };
   }
 
-  /** The one jobConfig write of a start, under the cap of the step frame (design 5.3). */
+  /**
+   * The one jobConfig write of a start, under the cap of the step frame (design 5.3). A fault after
+   * the commit answers 503, as the start path always answers it.
+   */
   private async writeConfig(
     creation: JobCreation,
     input: JobStartInput,
@@ -293,18 +310,8 @@ export class JobStart {
         await this.store(this.location)
       ).writeJson(
         jobConfigPath(creation.jobId),
-        {
-          type: input.type,
-          createdBy: input.session.identity.id,
-          createdOn: creation.createdAt,
-          options: input.options,
-          data: input.data,
-          jobId: creation.jobId,
-          customerId: input.customerId,
-          batchSize: creation.batchSize,
-          correlationId: input.correlationId,
-        },
-        maximumJobConfigBytes,
+        this.configOf(creation.createdAt, input, creation.jobId, creation.batchSize),
+        this.maximumJobConfigBytes,
       );
     } catch (error) {
       throw new ServiceUnavailableException(
@@ -312,6 +319,42 @@ export class JobStart {
         { cause: error },
       );
     }
+  }
+
+  /**
+   * The design 5.3 jobConfig object of one start. The capacity check and the write read this one
+   * function, so the keys and the values never diverge.
+   */
+  configOf(
+    createdOn: string,
+    input: JobStartInput,
+    jobId: string,
+    batchSize: number,
+  ): Record<string, unknown> {
+    return {
+      type: input.type,
+      createdBy: input.session.identity.id,
+      createdOn,
+      options: input.options,
+      data: input.data,
+      jobId,
+      customerId: input.customerId,
+      batchSize,
+      correlationId: input.correlationId,
+    };
+  }
+
+  /**
+   * The UTF-8 byte size of the jobConfig that `launch` writes. A caller without the created row
+   * passes the widest job ID and batch size, so the answer is an upper bound of the real file. The
+   * created time of `cc.create_job` is the 24-character ISO form, so a sample of that width is
+   * exact for its variable part.
+   */
+  jobConfigBytes(input: JobStartInput, createdOn: string): number {
+    return Buffer.byteLength(
+      JSON.stringify(this.configOf(createdOn, input, '0'.repeat(36), 1000)),
+      'utf8',
+    );
   }
 
   /** The one Kestra start of a start. A fault answers 503 and leaves the row. */

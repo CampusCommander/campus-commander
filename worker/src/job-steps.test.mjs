@@ -597,6 +597,38 @@ test('begin answers the execution and a repeat answers the same row', async () =
   assert.equal(run.database.executions.size, 1);
 });
 
+test('R4: the frame loads a jobConfig above 64 MiB under the shared contract cap', async () => {
+  // A supported device confirmation can exceed the old 64 MiB cap. The frame reads the same shared
+  // bound as the API writer, so the file loads and the split runs (review round 1 R4).
+  const run = await scenario({
+    writeConfig: false,
+    items: [echoItem(1)],
+    batchSize: 1,
+  });
+  const padding = 'x'.repeat(65 * 1024 * 1024);
+  await run.store.writeJson(
+    `${run.jobId}/jobConfig.json`,
+    {
+      type: ECHO_TYPE,
+      createdBy: 'echo-fixture',
+      createdOn: new Date().toISOString(),
+      // The padding rides in the options, so the batch files stay small while the jobConfig does not.
+      options: { roundSize: 1, padding },
+      data: { [ECHO_DATA_KEY]: [echoItem(1)] },
+      jobId: run.jobId,
+      customerId: run.customerId,
+      batchSize: 1,
+      correlationId: run.correlationId,
+    },
+    300 * 1024 * 1024,
+  );
+  const began = await beginRun(run);
+  assert.deepEqual(await splitRun(run, began.executionId), {
+    batches: [0],
+    steps: ['updateApiData', 'updateEntityCache'],
+  });
+});
+
 test('begin refuses an unregistered type without creating an execution', async () => {
   const run = await scenario({ types: new Map() });
   const refused = await refusal(beginRun(run, 'kestra-unregistered'));

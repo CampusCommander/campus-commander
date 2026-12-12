@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { PayloadTooLargeException } from '@nestjs/common';
 import {
   deviceUpdateJobReceiptSchema,
   type DeviceUpdateJobReceipt,
@@ -107,6 +108,12 @@ const beginSql =
 const finishSql =
   'SELECT cc.finish_device_write_confirm($1::uuid,$2::integer,$3::text,$4::uuid,$5::uuid) AS result';
 const linkSql = 'SELECT cc.link_device_write_job($1::uuid,$2::uuid) AS result';
+
+/**
+ * The created time that the capacity check passes. `cc.create_job` answers the 24-character ISO
+ * form, so a sample of the same width counts the same bytes.
+ */
+const capacityCreatedOn = '1970-01-01T00:00:00.000Z';
 
 /** The contract order of the five writable fields (addendum section 2.5). */
 const fieldOrder = [
@@ -442,6 +449,14 @@ export class DeviceWriteConfirm {
       ],
       correlationId: randomUUID(),
     };
+    // Review round 1 R4: a deterministic capacity refusal runs before the job row and the preview
+    // link commit, so a supported preview above the cap answers 413 and keeps no unusable link. An
+    // actual write or start fault after the commit still answers 503 through `launch`.
+    if (
+      this.jobStart.jobConfigBytes(input, capacityCreatedOn) >
+      this.jobStart.maximumJobConfigBytes
+    )
+      throw new PayloadTooLargeException({ reason: 'selection-too-large' });
     const creation: JobCreation = await this.jobStart.create(client, input);
     await this.call(client, linkSql, [request.previewId, creation.jobId]);
     const finished = await this.call(client, finishSql, [
