@@ -211,7 +211,7 @@ export class GoogleWorker {
         location: config.artifacts.location,
       });
       return new JobStepFrame({
-        database: { query: (text, values) => pool.query(text, values) },
+        database: this.importDatabase(pool),
         store,
         types: JOB_TYPES,
       });

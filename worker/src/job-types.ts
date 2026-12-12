@@ -1,10 +1,8 @@
 import type { JobStepName } from '@campus/job-files';
 
 /**
- * The job type contract of the step endpoint frame (design sections 5 to 7, slice 4 item 5).
- * A type names its job data key, its batched steps in workflow order, and the step whose
- * batchResults files `finalize` concatenates. The production registry `JOB_TYPES` is empty:
- * the production schema and the production worker carry no test type (slice 4 ruling 2).
+ * The job type contract of the step endpoint frame (slice 4 item 5). `JOB_TYPES` is empty: the
+ * production schema and the production worker carry no test type (slice 4 ruling 2).
  */
 
 /** The applied values of one item, or a failure that holds a string `error` (design 5.5). */
@@ -39,19 +37,14 @@ export interface JobStepContext {
 
 /** One step that sends its items to Google in rounds (design 6.2 step 2). */
 export interface JobExternalStep {
-  /**
-   * The item groups of the Google rounds. The groups depend only on the batch file and the
-   * jobConfig options, so a retry gets the same groups (design 6.5, ruling Q8).
-   */
+  /** The round groups; they depend only on the batch file and the options (design 6.5, Q8). */
   rounds(
     items: readonly JobItem[],
     options: Readonly<Record<string, unknown>>,
   ): readonly (readonly JobItem[])[];
   /**
-   * Send one round. Every item-level outcome, including a Google refusal, a not-found item, and
-   * a quota answer after the handler's own retries, answers a `failure` entry with its code
-   * (Kestra spike 2026-12-11). A throw is an infrastructure fault only: the frame answers 503 and
-   * Kestra retries the call.
+   * Send one round. An item-level outcome answers a `failure` entry with its code; a throw is an
+   * infrastructure fault only: the frame answers 503 and Kestra retries (Kestra spike).
    */
   sendRound(
     group: readonly JobItem[],

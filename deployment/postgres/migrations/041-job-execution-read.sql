@@ -1,10 +1,8 @@
--- The one execution read of the job execution design (sections 4.2, 4.3, and 6.2 step 7).
--- The runtime role holds no SELECT on the four new tables (slice 3 ruling 2), so the step
--- endpoints of the worker read one execution and its step states through this function.
--- The answer holds state only: no batch row, no entity ID, and no entity value (design 4.3).
--- Conventions: SECURITY DEFINER with a fixed search path (040-job-executions.sql:6-9); the
--- customer fence runs before every other read (031-job-batches.sql:256-270); a refusal raises
--- SQLSTATE 22023 with one message; the function is revoked from PUBLIC at the file end.
+-- The one execution read of the job execution design (sections 4.2, 4.3, 6.2 step 7). The runtime
+-- role holds no SELECT on the four new tables (slice 3 ruling 2), so the worker reads one
+-- execution and its step states here. The answer holds state only (design 4.3). Conventions:
+-- SECURITY DEFINER, a fixed search path (040:6-9), the customer fence first (031:256-270), a
+-- refusal with SQLSTATE 22023, and a PUBLIC revoke at the file end.
 
 -- Design 6.2 step 7 (begin answers executionId, later steps read the execution). startedAt is an
 -- ISO 8601 UTC text, so the frame writes the file value without a driver date conversion. A queued

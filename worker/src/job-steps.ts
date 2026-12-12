@@ -21,9 +21,8 @@ import type {
 
 /**
  * The step endpoint frame of the job execution design (sections 5 to 7, 9, 14 slice 4). Kestra
- * calls one endpoint per step and per batch (decision B). Every file goes through the write-once
- * store of `@campus/job-files`, every state change goes through one 040 function, and a retry
- * answers the recorded state. A batch call after the end never sends an item (Kestra spike).
+ * calls one endpoint per step (decision B). Every file uses the write-once store, every state
+ * change uses one 040 function, and a retry answers the recorded state (Kestra spike).
  */
 
 /** The batched step names of the frame. `begin`, `split`, and `finalize` are frame steps. */
@@ -101,12 +100,15 @@ export interface JobStepRunner {
   run(request: JobStepRequest, signal: AbortSignal): Promise<JobStepAnswer>;
 }
 
-/** The database surface of the frame. Every state change is one function call. */
-export interface JobStepDatabase {
+/** The database surface of the frame. One transaction holds the claim through publication (R3). */
+export interface JobStepTransaction {
   query(
     text: string,
     values?: unknown[],
   ): Promise<{ rows: Record<string, unknown>[] }>;
+}
+export interface JobStepDatabase extends JobStepTransaction {
+  transaction<T>(work: (tx: JobStepTransaction) => Promise<T>): Promise<T>;
 }
 
 export interface JobStepFrameOptions {
@@ -288,8 +290,7 @@ export class JobStepFrame implements JobStepRunner {
       request.executionId,
       request.jobId,
     );
-    // An at-least-once batch call can arrive after finalize (Kestra spike, 2026-12-11). It sends
-    // nothing and writes no file: it answers the recorded batch result or refuses the call.
+    // An at-least-once call can arrive after finalize: it writes nothing and answers the record.
     if (terminalStatuses.has(view.status))
       return await this.endedBatch(request);
     const config = await this.jobConfig(job);
@@ -461,8 +462,7 @@ export class JobStepFrame implements JobStepRunner {
     const dataStep = definition.steps[0];
     if (dataStep === undefined) throw new JobStepError(409, 'step-unknown');
     const path = resultsPath(request.jobId, request.executionId);
-    // The file is written once (guard G8). A replay sends the recorded failure code (R1):
-    // `interrupted` for an errors-branch summary, null otherwise.
+    // The file is written once (G8). A replay sends its code: interrupted for an errors branch (R1).
     if (await this.options.store.exists(path)) {
       const file = await this.readResults(path);
       await this.summarize(
@@ -560,8 +560,7 @@ export class JobStepFrame implements JobStepRunner {
       if (!(error instanceof JobFileExistsError)) throw error;
       file = await this.readResults(path);
     }
-    // A lost-write call does not know the winner's code: try its own call shape, then the other
-    // code on a repeat refusal, so both recovery paths replay (R1).
+    // A lost-write call tries its own code, then the other code on a repeat refusal (R1).
     await this.summarize(request, file, file === written ? cause : null);
     return {
       status: file.status,
@@ -606,8 +605,7 @@ export class JobStepFrame implements JobStepRunner {
             batch,
           )
         : items.slice(batch * config.batchSize, (batch + 1) * config.batchSize);
-      // A batch that never finished its final file is an interrupted item of the errors branch
-      // (Kestra spike 2026-12-11). A cancel request makes its items cancelled failures.
+      // A batch without a final file is interrupted, or cancelled by request (Kestra spike).
       const code = cancelRequested ? 'cancelled' : 'interrupted';
       for (const item of batchItems)
         arrays.failure.push({ [entityId(item)]: { error: code } });
@@ -618,13 +616,14 @@ export class JobStepFrame implements JobStepRunner {
   private async state(
     name: string,
     values: unknown[],
+    tx: JobStepTransaction = this.options.database,
   ): Promise<Record<string, unknown>> {
     const placeholders = values.map((_, index) => `$${index + 1}`).join(',');
-    const rows = await this.query(
+    const answer = await tx.query(
       `SELECT ${name}(${placeholders}) AS result`,
       values,
     );
-    const result = rows[0]?.['result'];
+    const result = answer.rows[0]?.['result'];
     if (!isRecord(result))
       throw new Error('The job state function answered no result.');
     return result;
@@ -783,14 +782,14 @@ export class JobStepFrame implements JobStepRunner {
 
   private async claim(
     request: JobStepBatchRequest,
+    tx: JobStepTransaction = this.options.database,
   ): Promise<Record<string, unknown>> {
-    return await this.state('cc.claim_job_execution_batch', [
-      request.customerId,
-      request.executionId,
-      request.step,
-      request.batch,
-      request.attempt,
-    ]);
+    const { customerId, executionId, step, batch, attempt } = request;
+    return await this.state(
+      'cc.claim_job_execution_batch',
+      [customerId, executionId, step, batch, attempt],
+      tx,
+    );
   }
 
   private async finishBatch(
@@ -804,52 +803,58 @@ export class JobStepFrame implements JobStepRunner {
       request.step,
       request.batch,
     );
-    // The claim is the slice 3 attempt fence (design 4.3): re-read it before the canonical write.
-    const fence = await this.claim(request);
-    const recorded = recordedAnswer(fence);
-    if (recorded) return recorded;
-    if (fence['outcome'] === 'stale') return zeroAnswer();
-    // The canonical file supplies the persisted counts whenever it exists (R3).
-    let canonical = arrays;
-    if (await this.options.store.exists(path)) {
-      canonical = await this.readArrays(path);
-    } else {
-      try {
-        await this.options.store.writeJson(
-          path,
-          arrays,
-          maximumResultsFileBytes,
-        );
-      } catch (error) {
-        if (!(error instanceof JobFileExistsError)) throw error;
+    // The design 4.3 claim fence stays held through publication (R3): a higher attempt waits.
+    return await this.options.database.transaction(async (tx) => {
+      const fence = await this.claim(request, tx);
+      const recorded = recordedAnswer(fence);
+      if (recorded) return recorded;
+      if (fence['outcome'] === 'stale') return zeroAnswer();
+      // The canonical file supplies the persisted counts whenever it exists (R3).
+      let canonical = arrays;
+      if (await this.options.store.exists(path)) {
         canonical = await this.readArrays(path);
+      } else {
+        try {
+          await this.options.store.writeJson(
+            path,
+            arrays,
+            maximumResultsFileBytes,
+          );
+        } catch (error) {
+          if (!(error instanceof JobFileExistsError)) throw error;
+          canonical = await this.readArrays(path);
+        }
       }
-    }
-    const status = statusFor(canonical);
-    const answer = await this.state('cc.finish_job_execution_batch', [
-      request.customerId,
-      request.executionId,
-      request.step,
-      request.batch,
-      request.attempt,
-      status,
-      canonical.success.length,
-      canonical.failure.length,
-    ]);
-    // The stale answer of the SQL function holds no counts (040:542-543), so answer zeros (R4).
-    if (answer['outcome'] === 'done' || answer['outcome'] === 'stale') {
-      const outcome = answer['outcome'];
+      const status = statusFor(canonical);
+      const answer = await this.state(
+        'cc.finish_job_execution_batch',
+        [
+          request.customerId,
+          request.executionId,
+          request.step,
+          request.batch,
+          request.attempt,
+          status,
+          canonical.success.length,
+          canonical.failure.length,
+        ],
+        tx,
+      );
+      // The stale answer of the SQL function holds no counts (040:542-543), so answer zeros (R4).
+      if (answer['outcome'] === 'done' || answer['outcome'] === 'stale') {
+        const outcome = answer['outcome'];
+        return {
+          outcome,
+          successCount: Number(answer['successCount'] ?? 0),
+          failureCount: Number(answer['failureCount'] ?? 0),
+        };
+      }
       return {
-        outcome,
-        successCount: Number(answer['successCount'] ?? 0),
-        failureCount: Number(answer['failureCount'] ?? 0),
+        outcome: status,
+        successCount: canonical.success.length,
+        failureCount: canonical.failure.length,
       };
-    }
-    return {
-      outcome: status,
-      successCount: canonical.success.length,
-      failureCount: canonical.failure.length,
-    };
+    });
   }
 
   private async writeRound(path: string, arrays: JobStepArrays): Promise<void> {
