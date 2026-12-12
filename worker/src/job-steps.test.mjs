@@ -402,6 +402,9 @@ function fakeDatabase(rows) {
       calls.push({ name, values });
       return { rows: [{ result: run(name, values) }] };
     },
+    transaction(work) {
+      return work(this);
+    },
     countOf(name) {
       return calls.filter((call) => call.name === name).length;
     },
@@ -1274,6 +1277,48 @@ test('R3/R4: a superseded external attempt answers numeric stale and publishes n
     1,
     'the higher attempt owns the batch',
   );
+});
+
+test('R4: a finish that answers stale after the fence answers numeric zeros', async () => {
+  const run = await scenario({
+    items: [echoItem(1), echoItem(2)],
+    batchSize: 2,
+  });
+  const { executionId } = await beginRun(run);
+  await splitRun(run, executionId);
+  await batchCall(run, executionId, 'updateApiData', 0, 0);
+  // A direct attempt change between the fence and the finish cannot pass the real publication
+  // transaction; the fake database reproduces the SQL function's defensive stale answer.
+  let raced = false;
+  const racing = Object.create(run.store);
+  racing.writeJson = async (target, value, max) => {
+    if (!raced && target.endsWith('/updateEntityCache/batchResults0.json')) {
+      raced = true;
+      run.database.batchOf(executionId, 'updateEntityCache', 0).attempt = 1;
+    }
+    return await run.store.writeJson(target, value, max);
+  };
+  const frame = new JobStepFrame({
+    database: run.database,
+    store: racing,
+    types: run.types,
+  });
+  const answer = await frame.run(
+    {
+      step: 'updateEntityCache',
+      ...run.base,
+      executionId,
+      batch: 0,
+      attempt: 0,
+    },
+    signal(),
+  );
+  assert.equal(raced, true);
+  assert.deepEqual(answer, {
+    outcome: 'stale',
+    successCount: 0,
+    failureCount: 0,
+  });
 });
 
 test('R3: a canonical file that appears during apply supplies the finished counts', async () => {
