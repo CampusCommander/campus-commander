@@ -16,8 +16,15 @@ import {
   type GoogleReadRequest,
 } from '@campus/google-connection';
 import type { EntitySyncBatchRequest } from '@campus/application-contracts';
+import { createJobFileStore } from '@campus/job-files';
 import { DeviceSync, type DeviceSyncRequest } from './device-sync';
 import { protectSecretValue } from './error-log';
+import {
+  JobStepFrame,
+  type JobStepAnswer,
+  type JobStepRequest,
+} from './job-steps';
+import { JOB_TYPES } from './job-types';
 import { UserSync, type UserSyncRequest } from './user-sync';
 import { createEntityReader } from './entity-reader';
 import {
@@ -88,6 +95,7 @@ export class GoogleWorker {
   private config?: DeploymentConfig;
   private redis?: WorkerRedis;
   private artifacts?: Promise<DeviceArtifactStore>;
+  private steps?: Promise<JobStepFrame>;
 
   /** Redis for records, in-flight IDs, and events. The worker user shares the application password. */
   private cache(): WorkerRedis {
@@ -117,21 +125,28 @@ export class GoogleWorker {
   /** Load the credential key and database pool once per process. */
   private resources(): { pool: Pool; cipher: CredentialCipher } {
     let cipher: CredentialCipher;
+    let config: DeploymentConfig;
     try {
       const path = process.env['CC_CONFIG_FILE'];
       if (!path) throw new Error();
       this.config ??= parseDeploymentConfig(
         JSON.parse(readFileSync(path, 'utf8')),
       );
-      const google = this.config.googleConnection;
-      if (this.config.phase !== 3 || !google) throw new Error();
+      config = this.config;
+      const google = config.googleConnection;
+      if (config.phase !== 3 || !google) throw new Error();
       cipher = loadCredentialCipher(google, secret);
     } catch {
       throw new Error('connection-key-unavailable');
     }
+    return { pool: this.databaseFrom(config), cipher };
+  }
+
+  /** The application database pool. One pool per process. */
+  private databaseFrom(config: DeploymentConfig): Pool {
     if (!this.pool) {
       try {
-        const database = this.config.services.applicationDatabase;
+        const database = config.services.applicationDatabase;
         const url = new URL(database.endpoint.url);
         const tls = database.endpoint.tls;
         this.pool = new Pool({
@@ -167,7 +182,53 @@ export class GoogleWorker {
         throw new Error('connection-store-unavailable');
       }
     }
-    return { pool: this.pool, cipher };
+    return this.pool;
+  }
+
+  /** The deployment configuration of the worker. It opens no credential. */
+  private configuration(): DeploymentConfig {
+    try {
+      const path = process.env['CC_CONFIG_FILE'];
+      if (!path) throw new Error();
+      this.config ??= parseDeploymentConfig(
+        JSON.parse(readFileSync(path, 'utf8')),
+      );
+      return this.config;
+    } catch {
+      throw new Error('connection-store-unavailable');
+    }
+  }
+
+  /**
+   * The job step frame of the new model (design 6.2). The worker gives it the database pool and
+   * one job file store under `config.artifacts.location`. It reads no credential (slice 4).
+   */
+  private stepFrame(): Promise<JobStepFrame> {
+    this.steps ??= (async () => {
+      const config = this.configuration();
+      const pool = this.databaseFrom(config);
+      const store = await createJobFileStore({
+        location: config.artifacts.location,
+      });
+      return new JobStepFrame({
+        database: { query: (text, values) => pool.query(text, values) },
+        store,
+        types: JOB_TYPES,
+      });
+    })().catch((error: unknown) => {
+      this.steps = undefined;
+      throw error;
+    });
+    return this.steps;
+  }
+
+  /** One step or one batch of the new job model. Every item outcome answers 200. */
+  async runJobStep(
+    input: JobStepRequest,
+    signal: AbortSignal,
+  ): Promise<JobStepAnswer> {
+    const frame = await this.stepFrame();
+    return frame.run(input, signal);
   }
 
   async read(input: GoogleReadRequest, signal: AbortSignal) {

@@ -18,6 +18,13 @@ import { userSchemaChangeRequestSchema } from './user-schema-change';
 import { jobBatchRequestSchema } from './job-batch-runner';
 import { jobBatchPollRequestSchema } from './job-batch-poll';
 import { jobBatchReconcileRequestSchema } from './job-batch-reconcile';
+import { JOB_STEP_NAMES } from '@campus/job-files';
+import {
+  JobStepError,
+  type JobBatchedStepName,
+  type JobStepRequest,
+  type JobStepRunner,
+} from './job-steps';
 import {
   userAttributeUpdateRequestSchema,
   userAttributeReconcileRequestSchema,
@@ -564,6 +571,98 @@ export async function handleJobBatchDispatch(
     });
   } catch (error) {
     respondUpdateError(response, error, 'job-batch-unavailable');
+  }
+  return true;
+}
+
+/** The batched step names: every library step except the three frame steps. */
+const jobBatchedStepNames = JOB_STEP_NAMES.filter(
+  (name) => name !== 'split' && name !== 'finalize',
+) as unknown as [JobBatchedStepName, ...JobBatchedStepName[]];
+
+/** The step field of every body: `begin`, `split`, `finalize`, or a batched step name. */
+const jobStepNames = ['begin', 'split', 'finalize', ...jobBatchedStepNames] as [
+  string,
+  ...string[],
+];
+
+const jobStepEnvelopeSchema = z.object({ step: z.enum(jobStepNames) });
+
+const jobStepIdentity = {
+  customerId: googleCustomerIdSchema,
+  jobId: z.uuid(),
+  correlationId: z.uuid(),
+};
+
+/** `begin` passes the Kestra execution ID, not an application execution ID (design 6.4). */
+const jobStepBeginSchema = z.strictObject({
+  step: z.literal('begin'),
+  ...jobStepIdentity,
+  kestraExecutionId: z.string().regex(/^[A-Za-z0-9_-]{1,64}$/),
+});
+
+const jobStepSplitSchema = z.strictObject({
+  step: z.literal('split'),
+  ...jobStepIdentity,
+  executionId: z.uuid(),
+});
+
+/** The Kestra `errors` branch marks its call with `failed: true` (design 6.2). */
+const jobStepFinalizeSchema = z.strictObject({
+  step: z.literal('finalize'),
+  ...jobStepIdentity,
+  executionId: z.uuid(),
+  failed: z.literal(true).optional(),
+});
+
+const jobStepBatchSchema = z.strictObject({
+  step: z.enum(jobBatchedStepNames),
+  ...jobStepIdentity,
+  executionId: z.uuid(),
+  batch: z.number().int().min(0),
+  attempt: z.number().int().min(0),
+});
+
+/** One body of `/dispatch/job-step`, in the form of its step (design 6.1, J8). */
+export function parseJobStepRequest(value: unknown): JobStepRequest {
+  const envelope = jobStepEnvelopeSchema.safeParse(value);
+  if (!envelope.success) throw envelope.error;
+  switch (envelope.data.step) {
+    case 'begin':
+      return jobStepBeginSchema.parse(value);
+    case 'split':
+      return jobStepSplitSchema.parse(value);
+    case 'finalize':
+      return jobStepFinalizeSchema.parse(value);
+    default:
+      return jobStepBatchSchema.parse(value);
+  }
+}
+
+/**
+ * One step or one batch of the new job model (design 6.1 to 6.5). The frame holds the business
+ * logic; Kestra passes identities only. Every outcome of a step answers 200 with its fields.
+ */
+export async function handleJobStepDispatch(
+  request: IncomingMessage,
+  response: ServerResponse,
+  context: DispatchContext,
+  steps: JobStepRunner,
+): Promise<boolean> {
+  if (request.method !== 'POST' || request.url !== '/dispatch/job-step')
+    return false;
+  if (rejected(request, response, context)) return true;
+  try {
+    const input = parseJobStepRequest(await readJson(request));
+    respond(response, 200, await steps.run(input, context.signal));
+  } catch (error) {
+    if (error instanceof z.ZodError)
+      respond(response, 400, { error: 'invalid-payload' });
+    else if (error instanceof DispatchError)
+      respond(response, error.statusCode, { error: error.code });
+    else if (error instanceof JobStepError)
+      respond(response, error.statusCode, { error: error.code });
+    else respond(response, 503, { error: 'job-step-unavailable' });
   }
   return true;
 }
