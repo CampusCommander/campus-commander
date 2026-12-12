@@ -62,7 +62,26 @@ export interface JobCacheStep {
   ): Promise<JobStepArrays>;
 }
 
-export type JobStepHandler = JobExternalStep | JobCacheStep;
+/**
+ * One step that reads its input back and settles the items without a definite outcome (design 6.2
+ * step 2a, slice 6a scope item 1). The answer holds every entity ID of the input exactly once.
+ */
+export interface JobVerifyStep {
+  /** The step whose batchResults file holds the items to verify. */
+  readonly input: JobStepName;
+  /**
+   * Settle the items without a definite outcome. `data` holds the batch items of the job, so the
+   * answer compares each read-back with its requested value (design 5.5 keeps a failure entry to
+   * the reason codes, so the requested value comes from the job, not from the input file).
+   */
+  verify(
+    input: JobStepArrays,
+    data: readonly JobItem[],
+    context: JobStepContext,
+  ): Promise<JobStepArrays>;
+}
+
+export type JobStepHandler = JobExternalStep | JobCacheStep | JobVerifyStep;
 
 /** One job type of the frame. `steps` holds the batched steps, not `begin`, `split`, or `finalize`. */
 export interface JobTypeDefinition {

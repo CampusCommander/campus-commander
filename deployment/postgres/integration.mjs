@@ -46,6 +46,7 @@ import { qualifyStreamScope } from './stream-scope.integration.mjs';
 import { qualifyExportScope } from './export-scope.integration.mjs';
 import { qualifySessionContinuation } from './session-continuation.integration.mjs';
 import { qualifyJobExecutions } from './job-executions.integration.mjs';
+import { qualifyDeviceJobSteps } from './device-job-steps.integration.mjs';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
@@ -984,6 +985,14 @@ try {
   // and the seven state functions.
   results.push(
     ...(await qualifyJobExecutions({
+      runtime,
+      migrator: migrators[0],
+    })),
+  );
+  // The device write family of design sections 6.2, 6.5, 7.1, and 7.2: the start row of the status
+  // type, the per-round connection read, the EntityCache apply, and the confirmation link (slice 6a).
+  results.push(
+    ...(await qualifyDeviceJobSteps({
       runtime,
       migrator: migrators[0],
     })),

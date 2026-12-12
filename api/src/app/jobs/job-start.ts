@@ -11,7 +11,6 @@ import {
   jobConfigPath,
   type JobFileStore,
 } from '@campus/job-files';
-import type { SessionResponse } from '@campus/application-contracts';
 import { z } from 'zod';
 import type { OrchestrationService } from '../orchestration/orchestration.service';
 import type { JobsDatabase } from './jobs';
@@ -24,14 +23,27 @@ import { JOB_WORKFLOWS } from './job-workflows';
  *
  * The file holds the job metadata and the job data, and every step reads it. Kestra receives the
  * three identities only (design 6.4).
+ *
+ * Slice 6a splits the path into `create` on a caller's transaction client, the jobConfig write,
+ * and the launch. `start` stays their composition (slice 6a scope item 9), and the confirmation
+ * switch runs `create` inside its own transaction.
  */
 
 /** The jobConfig size cap of the step frame (`worker/src/job-steps.ts`, design 5.3). */
 const maximumJobConfigBytes = 64 * 1024 * 1024;
 
+/**
+ * The principal of one start, as a route holds it. `cc.create_job` reads the ID and the permission
+ * version only, so a confirmation switch passes the two values of its own request.
+ */
+export interface JobStartSession {
+  identity: { id: string; permissionVersion: number };
+}
+
 /** The request of one job start. */
 export interface JobStartInput {
-  session: SessionResponse;
+  /** The principal that creates the job. `cc.create_job` holds the authority check. */
+  session: JobStartSession;
   customerId: string;
   type: string;
   options: Record<string, unknown>;
@@ -42,6 +54,15 @@ export interface JobStartInput {
   action?: string | null;
   targetOrgUnitPaths: readonly string[] | null;
   correlationId: string;
+}
+
+/** The job row of one `cc.create_job` call, before its jobConfig exists. */
+export interface JobCreation {
+  jobId: string;
+  displayId: string;
+  batchSize: number;
+  createdAt: string;
+  batchConcurrency: number;
 }
 
 /** The answer of one job start. */
@@ -63,6 +84,14 @@ export interface JobStartOptions {
   store?: (location: string) => Promise<JobFileStore>;
 }
 
+/** One query surface, so `create` runs on the caller's transaction client. */
+export interface JobCreateClient {
+  query(
+    text: string,
+    values?: unknown[],
+  ): Promise<{ rows: Record<string, unknown>[] }>;
+}
+
 /** The answer row of `cc.create_job`. */
 const createJobAnswer = z.object({
   jobId: z.uuid(),
@@ -74,6 +103,12 @@ const createJobAnswer = z.object({
 
 /** The accepted input of one start. */
 const startInput = z.object({
+  session: z.object({
+    identity: z.object({
+      id: z.uuid(),
+      permissionVersion: z.number().int().min(1),
+    }),
+  }),
   customerId: z.string().regex(/^[A-Za-z0-9_-]{1,128}$/),
   type: z.string().min(1).max(64),
   options: z.record(z.string(), z.unknown()),
@@ -138,6 +173,18 @@ export class JobStart {
    * unregistered type answers 409 before any call, so it writes no file and starts no execution.
    */
   async start(input: JobStartInput): Promise<JobStartAnswer> {
+    const creation = await this.create(this.database.connection, input);
+    return await this.launch(creation, input);
+  }
+
+  /**
+   * The one `cc.create_job` call of a start, on the caller's client. A confirmation switch runs it
+   * in its own transaction, so its job row commits or rolls back with the preview link.
+   */
+  async create(
+    client: JobCreateClient,
+    input: JobStartInput,
+  ): Promise<JobCreation> {
     const values = startInput.safeParse(input);
     if (!values.success)
       throw new BadRequestException({ reason: 'invalid-job' });
@@ -147,8 +194,10 @@ export class JobStart {
       throw new ConflictException({ reason: 'job-type-unavailable' });
     const jobId = randomUUID();
     // The job row comes first, because a refused person writes no file (guard G9).
-    const row = await this.create(
-      input.session,
+    const row = await this.createRow(
+      client,
+      input.session.identity.id,
+      input.session.identity.permissionVersion,
       jobId,
       parsed.type,
       workflow,
@@ -158,19 +207,37 @@ export class JobStart {
       parsed.targetOrgUnitPaths,
       parsed.correlationId,
     );
-    await this.writeConfig(jobId, row, parsed, input.session);
+    return { jobId, ...row };
+  }
+
+  /**
+   * The jobConfig write and the Kestra start of one created job. It follows the commit of
+   * `create`, and a fault answers as the start path always answers it: 503, and the row keeps no
+   * execution (slice 5 ruling 7).
+   */
+  async launch(
+    creation: JobCreation,
+    input: JobStartInput,
+  ): Promise<JobStartAnswer> {
+    await this.writeConfig(creation, input);
     const kestraExecutionId = await this.startExecution(
-      parsed.customerId,
-      jobId,
-      parsed.correlationId,
-      row.batchConcurrency,
+      input.customerId,
+      creation.jobId,
+      input.correlationId,
+      creation.batchConcurrency,
     );
-    return { jobId, displayId: row.displayId, kestraExecutionId };
+    return {
+      jobId: creation.jobId,
+      displayId: creation.displayId,
+      kestraExecutionId,
+    };
   }
 
   /** The one `cc.create_job` call of a start. */
-  private async create(
-    session: SessionResponse,
+  private async createRow(
+    client: JobCreateClient,
+    actorId: string,
+    permissionVersion: number,
     jobId: string,
     type: string,
     workflow: string,
@@ -179,15 +246,15 @@ export class JobStart {
     action: string | null,
     targetOrgUnitPaths: readonly string[] | null,
     correlationId: string,
-  ) {
+  ): Promise<Omit<JobCreation, 'jobId'>> {
     let rows: Record<string, unknown>[];
     try {
       rows = (
-        await this.database.connection.query(
+        await client.query(
           'SELECT cc.create_job($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) AS result',
           [
-            session.identity.id,
-            session.identity.permissionVersion,
+            actorId,
+            permissionVersion,
             customerId,
             jobId,
             type,
@@ -208,31 +275,34 @@ export class JobStart {
       throw new ServiceUnavailableException({
         reason: 'job-store-unavailable',
       });
-    return answer.data;
+    return {
+      displayId: answer.data.displayId,
+      batchSize: answer.data.batchSize,
+      createdAt: answer.data.createdAt,
+      batchConcurrency: answer.data.batchConcurrency,
+    };
   }
 
   /** The one jobConfig write of a start, under the cap of the step frame (design 5.3). */
   private async writeConfig(
-    jobId: string,
-    row: z.infer<typeof createJobAnswer>,
-    values: z.infer<typeof startInput>,
-    session: SessionResponse,
+    creation: JobCreation,
+    input: JobStartInput,
   ): Promise<void> {
     try {
       await (
         await this.store(this.location)
       ).writeJson(
-        jobConfigPath(jobId),
+        jobConfigPath(creation.jobId),
         {
-          type: values.type,
-          createdBy: session.identity.id,
-          createdOn: row.createdAt,
-          options: values.options,
-          data: values.data,
-          jobId,
-          customerId: values.customerId,
-          batchSize: row.batchSize,
-          correlationId: values.correlationId,
+          type: input.type,
+          createdBy: input.session.identity.id,
+          createdOn: creation.createdAt,
+          options: input.options,
+          data: input.data,
+          jobId: creation.jobId,
+          customerId: input.customerId,
+          batchSize: creation.batchSize,
+          correlationId: input.correlationId,
         },
         maximumJobConfigBytes,
       );

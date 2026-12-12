@@ -120,16 +120,16 @@ export async function qualifyUserInventory({
     ]);
 
     await check(
-      'a fresh database runs every migration through 042',
+      'a fresh database runs every migration through 043',
       async () => {
         const ids = (
           await migrator.query(
             'SELECT id FROM cc.schema_migrations ORDER BY id',
           )
         ).rows.map((row) => row.id);
-        assert.equal(ids.at(-2), '041-job-execution-read');
-        assert.equal(ids.at(-1), '042-job-start-cancel');
-        assert.equal(ids.length, 44);
+        assert.equal(ids.at(-2), '042-job-start-cancel');
+        assert.equal(ids.at(-1), '043-device-job-steps');
+        assert.equal(ids.length, 45);
       },
     );
 

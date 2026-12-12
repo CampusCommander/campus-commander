@@ -17,6 +17,7 @@ import type {
   JobStepArrays,
   JobStepContext,
   JobTypeDefinition,
+  JobVerifyStep,
 } from './job-types';
 
 /**
@@ -324,6 +325,8 @@ export class JobStepFrame implements JobStepRunner {
         handler,
         context,
       );
+    if ('verify' in handler)
+      return await this.verifyBatch(request, definition, handler, context);
     return await this.cacheBatch(request, definition, handler, context);
   }
 
@@ -420,6 +423,65 @@ export class JobStepFrame implements JobStepRunner {
     } catch (error) {
       // The Kestra runtime repeats this task with the same attempt, so a failed owner gives the
       // claim back before it answers (review round 1, R1). A live duplicate never reaches here.
+      await this.release(request);
+      throw error;
+    }
+  }
+
+  /**
+   * Design 6.2 step 2a, slice 6a scope item 1. The verify step reads its input file, settles the
+   * items, and writes its complete answer. The claim, the fence, the existing-file finish, and the
+   * publication follow `cacheBatch`; the answer must hold each input entity ID exactly once.
+   */
+  private async verifyBatch(
+    request: JobStepBatchRequest,
+    definition: JobTypeDefinition,
+    handler: JobVerifyStep,
+    context: JobStepContext,
+  ): Promise<JobStepBatchAnswer> {
+    const inputPath = batchResultsPath(
+      request.jobId,
+      request.executionId,
+      handler.input,
+      request.batch,
+    );
+    if (!(await this.options.store.exists(inputPath)))
+      throw new JobStepError(409, 'step-input-missing');
+    const finalPath = batchResultsPath(
+      request.jobId,
+      request.executionId,
+      request.step,
+      request.batch,
+    );
+    const claim = await this.claim(request);
+    const recorded = recordedAnswer(claim);
+    if (recorded) return recorded;
+    if (claim['outcome'] === 'stale') return zeroAnswer();
+    if (!('publication' in claim)) {
+      // The same released-claim recovery as the external and cache steps (review round 1, R1).
+      const recovery = await this.recover(request);
+      if (recovery === 'ended') return await this.endedBatch(request);
+      if (recovery !== 'recovered') throw new JobStepError(409, 'step-busy');
+    }
+    try {
+      // An existing verify result finishes the batch without a second handler call (guard G3).
+      if (await this.options.store.exists(finalPath))
+        return await this.finishBatch(
+          request,
+          await this.readArrays(finalPath),
+          outcomeOf,
+        );
+      const input = await this.readArrays(inputPath);
+      // The requested values come from the batch items of the job, because a failure entry of the
+      // data step holds the reason codes only (design 5.5).
+      const data = await this.batchItems(request, definition);
+      const verified = await handler.verify(input, data, context);
+      if (!sameEntityIds(input, verified))
+        throw new JobStepError(409, 'step-output-mismatch');
+      return await this.finishBatch(request, verified, outcomeOf);
+    } catch (error) {
+      // The same ownership release as the external and cache steps: the repeated attempt claims
+      // again (review round 1, R1).
       await this.release(request);
       throw error;
     }
@@ -1132,6 +1194,26 @@ function statusFor(arrays: JobStepArrays): string {
 
 function sameJson(left: unknown, right: unknown): boolean {
   return canonical(left) === canonical(right);
+}
+
+/**
+ * True when a verify answer holds each entity ID of its input exactly once, and no other ID
+ * (guard G5). A dropped or repeated ID refuses the batch, so the results file never loses an item.
+ */
+function sameEntityIds(input: JobStepArrays, output: JobStepArrays): boolean {
+  const expected = new Set<string>();
+  for (const entry of [...input.success, ...input.failure]) {
+    const id = entityId(entry);
+    if (expected.has(id)) return false;
+    expected.add(id);
+  }
+  const answered = new Set<string>();
+  for (const entry of [...output.success, ...output.failure]) {
+    const id = entityId(entry);
+    if (!expected.has(id) || answered.has(id)) return false;
+    answered.add(id);
+  }
+  return answered.size === expected.size;
 }
 
 function canonical(value: unknown): string {
