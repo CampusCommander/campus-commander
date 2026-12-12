@@ -611,3 +611,102 @@ test('startUserSchemaChange deploys and starts the packaged user_schema_change f
     await stub.close();
   }
 });
+
+test('startJobExecution deploys both job flows and starts the packaged job_execution flow', async () => {
+  const layout = await packagedLayout();
+  const stub = await kestraStub();
+  try {
+    const orchestration = await starter(stub);
+    process.chdir(layout);
+    let executionId;
+    try {
+      executionId = await orchestration.startJobExecution({
+        customerId: identity.customerId,
+        jobId: identity.jobId,
+        correlationId: identity.correlationId,
+        batchConcurrency: 7,
+      });
+    } catch (error) {
+      assert.fail(`startJobExecution failed: ${error.message}`);
+    }
+    const flows = stub.requests.filter(
+      (request) =>
+        request.method === 'POST' && request.url === '/api/v1/main/flows',
+    );
+    // The batch flow deploys first, so the job flow always finds its subflow.
+    assert.equal(flows.length, 2, 'The starter deployed two flows.');
+    assert.match(flows[0].body, /^id: job_execution_batch$/m);
+    assert.match(flows[1].body, /^id: job_execution$/m);
+    // Kestra 1.3.37 accepts a fixed integer only, so the effective setting is written in.
+    assert.match(flows[0].body, /^concurrency:\n {2}limit: 7$/m);
+    assert.match(flows[1].body, /^ {4}concurrencyLimit: 7$/m);
+    const [execution] = executionRequests(stub.requests);
+    assert.ok(execution, 'The starter started an execution.');
+    assert.equal(
+      execution.url,
+      '/api/v1/main/executions/campus.application/job_execution',
+    );
+    assert.equal(
+      execution.contentType?.startsWith('multipart/form-data'),
+      true,
+    );
+    // The flow receives the three identities only: no step list and no job data (design 6.4).
+    assert.deepEqual(
+      [...execution.body.matchAll(/name="([^"]+)"/g)].map((match) => match[1]),
+      ['customerId', 'jobId', 'correlationId'],
+    );
+    assert.equal(field(execution.body, 'customerId'), identity.customerId);
+    assert.equal(field(execution.body, 'jobId'), identity.jobId);
+    assert.equal(
+      field(execution.body, 'correlationId'),
+      identity.correlationId,
+    );
+    assert.equal(executionId, execution.executionId);
+  } finally {
+    process.chdir(repo);
+    await stub.close();
+  }
+});
+
+test('startJobExecution refuses an out-of-range parallel-batch setting before it deploys', async () => {
+  const stub = await kestraStub();
+  try {
+    const orchestration = await starter(stub);
+    for (const batchConcurrency of [0, 65, 1.5]) {
+      await assert.rejects(
+        orchestration.startJobExecution({
+          customerId: identity.customerId,
+          jobId: identity.jobId,
+          correlationId: identity.correlationId,
+          batchConcurrency,
+        }),
+        (error) => {
+          assert.equal(error.name, 'ZodError', String(batchConcurrency));
+          return true;
+        },
+      );
+    }
+    assert.deepEqual(stub.requests, [], 'A refused start sends no request.');
+  } finally {
+    await stub.close();
+  }
+});
+
+test('withJobConcurrency refuses a flow that holds no concurrency field', async () => {
+  const module = await import(serviceBundle);
+  assert.throws(
+    () => module.withJobConcurrency('id: job_execution\n', 4),
+    /no batch concurrency field/,
+  );
+  assert.equal(
+    module.withJobConcurrency(
+      'concurrency:\n  limit: 3\n  behavior: QUEUE\n',
+      9,
+    ),
+    'concurrency:\n  limit: 9\n  behavior: QUEUE\n',
+  );
+  assert.equal(
+    module.withJobConcurrency('    concurrencyLimit: 2\n', 9),
+    '    concurrencyLimit: 9\n',
+  );
+});

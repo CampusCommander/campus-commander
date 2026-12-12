@@ -193,14 +193,15 @@ test('sets the installer batch value on the API and the Kestra thread count', ()
         undefined,
         `${name} must not hold the installer batch value`,
       );
-  assert.ok(compose.services.kestra.command[0].endsWith('--worker-thread 8'));
+  assert.ok(compose.services.kestra.command[0].endsWith('--worker-thread 68'));
 });
 
-test('renders a larger worker limit as a larger batch value and thread count', () => {
+test('renders a larger batch value and keeps the thread count above the setting maximum', () => {
   const changed = structuredClone(config);
   changed.services.workers.placement.resources.cpuLimitMillis = 2000;
   changed.services.workers.placement.resources.memoryLimitMiB = 1024;
   const compose = renderAllDocker(changed, release);
   assert.equal(compose.services.api.environment.CC_JOB_BATCH_CONCURRENCY, '16');
-  assert.ok(compose.services.kestra.command[0].endsWith('--worker-thread 20'));
+  // Ruling 8: the floor covers the setting maximum, so a larger installer value keeps it.
+  assert.ok(compose.services.kestra.command[0].endsWith('--worker-thread 68'));
 });

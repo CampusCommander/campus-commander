@@ -149,6 +149,32 @@ function cancelDatabase({ outcome = 'requested', row = {}, error } = {}) {
   ]);
 }
 
+/** A database for one new-model cancel: the connected customer, the function, and the summary. */
+function executionCancelDatabase({
+  outcome = 'requested',
+  row = {},
+  error,
+} = {}) {
+  return database([
+    ['cc.job_reader', [{ customer_id: CUSTOMER }]],
+    [
+      'cc.request_job_execution_cancel',
+      () => {
+        if (error) throw error;
+        return [
+          {
+            result: {
+              outcome,
+              executionId: '55555555-5555-4555-8555-555555555555',
+            },
+          },
+        ];
+      },
+    ],
+    ['p.display_name AS requested_by_name', [jobRow(row)]],
+  ]);
+}
+
 const session = (actions) => ({
   identity: {
     id: ACTOR,
@@ -189,6 +215,7 @@ before(async () => {
     orchestrationModule,
     routeSwitchModule,
     jobsModule,
+    executionCancelModule,
   ] = await Promise.all([
     import('./jobs.controller.ts'),
     import('../security.ts'),
@@ -199,6 +226,7 @@ before(async () => {
     import('../orchestration/orchestration.service.ts'),
     import('./job-route-switch.ts'),
     import('./jobs.ts'),
+    import('./job-execution-cancel.ts'),
   ]);
   const { JobsController } = controllerModule;
   const { ApplicationExceptionFilter, securityHeaders } = securityModule;
@@ -208,6 +236,7 @@ before(async () => {
   const { authorizeAction } = authzModule;
   const { OrchestrationService } = orchestrationModule;
   const { JobRouteSwitch } = routeSwitchModule;
+  const { JobExecutionCancel } = executionCancelModule;
   jobSummary = jobsModule.jobSummary;
 
   // esbuild does not emit decorator metadata, so the harness names the constructor tokens.
@@ -226,6 +255,15 @@ before(async () => {
     },
   });
   // The pipeline services are doubles. A pipeline job must never reach today's cancel function.
+  // The execution cancel is the production service: the new-model branch runs it end to end.
+  const executionCancel = new JobExecutionCancel({
+    database: {
+      connection: {
+        query: (text, values) => activeDb.connection.query(text, values),
+      },
+    },
+    jobs,
+  });
   const routes = new JobRouteSwitch({
     jobs,
     reads: {
@@ -253,6 +291,7 @@ before(async () => {
         throw new Error('The cancel route ran a pipeline reconcile.');
       },
     },
+    executionCancel,
   });
 
   class CancelRouteModule {}
@@ -415,6 +454,84 @@ test('a pipeline job cancels through the batch cancel and never calls the old fu
   assert.equal(call[1], CUSTOMER);
   assert.equal(call[2], 'UPD-001');
   assert.equal(call[3], answer.correlationId);
+});
+
+test('a new-model job cancels through the execution cancel and calls no old function', async () => {
+  const db = executionCancelDatabase({
+    row: {
+      type: 'deviceUpdate',
+      batch_count: null,
+      status: 'cancelled',
+      cancelled: 3,
+      finished_at: new Date('2026-12-11T15:06:01.000Z'),
+      revision: 5,
+      ...request,
+    },
+  });
+  arrange(db, ['jobs:read']);
+
+  const answer = await cancel();
+
+  assert.equal(answer.status, 200);
+  assert.equal(answer.body.displayId, 'UPD-001');
+  assert.equal(answer.body.status, 'cancelled');
+  assert.equal(answer.body.revision, 5);
+  assert.deepEqual(answer.body.cancelRequest, {
+    at: '2026-10-26T12:06:00.000Z',
+    by: { id: REQUESTER, displayName: 'Ada Lovelace' },
+  });
+  // The SQL function decides. The route passes the caller, its permission version, the customer,
+  // the display ID, and the request's correlation ID (design 6.5).
+  const [call] = statements(db, 'cc.request_job_execution_cancel');
+  assert.deepEqual(call[1], [
+    ACTOR,
+    1,
+    CUSTOMER,
+    'UPD-001',
+    answer.correlationId,
+  ]);
+  // No old path runs, and the SQL function writes the audit row.
+  assert.equal(statements(db, 'cc.request_job_cancel').length, 0);
+  assert.equal(pipelineCancelCalls.length, 0);
+  assert.deepEqual(auditEvents, []);
+});
+
+test('a new-model cancel refusal answers its status and reads no summary', async () => {
+  for (const [reason, status] of [
+    ['job-not-found', 404],
+    ['cancel-not-permitted', 403],
+    ['job-finished', 409],
+    ['nothing-to-stop', 409],
+  ]) {
+    const db = executionCancelDatabase({
+      error: refusal(reason),
+      row: { type: 'deviceUpdate', batch_count: null },
+    });
+    arrange(db, ['jobs:read']);
+
+    const answer = await cancel();
+
+    assert.equal(answer.status, status, reason);
+    assert.deepEqual(answer.body, { reason }, reason);
+    const texts = db.calls.map(([text]) => text);
+    const refusedAt = texts.findIndex((text) =>
+      text.includes('cc.request_job_execution_cancel'),
+    );
+    assert.ok(refusedAt >= 0, reason);
+    assert.equal(
+      texts
+        .slice(refusedAt + 1)
+        .filter((text) => text.includes('p.display_name AS requested_by_name'))
+        .length,
+      0,
+      `A ${reason} refusal reads no summary after it.`,
+    );
+    assert.deepEqual(
+      auditEvents,
+      [],
+      `A ${reason} refusal writes no audit row.`,
+    );
+  }
 });
 
 test('each cancel refusal answers its status and reason and reads no summary', async () => {

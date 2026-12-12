@@ -75,6 +75,8 @@ export interface JobStepBeginAnswer {
 
 export interface JobStepSplitAnswer {
   readonly batches: number[];
+  /** The batched steps of the job type, in workflow order (slice 5 scope item 1). */
+  readonly steps: readonly JobStepName[];
 }
 
 export interface JobStepBatchAnswer {
@@ -276,7 +278,10 @@ export class JobStepFrame implements JobStepRunner {
         step,
         counts,
       ]);
-    return { batches: groups.map((_, index) => index) };
+    return {
+      batches: groups.map((_, index) => index),
+      steps: definition.steps,
+    };
   }
 
   /** Design 6.2 steps 2 and 2b. */
@@ -359,52 +364,65 @@ export class JobStepFrame implements JobStepRunner {
     const recorded = recordedAnswer(claim);
     if (recorded) return recorded;
     if (claim['outcome'] === 'stale') return zeroAnswer();
-    if (!('publication' in claim)) throw new JobStepError(409, 'step-busy');
-    // A finished batch answers from its file and sends nothing (design 6.5, guard G3).
-    if (await this.options.store.exists(finalPath))
-      return await this.finishBatch(
-        request,
-        await this.readArrays(finalPath),
-        outcomeOf,
-      );
-    const items = await this.batchItems(request, definition);
-    const rounds = handler.rounds(items, config.options);
-    const outcomes = new Map<string, { ok: boolean; item: JobItem }>();
-    const cancelled = new Set<string>();
-    // The claim's cancel answer covers only unsent items: recorded rounds keep their outcomes (R2).
-    let cancelledNow = claim['cancelRequested'] === true;
-    for (const [index, group] of rounds.entries()) {
-      const roundPath = batchResultsRoundPath(
-        request.jobId,
-        request.executionId,
-        request.step,
-        request.batch,
-        index + 1,
-      );
-      // A round on disk is not sent again (design 5.5, ruling Q8, guard G4).
-      if (await this.options.store.exists(roundPath)) {
-        recordArrays(outcomes, await this.readArrays(roundPath));
-        continue;
-      }
-      if (!cancelledNow) {
-        // The round probe reads the cancel request before each unsent round (guard G5).
-        const probe = await this.claim(request);
-        const probed = recordedAnswer(probe);
-        if (probed) return probed;
-        if (probe['outcome'] === 'stale') return zeroAnswer();
-        cancelledNow = probe['cancelRequested'] === true;
-      }
-      if (cancelledNow) {
-        for (const later of rounds.slice(index))
-          for (const item of later) cancelled.add(entityId(item));
-        break;
-      }
-      const sent = await handler.sendRound(group, context);
-      await this.writeRound(roundPath, sent);
-      recordArrays(outcomes, sent);
+    if (!('publication' in claim)) {
+      // A running batch answers the same attempt. The repeated Kestra call of a failed owner takes
+      // the released claim back; any other duplicate stays refused (review round 1, R1).
+      const recovery = await this.recover(request);
+      if (recovery === 'ended') return await this.endedBatch(request);
+      if (recovery !== 'recovered') throw new JobStepError(409, 'step-busy');
     }
-    const arrays = assemble(items, outcomes, cancelled);
-    return await this.finishBatch(request, arrays, outcomeOf);
+    try {
+      // A finished batch answers from its file and sends nothing (design 6.5, guard G3).
+      if (await this.options.store.exists(finalPath))
+        return await this.finishBatch(
+          request,
+          await this.readArrays(finalPath),
+          outcomeOf,
+        );
+      const items = await this.batchItems(request, definition);
+      const rounds = handler.rounds(items, config.options);
+      const outcomes = new Map<string, { ok: boolean; item: JobItem }>();
+      const cancelled = new Set<string>();
+      // The claim's cancel answer covers only unsent items: recorded rounds keep their outcomes (R2).
+      let cancelledNow = claim['cancelRequested'] === true;
+      for (const [index, group] of rounds.entries()) {
+        const roundPath = batchResultsRoundPath(
+          request.jobId,
+          request.executionId,
+          request.step,
+          request.batch,
+          index + 1,
+        );
+        // A round on disk is not sent again (design 5.5, ruling Q8, guard G4).
+        if (await this.options.store.exists(roundPath)) {
+          recordArrays(outcomes, await this.readArrays(roundPath));
+          continue;
+        }
+        if (!cancelledNow) {
+          // The round probe reads the cancel request before each unsent round (guard G5).
+          const probe = await this.claim(request);
+          const probed = recordedAnswer(probe);
+          if (probed) return probed;
+          if (probe['outcome'] === 'stale') return zeroAnswer();
+          cancelledNow = probe['cancelRequested'] === true;
+        }
+        if (cancelledNow) {
+          for (const later of rounds.slice(index))
+            for (const item of later) cancelled.add(entityId(item));
+          break;
+        }
+        const sent = await handler.sendRound(group, context);
+        await this.writeRound(roundPath, sent);
+        recordArrays(outcomes, sent);
+      }
+      const arrays = assemble(items, outcomes, cancelled);
+      return await this.finishBatch(request, arrays, outcomeOf);
+    } catch (error) {
+      // The Kestra runtime repeats this task with the same attempt, so a failed owner gives the
+      // claim back before it answers (review round 1, R1). A live duplicate never reaches here.
+      await this.release(request);
+      throw error;
+    }
   }
 
   private async cacheBatch(
@@ -431,21 +449,32 @@ export class JobStepFrame implements JobStepRunner {
     const recorded = recordedAnswer(claim);
     if (recorded) return recorded;
     if (claim['outcome'] === 'stale') return zeroAnswer();
-    if (!('publication' in claim)) throw new JobStepError(409, 'step-busy');
-    // An existing cache result finishes the batch without a second apply (guard G15).
-    if (await this.options.store.exists(finalPath))
-      return await this.finishBatch(
-        request,
-        await this.readArrays(finalPath),
-        () => 'succeeded',
-      );
-    const input = await this.readArrays(inputPath);
-    const applied = await handler.apply(input.success, context);
-    const arrays: JobStepArrays = {
-      success: applied.success,
-      failure: [...input.failure, ...applied.failure],
-    };
-    return await this.finishBatch(request, arrays, () => 'succeeded');
+    if (!('publication' in claim)) {
+      // The same released-claim recovery as the external step (review round 1, R1).
+      const recovery = await this.recover(request);
+      if (recovery === 'ended') return await this.endedBatch(request);
+      if (recovery !== 'recovered') throw new JobStepError(409, 'step-busy');
+    }
+    try {
+      // An existing cache result finishes the batch without a second apply (guard G15).
+      if (await this.options.store.exists(finalPath))
+        return await this.finishBatch(
+          request,
+          await this.readArrays(finalPath),
+          () => 'succeeded',
+        );
+      const input = await this.readArrays(inputPath);
+      const applied = await handler.apply(input.success, context);
+      const arrays: JobStepArrays = {
+        success: applied.success,
+        failure: [...input.failure, ...applied.failure],
+      };
+      return await this.finishBatch(request, arrays, () => 'succeeded');
+    } catch (error) {
+      // The same ownership release as the external step: the repeated attempt claims again (R1).
+      await this.release(request);
+      throw error;
+    }
   }
 
   private async finalize(
@@ -790,6 +819,52 @@ export class JobStepFrame implements JobStepRunner {
       [customerId, executionId, step, batch, attempt],
       tx,
     );
+  }
+
+  /**
+   * Mark the attempt that failed after its claim, so the repeated Kestra attempt can take the batch
+   * back (review round 1, R1; the pinned runtime repeats the same attempt). The release is best
+   * effort: the original failure is the answer, and a release fault leaves the claim for the
+   * arrival `finalize` to record as interrupted. The SQL function marks only a running batch of
+   * this attempt, so a live duplicate of the attempt stays refused.
+   */
+  private async release(request: JobStepBatchRequest): Promise<void> {
+    try {
+      await this.state('cc.release_job_execution_batch', [
+        request.customerId,
+        request.executionId,
+        request.step,
+        request.batch,
+        request.attempt,
+      ]);
+    } catch (error) {
+      this.log(
+        request,
+        `release refused cause=${systemCode(error) ?? (error instanceof Error ? error.name : 'unknown')}`,
+      );
+    }
+  }
+
+  /** Take back the claim that the same attempt released after a failure (review round 1, R1). */
+  private async recover(
+    request: JobStepBatchRequest,
+  ): Promise<'recovered' | 'busy' | 'stale' | 'ended'> {
+    const answer = await this.state('cc.recover_job_execution_batch', [
+      request.customerId,
+      request.executionId,
+      request.step,
+      request.batch,
+      request.attempt,
+    ]);
+    const outcome = answer['outcome'];
+    if (
+      outcome === 'recovered' ||
+      outcome === 'busy' ||
+      outcome === 'stale' ||
+      outcome === 'ended'
+    )
+      return outcome;
+    throw new Error('The job batch recovery answered an unknown outcome.');
   }
 
   private async finishBatch(

@@ -485,9 +485,12 @@ describe('Installer batch concurrency', () => {
     },
   );
 
-  it('answers the batch concurrency plus four Kestra worker threads', () => {
-    expect(kestraWorkerThreads(4)).toBe(8);
-    expect(kestraWorkerThreads(32)).toBe(36);
+  it('covers the setting maximum with four job flow threads', () => {
+    // Ruling 8: the count covers the setting maximum of 64, not the installer value.
+    expect(kestraWorkerThreads(4)).toBe(68);
+    expect(kestraWorkerThreads(32)).toBe(68);
+    expect(kestraWorkerThreads(64)).toBe(68);
+    expect(kestraWorkerThreads(96)).toBe(100);
   });
 });
 

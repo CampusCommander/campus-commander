@@ -1,0 +1,417 @@
+import assert from 'node:assert/strict';
+import { access, mkdtemp, readFile, readdir, rm } from 'node:fs/promises';
+import { createRequire, registerHooks } from 'node:module';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { after, before, test } from 'node:test';
+import { readFileSync } from 'node:fs';
+import esbuild from 'esbuild';
+
+/**
+ * The API start path of the job execution pattern (design 5.3 and 6.4, slice 5 scope item 6).
+ *
+ * G9  the order is authority and job row, then jobConfig, then the Kestra start
+ * G10 jobConfig holds the exact design 5.3 key set and the row batch size
+ * G17 the production registry holds no type, and an unregistered type writes nothing
+ */
+
+/** Compile the api sources for this test, as the route tests of this folder do. */
+registerHooks({
+  load(url, context, nextLoad) {
+    if (url.endsWith('.ts') && url.includes('/api/src/')) {
+      const file = fileURLToPath(url);
+      const { code } = esbuild.transformSync(readFileSync(file, 'utf8'), {
+        loader: 'ts',
+        format: 'esm',
+        target: 'node22',
+        tsconfigRaw: {
+          compilerOptions: {
+            experimentalDecorators: true,
+            useDefineForClassFields: false,
+          },
+        },
+        sourcefile: file,
+      });
+      return { format: 'module', shortCircuit: true, source: code };
+    }
+    return nextLoad(url, context);
+  },
+});
+
+const require = createRequire(import.meta.url);
+const { HttpException } = require('@nestjs/common');
+
+const CUSTOMER = 'C0123456';
+const ACTOR = '22222222-2222-4222-8222-222222222222';
+const CORRELATION = '33333333-3333-4333-8333-333333333333';
+const TYPE = 'deviceUpdate';
+const WORKFLOW = 'job_execution';
+const CREATED_ON = '2026-12-11T15:04:05.000Z';
+
+let module;
+let registry;
+let root;
+const roots = [];
+
+before(async () => {
+  [module, registry] = await Promise.all([
+    import('../../app/jobs/job-start.ts'),
+    import('../../app/jobs/job-workflows.ts'),
+  ]);
+});
+
+after(async () => {
+  for (const folder of roots)
+    await rm(folder, { recursive: true, force: true });
+});
+
+/** A fresh job root, so one case never reads the files of another. */
+async function jobRoot() {
+  const folder = await mkdtemp(join(tmpdir(), 'cc-job-start-'));
+  roots.push(folder);
+  return folder;
+}
+
+/** A database double that records one `cc.create_job` call and answers or throws. */
+function database(answer, events) {
+  const calls = [];
+  return {
+    calls,
+    connection: {
+      async query(text, values) {
+        calls.push({ text, values });
+        events.push('create');
+        const result =
+          typeof answer === 'function' ? answer(values[3]) : answer;
+        if (result instanceof Error) throw result;
+        return { rows: [{ result }] };
+      },
+    },
+  };
+}
+
+/** The orchestration double of one start. */
+function orchestration(events, answer = 'kestra-execution') {
+  const calls = [];
+  return {
+    calls,
+    async startJobExecution(input) {
+      events.push('start');
+      calls.push(input);
+      if (answer instanceof Error) throw answer;
+      return answer;
+    },
+  };
+}
+
+const session = { identity: { id: ACTOR, permissionVersion: 3 } };
+
+/** The answer of `cc.create_job` for one job. */
+function created(jobId, over = {}) {
+  return {
+    jobId,
+    displayId: 'UPD-001',
+    batchSize: 500,
+    createdAt: CREATED_ON,
+    batchConcurrency: 4,
+    ...over,
+  };
+}
+
+/** One start against a fresh root. */
+async function start(over = {}) {
+  const location = over.location ?? (await jobRoot());
+  const events = [];
+  const jobs = over.database ?? database((jobId) => created(jobId), events);
+  const orchestrator = over.orchestration ?? orchestration(events);
+  const service = new module.JobStart({
+    database: jobs,
+    orchestration: orchestrator,
+    location,
+    installerBatchConcurrency: over.installerBatchConcurrency ?? 6,
+    workflows: over.workflows ?? new Map([[TYPE, WORKFLOW]]),
+  });
+  const input = {
+    session,
+    customerId: CUSTOMER,
+    type: over.type ?? TYPE,
+    options: { location: 'PS101 - Room 12' },
+    data: { devices: [{ 12345: { location: 'Room 11' } }] },
+    targetCount: 1,
+    targetOrgUnitPaths: ['/Schools/A'],
+    correlationId: CORRELATION,
+    ...over.input,
+  };
+  return { service, input, events, jobs, orchestrator, location };
+}
+
+/** The jobConfig of one job, or undefined when the file is absent. */
+async function jobConfig(location, jobId) {
+  try {
+    const text = await readFile(
+      join(location, 'jobs', jobId, 'jobConfig.json'),
+      'utf8',
+    );
+    return { text, value: JSON.parse(text) };
+  } catch (error) {
+    assert.equal(error.code, 'ENOENT', error.message);
+    return undefined;
+  }
+}
+
+test('G17: the production registry holds no job type', () => {
+  assert.equal(registry.JOB_WORKFLOWS.size, 0);
+});
+
+test('the registry is a list that one family module extends', async () => {
+  registry.defineJobWorkflows([['deviceImport', 'job_execution']]);
+  assert.equal(registry.JOB_WORKFLOWS.get('deviceImport'), 'job_execution');
+  // A second registration of the same type is a programming fault, not a silent override.
+  assert.throws(
+    () => registry.defineJobWorkflows([['deviceImport', 'job_execution']]),
+    /registered twice/,
+  );
+  const { service, input } = await start({
+    type: 'deviceImport',
+    workflows: registry.JOB_WORKFLOWS,
+  });
+  // The start reads the extended list, so a family module needs one import line only.
+  const answer = await service.start(input);
+  assert.match(answer.jobId, /^[0-9a-f-]{36}$/);
+  // This case is the only writer of the production list, so it leaves it as it found it.
+  registry.JOB_WORKFLOWS.delete('deviceImport');
+  assert.equal(registry.JOB_WORKFLOWS.size, 0);
+});
+
+test('G17: no production source calls JobStart.start', async () => {
+  // The registry is empty and no route reaches the start path in this card. A caller would make
+  // a type of this card live before its family slice lands.
+  const root = fileURLToPath(new URL('../../', import.meta.url));
+  const files = [];
+  const walk = async (folder) => {
+    for (const entry of await readdir(folder, { withFileTypes: true })) {
+      const path = join(folder, entry.name);
+      if (entry.isDirectory()) await walk(path);
+      else if (entry.name.endsWith('.ts')) files.push(path);
+    }
+  };
+  await walk(root);
+  const callers = [];
+  for (const file of files) {
+    const source = await readFile(file, 'utf8');
+    if (!source.includes('JobStart')) continue;
+    const relative = file.slice(root.length);
+    if (relative.endsWith('jobs/job-start.ts')) continue;
+    const isModule = relative.endsWith('jobs/jobs.module.ts');
+    // The module registers the provider. Nothing else may name the class, and no source may call
+    // its start method.
+    assert.equal(
+      /new JobStart|JobStart\.start|\.start\(/.test(source) && !isModule,
+      false,
+      `${relative} reaches the start path`,
+    );
+    callers.push(relative.slice(relative.indexOf('jobs/')));
+  }
+  assert.deepEqual(callers.sort(), ['jobs/jobs.module.ts']);
+});
+
+test('G17: an unregistered type answers 409 and writes nothing', async () => {
+  const { service, input, events, jobs, location } = await start({
+    type: 'deviceStatus',
+  });
+  await assert.rejects(service.start(input), (error) => {
+    assert.ok(error instanceof HttpException);
+    assert.equal(error.getStatus(), 409);
+    assert.deepEqual(error.getResponse(), { reason: 'job-type-unavailable' });
+    return true;
+  });
+  assert.equal(
+    jobs.calls.length,
+    0,
+    'An unregistered type calls no job function.',
+  );
+  assert.deepEqual(events, []);
+  await assert.rejects(access(join(location, 'jobs')), { code: 'ENOENT' });
+});
+
+test('G9: the job row lands before jobConfig, and jobConfig before the start', async () => {
+  const { service, input, events, location } = await start({
+    jobId: '11111111-1111-4111-8222-333333333333',
+  });
+  const answer = await service.start(input);
+  const jobId = answer.jobId;
+  assert.deepEqual(events, ['create', 'start']);
+  const config = await jobConfig(location, jobId);
+  assert.ok(config, 'The start wrote jobConfig.');
+  // The file carries one JSON document and a trailing newline (design 5.1).
+  assert.match(config.text, /\n$/);
+  assert.equal(config.text.trimEnd().includes('\n'), false);
+});
+
+test('G10: jobConfig holds the exact design 5.3 key set and the row batch size', async () => {
+  const { service, input, location } = await start({
+    database: database((jobId) => created(jobId, { batchSize: 250 }), []),
+  });
+  const answer = await service.start(input);
+  const { value } = await jobConfig(location, answer.jobId);
+  assert.deepEqual(Object.keys(value).sort(), [
+    'batchSize',
+    'correlationId',
+    'createdBy',
+    'createdOn',
+    'customerId',
+    'data',
+    'jobId',
+    'options',
+    'type',
+  ]);
+  assert.equal(value.type, TYPE);
+  assert.equal(value.createdBy, ACTOR);
+  assert.equal(value.createdOn, CREATED_ON);
+  assert.deepEqual(value.options, { location: 'PS101 - Room 12' });
+  assert.deepEqual(value.data, {
+    devices: [{ 12345: { location: 'Room 11' } }],
+  });
+  assert.equal(value.jobId, answer.jobId);
+  assert.equal(value.customerId, CUSTOMER);
+  // The batch size is the row value, never a constant.
+  assert.equal(value.batchSize, 250);
+  assert.equal(value.correlationId, CORRELATION);
+});
+
+test('the start answers the job, its display ID, and the Kestra execution', async () => {
+  const { service, input, jobs } = await start();
+  const answer = await service.start(input);
+  assert.equal(answer.jobId, jobs.calls[0].values[3]);
+  assert.match(answer.jobId, /^[0-9a-f-]{36}$/);
+  assert.equal(answer.displayId, 'UPD-001');
+  assert.equal(answer.kestraExecutionId, 'kestra-execution');
+});
+
+test('the start passes the new job ID and the installer value to cc.create_job', async () => {
+  const { service, input, jobs } = await start({
+    installerBatchConcurrency: 7,
+  });
+  const answer = await service.start(input);
+  assert.equal(jobs.calls.length, 1);
+  const [call] = jobs.calls;
+  assert.match(
+    call.text,
+    /cc\.create_job\(\$1,\$2,\$3,\$4,\$5,\$6,\$7,\$8,\$9,\$10,\$11\)/,
+  );
+  assert.deepEqual(call.values, [
+    ACTOR,
+    3,
+    CUSTOMER,
+    answer.jobId,
+    TYPE,
+    WORKFLOW,
+    1,
+    ['/Schools/A'],
+    CORRELATION,
+    7,
+    null,
+  ]);
+});
+
+test('the start passes the chosen action to cc.create_job and keeps it off jobConfig', async () => {
+  const { service, input, jobs, location } = await start({
+    input: { action: 'annotated-location' },
+  });
+  const answer = await service.start(input);
+  assert.equal(jobs.calls[0].values[10], 'annotated-location');
+  // The action is job metadata of the row, not job data of the file (design 5.3 key set).
+  const { value } = await jobConfig(location, answer.jobId);
+  assert.equal(Object.hasOwn(value, 'action'), false);
+});
+
+test('the start passes the row batch concurrency to the workflow start', async () => {
+  const { service, input, orchestrator } = await start({
+    database: database((jobId) => created(jobId, { batchConcurrency: 15 }), []),
+  });
+  const answer = await service.start(input);
+  assert.deepEqual(orchestrator.calls, [
+    {
+      customerId: CUSTOMER,
+      jobId: answer.jobId,
+      correlationId: CORRELATION,
+      batchConcurrency: 15,
+    },
+  ]);
+});
+
+test('a refused create answers 403 permission-changed and leaves no file', async () => {
+  const refusal = Object.assign(new Error('refused'), {
+    code: '22023',
+    detail: 'permission-changed',
+  });
+  const { service, input, events, location } = await start({
+    database: database(refusal, []),
+  });
+  await assert.rejects(service.start(input), (error) => {
+    assert.equal(error.getStatus(), 403);
+    assert.deepEqual(error.getResponse(), { reason: 'permission-changed' });
+    return true;
+  });
+  assert.deepEqual(events, []);
+  await assert.rejects(access(join(location, 'jobs')), { code: 'ENOENT' });
+});
+
+test('a type without a row answers 409 job-type-unavailable', async () => {
+  const refusal = Object.assign(new Error('unavailable'), {
+    code: '22023',
+    detail: 'job-type-unavailable',
+  });
+  const { service, input, events } = await start({
+    database: database(refusal, []),
+  });
+  await assert.rejects(service.start(input), (error) => {
+    assert.equal(error.getStatus(), 409);
+    assert.deepEqual(error.getResponse(), { reason: 'job-type-unavailable' });
+    return true;
+  });
+  assert.deepEqual(events, []);
+});
+
+test('a failed jobConfig write answers 503 job-store-unavailable and starts nothing', async () => {
+  const { service, input, events } = await start({
+    location: join(tmpdir(), 'no-such-job-root-cc'),
+  });
+  await assert.rejects(service.start(input), (error) => {
+    assert.equal(error.getStatus(), 503);
+    assert.deepEqual(error.getResponse(), { reason: 'job-store-unavailable' });
+    return true;
+  });
+  assert.deepEqual(events, ['create']);
+});
+
+test('a failed Kestra start answers 503 orchestration-unavailable', async () => {
+  const failure = new Error('kestra down');
+  const { service, input, jobs, location } = await start({
+    database: database((jobId) => created(jobId), []),
+    orchestration: orchestration([], failure),
+  });
+  await assert.rejects(service.start(input), (error) => {
+    assert.equal(error.getStatus(), 503);
+    assert.deepEqual(error.getResponse(), {
+      reason: 'orchestration-unavailable',
+    });
+    return true;
+  });
+  // The job row and jobConfig stay, and the row holds no execution (open point 2).
+  assert.equal(jobs.calls.length, 1);
+  const jobId = jobs.calls[0].values[3];
+  assert.ok(await jobConfig(location, jobId), 'The start wrote jobConfig.');
+});
+
+test('a malformed target count answers 400 before any call', async () => {
+  const { service, input, jobs } = await start({
+    input: { targetCount: 0 },
+  });
+  await assert.rejects(service.start(input), (error) => {
+    assert.equal(error.getStatus(), 400);
+    return true;
+  });
+  assert.equal(jobs.calls.length, 0);
+});

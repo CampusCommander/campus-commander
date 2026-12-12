@@ -23,6 +23,8 @@ const flows = [
   'device-update-reconcile.yaml',
   'job-batch.yaml',
   'device-command-poll.yaml',
+  'job-execution-batch.yaml',
+  'job-execution.yaml',
 ];
 const runtime = JSON.parse(
   await readFile('deployment/kestra/runtime.json', 'utf8'),
@@ -205,6 +207,8 @@ async function startFixture() {
       `${stubDirectory}:/stub`,
       '-e',
       'STUB_LOG=/stub/requests.jsonl',
+      '-e',
+      `STUB_DISPATCH_TOKEN=${dispatchSecret}`,
       nodeImage,
       'node',
       '/stub/stub-dispatch.mjs',
@@ -281,6 +285,22 @@ async function startFixture() {
         });
         assert.equal(response.status, 200, `Upload ${name}`);
       },
+      /** Upload a flow body that the test changed, to prove what a change reaches. */
+      async uploadText(yaml) {
+        // The flow exists, so Kestra takes an update as a PUT of its ID (design 6.4 step 2).
+        const response = await fetch(
+          `${origin}/api/v1/main/flows/campus.application/job_execution_batch`,
+          {
+            method: 'PUT',
+            headers: {
+              authorization,
+              'content-type': 'application/x-yaml',
+            },
+            body: yaml,
+          },
+        );
+        assert.equal(response.status, 200, 'Upload the changed flow');
+      },
       async start(flowId, inputs) {
         const form = new FormData();
         for (const [key, value] of Object.entries(inputs))
@@ -308,6 +328,15 @@ async function startFixture() {
           { headers: { authorization }, signal: AbortSignal.timeout(5000) },
         );
         return response.json();
+      },
+      /** Set the scenario of one job before its start (the control route of the stub). */
+      async scenario(jobId, scenario) {
+        const response = await fetch(`${stubOrigin}/control`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ jobId, scenario }),
+        });
+        assert.equal(response.status, 200, `The scenario of ${jobId}`);
       },
       async records() {
         const text = await readFile(
@@ -576,4 +605,412 @@ test('a reconcile start without its batch or its verify attempt is refused', asy
       `A refused start without ${field} sends no dispatch request.`,
     );
   }
+});
+
+// ---------------------------------------------------------------------------------------------
+// Slice 5: the generic job workflow. `job_execution` runs `begin`, `split`, one batch subflow per
+// batch, and `finalize`, and the batch subflow runs the steps of the split answer in order.
+// ---------------------------------------------------------------------------------------------
+
+/** Every step request of one run, in log order. */
+const stepCalls = (records) =>
+  records.filter((record) => record.path === '/dispatch/job-step');
+
+/** The keys of one step form of the frame (slice 4 names). */
+const STEP_KEYS = {
+  begin: ['correlationId', 'customerId', 'jobId', 'kestraExecutionId', 'step'],
+  split: ['correlationId', 'customerId', 'executionId', 'jobId', 'step'],
+  step: [
+    'attempt',
+    'batch',
+    'correlationId',
+    'customerId',
+    'executionId',
+    'jobId',
+    'step',
+  ],
+  finalize: [
+    'correlationId',
+    'customerId',
+    'executionId',
+    'failed',
+    'jobId',
+    'step',
+  ],
+};
+
+/** The form of one recorded call. */
+const formOf = (call) =>
+  call.body.step === 'begin'
+    ? 'begin'
+    : call.body.step === 'split'
+      ? 'split'
+      : call.body.step === 'finalize'
+        ? 'finalize'
+        : 'step';
+
+/** One job execution of the pattern, waited to its terminal state. */
+async function runJob(scenario, expected = 'SUCCESS') {
+  assert.ok(fixture, 'The Kestra fixture did not start.');
+  const jobId = randomUUID();
+  const correlationId = randomUUID();
+  await fixture.scenario(jobId, { delay: 120, itemsPerBatch: 2, ...scenario });
+  const before = (await fixture.records()).length;
+  const executionId = await fixture.start('job_execution', {
+    customerId: 'C0123456',
+    jobId,
+    correlationId,
+  });
+  await fixture.waitForState(executionId, expected);
+  return {
+    jobId,
+    correlationId,
+    executionId,
+    calls: stepCalls((await fixture.records()).slice(before)),
+  };
+}
+
+test('job_execution runs five batches of two steps in order with the bearer token', async () => {
+  const { jobId, correlationId, executionId, calls } = await runJob({
+    batches: 5,
+    steps: ['updateApiData', 'updateEntityCache'],
+  });
+  // One begin, one split, two step calls per batch, one finalize.
+  assert.equal(
+    calls.length,
+    13,
+    JSON.stringify(calls.map((call) => call.body)),
+  );
+  assert.deepEqual(calls.map(formOf), [
+    'begin',
+    'split',
+    ...Array.from({ length: 5 }, () => ['step', 'step']).flat(),
+    'finalize',
+  ]);
+  // G1: every request carries the token, and the stub wrote the boolean only.
+  for (const call of calls) assert.equal(call.authorized, true, call.path);
+  // G2: each body holds exactly the keys of its step form, so no item data and no job config.
+  for (const call of calls) {
+    const keys = Object.keys(call.body).sort();
+    const expected = [...STEP_KEYS[formOf(call)]];
+    if (formOf(call) === 'finalize') {
+      // The main finalize names no failure flag: the errors task owns that key.
+      assert.deepEqual(
+        keys,
+        expected.filter((key) => key !== 'failed'),
+      );
+    } else assert.deepEqual(keys, expected);
+    assert.equal(call.body.customerId, 'C0123456');
+    assert.equal(call.body.jobId, jobId);
+    assert.equal(call.body.correlationId, correlationId);
+  }
+  // G4: the begin answer reaches every later call, and its Kestra ID is the execution itself.
+  const [begin] = calls;
+  assert.equal(begin.body.kestraExecutionId, executionId);
+  const execution = calls[1].body.executionId;
+  assert.match(execution, /^execution-\d{3}$/);
+  for (const call of calls.slice(1))
+    assert.equal(call.body.executionId, execution, formOf(call));
+  // G4: the batch number arrives as a JSON number, and each batch runs once.
+  const steps = calls.filter((call) => formOf(call) === 'step');
+  assert.equal(steps.length, 10);
+  for (const batch of [0, 1, 2, 3, 4]) {
+    const ofBatch = steps.filter((call) => call.body.batch === batch);
+    // G3: the two steps of one batch run in the order of the split list, one at a time.
+    assert.deepEqual(
+      ofBatch.map((call) => call.body.step),
+      ['updateApiData', 'updateEntityCache'],
+      `batch ${batch}`,
+    );
+    assert.ok(
+      ofBatch[0].endedAt <= ofBatch[1].startedAt,
+      `batch ${batch} ran its steps together`,
+    );
+  }
+  // G3: finalize starts after the last batch call ends.
+  assert.ok(
+    calls.at(-1).startedAt >= Math.max(...steps.map((call) => call.endedAt)),
+    'finalize started before the last batch call ended',
+  );
+  assert.equal(calls.at(-1).body.step, 'finalize');
+});
+
+test('job_execution runs an empty job through begin, split, and finalize only', async () => {
+  const { calls } = await runJob({ batches: 0, steps: ['updateApiData'] });
+  assert.deepEqual(
+    calls.map(formOf),
+    ['begin', 'split', 'finalize'],
+    JSON.stringify(calls.map((call) => call.body)),
+  );
+});
+
+test('a retried step call repeats the failed call and carries its attempt field', async () => {
+  const { calls } = await runJob({
+    batches: 2,
+    steps: ['updateApiData', 'updateEntityCache'],
+    fail: { batch: 1, step: 'updateEntityCache', calls: 1, status: 503 },
+  });
+  const retried = calls.filter(
+    (call) =>
+      formOf(call) === 'step' &&
+      call.body.batch === 1 &&
+      call.body.step === 'updateEntityCache',
+  );
+  assert.equal(retried.length, 2, 'Kestra repeated the one failed call once.');
+  assert.equal(retried[0].status, 503);
+  assert.equal(retried[1].status, 200);
+  // G5, observed on the pinned image: Kestra 1.3.37 clears the task attempt list before the first
+  // retry, so `taskrun.attemptsCount` still answers 0 in that call. The next retry answers 1. The
+  // worker frame releases the claim of the attempt that failed after it (review R1), so the
+  // repeated call of the same attempt recovers the batch and runs it. A live duplicate stays
+  // refused as 409 `step-busy` while the owner runs (`worker/src/job-steps-mock-db.test.mjs`).
+  for (const call of retried) assert.equal(typeof call.body.attempt, 'number');
+  assert.equal(retried[1].body.attempt, retried[0].body.attempt);
+});
+
+test('a step call that fails twice after its claim recovers on the third call', async () => {
+  const { calls } = await runJob({
+    batches: 1,
+    steps: ['updateApiData'],
+    fail: { batch: 0, step: 'updateApiData', calls: 2, status: 503 },
+  });
+  const retried = calls.filter(
+    (call) => formOf(call) === 'step' && call.body.step === 'updateApiData',
+  );
+  assert.deepEqual(
+    retried.map((call) => call.status),
+    [503, 503, 200],
+    'the retry policy delivered three calls',
+  );
+  // The pinned 1.3.37 runtime renders the first retry of a task at attempt 0 (ConcurrencyLimit
+  // clears the attempts list) and the next retry at attempt 1. The frame releases 0, and the 040
+  // claim lets the higher attempt take over, so both retries recover.
+  assert.deepEqual(
+    retried.map((call) => call.body.attempt),
+    [0, 0, 1],
+    'the retry policy delivered the runtime attempt values',
+  );
+  assert.equal(calls.at(-1).body.step, 'finalize');
+});
+
+test('a busy step answers 409 step-busy and the batch repeats it before the next step', async () => {
+  const { calls } = await runJob({
+    batches: 1,
+    steps: ['updateApiData', 'updateEntityCache'],
+    fail: { batch: 0, step: 'updateApiData', calls: 1, status: 409 },
+  });
+  const first = calls.filter(
+    (call) => formOf(call) === 'step' && call.body.step === 'updateApiData',
+  );
+  // Ruling 6: the flow never starts the next step on a busy answer, so it repeats the same step.
+  assert.equal(first.length, 2, 'the busy call was repeated once');
+  assert.equal(first[0].status, 409);
+  assert.deepEqual(first[0].answer, { error: 'step-busy' });
+  assert.equal(first[1].status, 200);
+  const next = calls.find(
+    (call) => formOf(call) === 'step' && call.body.step === 'updateEntityCache',
+  );
+  assert.ok(next, 'the next step ran');
+  assert.ok(
+    next.startedAt >= first[1].endedAt,
+    'the next step started after the repeated step ended',
+  );
+});
+
+test('a failing batch ends the job execution FAILED with one finalize of failed true', async () => {
+  const { calls } = await runJob(
+    {
+      batches: 2,
+      steps: ['updateApiData'],
+      fail: { batch: 0, step: 'updateApiData', calls: 99, status: 503 },
+    },
+    'FAILED',
+  );
+  // G6: the errors branch posts one finalize with `failed: true`, and no main finalize runs.
+  const finalizes = calls.filter((call) => formOf(call) === 'finalize');
+  assert.equal(
+    finalizes.length,
+    1,
+    JSON.stringify(finalizes.map((c) => c.body)),
+  );
+  assert.equal(finalizes[0].body.failed, true);
+  // The one failed batch retried, and every retry of it answered 503 (Kestra re-sends an in-flight
+  // call after the flow ends, so the count is a floor, not an exact value).
+  const failed = calls.filter(
+    (call) =>
+      formOf(call) === 'step' && call.body.batch === 0 && call.status === 503,
+  );
+  assert.ok(
+    failed.length >= 3,
+    `The step call used ${failed.length} attempts of its three.`,
+  );
+  // The other batch still ran, and the end branch followed the last call.
+  assert.ok(
+    calls.some((call) => formOf(call) === 'step' && call.body.batch === 1),
+    'the second batch ran',
+  );
+  assert.ok(
+    finalizes[0].startedAt >=
+      Math.max(
+        ...calls
+          .filter((call) => call !== finalizes[0])
+          .map((call) => call.endedAt),
+      ),
+    'the end branch started after the last batch call',
+  );
+});
+
+test('three jobs of four batches hold the pool of three and the per-job limit of two', async () => {
+  assert.ok(fixture, 'The Kestra fixture did not start.');
+  const runs = [];
+  const before = (await fixture.records()).length;
+  for (let index = 0; index < 3; index += 1) {
+    const jobId = randomUUID();
+    const correlationId = randomUUID();
+    await fixture.scenario(jobId, {
+      batches: 4,
+      steps: ['updateApiData'],
+      itemsPerBatch: 2,
+      delay: 400,
+    });
+    runs.push({
+      jobId,
+      executionId: await fixture.start('job_execution', {
+        customerId: 'C0123456',
+        jobId,
+        correlationId,
+      }),
+    });
+  }
+  for (const run of runs)
+    await fixture.waitForState(run.executionId, 'SUCCESS');
+  // One job alone may still use at most two of the three pool slots.
+  const alone = randomUUID();
+  await fixture.scenario(alone, {
+    batches: 4,
+    steps: ['updateApiData'],
+    itemsPerBatch: 2,
+    delay: 400,
+  });
+  const aloneExecution = await fixture.start('job_execution', {
+    customerId: 'C0123456',
+    jobId: alone,
+    correlationId: randomUUID(),
+  });
+  await fixture.waitForState(aloneExecution, 'SUCCESS');
+  const calls = stepCalls((await fixture.records()).slice(before)).filter(
+    (call) => formOf(call) === 'step',
+  );
+  // G7: at no moment do more than three batch calls run, nor more than two of one job.
+  const events = calls
+    .flatMap((call) => [
+      { at: call.startedAt, delta: 1, jobId: call.body.jobId },
+      { at: call.endedAt, delta: -1, jobId: call.body.jobId },
+    ])
+    .sort((left, right) => left.at - right.at || left.delta - right.delta);
+  let running = 0;
+  const perJob = new Map();
+  let most = 0;
+  for (const event of events) {
+    running += event.delta;
+    perJob.set(event.jobId, (perJob.get(event.jobId) ?? 0) + event.delta);
+    most = Math.max(most, running);
+    assert.ok(
+      perJob.get(event.jobId) <= 2,
+      `one job ran ${perJob.get(event.jobId)} batch calls together`,
+    );
+  }
+  assert.ok(most <= 3, `${most} batch calls ran together`);
+  assert.equal(calls.length, 16, 'each of the sixteen batches ran once');
+});
+
+test('a changed pool reaches a running job and a queued execution', async () => {
+  assert.ok(fixture, 'The Kestra fixture did not start.');
+  const original = await flowSource('job-execution-batch.yaml');
+  const changed = original.replace('  limit: 3', '  limit: 1');
+  assert.notEqual(changed, original, 'the batch flow holds the pool limit');
+  const together = (calls) => {
+    const events = calls
+      .flatMap((call) => [
+        { at: call.startedAt, delta: 1 },
+        { at: call.endedAt, delta: -1 },
+      ])
+      .sort((left, right) => left.at - right.at || left.delta - right.delta);
+    let most = 0;
+    let count = 0;
+    for (const event of events) {
+      count += event.delta;
+      most = Math.max(most, count);
+    }
+    return most;
+  };
+  const start = (jobId) =>
+    fixture.start('job_execution', {
+      customerId: 'C0123456',
+      jobId,
+      correlationId: randomUUID(),
+    });
+  const job = async (batches, delay) => {
+    const jobId = randomUUID();
+    await fixture.scenario(jobId, {
+      batches,
+      steps: ['updateApiData'],
+      itemsPerBatch: 2,
+      delay,
+    });
+    return { jobId, executionId: await start(jobId) };
+  };
+  const callsOf = async (jobId) =>
+    stepCalls(await fixture.records()).filter(
+      (call) => formOf(call) === 'step' && call.body.jobId === jobId,
+    );
+
+  // Phase 1: a job that is running when the flow changes.
+  const first = await job(12, 700);
+  await new Promise((resolve) => setTimeout(resolve, 900));
+  await fixture.uploadText(changed);
+  const changedAt = Date.now();
+  await fixture.waitForState(first.executionId, 'SUCCESS');
+  const firstCalls = await callsOf(first.jobId);
+  const runningAfterChange = together(
+    firstCalls.filter((call) => call.startedAt >= changedAt),
+  );
+
+  // Phase 2: an execution that queued before the flow changed.
+  await fixture.uploadText(original);
+  const second = await job(6, 700);
+  const third = await job(6, 700);
+  await new Promise((resolve) => setTimeout(resolve, 400));
+  await fixture.uploadText(changed);
+  await fixture.waitForState(second.executionId, 'SUCCESS');
+  await fixture.waitForState(third.executionId, 'SUCCESS');
+  const thirdCalls = await callsOf(third.jobId);
+
+  // Phase 3: a start after the change reads the new number.
+  const fourth = await job(3, 500);
+  await fixture.waitForState(fourth.executionId, 'SUCCESS');
+  const fourthCalls = await callsOf(fourth.jobId);
+  // Restore the flow so every later case reads the pool of three.
+  await fixture.uploadText(original);
+  // The facts of ruling 5, observed on the pinned image: a changed flow limit reaches a job
+  // that is already running, an execution that queued before the change, and every later
+  // start. Kestra keys the flow concurrency by flow ID, not by the revision of the execution.
+  assert.equal(
+    runningAfterChange,
+    1,
+    'a running job reads the changed limit for batches that have not started',
+  );
+  assert.equal(
+    together(thirdCalls),
+    1,
+    'an execution that queued before the change reads the changed limit',
+  );
+  assert.equal(
+    together(fourthCalls),
+    1,
+    'a start after the change reads the changed limit',
+  );
+  assert.equal(firstCalls.length, 12);
+  assert.equal(thirdCalls.length, 6);
+  assert.equal(fourthCalls.length, 3);
 });

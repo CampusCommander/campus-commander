@@ -18,6 +18,7 @@ import {
 } from './jobs';
 import type { JobBatchCancel } from './job-batch-cancel';
 import type { JobBatchReconcile } from './job-batch-reconcile';
+import type { JobExecutionCancel } from './job-execution-cancel';
 
 /**
  * The route switch of the device write jobs (fan-out addendum section 10.3, card B9b). Each route
@@ -88,6 +89,8 @@ export interface JobRouteSwitchOptions {
   jobs: JobRouteSwitchJobs;
   reads: JobRouteSwitchReads;
   batchCancel: Pick<JobBatchCancel, 'cancel'>;
+  /** The cancel of a new-model job. A caller that routes no such job omits it. */
+  executionCancel?: Pick<JobExecutionCancel, 'cancel'>;
   batchReconcile: Pick<JobBatchReconcile, 'reconcile'>;
 }
 
@@ -100,16 +103,27 @@ function pipelineJob(job: Record<string, unknown> | undefined): boolean {
   );
 }
 
+/** True when the header names a job of the new execution model (design 4.1). */
+function executionJob(job: Record<string, unknown> | undefined): boolean {
+  return job !== undefined && job['type'] !== null && job['type'] !== undefined;
+}
+
 export class JobRouteSwitch {
   private readonly jobs: JobRouteSwitchJobs;
   private readonly reads: JobRouteSwitchReads;
   private readonly batchCancel: Pick<JobBatchCancel, 'cancel'>;
+  private readonly executionCancel: Pick<JobExecutionCancel, 'cancel'>;
   private readonly batchReconcile: Pick<JobBatchReconcile, 'reconcile'>;
 
   constructor(options: JobRouteSwitchOptions) {
     this.jobs = options.jobs;
     this.reads = options.reads;
     this.batchCancel = options.batchCancel;
+    this.executionCancel = options.executionCancel ?? {
+      cancel: async () => {
+        throw new Error('The job execution cancel route is not configured.');
+      },
+    };
     this.batchReconcile = options.batchReconcile;
   }
 
@@ -185,6 +199,13 @@ export class JobRouteSwitch {
     correlationId: string,
   ): Promise<JobSummary> {
     const job = await this.jobs.header(session, customerId, displayId);
+    if (executionJob(job))
+      return this.executionCancel.cancel(
+        session,
+        customerId,
+        displayId,
+        correlationId,
+      );
     if (pipelineJob(job))
       return this.batchCancel.cancel(
         session,

@@ -12,6 +12,24 @@ import {
 } from '../configuration/service-http';
 import { protectSecretValue } from '../error-log';
 
+/** The flow-level pool of `deployment/kestra/job-execution-batch.yaml`. */
+const batchPool = /^(concurrency:\n {2}limit: )\d+$/m;
+
+/** The per-job batch limit of `deployment/kestra/job-execution.yaml`. */
+const jobBatchLimit = /^( {4}concurrencyLimit: )\d+$/m;
+
+/**
+ * Write the effective "Parallel batches" setting into one of the two job flows (design section 12
+ * Q6, eng-lead ruling 5). Kestra 1.3.37 accepts a fixed integer in both fields, so the API
+ * substitutes the number at each upload. A flow without either field stops the start.
+ */
+export function withJobConcurrency(flow: string, limit: number): string {
+  const pattern = batchPool.test(flow) ? batchPool : jobBatchLimit;
+  if (!pattern.test(flow))
+    throw new Error('The flow holds no batch concurrency field.');
+  return flow.replace(pattern, `$1${limit}`);
+}
+
 @Injectable()
 export class OrchestrationService {
   constructor(private readonly configuration: ConfigurationService) {}
@@ -52,12 +70,25 @@ export class OrchestrationService {
     return true;
   }
 
-  /** Create or update one repository flow before each execution. */
-  private async deployFlow(file: string, id: string) {
-    const flow = await readFile(
+  /**
+   * Create or update one repository flow before each execution. The batch-mode flows take the
+   * effective "Parallel batches" setting, because Kestra 1.3.37 accepts a fixed integer in each
+   * concurrency field, so the API substitutes the number at each upload (design section 12 Q6 and
+   * eng-lead ruling 5).
+   */
+  private async deployFlow(
+    file: string,
+    id: string,
+    batchConcurrency?: number,
+  ) {
+    const source = await readFile(
       resolve(process.cwd(), 'deployment/kestra', file),
       'utf8',
     );
+    const flow =
+      batchConcurrency === undefined
+        ? source
+        : withJobConcurrency(source, batchConcurrency);
     const flowPath = `/api/v1/main/flows/campus.application/${id}`;
     let exists = true;
     try {
@@ -190,6 +221,43 @@ export class OrchestrationService {
       batch: String(values.batch),
       attemptId: values.attemptId,
       inputArtifactId: values.inputArtifactId,
+      correlationId: values.correlationId,
+    });
+  }
+
+  /**
+   * Start one execution of one job (design 6.2 and 6.4, slice 5 scope item 4). The batch flow
+   * deploys first, so the job flow always finds its subflow. Both flows take the effective
+   * "Parallel batches" setting in their concurrency fields.
+   */
+  async startJobExecution(input: {
+    customerId: string;
+    jobId: string;
+    correlationId: string;
+    batchConcurrency: number;
+  }): Promise<string> {
+    const values = z
+      .strictObject({
+        customerId: z.string().regex(/^[A-Za-z0-9_-]{1,128}$/),
+        jobId: z.uuid(),
+        correlationId: z.uuid(),
+        // The settings bound of `cc.job_settings_valid` (migration 035).
+        batchConcurrency: z.number().int().min(1).max(64),
+      })
+      .parse(input);
+    await this.deployFlow(
+      'job-execution-batch.yaml',
+      'job_execution_batch',
+      values.batchConcurrency,
+    );
+    await this.deployFlow(
+      'job-execution.yaml',
+      'job_execution',
+      values.batchConcurrency,
+    );
+    return this.execute('job_execution', {
+      customerId: values.customerId,
+      jobId: values.jobId,
       correlationId: values.correlationId,
     });
   }
