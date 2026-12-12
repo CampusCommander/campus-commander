@@ -1451,7 +1451,7 @@ export async function qualifyJobExecutions({ runtime, migrator }) {
       async () => {
         const jobId = await makeJob();
         const { executionId } = await createExecution(jobId, {
-          steps: ['split', 'updateApiData'],
+          steps: ['split', 'updateApiData', 'send'],
         });
         const before = await stateOf(jobId);
         const started = await startStep(executionId, 'split');
@@ -1498,6 +1498,50 @@ export async function qualifyJobExecutions({ runtime, migrator }) {
           startStep(executionId, 'updateApiData', [3, 1]),
           '22023',
         );
+        // An empty batch list is a shape of its own. Its repeat succeeds, and a NULL start over
+        // it refuses. The stored batch_count keeps the empty list apart from an unbatched start.
+        const emptyBefore = await stateOf(jobId);
+        const emptyStart = await startStep(executionId, 'send', []);
+        assert.equal(emptyStart.outcome, 'running');
+        assert.equal(emptyStart.statusChanged, false);
+        await assertChange(jobId, emptyBefore, false);
+        const emptyStep = await adminRow(
+          'SELECT status,batch_count,batches_done FROM cc.job_execution_steps WHERE execution_id=$1 AND step_name=$2',
+          [executionId, 'send'],
+        );
+        assert.equal(emptyStep.status, 'running');
+        assert.equal(emptyStep.batch_count, 0);
+        assert.equal(emptyStep.batches_done, 0);
+        assert.equal(
+          (
+            await adminRow(
+              'SELECT count(*)::int AS count FROM cc.job_execution_batches WHERE execution_id=$1 AND step_name=$2',
+              [executionId, 'send'],
+            )
+          ).count,
+          0,
+        );
+        const emptyState = await stateOf(jobId);
+        const emptyStepRow = await stepText(executionId, 'send');
+        const emptyExecutionRow = await executionText(executionId);
+        const emptyRepeat = await startStep(executionId, 'send', []);
+        assert.equal(emptyRepeat.outcome, 'running');
+        assert.equal(emptyRepeat.publication, null);
+        await assertNoWrite(
+          jobId,
+          () => stepText(executionId, 'send'),
+          emptyState,
+          emptyStepRow,
+        );
+        await assertNoWrite(
+          jobId,
+          () => executionText(executionId),
+          emptyState,
+          emptyExecutionRow,
+        );
+        await rejectCode(startStep(executionId, 'send', null), '22023');
+        await rejectCode(startStep(executionId, 'send', [2]), '22023');
+        assert.equal(await stepText(executionId, 'send'), emptyStepRow);
         await rejectCode(startStep(executionId, 'finalize'), '22023');
       },
     );
@@ -2281,18 +2325,111 @@ export async function qualifyJobExecutions({ runtime, migrator }) {
           [cancelled.executionId, requester],
         );
         await finalizeExecution(cancelled.executionId, 'cancelled', 0, 0);
-        const statuses = await admin(
-          'SELECT status FROM cc.job_executions WHERE job_id=ANY($1::uuid[]) ORDER BY job_id,number',
-          [[jobId, failedJob, cancelledJob]],
-        );
-        assert.deepEqual(statuses.map(({ status }) => status).sort(), [
-          'cancelled',
+        // An awaiting-devices execution takes each terminal status through finalize. The two
+        // success statuses need every step closed first; the others close their open children.
+        const awaitingCompletedJob = await makeJob();
+        const awaitingCompleted = await createExecution(awaitingCompletedJob, {
+          kestra: `kestra-${randomUUID()}`,
+        });
+        await startStep(awaitingCompleted.executionId, 'split');
+        await finishStep(awaitingCompleted.executionId, 'split', 'succeeded');
+        await setAwaiting(awaitingCompleted.executionId, true);
+        await finalizeExecution(
+          awaitingCompleted.executionId,
           'completed',
+          2,
+          0,
+        );
+        const awaitingErrorsJob = await makeJob();
+        const awaitingErrors = await createExecution(awaitingErrorsJob, {
+          kestra: `kestra-${randomUUID()}`,
+        });
+        await startStep(awaitingErrors.executionId, 'split');
+        await finishStep(awaitingErrors.executionId, 'split', 'succeeded');
+        await setAwaiting(awaitingErrors.executionId, true);
+        await finalizeExecution(
+          awaitingErrors.executionId,
+          'completed-with-errors',
+          2,
+          1,
+        );
+        const awaitingFailedJob = await makeJob();
+        const awaitingFailed = await createExecution(awaitingFailedJob, {
+          kestra: `kestra-${randomUUID()}`,
+        });
+        await startStep(awaitingFailed.executionId, 'split');
+        await setAwaiting(awaitingFailed.executionId, true);
+        await finalizeExecution(
+          awaitingFailed.executionId,
           'failed',
-        ]);
+          1,
+          2,
+          'network-failure',
+        );
+        const awaitingCancelledJob = await makeJob();
+        const awaitingCancelled = await createExecution(awaitingCancelledJob, {
+          kestra: `kestra-${randomUUID()}`,
+        });
+        await startStep(awaitingCancelled.executionId, 'split');
+        await setAwaiting(awaitingCancelled.executionId, true);
+        await admin(
+          `UPDATE cc.job_executions SET cancel_requested_at=clock_timestamp(),
+            cancel_requested_by=$2 WHERE execution_id=$1`,
+          [awaitingCancelled.executionId, requester],
+        );
+        await finalizeExecution(
+          awaitingCancelled.executionId,
+          'cancelled',
+          0,
+          0,
+        );
+        const statuses = await admin(
+          'SELECT job_id,status,finished_at FROM cc.job_executions WHERE job_id=ANY($1::uuid[]) ORDER BY job_id,number',
+          [
+            [
+              jobId,
+              failedJob,
+              cancelledJob,
+              awaitingCompletedJob,
+              awaitingErrorsJob,
+              awaitingFailedJob,
+              awaitingCancelledJob,
+            ],
+          ],
+        );
+        const byJob = new Map(
+          statuses.map(({ job_id, status, finished_at }) => [
+            job_id,
+            { status, finished_at },
+          ]),
+        );
+        assert.equal(byJob.get(jobId).status, 'completed');
+        assert.equal(byJob.get(failedJob).status, 'failed');
+        assert.equal(byJob.get(cancelledJob).status, 'cancelled');
+        assert.equal(byJob.get(awaitingCompletedJob).status, 'completed');
+        assert.equal(
+          byJob.get(awaitingErrorsJob).status,
+          'completed-with-errors',
+        );
+        assert.equal(byJob.get(awaitingFailedJob).status, 'failed');
+        assert.equal(byJob.get(awaitingCancelledJob).status, 'cancelled');
+        assert.ok(
+          [...byJob.values()].every(({ finished_at }) => finished_at !== null),
+          'every finalized execution holds a finish time',
+        );
       },
     );
 
+    if (failures.length > 0) {
+      process.stderr.write(
+        `job executions: ${failures.length} failing checks: ${failures.join(', ')}\n`,
+      );
+      // The registered lane collects results and prints them; it does not inspect them. A failing
+      // check must fail this suite after cleanup, or the lane reports success over a red check.
+      throw new Error(
+        `job executions: ${failures.length} failing checks: ${failures.join(', ')}`,
+      );
+    }
     return results;
   } finally {
     await clean();
