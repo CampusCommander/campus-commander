@@ -285,6 +285,22 @@ async function startFixture() {
         });
         assert.equal(response.status, 200, `Upload ${name}`);
       },
+      /** Upload a flow body that the test changed, to prove what a change reaches. */
+      async uploadText(yaml) {
+        // The flow exists, so Kestra takes an update as a PUT of its ID (design 6.4 step 2).
+        const response = await fetch(
+          `${origin}/api/v1/main/flows/campus.application/job_execution_batch`,
+          {
+            method: 'PUT',
+            headers: {
+              authorization,
+              'content-type': 'application/x-yaml',
+            },
+            body: yaml,
+          },
+        );
+        assert.equal(response.status, 200, 'Upload the changed flow');
+      },
       async start(flowId, inputs) {
         const form = new FormData();
         for (const [key, value] of Object.entries(inputs))
@@ -880,4 +896,95 @@ test('three jobs of four batches hold the pool of three and the per-job limit of
   }
   assert.ok(most <= 3, `${most} batch calls ran together`);
   assert.equal(calls.length, 16, 'each of the sixteen batches ran once');
+});
+
+test('a changed pool reaches a running job and a queued execution', async () => {
+  assert.ok(fixture, 'The Kestra fixture did not start.');
+  const original = await flowSource('job-execution-batch.yaml');
+  const changed = original.replace('  limit: 3', '  limit: 1');
+  assert.notEqual(changed, original, 'the batch flow holds the pool limit');
+  const together = (calls) => {
+    const events = calls
+      .flatMap((call) => [
+        { at: call.startedAt, delta: 1 },
+        { at: call.endedAt, delta: -1 },
+      ])
+      .sort((left, right) => left.at - right.at || left.delta - right.delta);
+    let most = 0;
+    let count = 0;
+    for (const event of events) {
+      count += event.delta;
+      most = Math.max(most, count);
+    }
+    return most;
+  };
+  const start = (jobId) =>
+    fixture.start('job_execution', {
+      customerId: 'C0123456',
+      jobId,
+      correlationId: randomUUID(),
+    });
+  const job = async (batches, delay) => {
+    const jobId = randomUUID();
+    await fixture.scenario(jobId, {
+      batches,
+      steps: ['updateApiData'],
+      itemsPerBatch: 2,
+      delay,
+    });
+    return { jobId, executionId: await start(jobId) };
+  };
+  const callsOf = async (jobId) =>
+    stepCalls(await fixture.records()).filter(
+      (call) => formOf(call) === 'step' && call.body.jobId === jobId,
+    );
+
+  // Phase 1: a job that is running when the flow changes.
+  const first = await job(12, 700);
+  await new Promise((resolve) => setTimeout(resolve, 900));
+  await fixture.uploadText(changed);
+  const changedAt = Date.now();
+  await fixture.waitForState(first.executionId, 'SUCCESS');
+  const firstCalls = await callsOf(first.jobId);
+  const runningAfterChange = together(
+    firstCalls.filter((call) => call.startedAt >= changedAt),
+  );
+
+  // Phase 2: an execution that queued before the flow changed.
+  await fixture.uploadText(original);
+  const second = await job(6, 700);
+  const third = await job(6, 700);
+  await new Promise((resolve) => setTimeout(resolve, 400));
+  await fixture.uploadText(changed);
+  await fixture.waitForState(second.executionId, 'SUCCESS');
+  await fixture.waitForState(third.executionId, 'SUCCESS');
+  const thirdCalls = await callsOf(third.jobId);
+
+  // Phase 3: a start after the change reads the new number.
+  const fourth = await job(3, 500);
+  await fixture.waitForState(fourth.executionId, 'SUCCESS');
+  const fourthCalls = await callsOf(fourth.jobId);
+  // Restore the flow so every later case reads the pool of three.
+  await fixture.uploadText(original);
+  // The facts of ruling 5, observed on the pinned image: a changed flow limit reaches a job
+  // that is already running, an execution that queued before the change, and every later
+  // start. Kestra keys the flow concurrency by flow ID, not by the revision of the execution.
+  assert.equal(
+    runningAfterChange,
+    1,
+    'a running job reads the changed limit for batches that have not started',
+  );
+  assert.equal(
+    together(thirdCalls),
+    1,
+    'an execution that queued before the change reads the changed limit',
+  );
+  assert.equal(
+    together(fourthCalls),
+    1,
+    'a start after the change reads the changed limit',
+  );
+  assert.equal(firstCalls.length, 12);
+  assert.equal(thirdCalls.length, 6);
+  assert.equal(fourthCalls.length, 3);
 });
