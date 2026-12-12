@@ -203,17 +203,28 @@ Two `first` executions started after the removal, at `22:01:00-05:00` and `22:02
 The trigger search returned the surviving trigger.
 
 Missed runs: the runner stopped Kestra for 197.141 seconds across three cron times.
-It started Kestra and counted the executions whose trigger date is one of the missed minutes.
+It stopped Kestra at `03:02:17.019Z` and started the container at `03:05:30.274Z`.
+The API answered ready at `03:05:34.160Z`.
+It counted the executions whose trigger date is one of the missed minutes.
 
-| `recoverMissedSchedules` | Executions created after restart | Recovered trigger dates | Missed trigger dates      |
-| ------------------------ | -------------------------------- | ----------------------- | ------------------------- |
-| `ALL`                    | 3                                | 3 of 3                  | none                      |
-| `LAST`                   | 1                                | 1 of 3                  | `22:03`, `22:04`          |
-| `NONE`                   | 1                                | 0 of 3                  | `22:03`, `22:04`, `22:05` |
-| default (unset)          | 3                                | 3 of 3                  | none                      |
+| `recoverMissedSchedules` | Executions created after Docker start | Executions created after API readiness | Recovered trigger dates | Missed trigger dates      |
+| ------------------------ | ------------------------------------- | -------------------------------------- | ----------------------- | ------------------------- |
+| `ALL`                    | 4                                     | 3                                      | 3 of 3                  | none                      |
+| `LAST`                   | 2                                     | 1                                      | 1 of 3                  | `22:03`, `22:04`          |
+| `NONE`                   | 1                                     | 1                                      | 0 of 3                  | `22:03`, `22:04`, `22:05` |
+| default (unset)          | 4                                     | 3                                      | 3 of 3                  | none                      |
 
-The "executions created after restart" counter includes the next ordinary minute.
-The recovered and missed counts use the scheduled trigger dates, not that counter.
+The two counters use different cutoffs.
+The after-start column counts every execution that Kestra created at or after `03:05:30.274Z`.
+The after-readiness column counts every execution that Kestra created at or after `03:05:34.160Z`.
+Kestra recovered three executions in the startup gap, before the API answered ready:
+the `ALL` `22:03` row at `03:05:33.972228Z`,
+the `LAST` `22:05` row at `03:05:33.998847Z`, and
+the default `22:03` row at `03:05:33.990785Z`.
+The after-readiness counter excludes those three rows, so it reads `3/1/1/3`.
+The after-start counter includes them, so it reads `4/2/1/4`.
+The recovered and missed counts use the scheduled trigger dates, not either counter.
+Both counters include the next ordinary minute at `22:06`.
 
 | Mechanism                                | Add schedule | Update schedule              | Remove schedule                 | Revision       |
 | ---------------------------------------- | ------------ | ---------------------------- | ------------------------------- | -------------- |
