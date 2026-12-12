@@ -21,6 +21,7 @@ import {
   userAttributeKey,
   userAttributeFailureText,
   type EntityType,
+  type DeprovisionReason,
   type JobAction,
   type JobAttributeRow,
   type JobAttributeRowView,
@@ -53,6 +54,7 @@ import {
   TERMINAL_EXECUTION_STATUSES,
   executionPhase,
   executionProgressCounts,
+  readExecutionDeprovisionReason,
   readExecutionExportFile,
   type ExecutionExportFile,
   type ExecutionStepState,
@@ -1463,7 +1465,11 @@ export class Jobs {
         storedAction === 'deprovision'
           ? storedAction
           : null,
-      deprovisionReason: job['deprovision_reason'] ?? null,
+      deprovisionReason: executionJob
+        ? storedAction === 'deprovision'
+          ? await this.executionDeprovisionReason(job)
+          : null
+        : (job['deprovision_reason'] ?? null),
       targetOrgUnitPaths: job['target_org_unit_paths'] ?? null,
       // The file of an export job (design sections 1 and 6). A Sheet keeps a null size and expiry,
       // and its link comes from the stored spreadsheet ID alone. A new-model export reads the
@@ -1561,6 +1567,27 @@ export class Jobs {
         String(job['job_id']),
         String(job['execution_id']),
       );
+    } catch (error) {
+      if (error instanceof ServiceUnavailableException) throw error;
+      throw new ServiceUnavailableException(
+        { reason: 'job-store-unavailable' },
+        { cause: error },
+      );
+    }
+  }
+
+  /**
+   * The Deprovision reason of one new-model job, from the `options` block of its
+   * `jobConfig.json` (eng-lead ruling E1). Only a typed `deprovision` detail calls this read. The
+   * list, the header, the filters, and the activity panel read no file. A failed store or read
+   * answers 503 `job-store-unavailable`.
+   */
+  private async executionDeprovisionReason(
+    job: Record<string, unknown>,
+  ): Promise<DeprovisionReason> {
+    try {
+      const store = await this.store(this.location);
+      return await readExecutionDeprovisionReason(store, String(job['job_id']));
     } catch (error) {
       if (error instanceof ServiceUnavailableException) throw error;
       throw new ServiceUnavailableException(

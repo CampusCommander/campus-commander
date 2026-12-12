@@ -1,7 +1,13 @@
 import { ServiceUnavailableException } from '@nestjs/common';
-import { resultsPath, type JobFileStore } from '@campus/job-files';
 import {
+  jobConfigPath,
+  resultsPath,
+  type JobFileStore,
+} from '@campus/job-files';
+import {
+  deprovisionReasonSchema,
   jobExportFileFormatSchema,
+  type DeprovisionReason,
   type JobAction,
   type JobPhase,
   type JobPhaseName,
@@ -12,7 +18,8 @@ import { z } from 'zod';
 /**
  * The execution reads of the job list and the job detail (design sections 4.3, 5.6, 5.7, and 14
  * slice 10a). The file holds the one read map of a job type, the two mappings that the summary
- * needs, and the reader of `results.json` outputs.
+ * needs, the reader of `results.json` outputs, and the reader of the Deprovision reason of
+ * `jobConfig.json`.
  *
  * Every function takes the map as a parameter. The production map is the default, so a test
  * passes its own entry.
@@ -20,6 +27,9 @@ import { z } from 'zod';
 
 /** The write cap of `results.json` (`worker/src/job-steps.ts`, design 5.6). */
 export const maximumResultsFileBytes = 256 * 1024 * 1024;
+
+/** The write cap of `jobConfig.json` (`worker/src/job-steps.ts`, design 5.3). */
+export const maximumJobConfigBytes = 64 * 1024 * 1024;
 
 /** The state columns of one step, as one statement of the read map answers them. */
 export interface ExecutionStepState {
@@ -207,6 +217,38 @@ export async function readExecutionExportFile(
       expiresAt: null,
       sheetUrl: outputs.sheetUrl,
     };
+  } catch (error) {
+    throw new ServiceUnavailableException(
+      { reason: 'job-store-unavailable' },
+      { cause: error },
+    );
+  }
+}
+
+/**
+ * Read the Deprovision reason of one new-model job (eng-lead ruling E1). The reason sits in the
+ * `options` block of `jobConfig.json`, and the read keeps the write cap of the same file. The
+ * list, the header, the filters, and the activity panel read no file. A missing file, an
+ * unreadable file, or a missing or invalid reason answers 503 `job-store-unavailable`. The
+ * response contract requires a reason for a Deprovision job and none for another job.
+ */
+export async function readExecutionDeprovisionReason(
+  store: JobFileStore,
+  jobId: string,
+): Promise<DeprovisionReason> {
+  try {
+    const document = await store.readJson(
+      jobConfigPath(jobId),
+      maximumJobConfigBytes,
+    );
+    const block = z
+      .object({
+        options: z.object({ deprovisionReason: deprovisionReasonSchema }),
+      })
+      .safeParse(document);
+    if (!block.success)
+      throw new Error('The job config holds no deprovision reason.');
+    return block.data.options.deprovisionReason;
   } catch (error) {
     throw new ServiceUnavailableException(
       { reason: 'job-store-unavailable' },
