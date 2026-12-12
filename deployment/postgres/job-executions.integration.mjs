@@ -3461,7 +3461,8 @@ export async function qualifyJobExecutions({ runtime, migrator }) {
           const listed = page.jobs.map((job) => job.displayId);
           // The lane holds jobs of earlier suites, so this check names its own two rows.
           assert.ok(
-            listed.includes(own.displayId) && listed.includes(foreign.displayId),
+            listed.includes(own.displayId) &&
+              listed.includes(foreign.displayId),
             `${label} sees every job`,
           );
           assert.equal(
