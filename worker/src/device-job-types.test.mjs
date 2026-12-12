@@ -60,7 +60,9 @@ const contextOf = (over = {}) => ({
   attempt: 0,
   options: { action: 'annotated-location', roundSize: 250 },
   signal: new AbortController().signal,
-  log() {},
+  log(value) {
+    void value;
+  },
   ...over,
 });
 
@@ -72,7 +74,8 @@ function databaseOf(routes) {
     async query(text, values = []) {
       calls.push({ text, values });
       for (const [fragment, answer] of routes)
-        if (text.includes(fragment)) return { rows: await answer(values, text) };
+        if (text.includes(fragment))
+          return { rows: await answer(values, text) };
       throw new Error(`Unexpected statement: ${text}`);
     },
   };
@@ -101,11 +104,23 @@ function readerOf(answers = {}) {
   return {
     calls,
     async patchDevices(credential, customer, writes, signal, options) {
-      calls.push({ name: 'patchDevices', credential, customer, writes, options });
+      calls.push({
+        name: 'patchDevices',
+        credential,
+        customer,
+        writes,
+        options,
+      });
       return answer('patchDevices', writes);
     },
     async changeDeviceStatus(credential, customer, changes, signal, options) {
-      calls.push({ name: 'changeDeviceStatus', credential, customer, changes, options });
+      calls.push({
+        name: 'changeDeviceStatus',
+        credential,
+        customer,
+        changes,
+        options,
+      });
       return answer('changeDeviceStatus', changes);
     },
     async deviceStates(credential, customer, ids, signal, options) {
@@ -154,7 +169,12 @@ function dependenciesOf(over = {}) {
     dependencies: {
       database:
         over.database ??
-        databaseOf([['cc.read_job_step_connection', async () => [{ result: readyConnection }]]]),
+        databaseOf([
+          [
+            'cc.read_job_step_connection',
+            async () => [{ result: readyConnection }],
+          ],
+        ]),
       credential: over.credential ?? credentialOf(),
       reader: over.reader ?? readerOf(),
       publication: over.publication ?? publicationOf(),
@@ -187,9 +207,15 @@ test('the family registers both types through defineJobTypes', () => {
     ]);
     assert.equal(definition.resultStep, 'verifyApiData');
     assert.equal(definition.dataKey, 'devices');
-    assert.equal(typeof definition.handlers.updateApiData.sendRound, 'function');
+    assert.equal(
+      typeof definition.handlers.updateApiData.sendRound,
+      'function',
+    );
     assert.equal(typeof definition.handlers.verifyApiData.verify, 'function');
-    assert.equal(typeof definition.handlers.updateEntityCache.apply, 'function');
+    assert.equal(
+      typeof definition.handlers.updateEntityCache.apply,
+      'function',
+    );
   }
   defineJobTypes(...definitions);
   assert.equal(JOB_TYPES.get('deviceUpdate'), definitions[0]);
@@ -249,7 +275,9 @@ test('updateApiData sends the requested values of one round', async () => {
 test('updateApiData fails an item that Google answers with another value', async () => {
   const reader = readerOf({
     patchDevices: {
-      succeeded: new Map([['d1', [observation({ annotatedLocation: 'Room 99' })]]]),
+      succeeded: new Map([
+        ['d1', [observation({ annotatedLocation: 'Room 99' })]],
+      ]),
       failed: new Map(),
     },
   });
@@ -286,7 +314,9 @@ test('updateApiData opens the credential of the round', async () => {
 
 test('G9: a connection that is not ready sends nothing and fails each item', async () => {
   for (const outcome of ['connection-changed', 'execution-ended']) {
-    const reader = readerOf({ patchDevices: { succeeded: new Map(), failed: new Map() } });
+    const reader = readerOf({
+      patchDevices: { succeeded: new Map(), failed: new Map() },
+    });
     const database = databaseOf([
       ['cc.read_job_step_connection', async () => [{ result: { outcome } }]],
     ]);
@@ -310,7 +340,12 @@ test('updateApiData of the status type sends the frozen action and reason', asyn
       answers: [
         {
           deviceId: 'd1',
-          result: { deviceId: 'd1', outcome: 'succeeded', reason: null, googleReason: null },
+          result: {
+            deviceId: 'd1',
+            outcome: 'succeeded',
+            reason: null,
+            googleReason: null,
+          },
           failure: null,
         },
       ],
@@ -374,7 +409,11 @@ test('verifyApiData waits and settles each unknown item from the read-back', asy
   const reader = readerOf({
     deviceStates: [
       { deviceId: 'd1', status: 'found', device: observation() },
-      { deviceId: 'd2', status: 'found', device: observation({ deviceId: 'd2', notes: 'Other' }) },
+      {
+        deviceId: 'd2',
+        status: 'found',
+        device: observation({ deviceId: 'd2', notes: 'Other' }),
+      },
       { deviceId: 'd3', status: 'missing' },
     ],
   });
@@ -390,7 +429,9 @@ test('verifyApiData waits and settles each unknown item from the read-back', asy
       ],
     },
     [
-      { d1: { annotatedLocation: { before: 'Room 11', requested: 'Room 12' } } },
+      {
+        d1: { annotatedLocation: { before: 'Room 11', requested: 'Room 12' } },
+      },
       { d2: { notes: { before: null, requested: 'New note' } } },
       { d3: { notes: { before: null, requested: 'Removed' } } },
     ],
@@ -409,7 +450,9 @@ test('verifyApiData waits and settles each unknown item from the read-back', asy
 });
 
 test('verifyApiData keeps an item unknown when the read-back cannot run', async () => {
-  const reader = readerOf({ deviceStates: new Error('Google is unavailable.') });
+  const reader = readerOf({
+    deviceStates: new Error('Google is unavailable.'),
+  });
   const { dependencies } = dependenciesOf({ reader });
   const [update] = deviceJobTypes(dependencies);
   const verified = await update.handlers.verifyApiData.verify(
@@ -423,15 +466,15 @@ test('verifyApiData keeps an item unknown when the read-back cannot run', async 
 test('G6: updateEntityCache applies the successes only and publishes them', async () => {
   const cache = publicationOf();
   const database = databaseOf([
-    [
-      'cc.read_job_step_connection',
-      async () => [{ result: readyConnection }],
-    ],
+    ['cc.read_job_step_connection', async () => [{ result: readyConnection }]],
     [
       'cc.apply_device_job_values',
       async () => [{ result: { applied: 2, publication } }],
     ],
-    ['cc.complete_job_publications', async () => [{ result: { completed: 1 } }]],
+    [
+      'cc.complete_job_publications',
+      async () => [{ result: { completed: 1 } }],
+    ],
   ]);
   const { dependencies } = dependenciesOf({ database, publication: cache });
   const [update] = deviceJobTypes(dependencies);
@@ -485,7 +528,9 @@ test('updateEntityCache writes nothing when every item failed', async () => {
   const arrays = await update.handlers.updateEntityCache.apply([], contextOf());
   assert.deepEqual(arrays, { success: [], failure: [] });
   assert.equal(
-    database.calls.some((call) => call.text.includes('cc.apply_device_job_values')),
+    database.calls.some((call) =>
+      call.text.includes('cc.apply_device_job_values'),
+    ),
     false,
   );
 });

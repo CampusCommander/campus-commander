@@ -387,15 +387,17 @@ class DeviceVerifyStep extends DeviceStep implements JobVerifyStep {
     // No unknown entry: no wait and no Google call. The output equals the input.
     if (unknown.length === 0) return input;
     // The requested values of the batch items, so each read-back compares with its request.
-    const requests = new Map(
-      data.map((item) => [deviceIdOf(item), item]),
-    );
+    const requests = new Map(data.map((item) => [deviceIdOf(item), item]));
     // The 30-second wait of write jobs design 5.7, before the first read-back of the batch.
     const waited = await this.wait(context.signal);
     if (!waited) throw new Error('The job step read-back was aborted.');
     const connection = await this.connection(context);
     if (connection.outcome !== 'ready')
-      return mergeVerified(input, unknown, connectionChanged(unknown, connection.outcome));
+      return mergeVerified(
+        input,
+        unknown,
+        connectionChanged(unknown, connection.outcome),
+      );
     let credential: DelegatedCredential;
     try {
       credential = this.open(connection, context.customerId);
@@ -425,7 +427,8 @@ class DeviceVerifyStep extends DeviceStep implements JobVerifyStep {
         );
       } catch {
         // A read-back that cannot run leaves its entries `unknown` (write jobs design 5.7).
-        for (const entry of chunk) settledAnswers.set(deviceIdOf(entry), unknownEntry(entry));
+        for (const entry of chunk)
+          settledAnswers.set(deviceIdOf(entry), unknownEntry(entry));
         if (context.signal.aborted)
           throw new Error('The job step read-back was aborted.');
         continue;
@@ -458,7 +461,8 @@ class DeviceVerifyStep extends DeviceStep implements JobVerifyStep {
     }
     for (const entry of unknown) {
       const settled = settledAnswers.get(deviceIdOf(entry));
-      if (settled === undefined) throw new Error('A verified item answered no entry.');
+      if (settled === undefined)
+        throw new Error('A verified item answered no entry.');
       const { ok, item } = classified(settled);
       if (ok) arrays.success.push(item);
       else failure.push(item);
@@ -566,7 +570,9 @@ function itemFields(item: JobItem): ItemField[] {
   const fields: ItemField[] = [];
   for (const [field, change] of Object.entries(value)) {
     if (typeof change !== 'object' || change === null)
-      throw new Error('The job item field holds no before and requested value.');
+      throw new Error(
+        'The job item field holds no before and requested value.',
+      );
     const before = (change as Record<string, unknown>)['before'];
     const requested = (change as Record<string, unknown>)['requested'];
     fields.push({
@@ -618,7 +624,8 @@ function trackedWrite(
   pages: readonly DeviceObservation[] | undefined,
   failure: BatchFailure | undefined,
 ): TrackedWrite {
-  const observed = pages === undefined ? null : (pages[pages.length - 1] ?? null);
+  const observed =
+    pages === undefined ? null : (pages[pages.length - 1] ?? null);
   return {
     operation,
     sent: pages !== undefined || failure !== undefined,
@@ -740,7 +747,8 @@ function settledEntry(
   if (kind === 'device-status') {
     const operation: ReadBackOperation = {
       fields: [],
-      requestedValue: statusValues[String(context.options['action'] ?? '')] ?? null,
+      requestedValue:
+        statusValues[String(context.options['action'] ?? '')] ?? null,
     };
     const settlement = settleReadBack(
       kind,

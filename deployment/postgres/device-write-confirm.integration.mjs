@@ -882,7 +882,8 @@ export async function qualifyDeviceWriteConfirm({
         // A new-model job holds no `cc.job_batches` row, so the pass neither reserves nor starts
         // one, and its row keeps the accepted status (slice 5 ruling 2).
         assert.equal(
-          starts.slice(before).filter((input) => input.jobId === job.job_id).length,
+          starts.slice(before).filter((input) => input.jobId === job.job_id)
+            .length,
           0,
         );
         assert.equal(executionStarts.length, beforeStarts);

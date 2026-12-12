@@ -189,13 +189,10 @@ export async function qualifyDeviceUpdates({
     root: artifactDirectory,
     backend: 'local',
   });
-  let artifactFailure = false;
   /** The files that the planner staged in this suite. */
   const stagings = [];
   const plannerStorage = {
     async storeJsonStreamWithin(client, source, maxBytes) {
-      if (artifactFailure)
-        throw new Error('The artifact store is unavailable.');
       const descriptor = await artifactStore.stageStreamWithin(
         client,
         { schemaVersion: 1, maxBytes },

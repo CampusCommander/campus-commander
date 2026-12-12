@@ -147,11 +147,20 @@ const changes = (rows = []) => [
   'FROM cc.device_update_changes',
   async () => rows,
 ];
-const targets = (rows) => ['FROM cc.device_update_preview_targets', async () => rows];
+const targets = (rows) => [
+  'FROM cc.device_update_preview_targets',
+  async () => rows,
+];
 // The field query names both tables, so its route comes before the target route.
-const fields = (rows) => ['FROM cc.device_update_target_fields', async () => rows];
+const fields = (rows) => [
+  'FROM cc.device_update_target_fields',
+  async () => rows,
+];
 const createJob = (result) => ['cc.create_job', async () => [{ result }]];
-const link = () => ['cc.link_device_write_job', async () => [{ result: { outcome: 'linked' } }]];
+const link = () => [
+  'cc.link_device_write_job',
+  async () => [{ result: { outcome: 'linked' } }],
+];
 
 const createdRow = {
   jobId,
@@ -171,7 +180,12 @@ const targetOf = (ordinal, deviceId, over = {}) => ({
 });
 
 test('an existing preview answers its receipt and plans nothing', async () => {
-  const database = databaseOf([begin({ outcome: 'existing', receipt: receiptOf({ displayId: 'UPD-007' }) })]);
+  const database = databaseOf([
+    begin({
+      outcome: 'existing',
+      receipt: receiptOf({ displayId: 'UPD-007' }),
+    }),
+  ]);
   const planner = plannerOf([]);
   const storage = storageOf();
   const jobStart = jobStartOf();
@@ -223,7 +237,12 @@ test('G14: a command action keeps the planner path and starts no job', async () 
   );
   assert.equal(planner.calls[0].options.keepPreviewTargets, false);
   const finishCall = database.calls.at(-1);
-  assert.deepEqual(finishCall.values.slice(0, 4), [actor, 4, customer, previewId]);
+  assert.deepEqual(finishCall.values.slice(0, 4), [
+    actor,
+    4,
+    customer,
+    previewId,
+  ]);
   assert.equal(finishCall.values[4], jobId);
   assert.deepEqual(storage.discarded, []);
   assert.deepEqual(jobStart.calls.create, []);
@@ -232,7 +251,11 @@ test('G14: a command action keeps the planner path and starts no job', async () 
 
 test('every begin refusal answers today status and reason without a plan', async () => {
   const cases = [
-    [{ outcome: 'preview-expired', expiresAt: '2026-10-19T12:00:00.000Z' }, 410, 'preview-expired'],
+    [
+      { outcome: 'preview-expired', expiresAt: '2026-10-19T12:00:00.000Z' },
+      410,
+      'preview-expired',
+    ],
     [{ outcome: 'preview-changed' }, 409, 'preview-changed'],
     [{ outcome: 'preview-conflict' }, 409, 'preview-conflict'],
     [{ outcome: 'preview-unsealed' }, 409, 'preview-unsealed'],
@@ -253,16 +276,30 @@ test('every begin refusal answers today status and reason without a plan', async
       ),
       (error) => {
         assert.equal(error.getStatus(), status, `${result.outcome} status.`);
-        assert.equal(error.getResponse()?.reason, reason, `${result.outcome} reason.`);
+        assert.equal(
+          error.getResponse()?.reason,
+          reason,
+          `${result.outcome} reason.`,
+        );
         return true;
       },
     );
     assert.deepEqual(planner.calls, [], `${result.outcome} plans nothing.`);
-    assert.deepEqual(jobStart.calls.create, [], `${result.outcome} starts nothing.`);
-    assert.deepEqual(storage.discarded, [], `${result.outcome} stages nothing.`);
+    assert.deepEqual(
+      jobStart.calls.create,
+      [],
+      `${result.outcome} starts nothing.`,
+    );
+    assert.deepEqual(
+      storage.discarded,
+      [],
+      `${result.outcome} stages nothing.`,
+    );
     assert.deepEqual(database.steps, ['begin', 'rollback']);
     assert.equal(
-      database.calls.some((call) => call.text.includes('cc.finish_device_write_confirm')),
+      database.calls.some((call) =>
+        call.text.includes('cc.finish_device_write_confirm'),
+      ),
       false,
     );
   }
@@ -309,7 +346,9 @@ test('a planner failure discards the files that it staged before the throw', asy
   assert.deepEqual(database.steps, ['begin', 'rollback']);
   assert.deepEqual(storage.discarded, [stagedOf(1), stagedOf(2)]);
   assert.equal(
-    database.calls.some((call) => call.text.includes('cc.finish_device_write_confirm')),
+    database.calls.some((call) =>
+      call.text.includes('cc.finish_device_write_confirm'),
+    ),
     false,
   );
 });
@@ -359,7 +398,12 @@ test('an update action creates the deviceUpdate job and launches it after the co
         baseline_value: 'Room 11',
         requested_value: 'Room 12',
       },
-      { ordinal: 1, field: 'notes', baseline_value: null, requested_value: 'New note' },
+      {
+        ordinal: 1,
+        field: 'notes',
+        baseline_value: null,
+        requested_value: 'New note',
+      },
     ]),
     targets([targetOf(0, 'd1'), targetOf(1, 'd2')]),
     createJob(createdRow),
@@ -435,7 +479,12 @@ test('G13: a target without an eligible field is no item of the job', async () =
     settings(),
     changes([{ field: 'notes', mode: 'set', value: 'New note' }]),
     fields([
-      { ordinal: 0, field: 'notes', baseline_value: null, requested_value: 'New note' },
+      {
+        ordinal: 0,
+        field: 'notes',
+        baseline_value: null,
+        requested_value: 'New note',
+      },
     ]),
     targets([targetOf(0, 'd1'), targetOf(1, 'd2')]),
     createJob(createdRow),
@@ -494,11 +543,15 @@ test('a status action creates the deviceStatus job with the frozen action', asyn
   });
   // A status preview reads no field change and no target field.
   assert.equal(
-    database.calls.some((call) => call.text.includes('cc.device_update_changes')),
+    database.calls.some((call) =>
+      call.text.includes('cc.device_update_changes'),
+    ),
     false,
   );
   assert.equal(
-    database.calls.some((call) => call.text.includes('cc.device_update_target_fields')),
+    database.calls.some((call) =>
+      call.text.includes('cc.device_update_target_fields'),
+    ),
     false,
   );
 });
@@ -509,15 +562,25 @@ test('a refused create rolls back every row and starts nothing', async () => {
     preview('annotated-location'),
     settings(),
     changes([]),
-    fields([{ ordinal: 0, field: 'notes', baseline_value: null, requested_value: 'x' }]),
+    fields([
+      {
+        ordinal: 0,
+        field: 'notes',
+        baseline_value: null,
+        requested_value: 'x',
+      },
+    ]),
     targets([targetOf(0, 'd1')]),
   ]);
   const refused = new Error('The job creation was refused.');
   const jobStart = jobStartOf({ create: refused });
   await assert.rejects(
-    new DeviceWriteConfirm(database, plannerOf([]), storageOf(), jobStart).confirm(
-      requestOf(),
-    ),
+    new DeviceWriteConfirm(
+      database,
+      plannerOf([]),
+      storageOf(),
+      jobStart,
+    ).confirm(requestOf()),
     (error) => {
       // `JobStart.create` owns the answer of a refusal (job-start.test.mjs).
       assert.equal(error, refused);
@@ -526,11 +589,15 @@ test('a refused create rolls back every row and starts nothing', async () => {
   );
   assert.deepEqual(database.steps, ['begin', 'rollback']);
   assert.equal(
-    database.calls.some((call) => call.text.includes('cc.link_device_write_job')),
+    database.calls.some((call) =>
+      call.text.includes('cc.link_device_write_job'),
+    ),
     false,
   );
   assert.equal(
-    database.calls.some((call) => call.text.includes('cc.finish_device_write_confirm')),
+    database.calls.some((call) =>
+      call.text.includes('cc.finish_device_write_confirm'),
+    ),
     false,
   );
   assert.deepEqual(jobStart.calls.launch, []);
@@ -542,7 +609,14 @@ test('a failed finish rolls back the created row and starts no job', async () =>
     preview('annotated-location'),
     settings(),
     changes([]),
-    fields([{ ordinal: 0, field: 'notes', baseline_value: null, requested_value: 'x' }]),
+    fields([
+      {
+        ordinal: 0,
+        field: 'notes',
+        baseline_value: null,
+        requested_value: 'x',
+      },
+    ]),
     targets([targetOf(0, 'd1')]),
     createJob(createdRow),
     link(),
@@ -550,9 +624,12 @@ test('a failed finish rolls back the created row and starts no job', async () =>
   ]);
   const jobStart = jobStartOf();
   await assert.rejects(
-    new DeviceWriteConfirm(database, plannerOf([]), storageOf(), jobStart).confirm(
-      requestOf(),
-    ),
+    new DeviceWriteConfirm(
+      database,
+      plannerOf([]),
+      storageOf(),
+      jobStart,
+    ).confirm(requestOf()),
     (error) => {
       assert.equal(error.getStatus(), 409);
       assert.equal(error.getResponse()?.reason, 'preview-changed');
@@ -569,17 +646,29 @@ test('a failed launch answers 503 and leaves the committed job row', async () =>
     preview('annotated-location'),
     settings(),
     changes([]),
-    fields([{ ordinal: 0, field: 'notes', baseline_value: null, requested_value: 'x' }]),
+    fields([
+      {
+        ordinal: 0,
+        field: 'notes',
+        baseline_value: null,
+        requested_value: 'x',
+      },
+    ]),
     targets([targetOf(0, 'd1')]),
     createJob(createdRow),
     link(),
     finish({ outcome: 'created', receipt: receiptOf() }),
   ]);
-  const jobStart = jobStartOf({ launch: new Error('orchestration-unavailable') });
+  const jobStart = jobStartOf({
+    launch: new Error('orchestration-unavailable'),
+  });
   await assert.rejects(
-    new DeviceWriteConfirm(database, plannerOf([]), storageOf(), jobStart).confirm(
-      requestOf(),
-    ),
+    new DeviceWriteConfirm(
+      database,
+      plannerOf([]),
+      storageOf(),
+      jobStart,
+    ).confirm(requestOf()),
     /orchestration-unavailable/,
   );
   // The confirmation committed first, so a repeat answers `existing` from the preview.
@@ -598,9 +687,12 @@ test('a preview whose stored target holds no value answers nothing-to-update', a
   ]);
   const jobStart = jobStartOf();
   await assert.rejects(
-    new DeviceWriteConfirm(database, plannerOf([]), storageOf(), jobStart).confirm(
-      requestOf(),
-    ),
+    new DeviceWriteConfirm(
+      database,
+      plannerOf([]),
+      storageOf(),
+      jobStart,
+    ).confirm(requestOf()),
     (error) => {
       assert.equal(error.getStatus(), 422);
       assert.equal(error.getResponse()?.reason, 'nothing-to-update');
