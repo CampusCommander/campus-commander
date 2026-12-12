@@ -312,6 +312,29 @@ test('updateApiData opens the credential of the round', async () => {
   ]);
 });
 
+test('G1: updateApiData writes no cache row', async () => {
+  const reader = readerOf({
+    patchDevices: { succeeded: new Map(), failed: new Map() },
+  });
+  const database = databaseOf([
+    ['cc.read_job_step_connection', async () => [{ result: readyConnection }]],
+  ]);
+  const { dependencies } = dependenciesOf({ reader, database });
+  const [update] = deviceJobTypes(dependencies);
+  await update.handlers.updateApiData.sendRound(updateItems, contextOf());
+  // Owner decision E: the API step writes no EntityCache row. The only database call of the round
+  // is the connection read, so a cache write here fails this check.
+  assert.deepEqual(
+    database.calls.filter((call) =>
+      call.text.includes('cc.apply_device_job_values'),
+    ),
+    [],
+  );
+  for (const call of database.calls)
+    assert.match(call.text, /cc\.read_job_step_connection/);
+  assert.equal(reader.calls.length, 1);
+});
+
 test('G9: a connection that is not ready sends nothing and fails each item', async () => {
   for (const outcome of ['connection-changed', 'execution-ended']) {
     const reader = readerOf({
@@ -405,7 +428,7 @@ test('G3: verifyApiData makes no read-back when no item is unknown', async () =>
   assert.deepEqual(sleeps, []);
 });
 
-test('verifyApiData waits and settles each unknown item from the read-back', async () => {
+test('G4: verifyApiData waits and settles each unknown item from the read-back', async () => {
   const reader = readerOf({
     deviceStates: [
       { deviceId: 'd1', status: 'found', device: observation() },
