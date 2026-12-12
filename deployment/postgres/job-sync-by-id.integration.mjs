@@ -14,7 +14,7 @@ import { randomUUID } from 'node:crypto';
  * G7  `cc.job_google_credential` answers the generation and credential of its job only
  * G8  a changed generation and a disconnected connection name their DETAIL
  * G9  `cc.sync_jobs_running` follows the executions of the two types only
- * G10 the runtime role holds the three entry points and PUBLIC holds none
+ * G10 the runtime role holds the four entry points and PUBLIC holds none
  */
 export async function qualifyJobSyncById({
   runtime,
@@ -147,8 +147,8 @@ export async function qualifyJobSyncById({
       ],
     );
   }
-  /** One scoped person: a role with the read actions, one collection, and one scope path. */
-  async function scopedPrincipal(path) {
+  /** One scoped person: a role with the read action, one collection, and one scope path. */
+  async function scopedPrincipal(path, action = 'devices:read') {
     const id = await principal('scoped');
     const roleId = randomUUID();
     await admin('INSERT INTO cc.access_roles(role_id,name) VALUES($1,$2)', [
@@ -158,7 +158,7 @@ export async function qualifyJobSyncById({
     roles.push(roleId);
     await admin(
       'INSERT INTO cc.access_role_actions(role_id,action) VALUES($1,$2)',
-      [roleId, 'devices:read'],
+      [roleId, action],
     );
     const collectionId = randomUUID();
     await admin(
@@ -173,7 +173,7 @@ export async function qualifyJobSyncById({
     );
     await admin(
       'INSERT INTO cc.access_scope_paths(principal_id,action,org_unit_path,assignment_id) VALUES($1,$2,$3,$4)',
-      [id, 'devices:read', path, assignmentId],
+      [id, action, path, assignmentId],
     );
     return id;
   }
@@ -419,8 +419,10 @@ export async function qualifyJobSyncById({
   );
 
   await check(
-    'G6: another customer raises the connection refusal',
+    'G6: another customer raises the connection refusal with its released code',
     async () => {
+      // Review round 1, R9: the released function and the routes answer 409 for P0001
+      // `connection-changed`.
       await rejectDetail(
         call('SELECT cc.sync_job_targets($1,$2,$3,$4,$5) AS result', [
           full,
@@ -429,9 +431,122 @@ export async function qualifyJobSyncById({
           'device',
           JSON.stringify([d1]),
         ]),
-        '22023',
+        'P0001',
         'connection-changed',
       );
+    },
+  );
+
+  await check(
+    'R1: a scoped device reader starts a deviceSync job through create_job',
+    async () => {
+      const scoped = await scopedPrincipal('/Schools/A');
+      const kept = await targets(scoped, 'device', [d2, d1]);
+      assert.deepEqual(kept.ids, [d1]);
+      const job = await create(scoped, 'deviceSync', 1);
+      const row = await adminRow(
+        'SELECT requested_by,entity_type,generation FROM cc.jobs WHERE job_id=$1',
+        [job.jobId],
+      );
+      assert.equal(row.requested_by, scoped);
+      assert.equal(row.entity_type, 'device');
+      assert.equal(row.generation, connection.generation);
+    },
+  );
+
+  await check(
+    'R1: a scoped user reader starts a userSync job through create_job',
+    async () => {
+      const scoped = await scopedPrincipal('/Schools/A', 'users:read');
+      const kept = await targets(scoped, 'user', [u1]);
+      assert.deepEqual(kept.ids, [u1]);
+      const job = await create(scoped, 'userSync', 1);
+      const row = await adminRow(
+        'SELECT requested_by,entity_type FROM cc.jobs WHERE job_id=$1',
+        [job.jobId],
+      );
+      assert.equal(row.requested_by, scoped);
+      assert.equal(row.entity_type, 'user');
+    },
+  );
+
+  await check(
+    'R1: the built-in Asset Super Admin role starts both sync types',
+    async () => {
+      const builtin = await principal('asset super admin');
+      await admin(
+        'INSERT INTO cc.access_assignments(assignment_id,principal_id,role_id,collection_id) VALUES($1,$2,$3,NULL)',
+        [randomUUID(), builtin, '00000000-0000-4000-8000-000000000002'],
+      );
+      const deviceJob = await create(builtin, 'deviceSync', 1);
+      const userJob = await create(builtin, 'userSync', 1);
+      const rows = await admin(
+        'SELECT type FROM cc.jobs WHERE job_id=ANY($1::uuid[]) ORDER BY type',
+        [[deviceJob.jobId, userJob.jobId]],
+      );
+      assert.deepEqual(
+        rows.map((entry) => entry.type),
+        ['deviceSync', 'userSync'],
+      );
+    },
+  );
+
+  await check(
+    'R2: a connection disabled while create_job waits refuses the start after the lock',
+    async () => {
+      const lockActor = await principal('connection-lock');
+      await grant(lockActor, 'devices:read');
+      const refusedJob = randomUUID();
+      await second.query('BEGIN');
+      await second.query(
+        'SELECT 1 FROM cc.google_connection WHERE customer_id=$1 FOR UPDATE',
+        [customer],
+      );
+      const pending = migrator.query(
+        'SELECT cc.create_job($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) AS result',
+        [
+          lockActor,
+          1,
+          customer,
+          refusedJob,
+          'deviceSync',
+          'job_execution',
+          1,
+          null,
+          randomUUID(),
+          null,
+          null,
+        ],
+      );
+      // The call blocks on the connection row that this session holds.
+      await new Promise((resolve) => setTimeout(resolve, 250));
+      await second.query(
+        'UPDATE cc.google_connection SET active=false WHERE customer_id=$1',
+        [customer],
+      );
+      await second.query('COMMIT');
+      try {
+        // The refusal keeps the released P0001 code and DETAIL (review round 1, R9).
+        await rejectDetail(pending, 'P0001', 'connection-changed');
+        const refusedRow = (
+          await second.query('SELECT 1 FROM cc.jobs WHERE job_id=$1', [
+            refusedJob,
+          ])
+        ).rows[0];
+        assert.equal(refusedRow, undefined);
+      } finally {
+        await admin(
+          'UPDATE cc.google_connection SET active=true WHERE customer_id=$1',
+          [customer],
+        );
+      }
+      // The control keeps the connection active: the same call creates the job.
+      const control = await create(lockActor, 'deviceSync', 1);
+      const controlRow = await adminRow(
+        'SELECT target_count FROM cc.jobs WHERE job_id=$1',
+        [control.jobId],
+      );
+      assert.equal(controlRow.target_count, 1);
     },
   );
 
@@ -553,12 +668,57 @@ export async function qualifyJobSyncById({
   );
 
   await check(
-    'G10: the runtime role holds the three entry points and PUBLIC holds none',
+    'R7: the visible execution failure read answers the execution code under the customer fence',
+    async () => {
+      const job = await create(full, 'deviceSync', 1);
+      const executionId = randomUUID();
+      await admin(
+        `INSERT INTO cc.job_executions(execution_id,job_id,number,trigger,kestra_execution_id,status,
+          folder_path,success_count,failure_count,failure,started_at,finished_at)
+         VALUES($1,$2,1,'start',$3,'failed',$4,0,1,'permission-denied',
+           clock_timestamp(),clock_timestamp())`,
+        [
+          executionId,
+          job.jobId,
+          `fixture-${executionId}`,
+          `${job.jobId}/${executionId}`,
+        ],
+      );
+      assert.equal(
+        await call('SELECT cc.job_execution_failure($1,$2) AS result', [
+          customer,
+          job.jobId,
+        ]),
+        'permission-denied',
+      );
+      // Another customer reads no row of the job.
+      assert.equal(
+        await call('SELECT cc.job_execution_failure($1,$2) AS result', [
+          'C0othercustomer',
+          job.jobId,
+        ]),
+        null,
+      );
+      // A job without an execution answers its header failure, which a new-model job leaves null.
+      const bare = await create(full, 'deviceSync', 1);
+      assert.equal(
+        await call('SELECT cc.job_execution_failure($1,$2) AS result', [
+          customer,
+          bare.jobId,
+        ]),
+        null,
+      );
+    },
+  );
+
+  await check(
+    'G10: the runtime role holds the four entry points and PUBLIC holds none',
     async () => {
       for (const signature of [
         'cc.sync_job_targets(uuid,integer,text,text,jsonb)',
         'cc.job_google_credential(text,uuid)',
         'cc.sync_jobs_running(text,text)',
+        'cc.job_execution_failure(text,uuid)',
       ]) {
         const row = await adminRow(
           'SELECT has_function_privilege($1,$2,$3) AS allowed',

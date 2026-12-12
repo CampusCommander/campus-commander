@@ -587,7 +587,8 @@ export async function migrate(client, { runtimeRole, migrations } = {}) {
       await client.query(`GRANT EXECUTE ON FUNCTION
         cc.sync_job_targets(uuid,integer,text,text,jsonb),
         cc.job_google_credential(text,uuid),
-        cc.sync_jobs_running(text,text) TO ${role}`);
+        cc.sync_jobs_running(text,text),
+        cc.job_execution_failure(text,uuid) TO ${role}`);
     }
   } finally {
     await client.query('SELECT pg_advisory_unlock($1::bigint)', [LOCK]);

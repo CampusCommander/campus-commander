@@ -378,6 +378,22 @@ test('a refused create answers 403 permission-changed and leaves no file', async
   await assert.rejects(access(join(location, 'jobs')), { code: 'ENOENT' });
 });
 
+test('a changed connection answers the existing 409 connection-changed (R9)', async () => {
+  const refusal = Object.assign(new Error('The Google connection changed.'), {
+    code: 'P0001',
+    detail: 'connection-changed',
+  });
+  const { service, input, events } = await start({
+    database: database(refusal, []),
+  });
+  await assert.rejects(service.start(input), (error) => {
+    assert.equal(error.getStatus(), 409);
+    assert.deepEqual(error.getResponse(), { reason: 'connection-changed' });
+    return true;
+  });
+  assert.deepEqual(events, []);
+});
+
 test('a type without a row answers 409 job-type-unavailable', async () => {
   const refusal = Object.assign(new Error('unavailable'), {
     code: '22023',

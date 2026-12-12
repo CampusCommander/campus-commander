@@ -658,6 +658,10 @@ export class DevicesService {
    * The failure of one job that the caller can see (S1 design 3.1 and 3.4; OU design 10.4).
    * The predicate decides, so a caller without the job read reads null for another person's
    * job. A missing header row and a hidden job both answer null, and the feed sends no frame.
+   *
+   * Review round 1, R7. A new-model job keeps `cc.jobs.failure` null and records the final code on
+   * its latest execution (040 `cc.finalize_job_execution`), so the read answers that failure when
+   * the header holds none. The visibility predicate stays the only authority.
    */
   async visibleJob(
     session: SessionResponse,
@@ -667,7 +671,8 @@ export class DevicesService {
     try {
       const row = (
         await this.database.connection.query(
-          `SELECT j.failure FROM cc.jobs j WHERE j.customer_id=$3 AND j.job_id=$4
+          `SELECT cc.job_execution_failure(j.customer_id,j.job_id) AS failure
+            FROM cc.jobs j WHERE j.customer_id=$3 AND j.job_id=$4
             AND cc.job_visible($1,$2,$3,j.requested_by)`,
           [...this.actor(session), customerId, jobId],
         )

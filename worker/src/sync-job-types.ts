@@ -153,6 +153,20 @@ function idsOf(items: readonly JobItem[]): string[] {
   return items.map((item) => entryOf(item)[0]);
 }
 
+/**
+ * Review round 1, R3: the failure entries of a cache batch that a cancel request stopped before
+ * it applied. The items keep their IDs so the summary counts them, and no changed field claims an
+ * unapplied write.
+ */
+function cancelledEntries(
+  entries: readonly [id: string, value: JobItemValue][],
+): JobStepArrays {
+  return {
+    success: [],
+    failure: entries.map(([id]) => ({ [id]: { error: 'cancelled' } })),
+  };
+}
+
 function failureArrays(ids: readonly string[], code: string): JobStepArrays {
   return {
     success: [],
@@ -303,7 +317,11 @@ async function readRound<T>(
   }
 }
 
-/** The telemetry read retries its own quota answer, as the released runner did. */
+/**
+ * The telemetry read retries its own quota answer, as the released runner did. An exhausted budget
+ * is a round failure, never a Directory retry: the outer read must not start a second telemetry
+ * budget (review round 1, R5).
+ */
 async function batteriesWithRetry(
   dependencies: SyncJobDependencies,
   credential: DelegatedCredential,
@@ -321,12 +339,10 @@ async function batteriesWithRetry(
         context.signal,
       );
     } catch (error) {
-      if (
-        !(error instanceof GoogleConnectionError) ||
-        error.code !== 'quota' ||
-        attempt >= BATCH_DEFAULTS.maxQuotaRetries
-      )
+      if (!(error instanceof GoogleConnectionError) || error.code !== 'quota')
         throw error;
+      if (attempt >= BATCH_DEFAULTS.maxQuotaRetries)
+        throw new SyncRoundFailure('quota');
       await extendClaim(dependencies, context.customerId, 'device', ids);
       await sleep(backoff(attempt), context.signal);
     }
@@ -618,7 +634,8 @@ async function writeCache(
 
 /**
  * Publish `entity-batch` after the writes (eng-lead ruling 6, guard G12). The event names the
- * applied IDs only, so a cancelled batch names no ID (guard G10).
+ * applied IDs only, so a cancelled batch names no ID (guard G10). Publication is best effort: a
+ * pub/sub fault after an applied write changes no answer (review round 1, R6).
  */
 async function publishBatch(
   dependencies: SyncJobDependencies,
@@ -640,10 +657,14 @@ async function publishBatch(
     ids: [...ids],
     removedIds: [...removed],
   };
-  await dependencies.cache.publish(
-    entityEventsChannel(context.customerId),
-    JSON.stringify(event),
-  );
+  try {
+    await dependencies.cache.publish(
+      entityEventsChannel(context.customerId),
+      JSON.stringify(event),
+    );
+  } catch (failure) {
+    warnSwallowedError('SyncJob', failure);
+  }
 }
 
 /** The device cache write: the upsert, the batteries, the removals, Redis, and the event. */
@@ -652,6 +673,11 @@ function deviceCache(dependencies: SyncJobDependencies): JobCacheStep {
     input: 'fetchFromApi',
     async apply(success, context) {
       const entries = success.map(entryOf);
+      // Review round 1, R3. A cancel request that arrived before this batch applied refuses the
+      // unapplied work: no EntityCache row, no Redis record, and no entity-batch event (guard
+      // G10). The fetched items record `cancelled`, so the batch ends cancelled. Earlier batches
+      // keep their applied result files and changed fields.
+      if (context.cancelRequested === true) return cancelledEntries(entries);
       await releaseClaims(
         dependencies,
         context.customerId,
@@ -754,6 +780,8 @@ function userCache(dependencies: SyncJobDependencies): JobCacheStep {
     input: 'fetchFromApi',
     async apply(success, context) {
       const entries = success.map(entryOf);
+      // Review round 1, R3: the same pre-upsert cancellation boundary as the device cache.
+      if (context.cancelRequested === true) return cancelledEntries(entries);
       await releaseClaims(
         dependencies,
         context.customerId,

@@ -2719,7 +2719,7 @@ export async function qualifyJobExecutions({ runtime, migrator }) {
         // The rows are those that the API registers: the write type of slice 6 and the two sync
         // types of slice 7a.
         const kinds = await admin(
-          'SELECT type,kind,entity_type,display_prefix,start_permissions,cancel_permission FROM cc.job_type_kinds ORDER BY type',
+          'SELECT type,kind,entity_type,display_prefix,start_permissions,cancel_permission,coverage_action FROM cc.job_type_kinds ORDER BY type',
         );
         assert.deepEqual(kinds, [
           {
@@ -2729,6 +2729,7 @@ export async function qualifyJobExecutions({ runtime, migrator }) {
             display_prefix: 'REF',
             start_permissions: ['devices:read'],
             cancel_permission: 'jobs:manage',
+            coverage_action: 'devices:read',
           },
           {
             type: 'deviceUpdate',
@@ -2737,6 +2738,7 @@ export async function qualifyJobExecutions({ runtime, migrator }) {
             display_prefix: 'UPD',
             start_permissions: ['devices:bulk-actions', 'devices:write'],
             cancel_permission: 'jobs:manage',
+            coverage_action: null,
           },
           {
             type: 'userSync',
@@ -2745,6 +2747,7 @@ export async function qualifyJobExecutions({ runtime, migrator }) {
             display_prefix: 'REF',
             start_permissions: ['users:read'],
             cancel_permission: 'jobs:manage',
+            coverage_action: 'users:read',
           },
         ]);
       },

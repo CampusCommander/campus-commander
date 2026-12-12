@@ -31,6 +31,12 @@ export interface JobStepContext {
   readonly attempt: number;
   /** The batch count of the step, from the execution step row (design 4.3). */
   readonly batchCount: number;
+  /**
+   * The cancellation answer of this batch claim. A cache handler that must stop unapplied work
+   * after a cancel request reads it (review round 1, R3). The frame keeps the released behavior
+   * for every other type.
+   */
+  readonly cancelRequested?: boolean;
   /** The jobConfig `options` of the type. A batch file never copies them (design 5.4). */
   readonly options: Readonly<Record<string, unknown>>;
   readonly signal: AbortSignal;

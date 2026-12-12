@@ -90,8 +90,9 @@ const startInput = z.object({
 
 /**
  * Map one refusal of `cc.create_job` to the answer of the start path. An access refusal answers
- * 403 `permission-changed`, and a type that the production registry does not map answers 409
- * `job-type-unavailable`. Every other fault is an infrastructure fault.
+ * 403 `permission-changed`, a changed or disabled connection answers the existing 409
+ * `connection-changed` (review round 1, R9), and a type that the production registry does not map
+ * answers 409 `job-type-unavailable`. Every other fault is an infrastructure fault.
  */
 function translateCreate(error: unknown): never {
   if (error instanceof HttpException) throw error;
@@ -100,6 +101,12 @@ function translateCreate(error: unknown): never {
     .safeParse(error);
   if (parsed.success && parsed.data.code === '42501')
     throw new ForbiddenException({ reason: 'forbidden' });
+  if (
+    parsed.success &&
+    parsed.data.code === 'P0001' &&
+    parsed.data.detail === 'connection-changed'
+  )
+    throw new ConflictException({ reason: 'connection-changed' });
   if (parsed.success && parsed.data.code === '22023') {
     if (parsed.data.detail === 'job-type-unavailable')
       throw new ConflictException({ reason: 'job-type-unavailable' });
