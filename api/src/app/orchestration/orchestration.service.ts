@@ -245,8 +245,16 @@ export class OrchestrationService {
         batchConcurrency: z.number().int().min(1).max(64),
       })
       .parse(input);
-    await this.deployFlow('job-execution-batch.yaml', 'job_execution_batch', values.batchConcurrency);
-    await this.deployFlow('job-execution.yaml', 'job_execution', values.batchConcurrency);
+    await this.deployFlow(
+      'job-execution-batch.yaml',
+      'job_execution_batch',
+      values.batchConcurrency,
+    );
+    await this.deployFlow(
+      'job-execution.yaml',
+      'job_execution',
+      values.batchConcurrency,
+    );
     return this.execute('job_execution', {
       customerId: values.customerId,
       jobId: values.jobId,

@@ -652,9 +652,7 @@ test('startJobExecution deploys both job flows and starts the packaged job_execu
     );
     // The flow receives the three identities only: no step list and no job data (design 6.4).
     assert.deepEqual(
-      [...execution.body.matchAll(/name="([^"]+)"/g)].map(
-        (match) => match[1],
-      ),
+      [...execution.body.matchAll(/name="([^"]+)"/g)].map((match) => match[1]),
       ['customerId', 'jobId', 'correlationId'],
     );
     assert.equal(field(execution.body, 'customerId'), identity.customerId);

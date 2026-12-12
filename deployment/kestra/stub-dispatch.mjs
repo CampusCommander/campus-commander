@@ -6,19 +6,110 @@ import { appendFileSync } from 'node:fs';
  * after each execution. The script runs inside its own container on the
  * harness network, so the Kestra HTTP task can reach it by service name.
  *
- * Every dispatch answers 200 on its first attempt. Each flow test compares the
- * retry rule of its flow, and no scenario of this harness fails a request.
+ * Two routes answer for the job execution pattern of slice 5:
+ *  - `POST /dispatch/job-step` answers the step frame of slice 4. A control call
+ *    sets the scenario of each job before its start, so one case can ask for five
+ *    batches, an empty job, a retried call, or a failing batch.
+ *  - `POST /control` sets that scenario. It answers 200 and records nothing.
+ * Every other path answers 200 `{}`, which keeps the older flow tests unchanged.
+ *
+ * The bearer token is compared with the value of the container environment and
+ * only the boolean answer reaches the log. The token is never written.
  */
 const logPath = process.env.STUB_LOG;
+const token = process.env.STUB_DISPATCH_TOKEN;
 
 const record = (entry) => {
   appendFileSync(logPath, `${JSON.stringify(entry)}\n`);
 };
 
+/** The scenario of each job: batches, steps, and the calls that fail or retry. */
+const scenarios = new Map();
+const scenarioOf = (jobId) =>
+  scenarios.get(jobId) ?? {
+    batches: 1,
+    steps: ['updateApiData'],
+    itemsPerBatch: 2,
+    delay: 120,
+  };
+
+/** How many times each (job, batch, step) call has arrived, so a scenario can name the first. */
+const calls = new Map();
+
+/** The execution ID of each begin call, answered again to a repeated begin. */
+const executions = new Map();
+const numbers = new Map();
+
+const delay = (ms) => new Promise((done) => setTimeout(done, ms));
+
+/** One answer of the step frame, with the scenario of its job. */
+async function answerJobStep(body) {
+  if (body === null || typeof body !== 'object')
+    return { status: 400, answer: { reason: 'invalid-request' } };
+  const scenario = scenarioOf(body.jobId);
+  await delay(scenario.delay ?? 120);
+  if (body.step === 'begin') {
+    if (!executions.has(body.jobId)) {
+      executions.set(
+        body.jobId,
+        `execution-${String(executions.size + 1).padStart(3, '0')}`,
+      );
+      numbers.set(body.jobId, 1);
+    }
+    return {
+      status: 200,
+      answer: {
+        executionId: executions.get(body.jobId),
+        number: numbers.get(body.jobId),
+      },
+    };
+  }
+  if (body.step === 'split')
+    return {
+      status: 200,
+      answer: {
+        batches: Array.from({ length: scenario.batches }, (_, index) => index),
+        steps: scenario.steps,
+      },
+    };
+  if (body.step === 'finalize')
+    return {
+      status: 200,
+      answer: {
+        status: body.failed === true ? 'failed' : 'completed',
+        successCount: scenario.itemsPerBatch * scenario.batches,
+        failureCount: 0,
+      },
+    };
+  // One batched step call.
+  const fail = scenario.fail;
+  const key = `${body.jobId}|${body.batch}|${body.step}`;
+  const arrived = (calls.get(key) ?? 0) + 1;
+  calls.set(key, arrived);
+  if (
+    fail &&
+    fail.batch === body.batch &&
+    fail.step === body.step &&
+    arrived <= (fail.calls ?? 1)
+  )
+    return {
+      status: fail.status ?? 503,
+      answer: { reason: 'worker-unavailable' },
+    };
+  return {
+    status: 200,
+    answer: {
+      outcome: 'succeeded',
+      successCount: scenario.itemsPerBatch,
+      failureCount: 0,
+    },
+  };
+}
+
 const server = http.createServer((request, response) => {
   const chunks = [];
   request.on('data', (chunk) => chunks.push(chunk));
-  request.on('end', () => {
+  request.on('end', async () => {
     const startedAt = Date.now();
     const raw = Buffer.concat(chunks).toString('utf8');
     let body = null;
@@ -27,17 +118,36 @@ const server = http.createServer((request, response) => {
     } catch {
       body = null;
     }
+    if (request.url === '/control' && request.method === 'POST') {
+      scenarios.set(body.jobId, body.scenario ?? {});
+      response.writeHead(200, { 'content-type': 'application/json' });
+      response.end('{}');
+      return;
+    }
+    const authorized =
+      typeof token === 'string' &&
+      token.length > 0 &&
+      request.headers.authorization === `Bearer ${token}`;
+    const step = request.url === '/dispatch/job-step';
+    let status = 200;
+    let answer = {};
+    if (step) {
+      const result = await answerJobStep(body);
+      status = result.status;
+      answer = result.answer;
+    }
     record({
       path: request.url,
       method: request.method,
       body,
-      attempt: 1,
+      authorized,
+      attempt: body?.attempt ?? null,
       startedAt,
       endedAt: Date.now(),
-      status: 200,
+      status,
     });
-    response.writeHead(200);
-    response.end('{}');
+    response.writeHead(status, { 'content-type': 'application/json' });
+    response.end(JSON.stringify(answer));
   });
 });
 

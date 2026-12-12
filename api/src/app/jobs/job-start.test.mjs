@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { access, mkdtemp, readFile, rm } from 'node:fs/promises';
+import { access, mkdtemp, readFile, readdir, rm } from 'node:fs/promises';
 import { createRequire, registerHooks } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -62,7 +62,8 @@ before(async () => {
 });
 
 after(async () => {
-  for (const folder of roots) await rm(folder, { recursive: true, force: true });
+  for (const folder of roots)
+    await rm(folder, { recursive: true, force: true });
 });
 
 /** A fresh job root, so one case never reads the files of another. */
@@ -81,7 +82,8 @@ function database(answer, events) {
       async query(text, values) {
         calls.push({ text, values });
         events.push('create');
-        const result = typeof answer === 'function' ? answer(values[3]) : answer;
+        const result =
+          typeof answer === 'function' ? answer(values[3]) : answer;
         if (result instanceof Error) throw result;
         return { rows: [{ result }] };
       },
@@ -128,15 +130,14 @@ async function start(over = {}) {
     orchestration: orchestrator,
     location,
     installerBatchConcurrency: over.installerBatchConcurrency ?? 6,
-    workflows:
-      over.workflows ?? new Map([[TYPE, WORKFLOW]]),
+    workflows: over.workflows ?? new Map([[TYPE, WORKFLOW]]),
   });
   const input = {
     session,
     customerId: CUSTOMER,
     type: over.type ?? TYPE,
     options: { location: 'PS101 - Room 12' },
-    data: { devices: [{ '12345': { location: 'Room 11' } }] },
+    data: { devices: [{ 12345: { location: 'Room 11' } }] },
     targetCount: 1,
     targetOrgUnitPaths: ['/Schools/A'],
     correlationId: CORRELATION,
@@ -183,6 +184,38 @@ test('the registry is a list that one family module extends', async () => {
   assert.equal(registry.JOB_WORKFLOWS.size, 0);
 });
 
+test('G17: no production source calls JobStart.start', async () => {
+  // The registry is empty and no route reaches the start path in this card. A caller would make
+  // a type of this card live before its family slice lands.
+  const root = fileURLToPath(new URL('../../', import.meta.url));
+  const files = [];
+  const walk = async (folder) => {
+    for (const entry of await readdir(folder, { withFileTypes: true })) {
+      const path = join(folder, entry.name);
+      if (entry.isDirectory()) await walk(path);
+      else if (entry.name.endsWith('.ts')) files.push(path);
+    }
+  };
+  await walk(root);
+  const callers = [];
+  for (const file of files) {
+    const source = await readFile(file, 'utf8');
+    if (!source.includes('JobStart')) continue;
+    const relative = file.slice(root.length);
+    if (relative.endsWith('jobs/job-start.ts')) continue;
+    const isModule = relative.endsWith('jobs/jobs.module.ts');
+    // The module registers the provider. Nothing else may name the class, and no source may call
+    // its start method.
+    assert.equal(
+      /new JobStart|JobStart\.start|\.start\(/.test(source) && !isModule,
+      false,
+      `${relative} reaches the start path`,
+    );
+    callers.push(relative.slice(relative.indexOf('jobs/')));
+  }
+  assert.deepEqual(callers.sort(), ['jobs/jobs.module.ts']);
+});
+
 test('G17: an unregistered type answers 409 and writes nothing', async () => {
   const { service, input, events, jobs, location } = await start({
     type: 'deviceStatus',
@@ -193,7 +226,11 @@ test('G17: an unregistered type answers 409 and writes nothing', async () => {
     assert.deepEqual(error.getResponse(), { reason: 'job-type-unavailable' });
     return true;
   });
-  assert.equal(jobs.calls.length, 0, 'An unregistered type calls no job function.');
+  assert.equal(
+    jobs.calls.length,
+    0,
+    'An unregistered type calls no job function.',
+  );
   assert.deepEqual(events, []);
   await assert.rejects(access(join(location, 'jobs')), { code: 'ENOENT' });
 });
@@ -234,7 +271,7 @@ test('G10: jobConfig holds the exact design 5.3 key set and the row batch size',
   assert.equal(value.createdOn, CREATED_ON);
   assert.deepEqual(value.options, { location: 'PS101 - Room 12' });
   assert.deepEqual(value.data, {
-    devices: [{ '12345': { location: 'Room 11' } }],
+    devices: [{ 12345: { location: 'Room 11' } }],
   });
   assert.equal(value.jobId, answer.jobId);
   assert.equal(value.customerId, CUSTOMER);
@@ -253,7 +290,9 @@ test('the start answers the job, its display ID, and the Kestra execution', asyn
 });
 
 test('the start passes the new job ID and the installer value to cc.create_job', async () => {
-  const { service, input, jobs } = await start({ installerBatchConcurrency: 7 });
+  const { service, input, jobs } = await start({
+    installerBatchConcurrency: 7,
+  });
   const answer = await service.start(input);
   assert.equal(jobs.calls.length, 1);
   const [call] = jobs.calls;
@@ -355,7 +394,9 @@ test('a failed Kestra start answers 503 orchestration-unavailable', async () => 
   });
   await assert.rejects(service.start(input), (error) => {
     assert.equal(error.getStatus(), 503);
-    assert.deepEqual(error.getResponse(), { reason: 'orchestration-unavailable' });
+    assert.deepEqual(error.getResponse(), {
+      reason: 'orchestration-unavailable',
+    });
     return true;
   });
   // The job row and jobConfig stay, and the row holds no execution (open point 2).

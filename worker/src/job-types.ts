@@ -85,7 +85,8 @@ const registeredTypes = new Map<string, JobTypeDefinition>();
  * A family module registers the types of its own family through `defineJobTypes`, so two family
  * cards touch different files (eng-lead ruling 2026-12-12 04:40).
  */
-export const JOB_TYPES: ReadonlyMap<string, JobTypeDefinition> = registeredTypes;
+export const JOB_TYPES: ReadonlyMap<string, JobTypeDefinition> =
+  registeredTypes;
 
 /** The extension point of one family module. */
 export function defineJobTypes(

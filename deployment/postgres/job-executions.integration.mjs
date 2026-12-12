@@ -2541,26 +2541,25 @@ export async function qualifyJobExecutions({ runtime, migrator }) {
     const grant = (principalId, action) =>
       admin(
         'INSERT INTO cc.application_grants(principal_id,action,scope) VALUES($1,$2,$3::jsonb) ON CONFLICT DO NOTHING',
-        [
-          principalId,
-          action,
-          JSON.stringify({ kind: 'district', customerId }),
-        ],
+        [principalId, action, JSON.stringify({ kind: 'district', customerId })],
       );
     const createJob = (over = {}) =>
-      call('SELECT cc.create_job($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) AS result', [
-        over.actor ?? requester,
-        over.version ?? 1,
-        over.customer ?? customerId,
-        over.job ?? randomUUID(),
-        over.type ?? 'deviceUpdate',
-        over.workflow ?? 'job_execution',
-        over.count === undefined ? 1 : over.count,
-        over.paths === undefined ? ['/Schools/A'] : over.paths,
-        over.correlation ?? randomUUID(),
-        over.installer === undefined ? null : over.installer,
-        over.action === undefined ? null : over.action,
-      ]);
+      call(
+        'SELECT cc.create_job($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) AS result',
+        [
+          over.actor ?? requester,
+          over.version ?? 1,
+          over.customer ?? customerId,
+          over.job ?? randomUUID(),
+          over.type ?? 'deviceUpdate',
+          over.workflow ?? 'job_execution',
+          over.count === undefined ? 1 : over.count,
+          over.paths === undefined ? ['/Schools/A'] : over.paths,
+          over.correlation ?? randomUUID(),
+          over.installer === undefined ? null : over.installer,
+          over.action === undefined ? null : over.action,
+        ],
+      );
     const cancelExecution = (over = {}) =>
       call('SELECT cc.request_job_execution_cancel($1,$2,$3,$4,$5) AS result', [
         over.actor ?? requester,
@@ -2593,9 +2592,10 @@ export async function qualifyJobExecutions({ runtime, migrator }) {
         )
       ).n;
     const jobText = (id) =>
-      adminRow('SELECT to_jsonb(j)::text AS row FROM cc.jobs j WHERE j.job_id=$1', [
-        id,
-      ]).then((row) => row?.row);
+      adminRow(
+        'SELECT to_jsonb(j)::text AS row FROM cc.jobs j WHERE j.job_id=$1',
+        [id],
+      ).then((row) => row?.row);
 
     await check(
       'cc.create_job writes one accepted new-model row from the settings and the type row',
@@ -2603,7 +2603,10 @@ export async function qualifyJobExecutions({ runtime, migrator }) {
         await grant(requester, 'devices:bulk-actions');
         await grant(requester, 'devices:write');
         const settings = (
-          await adminRow('SELECT cc.job_settings($1,$2) AS result', [customerId, 6])
+          await adminRow('SELECT cc.job_settings($1,$2) AS result', [
+            customerId,
+            6,
+          ])
         ).result;
         const jobId = randomUUID();
         const answer = await createJob({
@@ -2703,7 +2706,11 @@ export async function qualifyJobExecutions({ runtime, migrator }) {
         ]) {
           await rejectDetail(createJob({ type }), 'job-type-unavailable');
         }
-        assert.equal(await jobCount(), before, 'a refused type writes no job row');
+        assert.equal(
+          await jobCount(),
+          before,
+          'a refused type writes no job row',
+        );
         const rows = await admin(
           'SELECT count(*)::int AS n FROM cc.jobs WHERE type IS NOT NULL AND type<>$1',
           ['deviceUpdate'],
@@ -2735,7 +2742,10 @@ export async function qualifyJobExecutions({ runtime, migrator }) {
         await createJob({ job: jobId, action: 'reboot' });
         jobs.push(jobId);
         await rejectCode(
-          admin('UPDATE cc.jobs SET action=$2 WHERE job_id=$1', [jobId, 'wipe-users']),
+          admin('UPDATE cc.jobs SET action=$2 WHERE job_id=$1', [
+            jobId,
+            'wipe-users',
+          ]),
           '22023',
         );
         await rejectCode(
@@ -2770,11 +2780,16 @@ export async function qualifyJobExecutions({ runtime, migrator }) {
         const jobId = await makeJob();
         const execution = await createExecution(jobId);
         const display = (
-          await adminRow('SELECT display_id FROM cc.jobs WHERE job_id=$1', [jobId])
+          await adminRow('SELECT display_id FROM cc.jobs WHERE job_id=$1', [
+            jobId,
+          ])
         ).display_id;
         const other = await principal('other');
         // A person who sees nothing learns nothing.
-        await rejectDetail(cancelExecution({ actor: other, display }), 'job-not-found');
+        await rejectDetail(
+          cancelExecution({ actor: other, display }),
+          'job-not-found',
+        );
         // A reader who is not the requester needs the type cancel grant.
         await grant(other, 'jobs:read');
         await rejectDetail(
@@ -2799,7 +2814,10 @@ export async function qualifyJobExecutions({ runtime, migrator }) {
             second,
           ])
         ).display_id;
-        await rejectDetail(cancelExecution({ display: secondDisplay }), 'job-not-found');
+        await rejectDetail(
+          cancelExecution({ display: secondDisplay }),
+          'job-not-found',
+        );
         await admin(
           'UPDATE cc.application_principals SET enabled=true WHERE id=$1',
           [requester],
@@ -2811,7 +2829,10 @@ export async function qualifyJobExecutions({ runtime, migrator }) {
             oldJob,
           ])
         ).display_id;
-        await rejectDetail(cancelExecution({ display: oldDisplay }), 'job-not-found');
+        await rejectDetail(
+          cancelExecution({ display: oldDisplay }),
+          'job-not-found',
+        );
         await rejectDetail(
           cancelExecution({ display: 'UPD-999999' }),
           'job-not-found',
@@ -2826,7 +2847,9 @@ export async function qualifyJobExecutions({ runtime, migrator }) {
         // A job without an execution holds nothing to stop.
         const empty = await makeJob();
         const emptyDisplay = (
-          await adminRow('SELECT display_id FROM cc.jobs WHERE job_id=$1', [empty])
+          await adminRow('SELECT display_id FROM cc.jobs WHERE job_id=$1', [
+            empty,
+          ])
         ).display_id;
         await rejectDetail(
           cancelExecution({ display: emptyDisplay }),
@@ -2839,7 +2862,9 @@ export async function qualifyJobExecutions({ runtime, migrator }) {
         await finishStep(doneExecution.executionId, 'split', 'succeeded');
         await finalizeExecution(doneExecution.executionId, 'completed', 1, 0);
         const doneDisplay = (
-          await adminRow('SELECT display_id FROM cc.jobs WHERE job_id=$1', [done])
+          await adminRow('SELECT display_id FROM cc.jobs WHERE job_id=$1', [
+            done,
+          ])
         ).display_id;
         await rejectDetail(
           cancelExecution({ display: doneDisplay }),
@@ -2849,7 +2874,9 @@ export async function qualifyJobExecutions({ runtime, migrator }) {
         const live = await makeJob();
         const liveExecution = await createExecution(live);
         const liveDisplay = (
-          await adminRow('SELECT display_id FROM cc.jobs WHERE job_id=$1', [live])
+          await adminRow('SELECT display_id FROM cc.jobs WHERE job_id=$1', [
+            live,
+          ])
         ).display_id;
         const before = await publications(live);
         const first = await cancelExecution({ display: liveDisplay });
@@ -2903,16 +2930,27 @@ export async function qualifyJobExecutions({ runtime, migrator }) {
           total: await jobCount(),
         };
         const display = (
-          await adminRow('SELECT display_id FROM cc.jobs WHERE job_id=$1', [jobId])
+          await adminRow('SELECT display_id FROM cc.jobs WHERE job_id=$1', [
+            jobId,
+          ])
         ).display_id;
         for (const [name, text] of [
-          ['cc.recover_device_file_jobs', 'SELECT cc.recover_device_file_jobs($1)'],
-          ['cc.recover_user_attribute_jobs', 'SELECT cc.recover_user_attribute_jobs($1)'],
+          [
+            'cc.recover_device_file_jobs',
+            'SELECT cc.recover_device_file_jobs($1)',
+          ],
+          [
+            'cc.recover_user_attribute_jobs',
+            'SELECT cc.recover_user_attribute_jobs($1)',
+          ],
           [
             'cc.recover_user_schema_change_jobs',
             'SELECT cc.recover_user_schema_change_jobs($1)',
           ],
-          ['cc.admit_device_update_job', 'SELECT cc.admit_device_update_job($1)'],
+          [
+            'cc.admit_device_update_job',
+            'SELECT cc.admit_device_update_job($1)',
+          ],
           ['cc.recover_job_batches', 'SELECT cc.recover_job_batches($1)'],
           ['cc.start_job_batch_polls', 'SELECT cc.start_job_batch_polls($1)'],
         ]) {
@@ -2934,18 +2972,29 @@ export async function qualifyJobExecutions({ runtime, migrator }) {
           );
         }
         await call('SELECT cc.expire_job_details() AS result');
-        assert.equal(await jobText(jobId), before.job, 'the expiry pass changed the job row');
+        assert.equal(
+          await jobText(jobId),
+          before.job,
+          'the expiry pass changed the job row',
+        );
         assert.equal(
           await executionText(execution.executionId),
           before.execution,
           'the expiry pass changed the execution row',
         );
-        assert.equal(await jobCount(), before.total, 'a tick step writes no job row');
+        assert.equal(
+          await jobCount(),
+          before.total,
+          'a tick step writes no job row',
+        );
         // The row still names the same display ID and a live status: nothing admitted or re-planned.
         assert.equal(
-          (await adminRow('SELECT display_id,status FROM cc.jobs WHERE job_id=$1', [
-            jobId,
-          ])).display_id,
+          (
+            await adminRow(
+              'SELECT display_id,status FROM cc.jobs WHERE job_id=$1',
+              [jobId],
+            )
+          ).display_id,
           display,
         );
       },

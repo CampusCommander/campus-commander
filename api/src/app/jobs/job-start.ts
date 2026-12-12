@@ -79,7 +79,11 @@ const startInput = z.object({
   options: z.record(z.string(), z.unknown()),
   data: z.record(z.string(), z.unknown()),
   targetCount: z.number().int().min(1).max(100_000).nullable(),
-  action: z.string().regex(/^[a-z][a-z-]{0,63}$/).nullable().optional(),
+  action: z
+    .string()
+    .regex(/^[a-z][a-z-]{0,63}$/)
+    .nullable()
+    .optional(),
   targetOrgUnitPaths: z.array(z.string()).nullable(),
   correlationId: z.uuid(),
 });
@@ -110,7 +114,10 @@ function translateCreate(error: unknown): never {
 
 export class JobStart {
   private readonly database: JobsDatabase;
-  private readonly orchestration: Pick<OrchestrationService, 'startJobExecution'>;
+  private readonly orchestration: Pick<
+    OrchestrationService,
+    'startJobExecution'
+  >;
   private readonly location: string;
   private readonly installerBatchConcurrency: number | null;
   private readonly workflows: ReadonlyMap<string, string>;
@@ -122,7 +129,8 @@ export class JobStart {
     this.location = options.location;
     this.installerBatchConcurrency = options.installerBatchConcurrency;
     this.workflows = options.workflows ?? JOB_WORKFLOWS;
-    this.store = options.store ?? ((location) => createJobFileStore({ location }));
+    this.store =
+      options.store ?? ((location) => createJobFileStore({ location }));
   }
 
   /**
@@ -131,7 +139,8 @@ export class JobStart {
    */
   async start(input: JobStartInput): Promise<JobStartAnswer> {
     const values = startInput.safeParse(input);
-    if (!values.success) throw new BadRequestException({ reason: 'invalid-job' });
+    if (!values.success)
+      throw new BadRequestException({ reason: 'invalid-job' });
     const parsed = values.data;
     const workflow = this.workflows.get(parsed.type);
     if (workflow === undefined)
@@ -196,7 +205,9 @@ export class JobStart {
     }
     const answer = createJobAnswer.safeParse(rows[0]?.['result']);
     if (!answer.success)
-      throw new ServiceUnavailableException({ reason: 'job-store-unavailable' });
+      throw new ServiceUnavailableException({
+        reason: 'job-store-unavailable',
+      });
     return answer.data;
   }
 
@@ -208,7 +219,9 @@ export class JobStart {
     session: SessionResponse,
   ): Promise<void> {
     try {
-      await (await this.store(this.location)).writeJson(
+      await (
+        await this.store(this.location)
+      ).writeJson(
         jobConfigPath(jobId),
         {
           type: values.type,

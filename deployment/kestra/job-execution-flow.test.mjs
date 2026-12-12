@@ -48,13 +48,7 @@ const jobInputs = [
 
 /** The body keys of each step form, in the order of the worker schema. */
 const bodies = {
-  begin: [
-    'step',
-    'customerId',
-    'jobId',
-    'correlationId',
-    'kestraExecutionId',
-  ],
+  begin: ['step', 'customerId', 'jobId', 'correlationId', 'kestraExecutionId'],
   split: ['step', 'customerId', 'jobId', 'correlationId', 'executionId'],
   finalize: ['step', 'customerId', 'jobId', 'correlationId', 'executionId'],
   finalizeFailed: [
@@ -86,7 +80,9 @@ async function flow(name) {
   try {
     return { source, definition: parse(source) };
   } catch (error) {
-    assert.fail(`deployment/kestra/${name} is not valid YAML: ${error.message}`);
+    assert.fail(
+      `deployment/kestra/${name} is not valid YAML: ${error.message}`,
+    );
   }
 }
 
@@ -289,11 +285,12 @@ test('neither flow holds a step list, a job type name, or a computed failure', a
     // Rule B: no decision in a flow.
     assert.equal(source.includes('io.kestra.plugin.core.flow.If'), false, name);
     assert.equal(definition.disabled, undefined);
-    // A computed failure would be a decision in Kestra.
+    // A computed failure would be a decision in Kestra. The one legal form is the literal `true`
+    // of the errors task (guard G6).
     for (const task of tasksOf(definition))
       if (task.body !== undefined)
         assert.equal(
-          /"failed":\s*(?!true)/.test(task.body),
+          /"failed"/.test(task.body.replace(/"failed"\s*:\s*true/g, '')),
           false,
           `${name} computes the failed value`,
         );

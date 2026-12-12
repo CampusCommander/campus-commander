@@ -278,7 +278,10 @@ export class JobStepFrame implements JobStepRunner {
         step,
         counts,
       ]);
-    return { batches: groups.map((_, index) => index), steps: definition.steps };
+    return {
+      batches: groups.map((_, index) => index),
+      steps: definition.steps,
+    };
   }
 
   /** Design 6.2 steps 2 and 2b. */

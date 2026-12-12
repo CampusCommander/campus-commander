@@ -150,7 +150,11 @@ function cancelDatabase({ outcome = 'requested', row = {}, error } = {}) {
 }
 
 /** A database for one new-model cancel: the connected customer, the function, and the summary. */
-function executionCancelDatabase({ outcome = 'requested', row = {}, error } = {}) {
+function executionCancelDatabase({
+  outcome = 'requested',
+  row = {},
+  error,
+} = {}) {
   return database([
     ['cc.job_reader', [{ customer_id: CUSTOMER }]],
     [
@@ -479,7 +483,13 @@ test('a new-model job cancels through the execution cancel and calls no old func
   // The SQL function decides. The route passes the caller, its permission version, the customer,
   // the display ID, and the request's correlation ID (design 6.5).
   const [call] = statements(db, 'cc.request_job_execution_cancel');
-  assert.deepEqual(call[1], [ACTOR, 1, CUSTOMER, 'UPD-001', answer.correlationId]);
+  assert.deepEqual(call[1], [
+    ACTOR,
+    1,
+    CUSTOMER,
+    'UPD-001',
+    answer.correlationId,
+  ]);
   // No old path runs, and the SQL function writes the audit row.
   assert.equal(statements(db, 'cc.request_job_cancel').length, 0);
   assert.equal(pipelineCancelCalls.length, 0);
@@ -516,7 +526,11 @@ test('a new-model cancel refusal answers its status and reads no summary', async
       0,
       `A ${reason} refusal reads no summary after it.`,
     );
-    assert.deepEqual(auditEvents, [], `A ${reason} refusal writes no audit row.`);
+    assert.deepEqual(
+      auditEvents,
+      [],
+      `A ${reason} refusal writes no audit row.`,
+    );
   }
 });
 

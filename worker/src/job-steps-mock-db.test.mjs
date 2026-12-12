@@ -909,9 +909,9 @@ test(
     const job = await createJob({ items: [], batchSize: 2 });
     const { executionId } = await beginJob(job);
     assert.deepEqual((await splitJob(job, executionId)).body, {
-        batches: [],
-        steps: ['updateApiData', 'updateEntityCache'],
-      });
+      batches: [],
+      steps: ['updateApiData', 'updateEntityCache'],
+    });
     assert.deepEqual(await finalizeJob(job, executionId), {
       status: 200,
       body: { status: 'completed', successCount: 0, failureCount: 0 },
