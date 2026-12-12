@@ -759,12 +759,38 @@ test('a retried step call repeats the failed call and carries its attempt field'
   assert.equal(retried.length, 2, 'Kestra repeated the one failed call once.');
   assert.equal(retried[0].status, 503);
   assert.equal(retried[1].status, 200);
-  // G5, observed on the pinned image: Kestra 1.3.37 renders the task body once per task run, so
-  // `taskrun.attemptsCount` answers 0 in the retried call too. The flow sends the field, and every
-  // call of the run carries it. A failed call writes nothing, so the worker fence of slice 4 stays
-  // correct: only a successful call is repeated, and that one is refused as stale or busy.
+  // G5, observed on the pinned image: Kestra 1.3.37 clears the task attempt list before the first
+  // retry, so `taskrun.attemptsCount` still answers 0 in that call. The next retry answers 1. The
+  // worker frame releases the claim of the attempt that failed after it (review R1), so the
+  // repeated call of the same attempt recovers the batch and runs it. A live duplicate stays
+  // refused as 409 `step-busy` while the owner runs (`worker/src/job-steps-mock-db.test.mjs`).
   for (const call of retried) assert.equal(typeof call.body.attempt, 'number');
   assert.equal(retried[1].body.attempt, retried[0].body.attempt);
+});
+
+test('a step call that fails twice after its claim recovers on the third call', async () => {
+  const { calls } = await runJob({
+    batches: 1,
+    steps: ['updateApiData'],
+    fail: { batch: 0, step: 'updateApiData', calls: 2, status: 503 },
+  });
+  const retried = calls.filter(
+    (call) => formOf(call) === 'step' && call.body.step === 'updateApiData',
+  );
+  assert.deepEqual(
+    retried.map((call) => call.status),
+    [503, 503, 200],
+    'the retry policy delivered three calls',
+  );
+  // The pinned 1.3.37 runtime renders the first retry of a task at attempt 0 (ConcurrencyLimit
+  // clears the attempts list) and the next retry at attempt 1. The frame releases 0, and the 040
+  // claim lets the higher attempt take over, so both retries recover.
+  assert.deepEqual(
+    retried.map((call) => call.body.attempt),
+    [0, 0, 1],
+    'the retry policy delivered the runtime attempt values',
+  );
+  assert.equal(calls.at(-1).body.step, 'finalize');
 });
 
 test('a busy step answers 409 step-busy and the batch repeats it before the next step', async () => {

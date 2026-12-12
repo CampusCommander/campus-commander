@@ -740,6 +740,151 @@ test(
 );
 
 test(
+  'R1: a post-claim failure releases the batch and the repeated attempt recovers in both paths',
+  { timeout: 180_000 },
+  async () => {
+    for (const failingStep of ['updateApiData', 'updateEntityCache']) {
+      const job = await createJob({
+        items: [echoItem(1), echoItem(2)],
+        batchSize: 2,
+      });
+      const definition = job.frame.options.types.get('deviceUpdate');
+      const method = failingStep === 'updateApiData' ? 'sendRound' : 'apply';
+      const handler = definition.handlers[failingStep];
+      const original = handler[method];
+      let invocations = 0;
+      handler[method] = async (...args) => {
+        invocations += 1;
+        if (invocations === 1)
+          throw new Error('synthetic fault after the claim');
+        return await original(...args);
+      };
+      const { executionId } = await beginJob(job);
+      await splitJob(job, executionId);
+      if (failingStep === 'updateEntityCache')
+        assert.equal(
+          (await batchOf(job, executionId, 'updateApiData', 0, 0)).status,
+          200,
+          'the data step succeeds before the cache fault',
+        );
+      const failed = await batchOf(job, executionId, failingStep, 0, 0);
+      assert.deepEqual(failed, {
+        status: 503,
+        body: { error: 'job-step-unavailable' },
+      });
+      const released = await one(
+        `SELECT status,attempt,released_attempt FROM cc.job_execution_batches
+          WHERE execution_id=$1 AND step_name=$2 AND batch=0`,
+        [executionId, failingStep],
+      );
+      assert.equal(
+        released.status,
+        'running',
+        `${failingStep}: the failed owner keeps the running row`,
+      );
+      assert.equal(released.attempt, 0);
+      assert.equal(
+        released.released_attempt,
+        0,
+        `${failingStep}: the failed owner released its claim`,
+      );
+      // The pinned Kestra runtime repeats the call with the same attempt.
+      assert.deepEqual(
+        await batchOf(job, executionId, failingStep, 0, 0),
+        {
+          status: 200,
+          body: { outcome: 'succeeded', successCount: 2, failureCount: 0 },
+        },
+        `${failingStep}: the repeated attempt claims the released batch`,
+      );
+      assert.equal(invocations, 2, `${failingStep}: the handler ran again`);
+      if (failingStep === 'updateApiData')
+        assert.equal(
+          (await batchOf(job, executionId, 'updateEntityCache', 0, 0)).status,
+          200,
+        );
+      const final = await finalizeJob(job, executionId);
+      assert.equal(final.status, 200);
+      assert.equal(final.body.status, 'completed');
+      const batches = await batchRows(executionId);
+      assert.deepEqual(
+        batches.map((batch) => [
+          batch.step_name,
+          batch.status,
+          batch.attempt,
+          batch.released_attempt,
+        ]),
+        [
+          ['updateApiData', 'succeeded', 0, null],
+          ['updateEntityCache', 'succeeded', 0, null],
+        ],
+      );
+    }
+  },
+);
+
+test(
+  'R1: a duplicate of a live attempt answers busy and never releases the owner claim',
+  { timeout: 180_000 },
+  async () => {
+    const entered = deferred();
+    const released = deferred();
+    let applies = 0;
+    const job = await createJob({
+      items: [echoItem(1), echoItem(2)],
+      batchSize: 2,
+      cacheApply: async (success) => {
+        applies += 1;
+        if (applies === 1) {
+          entered.resolve();
+          await released.promise;
+        }
+        return {
+          success: success.map((item) => ({
+            [Object.keys(item)[0]]: { cached: true },
+          })),
+          failure: [],
+        };
+      },
+    });
+    const { executionId } = await beginJob(job);
+    await splitJob(job, executionId);
+    await batchOf(job, executionId, 'updateApiData', 0, 0);
+    const owner = batchOf(job, executionId, 'updateEntityCache', 0, 0);
+    await entered.promise;
+    // The owner holds the claim while it runs; the duplicate of the same attempt writes nothing.
+    assert.deepEqual(
+      await batchOf(job, executionId, 'updateEntityCache', 0, 0),
+      { status: 409, body: { error: 'step-busy' } },
+    );
+    assert.equal(
+      (
+        await one(
+          `SELECT status,attempt,released_attempt FROM cc.job_execution_batches
+            WHERE execution_id=$1 AND step_name='updateEntityCache' AND batch=0`,
+          [executionId],
+        )
+      ).released_attempt,
+      null,
+      'the duplicate released nothing',
+    );
+    released.resolve();
+    assert.deepEqual(await owner, {
+      status: 200,
+      body: { outcome: 'succeeded', successCount: 2, failureCount: 0 },
+    });
+    // A call after the batch finished answers the recorded result, not a claim.
+    assert.deepEqual(
+      await batchOf(job, executionId, 'updateEntityCache', 0, 0),
+      {
+        status: 200,
+        body: { outcome: 'done', successCount: 2, failureCount: 0 },
+      },
+    );
+  },
+);
+
+test(
   'round resume sends only the rounds without a file',
   { timeout: 120_000 },
   async () => {

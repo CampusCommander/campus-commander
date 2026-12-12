@@ -2918,6 +2918,227 @@ export async function qualifyJobExecutions({ runtime, migrator }) {
     );
 
     await check(
+      'R1: a failed attempt releases the batch and only that attempt recovers it',
+      async () => {
+        const jobId = await makeJob();
+        const execution = await createExecution(jobId, {
+          steps: ['updateApiData'],
+        });
+        await startStep(execution.executionId, 'updateApiData', [2]);
+        const release = (executionId, attempt) =>
+          call(
+            'SELECT cc.release_job_execution_batch($1,$2,$3,$4,$5) AS result',
+            [customerId, executionId, 'updateApiData', 0, attempt],
+          );
+        const recover = (executionId, attempt) =>
+          call(
+            'SELECT cc.recover_job_execution_batch($1,$2,$3,$4,$5) AS result',
+            [customerId, executionId, 'updateApiData', 0, attempt],
+          );
+        const batchRow = (executionId) =>
+          adminRow(
+            `SELECT status,attempt,released_attempt FROM cc.job_execution_batches
+              WHERE execution_id=$1 AND step_name='updateApiData' AND batch=0`,
+            [executionId],
+          );
+        // A claim of the attempt holds the batch; no marker exists while the owner runs.
+        assert.equal(
+          (await claimBatch(execution.executionId, 'updateApiData', 0, 0))
+            .outcome,
+          'running',
+        );
+        assert.deepEqual(await batchRow(execution.executionId), {
+          status: 'running',
+          attempt: 0,
+          released_attempt: null,
+        });
+        // A duplicate of the live attempt stays busy, and a release of another attempt writes nothing.
+        assert.equal(
+          (await claimBatch(execution.executionId, 'updateApiData', 0, 0))
+            .outcome,
+          'running',
+        );
+        assert.deepEqual(await release(execution.executionId, 1), {
+          outcome: 'stale',
+        });
+        assert.equal(
+          (await batchRow(execution.executionId)).released_attempt,
+          null,
+        );
+        // The owner that failed after the claim marks its attempt; status and attempt stay.
+        assert.deepEqual(await release(execution.executionId, 0), {
+          outcome: 'released',
+        });
+        assert.deepEqual(await batchRow(execution.executionId), {
+          status: 'running',
+          attempt: 0,
+          released_attempt: 0,
+        });
+        // The same attempt clears the marker; another attempt writes nothing.
+        assert.deepEqual(await recover(execution.executionId, 1), {
+          outcome: 'stale',
+        });
+        assert.deepEqual(await recover(execution.executionId, 0), {
+          outcome: 'recovered',
+        });
+        assert.equal(
+          (await batchRow(execution.executionId)).released_attempt,
+          null,
+        );
+        assert.equal(
+          (
+            await finishBatch(
+              execution.executionId,
+              'updateApiData',
+              0,
+              0,
+              'succeeded',
+              2,
+              0,
+            )
+          ).outcome,
+          'succeeded',
+        );
+        // A marker of an older attempt never releases a live newer attempt.
+        const takeoverJob = await makeJob();
+        const takeover = await createExecution(takeoverJob, {
+          steps: ['updateApiData'],
+        });
+        await startStep(takeover.executionId, 'updateApiData', [1]);
+        await claimBatch(takeover.executionId, 'updateApiData', 0, 0);
+        assert.deepEqual(await release(takeover.executionId, 0), {
+          outcome: 'released',
+        });
+        // The 040 claim lets a higher attempt take the running batch over. The old marker stays,
+        // and it releases nothing of the new owner.
+        assert.equal(
+          (await claimBatch(takeover.executionId, 'updateApiData', 0, 2))
+            .outcome,
+          'running',
+        );
+        assert.equal(
+          (await batchRow(takeover.executionId)).released_attempt,
+          0,
+        );
+        assert.deepEqual(await recover(takeover.executionId, 2), {
+          outcome: 'busy',
+        });
+        assert.deepEqual(await recover(takeover.executionId, 0), {
+          outcome: 'stale',
+        });
+        assert.equal(
+          (await batchRow(takeover.executionId)).released_attempt,
+          0,
+        );
+        // An ended execution answers ended and writes nothing.
+        await finishStep(execution.executionId, 'updateApiData', 'succeeded');
+        await finalizeExecution(execution.executionId, 'completed', 2, 0);
+        assert.deepEqual(await release(execution.executionId, 0), {
+          outcome: 'ended',
+        });
+        assert.deepEqual(await recover(execution.executionId, 0), {
+          outcome: 'ended',
+        });
+        // Invalid input raises 22023, as every new function does.
+        await rejectCode(
+          call(
+            'SELECT cc.release_job_execution_batch($1,$2,$3,$4,$5) AS result',
+            [customerId, null, 'updateApiData', 0, 0],
+          ),
+          '22023',
+        );
+        await rejectCode(recover(takeover.executionId, -1), '22023');
+      },
+    );
+
+    await check(
+      'R2: the slice 5 functions grant the runtime role only, and PUBLIC none',
+      async () => {
+        const entries = [
+          [
+            'cc.create_job(uuid,integer,text,uuid,text,text,integer,text[],uuid,integer,text)',
+            true,
+          ],
+          [
+            'cc.request_job_execution_cancel(uuid,integer,text,text,uuid)',
+            true,
+          ],
+          [
+            'cc.release_job_execution_batch(text,uuid,text,integer,integer)',
+            true,
+          ],
+          [
+            'cc.recover_job_execution_batch(text,uuid,text,integer,integer)',
+            true,
+          ],
+          ['cc.enforce_job_action_update()', false],
+        ];
+        const outsider = await adminRow(
+          "SELECT to_regrole('cc-kestra') IS NOT NULL AS present",
+        );
+        for (const [signature, granted] of entries) {
+          assert.equal(
+            (
+              await adminRow(
+                'SELECT has_function_privilege($1,$2,$3) AS granted',
+                ['cc-app', signature, 'EXECUTE'],
+              )
+            ).granted,
+            granted,
+            `${signature} runtime grant`,
+          );
+          const acl = await adminRow(
+            `SELECT bool_and(p.proacl IS NOT NULL) AS materialized,
+              COALESCE(bool_or(a.grantee=0),false) AS public_grant,
+              count(*) FILTER (WHERE a.privilege_type='EXECUTE' AND a.grantee<>p.proowner
+                AND a.grantee<>to_regrole('cc-app'))::int AS other_grantees
+              FROM pg_proc p LEFT JOIN aclexplode(p.proacl) a ON true
+              WHERE p.oid=to_regprocedure($1)`,
+            [signature],
+          );
+          assert.equal(
+            acl.materialized,
+            true,
+            `${signature} keeps the default ACL`,
+          );
+          assert.equal(acl.public_grant, false, `${signature} grants PUBLIC`);
+          assert.equal(
+            acl.other_grantees,
+            0,
+            `${signature} grants EXECUTE to a role that must not hold it`,
+          );
+          if (outsider.present)
+            assert.equal(
+              (
+                await adminRow(
+                  'SELECT has_function_privilege($1,$2,$3) AS granted',
+                  ['cc-kestra', signature, 'EXECUTE'],
+                )
+              ).granted,
+              false,
+              `${signature} stays closed to an unrelated role`,
+            );
+        }
+        // The runtime reads no row of the type table and no row of the batch table directly.
+        for (const [table, column] of [
+          ['job_type_kinds', 'type'],
+          ['job_execution_batches', 'released_attempt'],
+        ]) {
+          await rejectCode(
+            runtime.query(`SELECT count(*) FROM cc.${table}`),
+            '42501',
+          );
+          await rejectCode(
+            runtime.query(
+              `UPDATE cc.${table} SET ${column}=${column} WHERE false`,
+            ),
+            '42501',
+          );
+        }
+      },
+    );
+
+    await check(
       'G16: every tick SQL step leaves a new-model job, its execution, and its publications unchanged',
       async () => {
         const jobId = await makeJob();

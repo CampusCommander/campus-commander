@@ -1,7 +1,10 @@
 -- The job start and cancel functions of the owner-approved job execution design (sections 4.1,
 -- 4.2, 6.2 steps 0 and 4, 6.5, 10, and 14 slice 5). Every object here is new, except one nullable
 -- job column that only an explicit writer sets. No table, column, index, function, or row of 001 to
--- 041 changes.
+-- 041 changes. The batch claim release of the worker step frame is here too: review round 1 found
+-- that the pinned Kestra runtime repeats the same attempt after a post-claim failure, so the owner
+-- releases the claim and the repeated attempt claims it again (decision B: the ownership rule stays
+-- in the worker endpoint, not in the flow).
 -- Conventions follow 040-job-executions.sql: SECURITY DEFINER with the fixed search path, a
 -- function fences on p_customer before every other read, errors raise SQLSTATE 22023, and the
 -- refusals that the route maps raise a DETAIL of `jobCancelRefusalSchema`.
@@ -189,6 +192,124 @@ BEGIN
 END;
 $$;
 
+-- Review round 1, R1. The pinned Kestra 1.3.37 repeats a failed task with the same `attempt`
+-- value, because `taskrun.attemptsCount` renders once per task run. A worker call that fails after
+-- its claim would then hold the batch forever against its own retry: `claim_job_execution_batch`
+-- answers `running` for the same attempt, and the frame answers 409 `step-busy`.
+--
+-- The 040 state graph of `cc.job_execution_batches` allows `pending` to `running` and `running` to
+-- a terminal status only. It refuses `running` back to `pending`, and it refuses a null attempt.
+-- The ownership release therefore uses one marker column: the failed owner records the attempt it
+-- held, and a repeated call of that same attempt clears the marker and takes the claim. The marker
+-- never changes status, attempt, counts, or times, so the 040 triggers and the live-duplicate fence
+-- stay exactly as slice 3 built them: a duplicate that arrives while the owner runs finds no marker
+-- and answers 409 `step-busy`.
+ALTER TABLE cc.job_execution_batches ADD COLUMN released_attempt integer
+  CHECK(released_attempt IS NULL OR released_attempt>=0);
+COMMENT ON COLUMN cc.job_execution_batches.released_attempt IS
+  'The attempt that failed after its claim and gave the batch back. A repeated call of this attempt clears it.';
+
+-- The failed owner marks its attempt. A live duplicate of the same attempt has no marker, so it
+-- stays refused. Only the owner calls this, from the frame's failure path.
+CREATE FUNCTION cc.release_job_execution_batch(p_customer text,p_execution uuid,p_step text,
+  p_batch integer,p_attempt integer) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,cc AS $$
+DECLARE job cc.jobs; execution cc.job_executions; step cc.job_execution_steps;
+  batch cc.job_execution_batches; job_key uuid;
+BEGIN
+  IF p_customer IS NULL OR p_execution IS NULL OR p_step IS NULL OR p_batch IS NULL OR
+      p_attempt IS NULL OR p_batch<0 OR p_attempt<0 THEN
+    RAISE EXCEPTION 'The job batch release is invalid.' USING ERRCODE='22023';
+  END IF;
+  SELECT e.job_id INTO job_key FROM cc.job_executions e WHERE e.execution_id=p_execution;
+  IF job_key IS NULL THEN
+    RAISE EXCEPTION 'The execution does not exist.' USING ERRCODE='22023';
+  END IF;
+  -- Lock order of 040:457-465: the job row, then the execution, then the step, then the batch.
+  SELECT * INTO job FROM cc.jobs j WHERE j.job_id=job_key AND j.customer_id=p_customer FOR UPDATE;
+  IF job.job_id IS NULL THEN
+    RAISE EXCEPTION 'The execution does not exist.' USING ERRCODE='22023';
+  END IF;
+  SELECT * INTO execution FROM cc.job_executions e WHERE e.execution_id=p_execution FOR UPDATE;
+  -- An execution that ended while the handler ran has no claim to release. The S1 end rules of
+  -- the design already closed the batch.
+  IF execution.status IN ('completed','completed-with-errors','failed','needs-review','cancelled') THEN
+    RETURN jsonb_build_object('outcome','ended');
+  END IF;
+  SELECT * INTO step FROM cc.job_execution_steps st WHERE st.execution_id=p_execution AND
+    st.step_name=p_step FOR UPDATE;
+  IF step.execution_id IS NULL THEN
+    RAISE EXCEPTION 'The execution step does not exist.' USING ERRCODE='22023';
+  END IF;
+  SELECT * INTO batch FROM cc.job_execution_batches b WHERE b.execution_id=p_execution AND
+    b.step_name=p_step AND b.batch=p_batch FOR UPDATE;
+  IF batch.execution_id IS NULL THEN
+    RAISE EXCEPTION 'The execution batch does not exist.' USING ERRCODE='22023';
+  END IF;
+  -- The attempt predicate is the ownership fence: an older or newer attempt owns the row now, and
+  -- this call writes nothing.
+  IF batch.status='running' AND batch.attempt=p_attempt THEN
+    UPDATE cc.job_execution_batches b SET released_attempt=p_attempt
+      WHERE b.execution_id=p_execution AND b.step_name=p_step AND b.batch=p_batch;
+    RETURN jsonb_build_object('outcome','released');
+  END IF;
+  RETURN jsonb_build_object('outcome','stale');
+END;
+$$;
+
+-- The repeated call of the released attempt clears the marker and holds the claim again. The write
+-- touches the marker only, so the 040 batch trigger sees no status or attempt change.
+CREATE FUNCTION cc.recover_job_execution_batch(p_customer text,p_execution uuid,p_step text,
+  p_batch integer,p_attempt integer) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,cc AS $$
+DECLARE job cc.jobs; execution cc.job_executions; step cc.job_execution_steps;
+  batch cc.job_execution_batches; job_key uuid;
+BEGIN
+  IF p_customer IS NULL OR p_execution IS NULL OR p_step IS NULL OR p_batch IS NULL OR
+      p_attempt IS NULL OR p_batch<0 OR p_attempt<0 THEN
+    RAISE EXCEPTION 'The job batch recovery is invalid.' USING ERRCODE='22023';
+  END IF;
+  SELECT e.job_id INTO job_key FROM cc.job_executions e WHERE e.execution_id=p_execution;
+  IF job_key IS NULL THEN
+    RAISE EXCEPTION 'The execution does not exist.' USING ERRCODE='22023';
+  END IF;
+  SELECT * INTO job FROM cc.jobs j WHERE j.job_id=job_key AND j.customer_id=p_customer FOR UPDATE;
+  IF job.job_id IS NULL THEN
+    RAISE EXCEPTION 'The execution does not exist.' USING ERRCODE='22023';
+  END IF;
+  SELECT * INTO execution FROM cc.job_executions e WHERE e.execution_id=p_execution FOR UPDATE;
+  IF execution.status IN ('completed','completed-with-errors','failed','needs-review','cancelled') THEN
+    RETURN jsonb_build_object('outcome','ended');
+  END IF;
+  SELECT * INTO step FROM cc.job_execution_steps st WHERE st.execution_id=p_execution AND
+    st.step_name=p_step FOR UPDATE;
+  IF step.execution_id IS NULL THEN
+    RAISE EXCEPTION 'The execution step does not exist.' USING ERRCODE='22023';
+  END IF;
+  SELECT * INTO batch FROM cc.job_execution_batches b WHERE b.execution_id=p_execution AND
+    b.step_name=p_step AND b.batch=p_batch FOR UPDATE;
+  IF batch.execution_id IS NULL THEN
+    RAISE EXCEPTION 'The execution batch does not exist.' USING ERRCODE='22023';
+  END IF;
+  -- Only the attempt that released the batch recovers it. A live duplicate of a running attempt,
+  -- and a call of another attempt, write nothing.
+  IF batch.status='running' AND batch.attempt=p_attempt AND batch.released_attempt=p_attempt THEN
+    UPDATE cc.job_execution_batches b SET released_attempt=NULL
+      WHERE b.execution_id=p_execution AND b.step_name=p_step AND b.batch=p_batch;
+    RETURN jsonb_build_object('outcome','recovered');
+  END IF;
+  IF batch.status='running' AND batch.attempt=p_attempt THEN
+    RETURN jsonb_build_object('outcome','busy');
+  END IF;
+  RETURN jsonb_build_object('outcome','stale');
+END;
+$$;
+
 REVOKE ALL ON cc.job_type_kinds FROM PUBLIC;
 REVOKE ALL ON FUNCTION cc.create_job(uuid,integer,text,uuid,text,text,integer,text[],uuid,integer,
-  text), cc.request_job_execution_cancel(uuid,integer,text,text,uuid) FROM PUBLIC;
+  text), cc.request_job_execution_cancel(uuid,integer,text,text,uuid),
+  cc.release_job_execution_batch(text,uuid,text,integer,integer),
+  cc.recover_job_execution_batch(text,uuid,text,integer,integer) FROM PUBLIC;
+-- A trigger function takes no caller grant. The table owner keeps the right that CREATE TRIGGER
+-- already checked, and PUBLIC keeps none (review round 1, R2).
+REVOKE ALL ON FUNCTION cc.enforce_job_action_update() FROM PUBLIC;

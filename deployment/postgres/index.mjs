@@ -570,10 +570,14 @@ export async function migrate(client, { runtimeRole, migrations } = {}) {
     if (migrations.some(({ id }) => id === '042-job-start-cancel')) {
       // Design 6.2 steps 0 and 4 and 6.5. The runtime role creates a job row and records a cancel
       // request on its latest execution through these two functions. It holds no direct grant on
-      // cc.jobs or cc.job_executions.
+      // cc.jobs or cc.job_executions. The frame releases a failed batch claim through one function
+      // and takes the released claim back through the other, so the repeated Kestra attempt can run
+      // the batch again (review round 1, R1).
       await client.query(`GRANT EXECUTE ON FUNCTION
         cc.create_job(uuid,integer,text,uuid,text,text,integer,text[],uuid,integer,text),
-        cc.request_job_execution_cancel(uuid,integer,text,text,uuid) TO ${role}`);
+        cc.request_job_execution_cancel(uuid,integer,text,text,uuid),
+        cc.release_job_execution_batch(text,uuid,text,integer,integer),
+        cc.recover_job_execution_batch(text,uuid,text,integer,integer) TO ${role}`);
     }
   } finally {
     await client.query('SELECT pg_advisory_unlock($1::bigint)', [LOCK]);

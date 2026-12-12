@@ -22,6 +22,7 @@
  * S2  a batch call after the end answers the recorded result or `execution-ended`
  * S3  finalize counts a batch with no final file as interrupted (Kestra spike requirement 3)
  * S4  a live attempt answers 409 `step-busy` (eng-lead ruling 2026-12-11 23:20)
+ * R1  a post-claim failure releases its attempt and the repeated attempt recovers (review round 1)
  */
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
@@ -200,6 +201,7 @@ function fakeDatabase(rows) {
             itemCount,
             status: 'pending',
             attempt: null,
+            releasedAttempt: null,
             successCount: 0,
             failureCount: 0,
           }),
@@ -243,6 +245,44 @@ function fakeDatabase(rows) {
           cancelRequested,
           publication: { revision: writes },
         };
+      }
+      case 'release_job_execution_batch': {
+        const [customerId, executionId, stepName, batch, attempt] = values;
+        const execution = executionOf(customerId, executionId);
+        if (terminalExecution.has(execution.status))
+          return { outcome: 'ended' };
+        const step = stepOf(execution, stepName);
+        if (!step) throw refuse();
+        const entry = batchOf(execution, stepName, batch);
+        if (!entry) throw refuse();
+        if (entry.status === 'running' && entry.attempt === attempt) {
+          entry.releasedAttempt = attempt;
+          writes += 1;
+          return { outcome: 'released' };
+        }
+        return { outcome: 'stale' };
+      }
+      case 'recover_job_execution_batch': {
+        const [customerId, executionId, stepName, batch, attempt] = values;
+        const execution = executionOf(customerId, executionId);
+        if (terminalExecution.has(execution.status))
+          return { outcome: 'ended' };
+        const step = stepOf(execution, stepName);
+        if (!step) throw refuse();
+        const entry = batchOf(execution, stepName, batch);
+        if (!entry) throw refuse();
+        if (
+          entry.status === 'running' &&
+          entry.attempt === attempt &&
+          entry.releasedAttempt === attempt
+        ) {
+          entry.releasedAttempt = null;
+          writes += 1;
+          return { outcome: 'recovered' };
+        }
+        if (entry.status === 'running' && entry.attempt === attempt)
+          return { outcome: 'busy' };
+        return { outcome: 'stale' };
       }
       case 'finish_job_execution_batch': {
         const [
@@ -988,6 +1028,91 @@ test('S4: a live attempt answers 409 step-busy with no send and no file', async 
     ),
     false,
   );
+  assert.equal(
+    run.database.countOf('release_job_execution_batch'),
+    0,
+    'a duplicate of a live owner releases nothing',
+  );
+});
+
+test('R1: a post-claim failure releases the claim and the same attempt recovers in both paths', async () => {
+  // The data step: the handler fails once after its claim. The pinned Kestra runtime repeats the
+  // call with the same attempt, so the frame must give the claim back for that attempt (R1).
+  const external = await scenario({ batchSize: 2 });
+  const externalRun = await beginRun(external);
+  await splitRun(external, externalRun.executionId);
+  const sendRound = external.definition.handlers.updateApiData.sendRound;
+  let sends = 0;
+  external.definition.handlers.updateApiData.sendRound = async (...args) => {
+    sends += 1;
+    if (sends === 1) throw new Error('synthetic post-claim fault');
+    return await sendRound(...args);
+  };
+  assert.deepEqual(
+    await refusal(
+      batchCall(external, externalRun.executionId, 'updateApiData', 0, 0),
+    ),
+    { statusCode: 503, code: 'job-step-unavailable' },
+  );
+  assert.equal(
+    external.database.batchOf(externalRun.executionId, 'updateApiData', 0)
+      .status,
+    'running',
+    'the failed owner keeps the running row',
+  );
+  assert.equal(
+    external.database.batchOf(externalRun.executionId, 'updateApiData', 0)
+      .attempt,
+    0,
+    'the attempt fence keeps the attempt value',
+  );
+  assert.equal(
+    external.database.batchOf(externalRun.executionId, 'updateApiData', 0)
+      .releasedAttempt,
+    0,
+    'the failed owner released its claim',
+  );
+  assert.equal(external.database.countOf('release_job_execution_batch'), 1);
+  assert.deepEqual(
+    await batchCall(external, externalRun.executionId, 'updateApiData', 0, 0),
+    { outcome: 'succeeded', successCount: 2, failureCount: 0 },
+  );
+  assert.equal(sends, 2, 'the repeated attempt ran the handler again');
+  assert.equal(
+    external.database.batchOf(externalRun.executionId, 'updateApiData', 0)
+      .status,
+    'succeeded',
+  );
+
+  // The cache step: the same failure after the data step succeeded.
+  const cache = await scenario({ batchSize: 2 });
+  const cacheRun = await beginRun(cache);
+  await splitRun(cache, cacheRun.executionId);
+  await batchCall(cache, cacheRun.executionId, 'updateApiData', 0, 0);
+  const apply = cache.definition.handlers.updateEntityCache.apply;
+  let applies = 0;
+  cache.definition.handlers.updateEntityCache.apply = async (...args) => {
+    applies += 1;
+    if (applies === 1) throw new Error('synthetic post-claim fault');
+    return await apply(...args);
+  };
+  assert.deepEqual(
+    await refusal(
+      batchCall(cache, cacheRun.executionId, 'updateEntityCache', 0, 0),
+    ),
+    { statusCode: 503, code: 'job-step-unavailable' },
+  );
+  assert.equal(
+    cache.database.batchOf(cacheRun.executionId, 'updateEntityCache', 0)
+      .releasedAttempt,
+    0,
+    'the cache failure released its claim',
+  );
+  assert.deepEqual(
+    await batchCall(cache, cacheRun.executionId, 'updateEntityCache', 0, 0),
+    { outcome: 'succeeded', successCount: 2, failureCount: 0 },
+  );
+  assert.equal(applies, 2, 'the repeated attempt applied the successes again');
 });
 
 test('S2: a batch call after the end answers the recorded result', async () => {
