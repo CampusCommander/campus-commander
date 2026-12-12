@@ -16,7 +16,12 @@ import { randomUUID } from 'node:crypto';
  * G9  `cc.sync_jobs_running` follows the executions of the two types only
  * G10 the runtime role holds the three entry points and PUBLIC holds none
  */
-export async function qualifyJobSyncById({ runtime, migrator, issuer }) {
+export async function qualifyJobSyncById({
+  runtime,
+  migrator,
+  second,
+  issuer,
+}) {
   const results = [];
   const failures = [];
   const createdJobs = [];
@@ -286,6 +291,63 @@ export async function qualifyJobSyncById({ runtime, migrator, issuer }) {
         '22023',
         'job-type-unavailable',
       );
+    },
+  );
+
+  await check(
+    'G2: a sync type refuses a person who lost the read grant while create_job waits',
+    async () => {
+      const lockActor = await principal('lock');
+      await grant(lockActor, 'devices:read');
+      const refusedJob = randomUUID();
+      await second.query('BEGIN');
+      await second.query(
+        'SELECT 1 FROM cc.application_principals WHERE id=$1 FOR UPDATE',
+        [lockActor],
+      );
+      const pending = migrator.query(
+        'SELECT cc.create_job($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) AS result',
+        [
+          lockActor,
+          1,
+          customer,
+          refusedJob,
+          'deviceSync',
+          'job_execution',
+          1,
+          null,
+          randomUUID(),
+          null,
+          null,
+        ],
+      );
+      // The call blocks on the principal row that this session holds.
+      await new Promise((resolve) => setTimeout(resolve, 250));
+      await second.query(
+        'DELETE FROM cc.application_grants WHERE principal_id=$1 AND action=$2',
+        [lockActor, 'devices:read'],
+      );
+      await second.query('COMMIT');
+      await assert.rejects(pending, (error) => {
+        assert.equal(error.code, '22023');
+        assert.equal(error.detail, 'permission-changed');
+        return true;
+      });
+      const refusedRow = (
+        await second.query('SELECT 1 FROM cc.jobs WHERE job_id=$1', [
+          refusedJob,
+        ])
+      ).rows[0];
+      assert.equal(refusedRow, undefined);
+      // The control keeps the grant: the same call creates the job.
+      await grant(lockActor, 'devices:read');
+      const control = await create(lockActor, 'deviceSync', 1);
+      const controlRow = await adminRow(
+        'SELECT target_count FROM cc.jobs WHERE job_id=$1',
+        [control.jobId],
+      );
+      assert.equal(controlRow.target_count, 1);
+      await clean();
     },
   );
 

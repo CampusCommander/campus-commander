@@ -94,17 +94,6 @@ export const entitySyncJobSchema = z.strictObject({
 });
 export type EntitySyncJob = z.infer<typeof entitySyncJobSchema>;
 
-/** One Kestra batch dispatch. Kestra passes loop values as text. */
-export const entitySyncBatchRequestSchema = z.strictObject({
-  customerId: googleCustomerIdSchema,
-  jobId: z.uuid(),
-  batch: z.coerce.number().int().min(0),
-  correlationId: z.uuid(),
-});
-export type EntitySyncBatchRequest = z.infer<
-  typeof entitySyncBatchRequestSchema
->;
-
 export const entityEventSchema = z.discriminatedUnion('type', [
   z.strictObject({
     type: z.literal('entity-batch'),

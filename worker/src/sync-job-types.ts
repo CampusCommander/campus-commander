@@ -208,6 +208,22 @@ async function extendClaim(
 }
 
 /**
+ * Free the in-flight claim of the IDs whose outcome this step recorded, so the next stale read
+ * dispatches them again. A cache fault keeps the claim until it expires.
+ */
+async function releaseClaims(
+  dependencies: SyncJobDependencies,
+  customerId: string,
+  type: EntityType,
+  ids: readonly string[],
+): Promise<void> {
+  if (ids.length === 0) return;
+  await dependencies.cache
+    .removeMembers(inflightKey(type, customerId), [...ids])
+    .catch((failure: unknown) => warnSwallowedError('SyncJob', failure));
+}
+
+/**
  * Open the Google credential of the job generation. A changed generation or a disconnected
  * connection fails each item of the round with `connection-changed` (eng-lead ruling 7).
  */
@@ -360,7 +376,10 @@ function deviceFetch(dependencies: SyncJobDependencies): JobExternalStep {
           return { devices, batteries };
         },
       );
-      if ('failure' in read) return failureArrays(ids, read.failure);
+      if ('failure' in read) {
+        await releaseClaims(dependencies, context.customerId, 'device', ids);
+        return failureArrays(ids, read.failure);
+      }
       const batteryById = new Map(
         (read.value.batteries ?? []).map((entry) => [entry.deviceId, entry]),
       );
@@ -408,7 +427,10 @@ function userFetch(dependencies: SyncJobDependencies): JobExternalStep {
           );
         },
       );
-      if ('failure' in read) return failureArrays(ids, read.failure);
+      if ('failure' in read) {
+        await releaseClaims(dependencies, context.customerId, 'user', ids);
+        return failureArrays(ids, read.failure);
+      }
       const success: JobItem[] = read.value.users.map((user) => ({
         [user.userId]: { ...user, observedAt: stamp },
       }));
@@ -630,6 +652,12 @@ function deviceCache(dependencies: SyncJobDependencies): JobCacheStep {
     input: 'fetchFromApi',
     async apply(success, context) {
       const entries = success.map(entryOf);
+      await releaseClaims(
+        dependencies,
+        context.customerId,
+        'device',
+        entries.map(([id]) => id),
+      );
       if (entries.length === 0) return { success: [], failure: [] };
       const present = entries.filter(([, value]) => value['removed'] !== true);
       const removedIds = entries
@@ -726,6 +754,12 @@ function userCache(dependencies: SyncJobDependencies): JobCacheStep {
     input: 'fetchFromApi',
     async apply(success, context) {
       const entries = success.map(entryOf);
+      await releaseClaims(
+        dependencies,
+        context.customerId,
+        'user',
+        entries.map(([id]) => id),
+      );
       if (entries.length === 0) return { success: [], failure: [] };
       const present = entries.filter(([, value]) => value['removed'] !== true);
       const removedIds = entries

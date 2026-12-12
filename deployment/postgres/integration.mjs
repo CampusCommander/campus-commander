@@ -995,6 +995,7 @@ try {
     ...(await qualifyJobSyncById({
       runtime,
       migrator: migrators[0],
+      second: migrators[1],
       issuer,
     })),
   );

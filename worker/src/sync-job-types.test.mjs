@@ -92,7 +92,13 @@ function fakeDatabase(options = {}) {
 }
 
 function fakeCache() {
-  const calls = { setRecords: [], remove: [], publish: [], extendMembers: [] };
+  const calls = {
+    setRecords: [],
+    remove: [],
+    publish: [],
+    extendMembers: [],
+    removeMembers: [],
+  };
   return {
     calls,
     async setRecords(entries) {
@@ -106,6 +112,9 @@ function fakeCache() {
     },
     async extendMembers(key, ids, seconds) {
       calls.extendMembers.push({ key, ids, seconds });
+    },
+    async removeMembers(key, ids) {
+      calls.removeMembers.push({ key, ids });
     },
   };
 }
@@ -270,6 +279,24 @@ test('the cache step upserts with the read observation kind and writes Redis', a
   assert.deepEqual(cache.calls.publish[0].message.type, 'entity-batch');
   assert.deepEqual(cache.calls.publish[0].message.ids, ['d1']);
   assert.equal(cache.calls.publish[0].channel, 'cc:entity-events:C0123456');
+  // The claim frees as soon as the batch outcome is recorded, so the next read dispatches it.
+  assert.deepEqual(cache.calls.removeMembers, [
+    { key: 'cc:entity-inflight:device:C0123456', ids: ['d1'] },
+  ]);
+});
+
+test('a failed round frees the claim of its IDs', async () => {
+  const { byType, cache } = types({
+    deviceFails: new GoogleConnectionError('network-failure'),
+  });
+  const source = await fetchStep(byType.get('deviceSync')).sendRound(
+    items('d1'),
+    context(),
+  );
+  assert.deepEqual(source.failure, [{ d1: { error: 'network-failure' } }]);
+  assert.deepEqual(cache.calls.removeMembers, [
+    { key: 'cc:entity-inflight:device:C0123456', ids: ['d1'] },
+  ]);
 });
 
 test('a removal the store refuses keeps the record and evicts no key', async () => {
