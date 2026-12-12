@@ -548,10 +548,13 @@ export async function migrate(client, { runtimeRole, migrations } = {}) {
         cc.delete_access_assignment(uuid,integer,uuid,uuid) TO ${role}`);
     }
     if (migrations.some(({ id }) => id === '040-job-executions')) {
-      // Design 4.2 to 4.4. The runtime role calls the seven state functions of the new execution
-      // model and holds no privilege on the four new tables: every write goes through a function,
-      // and slice 10 adds the reads (eng-lead ruling 2).
-      await client.query(`GRANT EXECUTE ON FUNCTION
+      // Design 4.2 to 4.4 and section 14 slice 10a. The runtime role calls the seven state
+      // functions of the new execution model, and it reads the three state tables of a job that
+      // `cc.job_visible` admits. Every write still goes through a function: the role holds no
+      // INSERT, UPDATE, or DELETE on any table. `cc.job_schedules` stays private.
+      await client.query(`GRANT SELECT ON cc.job_executions, cc.job_execution_steps,
+        cc.job_execution_batches TO ${role};
+        GRANT EXECUTE ON FUNCTION
         cc.create_job_execution(text,uuid,text,text,text[]),
         cc.start_job_execution_step(text,uuid,text,integer[]),
         cc.claim_job_execution_batch(text,uuid,text,integer,integer),
@@ -562,7 +565,8 @@ export async function migrate(client, { runtimeRole, migrations } = {}) {
     }
     if (migrations.some(({ id }) => id === '041-job-execution-read')) {
       // Design 6.2 step 7 and slice 4 ruling 9. The runtime role reads one execution and its step
-      // states through the function. It holds no SELECT on the four new tables.
+      // states through the function. It reads the three state tables directly since slice 10a,
+      // which holds the grant above; `cc.job_schedules` stays private.
       await client.query(
         `GRANT EXECUTE ON FUNCTION cc.read_job_execution(text,uuid) TO ${role}`,
       );

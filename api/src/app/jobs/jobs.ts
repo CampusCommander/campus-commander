@@ -21,6 +21,7 @@ import {
   userAttributeKey,
   userAttributeFailureText,
   type EntityType,
+  type DeprovisionReason,
   type JobAction,
   type JobAttributeRow,
   type JobAttributeRowView,
@@ -46,6 +47,19 @@ import {
 import type { JobServiceOrchestration } from './job-service';
 import type { ReconcileCheck } from '../devices/device-updates-actions';
 import { wireValue } from '../users/user-attribute-previews';
+import { createJobFileStore, type JobFileStore } from '@campus/job-files';
+import {
+  attachExecutionSteps as loadExecutionSteps,
+  JOB_TYPE_READS,
+  TERMINAL_EXECUTION_STATUSES,
+  executionPhase,
+  executionProgressCounts,
+  readExecutionDeprovisionReason,
+  readExecutionExportFile,
+  type ExecutionExportFile,
+  type ExecutionStepState,
+  type JobTypeRead,
+} from './job-execution-reads';
 
 /** One query result, as the API uses it. */
 interface QueryResult {
@@ -257,9 +271,21 @@ function planStateOf(
 }
 
 /**
+ * The stored action of one job row (eng-lead ruling on open point 4). A new-model row holds the
+ * write-once `cc.jobs.action` that `cc.create_job` writes, and it holds no detail row. An old row
+ * keeps the detail source of its kind: `cc.device_update_jobs.action` for a write job, and the
+ * category plan action. Every read statement projects the detail action as `detail_action`, so the
+ * two sources never share one column name (review R1).
+ */
+function storedActionOf(row: Record<string, unknown>): unknown {
+  const typed = row['type'] !== null && row['type'] !== undefined;
+  return typed ? row['action'] : (row['detail_action'] ?? row['action']);
+}
+
+/**
  * The job action of one header row. The kind decides first, then the write action, the category plan
- * action, or the value job. A category job stores `action=null` in `cc.jobs`, so its plan row names
- * the action (card J4).
+ * action, or the value job. A typed category row stores its action in `cc.jobs.action`, and an old
+ * category row stores it in its plan row (card J4).
  */
 function actionOf(row: Record<string, unknown>): JobAction {
   const kind = String(row['kind']);
@@ -269,11 +295,18 @@ function actionOf(row: Record<string, unknown>): JobAction {
   // The one import job stores `import-changes` in its detail row (IMP-2 addendum E1).
   if (kind === 'device-import-apply') return 'apply-device-import';
   if (kind === 'user-attribute-update') return 'set-attributes';
-  if (kind === 'user-schema-change')
+  if (kind === 'user-schema-change') {
+    // A typed category row reads the stored action. An old row reads the plan row, which holds no
+    // value for a typed row (review R1).
+    const typed = row['type'] !== null && row['type'] !== undefined;
+    const categoryAction = typed ? row['action'] : row['plan_action'];
     return (
-      categoryActions[String(row['plan_action'])] ?? 'update-device-annotations'
+      categoryActions[String(categoryAction)] ?? 'update-device-annotations'
     );
-  return writeActions[String(row['action'])] ?? 'update-device-annotations';
+  }
+  return (
+    writeActions[String(storedActionOf(row))] ?? 'update-device-annotations'
+  );
 }
 
 /**
@@ -484,6 +517,43 @@ function numberOrNull(value: unknown): number | null {
 export const PIPELINE_QUEUED_SQL =
   "j.status='running' AND j.batch_count IS NOT NULL AND j.started_at IS NULL";
 
+/**
+ * The latest execution of a new-model job, as the lateral join `x` of every job read (ruling 2).
+ * A row without a type joins no execution, so the old rows keep their columns. Every column
+ * carries the `execution_` prefix, so `SELECT j.*, x.*` answers one row without a duplicate name.
+ */
+export const EXECUTION_JOIN_SQL = `LEFT JOIN LATERAL (
+  SELECT e.execution_id AS execution_id, e.number AS execution_number,
+    e.status AS execution_status, e.current_step AS execution_current_step,
+    e.success_count AS execution_success_count, e.failure_count AS execution_failure_count,
+    e.failure AS execution_failure, e.started_at AS execution_started_at,
+    e.finished_at AS execution_finished_at, e.cancel_requested_at AS execution_cancel_requested_at,
+    e.cancel_requested_by AS execution_cancel_requested_by
+  FROM cc.job_executions e
+  WHERE j.type IS NOT NULL AND e.job_id=j.job_id
+  ORDER BY e.number DESC LIMIT 1) x ON true`;
+
+/**
+ * The status that one job row shows (rulings 2 and 3). A new-model row shows the status of its
+ * latest execution, or `accepted` before the first execution. An old row keeps the rule of
+ * `PIPELINE_QUEUED_SQL`. The SQL fragment and the summary functions are the one rule in its forms.
+ */
+export const SHOWN_STATUS_SQL =
+  "(CASE WHEN j.type IS NOT NULL THEN COALESCE(x.execution_status,'accepted') WHEN " +
+  `${PIPELINE_QUEUED_SQL} THEN 'queued' ELSE j.status END)`;
+
+/** The end time that one job row shows (ruling 3). A new-model row reads its execution. */
+export const SHOWN_FINISHED_SQL =
+  '(CASE WHEN j.type IS NOT NULL THEN x.execution_finished_at ELSE j.finished_at END)';
+
+/** The step states of one job row, as the step query of this answer attached them. */
+function executionStepsOf(
+  row: Record<string, unknown>,
+): readonly ExecutionStepState[] {
+  const value = row['execution_steps'];
+  return Array.isArray(value) ? (value as ExecutionStepState[]) : [];
+}
+
 /** The status that one job row shows. See `PIPELINE_QUEUED_SQL` for the same rule in SQL. */
 export function shownStatus(row: Record<string, unknown>): JobStatus {
   const hasBatch =
@@ -494,8 +564,141 @@ export function shownStatus(row: Record<string, unknown>): JobStatus {
   return row['status'] as JobStatus;
 }
 
-/** One job header row as a summary of section 2.5. */
+/** The heading that the scope block shows: a validation job counts distinct devices. */
+function deviceCountOf(row: Record<string, unknown>): number | null {
+  const total =
+    row['target_count'] == null ? null : Number(row['target_count']);
+  return row['kind'] === 'device-import-apply'
+    ? row['device_count'] == null
+      ? null
+      : Number(row['device_count'])
+    : total;
+}
+
+/** The progress block of one summary, from its six counters and its total. */
+function progressOf(
+  total: number | null,
+  counters: {
+    succeeded: number;
+    failed: number;
+    unknown: number;
+    skipped: number;
+    expired: number;
+    cancelled: number;
+  },
+): JobSummary['progress'] {
+  return {
+    total,
+    ...counters,
+    pending:
+      total === null
+        ? null
+        : Math.max(
+            0,
+            total -
+              counters.succeeded -
+              counters.failed -
+              counters.unknown -
+              counters.skipped -
+              counters.expired -
+              counters.cancelled,
+          ),
+  };
+}
+
+/**
+ * The summary of one new-model job (ruling 3). Status, both times, both counts, the failure, and
+ * the cancel request read the latest execution. The total, the action, the scope, and the job
+ * identity read the job row. The progress counts leave the other four counters at 0 (open point
+ * 3). The phase reads its step only for an export or validation action (ruling 5).
+ */
+export function executionJobSummary(
+  row: Record<string, unknown>,
+  reads: Readonly<Record<string, JobTypeRead>> = JOB_TYPE_READS,
+): JobSummary {
+  const type = row['type'] == null ? null : String(row['type']);
+  const status = String(row['execution_status'] ?? 'accepted') as JobStatus;
+  const terminal = TERMINAL_EXECUTION_STATUSES.has(status);
+  const total =
+    row['target_count'] == null ? null : Number(row['target_count']);
+  const steps = executionStepsOf(row);
+  const action = actionOf(row);
+  const counts = executionProgressCounts(
+    {
+      type,
+      terminal,
+      successCount: counted(row['execution_success_count']),
+      failureCount: counted(row['execution_failure_count']),
+      steps,
+    },
+    reads,
+  );
+  // A stored request names the person from the header join of the execution cancel requester.
+  const cancelAt = row['execution_cancel_requested_at'];
+  return jobSummarySchema.parse({
+    jobId: row['job_id'],
+    displayId: row['display_id'],
+    revision: Number(row['revision']),
+    action,
+    status,
+    entityType: row['entity_type'],
+    scope: { kind: row['scope_kind'], deviceCount: deviceCountOf(row) },
+    requestedBy: {
+      id: row['requested_by'],
+      displayName: row['requested_by_name'],
+    },
+    createdAt: measuredAt(row['created_at']),
+    startedAt: measuredAtOrNull(row['execution_started_at']),
+    finishedAt: measuredAtOrNull(row['execution_finished_at']),
+    progress: progressOf(total, {
+      ...counts,
+      unknown: 0,
+      skipped: 0,
+      expired: 0,
+      cancelled: 0,
+    }),
+    phase: executionPhase(
+      {
+        type,
+        action,
+        status,
+        currentStep:
+          row['execution_current_step'] == null
+            ? null
+            : String(row['execution_current_step']),
+        steps,
+      },
+      reads,
+    ),
+    // A new-model job holds no export or import detail row, so both blocks stay null.
+    exportSummary: null,
+    importSummary: null,
+    failure: (row['execution_failure'] as JobSummary['failure']) ?? null,
+    cancelRequest:
+      cancelAt == null
+        ? null
+        : {
+            at: measuredAt(cancelAt),
+            by: {
+              id: row['execution_cancel_requested_by'],
+              displayName: row['execution_cancel_requested_by_name'],
+            },
+          },
+  });
+}
+
+/** One job header row as a summary of section 2.5. A new-model row takes its own branch. */
 export function jobSummary(
+  row: Record<string, unknown>,
+  now: number = Date.now(),
+): JobSummary {
+  if (row['type'] !== null && row['type'] !== undefined)
+    return executionJobSummary(row);
+  return pipelineJobSummary(row, now);
+}
+
+/** The summary of one job row of the old pipeline, unchanged from the base commit. */
+function pipelineJobSummary(
   row: Record<string, unknown>,
   now: number = Date.now(),
 ): JobSummary {
@@ -503,12 +706,7 @@ export function jobSummary(
     row['target_count'] == null ? null : Number(row['target_count']);
   // The heading of an import job counts distinct devices, and one device can hold two items
   // (IMP-2 addendum section 7 and E8). Every other job keeps the item count.
-  const deviceCount =
-    row['kind'] === 'device-import-apply'
-      ? row['device_count'] == null
-        ? null
-        : Number(row['device_count'])
-      : total;
+  const deviceCount = deviceCountOf(row);
   const succeeded = counted(row['succeeded']);
   const failed = counted(row['failed']);
   const unknown = counted(row['unknown']);
@@ -878,15 +1076,62 @@ export function latestActivity(
   };
 }
 
+/** The optional dependencies of the jobs reads. The file store serves the export detail only. */
+export interface JobsOptions {
+  /** The storage root of design 5.1 (`config.artifacts.location`). */
+  location?: string;
+  /** The job file store factory, as the job start service takes it. */
+  store?: (location: string) => Promise<JobFileStore>;
+  /** The type read map. The production map is the default, so a test passes its own entry. */
+  reads?: Readonly<Record<string, JobTypeRead>>;
+}
+
+/**
+ * Latest activity of one new-model job (ruling 3). The failed count reads the same mapped progress
+ * rule as the summary (review R2): a terminal execution counts its own two counters, and another
+ * execution counts the batch sums of the result step of its type. A new-model row holds no per-item
+ * samples, so both lists stay empty. A cancelled job keeps its failure count, which the activity
+ * panel reads for attention (ruling 7).
+ */
+export function executionLatestActivity(
+  job: Record<string, unknown>,
+  reads: Readonly<Record<string, JobTypeRead>> = JOB_TYPE_READS,
+): JobLatestActivity {
+  const status = String(job['execution_status'] ?? 'accepted');
+  const counts = executionProgressCounts(
+    {
+      type: job['type'] == null ? null : String(job['type']),
+      terminal: TERMINAL_EXECUTION_STATUSES.has(status),
+      successCount: counted(job['execution_success_count']),
+      failureCount: counted(job['execution_failure_count']),
+      steps: executionStepsOf(job),
+    },
+    reads,
+  );
+  return {
+    at: measuredAt(job['changed_at']),
+    failed: { count: counts.failed, operations: [] },
+    unknown: { count: 0, operations: [] },
+  };
+}
+
 /**
  * The jobs reads of section 2.5. Every read applies `cc.job_visible` and resolves the display ID
- * to the job ID (section 1.6).
+ * to the job ID (section 1.6). A new-model row joins its latest execution and reads its state
+ * (design section 14 slice 10a).
  */
 export class Jobs {
   private readonly database: JobsDatabase;
+  private readonly location: string;
+  private readonly store: (location: string) => Promise<JobFileStore>;
+  private readonly reads: Readonly<Record<string, JobTypeRead>>;
 
-  constructor(database: JobsDatabase) {
+  constructor(database: JobsDatabase, options: JobsOptions = {}) {
     this.database = database;
+    this.location = options.location ?? '';
+    this.store =
+      options.store ?? ((location) => createJobFileStore({ location }));
+    this.reads = options.reads ?? JOB_TYPE_READS;
   }
 
   private actor(session: SessionResponse): [string, number] {
@@ -948,11 +1193,10 @@ export class Jobs {
       };
       if (filters.jobId) where.push(`j.display_id=${add(filters.jobId)}`);
       if (filters.status?.length)
-        // The filter compares the shown status, so `queued` selects a not-started pipeline job
-        // and a queued user job, and `running` leaves the not-started pipeline job out.
-        where.push(
-          `(CASE WHEN ${PIPELINE_QUEUED_SQL} THEN 'queued' ELSE j.status END)=ANY(${add(filters.status)}::text[])`,
-        );
+        // The filter compares the shown status of both models (ruling 2 and 3), so `queued`
+        // selects a not-started pipeline job and a queued execution, and `running` leaves the
+        // not-started pipeline job out.
+        where.push(`${SHOWN_STATUS_SQL}=ANY(${add(filters.status)}::text[])`);
       if (filters.action?.length) {
         const kinds = [
           ...new Set(filters.action.map((action) => actionKinds[action])),
@@ -964,16 +1208,21 @@ export class Jobs {
           .map((action) => storedActions[action])
           .filter((action): action is string => action !== undefined);
         if (stored.length > 0)
+          // A typed row reads the stored action of `cc.jobs.action`; an old row keeps the detail
+          // row (review R1).
           where.push(
-            `(j.kind NOT IN ('device-command','device-status') OR u.action=ANY(${add(stored)}::text[]))`,
+            `(j.kind NOT IN ('device-command','device-status') OR ` +
+              `(CASE WHEN j.type IS NOT NULL THEN j.action ELSE u.action END)=ANY(${add(stored)}::text[]))`,
           );
-        // The three category actions share one kind. The plan row narrows each single action.
+        // The three category actions share one kind. The stored action narrows each single action
+        // of a typed row, and the plan row narrows an old row (review R1).
         const categoryPlan = filters.action
           .map((action) => categoryActions[action])
           .filter((action): action is JobAction => action !== undefined);
         if (categoryPlan.length > 0)
           where.push(
-            `(j.kind<>'user-schema-change' OR catp.action=ANY(${add(categoryPlan)}::text[]))`,
+            `(j.kind<>'user-schema-change' OR ` +
+              `(CASE WHEN j.type IS NOT NULL THEN j.action ELSE catp.action END)=ANY(${add(categoryPlan)}::text[]))`,
           );
       }
       // The entity type of the job names what the count counts (document A section 5).
@@ -985,10 +1234,15 @@ export class Jobs {
         where.push(`j.created_at>=${add(filters.createdFrom)}::timestamptz`);
       if (filters.createdTo)
         where.push(`j.created_at<=${add(filters.createdTo)}::timestamptz`);
+      // The finished filters compare the shown end time of both models (ruling 2 and 3).
       if (filters.finishedFrom)
-        where.push(`j.finished_at>=${add(filters.finishedFrom)}::timestamptz`);
+        where.push(
+          `${SHOWN_FINISHED_SQL}>=${add(filters.finishedFrom)}::timestamptz`,
+        );
       if (filters.finishedTo)
-        where.push(`j.finished_at<=${add(filters.finishedTo)}::timestamptz`);
+        where.push(
+          `${SHOWN_FINISHED_SQL}<=${add(filters.finishedTo)}::timestamptz`,
+        );
       if (paged && after)
         where.push(
           `(j.created_at,j.display_id)<(${add(after.createdAt)}::timestamptz,${add(after.displayId)})`,
@@ -996,10 +1250,17 @@ export class Jobs {
       return { values, where: where.join(' AND ') };
     };
     const countedQuery = build(false);
+    // The count answers the row total of all pages, so it joins the execution only when a shown
+    // value decides the answer (ruling 2).
+    const countedJoin =
+      filters.status?.length || filters.finishedFrom || filters.finishedTo
+        ? EXECUTION_JOIN_SQL
+        : '';
     const countedRow = (
       await this.rows(
         `SELECT count(*)::int AS matching, clock_timestamp() AS observed_at
-          FROM cc.jobs j LEFT JOIN cc.device_update_jobs u ON u.job_id=j.job_id
+          FROM cc.jobs j ${countedJoin}
+          LEFT JOIN cc.device_update_jobs u ON u.job_id=j.job_id
           LEFT JOIN cc.user_schema_change_jobs sj ON sj.job_id=j.job_id
           LEFT JOIN cc.user_category_plans catp ON catp.plan_id=sj.plan_id
           WHERE ${countedQuery.where}`,
@@ -1008,15 +1269,18 @@ export class Jobs {
     )[0];
     const pageQuery = build(true);
     const rows = await this.rows(
-      `SELECT j.*, u.action, u.device_count, p.display_name AS requested_by_name,
+      `SELECT j.*, x.*, u.action AS detail_action, u.device_count, p.display_name AS requested_by_name,
         cb.display_name AS cancel_requested_by_name,
+        xcb.display_name AS execution_cancel_requested_by_name,
         catp.action AS plan_action,
         COALESCE(catp.body->>'displayName', catp.phrase) AS plan_scope_name,
         e.purpose AS export_purpose,
         i.mode AS import_mode, i.plan_state, i.plan_expires_at, i.proposed, i.rejected, i.refusal,
         to_char(j.created_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS created_at_cursor
-        FROM cc.jobs j JOIN cc.application_principals p ON p.id=j.requested_by
+        FROM cc.jobs j ${EXECUTION_JOIN_SQL}
+        JOIN cc.application_principals p ON p.id=j.requested_by
         LEFT JOIN cc.application_principals cb ON cb.id=j.cancel_requested_by
+        LEFT JOIN cc.application_principals xcb ON xcb.id=x.execution_cancel_requested_by
         LEFT JOIN cc.device_update_jobs u ON u.job_id=j.job_id
         LEFT JOIN cc.user_schema_change_jobs sj ON sj.job_id=j.job_id
         LEFT JOIN cc.user_category_plans catp ON catp.plan_id=sj.plan_id
@@ -1028,6 +1292,7 @@ export class Jobs {
       [...pageQuery.values, pageSize + 1],
     );
     const page = rows.slice(0, pageSize);
+    await this.attachExecutionSteps(actor, customerId, page);
     // One clock read gives every row of the page one plan-expiry decision.
     const now = Date.now();
     return jobListSchema.parse({
@@ -1041,17 +1306,35 @@ export class Jobs {
     });
   }
 
+  /**
+   * The step states of the latest executions of one answer, in one query (ruling 3). The shared
+   * read joins `cc.jobs` and applies `cc.job_visible`, as every execution read does (ruling 8).
+   */
+  private attachExecutionSteps(
+    actor: [string, number],
+    customerId: string,
+    rows: Record<string, unknown>[],
+  ): Promise<void> {
+    return loadExecutionSteps(
+      (text, values) => this.rows(text, values ?? []),
+      actor,
+      customerId,
+      rows,
+    );
+  }
+
   /** The header of one visible job, with the write rows and the confirmer of a write job. */
   async header(
     session: SessionResponse,
     customerId: string,
     displayId: string,
   ): Promise<Record<string, unknown> | undefined> {
-    return (
+    const row = (
       await this.rows(
-        `SELECT j.*, p.display_name AS requested_by_name,
+        `SELECT j.*, x.*, p.display_name AS requested_by_name,
           cb.display_name AS cancel_requested_by_name,
-          u.confirmed_by, u.action, u.device_count, c.changes, pr.deprovision_reason,
+          xcb.display_name AS execution_cancel_requested_by_name,
+          u.confirmed_by, u.action AS detail_action, u.device_count, c.changes, pr.deprovision_reason,
           catp.action AS plan_action,
           COALESCE(catp.body->>'displayName', catp.phrase) AS plan_scope_name,
           catp.body AS plan_body,
@@ -1067,9 +1350,10 @@ export class Jobs {
           i.refusal, i.refusal_text, i.plan_id, i.plan_revision, i.plan_state, i.plan_expires_at,
           i.plan_changed_by, i.plan_changed_at, pc.display_name AS plan_changed_by_name,
           impj.display_id AS import_display_id
-        FROM cc.jobs j
+        FROM cc.jobs j ${EXECUTION_JOIN_SQL}
         JOIN cc.application_principals p ON p.id=j.requested_by
         LEFT JOIN cc.application_principals cb ON cb.id=j.cancel_requested_by
+        LEFT JOIN cc.application_principals xcb ON xcb.id=x.execution_cancel_requested_by
         LEFT JOIN cc.device_update_jobs u ON u.job_id=j.job_id
         LEFT JOIN cc.user_schema_change_jobs sj ON sj.job_id=j.job_id
         LEFT JOIN cc.user_category_plans catp ON catp.plan_id=sj.plan_id
@@ -1089,6 +1373,9 @@ export class Jobs {
         [...this.actor(session), customerId, displayId, operationFieldOrder],
       )
     )[0];
+    if (row !== undefined)
+      await this.attachExecutionSteps(this.actor(session), customerId, [row]);
+    return row;
   }
 
   /**
@@ -1137,6 +1424,9 @@ export class Jobs {
     const job = await this.header(session, customerId, displayId);
     if (!job) throw new NotFoundException({ reason: 'job-not-found' });
     const now = Date.now();
+    const executionJob = job['type'] !== null && job['type'] !== undefined;
+    // The command and status detail fields read the same stored action as the label (review R1).
+    const storedAction = storedActionOf(job);
     const planState = planStateOf(job, now);
     // Only an executed plan holds jobs and results. An open, cancelled, or expired plan holds none.
     const executed =
@@ -1146,7 +1436,9 @@ export class Jobs {
       executed ? this.executionCounts(job['job_id']) : Promise.resolve(null),
     ]);
     return jobDetailSchema.parse({
-      ...jobSummary(job, now),
+      ...(executionJob
+        ? executionJobSummary(job, this.reads)
+        : pipelineJobSummary(job, now)),
       // The category result table of a category job (card J4). It stays absent for another kind,
       // so the page of a caller of another kind changes no answer.
       category: categoryDetailOf(job, query),
@@ -1160,25 +1452,31 @@ export class Jobs {
       previewDisplayId: job['preview_display_id'] ?? null,
       changes: job['changes'] ?? null,
       commandType:
-        job['action'] === 'reboot'
+        storedAction === 'reboot'
           ? 'REBOOT'
-          : job['action'] === 'wipe-users'
+          : storedAction === 'wipe-users'
             ? 'WIPE_USERS'
-            : job['action'] === 'powerwash'
+            : storedAction === 'powerwash'
               ? 'REMOTE_POWERWASH'
               : null,
       statusAction:
-        job['action'] === 'disable' ||
-        job['action'] === 'reenable' ||
-        job['action'] === 'deprovision'
-          ? job['action']
+        storedAction === 'disable' ||
+        storedAction === 'reenable' ||
+        storedAction === 'deprovision'
+          ? storedAction
           : null,
-      deprovisionReason: job['deprovision_reason'] ?? null,
+      deprovisionReason: executionJob
+        ? storedAction === 'deprovision'
+          ? await this.executionDeprovisionReason(job)
+          : null
+        : (job['deprovision_reason'] ?? null),
       targetOrgUnitPaths: job['target_org_unit_paths'] ?? null,
       // The file of an export job (design sections 1 and 6). A Sheet keeps a null size and expiry,
-      // and its link comes from the stored spreadsheet ID alone.
-      exportFile:
-        job['file_name'] == null
+      // and its link comes from the stored spreadsheet ID alone. A new-model export reads the
+      // outputs of results.json (ruling 6).
+      exportFile: executionJob
+        ? await this.executionExportFile(job)
+        : job['file_name'] == null
           ? null
           : {
               name: job['file_name'],
@@ -1243,8 +1541,60 @@ export class Jobs {
               notRun: counted(counts['not_run']),
             },
       correlationId: job['correlation_id'],
-      latestActivity: latestActivity(job, [], [], String(job['display_id'])),
+      // A new-model job answers the counts of its latest execution, without samples (ruling 3).
+      latestActivity: executionJob
+        ? executionLatestActivity(job, this.reads)
+        : latestActivity(job, [], [], String(job['display_id'])),
     });
+  }
+
+  /**
+   * The export file of one new-model job (ruling 6). Only the detail reads a file, and only for a
+   * terminal execution whose type entry sets `exportOutputs`. The list and the activity panel
+   * read no file, and no count comes from a file. A failed store or read answers 503
+   * `job-store-unavailable`.
+   */
+  private async executionExportFile(
+    job: Record<string, unknown>,
+  ): Promise<ExecutionExportFile | null> {
+    if (this.reads[String(job['type'])]?.exportOutputs !== true) return null;
+    const status = String(job['execution_status'] ?? 'accepted');
+    if (!TERMINAL_EXECUTION_STATUSES.has(status)) return null;
+    try {
+      const store = await this.store(this.location);
+      return await readExecutionExportFile(
+        store,
+        String(job['job_id']),
+        String(job['execution_id']),
+      );
+    } catch (error) {
+      if (error instanceof ServiceUnavailableException) throw error;
+      throw new ServiceUnavailableException(
+        { reason: 'job-store-unavailable' },
+        { cause: error },
+      );
+    }
+  }
+
+  /**
+   * The Deprovision reason of one new-model job, from the `options` block of its
+   * `jobConfig.json` (eng-lead ruling E1). Only a typed `deprovision` detail calls this read. The
+   * list, the header, the filters, and the activity panel read no file. A failed store or read
+   * answers 503 `job-store-unavailable`.
+   */
+  private async executionDeprovisionReason(
+    job: Record<string, unknown>,
+  ): Promise<DeprovisionReason> {
+    try {
+      const store = await this.store(this.location);
+      return await readExecutionDeprovisionReason(store, String(job['job_id']));
+    } catch (error) {
+      if (error instanceof ServiceUnavailableException) throw error;
+      throw new ServiceUnavailableException(
+        { reason: 'job-store-unavailable' },
+        { cause: error },
+      );
+    }
   }
 
   /**

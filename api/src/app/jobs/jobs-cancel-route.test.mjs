@@ -171,6 +171,8 @@ function executionCancelDatabase({
         ];
       },
     ],
+    // The header of a new-model job reads the step states of its latest execution.
+    ['FROM cc.job_execution_steps s', []],
     ['p.display_name AS requested_by_name', [jobRow(row)]],
   ]);
 }
@@ -465,6 +467,15 @@ test('a new-model job cancels through the execution cancel and calls no old func
       cancelled: 3,
       finished_at: new Date('2026-12-11T15:06:01.000Z'),
       revision: 5,
+      // A new-model row answers its state from the latest execution (slice 10a).
+      execution_id: '55555555-5555-4555-8555-555555555555',
+      execution_status: 'cancelled',
+      execution_success_count: 0,
+      execution_failure_count: 0,
+      execution_finished_at: new Date('2026-12-11T15:06:01.000Z'),
+      execution_cancel_requested_at: request.cancel_requested_at,
+      execution_cancel_requested_by: REQUESTER,
+      execution_cancel_requested_by_name: 'Ada Lovelace',
       ...request,
     },
   });

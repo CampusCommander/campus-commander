@@ -46,6 +46,26 @@ const jobColumns = new Set([
   'started_at',
   'finished_at',
   'batch_count',
+  // The new-model columns of migrations 040 and 042.
+  'type',
+  'workflow',
+  'config_path',
+  'action',
+]);
+
+/** The columns that `x.*` expands: the latest execution of a new-model job. */
+const executionColumns = new Set([
+  'execution_id',
+  'execution_number',
+  'execution_status',
+  'execution_current_step',
+  'execution_success_count',
+  'execution_failure_count',
+  'execution_failure',
+  'execution_started_at',
+  'execution_finished_at',
+  'execution_cancel_requested_at',
+  'execution_cancel_requested_by',
 ]);
 
 /** One job row as PostgreSQL returns it, projected on the columns of the statement. */
@@ -88,10 +108,13 @@ function jobRow(overrides = {}) {
 
 /** The header row of one statement: the `j.*` columns and the columns that the text names. */
 function headerRow(text, stored) {
+  const expandsExecution = text.includes('x.*');
   return Object.fromEntries(
     Object.entries(stored).filter(
       ([column]) =>
-        jobColumns.has(column) || new RegExp(`\\b${column}\\b`).test(text),
+        jobColumns.has(column) ||
+        (expandsExecution && executionColumns.has(column)) ||
+        new RegExp(`\\b${column}\\b`).test(text),
     ),
   );
 }
@@ -698,11 +721,11 @@ test('a running pipeline job without a claim waits, and every waiting job shares
           : [headerRow(text, old), headerRow(text, unclaimed)],
     ],
     [
-      'min(j.finished_at)',
+      'min(COALESCE(x.execution_finished_at, j.finished_at))',
       [{ count: 1, next_expiry_at: new Date('2026-12-02T12:00:00.000Z') }],
     ],
     [
-      'ORDER BY j.finished_at DESC',
+      'ORDER BY COALESCE(x.execution_finished_at, j.finished_at) DESC',
       (values, text) => [
         headerRow(text, {
           ...old,
@@ -928,4 +951,264 @@ test('an import that is not visible answers 404 and loads nothing', async () => 
       .length,
     0,
   );
+});
+
+// ---------------------------------------------------------------------------------------------
+// Slice 10a: the Job detail activity panel reads the execution of a new-model job.
+//
+// The panel keeps one statement per list, for both models (ruling 2). A new-model row answers the
+// status, both times, and the two counts of its latest execution. A running row counts the batch
+// sums of the result step of its type, which the panel reads in the same query as the list page.
+// ---------------------------------------------------------------------------------------------
+
+const RUNNING_EXECUTION = '66666666-6666-4666-8666-666666666666';
+const FINISHED_EXECUTION = '77777777-7777-4777-8777-777777777777';
+
+/** One new-model job row: the job columns and the latest-execution columns of `x.*`. */
+const newModelRow = (overrides = {}) => ({
+  job_id: '88888888-8888-4888-8888-888888888888',
+  display_id: 'UPD-010',
+  customer_id: CUSTOMER,
+  kind: 'device-update',
+  type: 'deviceUpdate',
+  workflow: 'job_execution',
+  config_path: '88888888-8888-4888-8888-888888888888/jobConfig.json',
+  scope_kind: 'devices',
+  entity_type: 'device',
+  // Migration 042 writes the old columns once; nothing updates them.
+  status: 'accepted',
+  batch_count: null,
+  requested_by: REQUESTER,
+  requested_by_name: 'Ada Lovelace',
+  generation: 1,
+  target_count: 3,
+  succeeded: 0,
+  failed: 0,
+  unknown: 0,
+  skipped: 0,
+  expired: 0,
+  cancelled: 0,
+  failure: null,
+  revision: 4,
+  changed_at: new Date('2026-12-01T12:00:30.000Z'),
+  correlation_id: '99999999-9999-4999-8999-999999999999',
+  created_at: new Date('2026-12-01T11:59:00.000Z'),
+  admitted_at: new Date('2026-12-01T11:59:01.000Z'),
+  started_at: null,
+  finished_at: null,
+  execution_id: RUNNING_EXECUTION,
+  execution_number: 1,
+  execution_status: 'running',
+  execution_current_step: 'updateApiData',
+  execution_success_count: 0,
+  execution_failure_count: 1,
+  execution_failure: null,
+  execution_started_at: new Date('2026-12-01T12:00:02.000Z'),
+  execution_finished_at: null,
+  execution_cancel_requested_at: null,
+  execution_cancel_requested_by: null,
+  action: null,
+  ...overrides,
+});
+
+test('the activity panel counts and times a new-model row from its latest execution', async () => {
+  const running = newModelRow();
+  const finished = newModelRow({
+    job_id: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
+    display_id: 'UPD-011',
+    execution_id: FINISHED_EXECUTION,
+    execution_status: 'completed-with-errors',
+    execution_current_step: null,
+    execution_success_count: 5,
+    execution_failure_count: 2,
+    execution_finished_at: new Date('2026-12-01T12:03:00.000Z'),
+  });
+  const db = database([
+    [
+      'SELECT clock_timestamp() AS now',
+      [{ now: new Date('2026-12-01T12:05:00.000Z') }],
+    ],
+    ['SELECT seen_at FROM cc.job_activity_seen', []],
+    [
+      "j.status IN ('running','awaiting-devices')",
+      (values, text) =>
+        text.includes('count(*)::int AS count') ? [{ count: 1 }] : [running],
+    ],
+    [
+      "j.status IN ('accepted','queued','held')",
+      (values, text) =>
+        text.includes('count(*)::int AS count') ? [{ count: 0 }] : [],
+    ],
+    [
+      'min(COALESCE(x.execution_finished_at, j.finished_at))',
+      [{ count: 1, next_expiry_at: new Date('2026-12-02T12:03:00.000Z') }],
+    ],
+    [
+      'ORDER BY COALESCE(x.execution_finished_at, j.finished_at) DESC',
+      [finished],
+    ],
+    ['SELECT EXISTS(SELECT 1 FROM cc.jobs j', [{ attention: false }]],
+    [
+      'FROM cc.job_execution_steps s',
+      [
+        // The result step of deviceUpdate alone decides the two counts while it runs (G9).
+        {
+          execution_id: RUNNING_EXECUTION,
+          step_name: 'updateApiData',
+          position: 1,
+          status: 'running',
+          batch_count: 1,
+          started_at: new Date('2026-12-01T12:00:02.000Z'),
+          item_total: 3,
+          items_finished: 1,
+          success_sum: 1,
+          failure_sum: 0,
+        },
+        {
+          execution_id: RUNNING_EXECUTION,
+          step_name: 'verifyApiData',
+          position: 2,
+          status: 'running',
+          batch_count: 1,
+          started_at: new Date('2026-12-01T12:00:03.000Z'),
+          item_total: 2,
+          items_finished: 1,
+          success_sum: 2,
+          failure_sum: 1,
+        },
+      ],
+    ],
+  ]);
+  const reads = new JobDetailReads({ database: db });
+  const activity = await reads.activity(session(), CUSTOMER);
+
+  // Running: the status, the start time, and the two counts of the latest execution.
+  assert.deepEqual(
+    activity.running.jobs.map((job) => job.displayId),
+    ['UPD-010'],
+  );
+  const now = activity.running.jobs[0];
+  assert.equal(now.status, 'running');
+  assert.equal(now.startedAt, '2026-12-01T12:00:02.000Z');
+  assert.equal(now.finishedAt, null);
+  assert.deepEqual(now.progress, {
+    total: 3,
+    succeeded: 2,
+    failed: 1,
+    unknown: 0,
+    skipped: 0,
+    expired: 0,
+    cancelled: 0,
+    pending: 0,
+  });
+  // Recent: the end time of the execution, and its own two counts.
+  assert.deepEqual(
+    activity.recent.jobs.map((job) => job.displayId),
+    ['UPD-011'],
+  );
+  const done = activity.recent.jobs[0];
+  assert.equal(done.status, 'completed-with-errors');
+  assert.equal(done.finishedAt, '2026-12-01T12:03:00.000Z');
+  assert.equal(done.progress.succeeded, 5);
+  assert.equal(done.progress.failed, 2);
+  assert.equal(done.cancelRequest, null);
+  assert.equal(activity.attention, false);
+
+  // The panel reads the step states of its rows in one query, as the list page does.
+  const stepCalls = db.calls.filter(([text]) =>
+    text.includes('FROM cc.job_execution_steps s'),
+  );
+  assert.equal(stepCalls.length, 1);
+  assert.deepEqual(stepCalls[0][1].at(-1), [
+    RUNNING_EXECUTION,
+    FINISHED_EXECUTION,
+  ]);
+
+  // A new-model row sits in Running or Waiting by the status of its execution, and an old row
+  // keeps the pipeline rule (ruling 2).
+  const [runningList] = db.calls.find(
+    ([text]) =>
+      text.includes("j.status IN ('running','awaiting-devices')") &&
+      !text.includes('count(*)'),
+  );
+  assert.ok(
+    runningList.includes(
+      'LEFT JOIN LATERAL (\n  SELECT e.execution_id AS execution_id',
+    ),
+    'Running joins the latest execution.',
+  );
+  assert.ok(
+    runningList.includes(
+      "OR (j.type IS NOT NULL AND (CASE WHEN j.type IS NOT NULL THEN COALESCE(x.execution_status,'accepted') WHEN j.status='running' AND j.batch_count IS NOT NULL AND j.started_at IS NULL THEN 'queued' ELSE j.status END) IN ('running','awaiting-devices'))",
+    ),
+    'A new-model row joins Running by the status of its latest execution.',
+  );
+  const [waitingList] = db.calls.find(
+    ([text]) =>
+      text.includes("j.status IN ('accepted','queued','held')") &&
+      !text.includes('count(*)'),
+  );
+  assert.ok(
+    waitingList.includes(
+      "OR (j.type IS NOT NULL AND (CASE WHEN j.type IS NOT NULL THEN COALESCE(x.execution_status,'accepted') WHEN j.status='running' AND j.batch_count IS NOT NULL AND j.started_at IS NULL THEN 'queued' ELSE j.status END) IN ('accepted','queued','held'))",
+    ),
+    'A new-model row joins Waiting by the status of its latest execution.',
+  );
+  // The count query of each list joins the execution too, so its count matches its list.
+  const runningCount = db.calls.find(
+    ([text]) =>
+      text.includes("j.status IN ('running','awaiting-devices')") &&
+      text.includes('count(*)'),
+  );
+  assert.ok(runningCount[0].includes('e.execution_id AS execution_id'));
+});
+
+test('a new-model row without an execution shows accepted and counts nothing', async () => {
+  const created = newModelRow({
+    execution_id: null,
+    execution_status: null,
+    execution_current_step: null,
+    execution_success_count: null,
+    execution_failure_count: null,
+    execution_started_at: null,
+    execution_finished_at: null,
+  });
+  const db = database([
+    [
+      'SELECT clock_timestamp() AS now',
+      [{ now: new Date('2026-12-01T12:05:00.000Z') }],
+    ],
+    ['SELECT seen_at FROM cc.job_activity_seen', []],
+    [
+      "j.status IN ('running','awaiting-devices')",
+      (values, text) =>
+        text.includes('count(*)::int AS count') ? [{ count: 0 }] : [],
+    ],
+    [
+      "j.status IN ('accepted','queued','held')",
+      (values, text) =>
+        text.includes('count(*)::int AS count') ? [{ count: 1 }] : [created],
+    ],
+    [
+      'min(COALESCE(x.execution_finished_at, j.finished_at))',
+      [{ count: 0, next_expiry_at: null }],
+    ],
+    ['ORDER BY COALESCE(x.execution_finished_at, j.finished_at) DESC', []],
+    ['SELECT EXISTS(SELECT 1 FROM cc.jobs j', [{ attention: false }]],
+  ]);
+  const reads = new JobDetailReads({ database: db });
+  const activity = await reads.activity(session(), CUSTOMER);
+  // No row holds an execution, so the panel reads no step state.
+  assert.equal(
+    db.calls.filter(([text]) => text.includes('FROM cc.job_execution_steps s'))
+      .length,
+    0,
+  );
+  const job = activity.waiting.jobs[0];
+  assert.equal(job.status, 'accepted');
+  assert.equal(job.startedAt, null);
+  assert.equal(job.finishedAt, null);
+  assert.equal(job.progress.succeeded, 0);
+  assert.equal(job.progress.failed, 0);
+  assert.equal(job.progress.pending, 3);
 });
