@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import test from 'node:test';
 import {
+  handleJobStepDispatch,
   handleDeviceCommandPollDispatch,
   handleDeviceExportDispatch,
   handleDeviceImportDispatch,
@@ -17,6 +18,7 @@ import {
   handleUserSyncDispatch,
 } from './dispatch.ts';
 import { DeviceSyncError } from './device-sync.ts';
+import { JobStepError } from './job-steps.ts';
 
 const secret = 'fixture-dispatch-secret-000000000000';
 const customerId = 'C0123456';
@@ -507,6 +509,245 @@ test('a store failure of the batch reconcile answers 503', async () => {
   assert.deepEqual(JSON.parse(answer.body), { error: 'store-unavailable' });
 });
 
+/** The identity keys of one job step body (design 6.1, J8). */
+const jobStepIdentity = () => ({
+  customerId,
+  jobId: randomUUID(),
+  correlationId: randomUUID(),
+});
+
+const jobStepBeginBody = () => ({
+  step: 'begin',
+  ...jobStepIdentity(),
+  kestraExecutionId: 'kestra-execution-1',
+});
+
+const jobStepSplitBody = () => ({
+  step: 'split',
+  ...jobStepIdentity(),
+  executionId: randomUUID(),
+});
+
+const jobStepBatchBody = () => ({
+  step: 'updateApiData',
+  ...jobStepIdentity(),
+  executionId: randomUUID(),
+  batch: 0,
+  attempt: 0,
+});
+
+const jobStepFinalizeBody = () => ({
+  step: 'finalize',
+  ...jobStepIdentity(),
+  executionId: randomUUID(),
+});
+
+test('the job step dispatch answers every step form with 200', async () => {
+  const answers = [
+    [{ executionId: randomUUID(), number: 2 }],
+    [{ batches: [0, 1] }],
+    [{ outcome: 'succeeded', successCount: 2, failureCount: 1 }],
+    [{ status: 'completed-with-errors', successCount: 2, failureCount: 1 }],
+  ];
+  const bodies = [
+    jobStepBeginBody(),
+    jobStepSplitBody(),
+    jobStepBatchBody(),
+    jobStepFinalizeBody(),
+    { ...jobStepFinalizeBody(), failed: true },
+  ];
+  for (const body of bodies) {
+    const answer = response();
+    const expected = answers[bodies.indexOf(body)] ?? answers[3];
+    let called = false;
+    const handled = await handleJobStepDispatch(
+      request('/dispatch/job-step', body),
+      answer,
+      { secret, signal: AbortSignal.timeout(5000) },
+      {
+        async run(received, signal) {
+          called = true;
+          assert.deepEqual(received, body);
+          assert.ok(signal instanceof AbortSignal);
+          return expected;
+        },
+      },
+    );
+    assert.equal(handled, true);
+    assert.equal(answer.status, 200);
+    assert.deepEqual(JSON.parse(answer.body), expected);
+    assert.equal(called, true);
+  }
+});
+
+test('G1: a job step without the bearer token answers 401 and reaches no frame', async () => {
+  const answer = response();
+  let called = false;
+  const body = jobStepSplitBody();
+  const text = JSON.stringify(body);
+  const anonymous = {
+    ...request('/dispatch/job-step', body),
+    headers: {
+      'content-type': 'application/json',
+      'content-length': String(Buffer.byteLength(text)),
+    },
+  };
+  assert.equal(
+    await handleJobStepDispatch(
+      anonymous,
+      answer,
+      { secret, signal: AbortSignal.timeout(5000) },
+      {
+        async run() {
+          called = true;
+          return {};
+        },
+      },
+    ),
+    true,
+  );
+  assert.equal(answer.status, 401);
+  assert.deepEqual(JSON.parse(answer.body), { error: 'unauthorized' });
+  assert.equal(called, false);
+});
+
+test('a job step without a JSON content type answers 415 and reaches no frame', async () => {
+  const answer = response();
+  let called = false;
+  const plain = request('/dispatch/job-step', jobStepSplitBody());
+  plain.headers['content-type'] = 'text/plain';
+  assert.equal(
+    await handleJobStepDispatch(
+      plain,
+      answer,
+      { secret, signal: AbortSignal.timeout(5000) },
+      {
+        async run() {
+          called = true;
+          return {};
+        },
+      },
+    ),
+    true,
+  );
+  assert.equal(answer.status, 415);
+  assert.deepEqual(JSON.parse(answer.body), {
+    error: 'application-json-required',
+  });
+  assert.equal(called, false);
+});
+
+test('an off-contract job step body answers 400 and never reaches the frame', async () => {
+  const bodies = [
+    { ...jobStepBeginBody(), extra: true },
+    { ...jobStepBeginBody(), executionId: randomUUID() },
+    (() => {
+      const { kestraExecutionId, ...rest } = jobStepBeginBody();
+      return rest;
+    })(),
+    { ...jobStepSplitBody(), failed: true },
+    { ...jobStepFinalizeBody(), failed: false },
+    { ...jobStepBatchBody(), batch: -1 },
+    { ...jobStepBatchBody(), attempt: '0' },
+    { ...jobStepBatchBody(), step: 'not-a-step' },
+    { ...jobStepBatchBody(), step: 'split' },
+    { step: 'begin', ...jobStepIdentity(), kestraExecutionId: 'bad id!' },
+  ];
+  for (const body of bodies) {
+    const answer = response();
+    let called = false;
+    assert.equal(
+      await handleJobStepDispatch(
+        request('/dispatch/job-step', body),
+        answer,
+        { secret, signal: AbortSignal.timeout(5000) },
+        {
+          async run() {
+            called = true;
+            return {};
+          },
+        },
+      ),
+      true,
+    );
+    assert.equal(answer.status, 400, JSON.stringify(body));
+    assert.deepEqual(JSON.parse(answer.body), { error: 'invalid-payload' });
+    assert.equal(called, false);
+  }
+});
+
+test('a job step frame refusal answers its status and code', async () => {
+  for (const [statusCode, code] of [
+    [409, 'job-state-refused'],
+    [409, 'execution-ended'],
+    [503, 'job-step-unavailable'],
+    [404, 'job-not-found'],
+  ]) {
+    const answer = response();
+    const error = new JobStepError(statusCode, code);
+    assert.equal(
+      await handleJobStepDispatch(
+        request('/dispatch/job-step', jobStepBatchBody()),
+        answer,
+        { secret, signal: AbortSignal.timeout(5000) },
+        {
+          async run() {
+            throw error;
+          },
+        },
+      ),
+      true,
+    );
+    assert.equal(answer.status, statusCode);
+    assert.deepEqual(JSON.parse(answer.body), { error: code });
+  }
+});
+
+test('a job step failure without a frame code answers 503', async () => {
+  const answer = response();
+  assert.equal(
+    await handleJobStepDispatch(
+      request('/dispatch/job-step', jobStepBatchBody()),
+      answer,
+      { secret, signal: AbortSignal.timeout(5000) },
+      {
+        async run() {
+          throw new Error('database-unavailable');
+        },
+      },
+    ),
+    true,
+  );
+  assert.equal(answer.status, 503);
+  assert.deepEqual(JSON.parse(answer.body), { error: 'job-step-unavailable' });
+});
+
+test('the job step dispatch refuses another route and another method', async () => {
+  const answer = response();
+  assert.equal(
+    await handleJobStepDispatch(
+      request('/dispatch/job-batch', jobStepBatchBody()),
+      answer,
+      { secret, signal: AbortSignal.timeout(5000) },
+      {},
+    ),
+    false,
+  );
+  const wrongMethod = {
+    ...request('/dispatch/job-step', jobStepBatchBody()),
+    method: 'GET',
+  };
+  assert.equal(
+    await handleJobStepDispatch(
+      wrongMethod,
+      response(),
+      { secret, signal: AbortSignal.timeout(5000) },
+      {},
+    ),
+    false,
+  );
+});
+
 /** Every dispatch handler of the worker. The removed routes must find none of them. */
 const handlers = [
   handleSyntheticDispatch,
@@ -520,6 +761,7 @@ const handlers = [
   handleDeviceExportDispatch,
   handleDeviceImportDispatch,
   handleJobBatchDispatch,
+  handleJobStepDispatch,
   handleDeviceUpdateReconcileDispatch,
   handleDeviceCommandPollDispatch,
 ];

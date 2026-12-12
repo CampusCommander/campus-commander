@@ -1,0 +1,870 @@
+/**
+ * The step endpoint frame of the job execution design (slice 4) against a real PostgreSQL in
+ * Docker and a real temporary job root. One echo run goes over HTTP through `begin`, `split`,
+ * both batched steps of every batch, and `finalize`. The other cases prove the retry, resume,
+ * cancel, conflict, attempt fence, and errors-branch rules on the same database.
+ *
+ * Docker and the qualified image in `deployment/postgres/qualification.json` are required.
+ * Run the file inside `nx run worker:test`.
+ */
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { createServer } from 'node:http';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { after, before, test } from 'node:test';
+import pg from 'pg';
+import {
+  batchPath,
+  batchResultsPath,
+  batchResultsRoundPath,
+  createJobFileStore,
+  resultsPath,
+} from '@campus/job-files';
+import {
+  loadMigrations,
+  migrate,
+  provision,
+} from '../../deployment/postgres/index.mjs';
+import { handleJobStepDispatch } from './dispatch.ts';
+import { JobStepError, JobStepFrame } from './job-steps.ts';
+import {
+  createEchoJobType,
+  echoItem,
+  echoJobConfig,
+} from './job-step-echo.fixture.ts';
+
+const qualification = JSON.parse(
+  await readFile(
+    new URL('../../deployment/postgres/qualification.json', import.meta.url),
+    'utf8',
+  ),
+);
+
+const dispatchSecret = randomUUID() + randomUUID();
+const customerId = 'C0jobstepfixture';
+const terminalStatuses = new Set([
+  'completed',
+  'completed-with-errors',
+  'failed',
+  'needs-review',
+  'cancelled',
+]);
+
+let container;
+let volumes = [];
+let port;
+let secret;
+let admin;
+let migrator;
+let runtime;
+let store;
+let folder;
+let server;
+let baseUrl;
+let principal;
+let runStep = async () => {
+  throw new JobStepError(503, 'job-step-unavailable');
+};
+let display = 900000;
+
+const docker = (...args) =>
+  execFileSync('docker', args, {
+    encoding: 'utf8',
+    stdio: ['ignore', 'pipe', 'pipe'],
+  }).trim();
+
+const dockerHas = (object, name) => {
+  try {
+    return docker(object, 'inspect', name) !== '';
+  } catch {
+    return false;
+  }
+};
+
+const mountedVolumes = (name) =>
+  docker(
+    'inspect',
+    '--format',
+    '{{range .Mounts}}{{if eq .Type "volume"}}{{println .Name}}{{end}}{{end}}',
+    name,
+  )
+    .split('\n')
+    .filter(Boolean);
+
+async function connectAdmin() {
+  for (let attempt = 0; attempt < 100; attempt += 1) {
+    const client = new pg.Client({
+      host: '127.0.0.1',
+      port,
+      user: 'postgres',
+      database: 'postgres',
+      ['password']: secret,
+      connectionTimeoutMillis: 1_000,
+    });
+    try {
+      await client.connect();
+      return client;
+    } catch {
+      await client.end().catch(() => undefined);
+      await new Promise((resolve) => setTimeout(resolve, 200));
+    }
+  }
+  throw new Error('The synthetic PostgreSQL did not start.');
+}
+
+const one = async (sql, values) => (await migrator.query(sql, values)).rows[0];
+
+before(async () => {
+  secret = randomUUID() + randomUUID();
+  container = `cc-steps-${randomUUID().slice(0, 8)}`;
+  docker(
+    'run',
+    '-d',
+    '--name',
+    container,
+    '--label',
+    'campus-commander.test=CC-JOB-STEPS',
+    '-e',
+    ['POSTGRES_PASSWORD', secret].join('='),
+    '-p',
+    '127.0.0.1::5432',
+    qualification.image,
+  );
+  volumes = mountedVolumes(container);
+  port = Number(docker('port', container, '5432/tcp').split(':').at(-1));
+  admin = await connectAdmin();
+  const credentials = Object.fromEntries([
+    ['password', secret],
+    ['migrationPassword', secret],
+  ]);
+  await provision(admin, {
+    application: {
+      database: 'cc-app',
+      role: 'cc-app',
+      migrationRole: 'cc-migrator',
+      ...credentials,
+    },
+    kestra: { database: 'cc-kestra', role: 'cc-kestra', ...credentials },
+  });
+  await admin.end();
+  migrator = new pg.Pool({
+    host: '127.0.0.1',
+    port,
+    user: 'cc-migrator',
+    database: 'cc-app',
+    ['password']: secret,
+    max: 4,
+  });
+  await migrate(migrator, {
+    runtimeRole: 'cc-app',
+    migrations: await loadMigrations(),
+  });
+  runtime = new pg.Pool({
+    host: '127.0.0.1',
+    port,
+    user: 'cc-app',
+    database: 'cc-app',
+    ['password']: secret,
+    max: 4,
+  });
+  const credentialId = randomUUID();
+  await migrator.query(
+    `INSERT INTO cc.google_credentials(id,generation,customer_id,envelope,client_id,delegated_subject)
+     VALUES($1,1,$2,NULL,'1234567890','admin@example.org')`,
+    [credentialId, customerId],
+  );
+  principal = randomUUID();
+  await migrator.query(
+    `INSERT INTO cc.application_principals(id,issuer,subject,display_name)
+     VALUES($1,'job-steps-fixture',$2,'Job steps fixture')`,
+    [principal, principal],
+  );
+  await migrator.query(
+    `INSERT INTO cc.google_connection(customer_id,credential_id,generation,observation,observed_at,
+      confirmed_by,encryption_key_id)
+     VALUES($1,$2,1,$3,clock_timestamp(),$4,'fixture-key')`,
+    [
+      customerId,
+      credentialId,
+      JSON.stringify({
+        customerId,
+        primaryDomain: 'example.org',
+        domains: [
+          {
+            name: 'example.org',
+            primary: true,
+            verified: true,
+            aliases: [],
+          },
+        ],
+      }),
+      principal,
+    ],
+  );
+  folder = await mkdtemp(join(tmpdir(), 'cc-job-steps-db-'));
+  store = await createJobFileStore({ location: folder });
+  server = createServer((request, response) => {
+    void handleJobStepDispatch(
+      request,
+      response,
+      { secret: dispatchSecret, signal: AbortSignal.timeout(120_000) },
+      { run: (input, signal) => runStep(input, signal) },
+    ).then((handled) => {
+      if (!handled) {
+        response.writeHead(404, { 'content-type': 'application/json' });
+        response.end(JSON.stringify({ error: 'not-found' }));
+      }
+    });
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  baseUrl = `http://127.0.0.1:${server.address().port}`;
+});
+
+after(async () => {
+  await new Promise((resolve) => server?.close(resolve));
+  await runtime?.end().catch(() => undefined);
+  await migrator?.end().catch(() => undefined);
+  if (folder) await rm(folder, { recursive: true, force: true });
+  removeFixture();
+});
+
+function removeFixture() {
+  if (!container) return;
+  if (dockerHas('container', container)) docker('rm', '--force', container);
+  for (const volume of volumes) {
+    if (dockerHas('volume', volume)) docker('volume', 'rm', volume);
+  }
+  assert.deepEqual(
+    volumes.filter((volume) => dockerHas('volume', volume)),
+    [],
+    'the fixture leaves no anonymous volume behind',
+  );
+  assert.equal(
+    dockerHas('container', container),
+    false,
+    'the fixture leaves no container behind',
+  );
+}
+
+/** One step body of the flow. Kestra passes identities only (design 6.1). */
+async function post(body) {
+  const answer = await fetch(`${baseUrl}/dispatch/job-step`, {
+    method: 'POST',
+    headers: {
+      authorization: `Bearer ${dispatchSecret}`,
+      'content-type': 'application/json',
+    },
+    body: JSON.stringify(body),
+  });
+  return { status: answer.status, body: await answer.json() };
+}
+
+/** The identity of one fixture job, with its own echo registry and spy. */
+async function createJob(over = {}) {
+  const jobId = randomUUID();
+  const correlationId = randomUUID();
+  const items = over.items ?? [
+    echoItem(1),
+    echoItem(2),
+    echoItem(3),
+    echoItem(4),
+    echoItem(5),
+  ];
+  const batchSize = over.batchSize ?? 2;
+  const roundSize = over.roundSize ?? 2;
+  display += 1;
+  await migrator.query(
+    `INSERT INTO cc.jobs(job_id,display_id,customer_id,kind,scope_kind,status,requested_by,
+      generation,correlation_id,target_count,batch_size,type,workflow,config_path)
+     VALUES($1,$2,$3,'device-update',$4,'accepted',$5,1,$6,$7,$8,'deviceUpdate','test-echo',$9)`,
+    [
+      jobId,
+      `UPD-${display}`,
+      customerId,
+      items.length === 0 ? 'all-devices' : 'devices',
+      principal,
+      correlationId,
+      items.length === 0 ? null : items.length,
+      batchSize,
+      `${jobId}/jobConfig.json`,
+    ],
+  );
+  await store.writeJson(
+    `${jobId}/jobConfig.json`,
+    echoJobConfig({
+      jobId,
+      customerId,
+      batchSize,
+      roundSize,
+      items,
+      correlationId,
+    }),
+    1_000_000,
+  );
+  const spy = {
+    sent: [],
+    applied: [],
+    roundCalls: 0,
+    afterRound: over.afterRound,
+  };
+  const frame = new JobStepFrame({
+    database: { query: (text, values) => runtime.query(text, values) },
+    store,
+    types: new Map([['deviceUpdate', createEchoJobType(spy)]]),
+  });
+  runStep = (input, signal) => frame.run(input, signal);
+  return {
+    jobId,
+    customerId,
+    correlationId,
+    items,
+    ids: items.map((item) => Object.keys(item)[0]),
+    spy,
+    frame,
+    identity: { customerId, jobId, correlationId },
+  };
+}
+
+async function beginJob(job) {
+  const answer = await post({
+    step: 'begin',
+    ...job.identity,
+    kestraExecutionId: `kestra-${randomUUID()}`,
+  });
+  assert.equal(answer.status, 200, JSON.stringify(answer.body));
+  return answer.body;
+}
+
+async function splitJob(job, executionId) {
+  return await post({ step: 'split', ...job.identity, executionId });
+}
+
+async function batchOf(job, executionId, step, batch, attempt = 0) {
+  return await post({
+    step,
+    ...job.identity,
+    executionId,
+    batch,
+    attempt,
+  });
+}
+
+async function finalizeJob(job, executionId, failed = false) {
+  return await post({
+    step: 'finalize',
+    ...job.identity,
+    executionId,
+    ...(failed ? { failed: true } : {}),
+  });
+}
+
+/** The revision, the publication count, and the publication rows of one job. */
+async function jobState(jobId) {
+  const job = await one(
+    'SELECT revision::int AS revision FROM cc.jobs WHERE job_id=$1',
+    [jobId],
+  );
+  const publications = await migrator.query(
+    'SELECT device_ids,removed_ids,status_changed FROM cc.job_publications WHERE job_id=$1 ORDER BY publication_id',
+    [jobId],
+  );
+  return { revision: Number(job.revision), publications: publications.rows };
+}
+
+async function executionRow(executionId) {
+  return await one('SELECT * FROM cc.job_executions WHERE execution_id=$1', [
+    executionId,
+  ]);
+}
+
+async function stepRows(executionId) {
+  return (
+    await migrator.query(
+      'SELECT * FROM cc.job_execution_steps WHERE execution_id=$1 ORDER BY position',
+      [executionId],
+    )
+  ).rows;
+}
+
+async function batchRows(executionId) {
+  return (
+    await migrator.query(
+      'SELECT * FROM cc.job_execution_batches WHERE execution_id=$1 ORDER BY step_name,batch',
+      [executionId],
+    )
+  ).rows;
+}
+
+/** Run every batch of both batched steps of one execution. */
+async function runBatches(job, executionId, batches) {
+  for (const batch of batches) {
+    const data = await batchOf(job, executionId, 'updateApiData', batch);
+    assert.equal(data.status, 200, JSON.stringify(data.body));
+    const cache = await batchOf(job, executionId, 'updateEntityCache', batch);
+    assert.equal(cache.status, 200, JSON.stringify(cache.body));
+  }
+}
+
+test(
+  'the echo run writes the files, the state, the revision, and the outbox',
+  { timeout: 180_000 },
+  async () => {
+    const job = await createJob({ batchSize: 2, roundSize: 2 });
+    const before = await jobState(job.jobId);
+    const begin = await beginJob(job);
+    assert.deepEqual(Object.keys(begin).sort(), ['executionId', 'number']);
+    assert.equal(begin.number, 1);
+    const executionId = begin.executionId;
+    assert.equal(
+      (await jobState(job.jobId)).publications.length,
+      1,
+      'begin adds one publication',
+    );
+    const split = await splitJob(job, executionId);
+    assert.deepEqual(split.body, { batches: [0, 1, 2] });
+    assert.equal(
+      (await jobState(job.jobId)).publications.length,
+      3,
+      'split adds one per step',
+    );
+    await runBatches(job, executionId, split.body.batches);
+    assert.deepEqual(job.spy.sent, job.ids, 'every item sent once');
+    assert.deepEqual(job.spy.applied, job.ids, 'every item applied once');
+    const final = await finalizeJob(job, executionId);
+    assert.deepEqual(final.body, {
+      status: 'completed',
+      successCount: 5,
+      failureCount: 0,
+    });
+
+    const file = JSON.parse(
+      await readFile(
+        join(folder, 'jobs', resultsPath(job.jobId, executionId)),
+        'utf8',
+      ),
+    );
+    assert.deepEqual(Object.keys(file), [
+      'jobId',
+      'executionId',
+      'status',
+      'startedAt',
+      'finishedAt',
+      'success',
+      'failure',
+    ]);
+    assert.equal(file.status, 'completed');
+    assert.equal(file.success.length, 5);
+    assert.deepEqual(file.failure, []);
+    assert.match(
+      file.startedAt,
+      /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/,
+    );
+    assert.match(
+      file.finishedAt,
+      /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/,
+    );
+
+    const execution = await executionRow(executionId);
+    assert.equal(execution.status, 'completed');
+    assert.equal(execution.success_count, 5);
+    assert.equal(execution.failure_count, 0);
+    assert.equal(execution.failure, null);
+    assert.ok(execution.started_at && execution.finished_at);
+    assert.equal(execution.folder_path, `${job.jobId}/${executionId}`);
+    for (const step of await stepRows(executionId)) {
+      assert.equal(step.status, 'succeeded');
+      assert.equal(step.batch_count, 3);
+      assert.equal(step.batches_done, 3);
+    }
+    const batches = await batchRows(executionId);
+    assert.equal(batches.length, 6);
+    assert.deepEqual(
+      batches.map((batch) => [
+        batch.step_name,
+        batch.batch,
+        batch.item_count,
+        batch.success_count,
+      ]),
+      [
+        ['updateApiData', 0, 2, 2],
+        ['updateApiData', 1, 2, 2],
+        ['updateApiData', 2, 1, 1],
+        ['updateEntityCache', 0, 2, 2],
+        ['updateEntityCache', 1, 2, 2],
+        ['updateEntityCache', 2, 1, 1],
+      ],
+    );
+    for (const batch of batches) {
+      assert.equal(batch.status, 'succeeded');
+      assert.equal(batch.failure_count, 0);
+    }
+
+    const state = await jobState(job.jobId);
+    // begin, two step starts, six batch claims, six batch finishes, two step finishes, and the
+    // summary: one publication per state change, and one revision raise per publication.
+    assert.equal(state.publications.length, 18);
+    assert.equal(state.revision, before.revision + 18);
+    for (const publication of state.publications) {
+      assert.deepEqual(publication.device_ids, []);
+      assert.deepEqual(publication.removed_ids, []);
+    }
+
+    const idText = JSON.stringify(job.ids);
+    for (const sql of [
+      'SELECT to_jsonb(j)::text AS row FROM cc.jobs j WHERE j.job_id=$1',
+      'SELECT to_jsonb(e)::text AS row FROM cc.job_executions e WHERE e.job_id=$1',
+      'SELECT to_jsonb(s)::text AS row FROM cc.job_execution_steps s JOIN cc.job_executions e ON e.execution_id=s.execution_id WHERE e.job_id=$1',
+      'SELECT to_jsonb(b)::text AS row FROM cc.job_execution_batches b JOIN cc.job_executions e ON e.execution_id=b.execution_id WHERE e.job_id=$1',
+      'SELECT to_jsonb(p)::text AS row FROM cc.job_publications p WHERE p.job_id=$1',
+    ]) {
+      const rows = (await migrator.query(sql, [job.jobId])).rows;
+      assert.ok(rows.length > 0, sql);
+      for (const row of rows)
+        for (const id of job.ids)
+          assert.equal(row.row.includes(id), false, `${id} reached PostgreSQL`);
+    }
+    assert.ok(idText.length > 0);
+
+    const count = (await jobState(job.jobId)).publications.length;
+    // The execution is terminal now. A repeated batch call replays the recorded result, writes
+    // nothing, and sends nothing (Kestra spike 2026-12-11, requirement 2).
+    assert.deepEqual(await batchOf(job, executionId, 'updateApiData', 0), {
+      status: 200,
+      body: { outcome: 'succeeded', successCount: 2, failureCount: 0 },
+    });
+    assert.deepEqual(await batchOf(job, executionId, 'updateEntityCache', 2), {
+      status: 200,
+      body: { outcome: 'succeeded', successCount: 1, failureCount: 0 },
+    });
+    assert.equal(
+      (await jobState(job.jobId)).publications.length,
+      count,
+      'a replay writes nothing',
+    );
+    assert.deepEqual(job.spy.sent, job.ids, 'a replay sends nothing');
+  },
+);
+
+test(
+  'a finished batch of a running execution answers done and writes nothing',
+  { timeout: 120_000 },
+  async () => {
+    const job = await createJob({
+      items: [echoItem(1), echoItem(2), echoItem(3)],
+      batchSize: 2,
+    });
+    const { executionId } = await beginJob(job);
+    const split = await splitJob(job, executionId);
+    assert.deepEqual(split.body, { batches: [0, 1] });
+    assert.deepEqual(await batchOf(job, executionId, 'updateApiData', 0, 0), {
+      status: 200,
+      body: { outcome: 'succeeded', successCount: 2, failureCount: 0 },
+    });
+    const count = (await jobState(job.jobId)).publications.length;
+    assert.deepEqual(await batchOf(job, executionId, 'updateApiData', 0, 0), {
+      status: 200,
+      body: { outcome: 'done', successCount: 2, failureCount: 0 },
+    });
+    assert.equal(
+      (await jobState(job.jobId)).publications.length,
+      count,
+      'the repeat writes nothing',
+    );
+    assert.deepEqual(
+      job.spy.sent,
+      job.ids.slice(0, 2),
+      'the repeat sends nothing',
+    );
+  },
+);
+
+test(
+  'an item-level failure answers 200 and lands in the counts',
+  { timeout: 120_000 },
+  async () => {
+    const job = await createJob({
+      items: [echoItem(1), echoItem(2, { fail: 'quota' })],
+      batchSize: 2,
+      roundSize: 2,
+    });
+    const { executionId } = await beginJob(job);
+    const split = await splitJob(job, executionId);
+    assert.deepEqual(
+      await batchOf(job, executionId, 'updateApiData', split.body.batches[0]),
+      {
+        status: 200,
+        body: { outcome: 'succeeded', successCount: 1, failureCount: 1 },
+      },
+    );
+    assert.deepEqual(await batchOf(job, executionId, 'updateEntityCache', 0), {
+      status: 200,
+      body: { outcome: 'succeeded', successCount: 1, failureCount: 1 },
+    });
+    const final = await finalizeJob(job, executionId);
+    assert.deepEqual(final.body, {
+      status: 'completed-with-errors',
+      successCount: 1,
+      failureCount: 1,
+    });
+    const file = JSON.parse(
+      await readFile(
+        join(folder, 'jobs', resultsPath(job.jobId, executionId)),
+        'utf8',
+      ),
+    );
+    assert.deepEqual(file.failure, [{ [job.ids[1]]: { error: 'quota' } }]);
+  },
+);
+
+test(
+  'split refuses a batch file with other content and starts no step',
+  { timeout: 120_000 },
+  async () => {
+    const job = await createJob({ batchSize: 2 });
+    const { executionId } = await beginJob(job);
+    const path = batchPath(job.jobId, executionId, 'updateApiData', 0);
+    await store.writeJson(path, { batch: 0, items: [echoItem(9)] }, 1_000_000);
+    const before = await readFile(join(folder, 'jobs', path), 'utf8');
+    const answer = await splitJob(job, executionId);
+    assert.equal(answer.status, 409);
+    assert.deepEqual(answer.body, { error: 'job-file-conflict' });
+    assert.equal(await readFile(join(folder, 'jobs', path), 'utf8'), before);
+    const steps = await stepRows(executionId);
+    assert.ok(
+      steps.every(
+        (step) => step.status === 'pending' && step.batch_count === null,
+      ),
+    );
+  },
+);
+
+test(
+  'the attempt fence answers stale, busy, and a higher attempt takes over',
+  { timeout: 120_000 },
+  async () => {
+    const job = await createJob({ batchSize: 2 });
+    const { executionId } = await beginJob(job);
+    const split = await splitJob(job, executionId);
+    assert.deepEqual(split.body, { batches: [0, 1, 2] });
+    const claim = (batch, attempt) =>
+      one('SELECT cc.claim_job_execution_batch($1,$2,$3,$4,$5) AS result', [
+        customerId,
+        executionId,
+        'updateApiData',
+        batch,
+        attempt,
+      ]).then((row) => row.result);
+    const first = await claim(0, 3);
+    assert.equal(first.outcome, 'running');
+    assert.ok(first.publication);
+    const same = await claim(0, 3);
+    assert.equal(same.outcome, 'running');
+    assert.equal('publication' in same, false);
+    assert.deepEqual(await batchOf(job, executionId, 'updateApiData', 0, 3), {
+      status: 200,
+      body: { outcome: 'busy', successCount: 0, failureCount: 0 },
+    });
+    assert.deepEqual(await batchOf(job, executionId, 'updateApiData', 0, 2), {
+      status: 200,
+      body: { outcome: 'stale', successCount: 0, failureCount: 0 },
+    });
+    assert.equal(
+      await store.exists(
+        batchResultsPath(job.jobId, executionId, 'updateApiData', 0),
+      ),
+      false,
+    );
+    assert.deepEqual(job.spy.sent, []);
+    // A higher attempt takes the batch over and runs it.
+    assert.deepEqual(await batchOf(job, executionId, 'updateApiData', 0, 4), {
+      status: 200,
+      body: { outcome: 'succeeded', successCount: 2, failureCount: 0 },
+    });
+    assert.deepEqual(job.spy.sent, job.ids.slice(0, 2));
+  },
+);
+
+test(
+  'round resume sends only the rounds without a file',
+  { timeout: 120_000 },
+  async () => {
+    const job = await createJob({
+      items: [echoItem(1), echoItem(2), echoItem(3)],
+      batchSize: 3,
+      roundSize: 1,
+    });
+    const { executionId } = await beginJob(job);
+    await splitJob(job, executionId);
+    await one('SELECT cc.claim_job_execution_batch($1,$2,$3,$4,$5) AS result', [
+      customerId,
+      executionId,
+      'updateApiData',
+      0,
+      0,
+    ]);
+    await store.writeJson(
+      batchResultsRoundPath(job.jobId, executionId, 'updateApiData', 0, 1),
+      { success: [{ [job.ids[0]]: { value: 'value-1' } }], failure: [] },
+      1_000_000,
+    );
+    assert.deepEqual(await batchOf(job, executionId, 'updateApiData', 0, 1), {
+      status: 200,
+      body: { outcome: 'succeeded', successCount: 3, failureCount: 0 },
+    });
+    assert.deepEqual(job.spy.sent, [job.ids[1], job.ids[2]]);
+    for (const round of [1, 2, 3])
+      assert.equal(
+        await store.exists(
+          batchResultsRoundPath(
+            job.jobId,
+            executionId,
+            'updateApiData',
+            0,
+            round,
+          ),
+        ),
+        true,
+        `round ${round} stays`,
+      );
+  },
+);
+
+test(
+  'a batch with its final file finishes from the file',
+  { timeout: 120_000 },
+  async () => {
+    const job = await createJob({ batchSize: 2 });
+    const { executionId } = await beginJob(job);
+    await splitJob(job, executionId);
+    await one('SELECT cc.claim_job_execution_batch($1,$2,$3,$4,$5) AS result', [
+      customerId,
+      executionId,
+      'updateApiData',
+      0,
+      0,
+    ]);
+    await store.writeJson(
+      batchResultsPath(job.jobId, executionId, 'updateApiData', 0),
+      {
+        success: [{ [job.ids[0]]: { value: 'value-1' } }],
+        failure: [{ [job.ids[1]]: { error: 'quota' } }],
+      },
+      1_000_000,
+    );
+    assert.deepEqual(await batchOf(job, executionId, 'updateApiData', 0, 1), {
+      status: 200,
+      body: { outcome: 'succeeded', successCount: 1, failureCount: 1 },
+    });
+    assert.deepEqual(job.spy.sent, []);
+  },
+);
+
+test(
+  'a cancel between rounds cancels the later items and the run',
+  { timeout: 120_000 },
+  async () => {
+    const job = await createJob({
+      items: [echoItem(1), echoItem(2), echoItem(3)],
+      batchSize: 3,
+      roundSize: 1,
+      afterRound: async (round) => {
+        if (round !== 1) return;
+        const executionId = [...jobExecutionIds][0];
+        await migrator.query(
+          `UPDATE cc.job_executions SET cancel_requested_at=clock_timestamp(),
+          cancel_requested_by=$2 WHERE execution_id=$1`,
+          [executionId, principal],
+        );
+      },
+    });
+    const jobExecutionIds = new Set();
+    const { executionId } = await beginJob(job);
+    jobExecutionIds.add(executionId);
+    await splitJob(job, executionId);
+    assert.deepEqual(await batchOf(job, executionId, 'updateApiData', 0, 0), {
+      status: 200,
+      body: { outcome: 'cancelled', successCount: 1, failureCount: 2 },
+    });
+    assert.deepEqual(job.spy.sent, [job.ids[0]]);
+    const batch = await one(
+      'SELECT * FROM cc.job_execution_batches WHERE execution_id=$1 AND step_name=$2 AND batch=0',
+      [executionId, 'updateApiData'],
+    );
+    assert.equal(batch.status, 'cancelled');
+    assert.equal(batch.success_count, 1);
+    assert.equal(batch.failure_count, 2);
+    await batchOf(job, executionId, 'updateEntityCache', 0);
+    assert.deepEqual(await finalizeJob(job, executionId), {
+      status: 200,
+      body: { status: 'cancelled', successCount: 1, failureCount: 2 },
+    });
+    const execution = await executionRow(executionId);
+    assert.equal(execution.status, 'cancelled');
+    assert.ok(execution.cancel_requested_at);
+  },
+);
+
+test(
+  'finalize with the errors branch counts a missing batch as interrupted',
+  { timeout: 120_000 },
+  async () => {
+    const job = await createJob({
+      items: [echoItem(1), echoItem(2)],
+      batchSize: 1,
+      roundSize: 1,
+    });
+    const { executionId } = await beginJob(job);
+    await splitJob(job, executionId);
+    assert.deepEqual(await finalizeJob(job, executionId, true), {
+      status: 200,
+      body: { status: 'failed', successCount: 0, failureCount: 2 },
+    });
+    const file = JSON.parse(
+      await readFile(
+        join(folder, 'jobs', resultsPath(job.jobId, executionId)),
+        'utf8',
+      ),
+    );
+    assert.deepEqual(file.failure, [
+      { [job.ids[0]]: { error: 'interrupted' } },
+      { [job.ids[1]]: { error: 'interrupted' } },
+    ]);
+    const execution = await executionRow(executionId);
+    assert.equal(execution.status, 'failed');
+    assert.equal(execution.failure, 'interrupted');
+    // The in-flight batch call after the end sends nothing and answers `execution-ended`.
+    assert.deepEqual(await batchOf(job, executionId, 'updateApiData', 0, 0), {
+      status: 409,
+      body: { error: 'execution-ended' },
+    });
+    assert.deepEqual(job.spy.sent, []);
+    assert.equal(
+      await store.exists(
+        batchResultsPath(job.jobId, executionId, 'updateApiData', 0),
+      ),
+      false,
+    );
+  },
+);
+
+test(
+  'an empty job answers no batch and ends completed with no count',
+  { timeout: 120_000 },
+  async () => {
+    const job = await createJob({ items: [], batchSize: 2 });
+    const { executionId } = await beginJob(job);
+    assert.deepEqual((await splitJob(job, executionId)).body, { batches: [] });
+    assert.deepEqual(await finalizeJob(job, executionId), {
+      status: 200,
+      body: { status: 'completed', successCount: 0, failureCount: 0 },
+    });
+    const execution = await executionRow(executionId);
+    assert.equal(execution.status, 'completed');
+    assert.equal(execution.success_count, 0);
+    assert.equal(execution.failure_count, 0);
+    assert.ok(terminalStatuses.has(execution.status));
+  },
+);
