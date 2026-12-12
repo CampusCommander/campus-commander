@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
+import { deviceJobTypes } from '../../worker/src/device-job-types.ts';
 
 /**
  * Job execution slice 6a: migration 043 and the three functions of the device write family
@@ -565,6 +566,364 @@ export async function qualifyDeviceJobSteps({ runtime, migrator }) {
       );
       // The entity-batch event names the batch count of the cache step, not of the job row.
       assert.equal(answer.publication.batchCount, 1);
+    },
+  );
+
+  await check(
+    'R1: a cache publication replays through the relay with the cache-step count',
+    async () => {
+      await makeDevice('dev-6', {
+        status: 'ACTIVE',
+        observedAt: '2026-12-01T00:00:00.000Z',
+      });
+      const jobId = await makeJob({
+        type: 'deviceStatus',
+        kind: 'device-status',
+        action: 'disable',
+      });
+      const begun = await createExecution(jobId);
+      await call(
+        'SELECT cc.start_job_execution_step($1,$2,$3,$4::integer[]) AS result',
+        [customerId, begun.executionId, 'updateEntityCache', [1]],
+      );
+      const answer = await call(
+        'SELECT cc.apply_device_job_values($1,$2,$3,$4::jsonb) AS result',
+        [
+          customerId,
+          begun.executionId,
+          0,
+          JSON.stringify([
+            {
+              deviceId: 'dev-6',
+              observedAt: '2026-12-02T00:00:00.000Z',
+              values: { status: 'DISABLED' },
+            },
+          ]),
+        ],
+      );
+      // The stored row carries the count, not only the immediate answer (review round 1 R1).
+      const stored = await adminRow(
+        'SELECT batch_count FROM cc.job_publications WHERE publication_id=$1',
+        [answer.publication.publicationId],
+      );
+      assert.equal(stored.batch_count, 1);
+      // The relay reads a publication after its five-second grace. The element it rebuilds must
+      // hold a count that the entity event validates: `Number(null)` is 0 and the schema refuses it.
+      await admin(
+        `UPDATE cc.job_publications SET created_at=clock_timestamp()-interval '10 seconds'
+          WHERE publication_id=$1`,
+        [answer.publication.publicationId],
+      );
+      // `cc.read_job_publications` answers at most 500 rows in ID order. Drain the older rows of
+      // this synthetic customer so the relay read reaches the row under test.
+      await admin(
+        'DELETE FROM cc.job_publications WHERE customer_id=$1 AND publication_id<$2',
+        [customerId, answer.publication.publicationId],
+      );
+      const elements = await call(
+        'SELECT cc.read_job_publications($1,$2) AS result',
+        [customerId, 500],
+      );
+      const element = elements.find(
+        (entry) => entry.publicationId === answer.publication.publicationId,
+      );
+      assert.ok(element, 'the relay reads the application publication');
+      assert.equal(element.batchCount, 1);
+      assert.equal(element.batch, 0);
+      assert.deepEqual(element.deviceIds, ['dev-6']);
+      assert.equal(Number.isInteger(Number(element.batchCount)), true);
+      assert.ok(Number(element.batchCount) >= 1);
+      // The relay completes the row after its publish, and the next read leaves it out.
+      const completed = await call(
+        'SELECT cc.complete_job_publications($1,$2) AS result',
+        [customerId, JSON.stringify([answer.publication.publicationId])],
+      );
+      assert.equal(completed, 1);
+      const remaining = await call(
+        'SELECT cc.read_job_publications($1,$2) AS result',
+        [customerId, 500],
+      );
+      assert.equal(
+        remaining.some(
+          (entry) => entry.publicationId === answer.publication.publicationId,
+        ),
+        false,
+      );
+    },
+  );
+
+  await check(
+    'R1: an old dispatcher publication keeps its job header count',
+    async () => {
+      const jobId = await makeJob();
+      // The old dispatcher freezes the header count; the new column stays null (031 section 2.3).
+      await admin('UPDATE cc.jobs SET batch_count=4 WHERE job_id=$1', [jobId]);
+      await makeDevice('dev-7', { notes: null });
+      const publication = await adminRow(
+        `INSERT INTO cc.job_publications(customer_id,job_id,revision,status_changed,device_ids,batch,
+          created_at)
+         VALUES($1,$2,(SELECT revision FROM cc.jobs WHERE job_id=$2),false,$3::jsonb,1,
+           clock_timestamp()-interval '10 seconds')
+         RETURNING publication_id,batch_count`,
+        [customerId, jobId, JSON.stringify(['dev-7'])],
+      );
+      assert.equal(publication.batch_count, null);
+      // The element rebuild reads the job header for a row without the new column. The relay uses
+      // this function for every row it replays (017 section 7.3).
+      const element = (
+        await adminRow(
+          `SELECT cc.job_publication_element(j,p) AS result
+             FROM cc.jobs j JOIN cc.job_publications p ON p.job_id=j.job_id
+            WHERE p.publication_id=$1`,
+          [publication.publication_id],
+        )
+      ).result;
+      assert.equal(element.batchCount, 4);
+      await admin(
+        'DELETE FROM cc.job_publications WHERE customer_id=$1 AND publication_id<$2',
+        [customerId, publication.publication_id],
+      );
+      const elements = await call(
+        'SELECT cc.read_job_publications($1,$2) AS result',
+        [customerId, 500],
+      );
+      assert.equal(
+        elements.find(
+          (entry) => entry.publicationId === Number(publication.publication_id),
+        ).batchCount,
+        4,
+      );
+    },
+  );
+
+  await check(
+    'R3: a held early answer keeps its own time and the cache keeps the newer value',
+    async () => {
+      // The reviewer reproduction: an old write answers early, a sibling holds the call, a newer
+      // write to the same device completes, and then the old call returns. The handler must stamp
+      // each completion with its own answer time, and the real cache apply must keep the newer
+      // value when the older answer is applied last (review round 1 R3).
+      const times = [
+        '2026-12-12T10:00:00.000Z',
+        '2026-12-12T10:00:30.000Z',
+        '2026-12-12T10:01:00.000Z',
+        '2026-12-12T10:01:30.000Z',
+      ].map((value) => new Date(value));
+      const clock = () => {
+        let tick = 0;
+        return () => times[Math.min(tick++, times.length - 1)];
+      };
+      const observation = (deviceId, notes) => ({
+        deviceId,
+        serialNumber: `SN-${deviceId}`,
+        model: 'Chromebook',
+        assetTag: null,
+        orgUnitPath: '/Schools/A',
+        lastContact: null,
+        annotatedLocation: null,
+        annotatedUser: null,
+        notes,
+        status: 'ACTIVE',
+      });
+      const statusResult = (deviceId) => ({
+        deviceId,
+        outcome: 'succeeded',
+        reason: null,
+        googleReason: null,
+      });
+      const gate = () => {
+        let release;
+        let answered;
+        return {
+          wait: new Promise((resolve) => {
+            answered = resolve;
+          }),
+          hold: new Promise((resolve) => {
+            release = resolve;
+          }),
+          answered: () => answered(),
+          release: () => release(),
+        };
+      };
+      const updateDevice = 'dev-r3u';
+      const statusDevice = 'dev-r3s';
+      await makeDevice(updateDevice, {
+        notes: 'old',
+        observedAt: '2026-12-01T00:00:00.000Z',
+      });
+      await makeDevice(statusDevice, {
+        status: 'ACTIVE',
+        observedAt: '2026-12-01T00:00:00.000Z',
+      });
+      const jobId = await makeJob();
+      const begun = await createExecution(jobId);
+      await call(
+        'SELECT cc.start_job_execution_step($1,$2,$3,$4::integer[]) AS result',
+        [customerId, begun.executionId, 'updateEntityCache', [1]],
+      );
+      const context = (over) => ({
+        jobId,
+        executionId: begun.executionId,
+        customerId,
+        correlationId: randomUUID(),
+        step: 'updateApiData',
+        batch: 0,
+        attempt: 0,
+        options: { roundSize: 250 },
+        signal: new AbortController().signal,
+        log: () => undefined,
+        ...over,
+      });
+      const entries = (arrays) =>
+        arrays.success.map((entry) => {
+          const [deviceId] = Object.keys(entry);
+          const { observedAt, ...values } = entry[deviceId];
+          return { deviceId, observedAt, values };
+        });
+      const apply = (arrays) =>
+        call('SELECT cc.apply_device_job_values($1,$2,$3,$4::jsonb) AS result', [
+          customerId,
+          begun.executionId,
+          0,
+          JSON.stringify(entries(arrays)),
+        ]);
+
+      // The update family. The first call answers at 10:00:00 and holds; the second answers at
+      // 10:00:30; the first returns at 10:01:30.
+      const updateGate = gate();
+      const updateNow = clock();
+      const updateReader = {
+        patchDevices: async (_credential, _customer, writes, _signal, options) => {
+          const id = writes[0].deviceId;
+          const notes = writes[0].fields.notes;
+          options.onResponse({
+            id,
+            outcome: {
+              kind: 'success',
+              page: [observation(id, notes)],
+              pageIndex: 0,
+              hasNextPage: false,
+            },
+          });
+          if (notes === 'old') {
+            updateGate.answered();
+            await updateGate.hold;
+          }
+          return {
+            succeeded: new Map([[id, [observation(id, notes)]]]),
+            failed: new Map(),
+          };
+        },
+        changeDeviceStatus: async () => ({ answers: [], parts: [] }),
+        deviceStates: async () => [],
+      };
+      const [update] = deviceJobTypes({
+        database: { query: (text, values) => runtime.query(text, values) },
+        credential: { open: () => ({}) },
+        reader: updateReader,
+        now: updateNow,
+      });
+      const first = update.handlers.updateApiData.sendRound(
+        [{ [updateDevice]: { notes: { before: 'old', requested: 'old' } } }],
+        context(),
+      );
+      await updateGate.wait;
+      const second = await update.handlers.updateApiData.sendRound(
+        [{ [updateDevice]: { notes: { before: 'old', requested: 'new' } } }],
+        context(),
+      );
+      updateGate.release();
+      const held = await first;
+      assert.equal(
+        second.success[0][updateDevice].observedAt,
+        times[1].toISOString(),
+      );
+      assert.equal(
+        held.success[0][updateDevice].observedAt,
+        times[0].toISOString(),
+      );
+      // Apply the newer answer first and the older answer last. The cache keeps the newer value.
+      await apply(second);
+      await apply(held);
+      const updated = await adminRow(
+        'SELECT notes,notes_observed_at FROM cc.devices WHERE customer_id=$1 AND device_id=$2',
+        [customerId, updateDevice],
+      );
+      assert.equal(updated.notes, 'new');
+      assert.equal(
+        new Date(updated.notes_observed_at).toISOString(),
+        times[1].toISOString(),
+      );
+
+      // The status family. A held disable answers at 10:00:00; a reenable answers at 10:00:30.
+      const statusGate = gate();
+      const statusNow = clock();
+      const statusReader = {
+        patchDevices: async () => ({ succeeded: new Map(), failed: new Map() }),
+        changeDeviceStatus: async (_credential, _customer, changes, _signal, options) => {
+          const action = changes[0].action;
+          options.onResponse({
+            id: changes[0].deviceId,
+            outcome: {
+              kind: 'success',
+              page: [statusResult(changes[0].deviceId)],
+              pageIndex: 0,
+              hasNextPage: false,
+            },
+          });
+          if (action === 'disable') {
+            statusGate.answered();
+            await statusGate.hold;
+          }
+          return {
+            answers: [
+              {
+                deviceId: changes[0].deviceId,
+                result: statusResult(changes[0].deviceId),
+                failure: null,
+              },
+            ],
+            parts: [],
+          };
+        },
+        deviceStates: async () => [],
+      };
+      const [, status] = deviceJobTypes({
+        database: { query: (text, values) => runtime.query(text, values) },
+        credential: { open: () => ({}) },
+        reader: statusReader,
+        now: statusNow,
+      });
+      const firstStatus = status.handlers.updateApiData.sendRound(
+        [{ [statusDevice]: { status: { before: 'ACTIVE' } } }],
+        context({ options: { action: 'disable', roundSize: 250 } }),
+      );
+      await statusGate.wait;
+      const secondStatus = await status.handlers.updateApiData.sendRound(
+        [{ [statusDevice]: { status: { before: 'ACTIVE' } } }],
+        context({ options: { action: 'reenable', roundSize: 250 } }),
+      );
+      statusGate.release();
+      const heldStatus = await firstStatus;
+      assert.equal(
+        secondStatus.success[0][statusDevice].observedAt,
+        times[1].toISOString(),
+      );
+      assert.equal(
+        heldStatus.success[0][statusDevice].observedAt,
+        times[0].toISOString(),
+      );
+      await apply(secondStatus);
+      await apply(heldStatus);
+      const restated = await adminRow(
+        'SELECT status,status_observed_at FROM cc.devices WHERE customer_id=$1 AND device_id=$2',
+        [customerId, statusDevice],
+      );
+      assert.equal(restated.status, 'ACTIVE');
+      assert.equal(
+        new Date(restated.status_observed_at).toISOString(),
+        times[1].toISOString(),
+      );
     },
   );
 

@@ -1,9 +1,12 @@
 -- The device write family of the job execution design (sections 2.3, 4.1, 5.5, 6.2, 7.1, 7.2, and
 -- 14 slice 6a). It adds the status type row of the start table, the per-round connection read, the
 -- EntityCache application of one verified batch, and the preview link of the confirmation switch.
--- No table, column, index, or function of 001 to 042 changes: `cc.create_job` and
--- `cc.request_job_execution_cancel` stay exactly as slice 5 merged them, because every per-type
--- value sits in `cc.job_type_kinds` (eng-lead ruling 2026-12-12, family slices item 1).
+-- `cc.create_job` and `cc.request_job_execution_cancel` stay exactly as slice 5 merged them, because
+-- every per-type value sits in `cc.job_type_kinds` (eng-lead ruling 2026-12-12, family slices
+-- item 1). Review round 1 R1 adds one column of `cc.job_publications` and one replacement of
+-- `cc.job_publication_element`, because the relay rebuilds a replayed element from the stored row
+-- and the old definition reads the header count that only the old dispatcher sets. The replacement
+-- keeps the 038 answer for every row whose new column is null.
 -- Conventions follow 040 and 042: SECURITY DEFINER with the fixed search path, a fence on
 -- p_customer before every other read, and errors that raise SQLSTATE 22023.
 -- No table, column, or function holds an entity value or a file body (design 4.3, and the owner's
@@ -21,6 +24,23 @@ INSERT INTO cc.job_type_kinds(type,kind,entity_type,display_prefix,number_sequen
   cancel_permission)
   VALUES('deviceStatus','device-status','device','STS','cc.job_number_sts',
     ARRAY['devices:bulk-actions'],'jobs:manage');
+
+-- Review round 1 R1. A publication of a new-model execution reaches the relay after a Redis failure,
+-- and the relay rebuilds the element from the stored row. `cc.jobs.batch_count` marks a job of the
+-- old dispatcher and stays null for a new-model job (031 section 2.3), so the publication row keeps
+-- the cache-step count itself. The old path leaves the column null, and the replacement answers the
+-- 038 value for it, so no old publication changes.
+ALTER TABLE cc.job_publications ADD COLUMN batch_count integer
+  CHECK(batch_count IS NULL OR batch_count>=0);
+
+CREATE OR REPLACE FUNCTION cc.job_publication_element(j cc.jobs,p cc.job_publications) RETURNS jsonb
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path=pg_catalog,cc AS $$
+  SELECT jsonb_build_object('publicationId',p.publication_id,'jobId',p.job_id,'displayId',j.display_id,
+    'requestedBy',j.requested_by,'revision',j.revision,'statusChanged',p.status_changed,
+    'deviceIds',p.device_ids,'removedIds',p.removed_ids,'batch',p.batch,
+    'batchCount',CASE WHEN jsonb_array_length(p.device_ids)+jsonb_array_length(p.removed_ids)>0
+      THEN COALESCE(p.batch_count,j.batch_count) END);
+$$;
 
 -- Design 6.2 step 2 and slice 6a scope item 3. One call answers the credential and the settings of
 -- one round of one batch step. A replaced connection, an inactive one, or one of another customer
@@ -80,7 +100,7 @@ CREATE FUNCTION cc.apply_device_job_values(p_customer text,p_execution uuid,p_ba
   p_entities jsonb) RETURNS jsonb
 LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,cc AS $$
 DECLARE job cc.jobs; execution cc.job_executions; job_key uuid; bad integer; applied integer;
-  batch_count integer; published jsonb:='[]'::jsonb; publication jsonb;
+  cache_batch_count integer; published jsonb:='[]'::jsonb; publication jsonb;
 BEGIN
   -- Every element holds a value of its domain, or the call rejects before any lock:
   --   {"deviceId":"...","observedAt":"<timestamp>","values":{"annotatedLocation":null,...}}
@@ -204,13 +224,18 @@ BEGIN
   applied:=jsonb_array_length(p_entities);
   -- One publication names the devices whose cache row changed and the batch. The revision advances
   -- once, in the same transaction (design 9). `batchCount` is the batch count of the cache step of
-  -- this execution: a new-model job has no `cc.jobs.batch_count`, so the element of 038 leaves it
-  -- null and the step row supplies it.
+  -- this execution: a new-model job has no `cc.jobs.batch_count`, so the stored publication row
+  -- carries it and the relay reads it after a Redis failure (review round 1 R1).
   publication:=cc.record_job_change(job.job_id,false,published,'[]'::jsonb,p_batch);
   IF jsonb_array_length(published)>0 THEN
-    SELECT st.batch_count INTO batch_count FROM cc.job_execution_steps st
+    SELECT st.batch_count INTO cache_batch_count FROM cc.job_execution_steps st
       WHERE st.execution_id=p_execution AND st.step_name='updateEntityCache';
-    publication:=publication||jsonb_build_object('batchCount',batch_count);
+    IF cache_batch_count IS NULL THEN
+      RAISE EXCEPTION 'The job execution holds no cache step.' USING ERRCODE='22023';
+    END IF;
+    UPDATE cc.job_publications p SET batch_count=cache_batch_count
+      WHERE p.publication_id=(publication->>'publicationId')::bigint;
+    publication:=publication||jsonb_build_object('batchCount',cache_batch_count);
   END IF;
   RETURN jsonb_build_object('applied',applied,'publication',publication);
 END;
