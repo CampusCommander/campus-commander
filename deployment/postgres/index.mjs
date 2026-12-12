@@ -139,6 +139,7 @@ export async function loadMigrations() {
       '038-device-write-switch',
       '039-ou-scoped-access',
       '040-job-executions',
+      '041-job-execution-read',
     ].map(async (id) => {
       const sql = await readFile(
         new URL(`./migrations/${id}.sql`, import.meta.url),
@@ -557,6 +558,13 @@ export async function migrate(client, { runtimeRole, migrations } = {}) {
         cc.finish_job_execution_step(text,uuid,text,text),
         cc.set_job_execution_awaiting(text,uuid,boolean),
         cc.finalize_job_execution(text,uuid,text,integer,integer,text) TO ${role}`);
+    }
+    if (migrations.some(({ id }) => id === '041-job-execution-read')) {
+      // Design 6.2 step 7 and slice 4 ruling 9. The runtime role reads one execution and its step
+      // states through the function. It holds no SELECT on the four new tables.
+      await client.query(
+        `GRANT EXECUTE ON FUNCTION cc.read_job_execution(text,uuid) TO ${role}`,
+      );
     }
   } finally {
     await client.query('SELECT pg_advisory_unlock($1::bigint)', [LOCK]);
