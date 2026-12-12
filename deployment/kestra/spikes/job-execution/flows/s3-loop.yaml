@@ -1,0 +1,20 @@
+id: s3_loop
+namespace: campus.spike
+inputs:
+  - id: caseId
+    type: STRING
+tasks:
+  - id: pollLoop
+    type: io.kestra.plugin.core.flow.LoopUntil
+    condition: '{{ fromJson(outputs.poll.body).done }}'
+    checkFrequency:
+      interval: PT20S
+      maxDuration: PT10M
+      maxIterations: 30
+    tasks:
+      - id: poll
+        type: io.kestra.plugin.core.http.Request
+        uri: '{{ envs.cc_worker_base_url }}/poll'
+        method: POST
+        contentType: application/json
+        body: '{{ {"caseId": inputs.caseId, "executionId": execution.id, "round": taskrun.iteration, "step": "poll"} | json }}'

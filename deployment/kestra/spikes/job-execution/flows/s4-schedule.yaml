@@ -1,0 +1,21 @@
+id: s4_schedule
+namespace: campus.spike
+inputs:
+  - id: jobId
+    type: STRING
+    defaults: s4-scheduled-job
+triggers:
+  - id: everyMinute
+    type: io.kestra.plugin.core.trigger.Schedule
+    cron: '*/1 * * * *'
+    timezone: America/New_York
+    inputs:
+      jobId: s4-scheduled-job
+tasks:
+  - id: startJob
+    type: io.kestra.plugin.core.flow.Subflow
+    namespace: campus.spike
+    flowId: s1_job
+    wait: false
+    inputs:
+      jobId: '{{ inputs.jobId }}'
