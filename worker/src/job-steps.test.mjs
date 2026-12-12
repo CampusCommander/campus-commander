@@ -844,6 +844,11 @@ test('G5: a cancel before the claim sends nothing and cancels every item', async
     failureCount: 3,
   });
   assert.deepEqual(run.spy.sent, []);
+  assert.equal(
+    run.database.countOf('claim_job_execution_batch'),
+    1,
+    'the cancel stops the request before a round probe',
+  );
   const file = await run.store.readJson(
     batchResultsPath(run.jobId, executionId, 'updateApiData', 0),
     1_000_000,
@@ -1146,6 +1151,81 @@ test('G15: the cache applies the data successes once, and a cancel does not stop
     },
   );
   assert.deepEqual(run.spy.applied, [run.ids[0]], 'no second apply');
+});
+
+test('G15: a cache batch whose file exists under a running attempt finishes from the file', async () => {
+  const run = await scenario({ items: [echoItem(1)], batchSize: 1 });
+  const { executionId } = await beginRun(run);
+  await splitRun(run, executionId);
+  await batchCall(run, executionId, 'updateApiData', 0, 0);
+  // The process died between the cache file write and the finish. A later attempt takes the
+  // batch over and answers from the file without a second apply (guard G15).
+  await run.database.query(
+    'SELECT cc.claim_job_execution_batch($1,$2,$3,$4,$5) AS result',
+    [run.customerId, executionId, 'updateEntityCache', 0, 0],
+  );
+  await run.store.writeJson(
+    batchResultsPath(run.jobId, executionId, 'updateEntityCache', 0),
+    { success: [{ [run.ids[0]]: { cached: true } }], failure: [] },
+    1_000_000,
+  );
+  const applied = run.spy.applied.length;
+  assert.deepEqual(
+    await batchCall(run, executionId, 'updateEntityCache', 0, 1),
+    { outcome: 'succeeded', successCount: 1, failureCount: 0 },
+  );
+  assert.equal(run.spy.applied.length, applied, 'the file answers the retry');
+});
+
+test('G8: a concurrent finalize keeps its file, and the summary records no code', async () => {
+  const run = await scenario({
+    items: [echoItem(1), echoItem(2)],
+    batchSize: 2,
+  });
+  const { executionId } = await beginRun(run);
+  await splitRun(run, executionId);
+  const path = resultsPath(run.jobId, executionId);
+  const first = {
+    jobId: run.jobId,
+    executionId,
+    status: 'failed',
+    startedAt: null,
+    finishedAt: new Date().toISOString(),
+    success: [],
+    failure: [{ [run.ids[0]]: { error: 'quota' } }],
+  };
+  let raced = false;
+  const racing = Object.create(run.store);
+  racing.writeJson = async (target, value, max) => {
+    if (target === path && !raced) {
+      raced = true;
+      await run.store.writeJson(target, first, max);
+    }
+    return await run.store.writeJson(target, value, max);
+  };
+  const frame = new JobStepFrame({
+    database: run.database,
+    store: racing,
+    types: run.types,
+  });
+  const answer = await frame.run(
+    { step: 'finalize', ...run.base, executionId, failed: true },
+    signal(),
+  );
+  assert.equal(raced, true);
+  assert.deepEqual(answer, {
+    status: 'failed',
+    successCount: 0,
+    failureCount: 1,
+  });
+  const summary = run.database.calls
+    .filter((call) => call.name === 'finalize_job_execution')
+    .at(-1);
+  assert.equal(
+    summary.values[5],
+    null,
+    'the file of another finalize keeps a null failure code',
+  );
 });
 
 test('the cache step refuses a missing data result file', async () => {
