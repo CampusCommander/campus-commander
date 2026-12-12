@@ -323,7 +323,7 @@ async function createJob(over = {}) {
     : base;
   const frame = new JobStepFrame({
     database: { query: (text, values) => runtime.query(text, values) },
-    store,
+    store: over.store ?? store,
     types: new Map([['deviceUpdate', definition]]),
   });
   runStep = (input, signal) => frame.run(input, signal);
@@ -1157,5 +1157,63 @@ test(
         order,
       );
     }
+  },
+);
+
+test(
+  'a finish superseded between the fence and the SQL call answers numeric stale',
+  { timeout: 120_000 },
+  async () => {
+    const job = await createJob({
+      items: [echoItem(1), echoItem(2)],
+      batchSize: 2,
+    });
+    const { executionId } = await beginJob(job);
+    await splitJob(job, executionId);
+    // Supersede attempt 0 after its finish fence and before its finish call: the SQL function
+    // answers stale without counts, and the frame must answer numeric zeros (R4).
+    let raced = false;
+    const racing = Object.create(store);
+    racing.writeJson = async (target, value, max) => {
+      if (
+        !raced &&
+        typeof target === 'string' &&
+        target.includes('/updateApiData/') &&
+        target.endsWith('batchResults0.json')
+      ) {
+        raced = true;
+        await one(
+          'SELECT cc.claim_job_execution_batch($1,$2,$3,$4,$5) AS result',
+          [customerId, executionId, 'updateApiData', 0, 1],
+        );
+      }
+      return await store.writeJson(target, value, max);
+    };
+    const frame = new JobStepFrame({
+      database: { query: (text, values) => runtime.query(text, values) },
+      store: racing,
+      types: new Map([['deviceUpdate', createEchoJobType(job.spy)]]),
+    });
+    const answer = await frame.run(
+      {
+        step: 'updateApiData',
+        ...job.identity,
+        executionId,
+        batch: 0,
+        attempt: 0,
+      },
+      AbortSignal.timeout(60_000),
+    );
+    assert.equal(raced, true);
+    assert.deepEqual(answer, {
+      outcome: 'stale',
+      successCount: 0,
+      failureCount: 0,
+    });
+    assert.deepEqual(
+      job.spy.sent,
+      job.ids,
+      'the superseded attempt sent its rounds once',
+    );
   },
 );
