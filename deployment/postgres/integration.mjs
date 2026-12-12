@@ -45,6 +45,7 @@ import { qualifyReadScopeSwitch } from './read-scope-switch.integration.mjs';
 import { qualifyStreamScope } from './stream-scope.integration.mjs';
 import { qualifyExportScope } from './export-scope.integration.mjs';
 import { qualifySessionContinuation } from './session-continuation.integration.mjs';
+import { qualifyJobExecutions } from './job-executions.integration.mjs';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
@@ -977,6 +978,14 @@ try {
       close,
       issuer,
       password,
+    })),
+  );
+  // The job execution schema of design section 4 and 14 slice 3: the new tables, their triggers,
+  // and the seven state functions.
+  results.push(
+    ...(await qualifyJobExecutions({
+      runtime,
+      migrator: migrators[0],
     })),
   );
   const broken = [
