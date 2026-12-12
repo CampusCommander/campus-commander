@@ -92,6 +92,39 @@ const jobRow = (overrides = {}) => ({
   ...overrides,
 });
 
+/** One new-model job row: the job columns and the latest-execution columns of `x.*`. */
+const newModelRow = (overrides = {}) => ({
+  ...jobRow({
+    display_id: 'UPD-010',
+    kind: 'device-update',
+    action: 'annotated-location',
+    status: 'accepted',
+    target_count: 3,
+    succeeded: 0,
+    failed: 0,
+    unknown: 0,
+    started_at: null,
+    finished_at: null,
+  }),
+  type: 'deviceUpdate',
+  workflow: 'job_execution',
+  config_path: '11111111-1111-4111-8111-111111111111/jobConfig.json',
+  batch_count: null,
+  execution_id: '66666666-6666-4666-8666-666666666666',
+  execution_number: 1,
+  execution_status: 'running',
+  execution_current_step: 'updateApiData',
+  execution_success_count: 0,
+  execution_failure_count: 1,
+  execution_failure: null,
+  execution_started_at: new Date('2026-11-18T12:00:02.000Z'),
+  execution_finished_at: null,
+  execution_cancel_requested_at: null,
+  execution_cancel_requested_by: null,
+  execution_cancel_requested_by_name: null,
+  ...overrides,
+});
+
 /**
  * A database whose answers match a needle of the statement text. Every call is recorded. The
  * bind-count check mirrors `jobs.test.mjs`: PostgreSQL refuses a statement whose placeholders and
@@ -129,7 +162,7 @@ function database(routes) {
 }
 
 /** A database for one list or one detail read, with the two stored rows of the fixture. */
-const readDatabase = (rows, { matching = rows.length } = {}) =>
+const readDatabase = (rows, { matching = rows.length, steps = [] } = {}) =>
   database([
     ['cc.job_reader', [{ customer_id: CUSTOMER }]],
     [
@@ -138,6 +171,8 @@ const readDatabase = (rows, { matching = rows.length } = {}) =>
     ],
     ['ORDER BY j.created_at DESC', rows],
     ['LEFT JOIN cc.device_update_jobs u', rows],
+    // The step states of the latest executions of the page (slice 10a).
+    ['FROM cc.job_execution_steps s', steps],
   ]);
 
 const session = (actions) => ({
@@ -470,4 +505,137 @@ test('the detail names the entity type of a user refresh', async () => {
   assert.equal(answer.body.scope.deviceCount, 4);
   const [header] = statements(db, 'LEFT JOIN cc.device_update_jobs u')[0];
   assert.ok(header.includes('j.*'));
+});
+
+test('the list route serves a new-model row from its latest execution', async () => {
+  const db = arrange(
+    [
+      newModelRow({ display_id: 'UPD-010' }),
+      newModelRow({
+        display_id: 'UPD-011',
+        execution_id: '77777777-7777-4777-8777-777777777777',
+        execution_status: 'completed',
+        execution_finished_at: new Date('2026-11-18T12:02:00.000Z'),
+      }),
+    ],
+    {
+      steps: [
+        {
+          execution_id: '66666666-6666-4666-8666-666666666666',
+          step_name: 'updateApiData',
+          position: 1,
+          status: 'running',
+          batch_count: 1,
+          started_at: new Date('2026-11-18T12:00:02.000Z'),
+          item_total: 3,
+          items_finished: 1,
+          success_sum: 1,
+          failure_sum: 0,
+        },
+        {
+          execution_id: '66666666-6666-4666-8666-666666666666',
+          step_name: 'verifyApiData',
+          position: 2,
+          status: 'running',
+          batch_count: 1,
+          started_at: new Date('2026-11-18T12:00:03.000Z'),
+          item_total: 2,
+          items_finished: 1,
+          success_sum: 2,
+          failure_sum: 1,
+        },
+      ],
+    },
+  );
+
+  const answer = await get('/api/jobs');
+
+  assert.equal(answer.status, 200);
+  assert.deepEqual(
+    answer.body.jobs.map((job) => job.displayId),
+    ['UPD-010', 'UPD-011'],
+  );
+  const running = answer.body.jobs[0];
+  // The status, the start time, and both counts read the latest execution.
+  assert.equal(running.status, 'running');
+  assert.equal(running.startedAt, '2026-11-18T12:00:02.000Z');
+  assert.equal(running.finishedAt, null);
+  assert.equal(running.progress.succeeded, 2);
+  assert.equal(running.progress.failed, 1);
+  // A terminal execution answers its own end time.
+  assert.equal(answer.body.jobs[1].status, 'completed');
+  assert.equal(answer.body.jobs[1].finishedAt, '2026-11-18T12:02:00.000Z');
+  // The page query joins the execution and the step query runs once for both rows.
+  const [paged] = statements(db, 'ORDER BY j.created_at DESC')[0];
+  assert.ok(paged.includes('e.execution_id AS execution_id'));
+  assert.equal(statements(db, 'FROM cc.job_execution_steps s').length, 1);
+});
+
+test('the status and finished filters compare the shown value of both models', async () => {
+  const db = arrange([newModelRow({ execution_status: 'queued' })], {
+    matching: 1,
+  });
+
+  const answer = await get(
+    '/api/jobs?status=queued&finishedFrom=2026-11-01T00:00:00.000Z&finishedTo=2026-12-01T00:00:00.000Z',
+  );
+
+  assert.equal(answer.status, 200);
+  const [counted, countedValues] = statements(db, 'AS matching')[0];
+  // The count joins the execution, because a shown value decides the answer (ruling 2).
+  assert.ok(counted.includes('e.execution_id AS execution_id'));
+  assert.ok(
+    counted.includes(
+      "(CASE WHEN j.type IS NOT NULL THEN COALESCE(x.execution_status,'accepted') WHEN j.status='running' AND j.batch_count IS NOT NULL AND j.started_at IS NULL THEN 'queued' ELSE j.status END)=ANY($4::text[])",
+    ),
+  );
+  assert.deepEqual(countedValues[3], ['queued']);
+  assert.ok(
+    counted.includes(
+      '(CASE WHEN j.type IS NOT NULL THEN x.execution_finished_at ELSE j.finished_at END)>=',
+    ),
+  );
+  const [paged] = statements(db, 'ORDER BY j.created_at DESC')[0];
+  assert.ok(
+    paged.includes(
+      '(CASE WHEN j.type IS NOT NULL THEN x.execution_finished_at ELSE j.finished_at END)<=',
+    ),
+  );
+});
+
+test('the list keeps its keyset, its page size, and its cursor for a page of new-model rows', async () => {
+  const db = arrange(
+    [
+      newModelRow({ display_id: 'UPD-010' }),
+      newModelRow({ display_id: 'UPD-011' }),
+    ],
+    { matching: 2 },
+  );
+
+  const answer = await get('/api/jobs?limit=1');
+
+  assert.equal(answer.status, 200);
+  assert.deepEqual(
+    answer.body.jobs.map((job) => job.displayId),
+    ['UPD-010'],
+  );
+  // One extra row decides that a next page exists, and the cursor keeps the sort key.
+  assert.equal(typeof answer.body.nextCursor, 'string');
+  assert.equal(answer.body.matching, 2);
+  const [paged, pagedValues] = statements(db, 'ORDER BY j.created_at DESC')[0];
+  assert.ok(
+    paged.includes('ORDER BY j.created_at DESC, j.display_id DESC'),
+    'The page keeps the keyset order of both models.',
+  );
+  assert.equal(
+    pagedValues.at(-1),
+    2,
+    'The page reads one row beyond its limit.',
+  );
+  assert.deepEqual(
+    JSON.parse(
+      Buffer.from(answer.body.nextCursor, 'base64url').toString('utf8'),
+    ),
+    ['2026-11-18T12:00:00.000Z', 'UPD-010'],
+  );
 });
