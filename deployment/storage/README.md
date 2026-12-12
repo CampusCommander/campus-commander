@@ -21,7 +21,6 @@ Close the store and pool after active operations finish.
 | `publish`           | Descriptor                                              | Descriptor after the ready-state transaction commits        |
 | `openRead`          | `artifactId`                                            | Read stream for verified ready bytes                        |
 | `remove`            | `{ artifactId, attemptId }`                             | Boolean indicating completed removal                        |
-| `purgeExpired`      | None                                                    | Number of expired artifacts removed                         |
 | `checkHealth`       | None                                                    | Boolean from a private write, read, sync, and cleanup probe |
 | `close`             | None                                                    | Closed adapter directory handle                             |
 
@@ -29,10 +28,8 @@ A manifest contains `schemaVersion`, `expectedSizeBytes`, and lowercase hexadeci
 A stream manifest contains `schemaVersion` and `maxBytes`.
 Its caller supplies neither the size nor the digest, because the store computes both while it writes.
 Both manifests accept optional UUID `artifactId` and UUID `attemptId`.
-Both accept `retentionUntil` as an explicit deadline, or `retentionDays` as a positive day count.
-The store computes the deadline of `retentionDays` when it stages the artifact.
-`ARTIFACT_RETENTION_DAYS` is 30. The module exports it for the export job and the upload.
-The adapter generates missing identities.
+No artifact expires: every stage writes a null `retention_until`, and no call removes a published
+artifact on a deadline. The adapter generates missing identities.
 A descriptor contains `artifactId`, `attemptId`, `schemaVersion`, `sizeBytes`, and `sha256`.
 `attemptId` is the opaque attempt locator in the public contract.
 Artifact IDs remain independent of deployment placement and filesystem roots.
@@ -86,10 +83,9 @@ Retry removal to complete that record. It never returns to ready state automatic
 The database constraint prevents new references or active uploads in deleting state.
 Application code must create references through conditional updates of ready rows.
 
-Retention removes expired artifacts. The store removes each expired row of `cc.artifacts` and calls `remove` for it.
-The API storage service starts that sweep once an hour.
-An active upload, a positive reference count, and a failed removal wait for the next sweep.
-The API stops the sweep when the application shuts down.
+Artifacts stay until an explicit `remove` call. `remove` serves the refused-upload discard and the
+worker export refusal, and each caller deletes a file that no job holds.
+No timer removes an artifact, and no retention deadline exists.
 
 ## Filesystem requirements
 
@@ -128,7 +124,7 @@ CC_STORAGE_BACKEND=shared-filesystem npm exec nx run deployment:storage-integrat
 ```
 
 The integration tests use isolated PostgreSQL, temporary artifact directories, and synthetic consumer containers.
-They cover streaming, streamed staging, retention and the purge, corruption, interruption, metadata rollback, cleanup races, and container restart.
+They cover streaming, streamed staging, corruption, interruption, metadata rollback, cleanup races, and container restart.
 The shared test uses one local host. It does not qualify a district mount or cross-host access.
 Follow [the two-host procedure](cross-host.md) for that gate.
 

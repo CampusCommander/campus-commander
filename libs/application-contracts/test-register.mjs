@@ -14,6 +14,12 @@ registerHooks({
         context,
       );
     }
+    if (specifier === '@campus/job-files') {
+      return nextResolve(
+        new URL('../job-files/src/index.ts', import.meta.url).href,
+        context,
+      );
+    }
     try {
       return nextResolve(specifier, context);
     } catch (error) {

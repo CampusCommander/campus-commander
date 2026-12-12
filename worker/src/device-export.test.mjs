@@ -118,7 +118,8 @@ function fakeStore(options = {}) {
         schemaVersion: manifest.schemaVersion,
         sizeBytes: staged.length,
         sha256: 'f'.repeat(64),
-        expiresAt: '2026-11-28T00:00:00.000Z',
+        // The file never expires (design section 5.2).
+        expiresAt: null,
       };
       files.set(descriptor.artifactId, { state: 'staging', bytes: staged });
       return descriptor;
@@ -405,7 +406,7 @@ test('the export runs rows in ordinal batches and records the published file', a
   );
   assert.equal(store.calls.published.length, 1);
   assert.equal(store.calls.removed.length, 0);
-  // The finish records the name, the size, the rows, the columns, and the expiry.
+  // The finish records the name, the size, the rows, the columns, and a null expiry.
   assert.equal(database.calls.finish.length, 1);
   const { file, failure } = database.calls.finish[0];
   assert.equal(failure, null);
@@ -416,7 +417,7 @@ test('the export runs rows in ordinal batches and records the published file', a
     sizeBytes: store.staged.length,
     rows: 6,
     columns: 10,
-    expiresAt: '2026-11-28T00:00:00.000Z',
+    expiresAt: null,
   });
   assert.deepEqual(answer.file, file);
 });

@@ -4,7 +4,7 @@ import { mkdtemp, readFile, rm, stat, symlink } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { createArtifactStore, purgeRows, writeArtifact } from './index.mjs';
+import { createArtifactStore, writeArtifact } from './index.mjs';
 
 const hash = (bytes) => createHash('sha256').update(bytes).digest('hex');
 const exists = (path) =>
@@ -120,60 +120,51 @@ test('streamed staging rejects invalid metadata', async () => {
     await assert.rejects(
       store.stageStream({ schemaVersion: 0, maxBytes: 1 }, []),
     );
-    await assert.rejects(
-      store.stageStream(
-        { schemaVersion: 1, maxBytes: 1, retentionDays: 0 },
-        [],
-      ),
-    );
-    await assert.rejects(
-      store.stageStream(
-        {
-          schemaVersion: 1,
-          maxBytes: 1,
-          retentionDays: 30,
-          retentionUntil: new Date().toISOString(),
-        },
-        [],
-      ),
-    );
-    await assert.rejects(
-      store.stage(
-        {
-          schemaVersion: 1,
-          expectedSizeBytes: 1,
-          expectedSha256: 'a'.repeat(64),
-          retentionUntil: 'not a date',
-        },
-        [],
-      ),
-    );
   } finally {
     await store.close();
     await rm(directory, { recursive: true, force: true });
   }
 });
 
-test('the sweep removes each expired artifact that the store accepts', async () => {
-  const removals = [];
-  const removed = await purgeRows(
-    [
-      { id: '0f0e0d0c-0000-4000-8000-00000000a001', attempt_id: 'a' },
-      { id: '0f0e0d0c-0000-4000-8000-00000000a002', attempt_id: 'b' },
-      { id: '0f0e0d0c-0000-4000-8000-00000000a003', attempt_id: 'c' },
-    ],
-    async (manifest) => {
-      removals.push(manifest);
-      if (manifest.attemptId === 'a') throw new Error('Synthetic failure.');
-      return manifest.attemptId !== 'b';
+test('a stage carries no retention argument', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'cc-storage-unit-'));
+  const pool = {
+    query: async () => ({ rows: [] }),
+    connect: async () => {
+      throw new Error('The stage took a second connection.');
     },
-  );
-  assert.equal(removed, 1);
-  assert.deepEqual(removals, [
-    { artifactId: '0f0e0d0c-0000-4000-8000-00000000a001', attemptId: 'a' },
-    { artifactId: '0f0e0d0c-0000-4000-8000-00000000a002', attemptId: 'b' },
-    { artifactId: '0f0e0d0c-0000-4000-8000-00000000a003', attemptId: 'c' },
-  ]);
+  };
+  const store = await createArtifactStore({ root: directory, pool });
+  try {
+    const client = transactionClient();
+    const bytes = Buffer.from('Synthetic retained stage\n');
+    await store.stageStreamWithin(
+      client,
+      { schemaVersion: 1, maxBytes: 1024 },
+      [bytes],
+    );
+    const reservation = client.queries.find((one) =>
+      one.text.includes('INSERT INTO cc.artifacts'),
+    );
+    assert.ok(reservation, 'The caller transaction holds the reservation.');
+    assert.equal(
+      reservation.values.length,
+      5,
+      'The reservation binds no retention value.',
+    );
+    assert.ok(
+      reservation.text.includes('NULL,NULL,NULL,true'),
+      'The reservation writes a null retention_until.',
+    );
+    assert.equal(
+      client.queries.some((one) => one.text.includes('retention_until=$')),
+      false,
+      'No statement binds a retention deadline.',
+    );
+  } finally {
+    await store.close();
+    await rm(directory, { recursive: true, force: true });
+  }
 });
 
 /** The client of a caller transaction: it records the statements and answers the store query. */

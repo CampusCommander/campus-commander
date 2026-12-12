@@ -51,10 +51,10 @@ CREATE TABLE cc.device_export_jobs (
   CHECK(sheet_started_at IS NULL OR format='sheet'),
   CHECK((file_name IS NULL)=(file_row_count IS NULL) AND (file_name IS NULL)=(file_column_count IS NULL)),
   -- The file split of design section 6: a CSV file holds the artifact facts, and a Sheet holds the
-  -- spreadsheet ID, the rows, and the columns, with no size and no expiry.
+  -- spreadsheet ID, the rows, and the columns, with no size. Neither format holds an expiry.
   CHECK(CASE format WHEN 'csv' THEN
       (file_name IS NULL)=(file_artifact_id IS NULL) AND (file_name IS NULL)=(file_size_bytes IS NULL) AND
-      (file_name IS NULL)=(file_expires_at IS NULL) AND spreadsheet_id IS NULL
+      file_expires_at IS NULL AND spreadsheet_id IS NULL
     ELSE
       file_artifact_id IS NULL AND file_size_bytes IS NULL AND file_expires_at IS NULL AND
       (file_name IS NULL)=(spreadsheet_id IS NULL) END)
@@ -354,12 +354,11 @@ BEGIN
   END IF;
   -- The link to the uploaded file (design section 6). Only a published upload of the caller's
   -- customer that this job may own fits: a file of another customer, an unfinished upload, a
-  -- purged file, a file past its retention, and a file of another size answer no link. The row
+  -- purged file, and a file of another size answer no link. The row
   -- lock precedes the insert, so two calls cannot link the same file at once.
   IF p_artifact_id IS NOT NULL THEN
     SELECT * INTO artifact FROM cc.artifacts a WHERE a.id=p_artifact_id
       AND a.publication_state='ready' AND a.size_bytes=p_source_size
-      AND (a.retention_until IS NULL OR a.retention_until>clock_timestamp())
       AND (a.job_id IS NULL OR EXISTS(SELECT 1 FROM cc.jobs j WHERE j.job_id::text=a.job_id
         AND j.customer_id=p_customer))
       FOR UPDATE;
@@ -378,8 +377,8 @@ BEGIN
     source_file_id,source_tab_id,source_tab_title,drive_subject)
     VALUES(job.job_id,p_mode,p_source_type,p_source_name,p_source_size,p_status_permissions,
       p_file_id,p_tab_id,p_tab_title,p_drive_subject);
-  -- The link sets no reference count, so the purge still removes the file after 30 days (design
-  -- section 4). A revalidation moves the same link from the stored job to this one.
+  -- A revalidation moves the same link from the stored job to this one. Every file is kept
+  -- indefinitely (design section 5.2).
   IF p_artifact_id IS NOT NULL THEN
     UPDATE cc.artifacts SET job_id=job.job_id::text WHERE id=p_artifact_id;
   END IF;
@@ -687,8 +686,8 @@ $$;
 -- The source of a Drive import, after the worker stored what it read (design section 7 step 7). It locks
 -- the header, then the detail row, and fences the lease and the attempt as the line store does. The
 -- artifact must be a ready file of this job or of no job, of the recorded size, so the two built passes
--- read the stored stage as they read an upload. The artifact lock can wait, so the lease, the attempt,
--- and the retention read the clock again after it; a wait that crosses either deadline writes nothing.
+-- read the stored stage as they read an upload. The artifact lock can wait, so the lease and the
+-- attempt read the clock again after it; a wait that crosses the lease deadline writes nothing.
 -- A CSV upload carries its link from creation and never calls this.
 CREATE FUNCTION cc.store_device_import_source(p_customer text,p_job uuid,p_lease uuid,p_attempt integer,
   p_artifact_id text,p_size_bytes bigint) RETURNS jsonb
@@ -724,8 +723,8 @@ BEGIN
   IF artifact.id IS NULL THEN
     RAISE EXCEPTION 'The import source is invalid.' USING ERRCODE='22023';
   END IF;
-  -- The artifact lock can wait, so the lease, the attempt, and the retention read the clock again
-  -- after it, before any write.
+  -- The artifact lock can wait, so the lease and the attempt read the clock again after it, before
+  -- any write.
   now_at:=clock_timestamp();
   IF job.status<>'running' OR job.finished_at IS NOT NULL OR job.cancel_requested_at IS NOT NULL THEN
     RETURN jsonb_build_object('outcome','done');
@@ -733,9 +732,6 @@ BEGIN
   IF detail.attempt<>p_attempt OR detail.lease_id IS DISTINCT FROM p_lease OR
     detail.lease_expires_at IS NULL OR detail.lease_expires_at<=now_at THEN
     RETURN jsonb_build_object('outcome','fenced');
-  END IF;
-  IF artifact.retention_until IS NOT NULL AND artifact.retention_until<=now_at THEN
-    RAISE EXCEPTION 'The import source is invalid.' USING ERRCODE='22023';
   END IF;
   UPDATE cc.artifacts SET job_id=p_job::text WHERE id=p_artifact_id;
   UPDATE cc.device_import_jobs SET source_size_bytes=p_size_bytes WHERE job_id=p_job;
@@ -747,8 +743,8 @@ $$;
 -- The finish of one export run. It ends the job under the header lock and its detail row. A stored
 -- cancel request ends the job Cancelled and keeps no file. A known failure ends it Failed. A file
 -- publishes the file facts and ends it Completed. A repeated call answers the stored status. The file
--- splits by format (design section 6): a CSV file holds its artifact, size, and expiry, and a Sheet holds
--- its spreadsheet ID, the rows, and the columns, and no size or expiry.
+-- split by format (design section 6): a CSV file holds its artifact and size, and a Sheet holds its
+-- spreadsheet ID, the rows, and the columns. Neither holds an expiry.
 CREATE FUNCTION cc.finish_device_export_job(p_customer text,p_job uuid,p_lease uuid,p_file jsonb DEFAULT NULL,
   p_failure text DEFAULT NULL) RETURNS jsonb
 LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,cc AS $$
@@ -815,7 +811,8 @@ BEGIN
   END IF;
   -- The file split reads the stored format under the header and detail locks.
   IF detail.format='csv' THEN
-    IF p_file->>'artifactId' IS NULL OR p_file->>'sizeBytes' IS NULL OR p_file->>'expiresAt' IS NULL OR
+    IF p_file->>'artifactId' IS NULL OR p_file->>'sizeBytes' IS NULL OR
+      (p_file->'expiresAt' IS NOT NULL AND p_file->'expiresAt'<>'null'::jsonb) OR
       (p_file->'spreadsheetId' IS NOT NULL AND p_file->'spreadsheetId'<>'null'::jsonb) THEN
       RAISE EXCEPTION 'The export file is invalid.' USING ERRCODE='22023';
     END IF;
@@ -827,7 +824,7 @@ BEGIN
   END IF;
   UPDATE cc.device_export_jobs SET file_artifact_id=p_file->>'artifactId',file_name=p_file->>'name',
     file_size_bytes=(p_file->>'sizeBytes')::bigint,file_row_count=(p_file->>'rows')::integer,
-    file_column_count=(p_file->>'columns')::integer,file_expires_at=(p_file->>'expiresAt')::timestamptz,
+    file_column_count=(p_file->>'columns')::integer,
     spreadsheet_id=p_file->>'spreadsheetId'
   WHERE job_id=p_job;
   -- A Sheet ends in its stamp phase, because it has no download to prepare (design section 6).

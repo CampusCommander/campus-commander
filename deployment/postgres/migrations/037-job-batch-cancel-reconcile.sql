@@ -501,9 +501,9 @@ BEGIN
     fan:=cc.fan_in_job_batches(p_job);
     applied:=cc.apply_job_batch_reconcile_entities(p_customer,p_job,p_batch,p_entities);
     -- The closing fence. Every lock wait of this call sits behind it: the connection and the new
-    -- artifact wait above, the replaced artifact waits in the retention trigger, and the device and
-    -- overlay rows wait in the application. A verify lease that lapsed in one of them leaves no
-    -- version, counter, entity, overlay, retention, audit row, revision, or publication change.
+    -- artifact wait above, and the device and overlay rows wait in the application. A verify lease
+    -- that lapsed in one of them leaves no version, counter, entity, overlay, audit row, revision,
+    -- or publication change.
     IF lease_until IS NULL OR lease_until<=clock_timestamp() THEN
       RAISE EXCEPTION 'The job batch reconcile attempt lapsed.' USING ERRCODE='P0007';
     END IF;

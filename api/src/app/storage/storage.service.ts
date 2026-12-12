@@ -1,8 +1,4 @@
-import {
-  Injectable,
-  OnApplicationBootstrap,
-  OnApplicationShutdown,
-} from '@nestjs/common';
+import { Injectable, OnApplicationShutdown } from '@nestjs/common';
 import { createHash, randomUUID } from 'node:crypto';
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -10,7 +6,6 @@ import type { Pool } from 'pg';
 import { ConfigurationService } from '../configuration/configuration.service';
 import { DatabaseService } from '../database/database.service';
 import { storeJsonDocument } from './json-artifact';
-import { startArtifactPurge } from './purge-timer';
 
 interface ArtifactManifest {
   artifactId: string;
@@ -25,9 +20,6 @@ interface ArtifactStreamManifest {
   schemaVersion: number;
   /** The largest accepted file. The store stops above it and removes the partial file. */
   maxBytes: number;
-  /** The number of days to keep the artifact. The store computes `retentionUntil`. */
-  retentionDays?: number;
-  retentionUntil?: string | null;
 }
 interface ArtifactDescriptor {
   artifactId: string;
@@ -65,8 +57,6 @@ interface ArtifactStore {
     artifactId: string,
   ): Promise<AsyncIterable<Buffer>>;
   remove(manifest: { artifactId: string; attemptId: string }): Promise<boolean>;
-  /** Remove each artifact whose retention passed. Returns the number removed. */
-  purgeExpired(): Promise<number>;
   close(): Promise<void>;
 }
 interface QueryClient {
@@ -102,15 +92,9 @@ export interface StagedArtifact {
 /** The largest uploaded file. The edge refuses above it, and the store refuses a second time. */
 const UPLOAD_MAX_BYTES = 1_073_741_824;
 
-/** The upload and the export file stay for 30 days (design section 4). */
-const FILE_RETENTION_DAYS = 30;
-
 @Injectable()
-export class StorageService
-  implements OnApplicationBootstrap, OnApplicationShutdown
-{
+export class StorageService implements OnApplicationShutdown {
   private store?: Promise<ArtifactStore>;
-  private stopPurge?: () => void;
   private readonly configuration: ConfigurationService;
   private readonly database: DatabaseService;
 
@@ -202,8 +186,8 @@ export class StorageService
 
   /**
    * Stage and publish one uploaded file (design section 4). The store computes the size and the
-   * SHA-256 while it writes, so the caller never holds the file. The staged file stays 30 days,
-   * unless the caller discards it first.
+   * SHA-256 while it writes, so the caller never holds the file. The file stays until the caller
+   * discards it.
    */
   async stageUpload(source: AsyncIterable<Buffer>): Promise<StagedUpload> {
     const store = await this.connection();
@@ -211,7 +195,6 @@ export class StorageService
       {
         schemaVersion: 1,
         maxBytes: UPLOAD_MAX_BYTES,
-        retentionDays: FILE_RETENTION_DAYS,
       },
       source,
     );
@@ -275,21 +258,6 @@ export class StorageService
   }
 
   async onApplicationShutdown() {
-    this.stopPurge?.();
     await (await this.store?.catch(() => undefined))?.close();
-  }
-
-  onApplicationBootstrap(): void {
-    this.stopPurge = startArtifactPurge(() => this.purge());
-  }
-
-  /** Remove each artifact whose retention passed. A failed sweep waits for the next hour. */
-  private async purge() {
-    try {
-      const store = await this.connection();
-      await store.purgeExpired();
-    } catch {
-      // The next hourly sweep retries an unavailable store or database.
-    }
   }
 }

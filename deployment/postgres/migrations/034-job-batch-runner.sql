@@ -300,9 +300,9 @@ BEGIN
       WHERE p.publication_id=publication.publication_id RETURNING * INTO publication;
     element:=cc.job_publication_element(job,publication);
     -- The closing fence. Every lock wait of this call sits behind it: the connection and the new
-    -- artifact wait inside the publish, the replaced artifact waits in the retention trigger, and the
-    -- device and overlay rows wait above. An attempt whose lease lapsed in one of them leaves no
-    -- version, counter, entity, overlay, retention, audit row, revision, or publication change.
+    -- artifact wait inside the publish, and the device and overlay rows wait above. An attempt
+    -- whose lease lapsed in one of them leaves no version, counter, entity, overlay, audit row,
+    -- revision, or publication change.
     IF lease_until IS NULL OR lease_until<=clock_timestamp() THEN
       RAISE EXCEPTION 'The job batch result attempt lapsed.' USING ERRCODE='P0007';
     END IF;
@@ -411,37 +411,8 @@ BEGIN
 END;
 $$;
 
--- Section 2.5. A round version is transport. When a publish or a closing write replaces it, the
--- replaced artifact gets a retention of 24 hours after the replacement. A final version and a
--- reconcile version hold an audit row, so they keep a null retention. The trigger covers the
--- runner, the poll, and the B4 closing write, because each of them updates result_artifact_id.
-CREATE FUNCTION cc.mark_job_batch_result_retention() RETURNS trigger
-LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,cc AS $$
-BEGIN
-  IF NEW.result_artifact_id IS DISTINCT FROM OLD.result_artifact_id AND
-    OLD.result_artifact_id IS NOT NULL AND
-    NOT EXISTS(SELECT 1 FROM cc.job_audit_files f WHERE f.job_id=OLD.job_id AND
-      f.artifact_id=OLD.result_artifact_id AND f.role IN ('batch-result','reconcile-result')) THEN
-    -- The artifact row locks here and the write can wait for a holder. The publish fences its
-    -- attempt before this trigger runs, so a runner or poll attempt that lapses in that wait refuses
-    -- the replacement (review R1). A closing write holds no attempt and never fences.
-    UPDATE cc.artifacts a SET retention_until=clock_timestamp()+interval '24 hours'
-      WHERE a.id=OLD.result_artifact_id;
-    IF (OLD.attempt_id IS NOT NULL AND OLD.lease_expires_at IS NOT NULL AND
-        OLD.lease_expires_at<=clock_timestamp()) OR
-      (OLD.status='awaiting-devices' AND OLD.poll_attempt IS NOT NULL AND
-        OLD.poll_lease_expires_at IS NOT NULL AND OLD.poll_lease_expires_at<=clock_timestamp()) THEN
-      RAISE EXCEPTION 'The job batch result attempt lapsed.' USING ERRCODE='P0007';
-    END IF;
-  END IF;
-  RETURN NULL;
-END;
-$$;
--- A replaced artifact gets its retention at the replacement, after the publish's own fence. The
--- final publish adds its batch-result audit row after the batch update, but the trigger reads the
--- audit row of the replaced artifact only, so an order between them cannot matter.
-CREATE TRIGGER job_batches_result_retention AFTER UPDATE OF result_artifact_id ON cc.job_batches
-FOR EACH ROW EXECUTE FUNCTION cc.mark_job_batch_result_retention();
+-- Section 2.5. A round version is transport, and a final version and a reconcile version hold an
+-- audit row. No version keeps a retention: every artifact stays (design section 5.2).
 
 -- Section 6.6 step 4. Each tick starts at most 10 due poll batches of the pipeline. The customer
 -- batch lock comes first, so the poll start never holds a job row that the reservation or the
@@ -493,4 +464,4 @@ REVOKE ALL ON FUNCTION cc.read_job_batch_run(text,uuid,integer,uuid),
   cc.publish_job_batch_result(text,uuid,integer,uuid,integer,text,jsonb,boolean,timestamptz,jsonb),
   cc.release_job_batch(text,uuid,integer,uuid),
   cc.record_job_batch_failure(text,uuid,integer,uuid,text,text),
-  cc.mark_job_batch_result_retention(),cc.start_job_batch_polls(text) FROM PUBLIC;
+  cc.start_job_batch_polls(text) FROM PUBLIC;

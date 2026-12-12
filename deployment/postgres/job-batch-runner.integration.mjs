@@ -1208,7 +1208,7 @@ export async function qualifyJobBatchRunner({
     );
 
     await check(
-      'a replaced round version and a replaced poll version get the 24-hour retention',
+      'every round, poll, final, and closing version keeps a null retention',
       async () => {
         const jobId = await makeJob({ batches: 1, itemCount: 3 });
         const [reserved] = await reserve(1);
@@ -1237,18 +1237,13 @@ export async function qualifyJobBatchRunner({
           false,
           [],
         );
-        const retention = await adminRow(
-          `SELECT a.retention_until IS NOT NULL AS kept,
-            a.retention_until>clock_timestamp()+interval '23 hours 50 minutes' AS long_enough,
-            a.retention_until<=clock_timestamp()+interval '24 hours 10 minutes' AS bounded
-            FROM cc.artifacts a WHERE a.id=$1`,
-          [round1],
+        assert.equal(
+          (await artifactRow(round1)).retention_until,
+          null,
+          'The replaced round version keeps no retention.',
         );
-        assert.equal(retention.kept, true);
-        assert.equal(retention.long_enough, true);
-        assert.equal(retention.bounded, true);
         assert.equal((await artifactRow(round2)).retention_until, null);
-        // The final version replaces the last round version and keeps a null retention.
+        // The final version replaces the last round version.
         const settled = await publishResult(
           jobId,
           0,
@@ -1261,11 +1256,14 @@ export async function qualifyJobBatchRunner({
         );
         assert.equal(settled.outcome, 'published');
         assert.equal(settled.batchStatus, 'settled');
-        assert.notEqual((await artifactRow(round2)).retention_until, null);
+        assert.equal(
+          (await artifactRow(round2)).retention_until,
+          null,
+          'The replaced final version keeps no retention.',
+        );
         assert.equal((await artifactRow(final)).retention_until, null);
         assert.equal(await auditRows(jobId, 'batch-result'), 1);
-        // A final version that a later replacement supersedes keeps a null retention, because its
-        // audit row marks it.
+        // A final version that a later replacement supersedes keeps a null retention too.
         const reconcile = await makeArtifact();
         await admin(
           `INSERT INTO cc.job_audit_files(job_id,role,batch,result_version,artifact_id)
@@ -1325,9 +1323,13 @@ export async function qualifyJobBatchRunner({
         );
         assert.equal(polled.outcome, 'published');
         assert.equal(polled.batchStatus, 'awaiting-devices');
-        assert.notEqual((await artifactRow(poll1)).retention_until, null);
+        assert.equal(
+          (await artifactRow(poll1)).retention_until,
+          null,
+          'The replaced poll version keeps no retention.',
+        );
         assert.equal((await artifactRow(poll2)).retention_until, null);
-        // The B4 closing write replaces a version too, so the replaced artifact gets the retention.
+        // The B4 closing write replaces a version too.
         const closeJob = await makeJob({ batches: 1, itemCount: 3 });
         const oldVersion = await makeArtifact();
         const closedVersion = await makeArtifact();
@@ -1350,7 +1352,11 @@ export async function qualifyJobBatchRunner({
           ],
         );
         assert.equal(closed.outcome, 'closed');
-        assert.notEqual((await artifactRow(oldVersion)).retention_until, null);
+        assert.equal(
+          (await artifactRow(oldVersion)).retention_until,
+          null,
+          'The closed version keeps no retention.',
+        );
         assert.equal((await artifactRow(closedVersion)).retention_until, null);
       },
     );
@@ -2022,99 +2028,6 @@ export async function qualifyJobBatchRunner({
     );
 
     await check(
-      'a replacement whose artifact write waits past the lease refuses the version',
-      async () => {
-        const jobId = await makeJob({ batches: 1, itemCount: 3 });
-        const [reserved] = await reserve(1);
-        await claim(jobId, 0, reserved.attemptId);
-        const round1 = await makeArtifact();
-        const round2 = await makeArtifact();
-        const first = await publishResult(
-          jobId,
-          0,
-          reserved.attemptId,
-          1,
-          round1,
-          counts({ succeeded: 1, unknown: 2 }),
-          false,
-          [],
-        );
-        assert.equal(first.outcome, 'published');
-        await admin(
-          `UPDATE cc.job_batches SET lease_expires_at=clock_timestamp()+interval '1 second'
-            WHERE job_id=$1 AND batch=0`,
-          [jobId],
-        );
-        const before = {
-          batch: await batchSnapshot(jobId, 0),
-          job: await jobSnapshot(jobId),
-          publications: await publicationCount(jobId),
-        };
-        const holder = await connect('cc-migrator', 'cc-app');
-        const publisher = await connect('cc-app', 'cc-app');
-        const publisherPid = await backendPid(publisher);
-        let replacement = null;
-        try {
-          await holder.query('BEGIN');
-          await holder.query(
-            'SELECT 1 FROM cc.artifacts WHERE id=$1 FOR UPDATE',
-            [round1],
-          );
-          replacement = publishVersionOn(
-            publisher,
-            jobId,
-            0,
-            reserved.attemptId,
-            2,
-            round2,
-            counts({ succeeded: 2, unknown: 1 }),
-            false,
-          );
-          replacement.catch(() => undefined);
-          assert.equal(
-            await waitBlocked(publisherPid),
-            true,
-            'The replacement waits for the replaced artifact.',
-          );
-          await sleep(1300);
-          await holder.query('ROLLBACK');
-          await assert.rejects(
-            replacement,
-            (error) => error.code === 'P0007',
-            'The lapsed attempt refuses the replacement.',
-          );
-          assert.deepEqual(await batchSnapshot(jobId, 0), before.batch);
-          assert.deepEqual(await jobSnapshot(jobId), before.job);
-          assert.equal(await publicationCount(jobId), before.publications);
-          assert.equal((await artifactRow(round1)).retention_until, null);
-          assert.equal((await artifactRow(round2)).retention_until, null);
-        } finally {
-          await holder.query('ROLLBACK').catch(() => undefined);
-          await replacement?.catch(() => undefined);
-          await Promise.allSettled([holder.end(), publisher.end()]);
-        }
-        // The same version publishes once the attempt holds a live lease again.
-        await admin(
-          `UPDATE cc.job_batches SET lease_expires_at=clock_timestamp()+interval '180 seconds'
-            WHERE job_id=$1 AND batch=0`,
-          [jobId],
-        );
-        const control = await publishResult(
-          jobId,
-          0,
-          reserved.attemptId,
-          2,
-          round2,
-          counts({ succeeded: 2, unknown: 1 }),
-          false,
-          [],
-        );
-        assert.equal(control.outcome, 'published');
-        assert.notEqual((await artifactRow(round1)).retention_until, null);
-      },
-    );
-
-    await check(
       'the runner refuses a replaced or disconnected connection, and the poll reads metadata without one',
       async () => {
         const jobId = await makeJob({
@@ -2663,7 +2576,6 @@ export async function qualifyJobBatchRunner({
           'cc.release_job_batch(text,uuid,integer,uuid)',
           'cc.record_job_batch_failure(text,uuid,integer,uuid,text,text)',
           'cc.start_job_batch_polls(text)',
-          'cc.mark_job_batch_result_retention()',
         ];
         for (const signature of signatures)
           assert.equal(
