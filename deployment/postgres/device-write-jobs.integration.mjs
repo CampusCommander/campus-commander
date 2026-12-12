@@ -3484,7 +3484,7 @@ export async function qualifyDeviceWriteJobs({
     };
 
     await ruleCheck(
-      'R1-F1 a purge that closes and deletes refresh jobs does not deadlock a full-sync claim',
+      'R1-F1 a purge that closes a refresh job and keeps it does not deadlock a full-sync claim',
       async () => {
         const retained = await purgeAgainstClaim(async () => {
           const old = await makeRefresh(['r1f1-old'], 1);
@@ -3498,10 +3498,9 @@ export async function qualifyDeviceWriteJobs({
           );
           return old;
         });
-        assert.equal(
+        assert.ok(
           await jobRow(retained),
-          undefined,
-          'Retention still deletes the old refresh job.',
+          'The purge keeps the old refresh job.',
         );
       },
     );

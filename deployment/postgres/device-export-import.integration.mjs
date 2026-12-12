@@ -4121,7 +4121,8 @@ export async function qualifyDeviceExportImport({
             )[0].rows;
           assert.equal(
             await lineRows('device_export_targets', exported.receipt.jobId),
-            1,
+            2,
+            'The export targets stay.',
           );
           for (const table of [
             'device_import_changes',

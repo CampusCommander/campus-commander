@@ -998,6 +998,7 @@ export async function qualifyUserInventory({
              clock_timestamp()-interval '8 days','interrupted')`,
           [named, customer, userRequester, generation, randomUUID()],
         );
+        jobs.push(named);
         await migrator.query(
           `UPDATE cc.user_sync_state SET sync_id=$1,sync_actor=$2,sync_generation=$3,
              sync_expires_at=clock_timestamp()+interval '1 minute' WHERE customer_id=$4`,
