@@ -1,5 +1,6 @@
 import type {
   BatchFailure,
+  BatchResponseEvent,
   BatchResult,
   CredentialCipher,
   DelegatedCredential,
@@ -97,6 +98,10 @@ export interface DeviceJobReader {
       batchSize?: number;
       quotaTimeLimitMs?: number;
       maxDelayMs?: number;
+      /** Each Google answer, so a completion keeps the time of its own response (review R3). */
+      onResponse?: (
+        event: BatchResponseEvent<DeviceObservation>,
+      ) => void | Promise<void>;
     },
   ): Promise<BatchResult<DeviceObservation>>;
   changeDeviceStatus(
@@ -112,6 +117,10 @@ export interface DeviceJobReader {
       batchSize?: number;
       quotaTimeLimitMs?: number;
       maxDelayMs?: number;
+      /** Each Google answer, so a completion keeps the time of its own response (review R3). */
+      onResponse?: (
+        event: BatchResponseEvent<DeviceStatusResult[]>,
+      ) => void | Promise<void>;
     },
   ): Promise<DeviceStatusBatch>;
   deviceStates(
@@ -275,6 +284,10 @@ class DeviceUpdateStep extends DeviceStep implements JobExternalStep {
       return connectionChanged(group, 'connection-changed');
     }
     const operations = group.map((item, index) => updateOperation(item, index));
+    // Review R3: a completion keeps the time of its own successful response. The reader holds
+    // completed parts while a sibling retries, so one stamp after the call would advance the older
+    // answer to the completion of the last retry.
+    const observedAt = new Map<string, Date>();
     const result = await this.dependencies.reader.patchDevices(
       credential,
       context.customerId,
@@ -285,9 +298,15 @@ class DeviceUpdateStep extends DeviceStep implements JobExternalStep {
         ),
       })),
       context.signal,
-      this.callOptions(connection),
+      {
+        ...this.callOptions(connection),
+        onResponse: (event) => {
+          if (event.outcome.kind === 'success')
+            observedAt.set(event.id, this.now());
+        },
+      },
     );
-    const stamp = this.now();
+    const completedAt = this.now();
     const arrays: JobStepArrays = { success: [], failure: [] };
     for (const operation of operations) {
       const write = trackedWrite(
@@ -296,7 +315,12 @@ class DeviceUpdateStep extends DeviceStep implements JobExternalStep {
         result.failed.get(operation.deviceId),
       );
       const { outcome } = classifyWrite(write, null, false, true);
-      pushOutcome(arrays, operation.deviceId, outcome, stamp);
+      pushOutcome(
+        arrays,
+        operation.deviceId,
+        outcome,
+        observedAt.get(operation.deviceId) ?? completedAt,
+      );
     }
     return arrays;
   }
@@ -329,6 +353,9 @@ class DeviceStatusStep extends DeviceStep implements JobExternalStep {
       return connectionChanged(group, 'connection-changed');
     }
     const operations = group.map((item, index) => statusOperation(item, index));
+    // Review R3: each status part keeps the time of its own successful response, for the same reason
+    // as the update round.
+    const observedAt = new Map<string, Date>();
     const batch = await this.dependencies.reader.changeDeviceStatus(
       credential,
       context.customerId,
@@ -341,12 +368,20 @@ class DeviceStatusStep extends DeviceStep implements JobExternalStep {
           : {}),
       })),
       context.signal,
-      this.callOptions(connection),
+      {
+        ...this.callOptions(connection),
+        onResponse: (event) => {
+          if (event.outcome.kind !== 'success') return;
+          const answeredAt = this.now();
+          for (const answer of event.outcome.page)
+            observedAt.set(answer.deviceId, answeredAt);
+        },
+      },
     );
     const answers = new Map(
       batch.answers.map((answer) => [answer.deviceId, answer]),
     );
-    const stamp = this.now();
+    const completedAt = this.now();
     const arrays: JobStepArrays = { success: [], failure: [] };
     for (const operation of operations) {
       const answer = answers.get(operation.deviceId);
@@ -356,7 +391,13 @@ class DeviceStatusStep extends DeviceStep implements JobExternalStep {
         answer?.failure ?? null,
       );
       const { outcome } = classifyStatus(write, null);
-      pushOutcome(arrays, operation.deviceId, outcome, stamp, action);
+      pushOutcome(
+        arrays,
+        operation.deviceId,
+        outcome,
+        observedAt.get(operation.deviceId) ?? completedAt,
+        action,
+      );
     }
     return arrays;
   }
@@ -391,23 +432,6 @@ class DeviceVerifyStep extends DeviceStep implements JobVerifyStep {
     // The 30-second wait of write jobs design 5.7, before the first read-back of the batch.
     const waited = await this.wait(context.signal);
     if (!waited) throw new Error('The job step read-back was aborted.');
-    const connection = await this.connection(context);
-    if (connection.outcome !== 'ready')
-      return mergeVerified(
-        input,
-        unknown,
-        connectionChanged(unknown, connection.outcome),
-      );
-    let credential: DelegatedCredential;
-    try {
-      credential = this.open(connection, context.customerId);
-    } catch {
-      return mergeVerified(
-        input,
-        unknown,
-        connectionChanged(unknown, 'connection-changed'),
-      );
-    }
     const arrays: JobStepArrays = { ...input, success: [...input.success] };
     const settledAnswers = new Map<string, JobItem>();
     const failure = input.failure.filter(
@@ -415,6 +439,28 @@ class DeviceVerifyStep extends DeviceStep implements JobVerifyStep {
     );
     for (let start = 0; start < unknown.length; start += READ_BACK_CHUNK) {
       const chunk = unknown.slice(start, start + READ_BACK_CHUNK);
+      // Review R2: each chunk reads the live connection again. A replacement that commits between
+      // two chunks of one batch must stop the later Google calls, not just the first.
+      const connection = await this.connection(context);
+      if (connection.outcome !== 'ready') {
+        for (const entry of chunk)
+          settledAnswers.set(
+            deviceIdOf(entry),
+            connectionChanged([entry], connection.outcome).failure[0],
+          );
+        continue;
+      }
+      let credential: DelegatedCredential;
+      try {
+        credential = this.open(connection, context.customerId);
+      } catch {
+        for (const entry of chunk)
+          settledAnswers.set(
+            deviceIdOf(entry),
+            connectionChanged([entry], 'connection-changed').failure[0],
+          );
+        continue;
+      }
       const checkedAt = this.now();
       let states: DeviceState[];
       try {
@@ -793,22 +839,6 @@ function settledEntry(
 /** True when a settled entry is a success entry. */
 function classified(entry: JobItem): { ok: boolean; item: JobItem } {
   return { ok: failureCode(entry) === null, item: entry };
-}
-
-/** Replace the `unknown` entries of an input with a complete answer. */
-function mergeVerified(
-  input: JobStepArrays,
-  unknown: readonly JobItem[],
-  answer: JobStepArrays,
-): JobStepArrays {
-  const replaced = new Set(unknown.map(deviceIdOf));
-  return {
-    success: [...input.success, ...answer.success],
-    failure: [
-      ...input.failure.filter((entry) => !replaced.has(deviceIdOf(entry))),
-      ...answer.failure,
-    ],
-  };
 }
 
 /** The entity element of `cc.apply_device_job_values` (scope item 7). */
