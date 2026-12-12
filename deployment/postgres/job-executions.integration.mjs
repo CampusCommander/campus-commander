@@ -2223,6 +2223,120 @@ export async function qualifyJobExecutions({ runtime, migrator }) {
     );
 
     // -------------------------------------------------------------------------------------------
+    // The execution read function of slice 4 (design 6.2 step 7): the states, the customer fence,
+    // and the grants. G14 of the slice 4 card.
+    // -------------------------------------------------------------------------------------------
+    await check(
+      'the execution read answers the design states, fences the customer, and grants one role',
+      async () => {
+        const readJob = await makeJob();
+        const readExecution = await createExecution(readJob, {
+          steps: ['updateApiData', 'updateEntityCache'],
+        });
+        await startStep(readExecution.executionId, 'updateApiData', [2, 1]);
+        await claimBatch(readExecution.executionId, 'updateApiData', 0, 1);
+        await finishBatch(
+          readExecution.executionId,
+          'updateApiData',
+          0,
+          1,
+          'succeeded',
+          2,
+          0,
+        );
+        const answer = await call(
+          'SELECT cc.read_job_execution($1,$2) AS result',
+          [customerId, readExecution.executionId],
+        );
+        assert.deepEqual(
+          Object.keys(answer).sort(),
+          [
+            'cancelRequested',
+            'executionId',
+            'jobId',
+            'startedAt',
+            'status',
+            'steps',
+          ],
+          'the answer holds the design keys only',
+        );
+        assert.equal(answer.executionId, readExecution.executionId);
+        assert.equal(answer.jobId, readJob);
+        assert.equal(answer.status, 'running');
+        assert.equal(answer.cancelRequested, false);
+        assert.match(
+          answer.startedAt,
+          /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/,
+          'the start time is an ISO 8601 UTC text',
+        );
+        assert.deepEqual(
+          answer.steps.map((entry) => ({
+            name: entry.name,
+            position: entry.position,
+            status: entry.status,
+            batchCount: entry.batchCount,
+            batchesDone: entry.batchesDone,
+          })),
+          [
+            {
+              name: 'updateApiData',
+              position: 0,
+              status: 'running',
+              batchCount: 2,
+              batchesDone: 1,
+            },
+            {
+              name: 'updateEntityCache',
+              position: 1,
+              status: 'pending',
+              batchCount: null,
+              batchesDone: null,
+            },
+          ],
+        );
+        for (const entry of answer.steps)
+          assert.deepEqual(Object.keys(entry).sort(), [
+            'batchCount',
+            'batchesDone',
+            'name',
+            'position',
+            'status',
+          ]);
+        await rejectCode(
+          call('SELECT cc.read_job_execution($1,$2) AS result', [
+            otherCustomer,
+            readExecution.executionId,
+          ]),
+          '22023',
+        );
+        await rejectCode(
+          call('SELECT cc.read_job_execution($1,$2) AS result', [
+            customerId,
+            randomUUID(),
+          ]),
+          '22023',
+        );
+        assert.equal(
+          (
+            await adminRow(
+              'SELECT has_function_privilege($1,$2,$3) AS granted',
+              ['cc-app', 'cc.read_job_execution(text,uuid)', 'EXECUTE'],
+            )
+          ).granted,
+          true,
+          'the runtime role reads an execution',
+        );
+        const publicGrant = await adminRow(
+          `SELECT COALESCE(bool_or(a.grantee=0),false) AS public_grant
+            FROM pg_proc p LEFT JOIN aclexplode(p.proacl) a ON true
+            WHERE p.oid=to_regprocedure($1)`,
+          ['cc.read_job_execution(text,uuid)'],
+        );
+        assert.equal(publicGrant.public_grant, false, 'the read grants PUBLIC');
+      },
+    );
+
+    // -------------------------------------------------------------------------------------------
     // G14: no entity column.
     // -------------------------------------------------------------------------------------------
     await check(

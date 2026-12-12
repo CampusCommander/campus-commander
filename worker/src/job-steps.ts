@@ -1,0 +1,1084 @@
+import {
+  JobFileExistsError,
+  JobFileNotFoundError,
+  batchPath,
+  batchResultsPath,
+  batchResultsRoundPath,
+  jobConfigPath,
+  resultsPath,
+  type JobFileStore,
+  type JobStepName,
+} from '@campus/job-files';
+import type {
+  JobCacheStep,
+  JobExternalStep,
+  JobItem,
+  JobItemValue,
+  JobStepArrays,
+  JobStepContext,
+  JobTypeDefinition,
+} from './job-types';
+
+/**
+ * The step endpoint frame of the job execution design (sections 5 to 7, 9, 14 slice 4). Kestra
+ * calls one endpoint per step or batch (decision B). Every file uses the write-once store,
+ * every state change uses one 040 function, and a retry answers the recorded state (Kestra spike).
+ */
+
+/** The batched step names of the frame. `begin`, `split`, and `finalize` are frame steps. */
+export type JobBatchedStepName = Exclude<JobStepName, 'split' | 'finalize'>;
+
+const maximumJobConfigBytes = 64 * 1024 * 1024;
+const maximumBatchFileBytes = 64 * 1024 * 1024;
+const maximumResultsFileBytes = 256 * 1024 * 1024;
+
+export interface JobStepIdentity {
+  readonly customerId: string;
+  readonly jobId: string;
+  readonly correlationId: string;
+}
+
+export interface JobStepBeginRequest extends JobStepIdentity {
+  readonly step: 'begin';
+  readonly kestraExecutionId: string;
+}
+
+export interface JobStepSplitRequest extends JobStepIdentity {
+  readonly step: 'split';
+  readonly executionId: string;
+}
+
+export interface JobStepBatchRequest extends JobStepIdentity {
+  readonly step: JobBatchedStepName;
+  readonly executionId: string;
+  readonly batch: number;
+  readonly attempt: number;
+}
+
+/** `failed` marks the Kestra `errors` branch (design 6.2 step 4). */
+export interface JobStepFinalizeRequest extends JobStepIdentity {
+  readonly step: 'finalize';
+  readonly executionId: string;
+  readonly failed?: true;
+}
+
+export type JobStepRequest =
+  | JobStepBeginRequest
+  | JobStepSplitRequest
+  | JobStepBatchRequest
+  | JobStepFinalizeRequest;
+
+export interface JobStepBeginAnswer {
+  readonly executionId: string;
+  readonly number: number;
+}
+
+export interface JobStepSplitAnswer {
+  readonly batches: number[];
+}
+
+export interface JobStepBatchAnswer {
+  readonly outcome: 'succeeded' | 'cancelled' | 'done' | 'stale';
+  readonly successCount: number;
+  readonly failureCount: number;
+}
+
+export interface JobStepFinalizeAnswer {
+  readonly status: string;
+  readonly successCount: number;
+  readonly failureCount: number;
+}
+
+export type JobStepAnswer =
+  | JobStepBeginAnswer
+  | JobStepSplitAnswer
+  | JobStepBatchAnswer
+  | JobStepFinalizeAnswer;
+
+/** The frame surface that the dispatch route calls, so a test passes a scripted runner. */
+export interface JobStepRunner {
+  run(request: JobStepRequest, signal: AbortSignal): Promise<JobStepAnswer>;
+}
+
+/** The database surface of the frame. One transaction holds the claim through publication (R3). */
+export interface JobStepTransaction {
+  query(
+    text: string,
+    values?: unknown[],
+  ): Promise<{ rows: Record<string, unknown>[] }>;
+}
+export interface JobStepDatabase extends JobStepTransaction {
+  transaction<T>(work: (tx: JobStepTransaction) => Promise<T>): Promise<T>;
+}
+
+export interface JobStepFrameOptions {
+  readonly database: JobStepDatabase;
+  readonly store: JobFileStore;
+  readonly types: ReadonlyMap<string, JobTypeDefinition>;
+  /** The clock of the results file. A test pins it; the worker uses the wall clock. */
+  readonly now?: () => Date;
+}
+
+/** The terminal statuses of an execution (design 4.2). */
+const terminalStatuses: ReadonlySet<string> = new Set([
+  'completed',
+  'completed-with-errors',
+  'failed',
+  'needs-review',
+  'cancelled',
+]);
+
+/** One refusal of the frame. The answer holds the code only, never the SQL message. */
+export class JobStepError extends Error {
+  readonly statusCode: number;
+  readonly code: string;
+
+  constructor(statusCode: number, code: string) {
+    super(code);
+    this.name = 'JobStepError';
+    this.statusCode = statusCode;
+    this.code = code;
+  }
+}
+
+interface JobRow {
+  readonly jobId: string;
+  readonly customerId: string;
+  readonly type: string | null;
+  readonly configPath: string | null;
+  readonly batchSize: number | null;
+}
+
+interface JobConfig {
+  readonly type: string;
+  readonly jobId: string;
+  readonly customerId: string;
+  readonly batchSize: number;
+  readonly options: Record<string, unknown>;
+  readonly data: Record<string, unknown>;
+}
+
+interface ExecutionStepView {
+  readonly name: JobStepName;
+  readonly position: number;
+  readonly status: string;
+  readonly batchCount: number | null;
+  readonly batchesDone: number | null;
+}
+
+interface ExecutionView {
+  readonly executionId: string;
+  readonly jobId: string;
+  readonly status: string;
+  readonly startedAt: string | null;
+  readonly cancelRequested: boolean;
+  readonly steps: ExecutionStepView[];
+}
+
+interface ResultsFile {
+  readonly jobId: string;
+  readonly executionId: string;
+  readonly status: string;
+  readonly startedAt: string | null;
+  readonly finishedAt: string;
+  readonly success: JobItem[];
+  readonly failure: JobItem[];
+}
+
+export class JobStepFrame implements JobStepRunner {
+  private readonly options: JobStepFrameOptions;
+
+  constructor(options: JobStepFrameOptions) {
+    this.options = options;
+  }
+
+  async run(
+    request: JobStepRequest,
+    signal: AbortSignal,
+  ): Promise<JobStepAnswer> {
+    this.log(request, 'start');
+    try {
+      const answer = await this.dispatch(request, signal);
+      this.log(request, `done ${JSON.stringify(answer)}`);
+      return answer;
+    } catch (error) {
+      throw this.refusal(request, error);
+    }
+  }
+
+  private async dispatch(
+    request: JobStepRequest,
+    signal: AbortSignal,
+  ): Promise<JobStepAnswer> {
+    switch (request.step) {
+      case 'begin':
+        return await this.begin(request);
+      case 'split':
+        return await this.split(request);
+      case 'finalize':
+        return await this.finalize(request);
+      default:
+        return await this.batchStep(request, signal);
+    }
+  }
+
+  /** Design 6.2 step 0. */
+  private async begin(
+    request: JobStepBeginRequest,
+  ): Promise<JobStepBeginAnswer> {
+    const job = await this.jobRow(request.jobId, request.customerId);
+    const config = await this.jobConfig(job);
+    const definition = this.definition(config.type);
+    const answer = await this.state('cc.create_job_execution', [
+      request.customerId,
+      request.jobId,
+      'start',
+      request.kestraExecutionId,
+      definition.steps,
+    ]);
+    return {
+      executionId: String(answer['executionId']),
+      number: Number(answer['number']),
+    };
+  }
+
+  /** Design 6.2 step 1. */
+  private async split(
+    request: JobStepSplitRequest,
+  ): Promise<JobStepSplitAnswer> {
+    const job = await this.jobRow(request.jobId, request.customerId);
+    await this.execution(
+      request.customerId,
+      request.executionId,
+      request.jobId,
+    );
+    const config = await this.jobConfig(job);
+    const definition = this.definition(config.type);
+    const dataStep = definition.steps[0];
+    if (dataStep === undefined) throw new JobStepError(409, 'step-unknown');
+    for (const step of definition.steps)
+      if (!definition.handlers[step])
+        throw new JobStepError(409, 'step-unknown');
+    const groups = sliceItems(this.items(config, definition), config.batchSize);
+    await this.writeBatches(
+      request.jobId,
+      request.executionId,
+      dataStep,
+      definition.dataKey,
+      groups,
+    );
+    const counts = groups.map((group) => group.length);
+    // The state call follows every file write, so a refused file starts no step (guard G7).
+    for (const step of definition.steps)
+      await this.state('cc.start_job_execution_step', [
+        request.customerId,
+        request.executionId,
+        step,
+        counts,
+      ]);
+    return { batches: groups.map((_, index) => index) };
+  }
+
+  /** Design 6.2 steps 2 and 2b. */
+  private async batchStep(
+    request: JobStepBatchRequest,
+    signal: AbortSignal,
+  ): Promise<JobStepBatchAnswer> {
+    const job = await this.jobRow(request.jobId, request.customerId);
+    const view = await this.execution(
+      request.customerId,
+      request.executionId,
+      request.jobId,
+    );
+    // An at-least-once call can arrive after finalize: it writes nothing and answers the record.
+    if (terminalStatuses.has(view.status))
+      return await this.endedBatch(request);
+    const config = await this.jobConfig(job);
+    const definition = this.definition(config.type);
+    if (!definition.steps.includes(request.step))
+      throw new JobStepError(409, 'step-unknown');
+    const handler = definition.handlers[request.step];
+    if (!handler) throw new JobStepError(409, 'step-unknown');
+    const context: JobStepContext = {
+      jobId: request.jobId,
+      executionId: request.executionId,
+      customerId: request.customerId,
+      correlationId: request.correlationId,
+      step: request.step,
+      batch: request.batch,
+      attempt: request.attempt,
+      options: config.options,
+      signal,
+      log: (message) => this.log(request, message),
+    };
+    if ('rounds' in handler)
+      return await this.externalBatch(
+        request,
+        config,
+        definition,
+        handler,
+        context,
+      );
+    return await this.cacheBatch(request, definition, handler, context);
+  }
+
+  /** The answer of a batch call whose execution already ended (Kestra spike). */
+  private async endedBatch(
+    request: JobStepBatchRequest,
+  ): Promise<JobStepBatchAnswer> {
+    const path = batchResultsPath(
+      request.jobId,
+      request.executionId,
+      request.step,
+      request.batch,
+    );
+    if (!(await this.options.store.exists(path)))
+      throw new JobStepError(409, 'execution-ended');
+    const arrays = await this.readArrays(path);
+    return {
+      outcome: outcomeOf(arrays),
+      successCount: arrays.success.length,
+      failureCount: arrays.failure.length,
+    };
+  }
+
+  private async externalBatch(
+    request: JobStepBatchRequest,
+    config: JobConfig,
+    definition: JobTypeDefinition,
+    handler: JobExternalStep,
+    context: JobStepContext,
+  ): Promise<JobStepBatchAnswer> {
+    const finalPath = batchResultsPath(
+      request.jobId,
+      request.executionId,
+      request.step,
+      request.batch,
+    );
+    const claim = await this.claim(request);
+    const recorded = recordedAnswer(claim);
+    if (recorded) return recorded;
+    if (claim['outcome'] === 'stale') return zeroAnswer();
+    if (!('publication' in claim)) throw new JobStepError(409, 'step-busy');
+    // A finished batch answers from its file and sends nothing (design 6.5, guard G3).
+    if (await this.options.store.exists(finalPath))
+      return await this.finishBatch(
+        request,
+        await this.readArrays(finalPath),
+        outcomeOf,
+      );
+    const items = await this.batchItems(request, definition);
+    const rounds = handler.rounds(items, config.options);
+    const outcomes = new Map<string, { ok: boolean; item: JobItem }>();
+    const cancelled = new Set<string>();
+    // The claim's cancel answer covers only unsent items: recorded rounds keep their outcomes (R2).
+    let cancelledNow = claim['cancelRequested'] === true;
+    for (const [index, group] of rounds.entries()) {
+      const roundPath = batchResultsRoundPath(
+        request.jobId,
+        request.executionId,
+        request.step,
+        request.batch,
+        index + 1,
+      );
+      // A round on disk is not sent again (design 5.5, ruling Q8, guard G4).
+      if (await this.options.store.exists(roundPath)) {
+        recordArrays(outcomes, await this.readArrays(roundPath));
+        continue;
+      }
+      if (!cancelledNow) {
+        // The round probe reads the cancel request before each unsent round (guard G5).
+        const probe = await this.claim(request);
+        const probed = recordedAnswer(probe);
+        if (probed) return probed;
+        if (probe['outcome'] === 'stale') return zeroAnswer();
+        cancelledNow = probe['cancelRequested'] === true;
+      }
+      if (cancelledNow) {
+        for (const later of rounds.slice(index))
+          for (const item of later) cancelled.add(entityId(item));
+        break;
+      }
+      const sent = await handler.sendRound(group, context);
+      await this.writeRound(roundPath, sent);
+      recordArrays(outcomes, sent);
+    }
+    const arrays = assemble(items, outcomes, cancelled);
+    return await this.finishBatch(request, arrays, outcomeOf);
+  }
+
+  private async cacheBatch(
+    request: JobStepBatchRequest,
+    definition: JobTypeDefinition,
+    handler: JobCacheStep,
+    context: JobStepContext,
+  ): Promise<JobStepBatchAnswer> {
+    const inputPath = batchResultsPath(
+      request.jobId,
+      request.executionId,
+      handler.input,
+      request.batch,
+    );
+    if (!(await this.options.store.exists(inputPath)))
+      throw new JobStepError(409, 'step-input-missing');
+    const finalPath = batchResultsPath(
+      request.jobId,
+      request.executionId,
+      request.step,
+      request.batch,
+    );
+    const claim = await this.claim(request);
+    const recorded = recordedAnswer(claim);
+    if (recorded) return recorded;
+    if (claim['outcome'] === 'stale') return zeroAnswer();
+    if (!('publication' in claim)) throw new JobStepError(409, 'step-busy');
+    // An existing cache result finishes the batch without a second apply (guard G15).
+    if (await this.options.store.exists(finalPath))
+      return await this.finishBatch(
+        request,
+        await this.readArrays(finalPath),
+        () => 'succeeded',
+      );
+    const input = await this.readArrays(inputPath);
+    const applied = await handler.apply(input.success, context);
+    const arrays: JobStepArrays = {
+      success: applied.success,
+      failure: [...input.failure, ...applied.failure],
+    };
+    return await this.finishBatch(request, arrays, () => 'succeeded');
+  }
+
+  private async finalize(
+    request: JobStepFinalizeRequest,
+  ): Promise<JobStepFinalizeAnswer> {
+    const job = await this.jobRow(request.jobId, request.customerId);
+    const execution = await this.execution(
+      request.customerId,
+      request.executionId,
+      request.jobId,
+    );
+    const config = await this.jobConfig(job);
+    const definition = this.definition(config.type);
+    const dataStep = definition.steps[0];
+    if (dataStep === undefined) throw new JobStepError(409, 'step-unknown');
+    const path = resultsPath(request.jobId, request.executionId);
+    // The file is written once (G8). A replay sends its code: interrupted for an errors branch (R1).
+    if (await this.options.store.exists(path)) {
+      const file = await this.readResults(path);
+      await this.summarize(
+        request,
+        file,
+        request.failed === true ? 'interrupted' : null,
+      );
+      return {
+        status: file.status,
+        successCount: file.success.length,
+        failureCount: file.failure.length,
+      };
+    }
+    const items = this.items(config, definition);
+    const dataView = execution.steps.find((step) => step.name === dataStep);
+    const dataCount =
+      dataView?.batchCount ?? Math.ceil(items.length / config.batchSize);
+    let arrays: JobStepArrays;
+    let status: string;
+    let cause: 'interrupted' | null = null;
+    if (request.failed === true) {
+      arrays = await this.failedResults(
+        request,
+        config,
+        definition,
+        dataCount,
+        items,
+        execution.cancelRequested,
+      );
+      status = 'failed';
+      cause = 'interrupted';
+    } else {
+      for (let batch = 0; batch < dataCount; batch += 1)
+        if (
+          !(await this.options.store.exists(
+            batchResultsPath(
+              request.jobId,
+              request.executionId,
+              dataStep,
+              batch,
+            ),
+          ))
+        )
+          throw new JobStepError(409, 'step-input-missing');
+      arrays = { success: [], failure: [] };
+      const resultView = execution.steps.find(
+        (step) => step.name === definition.resultStep,
+      );
+      const resultCount = resultView?.batchCount ?? dataCount;
+      for (let batch = 0; batch < resultCount; batch += 1) {
+        const file = await this.readArrays(
+          batchResultsPath(
+            request.jobId,
+            request.executionId,
+            definition.resultStep,
+            batch,
+          ),
+        );
+        arrays.success.push(...file.success);
+        arrays.failure.push(...file.failure);
+      }
+      status = statusFor(arrays);
+      const cancelled = arrays.failure.some(
+        (entry) => failureCode(entry) === 'cancelled',
+      );
+      for (const step of definition.steps) {
+        const view = execution.steps.find((entry) => entry.name === step);
+        if (view?.status === 'running')
+          await this.state('cc.finish_job_execution_step', [
+            request.customerId,
+            request.executionId,
+            step,
+            cancelled ? 'cancelled' : 'succeeded',
+          ]);
+      }
+    }
+    const written: ResultsFile = {
+      jobId: request.jobId,
+      executionId: request.executionId,
+      status,
+      startedAt: execution.startedAt,
+      finishedAt: (this.options.now?.() ?? new Date()).toISOString(),
+      success: arrays.success,
+      failure: arrays.failure,
+    };
+    let file = written;
+    try {
+      await this.options.store.writeJson(
+        path,
+        written,
+        maximumResultsFileBytes,
+      );
+    } catch (error) {
+      // Another finalize wrote the file first. Its bytes stay and its status applies.
+      if (!(error instanceof JobFileExistsError)) throw error;
+      file = await this.readResults(path);
+    }
+    // A lost-write call tries its own code, then the other code on a repeat refusal (R1).
+    await this.summarize(request, file, file === written ? cause : null);
+    return {
+      status: file.status,
+      successCount: file.success.length,
+      failureCount: file.failure.length,
+    };
+  }
+
+  private async failedResults(
+    request: JobStepFinalizeRequest,
+    config: JobConfig,
+    definition: JobTypeDefinition,
+    dataCount: number,
+    items: readonly JobItem[],
+    cancelRequested: boolean,
+  ): Promise<JobStepArrays> {
+    const dataStep = definition.steps[0] as JobStepName;
+    const arrays: JobStepArrays = { success: [], failure: [] };
+    for (let batch = 0; batch < dataCount; batch += 1) {
+      const resultsFile = batchResultsPath(
+        request.jobId,
+        request.executionId,
+        dataStep,
+        batch,
+      );
+      if (await this.options.store.exists(resultsFile)) {
+        const file = await this.readArrays(resultsFile);
+        arrays.success.push(...file.success);
+        arrays.failure.push(...file.failure);
+        continue;
+      }
+      const batchFile = batchPath(
+        request.jobId,
+        request.executionId,
+        dataStep,
+        batch,
+      );
+      const batchItems = (await this.options.store.exists(batchFile))
+        ? batchFileItems(
+            await this.options.store.readJson(batchFile, maximumBatchFileBytes),
+            definition.dataKey,
+            batch,
+          )
+        : items.slice(batch * config.batchSize, (batch + 1) * config.batchSize);
+      // A batch without a final file is interrupted, or cancelled by request (Kestra spike).
+      const code = cancelRequested ? 'cancelled' : 'interrupted';
+      for (const item of batchItems)
+        arrays.failure.push({ [entityId(item)]: { error: code } });
+    }
+    return arrays;
+  }
+
+  private async state(
+    name: string,
+    values: unknown[],
+    tx: JobStepTransaction = this.options.database,
+  ): Promise<Record<string, unknown>> {
+    const placeholders = values.map((_, index) => `$${index + 1}`).join(',');
+    const answer = await tx.query(
+      `SELECT ${name}(${placeholders}) AS result`,
+      values,
+    );
+    const result = answer.rows[0]?.['result'];
+    if (!isRecord(result))
+      throw new Error('The job state function answered no result.');
+    return result;
+  }
+
+  private async query(
+    text: string,
+    values?: unknown[],
+  ): Promise<Record<string, unknown>[]> {
+    const answer = await this.options.database.query(text, values);
+    return answer.rows;
+  }
+
+  private async jobRow(jobId: string, customerId: string): Promise<JobRow> {
+    const rows = await this.query(
+      `SELECT job_id::text AS "jobId",customer_id AS "customerId",type,
+        config_path AS "configPath",batch_size AS "batchSize"
+        FROM cc.jobs WHERE job_id=$1 AND customer_id=$2`,
+      [jobId, customerId],
+    );
+    const row = rows[0];
+    if (!row) throw new JobStepError(404, 'job-not-found');
+    return {
+      jobId: String(row['jobId']),
+      customerId: String(row['customerId']),
+      type: row['type'] === null ? null : String(row['type']),
+      configPath: row['configPath'] === null ? null : String(row['configPath']),
+      batchSize: row['batchSize'] === null ? null : Number(row['batchSize']),
+    };
+  }
+
+  private async jobConfig(job: JobRow): Promise<JobConfig> {
+    if (job.type === null || job.configPath === null || job.batchSize === null)
+      throw new JobStepError(409, 'job-type-unavailable');
+    let value: unknown;
+    try {
+      value = await this.options.store.readJson(
+        jobConfigPath(job.jobId),
+        maximumJobConfigBytes,
+      );
+    } catch (error) {
+      if (error instanceof JobFileNotFoundError)
+        throw new JobStepError(409, 'step-input-missing');
+      throw error;
+    }
+    if (!isRecord(value)) throw new JobStepError(409, 'job-config-mismatch');
+    if (
+      value['jobId'] !== job.jobId ||
+      value['customerId'] !== job.customerId ||
+      value['type'] !== job.type ||
+      value['batchSize'] !== job.batchSize
+    )
+      throw new JobStepError(409, 'job-config-mismatch');
+    const data = value['data'];
+    if (!isRecord(data)) throw new JobStepError(409, 'job-config-mismatch');
+    const options = value['options'] ?? {};
+    if (!isRecord(options)) throw new JobStepError(409, 'job-config-mismatch');
+    return {
+      type: job.type,
+      jobId: job.jobId,
+      customerId: job.customerId,
+      batchSize: job.batchSize,
+      options,
+      data,
+    };
+  }
+
+  private definition(type: string): JobTypeDefinition {
+    const definition = this.options.types.get(type);
+    if (!definition) throw new JobStepError(409, 'job-type-unavailable');
+    return definition;
+  }
+
+  private items(config: JobConfig, definition: JobTypeDefinition): JobItem[] {
+    const items = config.data[definition.dataKey];
+    if (!Array.isArray(items))
+      throw new JobStepError(409, 'job-config-mismatch');
+    for (const item of items)
+      if (!isRecord(item) || Object.keys(item).length !== 1)
+        throw new JobStepError(409, 'job-config-mismatch');
+    return items as JobItem[];
+  }
+
+  /** Read the execution of the request and refuse an execution of another job (guard G12). */
+  private async execution(
+    customerId: string,
+    executionId: string,
+    jobId: string,
+  ): Promise<ExecutionView> {
+    const answer = await this.state('cc.read_job_execution', [
+      customerId,
+      executionId,
+    ]);
+    const view = answer as unknown as ExecutionView;
+    if (view.jobId !== jobId) throw new JobStepError(404, 'job-not-found');
+    if (!Array.isArray(view.steps))
+      throw new Error('The job execution read answered no step list.');
+    return view;
+  }
+
+  /** Write one batch file per item group. An equal file stays; other content refuses (G7). */
+  private async writeBatches(
+    jobId: string,
+    executionId: string,
+    step: JobStepName,
+    dataKey: string,
+    groups: readonly JobItem[][],
+  ): Promise<void> {
+    for (const [batch, group] of groups.entries()) {
+      const path = batchPath(jobId, executionId, step, batch);
+      const value = { batch, [dataKey]: group };
+      if (await this.options.store.exists(path)) {
+        if (
+          !sameJson(
+            await this.options.store.readJson(path, maximumBatchFileBytes),
+            value,
+          )
+        )
+          throw new JobStepError(409, 'job-file-conflict');
+        continue;
+      }
+      try {
+        await this.options.store.writeJson(path, value, maximumBatchFileBytes);
+      } catch (error) {
+        if (!(error instanceof JobFileExistsError)) throw error;
+        if (
+          !sameJson(
+            await this.options.store.readJson(path, maximumBatchFileBytes),
+            value,
+          )
+        )
+          throw new JobStepError(409, 'job-file-conflict');
+      }
+    }
+  }
+
+  private async batchItems(
+    request: JobStepBatchRequest,
+    definition: JobTypeDefinition,
+  ): Promise<JobItem[]> {
+    const dataStep = definition.steps[0] as JobStepName;
+    const path = batchPath(
+      request.jobId,
+      request.executionId,
+      dataStep,
+      request.batch,
+    );
+    if (!(await this.options.store.exists(path)))
+      throw new JobStepError(409, 'step-input-missing');
+    return batchFileItems(
+      await this.options.store.readJson(path, maximumBatchFileBytes),
+      definition.dataKey,
+      request.batch,
+    );
+  }
+
+  private async claim(
+    request: JobStepBatchRequest,
+    tx: JobStepTransaction = this.options.database,
+  ): Promise<Record<string, unknown>> {
+    const { customerId, executionId, step, batch, attempt } = request;
+    return await this.state(
+      'cc.claim_job_execution_batch',
+      [customerId, executionId, step, batch, attempt],
+      tx,
+    );
+  }
+
+  private async finishBatch(
+    request: JobStepBatchRequest,
+    arrays: JobStepArrays,
+    statusFor: (arrays: JobStepArrays) => 'succeeded' | 'cancelled',
+  ): Promise<JobStepBatchAnswer> {
+    const path = batchResultsPath(
+      request.jobId,
+      request.executionId,
+      request.step,
+      request.batch,
+    );
+    // The design 4.3 claim fence stays held through publication (R3): a higher attempt waits, so
+    // the transaction must outlive the pool idle deadline; a closed session still ends the claim.
+    return await this.options.database.transaction(async (tx) => {
+      await tx.query('SET LOCAL idle_in_transaction_session_timeout = 0');
+      const fence = await this.claim(request, tx);
+      const recorded = recordedAnswer(fence);
+      if (recorded) return recorded;
+      if (fence['outcome'] === 'stale') return zeroAnswer();
+      // The canonical file supplies the persisted counts whenever it exists (R3).
+      let canonical = arrays;
+      if (await this.options.store.exists(path)) {
+        canonical = await this.readArrays(path);
+      } else {
+        try {
+          await this.options.store.writeJson(
+            path,
+            arrays,
+            maximumResultsFileBytes,
+          );
+        } catch (error) {
+          if (!(error instanceof JobFileExistsError)) throw error;
+          canonical = await this.readArrays(path);
+        }
+      }
+      const status = statusFor(canonical);
+      const answer = await this.state(
+        'cc.finish_job_execution_batch',
+        [
+          request.customerId,
+          request.executionId,
+          request.step,
+          request.batch,
+          request.attempt,
+          status,
+          canonical.success.length,
+          canonical.failure.length,
+        ],
+        tx,
+      );
+      // The stale answer of the SQL function holds no counts (040:542-543), so answer zeros (R4).
+      if (answer['outcome'] === 'done' || answer['outcome'] === 'stale') {
+        const outcome = answer['outcome'];
+        return {
+          outcome,
+          successCount: Number(answer['successCount'] ?? 0),
+          failureCount: Number(answer['failureCount'] ?? 0),
+        };
+      }
+      return {
+        outcome: status,
+        successCount: canonical.success.length,
+        failureCount: canonical.failure.length,
+      };
+    });
+  }
+
+  private async writeRound(path: string, arrays: JobStepArrays): Promise<void> {
+    try {
+      await this.options.store.writeJson(path, arrays, maximumResultsFileBytes);
+    } catch (error) {
+      if (error instanceof JobFileExistsError)
+        throw new JobStepError(409, 'job-file-conflict');
+      throw error;
+    }
+  }
+
+  private async readArrays(path: string): Promise<JobStepArrays> {
+    const value = await this.options.store.readJson(
+      path,
+      maximumResultsFileBytes,
+    );
+    if (
+      !isRecord(value) ||
+      !Array.isArray(value['success']) ||
+      !Array.isArray(value['failure'])
+    )
+      throw new Error('The job result file is invalid.');
+    const arrays: JobStepArrays = {
+      success: value['success'] as JobItem[],
+      failure: value['failure'] as JobItem[],
+    };
+    for (const entry of [...arrays.success, ...arrays.failure]) entityId(entry);
+    return arrays;
+  }
+
+  private async readResults(path: string): Promise<ResultsFile> {
+    const value = await this.options.store.readJson(
+      path,
+      maximumResultsFileBytes,
+    );
+    if (
+      !isRecord(value) ||
+      typeof value['status'] !== 'string' ||
+      !Array.isArray(value['success']) ||
+      !Array.isArray(value['failure'])
+    )
+      throw new Error('The job results file is invalid.');
+    return value as unknown as ResultsFile;
+  }
+
+  /**
+   * Calls the final summary with the file values. The SQL repeat rule compares the failure code
+   * (040:667-672) and the file carries none, so a repeat refusal tries the other frame code.
+   */
+  private async summarize(
+    request: JobStepFinalizeRequest,
+    file: ResultsFile,
+    code: 'interrupted' | null,
+  ): Promise<void> {
+    const write = (value: string | null) =>
+      this.state('cc.finalize_job_execution', [
+        request.customerId,
+        request.executionId,
+        file.status,
+        file.success.length,
+        file.failure.length,
+        value,
+      ]);
+    try {
+      await write(code);
+    } catch (error) {
+      if (systemCode(error) !== '22023') throw error;
+      await write(code === null ? 'interrupted' : null);
+    }
+  }
+
+  private refusal(request: JobStepRequest, error: unknown): JobStepError {
+    let refusal: JobStepError;
+    if (error instanceof JobStepError) refusal = error;
+    else if (error instanceof JobFileExistsError)
+      refusal = new JobStepError(409, 'job-file-conflict');
+    else if (error instanceof JobFileNotFoundError)
+      refusal = new JobStepError(409, 'step-input-missing');
+    else if (systemCode(error) === '22023')
+      refusal = new JobStepError(409, 'job-state-refused');
+    else refusal = new JobStepError(503, 'job-step-unavailable');
+    this.log(
+      request,
+      `refused status=${refusal.statusCode} error=${refusal.code} cause=${systemCode(error) ?? (error instanceof Error ? error.name : 'unknown')}`,
+    );
+    return refusal;
+  }
+
+  private log(request: JobStepRequest, message: string): void {
+    const execution =
+      request.step === 'begin' ? '' : ` execution=${request.executionId}`;
+    const batch =
+      'batch' in request
+        ? ` batch=${request.batch} attempt=${request.attempt}`
+        : '';
+    console.log(
+      `job-step step=${request.step} job=${request.jobId}${execution}${batch} correlation=${request.correlationId} ${message}`,
+    );
+  }
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function systemCode(error: unknown): string | undefined {
+  if (error !== null && typeof error === 'object' && 'code' in error) {
+    const code = (error as { code?: unknown }).code;
+    return typeof code === 'string' ? code : undefined;
+  }
+  return undefined;
+}
+
+function entityId(item: JobItem): string {
+  const keys = Object.keys(item);
+  if (keys.length !== 1 || keys[0] === undefined)
+    throw new Error('The job item holds exactly one entity ID.');
+  return keys[0];
+}
+
+function failureCode(entry: JobItem): string | undefined {
+  const value = entry[entityId(entry)] as JobItemValue | undefined;
+  return typeof value?.error === 'string' ? value.error : undefined;
+}
+
+function recordedAnswer(
+  answer: Record<string, unknown>,
+): JobStepBatchAnswer | undefined {
+  if (answer['outcome'] !== 'done') return undefined;
+  return {
+    outcome: 'done',
+    successCount: Number(answer['successCount']),
+    failureCount: Number(answer['failureCount']),
+  };
+}
+
+function zeroAnswer(): JobStepBatchAnswer {
+  return { outcome: 'stale', successCount: 0, failureCount: 0 };
+}
+
+/** The batch outcome of a result pair: `cancelled` when any item was cancelled. */
+function outcomeOf(arrays: JobStepArrays): 'succeeded' | 'cancelled' {
+  return arrays.failure.some((entry) => failureCode(entry) === 'cancelled')
+    ? 'cancelled'
+    : 'succeeded';
+}
+
+function recordArrays(
+  target: Map<string, { ok: boolean; item: JobItem }>,
+  arrays: JobStepArrays,
+): void {
+  for (const entry of arrays.success) {
+    const id = entityId(entry);
+    if (!target.has(id)) target.set(id, { ok: true, item: entry });
+  }
+  for (const entry of arrays.failure) {
+    const id = entityId(entry);
+    if (!target.has(id)) target.set(id, { ok: false, item: entry });
+  }
+}
+
+function assemble(
+  items: readonly JobItem[],
+  outcomes: ReadonlyMap<string, { ok: boolean; item: JobItem }>,
+  cancelled: ReadonlySet<string>,
+): JobStepArrays {
+  const arrays: JobStepArrays = { success: [], failure: [] };
+  for (const item of items) {
+    const id = entityId(item);
+    const outcome = outcomes.get(id);
+    if (outcome) {
+      if (outcome.ok) arrays.success.push(outcome.item);
+      else arrays.failure.push(outcome.item);
+    } else if (cancelled.has(id))
+      arrays.failure.push({ [id]: { error: 'cancelled' } });
+    else arrays.failure.push({ [id]: { error: 'unknown' } });
+  }
+  return arrays;
+}
+
+function sliceItems(items: readonly JobItem[], size: number): JobItem[][] {
+  const groups: JobItem[][] = [];
+  for (let start = 0; start < items.length; start += size)
+    groups.push(items.slice(start, start + size));
+  return groups;
+}
+
+/** The status rule of the old job row (`031-job-batches.sql:170-174`, design 5.6). */
+function statusFor(arrays: JobStepArrays): string {
+  const codes = arrays.failure.map((entry) => failureCode(entry));
+  if (codes.includes('cancelled')) return 'cancelled';
+  if (codes.includes('unknown')) return 'needs-review';
+  if (arrays.failure.length === 0) return 'completed';
+  if (arrays.success.length > 0) return 'completed-with-errors';
+  return 'failed';
+}
+
+function sameJson(left: unknown, right: unknown): boolean {
+  return canonical(left) === canonical(right);
+}
+
+function canonical(value: unknown): string {
+  if (Array.isArray(value))
+    return `[${value.map((entry) => canonical(entry)).join(',')}]`;
+  if (isRecord(value))
+    return `{${Object.keys(value)
+      .sort()
+      .map((key) => `${JSON.stringify(key)}:${canonical(value[key])}`)
+      .join(',')}}`;
+  return JSON.stringify(value) ?? 'undefined';
+}
+
+function batchFileItems(
+  value: unknown,
+  dataKey: string,
+  batch: number,
+): JobItem[] {
+  if (!isRecord(value) || value['batch'] !== batch)
+    throw new Error('The job batch file holds no batch number.');
+  const items = value[dataKey];
+  if (!Array.isArray(items))
+    throw new Error('The job batch file holds no item array.');
+  return items as JobItem[];
+}

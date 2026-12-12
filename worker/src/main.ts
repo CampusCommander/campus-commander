@@ -15,6 +15,7 @@ import {
   handleDeviceUpdateReconcileDispatch,
   handleDeviceCommandPollDispatch,
   handleJobBatchDispatch,
+  handleJobStepDispatch,
   handleDeviceExportDispatch,
   handleDeviceImportDispatch,
   handleUserSchemaChangeDispatch,
@@ -32,6 +33,13 @@ if (!dispatchSecretPath) {
 const dispatchSecret = readDispatchSecret(dispatchSecretPath);
 const stopping = new AbortController();
 const google = new GoogleWorker();
+/** The step frame of the new job model. The worker gives it the pool and the job file store. */
+const jobSteps = {
+  run: (
+    input: Parameters<GoogleWorker['runJobStep']>[0],
+    signal: AbortSignal,
+  ) => google.runJobStep(input, signal),
+};
 
 const certificatePath = process.env['TLS_CERT_FILE'];
 const keyPath = process.env['TLS_KEY_FILE'];
@@ -168,6 +176,15 @@ async function routeRequest(
       response,
       { secret: dispatchSecret, signal: stopping.signal },
       google,
+    )
+  )
+    return;
+  if (
+    await handleJobStepDispatch(
+      request,
+      response,
+      { secret: dispatchSecret, signal: stopping.signal },
+      jobSteps,
     )
   )
     return;
