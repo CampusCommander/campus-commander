@@ -1289,11 +1289,15 @@ test(
       status: 200,
       body: { outcome: 'succeeded', successCount: 1, failureCount: 1 },
     });
+    const settled = await jobState(job.jobId);
     assert.deepEqual(await takeover, {
       status: 200,
       body: { outcome: 'done', successCount: 1, failureCount: 1 },
     });
     assert.equal(secondApply, false, 'the takeover applies nothing');
+    const after = await jobState(job.jobId);
+    assert.equal(after.revision, settled.revision, 'the takeover adds no revision');
+    assert.equal(after.publications.length, settled.publications.length);
     const file = JSON.parse(
       await readFile(
         join(
