@@ -354,7 +354,7 @@ test('the action filter narrows each category action to its plan row', async () 
   assert.deepEqual(values[3], ['user-schema-change']);
   assert.ok(
     counted.includes(
-      "j.kind<>'user-schema-change' OR catp.action=ANY($5::text[])",
+      "j.kind<>'user-schema-change' OR (CASE WHEN j.type IS NOT NULL THEN j.action ELSE catp.action END)=ANY($5::text[])",
     ),
   );
   assert.deepEqual(values[4], ['delete-category']);
