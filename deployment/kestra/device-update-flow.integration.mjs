@@ -751,6 +751,30 @@ test('a retried step call repeats the failed call and carries its attempt field'
   assert.equal(retried[1].body.attempt, retried[0].body.attempt);
 });
 
+test('a busy step answers 409 step-busy and the batch repeats it before the next step', async () => {
+  const { calls } = await runJob({
+    batches: 1,
+    steps: ['updateApiData', 'updateEntityCache'],
+    fail: { batch: 0, step: 'updateApiData', calls: 1, status: 409 },
+  });
+  const first = calls.filter(
+    (call) => formOf(call) === 'step' && call.body.step === 'updateApiData',
+  );
+  // Ruling 6: the flow never starts the next step on a busy answer, so it repeats the same step.
+  assert.equal(first.length, 2, 'the busy call was repeated once');
+  assert.equal(first[0].status, 409);
+  assert.deepEqual(first[0].answer, { error: 'step-busy' });
+  assert.equal(first[1].status, 200);
+  const next = calls.find(
+    (call) => formOf(call) === 'step' && call.body.step === 'updateEntityCache',
+  );
+  assert.ok(next, 'the next step ran');
+  assert.ok(
+    next.startedAt >= first[1].endedAt,
+    'the next step started after the repeated step ended',
+  );
+});
+
 test('a failing batch ends the job execution FAILED with one finalize of failed true', async () => {
   const { calls } = await runJob(
     {
@@ -816,7 +840,8 @@ test('three jobs of four batches hold the pool of three and the per-job limit of
       }),
     });
   }
-  for (const run of runs) await fixture.waitForState(run.executionId, 'SUCCESS');
+  for (const run of runs)
+    await fixture.waitForState(run.executionId, 'SUCCESS');
   // One job alone may still use at most two of the three pool slots.
   const alone = randomUUID();
   await fixture.scenario(alone, {

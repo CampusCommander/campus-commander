@@ -119,7 +119,8 @@ The renderer disables server telemetry, UI telemetry, and tutorial flow loading.
 
 For Kubernetes, mount runtime files at `/run/kestra-runtime`.
 Use `server standalone --config /run/kestra-runtime/application.yaml --worker-thread <n>` as image arguments.
-An operator-owned Kestra needs at least the installer value plus 4 worker threads.
+An operator-owned Kestra needs at least 68 worker threads: the settings maximum of 64 plus 4 job flow threads.
+The installer sets that floor, so a saved "Parallel batches" value up to 64 has the threads it needs.
 Preserve the image entrypoint and UID/GID 1000.
 Map each runtime environment key through an explicit Secret reference.
 Do not use broad `envFrom` mappings.

@@ -145,7 +145,8 @@ test('renders one district-bound worker fragment for each host', () => {
 test('inherits the installer batch value and the Kestra thread count', () => {
   const compose = renderHybrid(config, release);
   assert.equal(compose.services.api.environment.CC_JOB_BATCH_CONCURRENCY, '4');
-  assert.ok(compose.services.kestra.command[0].endsWith('--worker-thread 8'));
+  // Ruling 8: the thread count covers the setting maximum of 64.
+  assert.ok(compose.services.kestra.command[0].endsWith('--worker-thread 68'));
 });
 
 test('each worker host fragment mounts the Redis password and CA', () => {

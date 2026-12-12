@@ -310,5 +310,6 @@ test('sets the installer batch value on the API and the Kestra thread count', ()
       );
     }
   const kestra = workload(list, 'kestra').spec.template.spec.containers[0];
-  assert.deepEqual(kestra.args.slice(-2), ['--worker-thread', '8']);
+  // Ruling 8: the thread count covers the setting maximum of 64.
+  assert.deepEqual(kestra.args.slice(-2), ['--worker-thread', '68']);
 });

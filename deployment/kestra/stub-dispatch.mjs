@@ -94,7 +94,10 @@ async function answerJobStep(body) {
   )
     return {
       status: fail.status ?? 503,
-      answer: { reason: 'worker-unavailable' },
+      answer:
+        (fail.status ?? 503) === 409
+          ? { error: 'step-busy' }
+          : { reason: 'worker-unavailable' },
     };
   return {
     status: 200,
@@ -145,6 +148,7 @@ const server = http.createServer((request, response) => {
       startedAt,
       endedAt: Date.now(),
       status,
+      answer,
     });
     response.writeHead(status, { 'content-type': 'application/json' });
     response.end(JSON.stringify(answer));

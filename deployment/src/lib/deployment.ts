@@ -581,9 +581,27 @@ export function jobBatchConcurrency(resources: {
   );
 }
 
-/** The Kestra worker thread count that the installer sets (addendum section 5). */
+/**
+ * The maximum "Parallel batches" value that a settings revision accepts
+ * (`035-job-settings.sql`: `BETWEEN 1 AND 64`).
+ */
+export const batchConcurrencyMaximum = 64;
+
+/**
+ * The threads of the job flow itself: begin, split, the batch loop, and the end
+ * branch (design section 12 Q6).
+ */
+const jobFlowThreads = 4;
+
+/**
+ * The Kestra worker thread count that the installer sets (addendum section 5).
+ *
+ * Eng-lead ruling 2026-12-11 8: the count covers the setting maximum, not the
+ * installer value. A saved value above the installer value has no effect below
+ * the floor. The installer value stays the floor when it is larger.
+ */
 export function kestraWorkerThreads(batchConcurrency: number): number {
-  return batchConcurrency + 4;
+  return Math.max(batchConcurrency, batchConcurrencyMaximum) + jobFlowThreads;
 }
 
 /** Validate the release profile set before packaging examples. */
