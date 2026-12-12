@@ -377,8 +377,8 @@ BEGIN
     source_file_id,source_tab_id,source_tab_title,drive_subject)
     VALUES(job.job_id,p_mode,p_source_type,p_source_name,p_source_size,p_status_permissions,
       p_file_id,p_tab_id,p_tab_title,p_drive_subject);
-  -- The link sets no reference count, so the purge still removes the file after 30 days (design
-  -- section 4). A revalidation moves the same link from the stored job to this one.
+  -- A revalidation moves the same link from the stored job to this one. Every file is kept
+  -- indefinitely (design section 5.2).
   IF p_artifact_id IS NOT NULL THEN
     UPDATE cc.artifacts SET job_id=job.job_id::text WHERE id=p_artifact_id;
   END IF;
@@ -743,8 +743,8 @@ $$;
 -- The finish of one export run. It ends the job under the header lock and its detail row. A stored
 -- cancel request ends the job Cancelled and keeps no file. A known failure ends it Failed. A file
 -- publishes the file facts and ends it Completed. A repeated call answers the stored status. The file
--- splits by format (design section 6): a CSV file holds its artifact, size, and expiry, and a Sheet holds
--- its spreadsheet ID, the rows, and the columns, and no size or expiry.
+-- split by format (design section 6): a CSV file holds its artifact and size, and a Sheet holds its
+-- spreadsheet ID, the rows, and the columns. Neither holds an expiry.
 CREATE FUNCTION cc.finish_device_export_job(p_customer text,p_job uuid,p_lease uuid,p_file jsonb DEFAULT NULL,
   p_failure text DEFAULT NULL) RETURNS jsonb
 LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,cc AS $$

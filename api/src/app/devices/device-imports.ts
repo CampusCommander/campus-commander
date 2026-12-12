@@ -633,7 +633,7 @@ export class DeviceImports {
   /**
    * Run the create function, map a refusal, and start the flow of the created job. A known refusal
    * creates no job, so a staged upload goes with it. An outcome that the route cannot read may hide
-   * a committed job, and that file stays for the purge.
+   * a committed job, and that file stays.
    */
   private async createJob(
     customerId: string,
@@ -645,8 +645,8 @@ export class DeviceImports {
       await this.database.connection.query(createImportSql, values)
     ).rows[0]?.['result'] as Record<string, unknown> | undefined;
     // A lost or unrecognized answer is not a refusal: the create transaction may have committed,
-    // and the job then owns the file. The link sets no reference count, so the purge removes a file
-    // that no job linked (design section 4).
+    // and the job then owns the file. The link sets no reference count. A file that no job linked
+    // stays, because every file is kept indefinitely (design section 5.2).
     if (!result)
       throw new Error('The device import function returned no result.');
     if (result['outcome'] !== 'created') {
