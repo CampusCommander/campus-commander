@@ -352,6 +352,103 @@ export async function qualifyJobSyncById({
   );
 
   await check(
+    'G2: a sync type refuses a person who lost the read grant while create_job waits on the connection',
+    async () => {
+      const lockActor = await principal('connection wait');
+      await grant(lockActor, 'devices:read');
+      const refusedJob = randomUUID();
+      const secondPid = (await second.query('SELECT pg_backend_pid() AS pid'))
+        .rows[0].pid;
+      await second.query('BEGIN');
+      await second.query(
+        'SELECT 1 FROM cc.google_connection WHERE singleton FOR UPDATE',
+      );
+      const pending = migrator.query(
+        'SELECT cc.create_job($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) AS result',
+        [
+          lockActor,
+          1,
+          customer,
+          refusedJob,
+          'deviceSync',
+          'job_execution',
+          1,
+          null,
+          randomUUID(),
+          null,
+          null,
+        ],
+      );
+      // The call passes the principal lock and the admission check, then waits on the connection
+      // row. The revocation below commits after admission, so only the repeated read gate of the
+      // post-lock check can refuse the start (guard G2, review round 1 R2).
+      let waits = false;
+      for (let attempt = 0; attempt < 100 && !waits; attempt += 1) {
+        const row = (
+          await second.query(
+            `SELECT count(*)::int AS n FROM pg_stat_activity a
+              WHERE a.datname=current_database() AND a.state='active'
+                AND a.query LIKE '%cc.create_job%'
+                AND $1::int = ANY(pg_blocking_pids(a.pid))`,
+            [secondPid],
+          )
+        ).rows[0];
+        waits = row.n >= 1;
+        if (!waits) await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+      assert.equal(waits, true, 'create_job waits on the connection row');
+      await second.query(
+        'DELETE FROM cc.application_grants WHERE principal_id=$1 AND action=$2',
+        [lockActor, 'devices:read'],
+      );
+      await second.query('COMMIT');
+      await assert.rejects(pending, (error) => {
+        assert.equal(error.code, '42501');
+        return true;
+      });
+      const refusedRow = (
+        await second.query('SELECT 1 FROM cc.jobs WHERE job_id=$1', [
+          refusedJob,
+        ])
+      ).rows[0];
+      assert.equal(refusedRow, undefined);
+      // The control keeps the grant across the same wait: the call creates the job.
+      await grant(lockActor, 'devices:read');
+      const controlJob = randomUUID();
+      await second.query('BEGIN');
+      await second.query(
+        'SELECT 1 FROM cc.google_connection WHERE singleton FOR UPDATE',
+      );
+      const control = migrator.query(
+        'SELECT cc.create_job($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) AS result',
+        [
+          lockActor,
+          1,
+          customer,
+          controlJob,
+          'deviceSync',
+          'job_execution',
+          1,
+          null,
+          randomUUID(),
+          null,
+          null,
+        ],
+      );
+      await new Promise((resolve) => setTimeout(resolve, 250));
+      await second.query('COMMIT');
+      await control;
+      createdJobs.push(controlJob);
+      const controlRow = await adminRow(
+        'SELECT target_count FROM cc.jobs WHERE job_id=$1',
+        [controlJob],
+      );
+      assert.equal(controlRow.target_count, 1);
+      await clean();
+    },
+  );
+
+  await check(
     'G2: the scope filter keeps input order and distinct paths',
     async () => {
       const answer = await targets(full, 'device', [d2, d1]);
