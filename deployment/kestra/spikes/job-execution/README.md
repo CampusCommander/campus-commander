@@ -37,7 +37,7 @@ node deployment/kestra/spikes/job-execution/run-spike.mjs s4
 | `s1`    | fan-out, fan-in, failure branch, `finally`, `allowFailure`                                       | 20 seconds       |
 | `s2`    | pool of 3, per-job limit of 2, queue order                                                       | 4 minutes        |
 | `s3`    | `Pause` and `LoopUntil` across `docker stop` and `docker kill`, plus sizing and the 30-day check | 13 minutes       |
-| `s4`    | `Schedule` trigger, API add and remove, missed runs, rule kinds                                  | 40 minutes       |
+| `s4`    | `Schedule` trigger, API add and remove, missed runs, rule kinds                                  | 12 minutes       |
 
 The run time includes Kestra startup. The `s3` and `s4` times depend on real
 minute boundaries and on the two-minute pause.
@@ -67,7 +67,7 @@ All flows use namespace `campus.spike` and hold orchestration only.
 | `s3-inflight.yaml` | one slow call held by the mock for 20 seconds                                                                                    |
 | `s4-schedule.yaml` | `Schedule` trigger plus one `Subflow` task                                                                                       |
 | `s4-missed.yaml`   | template for the four `recoverMissedSchedules` cases                                                                             |
-| `s4-rule.yaml`     | template for the five schedule-rule kinds and their controls                                                                     |
+| `s4-rule.yaml`     | template for the schedule-rule cases and their controls                                                                          |
 
 `mock-steps.mjs` records each call with its path, body, start, and end. Its
 control endpoints set the batch count, the forced 500 batch, the hold time, and

@@ -10,7 +10,6 @@ import {
   kestraImage,
   postgresImage,
 } from '../../../profiles/all-docker/render.mjs';
-
 // Kestra job execution spike: node run-spike.mjs s1|s2|s3|s4
 // Throwaway tooling. It starts PostgreSQL, the pinned Kestra image, and the
 // step mock on a network named with the run ID, then removes only those names.
@@ -77,7 +76,6 @@ const minutes = (from, to) => {
   return out;
 };
 const flat = (list) => (list ?? []).flatMap((r) => [r, ...flat(r.taskRunList)]);
-
 async function ready(check, label, tries = 240, diag) {
   for (let i = 0; i < tries; i += 1) {
     try {
@@ -91,7 +89,6 @@ async function ready(check, label, tries = 240, diag) {
     `${label} did not become ready.${diag ? `\n${redact(diag())}` : ''}`,
   );
 }
-
 async function main() {
   if (!['s1', 's2', 's3', 's4'].includes(q))
     throw new Error('Usage: run-spike.mjs s1|s2|s3|s4');
@@ -121,7 +118,6 @@ async function main() {
   let mock = '';
   let authHeader = '';
   let cleaned = false;
-
   const stop = async () => {
     if (cleaned) return;
     cleaned = true;
@@ -141,7 +137,6 @@ async function main() {
     }
     await rm(dir, { recursive: true, force: true }).catch(() => undefined);
   };
-
   const req = async (method, path, opt = {}) => {
     const headers = { authorization: authHeader };
     let body;
@@ -330,7 +325,6 @@ async function main() {
       process.stderr.write(`${redact(second)}\n`);
     }
   };
-
   try {
     for (const item of [rt, storage])
       await mkdir(item, { recursive: true, mode: 0o700 });
@@ -439,7 +433,6 @@ async function main() {
       r.body ?? null,
     ];
     const step = (log, name) => log.filter((r) => r.body?.step === name);
-
     if (q === 's1') {
       const base = await src('s1-job.yaml');
       await flow(base, 'Upload s1_job');
@@ -513,7 +506,6 @@ async function main() {
       ];
       await write(out);
     }
-
     if (q === 's2') {
       await upload('s2-batch.yaml');
       await upload('s2-job.yaml');
@@ -568,7 +560,6 @@ async function main() {
       };
       await write(out);
     }
-
     if (q === 's3') {
       for (const name of ['s3-pause.yaml', 's3-loop.yaml', 's3-inflight.yaml'])
         await upload(name);
@@ -754,7 +745,6 @@ async function main() {
       out.s3 = s3;
       await write(out);
     }
-
     if (q === 's4') {
       await upload('s1-job.yaml');
       await upload('s4-schedule.yaml');
@@ -767,14 +757,15 @@ async function main() {
       const plan = await Promise.all(
         (await list('s4_schedule')).map((x) => get(x.id)),
       );
-      let child;
+      let children = [];
       await ready(
         async () => {
-          const details = await Promise.all(
-            (await list('s1_job')).map((x) => get(x.id).catch(() => null)),
-          );
-          child = details.find((x) => x?.inputs?.jobId === 's4-scheduled-job');
-          return Boolean(child);
+          children = (
+            await Promise.all(
+              (await list('s1_job')).map((x) => get(x.id).catch(() => null)),
+            )
+          ).filter((x) => x?.inputs?.jobId === 's4-scheduled-job');
+          return children.length > 0;
         },
         'The Subflow child',
         180,
@@ -791,9 +782,12 @@ async function main() {
           x.scheduleDate ?? null,
           x.inputs ?? null,
         ]),
-        child
-          ? [child.id, child.state.current, hist(child)[0]?.[1] ?? null]
-          : null,
+        children.map((x) => [
+          x.id,
+          x.state.current,
+          hist(x)[0]?.[1] ?? null,
+          x.parentId ?? x.state?.parentId ?? null,
+        ]),
         (
           await req(
             'GET',
@@ -851,30 +845,87 @@ async function main() {
         disableStatus = 200;
       }
       const disabledAt = Date.now();
-      const perType = `id: s4_per_type\nnamespace: campus.spike\ntriggers:\n  - id: first\n    type: io.kestra.plugin.core.trigger.Schedule\n    cron: '*/1 * * * *'\n    timezone: America/New_York\n  - id: second\n    type: io.kestra.plugin.core.trigger.Schedule\n    cron: '*/2 * * * *'\n    timezone: America/New_York\ntasks:\n  - id: mark\n    type: io.kestra.plugin.core.http.Request\n    uri: '{{ envs.cc_worker_base_url }}/missed'\n    method: POST\n    contentType: application/json\n    body: '{{ {"executionId": execution.id, "step": "per-type"} | json }}'`;
+      const triggerRow = async (id) => {
+        const res = await req(
+          'GET',
+          `/api/v1/main/triggers/campus.spike/${id}?size=10`,
+        );
+        ok(res, 200, `Trigger ${id}`);
+        return (res.body?.results ?? [])[0] ?? null;
+      };
+      const detailsOf = async (id) =>
+        (
+          await Promise.all(
+            (await list(id)).map((x) => get(x.id).catch(() => null)),
+          )
+        ).filter(Boolean);
+      const triggerIdOf = (x) => x.trigger?.id ?? x.trigger?.triggerId ?? null;
+      const scheduleTrigger = (id, cron) =>
+        `  - id: ${id}\n    type: io.kestra.plugin.core.trigger.Schedule\n    cron: '${cron}'\n    timezone: America/New_York\n`;
+      const perHeader = 'id: s4_per_type\nnamespace: campus.spike\ntriggers:\n';
+      const perTasks =
+        'tasks:\n  - id: mark\n    type: io.kestra.plugin.core.http.Request\n    uri: \'{{ envs.cc_worker_base_url }}/missed\'\n    method: POST\n    contentType: application/json\n    body: \'{{ {"executionId": execution.id, "step": "per-type"} | json }}\'';
+      const perBase = `${perHeader}${scheduleTrigger('first', '*/1 * * * *')}${perTasks}`;
+      const perWithSibling = `${perHeader}${scheduleTrigger('first', '*/1 * * * *')}${scheduleTrigger('second', '*/2 * * * *')}${perTasks}`;
+      const triggerIds = (body) => (body?.triggers ?? []).map((x) => x.id);
+      const byTrigger = (rows, id) => rows.filter((x) => triggerIdOf(x) === id);
       at = Date.now();
-      const perAdded = await flow(perType, 'Add the per-type flow');
+      const perAdded = await flow(perBase, 'Add the per-type flow');
       const perAddMs = Date.now() - at;
       await ready(
-        async () => (await list('s4_per_type')).length >= 1,
-        'A per-type run',
+        async () =>
+          byTrigger(await detailsOf('s4_per_type'), 'first').length > 0,
+        'A per-type first-trigger run',
         180,
       );
       at = Date.now();
-      const perUpdated = await edit(
-        's4_per_type',
-        perType.replace("cron: '*/2 * * * *'", "cron: '*/3 * * * *'"),
+      const perSiblingAdded = await edit('s4_per_type', perWithSibling);
+      const perAddSiblingMs = Date.now() - at;
+      await ready(
+        async () =>
+          byTrigger(await detailsOf('s4_per_type'), 'second').length > 0,
+        'A per-type second-trigger run',
+        360,
       );
-      const perUpdateMs = Date.now() - at;
-      const perFlow = await req(
-        'GET',
-        '/api/v1/main/flows/campus.spike/s4_per_type',
-      );
+      const perBeforeRemove = (await detailsOf('s4_per_type')).map((x) => [
+        x.id,
+        x.state.current,
+        triggerIdOf(x),
+        trig(x),
+      ]);
       at = Date.now();
-      const perRemoved = await drop('s4_per_type');
-      const perRemoveMs = Date.now() - at;
-      const perRemovedAt = Date.now();
-      await wait(75000);
+      const perSiblingRemoved = await edit('s4_per_type', perBase);
+      const perRemoveSiblingMs = Date.now() - at;
+      const perRemoveAt = Date.now();
+      await wait(130000);
+      const perAfterRemove = (await detailsOf('s4_per_type'))
+        .filter((x) => Date.parse(hist(x)[0]?.[1] ?? 0) >= perRemoveAt)
+        .map((x) => [
+          x.id,
+          x.state.current,
+          triggerIdOf(x),
+          trig(x),
+          hist(x)[0]?.[1] ?? null,
+        ]);
+      const perTypeOut = {
+        add: [perAddMs, perAdded?.revision ?? null, triggerIds(perAdded)],
+        addSibling: [
+          perAddSiblingMs,
+          perSiblingAdded?.revision ?? null,
+          triggerIds(perSiblingAdded),
+        ],
+        runsBeforeRemove: perBeforeRemove,
+        removeSibling: [
+          perRemoveSiblingMs,
+          perSiblingRemoved?.revision ?? null,
+          triggerIds(perSiblingRemoved),
+        ],
+        afterRemove: perAfterRemove,
+        triggerAfterRemove: (await triggerRow('s4_per_type'))
+          ? 'present'
+          : 'absent',
+      };
+      await drop('s4_per_type');
       const since = async (id, time) =>
         (
           await Promise.all(
@@ -929,74 +980,83 @@ async function main() {
           expected.filter((x) => seen.has(x)).length,
         ];
       }
-      const rules = [
-        `rule_control_second_saturday|positive control: second Saturday|* * * * *|1|    conditions:\n      - type: io.kestra.plugin.core.condition.DayWeekInMonth\n        dayOfWeek: SATURDAY\n        dayInMonth: SECOND`,
-        `rule_control_friday|negative control: Friday|* * * * *|0|    conditions:\n      - type: io.kestra.plugin.core.condition.DayWeek\n        dayOfWeek: FRIDAY`,
-        `rule_other_friday|every other Friday from 2026-12-11|* * * * *|1|    conditions:\n      - type: io.kestra.plugin.core.condition.DayWeek\n        dayOfWeek: FRIDAY\n      - type: io.kestra.plugin.core.condition.Expression\n        expression: '{{ (trigger.date.toLocalDate().toEpochDay() - 20798) % 14 == 0 }}'`,
-        `rule_first_day|first day of the month|0 0 1 * *|0|`,
-        `rule_last_day_l|last day of the month, cron L|0 0 L * *|0|`,
-        `rule_last_day|last day of the month|* * * * *|0|    conditions:\n      - type: io.kestra.plugin.core.condition.Expression\n        expression: '{{ trigger.date.toLocalDate().lengthOfMonth() == trigger.date.toLocalDate().getDayOfMonth() }}'`,
-        `rule_second_wednesday|second Wednesday of the month|* * * * *|0|    conditions:\n      - type: io.kestra.plugin.core.condition.DayWeekInMonth\n        dayOfWeek: WEDNESDAY\n        dayInMonth: SECOND`,
-        `rule_fifth_sunday|fifth Sunday of the month|* * * * *|0|    conditions:\n      - type: io.kestra.plugin.core.condition.DayWeekInMonth\n        dayOfWeek: SUNDAY\n        dayInMonth: FIFTH`,
+      const ruleCases = [
+        `rule_other_friday_match~~every other Friday from 2026-11-06: matching window~~0 0 * * 5~~2026-11-05T00:00:00-05:00~~2026-11-21T00:00:00-05:00~~2026-11-06T00:00:00-05:00,2026-11-20T00:00:00-05:00~~    conditions:\n      - type: io.kestra.plugin.core.condition.Expression\n        expression: '{{ (trigger.date.toLocalDate().toEpochDay() - 20763) % 14 == 0 }}'`,
+        `rule_other_friday_skip~~every other Friday from 2026-11-06: nonmatching window~~0 0 * * 5~~2026-11-12T00:00:00-05:00~~2026-11-14T00:00:00-05:00~~~~    conditions:\n      - type: io.kestra.plugin.core.condition.Expression\n        expression: '{{ (trigger.date.toLocalDate().toEpochDay() - 20763) % 14 == 0 }}'`,
+        `rule_first_day~~first day of the month~~0 0 1 * *~~2026-11-30T00:00:00-05:00~~2026-12-02T00:00:00-05:00~~2026-12-01T00:00:00-05:00~~`,
+        `rule_last_day~~last day of the month~~0 0 * * *~~2026-11-28T00:00:00-05:00~~2026-12-01T00:00:00-05:00~~2026-11-30T00:00:00-05:00~~    conditions:\n      - type: io.kestra.plugin.core.condition.Expression\n        expression: "{{ (trigger.date | dateAdd(1, 'DAYS', 'dd', 'America/New_York')) == '01' }}"`,
+        `rule_second_wednesday~~second Wednesday of the month~~0 0 * * *~~2026-11-08T00:00:00-05:00~~2026-11-14T00:00:00-05:00~~2026-11-11T00:00:00-05:00~~    conditions:\n      - type: io.kestra.plugin.core.condition.DayWeekInMonth\n        dayOfWeek: WEDNESDAY\n        dayInMonth: SECOND`,
+        `rule_fifth_sunday_present~~fifth Sunday of the month, present~~0 0 29-31 * *~~2026-05-28T00:00:00-04:00~~2026-06-01T00:00:00-04:00~~2026-05-31T00:00:00-04:00~~    conditions:\n      - type: io.kestra.plugin.core.condition.DayWeek\n        dayOfWeek: SUNDAY`,
+        `rule_fifth_sunday_absent~~fifth Sunday of the month, absent~~0 0 29-31 * *~~2026-10-28T00:00:00-04:00~~2026-11-01T00:00:00-04:00~~~~    conditions:\n      - type: io.kestra.plugin.core.condition.DayWeek\n        dayOfWeek: SUNDAY`,
+        `rule_expression_true~~Expression condition control, true~~0 0 * * *~~2026-12-01T00:00:00-05:00~~2026-12-04T00:00:00-05:00~~2026-12-01T00:00:00-05:00,2026-12-02T00:00:00-05:00,2026-12-03T00:00:00-05:00,2026-12-04T00:00:00-05:00~~    conditions:\n      - type: io.kestra.plugin.core.condition.Expression\n        expression: '{{ true }}'`,
+        `rule_expression_false~~Expression condition control, false~~0 0 * * *~~2026-12-01T00:00:00-05:00~~2026-12-04T00:00:00-05:00~~~~    conditions:\n      - type: io.kestra.plugin.core.condition.Expression\n        expression: '{{ false }}'`,
+        `rule_zone_utc_date~~condition date follows UTC at 20:09 local, not the trigger zone~~9 20 * * *~~2026-11-13T00:00:00-05:00~~2026-11-14T23:59:00-05:00~~2026-11-13T20:09:00-05:00~~    conditions:\n      - type: io.kestra.plugin.core.condition.DayWeekInMonth\n        dayOfWeek: SATURDAY\n        dayInMonth: SECOND`,
       ];
       const ruleSrc = await src('s4-rule.yaml');
+      const backfill = async (id, start, end) => {
+        let trigger;
+        await ready(
+          async () => {
+            trigger = await triggerRow(id);
+            return Boolean(trigger);
+          },
+          `Trigger ${id}`,
+          120,
+        );
+        const put = await req('PUT', '/api/v1/main/triggers', {
+          json: { ...trigger, backfill: { start, end, paused: false } },
+        });
+        ok(put, 200, `Backfill ${id}: ${put.text.slice(0, 400)}`);
+        await ready(
+          async () => (await triggerRow(id))?.backfill == null,
+          `Backfill ${id} completion`,
+          240,
+        );
+        await wait(2000);
+        return (await detailsOf(id)).map((x) => [
+          x.state.current,
+          trig(x),
+          triggerIdOf(x),
+        ]);
+      };
       out.rules = [];
-      for (const line of rules) {
-        const [id, kind, cron, expect, block] = line.split('|');
+      for (const line of ruleCases) {
+        const [id, kind, cron, start, end, expected, conditions] =
+          line.split('~~');
+        const expect = expected ? expected.split(',') : [];
         const res = await req('POST', '/api/v1/main/flows', {
           yaml: ruleSrc
             .replaceAll('__ID__', id)
             .replace('__CRON__', cron)
-            .replace('# __CONDITIONS__', block),
+            .replace('# __CONDITIONS__', conditions),
         });
-        const item = [id, kind, cron, expect === '1', res.status];
-        if (res.status !== 200) item.push(res.text.slice(0, 300), null, null);
-        else {
-          await wait(5000);
-          const found = await req(
-            'GET',
-            `/api/v1/main/triggers/search?namespace=campus.spike&flowId=${id}&size=10`,
+        const row = [
+          id,
+          kind,
+          cron,
+          conditions,
+          start,
+          end,
+          expect,
+          res.status,
+          res.status === 200 ? null : res.text.slice(0, 300),
+          [],
+        ];
+        if (res.status === 200) {
+          row[9] = await backfill(id, start, end);
+          assert.deepEqual(
+            row[9].map((x) => x[1]).sort(),
+            [...expect].sort(),
+            `Rule ${id}`,
           );
-          item.push(
-            found.status,
-            Array.isArray(found.body)
-              ? (found.body[0] ?? null)
-              : (found.body?.results?.[0] ?? found.body),
-            null,
+          assert.ok(
+            row[9].every((x) => x[0] === 'SUCCESS'),
+            `Rule ${id} state`,
           );
-        }
-        if (id === 'rule_fifth_sunday') {
           await drop(id);
-          item.push('dropped after registration check');
-          out.rules.push(item);
-          continue;
         }
-        out.rules.push(item);
+        out.rules.push(row);
       }
-      await wait(90000);
-      for (const item of out.rules) {
-        if (item[4] !== 200 || item[7] === 'dropped after registration check')
-          continue;
-        const execs = (
-          await Promise.all(
-            (await list(item[0])).map((x) => get(x.id).catch(() => null)),
-          )
-        ).filter(Boolean);
-        item[7] = execs.length;
-        if (execs.length)
-          item.push(
-            execs.map((x) => [
-              x.id,
-              x.state.current,
-              trig(x),
-              hist(x)[0]?.[1] ?? null,
-            ]),
-          );
-      }
-      out.ruleLog = docker('logs', n.k, '--tail', '600')
-        .split('\n')
-        .filter((line) => line.includes('rule_'))
-        .slice(-40);
       const bad = await req('POST', '/api/v1/main/flows', {
         yaml: apiSrc.replace(`id: ${a}`, 'id: -bad'),
       });
@@ -1019,17 +1079,7 @@ async function main() {
           bad.status === 200 ? null : bad.text.slice(0, 300),
           first.map((x) => [x.id, hist(x)[0]?.[1] ?? null, trig(x)]),
         ],
-        perType: [
-          perAddMs,
-          perAdded?.revision ?? null,
-          perUpdateMs,
-          perUpdated?.revision ?? null,
-          (perFlow.body?.triggers ?? []).length,
-          perFlow.body?.revision ?? null,
-          perRemoveMs,
-          perRemoved.status,
-          await since('s4_per_type', perRemovedAt),
-        ],
+        perType: perTypeOut,
         missed: [
           stopped,
           started,
@@ -1047,9 +1097,12 @@ async function main() {
           ],
           [
             perAddMs,
-            perUpdateMs,
-            perRemoveMs,
-            (perFlow.body?.triggers ?? []).length,
+            perAddSiblingMs,
+            perRemoveSiblingMs,
+            perSiblingAdded?.revision ?? null,
+            perSiblingRemoved?.revision ?? null,
+            triggerIds(perSiblingAdded),
+            triggerIds(perSiblingRemoved),
           ],
           'An API timer moves scheduling into a business service; it is not Kestra orchestration only.',
         ],
@@ -1063,7 +1116,6 @@ async function main() {
     await stop();
   }
 }
-
 main().catch((error) => {
   process.stderr.write(`${redact(error)}\n`);
   process.exitCode = 1;
