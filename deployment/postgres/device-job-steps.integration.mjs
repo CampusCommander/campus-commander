@@ -23,6 +23,15 @@ export async function qualifyDeviceJobSteps({ runtime, migrator }) {
   const seeded = { connection: false, credential: null, principal: null };
   const issuer = 'https://device-job-steps.example.test';
   const otherCustomer = 'C0otherdevicejob';
+  // A valid AES-GCM envelope shape (`cc.google_envelope_valid`, migration 007). The suite never
+  // opens it; the credential read only needs the column to pass its check.
+  const fixtureEnvelope = {
+    format: 1,
+    keyId: 'fixture-key',
+    iv: '0123456789abcdef',
+    tag: '0123456789abcdefghijkl',
+    ciphertext: 'Zml4dHVyZQ',
+  };
   const admin = (text, values = []) =>
     migrator.query(text, values).then((a) => a.rows);
   const adminRow = (text, values = []) =>
@@ -74,7 +83,7 @@ export async function qualifyDeviceJobSteps({ runtime, migrator }) {
       [
         credential,
         connection,
-        JSON.stringify({ v: 1 }),
+        JSON.stringify(fixtureEnvelope),
         '123456',
         'admin@example.org',
       ],
@@ -111,8 +120,8 @@ export async function qualifyDeviceJobSteps({ runtime, migrator }) {
   );
   if (connectionState.envelope === null) {
     await admin(
-      `UPDATE cc.google_credentials SET envelope='{"v":1,"fixture":true}'::jsonb WHERE id=$1`,
-      [connectionState.credential],
+      'UPDATE cc.google_credentials SET envelope=$2::jsonb WHERE id=$1',
+      [connectionState.credential, JSON.stringify(fixtureEnvelope)],
     );
   }
   if (connectionState.delegated_subject === null) {
