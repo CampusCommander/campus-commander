@@ -21,8 +21,8 @@ import type {
 
 /**
  * The step endpoint frame of the job execution design (sections 5 to 7, 9, 14 slice 4). Kestra
- * calls one endpoint per step (decision B). Every file uses the write-once store, every state
- * change uses one 040 function, and a retry answers the recorded state (Kestra spike).
+ * calls one endpoint per step or batch (decision B). Every file uses the write-once store,
+ * every state change uses one 040 function, and a retry answers the recorded state (Kestra spike).
  */
 
 /** The batched step names of the frame. `begin`, `split`, and `finalize` are frame steps. */
