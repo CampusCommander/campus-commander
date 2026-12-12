@@ -270,6 +270,53 @@ test('writeJson writes one document and one trailing newline', async () => {
   });
 });
 
+test('writeJson refuses a value that does not serialize and leaves its path open', async () => {
+  await withRoot(async (location) => {
+    const store = await createJobFileStore({ location });
+    const refused = [
+      ['undefined', undefined],
+      ['function', () => undefined],
+      ['symbol', Symbol('job')],
+      ['toJSON undefined', { toJSON: () => undefined }],
+    ];
+    for (const [name, value] of refused) {
+      const jobId = randomUUID();
+      const path = jobConfigPath(jobId);
+      await assert.rejects(
+        store.writeJson(path, value, 1024),
+        (error) =>
+          error instanceof TypeError &&
+          error.message === 'The job file value is not JSON.',
+        `${name} was published`,
+      );
+      assert.equal(await exists(join(location, 'jobs', path)), false);
+      assert.equal(await exists(join(location, 'jobs', jobId)), false);
+      assert.deepEqual(await readdir(join(location, 'job-staging')), []);
+      const descriptor = await store.writeJson(path, { valid: name }, 1024);
+      assert.equal(descriptor.path, path);
+      assert.deepEqual(await store.readJson(path, 1024), { valid: name });
+    }
+  });
+});
+
+test('writeJson round-trips each value that serializes', async () => {
+  await withRoot(async (location) => {
+    const store = await createJobFileStore({ location });
+    const values = [null, false, 0, '', [], { type: 'deviceUpdate' }];
+    for (const value of values) {
+      const jobId = randomUUID();
+      const path = jobConfigPath(jobId);
+      await store.writeJson(path, value, 1024);
+      assert.equal(
+        await readFile(join(location, 'jobs', path), 'utf8'),
+        `${JSON.stringify(value)}\n`,
+      );
+      assert.deepEqual(await store.readJson(path, 1024), value);
+      assert.deepEqual(await readdir(join(location, 'job-staging')), []);
+    }
+  });
+});
+
 test('a source may be one Uint8Array or an async iterable', async () => {
   await withRoot(async (location) => {
     const store = await createJobFileStore({ location });

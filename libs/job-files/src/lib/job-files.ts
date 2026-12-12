@@ -482,11 +482,14 @@ export async function createJobFileStore(
   return {
     write: store,
     async writeJson(relative, value, maxBytes) {
-      return store(
-        relative,
-        Buffer.from(`${JSON.stringify(value)}\n`, 'utf8'),
-        maxBytes,
-      );
+      // The parse runs first, so a refused path creates no folder or file.
+      parseJobFilePath(relative);
+      const text = JSON.stringify(value);
+      // JSON.stringify answers undefined for a value that is not JSON. The newline would turn
+      // that result into the valid-looking bytes `undefined\n`, published at a write-once path.
+      if (text === undefined)
+        throw new TypeError('The job file value is not JSON.');
+      return store(relative, Buffer.from(`${text}\n`, 'utf8'), maxBytes);
     },
     async openRead(relative) {
       const file = await openStored(relative);
