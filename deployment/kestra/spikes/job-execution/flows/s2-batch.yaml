@@ -1,0 +1,31 @@
+id: s2_batch
+namespace: campus.spike
+concurrency:
+  limit: 3
+  behavior: QUEUE
+inputs:
+  - id: jobId
+    type: STRING
+  - id: jobSeq
+    type: STRING
+  - id: batch
+    type: STRING
+tasks:
+  - id: updateApiData
+    type: io.kestra.plugin.core.http.Request
+    uri: '{{ envs.cc_worker_base_url }}/updateApiData'
+    method: POST
+    contentType: application/json
+    body: '{{ {"jobId": inputs.jobId, "jobSeq": inputs.jobSeq, "batch": inputs.batch, "executionId": execution.id, "step": "updateApiData"} | json }}'
+  - id: verifyApiData
+    type: io.kestra.plugin.core.http.Request
+    uri: '{{ envs.cc_worker_base_url }}/verifyApiData'
+    method: POST
+    contentType: application/json
+    body: '{{ {"jobId": inputs.jobId, "jobSeq": inputs.jobSeq, "batch": inputs.batch, "executionId": execution.id, "step": "verifyApiData"} | json }}'
+  - id: updateEntityCache
+    type: io.kestra.plugin.core.http.Request
+    uri: '{{ envs.cc_worker_base_url }}/updateEntityCache'
+    method: POST
+    contentType: application/json
+    body: '{{ {"jobId": inputs.jobId, "jobSeq": inputs.jobSeq, "batch": inputs.batch, "executionId": execution.id, "step": "updateEntityCache"} | json }}'

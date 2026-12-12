@@ -1,0 +1,15 @@
+id: s3_pause
+namespace: campus.spike
+inputs:
+  - id: caseId
+    type: STRING
+tasks:
+  - id: wait
+    type: io.kestra.plugin.core.flow.Pause
+    pauseDuration: PT2M
+  - id: afterPause
+    type: io.kestra.plugin.core.http.Request
+    uri: '{{ envs.cc_worker_base_url }}/afterPause'
+    method: POST
+    contentType: application/json
+    body: '{{ {"caseId": inputs.caseId, "executionId": execution.id, "step": "afterPause"} | json }}'

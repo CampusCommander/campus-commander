@@ -1,0 +1,15 @@
+id: __ID__
+namespace: campus.spike
+triggers:
+  - id: rule
+    type: io.kestra.plugin.core.trigger.Schedule
+    cron: '__CRON__'
+    timezone: America/New_York
+# __CONDITIONS__
+tasks:
+  - id: mark
+    type: io.kestra.plugin.core.http.Request
+    uri: '{{ envs.cc_worker_base_url }}/rule'
+    method: POST
+    contentType: application/json
+    body: '{{ {"executionId": execution.id, "rule": "__ID__"} | json }}'
