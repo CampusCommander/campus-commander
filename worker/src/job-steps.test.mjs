@@ -846,8 +846,8 @@ test('G5: a cancel before the claim sends nothing and cancels every item', async
   assert.deepEqual(run.spy.sent, []);
   assert.equal(
     run.database.countOf('claim_job_execution_batch'),
-    1,
-    'the cancel stops the request before a round probe',
+    2,
+    'the claim and the finish fence only: no round probe sends a cancelled item',
   );
   const file = await run.store.readJson(
     batchResultsPath(run.jobId, executionId, 'updateApiData', 0),
@@ -882,6 +882,49 @@ test('G5: a cancel between rounds leaves the later rounds unsent', async () => {
     false,
     'no later round file',
   );
+});
+
+test('R2: a cancelled recovery keeps a recorded round success and cancels the unsent item', async () => {
+  const run = await scenario({
+    items: [echoItem(1), echoItem(2)],
+    batchSize: 2,
+    roundSize: 1,
+  });
+  const { executionId } = await beginRun(run);
+  await splitRun(run, executionId);
+  // Attempt 0 claimed the batch and persisted round 1, then died before its final file.
+  await run.database.query(
+    'SELECT cc.claim_job_execution_batch($1,$2,$3,$4,$5) AS result',
+    [run.customerId, executionId, 'updateApiData', 0, 0],
+  );
+  await run.store.writeJson(
+    batchResultsRoundPath(run.jobId, executionId, 'updateApiData', 0, 1),
+    { success: [{ [run.ids[0]]: { value: 'value-1' } }], failure: [] },
+    1_000_000,
+  );
+  run.database.cancel(executionId);
+  assert.deepEqual(await batchCall(run, executionId, 'updateApiData', 0, 1), {
+    outcome: 'cancelled',
+    successCount: 1,
+    failureCount: 1,
+  });
+  assert.deepEqual(run.spy.sent, [], 'no unsent item reaches the handler');
+  const path = batchResultsPath(run.jobId, executionId, 'updateApiData', 0);
+  const file = await run.store.readJson(path, 1_000_000);
+  assert.deepEqual(file.success, [{ [run.ids[0]]: { value: 'value-1' } }]);
+  assert.deepEqual(file.failure, [{ [run.ids[1]]: { error: 'cancelled' } }]);
+  // The confirmed success reaches the cache step, not the cancelled path (decision E).
+  assert.deepEqual(
+    await batchCall(run, executionId, 'updateEntityCache', 0, 0),
+    { outcome: 'succeeded', successCount: 1, failureCount: 1 },
+  );
+  assert.deepEqual(run.spy.applied, [run.ids[0]]);
+  const cache = await run.store.readJson(
+    batchResultsPath(run.jobId, executionId, 'updateEntityCache', 0),
+    1_000_000,
+  );
+  assert.deepEqual(cache.success, [{ [run.ids[0]]: { cached: true } }]);
+  assert.deepEqual(cache.failure, [{ [run.ids[1]]: { error: 'cancelled' } }]);
 });
 
 test('G6: a stale attempt answers 200 stale with no send and no file', async () => {
@@ -1177,6 +1220,136 @@ test('G15: a cache batch whose file exists under a running attempt finishes from
   assert.equal(run.spy.applied.length, applied, 'the file answers the retry');
 });
 
+test('R3/R4: a superseded external attempt answers numeric stale and publishes no file', async () => {
+  const run = await scenario({
+    items: [echoItem(1), echoItem(2)],
+    batchSize: 2,
+    roundSize: 1,
+    afterRound(round) {
+      // Supersede attempt 0 only after its last round, so the finish fence sees the new attempt.
+      if (round !== 2) return;
+      return Promise.resolve(
+        run.database.query(
+          'SELECT cc.claim_job_execution_batch($1,$2,$3,$4,$5) AS result',
+          [run.customerId, executionId, 'updateApiData', 0, 1],
+        ),
+      ).then(() => undefined);
+    },
+  });
+  const { executionId } = await beginRun(run);
+  await splitRun(run, executionId);
+  assert.deepEqual(await batchCall(run, executionId, 'updateApiData', 0, 0), {
+    outcome: 'stale',
+    successCount: 0,
+    failureCount: 0,
+  });
+  assert.equal(
+    await run.store.exists(
+      batchResultsPath(run.jobId, executionId, 'updateApiData', 0),
+    ),
+    false,
+    'a superseded attempt publishes no canonical file',
+  );
+  assert.deepEqual(
+    run.spy.sent,
+    run.ids,
+    'the rounds of the superseded attempt stay recorded',
+  );
+  // The round files of the superseded attempt stay for the higher attempt to resume.
+  for (const round of [1, 2])
+    assert.equal(
+      await run.store.exists(
+        batchResultsRoundPath(
+          run.jobId,
+          executionId,
+          'updateApiData',
+          0,
+          round,
+        ),
+      ),
+      true,
+    );
+  assert.equal(
+    run.database.batchOf(executionId, 'updateApiData', 0).attempt,
+    1,
+    'the higher attempt owns the batch',
+  );
+});
+
+test('R3: a canonical file that appears during apply supplies the finished counts', async () => {
+  const run = await scenario();
+  const spy = run.spy;
+  const base = createEchoJobType(spy);
+  const planted = {
+    success: [{ [run.ids[0]]: { cached: true } }],
+    failure: [{ [run.ids[1]]: { error: 'cache-write-failed' } }],
+  };
+  let raced = false;
+  const definition = {
+    ...base,
+    handlers: {
+      ...base.handlers,
+      updateEntityCache: {
+        input: 'updateApiData',
+        async apply(success) {
+          // Another attempt publishes the canonical cache file before this apply answers.
+          if (!raced) {
+            raced = true;
+            await run.store.writeJson(
+              batchResultsPath(run.jobId, executionId, 'updateEntityCache', 0),
+              planted,
+              1_000_000,
+            );
+          }
+          return {
+            success: success.map((item) => ({
+              [Object.keys(item)[0]]: { cached: true },
+            })),
+            failure: [],
+          };
+        },
+      },
+    },
+  };
+  const frame = new JobStepFrame({
+    database: run.database,
+    store: run.store,
+    types: new Map([[ECHO_TYPE, definition]]),
+  });
+  const call = (step, batch, attempt) =>
+    frame.run(
+      {
+        step,
+        ...run.base,
+        executionId,
+        batch,
+        attempt,
+      },
+      signal(),
+    );
+  const { executionId } = await beginRun(run);
+  await splitRun(run, executionId);
+  await call('updateApiData', 0, 0);
+  assert.deepEqual(await call('updateEntityCache', 0, 0), {
+    outcome: 'succeeded',
+    successCount: 1,
+    failureCount: 1,
+  });
+  assert.equal(raced, true);
+  const batch = run.database.batchOf(executionId, 'updateEntityCache', 0);
+  assert.equal(
+    batch.successCount,
+    1,
+    'the SQL counts come from the canonical file',
+  );
+  assert.equal(batch.failureCount, 1);
+  const file = await run.store.readJson(
+    batchResultsPath(run.jobId, executionId, 'updateEntityCache', 0),
+    1_000_000,
+  );
+  assert.deepEqual(file, planted, 'the canonical bytes stay');
+});
+
 test('G8: a concurrent finalize keeps its file, and the summary records no code', async () => {
   const run = await scenario({
     items: [echoItem(1), echoItem(2)],
@@ -1225,6 +1398,97 @@ test('G8: a concurrent finalize keeps its file, and the summary records no code'
     summary.values[5],
     null,
     'the file of another finalize keeps a null failure code',
+  );
+});
+
+test('R1: an interrupted summary replays through the existing file with its code', async () => {
+  const run = await scenario({
+    items: [echoItem(1), echoItem(2)],
+    batchSize: 1,
+  });
+  const { executionId } = await beginRun(run);
+  await splitRun(run, executionId);
+  const first = await finalizeRun(run, executionId, true);
+  assert.deepEqual(first, {
+    status: 'failed',
+    successCount: 0,
+    failureCount: 2,
+  });
+  assert.equal(run.database.stateOf(executionId).failure, 'interrupted');
+  const path = join(location, 'jobs', resultsPath(run.jobId, executionId));
+  const bytes = await readFile(path, 'utf8');
+  const writes = run.database.writes;
+  // A repeat of the errors branch and a later ordinary finalize both replay the recorded
+  // summary: the frame sends the recorded `interrupted` code, or falls back to it.
+  assert.deepEqual(await finalizeRun(run, executionId, true), first);
+  assert.deepEqual(await finalizeRun(run, executionId), first);
+  assert.equal(await readFile(path, 'utf8'), bytes, 'the file stays');
+  assert.equal(run.database.writes, writes, 'a replay writes nothing');
+  const codes = run.database.calls
+    .filter((call) => call.name === 'finalize_job_execution')
+    .map((call) => call.values[5]);
+  assert.deepEqual(codes, ['interrupted', 'interrupted', null, 'interrupted']);
+});
+
+test('R1: a lost file write replays the code that the racing summary recorded', async () => {
+  const run = await scenario({
+    items: [echoItem(1), echoItem(2)],
+    batchSize: 2,
+  });
+  const { executionId } = await beginRun(run);
+  await splitRun(run, executionId);
+  const path = resultsPath(run.jobId, executionId);
+  const planted = {
+    jobId: run.jobId,
+    executionId,
+    status: 'failed',
+    startedAt: null,
+    finishedAt: new Date().toISOString(),
+    success: [],
+    failure: [{ [run.ids[0]]: { error: 'quota' } }],
+  };
+  let raced = false;
+  const racing = Object.create(run.store);
+  racing.writeJson = async (target, value, max) => {
+    if (target === path && !raced) {
+      raced = true;
+      // The racing finalize commits the summary with the errors-branch code, then its file wins.
+      await run.database.query(
+        'SELECT cc.finalize_job_execution($1,$2,$3,$4,$5,$6) AS result',
+        [run.customerId, executionId, 'failed', 0, 1, 'interrupted'],
+      );
+      await run.store.writeJson(target, planted, max);
+    }
+    return await run.store.writeJson(target, value, max);
+  };
+  const frame = new JobStepFrame({
+    database: run.database,
+    store: racing,
+    types: run.types,
+  });
+  const answer = await frame.run(
+    { step: 'finalize', ...run.base, executionId, failed: true },
+    signal(),
+  );
+  assert.equal(raced, true);
+  assert.deepEqual(answer, {
+    status: 'failed',
+    successCount: 0,
+    failureCount: 1,
+  });
+  assert.equal(run.database.stateOf(executionId).failure, 'interrupted');
+  const summary = run.database.calls
+    .filter((call) => call.name === 'finalize_job_execution')
+    .at(-1);
+  assert.equal(
+    summary.values[5],
+    'interrupted',
+    'the lost-write recovery replays the recorded code',
+  );
+  assert.deepEqual(
+    await run.store.readJson(path, 1_000_000),
+    planted,
+    'the winner bytes stay',
   );
 });
 

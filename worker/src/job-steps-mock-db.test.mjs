@@ -310,10 +310,21 @@ async function createJob(over = {}) {
     roundCalls: 0,
     afterRound: over.afterRound,
   };
+  const base = createEchoJobType(spy);
+  // The overlapping-attempt regressions hold `apply` until the test releases an attempt.
+  const definition = over.cacheApply
+    ? {
+        ...base,
+        handlers: {
+          ...base.handlers,
+          updateEntityCache: { input: 'updateApiData', apply: over.cacheApply },
+        },
+      }
+    : base;
   const frame = new JobStepFrame({
     database: { query: (text, values) => runtime.query(text, values) },
     store,
-    types: new Map([['deviceUpdate', createEchoJobType(spy)]]),
+    types: new Map([['deviceUpdate', definition]]),
   });
   runStep = (input, signal) => frame.run(input, signal);
   return {
@@ -866,5 +877,285 @@ test(
     assert.equal(execution.success_count, 0);
     assert.equal(execution.failure_count, 0);
     assert.ok(terminalStatuses.has(execution.status));
+  },
+);
+
+test(
+  'an interrupted summary replays through HTTP with its recorded code',
+  { timeout: 120_000 },
+  async () => {
+    const job = await createJob({
+      items: [echoItem(1), echoItem(2)],
+      batchSize: 1,
+    });
+    const { executionId } = await beginJob(job);
+    await splitJob(job, executionId);
+    const first = await finalizeJob(job, executionId, true);
+    assert.deepEqual(first, {
+      status: 200,
+      body: { status: 'failed', successCount: 0, failureCount: 2 },
+    });
+    const path = join(folder, 'jobs', resultsPath(job.jobId, executionId));
+    const bytes = await readFile(path, 'utf8');
+    const file = JSON.parse(bytes);
+    assert.deepEqual(file.failure, [
+      { [job.ids[0]]: { error: 'interrupted' } },
+      { [job.ids[1]]: { error: 'interrupted' } },
+    ]);
+    const execution = await executionRow(executionId);
+    assert.equal(execution.status, 'failed');
+    assert.equal(execution.failure, 'interrupted');
+    const settled = await jobState(job.jobId);
+    // The repeat of the errors branch and a later ordinary finalize both replay the recorded
+    // summary: no rewrite, no state call that writes, no publication (R1).
+    assert.deepEqual(await finalizeJob(job, executionId, true), first);
+    assert.deepEqual(await finalizeJob(job, executionId), first);
+    assert.equal(await readFile(path, 'utf8'), bytes, 'the file stays');
+    const after = await jobState(job.jobId);
+    assert.equal(after.publications.length, settled.publications.length);
+    assert.equal(after.revision, settled.revision);
+    const repeated = await executionRow(executionId);
+    assert.equal(repeated.failure, 'interrupted');
+    assert.equal(repeated.success_count, 0);
+    assert.equal(repeated.failure_count, 2);
+  },
+);
+
+test(
+  'an ordinary failed summary records a null code and replays',
+  { timeout: 120_000 },
+  async () => {
+    const job = await createJob({
+      items: [echoItem(1, { fail: 'quota' }), echoItem(2, { fail: 'quota' })],
+      batchSize: 2,
+      roundSize: 2,
+    });
+    const { executionId } = await beginJob(job);
+    await splitJob(job, executionId);
+    assert.equal(
+      (await batchOf(job, executionId, 'updateApiData', 0, 0)).status,
+      200,
+    );
+    assert.equal(
+      (await batchOf(job, executionId, 'updateEntityCache', 0, 0)).status,
+      200,
+    );
+    assert.deepEqual(await finalizeJob(job, executionId), {
+      status: 200,
+      body: { status: 'failed', successCount: 0, failureCount: 2 },
+    });
+    const execution = await executionRow(executionId);
+    assert.equal(execution.status, 'failed');
+    assert.equal(
+      execution.failure,
+      null,
+      'the ordinary failed control keeps a null code',
+    );
+    const settled = await jobState(job.jobId);
+    const path = join(folder, 'jobs', resultsPath(job.jobId, executionId));
+    const bytes = await readFile(path, 'utf8');
+    assert.deepEqual(await finalizeJob(job, executionId), {
+      status: 200,
+      body: { status: 'failed', successCount: 0, failureCount: 2 },
+    });
+    assert.equal(await readFile(path, 'utf8'), bytes);
+    const after = await jobState(job.jobId);
+    assert.equal(after.publications.length, settled.publications.length);
+    assert.equal(after.revision, settled.revision);
+  },
+);
+
+test(
+  'a cancelled recovery keeps a recorded round success and the cache applies it',
+  { timeout: 120_000 },
+  async () => {
+    const job = await createJob({
+      items: [echoItem(1), echoItem(2)],
+      batchSize: 2,
+      roundSize: 1,
+    });
+    const { executionId } = await beginJob(job);
+    await splitJob(job, executionId);
+    // Attempt 0 claimed the batch and persisted round 1, then died before its final file.
+    await one('SELECT cc.claim_job_execution_batch($1,$2,$3,$4,$5) AS result', [
+      customerId,
+      executionId,
+      'updateApiData',
+      0,
+      0,
+    ]);
+    await store.writeJson(
+      batchResultsRoundPath(job.jobId, executionId, 'updateApiData', 0, 1),
+      { success: [{ [job.ids[0]]: { value: 'value-1' } }], failure: [] },
+      1_000_000,
+    );
+    await migrator.query(
+      `UPDATE cc.job_executions SET cancel_requested_at=clock_timestamp(),
+        cancel_requested_by=$2 WHERE execution_id=$1`,
+      [executionId, principal],
+    );
+    assert.deepEqual(await batchOf(job, executionId, 'updateApiData', 0, 1), {
+      status: 200,
+      body: { outcome: 'cancelled', successCount: 1, failureCount: 1 },
+    });
+    assert.deepEqual(job.spy.sent, [], 'no unsent item reaches the handler');
+    const file = JSON.parse(
+      await readFile(
+        join(
+          folder,
+          'jobs',
+          batchResultsPath(job.jobId, executionId, 'updateApiData', 0),
+        ),
+        'utf8',
+      ),
+    );
+    assert.deepEqual(file.success, [{ [job.ids[0]]: { value: 'value-1' } }]);
+    assert.deepEqual(file.failure, [{ [job.ids[1]]: { error: 'cancelled' } }]);
+    // Decision E: the confirmed success must reach the EntityCache.
+    assert.deepEqual(
+      await batchOf(job, executionId, 'updateEntityCache', 0, 0),
+      {
+        status: 200,
+        body: { outcome: 'succeeded', successCount: 1, failureCount: 1 },
+      },
+    );
+    assert.deepEqual(job.spy.applied, [job.ids[0]]);
+    assert.deepEqual(await finalizeJob(job, executionId), {
+      status: 200,
+      body: { status: 'cancelled', successCount: 1, failureCount: 1 },
+    });
+    const execution = await executionRow(executionId);
+    assert.equal(execution.status, 'cancelled');
+  },
+);
+
+/** A promise with its resolve function, for the held cache attempts. */
+function deferred() {
+  let resolve;
+  const promise = new Promise((done) => {
+    resolve = done;
+  });
+  return { promise, resolve };
+}
+
+test(
+  'overlapping cache attempts keep the file and the SQL counts equal in both orders',
+  { timeout: 180_000 },
+  async () => {
+    for (const order of ['superseded-first', 'current-first']) {
+      const gates = new Map();
+      const applied = new Map();
+      const gate = (attempt, outcome) => {
+        const record = {
+          entered: deferred(),
+          released: deferred(),
+          complete: (success) => {
+            const answer = outcome(success);
+            applied.set(
+              attempt,
+              answer.success.map((item) => Object.keys(item)[0]),
+            );
+            return answer;
+          },
+        };
+        gates.set(attempt, record);
+        return record;
+      };
+      gate(0, (success) => ({
+        success: success
+          .slice(0, 1)
+          .map((item) => ({ [Object.keys(item)[0]]: { cached: true } })),
+        failure: success.slice(1).map((item) => ({
+          [Object.keys(item)[0]]: { error: 'cache-write-failed' },
+        })),
+      }));
+      gate(1, (success) => ({
+        success: success.map((item) => ({
+          [Object.keys(item)[0]]: { cached: true },
+        })),
+        failure: [],
+      }));
+      const job = await createJob({
+        items: [echoItem(1), echoItem(2)],
+        batchSize: 2,
+        cacheApply: async (success, context) => {
+          const record = gates.get(context.attempt);
+          record.entered.resolve();
+          await record.released.promise;
+          return record.complete(success);
+        },
+      });
+      const { executionId } = await beginJob(job);
+      await splitJob(job, executionId);
+      assert.equal(
+        (await batchOf(job, executionId, 'updateApiData', 0, 0)).status,
+        200,
+      );
+      // Both attempts pass their claim and enter apply; attempt 1 owns the batch.
+      const first = batchOf(job, executionId, 'updateEntityCache', 0, 0);
+      await gates.get(0).entered.promise;
+      const second = batchOf(job, executionId, 'updateEntityCache', 0, 1);
+      await gates.get(1).entered.promise;
+      let stale;
+      if (order === 'superseded-first') {
+        gates.get(0).released.resolve();
+        stale = await first;
+        gates.get(1).released.resolve();
+        assert.deepEqual(await second, {
+          status: 200,
+          body: { outcome: 'succeeded', successCount: 2, failureCount: 0 },
+        });
+        assert.deepEqual(
+          stale,
+          {
+            status: 200,
+            body: { outcome: 'stale', successCount: 0, failureCount: 0 },
+          },
+          'the superseded finish answers numeric stale (R4)',
+        );
+      } else {
+        gates.get(1).released.resolve();
+        assert.deepEqual(await second, {
+          status: 200,
+          body: { outcome: 'succeeded', successCount: 2, failureCount: 0 },
+        });
+        gates.get(0).released.resolve();
+        assert.deepEqual(
+          await first,
+          {
+            status: 200,
+            body: { outcome: 'done', successCount: 2, failureCount: 0 },
+          },
+          'the superseded finish answers the recorded counts',
+        );
+      }
+      assert.deepEqual(applied.get(0), [job.ids[0]]);
+      assert.deepEqual(applied.get(1), job.ids);
+      const batch = await one(
+        'SELECT * FROM cc.job_execution_batches WHERE execution_id=$1 AND step_name=$2 AND batch=0',
+        [executionId, 'updateEntityCache'],
+      );
+      assert.equal(batch.status, 'succeeded', order);
+      assert.equal(batch.success_count, 2, order);
+      assert.equal(batch.failure_count, 0, order);
+      const file = JSON.parse(
+        await readFile(
+          join(
+            folder,
+            'jobs',
+            batchResultsPath(job.jobId, executionId, 'updateEntityCache', 0),
+          ),
+          'utf8',
+        ),
+      );
+      assert.deepEqual(
+        file,
+        {
+          success: job.ids.map((id) => ({ [id]: { cached: true } })),
+          failure: [],
+        },
+        order,
+      );
+    }
   },
 );
