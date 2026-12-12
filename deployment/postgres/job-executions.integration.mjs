@@ -1,7 +1,11 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { resolve } from 'node:path';
+import { chmod, mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { createJobFileStore, jobConfigPath } from '@campus/job-files';
+import { jobDetailSchema } from '@campus/application-contracts';
 
 /** The workspace root, for the production API modules that the read checks load. */
 const workspace = resolve(import.meta.dirname, '../..');
@@ -35,6 +39,8 @@ export async function qualifyJobExecutions({ runtime, migrator }) {
   const jobs = [];
   const principals = [];
   const seeded = { connection: false, credential: null, principal: null };
+  /** The artifact root of the slice 10a Deprovision detail (review E1). */
+  let artifactsRoot;
   const issuer = 'https://jobs-execution.example.test';
   const timezone = 'America/New_York';
   const otherCustomer = 'C0othercustomer';
@@ -3272,7 +3278,15 @@ export async function qualifyJobExecutions({ runtime, migrator }) {
     const database = {
       connection: { query: (text, values) => runtime.query(text, values) },
     };
-    const reads = new Jobs(database);
+    // The Deprovision detail reads its reason from jobConfig alone (review E1). The root is a
+    // fresh private folder, and every other read of this section reads no file.
+    artifactsRoot = await mkdtemp(join(tmpdir(), 'cc-10a-reads-'));
+    await chmod(artifactsRoot, 0o700);
+    const jobStore = (location) => createJobFileStore({ location });
+    const reads = new Jobs(database, {
+      location: artifactsRoot,
+      store: jobStore,
+    });
     const panel = new JobDetailReads({
       database,
       loader: { load: async () => undefined },
@@ -4084,8 +4098,32 @@ export async function qualifyJobExecutions({ runtime, migrator }) {
             `${entry.action} in the list`,
           );
         // The header and the detail answer the stored action, and the command and status fields
-        // that the action covers read it too. A deprovision detail needs its reason, which a
-        // new-model row keeps in jobConfig (open point 4), so that case stops at the header.
+        // that the action covers read it too. A Deprovision detail reads its reason from the
+        // `options` block of its jobConfig (eng-lead ruling E1). The old reason column stays null,
+        // so a read of the old source cannot answer the contract.
+        const deprovision = rowOf('deprovision');
+        const deprovisionReason = 'DEPROVISION_REASON_RETIRING_DEVICE';
+        await (
+          await jobStore(artifactsRoot)
+        ).writeJson(
+          jobConfigPath(deprovision.job.jobId),
+          {
+            type: 'deviceStatus',
+            createdBy: requester,
+            createdOn: new Date().toISOString(),
+            options: {
+              action: 'deprovision',
+              deprovisionReason,
+              roundSize: 250,
+            },
+            data: { devices: [] },
+            jobId: deprovision.job.jobId,
+            customerId,
+            batchSize: 1,
+            correlationId: randomUUID(),
+          },
+          64 * 1024 * 1024,
+        );
         for (const { entry, job } of rows) {
           const header = await reads.header(
             readerOf(requester),
@@ -4097,7 +4135,6 @@ export async function qualifyJobExecutions({ runtime, migrator }) {
             entry.label,
             `${entry.action} in the header`,
           );
-          if (entry.action === 'deprovision') continue;
           const detail = await reads.detail(
             readerOf(requester),
             customerId,
@@ -4118,7 +4155,62 @@ export async function qualifyJobExecutions({ runtime, migrator }) {
             entry.statusAction ?? null,
             `${entry.action} status action`,
           );
+          assert.equal(
+            detail.deprovisionReason,
+            entry.action === 'deprovision' ? deprovisionReason : null,
+            `${entry.action} deprovision reason`,
+          );
         }
+        // The production controller answers the Deprovision detail, so the response is the HTTP
+        // 200 path that review E1 found refused with 400.
+        const { JobsController } = await load(
+          'api/src/app/jobs/jobs.controller.ts',
+        );
+        const { JobsService } = await load('api/src/app/jobs/jobs.service.ts');
+        const { JobRouteSwitch } = await load(
+          'api/src/app/jobs/job-route-switch.ts',
+        );
+        const service = new JobsService(database, {
+          location: artifactsRoot,
+          store: jobStore,
+        });
+        // `cc.job_reader` requires a jobs or devices grant, so the controller read uses a district
+        // reader. The job was requested by `requester`, and a district reader sees it.
+        const controllerReader = await principal('reads-controller');
+        await grantAt(controllerReader, 'jobs:read', districtScope());
+        const unusedCancel = {
+          cancel: async () => {
+            throw new Error('The R1 check calls no cancel route.');
+          },
+        };
+        const routeSwitch = new JobRouteSwitch({
+          jobs: service,
+          reads: panel,
+          batchCancel: unusedCancel,
+          batchReconcile: {
+            reconcile: async () => {
+              throw new Error('The R1 check calls no reconcile route.');
+            },
+          },
+        });
+        const controller = new JobsController(
+          service,
+          { authorize: async () => undefined },
+          {},
+          routeSwitch,
+        );
+        const controllerAnswer = await controller.detail(
+          { session: readerOf(controllerReader) },
+          deprovision.job.displayId,
+          {},
+        );
+        jobDetailSchema.parse(controllerAnswer);
+        assert.equal(
+          controllerAnswer.deprovisionReason,
+          deprovisionReason,
+          'the controller answers the Deprovision reason',
+        );
+        assert.equal(controllerAnswer.action, 'deprovision-devices');
         // Each action filter compares the stored action of a typed row, and its count matches its
         // page. The old predicate read `u.action` and dropped every typed job.
         for (const { entry, job } of rows) {
@@ -4276,6 +4368,10 @@ export async function qualifyJobExecutions({ runtime, migrator }) {
     return results;
   } finally {
     await clean();
+    if (artifactsRoot)
+      await rm(artifactsRoot, { recursive: true, force: true }).catch(
+        () => undefined,
+      );
     if (seeded.connection) {
       await admin('DELETE FROM cc.google_connection WHERE customer_id=$1', [
         connection,

@@ -8,7 +8,11 @@ import {
   ForbiddenException,
   NotFoundException,
 } from '@nestjs/common';
-import { createJobFileStore, resultsPath } from '@campus/job-files';
+import {
+  createJobFileStore,
+  jobConfigPath,
+  resultsPath,
+} from '@campus/job-files';
 import {
   decodeCursor,
   encodeCursor,
@@ -2591,4 +2595,123 @@ test('a missing results.json answers 503 from the export detail', async (t) => {
       return true;
     },
   );
+});
+
+// ---------------------------------------------------------------------------------------------
+// Slice 10a review E1: the Deprovision detail reads its reason from jobConfig.json alone.
+// ---------------------------------------------------------------------------------------------
+
+const DEPROVISION_REASON = 'DEPROVISION_REASON_RETIRING_DEVICE';
+
+/** One new-model Deprovision job row, with no old detail row and a null old reason column. */
+const deprovisionJobRow = (overrides = {}) =>
+  executionJobRow({
+    display_id: 'STS-900',
+    kind: 'device-status',
+    type: 'deviceStatus',
+    action: 'deprovision',
+    scope_kind: 'devices',
+    ...overrides,
+  });
+
+/** The two statements of a detail read: the header and the step states. */
+const deprovisionDatabase = (stored) =>
+  database([
+    ['FROM cc.job_execution_steps s', []],
+    [
+      'p.display_name AS requested_by_name',
+      (values, text) => [headerRow(text, stored)],
+    ],
+  ]);
+
+test('a new-model Deprovision detail reads its reason from jobConfig', async (t) => {
+  const location = await mkdtemp(join(tmpdir(), 'jobs-detail-deprovision-'));
+  t.after(() => rm(location, { recursive: true, force: true }));
+  const factory = () => createJobFileStore({ location });
+  const stored = deprovisionJobRow();
+  await (
+    await factory()
+  ).writeJson(
+    jobConfigPath(stored.job_id),
+    {
+      type: 'deviceStatus',
+      options: {
+        action: 'deprovision',
+        deprovisionReason: DEPROVISION_REASON,
+        roundSize: 250,
+      },
+      data: { devices: [] },
+    },
+    64 * 1024 * 1024,
+  );
+  const jobs = new Jobs(deprovisionDatabase(stored), {
+    location,
+    store: factory,
+  });
+  const detail = await jobs.detail(session(), 'C0123456', 'STS-900');
+  assert.equal(detail.action, 'deprovision-devices');
+  assert.equal(detail.statusAction, 'deprovision');
+  assert.equal(detail.deprovisionReason, DEPROVISION_REASON);
+});
+
+test('a new-model Deprovision detail answers 503 when jobConfig is missing', async (t) => {
+  const location = await mkdtemp(join(tmpdir(), 'jobs-detail-deprovision-'));
+  t.after(() => rm(location, { recursive: true, force: true }));
+  const stored = deprovisionJobRow();
+  const jobs = new Jobs(deprovisionDatabase(stored), {
+    location,
+    store: () => createJobFileStore({ location }),
+  });
+  await assert.rejects(
+    jobs.detail(session(), 'C0123456', 'STS-900'),
+    (error) => {
+      assert.equal(error.getStatus?.(), 503);
+      assert.deepEqual(error.getResponse(), {
+        reason: 'job-store-unavailable',
+      });
+      return true;
+    },
+  );
+});
+
+test('a new-model Deprovision detail answers 503 when jobConfig holds no valid reason', async (t) => {
+  const location = await mkdtemp(join(tmpdir(), 'jobs-detail-deprovision-'));
+  t.after(() => rm(location, { recursive: true, force: true }));
+  const factory = () => createJobFileStore({ location });
+  const stored = deprovisionJobRow();
+  await (
+    await factory()
+  ).writeJson(
+    jobConfigPath(stored.job_id),
+    { type: 'deviceStatus', options: { deprovisionReason: 'NOT_A_REASON' } },
+    64 * 1024 * 1024,
+  );
+  const jobs = new Jobs(deprovisionDatabase(stored), {
+    location,
+    store: factory,
+  });
+  await assert.rejects(
+    jobs.detail(session(), 'C0123456', 'STS-900'),
+    (error) => {
+      assert.equal(error.getStatus?.(), 503);
+      assert.deepEqual(error.getResponse(), {
+        reason: 'job-store-unavailable',
+      });
+      return true;
+    },
+  );
+});
+
+test('the header of a new-model Deprovision job reads no file', async () => {
+  let reads = 0;
+  const stored = deprovisionJobRow();
+  const jobs = new Jobs(deprovisionDatabase(stored), {
+    store: async () => {
+      reads += 1;
+      throw new Error('the header read a job file');
+    },
+  });
+  const header = await jobs.header(session(), 'C0123456', 'STS-900');
+  assert.equal(header['action'], 'deprovision');
+  assert.equal(reads, 0, 'the header reads no file');
 });
