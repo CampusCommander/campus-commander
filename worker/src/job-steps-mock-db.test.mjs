@@ -169,6 +169,11 @@ before(async () => {
     database: 'cc-app',
     ['password']: secret,
     max: 4,
+    // The production pool deadlines (`worker/src/google-connection.ts`): the claim fence must
+    // survive an awaited publication under the same idle deadline that the worker sets.
+    query_timeout: 5_000,
+    statement_timeout: 5_000,
+    idle_in_transaction_session_timeout: 5_000,
   });
   const credentialId = randomUUID();
   await migrator.query(
@@ -1328,5 +1333,281 @@ test(
     assert.equal(batch.attempt, 0, 'the owner keeps the batch');
     assert.equal(batch.success_count, 1);
     assert.equal(batch.failure_count, 1);
+  },
+);
+
+/**
+ * Hold the canonical write of one cache attempt. The frame's publication transaction must keep
+ * the design 4.3 claim through this write under the production idle deadline (`SET LOCAL`).
+ */
+function holdCanonicalWrite(entered, release) {
+  let held = false;
+  const holding = Object.create(store);
+  holding.writeJson = async (target, value, max) => {
+    if (
+      !held &&
+      typeof target === 'string' &&
+      target.endsWith('/updateEntityCache/batchResults0.json')
+    ) {
+      held = true;
+      entered.resolve();
+      await release.promise;
+    }
+    return await store.writeJson(target, value, max);
+  };
+  return holding;
+}
+
+/** The cache outcome of a superseded attempt: one success and one refusal. */
+function cacheOutcome(success, attempt) {
+  const cached = (item) => ({ [Object.keys(item)[0]]: { cached: true } });
+  if (attempt === 0)
+    return {
+      success: success.slice(0, 1).map(cached),
+      failure: success.slice(1).map((item) => ({
+        [Object.keys(item)[0]]: { error: 'cache-write-failed' },
+      })),
+    };
+  return { success: success.map(cached), failure: [] };
+}
+
+test(
+  'R3: the claim fence outlives the idle deadline and keeps the owner result',
+  { timeout: 180_000 },
+  async () => {
+    const entered = deferred();
+    const release = deferred();
+    let laterApply = false;
+    const clientErrors = [];
+    const onError = (error) => clientErrors.push(error.code);
+    runtime.on('error', onError);
+    let publisherPid;
+    let policy;
+    const database = frameDatabase(runtime, async (client) => {
+      if (publisherPid !== undefined) return;
+      publisherPid = Number(
+        (await client.query('SELECT pg_backend_pid() AS pid')).rows[0].pid,
+      );
+      policy = (await client.query('SHOW idle_in_transaction_session_timeout'))
+        .rows[0].idle_in_transaction_session_timeout;
+    });
+    const job = await createJob({
+      items: [echoItem(1), echoItem(2)],
+      batchSize: 2,
+      store: holdCanonicalWrite(entered, release),
+      database,
+      cacheApply: async (success, context) => {
+        if (context.attempt !== 0) laterApply = true;
+        return cacheOutcome(success, context.attempt);
+      },
+    });
+    const { executionId } = await beginJob(job);
+    await splitJob(job, executionId);
+    assert.equal(
+      (await batchOf(job, executionId, 'updateApiData', 0, 0)).status,
+      200,
+    );
+    const owner = batchOf(job, executionId, 'updateEntityCache', 0, 0);
+    await entered.promise;
+    assert.equal(
+      policy,
+      '5s',
+      'the fixture pool carries the production idle deadline',
+    );
+    // The write holds longer than the five-second idle deadline, with no SQL in between.
+    await new Promise((done) => setTimeout(done, 5_500));
+    const state = (
+      await runtime.query(
+        'SELECT state FROM pg_stat_activity WHERE pid=$1 AND usename=$2',
+        [publisherPid, 'cc-app'],
+      )
+    ).rows[0];
+    assert.equal(
+      state?.state,
+      'idle in transaction',
+      'the publication transaction survives the idle deadline',
+    );
+    assert.deepEqual(
+      clientErrors,
+      [],
+      'the idle deadline terminates no publication session',
+    );
+    // A higher attempt arrives after the deadline and must still wait for the claim.
+    const takeover = batchOf(job, executionId, 'updateEntityCache', 0, 1);
+    try {
+      assert.equal(
+        await eventually(async () => {
+          const row = (
+            await runtime.query(
+              `SELECT $1::int = ANY(pg_blocking_pids(pid)) AS blocked
+                 FROM pg_stat_activity
+                WHERE datname=current_database() AND usename='cc-app'
+                  AND wait_event_type='Lock' AND pid<>$1 LIMIT 1`,
+              [publisherPid],
+            )
+          ).rows[0];
+          return row?.blocked === true;
+        }, 3_000),
+        true,
+        'the takeover claim waits after the idle deadline',
+      );
+    } finally {
+      release.resolve();
+    }
+    assert.deepEqual(await owner, {
+      status: 200,
+      body: { outcome: 'succeeded', successCount: 1, failureCount: 1 },
+    });
+    assert.deepEqual(await takeover, {
+      status: 200,
+      body: { outcome: 'done', successCount: 1, failureCount: 1 },
+    });
+    assert.equal(laterApply, false, 'the waiting attempt applies nothing');
+    // The other completion order: a caller that arrives after the publication.
+    assert.deepEqual(
+      await batchOf(job, executionId, 'updateEntityCache', 0, 2),
+      {
+        status: 200,
+        body: { outcome: 'done', successCount: 1, failureCount: 1 },
+      },
+    );
+    assert.equal(laterApply, false);
+    const file = JSON.parse(
+      await readFile(
+        join(
+          folder,
+          'jobs',
+          batchResultsPath(job.jobId, executionId, 'updateEntityCache', 0),
+        ),
+        'utf8',
+      ),
+    );
+    assert.deepEqual(
+      file,
+      {
+        success: [{ [job.ids[0]]: { cached: true } }],
+        failure: [{ [job.ids[1]]: { error: 'cache-write-failed' } }],
+      },
+      'the canonical file carries the owner result',
+    );
+    const batch = await one(
+      'SELECT * FROM cc.job_execution_batches WHERE execution_id=$1 AND step_name=$2 AND batch=0',
+      [executionId, 'updateEntityCache'],
+    );
+    assert.equal(batch.status, 'succeeded');
+    assert.equal(batch.attempt, 0, 'the owner keeps the batch');
+    assert.equal(batch.success_count, 1);
+    assert.equal(batch.failure_count, 1);
+    runtime.removeListener('error', onError);
+  },
+);
+
+test(
+  'R3: an older attempt waits on a newer owner publication and keeps the owner result',
+  { timeout: 180_000 },
+  async () => {
+    const entered = deferred();
+    const release = deferred();
+    let laterApply = false;
+    let publisherPid;
+    let policy;
+    const database = frameDatabase(runtime, async (client) => {
+      if (publisherPid !== undefined) return;
+      publisherPid = Number(
+        (await client.query('SELECT pg_backend_pid() AS pid')).rows[0].pid,
+      );
+      policy = (await client.query('SHOW idle_in_transaction_session_timeout'))
+        .rows[0].idle_in_transaction_session_timeout;
+    });
+    const job = await createJob({
+      items: [echoItem(1), echoItem(2)],
+      batchSize: 2,
+      store: holdCanonicalWrite(entered, release),
+      database,
+      cacheApply: async (success, context) => {
+        if (context.attempt === 0) laterApply = true;
+        return context.attempt === 1
+          ? {
+              success: success.map((item) => ({
+                [Object.keys(item)[0]]: { cached: true },
+              })),
+              failure: [],
+            }
+          : {
+              success: [],
+              failure: success.map((item) => ({
+                [Object.keys(item)[0]]: { error: 'cache-write-failed' },
+              })),
+            };
+      },
+    });
+    const { executionId } = await beginJob(job);
+    await splitJob(job, executionId);
+    assert.equal(
+      (await batchOf(job, executionId, 'updateApiData', 0, 0)).status,
+      200,
+    );
+    // Attempt 1 takes over the batch and owns the canonical publication.
+    const owner = batchOf(job, executionId, 'updateEntityCache', 0, 1);
+    await entered.promise;
+    assert.equal(policy, '5s');
+    await new Promise((done) => setTimeout(done, 5_500));
+    // The older attempt arrives after the deadline: its claim waits on the owner's publication.
+    const older = batchOf(job, executionId, 'updateEntityCache', 0, 0);
+    try {
+      assert.equal(
+        await eventually(async () => {
+          const row = (
+            await runtime.query(
+              `SELECT $1::int = ANY(pg_blocking_pids(pid)) AS blocked
+                 FROM pg_stat_activity
+                WHERE datname=current_database() AND usename='cc-app'
+                  AND wait_event_type='Lock' AND pid<>$1 LIMIT 1`,
+              [publisherPid],
+            )
+          ).rows[0];
+          return row?.blocked === true;
+        }, 3_000),
+        true,
+        'the older attempt claim waits on the publication fence',
+      );
+    } finally {
+      release.resolve();
+    }
+    assert.deepEqual(await owner, {
+      status: 200,
+      body: { outcome: 'succeeded', successCount: 2, failureCount: 0 },
+    });
+    assert.deepEqual(await older, {
+      status: 200,
+      body: { outcome: 'done', successCount: 2, failureCount: 0 },
+    });
+    assert.equal(laterApply, false, 'the older attempt applies nothing');
+    const file = JSON.parse(
+      await readFile(
+        join(
+          folder,
+          'jobs',
+          batchResultsPath(job.jobId, executionId, 'updateEntityCache', 0),
+        ),
+        'utf8',
+      ),
+    );
+    assert.deepEqual(
+      file,
+      {
+        success: job.ids.map((id) => ({ [id]: { cached: true } })),
+        failure: [],
+      },
+      'the canonical file carries the newer owner result',
+    );
+    const batch = await one(
+      'SELECT * FROM cc.job_execution_batches WHERE execution_id=$1 AND step_name=$2 AND batch=0',
+      [executionId, 'updateEntityCache'],
+    );
+    assert.equal(batch.status, 'succeeded');
+    assert.equal(batch.attempt, 1, 'the newer owner keeps the batch');
+    assert.equal(batch.success_count, 2);
+    assert.equal(batch.failure_count, 0);
   },
 );
