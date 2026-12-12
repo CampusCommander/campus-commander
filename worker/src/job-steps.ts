@@ -361,13 +361,16 @@ export class JobStepFrame implements JobStepRunner {
     if (!('publication' in claim)) throw new JobStepError(409, 'step-busy');
     // A finished batch answers from its file and sends nothing (design 6.5, guard G3).
     if (await this.options.store.exists(finalPath))
-      return await this.finishFromFile(request, finalPath);
+      return await this.finishBatch(
+        request,
+        await this.readArrays(finalPath),
+        outcomeOf,
+      );
     const items = await this.batchItems(request, definition);
     const rounds = handler.rounds(items, config.options);
     const outcomes = new Map<string, { ok: boolean; item: JobItem }>();
     const cancelled = new Set<string>();
-    // The first claim answers a cancel request before any unsent round. Recorded round files
-    // still supply their outcomes: a cancel changes only the items that were never sent (R2).
+    // The claim's cancel answer covers only unsent items: recorded rounds keep their outcomes (R2).
     let cancelledNow = claim['cancelRequested'] === true;
     for (const [index, group] of rounds.entries()) {
       const roundPath = batchResultsRoundPath(
@@ -430,7 +433,11 @@ export class JobStepFrame implements JobStepRunner {
     if (!('publication' in claim)) throw new JobStepError(409, 'step-busy');
     // An existing cache result finishes the batch without a second apply (guard G15).
     if (await this.options.store.exists(finalPath))
-      return await this.finishFromFile(request, finalPath, () => 'succeeded');
+      return await this.finishBatch(
+        request,
+        await this.readArrays(finalPath),
+        () => 'succeeded',
+      );
     const input = await this.readArrays(inputPath);
     const applied = await handler.apply(input.success, context);
     const arrays: JobStepArrays = {
@@ -454,9 +461,8 @@ export class JobStepFrame implements JobStepRunner {
     const dataStep = definition.steps[0];
     if (dataStep === undefined) throw new JobStepError(409, 'step-unknown');
     const path = resultsPath(request.jobId, request.executionId);
-    // The file is written once. A later call answers its status and counts (guard G8). The
-    // failure code is part of the repeat rule of `cc.finalize_job_execution`, so a replay sends
-    // the recorded code: `interrupted` for an errors-branch summary, null otherwise (R1).
+    // The file is written once (guard G8). A replay sends the recorded failure code (R1):
+    // `interrupted` for an errors-branch summary, null otherwise.
     if (await this.options.store.exists(path)) {
       const file = await this.readResults(path);
       await this.summarize(
@@ -554,9 +560,8 @@ export class JobStepFrame implements JobStepRunner {
       if (!(error instanceof JobFileExistsError)) throw error;
       file = await this.readResults(path);
     }
-    // A call that lost the file race does not know the summary the winner recorded, so it tries
-    // the code of its own call shape first. `summarize` falls back to the other code on a repeat
-    // refusal, which keeps both the existing-file and the concurrent-file paths replayable (R1).
+    // A lost-write call does not know the winner's code: try its own call shape, then the other
+    // code on a repeat refusal, so both recovery paths replay (R1).
     await this.summarize(request, file, file === written ? cause : null);
     return {
       status: file.status,
@@ -788,15 +793,6 @@ export class JobStepFrame implements JobStepRunner {
     ]);
   }
 
-  private async finishFromFile(
-    request: JobStepBatchRequest,
-    path: string,
-    statusFor?: (arrays: JobStepArrays) => 'succeeded' | 'cancelled',
-  ): Promise<JobStepBatchAnswer> {
-    const arrays = await this.readArrays(path);
-    return await this.finishBatch(request, arrays, statusFor ?? outcomeOf);
-  }
-
   private async finishBatch(
     request: JobStepBatchRequest,
     arrays: JobStepArrays,
@@ -808,14 +804,12 @@ export class JobStepFrame implements JobStepRunner {
       request.step,
       request.batch,
     );
-    // The claim is the attempt fence of slice 3 (design 4.3). Read it again before the canonical
-    // file write: a superseded attempt must not publish the write-once batch result (R3).
+    // The claim is the slice 3 attempt fence (design 4.3): re-read it before the canonical write.
     const fence = await this.claim(request);
     const recorded = recordedAnswer(fence);
     if (recorded) return recorded;
     if (fence['outcome'] === 'stale') return zeroAnswer();
-    // An existing canonical file supplies the persisted counts, in either completion order of two
-    // overlapping attempts. The file is write-once, so a lost write keeps its bytes (R3).
+    // The canonical file supplies the persisted counts whenever it exists (R3).
     let canonical = arrays;
     if (await this.options.store.exists(path)) {
       canonical = await this.readArrays(path);
@@ -842,15 +836,15 @@ export class JobStepFrame implements JobStepRunner {
       canonical.success.length,
       canonical.failure.length,
     ]);
-    if (answer['outcome'] === 'done') {
+    // The stale answer of the SQL function holds no counts (040:542-543), so answer zeros (R4).
+    if (answer['outcome'] === 'done' || answer['outcome'] === 'stale') {
+      const outcome = answer['outcome'];
       return {
-        outcome: 'done',
-        successCount: Number(answer['successCount']),
-        failureCount: Number(answer['failureCount']),
+        outcome,
+        successCount: Number(answer['successCount'] ?? 0),
+        failureCount: Number(answer['failureCount'] ?? 0),
       };
     }
-    // The stale answer of the SQL function holds no counts, so answer numeric zeros (R4).
-    if (answer['outcome'] === 'stale') return zeroAnswer();
     return {
       outcome: status,
       successCount: canonical.success.length,
@@ -903,57 +897,29 @@ export class JobStepFrame implements JobStepRunner {
   }
 
   /**
-   * Calls the final summary with the values of the results file. `cc.finalize_job_execution`
-   * compares the failure code on a terminal repeat (040:667-672), and a results file carries no
-   * code, so a call that did not write the file does not know the recorded code. The frame only
-   * ever records `interrupted` (errors branch) or null, so a repeat refusal falls back to the
-   * other code. A terminal execution never changes on either answer, so the fallback is safe.
+   * Calls the final summary with the file values. The SQL repeat rule compares the failure code
+   * (040:667-672) and the file carries none, so a repeat refusal tries the other frame code.
    */
   private async summarize(
     request: JobStepFinalizeRequest,
     file: ResultsFile,
     code: 'interrupted' | null,
   ): Promise<void> {
-    try {
-      await this.finalSummary(
-        request,
+    const write = (value: string | null) =>
+      this.state('cc.finalize_job_execution', [
+        request.customerId,
+        request.executionId,
         file.status,
         file.success.length,
         file.failure.length,
-        code,
-      );
+        value,
+      ]);
+    try {
+      await write(code);
     } catch (error) {
       if (systemCode(error) !== '22023') throw error;
-      const alternate = code === null ? 'interrupted' : null;
-      try {
-        await this.finalSummary(
-          request,
-          file.status,
-          file.success.length,
-          file.failure.length,
-          alternate,
-        );
-      } catch {
-        throw error;
-      }
+      await write(code === null ? 'interrupted' : null);
     }
-  }
-
-  private async finalSummary(
-    request: JobStepFinalizeRequest,
-    status: string,
-    successCount: number,
-    failureCount: number,
-    code: string | null,
-  ): Promise<void> {
-    await this.state('cc.finalize_job_execution', [
-      request.customerId,
-      request.executionId,
-      status,
-      successCount,
-      failureCount,
-      code,
-    ]);
   }
 
   private refusal(request: JobStepRequest, error: unknown): JobStepError {
