@@ -138,6 +138,7 @@ export async function loadMigrations() {
       '037-job-batch-cancel-reconcile',
       '038-device-write-switch',
       '039-ou-scoped-access',
+      '040-job-executions',
     ].map(async (id) => {
       const sql = await readFile(
         new URL(`./migrations/${id}.sql`, import.meta.url),
@@ -543,6 +544,19 @@ export async function migrate(client, { runtimeRole, migrations } = {}) {
         cc.delete_org_unit_collection(uuid,integer,uuid,integer,uuid),
         cc.create_access_assignment(uuid,integer,uuid,uuid,uuid,uuid),
         cc.delete_access_assignment(uuid,integer,uuid,uuid) TO ${role}`);
+    }
+    if (migrations.some(({ id }) => id === '040-job-executions')) {
+      // Design 4.2 to 4.4. The runtime role calls the seven state functions of the new execution
+      // model and holds no privilege on the four new tables: every write goes through a function,
+      // and slice 10 adds the reads (eng-lead ruling 2).
+      await client.query(`GRANT EXECUTE ON FUNCTION
+        cc.create_job_execution(text,uuid,text,text,text[]),
+        cc.start_job_execution_step(text,uuid,text,integer[]),
+        cc.claim_job_execution_batch(text,uuid,text,integer,integer),
+        cc.finish_job_execution_batch(text,uuid,text,integer,integer,text,integer,integer),
+        cc.finish_job_execution_step(text,uuid,text,text),
+        cc.set_job_execution_awaiting(text,uuid,boolean),
+        cc.finalize_job_execution(text,uuid,text,integer,integer,text) TO ${role}`);
     }
   } finally {
     await client.query('SELECT pg_advisory_unlock($1::bigint)', [LOCK]);
