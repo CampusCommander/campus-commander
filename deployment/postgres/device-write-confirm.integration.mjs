@@ -769,6 +769,204 @@ export async function qualifyDeviceWriteConfirm({
     );
 
     await check(
+      'R5: a grant revoked after cc.create_job refuses at the finish check',
+      async () => {
+        const action = await actions.preview(
+          session,
+          current,
+          'deprovision',
+          key,
+          undefined,
+          'DEPROVISION_REASON_RETIRING_DEVICE',
+        );
+        // The trigger holds the confirmation inside `cc.create_job` after the job row insert. A
+        // second session then revokes the bulk-action grant and commits, and the finish check must
+        // read the committed grant again (review round 1 R5).
+        const lockKey = 918273645;
+        const grant = (
+          await migrator.query(
+            'SELECT scope FROM cc.application_grants WHERE principal_id=$1 AND action=$2',
+            [actor, 'devices:bulk-actions'],
+          )
+        ).rows[0];
+        assert.ok(grant, 'the fixture holds the bulk-action grant');
+        const holder = await connect('cc-migrator', 'cc-app');
+        let released = false;
+        const jobsBefore = await readdir(join(artifactDirectory, 'jobs')).catch(
+          () => [],
+        );
+        const beforeStarts = executionStarts.length;
+        await holder.query('SELECT pg_advisory_lock($1::bigint)', [lockKey]);
+        await migrator.query(`
+          CREATE FUNCTION cc.b9c_hold_job_insert() RETURNS trigger LANGUAGE plpgsql AS $$
+          BEGIN
+            PERFORM pg_advisory_xact_lock(918273645);
+            RETURN NEW;
+          END $$;
+          CREATE TRIGGER b9c_hold_job_insert AFTER INSERT ON cc.jobs
+            FOR EACH ROW EXECUTE FUNCTION cc.b9c_hold_job_insert();
+        `);
+        try {
+          // Catch the promise at once, so a failure before the wait is still the assertion.
+          const pending = actions
+            .confirm(
+              session,
+              current,
+              action.previewId,
+              {
+                manifestDigest: action.manifestDigest,
+                acknowledged: true,
+                typedPhrase: 'DEPROVISION',
+              },
+              ['disable', 'reenable', 'deprovision'],
+            )
+            .then(
+              (value) => ({ value, error: null }),
+              (error) => ({ value: null, error }),
+            );
+          let waiting = 0;
+          for (let attempt = 0; attempt < 500 && waiting === 0; attempt += 1) {
+            waiting = (
+              await migrator.query(
+                `SELECT count(*)::integer AS count FROM pg_locks
+                  WHERE locktype='advisory' AND objid::bigint=$1::bigint AND NOT granted`,
+                [lockKey],
+              )
+            ).rows[0].count;
+            if (waiting === 0)
+              await new Promise((resolve) => setTimeout(resolve, 20));
+          }
+          assert.equal(waiting, 1, 'the confirmation waits after cc.create_job');
+          // The second session commits the revocation while the confirmation holds its locks.
+          await migrator.query(
+            'DELETE FROM cc.application_grants WHERE principal_id=$1 AND action=$2',
+            [actor, 'devices:bulk-actions'],
+          );
+          await holder.query('SELECT pg_advisory_unlock($1::bigint)', [lockKey]);
+          released = true;
+          const outcome = await pending;
+          assert.equal(outcome.error?.getStatus?.(), 409);
+          assert.equal(
+            outcome.error?.getResponse?.().reason,
+            'permission-changed',
+          );
+        } finally {
+          if (!released)
+            await holder
+              .query('SELECT pg_advisory_unlock($1::bigint)', [lockKey])
+              .catch(() => undefined);
+          await holder.end().catch(() => undefined);
+          await migrator
+            .query(
+              'DROP TRIGGER b9c_hold_job_insert ON cc.jobs; DROP FUNCTION cc.b9c_hold_job_insert();',
+            )
+            .catch(() => undefined);
+          await migrator
+            .query(
+              `INSERT INTO cc.application_grants(principal_id,action,scope)
+               VALUES($1,$2,$3::jsonb) ON CONFLICT DO NOTHING`,
+              [actor, 'devices:bulk-actions', JSON.stringify(grant.scope)],
+            )
+            .catch(() => undefined);
+        }
+        // The finish refusal rolled back the job row, the link, the file, and the start.
+        assert.equal((await newJobRows(action.previewId)).length, 0);
+        assert.equal(
+          (
+            await migrator.query(
+              'SELECT job_id FROM cc.device_update_previews WHERE preview_id=$1',
+              [action.previewId],
+            )
+          ).rows[0].job_id,
+          null,
+        );
+        assert.equal(executionStarts.length, beforeStarts);
+        assert.deepEqual(
+          (await readdir(join(artifactDirectory, 'jobs')).catch(() => [])).sort(),
+          jobsBefore.sort(),
+          'the refused confirmation writes no job folder',
+        );
+      },
+    );
+
+    await check(
+      'R5: the same wait with a kept grant confirms and starts once',
+      async () => {
+        const action = await actions.preview(
+          session,
+          current,
+          'deprovision',
+          key,
+          undefined,
+          'DEPROVISION_REASON_RETIRING_DEVICE',
+        );
+        const lockKey = 918273645;
+        const holder = await connect('cc-migrator', 'cc-app');
+        let released = false;
+        const beforeStarts = executionStarts.length;
+        await holder.query('SELECT pg_advisory_lock($1::bigint)', [lockKey]);
+        await migrator.query(`
+          CREATE FUNCTION cc.b9c_hold_job_insert() RETURNS trigger LANGUAGE plpgsql AS $$
+          BEGIN
+            PERFORM pg_advisory_xact_lock(918273645);
+            RETURN NEW;
+          END $$;
+          CREATE TRIGGER b9c_hold_job_insert AFTER INSERT ON cc.jobs
+            FOR EACH ROW EXECUTE FUNCTION cc.b9c_hold_job_insert();
+        `);
+        try {
+          const pending = actions
+            .confirm(
+              session,
+              current,
+              action.previewId,
+              {
+                manifestDigest: action.manifestDigest,
+                acknowledged: true,
+                typedPhrase: 'DEPROVISION',
+              },
+              ['disable', 'reenable', 'deprovision'],
+            )
+            .then(
+              (value) => ({ value, error: null }),
+              (error) => ({ value: null, error }),
+            );
+          let waiting = 0;
+          for (let attempt = 0; attempt < 500 && waiting === 0; attempt += 1) {
+            waiting = (
+              await migrator.query(
+                `SELECT count(*)::integer AS count FROM pg_locks
+                  WHERE locktype='advisory' AND objid::bigint=$1::bigint AND NOT granted`,
+                [lockKey],
+              )
+            ).rows[0].count;
+            if (waiting === 0)
+              await new Promise((resolve) => setTimeout(resolve, 20));
+          }
+          assert.equal(waiting, 1, 'the control waits after cc.create_job');
+          await holder.query('SELECT pg_advisory_unlock($1::bigint)', [lockKey]);
+          released = true;
+          const outcome = await pending;
+          assert.equal(outcome.error, null);
+          assert.equal(outcome.value.existing, false);
+        } finally {
+          if (!released)
+            await holder
+              .query('SELECT pg_advisory_unlock($1::bigint)', [lockKey])
+              .catch(() => undefined);
+          await holder.end().catch(() => undefined);
+          await migrator
+            .query(
+              'DROP TRIGGER b9c_hold_job_insert ON cc.jobs; DROP FUNCTION cc.b9c_hold_job_insert();',
+            )
+            .catch(() => undefined);
+        }
+        assert.equal((await newJobRows(action.previewId)).length, 1);
+        assert.equal(executionStarts.length, beforeStarts + 1);
+      },
+    );
+
+    await check(
       'B9c a job file failure answers 503 and keeps the row without an execution',
       async () => {
         const action = await actions.preview(

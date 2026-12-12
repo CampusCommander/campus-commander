@@ -343,16 +343,19 @@ async function createJob(over = {}) {
     afterRound: over.afterRound,
   };
   const base = createEchoJobType(spy);
-  // The overlapping-attempt regressions hold `apply` until the test releases an attempt.
-  const definition = over.cacheApply
-    ? {
-        ...base,
-        handlers: {
-          ...base.handlers,
-          updateEntityCache: { input: 'updateApiData', apply: over.cacheApply },
-        },
-      }
-    : base;
+  // The overlapping-attempt regressions hold `apply` until the test releases an attempt. A verify
+  // case supplies its own definition around the same spy (review round 1 R5).
+  const definition = over.definition
+    ? over.definition(base, spy)
+    : over.cacheApply
+      ? {
+          ...base,
+          handlers: {
+            ...base.handlers,
+            updateEntityCache: { input: 'updateApiData', apply: over.cacheApply },
+          },
+        }
+      : base;
   const frame = new JobStepFrame({
     database: over.database ?? frameDatabase(runtime),
     store: over.store ?? store,
@@ -665,6 +668,113 @@ test(
       ),
     );
     assert.deepEqual(file.failure, [{ [job.ids[1]]: { error: 'quota' } }]);
+  },
+);
+
+/** A definition of the verify kind around the echo steps (review round 1 R5). */
+function verifyDefinition(base) {
+  return {
+    ...base,
+    steps: ['updateApiData', 'verifyApiData', 'updateEntityCache'],
+    resultStep: 'verifyApiData',
+    handlers: {
+      updateApiData: base.handlers.updateApiData,
+      verifyApiData: {
+        input: 'updateApiData',
+        async verify(input) {
+          // Settle every unknown write from a read-back: each input ID answers one success entry.
+          const success = [...input.success];
+          for (const entry of input.failure) {
+            const id = Object.keys(entry)[0];
+            success.push({ [id]: { value: `verified-${id}` } });
+          }
+          return { success, failure: [] };
+        },
+      },
+      updateEntityCache: {
+        input: 'verifyApiData',
+        apply: base.handlers.updateEntityCache.apply,
+      },
+    },
+  };
+}
+
+test(
+  'the verify step settles its input on the real database and feeds the cache step',
+  { timeout: 120_000 },
+  async () => {
+    const job = await createJob({
+      items: [echoItem(1, { fail: 'unknown' }), echoItem(2)],
+      batchSize: 2,
+      definition: verifyDefinition,
+    });
+    const { executionId } = await beginJob(job);
+    const split = await splitJob(job, executionId);
+    assert.deepEqual(split.body, {
+      batches: [0],
+      steps: ['updateApiData', 'verifyApiData', 'updateEntityCache'],
+    });
+    assert.deepEqual(await batchOf(job, executionId, 'updateApiData', 0, 0), {
+      status: 200,
+      body: { outcome: 'succeeded', successCount: 1, failureCount: 1 },
+    });
+    assert.deepEqual(await batchOf(job, executionId, 'verifyApiData', 0, 0), {
+      status: 200,
+      body: { outcome: 'succeeded', successCount: 2, failureCount: 0 },
+    });
+    // The verify result file holds each input ID exactly once, and the cache step reads it.
+    const file = JSON.parse(
+      await readFile(
+        join(
+          folder,
+          'jobs',
+          batchResultsPath(job.jobId, executionId, 'verifyApiData', 0),
+        ),
+        'utf8',
+      ),
+    );
+    assert.deepEqual(file.success.map(Object.keys).flat().sort(), [...job.ids].sort());
+    assert.deepEqual(file.failure, []);
+    assert.deepEqual(await batchOf(job, executionId, 'updateEntityCache', 0, 0), {
+      status: 200,
+      body: { outcome: 'succeeded', successCount: 2, failureCount: 0 },
+    });
+    assert.deepEqual([...job.spy.applied].sort(), [...job.ids].sort());
+    assert.deepEqual(await finalizeJob(job, executionId), {
+      status: 200,
+      body: { status: 'completed', successCount: 2, failureCount: 0 },
+    });
+  },
+);
+
+test(
+  'a verify step without its updateApiData file answers step-input-missing',
+  { timeout: 120_000 },
+  async () => {
+    const job = await createJob({
+      items: [echoItem(1)],
+      batchSize: 1,
+      definition: verifyDefinition,
+    });
+    const { executionId } = await beginJob(job);
+    await splitJob(job, executionId);
+    assert.deepEqual(await batchOf(job, executionId, 'verifyApiData', 0, 0), {
+      status: 409,
+      body: { error: 'step-input-missing' },
+    });
+    // Split starts every step; the refusal writes no verify result file.
+    assert.equal(
+      (await stepRows(executionId)).find(
+        (step) => step.step_name === 'verifyApiData',
+      ).status,
+      'running',
+    );
+    assert.equal(
+      await store.exists(
+        batchResultsPath(job.jobId, executionId, 'verifyApiData', 0),
+      ),
+      false,
+    );
   },
 );
 
