@@ -816,8 +816,21 @@ test('three jobs of four batches hold the pool of three and the per-job limit of
       }),
     });
   }
-  for (const run of runs)
-    await fixture.waitForState(run.executionId, 'SUCCESS');
+  for (const run of runs) await fixture.waitForState(run.executionId, 'SUCCESS');
+  // One job alone may still use at most two of the three pool slots.
+  const alone = randomUUID();
+  await fixture.scenario(alone, {
+    batches: 4,
+    steps: ['updateApiData'],
+    itemsPerBatch: 2,
+    delay: 400,
+  });
+  const aloneExecution = await fixture.start('job_execution', {
+    customerId: 'C0123456',
+    jobId: alone,
+    correlationId: randomUUID(),
+  });
+  await fixture.waitForState(aloneExecution, 'SUCCESS');
   const calls = stepCalls((await fixture.records()).slice(before)).filter(
     (call) => formOf(call) === 'step',
   );
@@ -841,5 +854,5 @@ test('three jobs of four batches hold the pool of three and the per-job limit of
     );
   }
   assert.ok(most <= 3, `${most} batch calls ran together`);
-  assert.equal(calls.length, 12, 'each of the twelve batches ran once');
+  assert.equal(calls.length, 16, 'each of the sixteen batches ran once');
 });
