@@ -215,11 +215,11 @@ It started Kestra and counted the executions whose trigger date is one of the mi
 The "executions created after restart" counter includes the next ordinary minute.
 The recovered and missed counts use the scheduled trigger dates, not that counter.
 
-| Mechanism                                | Add schedule | Update schedule                 | Remove schedule                 | Revision       |
-| ---------------------------------------- | ------------ | ------------------------------- | ------------------------------- | -------------- |
-| One flow per scheduled job               | 14 ms        | 18 ms                           | 9 ms (DELETE)                   | 1 to 2         |
-| One flow per job type with many triggers | 10 ms        | 13 ms (PUT adds one trigger)    | 13 ms (PUT removes one trigger) | 1 to 2 to 3    |
-| API timer that starts executions         | not run      | not run                         | not run                         | not applicable |
+| Mechanism                                | Add schedule | Update schedule              | Remove schedule                 | Revision       |
+| ---------------------------------------- | ------------ | ---------------------------- | ------------------------------- | -------------- |
+| One flow per scheduled job               | 14 ms        | 18 ms                        | 9 ms (DELETE)                   | 1 to 2         |
+| One flow per job type with many triggers | 10 ms        | 13 ms (PUT adds one trigger) | 13 ms (PUT removes one trigger) | 1 to 2 to 3    |
+| API timer that starts executions         | not run      | not run                      | not run                         | not applicable |
 
 The API timer is not implemented.
 It moves scheduling into a business service and leaves Kestra orchestration only.
@@ -236,13 +236,13 @@ The test flows use only a trigger, a cron, and trigger conditions.
 The runner measured each rule with a trigger backfill on the pinned image.
 A backfill window holds past dates, because Kestra pauses a backfill at the trigger's next future date.
 
-| Rule                                   | Mechanism                                                                                                                  | Result                     |
-| -------------------------------------- | -------------------------------------------------------------------------------------------------------------------------- | -------------------------- |
-| Every other Friday from an anchor date | `cron: '0 0 * * 5'` plus `Expression` `{{ (trigger.date.toLocalDate().toEpochDay() - 20763) % 14 == 0 }}`                  | **works with a condition** |
-| First day of the month                 | `cron: '0 0 1 * *'`                                                                                                        | **works**                  |
-| Last day of the month                  | daily cron plus `Expression` `{{ (trigger.date \| dateAdd(1, 'DAYS', 'dd', 'America/New_York')) == '01' }}`                | **works with a condition** |
-| Second Wednesday of the month          | daily cron plus `DayWeekInMonth` with `dayOfWeek: WEDNESDAY` and `dayInMonth: SECOND`                                       | **works with a condition** |
-| Fifth Sunday of the month              | `cron: '0 0 29-31 * *'` plus `DayWeek` with `dayOfWeek: SUNDAY`                                                            | **works with a condition** |
+| Rule                                   | Mechanism                                                                                                   | Result                     |
+| -------------------------------------- | ----------------------------------------------------------------------------------------------------------- | -------------------------- |
+| Every other Friday from an anchor date | `cron: '0 0 * * 5'` plus `Expression` `{{ (trigger.date.toLocalDate().toEpochDay() - 20763) % 14 == 0 }}`   | **works with a condition** |
+| First day of the month                 | `cron: '0 0 1 * *'`                                                                                         | **works**                  |
+| Last day of the month                  | daily cron plus `Expression` `{{ (trigger.date \| dateAdd(1, 'DAYS', 'dd', 'America/New_York')) == '01' }}` | **works with a condition** |
+| Second Wednesday of the month          | daily cron plus `DayWeekInMonth` with `dayOfWeek: WEDNESDAY` and `dayInMonth: SECOND`                       | **works with a condition** |
+| Fifth Sunday of the month              | `cron: '0 0 29-31 * *'` plus `DayWeek` with `dayOfWeek: SUNDAY`                                             | **works with a condition** |
 
 The evidence:
 
@@ -269,11 +269,11 @@ A rule at another local time needs a condition that compares against the trigger
 
 ### Q1, Q6, and Q10
 
-| Question              | Ruling                                                        | Observed                                                                                                                         |
-| --------------------- | ------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------- |
+| Question              | Ruling                                                        | Observed                                                                                                                      |
+| --------------------- | ------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------- |
 | Q1 schedule mechanism | one `Schedule` trigger and one `Subflow` per scheduled job    | holds for a plain cron and for every tested rule kind with trigger conditions; conditions use the UTC date away from midnight |
-| Q6 concurrency        | one install-wide pool of 3, a per-job limit of 2, and `QUEUE` | holds; the queue is not FIFO                                                                                                     |
-| Q10 command polls     | `LoopUntil` with a wait inside the execution, up to 30 days   | holds; `P30D` is accepted and 720 rounds need about 193 KB of execution detail                                                   |
+| Q6 concurrency        | one install-wide pool of 3, a per-job limit of 2, and `QUEUE` | holds; the queue is not FIFO                                                                                                  |
+| Q10 command polls     | `LoopUntil` with a wait inside the execution, up to 30 days   | holds; `P30D` is accepted and 720 rounds need about 193 KB of execution detail                                                |
 
 ## CI decision
 
