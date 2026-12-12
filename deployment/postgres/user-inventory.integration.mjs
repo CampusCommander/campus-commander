@@ -823,7 +823,7 @@ export async function qualifyUserInventory({
     );
 
     await check(
-      'a user cancel and a purge touch only the user state, and retention keeps a named header',
+      'a user cancel and a purge touch only the user state, and the purge keeps a named header',
       async () => {
         const userRequester = await createPrincipal('k7-user-requester', [
           district('users:read'),
@@ -998,6 +998,7 @@ export async function qualifyUserInventory({
              clock_timestamp()-interval '8 days','interrupted')`,
           [named, customer, userRequester, generation, randomUUID()],
         );
+        jobs.push(named);
         await migrator.query(
           `UPDATE cc.user_sync_state SET sync_id=$1,sync_actor=$2,sync_generation=$3,
              sync_expires_at=clock_timestamp()+interval '1 minute' WHERE customer_id=$4`,
@@ -1011,21 +1012,21 @@ export async function qualifyUserInventory({
             ])
           )?.job_id,
           named,
-          'Retention keeps the header that the user state names.',
+          'The purge keeps the header that the user state names.',
         );
         await migrator.query(
           'UPDATE cc.user_sync_state SET sync_id=NULL,sync_actor=NULL,sync_generation=NULL,sync_expires_at=NULL WHERE customer_id=$1',
           [customer],
         );
         await result('SELECT cc.purge_jobs($1,$2) AS result', [customer, 1000]);
-        const goneNamed = await adminRow(
+        const keptNamed = await adminRow(
           'SELECT job_id FROM cc.jobs WHERE job_id=$1',
           [named],
         );
         assert.equal(
-          goneNamed,
-          undefined,
-          'An unnamed header older than seven days leaves.',
+          keptNamed?.job_id,
+          named,
+          'An unnamed header stays as well (design section 5.2).',
         );
       },
     );

@@ -380,7 +380,8 @@ function finishedJob(extra = {}) {
     name: 'devices-for-editing-EXP-001.csv',
     // node-postgres answers a bigint column as text.
     sizeBytes: String(bytes.length),
-    expiresAt: new Date(Date.now() + 30 * 24 * 60 * 60 * 1000),
+    // The file never expires (design section 5.2).
+    expiresAt: null,
     ...extra,
   };
 }
@@ -735,15 +736,13 @@ test('a download before the file publishes answers 409', async () => {
   assert.equal(answer.headers.get('content-disposition'), null);
 });
 
-test('a download after the expiry answers 410', async () => {
+test('a ready file with a null expiry streams with its bytes', async () => {
   reset();
-  const expiredAt = at(-24 * HOUR);
-  jobs.set('EXP-001', finishedJob({ expiresAt: new Date(expiredAt) }));
+  jobs.set('EXP-001', finishedJob({ expiresAt: null }));
   const answer = await get('/api/devices/exports/EXP-001/file');
-  assert.equal(answer.status, 410, JSON.stringify(answer.body));
-  assert.equal(answer.body.reason, 'export-expired');
-  assert.equal(answer.body.expiresAt, expiredAt);
-  assert.equal(reads, 0, 'An expired file opens no artifact.');
+  assert.equal(answer.status, 200, JSON.stringify(answer.body));
+  assert.deepEqual(Buffer.from(answer.body), bytes);
+  assert.equal(reads, 1, 'A ready file opens its artifact.');
 });
 
 test("another customer's file answers 404", async () => {

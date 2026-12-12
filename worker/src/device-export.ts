@@ -72,7 +72,8 @@ export interface DeviceExportCsvFile {
   sizeBytes: number;
   rows: number;
   columns: number;
-  expiresAt: string;
+  /** The file never expires, so the finish records a null expiry (design section 5.2). */
+  expiresAt: string | null;
 }
 
 /** The facts of a Sheet export (design section 6, step 7). A Sheet never expires. */
@@ -619,7 +620,7 @@ export class DeviceExportJobs {
     try {
       await this.store.remove(descriptor);
     } catch {
-      // The purge removes an unreferenced staging file after the retention (design section 4).
+      // A failed removal leaves the staging file, and no job holds it (design section 5.2).
     }
   }
 
@@ -642,8 +643,7 @@ export class DeviceExportJobs {
   /**
    * Finish one run and answer what the job header holds. A definitive refusal keeps no published
    * file, so this run removes the file it published. A failed call is ambiguous: the commit may
-   * have landed, so the file stays, and the purge removes an unreferenced artifact (design
-   * section 4).
+   * have landed, so the file stays (design section 5.2).
    */
   private async end(
     lease: readonly [string, string, string],
@@ -858,8 +858,8 @@ export class DeviceExportJobs {
       );
     } catch (error) {
       // A staged file never outlives a refused request (design section 5). A published file
-      // stays when the finish call itself failed, because the commit may have landed, and the
-      // purge removes an unreferenced artifact (design section 4).
+      // stays when the finish call itself failed, because the commit may have landed
+      // (design section 5.2).
       if (!published) await this.remove(descriptor);
       throw error;
     } finally {

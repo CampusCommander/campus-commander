@@ -400,7 +400,7 @@ export async function qualifyDeviceInventory({ runtime, migrator, issuer }) {
       detail('entity-sync-changed'),
     );
     await check(
-      'the purge removes an abandoned refresh job after 7 days and keeps a write job',
+      'the purge keeps an abandoned refresh job after 7 days',
       async () => {
         const abandonedId = randomUUID();
         await result(
@@ -425,25 +425,21 @@ export async function qualifyDeviceInventory({ runtime, migrator, issuer }) {
           "UPDATE cc.jobs SET finished_at=finished_at-interval '8 days' WHERE job_id=$1",
           [abandonedId],
         );
-        assert.ok(
-          (await result('SELECT cc.purge_jobs($1,$2) AS result', [
-            customer,
-            100,
-          ])) >= 1,
-        );
+        await result('SELECT cc.purge_jobs($1,$2) AS result', [customer, 100]);
         assert.equal(
           await result(
             'SELECT count(*)::int AS result FROM cc.jobs WHERE job_id=$1',
             [abandonedId],
           ),
-          0,
+          1,
+          'Job metadata stays indefinitely (design section 5.2).',
         );
       },
     );
 
-    // A job that no batch finishes ends as interrupted after two hours. The purge reaps it a week later.
+    // A job that no batch finishes ends as interrupted after two hours, and its row stays.
     await check(
-      'the purge ends jobs unfinished after two hours and reaps them a week later',
+      'the purge ends jobs unfinished after two hours and keeps them a week later',
       async () => {
         const stuckId = randomUUID();
         await result(
@@ -474,13 +470,12 @@ export async function qualifyDeviceInventory({ runtime, migrator, issuer }) {
           "UPDATE cc.jobs SET finished_at=finished_at-interval '8 days' WHERE job_id=$1",
           [stuckId],
         );
+        await result('SELECT cc.purge_jobs($1,$2) AS result', [customer, 100]);
+        assert.equal((await stuck()).failure, 'interrupted');
         assert.ok(
-          (await result('SELECT cc.purge_jobs($1,$2) AS result', [
-            customer,
-            100,
-          ])) >= 1,
+          (await stuck()).finished_at instanceof Date,
+          'The row stays eight days after it ended.',
         );
-        assert.equal(await stuck(), undefined);
       },
     );
 

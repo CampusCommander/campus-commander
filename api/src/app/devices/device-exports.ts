@@ -2,7 +2,6 @@ import {
   BadRequestException,
   ConflictException,
   ForbiddenException,
-  GoneException,
   NotFoundException,
   ServiceUnavailableException,
   UnprocessableEntityException,
@@ -29,7 +28,6 @@ import {
   parseSelection,
   selectionStorageKey,
 } from '../entity-kit/entity-selection';
-import { measuredAt } from './device-updates';
 import { logSwallowedError } from '../error-log';
 
 /**
@@ -152,7 +150,6 @@ export class DeviceExports {
   private readonly storage: ExportsStorage;
   private readonly orchestration: ExportsOrchestration;
   private readonly drive: ExportsDrive;
-  private readonly clock: () => number;
 
   constructor(
     database: ExportsDatabase,
@@ -160,14 +157,12 @@ export class DeviceExports {
     storage: ExportsStorage,
     orchestration: ExportsOrchestration,
     drive: ExportsDrive,
-    clock: () => number = () => Date.now(),
   ) {
     this.database = database;
     this.cache = cache;
     this.storage = storage;
     this.orchestration = orchestration;
     this.drive = drive;
-    this.clock = clock;
   }
 
   private async selection(session: SessionResponse, key: DeviceSelectionKey) {
@@ -287,11 +282,6 @@ export class DeviceExports {
     const artifactId = row['file_artifact_id'];
     if (typeof artifactId !== 'string')
       throw new ConflictException({ reason: 'export-not-ready' });
-    const expiresAt = measuredAt(row['file_expires_at']);
-    if (expiresAt === null)
-      throw new ConflictException({ reason: 'export-not-ready' });
-    if (Date.parse(expiresAt) <= this.clock())
-      throw new GoneException({ reason: 'export-expired', expiresAt });
     let stream: AsyncIterable<Buffer>;
     try {
       stream = await this.storage.openRead(artifactId);

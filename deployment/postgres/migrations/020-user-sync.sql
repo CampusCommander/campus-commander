@@ -467,7 +467,8 @@ BEGIN
 END;
 $$;
 
--- The purge keeps write jobs. Refresh jobs leave after seven days, previews and overlays when they lapse.
+-- The purge keeps every job row: job metadata stays indefinitely (design section 5.2). It closes an
+-- unfinished refresh as interrupted, and it removes lapsed previews and overlays.
 -- It repeats the 017 definition with the state row of each entity: a live user sync is interrupted only
 -- when its own lease lapsed, and a header either sync state names stays for its replacement request.
 CREATE OR REPLACE FUNCTION cc.purge_jobs(p_customer text,p_limit integer) RETURNS integer
@@ -536,49 +537,6 @@ BEGIN
     IF FOUND THEN PERFORM cc.record_job_change(job.job_id,true); END IF;
   END LOOP;
   now_at:=clock_timestamp();
-  -- Refresh jobs leave with their detail, batch, and target rows. A write job never leaves.
-  -- S1 (round 6, R6-12): the state rows are already held. Every retention candidate takes its header, then
-  -- the clock, and it rechecks its eligibility under those locks. The deletion itself stays allowed.
-  -- R1-F2 (B2b round 2): the header that either sync state names stays. A replacement request locks and
-  -- validates that header, so a purge never leaves a state naming a missing header.
-  FOR candidate IN SELECT j.job_id FROM cc.jobs j WHERE j.customer_id=p_customer AND j.kind='inventory-refresh' AND
-      j.finished_at IS NOT NULL AND j.finished_at<now_at-interval '7 days' AND
-      j.job_id IS DISTINCT FROM state.sync_id AND j.job_id IS DISTINCT FROM user_state.sync_id
-      ORDER BY j.finished_at LIMIT p_limit LOOP
-    SELECT * INTO job FROM cc.jobs j WHERE j.job_id=candidate AND j.customer_id=p_customer FOR UPDATE;
-    IF job.job_id IS NULL OR job.finished_at IS NULL THEN CONTINUE; END IF;
-    now_at:=clock_timestamp();
-    IF job.finished_at>=now_at-interval '7 days' THEN CONTINUE; END IF;
-    DELETE FROM cc.jobs WHERE job_id=candidate;
-    removed:=removed+1;
-  END LOOP;
-  -- An import line table and an export target list leave 30 days after the file job ends (design
-  -- section 3). The header, the mode, and the plan state stay with the job; a write job never leaves.
-  -- S1: the header locks before the clock, and the detail row locks after the header.
-  now_at:=clock_timestamp();
-  FOR candidate IN SELECT j.job_id FROM cc.jobs j WHERE j.customer_id=p_customer AND
-      j.kind IN ('device-export','device-import') AND j.finished_at IS NOT NULL AND
-      j.finished_at<now_at-interval '30 days' AND (
-        EXISTS(SELECT 1 FROM cc.device_export_targets t WHERE t.job_id=j.job_id) OR
-        EXISTS(SELECT 1 FROM cc.device_import_changes c WHERE c.job_id=j.job_id) OR
-        EXISTS(SELECT 1 FROM cc.device_import_rejections r WHERE r.job_id=j.job_id) OR
-        EXISTS(SELECT 1 FROM cc.device_import_warnings w WHERE w.job_id=j.job_id))
-      ORDER BY j.finished_at,j.job_id LIMIT p_limit LOOP
-    SELECT * INTO job FROM cc.jobs j WHERE j.job_id=candidate AND j.customer_id=p_customer FOR UPDATE;
-    IF job.job_id IS NULL OR job.finished_at IS NULL THEN CONTINUE; END IF;
-    now_at:=clock_timestamp();
-    IF job.finished_at>=now_at-interval '30 days' THEN CONTINUE; END IF;
-    IF job.kind='device-import' THEN
-      PERFORM 1 FROM cc.device_import_jobs i WHERE i.job_id=job.job_id FOR UPDATE;
-      DELETE FROM cc.device_import_changes WHERE job_id=job.job_id;
-      DELETE FROM cc.device_import_rejections WHERE job_id=job.job_id;
-      DELETE FROM cc.device_import_warnings WHERE job_id=job.job_id;
-    ELSE
-      PERFORM 1 FROM cc.device_export_jobs e WHERE e.job_id=job.job_id FOR UPDATE;
-      DELETE FROM cc.device_export_targets WHERE job_id=job.job_id;
-    END IF;
-    removed:=removed+1;
-  END LOOP;
   -- An unconfirmed preview leaves 24 hours after its expiry, with its targets.
   DELETE FROM cc.device_update_previews WHERE customer_id=p_customer AND job_id IS NULL AND
     expires_at<now_at-interval '24 hours';

@@ -1863,23 +1863,34 @@ test('a revalidation creates a job from the stored file of the named job', async
   assert.equal(discarded.length, 0, 'A moved link keeps its file.');
 });
 
-test('a file past its retention answers 410 and creates no job', async () => {
+test('a file row with a past retention_until revalidates', async () => {
   reset();
   jobs.set('IMP-001', importJob());
-  const expiresAt = at(-DAY).toISOString();
   artifacts.set(jobId, {
     id: 'artifact-IMP-001',
     size_bytes: '2048',
-    retention_until: expiresAt,
+    retention_until: at(-DAY),
   });
+  createResult = {
+    outcome: 'created',
+    receipt: {
+      jobId: newJobId,
+      displayId: 'IMP-002',
+      status: 'accepted',
+      mode: 'sync-all-rows',
+      name: 'devices.csv',
+      sizeBytes: 2048,
+    },
+  };
   const answer = await post('/api/devices/imports/IMP-001/revalidate', {});
-  assert.equal(answer.status, 410, JSON.stringify(answer.body));
-  assert.deepEqual(answer.body, {
-    reason: 'source-expired',
-    expiresAt,
-  });
-  assert.equal(createStatement(), undefined);
-  assert.equal(starts.length, 0);
+  assert.equal(answer.status, 201, JSON.stringify(answer.body));
+  assert.equal(answer.body.displayId, 'IMP-002');
+  assert.equal(
+    createStatement().values[9],
+    'artifact-IMP-001',
+    'The new job links the kept file.',
+  );
+  assert.equal(starts.length, 1);
 });
 
 test('a job without a stored file answers 410', async () => {

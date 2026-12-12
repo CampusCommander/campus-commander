@@ -461,9 +461,9 @@ export async function qualifyDeviceWriteJobs({
       return false;
     };
 
-    // Retention. A write job stays; a refresh job leaves a week after it finishes.
+    // Retention. A write job stays, and so does a refresh job (design section 5.2).
     await check(
-      'write jobs stay, refresh jobs and their targets leave after seven days, previews and overlays when they lapse',
+      'write jobs, refresh jobs, and their targets stay after seven days, and previews and overlays leave when they lapse',
       async () => {
         const write = await planJob({ devices: ['a1'] });
         const writtenAt = new Date();
@@ -520,16 +520,11 @@ export async function qualifyDeviceWriteJobs({
             clock_timestamp()-interval '1 hour')`,
           [customer, write.jobId],
         );
-        assert.ok(
-          (await result('SELECT cc.purge_jobs($1,$2) AS result', [
-            customer,
-            100,
-          ])) >= 1,
-        );
+        await result('SELECT cc.purge_jobs($1,$2) AS result', [customer, 100]);
         assert.equal(await countJobs('cc.jobs', write.jobId), 1);
-        assert.equal(await countJobs('cc.jobs', refresh), 0);
-        assert.equal(await countJobs('cc.job_targets', refresh), 0);
-        assert.equal(await countJobs('cc.entity_sync_jobs', refresh), 0);
+        assert.equal(await countJobs('cc.jobs', refresh), 1);
+        assert.equal(await countJobs('cc.job_targets', refresh), 2);
+        assert.equal(await countJobs('cc.entity_sync_jobs', refresh), 1);
         const closed = await jobRow(lapsed.id);
         assert.equal(closed.status, 'failed');
         assert.equal(closed.failure, 'interrupted');
@@ -3263,7 +3258,7 @@ export async function qualifyDeviceWriteJobs({
     };
 
     await ruleCheck(
-      'S1 full-sync retention takes the sync state before it deletes the header',
+      'S1 purge takes the sync state before it reads a refresh header',
       async () => {
         const candidate = await makeRetentionSync();
         const before = await jobRow(candidate);
@@ -3285,74 +3280,22 @@ export async function qualifyDeviceWriteJobs({
           assert.equal(
             answer.code,
             '55P03',
-            'A full-sync retention writer must take the sync state before the header.',
+            'A full-sync purge must take the sync state before a header.',
           );
         } finally {
           await holder.query('ROLLBACK').catch(() => undefined);
           await Promise.allSettled([holder.end(), purge.end()]);
         }
         assert.deepEqual(await jobRow(candidate), before);
-        // The control: with the state row free, retention still deletes the completed sync.
+        // The control: with the state row free, the purge still keeps the completed sync header.
         await result('SELECT cc.purge_jobs($1,$2) AS result', [customer, 100]);
         assert.equal(
           await result(
             'SELECT count(*)::int AS result FROM cc.jobs WHERE job_id=$1',
             [candidate],
           ),
-          0,
-          'Retention still deletes a completed full sync after seven days.',
-        );
-      },
-    );
-
-    await ruleCheck(
-      'S1 full-sync retention rechecks its candidate after the state wait',
-      async () => {
-        const candidate = await makeRetentionSync();
-        const holder = await connect('cc-migrator', 'cc-app');
-        const purge = await connect('cc-migrator', 'cc-app');
-        let run = null;
-        let removed = null;
-        try {
-          const holderPid = await pidOf(holder);
-          const purgePid = await pidOf(purge);
-          await holder.query('BEGIN');
-          await holder.query(
-            'SELECT 1 FROM cc.device_sync_state WHERE customer_id=$1 FOR UPDATE',
-            [customer],
-          );
-          run = purge.query('SELECT cc.purge_jobs($1,$2) AS result', [
-            customer,
-            100,
-          ]);
-          run.catch(() => undefined);
-          assert.equal(
-            await waitsFor(purgePid, holderPid),
-            true,
-            'The purge waits for the sync state row.',
-          );
-          // A concurrent retention session removes the candidate during the wait.
-          await holder.query('DELETE FROM cc.jobs WHERE job_id=$1', [
-            candidate,
-          ]);
-          await holder.query('COMMIT');
-          removed = (await run).rows[0].result;
-        } finally {
-          await holder.query('ROLLBACK').catch(() => undefined);
-          if (run) await run.catch(() => undefined);
-          await Promise.allSettled([holder.end(), purge.end()]);
-        }
-        assert.equal(
-          removed,
-          0,
-          'A candidate removed in the wait is not deleted or counted again.',
-        );
-        assert.equal(
-          await result(
-            'SELECT count(*)::int AS result FROM cc.jobs WHERE job_id=$1',
-            [candidate],
-          ),
-          0,
+          1,
+          'The purge keeps every job header (design section 5.2).',
         );
       },
     );
@@ -3541,7 +3484,7 @@ export async function qualifyDeviceWriteJobs({
     };
 
     await ruleCheck(
-      'R1-F1 a purge that closes and deletes refresh jobs does not deadlock a full-sync claim',
+      'R1-F1 a purge that closes a refresh job and keeps it does not deadlock a full-sync claim',
       async () => {
         const retained = await purgeAgainstClaim(async () => {
           const old = await makeRefresh(['r1f1-old'], 1);
@@ -3555,10 +3498,9 @@ export async function qualifyDeviceWriteJobs({
           );
           return old;
         });
-        assert.equal(
+        assert.ok(
           await jobRow(retained),
-          undefined,
-          'Retention still deletes the old refresh job.',
+          'The purge keeps the old refresh job.',
         );
       },
     );
@@ -3609,7 +3551,7 @@ export async function qualifyDeviceWriteJobs({
     );
 
     await ruleCheck(
-      'R1-F2 retention keeps the full-sync header that the sync state names, and a replacement request succeeds',
+      'the purge keeps the full-sync header that the sync state names, and a replacement request succeeds',
       async () => {
         await closeRunningSyncs();
         const sync = await requestAs(reader);
@@ -3639,10 +3581,9 @@ export async function qualifyDeviceWriteJobs({
         assert.equal(replacement.state.status, 'running');
         assert.equal((await syncStateRow()).sync_id, replacement.id);
         await result(purgeSql, [customer, 100]);
-        assert.equal(
+        assert.ok(
           await jobRow(sync.id),
-          undefined,
-          'Retention deletes the old header once the state names its replacement.',
+          'The purge keeps the old header after the state names its replacement.',
         );
         await closeRunningSyncs();
       },

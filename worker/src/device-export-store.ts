@@ -9,9 +9,6 @@ import type { Pool } from 'pg';
  * calls it makes, so a test supplies a fake store.
  */
 
-/** The retention of an export file comes from the store (design section 4). */
-const DAY_MS = 86_400_000;
-
 /** One streamed stage. The size and the digest are computed while the chunks arrive. */
 export interface DeviceExportStreamManifest {
   /** The payload version of the file. */
@@ -26,8 +23,8 @@ export interface DeviceExportDescriptor {
   schemaVersion: number;
   sizeBytes: number;
   sha256: string;
-  /** The instant the store removes the file. The export finish records it. */
-  expiresAt: string;
+  /** The file never expires (design section 5.2), so the finish records a null expiry. */
+  expiresAt: string | null;
 }
 
 export interface DeviceExportStore {
@@ -57,7 +54,7 @@ export interface DeviceArtifactStore
     DeviceArtifactReader {
   /**
    * Stage one JSON stream inside the caller's database transaction, with a null retention
-   * (addendum sections 2.5 and 6.3). The caller removes the file of a rolled-back attempt with
+   * (design section 5.2). The caller removes the file of a rolled-back attempt with
    * `discardStaged`.
    */
   stageStreamWithin(
@@ -95,12 +92,12 @@ export type DeviceArtifactTransaction = <T>(
 
 interface ArtifactStore {
   stageStream(
-    manifest: DeviceExportStreamManifest & { retentionUntil: string },
+    manifest: DeviceExportStreamManifest,
     source: AsyncIterable<Buffer>,
   ): Promise<Omit<DeviceExportDescriptor, 'expiresAt'>>;
   stageStreamWithin(
     client: DeviceArtifactTransactionClient,
-    manifest: DeviceExportStreamManifest & { retentionUntil: string | null },
+    manifest: DeviceExportStreamManifest,
     source: AsyncIterable<Buffer>,
   ): Promise<DeviceArtifactDescriptor>;
   publish(descriptor: unknown): Promise<unknown>;
@@ -117,8 +114,6 @@ interface ArtifactStore {
 }
 
 interface StorageModule {
-  /** The retention of an export file, an import upload, a report, and a plan. */
-  ARTIFACT_RETENTION_DAYS: number;
   createArtifactStore(options: {
     pool: Pool;
     root: string;
@@ -134,8 +129,8 @@ export interface DeviceExportStoreOptions {
 }
 
 /**
- * The store of one worker process. The retention deadline is computed here, so the stage and the
- * finish record the same expiry (design section 4).
+ * The store of one worker process. The file never expires, so the stage and the finish record a
+ * null expiry (design section 5.2).
  */
 export async function createDeviceExportStore(
   options: DeviceExportStoreOptions,
@@ -151,25 +146,15 @@ export async function createDeviceExportStore(
   });
   return {
     async stageStream(manifest, source) {
-      const expiresAt = new Date(
-        Date.now() + module.ARTIFACT_RETENTION_DAYS * DAY_MS,
-      ).toISOString();
-      const descriptor = await store.stageStream(
-        { ...manifest, retentionUntil: expiresAt },
-        source,
-      );
-      return { ...descriptor, expiresAt };
+      const descriptor = await store.stageStream(manifest, source);
+      return { ...descriptor, expiresAt: null };
     },
     publish: (descriptor) => store.publish(descriptor),
     remove: (descriptor) => store.remove(descriptor),
     stageStreamWithin: (client, manifest, source) =>
-      // A result version that a later publish replaces gets its retention from the trigger
-      // (card B5a), so the stage itself keeps a null retention (addendum section 2.5).
-      store.stageStreamWithin(
-        client,
-        { ...manifest, retentionUntil: null },
-        source,
-      ),
+      // A result version that a later publish replaces keeps a null retention too, because no
+      // retention exists (design section 5.2).
+      store.stageStreamWithin(client, manifest, source),
     discardStaged: (descriptor) => store.discardStaged(descriptor),
     openRead: (artifactId) => store.openRead(artifactId),
     close: () => store.close(),
