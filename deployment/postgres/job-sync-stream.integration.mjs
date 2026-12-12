@@ -360,5 +360,7 @@ export async function qualifyJobSyncStream({ runtime, migrator, issuer }) {
   }
 
   await finish();
-  return results;
+  if (failures.length > 0)
+    throw new Error(`Sync stream checks failed: ${failures.join(' | ')}`);
+  return [...results, ...failures];
 }
