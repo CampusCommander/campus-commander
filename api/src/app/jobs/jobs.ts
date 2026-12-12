@@ -269,9 +269,21 @@ function planStateOf(
 }
 
 /**
+ * The stored action of one job row (eng-lead ruling on open point 4). A new-model row holds the
+ * write-once `cc.jobs.action` that `cc.create_job` writes, and it holds no detail row. An old row
+ * keeps the detail source of its kind: `cc.device_update_jobs.action` for a write job, and the
+ * category plan action. Every read statement projects the detail action as `detail_action`, so the
+ * two sources never share one column name (review R1).
+ */
+function storedActionOf(row: Record<string, unknown>): unknown {
+  const typed = row['type'] !== null && row['type'] !== undefined;
+  return typed ? row['action'] : (row['detail_action'] ?? row['action']);
+}
+
+/**
  * The job action of one header row. The kind decides first, then the write action, the category plan
- * action, or the value job. A category job stores `action=null` in `cc.jobs`, so its plan row names
- * the action (card J4).
+ * action, or the value job. A typed category row stores its action in `cc.jobs.action`, and an old
+ * category row stores it in its plan row (card J4).
  */
 function actionOf(row: Record<string, unknown>): JobAction {
   const kind = String(row['kind']);
@@ -281,11 +293,18 @@ function actionOf(row: Record<string, unknown>): JobAction {
   // The one import job stores `import-changes` in its detail row (IMP-2 addendum E1).
   if (kind === 'device-import-apply') return 'apply-device-import';
   if (kind === 'user-attribute-update') return 'set-attributes';
-  if (kind === 'user-schema-change')
+  if (kind === 'user-schema-change') {
+    // A typed category row reads the stored action. An old row reads the plan row, which holds no
+    // value for a typed row (review R1).
+    const typed = row['type'] !== null && row['type'] !== undefined;
+    const categoryAction = typed ? row['action'] : row['plan_action'];
     return (
-      categoryActions[String(row['plan_action'])] ?? 'update-device-annotations'
+      categoryActions[String(categoryAction)] ?? 'update-device-annotations'
     );
-  return writeActions[String(row['action'])] ?? 'update-device-annotations';
+  }
+  return (
+    writeActions[String(storedActionOf(row))] ?? 'update-device-annotations'
+  );
 }
 
 /**
@@ -1066,16 +1085,30 @@ export interface JobsOptions {
 }
 
 /**
- * Latest activity of one new-model job (ruling 3). The counts read the latest execution, and a
- * new-model row holds no per-item samples, so both lists stay empty. A cancelled job keeps its
- * failure count, which the activity panel reads for attention (ruling 7).
+ * Latest activity of one new-model job (ruling 3). The failed count reads the same mapped progress
+ * rule as the summary (review R2): a terminal execution counts its own two counters, and another
+ * execution counts the batch sums of the result step of its type. A new-model row holds no per-item
+ * samples, so both lists stay empty. A cancelled job keeps its failure count, which the activity
+ * panel reads for attention (ruling 7).
  */
 export function executionLatestActivity(
   job: Record<string, unknown>,
+  reads: Readonly<Record<string, JobTypeRead>> = JOB_TYPE_READS,
 ): JobLatestActivity {
+  const status = String(job['execution_status'] ?? 'accepted');
+  const counts = executionProgressCounts(
+    {
+      type: job['type'] == null ? null : String(job['type']),
+      terminal: TERMINAL_EXECUTION_STATUSES.has(status),
+      successCount: counted(job['execution_success_count']),
+      failureCount: counted(job['execution_failure_count']),
+      steps: executionStepsOf(job),
+    },
+    reads,
+  );
   return {
     at: measuredAt(job['changed_at']),
-    failed: { count: counted(job['execution_failure_count']), operations: [] },
+    failed: { count: counts.failed, operations: [] },
     unknown: { count: 0, operations: [] },
   };
 }
@@ -1173,16 +1206,21 @@ export class Jobs {
           .map((action) => storedActions[action])
           .filter((action): action is string => action !== undefined);
         if (stored.length > 0)
+          // A typed row reads the stored action of `cc.jobs.action`; an old row keeps the detail
+          // row (review R1).
           where.push(
-            `(j.kind NOT IN ('device-command','device-status') OR u.action=ANY(${add(stored)}::text[]))`,
+            `(j.kind NOT IN ('device-command','device-status') OR ` +
+              `(CASE WHEN j.type IS NOT NULL THEN j.action ELSE u.action END)=ANY(${add(stored)}::text[]))`,
           );
-        // The three category actions share one kind. The plan row narrows each single action.
+        // The three category actions share one kind. The stored action narrows each single action
+        // of a typed row, and the plan row narrows an old row (review R1).
         const categoryPlan = filters.action
           .map((action) => categoryActions[action])
           .filter((action): action is JobAction => action !== undefined);
         if (categoryPlan.length > 0)
           where.push(
-            `(j.kind<>'user-schema-change' OR catp.action=ANY(${add(categoryPlan)}::text[]))`,
+            `(j.kind<>'user-schema-change' OR ` +
+              `(CASE WHEN j.type IS NOT NULL THEN j.action ELSE catp.action END)=ANY(${add(categoryPlan)}::text[]))`,
           );
       }
       // The entity type of the job names what the count counts (document A section 5).
@@ -1229,7 +1267,7 @@ export class Jobs {
     )[0];
     const pageQuery = build(true);
     const rows = await this.rows(
-      `SELECT j.*, x.*, u.action, u.device_count, p.display_name AS requested_by_name,
+      `SELECT j.*, x.*, u.action AS detail_action, u.device_count, p.display_name AS requested_by_name,
         cb.display_name AS cancel_requested_by_name,
         xcb.display_name AS execution_cancel_requested_by_name,
         catp.action AS plan_action,
@@ -1294,7 +1332,7 @@ export class Jobs {
         `SELECT j.*, x.*, p.display_name AS requested_by_name,
           cb.display_name AS cancel_requested_by_name,
           xcb.display_name AS execution_cancel_requested_by_name,
-          u.confirmed_by, u.action, u.device_count, c.changes, pr.deprovision_reason,
+          u.confirmed_by, u.action AS detail_action, u.device_count, c.changes, pr.deprovision_reason,
           catp.action AS plan_action,
           COALESCE(catp.body->>'displayName', catp.phrase) AS plan_scope_name,
           catp.body AS plan_body,
@@ -1385,6 +1423,8 @@ export class Jobs {
     if (!job) throw new NotFoundException({ reason: 'job-not-found' });
     const now = Date.now();
     const executionJob = job['type'] !== null && job['type'] !== undefined;
+    // The command and status detail fields read the same stored action as the label (review R1).
+    const storedAction = storedActionOf(job);
     const planState = planStateOf(job, now);
     // Only an executed plan holds jobs and results. An open, cancelled, or expired plan holds none.
     const executed =
@@ -1410,18 +1450,18 @@ export class Jobs {
       previewDisplayId: job['preview_display_id'] ?? null,
       changes: job['changes'] ?? null,
       commandType:
-        job['action'] === 'reboot'
+        storedAction === 'reboot'
           ? 'REBOOT'
-          : job['action'] === 'wipe-users'
+          : storedAction === 'wipe-users'
             ? 'WIPE_USERS'
-            : job['action'] === 'powerwash'
+            : storedAction === 'powerwash'
               ? 'REMOTE_POWERWASH'
               : null,
       statusAction:
-        job['action'] === 'disable' ||
-        job['action'] === 'reenable' ||
-        job['action'] === 'deprovision'
-          ? job['action']
+        storedAction === 'disable' ||
+        storedAction === 'reenable' ||
+        storedAction === 'deprovision'
+          ? storedAction
           : null,
       deprovisionReason: job['deprovision_reason'] ?? null,
       targetOrgUnitPaths: job['target_org_unit_paths'] ?? null,
@@ -1497,7 +1537,7 @@ export class Jobs {
       correlationId: job['correlation_id'],
       // A new-model job answers the counts of its latest execution, without samples (ruling 3).
       latestActivity: executionJob
-        ? executionLatestActivity(job)
+        ? executionLatestActivity(job, this.reads)
         : latestActivity(job, [], [], String(job['display_id'])),
     });
   }

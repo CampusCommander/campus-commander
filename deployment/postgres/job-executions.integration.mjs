@@ -3265,7 +3265,7 @@ export async function qualifyJobExecutions({ runtime, migrator }) {
     // read runs as the runtime role through the production Jobs and JobDetailReads. Guards G1 to
     // G8, G12, and G14. Check G13 above holds the grant of Ruling 1.
     // -------------------------------------------------------------------------------------------
-    const [{ Jobs }, { JobDetailReads }] = await Promise.all([
+    const [{ Jobs, jobSummary }, { JobDetailReads }] = await Promise.all([
       load('api/src/app/jobs/jobs.ts'),
       load('api/src/app/jobs/job-detail-reads.ts'),
     ]);
@@ -3386,6 +3386,45 @@ export async function qualifyJobExecutions({ runtime, migrator }) {
         status === 'failed' ? 'network-failure' : null,
       );
       return execution;
+    };
+    /**
+     * One typed job row, written as `cc.create_job` writes it: a stored `cc.jobs.action` and no old
+     * detail row. Review R1 needs the action source of a typed row alone.
+     */
+    const typedJob = async ({
+      kind,
+      type,
+      action,
+      prefix,
+      entityType = 'device',
+      requestedBy = requester,
+      created = null,
+    }) => {
+      const jobId = randomUUID();
+      display += 1;
+      const displayId = `${prefix}-${display}`;
+      await admin(
+        `INSERT INTO cc.jobs(job_id,display_id,customer_id,kind,scope_kind,entity_type,status,
+          requested_by,generation,correlation_id,target_count,type,workflow,config_path,action,
+          created_at)
+         VALUES($1,$2,$3,$4,'devices',$5,'accepted',$6,1,$7,3,$8,'job_execution',$9,$10,
+           COALESCE($11::timestamptz,clock_timestamp()))`,
+        [
+          jobId,
+          displayId,
+          customerId,
+          kind,
+          entityType,
+          requestedBy,
+          randomUUID(),
+          type,
+          `${jobId}/jobConfig.json`,
+          action,
+          created,
+        ],
+      );
+      jobs.push(jobId);
+      return { jobId, displayId };
     };
 
     await check(
@@ -3929,6 +3968,298 @@ export async function qualifyJobExecutions({ runtime, migrator }) {
           [job.jobId],
         );
         assert.equal(stored.cancel_requested_at, null);
+      },
+    );
+
+    await check(
+      'R1: a typed job answers its stored action in the list, the detail, the panel, the filters, and the cancel answer',
+      async () => {
+        const cases = [
+          {
+            kind: 'device-command',
+            type: 'deviceCommand',
+            action: 'reboot',
+            prefix: 'CMD',
+            label: 'reboot-devices',
+            commandType: 'REBOOT',
+          },
+          {
+            kind: 'device-command',
+            type: 'deviceCommand',
+            action: 'wipe-users',
+            prefix: 'CMD',
+            label: 'wipe-user-data',
+            commandType: 'WIPE_USERS',
+          },
+          {
+            kind: 'device-command',
+            type: 'deviceCommand',
+            action: 'powerwash',
+            prefix: 'CMD',
+            label: 'powerwash-devices',
+            commandType: 'REMOTE_POWERWASH',
+          },
+          {
+            kind: 'device-status',
+            type: 'deviceStatus',
+            action: 'disable',
+            prefix: 'STS',
+            label: 'disable-devices',
+            statusAction: 'disable',
+          },
+          {
+            kind: 'device-status',
+            type: 'deviceStatus',
+            action: 'reenable',
+            prefix: 'STS',
+            label: 'reenable-devices',
+            statusAction: 'reenable',
+          },
+          {
+            kind: 'device-status',
+            type: 'deviceStatus',
+            action: 'deprovision',
+            prefix: 'STS',
+            label: 'deprovision-devices',
+            statusAction: 'deprovision',
+          },
+          {
+            kind: 'user-schema-change',
+            type: 'userSchemaChange',
+            action: 'create-category',
+            prefix: 'CAT',
+            entityType: 'user',
+            label: 'create-category',
+          },
+          {
+            kind: 'user-schema-change',
+            type: 'userSchemaChange',
+            action: 'edit-category',
+            prefix: 'CAT',
+            entityType: 'user',
+            label: 'edit-category',
+          },
+          {
+            kind: 'user-schema-change',
+            type: 'userSchemaChange',
+            action: 'delete-category',
+            prefix: 'CAT',
+            entityType: 'user',
+            label: 'delete-category',
+          },
+        ];
+        const rows = [];
+        for (const entry of cases)
+          rows.push({ entry, job: await typedJob(entry) });
+        const rowOf = (action) =>
+          rows.find(({ entry }) => entry.action === action);
+        // Every typed job holds no old detail row, so only `cc.jobs.action` can name its action.
+        const oldDetails = await adminRow(
+          `SELECT ((SELECT count(*) FROM cc.device_update_jobs WHERE job_id=ANY($1::uuid[]))
+            + (SELECT count(*) FROM cc.user_schema_change_jobs WHERE job_id=ANY($1::uuid[])))::int AS n`,
+          [rows.map(({ job }) => job.jobId)],
+        );
+        assert.equal(
+          oldDetails.n,
+          0,
+          'every typed job holds no old detail row',
+        );
+        // One row of each panel list carries a stored action: Running, Waiting, and Recent.
+        await startRunningJob(rowOf('reboot').job);
+        await finishJob(rowOf('create-category').job, 'completed', 3, 0);
+        const page = await reads.list(
+          readerOf(requester),
+          customerId,
+          {},
+          undefined,
+          100,
+        );
+        const labels = new Map(
+          page.jobs.map((job) => [job.displayId, job.action]),
+        );
+        for (const { entry, job } of rows)
+          assert.equal(
+            labels.get(job.displayId),
+            entry.label,
+            `${entry.action} in the list`,
+          );
+        // The header and the detail answer the stored action, and the command and status fields
+        // that the action covers read it too. A deprovision detail needs its reason, which a
+        // new-model row keeps in jobConfig (open point 4), so that case stops at the header.
+        for (const { entry, job } of rows) {
+          const header = await reads.header(
+            readerOf(requester),
+            customerId,
+            job.displayId,
+          );
+          assert.equal(
+            jobSummary(header).action,
+            entry.label,
+            `${entry.action} in the header`,
+          );
+          if (entry.action === 'deprovision') continue;
+          const detail = await reads.detail(
+            readerOf(requester),
+            customerId,
+            job.displayId,
+          );
+          assert.equal(
+            detail.action,
+            entry.label,
+            `${entry.action} in the detail`,
+          );
+          assert.equal(
+            detail.commandType,
+            entry.commandType ?? null,
+            `${entry.action} command type`,
+          );
+          assert.equal(
+            detail.statusAction,
+            entry.statusAction ?? null,
+            `${entry.action} status action`,
+          );
+        }
+        // Each action filter compares the stored action of a typed row, and its count matches its
+        // page. The old predicate read `u.action` and dropped every typed job.
+        for (const { entry, job } of rows) {
+          const filtered = await reads.list(
+            readerOf(requester),
+            customerId,
+            { action: [entry.label] },
+            undefined,
+            100,
+          );
+          assert.ok(
+            filtered.jobs.some((answer) => answer.displayId === job.displayId),
+            `${entry.label} filter includes its typed job`,
+          );
+          assert.ok(
+            filtered.jobs.every((answer) => answer.action === entry.label),
+            `${entry.label} filter answers that action alone`,
+          );
+          assert.equal(
+            filtered.matching,
+            filtered.jobs.length,
+            `${entry.label} count matches its page`,
+          );
+        }
+        // The three panel queries read the stored action of their rows.
+        const activity = await panel.activity(readerOf(requester), customerId);
+        assert.equal(
+          activity.running.jobs.find(
+            (job) => job.displayId === rowOf('reboot').job.displayId,
+          )?.action,
+          'reboot-devices',
+          'Running reads the stored action',
+        );
+        assert.equal(
+          activity.waiting.jobs.find(
+            (job) => job.displayId === rowOf('powerwash').job.displayId,
+          )?.action,
+          'powerwash-devices',
+          'Waiting reads the stored action',
+        );
+        assert.equal(
+          activity.recent.jobs.find(
+            (job) => job.displayId === rowOf('create-category').job.displayId,
+          )?.action,
+          'create-category',
+          'Recent reads the stored action',
+        );
+        // The cancel answer derives its summary from the header, so it reads the stored action too.
+        const { JobExecutionCancel } = await load(
+          'api/src/app/jobs/job-execution-cancel.ts',
+        );
+        const cancel = new JobExecutionCancel({ database, jobs: reads });
+        const answer = await cancel.cancel(
+          readerOf(requester),
+          customerId,
+          rowOf('reboot').job.displayId,
+          randomUUID(),
+        );
+        assert.equal(answer.action, 'reboot-devices', 'the cancel answer');
+        assert.notEqual(answer.cancelRequest, null);
+      },
+    );
+
+    await check(
+      'R2: a running detail reads the mapped result-step failure count in Latest activity',
+      async () => {
+        const job = await typedJob({
+          kind: 'device-update',
+          type: 'deviceUpdate',
+          action: 'annotated-location',
+          prefix: 'UPD',
+        });
+        const execution = await createExecution(job.jobId, {
+          steps: ['verifyApiData'],
+        });
+        await startStep(execution.executionId, 'verifyApiData', [3]);
+        await claimBatch(execution.executionId, 'verifyApiData', 0, 0);
+        await finishBatch(
+          execution.executionId,
+          'verifyApiData',
+          0,
+          0,
+          'failed',
+          2,
+          1,
+        );
+        // The execution header counters stay 0 until finalization, so the summary and Latest
+        // activity must read the batch sums of the result step.
+        const headerCounts = await adminRow(
+          'SELECT success_count,failure_count FROM cc.job_executions WHERE execution_id=$1',
+          [execution.executionId],
+        );
+        assert.equal(headerCounts.success_count, 0);
+        assert.equal(headerCounts.failure_count, 0);
+        const detail = await reads.detail(
+          readerOf(requester),
+          customerId,
+          job.displayId,
+        );
+        assert.equal(detail.status, 'running');
+        assert.equal(detail.progress.succeeded, 2);
+        assert.equal(detail.progress.failed, 1);
+        assert.equal(
+          detail.latestActivity.failed.count,
+          1,
+          'Latest activity reads the result step while the execution runs',
+        );
+        assert.equal(detail.latestActivity.unknown.count, 0);
+        assert.deepEqual(detail.latestActivity.failed.operations, []);
+        // Terminal control: the execution's own counts decide after finalization.
+        await finishStep(execution.executionId, 'verifyApiData', 'succeeded');
+        await finalizeExecution(
+          execution.executionId,
+          'completed-with-errors',
+          2,
+          1,
+        );
+        const done = await reads.detail(
+          readerOf(requester),
+          customerId,
+          job.displayId,
+        );
+        assert.equal(done.status, 'completed-with-errors');
+        assert.equal(done.progress.failed, 1);
+        assert.equal(done.latestActivity.failed.count, 1);
+        // No-execution control: a typed job before its first execution counts nothing.
+        const created = await typedJob({
+          kind: 'device-update',
+          type: 'deviceUpdate',
+          action: 'annotated-location',
+          prefix: 'UPD',
+        });
+        const empty = await reads.detail(
+          readerOf(requester),
+          customerId,
+          created.displayId,
+        );
+        assert.equal(empty.status, 'accepted');
+        assert.equal(empty.progress.succeeded, 0);
+        assert.equal(empty.progress.failed, 0);
+        assert.equal(empty.latestActivity.failed.count, 0);
       },
     );
 

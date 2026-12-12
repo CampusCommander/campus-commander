@@ -13,6 +13,7 @@ import {
   decodeCursor,
   encodeCursor,
   executionJobSummary,
+  executionLatestActivity,
   jobOperation,
   jobSummary,
   latestActivity,
@@ -1861,7 +1862,7 @@ test('each command and status action filter narrows its stored action in both qu
       } else {
         assert.ok(
           text.includes(
-            "(j.kind NOT IN ('device-command','device-status') OR u.action=ANY($5::text[]))",
+            "(j.kind NOT IN ('device-command','device-status') OR (CASE WHEN j.type IS NOT NULL THEN j.action ELSE u.action END)=ANY($5::text[]))",
           ),
         );
         assert.deepEqual(values[4], selection.stored);
@@ -1896,7 +1897,11 @@ test('the filter reboot-devices excludes a Powerwash job', async () => {
     ['reboot-devices'],
   );
   // The kind selects every command job, and the stored action removes the Powerwash job.
-  assert.ok(db.calls[0][0].includes('u.action=ANY($5::text[])'));
+  assert.ok(
+    db.calls[0][0].includes(
+      '(CASE WHEN j.type IS NOT NULL THEN j.action ELSE u.action END)=ANY($5::text[])',
+    ),
+  );
   assert.deepEqual(db.calls[0][1][4], ['reboot']);
   assert.deepEqual(db.calls[1][1][4], ['reboot']);
 });
@@ -2327,6 +2332,118 @@ test('a row without a type answers the summary of the old pipeline unchanged', (
   });
   // A row with the new-model columns at null takes the same branch.
   assert.deepEqual(jobSummary(jobRow({ type: null })), summary);
+});
+
+test('a typed row names its stored action and an old row keeps its detail source', () => {
+  // A typed category row reads the stored `cc.jobs.action`; its plan row is absent (review R1).
+  assert.equal(
+    jobSummary(
+      executionJobRow({
+        kind: 'user-schema-change',
+        type: 'userSchemaChange',
+        action: 'edit-category',
+        plan_action: null,
+      }),
+    ).action,
+    'edit-category',
+  );
+  // An old row keeps the plan action unchanged.
+  assert.equal(
+    jobSummary(
+      jobRow({
+        kind: 'user-schema-change',
+        action: null,
+        plan_action: 'delete-category',
+      }),
+    ).action,
+    'delete-category',
+  );
+  // An old write row reads the detail column, which the statements alias as `detail_action`. The
+  // null `cc.jobs.action` of an old row never decides its label.
+  assert.equal(
+    jobSummary(
+      jobRow({
+        kind: 'device-command',
+        action: null,
+        detail_action: 'powerwash',
+      }),
+    ).action,
+    'powerwash-devices',
+  );
+  // A typed write row reads `cc.jobs.action`, and a null detail column does not overwrite it.
+  assert.equal(
+    jobSummary(
+      executionJobRow({
+        kind: 'device-status',
+        type: 'deviceStatus',
+        action: 'deprovision',
+        detail_action: null,
+      }),
+    ).action,
+    'deprovision-devices',
+  );
+});
+
+test('Latest activity of a new-model job reads the mapped counts before finalization', () => {
+  const steps = [
+    {
+      step_name: 'updateApiData',
+      position: 1,
+      status: 'running',
+      batch_count: 1,
+      started_at: new Date('2026-10-06T12:00:05.000Z'),
+      item_total: 3,
+      items_finished: 1,
+      success_sum: 1,
+      failure_sum: 0,
+    },
+    {
+      step_name: 'verifyApiData',
+      position: 2,
+      status: 'running',
+      batch_count: 1,
+      started_at: new Date('2026-10-06T12:00:06.000Z'),
+      item_total: 3,
+      items_finished: 1,
+      success_sum: 2,
+      failure_sum: 1,
+    },
+  ];
+  // A running execution holds no finalized counters, so the result step of the type decides.
+  const running = executionJobRow({
+    execution_status: 'running',
+    execution_success_count: 0,
+    execution_failure_count: 0,
+    execution_steps: steps,
+  });
+  assert.equal(jobSummary(running).progress.failed, 1);
+  assert.equal(executionLatestActivity(running).failed.count, 1);
+  assert.equal(executionLatestActivity(running).unknown.count, 0);
+  assert.deepEqual(executionLatestActivity(running).failed.operations, []);
+  // A terminal execution counts its own two counters.
+  const terminal = executionJobRow({
+    execution_status: 'completed-with-errors',
+    execution_success_count: 2,
+    execution_failure_count: 1,
+    execution_finished_at: new Date('2026-10-06T12:05:00.000Z'),
+  });
+  assert.equal(executionLatestActivity(terminal).failed.count, 1);
+  // A job without an execution counts nothing.
+  const created = executionJobRow({
+    execution_id: null,
+    execution_status: null,
+    execution_success_count: null,
+    execution_failure_count: null,
+    execution_started_at: null,
+  });
+  assert.equal(executionLatestActivity(created).failed.count, 0);
+  // The injected type map names the result step.
+  assert.equal(
+    executionLatestActivity(running, {
+      deviceUpdate: { resultStep: 'updateApiData' },
+    }).failed.count,
+    0,
+  );
 });
 
 test('the list reads no file for a page of new-model rows', async () => {

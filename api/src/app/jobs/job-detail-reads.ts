@@ -320,7 +320,7 @@ export class JobDetailReads {
       )
     )[0];
     const running = await this.rows(
-      `SELECT j.*, x.*, u.action, u.device_count, p.display_name AS requested_by_name,
+      `SELECT j.*, x.*, u.action AS detail_action, u.device_count, p.display_name AS requested_by_name,
         cb.display_name AS cancel_requested_by_name,
         xcb.display_name AS execution_cancel_requested_by_name,
         catp.action AS plan_action,
@@ -348,7 +348,7 @@ export class JobDetailReads {
       )
     )[0];
     const waiting = await this.rows(
-      `SELECT j.*, x.*, u.action, u.device_count, p.display_name AS requested_by_name,
+      `SELECT j.*, x.*, u.action AS detail_action, u.device_count, p.display_name AS requested_by_name,
         cb.display_name AS cancel_requested_by_name,
         xcb.display_name AS execution_cancel_requested_by_name,
         catp.action AS plan_action,
@@ -380,7 +380,7 @@ export class JobDetailReads {
       )
     )[0];
     const recent = await this.rows(
-      `SELECT j.*, x.*, u.action, u.device_count, p.display_name AS requested_by_name,
+      `SELECT j.*, x.*, u.action AS detail_action, u.device_count, p.display_name AS requested_by_name,
         cb.display_name AS cancel_requested_by_name,
         xcb.display_name AS execution_cancel_requested_by_name,
         catp.action AS plan_action,
