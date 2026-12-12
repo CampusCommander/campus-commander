@@ -2279,7 +2279,7 @@ export async function qualifyJobExecutions({ runtime, migrator }) {
           })),
           [
             {
-              name: 'addApiData',
+              name: 'updateApiData',
               position: 0,
               status: 'running',
               batchCount: 2,

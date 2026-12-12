@@ -79,7 +79,7 @@ export interface JobStepSplitAnswer {
 }
 
 export interface JobStepBatchAnswer {
-  readonly outcome: 'succeeded' | 'cancelled' | 'done' | 'stale' | 'busy';
+  readonly outcome: 'succeeded' | 'cancelled' | 'done' | 'stale';
   readonly successCount: number;
   readonly failureCount: number;
 }
@@ -357,8 +357,8 @@ export class JobStepFrame implements JobStepRunner {
     const claim = await this.claim(request);
     const recorded = recordedAnswer(claim);
     if (recorded) return recorded;
-    if (claim['outcome'] === 'stale') return zeroAnswer('stale');
-    if (!('publication' in claim)) return zeroAnswer('busy');
+    if (claim['outcome'] === 'stale') return zeroAnswer();
+    if (!('publication' in claim)) throw new JobStepError(409, 'step-busy');
     // A finished batch answers from its file and sends nothing (design 6.5, guard G3).
     if (await this.options.store.exists(finalPath))
       return await this.finishFromFile(request, finalPath);
@@ -392,7 +392,7 @@ export class JobStepFrame implements JobStepRunner {
       const probe = await this.claim(request);
       const probed = recordedAnswer(probe);
       if (probed) return probed;
-      if (probe['outcome'] === 'stale') return zeroAnswer('stale');
+      if (probe['outcome'] === 'stale') return zeroAnswer();
       if (probe['cancelRequested'] === true) {
         for (const later of rounds.slice(index))
           for (const item of later) cancelled.add(entityId(item));
@@ -429,8 +429,8 @@ export class JobStepFrame implements JobStepRunner {
     const claim = await this.claim(request);
     const recorded = recordedAnswer(claim);
     if (recorded) return recorded;
-    if (claim['outcome'] === 'stale') return zeroAnswer('stale');
-    if (!('publication' in claim)) return zeroAnswer('busy');
+    if (claim['outcome'] === 'stale') return zeroAnswer();
+    if (!('publication' in claim)) throw new JobStepError(409, 'step-busy');
     // An existing cache result finishes the batch without a second apply (guard G15).
     if (await this.options.store.exists(finalPath))
       return await this.finishFromFile(request, finalPath, 'succeeded');
@@ -978,8 +978,8 @@ function recordedAnswer(
   };
 }
 
-function zeroAnswer(outcome: 'stale' | 'busy'): JobStepBatchAnswer {
-  return { outcome, successCount: 0, failureCount: 0 };
+function zeroAnswer(): JobStepBatchAnswer {
+  return { outcome: 'stale', successCount: 0, failureCount: 0 };
 }
 
 /** The batch outcome of a result pair: `cancelled` when any item was cancelled. */

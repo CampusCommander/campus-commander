@@ -680,6 +680,7 @@ test('a job step frame refusal answers its status and code', async () => {
   for (const [statusCode, code] of [
     [409, 'job-state-refused'],
     [409, 'execution-ended'],
+    [409, 'step-busy'],
     [503, 'job-step-unavailable'],
     [404, 'job-not-found'],
   ]) {

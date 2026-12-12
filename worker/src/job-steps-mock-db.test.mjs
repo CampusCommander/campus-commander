@@ -664,8 +664,8 @@ test(
     assert.equal(same.outcome, 'running');
     assert.equal('publication' in same, false);
     assert.deepEqual(await batchOf(job, executionId, 'updateApiData', 0, 3), {
-      status: 200,
-      body: { outcome: 'busy', successCount: 0, failureCount: 0 },
+      status: 409,
+      body: { error: 'step-busy' },
     });
     assert.deepEqual(await batchOf(job, executionId, 'updateApiData', 0, 2), {
       status: 200,

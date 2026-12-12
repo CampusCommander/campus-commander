@@ -21,6 +21,7 @@
  * S1  an item-level failure answers 200 with its counts (Kestra spike requirement 1)
  * S2  a batch call after the end answers the recorded result or `execution-ended`
  * S3  finalize counts a batch with no final file as interrupted (Kestra spike requirement 3)
+ * S4  a live attempt answers 409 `step-busy` (eng-lead ruling 2026-12-11 23:20)
  */
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
@@ -900,7 +901,7 @@ test('G6: a stale attempt answers 200 stale with no send and no file', async () 
   );
 });
 
-test('a live attempt answers 200 busy with no send and no file', async () => {
+test('S4: a live attempt answers 409 step-busy with no send and no file', async () => {
   const run = await scenario({ batchSize: 2 });
   const { executionId } = await beginRun(run);
   await splitRun(run, executionId);
@@ -908,12 +909,17 @@ test('a live attempt answers 200 busy with no send and no file', async () => {
     'SELECT cc.claim_job_execution_batch($1,$2,$3,$4,$5) AS result',
     [run.customerId, executionId, 'updateApiData', 0, 1],
   );
-  assert.deepEqual(await batchCall(run, executionId, 'updateApiData', 0, 1), {
-    outcome: 'busy',
-    successCount: 0,
-    failureCount: 0,
-  });
+  assert.deepEqual(
+    await refusal(batchCall(run, executionId, 'updateApiData', 0, 1)),
+    { statusCode: 409, code: 'step-busy' },
+  );
   assert.deepEqual(run.spy.sent, []);
+  assert.equal(
+    await run.store.exists(
+      batchResultsPath(run.jobId, executionId, 'updateApiData', 0),
+    ),
+    false,
+  );
 });
 
 test('S2: a batch call after the end answers the recorded result', async () => {
