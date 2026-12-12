@@ -5,6 +5,7 @@
  * scope throws, so a forgotten argument fails closed (section 6, rule 3).
  */
 import type { Action } from '@campus/application-contracts';
+import type { EntityType } from '@campus/application-contracts';
 import type {
   Add,
   EntityDescriptor,
@@ -312,17 +313,15 @@ export function entityStaleCountSql<P, S>(
 
 /** The refresh state of the entity, for the banner of the grid. */
 export function entityRefreshingSql(
-  descriptor: { readonly refreshingFilter?: string },
+  descriptor: { readonly type: EntityType },
   scope: ReadScope,
   customerId: string,
 ): SqlStatement {
   requireScope(scope);
-  const filter = descriptor.refreshingFilter
-    ? ` AND ${descriptor.refreshingFilter}`
-    : '';
+  // The banner reads a running sync job of the type (design 7.2, cc.sync_jobs_running).
   return {
-    text: `SELECT EXISTS(SELECT 1 FROM cc.entity_sync_jobs WHERE customer_id=$1${filter} AND finished_at IS NULL AND created_at>clock_timestamp()-interval '2 hours') AS refreshing`,
-    values: [customerId],
+    text: 'SELECT cc.sync_jobs_running($1,$2) AS refreshing',
+    values: [customerId, descriptor.type],
   };
 }
 

@@ -37,7 +37,7 @@ test('device_export runs two jobs at a time and queues the rest', async () => {
     flowDefinition.inputs.map((input) => input.id),
     deviceExportInputs,
   );
-  // The queue of deployment/kestra/entity-sync.yaml (design section 5).
+  // The queue of deployment/kestra/job-execution.yaml (design section 5).
   assert.deepEqual(flowDefinition.concurrency, {
     limit: 2,
     behavior: 'QUEUE',

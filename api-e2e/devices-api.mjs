@@ -485,12 +485,13 @@ export async function qualifyDevicesApi({
         'The query cache serves the stored list until it expires.',
       );
 
-      // The job finishes only after the worker wrote Redis and freed its claims.
+      // The job finishes only after the worker wrote Redis and freed its claims. The sync job runs
+      // on the generic execution model, so its execution row is the record (design 5.2, 7.2).
       let job;
       for (let attempt = 0; attempt < 120; attempt++) {
         job = (
           await migrator.query(
-            "SELECT j.finished_at, j.batch_count, (SELECT count(*) FROM cc.entity_sync_batches b WHERE b.job_id=j.job_id AND b.status='completed') AS completed, (SELECT count(*) FROM cc.entity_sync_batches b WHERE b.job_id=j.job_id AND b.status='failed') AS failed FROM cc.entity_sync_jobs j WHERE j.job_id=$1",
+            "SELECT e.finished_at, e.status, (SELECT count(*) FROM cc.job_execution_batches b WHERE b.execution_id=e.execution_id AND b.status='failed') AS failed FROM cc.job_executions e WHERE e.job_id=$1",
             [stalePage.refreshJobId],
           )
         ).rows[0];
@@ -501,7 +502,7 @@ export async function qualifyDevicesApi({
         job?.finished_at,
         'The refresh job did not finish within 60 s.',
       );
-      assert.equal(Number(job.completed), job.batch_count);
+      assert.equal(job.status, 'completed');
       assert.equal(Number(job.failed), 0);
 
       const freshness = await api.post(`${root}/freshness`, {

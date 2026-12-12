@@ -8,6 +8,7 @@ import { DriveService } from '../drive/drive.service';
 import { JobDetailLoader } from '../jobs/job-detail-loader';
 import { JobDetailReads } from '../jobs/job-detail-reads';
 import { JobPlanner } from '../jobs/job-planner';
+import { JobStartModule } from '../jobs/job-start.module';
 import { JobServiceModule } from '../jobs/job-service.module';
 import { OrchestrationModule } from '../orchestration/orchestration.module';
 import { StorageService } from '../storage/storage.service';
@@ -38,6 +39,7 @@ import { DevicesService } from './devices.service';
     ConfigurationModule,
     DatabaseModule,
     JobServiceModule,
+    JobStartModule,
     OrchestrationModule,
     StorageModule,
   ],

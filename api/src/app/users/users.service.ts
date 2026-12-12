@@ -81,6 +81,7 @@ import {
 import { EntityPager } from '../entity-kit/entity-pager';
 import { EntityDomainRefresh } from '../entity-kit/entity-domain-refresh';
 import { EntityRefresh } from '../entity-kit/entity-refresh';
+import { JobStart } from '../jobs/job-start';
 import {
   EntitySelectionRefresh,
   type SelectionRefreshAnswer,
@@ -157,11 +158,12 @@ export class UsersService {
     private readonly cache: CacheService,
     private readonly auth: AuthService,
     private readonly connection: GoogleConnectionService,
+    jobStart: JobStart,
   ) {
     this.refresh = new EntityRefresh(
       userDescriptor,
       cache,
-      orchestration,
+      jobStart,
       (sql, values) => this.result(sql, values),
     );
     this.selectionRefresh = new EntitySelectionRefresh(
@@ -698,7 +700,7 @@ export class UsersService {
       };
     // The flow starts after the read transaction closes, so the page never waits on Kestra inside Postgres.
     const refreshJobId = await this.refresh.dispatch(
-      this.actor(session),
+      session,
       read.customerId,
       read.stale,
       correlationId,

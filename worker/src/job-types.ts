@@ -1,3 +1,4 @@
+import { deviceSyncFailureSchema } from '@campus/application-contracts';
 import type { JobStepName } from '@campus/job-files';
 
 /**
@@ -14,6 +15,33 @@ export interface JobItemValue {
 /** One entry of a job data or result array: one object keyed by the entity ID (design 5.3). */
 export type JobItem = Readonly<Record<string, JobItemValue>>;
 
+/**
+ * The one failure code of a terminal execution (design 5.5, the `job-finished` event): null for a
+ * completed execution, `interrupted` for a cancel, the single Google code when every failure entry
+ * holds one, and `request-failed` otherwise. The finalize step records this code on the execution
+ * row, so the visible job read answers the reason that the event carries (review round 2, R7).
+ */
+export function finishedFailure(
+  status: string,
+  failure: readonly JobItem[],
+): string | null {
+  const codes = new Set<string | null>(
+    failure.map((item) => {
+      const value: JobItemValue | undefined = Object.values(item)[0];
+      return typeof value?.error === 'string' ? value.error : null;
+    }),
+  );
+  const one = codes.size === 1 ? [...codes][0] : undefined;
+  return status === 'completed'
+    ? null
+    : status === 'cancelled'
+      ? 'interrupted'
+      : typeof one === 'string' &&
+          deviceSyncFailureSchema.safeParse(one).success
+        ? one
+        : 'request-failed';
+}
+
 /** The two arrays of one batchResults file (design 5.5). */
 export interface JobStepArrays {
   success: JobItem[];
@@ -29,9 +57,40 @@ export interface JobStepContext {
   readonly step: JobStepName;
   readonly batch: number;
   readonly attempt: number;
+  /** The batch count of the step, from the execution step row (design 4.3). */
+  readonly batchCount: number;
+  /**
+   * The cancellation answer of this batch claim. A cache handler that must stop unapplied work
+   * after a cancel request reads it (review round 1, R3). The frame keeps the released behavior
+   * for every other type.
+   */
+  readonly cancelRequested?: boolean;
   /** The jobConfig `options` of the type. A batch file never copies them (design 5.4). */
   readonly options: Readonly<Record<string, unknown>>;
   readonly signal: AbortSignal;
+  log(message: string): void;
+}
+
+/** What the `finished` hook of one execution receives, after `finalize` writes results.json. */
+export interface JobFinishedContext {
+  readonly jobId: string;
+  readonly executionId: string;
+  readonly customerId: string;
+  readonly correlationId: string;
+  /** The terminal status of the execution (design 4.2). */
+  readonly status: string;
+  /** The batch count of the data step. */
+  readonly batchCount: number;
+  /** The batches that wrote a results file. */
+  readonly completedBatches: number;
+  /** The batches whose results hold at least one failure entry. */
+  readonly failedBatches: number;
+  /** The job creation time of the job row, as an ISO 8601 UTC text. */
+  readonly createdAt: string;
+  /** The `finishedAt` of results.json. */
+  readonly finishedAt: string;
+  readonly success: readonly JobItem[];
+  readonly failure: readonly JobItem[];
   log(message: string): void;
 }
 
@@ -75,6 +134,11 @@ export interface JobTypeDefinition {
   /** The step whose batchResults files `finalize` concatenates into results.json. */
   readonly resultStep: JobStepName;
   readonly handlers: Readonly<Partial<Record<JobStepName, JobStepHandler>>>;
+  /**
+   * The finish event of one execution. The frame calls it once, after the `finalize` call that
+   * writes results.json. A hook failure changes no answer (eng-lead ruling 6).
+   */
+  finished?(context: JobFinishedContext): Promise<void>;
 }
 
 /** The production registry of job types. It holds no test type (slice 4 ruling 2). */

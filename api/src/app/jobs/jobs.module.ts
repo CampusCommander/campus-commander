@@ -17,7 +17,7 @@ import { JobDetailLoader } from './job-detail-loader';
 import { JobDetailReads } from './job-detail-reads';
 import { JobExecutionCancel } from './job-execution-cancel';
 import { JobRouteSwitch } from './job-route-switch';
-import { JobStart } from './job-start';
+import { JobStartModule } from './job-start.module';
 import { JobServiceModule } from './job-service.module';
 import { JobServiceProcess } from './job-service.process';
 import { JobSettingsController } from './job-settings.controller';
@@ -35,6 +35,7 @@ import { JobsService } from './jobs.service';
     DatabaseModule,
     DevicesModule,
     JobServiceModule,
+    JobStartModule,
     OrchestrationModule,
     StorageModule,
   ],
@@ -86,23 +87,8 @@ import { JobsService } from './jobs.service';
         new JobExecutionCancel({ database, jobs }),
       inject: [DatabaseService, JobsService],
     },
-    // The start path of the job execution pattern. No production source calls it in this card
-    // (slice 5 scope item 6), and the workflow registry holds no type.
-    {
-      provide: JobStart,
-      useFactory: (
-        database: DatabaseService,
-        orchestration: OrchestrationService,
-        configuration: ConfigurationService,
-      ) =>
-        new JobStart({
-          database,
-          orchestration,
-          location: configuration.deployment?.artifacts.location ?? '',
-          installerBatchConcurrency: configuration.jobBatchConcurrency,
-        }),
-      inject: [DatabaseService, OrchestrationService, ConfigurationService],
-    },
+    // The start path of the job execution pattern lives in JobStartModule, so this module and the
+    // entity family modules share one provider.
     {
       provide: JobBatchReconcile,
       useFactory: (

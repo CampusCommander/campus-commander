@@ -2,7 +2,7 @@ import {
   GoogleDeviceReader,
   GoogleUserReader,
 } from '@campus/google-connection';
-import type { EntityReader } from './entity-sync';
+import type { EntityReader } from './sync-job-types';
 
 /**
  * The production readers of one refresh batch, dispatched by the job entity type (document A

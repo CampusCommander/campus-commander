@@ -160,11 +160,18 @@ async function jobConfig(location, jobId) {
   }
 }
 
-test('G17: the production registry holds no job type', () => {
-  assert.equal(registry.JOB_WORKFLOWS.size, 0);
+test('the production registry holds the two sync types', () => {
+  assert.deepEqual(
+    [...registry.JOB_WORKFLOWS],
+    [
+      ['deviceSync', 'job_execution'],
+      ['userSync', 'job_execution'],
+    ],
+  );
 });
 
 test('the registry is a list that one family module extends', async () => {
+  const before = registry.JOB_WORKFLOWS.size;
   registry.defineJobWorkflows([['deviceImport', 'job_execution']]);
   assert.equal(registry.JOB_WORKFLOWS.get('deviceImport'), 'job_execution');
   // A second registration of the same type is a programming fault, not a silent override.
@@ -181,12 +188,12 @@ test('the registry is a list that one family module extends', async () => {
   assert.match(answer.jobId, /^[0-9a-f-]{36}$/);
   // This case is the only writer of the production list, so it leaves it as it found it.
   registry.JOB_WORKFLOWS.delete('deviceImport');
-  assert.equal(registry.JOB_WORKFLOWS.size, 0);
+  assert.equal(registry.JOB_WORKFLOWS.size, before);
 });
 
-test('G17: no production source calls JobStart.start', async () => {
-  // The registry is empty and no route reaches the start path in this card. A caller would make
-  // a type of this card live before its family slice lands.
+test('G17: only the entity refresh calls JobStart.start', async () => {
+  // Slice 7a makes the sync-by-ID path live. EntityRefresh is the one caller of the start path;
+  // every other holder names the class for injection only.
   const root = fileURLToPath(new URL('../../', import.meta.url));
   const files = [];
   const walk = async (folder) => {
@@ -203,17 +210,30 @@ test('G17: no production source calls JobStart.start', async () => {
     if (!source.includes('JobStart')) continue;
     const relative = file.slice(root.length);
     if (relative.endsWith('jobs/job-start.ts')) continue;
-    const isModule = relative.endsWith('jobs/jobs.module.ts');
-    // The module registers the provider. Nothing else may name the class, and no source may call
-    // its start method.
+    const isModule =
+      relative.endsWith('jobs/jobs.module.ts') ||
+      relative.endsWith('jobs/job-start.module.ts');
+    const isRefresh = relative.endsWith('entity-kit/entity-refresh.ts');
+    // The modules register the provider. The refresh calls the start; every other holder only
+    // names the class for injection.
     assert.equal(
-      /new JobStart|JobStart\.start|\.start\(/.test(source) && !isModule,
+      /new JobStart|JobStart\.start|\.start\(/.test(source) &&
+        !isModule &&
+        !isRefresh,
       false,
       `${relative} reaches the start path`,
     );
-    callers.push(relative.slice(relative.indexOf('jobs/')));
+    callers.push(relative);
   }
-  assert.deepEqual(callers.sort(), ['jobs/jobs.module.ts']);
+  assert.deepEqual(callers.sort(), [
+    'app/devices/devices.module.ts',
+    'app/devices/devices.service.ts',
+    'app/entity-kit/entity-refresh.ts',
+    'app/jobs/job-start.module.ts',
+    'app/jobs/jobs.module.ts',
+    'app/users/users.module.ts',
+    'app/users/users.service.ts',
+  ]);
 });
 
 test('G17: an unregistered type answers 409 and writes nothing', async () => {
@@ -356,6 +376,22 @@ test('a refused create answers 403 permission-changed and leaves no file', async
   });
   assert.deepEqual(events, []);
   await assert.rejects(access(join(location, 'jobs')), { code: 'ENOENT' });
+});
+
+test('a changed connection answers the existing 409 connection-changed (R9)', async () => {
+  const refusal = Object.assign(new Error('The Google connection changed.'), {
+    code: 'P0001',
+    detail: 'connection-changed',
+  });
+  const { service, input, events } = await start({
+    database: database(refusal, []),
+  });
+  await assert.rejects(service.start(input), (error) => {
+    assert.equal(error.getStatus(), 409);
+    assert.deepEqual(error.getResponse(), { reason: 'connection-changed' });
+    return true;
+  });
+  assert.deepEqual(events, []);
 });
 
 test('a type without a row answers 409 job-type-unavailable', async () => {

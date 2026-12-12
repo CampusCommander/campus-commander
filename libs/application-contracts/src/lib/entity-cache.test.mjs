@@ -7,7 +7,6 @@ import {
   QUERY_CACHE_SECONDS,
   entityEventSchema,
   entityKey,
-  entitySyncBatchRequestSchema,
   entitySyncJobSchema,
   freshnessCutoff,
   inflightKey,
@@ -43,20 +42,6 @@ test('redis names carry the entity type and customer', () => {
     'cc:entity-inflight:device:C0123456',
   );
   assert.equal(entityEventsChannel('C0123456'), 'cc:entity-events:C0123456');
-});
-
-test('batch requests coerce the Kestra loop value to a number', () => {
-  const request = entitySyncBatchRequestSchema.parse({
-    customerId: 'C0123456',
-    jobId: '7f5f3b2e-2d4e-4f7a-9b1a-1c2d3e4f5a6b',
-    batch: '3',
-    correlationId: '7f5f3b2e-2d4e-4f7a-9b1a-1c2d3e4f5a6c',
-  });
-  assert.equal(request.batch, 3);
-  assert.equal(
-    entitySyncBatchRequestSchema.safeParse({ ...request, batch: -1 }).success,
-    false,
-  );
 });
 
 test('events are a discriminated union', () => {

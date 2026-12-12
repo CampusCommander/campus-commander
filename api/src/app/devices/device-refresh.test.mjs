@@ -1,29 +1,29 @@
+/**
+ * The device sync-by-ID refresh on the job execution pattern (design 7.2 row `deviceSync`).
+ * The shared behaviour lives in entity-refresh.test.mjs; this file pins the device descriptor.
+ */
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { ServiceUnavailableException } from '@nestjs/common';
 import { EntityRefresh } from '../entity-kit/entity-refresh.ts';
 import { deviceDescriptor } from './device-query.ts';
 
-const actor = ['11111111-1111-4111-8111-111111111111', 1];
+const session = {
+  identity: {
+    id: '11111111-1111-4111-8111-111111111111',
+    permissionVersion: 1,
+  },
+};
+const customer = 'C0123456';
 const correlation = '22222222-2222-4222-8222-222222222222';
-const job = (ids) => ({
-  jobId: '33333333-3333-4333-8333-333333333333',
-  customerId: 'C0123456',
-  entityType: 'device',
-  batchCount: Math.ceil(ids.length / 100),
-  completedBatches: 0,
-  failedBatches: 0,
-  failure: null,
-  createdAt: '2026-10-06T12:00:00.000Z',
-  finishedAt: null,
-});
+const JOB_ID = '33333333-3333-4333-8333-333333333333';
 
 function fakes({
   added = (members) => members,
   startFails = false,
   purgeFails = false,
   addFails = false,
-  createFails = false,
+  scopeFails = false,
 } = {}) {
   const calls = [];
   const cache = {
@@ -36,11 +36,14 @@ function fakes({
       calls.push({ name: 'removeMembers', key, members });
     },
   };
-  const orchestration = {
-    async startEntitySync(input) {
-      calls.push({ name: 'startEntitySync', input });
-      if (startFails) throw new Error('kestra down');
-      return 'execution';
+  const jobStart = {
+    async start(input) {
+      calls.push({ name: 'start', input });
+      if (startFails)
+        throw new ServiceUnavailableException({
+          reason: 'orchestration-unavailable',
+        });
+      return { jobId: JOB_ID, displayId: 'REF-001', kestraExecutionId: 'x' };
     },
   };
   const store = async (sql, values) => {
@@ -48,14 +51,15 @@ function fakes({
     calls.push({ name, values });
     if (name === 'purge_jobs' && purgeFails) throw new Error('store down');
     if (name === 'purge_jobs') return 0;
-    if (name === 'create_entity_sync_job' && createFails)
+    if (name === 'sync_job_targets' && scopeFails)
       throw new Error('store down');
-    if (name === 'create_entity_sync_job') return job(JSON.parse(values[4]));
-    return job([]);
+    if (name === 'sync_job_targets')
+      return { ids: JSON.parse(values[4]), paths: ['/Schools/A'] };
+    throw new Error(`unexpected statement ${sql}`);
   };
   return {
     calls,
-    refresh: new EntityRefresh(deviceDescriptor, cache, orchestration, store),
+    refresh: new EntityRefresh(deviceDescriptor, cache, jobStart, store),
   };
 }
 
@@ -66,34 +70,37 @@ const settle = (call) =>
     (error) => ({ error }),
   );
 
-test('stale IDs create one job and start the flow with its batch count', async () => {
+test('stale IDs start one deviceSync job with the claimed IDs', async () => {
   const ids = Array.from({ length: 250 }, (_, index) => `d${index}`);
   const { calls, refresh } = fakes();
-  const jobId = await refresh.dispatch(actor, 'C0123456', ids, correlation);
-  assert.equal(jobId, '33333333-3333-4333-8333-333333333333');
+  const jobId = await refresh.dispatch(session, customer, ids, correlation);
+  assert.equal(jobId, JOB_ID);
   assert.deepEqual(
     calls.map((call) => call.name),
-    ['purge_jobs', 'addMembers', 'create_entity_sync_job', 'startEntitySync'],
+    ['purge_jobs', 'addMembers', 'sync_job_targets', 'start'],
   );
   assert.equal(calls[1].key, 'cc:entity-inflight:device:C0123456');
   assert.equal(calls[1].seconds, 120);
   assert.equal(calls[2].values[3], 'device');
-  assert.equal(calls[2].values[5], 100);
-  assert.equal(calls[3].input.batchCount, 3);
+  const input = calls[3].input;
+  assert.equal(input.type, 'deviceSync');
+  assert.equal(input.targetCount, 250);
+  assert.deepEqual(input.targetOrgUnitPaths, ['/Schools/A']);
+  assert.equal(input.data.devices.length, 250);
 });
 
 test('overlapping stale queries dispatch each device once', async () => {
   const { calls, refresh } = fakes({
     added: (members) => members.filter((id) => id === 'd9'),
   });
-  await refresh.dispatch(actor, 'C0123456', ['d1', 'd9'], correlation);
+  await refresh.dispatch(session, customer, ['d1', 'd9'], correlation);
   assert.deepEqual(JSON.parse(calls[2].values[4]), ['d9']);
 });
 
 test('nothing new means no job', async () => {
   const { calls, refresh } = fakes({ added: () => [] });
   assert.equal(
-    await refresh.dispatch(actor, 'C0123456', ['d1'], correlation),
+    await refresh.dispatch(session, customer, ['d1'], correlation),
     null,
   );
   assert.deepEqual(
@@ -102,48 +109,38 @@ test('nothing new means no job', async () => {
   );
 });
 
-test('a failed flow start abandons the job and frees the IDs', async () => {
+test('a failed flow start frees the IDs', async () => {
   const { calls, refresh } = fakes({ startFails: true });
   assert.equal(
-    await refresh.dispatch(actor, 'C0123456', ['d1'], correlation),
+    await refresh.dispatch(session, customer, ['d1'], correlation),
     null,
   );
-  assert.deepEqual(
-    calls.map((call) => call.name),
-    [
-      'purge_jobs',
-      'addMembers',
-      'create_entity_sync_job',
-      'startEntitySync',
-      'abandon_entity_sync_job',
-      'removeMembers',
-    ],
-  );
+  assert.equal(calls.at(-1).name, 'removeMembers');
 });
 
 test('dispatch purges old jobs for the customer before it claims IDs', async () => {
   const { calls, refresh } = fakes();
-  await refresh.dispatch(actor, 'C0123456', ['d1'], correlation);
+  await refresh.dispatch(session, customer, ['d1'], correlation);
   assert.equal(calls[0].name, 'purge_jobs');
-  assert.deepEqual(calls[0].values, ['C0123456', 100]);
+  assert.deepEqual(calls[0].values, [customer, 100]);
 });
 
 test('a purge failure does not stop the job', async () => {
   const { calls, refresh } = fakes({ purgeFails: true });
   assert.equal(
-    await refresh.dispatch(actor, 'C0123456', ['d1'], correlation),
-    '33333333-3333-4333-8333-333333333333',
+    await refresh.dispatch(session, customer, ['d1'], correlation),
+    JOB_ID,
   );
   assert.deepEqual(
     calls.map((call) => call.name),
-    ['purge_jobs', 'addMembers', 'create_entity_sync_job', 'startEntitySync'],
+    ['purge_jobs', 'addMembers', 'sync_job_targets', 'start'],
   );
 });
 
 test('an explicit request answers null when every ID is in flight', async () => {
   const { calls, refresh } = fakes({ added: () => [] });
   assert.equal(
-    await refresh.request(actor, 'C0123456', ['d1', 'd2'], correlation),
+    await refresh.request(session, customer, ['d1', 'd2'], correlation),
     null,
   );
   assert.deepEqual(
@@ -158,40 +155,32 @@ test('an explicit request creates a job with the newly claimed IDs only', async 
     added: (members) => members.filter((id) => id === 'd9'),
   });
   assert.equal(
-    await refresh.request(actor, 'C0123456', ['d1', 'd9'], correlation),
-    '33333333-3333-4333-8333-333333333333',
+    await refresh.request(session, customer, ['d1', 'd9'], correlation),
+    JOB_ID,
   );
   assert.deepEqual(JSON.parse(calls[2].values[4]), ['d9']);
-  assert.equal(calls[3].input.batchCount, 1);
+  assert.deepEqual(calls[3].input.data, { devices: [{ d9: {} }] });
+  assert.equal(calls[3].input.targetCount, 1);
 });
 
-test('a flow start failure answers 503 and abandons the job', async () => {
+test('a flow start failure answers 503 and frees the claims', async () => {
   const { calls, refresh } = fakes({ startFails: true });
   const answer = await settle(() =>
-    refresh.request(actor, 'C0123456', ['d1'], correlation),
+    refresh.request(session, customer, ['d1'], correlation),
   );
   assert.ok(answer.error instanceof ServiceUnavailableException);
   assert.equal(answer.error.getStatus(), 503);
   assert.deepEqual(answer.error.getResponse(), {
     reason: 'orchestration-unavailable',
   });
-  assert.deepEqual(
-    calls.map((call) => call.name),
-    [
-      'purge_jobs',
-      'addMembers',
-      'create_entity_sync_job',
-      'startEntitySync',
-      'abandon_entity_sync_job',
-      'removeMembers',
-    ],
-  );
+  assert.equal(calls.at(-1).name, 'removeMembers');
+  assert.deepEqual(calls.at(-1).members, ['d1']);
 });
 
 test('a Redis failure answers 503 device-store-unavailable', async () => {
   const { calls, refresh } = fakes({ addFails: true });
   const answer = await settle(() =>
-    refresh.request(actor, 'C0123456', ['d1'], correlation),
+    refresh.request(session, customer, ['d1'], correlation),
   );
   assert.ok(answer.error instanceof ServiceUnavailableException);
   assert.equal(answer.error.getStatus(), 503);
@@ -204,17 +193,13 @@ test('a Redis failure answers 503 device-store-unavailable', async () => {
   );
 });
 
-test('a store failure answers 503 and frees the claims', async () => {
-  const { calls, refresh } = fakes({ added: () => ['d1'], createFails: true });
+test('a scope failure answers 503 and frees the claims', async () => {
+  const { calls, refresh } = fakes({ scopeFails: true });
   const answer = await settle(() =>
-    refresh.request(actor, 'C0123456', ['d1'], correlation),
+    refresh.request(session, customer, ['d1'], correlation),
   );
   assert.ok(answer.error instanceof ServiceUnavailableException);
   assert.equal(answer.error.getResponse().reason, 'device-store-unavailable');
-  assert.deepEqual(
-    calls.map((call) => call.name),
-    ['purge_jobs', 'addMembers', 'create_entity_sync_job', 'removeMembers'],
-    'No job row exists, so no job is abandoned.',
-  );
-  assert.deepEqual(calls[3].members, ['d1']);
+  assert.equal(calls.at(-1).name, 'removeMembers');
+  assert.deepEqual(calls.at(-1).members, ['d1']);
 });

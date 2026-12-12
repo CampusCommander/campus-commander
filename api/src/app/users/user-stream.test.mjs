@@ -142,6 +142,45 @@ test('a job-finished user event carries the failure that the caller may see', as
   });
 });
 
+test('R7: the users feed forwards the execution failure of a visible job and hides another', async () => {
+  const event = finished('user', 'permission-denied');
+  const requester = await forwardWith(false, {
+    visibleJob: async () => ({ failure: 'permission-denied' }),
+    sync: async () => null,
+  })(event, false);
+  assert.deepEqual(requester, {
+    event: {
+      type: 'job-finished',
+      entityType: 'user',
+      failure: 'permission-denied',
+    },
+  });
+  // An unrelated requester receives no frame.
+  assert.equal(
+    await forwardWith(false, {
+      visibleJob: async () => null,
+      sync: async () => null,
+    })(event, false),
+    null,
+  );
+  // A holder of jobs:read keeps the published execution code without a read.
+  assert.deepEqual(
+    await forwardWith(true, {
+      visibleJob: async () => {
+        throw new Error('A jobs holder reads no failure.');
+      },
+      sync: async () => null,
+    })(event, false),
+    {
+      event: {
+        type: 'job-finished',
+        entityType: 'user',
+        failure: 'permission-denied',
+      },
+    },
+  );
+});
+
 test('a full-sync event carries the sync state of the caller', async () => {
   const state = syncState(CUSTOMER, 'quota');
   const everyJob = forwardWith(true, {

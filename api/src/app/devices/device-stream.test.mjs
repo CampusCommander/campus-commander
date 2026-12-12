@@ -118,6 +118,33 @@ test('a holder of jobs:read receives the job failure without a read', async () =
   });
 });
 
+test('R7: the feed keeps the authorized execution failure for its requester and hides another', async () => {
+  const published = { ...job, failure: 'permission-denied' };
+  const requester = await forwardWith(
+    false,
+    reads({ visibleJob: async () => ({ failure: 'permission-denied' }) }),
+  )({ type: 'job-finished', job: published }, false);
+  assert.deepEqual(requester, {
+    event: { type: 'job-finished', failure: 'permission-denied' },
+  });
+  // An unrelated requester that may not read the job receives no frame.
+  assert.equal(
+    await forwardWith(false, reads())(
+      { type: 'job-finished', job: published },
+      false,
+    ),
+    null,
+  );
+  // A holder of jobs:read keeps the published execution code without a read.
+  assert.deepEqual(
+    await forwardWith(true, reads())(
+      { type: 'job-finished', job: published },
+      false,
+    ),
+    { event: { type: 'job-finished', failure: 'permission-denied' } },
+  );
+});
+
 test('a failed job read sends no frame and ends the stream', async () => {
   const forwarded = await forwardWith(
     false,

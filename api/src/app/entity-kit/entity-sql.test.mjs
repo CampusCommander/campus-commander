@@ -148,21 +148,13 @@ test('entityRowsByIdSql joins the requested IDs and their versions', () => {
   assert.deepEqual(built.values, ['C1', ['i1', 'i2'], [null, 4]]);
 });
 
-test('entityRefreshingSql adds the entity filter only when the descriptor has one', () => {
-  const any = entityRefreshingSql(testEntity, FULL_ACCESS, 'C1');
+test('entityRefreshingSql reads the running sync job of the entity type', () => {
+  const statement = entityRefreshingSql(testEntity, FULL_ACCESS, 'C1');
   assert.equal(
-    any.text,
-    "SELECT EXISTS(SELECT 1 FROM cc.entity_sync_jobs WHERE customer_id=$1 AND finished_at IS NULL AND created_at>clock_timestamp()-interval '2 hours') AS refreshing",
+    statement.text,
+    'SELECT cc.sync_jobs_running($1,$2) AS refreshing',
   );
-  const filtered = entityRefreshingSql(
-    { refreshingFilter: "kind='devices'" },
-    FULL_ACCESS,
-    'C1',
-  );
-  assert.match(
-    filtered.text,
-    /customer_id=\$1 AND kind='devices' AND finished_at/,
-  );
+  assert.deepEqual(statement.values, ['C1', testEntity.type]);
 });
 
 test('entityDetailSql and entityOrgUnitsSql carry the customer and the path', () => {

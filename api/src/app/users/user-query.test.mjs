@@ -323,8 +323,11 @@ test('the cached ID list carries the grid order and the cutoff', () => {
 
 test('the refresh state reads only a user job', () => {
   const statement = entityRefreshingSql(userDescriptor, FULL_ACCESS, customer);
-  assert.match(statement.text, /entity_type='user'/);
-  assert.deepEqual(statement.values, [customer]);
+  assert.equal(
+    statement.text,
+    'SELECT cc.sync_jobs_running($1,$2) AS refreshing',
+  );
+  assert.deepEqual(statement.values, [customer, 'user']);
 });
 
 test('the selection clause joins terms, additions, and exceptions', () => {

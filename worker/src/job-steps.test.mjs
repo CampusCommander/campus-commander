@@ -1559,7 +1559,7 @@ test('R3: a canonical file that appears during apply supplies the finished count
   assert.deepEqual(file, planted, 'the canonical bytes stay');
 });
 
-test('G8: a concurrent finalize keeps its file, and the summary records no code', async () => {
+test('G8: a concurrent finalize keeps its file and records the reason of that file', async () => {
   const run = await scenario({
     items: [echoItem(1), echoItem(2)],
     batchSize: 2,
@@ -1605,8 +1605,8 @@ test('G8: a concurrent finalize keeps its file, and the summary records no code'
     .at(-1);
   assert.equal(
     summary.values[5],
-    null,
-    'the file of another finalize keeps a null failure code',
+    'quota',
+    'the winner file names the summary reason',
   );
 });
 
@@ -1628,7 +1628,7 @@ test('R1: an interrupted summary replays through the existing file with its code
   const bytes = await readFile(path, 'utf8');
   const writes = run.database.writes;
   // A repeat of the errors branch and a later ordinary finalize both replay the recorded
-  // summary: the frame sends the recorded `interrupted` code, or falls back to it.
+  // summary, and each one derives the recorded reason from the same file.
   assert.deepEqual(await finalizeRun(run, executionId, true), first);
   assert.deepEqual(await finalizeRun(run, executionId), first);
   assert.equal(await readFile(path, 'utf8'), bytes, 'the file stays');
@@ -1636,10 +1636,10 @@ test('R1: an interrupted summary replays through the existing file with its code
   const codes = run.database.calls
     .filter((call) => call.name === 'finalize_job_execution')
     .map((call) => call.values[5]);
-  assert.deepEqual(codes, ['interrupted', 'interrupted', null, 'interrupted']);
+  assert.deepEqual(codes, ['interrupted', 'interrupted', 'interrupted']);
 });
 
-test('R1: a lost file write replays the code that the racing summary recorded', async () => {
+test('R1: a lost file write replays the reason that the racing summary recorded', async () => {
   const run = await scenario({
     items: [echoItem(1), echoItem(2)],
     batchSize: 2,
@@ -1661,10 +1661,11 @@ test('R1: a lost file write replays the code that the racing summary recorded', 
   racing.writeJson = async (target, value, max) => {
     if (target === path && !raced) {
       raced = true;
-      // The racing finalize commits the summary with the errors-branch code, then its file wins.
+      // The racing finalize commits the summary with the reason of the file it wins, then its
+      // file wins.
       await run.database.query(
         'SELECT cc.finalize_job_execution($1,$2,$3,$4,$5,$6) AS result',
-        [run.customerId, executionId, 'failed', 0, 1, 'interrupted'],
+        [run.customerId, executionId, 'failed', 0, 1, 'quota'],
       );
       await run.store.writeJson(target, planted, max);
     }
@@ -1685,14 +1686,14 @@ test('R1: a lost file write replays the code that the racing summary recorded', 
     successCount: 0,
     failureCount: 1,
   });
-  assert.equal(run.database.stateOf(executionId).failure, 'interrupted');
+  assert.equal(run.database.stateOf(executionId).failure, 'quota');
   const summary = run.database.calls
     .filter((call) => call.name === 'finalize_job_execution')
     .at(-1);
   assert.equal(
     summary.values[5],
-    'interrupted',
-    'the lost-write recovery replays the recorded code',
+    'quota',
+    'the lost-write recovery replays the recorded reason',
   );
   assert.deepEqual(
     await run.store.readJson(path, 1_000_000),
