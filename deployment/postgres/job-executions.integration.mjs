@@ -3725,12 +3725,16 @@ export async function qualifyJobExecutions({ runtime, migrator }) {
         const third = await pipelineJob({ created: '2026-12-12T10:02:00Z' });
         const fourth = await newJob({ created: '2026-12-12T10:03:00Z' });
         const fifth = await pipelineJob({ created: '2026-12-12T10:04:00Z' });
-        const expected = [fifth, fourth, third, second, first].map(
+        // A new-model row created first whose execution starts last. The page sorts by the row
+        // creation, so this row sits at the end; a sort by the execution start would move it first.
+        const lateStart = await newJob({ created: '2026-12-12T09:58:00Z' });
+        await startRunningJob(lateStart);
+        const expected = [fifth, fourth, third, second, first, lateStart].map(
           (job) => job.displayId,
         );
         const seen = [];
         let cursor;
-        for (let page = 0; page < 5; page += 1) {
+        for (let page = 0; page < 6; page += 1) {
           const answer = await reads.list(
             readerOf(requester),
             customerId,
@@ -3764,7 +3768,7 @@ export async function qualifyJobExecutions({ runtime, migrator }) {
         );
         assert.deepEqual(
           after.jobs.map((job) => job.displayId),
-          [second.displayId, first.displayId],
+          [second.displayId, first.displayId, lateStart.displayId],
         );
       },
     );
