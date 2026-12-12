@@ -12,6 +12,7 @@ import {
 import type {
   JobCacheStep,
   JobExternalStep,
+  JobFinishedContext,
   JobItem,
   JobItemValue,
   JobStepArrays,
@@ -149,6 +150,7 @@ interface JobRow {
   readonly type: string | null;
   readonly configPath: string | null;
   readonly batchSize: number | null;
+  readonly createdAt: string | null;
 }
 
 interface JobConfig {
@@ -304,6 +306,7 @@ export class JobStepFrame implements JobStepRunner {
       throw new JobStepError(409, 'step-unknown');
     const handler = definition.handlers[request.step];
     if (!handler) throw new JobStepError(409, 'step-unknown');
+    const stepView = view.steps.find((entry) => entry.name === request.step);
     const context: JobStepContext = {
       jobId: request.jobId,
       executionId: request.executionId,
@@ -312,6 +315,7 @@ export class JobStepFrame implements JobStepRunner {
       step: request.step,
       batch: request.batch,
       attempt: request.attempt,
+      batchCount: stepView?.batchCount ?? 0,
       options: config.options,
       signal,
       log: (message) => this.log(request, message),
@@ -512,8 +516,10 @@ export class JobStepFrame implements JobStepRunner {
     let arrays: JobStepArrays;
     let status: string;
     let cause: 'interrupted' | null = null;
+    let completedBatches = 0;
+    let failedBatches = 0;
     if (request.failed === true) {
-      arrays = await this.failedResults(
+      const failed = await this.failedResults(
         request,
         config,
         definition,
@@ -521,6 +527,9 @@ export class JobStepFrame implements JobStepRunner {
         items,
         execution.cancelRequested,
       );
+      arrays = failed.arrays;
+      completedBatches = failed.completedBatches;
+      failedBatches = failed.failedBatches;
       status = 'failed';
       cause = 'interrupted';
     } else {
@@ -552,6 +561,8 @@ export class JobStepFrame implements JobStepRunner {
         );
         arrays.success.push(...file.success);
         arrays.failure.push(...file.failure);
+        completedBatches += 1;
+        if (file.failure.length > 0) failedBatches += 1;
       }
       status = statusFor(arrays);
       const cancelled = arrays.failure.some(
@@ -591,11 +602,60 @@ export class JobStepFrame implements JobStepRunner {
     }
     // A lost-write call tries its own code, then the other code on a repeat refusal (R1).
     await this.summarize(request, file, file === written ? cause : null);
+    // The finish event of the type runs once, after the write of results.json (eng-lead ruling 6).
+    // A replay of finalize finds the file and writes no second event, and a hook failure changes no
+    // answer.
+    if (file === written)
+      await this.finishHook(
+        request,
+        job,
+        definition,
+        file,
+        dataCount,
+        completedBatches,
+        failedBatches,
+      );
     return {
       status: file.status,
       successCount: file.success.length,
       failureCount: file.failure.length,
     };
+  }
+
+  /** Call the optional finish hook of the type. Its fault is logged and swallowed (ruling 6). */
+  private async finishHook(
+    request: JobStepFinalizeRequest,
+    job: JobRow,
+    definition: JobTypeDefinition,
+    file: ResultsFile,
+    batchCount: number,
+    completedBatches: number,
+    failedBatches: number,
+  ): Promise<void> {
+    if (!definition.finished) return;
+    const context: JobFinishedContext = {
+      jobId: request.jobId,
+      executionId: request.executionId,
+      customerId: request.customerId,
+      correlationId: request.correlationId,
+      status: file.status,
+      batchCount,
+      completedBatches,
+      failedBatches,
+      createdAt: job.createdAt ?? file.finishedAt,
+      finishedAt: file.finishedAt,
+      success: file.success,
+      failure: file.failure,
+      log: (message) => this.log(request, message),
+    };
+    try {
+      await definition.finished(context);
+    } catch (error) {
+      this.log(
+        request,
+        `finish-event-refused cause=${systemCode(error) ?? (error instanceof Error ? error.name : 'unknown')}`,
+      );
+    }
   }
 
   private async failedResults(
@@ -605,9 +665,15 @@ export class JobStepFrame implements JobStepRunner {
     dataCount: number,
     items: readonly JobItem[],
     cancelRequested: boolean,
-  ): Promise<JobStepArrays> {
+  ): Promise<{
+    arrays: JobStepArrays;
+    completedBatches: number;
+    failedBatches: number;
+  }> {
     const dataStep = definition.steps[0] as JobStepName;
     const arrays: JobStepArrays = { success: [], failure: [] };
+    let completedBatches = 0;
+    let failedBatches = 0;
     for (let batch = 0; batch < dataCount; batch += 1) {
       const resultsFile = batchResultsPath(
         request.jobId,
@@ -619,8 +685,11 @@ export class JobStepFrame implements JobStepRunner {
         const file = await this.readArrays(resultsFile);
         arrays.success.push(...file.success);
         arrays.failure.push(...file.failure);
+        completedBatches += 1;
+        if (file.failure.length > 0) failedBatches += 1;
         continue;
       }
+      failedBatches += 1;
       const batchFile = batchPath(
         request.jobId,
         request.executionId,
@@ -639,7 +708,7 @@ export class JobStepFrame implements JobStepRunner {
       for (const item of batchItems)
         arrays.failure.push({ [entityId(item)]: { error: code } });
     }
-    return arrays;
+    return { arrays, completedBatches, failedBatches };
   }
 
   private async state(
@@ -669,7 +738,8 @@ export class JobStepFrame implements JobStepRunner {
   private async jobRow(jobId: string, customerId: string): Promise<JobRow> {
     const rows = await this.query(
       `SELECT job_id::text AS "jobId",customer_id AS "customerId",type,
-        config_path AS "configPath",batch_size AS "batchSize"
+        config_path AS "configPath",batch_size AS "batchSize",
+        to_char(created_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS "createdAt"
         FROM cc.jobs WHERE job_id=$1 AND customer_id=$2`,
       [jobId, customerId],
     );
@@ -681,6 +751,7 @@ export class JobStepFrame implements JobStepRunner {
       type: row['type'] === null ? null : String(row['type']),
       configPath: row['configPath'] === null ? null : String(row['configPath']),
       batchSize: row['batchSize'] === null ? null : Number(row['batchSize']),
+      createdAt: row['createdAt'] === null ? null : String(row['createdAt']),
     };
   }
 

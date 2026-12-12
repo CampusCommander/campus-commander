@@ -46,6 +46,7 @@ import { qualifyStreamScope } from './stream-scope.integration.mjs';
 import { qualifyExportScope } from './export-scope.integration.mjs';
 import { qualifySessionContinuation } from './session-continuation.integration.mjs';
 import { qualifyJobExecutions } from './job-executions.integration.mjs';
+import { qualifyJobSyncById } from './job-sync-by-id.integration.mjs';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
@@ -986,6 +987,15 @@ try {
     ...(await qualifyJobExecutions({
       runtime,
       migrator: migrators[0],
+    })),
+  );
+  // The sync-by-ID functions of design slice 7a: the two type rows, the scope filter, the job
+  // credential, and the running-state read.
+  results.push(
+    ...(await qualifyJobSyncById({
+      runtime,
+      migrator: migrators[0],
+      issuer,
     })),
   );
   const broken = [

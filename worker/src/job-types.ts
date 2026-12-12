@@ -29,9 +29,34 @@ export interface JobStepContext {
   readonly step: JobStepName;
   readonly batch: number;
   readonly attempt: number;
+  /** The batch count of the step, from the execution step row (design 4.3). */
+  readonly batchCount: number;
   /** The jobConfig `options` of the type. A batch file never copies them (design 5.4). */
   readonly options: Readonly<Record<string, unknown>>;
   readonly signal: AbortSignal;
+  log(message: string): void;
+}
+
+/** What the `finished` hook of one execution receives, after `finalize` writes results.json. */
+export interface JobFinishedContext {
+  readonly jobId: string;
+  readonly executionId: string;
+  readonly customerId: string;
+  readonly correlationId: string;
+  /** The terminal status of the execution (design 4.2). */
+  readonly status: string;
+  /** The batch count of the data step. */
+  readonly batchCount: number;
+  /** The batches that wrote a results file. */
+  readonly completedBatches: number;
+  /** The batches whose results hold at least one failure entry. */
+  readonly failedBatches: number;
+  /** The job creation time of the job row, as an ISO 8601 UTC text. */
+  readonly createdAt: string;
+  /** The `finishedAt` of results.json. */
+  readonly finishedAt: string;
+  readonly success: readonly JobItem[];
+  readonly failure: readonly JobItem[];
   log(message: string): void;
 }
 
@@ -75,6 +100,11 @@ export interface JobTypeDefinition {
   /** The step whose batchResults files `finalize` concatenates into results.json. */
   readonly resultStep: JobStepName;
   readonly handlers: Readonly<Partial<Record<JobStepName, JobStepHandler>>>;
+  /**
+   * The finish event of one execution. The frame calls it once, after the `finalize` call that
+   * writes results.json. A hook failure changes no answer (eng-lead ruling 6).
+   */
+  finished?(context: JobFinishedContext): Promise<void>;
 }
 
 /** The production registry of job types. It holds no test type (slice 4 ruling 2). */

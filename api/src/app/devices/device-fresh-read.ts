@@ -125,7 +125,7 @@ export class DeviceFreshRead {
     }
   }
 
-  /** Postgres stamps the read time, as the worker's batch does (worker/src/entity-sync.ts:181). */
+  /** Postgres stamps the read time, as the worker's sync fetch does (worker/src/sync-job-types.ts). */
   private async stamp(): Promise<string> {
     const result = await this.store.connection.query(
       'SELECT clock_timestamp() AS stamp',

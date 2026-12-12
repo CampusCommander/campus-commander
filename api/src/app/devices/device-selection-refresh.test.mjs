@@ -49,8 +49,8 @@ function fakes({ raw = null, rows = [], getFails = false, jobId } = {}) {
     },
   };
   const refresh = {
-    async request(actorPair, customer, ids, correlation) {
-      calls.request.push({ actorPair, customer, ids, correlation });
+    async request(askedSession, customer, ids, correlation) {
+      calls.request.push({ session: askedSession, customer, ids, correlation });
       return jobId === undefined
         ? '33333333-3333-4333-8333-333333333333'
         : jobId;
@@ -180,7 +180,7 @@ test('removed devices and non-plain IDs stay out of the job', async () => {
   });
   assert.deepEqual(calls.request, [
     {
-      actorPair: [actor, 1],
+      session,
       customer: customerId,
       ids: ['d1', 'd3'],
       correlation: correlationId,
@@ -282,7 +282,7 @@ test('every ID in flight answers a null job with the selected count', async () =
   assert.deepEqual(answer.value, { jobId: null, selected: 1 });
   assert.deepEqual(calls.request, [
     {
-      actorPair: [actor, 1],
+      session,
       customer: customerId,
       ids: ['d1'],
       correlation: correlationId,

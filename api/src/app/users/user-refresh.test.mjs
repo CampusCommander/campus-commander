@@ -12,34 +12,19 @@ import { FULL_ACCESS } from '../entity-kit/entity-scope.ts';
 import { userDescriptor } from './user-query.ts';
 
 const customer = 'C0123456';
-const actor = ['p1', 1];
 const correlationId = '0f8fad5b-d9cb-469f-a165-70867728950e';
 const jobId = '3f9b1c2d-4e5a-4b6c-8d7e-9f0a1b2c3d4e';
 const session = { identity: { id: 'p1', permissionVersion: 1 } };
 
-const job = (id, batchCount) => ({
-  jobId: id,
-  customerId: customer,
-  entityType: 'user',
-  batchCount,
-  completedBatches: 0,
-  failedBatches: 0,
-  failure: null,
-  createdAt: new Date().toISOString(),
-  finishedAt: null,
-});
-
-function fakeJobStore(options = {}) {
+function fakeStore(options = {}) {
   const calls = [];
   const store = async (sql, values) => {
     calls.push({ sql, values });
     if (sql.includes('purge_jobs')) return 0;
-    if (sql.includes('create_entity_sync_job')) {
-      if (options.createFails) throw new Error('constraint');
-      const ids = JSON.parse(values[4]);
-      return job(values[6], Math.ceil(ids.length / values[5]));
+    if (sql.includes('sync_job_targets')) {
+      if (options.scopeFails) throw new Error('constraint');
+      return { ids: JSON.parse(values[4]), paths: ['/Students'] };
     }
-    if (sql.includes('abandon_entity_sync_job')) return null;
     throw new Error(`unexpected statement ${sql}`);
   };
   return { store, calls };
@@ -61,83 +46,93 @@ function fakeClaims(options = {}) {
   return cache;
 }
 
-function fakeOrchestration(options = {}) {
+function fakeJobStart(options = {}) {
   const calls = [];
   return {
     calls,
-    async startEntitySync(input) {
+    async start(input) {
       calls.push(input);
-      if (options.fails) throw new Error('kestra down');
-      return 'execution-1';
+      if (options.fails)
+        throw new ServiceUnavailableException({
+          reason: 'orchestration-unavailable',
+        });
+      return {
+        jobId: input.jobId ?? jobId,
+        displayId: 'REF-001',
+        kestraExecutionId: 'execution-1',
+      };
     },
   };
 }
 
 test('an empty refresh starts no job and claims nothing', async () => {
-  const { store, calls } = fakeJobStore();
+  const { store, calls } = fakeStore();
   const claims = fakeClaims();
-  const flow = fakeOrchestration();
-  const refresh = new EntityRefresh(userDescriptor, claims, flow, store);
-  assert.equal(await refresh.request(actor, customer, [], correlationId), null);
+  const started = fakeJobStart();
+  const refresh = new EntityRefresh(userDescriptor, claims, started, store);
+  assert.equal(
+    await refresh.request(session, customer, [], correlationId),
+    null,
+  );
   assert.equal(calls.length, 0);
   assert.equal(claims.calls.add.length, 0);
 });
 
-test('a refresh claims the users and starts one job', async () => {
-  const { store, calls } = fakeJobStore();
+test('a refresh claims the users and starts one userSync job', async () => {
+  const { store, calls } = fakeStore();
   const claims = fakeClaims();
-  const flow = fakeOrchestration();
-  const refresh = new EntityRefresh(userDescriptor, claims, flow, store);
-  const started = await refresh.request(
-    actor,
+  const started = fakeJobStart();
+  const refresh = new EntityRefresh(userDescriptor, claims, started, store);
+  const answer = await refresh.request(
+    session,
     customer,
     ['u1', 'u2', 'u3'],
     correlationId,
   );
-  assert.equal(typeof started, 'string');
-  const create = calls.find((call) =>
-    call.sql.includes('create_entity_sync_job'),
-  );
-  assert.equal(create.values[0], 'p1');
-  assert.equal(create.values[1], 1);
-  assert.equal(create.values[2], customer);
-  assert.equal(create.values[3], 'user');
-  assert.equal(create.values[4], '["u1","u2","u3"]');
-  assert.equal(create.values[5], 100);
-  assert.equal(create.values[7], correlationId);
-  assert.equal(flow.calls.length, 1);
-  assert.equal(flow.calls[0].jobId, started);
-  assert.equal(flow.calls[0].correlationId, correlationId);
-  assert.ok(flow.calls[0].batchCount >= 1);
+  assert.equal(answer, jobId);
+  const scope = calls.find((call) => call.sql.includes('sync_job_targets'));
+  assert.equal(scope.values[0], 'p1');
+  assert.equal(scope.values[1], 1);
+  assert.equal(scope.values[2], customer);
+  assert.equal(scope.values[3], 'user');
+  assert.equal(scope.values[4], '["u1","u2","u3"]');
+  assert.equal(started.calls.length, 1);
+  assert.equal(started.calls[0].type, 'userSync');
+  assert.deepEqual(started.calls[0].data, {
+    users: [{ u1: {} }, { u2: {} }, { u3: {} }],
+  });
+  assert.equal(started.calls[0].targetCount, 3);
+  assert.deepEqual(started.calls[0].targetOrgUnitPaths, ['/Students']);
+  assert.equal(started.calls[0].correlationId, correlationId);
+  assert.equal(started.calls[0].session, session);
 });
 
 test('a fully claimed set starts no job', async () => {
-  const { store, calls } = fakeJobStore();
+  const { store, calls } = fakeStore();
   const claims = fakeClaims({ fresh: () => [] });
-  const flow = fakeOrchestration();
-  const refresh = new EntityRefresh(userDescriptor, claims, flow, store);
+  const started = fakeJobStart();
+  const refresh = new EntityRefresh(userDescriptor, claims, started, store);
   assert.equal(
-    await refresh.request(actor, customer, ['u1'], correlationId),
+    await refresh.request(session, customer, ['u1'], correlationId),
     null,
   );
   assert.equal(
-    calls.some((call) => call.sql.includes('create_entity_sync_job')),
+    calls.some((call) => call.sql.includes('sync_job_targets')),
     false,
   );
-  assert.equal(flow.calls.length, 0);
+  assert.equal(started.calls.length, 0);
 });
 
 test('a failed claim answers user-store-unavailable', async () => {
-  const { store } = fakeJobStore();
-  const claims = fakeClaims({ claimFails: true });
+  const { store } = fakeStore();
   const refresh = new EntityRefresh(
     userDescriptor,
-    claims,
-    fakeOrchestration(),
+    fakeClaims({ claimFails: true }),
+    fakeJobStart(),
     store,
   );
   await assert.rejects(
-    refresh.request(actor, customer, ['u1'], correlationId),
+    refresh.request(session, customer, ['u1'], correlationId),
     (error) => {
       assert.equal(error instanceof ServiceUnavailableException, true);
       assert.deepEqual(error.getResponse(), {
@@ -148,17 +143,17 @@ test('a failed claim answers user-store-unavailable', async () => {
   );
 });
 
-test('a failed job creation releases the claims', async () => {
-  const { store } = fakeJobStore({ createFails: true });
+test('a failed scope read releases the claims', async () => {
+  const { store } = fakeStore({ scopeFails: true });
   const claims = fakeClaims();
   const refresh = new EntityRefresh(
     userDescriptor,
     claims,
-    fakeOrchestration(),
+    fakeJobStart(),
     store,
   );
   await assert.rejects(
-    refresh.request(actor, customer, ['u1', 'u2'], correlationId),
+    refresh.request(session, customer, ['u1', 'u2'], correlationId),
     (error) => {
       assert.equal(error instanceof ServiceUnavailableException, true);
       assert.deepEqual(error.getResponse(), {
@@ -170,17 +165,17 @@ test('a failed job creation releases the claims', async () => {
   assert.deepEqual(claims.calls.remove[0][1], ['u1', 'u2']);
 });
 
-test('a failed flow start abandons the job and releases the claims', async () => {
-  const { store, calls } = fakeJobStore();
+test('a failed flow start answers its reason and releases the claims', async () => {
+  const { store } = fakeStore();
   const claims = fakeClaims();
   const refresh = new EntityRefresh(
     userDescriptor,
     claims,
-    fakeOrchestration({ fails: true }),
+    fakeJobStart({ fails: true }),
     store,
   );
   await assert.rejects(
-    refresh.request(actor, customer, ['u1'], correlationId),
+    refresh.request(session, customer, ['u1'], correlationId),
     (error) => {
       assert.equal(error instanceof ServiceUnavailableException, true);
       assert.deepEqual(error.getResponse(), {
@@ -189,23 +184,19 @@ test('a failed flow start abandons the job and releases the claims', async () =>
       return true;
     },
   );
-  const abandon = calls.find((call) =>
-    call.sql.includes('abandon_entity_sync_job'),
-  );
-  assert.equal(abandon.values[2], customer);
   assert.deepEqual(claims.calls.remove.at(-1)[1], ['u1']);
 });
 
 test('a page dispatch hides a refresh failure', async () => {
-  const { store } = fakeJobStore({ createFails: true });
+  const { store } = fakeStore({ scopeFails: true });
   const refresh = new EntityRefresh(
     userDescriptor,
     fakeClaims(),
-    fakeOrchestration(),
+    fakeJobStart(),
     store,
   );
   assert.equal(
-    await refresh.dispatch(actor, customer, ['u1'], correlationId),
+    await refresh.dispatch(session, customer, ['u1'], correlationId),
     null,
   );
 });

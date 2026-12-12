@@ -126,8 +126,6 @@ export interface EntityDescriptor<P, S, Row = unknown, Detail = unknown> {
   readonly rowsById: EntityRowsByIdConfig;
   readonly row: (row: Record<string, unknown>, cutoff: number) => Row;
   readonly detail: (row: Record<string, unknown>, cutoff: number) => Detail;
-  /** An entity filter of the refreshing statement. Absent counts a refresh of any entity. */
-  readonly refreshingFilter?: string;
   /** The gate statement of the entity. It calls `cc.entity_job_reader` with its type (EK-B4). */
   readonly gateSql: string;
   /** The select list of the selection IDs statement. */

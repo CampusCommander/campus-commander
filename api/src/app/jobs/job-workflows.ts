@@ -2,12 +2,13 @@
  * The workflow registry of the API start path (design 6.4, slice 5 scope item 6).
  *
  * A family card owns its own family module and adds exactly one import line below. Each family
- * module calls `defineJobWorkflows` with the types of its family at import time, so two family
- * cards touch different files (eng-lead ruling 2026-12-12 04:40).
+ * module exports its own list, and this module registers every list once at import time, so two
+ * family cards touch different files (eng-lead ruling 2026-12-12 04:40).
  *
- * This card registers no type: the production start path serves no family until a family card
- * lands (slice 5 ruling 8). `cc.create_job` refuses a type that has no `cc.job_type_kinds` row.
+ * `cc.create_job` refuses a type that has no `cc.job_type_kinds` row.
  */
+import { deviceSyncWorkflows } from '../devices/device-sync-workflows';
+import { userSyncWorkflows } from '../users/user-sync-workflows';
 
 /** The registered workflow of each job type. */
 const registeredWorkflows = new Map<string, string>();
@@ -28,3 +29,5 @@ export function defineJobWorkflows(
     registeredWorkflows.set(type, workflow);
   }
 }
+
+defineJobWorkflows([...deviceSyncWorkflows, ...userSyncWorkflows]);

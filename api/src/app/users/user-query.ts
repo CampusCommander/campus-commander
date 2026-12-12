@@ -194,7 +194,6 @@ export const userDescriptor: EntityDescriptor<
   },
   row: userRow,
   detail: userDetail,
-  refreshingFilter: "entity_type='user'",
   gateSql:
     "SELECT r.customer_id,r.generation,r.coverage,r.scope_revision,r.covers_domain FROM cc.entity_read_scope($1,$2,'user') r",
   selectionSelect: 'u.user_id,u.removed_at',

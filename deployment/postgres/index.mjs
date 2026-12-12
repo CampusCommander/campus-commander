@@ -141,6 +141,7 @@ export async function loadMigrations() {
       '040-job-executions',
       '041-job-execution-read',
       '042-job-start-cancel',
+      '043-sync-by-id-jobs',
     ].map(async (id) => {
       const sql = await readFile(
         new URL(`./migrations/${id}.sql`, import.meta.url),
@@ -578,6 +579,15 @@ export async function migrate(client, { runtimeRole, migrations } = {}) {
         cc.request_job_execution_cancel(uuid,integer,text,text,uuid),
         cc.release_job_execution_batch(text,uuid,text,integer,integer),
         cc.recover_job_execution_batch(text,uuid,text,integer,integer) TO ${role}`);
+    }
+    if (migrations.some(({ id }) => id === '043-sync-by-id-jobs')) {
+      // Design 7.2. The API filters a refresh selection by read coverage before it starts a job, and
+      // the worker opens the Google credential of its execution generation. The grid banner reads
+      // the running state. The runtime role holds no direct grant on any new table.
+      await client.query(`GRANT EXECUTE ON FUNCTION
+        cc.sync_job_targets(uuid,integer,text,text,jsonb),
+        cc.job_google_credential(text,uuid),
+        cc.sync_jobs_running(text,text) TO ${role}`);
     }
   } finally {
     await client.query('SELECT pg_advisory_unlock($1::bigint)', [LOCK]);
