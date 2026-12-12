@@ -3,6 +3,7 @@ import { createJobFileStore } from '@campus/job-files';
 import { AuthModule } from '../auth/auth.module';
 import { CacheModule } from '../cache/cache.module';
 import { ConfigurationModule } from '../configuration/configuration.module';
+import { ConfigurationService } from '../configuration/configuration.service';
 import { DatabaseService } from '../database/database.service';
 import { DatabaseModule } from '../database/database.module';
 import { DevicesModule } from '../devices/devices.module';
