@@ -2698,12 +2698,9 @@ export async function qualifyJobExecutions({ runtime, migrator }) {
         await grant(requester, 'devices:bulk-actions');
         await grant(requester, 'devices:write');
         const before = await jobCount();
-        for (const type of [
-          'deviceStatus',
-          'deviceCommand',
-          'device-export',
-          'DeviceUpdate',
-        ]) {
+        // Slice 6a registers `deviceStatus` in `cc.job_type_kinds` (migration 043), so the refusal
+        // list holds the types that no family owns yet.
+        for (const type of ['deviceCommand', 'device-export', 'DeviceUpdate']) {
           await rejectDetail(createJob({ type }), 'job-type-unavailable');
         }
         assert.equal(
@@ -2712,8 +2709,8 @@ export async function qualifyJobExecutions({ runtime, migrator }) {
           'a refused type writes no job row',
         );
         const rows = await admin(
-          'SELECT count(*)::int AS n FROM cc.jobs WHERE type IS NOT NULL AND type<>$1',
-          ['deviceUpdate'],
+          `SELECT count(*)::int AS n FROM cc.jobs
+            WHERE type IS NOT NULL AND type NOT IN ('deviceUpdate','deviceStatus')`,
         );
         assert.equal(rows[0].n, 0, 'no other type reaches a job row');
         // The one row of the table is the type that the API registers.
@@ -2721,6 +2718,16 @@ export async function qualifyJobExecutions({ runtime, migrator }) {
           'SELECT type,kind,entity_type,display_prefix,start_permissions,cancel_permission FROM cc.job_type_kinds ORDER BY type',
         );
         assert.deepEqual(kinds, [
+          {
+            type: 'deviceStatus',
+            kind: 'device-status',
+            entity_type: 'device',
+            display_prefix: 'STS',
+            // The action grant differs by action, so the begin and finish checks of the
+            // confirmation hold it and the type row needs the bulk grant only (043).
+            start_permissions: ['devices:bulk-actions'],
+            cancel_permission: 'jobs:manage',
+          },
           {
             type: 'deviceUpdate',
             kind: 'device-update',

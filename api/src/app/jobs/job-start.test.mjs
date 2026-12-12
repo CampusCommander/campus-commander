@@ -185,8 +185,9 @@ test('the registry is a list that one family module extends', async () => {
 });
 
 test('G17: no production source calls JobStart.start', async () => {
-  // The registry is empty and no route reaches the start path in this card. A caller would make
-  // a type of this card live before its family slice lands.
+  // The registry names a workflow for the two device types only, and a confirmation runs `create`
+  // inside its own transaction and `launch` after the commit (slice 6a). The start composition runs
+  // nowhere, so no other type becomes live.
   const root = fileURLToPath(new URL('../../', import.meta.url));
   const files = [];
   const walk = async (folder) => {
@@ -203,17 +204,23 @@ test('G17: no production source calls JobStart.start', async () => {
     if (!source.includes('JobStart')) continue;
     const relative = file.slice(root.length);
     if (relative.endsWith('jobs/job-start.ts')) continue;
-    const isModule = relative.endsWith('jobs/jobs.module.ts');
-    // The module registers the provider. Nothing else may name the class, and no source may call
-    // its start method.
+    // The two modules register the provider, and the confirmation switch holds its instance. No
+    // other source may name the class, and no source may call its start method.
+    const isModule =
+      relative.endsWith('jobs/jobs.module.ts') ||
+      relative.endsWith('devices/devices.module.ts');
     assert.equal(
       /new JobStart|JobStart\.start|\.start\(/.test(source) && !isModule,
       false,
       `${relative} reaches the start path`,
     );
-    callers.push(relative.slice(relative.indexOf('jobs/')));
+    callers.push(relative.replace(/^src\//, ''));
   }
-  assert.deepEqual(callers.sort(), ['jobs/jobs.module.ts']);
+  assert.deepEqual(callers.sort(), [
+    'app/devices/device-write-confirm.ts',
+    'app/devices/devices.module.ts',
+    'app/jobs/jobs.module.ts',
+  ]);
 });
 
 test('G17: an unregistered type answers 409 and writes nothing', async () => {

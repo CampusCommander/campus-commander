@@ -1857,3 +1857,166 @@ test('the production step names hold no frame step in a type definition', () => 
   assert.equal(run.resultStep, 'updateApiData');
   assert.equal(ECHO_WORKFLOW, 'test-echo');
 });
+
+/**
+ * The verify variant of the echo type: `verifyApiData` follows the data step (slice 6a scope item
+ * 1, design 6.2 step 2a). The handler answers what the test asks, so the frame rules show alone.
+ */
+function verifyType(spy, verify) {
+  const base = createEchoJobType(spy);
+  return {
+    ...base,
+    steps: ['updateApiData', 'verifyApiData'],
+    resultStep: 'verifyApiData',
+    handlers: {
+      updateApiData: base.handlers.updateApiData,
+      verifyApiData: verify,
+    },
+  };
+}
+
+test('the verify step reads its input, its batch items, and writes its answer', async () => {
+  const calls = [];
+  const verify = {
+    input: 'updateApiData',
+    async verify(input, data, context) {
+      calls.push({ input, data, step: context.step });
+      return input;
+    },
+  };
+  const run = await scenario({
+    definition: verifyType({ sent: [], applied: [], roundCalls: 0 }, verify),
+    items: [echoItem(1), echoItem(2)],
+  });
+  const begun = await beginRun(run);
+  await splitRun(run, begun.executionId);
+  await batchCall(run, begun.executionId, 'updateApiData', 0, 0);
+  const answer = await batchCall(run, begun.executionId, 'verifyApiData', 0, 0);
+  assert.equal(calls.length, 1);
+  // The input file holds the data step answer, in batch item order.
+  assert.deepEqual(
+    calls[0].input.success.map((item) => Object.keys(item)[0]),
+    ['echo-0001', 'echo-0002'],
+  );
+  // The requested values come from the batch items of the job, not from the input file.
+  assert.deepEqual(
+    calls[0].data.map((item) => Object.keys(item)[0]),
+    ['echo-0001', 'echo-0002'],
+  );
+  assert.equal(calls[0].step, 'verifyApiData');
+  assert.equal(answer.successCount, 2);
+  assert.equal(answer.failureCount, 0);
+  // The answer is the result step of the type, so finalize reads it.
+  const finalized = await finalizeRun(run, begun.executionId);
+  assert.equal(finalized.status, 'completed');
+  assert.equal(finalized.successCount, 2);
+  assert.equal(
+    await run.store.exists(resultsPath(run.jobId, begun.executionId)),
+    true,
+  );
+});
+
+test('G5: a verify answer that drops an ID refuses the batch', async () => {
+  const verify = {
+    input: 'updateApiData',
+    async verify(input) {
+      return { success: input.success.slice(0, 1), failure: [] };
+    },
+  };
+  const run = await scenario({
+    definition: verifyType({ sent: [], applied: [], roundCalls: 0 }, verify),
+  });
+  const begun = await beginRun(run);
+  await splitRun(run, begun.executionId);
+  await batchCall(run, begun.executionId, 'updateApiData', 0, 0);
+  const refused = await refusal(
+    batchCall(run, begun.executionId, 'verifyApiData', 0, 0),
+  );
+  assert.deepEqual(refused, {
+    statusCode: 409,
+    code: 'step-output-mismatch',
+  });
+  assert.equal(
+    await run.store.exists(
+      batchResultsPath(run.jobId, begun.executionId, 'verifyApiData', 0),
+    ),
+    false,
+  );
+});
+
+test('G5: a verify answer that adds an ID refuses the batch', async () => {
+  const verify = {
+    input: 'updateApiData',
+    async verify(input) {
+      return {
+        success: [...input.success, { 'echo-9999': { value: 'x' } }],
+        failure: [],
+      };
+    },
+  };
+  const run = await scenario({
+    definition: verifyType({ sent: [], applied: [], roundCalls: 0 }, verify),
+  });
+  const begun = await beginRun(run);
+  await splitRun(run, begun.executionId);
+  await batchCall(run, begun.executionId, 'updateApiData', 1, 0);
+  const refused = await refusal(
+    batchCall(run, begun.executionId, 'verifyApiData', 1, 0),
+  );
+  assert.deepEqual(refused, {
+    statusCode: 409,
+    code: 'step-output-mismatch',
+  });
+});
+
+test('a verify step without its input file writes nothing', async () => {
+  const calls = [];
+  const verify = {
+    input: 'updateApiData',
+    async verify(input, data) {
+      calls.push({ input, data });
+      return input;
+    },
+  };
+  const run = await scenario({
+    definition: verifyType({ sent: [], applied: [], roundCalls: 0 }, verify),
+  });
+  const begun = await beginRun(run);
+  await splitRun(run, begun.executionId);
+  const refused = await refusal(
+    batchCall(run, begun.executionId, 'verifyApiData', 1, 0),
+  );
+  assert.deepEqual(refused, {
+    statusCode: 409,
+    code: 'step-input-missing',
+  });
+  assert.equal(run.database.countOf('claim_job_execution_batch'), 0);
+  assert.deepEqual(calls, []);
+});
+
+test('a recorded verify answer finishes a repeated call without a second handler call', async () => {
+  let calls = 0;
+  const verify = {
+    input: 'updateApiData',
+    async verify(input) {
+      calls += 1;
+      return input;
+    },
+  };
+  const run = await scenario({
+    definition: verifyType({ sent: [], applied: [], roundCalls: 0 }, verify),
+  });
+  const begun = await beginRun(run);
+  await splitRun(run, begun.executionId);
+  await batchCall(run, begun.executionId, 'updateApiData', 0, 0);
+  const first = await batchCall(run, begun.executionId, 'verifyApiData', 0, 0);
+  const second = await batchCall(run, begun.executionId, 'verifyApiData', 0, 0);
+  // A repeat answers the recorded counts with no second handler call (guard G2).
+  assert.equal(first.outcome, 'succeeded');
+  assert.deepEqual(second, {
+    outcome: 'done',
+    successCount: first.successCount,
+    failureCount: first.failureCount,
+  });
+  assert.equal(calls, 1);
+});

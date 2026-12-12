@@ -80,10 +80,6 @@ let reads;
 let confirmations;
 /** The answer of the next confirmation. */
 let confirmAnswer;
-/** The dispatcher passes that the job service double ran. */
-let dispatched;
-/** A dispatcher failure that the next confirmation must swallow. */
-let dispatchFailure;
 
 before(async () => {
   const [
@@ -94,7 +90,6 @@ before(async () => {
     updatesModule,
     authModule,
     accessModule,
-    jobsModule,
     freshReadModule,
   ] = await Promise.all([
     import('./device-updates.controller.ts'),
@@ -104,7 +99,6 @@ before(async () => {
     import('./device-updates.service.ts'),
     import('../auth/auth.service.ts'),
     import('./device-write-access.service.ts'),
-    import('../jobs/job-service.ts'),
     import('./device-fresh-read.service.ts'),
   ]);
   const { DeviceUpdatesController } = controllerModule;
@@ -114,7 +108,6 @@ before(async () => {
   const { DeviceUpdatesService } = updatesModule;
   const { AuthService } = authModule;
   const { DeviceWriteAccessService } = accessModule;
-  const { JobService } = jobsModule;
   const { DeviceFreshReadService } = freshReadModule;
 
   // esbuild does not emit decorator metadata, so the harness names the constructor tokens.
@@ -125,7 +118,6 @@ before(async () => {
       DeviceUpdatesService,
       AuthService,
       DeviceWriteAccessService,
-      JobService,
       DeviceFreshReadService,
     ],
     DeviceUpdatesController,
@@ -139,8 +131,6 @@ before(async () => {
   freshRead = [];
   reads = [];
   confirmations = [];
-  dispatched = [];
-  dispatchFailure = null;
   confirmAnswer = {
     receipt: {
       jobId: '44444444-4444-4444-8444-444444444444',
@@ -187,16 +177,6 @@ before(async () => {
       },
       { provide: AuthService, useValue: { authorize: async () => undefined } },
       { provide: DeviceWriteAccessService, useValue: {} },
-      {
-        provide: JobService,
-        useValue: {
-          dispatchBatches: async (customerId) => {
-            dispatched.push(customerId);
-            if (dispatchFailure) throw dispatchFailure;
-            return 0;
-          },
-        },
-      },
       {
         provide: DeviceFreshReadService,
         useValue: {
@@ -606,9 +586,8 @@ const confirmBody = {
   acknowledged: true,
 };
 
-test('a committed confirmation answers its receipt and runs one dispatcher pass', async () => {
+test('a committed confirmation answers its receipt and starts no dispatcher pass', async () => {
   confirmations.length = 0;
-  dispatched.length = 0;
   const response = await fetch(
     `${origin}/api/devices/updates/previews/${previewId}/confirm`,
     {
@@ -621,16 +600,10 @@ test('a committed confirmation answers its receipt and runs one dispatcher pass'
   assert.equal(response.status, 201);
   assert.deepEqual(await response.json(), confirmAnswer.receipt);
   assert.deepEqual(confirmations, [{ previewId, input: confirmBody }]);
-  assert.deepEqual(
-    dispatched,
-    [connected.customerId],
-    'The controller runs one dispatcher pass after the commit.',
-  );
 });
 
-test('an existing confirmation answers the stored receipt without a dispatcher pass', async () => {
+test('an existing confirmation answers the stored receipt', async () => {
   confirmAnswer = { ...confirmAnswer, existing: true };
-  dispatched.length = 0;
   const response = await fetch(
     `${origin}/api/devices/updates/previews/${previewId}/confirm`,
     {
@@ -642,26 +615,7 @@ test('an existing confirmation answers the stored receipt without a dispatcher p
 
   assert.equal(response.status, 200);
   assert.deepEqual(await response.json(), confirmAnswer.receipt);
-  assert.deepEqual(dispatched, [], 'An existing job needs no new pass.');
   confirmAnswer = { ...confirmAnswer, existing: false };
-});
-
-test('a failed dispatcher pass still answers the committed receipt', async () => {
-  dispatched.length = 0;
-  dispatchFailure = new Error('The dispatcher is unavailable.');
-  const response = await fetch(
-    `${origin}/api/devices/updates/previews/${previewId}/confirm`,
-    {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify(confirmBody),
-    },
-  );
-
-  assert.equal(response.status, 201);
-  assert.deepEqual(await response.json(), confirmAnswer.receipt);
-  assert.deepEqual(dispatched, [connected.customerId]);
-  dispatchFailure = null;
 });
 async function get(path) {
   const response = await fetch(`${origin}${path}`);

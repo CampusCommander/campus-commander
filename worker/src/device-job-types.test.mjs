@@ -1,0 +1,491 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { deviceJobTypes } from './device-job-types.ts';
+import { JOB_TYPES, defineJobTypes } from './job-types.ts';
+
+/**
+ * The device write family of the job execution design (sections 6.2, 6.5, 7.1, 7.2, and 14 slice
+ * 6a). The types register through `defineJobTypes`, and each step is single purpose (owner
+ * decision E):
+ *
+ * G6  only the successes of `verifyApiData` reach the EntityCache
+ * G9  a connection read that is not `ready` sends nothing to Google
+ * G2  the round size comes from the batch options only
+ * G3  a batch without an `unknown` entry makes no read-back call
+ */
+
+const jobId = '11111111-1111-4111-8111-111111111111';
+const executionId = '22222222-2222-4222-8222-222222222222';
+const customerId = 'C0123456';
+const correlationId = '33333333-3333-4333-8333-333333333333';
+const actor = '44444444-4444-4444-8444-444444444444';
+const stamp = new Date('2026-12-12T10:00:00.000Z');
+
+/** The connection answer of one round. */
+const readyConnection = {
+  outcome: 'ready',
+  generation: 7,
+  credentialId: '55555555-5555-4555-8555-555555555555',
+  envelope: { ciphertext: 'envelope' },
+  delegatedSubject: 'admin@example.com',
+  jobBatchSize: 500,
+  googleBatchLimit: 100,
+  quotaTimeLimitSeconds: 300,
+  quotaMaxWaitSeconds: 15,
+};
+
+/** One device as the reader answers it. */
+const observation = (over = {}) => ({
+  deviceId: 'd1',
+  serialNumber: 'SN1',
+  model: 'Chromebook',
+  assetTag: null,
+  orgUnitPath: '/Schools/A',
+  lastContact: null,
+  annotatedLocation: 'Room 12',
+  annotatedUser: null,
+  notes: null,
+  status: 'ACTIVE',
+  ...over,
+});
+
+/** A context of one batch step. */
+const contextOf = (over = {}) => ({
+  jobId,
+  executionId,
+  customerId,
+  correlationId,
+  step: 'updateApiData',
+  batch: 3,
+  attempt: 0,
+  options: { action: 'annotated-location', roundSize: 250 },
+  signal: new AbortController().signal,
+  log() {},
+  ...over,
+});
+
+/** A database double that records each call and answers by statement fragment. */
+function databaseOf(routes) {
+  const calls = [];
+  return {
+    calls,
+    async query(text, values = []) {
+      calls.push({ text, values });
+      for (const [fragment, answer] of routes)
+        if (text.includes(fragment)) return { rows: await answer(values, text) };
+      throw new Error(`Unexpected statement: ${text}`);
+    },
+  };
+}
+
+/** The credential double. It records each open and answers one delegated credential. */
+function credentialOf() {
+  const opens = [];
+  return {
+    opens,
+    open(envelope, options) {
+      opens.push({ envelope, options });
+      return { subject: 'admin@example.com', accessToken: 'token' };
+    },
+  };
+}
+
+/** The Google reader double. Each call records its arguments and answers the configured value. */
+function readerOf(answers = {}) {
+  const calls = [];
+  const answer = (name, values) => {
+    const value = answers[name];
+    if (value instanceof Error) throw value;
+    return value ?? (name === 'deviceStates' ? [] : null);
+  };
+  return {
+    calls,
+    async patchDevices(credential, customer, writes, signal, options) {
+      calls.push({ name: 'patchDevices', credential, customer, writes, options });
+      return answer('patchDevices', writes);
+    },
+    async changeDeviceStatus(credential, customer, changes, signal, options) {
+      calls.push({ name: 'changeDeviceStatus', credential, customer, changes, options });
+      return answer('changeDeviceStatus', changes);
+    },
+    async deviceStates(credential, customer, ids, signal, options) {
+      calls.push({ name: 'deviceStates', credential, customer, ids, options });
+      return answer('deviceStates', ids);
+    },
+  };
+}
+
+/** The Redis publication double. */
+function publicationOf() {
+  const calls = [];
+  return {
+    calls,
+    async remove(keys) {
+      calls.push({ name: 'remove', keys });
+    },
+    async increment(key) {
+      calls.push({ name: 'increment', key });
+    },
+    async publish(channel, message) {
+      calls.push({ name: 'publish', channel, message });
+    },
+  };
+}
+
+/** The publication element of one committed batch. */
+const publication = {
+  publicationId: 12,
+  jobId,
+  displayId: 'UPD-001',
+  requestedBy: actor,
+  revision: 2,
+  statusChanged: false,
+  deviceIds: ['d1'],
+  removedIds: [],
+  batch: 3,
+  batchCount: 9,
+};
+
+/** The dependencies of one family, with a pinned clock and a pinned wait. */
+function dependenciesOf(over = {}) {
+  const sleeps = [];
+  return {
+    sleeps,
+    dependencies: {
+      database:
+        over.database ??
+        databaseOf([['cc.read_job_step_connection', async () => [{ result: readyConnection }]]]),
+      credential: over.credential ?? credentialOf(),
+      reader: over.reader ?? readerOf(),
+      publication: over.publication ?? publicationOf(),
+      now: () => stamp,
+      sleep: async (milliseconds) => {
+        sleeps.push(milliseconds);
+        return true;
+      },
+    },
+  };
+}
+
+const updateItems = [
+  { d1: { annotatedLocation: { before: 'Room 11', requested: 'Room 12' } } },
+  { d2: { notes: { before: null, requested: 'New note' } } },
+];
+
+test('the family registers both types through defineJobTypes', () => {
+  const { dependencies } = dependenciesOf();
+  const definitions = deviceJobTypes(dependencies);
+  assert.deepEqual(
+    definitions.map((definition) => definition.type),
+    ['deviceUpdate', 'deviceStatus'],
+  );
+  for (const definition of definitions) {
+    assert.deepEqual(definition.steps, [
+      'updateApiData',
+      'verifyApiData',
+      'updateEntityCache',
+    ]);
+    assert.equal(definition.resultStep, 'verifyApiData');
+    assert.equal(definition.dataKey, 'devices');
+    assert.equal(typeof definition.handlers.updateApiData.sendRound, 'function');
+    assert.equal(typeof definition.handlers.verifyApiData.verify, 'function');
+    assert.equal(typeof definition.handlers.updateEntityCache.apply, 'function');
+  }
+  defineJobTypes(...definitions);
+  assert.equal(JOB_TYPES.get('deviceUpdate'), definitions[0]);
+  assert.equal(JOB_TYPES.get('deviceStatus'), definitions[1]);
+});
+
+test('G2: the rounds depend only on the batch options', () => {
+  const { dependencies } = dependenciesOf();
+  const [update] = deviceJobTypes(dependencies);
+  const items = Array.from({ length: 5 }, (_, index) => ({
+    [`d${index}`]: { notes: { before: null, requested: 'x' } },
+  }));
+  assert.deepEqual(
+    update.handlers.updateApiData
+      .rounds(items, { roundSize: 2 })
+      .map((group) => group.length),
+    [2, 2, 1],
+  );
+  // A missing and an out-of-range value take the Google maximum of 250.
+  assert.deepEqual(
+    update.handlers.updateApiData
+      .rounds(items, { roundSize: 400 })
+      .map((group) => group.length),
+    [5],
+  );
+});
+
+test('updateApiData sends the requested values of one round', async () => {
+  const reader = readerOf({
+    patchDevices: {
+      succeeded: new Map([['d1', [observation()]]]),
+      failed: new Map(),
+    },
+  });
+  const { dependencies } = dependenciesOf({ reader });
+  const [update] = deviceJobTypes(dependencies);
+  const arrays = await update.handlers.updateApiData.sendRound(
+    [updateItems[0]],
+    contextOf(),
+  );
+  assert.equal(reader.calls.length, 1);
+  assert.deepEqual(reader.calls[0].writes, [
+    { deviceId: 'd1', fields: { annotatedLocation: 'Room 12' } },
+  ]);
+  // The live quota bounds of the connection read travel to the call.
+  assert.deepEqual(reader.calls[0].options, {
+    batchSize: 100,
+    quotaTimeLimitMs: 300_000,
+    maxDelayMs: 15_000,
+  });
+  assert.deepEqual(arrays.success, [
+    { d1: { annotatedLocation: 'Room 12', observedAt: stamp.toISOString() } },
+  ]);
+  assert.deepEqual(arrays.failure, []);
+});
+
+test('updateApiData fails an item that Google answers with another value', async () => {
+  const reader = readerOf({
+    patchDevices: {
+      succeeded: new Map([['d1', [observation({ annotatedLocation: 'Room 99' })]]]),
+      failed: new Map(),
+    },
+  });
+  const { dependencies } = dependenciesOf({ reader });
+  const [update] = deviceJobTypes(dependencies);
+  const arrays = await update.handlers.updateApiData.sendRound(
+    [updateItems[0]],
+    contextOf(),
+  );
+  assert.deepEqual(arrays.success, []);
+  assert.equal(arrays.failure.length, 1);
+  assert.equal(arrays.failure[0].d1.error, 'value-differs');
+});
+
+test('updateApiData opens the credential of the round', async () => {
+  const reader = readerOf({
+    patchDevices: { succeeded: new Map(), failed: new Map() },
+  });
+  const credential = credentialOf();
+  const { dependencies } = dependenciesOf({ reader, credential });
+  const [update] = deviceJobTypes(dependencies);
+  await update.handlers.updateApiData.sendRound([updateItems[0]], contextOf());
+  assert.deepEqual(credential.opens, [
+    {
+      envelope: readyConnection.envelope,
+      options: {
+        recordId: readyConnection.credentialId,
+        customerId,
+        generation: readyConnection.generation,
+      },
+    },
+  ]);
+});
+
+test('G9: a connection that is not ready sends nothing and fails each item', async () => {
+  for (const outcome of ['connection-changed', 'execution-ended']) {
+    const reader = readerOf({ patchDevices: { succeeded: new Map(), failed: new Map() } });
+    const database = databaseOf([
+      ['cc.read_job_step_connection', async () => [{ result: { outcome } }]],
+    ]);
+    const { dependencies } = dependenciesOf({ reader, database });
+    const [update] = deviceJobTypes(dependencies);
+    const arrays = await update.handlers.updateApiData.sendRound(
+      updateItems,
+      contextOf(),
+    );
+    assert.equal(reader.calls.length, 0, `${outcome} sends nothing.`);
+    assert.deepEqual(arrays.success, [], `${outcome} answers no success.`);
+    assert.equal(arrays.failure.length, 2, `${outcome} fails each item.`);
+    assert.equal(arrays.failure[0].d1.error, 'connection-changed');
+    assert.equal(arrays.failure[0].d1.connection, outcome);
+  }
+});
+
+test('updateApiData of the status type sends the frozen action and reason', async () => {
+  const reader = readerOf({
+    changeDeviceStatus: {
+      answers: [
+        {
+          deviceId: 'd1',
+          result: { deviceId: 'd1', outcome: 'succeeded', reason: null, googleReason: null },
+          failure: null,
+        },
+      ],
+      parts: [],
+    },
+  });
+  const { dependencies } = dependenciesOf({ reader });
+  const [, status] = deviceJobTypes(dependencies);
+  const arrays = await status.handlers.updateApiData.sendRound(
+    [{ d1: { status: { before: 'ACTIVE' } } }],
+    contextOf({
+      step: 'updateApiData',
+      options: {
+        action: 'deprovision',
+        deprovisionReason: 'Graduated',
+        roundSize: 250,
+      },
+    }),
+  );
+  assert.deepEqual(reader.calls[0].changes, [
+    { deviceId: 'd1', action: 'deprovision', deprovisionReason: 'Graduated' },
+  ]);
+  assert.deepEqual(arrays.success, [
+    { d1: { status: 'DEPROVISIONED', observedAt: stamp.toISOString() } },
+  ]);
+});
+
+test('updateApiData of the status type refuses an action that it does not know', async () => {
+  const reader = readerOf();
+  const { dependencies } = dependenciesOf({ reader });
+  const [, status] = deviceJobTypes(dependencies);
+  await assert.rejects(
+    status.handlers.updateApiData.sendRound(
+      [{ d1: { status: { before: 'ACTIVE' } } }],
+      contextOf({ options: { action: 'wipe' } }),
+    ),
+    /status action is invalid/,
+  );
+  assert.equal(reader.calls.length, 0);
+});
+
+test('G3: verifyApiData makes no read-back when no item is unknown', async () => {
+  const reader = readerOf();
+  const { dependencies, sleeps } = dependenciesOf({ reader });
+  const [update] = deviceJobTypes(dependencies);
+  const input = {
+    success: [{ d1: { annotatedLocation: 'Room 12' } }],
+    failure: [{ d2: { error: 'value-differs' } }],
+  };
+  const verified = await update.handlers.verifyApiData.verify(
+    input,
+    [],
+    contextOf(),
+  );
+  assert.deepEqual(verified, input);
+  assert.equal(reader.calls.length, 0);
+  assert.deepEqual(sleeps, []);
+});
+
+test('verifyApiData waits and settles each unknown item from the read-back', async () => {
+  const reader = readerOf({
+    deviceStates: [
+      { deviceId: 'd1', status: 'found', device: observation() },
+      { deviceId: 'd2', status: 'found', device: observation({ deviceId: 'd2', notes: 'Other' }) },
+      { deviceId: 'd3', status: 'missing' },
+    ],
+  });
+  const { dependencies, sleeps } = dependenciesOf({ reader });
+  const [update] = deviceJobTypes(dependencies);
+  const verified = await update.handlers.verifyApiData.verify(
+    {
+      success: [],
+      failure: [
+        { d1: { error: 'unknown' } },
+        { d2: { error: 'unknown' } },
+        { d3: { error: 'unknown' } },
+      ],
+    },
+    [
+      { d1: { annotatedLocation: { before: 'Room 11', requested: 'Room 12' } } },
+      { d2: { notes: { before: null, requested: 'New note' } } },
+      { d3: { notes: { before: null, requested: 'Removed' } } },
+    ],
+    contextOf({ options: { action: 'annotated-location', roundSize: 250 } }),
+  );
+  assert.deepEqual(sleeps, [30_000]);
+  assert.deepEqual(reader.calls[0].ids, ['d1', 'd2', 'd3']);
+  // The matching value settles; the other value and the missing device fail with a code.
+  assert.deepEqual(verified.success, [
+    { d1: { annotatedLocation: 'Room 12', observedAt: stamp.toISOString() } },
+  ]);
+  assert.deepEqual(
+    verified.failure.map((entry) => Object.values(entry)[0].error),
+    ['value-differs', 'not-found'],
+  );
+});
+
+test('verifyApiData keeps an item unknown when the read-back cannot run', async () => {
+  const reader = readerOf({ deviceStates: new Error('Google is unavailable.') });
+  const { dependencies } = dependenciesOf({ reader });
+  const [update] = deviceJobTypes(dependencies);
+  const verified = await update.handlers.verifyApiData.verify(
+    { success: [], failure: [{ d1: { error: 'unknown' } }] },
+    [{ d1: { notes: { before: null, requested: 'New note' } } }],
+    contextOf(),
+  );
+  assert.deepEqual(verified.failure, [{ d1: { error: 'unknown' } }]);
+});
+
+test('G6: updateEntityCache applies the successes only and publishes them', async () => {
+  const cache = publicationOf();
+  const database = databaseOf([
+    [
+      'cc.read_job_step_connection',
+      async () => [{ result: readyConnection }],
+    ],
+    [
+      'cc.apply_device_job_values',
+      async () => [{ result: { applied: 2, publication } }],
+    ],
+    ['cc.complete_job_publications', async () => [{ result: { completed: 1 } }]],
+  ]);
+  const { dependencies } = dependenciesOf({ database, publication: cache });
+  const [update] = deviceJobTypes(dependencies);
+  const arrays = await update.handlers.updateEntityCache.apply(
+    [
+      { d1: { annotatedLocation: 'Room 12', observedAt: stamp.toISOString() } },
+      { d2: { notes: 'New note', observedAt: stamp.toISOString() } },
+    ],
+    contextOf({ step: 'updateEntityCache' }),
+  );
+  const apply = database.calls.find((call) =>
+    call.text.includes('cc.apply_device_job_values'),
+  );
+  assert.deepEqual(apply.values, [
+    customerId,
+    executionId,
+    3,
+    JSON.stringify([
+      {
+        deviceId: 'd1',
+        observedAt: stamp.toISOString(),
+        values: { annotatedLocation: 'Room 12' },
+      },
+      {
+        deviceId: 'd2',
+        observedAt: stamp.toISOString(),
+        values: { notes: 'New note' },
+      },
+    ]),
+  ]);
+  assert.equal(arrays.success.length, 2);
+  // The publication reaches Redis after the commit, and its row completes.
+  assert.deepEqual(
+    cache.calls.map((call) => call.name),
+    ['increment', 'publish', 'publish'],
+  );
+  assert.equal(
+    database.calls.some((call) =>
+      call.text.includes('cc.complete_job_publications'),
+    ),
+    true,
+  );
+});
+
+test('updateEntityCache writes nothing when every item failed', async () => {
+  const database = databaseOf([
+    ['cc.read_job_step_connection', async () => [{ result: readyConnection }]],
+  ]);
+  const { dependencies } = dependenciesOf({ database });
+  const [update] = deviceJobTypes(dependencies);
+  const arrays = await update.handlers.updateEntityCache.apply([], contextOf());
+  assert.deepEqual(arrays, { success: [], failure: [] });
+  assert.equal(
+    database.calls.some((call) => call.text.includes('cc.apply_device_job_values')),
+    false,
+  );
+});
