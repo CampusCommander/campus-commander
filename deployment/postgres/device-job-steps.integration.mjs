@@ -781,19 +781,23 @@ export async function qualifyDeviceJobSteps({ runtime, migrator }) {
           return { deviceId, observedAt, values };
         });
       const apply = (arrays) =>
-        call('SELECT cc.apply_device_job_values($1,$2,$3,$4::jsonb) AS result', [
-          customerId,
-          begun.executionId,
-          0,
-          JSON.stringify(entries(arrays)),
-        ]);
+        call(
+          'SELECT cc.apply_device_job_values($1,$2,$3,$4::jsonb) AS result',
+          [customerId, begun.executionId, 0, JSON.stringify(entries(arrays))],
+        );
 
       // The update family. The first call answers at 10:00:00 and holds; the second answers at
       // 10:00:30; the first returns at 10:01:30.
       const updateGate = gate();
       const updateNow = clock();
       const updateReader = {
-        patchDevices: async (_credential, _customer, writes, _signal, options) => {
+        patchDevices: async (
+          _credential,
+          _customer,
+          writes,
+          _signal,
+          options,
+        ) => {
           const id = writes[0].deviceId;
           const notes = writes[0].fields.notes;
           options.onResponse({
@@ -860,7 +864,13 @@ export async function qualifyDeviceJobSteps({ runtime, migrator }) {
       const statusNow = clock();
       const statusReader = {
         patchDevices: async () => ({ succeeded: new Map(), failed: new Map() }),
-        changeDeviceStatus: async (_credential, _customer, changes, _signal, options) => {
+        changeDeviceStatus: async (
+          _credential,
+          _customer,
+          changes,
+          _signal,
+          options,
+        ) => {
           const action = changes[0].action;
           options.onResponse({
             id: changes[0].deviceId,

@@ -549,7 +549,9 @@ test('R2: each read-back chunk reads the connection again', async () => {
         async () => [
           {
             result:
-              reads++ === 0 ? readyConnection : { outcome: 'connection-changed' },
+              reads++ === 0
+                ? readyConnection
+                : { outcome: 'connection-changed' },
           },
         ],
       ],
@@ -576,7 +578,11 @@ test('R2: each read-back chunk reads the connection again', async () => {
     const data = entries.map((entry) => {
       const id = Object.keys(entry)[0];
       return type === 'deviceUpdate'
-        ? { [id]: { annotatedLocation: { before: 'Room 11', requested: 'Room 12' } } }
+        ? {
+            [id]: {
+              annotatedLocation: { before: 'Room 11', requested: 'Room 12' },
+            },
+          }
         : { [id]: { status: { before: 'ACTIVE' } } };
     });
     const verified = await definition.handlers.verifyApiData.verify(
@@ -591,7 +597,11 @@ test('R2: each read-back chunk reads the connection again', async () => {
       }),
     );
     // The replacement reads again before the second chunk and sends nothing for it.
-    assert.equal(reader.calls.length, 1, `${type}: the replaced chunk sends nothing`);
+    assert.equal(
+      reader.calls.length,
+      1,
+      `${type}: the replaced chunk sends nothing`,
+    );
     assert.equal(reader.calls[0].ids.length, 250);
     assert.equal(verified.success.length, 250);
     assert.equal(verified.failure.length, 1);
@@ -642,14 +652,18 @@ test('R3: a completed write keeps its own answer time while a sibling retries', 
   const [update] = deviceJobTypes(dependencies);
   const arrays = await update.handlers.updateApiData.sendRound(
     [
-      { d1: { annotatedLocation: { before: 'Room 11', requested: 'Room 12' } } },
+      {
+        d1: { annotatedLocation: { before: 'Room 11', requested: 'Room 12' } },
+      },
       { d2: { notes: { before: null, requested: 'New note' } } },
     ],
     contextOf(),
   );
   // The old aggregate stamp would give both entries 10:01:00.
   assert.deepEqual(arrays.success, [
-    { d1: { annotatedLocation: 'Room 12', observedAt: times[0].toISOString() } },
+    {
+      d1: { annotatedLocation: 'Room 12', observedAt: times[0].toISOString() },
+    },
     { d2: { notes: 'New note', observedAt: times[1].toISOString() } },
   ]);
 });
@@ -664,7 +678,12 @@ test('R3: a completed status part keeps its own answer time while a sibling retr
   const now = () => times[Math.min(tick++, times.length - 1)];
   const answer = (deviceId) => ({
     deviceId,
-    result: { deviceId, outcome: 'succeeded', reason: null, googleReason: null },
+    result: {
+      deviceId,
+      outcome: 'succeeded',
+      reason: null,
+      googleReason: null,
+    },
     failure: null,
   });
   const reader = readerOf({

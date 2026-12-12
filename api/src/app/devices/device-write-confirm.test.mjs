@@ -520,7 +520,9 @@ test('R4: a jobConfig above the cap is refused before the job row and the link',
     false,
   );
   assert.equal(
-    database.calls.some((call) => call.text.includes('cc.link_device_write_job')),
+    database.calls.some((call) =>
+      call.text.includes('cc.link_device_write_job'),
+    ),
     false,
   );
   assert.deepEqual(database.steps, ['begin', 'rollback']);
@@ -580,7 +582,9 @@ test('R4: a supported confirmation above 64 MiB passes the capacity check and co
   );
   assert.equal(input.data.devices[0].d1.notes.requested, wide);
   assert.equal(
-    database.calls.some((call) => call.text.includes('cc.link_device_write_job')),
+    database.calls.some((call) =>
+      call.text.includes('cc.link_device_write_job'),
+    ),
     true,
   );
 });

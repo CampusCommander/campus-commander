@@ -310,7 +310,12 @@ export class JobStart {
         await this.store(this.location)
       ).writeJson(
         jobConfigPath(creation.jobId),
-        this.configOf(creation.createdAt, input, creation.jobId, creation.batchSize),
+        this.configOf(
+          creation.createdAt,
+          input,
+          creation.jobId,
+          creation.batchSize,
+        ),
         this.maximumJobConfigBytes,
       );
     } catch (error) {

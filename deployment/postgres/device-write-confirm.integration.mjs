@@ -836,13 +836,19 @@ export async function qualifyDeviceWriteConfirm({
             if (waiting === 0)
               await new Promise((resolve) => setTimeout(resolve, 20));
           }
-          assert.equal(waiting, 1, 'the confirmation waits after cc.create_job');
+          assert.equal(
+            waiting,
+            1,
+            'the confirmation waits after cc.create_job',
+          );
           // The second session commits the revocation while the confirmation holds its locks.
           await migrator.query(
             'DELETE FROM cc.application_grants WHERE principal_id=$1 AND action=$2',
             [actor, 'devices:bulk-actions'],
           );
-          await holder.query('SELECT pg_advisory_unlock($1::bigint)', [lockKey]);
+          await holder.query('SELECT pg_advisory_unlock($1::bigint)', [
+            lockKey,
+          ]);
           released = true;
           const outcome = await pending;
           assert.equal(outcome.error?.getStatus?.(), 409);
@@ -882,7 +888,9 @@ export async function qualifyDeviceWriteConfirm({
         );
         assert.equal(executionStarts.length, beforeStarts);
         assert.deepEqual(
-          (await readdir(join(artifactDirectory, 'jobs')).catch(() => [])).sort(),
+          (
+            await readdir(join(artifactDirectory, 'jobs')).catch(() => [])
+          ).sort(),
           jobsBefore.sort(),
           'the refused confirmation writes no job folder',
         );
@@ -944,7 +952,9 @@ export async function qualifyDeviceWriteConfirm({
               await new Promise((resolve) => setTimeout(resolve, 20));
           }
           assert.equal(waiting, 1, 'the control waits after cc.create_job');
-          await holder.query('SELECT pg_advisory_unlock($1::bigint)', [lockKey]);
+          await holder.query('SELECT pg_advisory_unlock($1::bigint)', [
+            lockKey,
+          ]);
           released = true;
           const outcome = await pending;
           assert.equal(outcome.error, null);

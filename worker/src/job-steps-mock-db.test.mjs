@@ -352,7 +352,10 @@ async function createJob(over = {}) {
           ...base,
           handlers: {
             ...base.handlers,
-            updateEntityCache: { input: 'updateApiData', apply: over.cacheApply },
+            updateEntityCache: {
+              input: 'updateApiData',
+              apply: over.cacheApply,
+            },
           },
         }
       : base;
@@ -733,12 +736,18 @@ test(
         'utf8',
       ),
     );
-    assert.deepEqual(file.success.map(Object.keys).flat().sort(), [...job.ids].sort());
+    assert.deepEqual(
+      file.success.map(Object.keys).flat().sort(),
+      [...job.ids].sort(),
+    );
     assert.deepEqual(file.failure, []);
-    assert.deepEqual(await batchOf(job, executionId, 'updateEntityCache', 0, 0), {
-      status: 200,
-      body: { outcome: 'succeeded', successCount: 2, failureCount: 0 },
-    });
+    assert.deepEqual(
+      await batchOf(job, executionId, 'updateEntityCache', 0, 0),
+      {
+        status: 200,
+        body: { outcome: 'succeeded', successCount: 2, failureCount: 0 },
+      },
+    );
     assert.deepEqual([...job.spy.applied].sort(), [...job.ids].sort());
     assert.deepEqual(await finalizeJob(job, executionId), {
       status: 200,
