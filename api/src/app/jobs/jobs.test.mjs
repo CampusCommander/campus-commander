@@ -1,13 +1,18 @@
 import assert from 'node:assert/strict';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import test from 'node:test';
 import {
   BadRequestException,
   ForbiddenException,
   NotFoundException,
 } from '@nestjs/common';
+import { createJobFileStore, resultsPath } from '@campus/job-files';
 import {
   decodeCursor,
   encodeCursor,
+  executionJobSummary,
   jobOperation,
   jobSummary,
   latestActivity,
@@ -15,6 +20,7 @@ import {
   operationCursor,
   operationCursorSchema,
   PIPELINE_QUEUED_SQL,
+  SHOWN_STATUS_SQL,
   seesEveryJob,
   shownStatus,
 } from './jobs.ts';
@@ -135,18 +141,42 @@ const jobColumns = new Set([
   'admitted_at',
   'started_at',
   'finished_at',
+  // The new-model columns of migrations 040 and 042.
+  'type',
+  'workflow',
+  'config_path',
+  'action',
+]);
+
+/** The columns that `x.*` expands in a job statement: the latest execution of a new-model job. */
+const executionColumns = new Set([
+  'execution_id',
+  'execution_number',
+  'execution_status',
+  'execution_current_step',
+  'execution_success_count',
+  'execution_failure_count',
+  'execution_failure',
+  'execution_started_at',
+  'execution_finished_at',
+  'execution_cancel_requested_at',
+  'execution_cancel_requested_by',
 ]);
 
 /**
  * One header row as PostgreSQL returns it. Every column of `j.*` arrives. Any other column arrives
- * only when the statement names it. A database double that answers every column whatever the
- * statement selects hides a missing projection (review R1).
+ * only when the statement names it, or when the statement expands the execution join `x.*`. A
+ * database double that answers every column whatever the statement selects hides a missing
+ * projection (review R1).
  */
 function headerRow(text, stored) {
+  const expandsExecution = text.includes('x.*');
   return Object.fromEntries(
     Object.entries(stored).filter(
       ([column]) =>
-        jobColumns.has(column) || new RegExp(`\\b${column}\\b`).test(text),
+        jobColumns.has(column) ||
+        (expandsExecution && executionColumns.has(column)) ||
+        new RegExp(`\\b${column}\\b`).test(text),
     ),
   );
 }
@@ -663,12 +693,9 @@ test('the list applies every filter, the keyset, and the page limit', async () =
   );
   const [counted] = db.calls;
   assert.ok(counted[0].includes('cc.job_visible($1,$2,$3,j.requested_by)'));
-  // The status filter compares the shown status, so a not-started pipeline job counts as queued.
-  assert.ok(
-    counted[0].includes(
-      `(CASE WHEN ${PIPELINE_QUEUED_SQL} THEN 'queued' ELSE j.status END)=ANY($4::text[])`,
-    ),
-  );
+  // The status filter compares the shown status of both models, so a not-started pipeline job
+  // counts as queued and a new-model row reads its latest execution (slice 10a).
+  assert.ok(counted[0].includes(`${SHOWN_STATUS_SQL}=ANY($4::text[])`));
   assert.ok(counted[0].includes('j.kind=ANY($5::text[])'));
   assert.ok(counted[0].includes('j.requested_by=ANY($6::uuid[])'));
   assert.ok(counted[0].includes('j.created_at>=$7::timestamptz'));
@@ -2040,4 +2067,411 @@ test('seesEveryJob accepts jobs:read or jobs:manage at the customer scope', () =
     false,
   );
   assert.equal(seesEveryJob(session(), 'C0123456'), false);
+});
+
+// ---------------------------------------------------------------------------------------------
+// Slice 10a: the job list and the job detail read the latest execution of a new-model job.
+// ---------------------------------------------------------------------------------------------
+
+const EXECUTION_ID = '55555555-5555-4555-8555-555555555555';
+
+/**
+ * One new-model job row: the job columns of `j.*` and the latest-execution columns of `x.*`.
+ * The old status and counters stay `accepted` and 0, as migration 042 writes them.
+ */
+const executionJobRow = (overrides = {}) => ({
+  ...jobRow({
+    display_id: 'UPD-010',
+    kind: 'device-update',
+    action: 'annotated-location',
+    status: 'accepted',
+    target_count: 3,
+    succeeded: 0,
+    failed: 0,
+    unknown: 0,
+    started_at: null,
+    finished_at: null,
+  }),
+  type: 'deviceUpdate',
+  workflow: 'job_execution',
+  config_path: '11111111-1111-4111-8111-111111111111/jobConfig.json',
+  batch_count: null,
+  execution_id: EXECUTION_ID,
+  execution_number: 1,
+  execution_status: 'running',
+  execution_current_step: 'updateApiData',
+  execution_success_count: 0,
+  execution_failure_count: 0,
+  execution_failure: null,
+  execution_started_at: new Date('2026-10-06T12:00:05.000Z'),
+  execution_finished_at: null,
+  execution_cancel_requested_at: null,
+  execution_cancel_requested_by: null,
+  execution_cancel_requested_by_name: null,
+  execution_steps: [],
+  ...overrides,
+});
+
+test('a new-model summary maps every row of ruling 3 onto the contract', () => {
+  const summary = jobSummary(
+    executionJobRow({
+      // The result step of the type carries the batch sums (guard G9).
+      execution_steps: [
+        {
+          step_name: 'updateApiData',
+          position: 1,
+          status: 'running',
+          batch_count: 1,
+          started_at: new Date('2026-10-06T12:00:05.000Z'),
+          item_total: 3,
+          items_finished: 1,
+          success_sum: 1,
+          failure_sum: 0,
+        },
+        {
+          step_name: 'verifyApiData',
+          position: 2,
+          status: 'running',
+          batch_count: 1,
+          started_at: new Date('2026-10-06T12:00:06.000Z'),
+          item_total: 2,
+          items_finished: 1,
+          success_sum: 2,
+          failure_sum: 1,
+        },
+      ],
+      execution_cancel_requested_at: new Date('2026-10-06T12:03:00.000Z'),
+      execution_cancel_requested_by: REQUESTER,
+      execution_cancel_requested_by_name: 'Ada Lovelace',
+    }),
+  );
+  // Status, both times, the failure, and the cancel request read the execution.
+  assert.equal(summary.status, 'running');
+  assert.equal(summary.startedAt, '2026-10-06T12:00:05.000Z');
+  assert.equal(summary.finishedAt, null);
+  assert.equal(summary.failure, null);
+  assert.deepEqual(summary.cancelRequest, {
+    at: '2026-10-06T12:03:00.000Z',
+    by: { id: REQUESTER, displayName: 'Ada Lovelace' },
+  });
+  // The total keeps its rule, the two counts read the result step alone, and the other four
+  // counters stay 0 (open point 3). `pending` keeps its formula.
+  assert.deepEqual(summary.progress, {
+    total: 3,
+    succeeded: 2,
+    failed: 1,
+    unknown: 0,
+    skipped: 0,
+    expired: 0,
+    cancelled: 0,
+    pending: 0,
+  });
+  // The phase is null outside an export or a validation action (guard G10).
+  assert.equal(summary.phase, null);
+  assert.equal(summary.exportSummary, null);
+  assert.equal(summary.importSummary, null);
+  // Every identity and label field keeps the rule of the job row.
+  assert.equal(summary.jobId, '11111111-1111-4111-8111-111111111111');
+  assert.equal(summary.displayId, 'UPD-010');
+  assert.equal(summary.revision, 4);
+  assert.equal(summary.action, 'update-device-annotations');
+  assert.equal(summary.entityType, 'device');
+  assert.deepEqual(summary.scope, { kind: 'devices', deviceCount: 3 });
+  assert.deepEqual(summary.requestedBy, {
+    id: REQUESTER,
+    displayName: 'Ada Lovelace',
+  });
+  assert.equal(summary.createdAt, '2026-10-06T12:00:00.000Z');
+});
+
+test('each execution status shows its contract status, and no execution shows accepted', () => {
+  for (const status of [
+    'queued',
+    'running',
+    'awaiting-devices',
+    'completed',
+    'completed-with-errors',
+    'failed',
+    'needs-review',
+    'cancelled',
+  ])
+    assert.equal(
+      jobSummary(executionJobRow({ execution_status: status })).status,
+      status,
+    );
+  // Guard G3: the stored `accepted` column of a new-model row never shows while an execution
+  // exists, whatever the row stores.
+  assert.equal(
+    jobSummary(
+      executionJobRow({ status: 'accepted', execution_status: 'queued' }),
+    ).status,
+    'queued',
+  );
+  const none = jobSummary(
+    executionJobRow({
+      execution_id: null,
+      execution_status: null,
+      execution_current_step: null,
+      execution_success_count: null,
+      execution_failure_count: null,
+      execution_started_at: null,
+      execution_finished_at: null,
+    }),
+  );
+  assert.equal(none.status, 'accepted');
+  assert.equal(none.startedAt, null);
+  assert.equal(none.finishedAt, null);
+  assert.equal(none.progress.succeeded, 0);
+  assert.equal(none.progress.failed, 0);
+});
+
+test('a terminal execution answers its own counts and its failure code', () => {
+  const summary = jobSummary(
+    executionJobRow({
+      target_count: 10,
+      execution_status: 'completed-with-errors',
+      execution_success_count: 7,
+      execution_failure_count: 2,
+      execution_failure: 'network-failure',
+      execution_finished_at: new Date('2026-10-06T12:05:00.000Z'),
+      // The step sums must not decide a terminal execution.
+      execution_steps: [
+        {
+          step_name: 'verifyApiData',
+          position: 2,
+          status: 'succeeded',
+          batch_count: 1,
+          started_at: new Date('2026-10-06T12:00:06.000Z'),
+          item_total: 10,
+          items_finished: 10,
+          success_sum: 99,
+          failure_sum: 0,
+        },
+      ],
+    }),
+  );
+  assert.equal(summary.status, 'completed-with-errors');
+  assert.equal(summary.finishedAt, '2026-10-06T12:05:00.000Z');
+  assert.equal(summary.failure, 'network-failure');
+  assert.deepEqual(summary.progress, {
+    total: 10,
+    succeeded: 7,
+    failed: 2,
+    unknown: 0,
+    skipped: 0,
+    expired: 0,
+    cancelled: 0,
+    pending: 1,
+  });
+});
+
+test('a phase entry outside an export or validation action answers no phase', () => {
+  // Guard G10: the mutation answers a phase for every action with a phases entry. The contract
+  // refine of jobSummarySchema refuses a phase outside the two file actions.
+  const reads = {
+    deviceUpdate: {
+      resultStep: 'verifyApiData',
+      phases: { updateApiData: 'write-rows' },
+    },
+  };
+  const row = executionJobRow({
+    execution_status: 'running',
+    execution_current_step: 'updateApiData',
+    execution_steps: [
+      {
+        step_name: 'updateApiData',
+        position: 1,
+        status: 'running',
+        batch_count: 2,
+        started_at: new Date('2026-10-06T12:00:05.000Z'),
+        item_total: 6,
+        items_finished: 3,
+        success_sum: 3,
+        failure_sum: 0,
+      },
+    ],
+  });
+  const summary = executionJobSummary(row, reads);
+  assert.equal(summary.phase, null);
+});
+
+test('a row without a type answers the summary of the old pipeline unchanged', () => {
+  const summary = jobSummary(jobRow(), Date.parse('2026-10-07T00:00:00.000Z'));
+  assert.deepEqual(summary, {
+    jobId: '11111111-1111-4111-8111-111111111111',
+    displayId: 'REF-001',
+    revision: 4,
+    action: 'refresh-inventory',
+    status: 'completed',
+    entityType: 'device',
+    scope: { kind: 'devices', deviceCount: 3 },
+    requestedBy: { id: REQUESTER, displayName: 'Ada Lovelace' },
+    createdAt: '2026-10-06T12:00:00.000Z',
+    startedAt: '2026-10-06T12:00:00.000Z',
+    finishedAt: '2026-10-06T12:02:00.000Z',
+    progress: {
+      total: 3,
+      succeeded: 2,
+      failed: 1,
+      unknown: 0,
+      skipped: 0,
+      expired: 0,
+      cancelled: 0,
+      pending: 0,
+    },
+    phase: null,
+    exportSummary: null,
+    importSummary: null,
+    failure: null,
+    cancelRequest: null,
+  });
+  // A row with the new-model columns at null takes the same branch.
+  assert.deepEqual(jobSummary(jobRow({ type: null })), summary);
+});
+
+test('the list reads no file for a page of new-model rows', async () => {
+  let reads = 0;
+  const db = database([
+    [
+      'AS matching',
+      [{ matching: 1, observed_at: new Date('2026-10-06T12:10:00.000Z') }],
+    ],
+    ['ORDER BY j.created_at DESC', [executionJobRow()]],
+    ['FROM cc.job_execution_steps s', []],
+  ]);
+  const jobs = new Jobs(db, {
+    store: async () => {
+      reads += 1;
+      throw new Error('the list read a job file');
+    },
+    reads: { deviceExport: { resultStep: 'buildExport', exportOutputs: true } },
+  });
+  const page = await jobs.list(session(), 'C0123456', {}, undefined, 50);
+  assert.equal(page.jobs.length, 1);
+  assert.equal(page.jobs[0].status, 'running');
+  assert.equal(reads, 0, 'the list reads no file');
+});
+
+test('a detail reads results.json only for a terminal export that sets exportOutputs', async (t) => {
+  const location = await mkdtemp(join(tmpdir(), 'jobs-detail-export-'));
+  t.after(() => rm(location, { recursive: true, force: true }));
+  const factory = () => createJobFileStore({ location });
+  const store = await factory();
+  const jobId = '11111111-1111-4111-8111-111111111111';
+  await store.writeJson(
+    resultsPath(jobId, EXECUTION_ID),
+    {
+      outputs: {
+        exportPath: `${jobId}/${EXECUTION_ID}/export.csv`,
+        fileName: 'devices-export.csv',
+        format: 'csv',
+        sizeBytes: 2048,
+        rows: 12,
+        columns: 5,
+        sheetUrl: null,
+      },
+    },
+    1024 * 1024,
+  );
+  const stored = executionJobRow({
+    type: 'deviceExport',
+    kind: 'device-export',
+    action: 'export-devices',
+    scope_kind: 'rows',
+    target_count: 12,
+    execution_status: 'completed',
+    execution_success_count: 12,
+    execution_failure_count: 0,
+    execution_finished_at: new Date('2026-10-06T12:05:00.000Z'),
+  });
+  const db = database([
+    ['FROM cc.job_execution_steps s', []],
+    [
+      'p.display_name AS requested_by_name',
+      (values, text) => [headerRow(text, stored)],
+    ],
+  ]);
+  const jobs = new Jobs(db, {
+    location,
+    store: factory,
+    reads: { deviceExport: { resultStep: 'buildExport', exportOutputs: true } },
+  });
+  const detail = await jobs.detail(session(), 'C0123456', 'UPD-010');
+  assert.deepEqual(detail.exportFile, {
+    name: 'devices-export.csv',
+    format: 'csv',
+    sizeBytes: 2048,
+    rows: 12,
+    columns: 5,
+    expiresAt: null,
+    sheetUrl: null,
+  });
+  // The latest activity counts read the execution, and hold no sample.
+  assert.equal(detail.latestActivity.failed.count, 0);
+  assert.equal(detail.latestActivity.unknown.count, 0);
+  assert.deepEqual(detail.latestActivity.failed.operations, []);
+});
+
+test('a terminal job of another type reads no file', async () => {
+  let reads = 0;
+  const stored = executionJobRow({
+    execution_status: 'completed',
+    execution_success_count: 3,
+    execution_failure_count: 0,
+    execution_finished_at: new Date('2026-10-06T12:05:00.000Z'),
+  });
+  const db = database([
+    ['FROM cc.job_execution_steps s', []],
+    [
+      'p.display_name AS requested_by_name',
+      (values, text) => [headerRow(text, stored)],
+    ],
+  ]);
+  const jobs = new Jobs(db, {
+    store: async () => {
+      reads += 1;
+      throw new Error('a non-export job read a file');
+    },
+    reads: { deviceExport: { resultStep: 'buildExport', exportOutputs: true } },
+  });
+  const detail = await jobs.detail(session(), 'C0123456', 'UPD-010');
+  assert.equal(detail.exportFile, null);
+  assert.equal(reads, 0, 'a job of another type reads no file');
+});
+
+test('a missing results.json answers 503 from the export detail', async (t) => {
+  const location = await mkdtemp(join(tmpdir(), 'jobs-detail-missing-'));
+  t.after(() => rm(location, { recursive: true, force: true }));
+  const stored = executionJobRow({
+    type: 'deviceExport',
+    kind: 'device-export',
+    action: 'export-devices',
+    scope_kind: 'rows',
+    target_count: 12,
+    execution_status: 'completed',
+    execution_success_count: 12,
+    execution_failure_count: 0,
+    execution_finished_at: new Date('2026-10-06T12:05:00.000Z'),
+  });
+  const db = database([
+    ['FROM cc.job_execution_steps s', []],
+    [
+      'p.display_name AS requested_by_name',
+      (values, text) => [headerRow(text, stored)],
+    ],
+  ]);
+  const jobs = new Jobs(db, {
+    location,
+    reads: { deviceExport: { resultStep: 'buildExport', exportOutputs: true } },
+  });
+  await assert.rejects(
+    jobs.detail(session(), 'C0123456', 'UPD-010'),
+    (error) => {
+      assert.equal(error.getStatus?.(), 503);
+      assert.deepEqual(error.getResponse(), {
+        reason: 'job-store-unavailable',
+      });
+      return true;
+    },
+  );
 });

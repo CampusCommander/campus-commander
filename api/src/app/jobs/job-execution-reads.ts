@@ -1,0 +1,270 @@
+import { ServiceUnavailableException } from '@nestjs/common';
+import { resultsPath, type JobFileStore } from '@campus/job-files';
+import {
+  jobExportFileFormatSchema,
+  type JobAction,
+  type JobPhase,
+  type JobPhaseName,
+  type JobStatus,
+} from '@campus/application-contracts';
+import { z } from 'zod';
+
+/**
+ * The execution reads of the job list and the job detail (design sections 4.3, 5.6, 5.7, and 14
+ * slice 10a). The file holds the one read map of a job type, the two mappings that the summary
+ * needs, and the reader of `results.json` outputs.
+ *
+ * Every function takes the map as a parameter. The production map is the default, so a test
+ * passes its own entry.
+ */
+
+/** The write cap of `results.json` (`worker/src/job-steps.ts`, design 5.6). */
+export const maximumResultsFileBytes = 256 * 1024 * 1024;
+
+/** The state columns of one step, as one statement of the read map answers them. */
+export interface ExecutionStepState {
+  step_name: string;
+  position: number;
+  status: string;
+  batch_count: number | null;
+  started_at: unknown;
+  /** The items of all batches of the step. */
+  item_total: number;
+  /** The items of the batches that ended. */
+  items_finished: number;
+  success_sum: number;
+  failure_sum: number;
+}
+
+/** One entry of the read map (design 4.3 and 5.6). */
+export interface JobTypeRead {
+  /** The step that carries the final per-item result of the type. */
+  resultStep: string;
+  /** The phase name of an export or validation step (design 2). */
+  phases?: Readonly<Record<string, JobPhaseName>>;
+  /** True when `results.json` holds the export outputs of the type (design 5.7). */
+  exportOutputs?: boolean;
+}
+
+/**
+ * The read map of this slice. A family card adds its own entry and card 9a adds the export and
+ * validation entries (open points 5 and 6). A type without an entry reads its execution counts
+ * only, and no phase.
+ */
+export const JOB_TYPE_READS: Readonly<Record<string, JobTypeRead>> =
+  Object.freeze({
+    deviceUpdate: Object.freeze({ resultStep: 'verifyApiData' }),
+    deviceStatus: Object.freeze({ resultStep: 'verifyApiData' }),
+    deviceSync: Object.freeze({ resultStep: 'updateEntityCache' }),
+    userSync: Object.freeze({ resultStep: 'updateEntityCache' }),
+  });
+
+/** The five execution statuses that end an execution (design 4.2). */
+export const TERMINAL_EXECUTION_STATUSES: ReadonlySet<string> = new Set([
+  'completed',
+  'completed-with-errors',
+  'failed',
+  'needs-review',
+  'cancelled',
+]);
+
+/** The result step of one job type, or undefined for a type without a read entry. */
+function resultStepOf(
+  type: string | null,
+  steps: readonly ExecutionStepState[],
+  reads: Readonly<Record<string, JobTypeRead>>,
+): ExecutionStepState | undefined {
+  const name = type === null ? undefined : reads[type]?.resultStep;
+  if (name === undefined) return undefined;
+  return steps.find((step) => step.step_name === name);
+}
+
+/**
+ * The counts that the progress block shows for one new-model job (ruling 3). A terminal
+ * execution counts its own two counters. Another execution counts the batch sums of the result
+ * step of its type. A type without a result step, and a job without an execution, count 0.
+ */
+export function executionProgressCounts(
+  input: {
+    type: string | null;
+    terminal: boolean;
+    successCount: number;
+    failureCount: number;
+    steps: readonly ExecutionStepState[];
+  },
+  reads: Readonly<Record<string, JobTypeRead>> = JOB_TYPE_READS,
+): { succeeded: number; failed: number } {
+  if (input.terminal)
+    return { succeeded: input.successCount, failed: input.failureCount };
+  const step = resultStepOf(input.type, input.steps, reads);
+  return {
+    succeeded: step?.success_sum ?? 0,
+    failed: step?.failure_sum ?? 0,
+  };
+}
+
+/** The last step of a finished execution that the phase map names, in workflow order. */
+function lastNamedStep(
+  steps: readonly ExecutionStepState[],
+  phases: Readonly<Record<string, JobPhaseName>>,
+): ExecutionStepState | undefined {
+  let found: ExecutionStepState | undefined;
+  for (const step of steps) {
+    if (step.started_at === null || step.started_at === undefined) continue;
+    if (phases[step.step_name] === undefined) continue;
+    if (found === undefined || step.position > found.position) found = step;
+  }
+  return found;
+}
+
+/**
+ * The phase of one new-model job (ruling 5). Only an export or validation action carries one,
+ * as the contract refine of `jobSummarySchema` requires. A running execution names its current
+ * step. A finished execution names the last started step that the map holds. A step that the map
+ * does not name answers no phase.
+ */
+export function executionPhase(
+  input: {
+    type: string | null;
+    action: JobAction;
+    status: JobStatus;
+    currentStep: string | null;
+    steps: readonly ExecutionStepState[];
+  },
+  reads: Readonly<Record<string, JobTypeRead>> = JOB_TYPE_READS,
+): JobPhase | null {
+  if (
+    input.action !== 'export-devices' &&
+    input.action !== 'validate-device-import'
+  )
+    return null;
+  const phases = input.type === null ? undefined : reads[input.type]?.phases;
+  if (phases === undefined) return null;
+  const step = TERMINAL_EXECUTION_STATUSES.has(input.status)
+    ? lastNamedStep(input.steps, phases)
+    : input.steps.find((entry) => entry.step_name === input.currentStep);
+  if (step === undefined) return null;
+  const name = phases[step.step_name];
+  if (name === undefined) return null;
+  return {
+    name,
+    done: step.items_finished,
+    // A step without batches counts no total (design 4.3).
+    total: step.batch_count === null ? null : step.item_total,
+  };
+}
+
+/** The `outputs` block that `results.json` holds for an export (design 5.7, open point 5). */
+export const executionExportOutputsSchema = z.strictObject({
+  exportPath: z.string().min(1).max(1024),
+  fileName: z.string().min(1).max(255),
+  format: jobExportFileFormatSchema,
+  sizeBytes: z.number().int().min(0).nullable(),
+  rows: z.number().int().min(0),
+  columns: z.number().int().min(0),
+  sheetUrl: z.url().max(2048).nullable(),
+});
+
+/** The export file of one terminal export execution, as the job detail shows it. */
+export interface ExecutionExportFile {
+  name: string;
+  format: z.infer<typeof jobExportFileFormatSchema>;
+  sizeBytes: number | null;
+  rows: number;
+  columns: number;
+  expiresAt: null;
+  sheetUrl: string | null;
+}
+
+/**
+ * Read the `outputs` block of `results.json` of one execution (ruling 6). The file sits at
+ * `resultsPath(jobId, executionId)` and the read keeps the write cap of the same file. A missing
+ * file, an unreadable file, or an `outputs` block outside the schema answers 503
+ * `job-store-unavailable`. The file never expires (design 5.7), so `expiresAt` is null.
+ */
+export async function readExecutionExportFile(
+  store: JobFileStore,
+  jobId: string,
+  executionId: string,
+): Promise<ExecutionExportFile> {
+  try {
+    const document = await store.readJson(
+      resultsPath(jobId, executionId),
+      maximumResultsFileBytes,
+    );
+    const block = z
+      .object({ outputs: executionExportOutputsSchema })
+      .safeParse(document);
+    if (!block.success)
+      throw new Error('The results file holds no export outputs.');
+    const outputs = block.data.outputs;
+    return {
+      name: outputs.fileName,
+      format: outputs.format,
+      sizeBytes: outputs.sizeBytes,
+      rows: outputs.rows,
+      columns: outputs.columns,
+      expiresAt: null,
+      sheetUrl: outputs.sheetUrl,
+    };
+  } catch (error) {
+    throw new ServiceUnavailableException(
+      { reason: 'job-store-unavailable' },
+      { cause: error },
+    );
+  }
+}
+
+/**
+ * Attach the step states of the latest executions of one answer, in one query (ruling 3). The
+ * read joins `cc.jobs` and applies `cc.job_visible`, as every execution read does (ruling 8).
+ * Each row carries the item total, the finished items, and both batch sums of its step. The
+ * caller passes the rows method of its own database handle.
+ */
+export async function attachExecutionSteps(
+  query: (
+    text: string,
+    values?: unknown[],
+  ) => Promise<Record<string, unknown>[]>,
+  actor: readonly [string, number],
+  customerId: string,
+  page: Record<string, unknown>[],
+): Promise<void> {
+  const ids = page
+    .filter((row) => row['type'] !== null && row['execution_id'] != null)
+    .map((row) => String(row['execution_id']));
+  if (ids.length === 0) return;
+  const steps = await query(
+    `SELECT s.execution_id, s.step_name, s.position, s.status, s.batch_count, s.started_at,
+      COALESCE(b.item_total,0)::int AS item_total,
+      COALESCE(b.items_finished,0)::int AS items_finished,
+      COALESCE(b.success_sum,0)::int AS success_sum,
+      COALESCE(b.failure_sum,0)::int AS failure_sum
+      FROM cc.job_execution_steps s
+      JOIN cc.job_executions e ON e.execution_id=s.execution_id
+      JOIN cc.jobs j ON j.job_id=e.job_id
+      LEFT JOIN LATERAL (
+        SELECT sum(b.item_count)::int AS item_total,
+          sum(b.item_count) FILTER (WHERE b.status IN ('succeeded','failed','cancelled'))::int
+            AS items_finished,
+          sum(b.success_count)::int AS success_sum,
+          sum(b.failure_count)::int AS failure_sum
+        FROM cc.job_execution_batches b
+        WHERE b.execution_id=s.execution_id AND b.step_name=s.step_name) b ON true
+      WHERE s.execution_id=ANY($4::uuid[]) AND j.customer_id=$3
+        AND cc.job_visible($1,$2,$3,j.requested_by)
+      ORDER BY s.execution_id, s.position, s.step_name`,
+    [actor[0], actor[1], customerId, ids],
+  );
+  const byExecution = new Map<string, Record<string, unknown>[]>();
+  for (const step of steps) {
+    const key = String(step['execution_id']);
+    const list = byExecution.get(key);
+    if (list === undefined) byExecution.set(key, [step]);
+    else list.push(step);
+  }
+  for (const row of page)
+    if (row['type'] !== null && row['execution_id'] != null)
+      row['execution_steps'] =
+        byExecution.get(String(row['execution_id'])) ?? [];
+}

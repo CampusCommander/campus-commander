@@ -1,5 +1,11 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
+import { resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
+
+/** The workspace root, for the production API modules that the read checks load. */
+const workspace = resolve(import.meta.dirname, '../..');
+const load = (path) => import(pathToFileURL(resolve(workspace, path)).href);
 
 /**
  * Job execution slice 3: the schema of design sections 4.1 to 4.4, the status and write-once
@@ -18,7 +24,8 @@ import { randomUUID } from 'node:crypto';
  * G10 a step with open batches cannot become succeeded
  * G11 a success status with an open step raises, and a failure status closes the open children
  * G12 each state change raises the revision and adds one publication, with status_changed set
- * G13 the runtime role holds no table privilege, holds the seven functions, and PUBLIC holds none
+ * G13 the runtime role reads the three state tables, holds the seven functions, writes no state
+ *     table, reads no schedule row, and PUBLIC holds none
  * G14 no table or new job column holds an entity ID, an entity value, JSON, or an array
  * G15 the schedule shapes, bounds, minute precision, zone, and one schedule per job
  */
@@ -2148,8 +2155,17 @@ export async function qualifyJobExecutions({ runtime, migrator }) {
     // G13: the grants.
     // -------------------------------------------------------------------------------------------
     await check(
-      'the runtime role holds no table privilege, holds the seven functions, and PUBLIC holds none',
+      'the runtime role reads the three state tables, writes none, and PUBLIC holds none',
       async () => {
+        // Slice 10a ruling 1: the runtime role reads the three state tables directly, and every
+        // write stays a function call.
+        const readable = [
+          'job_executions',
+          'job_execution_steps',
+          'job_execution_batches',
+        ];
+        for (const table of readable)
+          await runtime.query(`SELECT count(*) FROM cc.${table}`);
         const tables = {
           job_executions: 'status',
           job_execution_steps: 'status',
@@ -2158,7 +2174,6 @@ export async function qualifyJobExecutions({ runtime, migrator }) {
         };
         for (const [table, column] of Object.entries(tables)) {
           for (const statement of [
-            `SELECT count(*) FROM cc.${table}`,
             `UPDATE cc.${table} SET ${column}=${column}`,
             `DELETE FROM cc.${table}`,
           ])
@@ -2168,6 +2183,25 @@ export async function qualifyJobExecutions({ runtime, migrator }) {
               `INSERT INTO cc.${table}(${column}) VALUES(${column === 'enabled' ? 'true' : "'queued'"})`,
             ),
             '42501',
+          );
+        }
+        // The schedule table stays private: the reads never touch it (design 4.3).
+        await rejectCode(
+          runtime.query('SELECT count(*) FROM cc.job_schedules'),
+          '42501',
+        );
+        // A table that the runtime role reads still grants nothing to PUBLIC.
+        for (const table of [...readable, 'job_schedules']) {
+          const row = await adminRow(
+            `SELECT COALESCE(bool_or(a.grantee=0),false) AS public_grant
+              FROM pg_class c LEFT JOIN aclexplode(c.relacl) a ON true
+              WHERE c.oid=$1::regclass`,
+            [`cc.${table}`],
+          );
+          assert.equal(
+            row.public_grant,
+            false,
+            `PUBLIC holds a privilege on cc.${table}`,
           );
         }
         const granted = [
@@ -3119,11 +3153,9 @@ export async function qualifyJobExecutions({ runtime, migrator }) {
               `${signature} stays closed to an unrelated role`,
             );
         }
-        // The runtime reads no row of the type table and no row of the batch table directly.
-        for (const [table, column] of [
-          ['job_type_kinds', 'type'],
-          ['job_execution_batches', 'released_attempt'],
-        ]) {
+        // The runtime reads no row of the type table. The batch table is readable since slice 10a
+        // (ruling 1) and still refuses every write.
+        for (const [table, column] of [['job_type_kinds', 'type']]) {
           await rejectCode(
             runtime.query(`SELECT count(*) FROM cc.${table}`),
             '42501',
@@ -3135,6 +3167,13 @@ export async function qualifyJobExecutions({ runtime, migrator }) {
             '42501',
           );
         }
+        await runtime.query('SELECT count(*) FROM cc.job_execution_batches');
+        await rejectCode(
+          runtime.query(
+            'UPDATE cc.job_execution_batches SET released_attempt=released_attempt WHERE false',
+          ),
+          '42501',
+        );
       },
     );
 
@@ -3218,6 +3257,673 @@ export async function qualifyJobExecutions({ runtime, migrator }) {
           ).display_id,
           display,
         );
+      },
+    );
+
+    // -------------------------------------------------------------------------------------------
+    // Slice 10a: the job reads (design sections 4.3, 5.6, 5.7, 9, 10, and 14 slice 10a). Every
+    // read runs as the runtime role through the production Jobs and JobDetailReads. Guards G1 to
+    // G8, G12, and G14. Check G13 above holds the grant of Ruling 1.
+    // -------------------------------------------------------------------------------------------
+    const [{ Jobs }, { JobDetailReads }] = await Promise.all([
+      load('api/src/app/jobs/jobs.ts'),
+      load('api/src/app/jobs/job-detail-reads.ts'),
+    ]);
+    const database = {
+      connection: { query: (text, values) => runtime.query(text, values) },
+    };
+    const reads = new Jobs(database);
+    const panel = new JobDetailReads({
+      database,
+      loader: { load: async () => undefined },
+    });
+    const reader = (id, grants = []) => ({
+      identity: {
+        id,
+        displayName: 'Jobs execution reader',
+        permissions: ['identity:read'],
+        permissionVersion: 1,
+        grants,
+        preferences: { theme: 'system', navigationCollapsed: false },
+      },
+      expiresAt: '2026-12-12T13:00:00.000Z',
+      csrfToken: 'a'.repeat(64),
+    });
+    const grantAt = (principalId, action, scope) =>
+      admin(
+        'INSERT INTO cc.application_grants(principal_id,action,scope) VALUES($1,$2,$3::jsonb)',
+        [principalId, action, JSON.stringify(scope)],
+      );
+    const districtScope = (customer = customerId) => ({
+      kind: 'district',
+      customerId: customer,
+    });
+    const platformScope = { kind: 'platform' };
+    const readerOf = (id, grants = []) => reader(id, grants);
+    const rejection = (promise, status, reason) =>
+      assert.rejects(promise, (error) => {
+        assert.equal(error.getStatus?.(), status);
+        assert.deepEqual(error.getResponse?.(), { reason });
+        return true;
+      });
+    /** One new-model job row, written as migration 042 writes it. */
+    const newJob = async ({
+      requestedBy = requester,
+      created = null,
+      displayId = null,
+    } = {}) => {
+      const jobId = randomUUID();
+      display += 1;
+      const display_id = displayId ?? `UPD-${display}`;
+      await admin(
+        `INSERT INTO cc.jobs(job_id,display_id,customer_id,kind,scope_kind,status,requested_by,
+          generation,correlation_id,target_count,type,workflow,config_path,created_at)
+         VALUES($1,$2,$3,'device-update','devices','accepted',$4,1,$5,3,'deviceUpdate',
+           'device_update',$6,COALESCE($7::timestamptz,clock_timestamp()))`,
+        [
+          jobId,
+          display_id,
+          customerId,
+          requestedBy,
+          randomUUID(),
+          `${jobId}/jobConfig.json`,
+          created,
+        ],
+      );
+      jobs.push(jobId);
+      return { jobId, displayId: display_id };
+    };
+    /** One old pipeline job row, with the counters of the base commit. */
+    const pipelineJob = async ({
+      status = 'completed',
+      created = null,
+      started = null,
+      finished = null,
+      batch = 1,
+      requestedBy = requester,
+    } = {}) => {
+      const jobId = randomUUID();
+      display += 1;
+      const displayId = `REF-${display}`;
+      await admin(
+        `INSERT INTO cc.jobs(job_id,display_id,customer_id,kind,scope_kind,entity_type,status,
+          requested_by,generation,correlation_id,target_count,succeeded,failed,unknown,
+          batch_count,started_at,finished_at,created_at)
+         VALUES($1,$2,$3,'inventory-refresh','devices','device',$4,$5,1,$6,3,2,1,0,$7,$8,$9,
+           COALESCE($10::timestamptz,clock_timestamp()))`,
+        [
+          jobId,
+          displayId,
+          customerId,
+          status,
+          requestedBy,
+          randomUUID(),
+          batch,
+          started,
+          finished,
+          created,
+        ],
+      );
+      jobs.push(jobId);
+      return { jobId, displayId };
+    };
+    /** One running execution of a job. */
+    const startRunningJob = async (job) => {
+      const execution = await createExecution(job.jobId);
+      await startStep(execution.executionId, 'split');
+      return execution;
+    };
+    /** One finished execution of a job: the status, its two counts, and the step result. */
+    const finishJob = async (job, status, success = 1, failure = 0) => {
+      const execution = await createExecution(job.jobId);
+      await startStep(execution.executionId, 'split');
+      await finishStep(execution.executionId, 'split', 'succeeded');
+      await finalizeExecution(
+        execution.executionId,
+        status,
+        success,
+        failure,
+        status === 'failed' ? 'network-failure' : null,
+      );
+      return execution;
+    };
+
+    await check(
+      'G1: a person without job grants sees own new-model jobs in the list, the detail, and the panel',
+      async () => {
+        const owner = await principal('reads-owner');
+        const other = await principal('reads-other');
+        const own = await newJob({ requestedBy: owner });
+        const foreign = await newJob({ requestedBy: other });
+        await startRunningJob(own);
+        await startRunningJob(foreign);
+        const page = await reads.list(
+          readerOf(owner),
+          customerId,
+          {},
+          undefined,
+          50,
+        );
+        const listed = page.jobs.map((job) => job.displayId);
+        assert.ok(listed.includes(own.displayId), 'own job in the list');
+        assert.ok(
+          !listed.includes(foreign.displayId),
+          'the job of another person is absent from the list',
+        );
+        assert.equal(
+          (await reads.detail(readerOf(owner), customerId, own.displayId))
+            .displayId,
+          own.displayId,
+        );
+        await rejection(
+          reads.detail(readerOf(owner), customerId, foreign.displayId),
+          404,
+          'job-not-found',
+        );
+        const activity = await panel.activity(readerOf(owner), customerId);
+        const shown = activity.running.jobs.map((job) => job.displayId);
+        assert.deepEqual(shown, [own.displayId]);
+        assert.equal(activity.running.count, 1);
+        assert.deepEqual(
+          activity.waiting.jobs.map((job) => job.displayId),
+          [],
+        );
+        assert.deepEqual(
+          activity.recent.jobs.map((job) => job.displayId),
+          [],
+        );
+      },
+    );
+
+    await check(
+      'G2: a full holder sees every job, another customer grant sees own jobs, and a disabled person sees none',
+      async () => {
+        const owner = await principal('reads-g2-owner');
+        const author = await principal('reads-g2-author');
+        const own = await newJob({ requestedBy: owner });
+        const foreign = await newJob({ requestedBy: author });
+        await startRunningJob(own);
+        await startRunningJob(foreign);
+        for (const [label, action, scope] of [
+          ['platform jobs:read', 'jobs:read', platformScope],
+          ['district jobs:read', 'jobs:read', districtScope()],
+          ['district jobs:manage', 'jobs:manage', districtScope()],
+        ]) {
+          const holder = await principal(`reads-g2-${action}-${label.length}`);
+          await grantAt(holder, action, scope);
+          const page = await reads.list(
+            readerOf(holder, [{ action, scope }]),
+            customerId,
+            {},
+            undefined,
+            50,
+          );
+          const listed = page.jobs.map((job) => job.displayId);
+          // The lane holds jobs of earlier suites, so this check names its own two rows.
+          assert.ok(
+            listed.includes(own.displayId) && listed.includes(foreign.displayId),
+            `${label} sees every job`,
+          );
+          assert.equal(
+            (
+              await reads.detail(
+                readerOf(holder, [{ action, scope }]),
+                customerId,
+                foreign.displayId,
+              )
+            ).displayId,
+            foreign.displayId,
+            `${label} reads every detail`,
+          );
+        }
+        // A district grant of another customer sees own jobs only.
+        const elsewhere = await principal('reads-g2-elsewhere');
+        await grantAt(elsewhere, 'jobs:read', districtScope('C0othercustomer'));
+        const alone = await newJob({ requestedBy: elsewhere });
+        const scoped = await reads.list(
+          readerOf(elsewhere, [
+            { action: 'jobs:read', scope: districtScope('C0othercustomer') },
+          ]),
+          customerId,
+          {},
+          undefined,
+          50,
+        );
+        assert.deepEqual(
+          scoped.jobs.map((job) => job.displayId),
+          [alone.displayId],
+        );
+        // A disabled person sees none of the jobs, own job included.
+        const disabled = await principal('reads-g2-disabled');
+        await grantAt(disabled, 'jobs:read', districtScope());
+        const hidden = await newJob({ requestedBy: disabled });
+        await admin(
+          'UPDATE cc.application_principals SET enabled=false WHERE id=$1',
+          [disabled],
+        );
+        const none = await reads.list(
+          readerOf(disabled, [{ action: 'jobs:read', scope: districtScope() }]),
+          customerId,
+          {},
+          undefined,
+          50,
+        );
+        assert.ok(
+          !none.jobs.some((job) => job.displayId === hidden.displayId),
+          'a disabled person sees no job',
+        );
+      },
+    );
+
+    await check(
+      'G3: each execution status shows its contract status, and no execution shows accepted',
+      async () => {
+        const created = await newJob();
+        const queued = await newJob();
+        await createExecution(queued.jobId);
+        const runningJob = await newJob();
+        await startRunningJob(runningJob);
+        const awaiting = await newJob();
+        const awaitingExecution = await createExecution(awaiting.jobId);
+        await startStep(awaitingExecution.executionId, 'split');
+        await finishStep(awaitingExecution.executionId, 'split', 'succeeded');
+        await setAwaiting(awaitingExecution.executionId, true);
+        const cancelled = await newJob();
+        const cancelledExecution = await createExecution(cancelled.jobId);
+        await startStep(cancelledExecution.executionId, 'split', [1]);
+        await claimBatch(cancelledExecution.executionId, 'split', 0, 0);
+        await call(
+          'SELECT cc.request_job_execution_cancel($1,$2,$3,$4,$5) AS result',
+          [requester, 1, customerId, cancelled.displayId, randomUUID()],
+        );
+        await finalizeExecution(
+          cancelledExecution.executionId,
+          'cancelled',
+          0,
+          0,
+        );
+        const completed = await newJob();
+        await finishJob(completed, 'completed', 1, 0);
+        const errors = await newJob();
+        await finishJob(errors, 'completed-with-errors', 1, 1);
+        const failed = await newJob();
+        await finishJob(failed, 'failed', 0, 1);
+        const review = await newJob();
+        await finishJob(review, 'needs-review', 1, 0);
+        const expected = [
+          [created, 'accepted'],
+          [queued, 'queued'],
+          [runningJob, 'running'],
+          [awaiting, 'awaiting-devices'],
+          [completed, 'completed'],
+          [errors, 'completed-with-errors'],
+          [failed, 'failed'],
+          [review, 'needs-review'],
+          [cancelled, 'cancelled'],
+        ];
+        const page = await reads.list(
+          readerOf(requester),
+          customerId,
+          {},
+          undefined,
+          50,
+        );
+        const byId = new Map(
+          page.jobs.map((job) => [job.displayId, job.status]),
+        );
+        for (const [job, status] of expected) {
+          assert.equal(
+            byId.get(job.displayId),
+            status,
+            `${job.displayId} shows ${status}`,
+          );
+          // The stored `accepted` column of the job row never shows while an execution exists.
+          if (job !== created)
+            assert.notEqual(
+              (
+                await adminRow('SELECT status FROM cc.jobs WHERE job_id=$1', [
+                  job.jobId,
+                ])
+              ).status,
+              status,
+            );
+        }
+        assert.equal(byId.get(created.displayId), 'accepted');
+      },
+    );
+
+    await check(
+      'G4: a job with two executions shows the state of the higher number',
+      async () => {
+        const job = await newJob();
+        await scheduleInsert(job.jobId);
+        const first = await createExecution(job.jobId, {
+          trigger: 'schedule',
+          steps: ['split'],
+        });
+        await startStep(first.executionId, 'split');
+        await finishStep(first.executionId, 'split', 'succeeded');
+        await finalizeExecution(first.executionId, 'completed', 1, 0);
+        const second = await createExecution(job.jobId, {
+          trigger: 'schedule',
+          steps: ['split'],
+        });
+        await startStep(second.executionId, 'split');
+        const startedAt = (
+          await adminRow(
+            'SELECT started_at FROM cc.job_executions WHERE execution_id=$1',
+            [second.executionId],
+          )
+        ).started_at;
+        const detail = await reads.detail(
+          readerOf(requester),
+          customerId,
+          job.displayId,
+        );
+        assert.equal(detail.status, 'running');
+        assert.equal(detail.startedAt, startedAt.toISOString());
+        assert.equal(detail.finishedAt, null);
+      },
+    );
+
+    await check(
+      'G5: the status filter compares the shown status of both models and counts every page',
+      async () => {
+        const notStarted = await pipelineJob({
+          status: 'running',
+          batch: 2,
+          started: null,
+        });
+        const queued = await newJob();
+        await createExecution(queued.jobId);
+        const runningJob = await newJob();
+        await startRunningJob(runningJob);
+        const queuedPage = await reads.list(
+          readerOf(requester),
+          customerId,
+          { status: ['queued'] },
+          undefined,
+          50,
+        );
+        assert.deepEqual(
+          queuedPage.jobs.map((job) => job.displayId).sort(),
+          [notStarted.displayId, queued.displayId].sort(),
+          'a not-started pipeline job and a queued execution share the filter',
+        );
+        assert.equal(queuedPage.matching, 2);
+        const runningPage = await reads.list(
+          readerOf(requester),
+          customerId,
+          { status: ['running'] },
+          undefined,
+          50,
+        );
+        assert.deepEqual(
+          runningPage.jobs.map((job) => job.displayId),
+          [runningJob.displayId],
+          'the not-started pipeline job is not running',
+        );
+        assert.equal(runningPage.matching, 1);
+      },
+    );
+
+    await check(
+      'G6: the finished filters compare the shown end time of both models',
+      async () => {
+        const oldFinished = await pipelineJob({
+          status: 'completed',
+          started: '2020-01-01T00:00:00Z',
+          finished: '2020-01-01T00:05:00Z',
+        });
+        const newFinished = await newJob();
+        await finishJob(newFinished, 'completed', 1, 0);
+        const finishedAt = (
+          await adminRow(
+            'SELECT finished_at FROM cc.job_executions WHERE job_id=$1',
+            [newFinished.jobId],
+          )
+        ).finished_at;
+        assert.ok(
+          finishedAt instanceof Date,
+          'the execution holds an end time',
+        );
+        const from = new Date(finishedAt.getTime() - 60_000).toISOString();
+        const onlyNew = await reads.list(
+          readerOf(requester),
+          customerId,
+          { finishedFrom: from },
+          undefined,
+          50,
+        );
+        assert.deepEqual(
+          onlyNew.jobs.map((job) => job.displayId),
+          [newFinished.displayId],
+          'the finished filter reads the execution end time',
+        );
+        assert.equal(onlyNew.matching, 1);
+        const onlyOld = await reads.list(
+          readerOf(requester),
+          customerId,
+          { finishedTo: from },
+          undefined,
+          50,
+        );
+        assert.deepEqual(
+          onlyOld.jobs.map((job) => job.displayId),
+          [oldFinished.displayId],
+        );
+        assert.equal(onlyOld.matching, 1);
+      },
+    );
+
+    await check(
+      'G7: mixed pages concatenate to the full order, and a base-commit cursor decodes',
+      async () => {
+        const first = await pipelineJob({ created: '2026-12-12T10:00:00Z' });
+        const second = await newJob({ created: '2026-12-12T10:01:00Z' });
+        const third = await pipelineJob({ created: '2026-12-12T10:02:00Z' });
+        const fourth = await newJob({ created: '2026-12-12T10:03:00Z' });
+        const fifth = await pipelineJob({ created: '2026-12-12T10:04:00Z' });
+        const expected = [fifth, fourth, third, second, first].map(
+          (job) => job.displayId,
+        );
+        const seen = [];
+        let cursor;
+        for (let page = 0; page < 5; page += 1) {
+          const answer = await reads.list(
+            readerOf(requester),
+            customerId,
+            {},
+            cursor,
+            2,
+          );
+          seen.push(...answer.jobs.map((job) => job.displayId));
+          cursor = answer.nextCursor ?? undefined;
+          if (cursor === undefined) break;
+        }
+        assert.deepEqual(seen, expected, 'no duplicate and no gap');
+        // A cursor of the base commit `f936204adaaa82b4708e963b8f83ef5d9b596d62` still decodes:
+        // one base64url JSON pair of the creation time and the display ID.
+        const createdAt = (
+          await adminRow(
+            `SELECT to_char(created_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"')
+              AS created_at FROM cc.jobs WHERE job_id=$1`,
+            [third.jobId],
+          )
+        ).created_at;
+        const baseCursor = Buffer.from(
+          JSON.stringify([createdAt, third.displayId]),
+        ).toString('base64url');
+        const after = await reads.list(
+          readerOf(requester),
+          customerId,
+          {},
+          baseCursor,
+          50,
+        );
+        assert.deepEqual(
+          after.jobs.map((job) => job.displayId),
+          [second.displayId, first.displayId],
+        );
+      },
+    );
+
+    await check(
+      'G8: a row without a type answers the summary, the detail, and the panel of the base commit',
+      async () => {
+        const finishedAt = new Date(Date.now() - 3_600_000).toISOString();
+        const startedAt = new Date(Date.now() - 4_200_000).toISOString();
+        const createdAt = new Date(Date.now() - 7_200_000).toISOString();
+        const job = await pipelineJob({
+          status: 'completed',
+          created: createdAt,
+          started: startedAt,
+          finished: finishedAt,
+        });
+        const revision = (
+          await adminRow('SELECT revision FROM cc.jobs WHERE job_id=$1', [
+            job.jobId,
+          ])
+        ).revision;
+        const page = await reads.list(
+          readerOf(requester),
+          customerId,
+          {},
+          undefined,
+          50,
+        );
+        const summary = page.jobs.find(
+          (entry) => entry.displayId === job.displayId,
+        );
+        assert.deepEqual(summary, {
+          jobId: job.jobId,
+          displayId: job.displayId,
+          revision: Number(revision),
+          action: 'refresh-inventory',
+          status: 'completed',
+          entityType: 'device',
+          scope: { kind: 'devices', deviceCount: 3 },
+          requestedBy: {
+            id: requester,
+            displayName: 'Jobs execution requester',
+          },
+          createdAt,
+          startedAt,
+          finishedAt,
+          progress: {
+            total: 3,
+            succeeded: 2,
+            failed: 1,
+            unknown: 0,
+            skipped: 0,
+            expired: 0,
+            cancelled: 0,
+            pending: 0,
+          },
+          phase: null,
+          exportSummary: null,
+          importSummary: null,
+          failure: null,
+          cancelRequest: null,
+        });
+        const detail = await reads.detail(
+          readerOf(requester),
+          customerId,
+          job.displayId,
+        );
+        assert.equal(detail.status, 'completed');
+        assert.equal(detail.startedAt, startedAt);
+        assert.equal(detail.finishedAt, finishedAt);
+        assert.equal(detail.progress.succeeded, 2);
+        assert.equal(detail.progress.failed, 1);
+        assert.equal(detail.exportFile, null);
+        assert.equal(detail.cancelRequest, null);
+        const activity = await panel.activity(readerOf(requester), customerId);
+        assert.deepEqual(
+          activity.recent.jobs.map((entry) => entry.displayId),
+          [job.displayId],
+          'an old finished job keeps its place in Recent',
+        );
+      },
+    );
+
+    await check(
+      'G12: a running job sits in Running, a queued or unstarted one in Waiting, and a finished one in Recent',
+      async () => {
+        const owner = await principal('reads-g12-owner');
+        const runningJob = await newJob({ requestedBy: owner });
+        await startRunningJob(runningJob);
+        const queued = await newJob({ requestedBy: owner });
+        await createExecution(queued.jobId);
+        const unstarted = await newJob({ requestedBy: owner });
+        const finished = await newJob({ requestedBy: owner });
+        await finishJob(finished, 'completed-with-errors', 1, 1);
+        const activity = await panel.activity(readerOf(owner), customerId);
+        assert.deepEqual(
+          activity.running.jobs.map((job) => job.displayId),
+          [runningJob.displayId],
+          'a running execution sits in Running',
+        );
+        assert.equal(activity.running.count, 1);
+        assert.deepEqual(
+          activity.waiting.jobs.map((job) => job.displayId).sort(),
+          [queued.displayId, unstarted.displayId].sort(),
+          'a queued execution and a job without an execution sit in Waiting',
+        );
+        assert.equal(activity.waiting.count, 2);
+        assert.deepEqual(
+          activity.recent.jobs.map((job) => job.displayId),
+          [finished.displayId],
+        );
+        assert.equal(activity.attention, true);
+      },
+    );
+
+    await check(
+      'G14: the summary and the detail show the cancel request of the latest execution',
+      async () => {
+        const job = await newJob();
+        const execution = await createExecution(job.jobId);
+        await startStep(execution.executionId, 'split', [1]);
+        await claimBatch(execution.executionId, 'split', 0, 0);
+        const answer = await call(
+          'SELECT cc.request_job_execution_cancel($1,$2,$3,$4,$5) AS result',
+          [requester, 1, customerId, job.displayId, randomUUID()],
+        );
+        assert.equal(answer.outcome, 'requested');
+        const requestedAt = (
+          await adminRow(
+            'SELECT cancel_requested_at FROM cc.job_executions WHERE execution_id=$1',
+            [execution.executionId],
+          )
+        ).cancel_requested_at;
+        const request = {
+          at: requestedAt.toISOString(),
+          by: {
+            id: requester,
+            displayName: 'Jobs execution requester',
+          },
+        };
+        const detail = await reads.detail(
+          readerOf(requester),
+          customerId,
+          job.displayId,
+        );
+        assert.deepEqual(detail.cancelRequest, request);
+        const page = await reads.list(
+          readerOf(requester),
+          customerId,
+          {},
+          undefined,
+          50,
+        );
+        assert.deepEqual(page.jobs[0].cancelRequest, request);
+        // The stored old columns hold no request, so a read of them answers null.
+        const stored = await adminRow(
+          'SELECT cancel_requested_at FROM cc.jobs WHERE job_id=$1',
+          [job.jobId],
+        );
+        assert.equal(stored.cancel_requested_at, null);
       },
     );
 

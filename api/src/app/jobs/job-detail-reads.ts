@@ -1,11 +1,14 @@
 import { NotFoundException } from '@nestjs/common';
+import { attachExecutionSteps } from './job-execution-reads';
 import {
   ACTIVITY_RECENT_ROWS,
   ACTIVITY_RUNNING_ROWS,
   ACTIVITY_WAITING_ROWS,
   ACTIVITY_WINDOW,
+  EXECUTION_JOIN_SQL,
   Jobs,
   PIPELINE_QUEUED_SQL,
+  SHOWN_STATUS_SQL,
   counted,
   jobSummary,
   decodeOperationCursor,
@@ -276,13 +279,30 @@ export class JobDetailReads {
     });
   }
 
-  /** The activity summary, with the Waiting rule of owner decision 1. */
+  /**
+   * The activity summary, with the Waiting rule of owner decision 1. A new-model job reads the
+   * shown status and the shown end time of its latest execution (ruling 7), so a running
+   * execution sits in Running and a finished one in Recent. A cancelled new-model job sets
+   * attention from its execution failure count.
+   */
   async activity(
     session: SessionResponse,
     customerId: string,
   ): Promise<JobActivity> {
     const actor = this.actor(session);
     const visible = `j.customer_id=$3 AND cc.job_visible($1,$2,$3,j.requested_by)`;
+    // The running rule of both models: an old job keeps `PIPELINE_QUEUED_SQL`, and a new-model
+    // job reads the status of its latest execution.
+    const runningRule = `((j.status IN ('running','awaiting-devices')
+      AND NOT (j.batch_count IS NOT NULL AND j.started_at IS NULL))
+      OR (j.type IS NOT NULL AND ${SHOWN_STATUS_SQL} IN ('running','awaiting-devices')))`;
+    // The waiting rule of both models, in the order of the panel. The old rule reads the stored
+    // status of a pipeline row alone: a new-model row keeps `accepted` in that column for life, so
+    // it would join Waiting whatever its execution does (ruling 3).
+    const waitingRule = `((j.type IS NULL AND (j.status IN ('accepted','queued','held')
+      OR (${PIPELINE_QUEUED_SQL})))
+      OR (j.type IS NOT NULL AND ${SHOWN_STATUS_SQL} IN ('accepted','queued','held')))`;
+    const finished = 'COALESCE(x.execution_finished_at, j.finished_at)';
     const nowRow = (await this.rows('SELECT clock_timestamp() AS now'))[0];
     const observedAt = measuredAt(nowRow?.['now']);
     const seenRow = (
@@ -294,59 +314,57 @@ export class JobDetailReads {
     const seenAt = measuredAtOrNull(seenRow?.['seen_at']);
     const runningCount = (
       await this.rows(
-        `SELECT count(*)::int AS count FROM cc.jobs j
-          WHERE ${visible} AND j.status IN ('running','awaiting-devices')
-            AND NOT (j.batch_count IS NOT NULL AND j.started_at IS NULL)`,
+        `SELECT count(*)::int AS count FROM cc.jobs j ${EXECUTION_JOIN_SQL}
+          WHERE ${visible} AND ${runningRule}`,
         [...actor, customerId],
       )
     )[0];
     const running = await this.rows(
-      `SELECT j.*, u.action, u.device_count, p.display_name AS requested_by_name,
+      `SELECT j.*, x.*, u.action, u.device_count, p.display_name AS requested_by_name,
         cb.display_name AS cancel_requested_by_name,
+        xcb.display_name AS execution_cancel_requested_by_name,
         catp.action AS plan_action,
         COALESCE(catp.body->>'displayName', catp.phrase) AS plan_scope_name,
         e.purpose AS export_purpose,
         i.mode AS import_mode, i.plan_state, i.plan_expires_at, i.proposed, i.rejected, i.refusal
-        FROM cc.jobs j
+        FROM cc.jobs j ${EXECUTION_JOIN_SQL}
         JOIN cc.application_principals p ON p.id=j.requested_by
         LEFT JOIN cc.application_principals cb ON cb.id=j.cancel_requested_by
+        LEFT JOIN cc.application_principals xcb ON xcb.id=x.execution_cancel_requested_by
         LEFT JOIN cc.device_update_jobs u ON u.job_id=j.job_id
         LEFT JOIN cc.user_schema_change_jobs sj ON sj.job_id=j.job_id
         LEFT JOIN cc.user_category_plans catp ON catp.plan_id=sj.plan_id
         LEFT JOIN cc.device_export_jobs e ON e.job_id=j.job_id
         LEFT JOIN cc.device_import_jobs i ON i.job_id=j.job_id
-        WHERE ${visible} AND j.status IN ('running','awaiting-devices')
-          AND NOT (j.batch_count IS NOT NULL AND j.started_at IS NULL)
+        WHERE ${visible} AND ${runningRule}
         ORDER BY j.created_at DESC, j.display_id DESC LIMIT ${ACTIVITY_RUNNING_ROWS}`,
       [...actor, customerId],
     );
     const waitingCount = (
       await this.rows(
-        `SELECT count(*)::int AS count FROM cc.jobs j
-          WHERE ${visible}
-            AND (j.status IN ('accepted','queued','held')
-              OR (${PIPELINE_QUEUED_SQL}))`,
+        `SELECT count(*)::int AS count FROM cc.jobs j ${EXECUTION_JOIN_SQL}
+          WHERE ${visible} AND ${waitingRule}`,
         [...actor, customerId],
       )
     )[0];
     const waiting = await this.rows(
-      `SELECT j.*, u.action, u.device_count, p.display_name AS requested_by_name,
+      `SELECT j.*, x.*, u.action, u.device_count, p.display_name AS requested_by_name,
         cb.display_name AS cancel_requested_by_name,
+        xcb.display_name AS execution_cancel_requested_by_name,
         catp.action AS plan_action,
         COALESCE(catp.body->>'displayName', catp.phrase) AS plan_scope_name,
         e.purpose AS export_purpose,
         i.mode AS import_mode, i.plan_state, i.plan_expires_at, i.proposed, i.rejected, i.refusal
-        FROM cc.jobs j
+        FROM cc.jobs j ${EXECUTION_JOIN_SQL}
         JOIN cc.application_principals p ON p.id=j.requested_by
         LEFT JOIN cc.application_principals cb ON cb.id=j.cancel_requested_by
+        LEFT JOIN cc.application_principals xcb ON xcb.id=x.execution_cancel_requested_by
         LEFT JOIN cc.device_update_jobs u ON u.job_id=j.job_id
         LEFT JOIN cc.user_schema_change_jobs sj ON sj.job_id=j.job_id
         LEFT JOIN cc.user_category_plans catp ON catp.plan_id=sj.plan_id
         LEFT JOIN cc.device_export_jobs e ON e.job_id=j.job_id
         LEFT JOIN cc.device_import_jobs i ON i.job_id=j.job_id
-        WHERE ${visible}
-          AND (j.status IN ('accepted','queued','held')
-            OR (${PIPELINE_QUEUED_SQL}))
+        WHERE ${visible} AND ${waitingRule}
         ORDER BY j.created_at ASC, j.display_id ASC
         LIMIT ${ACTIVITY_WAITING_ROWS}`,
       [...actor, customerId],
@@ -354,47 +372,59 @@ export class JobDetailReads {
     const recentCount = (
       await this.rows(
         `SELECT count(*)::int AS count,
-          min(j.finished_at) + interval '${ACTIVITY_WINDOW}' AS next_expiry_at
-        FROM cc.jobs j
-        WHERE ${visible} AND j.finished_at IS NOT NULL
-          AND j.finished_at >= clock_timestamp() - interval '${ACTIVITY_WINDOW}'`,
+          min(${finished}) + interval '${ACTIVITY_WINDOW}' AS next_expiry_at
+        FROM cc.jobs j ${EXECUTION_JOIN_SQL}
+        WHERE ${visible} AND ${finished} IS NOT NULL
+          AND ${finished} >= clock_timestamp() - interval '${ACTIVITY_WINDOW}'`,
         [...actor, customerId],
       )
     )[0];
     const recent = await this.rows(
-      `SELECT j.*, u.action, u.device_count, p.display_name AS requested_by_name,
+      `SELECT j.*, x.*, u.action, u.device_count, p.display_name AS requested_by_name,
         cb.display_name AS cancel_requested_by_name,
+        xcb.display_name AS execution_cancel_requested_by_name,
         catp.action AS plan_action,
         COALESCE(catp.body->>'displayName', catp.phrase) AS plan_scope_name,
         e.purpose AS export_purpose,
         i.mode AS import_mode, i.plan_state, i.plan_expires_at, i.proposed, i.rejected, i.refusal
-        FROM cc.jobs j
+        FROM cc.jobs j ${EXECUTION_JOIN_SQL}
         JOIN cc.application_principals p ON p.id=j.requested_by
         LEFT JOIN cc.application_principals cb ON cb.id=j.cancel_requested_by
+        LEFT JOIN cc.application_principals xcb ON xcb.id=x.execution_cancel_requested_by
         LEFT JOIN cc.device_update_jobs u ON u.job_id=j.job_id
         LEFT JOIN cc.user_schema_change_jobs sj ON sj.job_id=j.job_id
         LEFT JOIN cc.user_category_plans catp ON catp.plan_id=sj.plan_id
         LEFT JOIN cc.device_export_jobs e ON e.job_id=j.job_id
         LEFT JOIN cc.device_import_jobs i ON i.job_id=j.job_id
-        WHERE ${visible} AND j.finished_at IS NOT NULL
-          AND j.finished_at >= clock_timestamp() - interval '${ACTIVITY_WINDOW}'
-        ORDER BY j.finished_at DESC LIMIT ${ACTIVITY_RECENT_ROWS}`,
+        WHERE ${visible} AND ${finished} IS NOT NULL
+          AND ${finished} >= clock_timestamp() - interval '${ACTIVITY_WINDOW}'
+        ORDER BY ${finished} DESC LIMIT ${ACTIVITY_RECENT_ROWS}`,
       [...actor, customerId],
     );
     // The stored seen time is compared in SQL, so database microseconds decide the answer.
     const attention = (
       await this.rows(
-        `SELECT EXISTS(SELECT 1 FROM cc.jobs j WHERE ${visible}
-          AND j.finished_at IS NOT NULL
-          AND (j.status IN ('needs-review','completed-with-errors','failed')
-            OR (j.status='cancelled' AND (j.failed>0 OR j.unknown>0)))
-          AND j.finished_at > COALESCE((SELECT s.seen_at FROM cc.job_activity_seen s
+        `SELECT EXISTS(SELECT 1 FROM cc.jobs j ${EXECUTION_JOIN_SQL} WHERE ${visible}
+          AND ${finished} IS NOT NULL
+          AND (${SHOWN_STATUS_SQL} IN ('needs-review','completed-with-errors','failed')
+            OR (${SHOWN_STATUS_SQL}='cancelled'
+              AND (CASE WHEN j.type IS NOT NULL THEN x.execution_failure_count
+                ELSE j.failed+j.unknown END)>0))
+          AND ${finished} > COALESCE((SELECT s.seen_at FROM cc.job_activity_seen s
             WHERE s.principal_id=$4),'-infinity'::timestamptz)) AS attention`,
         [...actor, customerId, actor[0]],
       )
     )[0];
     // One clock read gives every row of the panel one plan-expiry decision.
     const now = Date.now();
+    // The counts of a running new-model row come from the step states of its execution.
+    const page = [...running, ...waiting, ...recent];
+    await attachExecutionSteps(
+      (text, values) => this.rows(text, values ?? []),
+      actor,
+      customerId,
+      page,
+    );
     return jobActivitySchema.parse({
       running: {
         count: counted(runningCount?.['count']),

@@ -1,4 +1,5 @@
 import { Module } from '@nestjs/common';
+import { createJobFileStore } from '@campus/job-files';
 import { AuthModule } from '../auth/auth.module';
 import { CacheModule } from '../cache/cache.module';
 import { ConfigurationModule } from '../configuration/configuration.module';
@@ -39,7 +40,21 @@ import { JobsService } from './jobs.service';
   ],
   controllers: [JobsController, JobSettingsController],
   providers: [
-    JobsService,
+    // The jobs reads take the job file store of the export detail, built as `JobStart` builds it
+    // (design 5.1). The store opens a folder on its first use, so a missing root fails a detail
+    // read with 503 rather than the application boot.
+    {
+      provide: JobsService,
+      useFactory: (
+        database: DatabaseService,
+        configuration: ConfigurationService,
+      ) =>
+        new JobsService(database, {
+          location: configuration.deployment?.artifacts.location ?? '',
+          store: (location) => createJobFileStore({ location }),
+        }),
+      inject: [DatabaseService, ConfigurationService],
+    },
     JobServiceProcess,
     JobSettingsService,
     // One loader serves the pipeline reads, the reconcile, and the route switch of this module.
