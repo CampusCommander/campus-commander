@@ -1,6 +1,5 @@
 id: s2_job
 namespace: campus.spike
-# S2 job flow. The ForEach starts one batch Subflow per batch and waits for it.
 inputs:
   - id: jobId
     type: STRING
@@ -12,8 +11,7 @@ tasks:
     uri: '{{ envs.cc_worker_base_url }}/split'
     method: POST
     contentType: application/json
-    body: |
-      {{ {"jobId": inputs.jobId, "jobSeq": inputs.jobSeq, "executionId": execution.id, "step": "split"} | json }}
+    body: '{{ {"jobId": inputs.jobId, "jobSeq": inputs.jobSeq, "executionId": execution.id, "step": "split"} | json }}'
   - id: batches
     type: io.kestra.plugin.core.flow.ForEach
     values: '{{ outputs.split.body }}'
@@ -34,5 +32,4 @@ tasks:
     uri: '{{ envs.cc_worker_base_url }}/finalize'
     method: POST
     contentType: application/json
-    body: |
-      {{ {"jobId": inputs.jobId, "jobSeq": inputs.jobSeq, "executionId": execution.id, "step": "finalize"} | json }}
+    body: '{{ {"jobId": inputs.jobId, "jobSeq": inputs.jobSeq, "executionId": execution.id, "step": "finalize"} | json }}'

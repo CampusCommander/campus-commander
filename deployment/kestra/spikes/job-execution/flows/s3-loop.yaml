@@ -1,7 +1,5 @@
 id: s3_loop
 namespace: campus.spike
-# S3 poll loop. The condition reads only the done flag from the last poll answer.
-# interval is the wait between loop rounds.
 inputs:
   - id: caseId
     type: STRING
@@ -19,5 +17,4 @@ tasks:
         uri: '{{ envs.cc_worker_base_url }}/poll'
         method: POST
         contentType: application/json
-        body: |
-          {{ {"caseId": inputs.caseId, "executionId": execution.id, "round": taskrun.iteration, "step": "poll"} | json }}
+        body: '{{ {"caseId": inputs.caseId, "executionId": execution.id, "round": taskrun.iteration, "step": "poll"} | json }}'

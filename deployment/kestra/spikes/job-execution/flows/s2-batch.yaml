@@ -1,7 +1,5 @@
 id: s2_batch
 namespace: campus.spike
-# S2 batch Subflow. One install-wide pool: three batch executions run at once.
-# Later executions wait in the queue.
 concurrency:
   limit: 3
   behavior: QUEUE
@@ -18,19 +16,16 @@ tasks:
     uri: '{{ envs.cc_worker_base_url }}/updateApiData'
     method: POST
     contentType: application/json
-    body: |
-      {{ {"jobId": inputs.jobId, "jobSeq": inputs.jobSeq, "batch": inputs.batch, "executionId": execution.id, "step": "updateApiData"} | json }}
+    body: '{{ {"jobId": inputs.jobId, "jobSeq": inputs.jobSeq, "batch": inputs.batch, "executionId": execution.id, "step": "updateApiData"} | json }}'
   - id: verifyApiData
     type: io.kestra.plugin.core.http.Request
     uri: '{{ envs.cc_worker_base_url }}/verifyApiData'
     method: POST
     contentType: application/json
-    body: |
-      {{ {"jobId": inputs.jobId, "jobSeq": inputs.jobSeq, "batch": inputs.batch, "executionId": execution.id, "step": "verifyApiData"} | json }}
+    body: '{{ {"jobId": inputs.jobId, "jobSeq": inputs.jobSeq, "batch": inputs.batch, "executionId": execution.id, "step": "verifyApiData"} | json }}'
   - id: updateEntityCache
     type: io.kestra.plugin.core.http.Request
     uri: '{{ envs.cc_worker_base_url }}/updateEntityCache'
     method: POST
     contentType: application/json
-    body: |
-      {{ {"jobId": inputs.jobId, "jobSeq": inputs.jobSeq, "batch": inputs.batch, "executionId": execution.id, "step": "updateEntityCache"} | json }}
+    body: '{{ {"jobId": inputs.jobId, "jobSeq": inputs.jobSeq, "batch": inputs.batch, "executionId": execution.id, "step": "updateEntityCache"} | json }}'

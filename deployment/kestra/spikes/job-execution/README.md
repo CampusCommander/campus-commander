@@ -29,19 +29,15 @@ export TMPDIR=/tmp
 node deployment/kestra/spikes/job-execution/run-spike.mjs s1
 node deployment/kestra/spikes/job-execution/run-spike.mjs s2
 node deployment/kestra/spikes/job-execution/run-spike.mjs s3
-node deployment/kestra/spikes/job-execution/run-spike.mjs s3sizing
 node deployment/kestra/spikes/job-execution/run-spike.mjs s4
-node deployment/kestra/spikes/job-execution/run-spike.mjs s4schedule
 ```
 
-| Command | Subject | Typical run time |
-| --- | --- | --- |
-| `s1` | fan-out, fan-in, failure branch, `finally`, `allowFailure` | 2 minutes |
-| `s2` | pool of 3, per-job limit of 2, queue order | 4 minutes |
-| `s3` | `Pause` and `LoopUntil` across `docker stop`, `docker kill`, and sizing | 12 minutes |
-| `s3sizing` | one 60-round loop, for the task-run and record size | 3 minutes |
-| `s4` | `Schedule` trigger, API add and remove, missed runs | 15 minutes |
-| `s4schedule` | one schedule execution and its `Subflow` child | 3 minutes |
+| Command | Subject                                                                                          | Typical run time |
+| ------- | ------------------------------------------------------------------------------------------------ | ---------------- |
+| `s1`    | fan-out, fan-in, failure branch, `finally`, `allowFailure`                                       | 20 seconds       |
+| `s2`    | pool of 3, per-job limit of 2, queue order                                                       | 4 minutes        |
+| `s3`    | `Pause` and `LoopUntil` across `docker stop` and `docker kill`, plus sizing and the 30-day check | 13 minutes       |
+| `s4`    | `Schedule` trigger, API add and remove, missed runs, rule kinds                                  | 40 minutes       |
 
 The run time includes Kestra startup. The `s3` and `s4` times depend on real
 minute boundaries and on the two-minute pause.
@@ -54,26 +50,24 @@ The runner starts PostgreSQL, the pinned Kestra image, and `mock-steps.mjs` on a
 throwaway network. Every container, network, and volume carries the run ID
 `ccspike-<hex>`. The `finally` path removes only those names, also on failure.
 Credentials are generated at run time and are never printed.
+The runner redacts generated values from every diagnostic sink, including the
+outer failure handler and the stored result.
 
 ## Flows
 
 All flows use namespace `campus.spike` and hold orchestration only.
 
-| File | Purpose |
-| --- | --- |
-| `s1-job.yaml` | `begin`, `split`, `ForEach` of three calls, `finalize`, `errors` |
-| `s1-job-finally.yaml` | the same flow with a flow-level `finally` |
-| `s1-job-allow-failure.yaml` | the same flow with `allowFailure: true` on the `ForEach` |
-| `s2-batch.yaml` | batch `Subflow` with `concurrency: limit: 3, behavior: QUEUE` |
-| `s2-job.yaml` | job flow whose `ForEach` starts one batch `Subflow` per batch |
-| `s3-pause.yaml` | `Pause` with `pauseDuration: PT2M`, then one call |
-| `s3-loop.yaml` | `LoopUntil` with a 20-second interval and a flag condition |
-| `s3-inflight.yaml` | one slow call held by the mock for 20 seconds |
-| `s3-sizing.yaml` | 60 loop rounds at a one-second interval |
-| `s3-30-day.yaml` | `maxDuration: P30D` and `PT1H`, uploaded for validation only |
-| `s4-schedule.yaml` | `Schedule` trigger plus one `Subflow` task |
-| `s4-api.yaml` | the flow the runner deploys through the API with a UUID ID |
-| `s4-missed-*.yaml` | the four `recoverMissedSchedules` cases |
+| File               | Purpose                                                                                                                          |
+| ------------------ | -------------------------------------------------------------------------------------------------------------------------------- |
+| `s1-job.yaml`      | `begin`, `split`, `ForEach` of three calls, `finalize`, `errors`, `finally`; the runner makes the `allowFailure` variant from it |
+| `s2-batch.yaml`    | batch `Subflow` with `concurrency: limit: 3, behavior: QUEUE`                                                                    |
+| `s2-job.yaml`      | job flow whose `ForEach` starts one batch `Subflow` per batch                                                                    |
+| `s3-pause.yaml`    | `Pause` with `pauseDuration: PT2M`, then one call                                                                                |
+| `s3-loop.yaml`     | `LoopUntil` with a 20-second interval and a flag condition                                                                       |
+| `s3-inflight.yaml` | one slow call held by the mock for 20 seconds                                                                                    |
+| `s4-schedule.yaml` | `Schedule` trigger plus one `Subflow` task                                                                                       |
+| `s4-missed.yaml`   | template for the four `recoverMissedSchedules` cases                                                                             |
+| `s4-rule.yaml`     | template for the five schedule-rule kinds and their controls                                                                     |
 
 `mock-steps.mjs` records each call with its path, body, start, and end. Its
 control endpoints set the batch count, the forced 500 batch, the hold time, and

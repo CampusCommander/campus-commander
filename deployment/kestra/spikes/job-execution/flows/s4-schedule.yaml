@@ -1,7 +1,5 @@
 id: s4_schedule
 namespace: campus.spike
-# S4 per-schedule flow. One Schedule trigger and one Subflow task.
-# This is the Q1 mechanism: the API deploys one small flow per scheduled job.
 inputs:
   - id: jobId
     type: STRING

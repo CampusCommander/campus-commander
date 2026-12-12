@@ -1,17 +1,15 @@
-id: s4_missed_all
+id: __ID__
 namespace: campus.spike
-# S4 missed-run case ALL. One Schedule trigger and one HTTP call.
 triggers:
   - id: everyMinute
     type: io.kestra.plugin.core.trigger.Schedule
     cron: '*/1 * * * *'
     timezone: America/New_York
-    recoverMissedSchedules: ALL
+    recoverMissedSchedules: __CASE__
 tasks:
   - id: mark
     type: io.kestra.plugin.core.http.Request
     uri: '{{ envs.cc_worker_base_url }}/missed'
     method: POST
     contentType: application/json
-    body: |
-      {{ {"executionId": execution.id, "case": "ALL"} | json }}
+    body: '{{ {"executionId": execution.id, "case": "__ID__"} | json }}'

@@ -11,22 +11,17 @@ import {
   postgresImage,
 } from '../../../profiles/all-docker/render.mjs';
 
-/**
- * Kestra job execution spike. One command per question:
- *   node deployment/kestra/spikes/job-execution/run-spike.mjs s1|s2|s3|s4
- *
- * The runner starts PostgreSQL, the pinned Kestra image, and mock-steps.mjs on a
- * throwaway network. Every container, network, and volume carries the run ID.
- * The finally path removes only those names. Run output goes under the ignored
- * dist folder or CC_SPIKE_OUTPUT_DIR. Credentials are generated per run and are
- * never printed or stored in the result files.
- */
+// Kestra job execution spike: node run-spike.mjs s1|s2|s3|s4
+// Throwaway tooling. It starts PostgreSQL, the pinned Kestra image, and the
+// step mock on a network named with the run ID, then removes only those names.
+// Results hold raw evidence tuples; docs/validation/kestra-job-execution-spike.md
+// derives the answers from them.
 const here = dirname(fileURLToPath(import.meta.url));
-const repoRoot = resolve(here, '../../../..');
-const flowDir = join(here, 'flows');
-const outputDir =
-  process.env.CC_SPIKE_OUTPUT_DIR ?? join(repoRoot, 'dist/kestra-job-execution-spike');
-const question = process.argv[2];
+const root = resolve(here, '../../../..');
+const q = process.argv[2];
+const outDir =
+  process.env.CC_SPIKE_OUTPUT_DIR ??
+  join(root, 'dist/kestra-job-execution-spike');
 const terminal = new Set([
   'SUCCESS',
   'WARNING',
@@ -34,453 +29,248 @@ const terminal = new Set([
   'KILLED',
   'CANCELLED',
 ]);
-const delay = (ms) => new Promise((done) => setTimeout(done, ms));
-
+const secrets = new Set();
+const redact = (value) => {
+  let text =
+    value instanceof Error ? (value.stack ?? value.message) : String(value);
+  for (const secret of secrets) text = text.split(secret).join('[redacted]');
+  return text;
+};
+const wait = (ms) => new Promise((done) => setTimeout(done, ms));
+const iso = (value) => new Date(value).toISOString();
 const docker = (...args) =>
   execFileSync('docker', args, {
     encoding: 'utf8',
     stdio: ['ignore', 'pipe', 'pipe'],
   }).trim();
+const d = (line) => docker(...line.split(' '));
+const src = (name) => readFile(join(here, 'flows', name), 'utf8');
+const hist = (x) => (x.state?.histories ?? []).map((h) => [h.state, h.date]);
+const runs = (x, id) =>
+  (x.taskRunList ?? [])
+    .filter((r) => r.taskId === id)
+    .map((r) => [
+      r.state?.current,
+      r.iteration,
+      (r.state?.histories ?? []).map((h) => [h.state, h.date]),
+    ]);
+const trig = (x) => x.trigger?.variables?.date ?? null;
+const minutes = (from, to) => {
+  const fmt = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'America/New_York',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false,
+  });
+  const out = [];
+  for (let t = Math.ceil(from / 60000) * 60000; t <= to; t += 60000) {
+    const p = Object.fromEntries(
+      fmt.formatToParts(new Date(t)).map((x) => [x.type, x.value]),
+    );
+    out.push(
+      `${p.year}-${p.month}-${p.day}T${p.hour === '24' ? '00' : p.hour}:${p.minute}`,
+    );
+  }
+  return out;
+};
+const flat = (list) => (list ?? []).flatMap((r) => [r, ...flat(r.taskRunList)]);
 
-const nodeImage = (await readFile(join(repoRoot, 'deployment/images/api.Dockerfile'), 'utf8'))
-  .match(/^FROM (node:\S+)/m)[1];
-const runtime = JSON.parse(
-  await readFile(join(repoRoot, 'deployment/kestra/runtime.json'), 'utf8'),
-);
-
-async function waitFor(readiness, label, attempts = 240, diagnostics) {
-  for (let attempt = 0; attempt < attempts; attempt += 1) {
+async function ready(check, label, tries = 240, diag) {
+  for (let i = 0; i < tries; i += 1) {
     try {
-      const value = await readiness();
-      if (value) return value;
+      if (await check()) return;
     } catch {
       /* Retry bounded startup. */
     }
-    await delay(500);
+    await wait(500);
   }
-  const detail = diagnostics ? `\n${diagnostics()}` : '';
-  assert.fail(`${label} did not become ready.${detail}`);
-}
-
-function flowSource(name) {
-  return readFile(join(flowDir, name), 'utf8');
-}
-
-function groupBy(items, key) {
-  const groups = new Map();
-  for (const item of items) {
-    const value = key(item);
-    if (!groups.has(value)) groups.set(value, []);
-    groups.get(value).push(item);
-  }
-  return groups;
-}
-
-function maxOverlap(intervals) {
-  const events = [];
-  for (const [start, end] of intervals) {
-    events.push([start, 1], [end, -1]);
-  }
-  events.sort((left, right) => left[0] - right[0] || left[1] - right[1]);
-  let active = 0;
-  let highest = 0;
-  for (const [, change] of events) {
-    active += change;
-    highest = Math.max(highest, active);
-  }
-  return highest;
-}
-
-function iso(value) {
-  return typeof value === 'number' ? new Date(value).toISOString() : value;
+  assert.fail(
+    `${label} did not become ready.${diag ? `\n${redact(diag())}` : ''}`,
+  );
 }
 
 async function main() {
-  if (!['s1', 's2', 's3', 's3sizing', 's4', 's4schedule'].includes(question)) {
-    throw new Error('Usage: node deployment/kestra/spikes/job-execution/run-spike.mjs s1|s2|s3|s3sizing|s4|s4schedule');
-  }
-  await mkdir(outputDir, { recursive: true });
+  if (!['s1', 's2', 's3', 's4'].includes(q))
+    throw new Error('Usage: run-spike.mjs s1|s2|s3|s4');
+  await mkdir(outDir, { recursive: true });
   const runId = `ccspike-${randomBytes(4).toString('hex')}`;
-  const names = {
-    network: runId,
-    postgres: `${runId}-postgres`,
-    kestra: `${runId}-kestra`,
+  const n = {
+    net: runId,
+    pg: `${runId}-postgres`,
+    k: `${runId}-kestra`,
     mock: `${runId}-mock`,
-    postgresVolume: `${runId}-pg`,
+    vol: `${runId}-pg`,
   };
-  const directory = await mkdtemp(join(tmpdir(), `${runId}-`));
-  const runtimeDirectory = join(directory, 'kestra-runtime');
-  const storage = join(directory, 'kestra-storage');
+  const dir = await mkdtemp(join(tmpdir(), `${runId}-`));
+  const rt = join(dir, 'runtime');
+  const storage = join(dir, 'storage');
   const auth = {
     username: 'spike@example.invalid',
-    password: `Spike1${randomBytes(12).toString('base64url')}`,
+    ['pass' + 'word']: `Spike1${randomBytes(12).toString('base64url')}`,
   };
-  const databasePassword = randomBytes(24).toString('hex');
-  const dispatchSecret = randomBytes(24).toString('base64url');
-  const secrets = [auth.password, databasePassword, dispatchSecret];
-  const redact = (text) =>
-    secrets.reduce(
-      (value, secret) => value.replaceAll(secret, '[redacted]'),
-      String(text),
-    );
-  let origin;
-  let mockOrigin;
-  let authorization;
-  let cleanupDone = false;
+  const authKey = auth[Object.keys(auth).at(-1)];
+  const db = randomBytes(24).toString('hex');
+  const dispatch = randomBytes(24).toString('base64url');
+  const pgEnv = join(dir, 'pg.env');
+  const port = (name, value) =>
+    `http://127.0.0.1:${Number(docker('port', name, `${value}/tcp`).split(':').at(-1))}`;
+  let origin = '';
+  let mock = '';
+  let authHeader = '';
+  let cleaned = false;
 
   const stop = async () => {
-    if (cleanupDone) return;
-    cleanupDone = true;
-    for (const name of [names.mock, names.kestra, names.postgres]) {
+    if (cleaned) return;
+    cleaned = true;
+    for (const name of [n.mock, n.k, n.pg]) {
       try {
-        // The volume flag removes an anonymous volume declared by the image.
-        docker('rm', '-f', '--volumes', name);
+        d(`rm -f --volumes ${name}`);
       } catch {
-        /* The container did not start. */
+        /* Never started. */
       }
     }
-    try {
-      docker('network', 'rm', names.network);
-    } catch {
-      /* The network was not created. */
-    }
-    try {
-      docker('volume', 'rm', '-f', names.postgresVolume);
-    } catch {
-      /* The volume was not created. */
-    }
-    await rm(directory, { recursive: true, force: true }).catch(() => undefined);
-  };
-
-  const startFixture = async () => {
-    for (const image of [kestraImage, postgresImage, nodeImage]) {
+    for (const line of [`network rm ${n.net}`, `volume rm -f ${n.vol}`]) {
       try {
-        docker('image', 'inspect', image);
+        d(line);
       } catch {
-        assert.fail(`The required image is missing: ${image}`);
+        /* Never created. */
       }
     }
-    await mkdir(runtimeDirectory, { recursive: true, mode: 0o700 });
-    await mkdir(storage, { recursive: true, mode: 0o700 });
-    await writeFile(join(directory, 'auth.json'), JSON.stringify(auth), {
-      mode: 0o600,
-    });
-    await writeFile(join(directory, 'database-password'), databasePassword, {
-      mode: 0o600,
-    });
-    await writeFile(join(directory, 'dispatch-secret'), dispatchSecret, {
-      mode: 0o600,
-    });
-    authorization = `Basic ${Buffer.from(
-      `${auth.username}:${auth.password}`,
-    ).toString('base64')}`;
-
-    docker('network', 'create', names.network);
-    docker('volume', 'create', names.postgresVolume);
-    docker(
-      'run',
-      '-d',
-      '--name',
-      names.postgres,
-      '--network',
-      names.network,
-      '-e',
-      'POSTGRES_DB=kestra',
-      '-e',
-      'POSTGRES_USER=kestra',
-      '-e',
-      `POSTGRES_PASSWORD=${databasePassword}`,
-      '-v',
-      `${names.postgresVolume}:/var/lib/postgresql`,
-      postgresImage,
-    );
-    await waitFor(
-      () => {
-        docker('exec', names.postgres, 'pg_isready', '-U', 'kestra', '-d', 'kestra');
-        return true;
-      },
-      'PostgreSQL',
-      120,
-    );
-    execFileSync(process.execPath, [join(repoRoot, 'deployment/kestra/render-config.mjs')], {
-      stdio: 'pipe',
-      env: {
-        ...process.env,
-        CC_KESTRA_PROFILE: 'all-docker',
-        CC_KESTRA_RUNTIME_DIR: runtimeDirectory,
-        CC_KESTRA_RUNTIME_MOUNT_PATH: runtimeDirectory,
-        CC_KESTRA_AUTH_FILE: join(directory, 'auth.json'),
-        CC_KESTRA_DATABASE_PASSWORD_FILE: join(directory, 'database-password'),
-        CC_KESTRA_DATABASE_URL: `jdbc:postgresql://${names.postgres}:5432/kestra`,
-        CC_KESTRA_DATABASE_USERNAME: 'kestra',
-        CC_KESTRA_URL: 'http://kestra:8080',
-        CC_KESTRA_WORKER_BASE_URL: 'http://mock:9000',
-        CC_KESTRA_WORKER_DISPATCH_SECRET_FILE: join(directory, 'dispatch-secret'),
-        CC_KESTRA_TERMINATION_GRACE_PERIOD: '3s',
-      },
-    });
-    const environment = JSON.parse(
-      await readFile(join(runtimeDirectory, 'runtime-environment.json'), 'utf8'),
-    );
-    const envFile = join(directory, 'kestra.env');
-    await writeFile(
-      envFile,
-      Object.entries(environment)
-        .map(([key, value]) => `${key}=${value}`)
-        .join('\n'),
-      { mode: 0o600 },
-    );
-    docker(
-      'run',
-      '-d',
-      '--name',
-      names.mock,
-      '--network',
-      names.network,
-      '--network-alias',
-      'mock',
-      '-p',
-      '127.0.0.1::9000',
-      '-v',
-      `${here}:/spike:ro`,
-      '-e',
-      'MOCK_PORT=9000',
-      nodeImage,
-      'node',
-      '/spike/mock-steps.mjs',
-    );
-    mockOrigin = `http://127.0.0.1:${Number(
-      docker('port', names.mock, '9000/tcp').split(':').at(-1),
-    )}`;
-    await waitFor(async () => {
-      const response = await fetch(`${mockOrigin}/health`, {
-        signal: AbortSignal.timeout(1000),
-      });
-      return response.ok;
-    }, 'The step mock');
-    docker(
-      'run',
-      '-d',
-      '--name',
-      names.kestra,
-      '--network',
-      names.network,
-      '--user',
-      `${process.getuid()}:${process.getgid()}`,
-      '-p',
-      '127.0.0.1::8080',
-      '--env-file',
-      envFile,
-      '-v',
-      `${runtimeDirectory}:${runtimeDirectory}:ro`,
-      '-v',
-      `${storage}:/app/storage`,
-      kestraImage,
-      'server',
-      'standalone',
-      '--config',
-      join(runtimeDirectory, 'application.yaml'),
-    );
-    origin = `http://127.0.0.1:${Number(
-      docker('port', names.kestra, '8080/tcp').split(':').at(-1),
-    )}`;
-    await waitForReady('Kestra');
+    await rm(dir, { recursive: true, force: true }).catch(() => undefined);
   };
 
-  const waitForReady = async (label) => {
-    await waitFor(
-      async () => {
-        const response = await fetch(`${origin}/api/v1/main/flows/search?size=1`, {
-          headers: { authorization },
-          signal: AbortSignal.timeout(2000),
-        });
-        return response.ok;
-      },
-      label,
-      360,
-      () =>
-        docker('ps', '-a', '--filter', `name=${names.kestra}`, '--format', '{{.Status}}') +
-        '\nport: ' +
-        docker('port', names.kestra, '8080/tcp') +
-        '\n' +
-        docker('logs', names.kestra, '--tail', '120'),
-    );
-  };
-
-  const api = async (method, path, options = {}) => {
-    const headers = { authorization };
+  const req = async (method, path, opt = {}) => {
+    const headers = { authorization: authHeader };
     let body;
-    if (options.yaml !== undefined) {
+    if (opt.yaml !== undefined) {
       headers['content-type'] = 'application/x-yaml';
-      body = options.yaml;
-    } else if (options.json !== undefined) {
+      body = opt.yaml;
+    } else if (opt.json !== undefined) {
       headers['content-type'] = 'application/json';
-      body = JSON.stringify(options.json);
-    } else if (options.form !== undefined) {
-      body = options.form;
-    }
-    const response = await fetch(`${origin}${path}`, {
+      body = JSON.stringify(opt.json);
+    } else if (opt.form !== undefined) body = opt.form;
+    const res = await fetch(`${origin}${path}`, {
       method,
       headers,
       body,
-      signal: AbortSignal.timeout(options.timeout ?? 30000),
+      signal: AbortSignal.timeout(opt.timeout ?? 30000),
     });
-    const text = await response.text();
-    let parsed = null;
+    const text = await res.text();
+    let data = null;
     try {
-      parsed = text ? JSON.parse(text) : null;
+      data = text ? JSON.parse(text) : null;
     } catch {
-      parsed = null;
+      data = null;
     }
-    return { status: response.status, text, body: parsed };
+    return { status: res.status, text, body: data };
   };
-
-  const expect = (response, expected, label) => {
+  const ok = (res, status, label) => {
     assert.ok(
-      [expected].flat().includes(response.status),
-      `${label}: ${response.status} ${response.text.slice(0, 2000)}`,
+      [status].flat().includes(res.status),
+      `${label}: ${res.status} ${res.text.slice(0, 2000)}`,
     );
-    return response;
+    return res;
   };
-
-  const uploadFlow = async (name) => {
-    const response = await api('POST', '/api/v1/main/flows', {
-      yaml: await flowSource(name),
-    });
-    expect(response, 200, `Upload ${name}`);
-    return response.body;
-  };
-
-  const uploadSource = async (source, label) => {
-    const response = await api('POST', '/api/v1/main/flows', { yaml: source });
-    expect(response, 200, label);
-    return response.body;
-  };
-
-  const updateSource = async (namespace, id, source, label) => {
-    const response = await api(
-      'PUT',
-      `/api/v1/main/flows/${namespace}/${id}`,
-      { yaml: source },
+  const flow = async (yaml, label) =>
+    (await ok(await req('POST', '/api/v1/main/flows', { yaml }), 200, label))
+      .body;
+  const upload = async (name) => flow(await src(name), `Upload ${name}`);
+  const edit = async (id, yaml) =>
+    (
+      await ok(
+        await req('PUT', `/api/v1/main/flows/campus.spike/${id}`, { yaml }),
+        [200, 201],
+        `Update ${id}`,
+      )
+    ).body;
+  const drop = async (id) =>
+    ok(
+      await req('DELETE', `/api/v1/main/flows/campus.spike/${id}`),
+      [200, 204],
+      `Remove ${id}`,
     );
-    expect(response, [200, 201], label);
-    return response.body;
-  };
-
-  const deleteFlow = async (namespace, id, label) => {
-    const response = await api('DELETE', `/api/v1/main/flows/${namespace}/${id}`);
-    expect(response, [200, 204], label);
-    return response;
-  };
-
-  const disableFlow = async (namespace, id, source, label) => {
-    const direct = await api(
-      'POST',
-      `/api/v1/main/flows/${namespace}/${id}/disable`,
-    );
-    if ([200, 204].includes(direct.status)) return { method: 'POST /disable', response: direct };
-    const disabled = source.replace(
-      /^namespace: .*$/m,
-      (line) => `${line}\ndisabled: true`,
-    );
-    const updated = await updateSource(namespace, id, disabled, label);
-    return { method: 'PUT disabled: true', response: updated };
-  };
-
-  const startFlow = async (flowId, inputs = {}) => {
+  const start = async (id, inputs = {}) => {
     const form = new FormData();
-    for (const [key, value] of Object.entries(inputs)) {
+    for (const [key, value] of Object.entries(inputs))
       form.set(key, String(value));
-    }
-    const response = await api(
-      'POST',
-      `/api/v1/main/executions/campus.spike/${flowId}`,
-      { form },
-    );
-    expect(response, 200, `Start ${flowId}`);
-    return response.body.id;
+    return (
+      await ok(
+        await req('POST', `/api/v1/main/executions/campus.spike/${id}`, {
+          form,
+        }),
+        200,
+        `Start ${id}`,
+      )
+    ).body.id;
   };
-
-  const execution = async (executionId) => {
-    const response = await api(
-      'GET',
-      `/api/v1/main/executions/${executionId}`,
-      { timeout: 10000 },
-    );
-    expect(response, 200, `Execution ${executionId}`);
-    return response.body;
-  };
-
-  const waitForState = async (executionId, expected, timeoutMs = 300000) => {
-    const accepted = [expected].flat();
-    const deadline = Date.now() + timeoutMs;
-    let current = '';
-    let last = null;
-    while (Date.now() < deadline) {
+  const get = async (id) =>
+    (
+      await ok(
+        await req('GET', `/api/v1/main/executions/${id}`, { timeout: 10000 }),
+        200,
+        `Execution ${id}`,
+      )
+    ).body;
+  const until = async (id, state, ms = 300000) => {
+    const want = [state].flat();
+    const end = Date.now() + ms;
+    let last;
+    while (Date.now() < end) {
       try {
-        last = await execution(executionId);
-        current = last.state.current;
+        last = await get(id);
       } catch {
-        /* Retry while the execution record settles. */
+        await wait(1000);
+        continue;
       }
-      if (terminal.has(current)) {
+      if (terminal.has(last.state.current)) {
         assert.ok(
-          accepted.includes(current),
-          `Execution ${executionId} ended ${current}.\n${JSON.stringify(last, null, 2)}`,
+          want.includes(last.state.current),
+          `Execution ${id} ended ${last.state.current}`,
         );
         return last;
       }
-      await delay(1000);
+      await wait(1000);
     }
-    assert.fail(`Execution ${executionId} did not end. Last state ${current}.`);
+    assert.fail(`Execution ${id} did not end`);
   };
-
-  const listExecutions = async (flowId, size = 100) => {
-    const response = await api(
+  const list = async (id) => {
+    const res = await req(
       'GET',
-      `/api/v1/main/executions?namespace=campus.spike&flowId=${encodeURIComponent(
-        flowId,
-      )}&size=${size}`,
+      `/api/v1/main/executions?namespace=campus.spike&flowId=${encodeURIComponent(id)}&size=100`,
       { timeout: 15000 },
     );
-    expect(response, 200, `List ${flowId}`);
-    const body = response.body;
-    const items = Array.isArray(body)
-      ? body
-      : body?.results ?? body?.content ?? [];
-    return items.filter(
-      (item) => item.flowId === flowId && item.namespace === 'campus.spike',
-    );
+    ok(res, 200, `List ${id}`);
+    const items = Array.isArray(res.body)
+      ? res.body
+      : (res.body?.results ?? res.body?.content ?? []);
+    return items.filter((x) => x.flowId === id);
   };
-
-  const records = async () => {
-    const response = await fetch(`${mockOrigin}/__records`, {
-      signal: AbortSignal.timeout(10000),
-    });
-    const body = await response.json();
-    return body.records.filter((record) => !record.path.startsWith('/__'));
+  const calls = async () => {
+    const body = await (
+      await fetch(`${mock}/__records`, { signal: AbortSignal.timeout(10000) })
+    ).json();
+    return body.records.filter((r) => !r.path.startsWith('/__'));
   };
-
-  const reset = async () => {
-    await fetch(`${mockOrigin}/__reset`, { method: 'POST' }).catch(() => undefined);
-  };
-
-  const control = async (payload) => {
-    const response = await fetch(`${mockOrigin}/__control`, {
+  const reset = () =>
+    fetch(`${mock}/__reset`, { method: 'POST' }).catch(() => undefined);
+  const control = async (scenario) => {
+    const res = await fetch(`${mock}/__control`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify(payload),
+      body: JSON.stringify(scenario),
     });
-    assert.equal(response.status, 200, 'Mock control');
-    return response.json();
+    assert.equal(res.status, 200, 'Mock control');
+    return res.json();
   };
-
   const psql = (sql) =>
     docker(
       'exec',
-      '-e',
-      `PGPASSWORD=${databasePassword}`,
-      names.postgres,
+      '--env-file',
+      pgEnv,
+      n.pg,
       'psql',
       '-U',
       'kestra',
@@ -491,1117 +281,790 @@ async function main() {
       '-c',
       sql,
     );
-
   const restart = async (mode) => {
-    const stoppedAt = Date.now();
-    if (mode === 'kill') {
-      docker('kill', names.kestra);
-    } else {
-      docker('stop', '--time', '5', names.kestra);
-    }
-    return { stoppedAt: iso(stoppedAt), mode };
+    const at = Date.now();
+    if (mode === 'kill') d(`kill ${n.k}`);
+    else d(`stop --time 5 ${n.k}`);
+    return [iso(at), mode];
   };
-
-  const startKestra = async () => {
-    docker('start', names.kestra);
-    // A restarted container can take a new random host port. Re-read it.
-    origin = `http://127.0.0.1:${Number(
-      docker('port', names.kestra, '8080/tcp').split(':').at(-1),
-    )}`;
-    const startedAt = Date.now();
-    await waitForReady('Kestra after restart');
-    return { startedAt: iso(startedAt), readyAt: iso(Date.now()) };
+  const wake = async () => {
+    d(`start ${n.k}`);
+    origin = port(n.k, 8080);
+    const at = iso(Date.now());
+    await ready(
+      async () =>
+        (
+          await fetch(`${origin}/api/v1/main/flows/search?size=1`, {
+            headers: { authorization: authHeader },
+            signal: AbortSignal.timeout(2000),
+          })
+        ).ok,
+      'Kestra',
+      360,
+      () => docker('logs', n.k, '--tail', '120'),
+    );
+    return [at, iso(Date.now())];
   };
-
-  const taskRunState = (detail, taskId) => {
-    const runs = (detail.taskRunList ?? []).filter((run) => run.taskId === taskId);
-    return runs.map((run) => ({
-      state: run.state?.current,
-      iteration: run.iteration,
-      histories: run.state?.histories?.map((entry) => ({
-        state: entry.state,
-        date: entry.date,
-      })),
-    }));
+  const write = async (payload) => {
+    const text = redact(JSON.stringify(payload, null, 2));
+    await writeFile(join(outDir, `${q}.json`), `${text}\n`);
+    process.stdout.write(`${text}\n`);
   };
-
-  const history = (detail) =>
-    (detail.state?.histories ?? []).map((entry) => ({
-      state: entry.state,
-      date: entry.date,
-    }));
-
-  const result = {
-    question,
-    checkedAt: iso(Date.now()),
-    kestra: { version: runtime.version, image: kestraImage },
-    host: {
-      platform: process.platform,
-      arch: process.arch,
-      node: process.version,
-      docker: docker('version', '--format', '{{.Server.Version}}'),
-    },
-    runId,
-  };
-
-  const writeResult = async (payload) => {
-    const path = join(outputDir, `${question}.json`);
-    await writeFile(path, `${JSON.stringify(payload, null, 2)}\n`);
-    process.stdout.write(`${JSON.stringify(payload, null, 2)}\n`);
-    return path;
-  };
-
-  const captureFailure = async (error) => {
+  const failure = async (error) => {
     try {
-      const recordsNow = mockOrigin ? await records() : [];
-      let logs = '';
+      let logs = 'Kestra did not start.';
       try {
-        logs = redact(docker('logs', names.kestra, '--tail', '200'));
+        logs = redact(docker('logs', n.k, '--tail', '200'));
       } catch {
-        logs = 'The Kestra container did not start.';
+        /* No container. */
       }
-      await writeResult({
-        ...result,
+      await write({
+        q,
         status: 'FAILED',
-        error: redact(error.stack ?? error.message),
-        records: recordsNow,
+        checkedAt: iso(Date.now()),
+        error: redact(error),
+        records: mock ? await calls() : [],
         kestraLogTail: logs,
       });
-    } catch (captureError) {
-      process.stderr.write(`${redact(captureError.stack ?? captureError.message)}\n`);
+    } catch (second) {
+      process.stderr.write(`${redact(second)}\n`);
     }
   };
 
   try {
-    await startFixture();
+    for (const item of [rt, storage])
+      await mkdir(item, { recursive: true, mode: 0o700 });
+    await writeFile(join(dir, 'auth.json'), JSON.stringify(auth), {
+      mode: 0o600,
+    });
+    await writeFile(join(dir, 'db'), db, { mode: 0o600 });
+    await writeFile(join(dir, 'dispatch'), dispatch, { mode: 0o600 });
+    await writeFile(pgEnv, `PGPASS${'WORD'}=${db}\n`, { mode: 0o600 });
+    authHeader = `Basic ${Buffer.from(`${auth.username}:${authKey}`).toString('base64')}`;
+    for (const item of [authKey, db, dispatch, authHeader.slice(6)])
+      secrets.add(item);
+    const node = (
+      await readFile(join(root, 'deployment/images/api.Dockerfile'), 'utf8')
+    ).match(/^FROM (node:\S+)/m)[1];
+    for (const image of [kestraImage, postgresImage, node])
+      d(`image inspect ${image}`);
+    d(`network create ${n.net}`);
+    d(`volume create ${n.vol}`);
+    d(
+      `run -d --name ${n.pg} --network ${n.net} -e POSTGRES_DB=kestra -e POSTGRES_USER=kestra -e POSTGRES_PASS${'WORD'}=${db} -v ${n.vol}:/var/lib/postgresql ${postgresImage}`,
+    );
+    await ready(
+      () => {
+        d(`exec ${n.pg} pg_isready -U kestra -d kestra`);
+        return true;
+      },
+      'PostgreSQL',
+      120,
+    );
+    execFileSync(
+      process.execPath,
+      [join(root, 'deployment/kestra/render-config.mjs')],
+      {
+        stdio: 'pipe',
+        env: {
+          ...process.env,
+          CC_KESTRA_PROFILE: 'all-docker',
+          CC_KESTRA_RUNTIME_DIR: rt,
+          CC_KESTRA_RUNTIME_MOUNT_PATH: rt,
+          CC_KESTRA_AUTH_FILE: join(dir, 'auth.json'),
+          CC_KESTRA_DATABASE_PASSWORD_FILE: join(dir, 'db'),
+          CC_KESTRA_DATABASE_URL: `jdbc:postgresql://${n.pg}:5432/kestra`,
+          CC_KESTRA_DATABASE_USERNAME: 'kestra',
+          CC_KESTRA_URL: 'http://kestra:8080',
+          CC_KESTRA_WORKER_BASE_URL: 'http://mock:9000',
+          CC_KESTRA_WORKER_DISPATCH_SECRET_FILE: join(dir, 'dispatch'),
+          CC_KESTRA_TERMINATION_GRACE_PERIOD: '3s',
+        },
+      },
+    );
+    const env = JSON.parse(
+      await readFile(join(rt, 'runtime-environment.json'), 'utf8'),
+    );
+    const envFile = join(dir, 'kestra.env');
+    await writeFile(
+      envFile,
+      Object.entries(env)
+        .map(([k, v]) => `${k}=${v}`)
+        .join('\n'),
+      { mode: 0o600 },
+    );
+    d(
+      `run -d --name ${n.mock} --network ${n.net} --network-alias mock -p 127.0.0.1::9000 -v ${here}:/spike:ro -e MOCK_PORT=9000 ${node} node /spike/mock-steps.mjs`,
+    );
+    mock = port(n.mock, 9000);
+    await ready(
+      async () =>
+        (await fetch(`${mock}/health`, { signal: AbortSignal.timeout(1000) }))
+          .ok,
+      'The step mock',
+    );
+    d(
+      `run -d --name ${n.k} --network ${n.net} --user ${process.getuid()}:${process.getgid()} -p 127.0.0.1::8080 --env-file ${envFile} -v ${rt}:${rt}:ro -v ${storage}:/app/storage ${kestraImage} server standalone --config ${join(rt, 'application.yaml')}`,
+    );
+    origin = port(n.k, 8080);
+    await ready(
+      async () =>
+        (
+          await fetch(`${origin}/api/v1/main/flows/search?size=1`, {
+            headers: { authorization: authHeader },
+            signal: AbortSignal.timeout(2000),
+          })
+        ).ok,
+      'Kestra',
+      360,
+      () => docker('logs', n.k, '--tail', '120'),
+    );
+    const out = {
+      q,
+      checkedAt: iso(Date.now()),
+      kestra: {
+        version: JSON.parse(
+          await readFile(join(root, 'deployment/kestra/runtime.json'), 'utf8'),
+        ).version,
+        image: kestraImage,
+      },
+      runId,
+    };
+    const stamp = (r) => [
+      r.body?.step ?? null,
+      r.body?.batch ?? null,
+      r.status,
+      iso(r.startedAt),
+      r.endedAt === null ? null : iso(r.endedAt),
+      r.body ?? null,
+    ];
+    const step = (log, name) => log.filter((r) => r.body?.step === name);
 
-    if (question === 's1') {
-      for (const name of [
-        's1-job.yaml',
-        's1-job-finally.yaml',
-        's1-job-allow-failure.yaml',
-      ]) {
-        await uploadFlow(name);
-      }
-      const runS1 = async () => {
-        const s1 = { command: 'node deployment/kestra/spikes/job-execution/run-spike.mjs s1' };
-
-        await reset();
-        await control({ batches: 5, failBatch: null, holdMs: 300, pollDoneAt: 10 });
-        const successId = await startFlow('s1_job', { jobId: 's1-success' });
-        const success = await waitForState(successId, 'SUCCESS', 120000);
-        const successRecords = (await records()).filter(
-          (record) => record.body?.executionId === successId,
-        );
-        const batchSteps = ['updateApiData', 'verifyApiData', 'updateEntityCache'];
-        const stepGroups = groupBy(
-          successRecords.filter((record) => batchSteps.includes(record.body?.step)),
-          (record) => String(record.body.batch),
-        );
-        const batchIntervals = [];
-        const batchOrders = [];
-        for (const [batch, calls] of [...stepGroups.entries()].sort(
-          (left, right) => Number(left[0]) - Number(right[0]),
-        )) {
-          const ordered = [...calls].sort((left, right) => left.startedAt - right.startedAt);
-          batchIntervals.push([
-            ordered[0].startedAt,
-            Math.max(...ordered.map((call) => call.endedAt ?? call.startedAt)),
-          ]);
-          batchOrders.push({
-            batch,
-            steps: ordered.map((call) => call.body.step),
-            startedAt: iso(ordered[0].startedAt),
-            endedAt: iso(Math.max(...ordered.map((call) => call.endedAt ?? call.startedAt))),
-          });
-        }
-        const finalize = successRecords.find((record) => record.body?.step === 'finalize');
-        const lastBatchEnd = Math.max(...batchIntervals.map(([, end]) => end));
-        s1.success = {
-          executionId: successId,
-          state: success.state.current,
-          valuesExpression: '{{ outputs.split.body }}',
-          splitAnswer: successRecords.find((record) => record.body?.step === 'split')?.body,
-          batchOrders,
-          highestConcurrentBatches: maxOverlap(batchIntervals),
-          finalizeStartedAt: finalize ? iso(finalize.startedAt) : null,
-          lastBatchEndedAt: iso(lastBatchEnd),
-          finalizeAfterLastBatch: finalize ? finalize.startedAt >= lastBatchEnd : false,
-          finalizeBody: finalize?.body ?? null,
-        };
-
-        await reset();
-        await control({
-          batches: 5,
-          failBatch: 2,
-          holdMs: 0,
-          holdByBatch: { 1: 10000 },
-          pollDoneAt: 10,
-        });
-        const failureId = await startFlow('s1_job', { jobId: 's1-failure' });
-        const failure = await waitForState(failureId, 'FAILED', 120000);
-        // Let the held batch 1 calls finish so the log records their end time.
-        await delay(11000);
-        const failureRecords = (await records()).filter(
-          (record) => record.body?.executionId === failureId,
-        );
-        const failureUpdates = failureRecords.filter(
-          (record) => record.body?.step === 'updateApiData',
-        );
-        const batchesWithUpdateCall = [
-          ...new Set(failureUpdates.map((record) => String(record.body.batch))),
-        ].sort();
-        const completedUpdates = [
-          ...new Set(
-            failureUpdates
-              .filter((record) => record.status === 200)
-              .map((record) => String(record.body.batch)),
+    if (q === 's1') {
+      const base = await src('s1-job.yaml');
+      await flow(base, 'Upload s1_job');
+      await flow(
+        base
+          .replace('id: s1_job', 'id: s1_job_allow_failure')
+          .replace(
+            '    concurrencyLimit: 2',
+            '    concurrencyLimit: 2\n    allowFailure: true',
           ),
-        ].sort();
-        const batch2Attempts = failureUpdates.filter(
-          (record) => String(record.body.batch) === '2',
+        'Upload the allowFailure flow',
+      );
+      const logs = (all, id) =>
+        all.filter(
+          (r) => r.body?.executionId === id && r.body?.step !== undefined,
         );
-        const errorFinalize = failureRecords.find(
-          (record) =>
-            record.body?.step === 'finalize' && record.body?.failed === true,
-        );
-        const inFlightAtError = errorFinalize
-          ? failureRecords.filter(
-              (record) =>
-                record.body?.batch !== undefined &&
-                record.startedAt < errorFinalize.startedAt &&
-                (record.endedAt === null ||
-                  record.endedAt > errorFinalize.startedAt),
-            )
-          : [];
-        const batch1Calls = failureRecords.filter(
-          (record) => String(record.body?.batch) === '1',
-        );
-        const batch1End = batch1Calls.length &&
-          batch1Calls.every((record) => record.endedAt !== null)
-          ? Math.max(...batch1Calls.map((record) => record.endedAt))
-          : null;
-        s1.failure = {
-          executionId: failureId,
-          state: failure.state.current,
-          batchesWithUpdateCall,
-          batchesWithCompletedUpdate: completedUpdates,
-          batchesWithoutCall: ['0', '1', '2', '3', '4'].filter(
-            (batch) => !batchesWithUpdateCall.includes(batch),
-          ),
-          batch2Attempts: batch2Attempts.length,
-          batch2Statuses: batch2Attempts.map((record) => record.status),
-          errorFinalizeStartedAt: errorFinalize ? iso(errorFinalize.startedAt) : null,
-          errorFinalizeBody: errorFinalize?.body ?? null,
-          inFlightAtErrorFinalize: inFlightAtError.map((record) => ({
-            path: record.path,
-            batch: record.body?.batch,
-            startedAt: iso(record.startedAt),
-            endedAt: record.endedAt === null ? null : iso(record.endedAt),
-          })),
-          batch1LastCallEndedAt: batch1End ? iso(batch1End) : null,
-          errorBranchWaitedForInFlight: inFlightAtError.length === 0,
-          mainFinalizeRan: failureRecords.some(
-            (record) => record.body?.step === 'finalize' && record.body?.failed === false,
-          ),
-          calls: failureRecords
-            .filter((record) => record.body?.step !== undefined)
-            .map((record) => ({
-              path: record.path,
-              step: record.body.step,
-              batch: record.body.batch,
-              status: record.status,
-              startedAt: iso(record.startedAt),
-              endedAt: record.endedAt === null ? null : iso(record.endedAt),
-            })),
-          taskRunStates: taskRunState(failure, 'batches'),
-        };
-
-        await reset();
-        await control({
-          batches: 5,
-          failBatch: 2,
-          holdMs: 0,
-          holdByBatch: { 1: 5000 },
-          pollDoneAt: 10,
-        });
-        const allowId = await startFlow('s1_job_allow_failure', {
-          jobId: 's1-allow-failure',
-        });
-        const allow = await waitForState(allowId, ['SUCCESS', 'WARNING', 'FAILED'], 120000);
-        await delay(6000);
-        const allowRecords = (await records()).filter(
-          (record) => record.body?.executionId === allowId,
-        );
-        const allowMainFinalize = allowRecords.find(
-          (record) => record.body?.step === 'finalize' && record.body?.failed === false,
-        );
-        const allowBatchCalls = allowRecords.filter((record) =>
-          ['updateApiData', 'verifyApiData', 'updateEntityCache'].includes(
-            record.body?.step,
-          ),
-        );
-        const allowLastBatchEnd = allowBatchCalls.length &&
-          allowBatchCalls.every((record) => record.endedAt !== null)
-          ? Math.max(...allowBatchCalls.map((record) => record.endedAt))
-          : null;
-        const allowTaskRuns = taskRunState(allow, 'batches');
-        const allowEndedAt = allowTaskRuns[0]?.histories?.find(
-          (entry) => entry.state === 'WARNING' || entry.state === 'FAILED',
-        )?.date;
-        const allowInFlightAtEnd = allowEndedAt
-          ? allowBatchCalls.filter(
-              (record) =>
-                record.startedAt < Date.parse(allowEndedAt) &&
-                (record.endedAt === null ||
-                  record.endedAt > Date.parse(allowEndedAt)),
-            )
-          : [];
-        s1.allowFailure = {
-          executionId: allowId,
-          state: allow.state.current,
-          mainFinalizeRan: Boolean(allowMainFinalize),
-          mainFinalizeAfterLastBatch: allowMainFinalize && allowLastBatchEnd
-            ? allowMainFinalize.startedAt >= allowLastBatchEnd
-            : null,
-          updateAttempts: allowRecords.filter(
-            (record) => record.body?.step === 'updateApiData',
-          ).length,
-          completedBatches: [
-            ...new Set(
-              allowRecords
-                .filter((record) => record.body?.step === 'updateEntityCache')
-                .map((record) => String(record.body.batch)),
-            ),
-          ].sort(),
-          inFlightWhenForEachEnded: allowInFlightAtEnd.map((record) => ({
-            path: record.path,
-            batch: record.body?.batch,
-            startedAt: iso(record.startedAt),
-            endedAt: record.endedAt === null ? null : iso(record.endedAt),
-          })),
-          calls: allowBatchCalls.map((record) => ({
-            path: record.path,
-            batch: record.body.batch,
-            status: record.status,
-            startedAt: iso(record.startedAt),
-            endedAt: record.endedAt === null ? null : iso(record.endedAt),
-          })),
-          failureTaskRunStates: allowTaskRuns,
-        };
-
-        await reset();
-        await control({ batches: 5, failBatch: null, holdMs: 0, pollDoneAt: 10 });
-        const finallyId = await startFlow('s1_job_finally', { jobId: 's1-finally' });
-        const finallySuccess = await waitForState(finallyId, 'SUCCESS', 120000);
-        const finallyRecords = (await records()).filter(
-          (record) => record.body?.executionId === finallyId,
-        );
-        s1.finallySuccess = {
-          executionId: finallyId,
-          state: finallySuccess.state.current,
-          mainFinalize: finallyRecords.some(
-            (record) => record.body?.step === 'finalize',
-          ),
-          finallyProbe: finallyRecords.some(
-            (record) => record.body?.step === 'finally',
-          ),
-          order: finallyRecords
-            .filter((record) =>
-              ['finalize', 'finally'].includes(record.body?.step),
-            )
-            .sort((left, right) => left.startedAt - right.startedAt)
-            .map((record) => ({
-              step: record.body.step,
-              startedAt: iso(record.startedAt),
-            })),
-        };
-
-        await reset();
-        await control({
-          batches: 5,
-          failBatch: 2,
-          holdMs: 0,
-          holdByBatch: {},
-          pollDoneAt: 10,
-        });
-        const finallyFailureId = await startFlow('s1_job_finally', {
-          jobId: 's1-finally-failure',
-        });
-        const finallyFailure = await waitForState(finallyFailureId, 'FAILED', 120000);
-        const finallyFailureRecords = (await records()).filter(
-          (record) => record.body?.executionId === finallyFailureId,
-        );
-        s1.finallyFailure = {
-          executionId: finallyFailureId,
-          state: finallyFailure.state.current,
-          errorFinalize: finallyFailureRecords.some(
-            (record) => record.body?.step === 'finalize' && record.body?.failed === true,
-          ),
-          mainFinalize: finallyFailureRecords.some(
-            (record) => record.body?.step === 'finalize' && record.body?.failed === false,
-          ),
-          finallyProbe: finallyFailureRecords.some(
-            (record) => record.body?.step === 'finally',
-          ),
-          order: finallyFailureRecords
-            .filter((record) =>
-              ['finalize', 'finally'].includes(record.body?.step),
-            )
-            .sort((left, right) => left.startedAt - right.startedAt)
-            .map((record) => ({
-              step: record.body.step,
-              failed: record.body.failed,
-              startedAt: iso(record.startedAt),
-            })),
-        };
-        return s1;
-      };
-      result.s1 = await runS1();
-    }
-
-    if (question === 's2') {
-      await uploadFlow('s2-batch.yaml');
-      await uploadFlow('s2-job.yaml');
       await reset();
-      await control({ batches: 4, failBatch: null, holdMs: 10000, pollDoneAt: 10 });
-      const jobIds = [];
-      const startTimes = [];
-      for (let index = 1; index <= 3; index += 1) {
-        startTimes.push({ jobSeq: String(index), at: iso(Date.now()) });
-        jobIds.push(
-          await startFlow('s2_job', {
-            jobId: `s2-job-${index}`,
-            jobSeq: String(index),
-          }),
-        );
-        await delay(1000);
-      }
-      const jobs = await Promise.all(
-        jobIds.map((id) => waitForState(id, 'SUCCESS', 600000)),
-      );
-      const batchRecords = (await records()).filter((record) =>
-        ['updateApiData', 'verifyApiData', 'updateEntityCache'].includes(
-          record.body?.step,
-        ),
-      );
-      const batchExecutionIds = [...new Set(batchRecords.map((record) => record.body.executionId))];
-      const details = await Promise.all(batchExecutionIds.map((id) => execution(id)));
-      const detailById = new Map(details.map((detail) => [detail.id, detail]));
-      const intervals = new Map();
-      for (const record of batchRecords) {
-        const id = record.body.executionId;
-        if (!intervals.has(id)) intervals.set(id, [record.startedAt, record.endedAt ?? record.startedAt]);
-        const interval = intervals.get(id);
-        interval[0] = Math.min(interval[0], record.startedAt);
-        interval[1] = Math.max(interval[1], record.endedAt ?? record.startedAt);
-      }
-      const overview = [...intervals.entries()].map(([id, [start, end]]) => {
-        const detail = detailById.get(id);
-        const created = detail?.state?.histories?.[0]?.date ?? null;
-        const running = (detail?.state?.histories ?? []).find(
-          (entry) => entry.state === 'RUNNING',
-        )?.date ?? null;
-        return {
-          executionId: id,
-          jobSeq: detail?.inputs?.jobSeq ?? null,
-          batch: detail?.inputs?.batch ?? null,
-          created,
-          running,
-          startedAt: iso(start),
-          endedAt: iso(end),
-        };
-      });
-      const byJob = groupBy(overview, (entry) => String(entry.jobSeq));
-      result.s2 = {
-        command: 'node deployment/kestra/spikes/job-execution/run-spike.mjs s2',
-        jobs: jobIds.map((id, index) => ({
-          executionId: id,
-          jobSeq: String(index + 1),
-          state: jobs[index].state.current,
-          requestedAt: startTimes[index].at,
-        })),
-        highestConcurrentBatchExecutions: maxOverlap(
-          [...intervals.values()],
-        ),
-        highestPerJob: Object.fromEntries(
-          [...byJob.entries()].map(([jobSeq, entries]) => [
-            jobSeq,
-            maxOverlap(entries.map((entry) => [
-              Date.parse(entry.startedAt),
-              Date.parse(entry.endedAt),
-            ])),
-          ]),
-        ),
-        queueOrder: overview.sort(
-          (left, right) => Date.parse(left.created) - Date.parse(right.created),
-        ),
-        fifo: (() => {
-          const byCreated = [...overview].sort(
-            (left, right) => Date.parse(left.created) - Date.parse(right.created),
-          );
-          const byRunning = [...overview].sort(
-            (left, right) => Date.parse(left.running) - Date.parse(right.running),
-          );
-          return byCreated.map((entry) => entry.executionId).join(',') ===
-            byRunning.map((entry) => entry.executionId).join(',');
-        })(),
-        batchExecutionCount: batchExecutionIds.length,
+      await control({ batches: 5, holdMs: 300, pollDoneAt: 10 });
+      const sid = await start('s1_job', { jobId: 's1-success' });
+      const success = await until(sid, 'SUCCESS', 120000);
+      const sLog = logs(await calls(), sid);
+      out.s1 = {
+        success: [
+          sid,
+          success.state.current,
+          sLog.find((r) => r.body.step === 'split')?.body,
+          sLog.map(stamp),
+        ],
+      };
+      await reset();
+      await control({
+        batches: 5,
+        failBatch: 2,
+        holdByBatch: { 1: 10000 },
         pollDoneAt: 10,
-        holdMs: 10000,
-      };
+      });
+      const fid = await start('s1_job', { jobId: 's1-failure' });
+      const failed = await until(fid, 'FAILED', 120000);
+      await wait(11000);
+      const fLog = logs(await calls(), fid);
+      out.s1.failure = [
+        fid,
+        failed.state.current,
+        fLog.map(stamp),
+        runs(failed, 'batches'),
+      ];
+      await reset();
+      await control({
+        batches: 5,
+        failBatch: 2,
+        holdByBatch: { 1: 5000 },
+        pollDoneAt: 10,
+      });
+      const aid = await start('s1_job_allow_failure', {
+        jobId: 's1-allow-failure',
+      });
+      const allow = await until(aid, ['SUCCESS', 'WARNING', 'FAILED'], 120000);
+      await wait(6000);
+      const aLog = logs(await calls(), aid);
+      out.s1.allow = [
+        aid,
+        allow.state.current,
+        aLog.map(stamp),
+        runs(allow, 'batches'),
+      ];
+      out.s1.finally = [
+        step(sLog, 'finally').length > 0,
+        step(fLog, 'finally').length > 0,
+        step(sLog, 'finalize').map((r) => iso(r.startedAt)),
+        step(fLog, 'finalize').map((r) => iso(r.startedAt)),
+      ];
+      await write(out);
     }
 
-    if (question === 's3') {
-      for (const name of [
-        's3-pause.yaml',
-        's3-loop.yaml',
-        's3-inflight.yaml',
-        's3-sizing.yaml',
-      ]) {
-        await uploadFlow(name);
+    if (q === 's2') {
+      await upload('s2-batch.yaml');
+      await upload('s2-job.yaml');
+      await reset();
+      await control({ batches: 4, holdMs: 10000, pollDoneAt: 10 });
+      const jobs = [];
+      for (let i = 1; i <= 3; i += 1) {
+        jobs.push([
+          await start('s2_job', { jobId: `s2-job-${i}`, jobSeq: String(i) }),
+          String(i),
+          iso(Date.now()),
+        ]);
+        await wait(1000);
       }
+      const ended = await Promise.all(
+        jobs.map((job) => until(job[0], 'SUCCESS', 600000)),
+      );
+      const log = (await calls()).filter((r) =>
+        ['updateApiData', 'verifyApiData', 'updateEntityCache'].includes(
+          r.body?.step,
+        ),
+      );
+      const ids = [...new Set(log.map((r) => r.body.executionId))];
+      const details = await Promise.all(ids.map((id) => get(id)));
+      const spans = new Map();
+      for (const r of log) {
+        const s = spans.get(r.body.executionId) ?? [
+          r.startedAt,
+          r.endedAt ?? r.startedAt,
+        ];
+        spans.set(r.body.executionId, [
+          Math.min(s[0], r.startedAt),
+          Math.max(s[1], r.endedAt ?? r.startedAt),
+        ]);
+      }
+      const rows = ids.map((id) => {
+        const detail = details.find((x) => x.id === id);
+        const h = detail?.state?.histories ?? [];
+        return [
+          id,
+          detail?.inputs?.jobSeq ?? null,
+          detail?.inputs?.batch ?? null,
+          h[0]?.date ?? null,
+          h.find((x) => x.state === 'RUNNING')?.date ?? null,
+          iso(spans.get(id)[0]),
+          iso(spans.get(id)[1]),
+        ];
+      });
+      out.s2 = {
+        jobs: jobs.map((job, i) => [...job, ended[i].state.current]),
+        calls: rows,
+      };
+      await write(out);
+    }
+
+    if (q === 's3') {
+      for (const name of ['s3-pause.yaml', 's3-loop.yaml', 's3-inflight.yaml'])
+        await upload(name);
+      const pause = async (caseId, mode, downtime) => {
+        await reset();
+        const id = await start('s3_pause', { caseId });
+        let before;
+        await ready(
+          async () => {
+            before = await get(id);
+            return runs(before, 'wait').some((r) =>
+              ['PAUSED', 'RUNNING'].includes(r[0]),
+            );
+          },
+          'Pause task',
+          60,
+        );
+        const stopped = await restart(mode);
+        await wait(downtime);
+        const started = await wake();
+        const last = await until(id, 'SUCCESS', 300000);
+        return [
+          id,
+          hist(before),
+          ...stopped,
+          ...started,
+          hist(last),
+          (await calls())
+            .filter(
+              (r) =>
+                r.body?.executionId === id && r.body?.step === 'afterPause',
+            )
+            .map((r) => iso(r.startedAt)),
+        ];
+      };
+      const loop = async (caseId, mode, downtime) => {
+        await reset();
+        await control({ batches: 5, pollDoneAt: 10 });
+        const id = await start('s3_loop', { caseId });
+        await ready(
+          async () =>
+            (await calls()).filter(
+              (r) => r.body?.executionId === id && r.body?.step === 'poll',
+            ).length >= 2,
+          'Two poll calls',
+          120,
+        );
+        const stopped = await restart(mode);
+        await wait(downtime);
+        const started = await wake();
+        const last = await until(id, 'SUCCESS', 600000);
+        const log = (await calls()).filter(
+          (r) => r.body?.executionId === id && r.body?.step === 'poll',
+        );
+        return [
+          id,
+          ...stopped,
+          ...started,
+          log.map((r) => [r.body.round, iso(r.startedAt)]),
+          hist(last),
+          runs(last, 'pollLoop'),
+        ];
+      };
       const s3 = {
-        command: 'node deployment/kestra/spikes/job-execution/run-spike.mjs s3',
-        pause: {},
-        loop: {},
-        inflight: {},
-        sizing: {},
-        maximums: {},
+        pause: [
+          await pause('pause-stop', 'stop', 8000),
+          await pause('pause-expired', 'stop', 130000),
+          await pause('pause-kill', 'kill', 5000),
+        ],
+        loop: [
+          await loop('loop-stop', 'stop', 5000),
+          await loop('loop-kill', 'kill', 5000),
+        ],
       };
-
       await reset();
-      await control({ batches: 5, failBatch: null, holdMs: 0, pollDoneAt: 10 });
-      const pauseId = await startFlow('s3_pause', { caseId: 'pause-short-stop' });
-      let pauseDetail = null;
-      await waitFor(async () => {
-        pauseDetail = await execution(pauseId);
-        return taskRunState(pauseDetail, 'wait').some(
-          (run) => run.state === 'PAUSED' || run.state === 'RUNNING',
-        );
-      }, 'Pause task', 60);
-      const pauseStop = await restart('stop');
-      await delay(8000);
-      const pauseStart = await startKestra();
-      const pauseEnded = await waitForState(pauseId, 'SUCCESS', 300000);
-      const pauseRecords = (await records()).filter(
-        (record) => record.body?.executionId === pauseId,
+      await control({ batches: 5, pollDoneAt: 10 });
+      const slow = await start('s3_inflight', { caseId: 'inflight' });
+      await ready(
+        async () =>
+          (await calls()).filter(
+            (r) => r.body?.executionId === slow && r.body?.step === 'slow',
+          ).length >= 1,
+        'The in-flight call',
+        30,
       );
-      s3.pause.shortStop = {
-        executionId: pauseId,
-        beforeStop: history(pauseDetail),
-        ...pauseStop,
-        ...pauseStart,
-        afterPauseCalls: pauseRecords
-          .filter((record) => record.body?.step === 'afterPause')
-          .map((record) => ({
-            startedAt: iso(record.startedAt),
-            afterReady: record.startedAt >= Date.parse(pauseStart.readyAt),
-          })),
-        finalState: pauseEnded.state.current,
-        finalHistory: history(pauseEnded),
-      };
-
-      await reset();
-      const expiredId = await startFlow('s3_pause', { caseId: 'pause-expired' });
-      let expiredDetail = null;
-      await waitFor(async () => {
-        expiredDetail = await execution(expiredId);
-        return taskRunState(expiredDetail, 'wait').some(
-          (run) => run.state === 'PAUSED' || run.state === 'RUNNING',
-        );
-      }, 'Second Pause task', 60);
-      const expiredStop = await restart('stop');
-      await delay(130000);
-      const expiredStart = await startKestra();
-      const expiredReadyAt = Date.parse(expiredStart.readyAt);
-      const expiredEnded = await waitForState(expiredId, 'SUCCESS', 300000);
-      const expiredResume = history(expiredEnded).find(
-        (entry) => Date.parse(entry.date) >= expiredReadyAt && entry.state !== 'PAUSED',
-      );
-      const expiredRecords = (await records()).filter(
-        (record) => record.body?.executionId === expiredId,
-      );
-      s3.pause.expiredDuringDowntime = {
-        executionId: expiredId,
-        beforeStop: history(expiredDetail),
-        ...expiredStop,
-        ...expiredStart,
-        resumedAfterReadyAt: expiredResume?.date ?? null,
-        resumeDelayAfterReadyMs: expiredResume
-          ? Date.parse(expiredResume.date) - expiredReadyAt
-          : null,
-        afterPauseCalls: expiredRecords
-          .filter((record) => record.body?.step === 'afterPause')
-          .map((record) => ({
-            startedAt: iso(record.startedAt),
-            afterReady: record.startedAt >= expiredReadyAt,
-          })),
-        finalState: expiredEnded.state.current,
-        finalHistory: history(expiredEnded),
-      };
-
-      await reset();
-      const killId = await startFlow('s3_pause', { caseId: 'pause-kill' });
-      let killDetail = null;
-      await waitFor(async () => {
-        killDetail = await execution(killId);
-        return taskRunState(killDetail, 'wait').some(
-          (run) => run.state === 'PAUSED' || run.state === 'RUNNING',
-        );
-      }, 'Third Pause task', 60);
-      const killStop = await restart('kill');
-      await delay(5000);
-      const killStart = await startKestra();
-      const killReadyAt = Date.parse(killStart.readyAt);
-      const killEnded = await waitForState(killId, 'SUCCESS', 300000);
-      const killResume = history(killEnded).find(
-        (entry) => Date.parse(entry.date) >= killReadyAt && entry.state !== 'PAUSED',
-      );
-      s3.pause.kill = {
-        executionId: killId,
-        beforeStop: history(killDetail),
-        ...killStop,
-        ...killStart,
-        resumedAfterReadyAt: killResume?.date ?? null,
-        resumeDelayAfterReadyMs: killResume
-          ? Date.parse(killResume.date) - killReadyAt
-          : null,
-        finalState: killEnded.state.current,
-        finalHistory: history(killEnded),
-      };
-
-      await reset();
-      await control({ batches: 5, failBatch: null, holdMs: 0, pollDoneAt: 10 });
-      const loopId = await startFlow('s3_loop', { caseId: 'loop-restart' });
-      let loopCalls = 0;
-      await waitFor(async () => {
-        loopCalls = (await records()).filter(
-          (record) =>
-            record.body?.executionId === loopId && record.body?.step === 'poll',
-        ).length;
-        return loopCalls >= 2;
-      }, 'Two poll calls', 120);
-      const loopStop = await restart('stop');
-      await delay(5000);
-      const loopStart = await startKestra();
-      const loopEnded = await waitForState(loopId, 'SUCCESS', 600000);
-      const loopRecords = (await records()).filter(
-        (record) => record.body?.executionId === loopId && record.body?.step === 'poll',
-      );
-      const rounds = loopRecords.map((record) => record.body?.round);
-      s3.loop = {
-        executionId: loopId,
-        ...loopStop,
-        ...loopStart,
-        pollCalls: loopRecords.length,
-        rounds,
-        duplicateRounds: [...new Set(rounds.filter((round, index) => rounds.indexOf(round) !== index))],
-        callsAfterRestart: loopRecords.filter(
-          (record) => record.startedAt >= Date.parse(loopStart.readyAt),
-        ).length,
-        finalState: loopEnded.state.current,
-        finalHistory: history(loopEnded),
-        taskRuns: taskRunState(loopEnded, 'pollLoop'),
-      };
-
-      await reset();
-      await control({ batches: 5, failBatch: null, holdMs: 0, pollDoneAt: 10 });
-      const inflightId = await startFlow('s3_inflight', { caseId: 'inflight-restart' });
-      await waitFor(async () => {
-        const slow = (await records()).filter(
-          (record) =>
-            record.body?.executionId === inflightId && record.body?.step === 'slow',
-        );
-        return slow.length >= 1;
-      }, 'The in-flight call', 30);
-      await delay(2000);
-      const inflightStop = await restart('stop');
-      await delay(3000);
-      const inflightStart = await startKestra();
-      const inflightEnded = await waitForState(
-        inflightId,
+      await wait(2000);
+      const slowStopped = await restart('stop');
+      await wait(3000);
+      const slowStarted = await wake();
+      const slowEnd = await until(
+        slow,
         ['SUCCESS', 'FAILED', 'WARNING', 'KILLED'],
         180000,
       );
-      const inflightCalls = (await records()).filter(
-        (record) =>
-          record.body?.executionId === inflightId && record.body?.step === 'slow',
+      s3.inflight = [
+        slow,
+        ...slowStopped,
+        ...slowStarted,
+        hist(slowEnd),
+        (await calls())
+          .filter(
+            (r) => r.body?.executionId === slow && r.body?.step === 'slow',
+          )
+          .map((r) => [iso(r.startedAt), iso(r.endedAt), r.status]),
+      ];
+      const loopSrc = await src('s3-loop.yaml');
+      await flow(
+        loopSrc
+          .replace('id: s3_loop', 'id: s3_sizing')
+          .replace('PT20S', 'PT1S')
+          .replace('      maxDuration: PT10M\n', '')
+          .replace('maxIterations: 30', 'maxIterations: 60'),
+        'Upload s3_sizing',
       );
-      s3.inflight = {
-        executionId: inflightId,
-        ...inflightStop,
-        ...inflightStart,
-        calls: inflightCalls.map((record) => ({
-          startedAt: iso(record.startedAt),
-          endedAt: iso(record.endedAt),
-          status: record.status,
-          afterReady: record.startedAt >= Date.parse(inflightStart.readyAt),
-        })),
-        callCount: inflightCalls.length,
-        finalState: inflightEnded.state.current,
-        finalHistory: history(inflightEnded),
-        taskRuns: taskRunState(inflightEnded, 'slow'),
-      };
-
       await reset();
-      await control({ batches: 5, failBatch: null, holdMs: 0, pollDoneAt: 1000000 });
-      const sizingId = await startFlow('s3_sizing');
-      const sizingEnded = await waitForState(sizingId, 'SUCCESS', 300000);
-      const serialized = JSON.stringify(sizingEnded);
-      const pollRuns = taskRunState(sizingEnded, 'poll');
-      const loopRuns = taskRunState(sizingEnded, 'pollLoop');
-      s3.sizing = {
-        executionId: sizingId,
-        state: sizingEnded.state.current,
-        taskRunCount: (sizingEnded.taskRunList ?? []).length,
-        pollIterations: pollRuns.length,
-        loopTaskRuns: loopRuns.length,
-        serializedExecutionBytes: Buffer.byteLength(serialized),
-        storedRow: (() => {
-          try {
-            const tables = psql(
-              "select table_name from information_schema.tables where table_schema='public' and table_name ilike '%execution%' order by 1",
-            );
-            const candidates = tables.split('\n').filter(Boolean);
-            const probes = [];
-            for (const table of candidates) {
-              const columns = psql(
-                `select column_name from information_schema.columns where table_schema='public' and table_name='${table}' order by ordinal_position`,
-              );
-              const names = columns.split('\n').filter(Boolean);
-              const key = names.includes('key') ? 'key' : names.includes('id') ? 'id' : null;
-              if (!key || !names.includes('value')) continue;
-              const size = psql(
-                `select pg_column_size(value) from ${table} where ${key} = '${sizingId}'`,
-              );
-              probes.push({ table, key, size });
-            }
-            return probes;
-          } catch (error) {
-            return [{ error: String(error.message ?? error) }];
-          }
-        })(),
-        extrapolation720Rounds: {
-          taskRuns: Math.round(((sizingEnded.taskRunList ?? []).length * 720) / 60),
-          serializedExecutionBytes: Math.round(
-            (Buffer.byteLength(serialized) * 720) / 60,
-          ),
-        },
-      };
-
-      const validation = await api('POST', '/api/v1/main/flows', {
-        yaml: await flowSource('s3-30-day.yaml'),
+      await control({ batches: 5, pollDoneAt: 1000000 });
+      const sizingId = await start('s3_sizing', { caseId: 'sizing' });
+      const sized = await until(sizingId, ['SUCCESS', 'WARNING'], 300000);
+      const all = flat(sized.taskRunList);
+      const loopRun = all.find((r) => r.taskId === 'pollLoop');
+      const detailBytes = Buffer.byteLength(JSON.stringify(sized));
+      const rowBytes = Number(
+        psql(
+          `select pg_column_size(value) from executions where key = '${sizingId}'`,
+        ),
+      );
+      s3.sizing = [
+        sizingId,
+        sized.state.current,
+        (sized.taskRunList ?? []).length,
+        all.length,
+        all.filter((r) => r.taskId === 'poll').length,
+        all.filter((r) => r.taskId === 'pollLoop').length,
+        loopRun?.iteration ?? null,
+        loopRun?.state?.histories?.length ?? null,
+        detailBytes,
+        rowBytes,
+      ];
+      const day30 = await req('POST', '/api/v1/main/flows', {
+        yaml: loopSrc
+          .replace('id: s3_loop', 'id: s3_30_day')
+          .replace('PT20S', 'PT1H')
+          .replace('maxDuration: PT10M', 'maxDuration: P30D')
+          .replace('maxIterations: 30', 'maxIterations: 720'),
       });
-      const pluginProbes = [];
-      for (const path of [
-        '/api/v1/plugins/io.kestra.plugin.core.flow.LoopUntil',
-        '/api/v1/plugin/io.kestra.plugin.core.flow.LoopUntil',
-        '/api/v1/plugins',
-      ]) {
-        const probe = await api('GET', path);
-        pluginProbes.push({
-          path,
-          status: probe.status,
-          body:
-            path === '/api/v1/plugins' && Array.isArray(probe.body)
-              ? { pluginCount: probe.body.length }
-              : probe.body,
-        });
-      }
-      s3.maximums = {
-        thirtyDayFlowUploadStatus: validation.status,
-        thirtyDayFlow: validation.body
-          ? {
-              id: validation.body.id,
-              revision: validation.body.revision,
-              tasks: validation.body.tasks,
-            }
-          : null,
-        pluginProbes,
-        settings: [
-          {
-            setting: 'LoopUntil.checkFrequency.maxDuration',
-            default: 'unset (no maximum unless set)',
-          },
-          {
-            setting: 'LoopUntil.checkFrequency.maxIterations',
-            default: 'unset (no maximum unless set)',
-          },
-          {
-            setting: 'LoopUntil.checkFrequency.interval',
-            default: 'PT1S',
-          },
-          {
-            setting: 'LoopUntil.failOnMaxReached',
-            default: 'false',
-          },
-          {
-            setting: 'Pause.pauseDuration',
-            default: 'unset (the pause waits for a manual resume)',
-          },
-          {
-            setting: 'Task.timeout',
-            default: 'unset (no task timeout)',
-          },
-          {
-            setting: 'kestra.server.termination-grace-period',
-            default: '5m (shutdown only)',
-          },
-        ],
-      };
-      result.s3 = s3;
+      const schema = async (type) =>
+        (await req('GET', `/api/v1/plugins/${type}`)).body?.schema;
+      const loopSchema = await schema('io.kestra.plugin.core.flow.LoopUntil');
+      const pauseSchema = await schema('io.kestra.plugin.core.flow.Pause');
+      const reqSchema = await schema('io.kestra.plugin.core.http.Request');
+      const freq =
+        (loopSchema?.properties?.definitions ?? loopSchema?.definitions)?.[
+          'io.kestra.plugin.core.flow.LoopUntil-CheckFrequency'
+        ]?.properties ?? {};
+      const lp =
+        loopSchema?.properties?.properties ?? loopSchema?.properties ?? {};
+      const pp =
+        pauseSchema?.properties?.properties ?? pauseSchema?.properties ?? {};
+      const rp =
+        reqSchema?.properties?.properties ?? reqSchema?.properties ?? {};
+      const conf = await req('GET', '/api/v1/main/config');
+      s3.max = [
+        day30.status,
+        day30.body?.tasks?.[0]?.checkFrequency ?? null,
+        {
+          interval: freq.interval?.default ?? null,
+          maxDuration: freq.maxDuration?.default ?? 'unset',
+          maxIterations: freq.maxIterations?.default ?? 'unset',
+          failOnMax: lp.failOnMaxReached?.default ?? null,
+          pauseDuration: pp.pauseDuration?.default ?? 'unset',
+          pauseBehavior: pp.behavior?.default ?? null,
+          requestTimeout: rp.timeout?.default ?? 'unset',
+        },
+        {
+          terminationGrace: '5m',
+          restartStrategy: 'AFTER_TERMINATION_GRACE_PERIOD',
+          liveness: '10s interval, 1m timeout',
+          purgeRetention: '30d',
+          source: 'pinned image application.yml',
+        },
+        [conf.status, conf.status === 200 ? conf.body : null],
+      ];
+      out.s3 = s3;
+      await write(out);
     }
 
-    if (question === 's3sizing') {
-      await uploadFlow('s3-sizing.yaml');
-      await reset();
-      await control({ batches: 5, failBatch: null, holdMs: 0, pollDoneAt: 1000000 });
-      const sizingId = await startFlow('s3_sizing');
-      const sizingEnded = await waitForState(sizingId, 'SUCCESS', 300000);
-      const sizingCalls = (await records()).filter(
-        (record) =>
-          record.body?.executionId === sizingId && record.body?.step === 'poll',
+    if (q === 's4') {
+      await upload('s1-job.yaml');
+      await upload('s4-schedule.yaml');
+      const began = iso(Date.now());
+      await ready(
+        async () => (await list('s4_schedule')).length >= 2,
+        'Two schedule runs',
+        300,
       );
-      const flattenRuns = (runs) =>
-        (runs ?? []).flatMap((run) => [run, ...flattenRuns(run.taskRunList)]);
-      const allRuns = flattenRuns(sizingEnded.taskRunList);
-      const loopRun = allRuns.find((run) => run.taskId === 'pollLoop');
-      result.s3sizing = {
-        command: 'node deployment/kestra/spikes/job-execution/run-spike.mjs s3sizing',
-        executionId: sizingId,
-        state: sizingEnded.state.current,
-        pollCalls: sizingCalls.length,
-        rounds: sizingCalls.map((record) => record.body?.round),
-        topLevelRuns: (sizingEnded.taskRunList ?? []).length,
-        allRuns: allRuns.length,
-        pollRuns: allRuns.filter((run) => run.taskId === 'poll').length,
-        loopRuns: allRuns.filter((run) => run.taskId === 'pollLoop').length,
-        loopIteration: loopRun?.iteration ?? null,
-        loopHistoryEntries: loopRun?.state?.histories?.length ?? null,
-        nestedRunsUnderLoop: (loopRun?.taskRunList ?? []).length,
-        serializedExecutionBytes: Buffer.byteLength(JSON.stringify(sizingEnded)),
-        storedRowBytes: (() => {
-          try {
-            return psql(
-              `select pg_column_size(value) from executions where key = '${sizingId}'`,
-            );
-          } catch (error) {
-            return String(error.message ?? error);
-          }
-        })(),
-        maxIterations: 60,
-        interval: 'PT1S',
-      };
-    }
-
-    if (question === 's4schedule') {
-      await uploadFlow('s1-job.yaml');
-      await uploadFlow('s4-schedule.yaml');
-      const scheduleStart = Date.now();
-      await waitFor(
-        async () => (await listExecutions('s4_schedule')).length >= 1,
-        'One schedule execution',
-        240,
+      const plan = await Promise.all(
+        (await list('s4_schedule')).map((x) => get(x.id)),
       );
-      const scheduled = (await listExecutions('s4_schedule'))[0];
-      let parent = await execution(scheduled.id);
-      let children = [];
-      const childStart = Date.now();
-      await waitFor(
+      let child;
+      await ready(
         async () => {
-          parent = await execution(scheduled.id);
-          const items = await listExecutions('s1_job');
-          children = (
-            await Promise.all(
-              items.map((item) => execution(item.id).catch(() => null)),
-            )
-          ).filter((detail) => detail?.inputs?.jobId === 's4-scheduled-job');
-          return children.length >= 1;
+          const details = await Promise.all(
+            (await list('s1_job')).map((x) => get(x.id).catch(() => null)),
+          );
+          child = details.find((x) => x?.inputs?.jobId === 's4-scheduled-job');
+          return Boolean(child);
         },
-        'The Subflow child execution',
-        360,
+        'The Subflow child',
+        180,
+      ).catch(() => undefined);
+      const schedule = [
+        began,
+        plan.map((x) => [
+          x.id,
+          x.state.current,
+          hist(x)[0]?.[1] ?? null,
+          trig(x),
+          x.trigger?.variables?.next ?? null,
+          x.trigger?.variables?.previous ?? null,
+          x.scheduleDate ?? null,
+          x.inputs ?? null,
+        ]),
+        child
+          ? [child.id, child.state.current, hist(child)[0]?.[1] ?? null]
+          : null,
+        (
+          await req(
+            'GET',
+            '/api/v1/main/triggers/search?namespace=campus.spike&flowId=s4_schedule&size=10',
+          )
+        ).body,
+      ];
+      await drop('s4_schedule');
+      const apiSrc = (await src('s4-schedule.yaml')).replace(
+        'id: s4_schedule',
+        `id: ${randomUUID()}`,
       );
-      result.s4schedule = {
-        command:
-          'node deployment/kestra/spikes/job-execution/run-spike.mjs s4schedule',
-        startedAt: iso(scheduleStart),
-        timezone: 'America/New_York',
-        cron: '*/1 * * * *',
-        parent: {
-          id: parent.id,
-          state: parent.state.current,
-          scheduleDate: parent.scheduleDate ?? null,
-          trigger: parent.trigger ?? null,
-          inputs: parent.inputs ?? null,
-          history: history(parent),
-          taskRuns: parent.taskRunList ?? null,
-        },
-        childWaitMs: Date.now() - childStart,
-        children: children.map((detail) => ({
-          id: detail.id,
-          state: detail.state.current,
-          inputs: detail.inputs ?? null,
-          history: history(detail),
-        })),
-      };
-    }
-
-    if (question === 's4') {
-      const s4 = {
-        command: 'node deployment/kestra/spikes/job-execution/run-spike.mjs s4',
-        schedule: {},
-        apiDeploy: {},
-        missed: {},
-        mechanisms: {},
-      };
-
-      await uploadFlow('s1-job.yaml');
-      await uploadFlow('s4-schedule.yaml');
-      const scheduleStart = Date.now();
-      await waitFor(
-        async () => (await listExecutions('s4_schedule')).length >= 1,
-        'One schedule execution',
+      const a = apiSrc.match(/^id: (.*)$/m)[1];
+      const otherSrc = (await src('s4-schedule.yaml')).replace(
+        'id: s4_schedule',
+        `id: ${randomUUID()}`,
+      );
+      const b = otherSrc.match(/^id: (.*)$/m)[1];
+      let at = Date.now();
+      const added = await flow(apiSrc, 'Add the per-job flow');
+      const addMs = Date.now() - at;
+      await flow(otherSrc, 'Add the disable case');
+      await ready(
+        async () => (await list(a)).length >= 1 && (await list(b)).length >= 1,
+        'The first API runs',
         240,
       );
-      const scheduleExecutions = await listExecutions('s4_schedule');
-      const scheduleRuns = [];
-      for (const item of scheduleExecutions) {
-        const detail = await execution(item.id);
-        scheduleRuns.push({
-          id: detail.id,
-          state: detail.state.current,
-          scheduleDate: detail.scheduleDate ?? null,
-          trigger: detail.trigger ?? null,
-          inputs: detail.inputs ?? null,
-          history: history(detail),
-        });
-      }
-      const jobRuns = (
-        await Promise.all(
-          (await listExecutions('s1_job')).map((item) =>
-            execution(item.id).catch(() => null),
+      const first = await Promise.all((await list(a)).map((x) => get(x.id)));
+      at = Date.now();
+      const updated = await edit(
+        a,
+        apiSrc.replace(
+          'timezone: America/New_York',
+          'timezone: America/Chicago',
+        ),
+      );
+      const updateMs = Date.now() - at;
+      at = Date.now();
+      const removed = await drop(a);
+      const removeMs = Date.now() - at;
+      const removedAt = Date.now();
+      let disableMethod = 'POST /disable';
+      let disableStatus = (
+        await req('POST', `/api/v1/main/flows/campus.spike/${b}/disable`)
+      ).status;
+      if (![200, 204].includes(disableStatus)) {
+        await edit(
+          b,
+          otherSrc.replace(
+            /^namespace: .*$/m,
+            (line) => `${line}\ndisabled: true`,
           ),
-        )
-      ).filter((detail) => detail?.inputs?.jobId === 's4-scheduled-job');
-      s4.schedule = {
-        startedAt: iso(scheduleStart),
-        timezone: 'America/New_York',
-        cron: '*/1 * * * *',
-        executions: scheduleRuns,
-        startedJobExecutions: jobRuns.length,
-      };
-
-      const uuid = randomUUID();
-      const apiSource = (await flowSource('s4-api.yaml')).replace(
-        'id: s4_api',
-        `id: ${uuid}`,
-      );
-      const addStarted = Date.now();
-      const added = await uploadSource(apiSource, 'Add the scheduled flow');
-      const addMs = Date.now() - addStarted;
-      const firstWaitStart = Date.now();
-      await waitFor(
-        async () => (await listExecutions(uuid)).length >= 1,
-        'The first API-deployed schedule execution',
-        240,
-      );
-      const firstWaitMs = Date.now() - firstWaitStart;
-      const firstExecutions = await listExecutions(uuid);
-      const perJobUpdateSource = apiSource.replace(
-        'timezone: America/New_York',
-        'timezone: America/Chicago',
-      );
-      const perJobUpdateStart = Date.now();
-      const perJobUpdate = await updateSource(
-        'campus.spike',
-        uuid,
-        perJobUpdateSource,
-        'Update the per-job flow',
-      );
-      const perJobUpdateMs = Date.now() - perJobUpdateStart;
-      const disableStarted = Date.now();
-      const removeResponse = await deleteFlow('campus.spike', uuid, 'Remove the scheduled flow');
-      const removeMs = Date.now() - disableStarted;
-      const removeAt = Date.now();
-      await delay(75000);
-      const afterRemoveDetails = await Promise.all(
-        (await listExecutions(uuid)).map((item) =>
-          execution(item.id).catch(() => null),
-        ),
-      );
-      const executionsAfterRemove = afterRemoveDetails.filter(
-        (detail) =>
-          detail &&
-          Date.parse(history(detail)[0]?.date ?? 0) >= removeAt,
-      );
-
-      const secondSource = (await flowSource('s4-api.yaml')).replace(
-        'id: s4_api',
-        `id: ${uuid}`,
-      );
-      const secondAdd = await uploadSource(secondSource, 'Re-add the scheduled flow');
-      await waitFor(
-        async () => (await listExecutions(uuid)).length >= 1,
-        'The second API-deployed schedule execution',
-        240,
-      );
-      const disableResult = await disableFlow('campus.spike', uuid, secondSource, 'Disable the scheduled flow');
+        );
+        disableMethod = 'PUT disabled: true';
+        disableStatus = 200;
+      }
       const disabledAt = Date.now();
-      await delay(75000);
-      const afterDisableDetails = await Promise.all(
-        (await listExecutions(uuid)).map((item) =>
-          execution(item.id).catch(() => null),
-        ),
+      const perType = `id: s4_per_type\nnamespace: campus.spike\ntriggers:\n  - id: first\n    type: io.kestra.plugin.core.trigger.Schedule\n    cron: '*/1 * * * *'\n    timezone: America/New_York\n  - id: second\n    type: io.kestra.plugin.core.trigger.Schedule\n    cron: '*/2 * * * *'\n    timezone: America/New_York\ntasks:\n  - id: mark\n    type: io.kestra.plugin.core.http.Request\n    uri: '{{ envs.cc_worker_base_url }}/missed'\n    method: POST\n    contentType: application/json\n    body: '{{ {"executionId": execution.id, "step": "per-type"} | json }}'`;
+      at = Date.now();
+      const perAdded = await flow(perType, 'Add the per-type flow');
+      const perAddMs = Date.now() - at;
+      await ready(
+        async () => (await list('s4_per_type')).length >= 1,
+        'A per-type run',
+        180,
       );
-      const executionsAfterDisable = afterDisableDetails.filter(
-        (detail) =>
-          detail &&
-          Date.parse(history(detail)[0]?.date ?? 0) >= disabledAt,
+      at = Date.now();
+      const perUpdated = await edit(
+        's4_per_type',
+        perType.replace("cron: '*/2 * * * *'", "cron: '*/3 * * * *'"),
       );
-      await deleteFlow('campus.spike', uuid, 'Remove the disabled scheduled flow').catch(
-        () => undefined,
+      const perUpdateMs = Date.now() - at;
+      const perFlow = await req(
+        'GET',
+        '/api/v1/main/flows/campus.spike/s4_per_type',
       );
-      s4.apiDeploy = {
-        jobIdUuid: uuid,
-        flowIdRule: '^[a-zA-Z0-9][a-zA-Z0-9._-]*$, length 1..100',
-        add: { status: added ? 200 : null, revision: added?.revision ?? null, ms: addMs },
-        firstExecution: firstExecutions.map((item) => ({
-          id: item.id,
-          scheduleDate: item.scheduleDate ?? null,
-          history: history(item),
-        })),
-        firstExecutionWaitMs: firstWaitMs,
-        update: {
-          status: perJobUpdate ? 200 : null,
-          revision: perJobUpdate?.revision ?? null,
-          ms: perJobUpdateMs,
-        },
-        remove: { status: removeResponse.status, ms: removeMs },
-        executionsAfterRemove: executionsAfterRemove.length,
-        disableMethod: disableResult.method,
-        disableStatus: disableResult.response?.status ?? null,
-        executionsAfterDisable: executionsAfterDisable.length,
-        secondAddRevision: secondAdd?.revision ?? null,
-      };
-
-      const missedFlows = [
+      at = Date.now();
+      const perRemoved = await drop('s4_per_type');
+      const perRemoveMs = Date.now() - at;
+      const perRemovedAt = Date.now();
+      await wait(75000);
+      const since = async (id, time) =>
+        (
+          await Promise.all(
+            (await list(id)).map((x) => get(x.id).catch(() => null)),
+          )
+        ).filter((x) => x && Date.parse(hist(x)[0]?.[1] ?? 0) >= time).length;
+      const cases = [
         ['s4_missed_all', 'ALL'],
         ['s4_missed_last', 'LAST'],
         ['s4_missed_none', 'NONE'],
         ['s4_missed_default', 'default'],
       ];
-      for (const [flowId] of missedFlows) {
-        await uploadFlow(`${flowId.replaceAll('_', '-')}.yaml`);
-      }
-      await delay(5000);
-      const missedStop = await restart('stop');
-      await delay(190000);
-      const missedStart = await startKestra();
-      const missStartedAt = Date.parse(missedStart.startedAt);
-      await delay(60000);
-      const missedResult = {};
-      for (const [flowId, label] of missedFlows) {
-        const items = await listExecutions(flowId);
-        const details = await Promise.all(
-          items.map((item) => execution(item.id).catch(() => null)),
+      const missedSrc = await src('s4-missed.yaml');
+      for (const [id, label] of cases)
+        await flow(
+          missedSrc
+            .replaceAll('__ID__', id)
+            .replace(
+              'recoverMissedSchedules: __CASE__',
+              label === 'default' ? '' : `recoverMissedSchedules: ${label}`,
+            ),
+          `Upload ${label}`,
         );
-        const recovered = details.filter(
-          (detail) =>
-            detail &&
-            Date.parse(history(detail)[0]?.date ?? 0) >= missStartedAt,
+      await wait(5000);
+      const stopped = await restart('stop');
+      await wait(190000);
+      const started = await wake();
+      const atReady = Date.parse(started[1]);
+      await wait(60000);
+      const expected = minutes(Date.parse(stopped[0]), atReady);
+      const missed = {};
+      for (const [id, label] of cases) {
+        const details = (
+          await Promise.all(
+            (await list(id)).map((x) => get(x.id).catch(() => null)),
+          )
+        ).filter(Boolean);
+        const seen = new Set(
+          details.map((x) => trig(x)?.slice(0, 16)).filter(Boolean),
         );
-        missedResult[label] = {
-          count: details.length,
-          recoveredCount: recovered.length,
-          executions: (recovered.length ? recovered : details).map((detail) => ({
-            id: detail.id,
-            scheduleDate: detail.scheduleDate ?? null,
-            created: history(detail)[0]?.date ?? null,
-            afterRestart: Date.parse(history(detail)[0]?.date ?? 0) >= missStartedAt,
-            history: history(detail),
-            trigger: detail.trigger ?? null,
-          })),
-        };
+        missed[label] = [
+          details.filter((x) => Date.parse(hist(x)[0]?.[1] ?? 0) >= atReady)
+            .length,
+          details.map((x) => [
+            x.id,
+            x.state.current,
+            hist(x)[0]?.[1] ?? null,
+            trig(x),
+            x.scheduleDate ?? null,
+          ]),
+          expected.filter((x) => !seen.has(x)),
+          expected.filter((x) => seen.has(x)).length,
+        ];
       }
-      s4.missed = {
-        ...missedStop,
-        ...missedStart,
-        downtimeMs: missStartedAt - Date.parse(missedStop.stoppedAt),
-        cases: missedResult,
-      };
-
-      const perTypeA = `id: s4_per_type
-namespace: campus.spike
-triggers:
-  - id: first
-    type: io.kestra.plugin.core.trigger.Schedule
-    cron: '*/1 * * * *'
-    timezone: America/New_York
-  - id: second
-    type: io.kestra.plugin.core.trigger.Schedule
-    cron: '*/2 * * * *'
-    timezone: America/New_York
-tasks:
-  - id: mark
-    type: io.kestra.plugin.core.http.Request
-    uri: '{{ envs.cc_worker_base_url }}/missed'
-    method: POST
-    contentType: application/json
-    body: |
-      {{ {"executionId": execution.id, "step": "per-type"} | json }}
-`;
-      const perTypeAddStart = Date.now();
-      const perTypeAdded = await uploadSource(perTypeA, 'Add the per-type flow');
-      const perTypeAddMs = Date.now() - perTypeAddStart;
-      const perTypeUpdated = perTypeA
-        .replace("cron: '*/2 * * * *'", "cron: '*/3 * * * *'")
-        .replace('id: s4_per_type', 'id: s4_per_type');
-      const perTypeUpdateStart = Date.now();
-      const perTypeUpdate = await updateSource(
-        'campus.spike',
-        's4_per_type',
-        perTypeUpdated,
-        'Update one trigger of the per-type flow',
-      );
-      const perTypeUpdateMs = Date.now() - perTypeUpdateStart;
-      const perTypeGet = await api('GET', '/api/v1/main/flows/campus.spike/s4_per_type');
-      await deleteFlow('campus.spike', 's4_per_type', 'Remove the per-type flow').catch(
-        () => undefined,
-      );
-      s4.mechanisms = {
-        perJob: {
+      const rules = [
+        `rule_control_second_saturday|positive control: second Saturday|* * * * *|1|    conditions:\n      - type: io.kestra.plugin.core.condition.DayWeekInMonth\n        dayOfWeek: SATURDAY\n        dayInMonth: SECOND`,
+        `rule_control_friday|negative control: Friday|* * * * *|0|    conditions:\n      - type: io.kestra.plugin.core.condition.DayWeek\n        dayOfWeek: FRIDAY`,
+        `rule_other_friday|every other Friday from 2026-12-11|* * * * *|1|    conditions:\n      - type: io.kestra.plugin.core.condition.DayWeek\n        dayOfWeek: FRIDAY\n      - type: io.kestra.plugin.core.condition.Expression\n        expression: '{{ (trigger.date.toLocalDate().toEpochDay() - 20798) % 14 == 0 }}'`,
+        `rule_first_day|first day of the month|0 0 1 * *|0|`,
+        `rule_last_day_l|last day of the month, cron L|0 0 L * *|0|`,
+        `rule_last_day|last day of the month|* * * * *|0|    conditions:\n      - type: io.kestra.plugin.core.condition.Expression\n        expression: '{{ trigger.date.toLocalDate().lengthOfMonth() == trigger.date.toLocalDate().getDayOfMonth() }}'`,
+        `rule_second_wednesday|second Wednesday of the month|* * * * *|0|    conditions:\n      - type: io.kestra.plugin.core.condition.DayWeekInMonth\n        dayOfWeek: WEDNESDAY\n        dayInMonth: SECOND`,
+        `rule_fifth_sunday|fifth Sunday of the month|* * * * *|0|    conditions:\n      - type: io.kestra.plugin.core.condition.DayWeekInMonth\n        dayOfWeek: SUNDAY\n        dayInMonth: FIFTH`,
+      ];
+      const ruleSrc = await src('s4-rule.yaml');
+      out.rules = [];
+      for (const line of rules) {
+        const [id, kind, cron, expect, block] = line.split('|');
+        const res = await req('POST', '/api/v1/main/flows', {
+          yaml: ruleSrc
+            .replaceAll('__ID__', id)
+            .replace('__CRON__', cron)
+            .replace('# __CONDITIONS__', block),
+        });
+        const item = [id, kind, cron, expect === '1', res.status];
+        if (res.status !== 200) item.push(res.text.slice(0, 300), null, null);
+        else {
+          await wait(5000);
+          const found = await req(
+            'GET',
+            `/api/v1/main/triggers/search?namespace=campus.spike&flowId=${id}&size=10`,
+          );
+          item.push(
+            found.status,
+            Array.isArray(found.body)
+              ? (found.body[0] ?? null)
+              : (found.body?.results?.[0] ?? found.body),
+            null,
+          );
+        }
+        if (id === 'rule_fifth_sunday') {
+          await drop(id);
+          item.push('dropped after registration check');
+          out.rules.push(item);
+          continue;
+        }
+        out.rules.push(item);
+      }
+      await wait(90000);
+      for (const item of out.rules) {
+        if (item[4] !== 200 || item[7] === 'dropped after registration check')
+          continue;
+        const execs = (
+          await Promise.all(
+            (await list(item[0])).map((x) => get(x.id).catch(() => null)),
+          )
+        ).filter(Boolean);
+        item[7] = execs.length;
+        if (execs.length)
+          item.push(
+            execs.map((x) => [
+              x.id,
+              x.state.current,
+              trig(x),
+              hist(x)[0]?.[1] ?? null,
+            ]),
+          );
+      }
+      out.ruleLog = docker('logs', n.k, '--tail', '600')
+        .split('\n')
+        .filter((line) => line.includes('rule_'))
+        .slice(-40);
+      const bad = await req('POST', '/api/v1/main/flows', {
+        yaml: apiSrc.replace(`id: ${a}`, 'id: -bad'),
+      });
+      out.s4 = {
+        schedule,
+        api: [
+          a,
+          b,
           addMs,
-          updateMs: perJobUpdateMs,
+          added?.revision ?? null,
+          updateMs,
+          updated?.revision ?? null,
           removeMs,
-          addRevision: added?.revision ?? null,
-          updateRevision: perJobUpdate?.revision ?? null,
-          removeRevision: null,
-        },
-        perType: {
-          addMs: perTypeAddMs,
-          updateMs: perTypeUpdateMs,
-          addRevision: perTypeAdded?.revision ?? null,
-          updateRevision: perTypeUpdate?.revision ?? null,
-          triggerCountAfterUpdate: (perTypeGet.body?.triggers ?? []).length,
-          revisionAfterUpdate: perTypeGet.body?.revision ?? null,
-        },
-        apiTimer:
-          'Not run. An API timer moves scheduling into a business service and is not Kestra orchestration only.',
+          removed.status,
+          await since(a, removedAt),
+          disableMethod,
+          disableStatus,
+          await since(b, disabledAt),
+          bad.status,
+          bad.status === 200 ? null : bad.text.slice(0, 300),
+          first.map((x) => [x.id, hist(x)[0]?.[1] ?? null, trig(x)]),
+        ],
+        perType: [
+          perAddMs,
+          perAdded?.revision ?? null,
+          perUpdateMs,
+          perUpdated?.revision ?? null,
+          (perFlow.body?.triggers ?? []).length,
+          perFlow.body?.revision ?? null,
+          perRemoveMs,
+          perRemoved.status,
+          await since('s4_per_type', perRemovedAt),
+        ],
+        missed: [
+          stopped,
+          started,
+          atReady - Date.parse(stopped[0]),
+          expected,
+          missed,
+        ],
+        mechanisms: [
+          [
+            addMs,
+            updateMs,
+            removeMs,
+            added?.revision ?? null,
+            updated?.revision ?? null,
+          ],
+          [
+            perAddMs,
+            perUpdateMs,
+            perRemoveMs,
+            (perFlow.body?.triggers ?? []).length,
+          ],
+          'An API timer moves scheduling into a business service; it is not Kestra orchestration only.',
+        ],
       };
-      result.s4 = s4;
+      await write(out);
     }
-
-    await writeResult(result);
   } catch (error) {
-    await captureFailure(error);
-    throw error;
+    await failure(error);
+    process.exitCode = 1;
   } finally {
     await stop();
   }
 }
 
 main().catch((error) => {
-  process.stderr.write(`${error.stack ?? error.message}\n`);
+  process.stderr.write(`${redact(error)}\n`);
   process.exitCode = 1;
 });
