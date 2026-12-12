@@ -1,0 +1,65 @@
+id: job_execution_batch
+namespace: campus.application
+# One batch of one job execution (design 6.2 step 2, slice 5 scope item 2). Kestra holds the
+# orchestration only: order, parallel runs, retries, concurrency, and the end branch. The step list
+# arrives in the `split` answer, so this flow holds no step name and no type rule (decision B).
+# Every request body carries the job identity and the batch number only (design 6.1, rule J8).
+#
+# The install-wide pool of design section 12 Q6 and eng-lead ruling 5. The API writes the effective
+# "Parallel batches" setting into this value at each upload before a start.
+concurrency:
+  limit: 3
+  behavior: QUEUE
+inputs:
+  - id: customerId
+    type: STRING
+  - id: jobId
+    type: STRING
+  - id: correlationId
+    type: STRING
+  # The application execution ID from the `begin` answer (design 6.4).
+  - id: executionId
+    type: STRING
+  # The batch number, from 0. Kestra reads the INT input as a JSON number in the body.
+  - id: batch
+    type: INT
+  # The batched steps of the job type, in workflow order, as the JSON text of the `split` answer.
+  # The spike proved that a rendered JSON array in `values` runs as a list (record S1).
+  - id: steps
+    type: STRING
+tasks:
+  - id: steps
+    type: io.kestra.plugin.core.flow.ForEach
+    values: '{{ inputs.steps }}'
+    # One step runs at a time, so the steps of one batch run in the order of the list.
+    concurrencyLimit: 1
+    tasks:
+      - id: step
+        type: io.kestra.plugin.core.http.Request
+        uri: '{{ envs.cc_worker_base_url }}/dispatch/job-step'
+        method: POST
+        contentType: application/json
+        headers:
+          Authorization: "Bearer {{ secret('CC_WORKER_DISPATCH_TOKEN') }}"
+        body: |
+          {{ {
+            "step": taskrun.value,
+            "customerId": inputs.customerId,
+            "jobId": inputs.jobId,
+            "correlationId": inputs.correlationId,
+            "executionId": inputs.executionId,
+            "batch": inputs.batch,
+            "attempt": taskrun.attemptsCount
+          } | json }}
+        timeout: PT1H
+        options:
+          timeout:
+            connectTimeout: PT3S
+            readIdleTimeout: PT1H
+        # Only an infrastructure fault retries here. Every step outcome answers 200, and a step that
+        # still runs answers 409 `step-busy`, which this retry repeats (eng-lead ruling 6).
+        retry:
+          type: constant
+          interval: PT5S
+          maxAttempts: 3
+          warningOnRetry: false

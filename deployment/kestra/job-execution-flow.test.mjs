@@ -1,0 +1,301 @@
+import assert from 'node:assert/strict';
+import { readFile } from 'node:fs/promises';
+import test from 'node:test';
+import { parse } from 'yaml';
+
+/**
+ * The two flows of the generic job workflow (design 6.2, slice 5 scope items 2 and 3).
+ *
+ * Kestra holds the orchestration only: order, parallel runs, retries, concurrency, and the end
+ * branch (decision B). Neither flow holds a step list, a job type name, or a computed `failed`
+ * value: the `split` answer names the steps and the worker decides every outcome.
+ */
+
+/** The request form that every task copies from `deployment/kestra/job-batch.yaml:24-53`. */
+const requestForm = {
+  type: 'io.kestra.plugin.core.http.Request',
+  method: 'POST',
+  contentType: 'application/json',
+  uri: '{{ envs.cc_worker_base_url }}/dispatch/job-step',
+  authorization: "Bearer {{ secret('CC_WORKER_DISPATCH_TOKEN') }}",
+  timeout: 'PT1H',
+  connectTimeout: 'PT3S',
+  readIdleTimeout: 'PT1H',
+  retry: {
+    type: 'constant',
+    interval: 'PT5S',
+    maxAttempts: 3,
+    warningOnRetry: false,
+  },
+};
+
+/** The exact input list of `job_execution_batch`, in declaration order. */
+const batchInputs = [
+  ['customerId', 'STRING'],
+  ['jobId', 'STRING'],
+  ['correlationId', 'STRING'],
+  ['executionId', 'STRING'],
+  ['batch', 'INT'],
+  ['steps', 'STRING'],
+];
+
+/** The exact input list of `job_execution` (design 6.4). */
+const jobInputs = [
+  ['customerId', 'STRING'],
+  ['jobId', 'STRING'],
+  ['correlationId', 'STRING'],
+];
+
+/** The body keys of each step form, in the order of the worker schema. */
+const bodies = {
+  begin: [
+    'step',
+    'customerId',
+    'jobId',
+    'correlationId',
+    'kestraExecutionId',
+  ],
+  split: ['step', 'customerId', 'jobId', 'correlationId', 'executionId'],
+  finalize: ['step', 'customerId', 'jobId', 'correlationId', 'executionId'],
+  finalizeFailed: [
+    'step',
+    'customerId',
+    'jobId',
+    'correlationId',
+    'executionId',
+    'failed',
+  ],
+  step: [
+    'step',
+    'customerId',
+    'jobId',
+    'correlationId',
+    'executionId',
+    'batch',
+    'attempt',
+  ],
+};
+
+async function flow(name) {
+  let source;
+  try {
+    source = await readFile(new URL(name, import.meta.url), 'utf8');
+  } catch {
+    assert.fail(`deployment/kestra/${name} is missing.`);
+  }
+  try {
+    return { source, definition: parse(source) };
+  } catch (error) {
+    assert.fail(`deployment/kestra/${name} is not valid YAML: ${error.message}`);
+  }
+}
+
+/** Every task of a flow and of its end branch, in declaration order. */
+function tasksOf(definition) {
+  return [
+    ...(definition.tasks ?? []),
+    ...(definition.errors ?? []),
+    ...(definition.finally ?? []),
+  ];
+}
+
+/** The quoted body keys of one Request task, in declaration order. */
+function bodyKeys(task) {
+  return [...task.body.matchAll(/"([A-Za-z][A-Za-z0-9]*)":/g)].map(
+    (match) => match[1],
+  );
+}
+
+/** Assert the request form that every task copies from `job-batch.yaml:24-53`. */
+function assertRequestForm(task) {
+  const label = task.id;
+  assert.equal(task.type, requestForm.type, label);
+  assert.equal(task.method, requestForm.method, label);
+  assert.equal(task.contentType, requestForm.contentType, label);
+  assert.equal(task.uri, requestForm.uri, label);
+  // G1: every request carries the dispatch bearer token.
+  assert.equal(
+    task.headers?.Authorization,
+    requestForm.authorization,
+    `${label} carries the bearer token`,
+  );
+  assert.equal(task.timeout, requestForm.timeout, label);
+  assert.equal(task.options?.timeout?.connectTimeout, 'PT3S', label);
+  assert.equal(task.options?.timeout?.readIdleTimeout, 'PT1H', label);
+  assert.deepEqual(task.retry, requestForm.retry, label);
+}
+
+test('job_execution_batch declares its six inputs and the install-wide pool', async () => {
+  const { definition } = await flow('job-execution-batch.yaml');
+  assert.equal(definition.id, 'job_execution_batch');
+  assert.equal(definition.namespace, 'campus.application');
+  assert.deepEqual(
+    definition.inputs.map((input) => [input.id, input.type]),
+    batchInputs,
+  );
+  // G7: the install-wide pool of Q6, `QUEUE` as the spike proved (record S2).
+  assert.deepEqual(definition.concurrency, { limit: 3, behavior: 'QUEUE' });
+  // The batch flow holds no end branch of its own: the job flow ends the execution.
+  assert.equal(definition.errors, undefined);
+  assert.equal(definition.finally, undefined);
+});
+
+test('job_execution_batch runs the given steps in order with the request form', async () => {
+  const { definition } = await flow('job-execution-batch.yaml');
+  assert.equal(definition.tasks.length, 1);
+  const [steps] = definition.tasks;
+  assert.equal(steps.id, 'steps');
+  assert.equal(steps.type, 'io.kestra.plugin.core.flow.ForEach');
+  // The step list arrives in the `split` answer, so the flow holds no step name and no type rule.
+  assert.equal(steps.values, '{{ inputs.steps }}');
+  // G3: one step at a time, so each step starts after the step before it ends.
+  assert.equal(steps.concurrencyLimit, 1);
+  assert.equal(steps.tasks.length, 1);
+  const [step] = steps.tasks;
+  assert.equal(step.id, 'step');
+  assertRequestForm(step);
+  // G2: the body holds exactly the keys of the batched step form.
+  assert.deepEqual(bodyKeys(step), bodies.step);
+  // G5: the attempt of the call is the Kestra task attempt number.
+  assert.match(step.body, /"attempt":\s*taskrun\.attemptsCount/);
+  assert.match(step.body, /"step":\s*taskrun\.value/);
+  // G4: the batch number is the INT input, and the execution ID is the `begin` answer.
+  assert.match(step.body, /"batch":\s*inputs\.batch/);
+  assert.match(step.body, /"executionId":\s*inputs\.executionId/);
+  // The flows of this card carry no item data (design 6.1).
+  for (const key of ['jobConfig', 'items', 'data', 'batches'])
+    assert.equal(bodyKeys(step).includes(key), false, key);
+});
+
+test('job_execution_batch copies the worker request form and holds no end branch', async () => {
+  const { definition, source } = await flow('job-execution-batch.yaml');
+  assert.equal(definition.errors, undefined);
+  assert.equal(definition.finally, undefined);
+  assert.equal(source.includes('io.kestra.plugin.core.flow.If'), false);
+});
+
+test('job_execution declares the three identities and the begin, split, and end tasks', async () => {
+  const { definition } = await flow('job-execution.yaml');
+  assert.equal(definition.id, 'job_execution');
+  assert.equal(definition.namespace, 'campus.application');
+  assert.deepEqual(
+    definition.inputs.map((input) => [input.id, input.type]),
+    jobInputs,
+  );
+  assert.deepEqual(
+    definition.tasks.map((task) => task.id),
+    ['begin', 'split', 'batches', 'finalize'],
+  );
+  // The flow-level concurrency belongs to the batch flow, so one job holds only its own limit.
+  assert.equal(definition.concurrency, undefined);
+});
+
+test('job_execution begin and split carry their own step keys', async () => {
+  const { definition } = await flow('job-execution.yaml');
+  const [begin, split] = definition.tasks;
+  assertRequestForm(begin);
+  assertRequestForm(split);
+  // G2: the begin body holds the Kestra execution ID, and the split body holds none.
+  assert.deepEqual(bodyKeys(begin), bodies.begin);
+  assert.deepEqual(bodyKeys(split), bodies.split);
+  // G4: `begin` names the Kestra execution, and every later call reads the application ID.
+  assert.match(begin.body, /"kestraExecutionId":\s*execution\.id/);
+  assert.match(split.body, /"executionId":\s*fromJson\(outputs\.begin\.body\)/);
+});
+
+test('job_execution runs two batches at once and passes the split answer to each', async () => {
+  const { definition } = await flow('job-execution.yaml');
+  const batches = definition.tasks[2];
+  assert.equal(batches.id, 'batches');
+  assert.equal(batches.type, 'io.kestra.plugin.core.flow.ForEach');
+  // The spike read the batch numbers from a rendered JSON array (record S1).
+  assert.equal(batches.values, '{{ fromJson(outputs.split.body).batches }}');
+  // G7: the per-job limit of Q6.
+  assert.equal(batches.concurrencyLimit, 2);
+  assert.equal(batches.tasks.length, 1);
+  const [batch] = batches.tasks;
+  assert.equal(batch.id, 'batch');
+  assert.equal(batch.type, 'io.kestra.plugin.core.flow.Subflow');
+  assert.equal(batch.namespace, 'campus.application');
+  assert.equal(batch.flowId, 'job_execution_batch');
+  assert.equal(batch.wait, true);
+  assert.equal(batch.transmitFailed, true);
+  assert.deepEqual(Object.keys(batch.inputs), [
+    'customerId',
+    'jobId',
+    'correlationId',
+    'executionId',
+    'batch',
+    'steps',
+  ]);
+  // G4: the application execution ID reaches the subflow, not the Kestra execution ID.
+  assert.match(batch.inputs.executionId, /fromJson\(outputs\.begin\.body\)/);
+  assert.match(batch.inputs.batch, /taskrun\.value/);
+  // The step list of the split answer is the one the batch flow runs.
+  assert.match(batch.inputs.steps, /fromJson\(outputs\.split\.body\)\.steps/);
+});
+
+test('job_execution finalizes on both ends and holds no finally block', async () => {
+  const { definition, source } = await flow('job-execution.yaml');
+  const finalize = definition.tasks[3];
+  assertRequestForm(finalize);
+  assert.deepEqual(bodyKeys(finalize), bodies.finalize);
+  // The main finalize carries no `failed` key: it ends a run without failure.
+  assert.equal(bodyKeys(finalize).includes('failed'), false);
+  // G6: the errors branch posts `finalize` with a literal `failed: true`.
+  assert.equal(definition.errors.length, 1);
+  const [failed] = definition.errors;
+  assert.equal(failed.id, 'finalizeFailed');
+  assertRequestForm(failed);
+  assert.deepEqual(bodyKeys(failed), bodies.finalizeFailed);
+  assert.match(failed.body, /"failed":\s*true/);
+  // Ruling 4: the flow holds no `finally` block.
+  assert.equal(definition.finally, undefined);
+  assert.equal(/\nfinally:/.test(source), false);
+});
+
+test('neither flow holds a step list, a job type name, or a computed failure', async () => {
+  for (const name of ['job-execution.yaml', 'job-execution-batch.yaml']) {
+    const { definition, source } = await flow(name);
+    // A step name of design 7.1 reaches a flow only through the split answer.
+    for (const step of [
+      'updateApiData',
+      'verifyApiData',
+      'updateEntityCache',
+      'fetchFromApi',
+      'listFromApi',
+      'issueCommands',
+      'pollCommands',
+      'readSource',
+      'validateRows',
+      'buildExport',
+      'aggregateDataset',
+      'writeSheet',
+    ])
+      assert.equal(source.includes(step), false, `${name} names ${step}`);
+    // A job type name is never in a flow: the API start path resolves the workflow.
+    for (const type of [
+      'deviceUpdate',
+      'deviceStatus',
+      'deviceCommand',
+      'deviceImport',
+      'deviceExport',
+      'deviceSync',
+      'userSync',
+      'userSchema',
+      'userAttribute',
+    ])
+      assert.equal(source.includes(type), false, `${name} names ${type}`);
+    // Rule B: no decision in a flow.
+    assert.equal(source.includes('io.kestra.plugin.core.flow.If'), false, name);
+    assert.equal(definition.disabled, undefined);
+    // A computed failure would be a decision in Kestra.
+    for (const task of tasksOf(definition))
+      if (task.body !== undefined)
+        assert.equal(
+          /"failed":\s*(?!true)/.test(task.body),
+          false,
+          `${name} computes the failed value`,
+        );
+  }
+});

@@ -2534,6 +2534,423 @@ export async function qualifyJobExecutions({ runtime, migrator }) {
       },
     );
 
+    // -------------------------------------------------------------------------------------------
+    // Slice 5: the start function (design 6.2 step 0) and the cancel function (design 6.5). Both
+    // calls run as the runtime role, so the grants block of migrate() is proven here too.
+    // -------------------------------------------------------------------------------------------
+    const grant = (principalId, action) =>
+      admin(
+        'INSERT INTO cc.application_grants(principal_id,action,scope) VALUES($1,$2,$3::jsonb) ON CONFLICT DO NOTHING',
+        [
+          principalId,
+          action,
+          JSON.stringify({ kind: 'district', customerId }),
+        ],
+      );
+    const createJob = (over = {}) =>
+      call('SELECT cc.create_job($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) AS result', [
+        over.actor ?? requester,
+        over.version ?? 1,
+        over.customer ?? customerId,
+        over.job ?? randomUUID(),
+        over.type ?? 'deviceUpdate',
+        over.workflow ?? 'job_execution',
+        over.count === undefined ? 1 : over.count,
+        over.paths === undefined ? ['/Schools/A'] : over.paths,
+        over.correlation ?? randomUUID(),
+        over.installer === undefined ? null : over.installer,
+        over.action === undefined ? null : over.action,
+      ]);
+    const cancelExecution = (over = {}) =>
+      call('SELECT cc.request_job_execution_cancel($1,$2,$3,$4,$5) AS result', [
+        over.actor ?? requester,
+        over.version ?? 1,
+        over.customer ?? customerId,
+        over.display === undefined ? 'UPD-000' : over.display,
+        over.correlation ?? randomUUID(),
+      ]);
+    const rejectDetail = (promise, detail) =>
+      assert.rejects(promise, (error) => {
+        assert.equal(
+          error.detail,
+          detail,
+          `expected DETAIL ${detail}, got ${error.detail}: ${error.message}`,
+        );
+        return true;
+      });
+    const jobCount = async (customer = customerId) =>
+      (
+        await adminRow(
+          'SELECT count(*)::int AS n FROM cc.jobs WHERE customer_id=$1',
+          [customer],
+        )
+      ).n;
+    const publications = async (jobId) =>
+      (
+        await adminRow(
+          'SELECT count(*)::int AS n FROM cc.job_publications WHERE job_id=$1',
+          [jobId],
+        )
+      ).n;
+    const jobText = (id) =>
+      adminRow('SELECT to_jsonb(j)::text AS row FROM cc.jobs j WHERE j.job_id=$1', [
+        id,
+      ]).then((row) => row?.row);
+
+    await check(
+      'cc.create_job writes one accepted new-model row from the settings and the type row',
+      async () => {
+        await grant(requester, 'devices:bulk-actions');
+        await grant(requester, 'devices:write');
+        const settings = (
+          await adminRow('SELECT cc.job_settings($1,$2) AS result', [customerId, 6])
+        ).result;
+        const jobId = randomUUID();
+        const answer = await createJob({
+          job: jobId,
+          count: 3,
+          action: 'annotated-location',
+          installer: 6,
+        });
+        jobs.push(jobId);
+        const row = await adminRow('SELECT * FROM cc.jobs WHERE job_id=$1', [
+          jobId,
+        ]);
+        assert.equal(row.status, 'accepted');
+        assert.equal(row.type, 'deviceUpdate');
+        assert.equal(row.workflow, 'job_execution');
+        assert.equal(row.kind, 'device-update');
+        assert.equal(row.entity_type, 'device');
+        assert.equal(row.action, 'annotated-location');
+        assert.equal(row.config_path, `${jobId}/jobConfig.json`);
+        assert.equal(row.scope_kind, 'devices');
+        assert.equal(row.target_count, 3);
+        assert.deepEqual(row.target_org_unit_paths, ['/Schools/A']);
+        assert.equal(row.batch_count, null);
+        assert.match(row.display_id, /^UPD-\d{3,}$/);
+        assert.equal(row.batch_size, settings.jobBatchSize);
+        assert.equal(answer.jobId, jobId);
+        assert.equal(answer.displayId, row.display_id);
+        assert.equal(answer.batchSize, settings.jobBatchSize);
+        assert.equal(answer.batchConcurrency, settings.batchConcurrency);
+        assert.equal(answer.createdAt, row.created_at.toISOString());
+        assert.equal(await publications(jobId), 1);
+        // An empty target list means every entity, and the row names no count.
+        const allJob = randomUUID();
+        await createJob({ job: allJob, count: null, paths: null });
+        jobs.push(allJob);
+        const all = await adminRow('SELECT * FROM cc.jobs WHERE job_id=$1', [
+          allJob,
+        ]);
+        assert.equal(all.scope_kind, 'all-devices');
+        assert.equal(all.target_count, null);
+        assert.equal(all.action, null);
+        assert.equal(await publications(allJob), 1);
+      },
+    );
+
+    await check(
+      'G11: cc.create_job refuses a disabled principal, another version, and a missing start grant',
+      async () => {
+        await grant(requester, 'devices:bulk-actions');
+        await grant(requester, 'devices:write');
+        const before = await jobCount();
+        await admin(
+          'UPDATE cc.application_principals SET enabled=false WHERE id=$1',
+          [requester],
+        );
+        await rejectCode(createJob(), '22023');
+        await admin(
+          'UPDATE cc.application_principals SET enabled=true WHERE id=$1',
+          [requester],
+        );
+        await rejectCode(createJob({ version: 2 }), '22023');
+        await rejectCode(createJob({ version: 0 }), '22023');
+        // The type needs both write grants. One of the pair is not enough.
+        const half = await principal('half');
+        await grant(half, 'devices:bulk-actions');
+        await rejectCode(createJob({ actor: half }), '22023');
+        const other = await principal('half-two');
+        await grant(other, 'devices:write');
+        await rejectCode(createJob({ actor: other }), '22023');
+        // A grant of another customer does not open this customer.
+        const elsewhere = await principal('elsewhere');
+        await admin(
+          'INSERT INTO cc.application_grants(principal_id,action,scope) VALUES($1,$2,$3::jsonb),($1,$4,$3::jsonb)',
+          [
+            elsewhere,
+            'devices:bulk-actions',
+            JSON.stringify({ kind: 'district', customerId: otherCustomer }),
+            'devices:write',
+          ],
+        );
+        await rejectCode(createJob({ actor: elsewhere }), '22023');
+        assert.equal(await jobCount(), before, 'a refusal writes no job row');
+      },
+    );
+
+    await check(
+      'G12: cc.create_job refuses a type that cc.job_type_kinds holds no row for',
+      async () => {
+        await grant(requester, 'devices:bulk-actions');
+        await grant(requester, 'devices:write');
+        const before = await jobCount();
+        for (const type of [
+          'deviceStatus',
+          'deviceCommand',
+          'device-export',
+          'DeviceUpdate',
+        ]) {
+          await rejectDetail(createJob({ type }), 'job-type-unavailable');
+        }
+        assert.equal(await jobCount(), before, 'a refused type writes no job row');
+        const rows = await admin(
+          'SELECT count(*)::int AS n FROM cc.jobs WHERE type IS NOT NULL AND type<>$1',
+          ['deviceUpdate'],
+        );
+        assert.equal(rows[0].n, 0, 'no other type reaches a job row');
+        // The one row of the table is the type that the API registers.
+        const kinds = await admin(
+          'SELECT type,kind,entity_type,display_prefix,start_permissions,cancel_permission FROM cc.job_type_kinds ORDER BY type',
+        );
+        assert.deepEqual(kinds, [
+          {
+            type: 'deviceUpdate',
+            kind: 'device-update',
+            entity_type: 'device',
+            display_prefix: 'UPD',
+            start_permissions: ['devices:bulk-actions', 'devices:write'],
+            cancel_permission: 'jobs:manage',
+          },
+        ]);
+      },
+    );
+
+    await check(
+      'the action of a new-model job never changes after the insert, also for the table owner',
+      async () => {
+        await grant(requester, 'devices:bulk-actions');
+        await grant(requester, 'devices:write');
+        const jobId = randomUUID();
+        await createJob({ job: jobId, action: 'reboot' });
+        jobs.push(jobId);
+        await rejectCode(
+          admin('UPDATE cc.jobs SET action=$2 WHERE job_id=$1', [jobId, 'wipe-users']),
+          '22023',
+        );
+        await rejectCode(
+          admin('UPDATE cc.jobs SET action=NULL WHERE job_id=$1', [jobId]),
+          '22023',
+        );
+        // The action is written once, by the start call. No later writer fills it in.
+        const nullAction = randomUUID();
+        await createJob({ job: nullAction });
+        jobs.push(nullAction);
+        await rejectCode(
+          admin('UPDATE cc.jobs SET action=$2 WHERE job_id=$1', [
+            nullAction,
+            'reboot',
+          ]),
+          '22023',
+        );
+        // The three model columns of 040 stay write-once beside the new one.
+        await rejectCode(
+          admin('UPDATE cc.jobs SET type=$2 WHERE job_id=$1', [
+            nullAction,
+            'deviceStatus',
+          ]),
+          '22023',
+        );
+      },
+    );
+
+    await check(
+      'G13: cancel authority reads visibility, then the requester, then jobs:manage',
+      async () => {
+        const jobId = await makeJob();
+        const execution = await createExecution(jobId);
+        const display = (
+          await adminRow('SELECT display_id FROM cc.jobs WHERE job_id=$1', [jobId])
+        ).display_id;
+        const other = await principal('other');
+        // A person who sees nothing learns nothing.
+        await rejectDetail(cancelExecution({ actor: other, display }), 'job-not-found');
+        // A reader who is not the requester needs the type cancel grant.
+        await grant(other, 'jobs:read');
+        await rejectDetail(
+          cancelExecution({ actor: other, display }),
+          'cancel-not-permitted',
+        );
+        // The manager cancels another person's job.
+        const manager = await principal('manager');
+        await grant(manager, 'jobs:read');
+        await grant(manager, 'jobs:manage');
+        const answer = await cancelExecution({ actor: manager, display });
+        assert.equal(answer.outcome, 'requested');
+        assert.equal(answer.executionId, execution.executionId);
+        // A disabled requester is invisible, so the refusal is the missing job.
+        await admin(
+          'UPDATE cc.application_principals SET enabled=false WHERE id=$1',
+          [requester],
+        );
+        const second = await makeJob();
+        const secondDisplay = (
+          await adminRow('SELECT display_id FROM cc.jobs WHERE job_id=$1', [
+            second,
+          ])
+        ).display_id;
+        await rejectDetail(cancelExecution({ display: secondDisplay }), 'job-not-found');
+        await admin(
+          'UPDATE cc.application_principals SET enabled=true WHERE id=$1',
+          [requester],
+        );
+        // A header without a type keeps its own rule: this function never sees it.
+        const oldJob = await makeJob({ typed: false });
+        const oldDisplay = (
+          await adminRow('SELECT display_id FROM cc.jobs WHERE job_id=$1', [
+            oldJob,
+          ])
+        ).display_id;
+        await rejectDetail(cancelExecution({ display: oldDisplay }), 'job-not-found');
+        await rejectDetail(
+          cancelExecution({ display: 'UPD-999999' }),
+          'job-not-found',
+        );
+        await rejectCode(cancelExecution({ display: null }), '22023');
+      },
+    );
+
+    await check(
+      'G14: cancel states answer nothing-to-stop, job-finished, and a repeated request',
+      async () => {
+        // A job without an execution holds nothing to stop.
+        const empty = await makeJob();
+        const emptyDisplay = (
+          await adminRow('SELECT display_id FROM cc.jobs WHERE job_id=$1', [empty])
+        ).display_id;
+        await rejectDetail(
+          cancelExecution({ display: emptyDisplay }),
+          'nothing-to-stop',
+        );
+        // A terminal execution has finished.
+        const done = await makeJob();
+        const doneExecution = await createExecution(done);
+        await startStep(doneExecution.executionId, 'split');
+        await finishStep(doneExecution.executionId, 'split', 'succeeded');
+        await finalizeExecution(doneExecution.executionId, 'completed', 1, 0);
+        const doneDisplay = (
+          await adminRow('SELECT display_id FROM cc.jobs WHERE job_id=$1', [done])
+        ).display_id;
+        await rejectDetail(
+          cancelExecution({ display: doneDisplay }),
+          'job-finished',
+        );
+        // A live execution takes the request once, and a repeat writes nothing.
+        const live = await makeJob();
+        const liveExecution = await createExecution(live);
+        const liveDisplay = (
+          await adminRow('SELECT display_id FROM cc.jobs WHERE job_id=$1', [live])
+        ).display_id;
+        const before = await publications(live);
+        const first = await cancelExecution({ display: liveDisplay });
+        assert.deepEqual(first, {
+          outcome: 'requested',
+          executionId: liveExecution.executionId,
+        });
+        const afterFirst = await publications(live);
+        assert.equal(afterFirst, before + 1, 'a request adds one publication');
+        const stored = await adminRow(
+          'SELECT cancel_requested_at,cancel_requested_by FROM cc.job_executions WHERE execution_id=$1',
+          [liveExecution.executionId],
+        );
+        assert.ok(stored.cancel_requested_at, 'the request names a time');
+        assert.equal(stored.cancel_requested_by, requester);
+        const repeat = await cancelExecution({
+          actor: requester,
+          display: liveDisplay,
+        });
+        assert.deepEqual(repeat, {
+          outcome: 'repeated',
+          executionId: liveExecution.executionId,
+        });
+        assert.equal(
+          await publications(live),
+          afterFirst,
+          'a repeated request adds no publication',
+        );
+        const kept = await adminRow(
+          'SELECT cancel_requested_at,cancel_requested_by FROM cc.job_executions WHERE execution_id=$1',
+          [liveExecution.executionId],
+        );
+        assert.equal(
+          kept.cancel_requested_at.toISOString(),
+          stored.cancel_requested_at.toISOString(),
+          'a repeated request keeps the first time',
+        );
+      },
+    );
+
+    await check(
+      'G16: every tick SQL step leaves a new-model job, its execution, and its publications unchanged',
+      async () => {
+        const jobId = await makeJob();
+        const execution = await createExecution(jobId);
+        await startStep(execution.executionId, 'split');
+        const before = {
+          job: await jobText(jobId),
+          execution: await executionText(execution.executionId),
+          publications: await publications(jobId),
+          total: await jobCount(),
+        };
+        const display = (
+          await adminRow('SELECT display_id FROM cc.jobs WHERE job_id=$1', [jobId])
+        ).display_id;
+        for (const [name, text] of [
+          ['cc.recover_device_file_jobs', 'SELECT cc.recover_device_file_jobs($1)'],
+          ['cc.recover_user_attribute_jobs', 'SELECT cc.recover_user_attribute_jobs($1)'],
+          [
+            'cc.recover_user_schema_change_jobs',
+            'SELECT cc.recover_user_schema_change_jobs($1)',
+          ],
+          ['cc.admit_device_update_job', 'SELECT cc.admit_device_update_job($1)'],
+          ['cc.recover_job_batches', 'SELECT cc.recover_job_batches($1)'],
+          ['cc.start_job_batch_polls', 'SELECT cc.start_job_batch_polls($1)'],
+        ]) {
+          await call(`${text} AS result`, [customerId]);
+          assert.equal(
+            await jobText(jobId),
+            before.job,
+            `${name} changed the job row`,
+          );
+          assert.equal(
+            await executionText(execution.executionId),
+            before.execution,
+            `${name} changed the execution row`,
+          );
+          assert.equal(
+            await publications(jobId),
+            before.publications,
+            `${name} changed the publication count`,
+          );
+        }
+        await call('SELECT cc.expire_job_details() AS result');
+        assert.equal(await jobText(jobId), before.job, 'the expiry pass changed the job row');
+        assert.equal(
+          await executionText(execution.executionId),
+          before.execution,
+          'the expiry pass changed the execution row',
+        );
+        assert.equal(await jobCount(), before.total, 'a tick step writes no job row');
+        // The row still names the same display ID and a live status: nothing admitted or re-planned.
+        assert.equal(
+          (await adminRow('SELECT display_id,status FROM cc.jobs WHERE job_id=$1', [
+            jobId,
+          ])).display_id,
+          display,
+        );
+      },
+    );
+
     if (failures.length > 0) {
       process.stderr.write(
         `job executions: ${failures.length} failing checks: ${failures.join(', ')}\n`,

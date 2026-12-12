@@ -1,0 +1,139 @@
+id: job_execution
+namespace: campus.application
+# One execution of one job (design 6.2, slice 5 scope item 3). Kestra holds the orchestration only:
+# the step order, the parallel batches, the retries, the concurrency, and the end branch. The step
+# endpoint of the worker holds every decision (decision B).
+#
+# The API starts this flow with the three identities of design 6.4, and `begin` answers the
+# application execution ID that every later call carries.
+inputs:
+  - id: customerId
+    type: STRING
+  - id: jobId
+    type: STRING
+  - id: correlationId
+    type: STRING
+tasks:
+  - id: begin
+    type: io.kestra.plugin.core.http.Request
+    uri: '{{ envs.cc_worker_base_url }}/dispatch/job-step'
+    method: POST
+    contentType: application/json
+    headers:
+      Authorization: "Bearer {{ secret('CC_WORKER_DISPATCH_TOKEN') }}"
+    body: |
+      {{ {
+        "step": "begin",
+        "customerId": inputs.customerId,
+        "jobId": inputs.jobId,
+        "correlationId": inputs.correlationId,
+        "kestraExecutionId": execution.id
+      } | json }}
+    timeout: PT1H
+    options:
+      timeout:
+        connectTimeout: PT3S
+        readIdleTimeout: PT1H
+    retry:
+      type: constant
+      interval: PT5S
+      maxAttempts: 3
+      warningOnRetry: false
+  - id: split
+    type: io.kestra.plugin.core.http.Request
+    uri: '{{ envs.cc_worker_base_url }}/dispatch/job-step'
+    method: POST
+    contentType: application/json
+    headers:
+      Authorization: "Bearer {{ secret('CC_WORKER_DISPATCH_TOKEN') }}"
+    body: |
+      {{ {
+        "step": "split",
+        "customerId": inputs.customerId,
+        "jobId": inputs.jobId,
+        "correlationId": inputs.correlationId,
+        "executionId": fromJson(outputs.begin.body).executionId
+      } | json }}
+    timeout: PT1H
+    options:
+      timeout:
+        connectTimeout: PT3S
+        readIdleTimeout: PT1H
+    retry:
+      type: constant
+      interval: PT5S
+      maxAttempts: 3
+      warningOnRetry: false
+  - id: batches
+    type: io.kestra.plugin.core.flow.ForEach
+    values: '{{ fromJson(outputs.split.body).batches }}'
+    # The per-job limit of design section 12 Q6 and eng-lead ruling 5.
+    concurrencyLimit: 2
+    tasks:
+      - id: batch
+        type: io.kestra.plugin.core.flow.Subflow
+        namespace: campus.application
+        flowId: job_execution_batch
+        wait: true
+        transmitFailed: true
+        inputs:
+          customerId: '{{ inputs.customerId }}'
+          jobId: '{{ inputs.jobId }}'
+          correlationId: '{{ inputs.correlationId }}'
+          executionId: '{{ fromJson(outputs.begin.body).executionId }}'
+          batch: '{{ taskrun.value }}'
+          steps: '{{ fromJson(outputs.split.body).steps | json }}'
+  - id: finalize
+    type: io.kestra.plugin.core.http.Request
+    uri: '{{ envs.cc_worker_base_url }}/dispatch/job-step'
+    method: POST
+    contentType: application/json
+    headers:
+      Authorization: "Bearer {{ secret('CC_WORKER_DISPATCH_TOKEN') }}"
+    body: |
+      {{ {
+        "step": "finalize",
+        "customerId": inputs.customerId,
+        "jobId": inputs.jobId,
+        "correlationId": inputs.correlationId,
+        "executionId": fromJson(outputs.begin.body).executionId
+      } | json }}
+    timeout: PT1H
+    options:
+      timeout:
+        connectTimeout: PT3S
+        readIdleTimeout: PT1H
+    retry:
+      type: constant
+      interval: PT5S
+      maxAttempts: 3
+      warningOnRetry: false
+# The end branch of design 6.2 and eng-lead ruling 4. The spike showed that a `finally` block adds no
+# wait for the in-flight batches (record S1), so this flow holds an `errors` branch only.
+errors:
+  - id: finalizeFailed
+    type: io.kestra.plugin.core.http.Request
+    uri: '{{ envs.cc_worker_base_url }}/dispatch/job-step'
+    method: POST
+    contentType: application/json
+    headers:
+      Authorization: "Bearer {{ secret('CC_WORKER_DISPATCH_TOKEN') }}"
+    body: |
+      {{ {
+        "step": "finalize",
+        "customerId": inputs.customerId,
+        "jobId": inputs.jobId,
+        "correlationId": inputs.correlationId,
+        "executionId": fromJson(outputs.begin.body).executionId,
+        "failed": true
+      } | json }}
+    timeout: PT1H
+    options:
+      timeout:
+        connectTimeout: PT3S
+        readIdleTimeout: PT1H
+    retry:
+      type: constant
+      interval: PT5S
+      maxAttempts: 3
+      warningOnRetry: false

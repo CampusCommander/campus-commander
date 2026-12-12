@@ -75,6 +75,8 @@ export interface JobStepBeginAnswer {
 
 export interface JobStepSplitAnswer {
   readonly batches: number[];
+  /** The batched steps of the job type, in workflow order (slice 5 scope item 1). */
+  readonly steps: readonly JobStepName[];
 }
 
 export interface JobStepBatchAnswer {
@@ -276,7 +278,7 @@ export class JobStepFrame implements JobStepRunner {
         step,
         counts,
       ]);
-    return { batches: groups.map((_, index) => index) };
+    return { batches: groups.map((_, index) => index), steps: definition.steps };
   }
 
   /** Design 6.2 steps 2 and 2b. */

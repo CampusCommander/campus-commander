@@ -545,7 +545,12 @@ const jobStepFinalizeBody = () => ({
 test('the job step dispatch answers every step form with 200', async () => {
   const answers = [
     [{ executionId: randomUUID(), number: 2 }],
-    [{ batches: [0, 1] }],
+    [
+      {
+        batches: [0, 1],
+        steps: ['updateApiData', 'updateEntityCache'],
+      },
+    ],
     [{ outcome: 'succeeded', successCount: 2, failureCount: 1 }],
     [{ status: 'completed-with-errors', successCount: 2, failureCount: 1 }],
   ];

@@ -467,7 +467,10 @@ test(
       'begin adds one publication',
     );
     const split = await splitJob(job, executionId);
-    assert.deepEqual(split.body, { batches: [0, 1, 2] });
+    assert.deepEqual(split.body, {
+      batches: [0, 1, 2],
+      steps: ['updateApiData', 'updateEntityCache'],
+    });
     assert.equal(
       (await jobState(job.jobId)).publications.length,
       3,
@@ -601,7 +604,10 @@ test(
     });
     const { executionId } = await beginJob(job);
     const split = await splitJob(job, executionId);
-    assert.deepEqual(split.body, { batches: [0, 1] });
+    assert.deepEqual(split.body, {
+      batches: [0, 1],
+      steps: ['updateApiData', 'updateEntityCache'],
+    });
     assert.deepEqual(await batchOf(job, executionId, 'updateApiData', 0, 0), {
       status: 200,
       body: { outcome: 'succeeded', successCount: 2, failureCount: 0 },
@@ -691,7 +697,10 @@ test(
     const job = await createJob({ batchSize: 2 });
     const { executionId } = await beginJob(job);
     const split = await splitJob(job, executionId);
-    assert.deepEqual(split.body, { batches: [0, 1, 2] });
+    assert.deepEqual(split.body, {
+      batches: [0, 1, 2],
+      steps: ['updateApiData', 'updateEntityCache'],
+    });
     const claim = (batch, attempt) =>
       one('SELECT cc.claim_job_execution_batch($1,$2,$3,$4,$5) AS result', [
         customerId,
@@ -899,7 +908,10 @@ test(
   async () => {
     const job = await createJob({ items: [], batchSize: 2 });
     const { executionId } = await beginJob(job);
-    assert.deepEqual((await splitJob(job, executionId)).body, { batches: [] });
+    assert.deepEqual((await splitJob(job, executionId)).body, {
+        batches: [],
+        steps: ['updateApiData', 'updateEntityCache'],
+      });
     assert.deepEqual(await finalizeJob(job, executionId), {
       status: 200,
       body: { status: 'completed', successCount: 0, failureCount: 0 },

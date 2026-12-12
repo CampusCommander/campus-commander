@@ -77,5 +77,20 @@ export interface JobTypeDefinition {
   readonly handlers: Readonly<Partial<Record<JobStepName, JobStepHandler>>>;
 }
 
-/** The production registry of job types. It stays empty until a later slice moves a real type. */
-export const JOB_TYPES: ReadonlyMap<string, JobTypeDefinition> = new Map();
+/** The production registry of job types. It holds no test type (slice 4 ruling 2). */
+const registeredTypes = new Map<string, JobTypeDefinition>();
+
+/**
+ * The production registry of job types. It stays empty until a family module registers a type.
+ * A family module registers the types of its own family through `defineJobTypes`, so two family
+ * cards touch different files (eng-lead ruling 2026-12-12 04:40).
+ */
+export const JOB_TYPES: ReadonlyMap<string, JobTypeDefinition> = registeredTypes;
+
+/** The extension point of one family module. */
+export function defineJobTypes(
+  ...definitions: readonly JobTypeDefinition[]
+): void {
+  for (const definition of definitions)
+    registeredTypes.set(definition.type, definition);
+}

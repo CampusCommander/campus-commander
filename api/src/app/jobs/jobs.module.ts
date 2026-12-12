@@ -2,6 +2,7 @@ import { Module } from '@nestjs/common';
 import { AuthModule } from '../auth/auth.module';
 import { CacheModule } from '../cache/cache.module';
 import { ConfigurationModule } from '../configuration/configuration.module';
+import { ConfigurationService } from '../configuration/configuration.service';
 import { DatabaseService } from '../database/database.service';
 import { DatabaseModule } from '../database/database.module';
 import { DevicesModule } from '../devices/devices.module';
@@ -13,7 +14,9 @@ import { JobBatchCancel } from './job-batch-cancel';
 import { JobBatchReconcile } from './job-batch-reconcile';
 import { JobDetailLoader } from './job-detail-loader';
 import { JobDetailReads } from './job-detail-reads';
+import { JobExecutionCancel } from './job-execution-cancel';
 import { JobRouteSwitch } from './job-route-switch';
+import { JobStart } from './job-start';
 import { JobServiceModule } from './job-service.module';
 import { JobServiceProcess } from './job-service.process';
 import { JobSettingsController } from './job-settings.controller';
@@ -63,6 +66,29 @@ import { JobsService } from './jobs.service';
       inject: [DatabaseService, JobsService],
     },
     {
+      provide: JobExecutionCancel,
+      useFactory: (database: DatabaseService, jobs: JobsService) =>
+        new JobExecutionCancel({ database, jobs }),
+      inject: [DatabaseService, JobsService],
+    },
+    // The start path of the job execution pattern. No production source calls it in this card
+    // (slice 5 scope item 6), and the workflow registry holds no type.
+    {
+      provide: JobStart,
+      useFactory: (
+        database: DatabaseService,
+        orchestration: OrchestrationService,
+        configuration: ConfigurationService,
+      ) =>
+        new JobStart({
+          database,
+          orchestration,
+          location: configuration.deployment?.artifacts.location ?? '',
+          installerBatchConcurrency: configuration.jobBatchConcurrency,
+        }),
+      inject: [DatabaseService, OrchestrationService, ConfigurationService],
+    },
+    {
       provide: JobBatchReconcile,
       useFactory: (
         database: DatabaseService,
@@ -83,9 +109,23 @@ import { JobsService } from './jobs.service';
         jobs: JobsService,
         reads: JobDetailReads,
         batchCancel: JobBatchCancel,
+        executionCancel: JobExecutionCancel,
         batchReconcile: JobBatchReconcile,
-      ) => new JobRouteSwitch({ jobs, reads, batchCancel, batchReconcile }),
-      inject: [JobsService, JobDetailReads, JobBatchCancel, JobBatchReconcile],
+      ) =>
+        new JobRouteSwitch({
+          jobs,
+          reads,
+          batchCancel,
+          executionCancel,
+          batchReconcile,
+        }),
+      inject: [
+        JobsService,
+        JobDetailReads,
+        JobBatchCancel,
+        JobExecutionCancel,
+        JobBatchReconcile,
+      ],
     },
   ],
   exports: [JobsService],

@@ -601,7 +601,10 @@ test('split writes one batch file per slice and starts every step with the item 
     batchSize: 2,
   });
   const { executionId } = await beginRun(run);
-  assert.deepEqual(await splitRun(run, executionId), { batches: [0, 1] });
+  assert.deepEqual(await splitRun(run, executionId), {
+    batches: [0, 1],
+    steps: ['updateApiData', 'updateEntityCache'],
+  });
   for (const [batch, items] of [
     [0, run.items.slice(0, 2)],
     [1, run.items.slice(2)],
@@ -631,7 +634,10 @@ test('split writes one batch file per slice and starts every step with the item 
 test('split of an empty job answers no batch and starts the steps with no batch item', async () => {
   const run = await scenario({ items: [] });
   const { executionId } = await beginRun(run);
-  assert.deepEqual(await splitRun(run, executionId), { batches: [] });
+  assert.deepEqual(await splitRun(run, executionId), {
+    batches: [],
+    steps: ['updateApiData', 'updateEntityCache'],
+  });
   const steps = run.database.stateOf(executionId).steps;
   assert.deepEqual(
     steps.map((step) => [step.status, step.batchCount, step.batchesDone]),
