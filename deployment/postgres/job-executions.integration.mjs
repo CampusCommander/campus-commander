@@ -2155,7 +2155,7 @@ export async function qualifyJobExecutions({ runtime, migrator }) {
     // G13: the grants.
     // -------------------------------------------------------------------------------------------
     await check(
-      'the runtime role reads the three state tables, writes none, and PUBLIC holds none',
+      'G13: the runtime role reads the three state tables, writes none, and PUBLIC holds none',
       async () => {
         // Slice 10a ruling 1: the runtime role reads the three state tables directly, and every
         // write stays a function call.
