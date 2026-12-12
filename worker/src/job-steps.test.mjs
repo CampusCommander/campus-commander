@@ -85,6 +85,7 @@ function fakeDatabase(rows) {
   const failures = new Set();
   let numbers = 0;
   let writes = 0;
+  let inTransaction = false;
 
   const refuse = () => {
     const error = new Error('refused');
@@ -380,8 +381,12 @@ function fakeDatabase(rows) {
       return batchOf(executions.get(executionId), stepName, batch);
     },
     async query(text, values = []) {
+      if (text.includes('SET LOCAL idle_in_transaction_session_timeout')) {
+        calls.push({ name: 'idle-deadline-exempt', values, inTransaction });
+        return { rows: [] };
+      }
       if (text.includes('FROM cc.jobs')) {
-        calls.push({ name: 'jobs', values });
+        calls.push({ name: 'jobs', values, inTransaction });
         const row = jobs.get(values[0]);
         if (!row || row.customerId !== values[1]) return { rows: [] };
         return {
@@ -399,15 +404,21 @@ function fakeDatabase(rows) {
       }
       const name = /cc\.([a-z_]+)\(/.exec(text)?.[1];
       if (!name) throw new Error(`unexpected query ${text}`);
-      calls.push({ name, values });
+      calls.push({ name, values, inTransaction });
       return { rows: [{ result: run(name, values) }] };
     },
-    transaction(work) {
-      return work(this);
+    async transaction(work) {
+      inTransaction = true;
+      try {
+        return await work(this);
+      } finally {
+        inTransaction = false;
+      }
     },
     countOf(name) {
       return calls.filter((call) => call.name === name).length;
     },
+    calls,
   };
 }
 
@@ -1319,6 +1330,28 @@ test('R4: a finish that answers stale after the fence answers numeric zeros', as
     successCount: 0,
     failureCount: 0,
   });
+});
+
+test('R3: the publication transaction exempts its claim from the idle deadline', async () => {
+  const run = await scenario();
+  const { executionId } = await beginRun(run);
+  await splitRun(run, executionId);
+  await batchCall(run, executionId, 'updateApiData', 0, 0);
+  await batchCall(run, executionId, 'updateEntityCache', 0, 0);
+  const inside = run.database.calls.filter((call) => call.inTransaction);
+  // The exemption is the first statement of the one transaction that spans the canonical write.
+  assert.equal(inside[0]?.name, 'idle-deadline-exempt');
+  assert.equal(
+    inside.filter((call) => call.name === 'idle-deadline-exempt').length,
+    2,
+    'one exemption for each publication transaction',
+  );
+  assert.equal(
+    inside.findIndex((call) => call.name === 'claim_job_execution_batch') >
+      inside.findIndex((call) => call.name === 'idle-deadline-exempt'),
+    true,
+    'the exemption precedes the claim of the publication transaction',
+  );
 });
 
 test('R3: a canonical file that appears during apply supplies the finished counts', async () => {

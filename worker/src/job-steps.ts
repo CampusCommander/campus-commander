@@ -803,8 +803,10 @@ export class JobStepFrame implements JobStepRunner {
       request.step,
       request.batch,
     );
-    // The design 4.3 claim fence stays held through publication (R3): a higher attempt waits.
+    // The design 4.3 claim fence stays held through publication (R3): a higher attempt waits, so
+    // the transaction must outlive the pool idle deadline; a closed session still ends the claim.
     return await this.options.database.transaction(async (tx) => {
+      await tx.query('SET LOCAL idle_in_transaction_session_timeout = 0');
       const fence = await this.claim(request, tx);
       const recorded = recordedAnswer(fence);
       if (recorded) return recorded;
