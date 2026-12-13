@@ -321,21 +321,68 @@ class DeviceIssueStep extends DeviceStep implements JobExternalStep {
     const commandType = commandTypes[action];
     if (!commandActions.has(action) || commandType === undefined)
       throw new Error('The device command action is invalid.');
+    const window = longCommands.has(action)
+      ? LONG_COMMAND_WINDOW_MS
+      : COMMAND_WINDOW_MS;
+    // The write-ahead journal of this round (review round 1, R1). It holds every request that
+    // left the worker and every answer that arrived, so a retry settles them instead of sending
+    // the command a second time (ruling Q8).
+    const journal = context.journal;
+    const snapshot =
+      journal === undefined
+        ? { sent: new Set<string>(), answers: new Map<string, JobItemValue>() }
+        : await journal.read();
+    const values = new Map<string, JobItemValue>();
+    const toSend: JobItem[] = [];
+    for (const item of group) {
+      const deviceId = deviceIdOf(item);
+      const answered = snapshot.answers.get(deviceId);
+      if (answered !== undefined) {
+        values.set(deviceId, answered);
+        continue;
+      }
+      // A request that left without an answer never goes out again. The explicit uncertain
+      // outcome keeps the device out of every later round of the execution.
+      if (snapshot.sent.has(deviceId)) {
+        values.set(deviceId, { error: 'ambiguous' });
+        continue;
+      }
+      toSend.push(item);
+    }
+    if (toSend.length === 0) return commandArrays(group, values);
+    // A cancel stops every issue that did not leave the worker (design 6.2, card ruling 8). The
+    // recorded items keep their answers and an uncertain sent item stays ambiguous (review R2).
+    if (context.cancelRequested === true) {
+      for (const item of toSend)
+        values.set(deviceIdOf(item), { error: 'cancelled' });
+      return commandArrays(group, values);
+    }
     // The connection read of this round runs before every Google call (card 6a scope item 3).
     const connection = await this.connection(context);
-    if (connection.outcome !== 'ready')
-      return connectionChanged(group, connection.outcome);
+    if (connection.outcome !== 'ready') {
+      for (const item of toSend)
+        values.set(deviceIdOf(item), {
+          error: 'connection-changed',
+          connection: connection.outcome,
+        });
+      return commandArrays(group, values);
+    }
     let credential: DelegatedCredential;
     try {
       credential = this.open(connection, context.customerId);
     } catch {
-      return connectionChanged(group, 'connection-changed');
+      for (const item of toSend)
+        values.set(deviceIdOf(item), {
+          error: 'connection-changed',
+          connection: 'connection-changed',
+        });
+      return commandArrays(group, values);
     }
     const observedAt = new Map<string, Date>();
     const result = await this.dependencies.reader.issueDeviceCommands(
       credential,
       context.customerId,
-      group.map((item) => ({
+      toSend.map((item) => ({
         deviceId: deviceIdOf(item),
         // The command type of the job action. No command carries a payload (D6).
         commandType,
@@ -343,54 +390,65 @@ class DeviceIssueStep extends DeviceStep implements JobExternalStep {
       context.signal,
       {
         ...this.callOptions(connection),
-        onResponse: (event) => {
-          if (event.outcome.kind === 'success')
-            observedAt.set(event.id, this.now());
+        // The journal write precedes the transport, so a crashed or failed call leaves the sent
+        // IDs on disk and the retry sends no second command (review round 1, R1).
+        onSend: async (requestIds: readonly string[]) => {
+          if (journal !== undefined) await journal.sent(requestIds);
+        },
+        onResponse: async (event) => {
+          // An aborted part is a stopped call, never a Google answer.
+          if (
+            event.outcome.kind === 'failed' &&
+            event.outcome.failure.kind === 'aborted'
+          )
+            return;
+          const stamp = this.now();
+          observedAt.set(event.id, stamp);
+          const value =
+            event.outcome.kind === 'success'
+              ? commandEntry(
+                  event.id,
+                  event.outcome.page.commandId,
+                  null,
+                  stamp,
+                  window,
+                )
+              : commandEntry(
+                  event.id,
+                  null,
+                  event.outcome.failure,
+                  stamp,
+                  window,
+                );
+          values.set(event.id, value);
+          if (journal !== undefined) await journal.answered(event.id, value);
         },
       },
     );
     const completedAt = this.now();
-    const window = longCommands.has(action)
-      ? LONG_COMMAND_WINDOW_MS
-      : COMMAND_WINDOW_MS;
-    const arrays: JobStepArrays = { success: [], failure: [] };
-    const issued: JobItem[] = [];
-    for (const item of group) {
+    for (const item of toSend) {
       const deviceId = deviceIdOf(item);
+      if (values.has(deviceId)) continue;
+      // The aggregated answer covers a reader double that fires no response hook, and an item
+      // that the reader did not answer is uncertain: it left, or its request did.
       const pages = result.succeeded.get(deviceId);
-      const { outcome } = classifyWrite(
-        trackedCommand(
-          deviceId,
-          pages?.[pages.length - 1]?.commandId ?? null,
-          result.failed.get(deviceId) ?? null,
-        ),
-        null,
-        true,
-        true,
-      );
-      const stamp = observedAt.get(deviceId) ?? completedAt;
-      // An accepted command waits for its polls (design 5.5, ruling Q8).
-      if (outcome.outcome === 'issued') {
-        issued.push({
-          [deviceId]: {
-            commandId: outcome.commandId ?? null,
-            commandState: 'pending-delivery',
-            observedAt: stamp.toISOString(),
-            pollAfter: new Date(
-              stamp.getTime() + COMMAND_POLL_AFTER_MS,
-            ).toISOString(),
-            pollDeadlineAt: new Date(stamp.getTime() + window).toISOString(),
-            pollCount: 0,
-          },
-        });
+      const failure = result.failed.get(deviceId) ?? null;
+      if (pages === undefined && failure === null) {
+        values.set(deviceId, { error: 'ambiguous' });
         continue;
       }
-      arrays.failure.push({
-        [deviceId]: failureValue(outcome.outcomeReason ?? 'unknown', outcome),
-      });
+      values.set(
+        deviceId,
+        commandEntry(
+          deviceId,
+          pages?.[pages.length - 1]?.commandId ?? null,
+          failure,
+          observedAt.get(deviceId) ?? completedAt,
+          window,
+        ),
+      );
     }
-    if (issued.length > 0) arrays.issued = issued;
-    return arrays;
+    return commandArrays(group, values);
   }
 }
 
@@ -999,6 +1057,64 @@ function trackedCommand(
     final: failure,
     settled: true,
   };
+}
+
+/**
+ * The entry of one command answer (review round 1, R1). An accepted command keeps its ID and the
+ * poll schedule of the watch window; a definite refusal keeps its code. An answer that no part
+ * settled is uncertain, so it never reads as a success and never sends a second command.
+ */
+function commandEntry(
+  deviceId: string,
+  commandId: string | null,
+  failure: BatchFailure | null,
+  stamp: Date,
+  window: number,
+): JobItemValue {
+  const { outcome } = classifyWrite(
+    trackedCommand(deviceId, commandId, failure),
+    null,
+    true,
+    true,
+  );
+  if (outcome.outcome === 'issued') {
+    return {
+      commandId: outcome.commandId ?? null,
+      commandState: 'pending-delivery',
+      observedAt: stamp.toISOString(),
+      pollAfter: new Date(
+        stamp.getTime() + COMMAND_POLL_AFTER_MS,
+      ).toISOString(),
+      pollDeadlineAt: new Date(stamp.getTime() + window).toISOString(),
+      pollCount: 0,
+    };
+  }
+  // An item that no request carried, or an answer that could not be read, is uncertain. The
+  // results file names it `ambiguous`, as the issue path always did (design section 8).
+  const code =
+    outcome.outcome === 'pending' || outcome.outcome === 'skipped'
+      ? 'ambiguous'
+      : (outcome.outcomeReason ?? 'unknown');
+  return failureValue(code, outcome);
+}
+
+/** Assemble the answer of one command issue round: a failure entry or an `issued` entry each. */
+function commandArrays(
+  group: readonly JobItem[],
+  values: ReadonlyMap<string, JobItemValue>,
+): JobStepArrays {
+  const arrays: JobStepArrays = { success: [], failure: [] };
+  const issued: JobItem[] = [];
+  for (const item of group) {
+    const deviceId = deviceIdOf(item);
+    const value = values.get(deviceId);
+    if (value === undefined)
+      throw new Error('The command answer holds no item of its round.');
+    if (typeof value['error'] === 'string')
+      arrays.failure.push({ [deviceId]: value });
+    else issued.push({ [deviceId]: value });
+  }
+  return issued.length === 0 ? arrays : { ...arrays, issued };
 }
 
 /** The wait of the poll schedule at one poll count (command design section 4 step 7). */
