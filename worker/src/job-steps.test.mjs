@@ -527,13 +527,13 @@ async function scenario(over = {}) {
   });
   if (over.writeConfig !== false) {
     const baseConfig = echoJobConfig({
-          jobId,
-          customerId,
-          batchSize,
-          roundSize,
-          items,
-          correlationId,
-        });
+      jobId,
+      customerId,
+      batchSize,
+      roundSize,
+      items,
+      correlationId,
+    });
     await store.writeJson(
       `${jobId}/jobConfig.json`,
       over.config ??
@@ -621,7 +621,11 @@ const stateNames = (database) =>
 test('begin answers the execution and a repeat answers the same row', async () => {
   const run = await scenario();
   const first = await beginRun(run, 'kestra-begin-1');
-  assert.deepEqual(Object.keys(first).sort(), ['before', 'executionId', 'number']);
+  assert.deepEqual(Object.keys(first).sort(), [
+    'before',
+    'executionId',
+    'number',
+  ]);
   assert.equal(first.number, 1);
   assert.deepEqual(first.before, []);
   const second = await beginRun(run, 'kestra-begin-1');
@@ -2740,9 +2744,7 @@ test('S5: a single step runs as batch 0 with one item and a replay answers its f
     'the step finishes at finalize, and the one batch is done',
   );
   assert.deepEqual(
-    run.database
-      .stateOf(executionId)
-      .batches.get('readSource:0').itemCount,
+    run.database.stateOf(executionId).batches.get('readSource:0').itemCount,
     1,
   );
   const file = await run.store.readJson(
@@ -2787,9 +2789,7 @@ test('S6: afterFor selects the after steps and an unselected step ends skipped',
         answer() {
           ran.push('aggregateDataset');
           return {
-            success: [
-              { 'export.csv': { rows: 1, columns: 2, sizeBytes: 32 } },
-            ],
+            success: [{ 'export.csv': { rows: 1, columns: 2, sizeBytes: 32 } }],
             failure: [],
           };
         },
@@ -2869,7 +2869,11 @@ test('S6: afterFor selects the after steps and an unselected step ends skipped',
     JOB_RESULTS_MAX_BYTES,
   );
   assert.equal(sheetFile.status, 'failed');
-  assert.deepEqual(sheetFile.failure, [], 'results.json holds the data step arrays');
+  assert.deepEqual(
+    sheetFile.failure,
+    [],
+    'results.json holds the data step arrays',
+  );
 });
 
 /**
@@ -2903,11 +2907,14 @@ test('S7: a cancelled single step answers zero counts and ends the execution can
   for (const step of ['updateApiData', 'updateEntityCache'])
     await batchCall(run, executionId, step, 0, 0);
   run.database.cancel(executionId);
-  assert.deepEqual(await batchCall(run, executionId, 'aggregateDataset', 0, 0), {
-    outcome: 'cancelled',
-    successCount: 0,
-    failureCount: 0,
-  });
+  assert.deepEqual(
+    await batchCall(run, executionId, 'aggregateDataset', 0, 0),
+    {
+      outcome: 'cancelled',
+      successCount: 0,
+      failureCount: 0,
+    },
+  );
   assert.equal(called, false, 'the cancelled step runs no handler');
   assert.deepEqual(
     await run.store.readJson(
@@ -2926,7 +2933,11 @@ test('S7: a cancelled single step answers zero counts and ends the execution can
     JOB_RESULTS_MAX_BYTES,
   );
   assert.equal(file.status, 'cancelled');
-  assert.equal('outputs' in file, false, 'a cancelled export writes no outputs');
+  assert.equal(
+    'outputs' in file,
+    false,
+    'a cancelled export writes no outputs',
+  );
   const step = run.database
     .stateOf(executionId)
     .steps.find((entry) => entry.name === 'aggregateDataset');

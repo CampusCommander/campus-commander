@@ -464,7 +464,11 @@ test(
     const job = await createJob({ batchSize: 2, roundSize: 2 });
     const before = await jobState(job.jobId);
     const begin = await beginJob(job);
-    assert.deepEqual(Object.keys(begin).sort(), ['before', 'executionId', 'number']);
+    assert.deepEqual(Object.keys(begin).sort(), [
+      'before',
+      'executionId',
+      'number',
+    ]);
     assert.equal(begin.number, 1);
     const executionId = begin.executionId;
     assert.equal(

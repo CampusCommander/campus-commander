@@ -98,9 +98,7 @@ function fakeDatabase(rows) {
       const held = new Map(rows.map((row) => [row.device_id, row]));
       const ids = values[1];
       return {
-        rows: ids
-          .map((id) => held.get(id))
-          .filter((row) => row !== undefined),
+        rows: ids.map((id) => held.get(id)).filter((row) => row !== undefined),
       };
     },
   };
@@ -183,7 +181,16 @@ async function harness(options = {}) {
     },
     batches: () => batches,
   });
-  return { jobId, executionId, store, database, drive, definition, context, files };
+  return {
+    jobId,
+    executionId,
+    store,
+    database,
+    drive,
+    definition,
+    context,
+    files,
+  };
 }
 
 /** The buildExport handler of one definition. */
@@ -222,7 +229,9 @@ test('the type holds buildExport and the after steps of the format', () => {
   assert.deepEqual(definition.steps, ['buildExport']);
   assert.equal(definition.resultStep, 'buildExport');
   assert.deepEqual(definition.after, ['aggregateDataset', 'writeSheet']);
-  assert.deepEqual(definition.afterFor({ format: 'csv' }), ['aggregateDataset']);
+  assert.deepEqual(definition.afterFor({ format: 'csv' }), [
+    'aggregateDataset',
+  ]);
   assert.deepEqual(definition.afterFor({ format: 'sheet' }), [
     'aggregateDataset',
     'writeSheet',
@@ -288,7 +297,13 @@ test('buildExport renders a report with the stored columns and the grid text', a
   const run = await harness({
     devices: [row],
     purpose: 'report',
-    columns: ['serialNumber', 'status', 'lastContact', 'battery', 'autoUpdateThrough'],
+    columns: [
+      'serialNumber',
+      'status',
+      'lastContact',
+      'battery',
+      'autoUpdateThrough',
+    ],
   });
   const answer = await buildOf(run.definition).sendRound(
     [{ 'device-0': {} }],
@@ -390,7 +405,10 @@ test('a worst row takes 19,390 bytes at most and every limit writes', async () =
 
 test('an empty export writes the header row only', async () => {
   const run = await harness();
-  const answer = await aggregateOf(run.definition).run(run.context, run.files(0));
+  const answer = await aggregateOf(run.definition).run(
+    run.context,
+    run.files(0),
+  );
   const facts = answer.success[0][EXPORT_FILE_NAME];
   assert.equal(facts.rows, 0);
   assert.equal(facts.columns, DEVICE_EDIT_TEMPLATE_HEADERS.length);
@@ -414,7 +432,10 @@ test('an export past the cap answers export-too-large and keeps no file', async 
   assert.deepEqual(first.failure, [
     { aggregateDataset: { error: 'export-too-large' } },
   ]);
-  assert.equal(await narrow.store.exists(exportPath(narrow.jobId, narrow.executionId)), false);
+  assert.equal(
+    await narrow.store.exists(exportPath(narrow.jobId, narrow.executionId)),
+    false,
+  );
 
   // A row above the cap refuses after the header and removes the partial file.
   const run = await harness({ maxBytes: 200 });
@@ -439,13 +460,19 @@ test('an export past the cap answers export-too-large and keeps no file', async 
 
 test('aggregateDataset keeps the one file when a retry finds it', async () => {
   const run = await harness();
-  const first = await aggregateOf(run.definition).run(run.context, run.files(0));
+  const first = await aggregateOf(run.definition).run(
+    run.context,
+    run.files(0),
+  );
   const path = exportPath(run.jobId, run.executionId);
   const stream = await run.store.openRead(path);
   const chunks = [];
   for await (const chunk of stream) chunks.push(chunk);
   const before = Buffer.concat(chunks);
-  const second = await aggregateOf(run.definition).run(run.context, run.files(0));
+  const second = await aggregateOf(run.definition).run(
+    run.context,
+    run.files(0),
+  );
   assert.deepEqual(second, first);
   const again = await run.store.openRead(path);
   const after = [];
@@ -462,10 +489,7 @@ test('writeSheet creates one Sheet with the tab, the TEXT format, and the CSV ro
   const answer = await build.sendRound([{ 'device-0': {} }], run.context);
   await writeBatch(run, 0, answer);
   await aggregateOf(run.definition).run(run.context, run.files(1));
-  const sheet = await sheetOf(run.definition).run(
-    run.context,
-    run.files(1),
-  );
+  const sheet = await sheetOf(run.definition).run(run.context, run.files(1));
   assert.equal(sheet.failure.length, 0);
   const [spreadsheetId] = Object.keys(sheet.success[0]);
   assert.equal(spreadsheetId, 'fixture-sheet');
@@ -484,9 +508,7 @@ test('writeSheet creates one Sheet with the tab, the TEXT format, and the CSV ro
     },
   ]);
   assert.equal(run.drive.calls.wrote.title, GOOGLE_SHEET_TAB_TITLE);
-  assert.deepEqual(run.drive.calls.rows[0], [
-    ...DEVICE_EDIT_TEMPLATE_HEADERS,
-  ]);
+  assert.deepEqual(run.drive.calls.rows[0], [...DEVICE_EDIT_TEMPLATE_HEADERS]);
   assert.equal(run.drive.calls.rows.length, 2);
   // The credential and the frozen subject reach the factory.
   assert.equal(run.drive.calls.access.length, 1);
@@ -533,10 +555,17 @@ test('writeSheet answers drive-unavailable when the credential cannot mint', asy
     },
     DEVICE_EXPORT_MAX_BYTES,
   );
-  const answer = await sheetOf(definition).run({
-    ...run.context,
-    options: { ...run.context.options, format: 'sheet', driveSubject: 'person@example.org' },
-  }, run.files(1));
+  const answer = await sheetOf(definition).run(
+    {
+      ...run.context,
+      options: {
+        ...run.context.options,
+        format: 'sheet',
+        driveSubject: 'person@example.org',
+      },
+    },
+    run.files(1),
+  );
   assert.deepEqual(answer.failure, [
     { writeSheet: { error: 'drive-unavailable' } },
   ]);

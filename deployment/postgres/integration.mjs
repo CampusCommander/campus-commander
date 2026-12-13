@@ -20,6 +20,7 @@ import { qualifyEntityEntries } from './entity-entries.integration.mjs';
 import { qualifyJobsApi } from './jobs-api.integration.mjs';
 import { qualifyJobService } from './job-service.integration.mjs';
 import { qualifyDeviceExportImport } from './device-export-import.integration.mjs';
+import { qualifyExportJobs } from './export-jobs.integration.mjs';
 import { qualifyJobBatches } from './job-batches.integration.mjs';
 import { qualifyJobPlanner } from './job-planner.integration.mjs';
 import { qualifyJobBatchDispatch } from './job-batch-dispatch.integration.mjs';
@@ -783,6 +784,13 @@ try {
       close,
       issuer,
       password,
+    })),
+  );
+  results.push(
+    ...(await qualifyExportJobs({
+      runtime,
+      migrator: migrators[0],
+      issuer,
     })),
   );
   results.push(

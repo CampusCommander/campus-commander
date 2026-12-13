@@ -149,10 +149,7 @@ export interface JobVerifyStep {
  * covers it.
  */
 export interface JobSingleStep {
-  run(
-    context: JobStepContext,
-    files: JobStepFiles,
-  ): Promise<JobStepArrays>;
+  run(context: JobStepContext, files: JobStepFiles): Promise<JobStepArrays>;
 }
 
 /** One batchResults file of one step, or null when that step wrote none. */

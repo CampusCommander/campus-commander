@@ -785,7 +785,8 @@ export class JobStepFrame implements JobStepRunner {
     for (const step of definition.after ?? [])
       if (
         !after.includes(step) &&
-        execution.steps.find((entry) => entry.name === step)?.status === 'pending'
+        execution.steps.find((entry) => entry.name === step)?.status ===
+          'pending'
       )
         await this.state('cc.finish_job_execution_step', [
           request.customerId,
@@ -896,7 +897,11 @@ export class JobStepFrame implements JobStepRunner {
       const cancelled =
         status === 'cancelled' ||
         arrays.failure.some((entry) => failureCode(entry) === 'cancelled');
-      for (const step of [...definition.steps, ...beforeSteps(definition), ...after]) {
+      for (const step of [
+        ...definition.steps,
+        ...beforeSteps(definition),
+        ...after,
+      ]) {
         const view = execution.steps.find((entry) => entry.name === step);
         if (view?.status !== 'running') continue;
         await this.state('cc.finish_job_execution_step', [

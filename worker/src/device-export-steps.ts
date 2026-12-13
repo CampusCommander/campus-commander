@@ -376,7 +376,8 @@ class AggregateDatasetStep implements JobSingleStep {
         maxBytes,
       );
     } catch (error) {
-      if (tooLarge) return failureAnswer(AGGREGATE, { error: 'export-too-large' });
+      if (tooLarge)
+        return failureAnswer(AGGREGATE, { error: 'export-too-large' });
       if (!isExistingFile(error)) throw error;
     }
     return {
@@ -420,11 +421,7 @@ class WriteSheetStep implements JobSingleStep {
     const purpose = purposeOf(context.options);
     const displayId = jobDisplayIdSchema.safeParse(context.displayId);
     if (!displayId.success) throw new Error('The job holds no display ID.');
-    const title = deviceExportFileName(
-      purpose,
-      displayId.data,
-      'sheet',
-    );
+    const title = deviceExportFileName(purpose, displayId.data, 'sheet');
     const headers = headersOf(context.options);
     await files.store.writeJson(
       intentPath,
@@ -518,7 +515,8 @@ function exportOutputs(context: {
   options: Readonly<Record<string, unknown>>;
   stepResults: ReadonlyMap<JobStepName, JobStepArrays>;
 }): Record<string, unknown> {
-  const file = context.stepResults.get(AGGREGATE)?.success[0]?.[EXPORT_FILE_NAME];
+  const file =
+    context.stepResults.get(AGGREGATE)?.success[0]?.[EXPORT_FILE_NAME];
   const parsed = exportFileSchema.safeParse(file);
   if (!parsed.success) return {};
   const format = formatOf(context.options);
@@ -556,13 +554,10 @@ async function* stagedRows(
     exportPath(context.jobId, context.executionId),
   );
   for await (const chunk of stream) {
-    for (const record of reader.push(
-      decoder.decode(chunk, { stream: true }),
-    ))
+    for (const record of reader.push(decoder.decode(chunk, { stream: true })))
       yield record.cells;
   }
-  for (const record of reader.push(decoder.decode()))
-    yield record.cells;
+  for (const record of reader.push(decoder.decode())) yield record.cells;
   for (const record of reader.end()) yield record.cells;
 }
 
@@ -594,9 +589,7 @@ function purposeOf(
 }
 
 /** The format of one export job (design section 1). */
-function formatOf(
-  options: Readonly<Record<string, unknown>>,
-): 'csv' | 'sheet' {
+function formatOf(options: Readonly<Record<string, unknown>>): 'csv' | 'sheet' {
   return options['format'] === 'sheet' ? 'sheet' : 'csv';
 }
 
@@ -635,7 +628,8 @@ function timestampText(value: unknown): string | null {
 /** A timestamp that the device row always holds. */
 function requiredTimestampText(value: unknown): string {
   const text = timestampText(value);
-  if (text === null) throw new Error('The device export row holds no timestamp.');
+  if (text === null)
+    throw new Error('The device export row holds no timestamp.');
   return text;
 }
 

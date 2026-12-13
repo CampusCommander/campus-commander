@@ -16,10 +16,7 @@ import {
   personDriveClient,
   validateServiceAccount,
 } from '@campus/google-connection';
-import {
-  createJobFileStore,
-  batchResultsPath,
-} from '@campus/job-files';
+import { createJobFileStore, batchResultsPath } from '@campus/job-files';
 import {
   DEVICE_EDIT_TEMPLATE_COLUMNS,
   DEVICE_EDIT_TEMPLATE_HEADERS,
@@ -780,9 +777,7 @@ test('a Sheet export writes the data set to the mock Drive', async () => {
   assert.equal(answer.file.columns, DEVICE_EDIT_TEMPLATE_COLUMNS.length);
   assert.equal(answer.file.rows, rows.length);
   // One batch read the three devices in order, and one credential read served the Sheet.
-  assert.deepEqual(database.calls.read, [
-    rows.map((row) => row.device_id),
-  ]);
+  assert.deepEqual(database.calls.read, [rows.map((row) => row.device_id)]);
   assert.equal(database.calls.connection.length, 1);
   assert.equal(aggregate.rows, rows.length);
   // The export opened one Drive client as the person of the job (design section 6, step 4).

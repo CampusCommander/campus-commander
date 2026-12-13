@@ -739,8 +739,8 @@ export async function qualifyDeviceExportImport({
         jobs.push(created.receipt.jobId);
         assert.equal(created.outcome, 'created');
         // The new export type reads the real PostgreSQL rows and writes the CSV of the job folder
-// (`exportPath`, decision F). The database is the production one; the handlers take a temporary
-// job root and no Google client (scope items 3 and 4).
+        // (`exportPath`, decision F). The database is the production one; the handlers take a temporary
+        // job root and no Google client (scope items 3 and 4).
         const root = await mkdtemp(join(tmpdir(), 'cc-export-'));
         const store = await createJobFileStore({ location: root });
         const jobId = randomUUID();

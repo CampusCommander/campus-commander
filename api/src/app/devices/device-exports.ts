@@ -193,10 +193,7 @@ function executionOf(result: Record<string, unknown>): ExportExecution {
 }
 
 /** The size of one published export, from its store entry (decision F keeps the file). */
-async function exportSize(
-  files: ExportsFiles,
-  path: string,
-): Promise<number> {
+async function exportSize(files: ExportsFiles, path: string): Promise<number> {
   const size = await files.size(path);
   if (!Number.isSafeInteger(size) || size < 0)
     throw new Error('The export file holds no size.');
@@ -310,12 +307,16 @@ export class DeviceExports {
       );
     }
     if (!result)
-      throw new ServiceUnavailableException({ reason: 'job-store-unavailable' });
+      throw new ServiceUnavailableException({
+        reason: 'job-store-unavailable',
+      });
     if (result['outcome'] !== 'created') deviceExportFunctionError(result);
     const receipt = createAnswer.receipt(result);
     const kept = result['devices'];
     if (!Array.isArray(kept) || kept.some((id) => typeof id !== 'string'))
-      throw new ServiceUnavailableException({ reason: 'job-store-unavailable' });
+      throw new ServiceUnavailableException({
+        reason: 'job-store-unavailable',
+      });
     const targetCount = kept.length === 0 ? null : kept.length;
     const start: JobStartInput = {
       session,
@@ -424,10 +425,7 @@ export class DeviceExports {
       throw new ServiceUnavailableException({ reason: 'storage-unavailable' });
     }
     return {
-      name: deviceExportFileName(
-        purpose,
-        jobDisplayIdSchema.parse(displayId),
-      ),
+      name: deviceExportFileName(purpose, jobDisplayIdSchema.parse(displayId)),
       sizeBytes,
       stream,
     };
