@@ -152,6 +152,14 @@ export interface JobTypeDefinition {
   readonly steps: readonly JobStepName[];
   /** The step whose batchResults files `finalize` concatenates into results.json. */
   readonly resultStep: JobStepName;
+  /**
+   * The step whose batchResults files hold the recorded item outcomes that stand in for the
+   * result step when the result step wrote no file for a batch (review round 3, R7). A write type
+   * sets it to its data step, so a confirmed Google success stays a success and an unresolved
+   * `unknown` stays `unknown` when verification stopped before its file. A type whose successes
+   * mean cache application (the sync family) sets none, so an unapplied item stays a failure.
+   */
+  readonly recordedOutcomeStep?: JobStepName;
   readonly handlers: Readonly<Partial<Record<JobStepName, JobStepHandler>>>;
   /**
    * The finish event of one execution. The frame calls it once, after the `finalize` call that

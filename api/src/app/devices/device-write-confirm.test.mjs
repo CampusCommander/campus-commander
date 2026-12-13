@@ -113,11 +113,14 @@ const jobStartOf = (over = {}) => {
   return {
     calls,
     // The capacity surface of the production `JobStart` (review round 1 R4). A test pins the bytes
-    // and the cap, so the refusal check is deterministic without a large jobConfig.
+    // and the cap, so the refusal check is deterministic without a large jobConfig. The results
+    // bound is inert by default and a test pins it for the R4c refusal (review round 3).
     maximumJobConfigBytes: over.maximumJobConfigBytes ?? 256 * 1024 * 1024,
+    maximumJobResultsBytes: over.maximumJobResultsBytes ?? 1024 * 1024 * 1024,
     jobConfigBytes:
       over.jobConfigBytes ??
       ((input) => Buffer.byteLength(JSON.stringify(input), 'utf8')),
+    resultBytesUpperBound: over.resultBytesUpperBound ?? (() => 0),
     async create(client, input) {
       calls.create.push({ client, input });
       if (over.create instanceof Error) throw over.create;
@@ -685,6 +688,112 @@ test('R4a: the exact stored bytes fit and one byte less refuses before the row',
     return true;
   });
   assert.deepEqual(short.inputs, []);
+  assert.equal(
+    shortDatabase.calls.some((call) => call.text.includes('cc.create_job')),
+    false,
+  );
+  assert.equal(
+    shortDatabase.calls.some((call) =>
+      call.text.includes('cc.link_device_write_job'),
+    ),
+    false,
+  );
+  assert.deepEqual(shortDatabase.steps, ['begin', 'rollback']);
+});
+
+test('R4c: the aggregate results bound refuses before the job row and the link', async () => {
+  // Review round 3 R4c. The confirmation measures the aggregate results file together with the
+  // jobConfig. An exact-fit results bound commits; one byte less refuses 413 inside the
+  // transaction, before `cc.create_job` and the preview link.
+  const routes = () => [
+    begin({ outcome: 'ready' }),
+    preview('annotated-location'),
+    settings(),
+    changes([{ field: 'notes', mode: 'set', value: 'New note' }]),
+    fields([
+      {
+        ordinal: 0,
+        field: 'notes',
+        baseline_value: null,
+        requested_value: 'New note',
+      },
+    ]),
+    targets([targetOf(0, 'd1')]),
+    createJob({ ...createdRow, batchSize: 1000 }),
+    link(),
+    finish({ outcome: 'created', receipt: receiptOf() }),
+  ];
+  const production = new JobStart({
+    database: databaseOf(routes()),
+    orchestration: { startJobExecution: async () => 'kestra' },
+    location: '/unused',
+    installerBatchConcurrency: 4,
+  });
+  const startOf = (database, cap) =>
+    jobStartOf({
+      jobConfigBytes: (input, createdOn) =>
+        production.jobConfigBytes(input, createdOn),
+      resultBytesUpperBound: (input, createdOn) =>
+        production.resultBytesUpperBound(input, createdOn),
+      ...(cap === undefined ? {} : { maximumJobResultsBytes: cap }),
+    });
+
+  // The capture run measures the bound that the confirmation computes for its one input.
+  const measured = [];
+  const capture = startOf(databaseOf(routes()));
+  const boundOf = capture.resultBytesUpperBound;
+  capture.resultBytesUpperBound = (input, createdOn) => {
+    const value = boundOf(input, createdOn);
+    measured.push(value);
+    return value;
+  };
+  await new DeviceWriteConfirm(
+    databaseOf(routes()),
+    plannerOf([]),
+    storageOf(),
+    capture,
+  ).confirm(requestOf());
+  assert.equal(measured.length, 1);
+  const bound = measured[0];
+  assert.ok(
+    bound > production.jobConfigBytes(capture.calls.create[0].input, createdOn),
+  );
+
+  // The exact bound fits and commits the link.
+  const fitDatabase = databaseOf(routes());
+  const fit = startOf(fitDatabase, bound);
+  const result = await new DeviceWriteConfirm(
+    fitDatabase,
+    plannerOf([]),
+    storageOf(),
+    fit,
+  ).confirm(requestOf());
+  assert.equal(result.existing, false);
+  assert.equal(fit.calls.create.length, 1);
+  assert.equal(
+    fitDatabase.calls.some((call) =>
+      call.text.includes('cc.link_device_write_job'),
+    ),
+    true,
+  );
+
+  // One byte less refuses before the job row and the link.
+  const shortDatabase = databaseOf(routes());
+  const short = startOf(shortDatabase, bound - 1);
+  await assert.rejects(
+    new DeviceWriteConfirm(
+      shortDatabase,
+      plannerOf([]),
+      storageOf(),
+      short,
+    ).confirm(requestOf()),
+    (error) => {
+      assert.equal(error.getStatus(), 413);
+      assert.deepEqual(error.getResponse(), { reason: 'selection-too-large' });
+      return true;
+    },
+  );
+  assert.deepEqual(short.calls.create, []);
   assert.equal(
     shortDatabase.calls.some((call) => call.text.includes('cc.create_job')),
     false,

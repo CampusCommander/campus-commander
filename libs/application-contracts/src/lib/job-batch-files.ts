@@ -473,3 +473,44 @@ export const JOB_BATCH_RESULT_MAX_BYTES =
   '],"items":['.length +
   (JOB_BATCH_FILE_LIMITS.itemsPerBatch * (RESULT_ITEM_MAX_BYTES + 1) - 1) +
   ']}\n'.length;
+
+/**
+ * The bounds of the aggregate results file that the step frame writes at the end of an execution
+ * (design 5.6; review round 3, R4c). `results.json` holds one entry per admitted item, and each
+ * entry carries the jobConfig item value plus fixed result metadata. The start path refuses a
+ * start whose bound exceeds the file bound, the frame writes under the bound, and every reader
+ * reads under it, so one derivation moves all three together.
+ */
+export const JOB_RESULT_FILE_LIMITS = Object.freeze({
+  /** The largest item count of one job: the start schema bound of `targetCount`. */
+  items: 100_000,
+  /**
+   * The metadata that one result entry adds over its jobConfig item: the observation stamp, the
+   * verification label, the failure code, the connection label, the Google status, and the Google
+   * reason at the shared 1,024-unit bound. A UTF-16 unit takes at most six UTF-8 bytes in a JSON
+   * string.
+   */
+  entryMetadataBytes:
+    ',"observedAt":"2026-12-12T00:00:00.000Z"'.length +
+    ',"verifiedBy":"read-back"'.length +
+    ',"error":"connection-changed"'.length +
+    ',"connection":"execution-ended"'.length +
+    ',"googleStatus":599'.length +
+    ',"googleReason":'.length +
+    1024 * 6 +
+    2,
+  /** The results envelope: the two identities, the status, and the two timestamps. */
+  envelopeBytes:
+    '{"jobId":"","executionId":"","status":"","startedAt":"","finishedAt":"","success":[],"failure":[]}'
+      .length +
+    2 * 36 +
+    2 * 24 +
+    24 +
+    24,
+});
+
+/** The largest admitted aggregate results file, in encoded bytes (design 5.6). */
+export const JOB_RESULTS_MAX_BYTES =
+  JOB_BATCH_INPUT_MAX_BYTES +
+  JOB_RESULT_FILE_LIMITS.items * JOB_RESULT_FILE_LIMITS.entryMetadataBytes +
+  JOB_RESULT_FILE_LIMITS.envelopeBytes;

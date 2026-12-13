@@ -6,6 +6,7 @@ import {
 } from '@campus/job-files';
 import {
   JOB_BATCH_INPUT_MAX_BYTES,
+  JOB_RESULTS_MAX_BYTES,
   deprovisionReasonSchema,
   jobExportFileFormatSchema,
   type DeprovisionReason,
@@ -26,8 +27,12 @@ import { z } from 'zod';
  * passes its own entry.
  */
 
-/** The write cap of `results.json` (`worker/src/job-steps.ts`, design 5.6). */
-export const maximumResultsFileBytes = 256 * 1024 * 1024;
+/**
+ * The write cap of `results.json` (`worker/src/job-steps.ts`, design 5.6). Review round 3 R4c:
+ * the start path admits a job whose aggregate results exceed the old 256 MiB cap, so the reader
+ * takes the shared contract bound that the writer uses.
+ */
+export const maximumResultsFileBytes = JOB_RESULTS_MAX_BYTES;
 
 /**
  * The write cap of `jobConfig.json` (`worker/src/job-steps.ts`, design 5.3). Review round 2 R4b:

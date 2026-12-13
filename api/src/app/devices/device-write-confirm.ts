@@ -452,9 +452,13 @@ export class DeviceWriteConfirm {
     // Review round 1 R4: a deterministic capacity refusal runs before the job row and the preview
     // link commit, so a supported preview above the cap answers 413 and keeps no unusable link. An
     // actual write or start fault after the commit still answers 503 through `launch`.
+    // Review round 3 R4c: the aggregate results file is part of the same capacity contract, so a
+    // start whose results bound is above the results cap refuses here too.
     if (
       this.jobStart.jobConfigBytes(input, capacityCreatedOn) >
-      this.jobStart.maximumJobConfigBytes
+        this.jobStart.maximumJobConfigBytes ||
+      this.jobStart.resultBytesUpperBound(input, capacityCreatedOn) >
+        this.jobStart.maximumJobResultsBytes
     )
       throw new PayloadTooLargeException({ reason: 'selection-too-large' });
     const creation: JobCreation = await this.jobStart.create(client, input);

@@ -5,6 +5,8 @@ import {
   JOB_BATCH_INPUT_MAX_BYTES,
   JOB_BATCH_MANIFEST_PREVIEWS,
   JOB_BATCH_RESULT_MAX_BYTES,
+  JOB_RESULT_FILE_LIMITS,
+  JOB_RESULTS_MAX_BYTES,
   jobBatchInputFileSchema,
   jobBatchManifestSchema,
   jobBatchResultFileSchema,
@@ -484,4 +486,59 @@ test('the input bound covers the status keys at their largest encoding', () => {
     JOB_BATCH_INPUT_MAX_BYTES >= envelope,
     `the input bound counts the status action and the Deprovision reason of every item: ${JOB_BATCH_INPUT_MAX_BYTES} < ${envelope}`,
   );
+});
+test('the results bound covers one widest entry per admitted item', () => {
+  // Review round 3, R4c. The start path refuses above this bound, and the worker writer and the
+  // API reader use it. The identity below ties the three uses to one derivation.
+  assert.equal(
+    JOB_RESULTS_MAX_BYTES,
+    JOB_BATCH_INPUT_MAX_BYTES +
+      JOB_RESULT_FILE_LIMITS.items * JOB_RESULT_FILE_LIMITS.entryMetadataBytes +
+      JOB_RESULT_FILE_LIMITS.envelopeBytes,
+  );
+  assert.ok(JOB_RESULTS_MAX_BYTES > 256 * 1024 * 1024);
+  const id = 'i'.repeat(JOB_BATCH_FILE_LIMITS.entityIdUnits);
+  const bytes = (text) => Buffer.byteLength(text, 'utf8');
+  // The metadata that one entry adds to its jobConfig item. Every entry starts with the same
+  // `{"id":` prefix, so the difference of the two encodings is the metadata alone.
+  const added = (entry, item) =>
+    bytes(JSON.stringify(entry)) - bytes(JSON.stringify(item));
+  const observedAt = '2026-12-12T10:00:00.000Z';
+  const widestReason = '\u0001'.repeat(1024);
+  const entries = [
+    // A write success adds the observation stamp.
+    added({ [id]: { notes: 'x', observedAt } }, { [id]: { notes: 'x' } }),
+    // A read-back failure adds the code and the connection label.
+    added(
+      { [id]: { error: 'connection-changed', connection: 'execution-ended' } },
+      { [id]: {} },
+    ),
+    // A Google failure adds the code, the status, and the reason at the 1,024-unit bound.
+    added(
+      {
+        [id]: {
+          error: 'request-failed',
+          googleStatus: 599,
+          googleReason: widestReason,
+        },
+      },
+      { [id]: {} },
+    ),
+  ];
+  for (const size of entries)
+    assert.ok(
+      size <= JOB_RESULT_FILE_LIMITS.entryMetadataBytes,
+      `one result entry adds ${size} bytes above its item, above the ${JOB_RESULT_FILE_LIMITS.entryMetadataBytes}-byte allowance`,
+    );
+  // The envelope holds the two identities, the longest status, and the two stamps.
+  const envelope = JSON.stringify({
+    jobId: 'j'.repeat(36),
+    executionId: 'e'.repeat(36),
+    status: 'completed-with-errors',
+    startedAt: '2026-12-12T10:00:00.000Z',
+    finishedAt: '2026-12-12T10:00:01.000Z',
+    success: [],
+    failure: [],
+  });
+  assert.ok(bytes(envelope) <= JOB_RESULT_FILE_LIMITS.envelopeBytes);
 });

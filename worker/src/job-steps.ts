@@ -1,4 +1,7 @@
-import { JOB_BATCH_INPUT_MAX_BYTES } from '@campus/application-contracts';
+import {
+  JOB_BATCH_INPUT_MAX_BYTES,
+  JOB_RESULTS_MAX_BYTES,
+} from '@campus/application-contracts';
 import {
   JobFileExistsError,
   JobFileNotFoundError,
@@ -44,7 +47,13 @@ const maximumJobConfigBytes = JOB_BATCH_INPUT_MAX_BYTES;
  * The writer and every reader use the same shared bound, so an admitted batch always loads.
  */
 const maximumBatchFileBytes = JOB_BATCH_INPUT_MAX_BYTES;
-const maximumResultsFileBytes = 256 * 1024 * 1024;
+/**
+ * The aggregate results-file cap (review round 3, R4c). The start path refuses a job whose
+ * bound exceeds this one, the frame writes under it, and every reader reads under it. The
+ * shared contract derives it from the admitted jobConfig bound, the largest admitted item
+ * count, and the per-entry result metadata, so a raised item bound moves all three together.
+ */
+const maximumResultsFileBytes = JOB_RESULTS_MAX_BYTES;
 
 export interface JobStepIdentity {
   readonly customerId: string;
@@ -779,7 +788,6 @@ export class JobStepFrame implements JobStepRunner {
     completedBatches: number;
     failedBatches: number;
   }> {
-    const dataStep = definition.steps[0] as JobStepName;
     const arrays: JobStepArrays = { success: [], failure: [] };
     let completedBatches = 0;
     let failedBatches = 0;
@@ -801,26 +809,99 @@ export class JobStepFrame implements JobStepRunner {
         if (file.failure.length > 0) failedBatches += 1;
         continue;
       }
+      // Review round 3, R7. A write type names the step that records its per-item outcomes. When
+      // the result step stopped before writing this batch, those recorded outcomes stand in: a
+      // confirmed Google success stays a success, and an `unknown` stays `unknown` instead of
+      // becoming `interrupted`. An item with no recorded entry never reached Google.
+      const recorded =
+        definition.recordedOutcomeStep === undefined
+          ? null
+          : await this.recordedArrays(
+              request,
+              definition.recordedOutcomeStep,
+              batch,
+            );
+      if (recorded !== null) {
+        completedBatches += 1;
+        arrays.success.push(...recorded.success);
+        arrays.failure.push(...recorded.failure);
+        const recordedIds = new Set<string>();
+        for (const entry of [...recorded.success, ...recorded.failure])
+          recordedIds.add(entityId(entry));
+        const batchItems = await this.batchItemsAt(
+          request,
+          config,
+          definition,
+          batch,
+          items,
+        );
+        // A batch without a final file is interrupted, or cancelled by request (Kestra spike).
+        const code = cancelRequested ? 'cancelled' : 'interrupted';
+        let batchFailed = recorded.failure.length > 0;
+        for (const item of batchItems) {
+          const id = entityId(item);
+          if (recordedIds.has(id)) continue;
+          arrays.failure.push({ [id]: { error: code } });
+          batchFailed = true;
+        }
+        if (batchFailed) failedBatches += 1;
+        continue;
+      }
       failedBatches += 1;
-      const batchFile = batchPath(
-        request.jobId,
-        request.executionId,
-        dataStep,
+      const batchItems = await this.batchItemsAt(
+        request,
+        config,
+        definition,
         batch,
+        items,
       );
-      const batchItems = (await this.options.store.exists(batchFile))
-        ? batchFileItems(
-            await this.options.store.readJson(batchFile, maximumBatchFileBytes),
-            definition.dataKey,
-            batch,
-          )
-        : items.slice(batch * config.batchSize, (batch + 1) * config.batchSize);
       // A batch without a final file is interrupted, or cancelled by request (Kestra spike).
       const code = cancelRequested ? 'cancelled' : 'interrupted';
       for (const item of batchItems)
         arrays.failure.push({ [entityId(item)]: { error: code } });
     }
     return { arrays, completedBatches, failedBatches };
+  }
+
+  /** The batch items of one batch, from its batch file or from the job data (review R7). */
+  private async batchItemsAt(
+    request: JobStepFinalizeRequest,
+    config: JobConfig,
+    definition: JobTypeDefinition,
+    batch: number,
+    items: readonly JobItem[],
+  ): Promise<JobItem[]> {
+    const dataStep = definition.steps[0] as JobStepName;
+    const batchFile = batchPath(
+      request.jobId,
+      request.executionId,
+      dataStep,
+      batch,
+    );
+    return (await this.options.store.exists(batchFile))
+      ? batchFileItems(
+          await this.options.store.readJson(batchFile, maximumBatchFileBytes),
+          definition.dataKey,
+          batch,
+        )
+      : items.slice(batch * config.batchSize, (batch + 1) * config.batchSize);
+  }
+
+  /** The recorded outcome of one step for one batch, or null when that step wrote no file. */
+  private async recordedArrays(
+    request: JobStepFinalizeRequest,
+    step: JobStepName,
+    batch: number,
+  ): Promise<JobStepArrays | null> {
+    const path = batchResultsPath(
+      request.jobId,
+      request.executionId,
+      step,
+      batch,
+    );
+    return (await this.options.store.exists(path))
+      ? await this.readArrays(path)
+      : null;
   }
 
   /** The batch counts of the declared result step, for a finish hook after a recovered summary. */

@@ -6,7 +6,11 @@ import {
   ServiceUnavailableException,
 } from '@nestjs/common';
 import { randomUUID } from 'node:crypto';
-import { JOB_BATCH_INPUT_MAX_BYTES } from '@campus/application-contracts';
+import {
+  JOB_BATCH_INPUT_MAX_BYTES,
+  JOB_RESULT_FILE_LIMITS,
+  JOB_RESULTS_MAX_BYTES,
+} from '@campus/application-contracts';
 import {
   createJobFileStore,
   jobConfigPath,
@@ -39,6 +43,20 @@ import { JOB_WORKFLOWS } from './job-workflows';
  * row commits.
  */
 export const MAXIMUM_JOB_CONFIG_BYTES = JOB_BATCH_INPUT_MAX_BYTES;
+
+/**
+ * The largest item count of one start. The confirmation builds one item per eligible target,
+ * so the job data never holds more items than the shared job result bound permits.
+ */
+export const MAXIMUM_JOB_ITEMS = JOB_RESULT_FILE_LIMITS.items;
+
+/**
+ * The aggregate results-file cap of the step frame (`worker/src/job-steps.ts`, design 5.6;
+ * review round 3, R4c). The frame writes one result entry per admitted item, so the bound is
+ * the admitted jobConfig bound plus the result metadata of the largest admitted item count.
+ * The worker writer, the API reader, and this confirmation read one shared derivation.
+ */
+export const MAXIMUM_JOB_RESULTS_BYTES = JOB_RESULTS_MAX_BYTES;
 
 /**
  * The principal of one start, as a route holds it. `cc.create_job` reads the ID and the permission
@@ -92,6 +110,8 @@ export interface JobStartOptions {
   store?: (location: string) => Promise<JobFileStore>;
   /** The jobConfig cap. A test lowers it; the production default is the shared contract bound. */
   maximumJobConfigBytes?: number;
+  /** The aggregate results cap. A test lowers it; the default is the frame's shared bound. */
+  maximumJobResultsBytes?: number;
 }
 
 /** One query surface, so `create` runs on the caller's transaction client. */
@@ -123,7 +143,7 @@ const startInput = z.object({
   type: z.string().min(1).max(64),
   options: z.record(z.string(), z.unknown()),
   data: z.record(z.string(), z.unknown()),
-  targetCount: z.number().int().min(1).max(100_000).nullable(),
+  targetCount: z.number().int().min(1).max(MAXIMUM_JOB_ITEMS).nullable(),
   action: z
     .string()
     .regex(/^[a-z][a-z-]{0,63}$/)
@@ -176,6 +196,8 @@ export class JobStart {
   private readonly store: (location: string) => Promise<JobFileStore>;
   /** The cap of one jobConfig write and read. The confirmation checks it before its commit. */
   readonly maximumJobConfigBytes: number;
+  /** The cap of the aggregate results file that the frame writes for this start. */
+  readonly maximumJobResultsBytes: number;
 
   constructor(options: JobStartOptions) {
     this.database = options.database;
@@ -187,6 +209,8 @@ export class JobStart {
       options.store ?? ((location) => createJobFileStore({ location }));
     this.maximumJobConfigBytes =
       options.maximumJobConfigBytes ?? MAXIMUM_JOB_CONFIG_BYTES;
+    this.maximumJobResultsBytes =
+      options.maximumJobResultsBytes ?? MAXIMUM_JOB_RESULTS_BYTES;
   }
 
   /**
@@ -367,6 +391,22 @@ export class JobStart {
     return Buffer.byteLength(
       `${JSON.stringify(this.configOf(createdOn, input, '0'.repeat(36), 1000))}\n`,
       'utf8',
+    );
+  }
+
+  /**
+   * The largest aggregate results file that this start can write, in encoded bytes (review round
+   * 3, R4c). The frame writes one result entry per item, and one entry adds at most the fixed
+   * result metadata to its jobConfig item, so the jobConfig measure plus that metadata for every
+   * item bounds the results file. The confirmation refuses a start above
+   * `maximumJobResultsBytes` before the job row and the preview link.
+   */
+  resultBytesUpperBound(input: JobStartInput, createdOn: string): number {
+    const items = input.targetCount ?? MAXIMUM_JOB_ITEMS;
+    return (
+      this.jobConfigBytes(input, createdOn) +
+      items * JOB_RESULT_FILE_LIMITS.entryMetadataBytes +
+      JOB_RESULT_FILE_LIMITS.envelopeBytes
     );
   }
 

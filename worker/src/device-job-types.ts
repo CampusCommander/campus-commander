@@ -183,6 +183,7 @@ export function deviceJobTypes(
       dataKey: 'devices',
       steps: ['updateApiData', 'verifyApiData', 'updateEntityCache'],
       resultStep: 'verifyApiData',
+      recordedOutcomeStep: 'updateApiData',
       handlers: {
         updateApiData: update,
         verifyApiData: updateVerify,
@@ -194,6 +195,7 @@ export function deviceJobTypes(
       dataKey: 'devices',
       steps: ['updateApiData', 'verifyApiData', 'updateEntityCache'],
       resultStep: 'verifyApiData',
+      recordedOutcomeStep: 'updateApiData',
       handlers: {
         updateApiData: status,
         verifyApiData: statusVerify,
@@ -749,7 +751,13 @@ function failureValue(code: string, outcome: WriteOutcome): JobItemValue {
   return {
     error: code,
     googleStatus: outcome.googleStatus ?? null,
-    googleReason: outcome.googleReason ?? null,
+    // The results-file capacity contract bounds one Google reason at the shared 1,024-unit
+    // contract bound, so one failure entry stays inside the per-item metadata allowance
+    // (review round 3, R4c).
+    googleReason:
+      typeof outcome.googleReason === 'string'
+        ? outcome.googleReason.slice(0, 1024)
+        : null,
   };
 }
 
