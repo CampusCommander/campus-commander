@@ -142,6 +142,7 @@ export async function loadMigrations() {
       '041-job-execution-read',
       '042-job-start-cancel',
       '043-sync-by-id-jobs',
+      '044-device-job-steps',
     ].map(async (id) => {
       const sql = await readFile(
         new URL(`./migrations/${id}.sql`, import.meta.url),
@@ -593,6 +594,16 @@ export async function migrate(client, { runtimeRole, migrations } = {}) {
         cc.job_google_credential(text,uuid),
         cc.sync_jobs_running(text,text),
         cc.job_execution_failure(text,uuid) TO ${role}`);
+    }
+    if (migrations.some(({ id }) => id === '044-device-job-steps')) {
+      // Design 6.2 steps 2, 2a, 2b, and 8 and slice 6a scope items 3, 7, and 9. The runtime role
+      // reads the connection of one round, applies one verified batch to the EntityCache, and links
+      // the confirmed preview to its job. It holds no direct grant on cc.devices or on the preview
+      // tables, and every call is SECURITY DEFINER with the fixed search path.
+      await client.query(`GRANT EXECUTE ON FUNCTION
+        cc.read_job_step_connection(text,uuid),
+        cc.apply_device_job_values(text,uuid,integer,jsonb),
+        cc.link_device_write_job(uuid,uuid) TO ${role}`);
     }
   } finally {
     await client.query('SELECT pg_advisory_unlock($1::bigint)', [LOCK]);

@@ -492,8 +492,8 @@ test('a trimmed DEPROVISION phrase reaches the status confirmation', async () =>
   );
   assert.deepEqual(
     dispatched,
-    [connected.customerId],
-    'A committed confirmation runs one dispatcher pass.',
+    [],
+    'The status confirmation starts its job inside the confirmation (slice 6a).',
   );
   confirmAnswer = {
     receipt: { ...confirmAnswer.receipt, displayId: 'CMB-001' },
