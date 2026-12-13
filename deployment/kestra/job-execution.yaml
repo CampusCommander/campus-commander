@@ -39,6 +39,40 @@ tasks:
       interval: PT5S
       maxAttempts: 3
       warningOnRetry: false
+  - id: head
+    type: io.kestra.plugin.core.flow.ForEach
+    # The steps before `split`, from the `begin` answer (eng-lead ruling 2). An empty list runs
+    # no task, so a batch-mode type pays nothing for this list.
+    values: '{{ fromJson(outputs.begin.body).head }}'
+    # One step runs at a time, so the steps run in the order of the list.
+    concurrencyLimit: 1
+    tasks:
+      - id: step
+        type: io.kestra.plugin.core.http.Request
+        uri: '{{ envs.cc_worker_base_url }}/dispatch/job-step'
+        method: POST
+        contentType: application/json
+        headers:
+          Authorization: "Bearer {{ secret('CC_WORKER_DISPATCH_TOKEN') }}"
+        body: |
+          {{ {
+            "step": taskrun.value,
+            "customerId": inputs.customerId,
+            "jobId": inputs.jobId,
+            "correlationId": inputs.correlationId,
+            "executionId": fromJson(outputs.begin.body).executionId,
+            "attempt": taskrun.attemptsCount
+          } | json }}
+        timeout: PT1H
+        options:
+          timeout:
+            connectTimeout: PT3S
+            readIdleTimeout: PT1H
+        retry:
+          type: constant
+          interval: PT5S
+          maxAttempts: 3
+          warningOnRetry: false
   - id: split
     type: io.kestra.plugin.core.http.Request
     uri: '{{ envs.cc_worker_base_url }}/dispatch/job-step'
@@ -83,6 +117,39 @@ tasks:
           executionId: '{{ fromJson(outputs.begin.body).executionId }}'
           batch: '{{ taskrun.value }}'
           steps: '{{ fromJson(outputs.split.body).steps | json }}'
+  - id: tail
+    type: io.kestra.plugin.core.flow.ForEach
+    # The steps after the last batch, from the `split` answer (eng-lead ruling 2). The list runs
+    # after the batch ForEach, so the aggregate and the cache write see every batch.
+    values: '{{ fromJson(outputs.split.body).tail }}'
+    concurrencyLimit: 1
+    tasks:
+      - id: step
+        type: io.kestra.plugin.core.http.Request
+        uri: '{{ envs.cc_worker_base_url }}/dispatch/job-step'
+        method: POST
+        contentType: application/json
+        headers:
+          Authorization: "Bearer {{ secret('CC_WORKER_DISPATCH_TOKEN') }}"
+        body: |
+          {{ {
+            "step": taskrun.value,
+            "customerId": inputs.customerId,
+            "jobId": inputs.jobId,
+            "correlationId": inputs.correlationId,
+            "executionId": fromJson(outputs.begin.body).executionId,
+            "attempt": taskrun.attemptsCount
+          } | json }}
+        timeout: PT1H
+        options:
+          timeout:
+            connectTimeout: PT3S
+            readIdleTimeout: PT1H
+        retry:
+          type: constant
+          interval: PT5S
+          maxAttempts: 3
+          warningOnRetry: false
   - id: finalize
     type: io.kestra.plugin.core.http.Request
     uri: '{{ envs.cc_worker_base_url }}/dispatch/job-step'

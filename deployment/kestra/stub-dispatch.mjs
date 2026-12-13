@@ -31,6 +31,8 @@ const scenarioOf = (jobId) =>
     steps: ['updateApiData'],
     itemsPerBatch: 2,
     delay: 120,
+    head: [],
+    tail: [],
   };
 
 /** How many times each (job, batch, step) call has arrived, so a scenario can name the first. */
@@ -61,6 +63,8 @@ async function answerJobStep(body) {
       answer: {
         executionId: executions.get(body.jobId),
         number: numbers.get(body.jobId),
+        // The steps before  (eng-lead ruling 2). The default holds none.
+        head: scenario.head ?? [],
       },
     };
   }
@@ -70,6 +74,8 @@ async function answerJobStep(body) {
       answer: {
         batches: Array.from({ length: scenario.batches }, (_, index) => index),
         steps: scenario.steps,
+        // The steps after the last batch (eng-lead ruling 2). The default holds none.
+        tail: scenario.tail ?? [],
       },
     };
   if (body.step === 'finalize')

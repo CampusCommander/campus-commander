@@ -68,6 +68,15 @@ const bodies = {
     'batch',
     'attempt',
   ],
+  // A head or tail step passes no batch number (eng-lead ruling 3).
+  unbatched: [
+    'step',
+    'customerId',
+    'jobId',
+    'correlationId',
+    'executionId',
+    'attempt',
+  ],
 };
 
 async function flow(name) {
@@ -180,7 +189,7 @@ test('job_execution declares the three identities and the begin, split, and end 
   );
   assert.deepEqual(
     definition.tasks.map((task) => task.id),
-    ['begin', 'split', 'batches', 'finalize'],
+    ['begin', 'head', 'split', 'batches', 'tail', 'finalize'],
   );
   // The flow-level concurrency belongs to the batch flow, so one job holds only its own limit.
   assert.equal(definition.concurrency, undefined);
@@ -188,7 +197,7 @@ test('job_execution declares the three identities and the begin, split, and end 
 
 test('job_execution begin and split carry their own step keys', async () => {
   const { definition } = await flow('job-execution.yaml');
-  const [begin, split] = definition.tasks;
+  const [begin, , split] = definition.tasks;
   assertRequestForm(begin);
   assertRequestForm(split);
   // G2: the begin body holds the Kestra execution ID, and the split body holds none.
@@ -201,7 +210,7 @@ test('job_execution begin and split carry their own step keys', async () => {
 
 test('job_execution runs two batches at once and passes the split answer to each', async () => {
   const { definition } = await flow('job-execution.yaml');
-  const batches = definition.tasks[2];
+  const batches = definition.tasks[3];
   assert.equal(batches.id, 'batches');
   assert.equal(batches.type, 'io.kestra.plugin.core.flow.ForEach');
   // The spike read the batch numbers from a rendered JSON array (record S1).
@@ -231,9 +240,41 @@ test('job_execution runs two batches at once and passes the split answer to each
   assert.match(batch.inputs.steps, /fromJson\(outputs\.split\.body\)\.steps/);
 });
 
+test('job_execution runs the head list before split and the tail list after the batches', async () => {
+  const { definition } = await flow('job-execution.yaml');
+  const [, head, , batches, tail] = definition.tasks;
+  // The flow names no step of a type: the lists arrive in the begin and split answers (rule B).
+  assert.equal(head.id, 'head');
+  assert.equal(head.type, 'io.kestra.plugin.core.flow.ForEach');
+  assert.equal(head.values, '{{ fromJson(outputs.begin.body).head }}');
+  assert.equal(head.concurrencyLimit, 1);
+  assert.equal(head.tasks.length, 1);
+  const headStep = head.tasks[0];
+  assertRequestForm(headStep);
+  assert.deepEqual(bodyKeys(headStep), bodies.unbatched);
+  assert.equal(bodyKeys(headStep).includes('batch'), false);
+  assert.match(headStep.body, /"step":\s*taskrun\.value/);
+  assert.match(headStep.body, /"attempt":\s*taskrun\.attemptsCount/);
+  assert.equal(tail.id, 'tail');
+  assert.equal(tail.type, 'io.kestra.plugin.core.flow.ForEach');
+  assert.equal(tail.values, '{{ fromJson(outputs.split.body).tail }}');
+  assert.equal(tail.concurrencyLimit, 1);
+  assert.equal(tail.tasks.length, 1);
+  const tailStep = tail.tasks[0];
+  assertRequestForm(tailStep);
+  assert.deepEqual(bodyKeys(tailStep), bodies.unbatched);
+  // The order of the tasks is the workflow order (eng-lead ruling 2).
+  assert.deepEqual(
+    definition.tasks.map((task) => task.id),
+    ['begin', 'head', 'split', 'batches', 'tail', 'finalize'],
+  );
+  assert.ok(definition.tasks.indexOf(head) < definition.tasks.indexOf(batches));
+  assert.ok(definition.tasks.indexOf(tail) > definition.tasks.indexOf(batches));
+});
+
 test('job_execution finalizes on both ends and holds no finally block', async () => {
   const { definition, source } = await flow('job-execution.yaml');
-  const finalize = definition.tasks[3];
+  const finalize = definition.tasks[5];
   assertRequestForm(finalize);
   assert.deepEqual(bodyKeys(finalize), bodies.finalize);
   // The main finalize carries no `failed` key: it ends a run without failure.
