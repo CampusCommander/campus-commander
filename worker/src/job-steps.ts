@@ -1205,7 +1205,10 @@ export class JobStepFrame implements JobStepRunner {
               definition.dataKey,
               batch,
             )
-          : items.slice(batch * config.batchSize, (batch + 1) * config.batchSize);
+          : items.slice(
+              batch * config.batchSize,
+              (batch + 1) * config.batchSize,
+            );
       // A batch without a final file is interrupted, or cancelled by request (Kestra spike).
       const code = cancelRequested ? 'cancelled' : 'interrupted';
       for (const item of batchItems)

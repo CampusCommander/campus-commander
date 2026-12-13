@@ -1257,16 +1257,18 @@ function deviceListing(dependencies: SyncJobDependencies): JobListStep {
       const devicePages = continued === -1 ? pages.length : continued + 1;
       // The battery pages follow the device pages, so the last of them names the battery outcome
       // (guard G11). The device data still lands.
-      const telemetryFailure = pages
-        .slice(devicePages)
-        .at(-1)?.cursor?.['telemetryFailure'];
+      const battery = pages.slice(devicePages).at(-1)?.cursor;
+      const telemetryFailure =
+        typeof battery?.['telemetryFailure'] === 'string'
+          ? battery['telemetryFailure']
+          : undefined;
       return {
         success: [
           {
             [context.customerId]: listingSummaryOf(
               pages.slice(0, devicePages),
               pages.length - devicePages,
-              typeof telemetryFailure === 'string' ? telemetryFailure : undefined,
+              telemetryFailure,
             ),
           },
         ],
