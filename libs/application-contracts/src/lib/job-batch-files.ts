@@ -508,9 +508,7 @@ export function boundedResultText(value: string): string {
   let high = value.length;
   while (low < high) {
     const middle = Math.ceil((low + high) / 2);
-    if (
-      jsonStringBytes(value.slice(0, middle)) <= JOB_RESULT_REASON_MAX_BYTES
-    )
+    if (jsonStringBytes(value.slice(0, middle)) <= JOB_RESULT_REASON_MAX_BYTES)
       low = middle;
     else high = middle - 1;
   }

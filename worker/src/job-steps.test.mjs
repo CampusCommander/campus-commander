@@ -2672,7 +2672,9 @@ test('R4d: produced failure results stay inside the admitted results bound', asy
         `${type}: one failure entry encodes above its allowance`,
       );
     const bytes = (
-      await stat(join(location, 'jobs', resultsPath(run.jobId, begun.executionId)))
+      await stat(
+        join(location, 'jobs', resultsPath(run.jobId, begun.executionId)),
+      )
     ).size;
     assert.ok(
       bytes <= bound,

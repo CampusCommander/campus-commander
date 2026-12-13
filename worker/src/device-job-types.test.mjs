@@ -820,7 +820,9 @@ test('R4e: a Google refusal keeps both reason strings inside the failure allowan
   const cases = [
     {
       type: 'deviceUpdate',
-      item: { d1: { annotatedLocation: { before: 'Room 11', requested: 'Room 12' } } },
+      item: {
+        d1: { annotatedLocation: { before: 'Room 11', requested: 'Room 12' } },
+      },
       context: contextOf(),
       reader: readerOf({
         patchDevices: {
@@ -914,5 +916,7 @@ test('R4e: an ordinary refusal keeps its reason text and stays inside the allowa
       },
     },
   ]);
-  assert.ok(encodedBytes(arrays.failure[0]) <= JOB_RESULT_FILE_LIMITS.failureEntryBytes);
+  assert.ok(
+    encodedBytes(arrays.failure[0]) <= JOB_RESULT_FILE_LIMITS.failureEntryBytes,
+  );
 });
