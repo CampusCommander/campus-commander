@@ -3473,6 +3473,72 @@ test('R2: the errors branch keeps confirmed outcomes and settles a waiting comma
   assert.equal(cancelled['dev-2'].commandId, '102');
 });
 
+test('R2: a completed command poll finalizes both settled commands as successes', async () => {
+  const reader = {
+    async issueDeviceCommands(credential, customer, commands, signal, options) {
+      const succeeded = new Map();
+      for (const command of commands) {
+        const commandId = command.deviceId === 'dev-1' ? '101' : '102';
+        succeeded.set(command.deviceId, [{ commandId }]);
+        await options.onResponse({
+          id: command.deviceId,
+          outcome: {
+            kind: 'success',
+            page: { commandId },
+            pageIndex: 0,
+            hasNextPage: false,
+          },
+        });
+      }
+      return { succeeded, failed: new Map() };
+    },
+    async deviceCommands(credential, customer, polls, signal, options) {
+      const succeeded = new Map();
+      for (const poll of polls) {
+        const page = {
+          commandId: poll.commandId,
+          state: 'EXECUTED_BY_CLIENT',
+          issuedAt: pollStamp.toISOString(),
+          expiresAt: null,
+          result: 'SUCCESS',
+          executedAt: pollStamp.toISOString(),
+          errorMessage: null,
+        };
+        succeeded.set(poll.deviceId, [page]);
+        await options.onResponse({
+          id: poll.deviceId,
+          outcome: { kind: 'success', page, pageIndex: 0, hasNextPage: false },
+        });
+      }
+      return { succeeded, failed: new Map() };
+    },
+  };
+  const run = await commandFrameScenario(reader);
+  const { executionId } = await beginRun(run);
+  await splitRun(run, executionId);
+  await batchCall(run, executionId, 'issueCommands', 0, 0);
+  run.clock.now = new Date('2026-12-12T10:00:16.000Z');
+  assert.deepEqual(
+    await run.frame.run(
+      { step: 'pollCommands', ...run.base, executionId, round: 0, attempt: 0 },
+      signal(),
+    ),
+    { done: true, waitSeconds: 0 },
+  );
+  // The completed control keeps both successes and writes no failure.
+  const answer = await finalizeRun(run, executionId);
+  assert.equal(answer.status, 'completed');
+  const results = await run.store.readJson(
+    resultsPath(run.jobId, executionId),
+    1_000_000,
+  );
+  assert.deepEqual(
+    results.success.map((entry) => Object.keys(entry)[0]),
+    ['dev-1', 'dev-2'],
+  );
+  assert.deepEqual(results.failure, []);
+});
+
 test('R2: the errors branch keeps an issue refusal and settles an un-polled command interrupted', async () => {
   const reader = {
     async issueDeviceCommands(credential, customer, commands, signal, options) {
