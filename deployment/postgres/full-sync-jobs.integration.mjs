@@ -1437,19 +1437,6 @@ export async function qualifyFullSyncJobs({
               appliedRoundWritten,
               'the applied-round file does not match the fault point',
             );
-            assert.equal(
-              await run.store.exists(
-                batchResultsRoundPath(
-                  run.jobId,
-                  run.executionId,
-                  'updateEntityCacheAggregate',
-                  0,
-                  3,
-                ),
-              ),
-              true,
-              'the confirmed removal evidence is missing',
-            );
             if (recovery === 'retry')
               assert.deepEqual(
                 await run.invoke('updateEntityCacheAggregate', { attempt: 1 }),
@@ -1482,6 +1469,20 @@ export async function qualifyFullSyncJobs({
                 'the committed battery change is not a final result',
               );
             }
+            // The confirmed removal stayed durable in the per-slice evidence of the failed attempt.
+            assert.equal(
+              await run.store.exists(
+                batchResultsRoundPath(
+                  run.jobId,
+                  run.executionId,
+                  'updateEntityCacheAggregate',
+                  0,
+                  3,
+                ),
+              ),
+              true,
+              'the failed attempt kept no per-slice removal evidence',
+            );
             await clean();
           }
         },

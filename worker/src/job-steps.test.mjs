@@ -3000,12 +3000,22 @@ test('R1b: a duplicate that loses a busy answer keeps the live owner', async () 
     run.single('listFromApi', executionId),
     (error) => error instanceof JobStepError && error.statusCode === 503,
   );
-  // The duplicate's release names its own token, so the live owner keeps the step.
-  assert.deepEqual(await run.single('listFromApi', executionId), {
-    outcome: 'busy',
-  });
-  assert.equal(entered, 1, 'a duplicate entered the handler');
-  release();
+  try {
+    // The duplicate's release names its own token, so the live owner keeps the step.
+    assert.equal(
+      run.database.stateOf(executionId).steps[0].releasedAttempt,
+      null,
+      'the duplicate released the live owner',
+    );
+    assert.deepEqual(await run.single('listFromApi', executionId), {
+      outcome: 'busy',
+    });
+    assert.equal(entered, 1, 'a duplicate entered the handler');
+  } finally {
+    // A failure above still gives the held handler its release, so no promise outlives the test.
+    release();
+    await owner.catch(() => undefined);
+  }
   assert.deepEqual(await owner, { outcome: 'succeeded' });
   assert.deepEqual(run.fixture.spy.reads, [0, 1]);
 });
