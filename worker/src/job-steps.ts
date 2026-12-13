@@ -325,7 +325,9 @@ export class JobStepFrame implements JobStepRunner {
         })
       : defaultPlan(this.items(config, definition), config.batchSize);
     // A plan that reads its own files writes none: the batch step reads the page file itself.
-    if (plan.groups)
+    if (plan.groups) {
+      if (definition.dataKey === undefined)
+        throw new JobStepError(409, 'job-config-mismatch');
       await this.writeBatches(
         request.jobId,
         request.executionId,
@@ -333,6 +335,7 @@ export class JobStepFrame implements JobStepRunner {
         definition.dataKey,
         plan.groups,
       );
+    }
     // The state call follows every file write, so a refused file starts no step (guard G7).
     for (const step of definition.steps)
       await this.state('cc.start_job_execution_step', [
@@ -1191,13 +1194,18 @@ export class JobStepFrame implements JobStepRunner {
         dataStep,
         batch,
       );
-      const batchItems = (await this.options.store.exists(batchFile))
-        ? batchFileItems(
-            await this.options.store.readJson(batchFile, maximumBatchFileBytes),
-            definition.dataKey,
-            batch,
-          )
-        : items.slice(batch * config.batchSize, (batch + 1) * config.batchSize);
+      const batchItems =
+        definition.dataKey !== undefined &&
+        (await this.options.store.exists(batchFile))
+          ? batchFileItems(
+              await this.options.store.readJson(
+                batchFile,
+                maximumBatchFileBytes,
+              ),
+              definition.dataKey,
+              batch,
+            )
+          : items.slice(batch * config.batchSize, (batch + 1) * config.batchSize);
       // A batch without a final file is interrupted, or cancelled by request (Kestra spike).
       const code = cancelRequested ? 'cancelled' : 'interrupted';
       for (const item of batchItems)
@@ -1319,7 +1327,11 @@ export class JobStepFrame implements JobStepRunner {
   }
 
   private items(config: JobConfig, definition: JobTypeDefinition): JobItem[] {
-    const items = config.data[definition.dataKey];
+    // A file-planned type holds no jobConfig item list, so it answers none. A batch-mode type
+    // must hold its array, because a missing key is a config mismatch.
+    const key = definition.dataKey;
+    if (key === undefined) return [];
+    const items = config.data[key];
     if (!Array.isArray(items))
       throw new JobStepError(409, 'job-config-mismatch');
     for (const item of items)
@@ -1385,6 +1397,11 @@ export class JobStepFrame implements JobStepRunner {
     request: JobStepBatchRequest,
     definition: JobTypeDefinition,
   ): Promise<JobItem[]> {
+    // A file-planned type reads its items from its own round files, never from a batch file
+    // (eng-lead ruling 4), so an external step without a data key is a config mismatch.
+    const dataKey = definition.dataKey;
+    if (dataKey === undefined)
+      throw new JobStepError(409, 'job-config-mismatch');
     const dataStep = definition.steps[0] as JobStepName;
     const path = batchPath(
       request.jobId,
@@ -1396,7 +1413,7 @@ export class JobStepFrame implements JobStepRunner {
       throw new JobStepError(409, 'step-input-missing');
     return batchFileItems(
       await this.options.store.readJson(path, maximumBatchFileBytes),
-      definition.dataKey,
+      dataKey,
       request.batch,
     );
   }

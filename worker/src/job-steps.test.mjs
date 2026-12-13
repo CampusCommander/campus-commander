@@ -1959,7 +1959,6 @@ function listingType(over = {}) {
   };
   const definition = {
     type: TYPE,
-    dataKey: 'devices',
     head: ['listFromApi'],
     steps: ['updateEntityCache'],
     tail: ['aggregateDataset', 'updateEntityCacheAggregate'],
@@ -2342,7 +2341,7 @@ async function listingScenario(over = {}) {
       createdBy: 'fixture',
       createdOn: new Date().toISOString(),
       options: {},
-      data: { devices: [] },
+      data: {},
       jobId,
       customerId: CUSTOMER,
       batchSize: 2,
@@ -2610,4 +2609,64 @@ test('R7: finalize joins the tail successes to the cache results in workflow ord
     results.success.map((entry) => Object.keys(entry)[0]),
     ['page-1-a', 'page-1-b', 'page-2-a', 'page-2-b', 'gone-1'],
   );
+});
+
+test('R8: finalize of a file-planned type needs no jobConfig item list', async () => {
+  // The API start writes `data: {}` for a full sync, and the listing pages are the batch source.
+  const run = await listingScenario();
+  const { executionId } = await run.begin();
+  await run.single('listFromApi', executionId);
+  const split = await run.split(executionId);
+  for (const batch of split.batches)
+    await run.batch('updateEntityCache', executionId, batch);
+  await run.single('aggregateDataset', executionId);
+  await run.single('updateEntityCacheAggregate', executionId);
+  assert.deepEqual(await run.finalize(executionId), {
+    status: 'completed',
+    successCount: 5,
+    failureCount: 0,
+  });
+
+  // The errors branch calls the same finalize, so a failed listing must end its execution too.
+  const failed = await listingScenario({ faults: { 1: 'quota' } });
+  const begun = await failed.begin();
+  assert.deepEqual(await failed.single('listFromApi', begun.executionId), {
+    outcome: 'failed',
+  });
+  await failed.split(begun.executionId);
+  for (const step of ['aggregateDataset', 'updateEntityCacheAggregate'])
+    await failed.single(step, begun.executionId);
+  const finalized = await failed.finalize(begun.executionId);
+  assert.deepEqual(finalized, {
+    status: 'failed',
+    successCount: 0,
+    failureCount: 1,
+  });
+  // The listing code reaches the execution row through the failure code hook of ruling 6.
+  assert.deepEqual(failed.database.calls.at(-1).values.slice(2), [
+    'failed',
+    0,
+    1,
+    'quota',
+  ]);
+});
+
+test('R8: a batch-mode type still refuses a jobConfig without its item list', async () => {
+  const jobId = randomUUID();
+  const run = await scenario({
+    jobId,
+    config: {
+      type: ECHO_TYPE,
+      jobId,
+      customerId: 'C0stepfixture01',
+      batchSize: 2,
+      options: {},
+      data: {},
+    },
+  });
+  const { executionId } = await beginRun(run, `kestra-${randomUUID()}`);
+  assert.deepEqual(await refusal(splitRun(run, executionId)), {
+    statusCode: 409,
+    code: 'job-config-mismatch',
+  });
 });

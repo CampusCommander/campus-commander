@@ -159,7 +159,7 @@ export function createSyncJobTypes(
 function deviceFullSync(dependencies: SyncJobDependencies): JobTypeDefinition {
   return {
     type: 'deviceFullSync',
-    dataKey: 'devices',
+    // The listing pages are the batch source, so the jobConfig holds no item list (ruling 4).
     steps: ['updateEntityCache'],
     head: ['listFromApi'],
     tail: ['aggregateDataset', 'updateEntityCacheAggregate'],
@@ -180,7 +180,7 @@ function deviceFullSync(dependencies: SyncJobDependencies): JobTypeDefinition {
 function userFullSync(dependencies: SyncJobDependencies): JobTypeDefinition {
   return {
     type: 'userFullSync',
-    dataKey: 'users',
+    // The listing pages are the batch source, so the jobConfig holds no item list (ruling 4).
     steps: ['updateEntityCache'],
     head: ['listFromApi'],
     tail: ['aggregateDataset', 'updateEntityCacheAggregate'],
@@ -1255,12 +1255,18 @@ function deviceListing(dependencies: SyncJobDependencies): JobListStep {
       const pages = context.pages;
       const continued = pages.findIndex((page) => page.continues);
       const devicePages = continued === -1 ? pages.length : continued + 1;
+      // The battery pages follow the device pages, so the last of them names the battery outcome
+      // (guard G11). The device data still lands.
+      const telemetryFailure = pages
+        .slice(devicePages)
+        .at(-1)?.cursor?.['telemetryFailure'];
       return {
         success: [
           {
             [context.customerId]: listingSummaryOf(
               pages.slice(0, devicePages),
               pages.length - devicePages,
+              typeof telemetryFailure === 'string' ? telemetryFailure : undefined,
             ),
           },
         ],
@@ -1324,6 +1330,7 @@ function listingSummaryOf(
     readonly cursor: Readonly<Record<string, unknown>> | undefined;
   }[],
   batteryPages: number,
+  telemetryFailure?: string,
 ): JobItemValue {
   const observedAt = pages[0]?.cursor?.['observedAt'];
   if (typeof observedAt !== 'string')
@@ -1335,7 +1342,6 @@ function listingSummaryOf(
       pageRounds.push(page.round);
       pageSizes.push(page.success.length);
     }
-  const telemetryFailure = pages.at(-1)?.cursor?.['telemetryFailure'];
   return {
     observedAt,
     devicePages: pages.length,

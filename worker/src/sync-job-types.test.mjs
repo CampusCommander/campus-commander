@@ -392,7 +392,7 @@ test('the four types follow the design rows: the sync by ID and the two full syn
       ],
       [
         'deviceFullSync',
-        'devices',
+        undefined,
         ['updateEntityCache'],
         'updateEntityCache',
         ['listFromApi'],
@@ -400,7 +400,7 @@ test('the four types follow the design rows: the sync by ID and the two full syn
       ],
       [
         'userFullSync',
-        'users',
+        undefined,
         ['updateEntityCache'],
         'updateEntityCache',
         ['listFromApi'],
@@ -1772,6 +1772,50 @@ test('the listing summary names the page counts and the pages that hold an entit
         batteryPages: 2,
         pageRounds: [1],
         pageSizes: [2],
+      },
+    },
+  ]);
+});
+
+test('G11: the listing summary carries the battery outcome of the battery pages', async (t) => {
+  const { store } = await listingStore(t);
+  const { byType } = types();
+  const list = byType.get('deviceFullSync').handlers.listFromApi;
+  const answer = await list.summary({
+    ...context({ step: 'listFromApi', store, executionId: fileExecution }),
+    pages: [
+      {
+        round: 1,
+        success: [{ d1: {} }],
+        failure: [],
+        next: null,
+        cursor: { phase: 'device', observedAt },
+        continues: true,
+      },
+      {
+        round: 2,
+        success: [],
+        failure: [],
+        next: null,
+        cursor: {
+          phase: 'battery',
+          observedAt,
+          telemetryFailure: 'permission-denied',
+        },
+        continues: false,
+      },
+    ],
+  });
+  // The battery page follows the device page, so its code reaches the summary entry.
+  assert.deepEqual(answer.success, [
+    {
+      [customerId]: {
+        observedAt,
+        devicePages: 1,
+        batteryPages: 1,
+        pageRounds: [1],
+        pageSizes: [1],
+        telemetryFailure: 'permission-denied',
       },
     },
   ]);

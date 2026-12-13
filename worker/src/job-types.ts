@@ -232,8 +232,11 @@ export interface JobBatchPlan {
 export interface JobTypeDefinition {
   /** A `cc.jobs.type` value. */
   readonly type: string;
-  /** The array key of the jobConfig `data` object. */
-  readonly dataKey: string;
+  /**
+   * The array key of the jobConfig `data` object. A type that reads its items from its own files
+   * (`listFromApi`) holds none: its jobConfig data stays empty (eng-lead ruling 4).
+   */
+  readonly dataKey?: string;
   /** The batched steps in workflow order. The first entry is the data step. */
   readonly steps: readonly JobStepName[];
   /** The steps before `split`, in workflow order. A batch-mode type answers none. */
