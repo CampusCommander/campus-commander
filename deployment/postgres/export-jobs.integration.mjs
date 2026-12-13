@@ -73,8 +73,8 @@ export async function qualifyExportJobs({ runtime, migrator, issuer }) {
   const device = async (id, path = '/School A') => {
     devices.push(id);
     await admin(
-      `INSERT INTO cc.devices(customer_id,device_id,serial_number,model,status,org_unit_path)
-        VALUES($1,$2,$3,'Chromebook','ACTIVE',$4)
+      `INSERT INTO cc.devices(customer_id,device_id,serial_number,model,status,org_unit_path,last_entity_sync)
+        VALUES($1,$2,$3,'Chromebook','ACTIVE',$4,now())
         ON CONFLICT (customer_id,device_id) DO UPDATE SET org_unit_path=EXCLUDED.org_unit_path`,
       [customer, id, `SN-${id}`, path],
     );

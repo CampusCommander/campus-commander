@@ -2943,3 +2943,59 @@ test('S7: a cancelled single step answers zero counts and ends the execution can
     .steps.find((entry) => entry.name === 'aggregateDataset');
   assert.equal(step.status, 'cancelled');
 });
+
+/**
+ * Slice 9a scope item 2: a crash after the result write leaves `batchResults0.json` behind with the
+ * step unfinished. The retried call answers that file and calls no handler (guard G3).
+ */
+test('S8: a crash after the result write finishes the single step from its file', async () => {
+  let calls = 0;
+  const run = await scenario({
+    singles: {
+      before: ['readSource'],
+      singles: {
+        readSource: {
+          async answer(context, files) {
+            calls += 1;
+            await files.store.writeJson(
+              batchResultsPath(
+                context.jobId,
+                context.executionId,
+                context.step,
+                0,
+              ),
+              { success: [{ 'echo-0001': { read: 'file' } }], failure: [] },
+              1_000_000,
+            );
+            throw new Error('crash before the step finish');
+          },
+        },
+      },
+    },
+    items: [echoItem(1)],
+  });
+  const { executionId } = await beginRun(run);
+  await assert.rejects(
+    batchCall(run, executionId, 'readSource', 0, 0),
+    /job-step-unavailable/,
+  );
+  assert.equal(calls, 1);
+  // The retry finds the file, finishes the step from it, and calls no handler.
+  assert.deepEqual(await batchCall(run, executionId, 'readSource', 0, 1), {
+    outcome: 'succeeded',
+    successCount: 1,
+    failureCount: 0,
+  });
+  assert.equal(calls, 1, 'the retry calls no handler');
+  const step = run.database
+    .stateOf(executionId)
+    .steps.find((entry) => entry.name === 'readSource');
+  assert.equal(step.batchesDone, 1);
+  assert.deepEqual(
+    await run.store.readJson(
+      batchResultsPath(run.jobId, executionId, 'readSource', 0),
+      1_000_000,
+    ),
+    { success: [{ 'echo-0001': { read: 'file' } }], failure: [] },
+  );
+});
