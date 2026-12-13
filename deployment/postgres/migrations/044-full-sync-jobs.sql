@@ -195,11 +195,17 @@ $$;
 -- entity count, and the telemetry failure stay in the cache state row.
 CREATE OR REPLACE FUNCTION cc.device_sync_projection(p_customer text) RETURNS jsonb
 LANGUAGE sql STABLE SECURITY DEFINER SET search_path=pg_catalog,cc AS $$
-  WITH latest AS (
-    SELECT e.status,e.started_at,e.finished_at,e.failure
-    FROM cc.jobs j JOIN cc.job_executions e ON e.job_id=j.job_id
+  WITH job AS (
+    SELECT j.job_id,j.created_at FROM cc.jobs j
     WHERE j.customer_id=p_customer AND j.type='deviceFullSync'
-    ORDER BY e.number DESC LIMIT 1)
+    ORDER BY j.created_at DESC LIMIT 1),
+  latest AS (
+    -- A start answers `running` before its execution row exists, as the released request did. The
+    -- two-minute window is the running window of cc.create_full_sync_job.
+    SELECT e.status,e.started_at,e.finished_at,e.failure,job.created_at,
+      job.created_at>clock_timestamp()-interval '2 minutes' AS young
+    FROM job LEFT JOIN cc.job_executions e ON e.job_id=job.job_id
+    ORDER BY e.number DESC NULLS LAST LIMIT 1)
   -- Until the cleanup card drops the released columns, a customer with no full sync execution
   -- answers the released lease state, so the by-ID suites and the released fleet read keep their
   -- answer. A full sync job always answers from its latest execution (ruling 8).
@@ -209,6 +215,8 @@ LANGUAGE sql STABLE SECURITY DEFINER SET search_path=pg_catalog,cc AS $$
       WHEN latest.status IS NOT NULL AND latest.status<>'completed' THEN 'failed'
       WHEN latest.status='completed' AND s.observed_at IS NOT NULL THEN 'ready'
       WHEN latest.status='completed' THEN 'never'
+      WHEN latest.status IS NULL AND latest.created_at IS NOT NULL AND latest.young THEN 'running'
+      WHEN latest.status IS NULL AND latest.created_at IS NOT NULL THEN 'failed'
       WHEN s.sync_id IS NOT NULL AND s.sync_expires_at>clock_timestamp() THEN 'running'
       WHEN s.sync_id IS NOT NULL OR s.failure IS NOT NULL THEN 'failed'
       WHEN s.observed_at IS NOT NULL THEN 'ready'
@@ -223,6 +231,7 @@ LANGUAGE sql STABLE SECURITY DEFINER SET search_path=pg_catalog,cc AS $$
           'provider-unavailable','invalid-response','wrong-customer','request-failed','key-unavailable',
           'interrupted','orchestration-unavailable') THEN latest.failure
           ELSE 'request-failed' END
+      WHEN latest.status IS NULL AND latest.created_at IS NOT NULL THEN 'request-failed'
       WHEN latest.status IS NULL AND (s.sync_id IS NOT NULL OR s.failure IS NOT NULL) THEN
         COALESCE(CASE WHEN s.sync_id IS NOT NULL THEN 'interrupted' END,s.failure) END,
     'telemetryFailure',s.telemetry_failure,
@@ -230,6 +239,7 @@ LANGUAGE sql STABLE SECURITY DEFINER SET search_path=pg_catalog,cc AS $$
     'checkedAt',COALESCE(latest.finished_at,s.checked_at),
     'stale',COALESCE(s.observed_at IS NOT NULL AND
       (latest.status IN ('failed','needs-review','cancelled') OR
+        (latest.status IS NULL AND latest.created_at IS NOT NULL AND latest.young IS NOT TRUE) OR
         (latest.status IS NULL AND (s.sync_id IS NOT NULL OR s.failure IS NOT NULL)) OR
         s.observed_at<clock_timestamp()-interval '24 hours'),false))
   FROM cc.google_connection c
@@ -240,17 +250,23 @@ $$;
 
 CREATE OR REPLACE FUNCTION cc.user_sync_projection(p_customer text) RETURNS jsonb
 LANGUAGE sql STABLE SECURITY DEFINER SET search_path=pg_catalog,cc AS $$
-  WITH latest AS (
-    SELECT e.status,e.started_at,e.finished_at,e.failure
-    FROM cc.jobs j JOIN cc.job_executions e ON e.job_id=j.job_id
+  WITH job AS (
+    SELECT j.job_id,j.created_at FROM cc.jobs j
     WHERE j.customer_id=p_customer AND j.type='userFullSync'
-    ORDER BY e.number DESC LIMIT 1)
+    ORDER BY j.created_at DESC LIMIT 1),
+  latest AS (
+    SELECT e.status,e.started_at,e.finished_at,e.failure,job.created_at,
+      job.created_at>clock_timestamp()-interval '2 minutes' AS young
+    FROM job LEFT JOIN cc.job_executions e ON e.job_id=job.job_id
+    ORDER BY e.number DESC NULLS LAST LIMIT 1)
   SELECT jsonb_build_object('customerId',c.customer_id,'generation',c.generation,
     'status',CASE
       WHEN latest.status IN ('queued','running','awaiting-devices') THEN 'running'
       WHEN latest.status IS NOT NULL AND latest.status<>'completed' THEN 'failed'
       WHEN latest.status='completed' AND s.observed_at IS NOT NULL THEN 'ready'
       WHEN latest.status='completed' THEN 'never'
+      WHEN latest.status IS NULL AND latest.created_at IS NOT NULL AND latest.young THEN 'running'
+      WHEN latest.status IS NULL AND latest.created_at IS NOT NULL THEN 'failed'
       WHEN s.sync_id IS NOT NULL AND s.sync_expires_at>clock_timestamp() THEN 'running'
       WHEN s.sync_id IS NOT NULL OR s.failure IS NOT NULL THEN 'failed'
       WHEN s.observed_at IS NOT NULL THEN 'ready'
@@ -263,12 +279,14 @@ LANGUAGE sql STABLE SECURITY DEFINER SET search_path=pg_catalog,cc AS $$
           'provider-unavailable','invalid-response','wrong-customer','request-failed','key-unavailable',
           'interrupted','orchestration-unavailable') THEN latest.failure
           ELSE 'request-failed' END
+      WHEN latest.status IS NULL AND latest.created_at IS NOT NULL THEN 'request-failed'
       WHEN latest.status IS NULL AND (s.sync_id IS NOT NULL OR s.failure IS NOT NULL) THEN
         COALESCE(CASE WHEN s.sync_id IS NOT NULL THEN 'interrupted' END,s.failure) END,
     'startedAt',COALESCE(latest.started_at,s.sync_started_at),
     'checkedAt',COALESCE(latest.finished_at,s.checked_at),
     'stale',COALESCE(s.observed_at IS NOT NULL AND
       (latest.status IN ('failed','needs-review','cancelled') OR
+        (latest.status IS NULL AND latest.created_at IS NOT NULL AND latest.young IS NOT TRUE) OR
         (latest.status IS NULL AND (s.sync_id IS NOT NULL OR s.failure IS NOT NULL)) OR
         s.observed_at<clock_timestamp()-interval '24 hours'),false))
   FROM cc.google_connection c
