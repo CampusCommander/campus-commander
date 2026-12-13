@@ -394,25 +394,30 @@ $$;
 ALTER TABLE cc.job_execution_steps
   ADD COLUMN attempt integer CHECK(attempt IS NULL OR attempt>=0),
   ADD COLUMN released_attempt integer CHECK(released_attempt IS NULL OR released_attempt>=0),
+  ADD COLUMN claim_token uuid,
   ADD CONSTRAINT job_execution_steps_owner CHECK(released_attempt IS NULL OR
     released_attempt=attempt);
 COMMENT ON COLUMN cc.job_execution_steps.attempt IS
   'The attempt that started the unbatched step. A batched step holds none.';
 COMMENT ON COLUMN cc.job_execution_steps.released_attempt IS
   'The attempt that failed after its start and gave the unbatched step back. A repeated call of this attempt or a higher retry clears it.';
+COMMENT ON COLUMN cc.job_execution_steps.claim_token IS
+  'The invocation token of the claim that started the unbatched step. Only this token releases the claim, so a duplicate that loses a busy answer frees nothing (review round 3, R1b).';
 
 -- The owner claim of one step without batches. It returns `started` when this call starts the step
 -- (the 040 start runs), `recovered` when a released step takes the same attempt or a higher retry,
 -- `busy` while another call owns it, `done` for a terminal step row, and `ended` for a terminal
--- execution. The caller runs the handler only on `started` and `recovered`.
+-- execution. The caller runs the handler only on `started` and `recovered`. The invocation token is
+-- written with the claim, so only the call that took the step can give it back (review round 3,
+-- R1b): a duplicate that loses a `busy` answer releases nothing.
 CREATE FUNCTION cc.claim_job_execution_single(p_customer text,p_execution uuid,p_step text,
-  p_attempt integer) RETURNS jsonb
+  p_attempt integer,p_token uuid) RETURNS jsonb
 LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,cc AS $$
 DECLARE job cc.jobs; execution cc.job_executions; step cc.job_execution_steps; job_key uuid;
   started jsonb;
 BEGIN
   IF p_customer IS NULL OR p_execution IS NULL OR p_step IS NULL OR p_attempt IS NULL OR
-      p_attempt<0 THEN
+      p_attempt<0 OR p_token IS NULL THEN
     RAISE EXCEPTION 'The job step claim is invalid.' USING ERRCODE='22023';
   END IF;
   SELECT e.job_id INTO job_key FROM cc.job_executions e WHERE e.execution_id=p_execution;
@@ -445,29 +450,31 @@ BEGIN
     -- recovers, for that attempt or a higher retry of it after the pinned runtime cleared the
     -- attempt list. A lower attempt stays out.
     IF step.released_attempt IS NOT NULL AND p_attempt>=step.attempt THEN
-      UPDATE cc.job_execution_steps st SET attempt=p_attempt,released_attempt=NULL
-        WHERE st.execution_id=p_execution AND st.step_name=p_step;
+      UPDATE cc.job_execution_steps st SET attempt=p_attempt,released_attempt=NULL,
+        claim_token=p_token WHERE st.execution_id=p_execution AND st.step_name=p_step;
       RETURN jsonb_build_object('outcome','recovered');
     END IF;
     RETURN jsonb_build_object('outcome','busy');
   END IF;
   -- The 040 start makes the state change and its publication exactly as every other step takes it.
   started:=cc.start_job_execution_step(p_customer,p_execution,p_step,NULL);
-  UPDATE cc.job_execution_steps st SET attempt=p_attempt,released_attempt=NULL
-    WHERE st.execution_id=p_execution AND st.step_name=p_step;
+  UPDATE cc.job_execution_steps st SET attempt=p_attempt,released_attempt=NULL,
+    claim_token=p_token WHERE st.execution_id=p_execution AND st.step_name=p_step;
   RETURN started||jsonb_build_object('outcome','started');
 END;
 $$;
 
 -- The failed owner of an unbatched step marks its attempt, so the repeated Kestra call of the same
--- attempt can take the step back. A live duplicate of the attempt has no marker and stays busy.
+-- attempt can take the step back. The release matches the invocation token of the claim, so a
+-- duplicate that lost a `busy` answer (or failed before it took the step) frees no live owner
+-- (review round 3, R1b). A live duplicate never carries the owner's token.
 CREATE FUNCTION cc.release_job_execution_single(p_customer text,p_execution uuid,p_step text,
-  p_attempt integer) RETURNS jsonb
+  p_attempt integer,p_token uuid) RETURNS jsonb
 LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,cc AS $$
 DECLARE job cc.jobs; execution cc.job_executions; step cc.job_execution_steps; job_key uuid;
 BEGIN
   IF p_customer IS NULL OR p_execution IS NULL OR p_step IS NULL OR p_attempt IS NULL OR
-      p_attempt<0 THEN
+      p_attempt<0 OR p_token IS NULL THEN
     RAISE EXCEPTION 'The job step release is invalid.' USING ERRCODE='22023';
   END IF;
   SELECT e.job_id INTO job_key FROM cc.job_executions e WHERE e.execution_id=p_execution;
@@ -489,7 +496,7 @@ BEGIN
     RAISE EXCEPTION 'The execution step does not exist.' USING ERRCODE='22023';
   END IF;
   IF step.status='running' AND step.batch_count IS NULL AND step.attempt=p_attempt AND
-      step.released_attempt IS NULL THEN
+      step.claim_token=p_token AND step.released_attempt IS NULL THEN
     UPDATE cc.job_execution_steps st SET released_attempt=p_attempt
       WHERE st.execution_id=p_execution AND st.step_name=p_step;
     RETURN jsonb_build_object('outcome','released');
@@ -500,8 +507,8 @@ $$;
 
 REVOKE ALL ON FUNCTION cc.create_full_sync_job(uuid,integer,text,uuid,text,text,uuid,integer),
   cc.begin_job_execution(text,uuid,text,text,text[]),
-  cc.claim_job_execution_single(text,uuid,text,integer),
-  cc.release_job_execution_single(text,uuid,text,integer),
+  cc.claim_job_execution_single(text,uuid,text,integer,uuid),
+  cc.release_job_execution_single(text,uuid,text,integer,uuid),
   cc.record_full_sync(text,uuid,timestamptz,text),
   cc.page_cached_entity_ids(text,text,timestamptz,text,integer),
   cc.device_sync_projection(text),cc.user_sync_projection(text),

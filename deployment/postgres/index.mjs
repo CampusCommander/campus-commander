@@ -593,8 +593,8 @@ export async function migrate(client, { runtimeRole, migrations } = {}) {
       await client.query(`GRANT EXECUTE ON FUNCTION
         cc.create_full_sync_job(uuid,integer,text,uuid,text,text,uuid,integer),
         cc.begin_job_execution(text,uuid,text,text,text[]),
-        cc.claim_job_execution_single(text,uuid,text,integer),
-        cc.release_job_execution_single(text,uuid,text,integer),
+        cc.claim_job_execution_single(text,uuid,text,integer,uuid),
+        cc.release_job_execution_single(text,uuid,text,integer,uuid),
         cc.record_full_sync(text,uuid,timestamptz,text),
         cc.page_cached_entity_ids(text,text,timestamptz,text,integer),
         cc.device_sync_projection(text),

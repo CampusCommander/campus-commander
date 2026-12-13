@@ -2,6 +2,7 @@ import {
   JOB_BATCH_INPUT_MAX_BYTES,
   JOB_RESULTS_MAX_BYTES,
 } from '@campus/application-contracts';
+import { randomUUID } from 'node:crypto';
 import {
   JobFileExistsError,
   JobFileNotFoundError,
@@ -725,6 +726,9 @@ export class JobStepFrame implements JobStepRunner {
     const existing = await this.options.store.exists(path);
     // Review round 1, R1: the claim fences a live owner before the handler and gives the step back
     // after an infrastructure fault, so the repeated attempt of the same owner recovers it.
+    // Review round 3, R1b: the token names this invocation. A duplicate that loses a `busy` answer
+    // releases nothing, because the stored token belongs to the live owner.
+    const claimToken = randomUUID();
     let claim: Record<string, unknown>;
     try {
       claim = await this.state('cc.claim_job_execution_single', [
@@ -732,13 +736,16 @@ export class JobStepFrame implements JobStepRunner {
         request.executionId,
         request.step,
         request.attempt,
+        claimToken,
       ]);
     } catch (error) {
       // Review round 2, R1a: PostgreSQL can commit the claim and lose its answer. No handler runs
       // and no final file exists, so every retry would answer busy and the work would be stranded.
       // Give the uncertain claim back before the fault reaches Kestra, so the retry takes it again.
-      // A state refusal (22023) started no claim, so it gives nothing back.
-      if (systemCode(error) !== '22023') await this.releaseSingle(request);
+      // The release names this invocation's token, so it reaches only a claim this call took. A
+      // state refusal (22023) started no claim, so it gives nothing back.
+      if (systemCode(error) !== '22023')
+        await this.releaseSingle(request, claimToken);
       throw error;
     }
     const outcome = claim['outcome'];
@@ -826,7 +833,7 @@ export class JobStepFrame implements JobStepRunner {
       return { outcome: singleStatus(canonical) };
     } catch (error) {
       // The repeated Kestra call of this attempt takes the step back after the release (R1).
-      await this.releaseSingle(request);
+      await this.releaseSingle(request, claimToken);
       throw error;
     }
   }
@@ -1153,6 +1160,7 @@ export class JobStepFrame implements JobStepRunner {
       request,
       definition,
       request.failed === true,
+      config.batchSize,
     );
     if (request.failed === true) {
       const failed = await this.failedResults(
@@ -1312,6 +1320,7 @@ export class JobStepFrame implements JobStepRunner {
     request: JobStepFinalizeRequest,
     definition: JobTypeDefinition,
     optionalTail: boolean,
+    batchSize: number,
   ): Promise<JobStepArrays> {
     const extras: JobStepArrays = { success: [], failure: [] };
     // One entry per entity: the applied removals repeat the entries of the aggregate step.
@@ -1346,6 +1355,20 @@ export class JobStepFrame implements JobStepRunner {
         arrays = await this.readApplied(
           this.appliedPath(request.jobId, request.executionId, step),
         );
+        if (arrays === undefined) {
+          // Review round 3, R11: no applied file either. The step's per-slice evidence still holds
+          // its confirmed outcomes, and a step that keeps none answers undefined.
+          const handler = definition.handlers[step];
+          if (handler !== undefined && 'recoverApplied' in handler)
+            arrays = await handler.recoverApplied?.({
+              jobId: request.jobId,
+              executionId: request.executionId,
+              customerId: request.customerId,
+              step,
+              batchSize,
+              store: this.options.store,
+            });
+        }
       }
       if (arrays === undefined) {
         if (optionalTail || headFailed) continue;
@@ -1809,14 +1832,20 @@ export class JobStepFrame implements JobStepRunner {
    * Mark the attempt that failed after its unbatched start, so the repeated Kestra call of the same
    * attempt can take the step back (review round 1, R1). The release is best effort: the original
    * failure is the answer, and a release fault leaves a final file for the arrival call to record.
+   * The invocation token of the claim scopes the release, so it never frees another invocation's
+   * claim (review round 3, R1b).
    */
-  private async releaseSingle(request: JobStepSingleRequest): Promise<void> {
+  private async releaseSingle(
+    request: JobStepSingleRequest,
+    claimToken: string,
+  ): Promise<void> {
     try {
       await this.state('cc.release_job_execution_single', [
         request.customerId,
         request.executionId,
         request.step,
         request.attempt,
+        claimToken,
       ]);
     } catch (error) {
       this.log(

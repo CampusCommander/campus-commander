@@ -2074,6 +2074,13 @@ function listingType(over = {}) {
       spy.tails.push('updateEntityCacheAggregate');
       return { success, failure: [] };
     },
+    // Review round 3, R11: a step that keeps slice evidence composes its applied outcomes when the
+    // final file never landed. The frame reads this hook in the errors branch.
+    async recoverApplied() {
+      if (over.recoverable !== true) return undefined;
+      spy.tails.push('recoverApplied');
+      return { success: [{ 'gone-1': { removed: true } }], failure: [] };
+    },
   };
   const definition = {
     type: TYPE,
@@ -2273,7 +2280,7 @@ function listDatabase(row) {
         return { outcome: 'running', statusChanged: true, publication: writes };
       }
       case 'claim_job_execution_single': {
-        const [customerId, executionId, stepName, attempt] = values;
+        const [customerId, executionId, stepName, attempt, token] = values;
         const execution = executionOf(customerId, executionId);
         if (terminalExecution.has(execution.status))
           return { outcome: 'ended' };
@@ -2287,6 +2294,7 @@ function listDatabase(row) {
           ) {
             step.attempt = attempt;
             step.releasedAttempt = null;
+            step.claimToken = token;
             writes += 1;
             return { outcome: 'recovered' };
           }
@@ -2300,11 +2308,12 @@ function listDatabase(row) {
         step.status = 'running';
         step.attempt = attempt;
         step.releasedAttempt = null;
+        step.claimToken = token;
         writes += 1;
         return { outcome: 'started', publication: writes };
       }
       case 'release_job_execution_single': {
-        const [customerId, executionId, stepName, attempt] = values;
+        const [customerId, executionId, stepName, attempt, token] = values;
         const execution = executionOf(customerId, executionId);
         if (terminalExecution.has(execution.status))
           return { outcome: 'ended' };
@@ -2313,7 +2322,8 @@ function listDatabase(row) {
         if (
           step.status === 'running' &&
           step.batchCount === null &&
-          step.attempt === attempt
+          step.attempt === attempt &&
+          step.claimToken === token
         ) {
           step.releasedAttempt = attempt;
           writes += 1;
@@ -2959,6 +2969,47 @@ test('R1a: a committed claim whose answer is lost recovers on the retry', async 
   assert.equal(run.database.stateOf(executionId).steps[0].status, 'succeeded');
 });
 
+test('R1b: a duplicate that loses a busy answer keeps the live owner', async () => {
+  const run = await listingScenario();
+  const { executionId } = await run.begin();
+  const handler = run.fixture.definition.handlers.listFromApi;
+  const original = handler.read.bind(handler);
+  let release;
+  const held = new Promise((resolve) => (release = resolve));
+  let entered = 0;
+  handler.read = async (context) => {
+    entered += 1;
+    await held;
+    return await original(context);
+  };
+  const owner = run.single('listFromApi', executionId);
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.equal(entered, 1);
+  // The duplicate claim answers busy, then that answer is lost on the way back.
+  const originalQuery = run.database.query.bind(run.database);
+  let lost = true;
+  run.database.query = async (text, values = []) => {
+    if (lost && text.includes('cc.claim_job_execution_single')) {
+      await originalQuery(text, values);
+      lost = false;
+      throw new Error('busy answer lost');
+    }
+    return await originalQuery(text, values);
+  };
+  await assert.rejects(
+    run.single('listFromApi', executionId),
+    (error) => error instanceof JobStepError && error.statusCode === 503,
+  );
+  // The duplicate's release names its own token, so the live owner keeps the step.
+  assert.deepEqual(await run.single('listFromApi', executionId), {
+    outcome: 'busy',
+  });
+  assert.equal(entered, 1, 'a duplicate entered the handler');
+  release();
+  assert.deepEqual(await owner, { outcome: 'succeeded' });
+  assert.deepEqual(run.fixture.spy.reads, [0, 1]);
+});
+
 test('R11: a failed tail publication keeps the applied removal and the retry reuses it', async () => {
   const run = await listingScenario({ failAppliedFinal: true });
   const { executionId } = await run.begin();
@@ -3007,6 +3058,30 @@ test('R11: errors-branch finalization keeps the committed applied outcome', asyn
   // The errors branch finalizes without the retry. The committed removal is still a result.
   const finalized = await run.finalize(executionId, true);
   assert.equal(finalized.status, 'failed');
+  const results = await run.store.readJson(
+    resultsPath(run.jobId, executionId),
+    1_000_000,
+  );
+  assert.deepEqual(
+    results.success.filter((entry) => 'gone-1' in entry),
+    [{ 'gone-1': { removed: true } }],
+  );
+});
+
+test('R11: errors-branch finalization reads the slice evidence when no applied file exists', async () => {
+  const run = await listingScenario({ recoverable: true });
+  const { executionId } = await run.begin();
+  await run.single('listFromApi', executionId);
+  for (const batch of (await run.split(executionId)).batches)
+    await run.batch('updateEntityCache', executionId, batch);
+  await run.single('aggregateDataset', executionId);
+  // The applied step wrote neither its final file nor its applied file: only slice evidence exists.
+  const finalized = await run.finalize(executionId, true);
+  assert.equal(finalized.status, 'failed');
+  assert.deepEqual(run.fixture.spy.tails, [
+    'aggregateDataset',
+    'recoverApplied',
+  ]);
   const results = await run.store.readJson(
     resultsPath(run.jobId, executionId),
     1_000_000,

@@ -37,8 +37,10 @@ function fakeDatabase(options = {}) {
   const calls = [];
   const records = options.records ?? {};
   const removals = options.removals ?? {};
+  let recordFailsOnce = options.recordFailsOnce === true;
   const database = {
     calls,
+    records,
     async query(sql, values) {
       calls.push({ sql, values });
       if (sql.includes('cc.job_settings'))
@@ -125,8 +127,13 @@ function fakeDatabase(options = {}) {
         );
         return { rows: [{ result: ids.slice(0, limit) }] };
       }
-      if (sql.includes('cc.record_full_sync'))
+      if (sql.includes('cc.record_full_sync')) {
+        if (recordFailsOnce) {
+          recordFailsOnce = false;
+          throw new Error('freshness write unavailable');
+        }
         return { rows: [{ result: null }] };
+      }
       if (
         sql.includes('cc.device_sync_projection') ||
         sql.includes('cc.user_sync_projection')
@@ -157,9 +164,12 @@ function fakeDatabase(options = {}) {
         sql.includes('cc.soft_delete_users')
       ) {
         const ids = JSON.parse(values[1]);
-        return {
-          rows: [{ result: ids.filter((id) => removals[id] === true) }],
-        };
+        const answer = ids.filter((id) => removals[id] === true);
+        // The SQL consumes the absence, so a repeated call reports nothing. A retry that ignored
+        // the applied evidence would lose the confirmed removal (review round 3, R11).
+        if (options.removalWrites === true)
+          for (const id of answer) removals[id] = false;
+        return { rows: [{ result: answer }] };
       }
       throw new Error(`unexpected statement ${sql}`);
     },
@@ -978,6 +988,7 @@ function frameDatabase(options = {}) {
           ) {
             step.attempt = values[3];
             step.releasedAttempt = null;
+            step.claimToken = values[4];
             writes += 1;
             return { outcome: 'recovered' };
           }
@@ -991,6 +1002,7 @@ function frameDatabase(options = {}) {
         step.status = 'running';
         step.attempt = values[3];
         step.releasedAttempt = null;
+        step.claimToken = values[4];
         writes += 1;
         return { outcome: 'started', publication: { revision: writes } };
       }
@@ -1011,7 +1023,8 @@ function frameDatabase(options = {}) {
         if (
           step.status === 'running' &&
           step.batchCount === null &&
-          step.attempt === values[3]
+          step.attempt === values[3] &&
+          step.claimToken === values[4]
         ) {
           step.releasedAttempt = values[3];
           writes += 1;
@@ -2237,4 +2250,167 @@ test('R9: the aggregate reports a battery change and never an unchanged battery'
   ]);
   const unchanged = await answer(80);
   assert.deepEqual(unchanged.success, [{ d9: { removed: true } }]);
+});
+
+/**
+ * The fixture of an aggregate step that applies one removal and one battery change. The fake
+ * database consumes the absence and writes the battery, so a retry that ignored the applied
+ * evidence would report an empty delta (review round 3, R11).
+ */
+async function aggregateFixture(t, over = {}) {
+  const { store } = await listingStore(t);
+  const start = '2026-12-12T08:00:00.000Z';
+  const built = types({
+    cachedIds: ['d9'],
+    removals: { d9: true },
+    removalWrites: true,
+    records: { d1: { deviceId: 'd1', battery: 40 } },
+    batteryWrites: true,
+    batteryPages: [{ batteries: [battery('d1')], next: undefined }],
+    ...over,
+  });
+  const definition = built.byType.get('deviceFullSync');
+  // The input file of the aggregate step names the absent entity, so the errors-branch recovery
+  // reads the same input that the flow would have written.
+  await store.writeJson(
+    batchResultsPath(jobId, fileExecution, 'aggregateDataset', 0),
+    { success: [{ d9: { removed: true } }], failure: [] },
+    1_000_000,
+  );
+  await listing(store, {
+    success: [
+      {
+        [customerId]: {
+          observedAt: start,
+          devicePages: 1,
+          batteryPages: 1,
+          pageRounds: [1, 2],
+          pageSizes: [1, 1],
+        },
+      },
+    ],
+    failure: [],
+  });
+  await listingRound(store, 1, {
+    success: [{ d1: {} }],
+    failure: [],
+    next: null,
+    cursor: { phase: 'device', observedAt: start },
+  });
+  await listingRound(store, 2, {
+    success: [{ d1: { battery: 80, reports: [{ at: start, level: 80 }] } }],
+    failure: [],
+    next: null,
+    cursor: { phase: 'battery', observedAt: start },
+  });
+  const base = context({
+    step: 'updateEntityCacheAggregate',
+    store,
+    executionId: fileExecution,
+    batchSize: 100,
+  });
+  return { store, built, definition, base };
+}
+
+const aggregateRecovery = (store) => ({
+  jobId,
+  executionId: fileExecution,
+  customerId,
+  step: 'updateEntityCacheAggregate',
+  batchSize: 100,
+  store,
+});
+
+const aggregateStatement = (built, needle) =>
+  built.database.calls.filter((call) => call.sql.includes(needle)).length;
+
+test('R11: an interrupted freshness write keeps the removal and the battery delta', async (t) => {
+  const { built, definition, base } = await aggregateFixture(t, {
+    recordFailsOnce: true,
+  });
+  const handler = definition.handlers.updateEntityCacheAggregate;
+  await assert.rejects(
+    handler.apply([{ d9: { removed: true } }], base),
+    /freshness write unavailable/,
+  );
+  // Both SQL writes committed before the later failure.
+  assert.equal(built.database.records.d1.battery, 80);
+  assert.equal(aggregateStatement(built, 'cc.soft_delete_devices'), 1);
+  // The retry reads the slice evidence: it repeats no removal and keeps both applied outcomes.
+  const retried = await handler.apply([{ d9: { removed: true } }], base);
+  assert.deepEqual(retried, {
+    success: [{ d9: { removed: true } }, { d1: { battery: 80 } }],
+    failure: [],
+  });
+  assert.equal(aggregateStatement(built, 'cc.soft_delete_devices'), 1);
+  assert.equal(aggregateStatement(built, 'cc.record_full_sync'), 2);
+});
+
+test('R11: the errors branch composes the applied outcomes from the slice evidence', async (t) => {
+  const { store, built, definition, base } = await aggregateFixture(t, {
+    recordFailsOnce: true,
+  });
+  const handler = definition.handlers.updateEntityCacheAggregate;
+  await assert.rejects(
+    handler.apply([{ d9: { removed: true } }], base),
+    /freshness write unavailable/,
+  );
+  // No final, no applied file: only the per-slice evidence remains. The recovery reads it without
+  // a second removal or battery write.
+  const recovered = await handler.recoverApplied(aggregateRecovery(store));
+  assert.deepEqual(recovered, {
+    success: [{ d9: { removed: true } }, { d1: { battery: 80 } }],
+    failure: [],
+  });
+  assert.equal(aggregateStatement(built, 'cc.soft_delete_devices'), 1);
+  assert.equal(aggregateStatement(built, 'cc.upsert_device_batteries'), 1);
+});
+
+test('R11: a lost result write recovers the committed removal from the intent', async (t) => {
+  const { store, built, definition, base } = await aggregateFixture(t);
+  let refuse = true;
+  const flaky = {
+    ...store,
+    async writeJson(path, value, maxBytes) {
+      // The removal SQL committed, then its result file write failed.
+      if (refuse && path.endsWith('batchResults0.round3.json')) {
+        refuse = false;
+        throw new Error('evidence write unavailable');
+      }
+      return await store.writeJson(path, value, maxBytes);
+    },
+  };
+  const handler = definition.handlers.updateEntityCacheAggregate;
+  const contextOnFlaky = { ...base, store: flaky };
+  await assert.rejects(
+    handler.apply([{ d9: { removed: true } }], contextOnFlaky),
+    /evidence write unavailable/,
+  );
+  // The retry names the intent, finds the row absent, and restores the confirmed removal.
+  const retried = await handler.apply(
+    [{ d9: { removed: true } }],
+    contextOnFlaky,
+  );
+  assert.deepEqual(retried, {
+    success: [{ d9: { removed: true } }, { d1: { battery: 80 } }],
+    failure: [],
+  });
+  assert.equal(aggregateStatement(built, 'cc.soft_delete_devices'), 2);
+});
+
+test('R11: an unconfirmed proposal is never an applied removal in the evidence', async (t) => {
+  const { store, built, definition, base } = await aggregateFixture(t, {
+    removals: { d9: false },
+    recordFailsOnce: true,
+  });
+  const handler = definition.handlers.updateEntityCacheAggregate;
+  await assert.rejects(
+    handler.apply([{ d9: { removed: true } }], base),
+    /freshness write unavailable/,
+  );
+  const recovered = await handler.recoverApplied(aggregateRecovery(store));
+  assert.deepEqual(recovered, {
+    success: [{ d9: {} }, { d1: { battery: 80 } }],
+    failure: [],
+  });
 });

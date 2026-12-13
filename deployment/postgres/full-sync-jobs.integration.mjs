@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
   batchResultsPath,
+  batchResultsRoundPath,
   createJobFileStore,
   resultsPath,
 } from '@campus/job-files';
@@ -179,9 +180,18 @@ export async function qualifyFullSyncJobs({
     stores.push(directory);
     const actualStore = await createJobFileStore({ location: directory });
     let failAppliedFinal = over.failAppliedFinal === true;
+    let failAppliedRound = over.failAppliedAndFinal === true;
+    if (over.failAppliedAndFinal === true) failAppliedFinal = true;
     const store = {
       ...actualStore,
       async writeJson(path, value, maxBytes) {
+        if (
+          failAppliedRound &&
+          path.endsWith('/updateEntityCacheAggregate/batchResults0.round1.json')
+        ) {
+          failAppliedRound = false;
+          throw new Error('applied publication unavailable');
+        }
         if (
           failAppliedFinal &&
           path.endsWith('/updateEntityCacheAggregate/batchResults0.json')
@@ -205,9 +215,19 @@ export async function qualifyFullSyncJobs({
       1_000_000,
     );
     const reads = [];
+    // Review round 3, R1b: one held page read keeps the owner inside its handler while a duplicate
+    // call is submitted and loses its `busy` answer.
+    let held = false;
+    const holdRead = async () => {
+      if (held || over.holdRead === undefined) return;
+      held = true;
+      over.holdRead.entered();
+      await over.holdRead.gate;
+    };
     const reader = {
       async devicePage() {
         reads.push('device');
+        await holdRead();
         return {
           devices: over.devices ?? [
             {
@@ -226,6 +246,7 @@ export async function qualifyFullSyncJobs({
       },
       async userPage() {
         reads.push('user');
+        await holdRead();
         return {
           users: over.users ?? [
             {
@@ -262,13 +283,27 @@ export async function qualifyFullSyncJobs({
       },
     };
     let loseClaim = over.loseClaim === true;
+    let loseNextClaim = false;
+    let failRecordSync = over.failRecordSync === true;
     const database = {
       async query(text, values) {
         const answer = await runtime.query(text, values);
-        if (loseClaim && text.includes('cc.claim_job_execution_single')) {
-          // The SQL commits the claim, then its answer is lost on the way back.
-          loseClaim = false;
-          throw new Error('claim answer lost');
+        if (text.includes('cc.claim_job_execution_single')) {
+          if (loseClaim) {
+            // The SQL commits the claim, then its answer is lost on the way back.
+            loseClaim = false;
+            throw new Error('claim answer lost');
+          }
+          if (loseNextClaim) {
+            // The SQL commits the `busy` answer, then that answer is lost on the way back.
+            loseNextClaim = false;
+            throw new Error('busy answer lost');
+          }
+        }
+        if (failRecordSync && text.includes('cc.record_full_sync')) {
+          // The removals and the battery writes already committed; this later SQL fails.
+          failRecordSync = false;
+          throw new Error('freshness write unavailable');
         }
         return answer;
       },
@@ -329,6 +364,9 @@ export async function qualifyFullSyncJobs({
       invoke,
       reads,
       cacheCalls,
+      loseNextClaim() {
+        loseNextClaim = true;
+      },
     };
   }
 
@@ -378,19 +416,21 @@ export async function qualifyFullSyncJobs({
       randomUUID(),
       STEPS,
     ]);
-  const claim = (executionId, step, attempt) =>
-    call('SELECT cc.claim_job_execution_single($1,$2,$3,$4) AS result', [
+  const claim = (executionId, step, attempt, token = randomUUID()) =>
+    call('SELECT cc.claim_job_execution_single($1,$2,$3,$4,$5) AS result', [
       customer,
       executionId,
       step,
       attempt,
+      token,
     ]);
-  const release = (executionId, step, attempt) =>
-    call('SELECT cc.release_job_execution_single($1,$2,$3,$4) AS result', [
+  const release = (executionId, step, attempt, token = randomUUID()) =>
+    call('SELECT cc.release_job_execution_single($1,$2,$3,$4,$5) AS result', [
       customer,
       executionId,
       step,
       attempt,
+      token,
     ]);
   /** Whether the ID page of a listing start holds one cached ID of the fixture customer. */
   const holds = async (type, id, before) => {
@@ -815,8 +855,8 @@ export async function qualifyFullSyncJobs({
         'cc.user_sync_projection(text)',
         'cc.visible_user_sync(uuid,integer,text)',
         'cc.begin_job_execution(text,uuid,text,text,text[])',
-        'cc.claim_job_execution_single(text,uuid,text,integer)',
-        'cc.release_job_execution_single(text,uuid,text,integer)',
+        'cc.claim_job_execution_single(text,uuid,text,integer,uuid)',
+        'cc.release_job_execution_single(text,uuid,text,integer,uuid)',
       ];
       for (const signature of granted) {
         const row = await adminRow(
@@ -1043,8 +1083,9 @@ export async function qualifyFullSyncJobs({
     async () => {
       const job = await start(owner, 'deviceFullSync');
       const { executionId } = await begin(job.jobId);
+      const ownerToken = randomUUID();
       assert.equal(
-        (await claim(executionId, 'listFromApi', 0)).outcome,
+        (await claim(executionId, 'listFromApi', 0, ownerToken)).outcome,
         'started',
       );
       assert.equal(
@@ -1055,6 +1096,16 @@ export async function qualifyFullSyncJobs({
         (await claim(executionId, 'listFromApi', 1)).outcome,
         'busy',
       );
+      // Review round 3, R1b: a duplicate names another token, so its release frees nothing.
+      const duplicateToken = randomUUID();
+      assert.equal(
+        (await release(executionId, 'listFromApi', 0, duplicateToken)).outcome,
+        'stale',
+      );
+      assert.equal(
+        (await claim(executionId, 'listFromApi', 0)).outcome,
+        'busy',
+      );
       // A batched step names the split counts first, and the single-step claim then refuses it.
       await call('SELECT cc.start_job_execution_step($1,$2,$3,$4) AS result', [
         customer,
@@ -1063,18 +1114,20 @@ export async function qualifyFullSyncJobs({
         [1],
       ]);
       await rejectCode(claim(executionId, 'updateEntityCache', 0), '22023');
+      // The owner's own token gives the step back.
       assert.equal(
-        (await release(executionId, 'listFromApi', 0)).outcome,
+        (await release(executionId, 'listFromApi', 0, ownerToken)).outcome,
         'released',
       );
       assert.equal(
-        (await release(executionId, 'listFromApi', 0)).outcome,
+        (await release(executionId, 'listFromApi', 0, ownerToken)).outcome,
         'stale',
       );
       // The pinned runtime can deliver the next retry of the same task as attempt 1. A released
       // step takes that higher attempt, and a lower attempt stays out.
+      const retryToken = randomUUID();
       assert.equal(
-        (await claim(executionId, 'listFromApi', 1)).outcome,
+        (await claim(executionId, 'listFromApi', 1, retryToken)).outcome,
         'recovered',
       );
       assert.equal(
@@ -1082,7 +1135,7 @@ export async function qualifyFullSyncJobs({
         'busy',
       );
       assert.equal(
-        (await release(executionId, 'listFromApi', 1)).outcome,
+        (await release(executionId, 'listFromApi', 1, retryToken)).outcome,
         'released',
       );
       assert.equal(
@@ -1134,6 +1187,44 @@ export async function qualifyFullSyncJobs({
           outcome: 'succeeded',
         });
         assert.notDeepEqual(run.reads, [], 'the retry read no page');
+        await clean();
+      }
+    },
+  );
+
+  // Review round 3, R1b. A duplicate of a live attempt loses its `busy` answer. The release names
+  // the duplicate's token, so it frees no live owner: the stored step still answers busy and only
+  // one handler runs.
+  await check(
+    'R1b: a duplicate that loses a busy answer keeps the live owner',
+    async () => {
+      for (const type of ['deviceFullSync', 'userFullSync']) {
+        let enteredRead;
+        let openGate;
+        const entered = new Promise((resolve) => (enteredRead = resolve));
+        const gate = new Promise((resolve) => (openGate = resolve));
+        const run = await frameRun(type, {
+          holdRead: { entered: () => enteredRead(), gate },
+        });
+        const owner = run.invoke('listFromApi');
+        await entered;
+        assert.equal(run.reads.length, 1, 'the owner did not read its page');
+        // The duplicate claim answers busy, then that answer is lost on the way back.
+        run.loseNextClaim();
+        await assert.rejects(
+          run.invoke('listFromApi'),
+          (error) => error.statusCode === 503,
+        );
+        // The duplicate's release matches no claim, so the live owner keeps the step.
+        assert.deepEqual(await run.invoke('listFromApi'), { outcome: 'busy' });
+        assert.equal(run.reads.length, 1, 'a duplicate entered the handler');
+        openGate();
+        assert.deepEqual(await owner, { outcome: 'succeeded' });
+        assert.equal(
+          run.reads.length,
+          type === 'deviceFullSync' ? 2 : 1,
+          'the owner did not finish its listing',
+        );
         await clean();
       }
     },
@@ -1213,147 +1304,189 @@ export async function qualifyFullSyncJobs({
     },
   );
 
-  // Review round 2, R11. The applied step commits its removal and battery writes before the final
-  // file. A failed publication must keep them for the retry and for the summary.
-  for (const recovery of ['retry', 'errors']) {
-    await check(
-      `R11: ${recovery} keeps committed applied outcomes after a failed tail file`,
-      async () => {
-        for (const [type, entity] of [
-          ['deviceFullSync', 'device'],
-          ['userFullSync', 'user'],
-        ]) {
-          const tag = randomUUID().slice(0, 8);
-          const gone = `gone-${tag}`;
-          const present = `present-${tag}`;
-          if (entity === 'device') {
-            await device(gone);
-            await device(present);
-          } else {
-            await user(gone);
-            await user(present);
-          }
-          let batteries = [];
-          if (entity === 'device') {
-            const at = (await adminRow('SELECT clock_timestamp()::text AS at'))
-              .at;
-            await call('SELECT cc.upsert_device_batteries($1,$2) AS result', [
-              customer,
-              JSON.stringify([
+  // Review round 2, R11 and review round 3, R11. The applied step commits its removal and battery
+  // writes before the final file. A failed applied file, a failed final file, and a failed later
+  // SQL write must each keep those confirmed outcomes for the retry and for the errors branch.
+  const r11Faults = [
+    ['applied file', { failAppliedFinal: true }],
+    ['applied and final files', { failAppliedAndFinal: true }],
+    ['freshness write', { failRecordSync: true }],
+  ];
+  for (const [fault, faultOptions] of r11Faults) {
+    for (const recovery of ['retry', 'errors']) {
+      await check(
+        `R11: ${recovery} keeps committed applied outcomes after a failed ${fault}`,
+        async () => {
+          for (const [type, entity] of [
+            ['deviceFullSync', 'device'],
+            ['userFullSync', 'user'],
+          ]) {
+            const tag = randomUUID().slice(0, 8);
+            const gone = `gone-${tag}`;
+            const present = `present-${tag}`;
+            if (entity === 'device') {
+              await device(gone);
+              await device(present);
+            } else {
+              await user(gone);
+              await user(present);
+            }
+            let batteries = [];
+            if (entity === 'device') {
+              const at = (
+                await adminRow('SELECT clock_timestamp()::text AS at')
+              ).at;
+              await call('SELECT cc.upsert_device_batteries($1,$2) AS result', [
+                customer,
+                JSON.stringify([
+                  {
+                    deviceId: present,
+                    battery: {
+                      status: 'reported',
+                      health: 'normal',
+                      capacityPercent: 80,
+                      reportedAt: at,
+                    },
+                    reports: [],
+                  },
+                ]),
+              ]);
+              batteries = [
                 {
                   deviceId: present,
                   battery: {
                     status: 'reported',
                     health: 'normal',
-                    capacityPercent: 80,
+                    capacityPercent: 40,
                     reportedAt: at,
                   },
                   reports: [],
                 },
-              ]),
-            ]);
-            batteries = [
-              {
-                deviceId: present,
-                battery: {
-                  status: 'reported',
-                  health: 'normal',
-                  capacityPercent: 40,
-                  reportedAt: at,
-                },
-                reports: [],
-              },
-            ];
-          }
-          const run = await frameRun(type, {
-            devices:
-              entity === 'device'
-                ? [
-                    {
-                      deviceId: present,
-                      serialNumber: `SN-${present}`,
-                      orgUnitPath: '/Schools/A',
-                      status: 'ACTIVE',
-                    },
-                  ]
-                : [],
-            users:
-              entity === 'user'
-                ? [
-                    {
-                      userId: present,
-                      primaryEmail: `${present}@example.org`,
-                      orgUnitPath: '/Students',
-                      suspended: false,
-                      archived: false,
-                      twoStepEnrolled: false,
-                    },
-                  ]
-                : [],
-            batteries,
-            failAppliedFinal: true,
-          });
-          await run.invoke('listFromApi');
-          for (const batch of (await run.invoke('split')).batches)
-            await run.invoke('updateEntityCache', { batch });
-          await run.invoke('aggregateDataset');
-          await assert.rejects(
-            run.invoke('updateEntityCacheAggregate'),
-            (error) => error.statusCode === 503,
-          );
-          const removed = await adminRow(
-            `SELECT removed_at IS NOT NULL AS gone FROM cc.${entity === 'device' ? 'devices' : 'users'}
-              WHERE ${entity === 'device' ? 'device_id' : 'user_id'}=$1`,
-            [gone],
-          );
-          assert.equal(removed.gone, true, 'the aggregate applied no removal');
-          if (entity === 'device') {
-            const capacity = await adminRow(
-              'SELECT battery_capacity_percent AS n FROM cc.devices WHERE device_id=$1',
-              [present],
+              ];
+            }
+            const run = await frameRun(type, {
+              devices:
+                entity === 'device'
+                  ? [
+                      {
+                        deviceId: present,
+                        serialNumber: `SN-${present}`,
+                        orgUnitPath: '/Schools/A',
+                        status: 'ACTIVE',
+                      },
+                    ]
+                  : [],
+              users:
+                entity === 'user'
+                  ? [
+                      {
+                        userId: present,
+                        primaryEmail: `${present}@example.org`,
+                        orgUnitPath: '/Students',
+                        suspended: false,
+                        archived: false,
+                        twoStepEnrolled: false,
+                      },
+                    ]
+                  : [],
+              batteries,
+              ...faultOptions,
+            });
+            await run.invoke('listFromApi');
+            for (const batch of (await run.invoke('split')).batches)
+              await run.invoke('updateEntityCache', { batch });
+            await run.invoke('aggregateDataset');
+            await assert.rejects(
+              run.invoke('updateEntityCacheAggregate'),
+              (error) => error.statusCode === 503,
+            );
+            const removed = await adminRow(
+              `SELECT removed_at IS NOT NULL AS gone FROM cc.${entity === 'device' ? 'devices' : 'users'}
+                WHERE ${entity === 'device' ? 'device_id' : 'user_id'}=$1`,
+              [gone],
             );
             assert.equal(
-              capacity.n,
-              40,
-              'the aggregate applied no battery change',
+              removed.gone,
+              true,
+              'the aggregate applied no removal',
             );
-          }
-          if (recovery === 'retry')
+            if (entity === 'device') {
+              const capacity = await adminRow(
+                'SELECT battery_capacity_percent AS n FROM cc.devices WHERE device_id=$1',
+                [present],
+              );
+              assert.equal(
+                capacity.n,
+                40,
+                'the aggregate applied no battery change',
+              );
+            }
+            // A fault at the final file still leaves the applied-round file. A fault before the frame's
+            // publication leaves neither, and the per-slice evidence carries the confirmed removal.
+            const appliedRoundWritten = fault === 'applied file';
+            assert.equal(
+              await run.store.exists(
+                batchResultsRoundPath(
+                  run.jobId,
+                  run.executionId,
+                  'updateEntityCacheAggregate',
+                  0,
+                  1,
+                ),
+              ),
+              appliedRoundWritten,
+              'the applied-round file does not match the fault point',
+            );
+            assert.equal(
+              await run.store.exists(
+                batchResultsRoundPath(
+                  run.jobId,
+                  run.executionId,
+                  'updateEntityCacheAggregate',
+                  0,
+                  3,
+                ),
+              ),
+              true,
+              'the confirmed removal evidence is missing',
+            );
+            if (recovery === 'retry')
+              assert.deepEqual(
+                await run.invoke('updateEntityCacheAggregate', { attempt: 1 }),
+                { outcome: 'succeeded' },
+              );
+            const finalized = await run.invoke(
+              'finalize',
+              recovery === 'errors' ? { failed: true } : {},
+            );
+            assert.equal(
+              finalized.status,
+              recovery === 'errors' ? 'failed' : 'completed',
+            );
+            const results = await run.store.readJson(
+              resultsPath(run.jobId, run.executionId),
+              1_000_000,
+            );
             assert.deepEqual(
-              await run.invoke('updateEntityCacheAggregate', { attempt: 1 }),
-              { outcome: 'succeeded' },
+              results.success.find((entry) => entry[gone] !== undefined),
+              { [gone]: { removed: true } },
+              'the committed removal is not a final result',
             );
-          const finalized = await run.invoke(
-            'finalize',
-            recovery === 'errors' ? { failed: true } : {},
-          );
-          assert.equal(
-            finalized.status,
-            recovery === 'errors' ? 'failed' : 'completed',
-          );
-          const results = await run.store.readJson(
-            resultsPath(run.jobId, run.executionId),
-            1_000_000,
-          );
-          assert.deepEqual(
-            results.success.find((entry) => entry[gone] !== undefined),
-            { [gone]: { removed: true } },
-            'the committed removal is not a final result',
-          );
-          if (entity === 'device') {
-            const device = results.success.find(
-              (entry) => entry[present] !== undefined,
-            );
-            assert.equal(
-              device[present].battery.capacityPercent,
-              40,
-              'the committed battery change is not a final result',
-            );
+            if (entity === 'device') {
+              const device = results.success.find(
+                (entry) => entry[present] !== undefined,
+              );
+              assert.equal(
+                device[present].battery.capacityPercent,
+                40,
+                'the committed battery change is not a final result',
+              );
+            }
+            await clean();
           }
-          await clean();
-        }
-      },
-    );
+        },
+      );
+    }
   }
 
   await finish();

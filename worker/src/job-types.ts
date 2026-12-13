@@ -146,6 +146,24 @@ export interface JobCacheStep {
     success: readonly JobItem[],
     context: JobStepContext,
   ): Promise<JobStepArrays>;
+  /**
+   * The applied outcomes of this step when its final file never landed (review round 3, R11). A
+   * step that keeps per-slice evidence composes its confirmed removals and changed fields from
+   * those files. An undefined answer keeps the missing-file refusal of the frame.
+   */
+  recoverApplied?(
+    context: JobAppliedRecoveryContext,
+  ): Promise<JobStepArrays | undefined>;
+}
+
+/** What the recovery of one applied step reads: its files and its batch size. */
+export interface JobAppliedRecoveryContext {
+  readonly jobId: string;
+  readonly executionId: string;
+  readonly customerId: string;
+  readonly step: JobStepName;
+  readonly batchSize: number;
+  readonly store: JobFileStore;
 }
 
 /** One Google page of a full listing (design 6.2 step 1, design 5.5, ruling Q8). */
