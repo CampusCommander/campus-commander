@@ -1008,7 +1008,7 @@ test('job_execution_poll runs three rounds and waits the answer of each', async 
   assert.equal(finalize.body.failed, undefined);
 });
 
-test('a retried poll task keeps its round and raises its attempt', async () => {
+test('a retried poll task keeps its round, and the round alone separates the rounds', async () => {
   assert.ok(fixture, 'The Kestra fixture did not start.');
   const jobId = randomUUID();
   await fixture.scenario(jobId, {
