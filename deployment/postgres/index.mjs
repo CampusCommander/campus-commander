@@ -142,6 +142,7 @@ export async function loadMigrations() {
       '041-job-execution-read',
       '042-job-start-cancel',
       '043-sync-by-id-jobs',
+      '044-full-sync-jobs',
     ].map(async (id) => {
       const sql = await readFile(
         new URL(`./migrations/${id}.sql`, import.meta.url),
@@ -583,6 +584,17 @@ export async function migrate(client, { runtimeRole, migrations } = {}) {
         cc.request_job_execution_cancel(uuid,integer,text,text,uuid),
         cc.release_job_execution_batch(text,uuid,text,integer,integer),
         cc.recover_job_execution_batch(text,uuid,text,integer,integer) TO ${role}`);
+    }
+    if (migrations.some(({ id }) => id === '044-full-sync-jobs')) {
+      // Design 7.2. The API starts a full sync through its admission function, and the worker
+      // records the cache state row, pages the cached entity IDs for the removal aggregate, and
+      // reads the two state answers. The projections replace the released definitions.
+      await client.query(`GRANT EXECUTE ON FUNCTION
+        cc.create_full_sync_job(uuid,integer,text,uuid,text,text,uuid,integer),
+        cc.record_full_sync(text,uuid,timestamptz,text),
+        cc.page_cached_entity_ids(text,text,timestamptz,text,integer),
+        cc.device_sync_projection(text),
+        cc.user_sync_projection(text) TO ${role}`);
     }
     if (migrations.some(({ id }) => id === '043-sync-by-id-jobs')) {
       // Design 7.2. The API filters a refresh selection by read coverage before it starts a job, and

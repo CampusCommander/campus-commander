@@ -1,0 +1,336 @@
+-- Full device and user sync on the job execution pattern (owner-approved design 7.2 rows
+-- `deviceFullSync` and `userFullSync`, design 2.4 answer 7 "Sync All Devices", design 14 slice 7
+-- row b).
+--
+-- Eng-lead ruling 1 of 2026-12-12 and the note of 2026-12-12 23:30: the two full sync types ride
+-- the slice 5 start path like the sync-by-ID types, and this card inserts their `cc.job_type_kinds`
+-- rows instead of replacing `cc.create_job`. The kind, the prefix, the sequence, and the entity
+-- type follow the released refresh job, so the job list, the cancel, and the purge behave as they
+-- do today. The `coverage_action` of each type admits a start through the same read coverage as
+-- the sync-by-ID types.
+--
+-- Eng-lead ruling of 2026-12-12 12:00: this card drops no table and no old function. The released
+-- sync tables, functions, and columns stay for the cleanup card after this one, and no new code
+-- path reaches them. The projections below read the latest full sync execution, so the state
+-- answer of the routes follows the job model (eng-lead ruling 8).
+--
+-- Conventions follow 040, 042, and 043: SECURITY DEFINER with a fixed search path, the customer
+-- fence before every other read, an invalid request raises SQLSTATE 22023, and an authority
+-- refusal raises 42501. No table or file body holds an entity ID: the listing travels in round
+-- files under the job root (guard G4).
+
+-- The two full sync types. A null target count writes the `all-devices` scope (043 cc.create_job),
+-- so one start holds no ID list. The read grant is the start permission, and the coverage action
+-- admits the same read coverage as the sync-by-ID types.
+INSERT INTO cc.job_type_kinds(type,kind,entity_type,display_prefix,number_sequence,start_permissions,
+  cancel_permission,coverage_action)
+  VALUES('deviceFullSync','inventory-refresh','device','REF','cc.job_number_ref',
+      ARRAY['devices:read'],'jobs:manage','devices:read'),
+    ('userFullSync','inventory-refresh','user','REF','cc.job_number_ref',
+      ARRAY['users:read'],'jobs:manage','users:read');
+
+-- Design 7.2 and the behavior to keep: one full sync of an entity type at a time. The released
+-- `cc.request_device_sync` refused a request while its lease held; the job model has no lease, so a
+-- job runs when it holds a non-terminal execution, or no execution and an age below two minutes.
+-- The start rechecks the domain coverage after its last blocking lock, so a reader whose coverage
+-- shrank while the call waited is refused (guard G9). The type-specific domain gate is the one of
+-- the released start: a whole-domain refresh needs coverage that covers the domain, not a scoped
+-- assignment (`cc.asset_covers_domain`, 039:1479).
+CREATE FUNCTION cc.create_full_sync_job(p_actor uuid,p_version integer,p_customer text,p_job uuid,
+  p_type text,p_workflow text,p_correlation uuid,p_installer_concurrency integer) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,cc AS $$
+DECLARE entity text; read_action text; refusal text; connection cc.google_connection;
+  now_at timestamptz;
+BEGIN
+  IF p_actor IS NULL OR p_version IS NULL OR p_customer IS NULL OR p_job IS NULL OR
+      p_type IS NULL OR p_workflow IS NULL OR p_correlation IS NULL OR p_version<1 OR
+      (p_installer_concurrency IS NOT NULL AND p_installer_concurrency NOT BETWEEN 1 AND 64) THEN
+    RAISE EXCEPTION 'The full sync request is invalid.' USING ERRCODE='22023';
+  END IF;
+  entity:=CASE p_type WHEN 'deviceFullSync' THEN 'device' WHEN 'userFullSync' THEN 'user' END;
+  IF entity IS NULL THEN
+    RAISE EXCEPTION 'The job type is not available.' USING ERRCODE='22023',
+      DETAIL='job-type-unavailable';
+  END IF;
+  read_action:=CASE entity WHEN 'device' THEN 'devices:read' ELSE 'users:read' END;
+  refusal:=CASE entity WHEN 'user' THEN 'User read authority is required.'
+    ELSE 'Device read authority is required.' END;
+  -- The principal row locks FOR KEY SHARE first, as 043 cc.create_job takes it, so a disable or a
+  -- permission change that committed during the wait cannot pass the check below.
+  PERFORM 1 FROM cc.application_principals p WHERE p.id=p_actor FOR KEY SHARE;
+  IF NOT EXISTS(SELECT 1 FROM cc.application_principals p
+      WHERE p.id=p_actor AND p.enabled AND p.permission_version=p_version) THEN
+    RAISE EXCEPTION 'The principal cannot create a job.' USING ERRCODE='22023',
+      DETAIL='permission-changed';
+  END IF;
+  IF cc.asset_covers_domain(p_actor,p_version,read_action) IS NOT TRUE THEN
+    RAISE EXCEPTION '%',refusal USING ERRCODE='42501',DETAIL='domain-scope-required';
+  END IF;
+  -- Two starts of one type serialize on this key, so the running check below cannot pass twice
+  -- under concurrency and the customer keeps one full sync at a time (guard G8).
+  PERFORM pg_advisory_xact_lock(724017,hashtext(p_customer||':'||p_type));
+  -- The connection row locks after the principal row, and the fence of the customer reads it.
+  SELECT * INTO connection FROM cc.google_connection c
+    WHERE c.customer_id=p_customer FOR KEY SHARE;
+  IF connection.generation IS NULL THEN
+    RAISE EXCEPTION 'The customer does not exist.' USING ERRCODE='22023';
+  END IF;
+  now_at:=clock_timestamp();
+  -- The repeated authority and connection checks run after the last blocking lock (guard G9). A
+  -- coverage that no longer covers the domain refuses the start.
+  IF cc.asset_covers_domain(p_actor,p_version,read_action) IS NOT TRUE THEN
+    RAISE EXCEPTION '%',refusal USING ERRCODE='42501',DETAIL='domain-scope-required';
+  END IF;
+  IF connection.active IS NOT TRUE THEN
+    RAISE EXCEPTION 'The Google connection changed.' USING DETAIL='connection-changed';
+  END IF;
+  -- One full sync of the entity type at a time. The refusal detail is the one the routes answer
+  -- with 409 (design 7.2, behavior to keep).
+  IF EXISTS(SELECT 1 FROM cc.jobs j WHERE j.customer_id=p_customer AND j.type=p_type AND
+      (EXISTS(SELECT 1 FROM cc.job_executions e WHERE e.job_id=j.job_id AND
+        e.status NOT IN ('completed','completed-with-errors','failed','needs-review','cancelled'))
+      OR (NOT EXISTS(SELECT 1 FROM cc.job_executions e WHERE e.job_id=j.job_id) AND
+        j.created_at>now_at-interval '2 minutes'))) THEN
+    RAISE EXCEPTION 'A full sync is running.' USING DETAIL=CASE entity WHEN 'device' THEN
+      'device-sync-running' ELSE 'user-sync-running' END;
+  END IF;
+  -- The row, the number, and the publication stay those of `cc.create_job`. It repeats the read
+  -- coverage after its own locks, so the start cannot pass on authority that a wait invalidated.
+  RETURN cc.create_job(p_actor,p_version,p_customer,p_job,p_type,p_workflow,NULL,NULL,
+    p_correlation,p_installer_concurrency,NULL);
+END;
+$$;
+
+-- Eng-lead ruling 8. The cache state row keeps `generation`, `observed_at`, the entity count, and
+-- the telemetry columns. `updateEntityCacheAggregate` writes it after the last batch, once the
+-- removals are applied. The advisory access lock comes first, as every finish takes it
+-- (023:734-738), so a concurrent finish and a concurrent access write never deadlock.
+CREATE FUNCTION cc.record_full_sync(p_customer text,p_job uuid,p_observed_at timestamptz,
+  p_telemetry_failure text) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,cc AS $$
+DECLARE job cc.jobs; entity text; state_count integer;
+BEGIN
+  IF p_customer IS NULL OR p_job IS NULL OR p_observed_at IS NULL THEN
+    RAISE EXCEPTION 'The full sync finish is invalid.' USING ERRCODE='22023';
+  END IF;
+  PERFORM pg_advisory_xact_lock(7240173008);
+  -- The customer fence comes before every other read, and the job row locks after the advisory
+  -- lock. The state row locks second and the connection third, as the released finish takes them.
+  SELECT * INTO job FROM cc.jobs j WHERE j.job_id=p_job AND j.customer_id=p_customer FOR UPDATE;
+  IF job.job_id IS NULL THEN
+    RAISE EXCEPTION 'The job does not exist.' USING ERRCODE='22023';
+  END IF;
+  entity:=CASE job.type WHEN 'deviceFullSync' THEN 'device' WHEN 'userFullSync' THEN 'user' END;
+  IF entity IS NULL THEN
+    RAISE EXCEPTION 'The job type is not a full sync.' USING ERRCODE='22023';
+  END IF;
+  IF entity='device' THEN
+    INSERT INTO cc.device_sync_state(customer_id) VALUES(p_customer) ON CONFLICT(customer_id) DO NOTHING;
+  ELSE
+    INSERT INTO cc.user_sync_state(customer_id) VALUES(p_customer) ON CONFLICT(customer_id) DO NOTHING;
+  END IF;
+  -- A changed generation refuses the write, as the released finish refused it.
+  PERFORM 1 FROM cc.application_principals p WHERE p.id=job.requested_by FOR KEY SHARE;
+  PERFORM 1 FROM cc.google_connection c WHERE c.customer_id=p_customer FOR KEY SHARE;
+  -- The generation check takes the access advisory lock and locks the connection row, so it runs
+  -- after the two row locks above.
+  PERFORM cc.google_current_generation(p_customer,job.generation);
+  -- The state row locks after the principal and the connection, under the advisory lock of the
+  -- generation helper, so no later write waits on a held row.
+  IF entity='device' THEN
+    PERFORM 1 FROM cc.device_sync_state s WHERE s.customer_id=p_customer FOR UPDATE;
+    SELECT count(*) INTO state_count FROM cc.devices d
+      WHERE d.customer_id=p_customer AND d.removed_at IS NULL;
+    UPDATE cc.device_sync_state SET generation=job.generation,observed_at=p_observed_at,
+      device_count=state_count,telemetry_failure=p_telemetry_failure,
+      telemetry_failure_requested_by=CASE WHEN p_telemetry_failure IS NULL THEN NULL
+        ELSE job.requested_by END,
+      failure=NULL,failure_requested_by=NULL,checked_at=clock_timestamp()
+    WHERE customer_id=p_customer;
+  ELSE
+    PERFORM 1 FROM cc.user_sync_state s WHERE s.customer_id=p_customer FOR UPDATE;
+    SELECT count(*) INTO state_count FROM cc.users u
+      WHERE u.customer_id=p_customer AND u.removed_at IS NULL;
+    UPDATE cc.user_sync_state SET generation=job.generation,observed_at=p_observed_at,
+      user_count=state_count,failure=NULL,failure_requested_by=NULL,
+      checked_at=clock_timestamp()
+    WHERE customer_id=p_customer;
+  END IF;
+  RETURN jsonb_build_object('observedAt',p_observed_at,'count',state_count);
+END;
+$$;
+
+-- Eng-lead ruling 4 and the removal fence of 023. `aggregateDataset` reads the cached entity IDs of
+-- one type in pages, up to the listing start, and subtracts the IDs that the listing holds. A row
+-- whose observation is newer than the listing start stays. The runtime role reads no table
+-- directly: one function answers one page of IDs.
+CREATE FUNCTION cc.page_cached_entity_ids(p_customer text,p_type text,p_before timestamptz,
+  p_after text,p_limit integer) RETURNS jsonb
+LANGUAGE plpgsql STABLE SECURITY DEFINER SET search_path=pg_catalog,cc AS $$
+DECLARE ids jsonb;
+BEGIN
+  IF p_customer IS NULL OR p_type NOT IN ('device','user') OR p_before IS NULL OR
+      p_limit IS NULL OR p_limit NOT BETWEEN 1 AND 1000 THEN
+    RAISE EXCEPTION 'The cached entity request is invalid.' USING ERRCODE='22023';
+  END IF;
+  IF p_type='device' THEN
+    SELECT COALESCE(jsonb_agg(id ORDER BY id),'[]'::jsonb) INTO ids FROM (
+      SELECT d.device_id AS id FROM cc.devices d
+      WHERE d.customer_id=p_customer AND d.removed_at IS NULL AND d.last_entity_sync<p_before
+        AND d.device_id>COALESCE(p_after,'')
+      ORDER BY d.device_id LIMIT p_limit) found;
+  ELSE
+    SELECT COALESCE(jsonb_agg(id ORDER BY id),'[]'::jsonb) INTO ids FROM (
+      SELECT u.user_id AS id FROM cc.users u
+      WHERE u.customer_id=p_customer AND u.removed_at IS NULL AND u.last_entity_sync<p_before
+        AND u.user_id>COALESCE(p_after,'')
+      ORDER BY u.user_id LIMIT p_limit) found;
+  END IF;
+  RETURN ids;
+END;
+$$;
+
+-- Eng-lead ruling 8. The state answer keeps the base schema, and `status`, `failure`, `startedAt`,
+-- and `checkedAt` follow the latest full sync job of the type and its execution. `observedAt`, the
+-- entity count, and the telemetry failure stay in the cache state row.
+CREATE OR REPLACE FUNCTION cc.device_sync_projection(p_customer text) RETURNS jsonb
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path=pg_catalog,cc AS $$
+  WITH latest AS (
+    SELECT e.status,e.started_at,e.finished_at,e.failure
+    FROM cc.jobs j JOIN cc.job_executions e ON e.job_id=j.job_id
+    WHERE j.customer_id=p_customer AND j.type='deviceFullSync'
+    ORDER BY e.number DESC LIMIT 1)
+  -- Until the cleanup card drops the released columns, a customer with no full sync execution
+  -- answers the released lease state, so the by-ID suites and the released fleet read keep their
+  -- answer. A full sync job always answers from its latest execution (ruling 8).
+  SELECT jsonb_build_object('customerId',c.customer_id,'generation',c.generation,
+    'status',CASE
+      WHEN latest.status IN ('queued','running','awaiting-devices') THEN 'running'
+      WHEN latest.status IS NOT NULL AND latest.status<>'completed' THEN 'failed'
+      WHEN latest.status='completed' AND s.observed_at IS NOT NULL THEN 'ready'
+      WHEN latest.status='completed' THEN 'never'
+      WHEN s.sync_id IS NOT NULL AND s.sync_expires_at>clock_timestamp() THEN 'running'
+      WHEN s.sync_id IS NOT NULL OR s.failure IS NOT NULL THEN 'failed'
+      WHEN s.observed_at IS NOT NULL THEN 'ready'
+      ELSE 'never' END,
+    'observedAt',s.observed_at,'deviceCount',COALESCE(s.device_count,0),
+    -- The base schema holds the device failure codes only. Any other recorded reason answers the
+    -- released `request-failed`, so a reader always parses the answer.
+    'failure',CASE WHEN latest.status IS NOT NULL AND
+        latest.status NOT IN ('queued','running','awaiting-devices','completed') THEN
+        CASE WHEN latest.failure IN ('credential-rejected','delegation-not-authorized','api-not-enabled',
+          'policy-restricted','network-failure','scope-mismatch','permission-denied','quota',
+          'provider-unavailable','invalid-response','wrong-customer','request-failed','key-unavailable',
+          'interrupted','orchestration-unavailable') THEN latest.failure
+          ELSE 'request-failed' END
+      WHEN latest.status IS NULL AND (s.sync_id IS NOT NULL OR s.failure IS NOT NULL) THEN
+        COALESCE(CASE WHEN s.sync_id IS NOT NULL THEN 'interrupted' END,s.failure) END,
+    'telemetryFailure',s.telemetry_failure,
+    'startedAt',COALESCE(latest.started_at,s.sync_started_at),
+    'checkedAt',COALESCE(latest.finished_at,s.checked_at),
+    'stale',COALESCE(s.observed_at IS NOT NULL AND
+      (latest.status IN ('failed','needs-review','cancelled') OR
+        (latest.status IS NULL AND (s.sync_id IS NOT NULL OR s.failure IS NOT NULL)) OR
+        s.observed_at<clock_timestamp()-interval '24 hours'),false))
+  FROM cc.google_connection c
+  LEFT JOIN cc.device_sync_state s ON s.customer_id=c.customer_id
+  LEFT JOIN latest ON true
+  WHERE c.customer_id=p_customer;
+$$;
+
+CREATE OR REPLACE FUNCTION cc.user_sync_projection(p_customer text) RETURNS jsonb
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path=pg_catalog,cc AS $$
+  WITH latest AS (
+    SELECT e.status,e.started_at,e.finished_at,e.failure
+    FROM cc.jobs j JOIN cc.job_executions e ON e.job_id=j.job_id
+    WHERE j.customer_id=p_customer AND j.type='userFullSync'
+    ORDER BY e.number DESC LIMIT 1)
+  SELECT jsonb_build_object('customerId',c.customer_id,'generation',c.generation,
+    'status',CASE
+      WHEN latest.status IN ('queued','running','awaiting-devices') THEN 'running'
+      WHEN latest.status IS NOT NULL AND latest.status<>'completed' THEN 'failed'
+      WHEN latest.status='completed' AND s.observed_at IS NOT NULL THEN 'ready'
+      WHEN latest.status='completed' THEN 'never'
+      WHEN s.sync_id IS NOT NULL AND s.sync_expires_at>clock_timestamp() THEN 'running'
+      WHEN s.sync_id IS NOT NULL OR s.failure IS NOT NULL THEN 'failed'
+      WHEN s.observed_at IS NOT NULL THEN 'ready'
+      ELSE 'never' END,
+    'observedAt',s.observed_at,'userCount',COALESCE(s.user_count,0),
+    'failure',CASE WHEN latest.status IS NOT NULL AND
+        latest.status NOT IN ('queued','running','awaiting-devices','completed') THEN
+        CASE WHEN latest.failure IN ('credential-rejected','delegation-not-authorized','api-not-enabled',
+          'policy-restricted','network-failure','scope-mismatch','permission-denied','quota',
+          'provider-unavailable','invalid-response','wrong-customer','request-failed','key-unavailable',
+          'interrupted','orchestration-unavailable') THEN latest.failure
+          ELSE 'request-failed' END
+      WHEN latest.status IS NULL AND (s.sync_id IS NOT NULL OR s.failure IS NOT NULL) THEN
+        COALESCE(CASE WHEN s.sync_id IS NOT NULL THEN 'interrupted' END,s.failure) END,
+    'startedAt',COALESCE(latest.started_at,s.sync_started_at),
+    'checkedAt',COALESCE(latest.finished_at,s.checked_at),
+    'stale',COALESCE(s.observed_at IS NOT NULL AND
+      (latest.status IN ('failed','needs-review','cancelled') OR
+        (latest.status IS NULL AND (s.sync_id IS NOT NULL OR s.failure IS NOT NULL)) OR
+        s.observed_at<clock_timestamp()-interval '24 hours'),false))
+  FROM cc.google_connection c
+  LEFT JOIN cc.user_sync_state s ON s.customer_id=c.customer_id
+  LEFT JOIN latest ON true
+  WHERE c.customer_id=p_customer;
+$$;
+
+-- The visibility of the failure. The released functions read the requester of the sync state row;
+-- the job model names it on the full sync job. A person without the job visibility sees no failure
+-- and no telemetry failure, and every other answer part stays public to the read gate.
+CREATE OR REPLACE FUNCTION cc.visible_device_sync(p_actor uuid,p_version integer,p_customer text)
+RETURNS jsonb
+LANGUAGE plpgsql STABLE SECURITY DEFINER SET search_path=pg_catalog,cc AS $$
+DECLARE call jsonb; requester uuid; telemetry_requester uuid;
+BEGIN
+  call:=cc.device_sync_projection(p_customer);
+  -- The job model names the requester on the newest full sync job. Until the cleanup card removes
+  -- the released columns, a customer with no full sync job answers the released requester.
+  SELECT j.requested_by INTO requester FROM cc.jobs j
+    WHERE j.customer_id=p_customer AND j.type='deviceFullSync'
+    ORDER BY j.created_at DESC LIMIT 1;
+  IF requester IS NULL THEN
+    SELECT CASE WHEN s.sync_id IS NULL THEN s.failure_requested_by
+      WHEN s.sync_expires_at>clock_timestamp() THEN NULL ELSE s.sync_actor END
+    INTO requester FROM cc.device_sync_state s WHERE s.customer_id=p_customer;
+  END IF;
+  SELECT s.telemetry_failure_requested_by INTO telemetry_requester FROM cc.device_sync_state s
+    WHERE s.customer_id=p_customer;
+  IF NOT cc.job_visible(p_actor,p_version,p_customer,requester) THEN
+    call:=jsonb_set(call,'{failure}','null'::jsonb);
+  END IF;
+  IF NOT cc.job_visible(p_actor,p_version,p_customer,telemetry_requester) THEN
+    call:=jsonb_set(call,'{telemetryFailure}','null'::jsonb);
+  END IF;
+  RETURN call;
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION cc.visible_user_sync(p_actor uuid,p_version integer,p_customer text)
+RETURNS jsonb
+LANGUAGE plpgsql STABLE SECURITY DEFINER SET search_path=pg_catalog,cc AS $$
+DECLARE call jsonb; requester uuid;
+BEGIN
+  call:=cc.user_sync_projection(p_customer);
+  SELECT j.requested_by INTO requester FROM cc.jobs j
+    WHERE j.customer_id=p_customer AND j.type='userFullSync'
+    ORDER BY j.created_at DESC LIMIT 1;
+  IF requester IS NULL THEN
+    SELECT CASE WHEN s.sync_id IS NULL THEN s.failure_requested_by
+      WHEN s.sync_expires_at>clock_timestamp() THEN NULL ELSE s.sync_actor END
+    INTO requester FROM cc.user_sync_state s WHERE s.customer_id=p_customer;
+  END IF;
+  IF NOT cc.job_visible(p_actor,p_version,p_customer,requester) THEN
+    call:=jsonb_set(call,'{failure}','null'::jsonb);
+  END IF;
+  RETURN call;
+END;
+$$;
+
+REVOKE ALL ON FUNCTION cc.create_full_sync_job(uuid,integer,text,uuid,text,text,uuid,integer),
+  cc.record_full_sync(text,uuid,timestamptz,text),
+  cc.page_cached_entity_ids(text,text,timestamptz,text,integer),
+  cc.device_sync_projection(text),cc.user_sync_projection(text),
+  cc.visible_device_sync(uuid,integer,text),cc.visible_user_sync(uuid,integer,text) FROM PUBLIC;

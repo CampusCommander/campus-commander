@@ -1,0 +1,600 @@
+import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
+
+/**
+ * Job execution slice 7b: the full sync functions of migration 044 and the two `cc.job_type_kinds`
+ * rows of `deviceFullSync` and `userFullSync` (design 7.2 rows, design 2.4 answer 7).
+ *
+ * F1  the two kind rows carry their prefix, kind, entity type, and read coverage action
+ * F2  `cc.create_full_sync_job` writes a REF job with the `all-devices` scope and no target count
+ * F3  one full sync of a type at a time refuses a second start with its route DETAIL and no row
+ * F4  a terminal execution lets the next start of the type through
+ * F5  a person who lost the read grant while the start waited is refused 42501, and the control
+ *     with the grant kept creates the job
+ * F6  `cc.page_cached_entity_ids` pages the cached IDs up to the listing start and nothing newer
+ * F7  `cc.record_full_sync` writes the cache state row and refuses a job of another type
+ * F8  the two projections follow the latest full sync execution, and a caller without job
+ *     visibility sees no failure
+ * F9  the runtime role executes each function and PUBLIC executes none
+ */
+export async function qualifyFullSyncJobs({
+  runtime,
+  migrator,
+  second,
+  issuer,
+}) {
+  const results = [];
+  const failures = [];
+  const createdJobs = [];
+  const principals = [];
+  const devices = [];
+  const users = [];
+
+  const admin = (text, values = []) =>
+    migrator.query(text, values).then((answer) => answer.rows);
+  const adminRow = (text, values = []) =>
+    migrator.query(text, values).then((answer) => answer.rows[0]);
+  const call = (text, values = []) =>
+    runtime.query(text, values).then((answer) => answer.rows[0].result);
+
+  const check = async (name, body) => {
+    try {
+      await body();
+      results.push(`${name}: pass`);
+    } catch (error) {
+      failures.push(name);
+      results.push(`${name}: FAIL ${error.message}`);
+    }
+    await clean();
+    process.stderr.write(`check ${results.at(-1)}\n`);
+  };
+
+  const rejectCode = (promise, code) =>
+    assert.rejects(promise, (error) => {
+      assert.equal(
+        error.code,
+        code,
+        `expected SQLSTATE ${code}, got ${error.code}: ${error.message}`,
+      );
+      return true;
+    });
+  const rejectDetail = (promise, code, detail) =>
+    assert.rejects(promise, (error) => {
+      assert.equal(error.code, code);
+      assert.equal(error.detail, detail);
+      return true;
+    });
+
+  const connection = await adminRow(
+    'SELECT customer_id, generation, active FROM cc.google_connection LIMIT 1',
+  );
+  const customer = connection.customer_id;
+  const wasActive = connection.active;
+  await admin('UPDATE cc.google_connection SET active=true WHERE singleton');
+
+  /** Delete the jobs of one check. A job execution row comes with its job. */
+  async function clean() {
+    for (const jobId of createdJobs.splice(0)) {
+      await admin('DELETE FROM cc.job_executions WHERE job_id=$1', [jobId]);
+      await admin('DELETE FROM cc.jobs WHERE job_id=$1', [jobId]);
+    }
+  }
+
+  /** Delete every row this suite made, in reference order. */
+  async function finish() {
+    await clean();
+    await admin('DELETE FROM cc.devices WHERE device_id=ANY($1::text[])', [
+      devices.splice(0),
+    ]);
+    await admin('DELETE FROM cc.users WHERE user_id=ANY($1::text[])', [
+      users.splice(0),
+    ]);
+    await admin(
+      'DELETE FROM cc.application_grants WHERE principal_id=ANY($1::uuid[])',
+      [principals],
+    );
+    await admin(
+      'DELETE FROM cc.application_principals WHERE id=ANY($1::uuid[])',
+      [principals.splice(0)],
+    );
+    await admin('UPDATE cc.google_connection SET active=$1 WHERE singleton', [
+      wasActive,
+    ]);
+  }
+
+  async function principal(label) {
+    const id = randomUUID();
+    await admin(
+      'INSERT INTO cc.application_principals(id,issuer,subject,display_name) VALUES($1,$2,$3,$4)',
+      [id, issuer, id, `Full sync ${label}`],
+    );
+    principals.push(id);
+    return id;
+  }
+  async function grant(principalId, action) {
+    await admin(
+      'INSERT INTO cc.application_grants(principal_id,action,scope) VALUES($1,$2,$3)',
+      [
+        principalId,
+        action,
+        JSON.stringify({ kind: 'district', customerId: customer }),
+      ],
+    );
+  }
+  async function device(id) {
+    await admin(
+      `INSERT INTO cc.devices(customer_id,device_id,serial_number,org_unit_path,last_entity_sync)
+       VALUES($1,$2,$3,$4,clock_timestamp())`,
+      [customer, id, `SN-${id}`, '/Schools/A'],
+    );
+    devices.push(id);
+  }
+  async function user(id) {
+    await admin(
+      `INSERT INTO cc.users(customer_id,user_id,primary_email,org_unit_path,suspended,archived,two_step_enrolled,last_entity_sync)
+       VALUES($1,$2,$3,$4,false,false,false,clock_timestamp())`,
+      [customer, id, `${id}@example.org`, '/Students'],
+    );
+    users.push(id);
+  }
+
+  const start = async (actor, type, customerId = customer) => {
+    const jobId = randomUUID();
+    const answer = await call(
+      'SELECT cc.create_full_sync_job($1,$2,$3,$4,$5,$6,$7,$8) AS result',
+      [actor, 1, customerId, jobId, type, 'job_execution', randomUUID(), null],
+    );
+    createdJobs.push(jobId);
+    return { jobId, answer };
+  };
+
+  /** One execution row of a job. The status and the failure drive the projection (ruling 8). */
+  async function execution(
+    jobId,
+    { number = 1, status = 'running', failure = null } = {},
+  ) {
+    const executionId = randomUUID();
+    await admin(
+      `INSERT INTO cc.job_executions(execution_id,job_id,number,trigger,kestra_execution_id,status,
+         folder_path,started_at,finished_at,failure,failure_count)
+       VALUES($1,$2,$3,'start',$4,$5,$6,
+         CASE WHEN $5 IN ('queued') THEN NULL ELSE clock_timestamp() END,
+         CASE WHEN $5 IN ('completed','completed-with-errors','failed','needs-review','cancelled')
+           THEN clock_timestamp() END,$7,
+         CASE WHEN $5 IN ('completed-with-errors','failed','needs-review') THEN 1 ELSE 0 END)`,
+      [
+        executionId,
+        jobId,
+        number,
+        `kestra-${executionId}`,
+        status,
+        `${jobId}/${executionId}`,
+        failure,
+      ],
+    );
+    return executionId;
+  }
+
+  const owner = await principal('owner');
+  await grant(owner, 'devices:read');
+  await grant(owner, 'users:read');
+
+  await check(
+    'F1: the two kind rows carry their prefix, kind, entity type, and coverage action',
+    async () => {
+      const rows = await admin(
+        `SELECT type,kind,entity_type,display_prefix,start_permissions,cancel_permission,coverage_action
+           FROM cc.job_type_kinds WHERE type IN ('deviceFullSync','userFullSync') ORDER BY type`,
+      );
+      assert.deepEqual(rows, [
+        {
+          type: 'deviceFullSync',
+          kind: 'inventory-refresh',
+          entity_type: 'device',
+          display_prefix: 'REF',
+          start_permissions: ['devices:read'],
+          cancel_permission: 'jobs:manage',
+          coverage_action: 'devices:read',
+        },
+        {
+          type: 'userFullSync',
+          kind: 'inventory-refresh',
+          entity_type: 'user',
+          display_prefix: 'REF',
+          start_permissions: ['users:read'],
+          cancel_permission: 'jobs:manage',
+          coverage_action: 'users:read',
+        },
+      ]);
+    },
+  );
+
+  await check(
+    'F2: a start writes a REF job with the all-devices scope and no target count',
+    async () => {
+      const deviceJob = await start(owner, 'deviceFullSync');
+      assert.match(deviceJob.answer.displayId, /^REF-[0-9]+$/);
+      const row = await adminRow(
+        `SELECT type,kind,scope_kind,target_count,workflow,requested_by,config_path
+           FROM cc.jobs WHERE job_id=$1`,
+        [deviceJob.jobId],
+      );
+      assert.deepEqual(row, {
+        type: 'deviceFullSync',
+        kind: 'inventory-refresh',
+        scope_kind: 'all-devices',
+        target_count: null,
+        workflow: 'job_execution',
+        requested_by: owner,
+        config_path: `${deviceJob.jobId}/jobConfig.json`,
+      });
+      const userJob = await start(owner, 'userFullSync');
+      const userRow = await adminRow(
+        'SELECT type,scope_kind,target_count FROM cc.jobs WHERE job_id=$1',
+        [userJob.jobId],
+      );
+      assert.deepEqual(userRow, {
+        type: 'userFullSync',
+        scope_kind: 'all-devices',
+        target_count: null,
+      });
+    },
+  );
+
+  await check(
+    'F1: a type outside the two full syncs raises job-type-unavailable',
+    async () => {
+      await rejectDetail(
+        start(owner, 'orgUnitSync'),
+        '22023',
+        'job-type-unavailable',
+      );
+    },
+  );
+
+  await check(
+    'F3: one full sync of a type at a time refuses the second start with its DETAIL',
+    async () => {
+      const first = await start(owner, 'deviceFullSync');
+      await execution(first.jobId);
+      const before = await admin(
+        'SELECT count(*)::int AS n FROM cc.jobs WHERE customer_id=$1',
+        [customer],
+      );
+      await rejectDetail(
+        start(owner, 'deviceFullSync'),
+        'P0001',
+        'device-sync-running',
+      );
+      assert.equal(
+        (
+          await admin(
+            'SELECT count(*)::int AS n FROM cc.jobs WHERE customer_id=$1',
+            [customer],
+          )
+        )[0].n,
+        before[0].n,
+        'a refused start writes no job row',
+      );
+      // The other entity type keeps its own slot.
+      const userJob = await start(owner, 'userFullSync');
+      assert.match(userJob.answer.displayId, /^REF-[0-9]+$/);
+    },
+  );
+
+  await check(
+    'F4: a terminal execution lets the next start of the type through',
+    async () => {
+      const first = await start(owner, 'deviceFullSync');
+      await execution(first.jobId, { status: 'completed' });
+      const next = await start(owner, 'deviceFullSync');
+      assert.match(next.answer.displayId, /^REF-[0-9]+$/);
+    },
+  );
+
+  await check(
+    'F5: a start refuses a person who lost the read grant while it waited',
+    async () => {
+      const waiter = await principal('waiter');
+      await grant(waiter, 'devices:read');
+      const refusedJob = randomUUID();
+      const secondPid = (await second.query('SELECT pg_backend_pid() AS pid'))
+        .rows[0].pid;
+      await second.query('BEGIN');
+      await second.query(
+        'SELECT 1 FROM cc.google_connection WHERE singleton FOR UPDATE',
+      );
+      const pending = migrator.query(
+        'SELECT cc.create_full_sync_job($1,$2,$3,$4,$5,$6,$7,$8) AS result',
+        [
+          waiter,
+          1,
+          customer,
+          refusedJob,
+          'deviceFullSync',
+          'job_execution',
+          randomUUID(),
+          null,
+        ],
+      );
+      // The call passes the principal lock and waits on the connection row.
+      let waits = false;
+      for (let attempt = 0; attempt < 100 && !waits; attempt += 1) {
+        const row = (
+          await second.query(
+            `SELECT count(*)::int AS n FROM pg_stat_activity a
+              WHERE a.datname=current_database() AND a.state='active'
+                AND a.query LIKE '%cc.create_full_sync_job%'
+                AND $1::int = ANY(pg_blocking_pids(a.pid))`,
+            [secondPid],
+          )
+        ).rows[0];
+        waits = row.n === 1;
+        if (!waits) await new Promise((resolve) => setTimeout(resolve, 50));
+      }
+      assert.equal(waits, true, 'the start waits on the connection row');
+      await second.query(
+        'DELETE FROM cc.application_grants WHERE principal_id=$1 AND action=$2',
+        [waiter, 'devices:read'],
+      );
+      await second.query('COMMIT');
+      await rejectDetail(pending, '42501', 'domain-scope-required');
+      assert.equal(
+        (await admin('SELECT 1 FROM cc.jobs WHERE job_id=$1', [refusedJob]))
+          .length,
+        0,
+        'the refused start writes no job row',
+      );
+      // The control keeps the grant: the same call creates the job.
+      await grant(waiter, 'devices:read');
+      const control = await start(waiter, 'deviceFullSync');
+      assert.match(control.answer.displayId, /^REF-[0-9]+$/);
+    },
+  );
+
+  await check(
+    'F6: the cached ID page follows the listing start and the cursor',
+    async () => {
+      const tag = randomUUID().slice(0, 8);
+      const ids = [`c1-${tag}`, `c2-${tag}`, `c3-${tag}`];
+      for (const id of ids) await device(id);
+      const stamp = (await adminRow('SELECT clock_timestamp()::text AS now'))
+        .now;
+      // One device observed after the listing start stays out of the page.
+      await admin(
+        `INSERT INTO cc.devices(customer_id,device_id,serial_number,org_unit_path,last_entity_sync)
+         VALUES($1,$2,$3,'/Schools/A',clock_timestamp()+interval '1 hour')`,
+        [customer, `c4-${tag}`, `SN-c4-${tag}`],
+      );
+      devices.push(`c4-${tag}`);
+      const first = await call(
+        'SELECT cc.page_cached_entity_ids($1,$2,$3,$4,$5) AS result',
+        [customer, 'device', stamp, null, 2],
+      );
+      assert.equal(first.length, 2);
+      const secondPage = await call(
+        'SELECT cc.page_cached_entity_ids($1,$2,$3,$4,$5) AS result',
+        [customer, 'device', stamp, first[1], 2],
+      );
+      assert.deepEqual([...first, ...secondPage], ids);
+      assert.equal(
+        (
+          await call(
+            'SELECT cc.page_cached_entity_ids($1,$2,$3,$4,$5) AS result',
+            [customer, 'device', stamp, ids[2], 2],
+          )
+        ).length,
+        0,
+      );
+      await rejectCode(
+        call('SELECT cc.page_cached_entity_ids($1,$2,$3,$4,$5) AS result', [
+          customer,
+          'battery',
+          stamp,
+          null,
+          2,
+        ]),
+        '22023',
+      );
+      await rejectCode(
+        call('SELECT cc.page_cached_entity_ids($1,$2,$3,$4,$5) AS result', [
+          customer,
+          'device',
+          stamp,
+          null,
+          0,
+        ]),
+        '22023',
+      );
+    },
+  );
+
+  await check(
+    'F7: the finish writes the cache state row of its entity type',
+    async () => {
+      const job = await start(owner, 'deviceFullSync');
+      const tag = randomUUID().slice(0, 8);
+      await device(`f1-${tag}`);
+      await device(`f2-${tag}`);
+      const observedAt = (
+        await adminRow('SELECT clock_timestamp()::text AS now')
+      ).now;
+      const answer = await call(
+        'SELECT cc.record_full_sync($1,$2,$3,$4) AS result',
+        [customer, job.jobId, observedAt, 'network-failure'],
+      );
+      assert.equal(answer.count >= 2, true);
+      const state = await adminRow(
+        `SELECT customer_id::text,generation,observed_at::text,device_count,telemetry_failure,
+           telemetry_failure_requested_by,failure
+           FROM cc.device_sync_state WHERE customer_id=$1`,
+        [customer],
+      );
+      assert.equal(state.customer_id, customer);
+      assert.equal(state.device_count, answer.count);
+      assert.equal(state.telemetry_failure, 'network-failure');
+      assert.equal(state.telemetry_failure_requested_by, owner);
+      assert.equal(state.failure, null);
+      // The user type writes its own state row and its own count.
+      const userJob = await start(owner, 'userFullSync');
+      const tag2 = randomUUID().slice(0, 8);
+      await user(`u1-${tag2}`);
+      await call('SELECT cc.record_full_sync($1,$2,$3,$4) AS result', [
+        customer,
+        userJob.jobId,
+        observedAt,
+        null,
+      ]);
+      const userState = await adminRow(
+        'SELECT generation,user_count,failure FROM cc.user_sync_state WHERE customer_id=$1',
+        [customer],
+      );
+      assert.equal(userState.user_count >= 1, true);
+      assert.equal(userState.failure, null);
+      // A job that does not exist refuses the finish.
+      await rejectCode(
+        call('SELECT cc.record_full_sync($1,$2,$3,$4) AS result', [
+          customer,
+          randomUUID(),
+          observedAt,
+          null,
+        ]),
+        '22023',
+      );
+    },
+  );
+
+  await check(
+    'F8: the projection follows the latest full sync execution',
+    async () => {
+      await admin('DELETE FROM cc.device_sync_state WHERE customer_id=$1', [
+        customer,
+      ]);
+      assert.deepEqual(
+        await admin(
+          'SELECT customer_id,observed_at::text,sync_id::text,failure FROM cc.device_sync_state WHERE customer_id=$1',
+          [customer],
+        ),
+        [],
+        'the state row is gone',
+      );
+      const probe = await adminRow(
+        `SELECT cc.device_sync_projection($1) AS projection,
+           (SELECT count(*)::int FROM cc.device_sync_state WHERE customer_id=$1) AS states,
+           (SELECT jsonb_agg(jsonb_build_object('status',e.status,'number',e.number))
+              FROM cc.job_executions e JOIN cc.jobs j ON j.job_id=e.job_id
+              WHERE j.customer_id=$1 AND j.type='deviceFullSync') AS executions`,
+        [customer],
+      );
+      const never = probe.projection;
+      assert.equal(never.status, 'never', JSON.stringify(probe));
+      assert.equal(never.deviceCount, 0);
+      assert.equal(never.observedAt, null);
+      assert.equal(never.stale, false);
+      const runningJob = await start(owner, 'deviceFullSync');
+      await execution(runningJob.jobId, { status: 'running' });
+      const running = await call(
+        'SELECT cc.device_sync_projection($1) AS result',
+        [customer],
+      );
+      assert.equal(running.status, 'running');
+      assert.notEqual(running.startedAt, null);
+      assert.equal(running.checkedAt, null);
+      // The same job runs again: the first execution completes and the second fails with a code
+      // outside the device failure set, so the answer is the released request-failed.
+      await admin(
+        `UPDATE cc.job_executions SET status='completed',finished_at=clock_timestamp(),
+           failure=NULL WHERE job_id=$1`,
+        [runningJob.jobId],
+      );
+      await execution(runningJob.jobId, {
+        number: 2,
+        status: 'failed',
+        failure: 'storage-unavailable',
+      });
+      const observedAt = (
+        await adminRow('SELECT clock_timestamp()::text AS now')
+      ).now;
+      await call('SELECT cc.record_full_sync($1,$2,$3,$4) AS result', [
+        customer,
+        runningJob.jobId,
+        observedAt,
+        null,
+      ]);
+      const failed = await call(
+        'SELECT cc.device_sync_projection($1) AS result',
+        [customer],
+      );
+      assert.equal(failed.status, 'failed');
+      assert.equal(failed.failure, 'request-failed');
+      assert.equal(failed.stale, true);
+      assert.notEqual(failed.checkedAt, null);
+      // A caller without job visibility sees no failure.
+      const stranger = await principal('stranger');
+      await grant(stranger, 'devices:read');
+      const hidden = await call('SELECT cc.read_device_sync($1,$2) AS result', [
+        stranger,
+        1,
+      ]);
+      assert.equal(hidden.failure, null);
+      const visible = await call(
+        'SELECT cc.read_device_sync($1,$2) AS result',
+        [owner, 1],
+      );
+      assert.equal(visible.failure, 'request-failed');
+      // The user projection follows the user state row and its own job only.
+      const userReady = await call(
+        'SELECT cc.user_sync_projection($1) AS result',
+        [customer],
+      );
+      assert.equal(userReady.status, 'ready');
+      assert.equal(userReady.userCount >= 1, true);
+      await admin('DELETE FROM cc.user_sync_state WHERE customer_id=$1', [
+        customer,
+      ]);
+      const userNever = await call(
+        'SELECT cc.user_sync_projection($1) AS result',
+        [customer],
+      );
+      assert.equal(userNever.status, 'never');
+      assert.equal(userNever.userCount, 0);
+    },
+  );
+
+  await check(
+    'F9: the runtime role executes each function and PUBLIC executes none',
+    async () => {
+      // The runtime role calls the five entry points of this card. The visible read of the user
+      // state keeps its 021 grant. The visible device read is the body of the granted
+      // `cc.read_device_sync`, so the runtime role holds no direct grant on it.
+      const granted = [
+        'cc.create_full_sync_job(uuid,integer,text,uuid,text,text,uuid,integer)',
+        'cc.record_full_sync(text,uuid,timestamptz,text)',
+        'cc.page_cached_entity_ids(text,text,timestamptz,text,integer)',
+        'cc.device_sync_projection(text)',
+        'cc.user_sync_projection(text)',
+        'cc.visible_user_sync(uuid,integer,text)',
+      ];
+      for (const signature of granted) {
+        const row = await adminRow(
+          `SELECT has_function_privilege('cc-app',$1,'EXECUTE') AS granted,
+             has_function_privilege('public',$1,'EXECUTE') AS open`,
+          [signature],
+        );
+        assert.equal(row.granted, true, signature);
+        assert.equal(row.open, false, signature);
+      }
+      const open = await adminRow(
+        `SELECT has_function_privilege('public','cc.visible_device_sync(uuid,integer,text)','EXECUTE') AS open`,
+      );
+      assert.equal(open.open, false);
+    },
+  );
+
+  await finish();
+  if (failures.length > 0)
+    throw new Error(
+      `full sync jobs: ${failures.length} failing checks: ${failures.join('; ')}`,
+    );
+  return results;
+}
