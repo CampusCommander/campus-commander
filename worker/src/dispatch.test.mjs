@@ -4,7 +4,6 @@ import test from 'node:test';
 import {
   handleJobStepDispatch,
   handleDeviceCommandPollDispatch,
-  handleDeviceExportDispatch,
   handleDeviceImportDispatch,
   handleDeviceSyncDispatch,
   handleDeviceUpdateReconcileDispatch,
@@ -739,7 +738,6 @@ const handlers = [
   handleUserSchemaChangeDispatch,
   handleUserAttributeUpdateDispatch,
   handleUserAttributeReconcileDispatch,
-  handleDeviceExportDispatch,
   handleDeviceImportDispatch,
   handleJobBatchDispatch,
   handleJobStepDispatch,

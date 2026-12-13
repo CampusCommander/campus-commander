@@ -7,6 +7,9 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { after, before, test } from 'node:test';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { startMock } from '@campuscommander/admin-sdk-mock';
 import {
   GoogleDeviceReader,
@@ -14,12 +17,16 @@ import {
   validateServiceAccount,
 } from '@campus/google-connection';
 import {
+  createJobFileStore,
+  batchResultsPath,
+} from '@campus/job-files';
+import {
   DEVICE_EDIT_TEMPLATE_COLUMNS,
   DEVICE_EDIT_TEMPLATE_HEADERS,
   GOOGLE_CAPABILITIES,
   deviceImportUnitRejectionText,
 } from '@campus/application-contracts';
-import { DeviceExportJobs } from './device-export.ts';
+import { exportJobTypes } from './device-export-steps.ts';
 import { DeviceImportJobs } from './device-import.ts';
 
 /**
@@ -45,6 +52,7 @@ let credential;
 let reader;
 let devices;
 let mistypedUnit;
+let exportLocation;
 
 /** The real reader, with the order of its Google calls recorded next to the database stamps. */
 function recording(events) {
@@ -325,6 +333,7 @@ function fakeDatabase(stored, events, options = {}) {
 
 before(async () => {
   mock = await startMock();
+  exportLocation = await mkdtemp(join(tmpdir(), 'cc-import-mock-'));
   mock.useInProcess();
   domain = await mock.createDomain({
     tier: 'small',
@@ -363,6 +372,8 @@ before(async () => {
 
 after(async () => {
   await mock?.close();
+  if (exportLocation)
+    await rm(exportLocation, { recursive: true, force: true });
 });
 
 test('the refresh reads the stale devices and the tree, and the compare uses the fresh values', async () => {
@@ -576,80 +587,38 @@ function exportRow(ordinal, device, overrides = {}) {
 }
 
 /**
- * A database that answers the Sheet export functions (design section 6, steps 1 to 7) and pages
- * the frozen scope in ordinal order.
+ * A database that answers the new export steps: the connection read of the Sheet step and the one
+ * EntityCache read of each buildExport batch.
  */
 function exportDatabase(rows) {
-  const calls = {
-    claim: [],
-    renew: [],
-    start: [],
-    cancel: [],
-    finish: [],
-    read: [],
-  };
+  const calls = { connection: [], read: [] };
   return {
     calls,
     async query(sql, values) {
-      const name = /cc\.([a-z_]+)\(/.exec(sql)?.[1];
-      if (name === 'claim_device_export_job') {
-        calls.claim.push(values);
+      if (sql.includes('read_job_step_connection')) {
+        calls.connection.push(values);
         return {
           rows: [
             {
               result: {
-                outcome: 'claimed',
-                displayId: 'EXP-001',
-                targetCount: rows.length,
-                purpose: 'edit',
-                format: 'sheet',
-                driveSubject: domain.adminEmail,
+                outcome: 'ready',
                 generation: 1,
                 credentialId: randomUUID(),
                 envelope: { ciphertext: 'cipher' },
-                columns: [],
-                sort: { field: 'serialNumber', direction: 'asc' },
               },
             },
           ],
         };
       }
-      if (name === 'renew_device_export_job') {
-        calls.renew.push(values.slice(3, 6));
-        return { rows: [{ result: { outcome: 'renewed' } }] };
-      }
-      if (name === 'start_device_export_sheet') {
-        calls.start.push(values);
-        return {
-          rows: [{ result: { outcome: 'started', startedAt: new Date() } }],
-        };
-      }
-      if (name === 'job_cancel_requested') {
-        calls.cancel.push(values);
-        return { rows: [{ result: false }] };
-      }
-      if (name === 'finish_device_export_job') {
-        const file = values[3] === null ? null : JSON.parse(values[3]);
-        const failure = values[4] ?? null;
-        calls.finish.push({ file, failure });
-        return {
-          rows: [
-            {
-              result: {
-                outcome: 'finished',
-                status: failure === null ? 'completed' : 'failed',
-              },
-            },
-          ],
-        };
-      }
-      if (sql.includes('FROM cc.device_export_targets')) {
-        const [customer, job, after, limit] = values;
+      if (sql.includes('unnest(')) {
+        const [customer, ids] = values;
         assert.equal(customer, domain.customerId);
-        assert.equal(job, jobId);
-        calls.read.push({ after, limit });
+        calls.read.push(ids);
+        const held = new Map(rows.map((row) => [row.device_id, row]));
         return {
-          rows: rows.filter((row) => row.ordinal >= after).slice(0, limit),
+          rows: ids
+            .map((id) => held.get(id))
+            .filter((row) => row !== undefined),
         };
       }
       throw new Error(`Unexpected call: ${sql}`);
@@ -657,22 +626,86 @@ function exportDatabase(rows) {
   };
 }
 
-/** One Sheet export of the data set through the mock, with its fake store and database. */
+/**
+ * One Sheet export of the data set through the new export steps: `buildExport` renders the batch,
+ * `aggregateDataset` writes `export.csv`, and `writeSheet` creates and fills the mock Sheet.
+ */
 async function exportSheet(rows) {
   const subjects = [];
   const database = exportDatabase(rows);
-  const store = fakeStore('');
-  const jobs = new DeviceExportJobs(database, store, {
+  const store = await createJobFileStore({ location: exportLocation });
+  const executionId = randomUUID();
+  const [definition] = exportJobTypes({
+    database,
+    now: () => new Date(),
     drive: async (access, signal) => {
       subjects.push(access.subject);
       return personDriveClient(credential, access.subject, signal);
     },
   });
-  const answer = await jobs.run(
-    { customerId: domain.customerId, jobId, leaseId, correlationId },
-    AbortSignal.timeout(timeout),
+  const context = {
+    jobId,
+    executionId,
+    customerId: domain.customerId,
+    correlationId,
+    displayId: 'EXP-001',
+    step: 'buildExport',
+    batch: 0,
+    attempt: 0,
+    batchCount: 1,
+    options: {
+      purpose: 'edit',
+      format: 'sheet',
+      columns: [],
+      sort: { field: 'serialNumber', direction: 'asc' },
+      driveSubject: domain.adminEmail,
+    },
+    signal: AbortSignal.timeout(timeout),
+    log: () => undefined,
+  };
+  const files = {
+    store,
+    own: async () => null,
+    result: async (step, batch) => {
+      const path = batchResultsPath(jobId, executionId, step, batch);
+      return (await store.exists(path))
+        ? await store.readJson(path, 1 << 30)
+        : null;
+    },
+    batches: () => 1,
+  };
+  const batch = await definition.handlers.buildExport.sendRound(
+    rows.map((row) => ({ [row.device_id]: {} })),
+    context,
   );
-  return { answer, database, store, subjects };
+  await store.writeJson(
+    batchResultsPath(jobId, executionId, 'buildExport', 0),
+    batch,
+    1 << 30,
+  );
+  const aggregate = await definition.handlers.aggregateDataset.run(
+    context,
+    files,
+  );
+  const sheet = await definition.handlers.writeSheet.run(context, files);
+  const [spreadsheetId] = Object.keys(sheet.success[0] ?? {});
+  const facts = sheet.success[0]?.[spreadsheetId];
+  return {
+    answer: {
+      outcome: sheet.failure.length === 0 ? 'completed' : 'failed',
+      file: {
+        format: 'sheet',
+        name: 'devices-for-editing-EXP-001',
+        rows: facts?.rows ?? 0,
+        columns: facts?.columns ?? 0,
+        spreadsheetId,
+      },
+    },
+    aggregate: aggregate.success[0]?.['export.csv'],
+    database,
+    store,
+    subjects,
+  };
 }
 
 /**
@@ -739,21 +772,21 @@ test('a Sheet export writes the data set to the mock Drive', async () => {
     exportRow(1, devices[1]),
     exportRow(2, devices[2]),
   ];
-  const { answer, database, store, subjects } = await exportSheet(rows);
+  const { answer, aggregate, database, subjects } = await exportSheet(rows);
 
   assert.equal(answer.outcome, 'completed');
   assert.equal(answer.file.format, 'sheet');
   assert.equal(answer.file.name, 'devices-for-editing-EXP-001');
   assert.equal(answer.file.columns, DEVICE_EDIT_TEMPLATE_COLUMNS.length);
   assert.equal(answer.file.rows, rows.length);
-  // The export opened one Drive client as the claim's subject (design section 6, step 4).
+  // One batch read the three devices in order, and one credential read served the Sheet.
+  assert.deepEqual(database.calls.read, [
+    rows.map((row) => row.device_id),
+  ]);
+  assert.equal(database.calls.connection.length, 1);
+  assert.equal(aggregate.rows, rows.length);
+  // The export opened one Drive client as the person of the job (design section 6, step 4).
   assert.deepEqual(subjects, [domain.adminEmail]);
-  // The one create permission ran, and the stage that the Sheet read is removed after the finish.
-  assert.equal(database.calls.start.length, 1);
-  assert.equal(database.calls.finish.length, 1);
-  assert.equal(database.calls.finish[0].failure, null);
-  assert.deepEqual(store.published, ['stage-1']);
-  assert.deepEqual(store.removed, ['stage-1']);
 
   // The tab read answers the header and every data row of the export through the mock.
   const client = await driveClient();
