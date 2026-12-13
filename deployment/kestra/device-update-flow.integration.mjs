@@ -744,6 +744,40 @@ test('job_execution runs an empty job through begin, split, and finalize only', 
   );
 });
 
+test('job_execution runs a before step before split and an after step after the last batch', async () => {
+  const { calls } = await runJob({
+    batches: 2,
+    steps: ['updateApiData'],
+    before: ['readSource'],
+    after: ['aggregateDataset'],
+  });
+  assert.deepEqual(
+    calls.map((call) => call.body.step),
+    ['begin', 'readSource', 'split', 'updateApiData', 'updateApiData', 'aggregateDataset', 'finalize'],
+    JSON.stringify(calls.map((call) => call.body)),
+  );
+  const [begin, readSource, split, ...rest] = calls;
+  const finalize = rest.at(-1);
+  const aggregate = rest.at(-2);
+  const data = rest.slice(0, -2);
+  // G1: the before step ends before split starts, and each runs as batch 0 of its own step.
+  assert.equal(readSource.body.batch, 0);
+  assert.ok(readSource.startedAt >= begin.endedAt, 'the before step started before begin');
+  assert.ok(readSource.endedAt <= split.startedAt, 'split started before the before step ended');
+  // The two batches run at once; each data call carries its own batch number.
+  assert.deepEqual(data.map((call) => call.body.batch).sort(), [0, 1]);
+  // G1: the after step starts after every batch call ends, and finalize starts after it.
+  assert.equal(aggregate.body.batch, 0);
+  assert.ok(
+    aggregate.startedAt >= Math.max(...data.map((call) => call.endedAt)),
+    'the after step started before the last batch ended',
+  );
+  assert.ok(finalize.startedAt >= aggregate.endedAt, 'finalize started before the after step ended');
+  // Every call carries the same application execution ID.
+  for (const call of calls.slice(1))
+    assert.equal(call.body.executionId, calls[1].body.executionId);
+});
+
 test('a retried step call repeats the failed call and carries its attempt field', async () => {
   const { calls } = await runJob({
     batches: 2,

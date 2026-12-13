@@ -78,6 +78,18 @@ export const JOB_TYPE_READS: Readonly<Record<string, JobTypeRead>> =
     deviceStatus: Object.freeze({ resultStep: 'verifyApiData' }),
     deviceSync: Object.freeze({ resultStep: 'updateEntityCache' }),
     userSync: Object.freeze({ resultStep: 'updateEntityCache' }),
+    // Slice 9a: the export type reads its phase from its three steps and its file from the
+    // `outputs` block of `results.json` (design 5.7 and scope items 3 and 8). The dialog follows the
+    // job through this phase while the execution runs.
+    deviceExport: Object.freeze({
+      resultStep: 'buildExport',
+      phases: Object.freeze({
+        buildExport: 'write-rows',
+        aggregateDataset: 'prepare-download',
+        writeSheet: 'create-sheet',
+      }),
+      exportOutputs: true,
+    }),
   });
 
 /** The five execution statuses that end an execution (design 4.2). */

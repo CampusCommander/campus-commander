@@ -5,7 +5,9 @@ namespace: campus.application
 # endpoint of the worker holds every decision (decision B).
 #
 # The API starts this flow with the three identities of design 6.4, and `begin` answers the
-# application execution ID that every later call carries.
+# application execution ID that every later call carries. The `begin` answer names the `before`
+# single steps and the `split` answer names the `after` single steps, so the flow holds no step
+# name (decision B, slice 9a ruling 3).
 inputs:
   - id: customerId
     type: STRING
@@ -39,6 +41,25 @@ tasks:
       interval: PT5S
       maxAttempts: 3
       warningOnRetry: false
+  - id: befores
+    type: io.kestra.plugin.core.flow.ForEach
+    values: '{{ fromJson(outputs.begin.body).before }}'
+    # One single step runs at a time, in the order of the begin answer.
+    concurrencyLimit: 1
+    tasks:
+      - id: before
+        type: io.kestra.plugin.core.flow.Subflow
+        namespace: campus.application
+        flowId: job_execution_batch
+        wait: true
+        transmitFailed: true
+        inputs:
+          customerId: '{{ inputs.customerId }}'
+          jobId: '{{ inputs.jobId }}'
+          correlationId: '{{ inputs.correlationId }}'
+          executionId: '{{ fromJson(outputs.begin.body).executionId }}'
+          batch: 0
+          steps: '{{ [taskrun.value] | json }}'
   - id: split
     type: io.kestra.plugin.core.http.Request
     uri: '{{ envs.cc_worker_base_url }}/dispatch/job-step'
@@ -83,6 +104,25 @@ tasks:
           executionId: '{{ fromJson(outputs.begin.body).executionId }}'
           batch: '{{ taskrun.value }}'
           steps: '{{ fromJson(outputs.split.body).steps | json }}'
+  - id: afters
+    type: io.kestra.plugin.core.flow.ForEach
+    values: '{{ fromJson(outputs.split.body).after }}'
+    # One single step runs at a time, after every batch, in the order of the split answer.
+    concurrencyLimit: 1
+    tasks:
+      - id: after
+        type: io.kestra.plugin.core.flow.Subflow
+        namespace: campus.application
+        flowId: job_execution_batch
+        wait: true
+        transmitFailed: true
+        inputs:
+          customerId: '{{ inputs.customerId }}'
+          jobId: '{{ inputs.jobId }}'
+          correlationId: '{{ inputs.correlationId }}'
+          executionId: '{{ fromJson(outputs.begin.body).executionId }}'
+          batch: 0
+          steps: '{{ [taskrun.value] | json }}'
   - id: finalize
     type: io.kestra.plugin.core.http.Request
     uri: '{{ envs.cc_worker_base_url }}/dispatch/job-step'

@@ -167,11 +167,12 @@ async function jobConfig(location, jobId) {
   }
 }
 
-test('the production registry holds the two sync types', () => {
+test('the production registry holds the sync and export types', () => {
   assert.deepEqual(
     [...registry.JOB_WORKFLOWS],
     [
       ['deviceSync', 'job_execution'],
+      ['deviceExport', 'job_execution'],
       ['userSync', 'job_execution'],
     ],
   );
@@ -236,6 +237,8 @@ test('G17: only the entity refresh calls JobStart.start', async () => {
     callers.push(relative);
   }
   assert.deepEqual(callers.sort(), [
+    'app/devices/device-exports.service.ts',
+    'app/devices/device-exports.ts',
     'app/devices/device-write-confirm.ts',
     'app/devices/devices.module.ts',
     'app/devices/devices.service.ts',

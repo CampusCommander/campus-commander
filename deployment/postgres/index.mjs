@@ -143,6 +143,7 @@ export async function loadMigrations() {
       '042-job-start-cancel',
       '043-sync-by-id-jobs',
       '044-device-job-steps',
+      '045-export-jobs',
     ].map(async (id) => {
       const sql = await readFile(
         new URL(`./migrations/${id}.sql`, import.meta.url),
@@ -604,6 +605,14 @@ export async function migrate(client, { runtimeRole, migrations } = {}) {
         cc.read_job_step_connection(text,uuid),
         cc.apply_device_job_values(text,uuid,integer,jsonb),
         cc.link_device_write_job(uuid,uuid) TO ${role}`);
+    }
+    if (migrations.some(({ id }) => id === '045-export-jobs')) {
+      // Design 6.2 step 0, slice 9a scope items 5 and 7. The runtime role admits one export job,
+      // records its cancel (with the Sheet refusal), and reads one execution for the file route.
+      // The export type row is data, so the runtime role holds no grant on `cc.job_type_kinds`.
+      await client.query(`GRANT EXECUTE ON FUNCTION
+        cc.create_export_job(uuid,integer,text,uuid,text,text,text,text,text[],jsonb,uuid,text,integer),
+        cc.read_export_execution(uuid,integer,text,text,integer) TO ${role}`);
     }
   } finally {
     await client.query('SELECT pg_advisory_unlock($1::bigint)', [LOCK]);

@@ -886,13 +886,26 @@ export async function qualifyExportScope({
           cache,
           {
             async openRead() {
-              throw new Error('no artifact read');
+              throw new Error('no job file read');
+            },
+            async readJson() {
+              throw new Error('no job file read');
+            },
+            async exists() {
+              return false;
+            },
+            async size() {
+              return 0;
             },
           },
           {
-            async startDeviceExport(input) {
+            async launch(creation, input) {
               starts.push(input);
-              return randomUUID();
+              return {
+                jobId: creation.jobId,
+                displayId: creation.displayId,
+                kestraExecutionId: randomUUID(),
+              };
             },
           },
           {
@@ -996,9 +1009,7 @@ export async function qualifyExportScope({
           ],
           exceptions: [],
         });
-        const explicitTargets = (await targetRows(explicit.jobId)).map(
-          (row) => row.device_id,
-        );
+        const explicitTargets = starts.at(-1).data.devices;
         assert.deepEqual(explicitTargets, ['s1b8-dev-u1a']);
         assert.equal(explicit.rows, 1);
         assert.equal(
@@ -1014,9 +1025,7 @@ export async function qualifyExportScope({
           additions: [],
           exceptions: [],
         });
-        const allTargets = (await targetRows(everything.jobId)).map(
-          (row) => row.device_id,
-        );
+        const allTargets = starts.at(-1).data.devices;
         assert.deepEqual(allTargets.sort(), ['s1b8-dev-u1a', 's1b8-dev-u1b']);
         assert.equal(everything.rows, 2);
         assert.equal(

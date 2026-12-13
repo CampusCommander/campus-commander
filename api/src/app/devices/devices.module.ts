@@ -1,6 +1,10 @@
+import { join } from 'node:path';
+import { stat } from 'node:fs/promises';
+import { createJobFileStore } from '@campus/job-files';
 import { Module } from '@nestjs/common';
 import { AuthModule } from '../auth/auth.module';
 import { CacheModule } from '../cache/cache.module';
+import { CacheService } from '../cache/cache.service';
 import { ConfigurationModule } from '../configuration/configuration.module';
 import { DatabaseService } from '../database/database.service';
 import { DatabaseModule } from '../database/database.module';
@@ -57,7 +61,42 @@ import { DevicesService } from './devices.service';
   providers: [
     DevicesService,
     DeviceEventsService,
-    DeviceExportsService,
+    // The export start writes its jobConfig and starts its flow through the job start seam, and the
+    // file route reads the export file from the job folder (design 5.1, decision F). The store is
+    // built once from the artifacts location, as the job start module builds its own.
+    {
+      provide: DeviceExportsService,
+      useFactory: (
+        database: DatabaseService,
+        cache: CacheService,
+        jobStart: JobStart,
+        drive: DriveService,
+        configuration: ConfigurationService,
+      ) => {
+        const location = configuration.deployment?.artifacts.location ?? '';
+        return createJobFileStore({ location }).then((store) => {
+          return new DeviceExportsService(
+            database,
+            cache,
+            {
+              openRead: (path) => store.openRead(path),
+              readJson: (path, maxBytes) => store.readJson(path, maxBytes),
+              exists: (path) => store.exists(path),
+              size: async (path) => (await stat(join(location, path))).size,
+            },
+            jobStart,
+            drive,
+          );
+        });
+      },
+      inject: [
+        DatabaseService,
+        CacheService,
+        JobStart,
+        DriveService,
+        ConfigurationService,
+      ],
+    },
     DeviceImportsService,
     DeviceImportExecuteService,
     DeviceUpdatesService,

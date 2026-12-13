@@ -8,10 +8,13 @@ import { after, before, test } from 'node:test';
 import esbuild from 'esbuild';
 
 /**
- * The export routes of the device export and import workflow (design section 5, card XB8). The
- * suite runs the real controller, the real export service, and the real exception filter against a
- * fake database, cache, store, and flow starter, so every status, refusal, and permission is the
- * route's own answer.
+ * The export routes on the job execution pattern (design sections 5.1, 5.7, 6.2 step 0, and 14
+ * slice 9a). The suite runs the real controller, the real export service, and the real exception
+ * filter against a fake database, cache, job file store, and launch seam, so every status, refusal,
+ * and permission is the route's own answer. The start route creates the job through
+ * `cc.create_export_job` and then writes jobConfig and starts the flow through the `JobStart` seam.
+ * The file route reads the job and one execution through `cc.read_export_execution` and streams the
+ * file of the job folder (decision F).
  *
  * `device-actions-route.test.mjs` compiles the TypeScript the same way, because Node's type
  * stripping does not transform the Nest decorators.
@@ -39,17 +42,15 @@ registerHooks({
 });
 
 const require = createRequire(import.meta.url);
-const {
-  ConflictException,
-  ForbiddenException,
-  Module,
-} = require('@nestjs/common');
+const { ForbiddenException, Module } = require('@nestjs/common');
 const { Test } = require('@nestjs/testing');
 
 const customer = 'C0123456';
 const otherCustomer = 'C0654321';
 const actor = '11111111-1111-4111-8111-111111111111';
 const jobId = '44444444-4444-4444-8444-444444444444';
+const executionId = '55555555-5555-4555-8555-555555555555';
+const earlierExecutionId = '66666666-6666-4666-8666-666666666666';
 const tabId = '6f1c2f0e-4c1e-4b8e-9a51-2b7f0f6d8a10';
 const selectionKey = `cc:device-selection:${actor}:devices:${tabId}`;
 const HOUR = 60 * 60 * 1000;
@@ -85,23 +86,27 @@ let checks;
 let selectionRaw;
 /** The rows that the selection query answers, in grid order. */
 let selectionRows;
-/** The create-function outcome of the current test. */
+/** The create-function answer of the current test. */
 let createResult;
 /** The export jobs that the file route may answer, by display ID. */
 let jobs;
-/** Whether the store answers a read of the artifact. */
+/** Whether the job file store answers its reads. */
 let storeFails;
+/** Whether the export file exists. */
+let fileExists;
 /** The read scope that `DevicesService.readScope` answers (S1 design 3.3, EC11). */
 let readScopeAnswer;
 /** The error that `DevicesService.readScope` raises, if any. */
 let readScopeFails;
-/** The number of artifact reads of the current test. */
+/** The answer of `DevicesService.sync`, or null for a missing connection. */
+let syncAnswer;
+/** The number of file reads of the current test. */
 let reads;
-/** Whether the flow starter refuses. */
+/** Whether the launch seam refuses. */
 let startFails;
 /** The recorded SQL statements and their values. */
 let statements;
-/** The recorded flow starts. */
+/** The recorded launches. */
 let starts;
 /** The recorded Drive exchanges. */
 let driveCalls;
@@ -121,7 +126,6 @@ before(async () => {
   const [
     controllerModule,
     serviceModule,
-    exportsModule,
     devicesModule,
     authModule,
     guardModule,
@@ -129,7 +133,6 @@ before(async () => {
   ] = await Promise.all([
     import('./device-exports.controller.ts'),
     import('./device-exports.service.ts'),
-    import('./device-exports.ts'),
     import('./devices.service.ts'),
     import('../auth/auth.service.ts'),
     import('../auth/auth.guard.ts'),
@@ -167,22 +170,33 @@ before(async () => {
     connection: {
       query: async (text, values = []) => {
         statements.push({ text, values });
-        if (text.includes('cc.create_device_export_job'))
+        if (text.includes('cc.create_export_job'))
           return { rows: [{ result: createResult }] };
-        if (text.includes('FROM cc.jobs j JOIN cc.device_export_jobs e')) {
-          const [, , requestedCustomer, displayId] = values;
+        if (text.includes('cc.read_export_execution')) {
+          const [, , requestedCustomer, displayId, number] = values;
           const job = jobs.get(displayId);
           // The statement filters the customer itself, so a foreign job answers no row.
-          if (!job || job.customerId !== requestedCustomer) return { rows: [] };
+          if (!job || job.customerId !== requestedCustomer || !job.visible)
+            return { rows: [{ result: null }] };
+          const execution =
+            number === null
+              ? job.executions.at(-1)
+              : job.executions.find((entry) => entry.number === number);
           return {
             rows: [
               {
-                purpose: job.purpose,
-                file_artifact_id: job.artifactId ?? null,
-                file_name: job.name ?? null,
-                file_size_bytes: job.sizeBytes,
-                file_expires_at: job.expiresAt ?? null,
-                visible: job.visible,
+                result: {
+                  jobId: job.jobId,
+                  visible: true,
+                  folder: job.jobId,
+                  execution: execution
+                    ? {
+                        number: execution.number,
+                        executionId: execution.executionId,
+                        status: execution.status,
+                      }
+                    : null,
+                },
               },
             ],
           };
@@ -194,19 +208,46 @@ before(async () => {
       },
     },
   };
-  const storage = {
-    openRead: async (artifactId) => {
+  // The reads of the job file store. The job config names the download purpose, and the export file
+  // holds the CSV bytes of decision F.
+  const files = {
+    readJson: async (path) => {
+      assert.match(path, /jobConfig\.json$/, 'The route reads the job config.');
+      if (storeFails) throw new Error('The job store is unavailable.');
+      return { options: jobs.get('EXP-001')?.options ?? { purpose: 'edit' } };
+    },
+    exists: async (path) => {
+      assert.match(path, /export\.csv$/, 'The route reads the export file.');
+      if (storeFails) throw new Error('The job store is unavailable.');
+      return fileExists;
+    },
+    size: async () => {
+      if (storeFails) throw new Error('The job store is unavailable.');
+      return bytes.length;
+    },
+    openRead: async (path) => {
       reads += 1;
-      assert.equal(artifactId, jobs.get('EXP-001')?.artifactId);
-      if (storeFails) throw new Error('The artifact is missing.');
+      assert.match(path, /export\.csv$/);
+      if (storeFails) throw new Error('The export file is missing.');
       return Readable.from([bytes]);
     },
   };
-  const orchestration = {
-    startDeviceExport: async (input) => {
-      if (startFails) throw new Error('The flow refused the start.');
-      starts.push(input);
-      return 'execution-1';
+  // The launch seam of `JobStart`: the jobConfig write and the Kestra start. The production class
+  // answers the two 503 reasons, so the double keeps the start reason.
+  const launch = {
+    launch: async (creation, input) => {
+      if (startFails) {
+        const { ServiceUnavailableException } = require('@nestjs/common');
+        throw new ServiceUnavailableException({
+          reason: 'orchestration-unavailable',
+        });
+      }
+      starts.push({ creation, input });
+      return {
+        jobId: creation.jobId,
+        displayId: creation.displayId,
+        kestraExecutionId: 'execution-1',
+      };
     },
   };
   // The Drive exchange of the Sheet export. The production service answers a subject or the body
@@ -223,7 +264,7 @@ before(async () => {
       // `cc.read_device_sync` refuses a caller without devices:read.
       if (!allowed.has('devices:read'))
         throw new ForbiddenException({ reason: 'forbidden' });
-      return connected;
+      return syncAnswer;
     },
     // The gated read of the route, which answers the caller's scope or null (S1 design 3.3).
     readScope: async () => {
@@ -260,8 +301,8 @@ before(async () => {
         useValue: new DeviceExportsService(
           database,
           cache,
-          storage,
-          orchestration,
+          files,
+          launch,
           drive,
         ),
       },
@@ -315,9 +356,11 @@ function reset({
   });
   selectionRows = ['d1', 'd2'];
   storeFails = false;
+  fileExists = true;
   startFails = false;
   readScopeAnswer = FULL_ACCESS;
   readScopeFails = null;
+  syncAnswer = connected;
   createResult = {
     outcome: 'created',
     receipt: {
@@ -327,6 +370,10 @@ function reset({
       rows: 2,
       omittedCount: 0,
     },
+    devices: ['d1', 'd2'],
+    batchSize: 1000,
+    createdAt: at(),
+    batchConcurrency: 2,
   };
 }
 
@@ -370,18 +417,14 @@ async function get(path) {
   };
 }
 
-/** One finished export job that the file route may answer. */
+/** One created export job whose executions the file route may answer. */
 function finishedJob(extra = {}) {
   return {
     customerId: customer,
-    purpose: 'edit',
+    jobId,
     visible: true,
-    artifactId: 'artifact-EXP-001',
-    name: 'devices-for-editing-EXP-001.csv',
-    // node-postgres answers a bigint column as text.
-    sizeBytes: String(bytes.length),
-    // The file never expires (design section 5.2).
-    expiresAt: null,
+    options: { purpose: 'edit', format: 'csv' },
+    executions: [{ number: 1, executionId, status: 'completed' }],
     ...extra,
   };
 }
@@ -392,10 +435,14 @@ const selectionStatement = () =>
   );
 const createStatement = () =>
   statements.find((statement) =>
-    statement.text.includes('cc.create_device_export_job'),
+    statement.text.includes('cc.create_export_job'),
+  );
+const executionStatement = () =>
+  statements.find((statement) =>
+    statement.text.includes('cc.read_export_execution'),
   );
 
-test('an edit export freezes the selection in grid order and starts its flow', async () => {
+test('an edit export creates the job and launches it with the frozen selection', async () => {
   reset();
   const answer = await post('/api/devices/exports', editRequest());
   assert.equal(answer.status, 201, JSON.stringify(answer.body));
@@ -426,33 +473,75 @@ test('an edit export freezes the selection in grid order and starts its flow', a
   const create = createStatement();
   assert.ok(create, 'The route creates the job.');
   assert.equal(create.values[2], customer);
-  assert.equal(create.values[3], 'edit');
-  assert.equal(create.values[4], 'csv');
-  assert.equal(create.values[5], 'serialNumber');
-  assert.equal(create.values[6], 'asc');
-  assert.deepEqual(create.values[7], [], 'An edit export names no column.');
+  assert.match(
+    create.values[3],
+    /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/,
+    'The route names the job ID of the row.',
+  );
+  assert.equal(create.values[4], 'edit');
+  assert.equal(create.values[5], 'csv');
+  assert.equal(create.values[6], 'serialNumber');
+  assert.equal(create.values[7], 'asc');
+  assert.deepEqual(create.values[8], [], 'An edit export names no column.');
   assert.deepEqual(
-    JSON.parse(create.values[8]),
+    JSON.parse(create.values[9]),
     ['d1', 'd2'],
     'The frozen scope keeps the order of the selection query.',
   );
   assert.match(
-    create.values[9],
+    create.values[10],
     /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/,
     'The job carries the correlation ID of the request.',
   );
-  assert.equal(starts.length, 1, 'The route starts one flow run.');
-  assert.equal(starts[0].customerId, customer);
-  assert.equal(starts[0].jobId, jobId);
-  assert.match(
-    starts[0].leaseId,
-    /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/,
-  );
+  assert.equal(create.values[11], null, 'A CSV export carries no subject.');
+  assert.equal(create.values[12], null, 'The installer value stays unset.');
+  assert.equal(starts.length, 1, 'The route launches one job.');
+  assert.equal(starts[0].creation.jobId, jobId);
+  assert.equal(starts[0].creation.batchSize, 1000);
+  assert.equal(starts[0].creation.batchConcurrency, 2);
+  assert.equal(starts[0].input.type, 'deviceExport');
+  assert.equal(starts[0].input.customerId, customer);
+  assert.equal(starts[0].input.action, null);
+  assert.equal(starts[0].input.targetCount, 2);
   assert.equal(
-    starts[0].correlationId,
-    create.values[9],
-    'The flow run carries the correlation ID of the job.',
+    starts[0].input.correlationId,
+    create.values[10],
+    'The launch carries the correlation ID of the job.',
   );
+  assert.deepEqual(
+    starts[0].input.data.devices,
+    ['d1', 'd2'],
+    'The job data holds the kept list of the create call.',
+  );
+  assert.deepEqual(starts[0].input.options, {
+    purpose: 'edit',
+    format: 'csv',
+    columns: [],
+    sort: { field: 'serialNumber', direction: 'asc' },
+    driveSubject: null,
+  });
+});
+
+test('a report export sends its columns and sort to the create call and the job config', async () => {
+  reset();
+  const answer = await post(
+    '/api/devices/exports',
+    reportRequest({ sort: { field: 'model', direction: 'desc' } }),
+  );
+  assert.equal(answer.status, 201, JSON.stringify(answer.body));
+  assert.equal(createStatement().values[4], 'report');
+  assert.deepEqual(createStatement().values[8], [
+    'serialNumber',
+    'status',
+    'model',
+  ]);
+  assert.equal(createStatement().values[6], 'model');
+  assert.equal(createStatement().values[7], 'desc');
+  assert.deepEqual(starts[0].input.options.columns, [
+    'serialNumber',
+    'status',
+    'model',
+  ]);
 });
 
 test('a Sheet export runs the Drive exchange and stores its subject', async () => {
@@ -469,11 +558,9 @@ test('a Sheet export runs the Drive exchange and stores its subject', async () =
     'The request carries no cookie, so the exchange names no session.',
   );
   assert.deepEqual(driveCalls[0].current, connected);
-  const create = createStatement();
-  assert.ok(create, 'The route creates the job.');
-  assert.equal(create.values[4], 'sheet');
+  assert.equal(createStatement().values[5], 'sheet');
   assert.equal(
-    create.values[10],
+    createStatement().values[11],
     'person@example.org',
     'The job stores the verified subject of the exchange.',
   );
@@ -485,12 +572,12 @@ test('a CSV export reads no Drive exchange and names no subject', async () => {
   const answer = await post('/api/devices/exports', editRequest());
   assert.equal(answer.status, 201, JSON.stringify(answer.body));
   assert.equal(driveCalls.length, 0, 'A CSV export opens no exchange.');
-  assert.equal(createStatement().values[10], null);
+  assert.equal(createStatement().values[11], null);
 });
 
 test('a refused Sheet exchange answers 409 with its cause and creates no job', async () => {
   reset();
-  driveFails = new ConflictException({
+  driveFails = new (require('@nestjs/common').ConflictException)({
     reason: 'drive-unavailable',
     cause: 'delegation',
   });
@@ -510,17 +597,6 @@ test('a refused Sheet exchange answers 409 with its cause and creates no job', a
   );
   assert.equal(createStatement(), undefined);
   assert.equal(starts.length, 0);
-});
-
-test('a report export sends its columns in grid order', async () => {
-  reset();
-  const answer = await post('/api/devices/exports', reportRequest());
-  assert.equal(answer.status, 201, JSON.stringify(answer.body));
-  assert.deepEqual(createStatement().values[7], [
-    'serialNumber',
-    'status',
-    'model',
-  ]);
 });
 
 test('a descending battery sort resolves in the grid order of that column', async () => {
@@ -546,7 +622,7 @@ test('a person without devices:export receives 403 and creates no job', async ()
     'devices:bulk-actions',
     'devices:export',
   ]);
-  assert.equal(statementCount(), 0, 'The refusal reads no selection.');
+  assert.equal(statements.length, 0, 'The refusal reads no selection.');
   assert.equal(starts.length, 0);
 });
 
@@ -565,6 +641,14 @@ test('a person without devices:read receives 403 before any action check', async
   assert.deepEqual(checks, [], 'The read refusal precedes every action check.');
 });
 
+test('a missing connection answers connection-required', async () => {
+  reset();
+  syncAnswer = null;
+  const answer = await post('/api/devices/exports', editRequest());
+  assert.equal(answer.status, 409, JSON.stringify(answer.body));
+  assert.deepEqual(answer.body, { reason: 'connection-required' });
+});
+
 test('an expired selection answers 409 and starts nothing', async () => {
   reset();
   selectionRaw = JSON.stringify({
@@ -578,7 +662,7 @@ test('an expired selection answers 409 and starts nothing', async () => {
   assert.equal(answer.status, 409, JSON.stringify(answer.body));
   assert.equal(answer.body.reason, 'selection-expired');
   assert.equal(typeof answer.body.expiredAt, 'string');
-  assert.equal(statementCount(), 0, 'An expired selection reads no device.');
+  assert.equal(statements.length, 0, 'An expired selection reads no device.');
   assert.equal(starts.length, 0);
 });
 
@@ -617,7 +701,7 @@ test('a selection of 50,000 devices creates the job at the limit', async () => {
   selectionRows = Array.from({ length: 50_000 }, (_, index) => `d${index}`);
   const answer = await post('/api/devices/exports', editRequest());
   assert.equal(answer.status, 201, JSON.stringify(answer.body));
-  assert.equal(JSON.parse(createStatement().values[8]).length, 50_000);
+  assert.equal(JSON.parse(createStatement().values[9]).length, 50_000);
 });
 
 test('a selection that resolves to no device still creates the job', async () => {
@@ -626,15 +710,25 @@ test('a selection that resolves to no device still creates the job', async () =>
   createResult = {
     outcome: 'created',
     receipt: { jobId, displayId: 'EXP-003', status: 'accepted', rows: 0 },
+    devices: [],
+    batchSize: 1000,
+    createdAt: at(),
+    batchConcurrency: 2,
   };
   const answer = await post('/api/devices/exports', editRequest());
   assert.equal(answer.status, 201, JSON.stringify(answer.body));
   assert.equal(answer.body.rows, 0);
   assert.deepEqual(
-    JSON.parse(createStatement().values[8]),
+    JSON.parse(createStatement().values[9]),
     [],
     'An empty scope writes the header row only.',
   );
+  assert.equal(
+    starts[0].input.targetCount,
+    null,
+    'An empty kept list names no target count.',
+  );
+  assert.deepEqual(starts[0].input.data.devices, []);
 });
 
 test('an invalid body answers 400 before any person check', async () => {
@@ -678,20 +772,21 @@ test('a connection that changed answers 409', async () => {
   assert.equal(starts.length, 0);
 });
 
-test('a refused flow start still answers the receipt', async () => {
+test('a failed launch answers 503 orchestration-unavailable and keeps the job row', async () => {
   reset();
   startFails = true;
   const answer = await post('/api/devices/exports', editRequest());
-  assert.equal(answer.status, 201, JSON.stringify(answer.body));
-  assert.equal(answer.body.displayId, 'EXP-001');
-  assert.equal(starts.length, 0, 'The starter recorded no run.');
+  assert.equal(answer.status, 503, JSON.stringify(answer.body));
+  assert.deepEqual(answer.body, { reason: 'orchestration-unavailable' });
+  assert.ok(createStatement(), 'The job row stands for the job page.');
+  assert.equal(starts.length, 0, 'The launch recorded no run.');
 });
 
-test('a download streams the file with an attachment header', async () => {
+test('a download streams the export file with the job name and size', async () => {
   reset();
   jobs.set('EXP-001', finishedJob());
   const answer = await get('/api/devices/exports/EXP-001/file');
-  assert.equal(answer.status, 200);
+  assert.equal(answer.status, 200, JSON.stringify(answer.body));
   assert.equal(answer.headers.get('content-type'), 'text/csv; charset=utf-8');
   assert.equal(
     answer.headers.get('content-disposition'),
@@ -699,50 +794,83 @@ test('a download streams the file with an attachment header', async () => {
   );
   assert.equal(answer.headers.get('content-length'), String(bytes.length));
   assert.deepEqual(Buffer.from(answer.body), bytes);
+  assert.equal(reads, 1, 'A ready file opens its store entry.');
+  const read = executionStatement();
+  assert.equal(read.values[2], customer);
+  assert.equal(read.values[3], 'EXP-001');
+  assert.equal(read.values[4], null, 'No query names the latest execution.');
 });
 
-test('a report download keeps its stored name, and an unsafe name falls back', async () => {
+test('a report download keeps the purpose name of its job config', async () => {
+  reset();
+  jobs.set(
+    'EXP-001',
+    finishedJob({ options: { purpose: 'report', format: 'csv' } }),
+  );
+  const answer = await get('/api/devices/exports/EXP-001/file');
+  assert.equal(
+    answer.headers.get('content-disposition'),
+    'attachment; filename="device-report-EXP-001.csv"',
+  );
+});
+
+test('the execution query reads an earlier execution of the job', async () => {
   reset();
   jobs.set(
     'EXP-001',
     finishedJob({
-      purpose: 'report',
-      name: 'device-report-EXP-001.csv',
+      executions: [
+        { number: 1, executionId: earlierExecutionId, status: 'failed' },
+        { number: 2, executionId, status: 'completed' },
+      ],
     }),
   );
-  const report = await get('/api/devices/exports/EXP-001/file');
-  assert.equal(
-    report.headers.get('content-disposition'),
-    'attachment; filename="device-report-EXP-001.csv"',
+  const answer = await get('/api/devices/exports/EXP-001/file?execution=1');
+  assert.equal(answer.status, 200, JSON.stringify(answer.body));
+  assert.equal(executionStatement().values[4], 1);
+  assert.match(
+    await (async () =>
+      statements.find((one) => one.text.includes('cc.read_export_execution'))
+        .values[3])(),
+    /EXP-001/,
   );
-
-  reset();
-  jobs.set('EXP-001', finishedJob({ name: 'evil"\r\nx-injected: 1.csv' }));
-  const unsafe = await get('/api/devices/exports/EXP-001/file');
-  assert.equal(
-    unsafe.headers.get('content-disposition'),
-    'attachment; filename="devices-for-editing-EXP-001.csv"',
-    'A stored name that a header cannot carry never reaches the header.',
-  );
-  assert.equal(unsafe.headers.get('x-injected'), null);
 });
 
-test('a download before the file publishes answers 409', async () => {
+test('another execution value answers invalid-export before any read', async () => {
   reset();
-  jobs.set('EXP-001', finishedJob({ artifactId: null, expiresAt: null }));
+  jobs.set('EXP-001', finishedJob());
+  for (const value of ['0', 'abc', '1.5', '-1']) {
+    const answer = await get(
+      `/api/devices/exports/EXP-001/file?execution=${value}`,
+    );
+    assert.equal(answer.status, 400, value);
+    assert.equal(answer.body.reason, 'invalid-export');
+  }
+  assert.equal(
+    statements.filter((one) => one.text.includes('cc.read_export_execution'))
+      .length,
+    0,
+    'A refused query reads no execution.',
+  );
+});
+
+test('a job without an execution answers export-not-ready', async () => {
+  reset();
+  jobs.set('EXP-001', finishedJob({ executions: [] }));
   const answer = await get('/api/devices/exports/EXP-001/file');
   assert.equal(answer.status, 409, JSON.stringify(answer.body));
   assert.deepEqual(answer.body, { reason: 'export-not-ready' });
-  assert.equal(answer.headers.get('content-disposition'), null);
+  assert.equal(reads, 0);
 });
 
-test('a ready file with a null expiry streams with its bytes', async () => {
+test('a missing export file answers export-not-ready', async () => {
   reset();
-  jobs.set('EXP-001', finishedJob({ expiresAt: null }));
+  jobs.set('EXP-001', finishedJob());
+  fileExists = false;
   const answer = await get('/api/devices/exports/EXP-001/file');
-  assert.equal(answer.status, 200, JSON.stringify(answer.body));
-  assert.deepEqual(Buffer.from(answer.body), bytes);
-  assert.equal(reads, 1, 'A ready file opens its artifact.');
+  assert.equal(answer.status, 409, JSON.stringify(answer.body));
+  assert.deepEqual(answer.body, { reason: 'export-not-ready' });
+  assert.equal(reads, 0);
 });
 
 test("another customer's file answers 404", async () => {
@@ -751,15 +879,8 @@ test("another customer's file answers 404", async () => {
   const answer = await get('/api/devices/exports/EXP-001/file');
   assert.equal(answer.status, 404, JSON.stringify(answer.body));
   assert.deepEqual(answer.body, { reason: 'job-not-found' });
-  const statement = statements.find((one) =>
-    one.text.includes('JOIN cc.device_export_jobs'),
-  );
+  const statement = executionStatement();
   assert.ok(statement, 'The route looks the job up.');
-  assert.match(
-    statement.text,
-    /WHERE j\.customer_id=\$3 AND j\.display_id=\$4 AND j\.kind='device-export'/,
-    'The statement filters the connected customer and the export kind.',
-  );
   assert.equal(
     statement.values[2],
     customer,
@@ -786,7 +907,7 @@ test('a display ID of another job kind answers 404 without a query', async () =>
       `${displayId}: ${JSON.stringify(answer.body)}`,
     );
   }
-  assert.equal(statementCount(), 0, 'A malformed display ID reads no job.');
+  assert.equal(statements.length, 0, 'A malformed display ID reads no job.');
 });
 
 test('a person without devices:read answers 403 on the file route', async () => {
@@ -795,10 +916,10 @@ test('a person without devices:read answers 403 on the file route', async () => 
   const answer = await get('/api/devices/exports/EXP-001/file');
   assert.equal(answer.status, 403, JSON.stringify(answer.body));
   assert.deepEqual(checks, [], 'The read refusal precedes every action check.');
-  assert.equal(statementCount(), 0);
+  assert.equal(statements.length, 0);
 });
 
-test('an unavailable artifact answers 503 without a download header', async () => {
+test('an unavailable store answers 503 without a download header', async () => {
   reset();
   storeFails = true;
   jobs.set('EXP-001', finishedJob());
@@ -828,11 +949,9 @@ test('A1 the route checks the coverage of the three actions in order and no gran
   // A refusal of either later action answers 403 before any selection or create statement.
   for (const missing of ['devices:bulk-actions', 'devices:export']) {
     reset({
-      actions: [
-        'devices:read',
-        'devices:bulk-actions',
-        'devices:export',
-      ].filter((action) => action !== missing),
+      actions: ['devices:read', 'devices:bulk-actions', 'devices:export'].filter(
+        (action) => action !== missing,
+      ),
     });
     const refused = await post('/api/devices/exports', editRequest());
     assert.equal(
@@ -840,7 +959,7 @@ test('A1 the route checks the coverage of the three actions in order and no gran
       403,
       `${missing}: ${JSON.stringify(refused.body)}`,
     );
-    assert.equal(statementCount(), 0, `${missing} reads no selection.`);
+    assert.equal(statements.length, 0, `${missing} reads no selection.`);
     assert.equal(starts.length, 0, `${missing} starts no flow.`);
   }
   // The file route checks the read action alone, so a person without the bulk action downloads.
@@ -911,7 +1030,7 @@ test('A3 a read scope of null answers 409 before any selection statement', async
   assert.equal(answer.status, 409, JSON.stringify(answer.body));
   assert.deepEqual(answer.body, { reason: 'connection-required' });
   assert.equal(
-    statementCount(),
+    statements.length,
     0,
     'A null scope reads no selection and creates no job.',
   );
@@ -927,7 +1046,7 @@ test('A3 a refused read scope answers its own error and writes nothing', async (
   const answer = await post('/api/devices/exports', editRequest());
   assert.equal(answer.status, 403, JSON.stringify(answer.body));
   assert.equal(answer.body.reason, 'permission-version');
-  assert.equal(statementCount(), 0, 'A refused scope reads no selection.');
+  assert.equal(statements.length, 0, 'A refused scope reads no selection.');
   assert.equal(starts.length, 0);
 });
 
@@ -943,6 +1062,10 @@ test('A4 the route answers the omitted count of the function receipt', async () 
       rows: 40,
       omittedCount: 12,
     },
+    devices: ['d1'],
+    batchSize: 1000,
+    createdAt: at(),
+    batchConcurrency: 2,
   };
   const counted = await post('/api/devices/exports', editRequest());
   assert.equal(counted.status, 201, JSON.stringify(counted.body));
@@ -957,6 +1080,10 @@ test('A4 the route answers the omitted count of the function receipt', async () 
   createResult = {
     outcome: 'created',
     receipt: { jobId, displayId: 'EXP-001', status: 'accepted', rows: 2 },
+    devices: ['d1', 'd2'],
+    batchSize: 1000,
+    createdAt: at(),
+    batchConcurrency: 2,
   };
   const legacy = await post('/api/devices/exports', editRequest());
   assert.equal(legacy.status, 201, JSON.stringify(legacy.body));
@@ -966,8 +1093,3 @@ test('A4 the route answers the omitted count of the function receipt', async () 
     'A receipt without the key answers 0 through the schema default.',
   );
 });
-
-/** The number of database statements of the current test. */
-function statementCount() {
-  return statements.length;
-}

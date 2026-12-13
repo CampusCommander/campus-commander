@@ -44,8 +44,9 @@ const EXPORT_READS = Object.freeze({
   }),
 });
 
-test('the read map names the result step of every family of this slice', () => {
+test('the read map names the result step of every family', () => {
   assert.deepEqual(Object.keys(JOB_TYPE_READS).sort(), [
+    'deviceExport',
     'deviceStatus',
     'deviceSync',
     'deviceUpdate',
@@ -57,15 +58,16 @@ test('the read map names the result step of every family of this slice', () => {
   // Card 7a ruling 4: the sync types write the EntityCache last.
   assert.equal(JOB_TYPE_READS.deviceSync.resultStep, 'updateEntityCache');
   assert.equal(JOB_TYPE_READS.userSync.resultStep, 'updateEntityCache');
-  // No export or validation entry in this card, and no export file of any listed type.
-  assert.ok(!('deviceExport' in JOB_TYPE_READS));
+  // Slice 9a: the export type reads the phase of its three steps and its file from `results.json`.
+  assert.equal(JOB_TYPE_READS.deviceExport.resultStep, 'buildExport');
+  assert.deepEqual(JOB_TYPE_READS.deviceExport.phases, {
+    buildExport: 'write-rows',
+    aggregateDataset: 'prepare-download',
+    writeSheet: 'create-sheet',
+  });
+  assert.equal(JOB_TYPE_READS.deviceExport.exportOutputs, true);
+  // No validation entry before slice 9b.
   assert.ok(!('deviceImportValidate' in JOB_TYPE_READS));
-  assert.ok(
-    Object.values(JOB_TYPE_READS).every(
-      (entry) =>
-        entry.phases === undefined && entry.exportOutputs === undefined,
-    ),
-  );
 });
 
 test('the five terminal statuses and the results file cap are the design values', () => {
