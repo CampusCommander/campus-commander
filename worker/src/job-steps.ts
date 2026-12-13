@@ -704,10 +704,13 @@ export class JobStepFrame implements JobStepRunner {
       signal,
       log: (message) => this.log(request, message),
     };
-    return await this.runSingleStep(request, handler, path, {
-      ...context,
-      cancelRequested: await this.cancelRequested(request),
-    });
+    return await this.runSingleStep(
+      request,
+      handler,
+      path,
+      context,
+      definition.appliedStep === request.step,
+    );
   }
 
   /** Start one unbatched step, run its handler, write its final file, and end the step row. */
@@ -716,17 +719,28 @@ export class JobStepFrame implements JobStepRunner {
     handler: JobListStep | JobSingleStep | JobCacheStep,
     path: string,
     context: JobStepContext,
+    applied: boolean,
   ): Promise<JobStepSingleAnswer> {
     // A previous attempt can write the final file before it ends the step row.
     const existing = await this.options.store.exists(path);
     // Review round 1, R1: the claim fences a live owner before the handler and gives the step back
     // after an infrastructure fault, so the repeated attempt of the same owner recovers it.
-    const claim = await this.state('cc.claim_job_execution_single', [
-      request.customerId,
-      request.executionId,
-      request.step,
-      request.attempt,
-    ]);
+    let claim: Record<string, unknown>;
+    try {
+      claim = await this.state('cc.claim_job_execution_single', [
+        request.customerId,
+        request.executionId,
+        request.step,
+        request.attempt,
+      ]);
+    } catch (error) {
+      // Review round 2, R1a: PostgreSQL can commit the claim and lose its answer. No handler runs
+      // and no final file exists, so every retry would answer busy and the work would be stranded.
+      // Give the uncertain claim back before the fault reaches Kestra, so the retry takes it again.
+      // A state refusal (22023) started no claim, so it gives nothing back.
+      if (systemCode(error) !== '22023') await this.releaseSingle(request);
+      throw error;
+    }
     const outcome = claim['outcome'];
     if (outcome === 'ended') return { outcome: 'stale' };
     if (outcome === 'done') {
@@ -752,20 +766,39 @@ export class JobStepFrame implements JobStepRunner {
         await this.finishSingle(request, status);
         return { outcome: status };
       }
+      if (applied) {
+        // Review round 2, R11: the handler runs once. Its confirmed outcome is durable before the
+        // final file, so a failed publication loses neither an applied removal nor a battery change.
+        const recorded = await this.readApplied(
+          this.appliedPath(request.jobId, request.executionId, request.step),
+        );
+        if (recorded !== undefined) {
+          const canonical = await this.writeFinal(path, recorded);
+          const status = singleStatus(canonical);
+          await this.finishSingle(request, status);
+          return { outcome: status };
+        }
+      }
+      // The cancel request is read from the current execution before the handler (review round 2,
+      // R2). The listing reads it again before each Google page.
+      const stepContext: JobStepContext = {
+        ...context,
+        cancelRequested: await this.cancelRequested(request),
+      };
       let arrays: JobStepArrays;
       let status: 'succeeded' | 'failed' | 'cancelled';
       try {
         if ('read' in handler) {
-          const listing = await this.runList(handler, request, context);
+          const listing = await this.runList(handler, request, stepContext);
           arrays = listing.arrays;
           status = listing.status;
         } else if ('run' in handler) {
-          arrays = await handler.run(context);
+          arrays = await handler.run(stepContext);
           status = singleStatus(arrays);
         } else {
           // A cache step without batches applies its input file, as the batched cache step does.
           const inputPath = handler.inputPath
-            ? await handler.inputPath(context)
+            ? await handler.inputPath(stepContext)
             : batchResultsPath(
                 request.jobId,
                 request.executionId,
@@ -777,7 +810,7 @@ export class JobStepFrame implements JobStepRunner {
           arrays = await this.applyCache(
             handler,
             await this.readArrays(inputPath),
-            context,
+            stepContext,
           );
           status = singleStatus(arrays);
         }
@@ -787,6 +820,7 @@ export class JobStepFrame implements JobStepRunner {
         arrays = failureArrays([request.customerId], error.code);
         status = 'failed';
       }
+      if (applied) await this.writeApplied(request, arrays);
       const canonical = await this.writeFinal(path, arrays);
       await this.finishSingle(request, status);
       return { outcome: singleStatus(canonical) };
@@ -794,6 +828,46 @@ export class JobStepFrame implements JobStepRunner {
       // The repeated Kestra call of this attempt takes the step back after the release (R1).
       await this.releaseSingle(request);
       throw error;
+    }
+  }
+
+  /** The durable outcome file of an applied step, inside the step folder (review round 2, R11). */
+  private appliedPath(
+    jobId: string,
+    executionId: string,
+    step: JobStepName,
+  ): string {
+    return batchResultsRoundPath(jobId, executionId, step, 0, 1);
+  }
+
+  /** Read the confirmed outcome that a previous attempt of an applied step left behind. */
+  private async readApplied(path: string): Promise<JobStepArrays | undefined> {
+    if (!(await this.options.store.exists(path))) return undefined;
+    return await this.readArrays(path);
+  }
+
+  /**
+   * Record the confirmed outcome of an applied step before its final file. A failed final
+   * publication leaves this file for the retry and for the errors branch (round 2, R11). A fault
+   * of this file alone changes no answer: the final file stays the canonical record.
+   */
+  private async writeApplied(
+    request: JobStepSingleRequest,
+    arrays: JobStepArrays,
+  ): Promise<void> {
+    const path = this.appliedPath(
+      request.jobId,
+      request.executionId,
+      request.step,
+    );
+    try {
+      if (await this.options.store.exists(path)) return;
+      await this.options.store.writeJson(path, arrays, maximumResultsFileBytes);
+    } catch (error) {
+      this.log(
+        request,
+        `applied-file-refused cause=${systemCode(error) ?? (error instanceof Error ? error.name : 'unknown')}`,
+      );
     }
   }
 
@@ -960,16 +1034,20 @@ export class JobStepFrame implements JobStepRunner {
     ]);
   }
 
-  /** The cancel request of the job. A failed read keeps the listing going (guard G5). */
+  /**
+   * The cancel request of the current execution (review round 2, R2). The cancel route writes the
+   * execution row, so the retired job header is not the source. A failed read keeps the listing
+   * going (guard G5).
+   */
   private async cancelRequested(
     request: JobStepSingleRequest,
   ): Promise<boolean> {
     try {
-      const answer = await this.query(
-        'SELECT cc.job_cancel_requested($1,$2) AS result',
-        [request.customerId, request.jobId],
-      );
-      return answer[0]?.['result'] === true;
+      const answer = await this.state('cc.read_job_execution', [
+        request.customerId,
+        request.executionId,
+      ]);
+      return answer['cancelRequested'] === true;
     } catch (error) {
       this.log(
         request,
@@ -1259,11 +1337,20 @@ export class JobStepFrame implements JobStepRunner {
         step,
         0,
       );
-      if (!(await this.options.store.exists(path))) {
+      let arrays: JobStepArrays | undefined;
+      if (await this.options.store.exists(path)) {
+        arrays = await this.readArrays(path);
+      } else if (applied === step) {
+        // Review round 2, R11: the final publication failed after the applied step committed. Its
+        // durable outcome file keeps the confirmed removals and battery changes in the result.
+        arrays = await this.readApplied(
+          this.appliedPath(request.jobId, request.executionId, step),
+        );
+      }
+      if (arrays === undefined) {
         if (optionalTail || headFailed) continue;
         throw new JobStepError(409, 'step-input-missing');
       }
-      const arrays = await this.readArrays(path);
       // An input step of the applied step contributes its failures only.
       if (applied !== undefined && step !== applied) {
         extras.failure.push(...arrays.failure);
