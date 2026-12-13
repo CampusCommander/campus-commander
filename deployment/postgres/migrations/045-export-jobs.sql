@@ -344,59 +344,6 @@ BEGIN
 END;
 $$;
 
--- The old recovery of 017 also selects the new-model export, because both use the kind
--- `device-export`. The replacement keeps every rule and skips a row of the new model, so a tick
--- leaves its header, execution, and publication unchanged (guard G15). Migration 9d removes this
--- function with the rest of the old file jobs.
-CREATE OR REPLACE FUNCTION cc.recover_device_file_jobs(p_customer text) RETURNS jsonb
-LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,cc AS $$
-DECLARE job cc.jobs; now_at timestamptz; lost boolean; claimed_at timestamptz; lease_at timestamptz;
-  failed jsonb:='[]'::jsonb;
-BEGIN
-  IF p_customer IS NULL THEN
-    RAISE EXCEPTION 'The device export job does not exist.' USING ERRCODE='22023';
-  END IF;
-  FOR job IN SELECT j.* FROM cc.jobs j WHERE j.customer_id=p_customer AND
-      j.kind IN ('device-export','device-import') AND j.status='running' AND
-      j.finished_at IS NULL AND j.type IS NULL
-      ORDER BY j.created_at,j.display_id FOR UPDATE LOOP
-    IF job.kind='device-export' THEN
-      SELECT e.first_claimed_at,e.lease_expires_at INTO claimed_at,lease_at
-      FROM cc.device_export_jobs e WHERE e.job_id=job.job_id FOR UPDATE;
-    ELSE
-      SELECT i.first_claimed_at,i.lease_expires_at INTO claimed_at,lease_at
-      FROM cc.device_import_jobs i WHERE i.job_id=job.job_id FOR UPDATE;
-    END IF;
-    -- The clock reads after the header and the detail row.
-    now_at:=clock_timestamp();
-    lost:=CASE WHEN claimed_at IS NULL THEN job.created_at<=now_at-interval '60 minutes'
-      ELSE COALESCE(lease_at,claimed_at)<=now_at-interval '15 minutes' END;
-    IF NOT lost THEN CONTINUE; END IF;
-    IF job.cancel_requested_at IS NOT NULL THEN
-      IF job.kind='device-import' THEN
-        DELETE FROM cc.device_import_changes WHERE job_id=job.job_id;
-        DELETE FROM cc.device_import_rejections WHERE job_id=job.job_id;
-        DELETE FROM cc.device_import_warnings WHERE job_id=job.job_id;
-      END IF;
-      UPDATE cc.jobs SET status='cancelled',finished_at=now_at,
-        cancelled=GREATEST(COALESCE(target_count,0)-succeeded,1) WHERE job_id=job.job_id;
-    ELSE
-      IF job.kind='device-import' THEN
-        DELETE FROM cc.device_import_changes WHERE job_id=job.job_id;
-        DELETE FROM cc.device_import_rejections WHERE job_id=job.job_id;
-        DELETE FROM cc.device_import_warnings WHERE job_id=job.job_id;
-      END IF;
-      UPDATE cc.jobs SET status='failed',failure=COALESCE(failure,'interrupted'),finished_at=now_at
-      WHERE job_id=job.job_id;
-    END IF;
-    PERFORM cc.record_job_change(job.job_id,true);
-    failed:=failed||jsonb_build_array(jsonb_build_object('jobId',job.job_id,'displayId',job.display_id,
-      'status',CASE WHEN job.cancel_requested_at IS NOT NULL THEN 'cancelled' ELSE 'failed' END));
-  END LOOP;
-  RETURN jsonb_build_object('failed',failed);
-END;
-$$;
-
 REVOKE ALL ON FUNCTION cc.create_export_job(uuid,integer,text,uuid,text,text,text,text,text[],
   jsonb,uuid,text,integer), cc.request_job_execution_cancel(uuid,integer,text,text,uuid),
   cc.read_export_execution(uuid,integer,text,text,integer),
