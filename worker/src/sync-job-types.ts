@@ -1,9 +1,12 @@
 import {
   ENTITY_INFLIGHT_SECONDS,
+  deviceSyncFailureSchema,
+  entityEventSchema,
   entityEventsChannel,
   entityKey,
   entitySyncJobSchema,
   inflightKey,
+  queryGenerationKey,
   type BatteryObservation,
   type DeviceObservation,
   type EntityEvent,
@@ -17,9 +20,15 @@ import {
   GoogleConnectionError,
   type CredentialCipher,
   type DelegatedCredential,
+  type QuotaWaitOptions,
 } from '@campus/google-connection';
+import {
+  batchResultsPath,
+  batchResultsRoundPath,
+  type JobFileStore,
+} from '@campus/job-files';
 import { recordSeconds, type EntityCache } from './entity-cache';
-import type { DeviceSyncDatabase } from './device-sync';
+import { readQuotaWait, type DeviceSyncDatabase } from './device-sync';
 import { DeviceSyncError } from './device-sync';
 import { warnSwallowedError } from './error-log';
 import type {
@@ -28,11 +37,16 @@ import type {
   JobFinishedContext,
   JobItem,
   JobItemValue,
+  JobListPage,
+  JobListReadContext,
+  JobListStep,
+  JobListSummaryContext,
+  JobSingleStep,
   JobStepArrays,
   JobStepContext,
   JobTypeDefinition,
 } from './job-types';
-import { finishedFailure } from './job-types';
+import { finishedFailure, JobListFailure } from './job-types';
 
 /**
  * The sync-by-ID job types of design 7.2 (`deviceSync` and `userSync`, design 2.4 answer 7).
@@ -64,6 +78,30 @@ export interface EntityReader {
     signal: AbortSignal,
     onRound?: () => Promise<void>,
   ): Promise<{ users: UserObservation[]; missing: string[] }>;
+  /** One device page from its token (design 7.2 `listFromApi`, ruling 4). */
+  devicePage(
+    credential: DelegatedCredential,
+    customerId: string,
+    pageToken: string | undefined,
+    signal: AbortSignal,
+    quota?: QuotaWaitOptions,
+  ): Promise<{ devices: DeviceObservation[]; next: string | undefined }>;
+  /** One battery page from its token. The battery pages follow the device pages. */
+  batteryPage(
+    credential: DelegatedCredential,
+    customerId: string,
+    pageToken: string | undefined,
+    signal: AbortSignal,
+    quota?: QuotaWaitOptions,
+  ): Promise<{ batteries: BatteryObservation[]; next: string | undefined }>;
+  /** One user page from its token. */
+  userPage(
+    credential: DelegatedCredential,
+    customerId: string,
+    pageToken: string | undefined,
+    signal: AbortSignal,
+    quota?: QuotaWaitOptions,
+  ): Promise<{ users: UserObservation[]; next: string | undefined }>;
 }
 
 export interface SyncJobDependencies {
@@ -77,7 +115,7 @@ export interface SyncJobDependencies {
   readonly sleep?: (milliseconds: number, signal: AbortSignal) => Promise<void>;
 }
 
-/** The two sync types of the production frame. */
+/** The four sync types of the production frame: the sync by ID and the two full syncs. */
 export function createSyncJobTypes(
   dependencies: SyncJobDependencies,
 ): readonly JobTypeDefinition[] {
@@ -104,7 +142,59 @@ export function createSyncJobTypes(
       },
       finished: finishedHook(dependencies, 'user'),
     },
+    deviceFullSync(dependencies),
+    userFullSync(dependencies),
   ];
+}
+
+/**
+ * The full device sync ("Sync All Devices", design 2.4 answer 7, design 7.2 row `deviceFullSync`).
+ *
+ * The listing reads one Google page per round file, `split` plans one cache batch per non-empty
+ * device page, `aggregateDataset` names the absent entities, and `updateEntityCacheAggregate`
+ * applies the removals, the batteries, and the cache state row. The observation kind `list` keeps
+ * the removal fence of 023: a page stamps its own read time, and a removal passes the listing start
+ * as its observation time, so a sync by ID that observed a device later keeps it.
+ */
+function deviceFullSync(dependencies: SyncJobDependencies): JobTypeDefinition {
+  return {
+    type: 'deviceFullSync',
+    dataKey: 'devices',
+    steps: ['updateEntityCache'],
+    head: ['listFromApi'],
+    tail: ['aggregateDataset', 'updateEntityCacheAggregate'],
+    resultStep: 'updateEntityCache',
+    handlers: {
+      listFromApi: deviceListing(dependencies),
+      updateEntityCache: deviceCache(dependencies, 'list'),
+      aggregateDataset: aggregateStep(dependencies, 'device'),
+      updateEntityCacheAggregate: aggregateCache(dependencies, 'device'),
+    },
+    plan: (context) => listingPlan(context.store, context),
+    failureCode: listingFailureCode,
+    finished: fullSyncFinished(dependencies, 'device'),
+  };
+}
+
+/** The full user sync (design 7.2 row `userFullSync`). It reads no battery page and no tree. */
+function userFullSync(dependencies: SyncJobDependencies): JobTypeDefinition {
+  return {
+    type: 'userFullSync',
+    dataKey: 'users',
+    steps: ['updateEntityCache'],
+    head: ['listFromApi'],
+    tail: ['aggregateDataset', 'updateEntityCacheAggregate'],
+    resultStep: 'updateEntityCache',
+    handlers: {
+      listFromApi: userListing(dependencies),
+      updateEntityCache: userCache(dependencies, 'list'),
+      aggregateDataset: aggregateStep(dependencies, 'user'),
+      updateEntityCacheAggregate: aggregateCache(dependencies, 'user'),
+    },
+    plan: (context) => listingPlan(context.store, context),
+    failureCode: listingFailureCode,
+    finished: fullSyncFinished(dependencies, 'user'),
+  };
 }
 
 /* --------------------------------------------------------------------------------------------- */
@@ -668,10 +758,23 @@ async function publishBatch(
   }
 }
 
-/** The device cache write: the upsert, the batteries, the removals, Redis, and the event. */
-function deviceCache(dependencies: SyncJobDependencies): JobCacheStep {
+/**
+ * The device cache write: the upsert, the batteries, the removals, Redis, and the event.
+ *
+ * The observation kind is `read` for a sync by ID and `list` for a full sync page. A full sync page
+ * holds no 404: its removals come from `aggregateDataset`, so it releases no in-flight claim and
+ * publishes no `entity-batch` event (the `full-sync` event covers the run).
+ */
+function deviceCache(
+  dependencies: SyncJobDependencies,
+  observation: 'read' | 'list' = 'read',
+): JobCacheStep {
   return {
-    input: 'fetchFromApi',
+    input: observation === 'list' ? 'listFromApi' : 'fetchFromApi',
+    inputPath:
+      observation === 'list'
+        ? (context) => listingPagePath(context)
+        : undefined,
     async apply(success, context) {
       const entries = success.map(entryOf);
       // Review round 1, R3. A cancel request that arrived before this batch applied refuses the
@@ -679,12 +782,13 @@ function deviceCache(dependencies: SyncJobDependencies): JobCacheStep {
       // G10). The fetched items record `cancelled`, so the batch ends cancelled. Earlier batches
       // keep their applied result files and changed fields.
       if (context.cancelRequested === true) return cancelledEntries(entries);
-      await releaseClaims(
-        dependencies,
-        context.customerId,
-        'device',
-        entries.map(([id]) => id),
-      );
+      if (observation === 'read')
+        await releaseClaims(
+          dependencies,
+          context.customerId,
+          'device',
+          entries.map(([id]) => id),
+        );
       if (entries.length === 0) return { success: [], failure: [] };
       const present = entries.filter(([, value]) => value['removed'] !== true);
       const removedIds = entries
@@ -713,7 +817,7 @@ function deviceCache(dependencies: SyncJobDependencies): JobCacheStep {
             context.customerId,
             JSON.stringify(observations),
             observedAt,
-            'read',
+            observation,
           ],
         );
         const batteries = present
@@ -767,28 +871,37 @@ function deviceCache(dependencies: SyncJobDependencies): JobCacheStep {
       for (const id of removedIds)
         applied.push({ [id]: removed.has(id) ? { removed: true } : {} });
       await writeCache(dependencies, 'device', context, after, removed);
-      await publishBatch(dependencies, 'device', context, presentIds, [
-        ...removed,
-      ]);
+      if (observation === 'read')
+        await publishBatch(dependencies, 'device', context, presentIds, [
+          ...removed,
+        ]);
       return { success: applied, failure: [] };
     },
   };
 }
 
 /** The user cache write: the upsert, the removals, Redis, and the event. */
-function userCache(dependencies: SyncJobDependencies): JobCacheStep {
+function userCache(
+  dependencies: SyncJobDependencies,
+  observation: 'read' | 'list' = 'read',
+): JobCacheStep {
   return {
-    input: 'fetchFromApi',
+    input: observation === 'list' ? 'listFromApi' : 'fetchFromApi',
+    inputPath:
+      observation === 'list'
+        ? (context) => listingPagePath(context)
+        : undefined,
     async apply(success, context) {
       const entries = success.map(entryOf);
       // Review round 1, R3: the same pre-upsert cancellation boundary as the device cache.
       if (context.cancelRequested === true) return cancelledEntries(entries);
-      await releaseClaims(
-        dependencies,
-        context.customerId,
-        'user',
-        entries.map(([id]) => id),
-      );
+      if (observation === 'read')
+        await releaseClaims(
+          dependencies,
+          context.customerId,
+          'user',
+          entries.map(([id]) => id),
+        );
       if (entries.length === 0) return { success: [], failure: [] };
       const present = entries.filter(([, value]) => value['removed'] !== true);
       const removedIds = entries
@@ -848,9 +961,10 @@ function userCache(dependencies: SyncJobDependencies): JobCacheStep {
       for (const id of removedIds)
         applied.push({ [id]: removed.has(id) ? { removed: true } : {} });
       await writeCache(dependencies, 'user', context, after, removed);
-      await publishBatch(dependencies, 'user', context, presentIds, [
-        ...removed,
-      ]);
+      if (observation === 'read')
+        await publishBatch(dependencies, 'user', context, presentIds, [
+          ...removed,
+        ]);
       return { success: applied, failure: [] };
     },
   };
@@ -887,4 +1001,659 @@ function finishedHook(
       JSON.stringify({ type: 'job-finished', job }),
     );
   };
+}
+
+/* --------------------------------------------------------------------------------------------- */
+/* The full sync types: the listing, the aggregate, and the cache state row                      */
+/* --------------------------------------------------------------------------------------------- */
+
+/** The one listing step of a full sync (design 7.2). The flow names no step of a type. */
+const listingStep = 'listFromApi';
+
+/** The cached-ID page size of the removal aggregate and of the Redis refresh. */
+const cachePageSize = 1_000;
+
+/** The largest listing page or summary file. A page holds at most 300 devices or 500 users. */
+const maximumListingFileBytes = 4 * 1024 * 1024;
+
+/** The summary that the final file of the listing holds, under the customer ID key. */
+interface ListingSummary {
+  readonly observedAt: string;
+  /** The device pages, or every user page. */
+  readonly devicePages: number;
+  /** The battery pages that follow the device pages. */
+  readonly batteryPages: number;
+  /** The round number of each non-empty data page, in page order. */
+  readonly pageRounds: readonly number[];
+  /** The entry count of each non-empty data page, in page order. */
+  readonly pageSizes: readonly number[];
+  readonly telemetryFailure?: string;
+}
+
+type ListingAnswer =
+  | { readonly kind: 'failed'; readonly code: string }
+  | { readonly kind: 'ok'; readonly summary: ListingSummary };
+
+/** The cursor of one listing page: the part, the listing start, and a battery fault. */
+interface ListingCursor {
+  readonly phase: 'device' | 'battery';
+  readonly observedAt: string;
+  readonly telemetryFailure?: string;
+}
+
+function requireStore(context: JobStepContext): JobFileStore {
+  if (!context.store)
+    throw new SyncStepInputError('The job file store is unavailable.');
+  return context.store;
+}
+
+function listingPath(jobId: string, executionId: string): string {
+  return batchResultsPath(jobId, executionId, listingStep, 0);
+}
+
+function listingRoundPath(
+  jobId: string,
+  executionId: string,
+  round: number,
+): string {
+  return batchResultsRoundPath(jobId, executionId, listingStep, 0, round);
+}
+
+function isJsonObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+/** The summary entry of the listing final file, or the failure code of a partial listing. */
+async function readListingSummary(
+  store: JobFileStore,
+  jobId: string,
+  executionId: string,
+): Promise<ListingAnswer> {
+  const path = listingPath(jobId, executionId);
+  if (!(await store.exists(path)))
+    throw new SyncStepInputError('The listing wrote no final file.');
+  const file = await store.readJson(path, maximumListingFileBytes);
+  if (!isJsonObject(file) || !Array.isArray(file['success']))
+    throw new SyncStepInputError('The listing final file is invalid.');
+  const failure = Array.isArray(file['failure']) ? file['failure'] : [];
+  const code = failure.map((entry) => failureCodeOf(entry)).find(Boolean);
+  if (code !== undefined) return { kind: 'failed', code };
+  const entry = (file['success'] as unknown[])
+    .filter(isJsonObject)
+    .map((item) => Object.values(item)[0])
+    .find(
+      (value): value is Record<string, unknown> =>
+        isJsonObject(value) &&
+        typeof value['observedAt'] === 'string' &&
+        typeof value['devicePages'] === 'number',
+    );
+  if (!entry)
+    throw new SyncStepInputError('The listing final file holds no summary.');
+  const pageRounds = entry['pageRounds'];
+  const pageSizes = entry['pageSizes'];
+  if (
+    !Array.isArray(pageRounds) ||
+    !Array.isArray(pageSizes) ||
+    pageRounds.length !== pageSizes.length ||
+    pageRounds.some((round) => typeof round !== 'number') ||
+    pageSizes.some((size) => typeof size !== 'number')
+  )
+    throw new SyncStepInputError('The listing final file holds no page plan.');
+  return {
+    kind: 'ok',
+    summary: {
+      observedAt: entry['observedAt'] as string,
+      devicePages: entry['devicePages'] as number,
+      batteryPages: Number(entry['batteryPages'] ?? 0),
+      pageRounds: pageRounds as number[],
+      pageSizes: pageSizes as number[],
+      ...(typeof entry['telemetryFailure'] === 'string'
+        ? { telemetryFailure: entry['telemetryFailure'] }
+        : {}),
+    },
+  };
+}
+
+function failureCodeOf(entry: unknown): string | undefined {
+  if (!isJsonObject(entry)) return undefined;
+  const value = Object.values(entry)[0];
+  if (!isJsonObject(value)) return undefined;
+  const code = value['error'];
+  return typeof code === 'string' ? code : undefined;
+}
+
+/** One written round file of the listing. */
+async function readListingRound(
+  store: JobFileStore,
+  jobId: string,
+  executionId: string,
+  round: number,
+): Promise<{
+  success: JobItem[];
+  cursor: Readonly<Record<string, unknown>> | undefined;
+}> {
+  const file = await store.readJson(
+    listingRoundPath(jobId, executionId, round),
+    maximumListingFileBytes,
+  );
+  if (!isJsonObject(file) || !Array.isArray(file['success']))
+    throw new SyncStepInputError('The listing round file is invalid.');
+  const success: JobItem[] = [];
+  for (const entry of file['success']) {
+    if (!isJsonObject(entry))
+      throw new SyncStepInputError('The listing round file holds no item.');
+    success.push(entry as JobItem);
+  }
+  const cursor = isJsonObject(file['cursor']) ? file['cursor'] : undefined;
+  return { success, cursor };
+}
+
+async function listingCursor(
+  dependencies: SyncJobDependencies,
+  cursor: Readonly<Record<string, unknown>> | undefined,
+): Promise<ListingCursor> {
+  if (cursor === undefined)
+    return {
+      phase: 'device',
+      observedAt: await observationStamp(dependencies),
+    };
+  const observedAt = cursor['observedAt'];
+  if (typeof observedAt !== 'string')
+    throw new SyncStepInputError('The listing cursor holds no start time.');
+  return {
+    phase: cursor['phase'] === 'battery' ? 'battery' : 'device',
+    observedAt,
+    ...(typeof cursor['telemetryFailure'] === 'string'
+      ? { telemetryFailure: cursor['telemetryFailure'] }
+      : {}),
+  };
+}
+
+/** Map a Google or credential fault of one page to the listing fault of ruling 4. */
+function listingFailure(error: unknown): never {
+  if (error instanceof SyncRoundFailure) throw new JobListFailure(error.code);
+  if (error instanceof CredentialError)
+    throw new JobListFailure('key-unavailable');
+  if (error instanceof GoogleConnectionError)
+    throw new JobListFailure(error.code);
+  throw error;
+}
+
+/**
+ * The device listing: the device pages, then the battery pages (design 7.2, ruling 4). One page is
+ * one round file with its next token, so a repeated call reads no written page again (guard G5).
+ * A battery fault keeps the stored battery fields and records `telemetryFailure` (guard G11).
+ */
+function deviceListing(dependencies: SyncJobDependencies): JobListStep {
+  return {
+    async read(context: JobListReadContext): Promise<JobListPage> {
+      const cursor = await listingCursor(dependencies, context.cursor);
+      const quota = await readQuotaWait(
+        dependencies.database,
+        context.customerId,
+      );
+      const credential = await openCredential(dependencies, context).catch(
+        listingFailure,
+      );
+      if (cursor.phase === 'device') {
+        const page = await dependencies.reader
+          .devicePage(
+            credential,
+            context.customerId,
+            context.token ?? undefined,
+            context.signal,
+            quota,
+          )
+          .catch(listingFailure);
+        const next = page.next ?? null;
+        return {
+          success: page.devices.map((device) => ({
+            [device.deviceId]: { ...device, observedAt: cursor.observedAt },
+          })),
+          next,
+          // The last device page hands the next part a null token (ruling 4).
+          cursor:
+            next === null
+              ? { phase: 'battery', observedAt: cursor.observedAt }
+              : { phase: 'device', observedAt: cursor.observedAt },
+          ...(next === null ? { continues: true } : {}),
+        };
+      }
+      try {
+        const page = await dependencies.reader.batteryPage(
+          credential,
+          context.customerId,
+          context.token ?? undefined,
+          context.signal,
+          quota,
+        );
+        return {
+          success: page.batteries.map((battery) => ({
+            [battery.deviceId]: {
+              battery: battery.battery,
+              reports: battery.reports,
+            },
+          })),
+          next: page.next ?? null,
+          cursor: { phase: 'battery', observedAt: cursor.observedAt },
+        };
+      } catch (error) {
+        if (!(error instanceof GoogleConnectionError)) throw error;
+        // The device data still lands, and the state row records the telemetry code (G11).
+        return {
+          success: [],
+          next: null,
+          cursor: {
+            phase: 'battery',
+            observedAt: cursor.observedAt,
+            telemetryFailure: error.code,
+          },
+        };
+      }
+    },
+    async summary(context: JobListSummaryContext): Promise<JobStepArrays> {
+      const pages = context.pages;
+      const continued = pages.findIndex((page) => page.continues);
+      const devicePages = continued === -1 ? pages.length : continued + 1;
+      return {
+        success: [
+          {
+            [context.customerId]: listingSummaryOf(
+              pages.slice(0, devicePages),
+              pages.length - devicePages,
+            ),
+          },
+        ],
+        failure: [],
+      };
+    },
+  };
+}
+
+/** The user listing: one Directory part (design 7.2 row `userFullSync`). */
+function userListing(dependencies: SyncJobDependencies): JobListStep {
+  return {
+    async read(context: JobListReadContext): Promise<JobListPage> {
+      const cursor = await listingCursor(dependencies, context.cursor);
+      const quota = await readQuotaWait(
+        dependencies.database,
+        context.customerId,
+      );
+      const credential = await openCredential(dependencies, context).catch(
+        listingFailure,
+      );
+      const page = await dependencies.reader
+        .userPage(
+          credential,
+          context.customerId,
+          context.token ?? undefined,
+          context.signal,
+          quota,
+        )
+        .catch(listingFailure);
+      return {
+        success: page.users.map((user) => ({
+          [user.userId]: { ...user, observedAt: cursor.observedAt },
+        })),
+        next: page.next ?? null,
+        cursor: { phase: 'device', observedAt: cursor.observedAt },
+      };
+    },
+    async summary(context: JobListSummaryContext): Promise<JobStepArrays> {
+      return {
+        success: [
+          {
+            [context.customerId]: listingSummaryOf(context.pages, 0),
+          },
+        ],
+        failure: [],
+      };
+    },
+  };
+}
+
+/**
+ * The summary entry: the listing start, the page counts, and the pages that hold an entity. The
+ * plan batches one cache step per non-empty data page, and each batch reads its page round file
+ * (ruling 4).
+ */
+function listingSummaryOf(
+  pages: readonly {
+    readonly round: number;
+    readonly success: readonly JobItem[];
+    readonly cursor: Readonly<Record<string, unknown>> | undefined;
+  }[],
+  batteryPages: number,
+): JobItemValue {
+  const observedAt = pages[0]?.cursor?.['observedAt'];
+  if (typeof observedAt !== 'string')
+    throw new SyncStepInputError('The listing pages hold no start time.');
+  const pageRounds: number[] = [];
+  const pageSizes: number[] = [];
+  for (const page of pages)
+    if (page.success.length > 0) {
+      pageRounds.push(page.round);
+      pageSizes.push(page.success.length);
+    }
+  const telemetryFailure = pages.at(-1)?.cursor?.['telemetryFailure'];
+  return {
+    observedAt,
+    devicePages: pages.length,
+    batteryPages,
+    pageRounds,
+    pageSizes,
+    ...(typeof telemetryFailure === 'string' ? { telemetryFailure } : {}),
+  };
+}
+
+/**
+ * The batch plan of a full sync: one batch per non-empty data page, and no batch file. A listing
+ * that ended failed or cancelled plans no batch (guard G1).
+ */
+async function listingPlan(
+  store: JobFileStore,
+  context: {
+    readonly jobId: string;
+    readonly executionId: string;
+  },
+): Promise<{ counts: readonly number[]; groups: null }> {
+  const answer = await readListingSummary(
+    store,
+    context.jobId,
+    context.executionId,
+  );
+  if (answer.kind === 'failed') return { counts: [], groups: null };
+  return { counts: answer.summary.pageSizes, groups: null };
+}
+
+/** The round file of one batch: the page that the plan named for it. */
+async function listingPagePath(context: JobStepContext): Promise<string> {
+  const store = requireStore(context);
+  const answer = await readListingSummary(
+    store,
+    context.jobId,
+    context.executionId,
+  );
+  if (answer.kind !== 'ok')
+    throw new SyncStepInputError('The listing ended without a page plan.');
+  const round = answer.summary.pageRounds[context.batch];
+  if (round === undefined)
+    throw new SyncStepInputError('The listing holds no page for this batch.');
+  return listingRoundPath(context.jobId, context.executionId, round);
+}
+
+/**
+ * `aggregateDataset`: the IDs that the listing does not hold, from the cached entities observed
+ * before the listing start (ruling 4, guard G2). It calls no Google method and writes no
+ * EntityCache row (guard G3).
+ */
+function aggregateStep(
+  dependencies: SyncJobDependencies,
+  type: EntityType,
+): JobSingleStep {
+  return {
+    async run(context) {
+      const store = requireStore(context);
+      const answer = await readListingSummary(
+        store,
+        context.jobId,
+        context.executionId,
+      );
+      if (answer.kind !== 'ok')
+        throw new SyncStepInputError('The listing ended without a summary.');
+      const listed = new Set<string>();
+      for (let round = 1; round <= answer.summary.devicePages; round += 1) {
+        const page = await readListingRound(
+          store,
+          context.jobId,
+          context.executionId,
+          round,
+        );
+        for (const entry of page.success) listed.add(entityIdOf(entry));
+      }
+      const removals: JobItem[] = [];
+      let after: string | null = null;
+      for (;;) {
+        const ids = stringIds(
+          await storeCall(
+            dependencies,
+            'SELECT cc.page_cached_entity_ids($1,$2,$3,$4,$5) AS result',
+            [
+              context.customerId,
+              type,
+              answer.summary.observedAt,
+              after,
+              cachePageSize,
+            ],
+          ),
+        );
+        if (ids.length === 0) break;
+        for (const id of ids)
+          if (!listed.has(id)) removals.push({ [id]: { removed: true } });
+        after = ids[ids.length - 1] as string;
+      }
+      return { success: removals, failure: [] };
+    },
+  };
+}
+
+/**
+ * `updateEntityCacheAggregate`: the soft delete of the absent entities at the listing start, the
+ * batteries, and the cache state row (rulings 4, 8, and 11). Then the Redis records and the query
+ * generation. A removal passes the listing start, so a later observation keeps its entity (G2).
+ */
+function aggregateCache(
+  dependencies: SyncJobDependencies,
+  type: EntityType,
+): JobCacheStep {
+  return {
+    input: 'aggregateDataset',
+    async apply(success, context) {
+      const entries = success.map(entryOf);
+      const store = requireStore(context);
+      const answer = await readListingSummary(
+        store,
+        context.jobId,
+        context.executionId,
+      );
+      if (answer.kind !== 'ok')
+        throw new SyncStepInputError('The listing ended without a summary.');
+      const summary = answer.summary;
+      const size = context.batchSize ?? 100;
+      const removed = new Set<string>();
+      for (const slice of slices(
+        entries.map(([id]) => id),
+        size,
+      )) {
+        if (slice.length === 0) continue;
+        for (const id of removedList(
+          await storeCall(
+            dependencies,
+            type === 'device'
+              ? 'SELECT cc.soft_delete_devices($1,$2,$3) AS result'
+              : 'SELECT cc.soft_delete_users($1,$2,$3) AS result',
+            [context.customerId, JSON.stringify(slice), summary.observedAt],
+          ),
+        ))
+          removed.add(id);
+      }
+      if (type === 'device')
+        await applyBatteries(dependencies, context, summary, size);
+      await storeCall(
+        dependencies,
+        'SELECT cc.record_full_sync($1,$2,$3,$4) AS result',
+        [
+          context.customerId,
+          context.jobId,
+          summary.observedAt,
+          type === 'device' ? (summary.telemetryFailure ?? null) : null,
+        ],
+      );
+      await refreshCache(dependencies, type, context, removed);
+      return {
+        success: entries.map(([id]) => ({
+          [id]: removed.has(id) ? { removed: true } : {},
+        })),
+        failure: [],
+      };
+    },
+  };
+}
+
+/** The battery pages of the listing, applied in slices of the job batch size. */
+async function applyBatteries(
+  dependencies: SyncJobDependencies,
+  context: JobStepContext,
+  summary: ListingSummary,
+  size: number,
+): Promise<void> {
+  const store = requireStore(context);
+  const batteries: { deviceId: string; battery: unknown; reports: unknown }[] =
+    [];
+  for (
+    let round = summary.devicePages + 1;
+    round <= summary.devicePages + summary.batteryPages;
+    round += 1
+  ) {
+    const page = await readListingRound(
+      store,
+      context.jobId,
+      context.executionId,
+      round,
+    );
+    for (const item of page.success) {
+      const [deviceId, value] = entryOf(item);
+      if (value['battery'] === undefined || value['reports'] === undefined)
+        continue;
+      batteries.push({
+        deviceId,
+        battery: value['battery'],
+        reports: value['reports'],
+      });
+    }
+  }
+  for (const slice of slices(batteries, size)) {
+    if (slice.length === 0) continue;
+    await storeCall(
+      dependencies,
+      'SELECT cc.upsert_device_batteries($1,$2) AS result',
+      [context.customerId, JSON.stringify(slice)],
+    );
+  }
+}
+
+/**
+ * Fill Redis from the stored records and raise the query generation (ruling 11). Postgres has
+ * published, so a cache fault changes no answer: the next read fills the cache.
+ */
+async function refreshCache(
+  dependencies: SyncJobDependencies,
+  type: EntityType,
+  context: JobStepContext,
+  removed: ReadonlySet<string>,
+): Promise<void> {
+  try {
+    if (removed.size > 0)
+      await dependencies.cache.remove(
+        [...removed].map((id) => entityKey(type, context.customerId, id)),
+      );
+    for (let after = ''; !context.signal.aborted; ) {
+      const records = recordsById(
+        await storeCall(
+          dependencies,
+          type === 'device'
+            ? 'SELECT cc.page_device_records($1,$2,$3) AS result'
+            : 'SELECT cc.page_user_records($1,$2,$3) AS result',
+          [context.customerId, after, cachePageSize],
+        ),
+      );
+      if (records.size === 0) break;
+      await writeCache(dependencies, type, context, records, new Set());
+      after = [...records.keys()].at(-1) as string;
+    }
+    await dependencies.cache.increment(
+      queryGenerationKey(type, context.customerId),
+    );
+  } catch (failure) {
+    warnSwallowedError('SyncJob', failure);
+  }
+}
+
+/**
+ * The execution failure code of a full sync (ruling 6): the listing code when the job failure set
+ * holds it, `interrupted` for a cancel, and `request-failed` otherwise.
+ */
+function listingFailureCode(
+  status: string,
+  failure: readonly JobItem[],
+): string | null {
+  if (status === 'completed') return null;
+  if (status === 'cancelled') return 'interrupted';
+  const codes = failure
+    .map((entry) => failureCodeOf(entry))
+    .filter((code): code is string => code !== undefined);
+  return (
+    codes.find((code) => deviceSyncFailureSchema.safeParse(code).success) ??
+    'request-failed'
+  );
+}
+
+/**
+ * The `full-sync` event after `finalize` (ruling 11, guard G14). It carries the state answer of
+ * ruling 8, so the client keeps the base schema.
+ */
+function fullSyncFinished(
+  dependencies: SyncJobDependencies,
+  type: EntityType,
+): (context: JobFinishedContext) => Promise<void> {
+  return async (context) => {
+    const state = await storeCall(
+      dependencies,
+      type === 'device'
+        ? 'SELECT cc.device_sync_projection($1) AS result'
+        : 'SELECT cc.user_sync_projection($1) AS result',
+      [context.customerId],
+    );
+    const event: EntityEvent = entityEventSchema.parse({
+      type: 'full-sync',
+      entityType: type,
+      sync: state,
+    });
+    await dependencies.cache.publish(
+      entityEventsChannel(context.customerId),
+      JSON.stringify(event),
+    );
+  };
+}
+
+/* --------------------------------------------------------------------------------------------- */
+/* The shared helpers of the full sync types                                                     */
+/* --------------------------------------------------------------------------------------------- */
+
+async function storeCall(
+  dependencies: SyncJobDependencies,
+  sql: string,
+  values: unknown[],
+): Promise<unknown> {
+  return (await dependencies.database.query(sql, values)).rows[0]?.['result'];
+}
+
+function entityIdOf(item: JobItem): string {
+  const keys = Object.keys(item);
+  if (keys.length !== 1 || keys[0] === undefined)
+    throw new SyncStepInputError('The job item holds exactly one entity ID.');
+  return keys[0];
+}
+
+function stringIds(value: unknown): string[] {
+  if (!Array.isArray(value) || value.some((id) => typeof id !== 'string'))
+    throw new SyncStepInputError('The cached entity page is invalid.');
+  return value as string[];
+}
+
+function slices<T>(items: readonly T[], size: number): T[][] {
+  const groups: T[][] = [];
+  for (let start = 0; start < items.length; start += size)
+    groups.push(items.slice(start, start + size));
+  return groups;
 }

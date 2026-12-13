@@ -81,6 +81,14 @@ export interface JobStepContext {
   readonly cancelRequested?: boolean;
   /** The jobConfig `options` of the type. A batch file never copies them (design 5.4). */
   readonly options: Readonly<Record<string, unknown>>;
+  /**
+   * The job file store. A step without batches reads the files of an earlier step through it:
+   * `aggregateDataset` reads the listing pages, and `updateEntityCacheAggregate` reads the listing
+   * summary and the battery pages (eng-lead ruling 4).
+   */
+  readonly store?: JobFileStore;
+  /** The batch size of the job row. `updateEntityCacheAggregate` slices its writes by it. */
+  readonly batchSize?: number;
   readonly signal: AbortSignal;
   log(message: string): void;
 }

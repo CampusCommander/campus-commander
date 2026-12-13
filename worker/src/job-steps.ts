@@ -379,6 +379,8 @@ export class JobStepFrame implements JobStepRunner {
       attempt: request.attempt,
       batchCount: stepView?.batchCount ?? 0,
       options: config.options,
+      store: this.options.store,
+      batchSize: config.batchSize,
       signal,
       log: (message) => this.log(request, message),
     };
@@ -612,6 +614,8 @@ export class JobStepFrame implements JobStepRunner {
       attempt: request.attempt,
       batchCount: 1,
       options: config.options,
+      store: this.options.store,
+      batchSize: config.batchSize,
       signal,
       log: (message) => this.log(request, message),
     };

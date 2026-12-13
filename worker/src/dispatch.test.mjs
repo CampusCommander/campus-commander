@@ -6,7 +6,6 @@ import {
   handleDeviceCommandPollDispatch,
   handleDeviceExportDispatch,
   handleDeviceImportDispatch,
-  handleDeviceSyncDispatch,
   handleDeviceUpdateReconcileDispatch,
   handleGoogleDispatch,
   handleJobBatchDispatch,
@@ -14,7 +13,6 @@ import {
   handleUserAttributeReconcileDispatch,
   handleUserAttributeUpdateDispatch,
   handleUserSchemaChangeDispatch,
-  handleUserSyncDispatch,
 } from './dispatch.ts';
 import { DeviceSyncError } from './device-sync.ts';
 import { JobStepError } from './job-steps.ts';
@@ -58,83 +56,6 @@ function response() {
   };
   return answer;
 }
-
-const syncRequest = () => ({
-  customerId,
-  syncId: randomUUID(),
-  correlationId: randomUUID(),
-  executionId: 'execution-1',
-});
-/** The full sync answers 409, as a purged refresh does. */
-test('both refresh dispatches answer 409 when the cancel stopped the run', async () => {
-  const context = { secret, signal: AbortSignal.timeout(5000) };
-  for (const [handler, url, build, code] of [
-    [
-      handleDeviceSyncDispatch,
-      '/dispatch/device-sync',
-      syncRequest,
-      'device-sync-changed',
-    ],
-    [
-      handleUserSyncDispatch,
-      '/dispatch/user-sync',
-      syncRequest,
-      'user-sync-changed',
-    ],
-  ]) {
-    const answer = response();
-    const handled = await handler(request(url, build()), answer, context, {
-      syncDevices: async () => {
-        throw new DeviceSyncError(code);
-      },
-      syncUsers: async () => {
-        throw new DeviceSyncError(code);
-      },
-    });
-    assert.equal(handled, true);
-    assert.equal(answer.status, 409);
-    assert.deepEqual(JSON.parse(answer.body), { error: code });
-  }
-});
-
-test('the user sync dispatch answers the finished state with its execution id', async () => {
-  const answer = response();
-  const state = {
-    customerId,
-    generation: 2,
-    status: 'ready',
-    observedAt: '2026-10-06T12:00:00.000Z',
-    userCount: 2,
-    failure: null,
-    startedAt: '2026-10-06T11:59:00.000Z',
-    checkedAt: '2026-10-06T12:00:00.000Z',
-    stale: false,
-  };
-  const input = syncRequest();
-  const handled = await handleUserSyncDispatch(
-    request('/dispatch/user-sync', input),
-    answer,
-    { secret, signal: AbortSignal.timeout(5000) },
-    {
-      syncUsers: async (received) => {
-        assert.deepEqual(received, {
-          customerId,
-          syncId: input.syncId,
-          correlationId: input.correlationId,
-        });
-        return state;
-      },
-    },
-  );
-  assert.equal(handled, true);
-  assert.equal(answer.status, 200);
-  assert.deepEqual(JSON.parse(answer.body), {
-    executionId: 'execution-1',
-    correlationId: input.correlationId,
-    status: 'completed',
-    sync: state,
-  });
-});
 
 /** The eight keys of the job batch flow body. */
 const jobBatchBody = () => ({
@@ -734,8 +655,6 @@ test('the job step dispatch refuses another route and another method', async () 
 const handlers = [
   handleSyntheticDispatch,
   handleGoogleDispatch,
-  handleDeviceSyncDispatch,
-  handleUserSyncDispatch,
   handleUserSchemaChangeDispatch,
   handleUserAttributeUpdateDispatch,
   handleUserAttributeReconcileDispatch,
