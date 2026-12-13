@@ -571,9 +571,7 @@ export function parseJobStepRequest(value: unknown): JobStepRequest {
     default:
       // A poll round carries `round` and no batch, so the batch form refuses it and the poll form
       // refuses a batch (card 6b scope item 1).
-      return value !== null &&
-        typeof value === 'object' &&
-        'round' in value
+      return value !== null && typeof value === 'object' && 'round' in value
         ? jobStepPollSchema.parse(value)
         : jobStepBatchSchema.parse(value);
   }

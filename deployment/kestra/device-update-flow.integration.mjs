@@ -973,9 +973,7 @@ test('job_execution_poll runs three rounds and waits the answer of each', async 
   const begin = steps.find((record) => record.body?.step === 'begin');
   const split = steps.find((record) => record.body?.step === 'split');
   const issue = steps.find((record) => record.body?.step === 'issueCommands');
-  const polls = steps.filter(
-    (record) => record.body?.step === 'pollCommands',
-  );
+  const polls = steps.filter((record) => record.body?.step === 'pollCommands');
   const finalize = steps.find((record) => record.body?.step === 'finalize');
   assert.ok(begin && split && issue && finalize, JSON.stringify(steps));
   // Card 6b ruling 3: the split answer names the poll step, and the flow holds no step name.
@@ -1029,7 +1027,9 @@ test('a retried poll task keeps its round, and the round alone separates the rou
   await fixture.waitForState(executionId, 'SUCCESS');
   const records = (await fixture.records()).slice(recordsBefore);
   const polls = records.filter(
-    (record) => record.path === '/dispatch/job-step' && record.body?.step === 'pollCommands',
+    (record) =>
+      record.path === '/dispatch/job-step' &&
+      record.body?.step === 'pollCommands',
   );
   // The failed round repeats with the same `taskrun.iteration`. The lane shows that
   // `taskrun.attemptsCount` stays 0 for the Request retry on 1.3.37, so the attempt component of
@@ -1167,7 +1167,9 @@ test('a polling job holds no batch slot while a second job runs in a pool of one
     for (let attempt = 0; attempt < 240 && !polled; attempt += 1) {
       const records = (await fixture.records()).slice(recordsBefore);
       polled = records.some(
-        (record) => record.path === '/dispatch/job-step' && record.body?.step === 'pollCommands',
+        (record) =>
+          record.path === '/dispatch/job-step' &&
+          record.body?.step === 'pollCommands',
       );
       if (!polled) await delay(250);
     }
@@ -1182,11 +1184,14 @@ test('a polling job holds no batch slot while a second job runs in a pool of one
     const records = (await fixture.records()).slice(recordsBefore);
     const stepOf = (job) =>
       records.filter(
-        (record) => record.path === '/dispatch/job-step' && record.body?.jobId === job,
+        (record) =>
+          record.path === '/dispatch/job-step' && record.body?.jobId === job,
       );
     const pollRecords = stepOf(polledJob);
     const batchRecords = stepOf(batchJob);
-    const firstPoll = pollRecords.find((record) => record.body?.step === 'pollCommands');
+    const firstPoll = pollRecords.find(
+      (record) => record.body?.step === 'pollCommands',
+    );
     const batchStep = batchRecords.find(
       (record) => record.body?.step === 'updateApiData',
     );

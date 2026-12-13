@@ -638,7 +638,8 @@ export class JobStepFrame implements JobStepRunner {
       request.jobId,
     );
     // An at-least-once call can arrive after finalize: it writes nothing and answers done.
-    if (terminalStatuses.has(view.status)) return { done: true, waitSeconds: 0 };
+    if (terminalStatuses.has(view.status))
+      return { done: true, waitSeconds: 0 };
     const config = await this.jobConfig(job);
     const definition = this.definition(config.type);
     const step = definition.pollStep;
@@ -788,10 +789,7 @@ export class JobStepFrame implements JobStepRunner {
       ? 0
       : earliest === null
         ? 1
-        : Math.max(
-            unknownWait ? 1 : 0,
-            Math.ceil((earliest - now) / 1_000),
-          );
+        : Math.max(unknownWait ? 1 : 0, Math.ceil((earliest - now) / 1_000));
     return { done, waitSeconds };
   }
 
@@ -1549,8 +1547,7 @@ export class JobStepFrame implements JobStepRunner {
         ? { issued: value['issued'] as JobItem[] }
         : {}),
     };
-    for (const entry of [...arrays.success, ...arrays.failure])
-      entityId(entry);
+    for (const entry of [...arrays.success, ...arrays.failure]) entityId(entry);
     for (const entry of arrays.issued ?? []) entityId(entry);
     return arrays;
   }
@@ -1693,7 +1690,8 @@ function recordArrays(
   }
   for (const entry of arrays.issued ?? []) {
     const id = entityId(entry);
-    if (!target.has(id)) target.set(id, { ok: true, item: entry, issued: true });
+    if (!target.has(id))
+      target.set(id, { ok: true, item: entry, issued: true });
   }
 }
 

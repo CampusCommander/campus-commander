@@ -157,10 +157,7 @@ export interface JobPollStep {
    * answers, and it keeps the items that still wait in the `issued` array. A due item reads Google;
    * an item past its deadline settles without a read (guard G4).
    */
-  poll(
-    state: JobStepArrays,
-    context: JobPollContext,
-  ): Promise<JobStepArrays>;
+  poll(state: JobStepArrays, context: JobPollContext): Promise<JobStepArrays>;
 }
 
 /** What one poll call of one batch receives. `round` rises with each loop round of the flow. */

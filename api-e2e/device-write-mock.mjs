@@ -676,7 +676,10 @@ export async function qualifyDeviceWritesOnMock({
         commandType: 'REBOOT',
       });
       const issued = await waitCommandIssued(receipt);
-      assert.equal(issued[0][online.device_id].commandState, 'pending-delivery');
+      assert.equal(
+        issued[0][online.device_id].commandState,
+        'pending-delivery',
+      );
       const state = await waitJobExecution(
         receipt,
         ['completed'],
@@ -685,12 +688,12 @@ export async function qualifyDeviceWritesOnMock({
       assert.equal(state.status, 'completed', JSON.stringify(state));
       const file = await resultsOf(state);
       const settled = successFor(file, online.device_id);
-      assert.ok(settled, `The results file holds the success: ${JSON.stringify(file)}`);
-      assert.equal(settled.commandState, 'pending-delivery');
-      assert.equal(
-        settled.commandId,
-        issued[0][online.device_id].commandId,
+      assert.ok(
+        settled,
+        `The results file holds the success: ${JSON.stringify(file)}`,
       );
+      assert.equal(settled.commandState, 'pending-delivery');
+      assert.equal(settled.commandId, issued[0][online.device_id].commandId);
       assert.ok(
         settled.commandExecutedAt,
         'The success stores the execution time Google returned.',
@@ -864,7 +867,10 @@ export async function qualifyDeviceWritesOnMock({
         commandType: 'WIPE_USERS',
       });
       const issued = await waitCommandIssued(receipt);
-      assert.equal(issued[0][online.device_id].commandState, 'pending-delivery');
+      assert.equal(
+        issued[0][online.device_id].commandState,
+        'pending-delivery',
+      );
       // The mock holds the command type of the job action, and the command carries no payload (D6).
       const token = await mockToken(mock, writeScope);
       const command = await mockGoogleGet({

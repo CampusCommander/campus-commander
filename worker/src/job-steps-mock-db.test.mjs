@@ -1904,13 +1904,7 @@ test('G1: a retried issue attempt sends no device of a round whose file exists',
     pollStep: 'pollCommands',
   });
   // The first call sends round 1 and fails on round 2, after the round 1 file exists.
-  const first = await batchOf(
-    job,
-    began.executionId,
-    'issueCommands',
-    0,
-    0,
-  );
+  const first = await batchOf(job, began.executionId, 'issueCommands', 0, 0);
   assert.equal(first.status, 503, JSON.stringify(first.body));
   assert.deepEqual(job.spy.sentRounds, [['dev-1', 'dev-2']]);
   assert.equal(
@@ -1926,13 +1920,7 @@ test('G1: a retried issue attempt sends no device of a round whose file exists',
     true,
   );
   // The repeated attempt takes the released claim back, reads round 1, and sends round 2 only.
-  const retry = await batchOf(
-    job,
-    began.executionId,
-    'issueCommands',
-    0,
-    0,
-  );
+  const retry = await batchOf(job, began.executionId, 'issueCommands', 0, 0);
   assert.equal(retry.status, 200, JSON.stringify(retry.body));
   assert.deepEqual(retry.body, {
     outcome: 'succeeded',
@@ -2000,7 +1988,9 @@ async function createCommandJob() {
           // The failure of the second round lands once, before its send, so the retry sends it.
           if (spy.sentRounds.length + 1 === spy.failRound) {
             spy.failRound = null;
-            throw new Error('The fixture round failed after its predecessor landed.');
+            throw new Error(
+              'The fixture round failed after its predecessor landed.',
+            );
           }
           spy.sentRounds.push(group.map((item) => Object.keys(item)[0]));
           return {
@@ -2047,5 +2037,13 @@ async function createCommandJob() {
     types: new Map([['deviceCommand', definition]]),
   });
   runStep = (input, signal) => frame.run(input, signal);
-  return { jobId, customerId, correlationId, items, spy, frame, identity: { customerId, jobId, correlationId } };
+  return {
+    jobId,
+    customerId,
+    correlationId,
+    items,
+    spy,
+    frame,
+    identity: { customerId, jobId, correlationId },
+  };
 }

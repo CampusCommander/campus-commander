@@ -424,41 +424,44 @@ export async function qualifyDeviceJobSteps({ runtime, migrator }) {
     });
   });
 
-  await check('G16: a permitted person starts a deviceCommand job', async () => {
-    // The status check above inserted the bulk-action and read grants, so this start needs no
-    // further grant.
-    const jobId = randomUUID();
-    const answer = await call(
-      `SELECT cc.create_job($1,$2,$3,$4,'deviceCommand','job_execution_poll',1,$5,$6,NULL,
+  await check(
+    'G16: a permitted person starts a deviceCommand job',
+    async () => {
+      // The status check above inserted the bulk-action and read grants, so this start needs no
+      // further grant.
+      const jobId = randomUUID();
+      const answer = await call(
+        `SELECT cc.create_job($1,$2,$3,$4,'deviceCommand','job_execution_poll',1,$5,$6,NULL,
         'powerwash') AS result`,
-      [
-        requester,
-        (
-          await adminRow(
-            'SELECT permission_version FROM cc.application_principals WHERE id=$1',
-            [requester],
-          )
-        ).permission_version,
-        customerId,
-        jobId,
-        ['/Schools/A'],
-        randomUUID(),
-      ],
-    );
-    jobs.push(jobId);
-    assert.equal(answer.jobId, jobId);
-    assert.match(answer.displayId, /^CMD-[0-9]{3,}$/);
-    const row = await adminRow(
-      `SELECT kind,type,workflow,action FROM cc.jobs WHERE job_id=$1`,
-      [jobId],
-    );
-    assert.deepEqual(row, {
-      kind: 'device-command',
-      type: 'deviceCommand',
-      workflow: 'job_execution_poll',
-      action: 'powerwash',
-    });
-  });
+        [
+          requester,
+          (
+            await adminRow(
+              'SELECT permission_version FROM cc.application_principals WHERE id=$1',
+              [requester],
+            )
+          ).permission_version,
+          customerId,
+          jobId,
+          ['/Schools/A'],
+          randomUUID(),
+        ],
+      );
+      jobs.push(jobId);
+      assert.equal(answer.jobId, jobId);
+      assert.match(answer.displayId, /^CMD-[0-9]{3,}$/);
+      const row = await adminRow(
+        `SELECT kind,type,workflow,action FROM cc.jobs WHERE job_id=$1`,
+        [jobId],
+      );
+      assert.deepEqual(row, {
+        kind: 'device-command',
+        type: 'deviceCommand',
+        workflow: 'job_execution_poll',
+        action: 'powerwash',
+      });
+    },
+  );
 
   await check(
     'a status start without device read coverage is refused',

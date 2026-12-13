@@ -379,9 +379,7 @@ class DeviceIssueStep extends DeviceStep implements JobExternalStep {
             pollAfter: new Date(
               stamp.getTime() + COMMAND_POLL_AFTER_MS,
             ).toISOString(),
-            pollDeadlineAt: new Date(
-              stamp.getTime() + window,
-            ).toISOString(),
+            pollDeadlineAt: new Date(stamp.getTime() + window).toISOString(),
             pollCount: 0,
           },
         });
@@ -478,7 +476,8 @@ class DevicePollStep extends DeviceStep implements JobPollStep {
         waiting.delete(deviceId);
         failure.push({ [deviceId]: { error: 'expired' } });
       }
-    if (polled === 0 && waiting.size === 0) return terminalArrays(success, failure);
+    if (polled === 0 && waiting.size === 0)
+      return terminalArrays(success, failure);
     const remaining = [...waiting].map(
       ([deviceId, value]): JobItem => ({ [deviceId]: value }),
     );
@@ -1080,7 +1079,9 @@ function commandPollValue(
       ? value['commandExpiresAt']
       : null;
   let pollDeadlineAt =
-    typeof value['pollDeadlineAt'] === 'string' ? value['pollDeadlineAt'] : null;
+    typeof value['pollDeadlineAt'] === 'string'
+      ? value['pollDeadlineAt']
+      : null;
   const observedExpiry = classified?.commandExpiresAt ?? null;
   if (commandExpiresAt === null && observedExpiry != null) {
     commandExpiresAt = observedExpiry;

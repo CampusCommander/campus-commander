@@ -181,7 +181,8 @@ test('a tick runs the recovery, one admission, the batch steps, and the expiry p
   );
   // G14: the tick starts no command poll flow. The poll loop of card 6b runs inside the job flow.
   assert.equal(
-    statements.filter((text) => text.includes('cc.start_job_batch_polls')).length,
+    statements.filter((text) => text.includes('cc.start_job_batch_polls'))
+      .length,
     0,
     'The tick starts no command poll.',
   );

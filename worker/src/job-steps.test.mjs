@@ -2865,11 +2865,14 @@ test('an issue batch counts its issued entries as successes of the step', async 
     batchResultsPath(run.jobId, executionId, 'issueCommands', 0),
     1_000_000,
   );
-  assert.deepEqual(file.issued.map((entry) => Object.keys(entry)[0]), [
-    'd1',
-    'd2',
-  ]);
-  assert.equal(run.database.batchOf(executionId, 'issueCommands', 0).successCount, 2);
+  assert.deepEqual(
+    file.issued.map((entry) => Object.keys(entry)[0]),
+    ['d1', 'd2'],
+  );
+  assert.equal(
+    run.database.batchOf(executionId, 'issueCommands', 0).successCount,
+    2,
+  );
   // A repeat of the finished batch answers the recorded counts and sends nothing again.
   assert.deepEqual(await batchCall(run, executionId, 'issueCommands', 0, 0), {
     outcome: 'done',
@@ -3084,14 +3087,18 @@ test('an at-least-once poll after the execution ended answers done and writes no
       ].includes(call.name),
     ).length;
   const calls = changes();
-  const files = await readdir(join(location, 'jobs', run.jobId, executionId, 'pollCommands'));
+  const files = await readdir(
+    join(location, 'jobs', run.jobId, executionId, 'pollCommands'),
+  );
   assert.deepEqual(await pollRun(run, executionId, 9, 0), {
     done: true,
     waitSeconds: 0,
   });
   assert.equal(changes(), calls);
   assert.deepEqual(
-    await readdir(join(location, 'jobs', run.jobId, executionId, 'pollCommands')),
+    await readdir(
+      join(location, 'jobs', run.jobId, executionId, 'pollCommands'),
+    ),
     files,
   );
 });
@@ -3105,9 +3112,9 @@ test('a retried poll after its step turned terminal answers done without a start
   await pollRun(run, executionId, 0, 0);
   // A finalize that wrote the step rows and then failed its summary leaves a terminal step on a
   // running execution. The repeated poll answers done and starts no step.
-  run.database.stateOf(executionId).steps.find(
-    (step) => step.name === 'pollCommands',
-  ).status = 'succeeded';
+  run.database
+    .stateOf(executionId)
+    .steps.find((step) => step.name === 'pollCommands').status = 'succeeded';
   const calls = run.database.countOf('start_job_execution_step');
   assert.deepEqual(await pollRun(run, executionId, 1, 0), {
     done: true,

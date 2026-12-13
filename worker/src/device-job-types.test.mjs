@@ -1076,10 +1076,7 @@ test('issueCommands takes the 30-day window for Wipe user data and Powerwash', a
   const reader = readerOf({
     issueDeviceCommands: (commands) => ({
       succeeded: new Map(
-        commands.map((command) => [
-          command.deviceId,
-          [{ commandId: 'cmd-1' }],
-        ]),
+        commands.map((command) => [command.deviceId, [{ commandId: 'cmd-1' }]]),
       ),
       failed: new Map(),
     }),
@@ -1180,8 +1177,14 @@ test('R2: a poll keeps the answers that arrived before a Google condition', asyn
     { ...contextOf({ step: 'pollCommands' }), round: 0 },
   );
   // The answer that arrived before the condition stays, and the unanswered item waits a round.
-  assert.deepEqual(arrays.success.map((entry) => Object.keys(entry)[0]), ['d1']);
-  assert.deepEqual(arrays.issued.map((entry) => Object.keys(entry)[0]), ['d2']);
+  assert.deepEqual(
+    arrays.success.map((entry) => Object.keys(entry)[0]),
+    ['d1'],
+  );
+  assert.deepEqual(
+    arrays.issued.map((entry) => Object.keys(entry)[0]),
+    ['d2'],
+  );
 });
 
 test('G2: pollCommands never issues a command', async () => {
@@ -1389,11 +1392,8 @@ test('pollCommands keeps a transient failure issued with its next wait', async (
 
 test('R3: a deadline that elapses during the GET settles in the same poll', async () => {
   let clock = 0;
-  const now = () =>
-    new Date(stamp.getTime() + (clock++ === 0 ? 0 : 3_600_000));
-  const reader = commandReader(() =>
-    commandObservation({ state: 'PENDING' }),
-  );
+  const now = () => new Date(stamp.getTime() + (clock++ === 0 ? 0 : 3_600_000));
+  const reader = commandReader(() => commandObservation({ state: 'PENDING' }));
   const { dependencies } = dependenciesOf({ reader, now });
   const command = commandOf(deviceJobTypes(dependencies));
   const arrays = await command.handlers.pollCommands.poll(
@@ -1402,9 +1402,7 @@ test('R3: a deadline that elapses during the GET settles in the same poll', asyn
       failure: [],
       issued: [
         issuedEntry('d1', {
-          pollDeadlineAt: new Date(
-            stamp.getTime() + 1_800_000,
-          ).toISOString(),
+          pollDeadlineAt: new Date(stamp.getTime() + 1_800_000).toISOString(),
         }),
       ],
     },
@@ -1419,9 +1417,7 @@ test('R3: a deadline that elapses during the GET settles in the same poll', asyn
 
 test('pollCommands stores the first expiry and moves the deadline by one day', async () => {
   const expiresAt = '2026-12-12T10:00:30.000Z';
-  const reader = commandReader(() =>
-    commandObservation({ expiresAt }),
-  );
+  const reader = commandReader(() => commandObservation({ expiresAt }));
   const { dependencies } = dependenciesOf({ reader });
   const command = commandOf(deviceJobTypes(dependencies));
   const arrays = await command.handlers.pollCommands.poll(
@@ -1429,10 +1425,7 @@ test('pollCommands stores the first expiry and moves the deadline by one day', a
     { ...contextOf({ step: 'pollCommands' }), round: 0 },
   );
   assert.equal(arrays.issued[0].d1.commandExpiresAt, expiresAt);
-  assert.equal(
-    arrays.issued[0].d1.pollDeadlineAt,
-    '2026-12-13T10:00:30.000Z',
-  );
+  assert.equal(arrays.issued[0].d1.pollDeadlineAt, '2026-12-13T10:00:30.000Z');
   // The 15 s delay is earlier than the expiry poll at 10:01:30, so the delay stays.
   assert.equal(arrays.issued[0].d1.pollAfter, '2026-12-12T10:00:15.000Z');
 });

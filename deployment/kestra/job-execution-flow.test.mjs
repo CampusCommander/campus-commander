@@ -354,10 +354,7 @@ test('job_execution_poll loops on the answer done flag with the wait of the answ
   const poll = definition.tasks[3];
   assert.equal(poll.type, 'io.kestra.plugin.core.flow.LoopUntil');
   // G10: the loop reads the `done` flag of the answer only.
-  assert.equal(
-    poll.condition,
-    '{{ fromJson(outputs.pollRound.body).done }}',
-  );
+  assert.equal(poll.condition, '{{ fromJson(outputs.pollRound.body).done }}');
   // Ruling 4: the smallest interval the pinned image accepts and the 31-day bound.
   assert.equal(poll.checkFrequency.interval, 'PT1S');
   assert.equal(poll.checkFrequency.maxDuration, 'P31DT1H');
@@ -376,7 +373,10 @@ test('job_execution_poll loops on the answer done flag with the wait of the answ
     'round',
     'attempt',
   ]);
-  assert.match(round.body, /"step":\s*fromJson\(outputs\.split\.body\)\.pollStep/);
+  assert.match(
+    round.body,
+    /"step":\s*fromJson\(outputs\.split\.body\)\.pollStep/,
+  );
   // G8: the round is the loop iteration and the attempt is the Kestra task attempt.
   assert.match(round.body, /"round":\s*taskrun\.iteration/);
   assert.match(round.body, /"attempt":\s*taskrun\.attemptsCount/);
