@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { constants } from 'node:buffer';
 import test from 'node:test';
 import {
   JOB_BATCH_FILE_LIMITS,
@@ -495,11 +496,12 @@ const encoded = (value) => Buffer.byteLength(JSON.stringify(value), 'utf8');
 
 test('R4d: the results cap is the capacity of the one-string writer and reader', () => {
   // Review round 4 R4d. `writeJson` serializes the whole document with `JSON.stringify`, and
-  // `readJson` decodes the whole file into one string. Node 24 holds at most 536,870,888 UTF-16
-  // units in one string, so a larger file has no valid encode or decode. A UTF-8 byte count is
-  // never below its UTF-16 unit count, so a byte cap at that value bounds both steps.
+  // `readJson` decodes the whole file into one string. The runtime holds at most
+  // `MAX_STRING_LENGTH` UTF-16 units in one string, so a larger file has no valid encode or
+  // decode. A UTF-8 byte count is never below its UTF-16 unit count, so a byte cap at that value
+  // bounds both steps. The check reads the runtime capacity, not a copied number.
+  assert.equal(JOB_RESULTS_MAX_BYTES, constants.MAX_STRING_LENGTH);
   assert.equal(JOB_RESULTS_MAX_BYTES, 2 ** 29 - 24);
-  assert.equal(JOB_RESULTS_MAX_BYTES, 536_870_888);
   assert.ok(JOB_RESULTS_MAX_BYTES > 256 * 1024 * 1024);
 });
 
