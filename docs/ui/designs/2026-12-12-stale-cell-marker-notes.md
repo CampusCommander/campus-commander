@@ -6,7 +6,7 @@
 - The repository stores each PNG of the Files table as `2026-12-12-stale-cell-marker-<file name>`.
 - The repository does not store `mockup.html`. Its embedded font data fails the forbidden-term scan.
 - Open point 1: a stale details button has no `title`. The accessible name carries both parts.
-- Open point 2: The Users grid draws a stroke `sync` icon in the style of its eye icon.
+- Open point 2: the Users grid draws a stroke `sync` icon in the style of its eye icon.
 - Open point 3: the details cell uses the Material tooltip. It shows centered below the cell.
 - Open points 4 and 5 predate this mockup. They stay out of scope.
 - The organization unit picker field waits for a stale flag on its tree read.
