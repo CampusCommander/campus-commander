@@ -565,6 +565,7 @@ The event relay timer stays (`api/src/app/jobs/job-service.process.ts:39-41`, `a
 | `buildExport`                   | Render rows of a batch to export text.                            | Today (EXP)                                |
 | `aggregateDataset`              | Compute a whole-dataset result.                                   | E                                          |
 | `updateEntityCache`             | Write results to the EntityCache.                                 | E (owner's name)                           |
+| `updateEntityCacheAggregate`    | Write an aggregate result to the EntityCache.                     | Engineering note, 2026-12-12               |
 | `writeSheet`                    | Create and fill a Google Sheet from the export file.              | Today (EXP)                                |
 | `finalize`                      | Write results.json and the execution status.                      | Flow step 3, R13                           |
 
@@ -572,6 +573,16 @@ The event relay timer stays (`api/src/app/jobs/job-service.process.ts:39-41`, `a
 
 `begin` and `finalize` run in every type and are left out of the step column.
 "Batch" means step 2b of section 6.2. "Aggregate" means steps 3 and 3a.
+
+Engineering note, 2026-12-12: the cache write after an aggregate takes the name `updateEntityCacheAggregate`.
+Eng-lead ruling 1 of the slice 7b card names it.
+The batched write keeps `updateEntityCache`.
+The four aggregate types are `deviceFullSync`, `userFullSync`, `orgUnitSync`, and `userSchemaSync`.
+One execution then holds one row per step name and one folder per step.
+
+The listing of a full type writes one round file per Google page as `listFromApi/batchResults[0].round[R].json` (eng-lead ruling 4).
+The round files hold the same pages that the rows below name as `listFromApi/batch[N]`.
+The final file `listFromApi/batchResults[0].json` holds the page counts, the listing start, and the battery outcome.
 
 | Type (prefix)                    | Steps                                                                                                         | Cache mode                                | Files beyond jobConfig and results                                                                                | Change from today                                                                                                                                                                                                                                                                                                 |
 | -------------------------------- | ------------------------------------------------------------------------------------------------------------- | ----------------------------------------- | ----------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
