@@ -2,6 +2,7 @@ import AxeBuilder from '@axe-core/playwright';
 import { expect, test, type Browser, type Page } from '@playwright/test';
 import { mkdirSync } from 'node:fs';
 import path from 'node:path';
+import { inflateSync } from 'node:zlib';
 import {
   devicePageSchema,
   userPageSchema,
@@ -487,6 +488,182 @@ async function hiDpi(
   }
 }
 
+type Pixel = readonly [number, number, number, number];
+
+interface PngImage {
+  readonly width: number;
+  readonly height: number;
+  at(x: number, y: number): Pixel;
+}
+
+/**
+ * Decode the 8-bit non-interlaced PNG of a Chromium screenshot. The focus-gap guard
+ * reads real pixels: two declarations can each be correct while the ring still sits
+ * against the focus border.
+ */
+function decodePng(buffer: Buffer): PngImage {
+  if (buffer.readUInt32BE(0) !== 0x89504e47)
+    throw new Error('The screenshot is not a PNG.');
+  let offset = 8;
+  let width = 0;
+  let height = 0;
+  let bitDepth = 0;
+  let colorType = 0;
+  const parts: Buffer[] = [];
+  while (offset + 8 <= buffer.length) {
+    const length = buffer.readUInt32BE(offset);
+    const type = buffer.toString('latin1', offset + 4, offset + 8);
+    const data = buffer.subarray(offset + 8, offset + 8 + length);
+    if (type === 'IHDR') {
+      width = data.readUInt32BE(0);
+      height = data.readUInt32BE(4);
+      bitDepth = data[8];
+      colorType = data[9];
+      if (data[12] !== 0) throw new Error('An interlaced PNG is unsupported.');
+    } else if (type === 'IDAT') {
+      parts.push(data);
+    } else if (type === 'IEND') {
+      break;
+    }
+    offset += 12 + length;
+  }
+  const channels = colorType === 6 ? 4 : colorType === 2 ? 3 : 0;
+  if (bitDepth !== 8 || channels === 0)
+    throw new Error(`Unsupported PNG: depth ${bitDepth}, type ${colorType}.`);
+  const raw = inflateSync(Buffer.concat(parts));
+  const stride = width * channels;
+  const pixels = Buffer.alloc(stride * height);
+  let source = 0;
+  for (let y = 0; y < height; y += 1) {
+    const filter = raw[source];
+    source += 1;
+    const row = raw.subarray(source, source + stride);
+    source += stride;
+    const target = pixels.subarray(y * stride, (y + 1) * stride);
+    const above = y > 0 ? pixels.subarray((y - 1) * stride, y * stride) : null;
+    for (let x = 0; x < stride; x += 1) {
+      const left = x >= channels ? target[x - channels] : 0;
+      const up = above ? above[x] : 0;
+      const corner = above && x >= channels ? above[x - channels] : 0;
+      let value = row[x];
+      if (filter === 1) value += left;
+      else if (filter === 2) value += up;
+      else if (filter === 3) value += (left + up) >> 1;
+      else if (filter === 4) {
+        const prediction = left + up - corner;
+        const toLeft = Math.abs(prediction - left);
+        const toUp = Math.abs(prediction - up);
+        const toCorner = Math.abs(prediction - corner);
+        value +=
+          toLeft <= toUp && toLeft <= toCorner
+            ? left
+            : toUp <= toCorner
+              ? up
+              : corner;
+      } else if (filter !== 0) {
+        throw new Error(`Unknown PNG filter ${filter}.`);
+      }
+      target[x] = value & 0xff;
+    }
+  }
+  return {
+    width,
+    height,
+    at(x, y) {
+      const index = y * stride + x * channels;
+      return [
+        pixels[index],
+        pixels[index + 1],
+        pixels[index + 2],
+        channels === 4 ? pixels[index + 3] : 255,
+      ];
+    },
+  };
+}
+
+/** The focus border of the grid theme is the accent color. */
+const FOCUS_BLUE: readonly [number, number, number] = [26, 115, 232];
+const STALE_RING: Readonly<Record<Theme, readonly [number, number, number]>> = {
+  light: [250, 188, 51],
+  dark: [186, 159, 78],
+};
+
+function near(pixel: Pixel, color: readonly [number, number, number]): boolean {
+  return (
+    pixel[3] === 255 &&
+    Math.abs(pixel[0] - color[0]) <= 12 &&
+    Math.abs(pixel[1] - color[1]) <= 12 &&
+    Math.abs(pixel[2] - color[2]) <= 12
+  );
+}
+
+function edgePixels(
+  image: PngImage,
+  edge: 'left' | 'right' | 'top' | 'bottom',
+  count = 12,
+): Pixel[] {
+  const x = Math.floor(image.width / 2);
+  const y = Math.floor(image.height / 2);
+  return Array.from({ length: count }, (_, index) => {
+    if (edge === 'left') return image.at(index, y);
+    if (edge === 'right') return image.at(image.width - 1 - index, y);
+    if (edge === 'top') return image.at(x, index);
+    return image.at(x, image.height - 1 - index);
+  });
+}
+
+/**
+ * STALE-01 and PNG 04: the focused cell shows the focus border, a 1 px gap of composed
+ * row surface, then the 1 px ring. Computed declarations cannot tell blue next to
+ * yellow from blue, surface, yellow, so this guard reads the rendered pixels at 2x.
+ */
+function expectFocusGap(
+  image: Buffer,
+  label: string,
+  ring: readonly [number, number, number],
+): Pixel[] {
+  const png = decodePng(image);
+  const gaps: Pixel[] = [];
+  for (const edge of ['left', 'right', 'top', 'bottom'] as const) {
+    const band = edgePixels(png, edge);
+    const shown = band
+      .map(([r, g, b, a]) => `rgba(${r},${g},${b},${a})`)
+      .join(' ');
+    // The bottom edge of a row can carry the row border outside the focus border.
+    const borderStart = band.findIndex((pixel) => near(pixel, FOCUS_BLUE));
+    expect(
+      borderStart,
+      `${label} ${edge}: the focus border is present. ${shown}`,
+    ).toBeGreaterThan(-1);
+    expect(
+      band.slice(0, borderStart).some((pixel) => near(pixel, ring)),
+      `${label} ${edge}: the ring never sits outside the focus border. ${shown}`,
+    ).toBe(false);
+    const ringStart = band.findIndex(
+      (pixel, index) => index > borderStart && near(pixel, ring),
+    );
+    expect(
+      ringStart,
+      `${label} ${edge}: the ring is inside the border. ${shown}`,
+    ).toBeGreaterThan(-1);
+    let borderEnd = borderStart;
+    for (let index = borderStart; index < ringStart; index += 1)
+      if (near(band[index], FOCUS_BLUE)) borderEnd = index;
+    expect(
+      ringStart - borderEnd - 1,
+      `${label} ${edge}: one surface pixel separates the border from the ring. ${shown}`,
+    ).toBeGreaterThanOrEqual(2);
+    for (let index = borderEnd + 1; index < ringStart; index += 1) {
+      expect(
+        near(band[index], FOCUS_BLUE) || near(band[index], ring),
+        `${label} ${edge}: the gap holds row surface. ${shown}`,
+      ).toBe(false);
+    }
+    gaps.push(band[borderEnd + 1]);
+  }
+  return gaps;
+}
+
 test.use({
   viewport: { width: 1440, height: 900 },
   deviceScaleFactor: 1,
@@ -661,7 +838,7 @@ test('shows the focus border, the gap, and the ring on a selected stale row', as
   });
   expect(focus.focus).toBe(true);
   expect(focus.outline).toBe('rgb(250, 188, 51)');
-  expect(focus.offset).toBe('-2px');
+  expect(focus.offset).toBe('-3px');
   expect(focus.shadow).toBe('none');
   await expect(stale.locator('.material-symbols-outlined')).toHaveText('sync');
   await page.mouse.move(0, 0);
@@ -895,6 +1072,86 @@ test('marks the Users details cell in both themes', async ({ page }) => {
     await page.screenshot({
       path: shots(`users-${theme}-stale-row.png`),
     });
+  }
+});
+
+test('draws the focus border, a 1 px surface gap, and the ring in both themes and row states', async ({
+  browser,
+}) => {
+  for (const theme of ['light', 'dark'] as const) {
+    await hiDpi(browser, async (page) => {
+      // The band does not change the geometry; a still frame keeps the pixels stable.
+      await page.emulateMedia({ reducedMotion: 'reduce' });
+      await openDevices(page, theme);
+      const stale = deviceDetails(page, 'FX6T0WQ1');
+      await page
+        .getByRole('row', { name: /FX6T0WQ1/ })
+        .locator('input[type="checkbox"]')
+        .check();
+      const box = await stale.boundingBox();
+      if (!box) throw new Error('The stale details cell has no box.');
+      await page.mouse.click(box.x + 3, box.y + 3);
+      await expect(stale).toHaveClass(/ag-cell-focus/);
+      await page.mouse.move(0, 0);
+      const selected = expectFocusGap(
+        await stale.screenshot(),
+        `${theme} selected`,
+        STALE_RING[theme],
+      );
+      // The pointer over the cell composes the hover surface behind the same gap.
+      const hoverBox = await stale.boundingBox();
+      if (!hoverBox) throw new Error('The stale details cell has no box.');
+      await page.mouse.move(hoverBox.x + 3, hoverBox.y + 3);
+      const hovered = expectFocusGap(
+        await stale.screenshot(),
+        `${theme} hovered`,
+        STALE_RING[theme],
+      );
+      // A painted gap would keep one color. The approved PNGs show the row surface.
+      expect(hovered[0]).not.toEqual(selected[0]);
+    });
+  }
+});
+
+test('keeps the approved centered details button in both grids', async ({
+  page,
+}) => {
+  await openDevices(page, 'light');
+  for (const serial of ['FX4Q7TB2', 'FX4Q8MC7']) {
+    const details = deviceDetails(page, serial);
+    const cell = await details.boundingBox();
+    const button = await details.getByRole('button').boundingBox();
+    if (!cell || !button)
+      throw new Error(
+        `The Devices details cell or button of ${serial} has no box.`,
+      );
+    // G11 and R2: the approved screens center a 24 x 24 px button in the cell.
+    expect(button.width).toBe(24);
+    expect(button.height).toBe(24);
+    expect(
+      Math.abs(button.x + button.width / 2 - (cell.x + cell.width / 2)),
+    ).toBeLessThanOrEqual(0.51);
+    expect(
+      Math.abs(button.y + button.height / 2 - (cell.y + cell.height / 2)),
+    ).toBeLessThanOrEqual(0.51);
+  }
+  await openUsers(page, 'light');
+  for (const name of ['Aaliyah Brooks', 'Aaron Whitfield']) {
+    const details = userDetails(page, name);
+    const cell = await details.boundingBox();
+    const button = await details.getByRole('button').boundingBox();
+    if (!cell || !button)
+      throw new Error(
+        `The Users details cell or button of ${name} has no box.`,
+      );
+    expect(button.width).toBe(24);
+    expect(button.height).toBe(24);
+    expect(
+      Math.abs(button.x + button.width / 2 - (cell.x + cell.width / 2)),
+    ).toBeLessThanOrEqual(0.51);
+    expect(
+      Math.abs(button.y + button.height / 2 - (cell.y + cell.height / 2)),
+    ).toBeLessThanOrEqual(0.51);
   }
 });
 

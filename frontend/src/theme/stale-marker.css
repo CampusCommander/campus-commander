@@ -9,11 +9,14 @@
   box-shadow: inset 0 0 0 1px var(--cc-status-stale-border);
 }
 
-/* The focus border, a 1 px gap in the row surface, then the 1 px ring (PNG 04). */
+/* The focus border, a 1 px gap in the row surface, then the 1 px ring (PNG 04).
+   AG Grid draws the focus border in the cell's 1 px border band. outline-offset -3px
+   puts the 1 px ring from 2 px to 3 px inside the cell edge, so the band from 1 px to
+   2 px stays unpainted and shows the composed row surface. */
 .ag-cell.cc-stale-cell.ag-cell-focus:focus-within {
   box-shadow: none;
   outline: 1px solid var(--cc-status-stale-border);
-  outline-offset: -2px;
+  outline-offset: -3px;
 }
 
 /* One shimmer band behind the icon, 1 px inside the cell edge. The image is twice the
