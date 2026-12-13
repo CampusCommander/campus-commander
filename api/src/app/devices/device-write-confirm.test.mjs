@@ -741,8 +741,8 @@ test('R4c: the aggregate results bound refuses before the job row and the link',
   const measured = [];
   const capture = startOf(databaseOf(routes()));
   const boundOf = capture.resultBytesUpperBound;
-  capture.resultBytesUpperBound = (input, createdOn) => {
-    const value = boundOf(input, createdOn);
+  capture.resultBytesUpperBound = (input) => {
+    const value = boundOf(input);
     measured.push(value);
     return value;
   };
