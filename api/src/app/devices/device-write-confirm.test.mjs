@@ -733,8 +733,8 @@ test('R4c: the aggregate results bound refuses before the job row and the link',
     jobStartOf({
       jobConfigBytes: (input, createdOn) =>
         production.jobConfigBytes(input, createdOn),
-      resultBytesUpperBound: (input, createdOn) =>
-        production.resultBytesUpperBound(input, createdOn),
+      resultBytesUpperBound: (input) =>
+        production.resultBytesUpperBound(input),
       ...(cap === undefined ? {} : { maximumJobResultsBytes: cap }),
     });
 

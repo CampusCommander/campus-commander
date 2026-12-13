@@ -10,6 +10,7 @@ import {
   JOB_BATCH_INPUT_MAX_BYTES,
   JOB_RESULT_FILE_LIMITS,
   JOB_RESULTS_MAX_BYTES,
+  jobResultsUpperBound,
 } from '@campus/application-contracts';
 import {
   createJobFileStore,
@@ -52,9 +53,9 @@ export const MAXIMUM_JOB_ITEMS = JOB_RESULT_FILE_LIMITS.items;
 
 /**
  * The aggregate results-file cap of the step frame (`worker/src/job-steps.ts`, design 5.6;
- * review round 3, R4c). The frame writes one result entry per admitted item, so the bound is
- * the admitted jobConfig bound plus the result metadata of the largest admitted item count.
- * The worker writer, the API reader, and this confirmation read one shared derivation.
+ * review rounds 3 R4c and 4 R4d). The frame serializes the whole document into one string, so the
+ * cap is the string capacity of the runtime rather than a larger arithmetic bound, and the
+ * confirmation refuses a start whose own bound exceeds it before the job row.
  */
 export const MAXIMUM_JOB_RESULTS_BYTES = JOB_RESULTS_MAX_BYTES;
 
@@ -182,6 +183,17 @@ function translateCreate(error: unknown): never {
     { reason: 'job-store-unavailable' },
     { cause: error },
   );
+}
+
+/**
+ * The items of one job data object: the elements of its item arrays. A type names one key that
+ * holds the items of the job (`{ devices: [...] }`), and every result entry repeats one item.
+ */
+function dataItems(data: Record<string, unknown>): unknown[] {
+  const items: unknown[] = [];
+  for (const value of Object.values(data))
+    if (Array.isArray(value)) for (const item of value) items.push(item);
+  return items;
 }
 
 export class JobStart {
@@ -395,18 +407,22 @@ export class JobStart {
   }
 
   /**
-   * The largest aggregate results file that this start can write, in encoded bytes (review round
-   * 3, R4c). The frame writes one result entry per item, and one entry adds at most the fixed
-   * result metadata to its jobConfig item, so the jobConfig measure plus that metadata for every
-   * item bounds the results file. The confirmation refuses a start above
-   * `maximumJobResultsBytes` before the job row and the preview link.
+   * The largest aggregate results file that this start can write, in encoded bytes (design 5.6;
+   * review rounds 3 R4c and 4 R4d). The frame writes one result entry per admitted item. A success
+   * entry repeats its item's values and adds the observation stamp; a failure entry holds the
+   * bounded reason strings only. This measure charges the larger shape of every item, so the sum
+   * bounds the document. The confirmation refuses a start above `maximumJobResultsBytes` before
+   * the job row and the preview link.
    */
-  resultBytesUpperBound(input: JobStartInput, createdOn: string): number {
-    const items = input.targetCount ?? MAXIMUM_JOB_ITEMS;
+  resultBytesUpperBound(input: JobStartInput): number {
+    const items = dataItems(input.data);
+    if (items.length > 0) return jobResultsUpperBound(items);
+    // A type whose data holds no item array has no per-item result. The engine reads the widest
+    // failure entry for each admitted item, so the answer stays an upper bound.
+    const count = input.targetCount ?? MAXIMUM_JOB_ITEMS;
     return (
-      this.jobConfigBytes(input, createdOn) +
-      items * JOB_RESULT_FILE_LIMITS.entryMetadataBytes +
-      JOB_RESULT_FILE_LIMITS.envelopeBytes
+      JOB_RESULT_FILE_LIMITS.envelopeBytes +
+      count * JOB_RESULT_FILE_LIMITS.failureEntryBytes
     );
   }
 

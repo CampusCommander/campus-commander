@@ -48,10 +48,10 @@ const maximumJobConfigBytes = JOB_BATCH_INPUT_MAX_BYTES;
  */
 const maximumBatchFileBytes = JOB_BATCH_INPUT_MAX_BYTES;
 /**
- * The aggregate results-file cap (review round 3, R4c). The start path refuses a job whose
- * bound exceeds this one, the frame writes under it, and every reader reads under it. The
- * shared contract derives it from the admitted jobConfig bound, the largest admitted item
- * count, and the per-entry result metadata, so a raised item bound moves all three together.
+ * The aggregate results-file cap (review rounds 3 R4c and 4 R4d). The start path refuses a job
+ * whose own bound exceeds this one, the frame writes under it, and every reader reads under it.
+ * The shared contract sets it to the string capacity of the runtime, because one `JSON.stringify`
+ * call serializes and one `toString` decodes the whole document (review round 4 R4d).
  */
 const maximumResultsFileBytes = JOB_RESULTS_MAX_BYTES;
 

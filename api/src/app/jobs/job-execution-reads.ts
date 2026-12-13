@@ -28,8 +28,9 @@ import { z } from 'zod';
  */
 
 /**
- * The write cap of `results.json` (`worker/src/job-steps.ts`, design 5.6). Review round 3 R4c:
- * the start path admits a job whose aggregate results exceed the old 256 MiB cap, so the reader
+ * The write cap of `results.json` (`worker/src/job-steps.ts`, design 5.6). Review rounds 3 R4c and
+ * 4 R4d: the start path admits a job whose aggregate results exceed the old 256 MiB cap, and the
+ * one-string writer and reader cannot carry more than the runtime string capacity, so the reader
  * takes the shared contract bound that the writer uses.
  */
 export const maximumResultsFileBytes = JOB_RESULTS_MAX_BYTES;

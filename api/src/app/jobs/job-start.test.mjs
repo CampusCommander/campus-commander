@@ -7,6 +7,10 @@ import { fileURLToPath } from 'node:url';
 import { after, before, test } from 'node:test';
 import { readFileSync } from 'node:fs';
 import esbuild from 'esbuild';
+import {
+  JOB_RESULT_FILE_LIMITS,
+  JOB_RESULTS_MAX_BYTES,
+} from '@campus/application-contracts';
 
 /**
  * The API start path of the job execution pattern (design 5.3 and 6.4, slice 5 scope item 6).
@@ -340,6 +344,57 @@ test('R4a: the capacity measure counts the newline that the store writes', async
   assert.equal(
     service.jobConfigBytes(input, CREATED_ON),
     Buffer.byteLength(text, 'utf8'),
+  );
+});
+
+test('R4d: the results bound charges the admitted items against the string capacity', async () => {
+  // Review round 4 R4d. The frame serializes the whole results document into one string, so the
+  // start measures every admitted item against the string capacity of the runtime. A success
+  // entry repeats its item and adds the observation stamp; a failure entry holds the bounded
+  // reason strings only, so one item takes the larger of the two shapes.
+  const items = [
+    { d1: { notes: { before: null, requested: 'New note' } } },
+    { d2: { notes: { before: 'Old', requested: 'Newer note' } } },
+  ];
+  const { service, input } = await start({
+    input: { data: { devices: items }, targetCount: items.length },
+  });
+  assert.equal(module.MAXIMUM_JOB_RESULTS_BYTES, JOB_RESULTS_MAX_BYTES);
+  assert.equal(JOB_RESULTS_MAX_BYTES, 2 ** 29 - 24);
+  const encoded = (value) => Buffer.byteLength(JSON.stringify(value), 'utf8');
+  const expected =
+    JOB_RESULT_FILE_LIMITS.envelopeBytes +
+    items.reduce(
+      (sum, item) =>
+        sum +
+        Math.max(
+          encoded(item) + JOB_RESULT_FILE_LIMITS.successMetadataBytes,
+          JOB_RESULT_FILE_LIMITS.failureEntryBytes,
+        ),
+      0,
+    );
+  assert.equal(service.resultBytesUpperBound(input), expected);
+  // A data object without an item array takes the widest failure entry for every admitted item.
+  assert.equal(
+    service.resultBytesUpperBound({
+      ...input,
+      data: {},
+      targetCount: 1000,
+    }),
+    JOB_RESULT_FILE_LIMITS.envelopeBytes +
+      1000 * JOB_RESULT_FILE_LIMITS.failureEntryBytes,
+  );
+  // The reviewer's refusal shape: 50,000 status items whose Google refusal carries the widest
+  // reason stay below the capacity, because one failure entry holds the bounded strings only.
+  const statusItems = Array.from({ length: 50_000 }, (_, index) => ({
+    [`dev-${index}`]: { status: { before: 'ACTIVE' } },
+  }));
+  assert.ok(
+    service.resultBytesUpperBound({
+      ...input,
+      data: { devices: statusItems },
+      targetCount: statusItems.length,
+    }) <= module.MAXIMUM_JOB_RESULTS_BYTES,
   );
 });
 

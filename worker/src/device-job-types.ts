@@ -9,6 +9,7 @@ import type {
   DeviceStatusResult,
 } from '@campus/google-connection';
 import type { DeviceObservation } from '@campus/application-contracts';
+import { boundedResultText } from '@campus/application-contracts';
 import {
   classifyStatus,
   classifyWrite,
@@ -749,14 +750,14 @@ function successValues(
 /** The detail of one failure entry: the reason code and the Google answer. */
 function failureValue(code: string, outcome: WriteOutcome): JobItemValue {
   return {
-    error: code,
+    error: boundedResultText(code),
     googleStatus: outcome.googleStatus ?? null,
-    // The results-file capacity contract bounds one Google reason at the shared 1,024-unit
-    // contract bound, so one failure entry stays inside the per-item metadata allowance
-    // (review round 3, R4c).
+    // Review round 4, R4e: an HTTP refusal copies the Google reason into both strings, so the
+    // results-file capacity contract bounds each at the shared encoded byte bound. One failure
+    // entry then stays inside the per-item allowance that admission uses.
     googleReason:
       typeof outcome.googleReason === 'string'
-        ? outcome.googleReason.slice(0, 1024)
+        ? boundedResultText(outcome.googleReason)
         : null,
   };
 }

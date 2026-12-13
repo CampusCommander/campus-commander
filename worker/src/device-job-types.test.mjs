@@ -1,5 +1,9 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import {
+  JOB_RESULT_FILE_LIMITS,
+  JOB_RESULT_REASON_MAX_BYTES,
+} from '@campus/application-contracts';
 import { deviceJobTypes } from './device-job-types.ts';
 import { JOB_TYPES, defineJobTypes } from './job-types.ts';
 
@@ -794,4 +798,121 @@ test('updateEntityCache writes nothing when every item failed', async () => {
     ),
     false,
   );
+});
+
+/** The UTF-8 bytes of the JSON encoding that the results writer stores for one value. */
+const encodedBytes = (value) =>
+  Buffer.byteLength(JSON.stringify(value), 'utf8');
+
+test('R4e: a Google refusal keeps both reason strings inside the failure allowance', async () => {
+  // Review round 4 R4e. An HTTP 400 copies the raw Google reason into `error` and
+  // `googleReason`, so one failure entry holds two variable strings. The classifier regressions
+  // below produce the entry through the production handlers of both types, and the entry stays
+  // inside the per-item allowance that the start path admits against.
+  const reason = '\u0001'.repeat(1024);
+  const rejected = {
+    kind: 'rejected',
+    status: 400,
+    reason,
+    attempts: { quota: 0, transient: 0 },
+    body: {},
+  };
+  const cases = [
+    {
+      type: 'deviceUpdate',
+      item: { d1: { annotatedLocation: { before: 'Room 11', requested: 'Room 12' } } },
+      context: contextOf(),
+      reader: readerOf({
+        patchDevices: {
+          succeeded: new Map(),
+          failed: new Map([['d1', rejected]]),
+        },
+      }),
+    },
+    {
+      type: 'deviceStatus',
+      item: { d1: { status: { before: 'ACTIVE' } } },
+      context: contextOf({ options: { action: 'disable', roundSize: 250 } }),
+      reader: readerOf({
+        changeDeviceStatus: {
+          answers: [
+            {
+              deviceId: 'd1',
+              result: {
+                deviceId: 'd1',
+                outcome: 'failed',
+                reason,
+                googleReason: reason,
+              },
+              failure: null,
+            },
+          ],
+          parts: [],
+        },
+      }),
+    },
+  ];
+  for (const { type, item, context, reader } of cases) {
+    const { dependencies } = dependenciesOf({ reader });
+    const definition = deviceJobTypes(dependencies).find(
+      (entry) => entry.type === type,
+    );
+    const arrays = await definition.handlers.updateApiData.sendRound(
+      [item],
+      context,
+    );
+    assert.equal(arrays.success.length, 0, type);
+    assert.equal(arrays.failure.length, 1, type);
+    const [entry] = arrays.failure;
+    assert.equal(typeof entry.d1.error, 'string', type);
+    assert.equal(typeof entry.d1.googleReason, 'string', type);
+    for (const value of [entry.d1.error, entry.d1.googleReason])
+      assert.ok(
+        encodedBytes(value) - 2 <= JOB_RESULT_REASON_MAX_BYTES,
+        `${type}: one reason encodes ${encodedBytes(value) - 2} bytes`,
+      );
+    const itemBytes = encodedBytes(item);
+    assert.ok(
+      encodedBytes(entry) <=
+        Math.max(
+          itemBytes + JOB_RESULT_FILE_LIMITS.successMetadataBytes,
+          JOB_RESULT_FILE_LIMITS.failureEntryBytes,
+        ),
+      `${type}: the entry encodes ${encodedBytes(entry)} bytes above its admitted allowance`,
+    );
+  }
+});
+
+test('R4e: an ordinary refusal keeps its reason text and stays inside the allowance', async () => {
+  // The control: a short Google reason is not truncated, and its entry is inside the same
+  // allowance that admits the job.
+  const rejected = {
+    kind: 'rejected',
+    status: 400,
+    reason: 'badRequest',
+    attempts: { quota: 0, transient: 0 },
+    body: {},
+  };
+  const reader = readerOf({
+    patchDevices: {
+      succeeded: new Map(),
+      failed: new Map([['d1', rejected]]),
+    },
+  });
+  const { dependencies } = dependenciesOf({ reader });
+  const [update] = deviceJobTypes(dependencies);
+  const arrays = await update.handlers.updateApiData.sendRound(
+    [updateItems[0]],
+    contextOf(),
+  );
+  assert.deepEqual(arrays.failure, [
+    {
+      d1: {
+        error: 'badRequest',
+        googleStatus: 400,
+        googleReason: 'badRequest',
+      },
+    },
+  ]);
+  assert.ok(encodedBytes(arrays.failure[0]) <= JOB_RESULT_FILE_LIMITS.failureEntryBytes);
 });

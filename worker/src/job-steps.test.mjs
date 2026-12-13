@@ -31,6 +31,11 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, before, test } from 'node:test';
 import {
+  JOB_RESULT_FILE_LIMITS,
+  JOB_RESULTS_MAX_BYTES,
+  jobResultsUpperBound,
+} from '@campus/application-contracts';
+import {
   JOB_STEP_NAMES,
   createJobFileStore,
   batchPath,
@@ -2162,7 +2167,12 @@ const deviceOf = (over = {}) => ({
  * `classifyWrite` settles `unknown`. `readBack` answers `deviceStates`: `throw` leaves every
  * read-back unsettled; `found` answers the device values.
  */
-function deviceReaderOf({ unknown = [], readBack = 'throw' } = {}) {
+function deviceReaderOf({
+  unknown = [],
+  rejected = [],
+  rejectionReason = 'badRequest',
+  readBack = 'throw',
+} = {}) {
   const calls = [];
   return {
     calls,
@@ -2177,6 +2187,16 @@ function deviceReaderOf({ unknown = [], readBack = 'throw' } = {}) {
             status: 503,
             reason: null,
             attempts: { quota: 0, transient: 1 },
+            body: null,
+          });
+          continue;
+        }
+        if (rejected.includes(write.deviceId)) {
+          failed.set(write.deviceId, {
+            kind: 'rejected',
+            status: 400,
+            reason: rejectionReason,
+            attempts: { quota: 0, transient: 0 },
             body: null,
           });
           continue;
@@ -2205,6 +2225,19 @@ function deviceReaderOf({ unknown = [], readBack = 'throw' } = {}) {
               outcome: 'unknown',
               reason: 'invalid-response',
               googleReason: null,
+            },
+            failure: null,
+          });
+          continue;
+        }
+        if (rejected.includes(change.deviceId)) {
+          answers.push({
+            deviceId: change.deviceId,
+            result: {
+              deviceId: change.deviceId,
+              outcome: 'failed',
+              reason: rejectionReason,
+              googleReason: rejectionReason,
             },
             failure: null,
           });
@@ -2580,4 +2613,70 @@ test('R4c: an admitted job writes aggregate results above the old 256 MiB cap', 
   assert.deepEqual(file.success[10_999], {
     'dev-10999': { value },
   });
+});
+
+test('R4d: produced failure results stay inside the admitted results bound', async () => {
+  // Review round 4 R4d and R4e. A write job whose Google refusals carry the widest reason
+  // produces one failure entry per item through the production classifier. The final results
+  // file must stay inside the bound that the start path admits for those items, and inside the
+  // string capacity of the one-string writer.
+  const reason = '\u0001'.repeat(1024);
+  const count = 2000;
+  for (const type of ['deviceUpdate', 'deviceStatus']) {
+    const items = Array.from({ length: count }, (_, index) => {
+      const id = `dev-${String(index).padStart(5, '0')}`;
+      return type === 'deviceUpdate'
+        ? { [id]: { notes: { before: null, requested: 'New note' } } }
+        : { [id]: { status: { before: 'ACTIVE' } } };
+    });
+    const ids = items.map((item) => Object.keys(item)[0]);
+    const run = await deviceScenario({
+      type,
+      items,
+      batchSize: 1000,
+      reader: { rejected: ids, rejectionReason: reason },
+    });
+    const bound = jobResultsUpperBound(items);
+    assert.ok(
+      bound <= JOB_RESULTS_MAX_BYTES,
+      `${type}: the admitted bound ${bound} exceeds the writer capacity`,
+    );
+    const begun = await beginRun(run);
+    await splitRun(run, begun.executionId);
+    for (let batch = 0; batch < 2; batch += 1) {
+      for (const step of [
+        'updateApiData',
+        'verifyApiData',
+        'updateEntityCache',
+      ]) {
+        const answer = await batchCall(run, begun.executionId, step, batch, 0);
+        assert.equal(answer.successCount, 0, `${type} ${step}`);
+        assert.equal(answer.failureCount, 1000, `${type} ${step}`);
+      }
+    }
+    const finalized = await finalizeRun(run, begun.executionId);
+    assert.deepEqual(finalized, {
+      status: 'failed',
+      successCount: 0,
+      failureCount: count,
+    });
+    const file = await run.store.readJson(
+      resultsPath(run.jobId, begun.executionId),
+      JOB_RESULTS_MAX_BYTES,
+    );
+    assert.equal(file.failure.length, count);
+    for (const entry of file.failure)
+      assert.ok(
+        Buffer.byteLength(JSON.stringify(entry), 'utf8') <=
+          JOB_RESULT_FILE_LIMITS.failureEntryBytes,
+        `${type}: one failure entry encodes above its allowance`,
+      );
+    const bytes = (
+      await stat(join(location, 'jobs', resultsPath(run.jobId, begun.executionId)))
+    ).size;
+    assert.ok(
+      bytes <= bound,
+      `${type}: the results file holds ${bytes} bytes above the admitted bound ${bound}`,
+    );
+  }
 });

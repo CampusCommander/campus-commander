@@ -6,10 +6,13 @@ import {
   JOB_BATCH_MANIFEST_PREVIEWS,
   JOB_BATCH_RESULT_MAX_BYTES,
   JOB_RESULT_FILE_LIMITS,
+  JOB_RESULT_REASON_MAX_BYTES,
   JOB_RESULTS_MAX_BYTES,
+  boundedResultText,
   jobBatchInputFileSchema,
   jobBatchManifestSchema,
   jobBatchResultFileSchema,
+  jobResultsUpperBound,
 } from './job-batch-files.ts';
 import { DEPROVISION_REASONS, DEVICE_UPDATE_FIELD_ORDER } from './devices.ts';
 
@@ -487,51 +490,80 @@ test('the input bound covers the status keys at their largest encoding', () => {
     `the input bound counts the status action and the Deprovision reason of every item: ${JOB_BATCH_INPUT_MAX_BYTES} < ${envelope}`,
   );
 });
-test('the results bound covers one widest entry per admitted item', () => {
-  // Review round 3, R4c. The start path refuses above this bound, and the worker writer and the
-  // API reader use it. The identity below ties the three uses to one derivation.
-  assert.equal(
-    JOB_RESULTS_MAX_BYTES,
-    JOB_BATCH_INPUT_MAX_BYTES +
-      JOB_RESULT_FILE_LIMITS.items * JOB_RESULT_FILE_LIMITS.entryMetadataBytes +
-      JOB_RESULT_FILE_LIMITS.envelopeBytes,
-  );
+/** The UTF-8 bytes of the JSON encoding that the store writes for one value. */
+const encoded = (value) => Buffer.byteLength(JSON.stringify(value), 'utf8');
+
+test('R4d: the results cap is the capacity of the one-string writer and reader', () => {
+  // Review round 4 R4d. `writeJson` serializes the whole document with `JSON.stringify`, and
+  // `readJson` decodes the whole file into one string. Node 24 holds at most 536,870,888 UTF-16
+  // units in one string, so a larger file has no valid encode or decode. A UTF-8 byte count is
+  // never below its UTF-16 unit count, so a byte cap at that value bounds both steps.
+  assert.equal(JOB_RESULTS_MAX_BYTES, 2 ** 29 - 24);
+  assert.equal(JOB_RESULTS_MAX_BYTES, 536_870_888);
   assert.ok(JOB_RESULTS_MAX_BYTES > 256 * 1024 * 1024);
+});
+
+test('R4e: the encoded bound keeps the largest reason inside the failure allowance', () => {
+  // Review round 4 R4e. One HTTP refusal copies the Google reason into `error` and
+  // `googleReason`, so a failure entry holds two variable strings. Both take the shared encoded
+  // bound, and the widest entry (widest entity ID, status, stamp, labels, and both strings) stays
+  // inside the per-entry allowance that the start path uses.
+  const reason = boundedResultText('\u0001'.repeat(1024));
+  assert.ok(
+    encoded(reason) - 2 <= JOB_RESULT_REASON_MAX_BYTES,
+    `the bounded reason encodes ${encoded(reason) - 2} bytes, above the ${JOB_RESULT_REASON_MAX_BYTES}-byte bound`,
+  );
+  // The bound keeps the longest prefix, so a full encoded bound stays within one unit of it.
+  assert.ok(encoded(reason) - 2 > JOB_RESULT_REASON_MAX_BYTES - 6);
+  assert.equal(boundedResultText('badRequest'), 'badRequest');
   const id = 'i'.repeat(JOB_BATCH_FILE_LIMITS.entityIdUnits);
-  const bytes = (text) => Buffer.byteLength(text, 'utf8');
-  // The metadata that one entry adds to its jobConfig item. Every entry starts with the same
-  // `{"id":` prefix, so the difference of the two encodings is the metadata alone.
-  const added = (entry, item) =>
-    bytes(JSON.stringify(entry)) - bytes(JSON.stringify(item));
-  const observedAt = '2026-12-12T10:00:00.000Z';
-  const widestReason = '\u0001'.repeat(1024);
-  const entries = [
-    // A write success adds the observation stamp.
-    added({ [id]: { notes: 'x', observedAt } }, { [id]: { notes: 'x' } }),
-    // A read-back failure adds the code and the connection label.
-    added(
-      { [id]: { error: 'connection-changed', connection: 'execution-ended' } },
-      { [id]: {} },
-    ),
-    // A Google failure adds the code, the status, and the reason at the 1,024-unit bound.
-    added(
-      {
-        [id]: {
-          error: 'request-failed',
-          googleStatus: 599,
-          googleReason: widestReason,
-        },
-      },
-      { [id]: {} },
-    ),
+  const entry = {
+    [id]: {
+      error: reason,
+      googleStatus: 599,
+      googleReason: reason,
+      observedAt: '2026-12-12T10:00:00.000Z',
+      verifiedBy: 'read-back',
+      connection: 'execution-ended',
+    },
+  };
+  assert.ok(
+    encoded(entry) <= JOB_RESULT_FILE_LIMITS.failureEntryBytes,
+    `the widest failure entry encodes ${encoded(entry)} bytes, above the ${JOB_RESULT_FILE_LIMITS.failureEntryBytes}-byte allowance`,
+  );
+});
+
+test('R4d: the success allowance covers the observation stamp', () => {
+  const id = 'i'.repeat(JOB_BATCH_FILE_LIMITS.entityIdUnits);
+  const added =
+    encoded({ [id]: { notes: 'x', observedAt: '2026-12-12T10:00:00.000Z' } }) -
+    encoded({ [id]: { notes: 'x' } });
+  assert.ok(
+    added <= JOB_RESULT_FILE_LIMITS.successMetadataBytes,
+    `one success entry adds ${added} bytes, above the ${JOB_RESULT_FILE_LIMITS.successMetadataBytes}-byte allowance`,
+  );
+});
+
+test('R4d: the upper bound charges the larger entry shape of every item', () => {
+  const items = [
+    { d1: { notes: { before: null, requested: 'New note' } } },
+    { d2: { notes: { before: 'Old', requested: 'Newer note' } } },
   ];
-  for (const size of entries)
-    assert.ok(
-      size <= JOB_RESULT_FILE_LIMITS.entryMetadataBytes,
-      `one result entry adds ${size} bytes above its item, above the ${JOB_RESULT_FILE_LIMITS.entryMetadataBytes}-byte allowance`,
+  const expected =
+    JOB_RESULT_FILE_LIMITS.envelopeBytes +
+    items.reduce(
+      (sum, item) =>
+        sum +
+        Math.max(
+          encoded(item) + JOB_RESULT_FILE_LIMITS.successMetadataBytes,
+          JOB_RESULT_FILE_LIMITS.failureEntryBytes,
+        ),
+      0,
     );
-  // The envelope holds the two identities, the longest status, and the two stamps.
-  const envelope = JSON.stringify({
+  assert.equal(jobResultsUpperBound(items), expected);
+  assert.equal(jobResultsUpperBound([]), JOB_RESULT_FILE_LIMITS.envelopeBytes);
+  // The envelope allowance holds the two identities, the longest status, and the two stamps.
+  const envelope = {
     jobId: 'j'.repeat(36),
     executionId: 'e'.repeat(36),
     status: 'completed-with-errors',
@@ -539,6 +571,38 @@ test('the results bound covers one widest entry per admitted item', () => {
     finishedAt: '2026-12-12T10:00:01.000Z',
     success: [],
     failure: [],
-  });
-  assert.ok(bytes(envelope) <= JOB_RESULT_FILE_LIMITS.envelopeBytes);
+  };
+  assert.ok(encoded(envelope) <= JOB_RESULT_FILE_LIMITS.envelopeBytes);
+});
+
+test('R4d: the supported 88,000-item result stays admitted and maximum items cannot be', () => {
+  // The preserved above-256-MiB control: 88,000 Note items of 500 control characters admit
+  // 270,424,227 bytes of results. Every item measures the same, so the bound of the control
+  // stays under the cap.
+  const note = '\u0001'.repeat(500);
+  const item = { 'dev-00001': { notes: { before: null, requested: note } } };
+  const perItem = Math.max(
+    encoded(item) + JOB_RESULT_FILE_LIMITS.successMetadataBytes,
+    JOB_RESULT_FILE_LIMITS.failureEntryBytes,
+  );
+  assert.ok(
+    88_000 * perItem + JOB_RESULT_FILE_LIMITS.envelopeBytes <=
+      JOB_RESULTS_MAX_BYTES,
+    `the 88,000-item control bounds to ${88_000 * perItem} bytes, above the cap`,
+  );
+  // The largest item that the input schema permits cannot run at the largest admitted item
+  // count: its results would exceed the string capacity of the writer.
+  const value = '\u0001'.repeat(4096);
+  const fields = Object.fromEntries(
+    DEVICE_UPDATE_FIELD_ORDER.map((field) => [
+      field,
+      { before: value, requested: value },
+    ]),
+  );
+  const widest = { ['i'.repeat(JOB_BATCH_FILE_LIMITS.entityIdUnits)]: fields };
+  assert.ok(
+    JOB_RESULT_FILE_LIMITS.items *
+      (encoded(widest) + JOB_RESULT_FILE_LIMITS.successMetadataBytes) >
+      JOB_RESULTS_MAX_BYTES,
+  );
 });
