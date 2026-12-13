@@ -440,5 +440,7 @@ export async function qualifyExportJobs({ runtime, migrator, issuer }) {
     await admin(
       'UPDATE cc.google_connection SET active=false WHERE singleton',
     ).catch(() => undefined);
+  // A failed check fails the lane, as every other module of the lane does.
+  if (failures.length) throw new Error(`export jobs: ${failures.join(' | ')}`);
   return results;
 }
