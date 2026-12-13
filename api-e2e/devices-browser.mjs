@@ -55,19 +55,25 @@ export async function qualifyDevicesBrowser({
       await writeFile(faultPath, JSON.stringify({ mode: 'device-delay' }));
       try {
         await page.reload();
-        const contact = page.locator(
-          '[row-id="synthetic-device-0"] [col-id="lastContact"]',
+        // STALE-01 marks the details cell, not the Device contact cell.
+        const details = page.locator(
+          '[row-id="synthetic-device-0"] [col-id="details"]',
         );
-        await expect(contact).toHaveClass(/device-stale/, { timeout: 15000 });
+        const detailsIcon = details.locator('.material-symbols-outlined');
+        await expect(details).toHaveClass(/cc-stale-cell/, {
+          timeout: 15000,
+        });
+        await expect(detailsIcon).toHaveText('sync', { timeout: 15000 });
         await expect(
           page.getByRole('heading', { name: 'Refreshing 2 of 450 devices' }),
         ).toBeVisible({ timeout: 15_000 });
-        const cell = await contact.elementHandle();
+        const cell = await details.elementHandle();
         await expect(
           page.getByRole('heading', { name: /^Refreshing \d/ }),
         ).toHaveCount(0, { timeout: 60_000 });
-        await expect(contact).not.toHaveClass(/device-stale/);
-        // The banner clearing and the class removal show the refresh. AG Grid can reuse nodes, so this only rules out a detached cell.
+        await expect(details).not.toHaveClass(/cc-stale-cell/);
+        await expect(detailsIcon).toHaveText('visibility');
+        // The banner clearing and the marker removal show the refresh. AG Grid can reuse nodes, so this only rules out a detached cell.
         expect(await cell.evaluate((element) => element.isConnected)).toBe(
           true,
         );

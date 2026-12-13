@@ -35,6 +35,8 @@
   --cc-status-info: #1a73e8;
   --cc-status-success-text: #188038;
   --cc-status-warning-text: #7a4e00;
+  --cc-status-stale-border: #fabc33;
+  --cc-status-stale-shimmer: rgb(249 171 0 / 12%);
   --cc-status-error-text: #b3261e;
   --cc-text-link: #1556b0;
   --cc-border-control: #80868b;
@@ -58,6 +60,8 @@
   --cc-status-info: #1a73e8;
   --cc-status-success-text: #81c995;
   --cc-status-warning-text: #fdd663;
+  --cc-status-stale-border: #ba9f4e;
+  --cc-status-stale-shimmer: rgb(253 214 99 / 9%);
   --cc-status-error-text: #f28b82;
   --cc-text-link: #8ab4f8;
   --cc-border-control: #9aa0a6;
@@ -84,6 +88,8 @@
     --cc-status-info: #1a73e8;
     --cc-status-success-text: #81c995;
     --cc-status-warning-text: #fdd663;
+    --cc-status-stale-border: #ba9f4e;
+    --cc-status-stale-shimmer: rgb(253 214 99 / 9%);
     --cc-status-error-text: #f28b82;
     --cc-text-link: #8ab4f8;
     --cc-border-control: #9aa0a6;

@@ -8,6 +8,7 @@ import type { UserRow } from '@campus/application-contracts';
 import { UserAttributeDraftCell } from './user-attribute-draft-cell';
 import type { UserAttributeDraftEntry } from './user-attribute-grid-draft';
 import { UserDetailsCell } from './user-details-cell';
+import { isStaleRow } from '../entity-kit/stale-marker';
 import { UserNameCell } from './user-name-cell';
 import {
   ADMIN_ROLE_LABELS,
@@ -405,6 +406,10 @@ export function userColumnDefs(
       resizable: false,
       cellRenderer: UserDetailsCell,
       cellRendererParams: { onDetails },
+      // A stale row marks its details cell and nothing else of the row (STALE-01).
+      cellClassRules: {
+        'cc-stale-cell': (params) => isStaleRow(params),
+      },
       // The marker centers in the narrow column and no cell padding can wrap it.
       cellStyle: {
         display: 'flex',
@@ -439,17 +444,6 @@ export function userColumnDefs(
         // The Name column stays pinned at the left (record default 4).
         ...(field.id === 'fullName'
           ? { pinned: 'left' as const, lockPinned: true }
-          : {}),
-        // A stale row shows its name muted until the refresh lands (A section 15.4).
-        ...(field.id === 'fullName'
-          ? {
-              cellClassRules: {
-                'user-stale': ({ data }: { data?: UserRow | null }) =>
-                  !!data && data.stale === true,
-              },
-              tooltipValueGetter: ({ data }: { data?: UserRow | null }) =>
-                data?.stale ? 'Refreshing from Google' : undefined,
-            }
           : {}),
       };
     }),
