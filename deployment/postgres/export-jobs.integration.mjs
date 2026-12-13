@@ -10,7 +10,12 @@ import { randomUUID } from 'node:crypto';
  * read of the file route, and the coexistence rule of guard G15: a new-model export writes no row of
  * the two old export tables.
  */
-export async function qualifyExportJobs({ runtime, migrator, issuer }) {
+export async function qualifyExportJobs({
+  runtime,
+  migrator,
+  issuer,
+  connect,
+}) {
   const results = [];
   const failures = [];
   const principals = [];
@@ -46,6 +51,25 @@ export async function qualifyExportJobs({ runtime, migrator, issuer }) {
     }
     throw new Error(`expected a rejection ${detail ?? ''}`);
   };
+  // G9: wait until the runtime call stands on the global access lock of the holder.
+  const waitForBlock = async (waiterPid, holderPid) => {
+    for (let round = 0; round < 400; round += 1) {
+      const held = (
+        await migrator.query(
+          'SELECT $2::int = ANY(pg_blocking_pids($1::int)) AS held',
+          [waiterPid, holderPid],
+        )
+      ).rows[0].held;
+      if (held === true) return;
+      await new Promise((resolveSleep) => setTimeout(resolveSleep, 25));
+    }
+    throw new Error('The export create never waited on the global lock.');
+  };
+  const settle = (promise) =>
+    promise.then(
+      (value) => ({ value, error: null }),
+      (error) => ({ value: undefined, error }),
+    );
   const connection = (await admin('SELECT * FROM cc.google_connection'))[0];
   const customer = connection.customer_id;
   // `cc.create_job` admits a start only on an active connection (043). This suite activates the
@@ -56,12 +80,12 @@ export async function qualifyExportJobs({ runtime, migrator, issuer }) {
   )[0];
   if (connectionState?.active !== true)
     await admin('UPDATE cc.google_connection SET active=true WHERE singleton');
-  const principal = async (name, grants = []) => {
+  const principal = async (name, grants = [], enabled = true) => {
     const id = randomUUID();
     principals.push(id);
     await admin(
-      'INSERT INTO cc.application_principals(id,issuer,subject,display_name,enabled) VALUES($1,$2,$3,$3,true)',
-      [id, issuer, name],
+      'INSERT INTO cc.application_principals(id,issuer,subject,display_name,enabled) VALUES($1,$2,$3,$3,$4)',
+      [id, issuer, name, enabled],
     );
     for (const action of grants)
       await admin(
@@ -94,15 +118,18 @@ export async function qualifyExportJobs({ runtime, migrator, issuer }) {
     sort = { field: 'serialNumber', direction: 'asc' },
     subject = null,
     input,
+    // A G9 case calls with another permission version than the stored one.
+    version: versionValue,
+    jobId: givenJobId,
   }) => {
-    const jobId = randomUUID();
+    const jobId = givenJobId ?? randomUUID();
     jobs.push(jobId);
     const answer = await statement(
       `SELECT cc.create_export_job($1::uuid,$2::integer,$3::text,$4::uuid,$5::text,$6::text,
         $7::text,$8::text,$9::text[],$10::jsonb,$11::uuid,$12::text,$13::integer) AS result`,
       [
         actor.id,
-        actor.version,
+        versionValue ?? actor.version,
         customer,
         jobId,
         purpose,
@@ -221,6 +248,245 @@ export async function qualifyExportJobs({ runtime, migrator, issuer }) {
       .n;
     assert.equal(after, before);
   });
+
+  await check(
+    'G9: the new path answers forbidden for a disabled person and a stale version',
+    async () => {
+      const disabled = {
+        id: await principal(
+          'EXP disabled',
+          ['devices:read', 'devices:bulk-actions', 'devices:export'],
+          false,
+        ),
+      };
+      disabled.version = await version(disabled.id);
+      const disabledAnswer = await create({
+        actor: disabled,
+        input: ['exp-a'],
+      });
+      assert.equal(disabledAnswer.outcome, 'forbidden');
+      assert.equal(await header(disabledAnswer.jobId), undefined);
+      const stale = {
+        id: await principal('EXP stale', [
+          'devices:read',
+          'devices:bulk-actions',
+          'devices:export',
+        ]),
+      };
+      stale.version = await version(stale.id);
+      const staleAnswer = await create({
+        actor: stale,
+        input: ['exp-a'],
+        version: stale.version + 1,
+      });
+      assert.equal(staleAnswer.outcome, 'forbidden');
+      assert.equal(await header(staleAnswer.jobId), undefined);
+      const publications = await admin(
+        'SELECT count(*)::integer AS n FROM cc.job_publications WHERE job_id=ANY($1::uuid[])',
+        [[disabledAnswer.jobId, staleAnswer.jobId]],
+      );
+      assert.equal(publications[0].n, 0);
+    },
+  );
+
+  await check(
+    'G9: a permission-version change during the global-lock wait answers forbidden',
+    async () => {
+      // The principal check must run after the global access lock. The holder keeps the lock, the
+      // migrator bumps the version, and the waiting create must read the new version.
+      const actor = {
+        id: await principal('EXP g9 waiter', [
+          'devices:read',
+          'devices:bulk-actions',
+          'devices:export',
+        ]),
+      };
+      actor.version = await version(actor.id);
+      const jobId = randomUUID();
+      jobs.push(jobId);
+      const holder = await connect('cc-migrator', 'cc-app');
+      let pending = null;
+      try {
+        const holderPid = (await holder.query('SELECT pg_backend_pid() AS pid'))
+          .rows[0].pid;
+        const waiterPid = (
+          await runtime.query('SELECT pg_backend_pid() AS pid')
+        ).rows[0].pid;
+        await holder.query('BEGIN');
+        await holder.query('SELECT pg_advisory_xact_lock(7240173008)');
+        pending = settle(
+          create({
+            actor,
+            input: ['exp-a'],
+            version: actor.version,
+            jobId,
+          }),
+        );
+        await waitForBlock(waiterPid, holderPid);
+        await migrator.query(
+          'UPDATE cc.application_principals SET permission_version=permission_version+1 WHERE id=$1',
+          [actor.id],
+        );
+        await holder.query('COMMIT');
+        const settled = await pending;
+        pending = null;
+        assert.equal(settled.error, null, String(settled.error?.message));
+        assert.equal(
+          settled.value.outcome,
+          'forbidden',
+          'the create reads the version that committed during the wait',
+        );
+        assert.equal(await header(jobId), undefined);
+        const publications = await admin(
+          'SELECT count(*)::integer AS n FROM cc.job_publications WHERE job_id=$1',
+          [jobId],
+        );
+        assert.equal(publications[0].n, 0);
+      } finally {
+        await pending?.catch(() => undefined);
+        await holder.query('ROLLBACK').catch(() => undefined);
+        await holder.end().catch(() => undefined);
+      }
+    },
+  );
+
+  await check(
+    'G15: every tick SQL step leaves an aged new-model export unchanged',
+    async () => {
+      // The old recovery keys on kind `device-export`, so only its status predicate keeps an
+      // accepted new-model row out. The row holds an execution and is older than the 60-minute
+      // lost threshold (guard G15).
+      const actor = {
+        id: await principal('EXP tick', [
+          'devices:read',
+          'devices:bulk-actions',
+          'devices:export',
+        ]),
+      };
+      actor.version = await version(actor.id);
+      const created = await create({ actor, input: ['exp-a'] });
+      await statement(
+        'SELECT cc.create_job_execution($1,$2,$3,$4,$5) AS result',
+        [
+          customer,
+          created.jobId,
+          'start',
+          `exp-tick-${randomUUID()}`,
+          ['split'],
+        ],
+      );
+      await admin(
+        "UPDATE cc.jobs SET created_at=clock_timestamp()-interval '61 minutes' WHERE job_id=$1",
+        [created.jobId],
+      );
+      const snapshot = async () => ({
+        job: (
+          await admin(
+            'SELECT to_jsonb(j) AS row FROM cc.jobs j WHERE job_id=$1',
+            [created.jobId],
+          )
+        )[0].row,
+        executions: await admin(
+          'SELECT to_jsonb(e) AS row FROM cc.job_executions e WHERE job_id=$1 ORDER BY number',
+          [created.jobId],
+        ),
+        publications: (
+          await admin(
+            'SELECT count(*)::integer AS n FROM cc.job_publications WHERE job_id=$1',
+            [created.jobId],
+          )
+        )[0].n,
+      });
+      const before = await snapshot();
+      assert.equal(before.executions.length, 1);
+      for (const [name, text] of [
+        [
+          'cc.recover_device_file_jobs',
+          'SELECT cc.recover_device_file_jobs($1)',
+        ],
+        [
+          'cc.recover_user_attribute_jobs',
+          'SELECT cc.recover_user_attribute_jobs($1)',
+        ],
+        [
+          'cc.recover_user_schema_change_jobs',
+          'SELECT cc.recover_user_schema_change_jobs($1)',
+        ],
+        ['cc.admit_device_update_job', 'SELECT cc.admit_device_update_job($1)'],
+        ['cc.recover_job_batches', 'SELECT cc.recover_job_batches($1)'],
+        ['cc.start_job_batch_polls', 'SELECT cc.start_job_batch_polls($1)'],
+      ]) {
+        await statement(`${text} AS result`, [customer]);
+        assert.deepEqual(
+          await snapshot(),
+          before,
+          `${name} changed the export`,
+        );
+      }
+    },
+  );
+
+  await check(
+    'the abandon removes an accepted row only for its requester without an execution',
+    async () => {
+      // Owner answer 3: a definite start refusal removes the accepted row. The function never
+      // removes a row of another person or a row that an execution exists for.
+      const actor = {
+        id: await principal('EXP abandon', [
+          'devices:read',
+          'devices:bulk-actions',
+          'devices:export',
+        ]),
+      };
+      actor.version = await version(actor.id);
+      const other = {
+        id: await principal('EXP abandon other', ['devices:read']),
+      };
+      other.version = await version(other.id);
+      const abandon = async (person, jobId) =>
+        (
+          await statement(
+            'SELECT cc.abandon_job($1::uuid,$2::integer,$3::text,$4::uuid) AS result',
+            [person.id, person.version, customer, jobId],
+          )
+        )[0].result;
+      const created = await create({ actor, input: ['exp-a'] });
+      assert.deepEqual(await abandon(other, created.jobId), {
+        outcome: 'kept',
+      });
+      assert.equal((await header(created.jobId)).status, 'accepted');
+      assert.deepEqual(await abandon(actor, created.jobId), {
+        outcome: 'abandoned',
+      });
+      assert.equal(await header(created.jobId), undefined);
+      assert.equal(
+        (
+          await admin(
+            'SELECT count(*)::integer AS n FROM cc.job_publications WHERE job_id=$1',
+            [created.jobId],
+          )
+        )[0].n,
+        0,
+        'the publication leaves with the row',
+      );
+      assert.deepEqual(await abandon(actor, created.jobId), {
+        outcome: 'missing',
+      });
+      // An accepted row with an execution stays, even for its requester.
+      const started = await create({ actor, input: ['exp-a'] });
+      const executionId = randomUUID();
+      await admin(
+        `INSERT INTO cc.job_executions(execution_id,job_id,number,trigger,kestra_execution_id,
+          status,folder_path)
+          VALUES($1,$2,1,'start','exp-abandon-run','queued',$3)`,
+        [executionId, started.jobId, `${started.jobId}/${executionId}`],
+      );
+      assert.deepEqual(await abandon(actor, started.jobId), {
+        outcome: 'kept',
+      });
+      assert.equal((await header(started.jobId)).status, 'accepted');
+    },
+  );
 
   await check(
     'the file read answers the latest execution and an earlier one',

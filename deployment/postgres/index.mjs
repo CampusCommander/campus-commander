@@ -608,11 +608,13 @@ export async function migrate(client, { runtimeRole, migrations } = {}) {
     }
     if (migrations.some(({ id }) => id === '045-export-jobs')) {
       // Design 6.2 step 0, slice 9a scope items 5 and 7. The runtime role admits one export job,
-      // records its cancel (with the Sheet refusal), and reads one execution for the file route.
-      // The export type row is data, so the runtime role holds no grant on `cc.job_type_kinds`.
+      // records its cancel (with the Sheet refusal), reads one execution for the file route, and
+      // removes an accepted row that a definite start refusal left (owner answer 3). The export
+      // type row is data, so the runtime role holds no grant on `cc.job_type_kinds`.
       await client.query(`GRANT EXECUTE ON FUNCTION
         cc.create_export_job(uuid,integer,text,uuid,text,text,text,text,text[],jsonb,uuid,text,integer),
-        cc.read_export_execution(uuid,integer,text,text,integer) TO ${role}`);
+        cc.read_export_execution(uuid,integer,text,text,integer),
+        cc.abandon_job(uuid,integer,text,uuid) TO ${role}`);
     }
   } finally {
     await client.query('SELECT pg_advisory_unlock($1::bigint)', [LOCK]);

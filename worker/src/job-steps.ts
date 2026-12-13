@@ -227,6 +227,12 @@ interface ResultsFile {
   readonly failure: JobItem[];
   /** The optional `outputs` object of a type (design 5.6, slice 9a scope item 1). */
   readonly outputs?: Record<string, unknown>;
+  /**
+   * The failure code that the single steps established, when it differs from the derivation of
+   * `finishedFailure`. A replay and a lost summary record it again, so the execution keeps one
+   * reason (review R4).
+   */
+  readonly failureCode?: string | null;
 }
 
 export class JobStepFrame implements JobStepRunner {
@@ -359,7 +365,7 @@ export class JobStepFrame implements JobStepRunner {
     );
     // An at-least-once call can arrive after finalize: it writes nothing and answers the record.
     if (terminalStatuses.has(view.status))
-      return await this.endedBatch(request);
+      return await this.endedBatch(request, view.status === 'cancelled');
     const config = await this.jobConfig(job);
     const definition = this.definition(config.type);
     const single = [
@@ -461,12 +467,19 @@ export class JobStepFrame implements JobStepRunner {
     }
     try {
       // An existing single-step result finishes the step without a second handler call (guard G3).
-      if (await this.options.store.exists(finalPath))
+      if (await this.options.store.exists(finalPath)) {
+        const arrays = await this.readArrays(finalPath);
+        // The cancel answer of a single step is an empty file. Its SQL finish can fail after the
+        // write, so the retry keeps the cancelled outcome with zero counts (review R5).
+        const cancelled =
+          view.cancelRequested &&
+          arrays.success.length + arrays.failure.length === 0;
         return await this.finishBatch(
           request,
-          await this.readArrays(finalPath),
-          outcomeOf,
+          arrays,
+          cancelled ? () => 'cancelled' : outcomeOf,
         );
+      }
       if (claim['cancelRequested'] === true)
         // A cancelled execution runs no single-step work and answers zero counts (slice 9a scope
         // item 1, guard G6). The step row ends `cancelled`, and the execution ends `cancelled` at
@@ -537,6 +550,7 @@ export class JobStepFrame implements JobStepRunner {
   /** The answer of a batch call whose execution already ended (Kestra spike). */
   private async endedBatch(
     request: JobStepBatchRequest,
+    cancelled = false,
   ): Promise<JobStepBatchAnswer> {
     const path = batchResultsPath(
       request.jobId,
@@ -547,8 +561,14 @@ export class JobStepFrame implements JobStepRunner {
     if (!(await this.options.store.exists(path)))
       throw new JobStepError(409, 'execution-ended');
     const arrays = await this.readArrays(path);
+    // A cancelled execution wrote an empty file for its cancelled single step, so the answer keeps
+    // that outcome with zero counts (review R5).
+    const outcome =
+      cancelled && arrays.success.length + arrays.failure.length === 0
+        ? 'cancelled'
+        : outcomeOf(arrays);
     return {
-      outcome: outcomeOf(arrays),
+      outcome,
       successCount: arrays.success.length,
       failureCount: arrays.failure.length,
     };
@@ -798,7 +818,13 @@ export class JobStepFrame implements JobStepRunner {
     // The file is written once (G8). A replay records the code that the winner's file derives.
     if (await this.options.store.exists(path)) {
       const file = await this.readResults(path);
-      const summary = await this.summarize(request, file);
+      // The winner's file holds the after-step code, so this replay records the same reason even
+      // when the failure entries alone derive another one (review R4).
+      const summary = await this.summarize(
+        request,
+        file,
+        file.failureCode ?? null,
+      );
       // Review round 1, R8. An earlier finalize can write results.json and fail its summary. The
       // call that completes the summary runs the finish hook, including this recovery path, and an
       // ordinary replay of a final execution runs none. A hook failure changes no answer.
@@ -835,9 +861,17 @@ export class JobStepFrame implements JobStepRunner {
     let completedBatches = 0;
     let failedBatches = 0;
     // The batchResults of the result step and of each `after` step, for the outputs of the type
-    // (slice 9a scope item 1).
+    // (slice 9a scope item 1). The read runs before the failure branch, so a flow error after a
+    // successful aggregation keeps the outputs that its files already hold (review R4).
     const stepResults = new Map<JobStepName, JobStepArrays>();
-    let afterCode: string | null = null;
+    const single = await this.afterResults(
+      request,
+      config,
+      definition,
+      execution,
+      stepResults,
+    );
+    let afterCode: string | null = single.code;
     if (request.failed === true) {
       const failed = await this.failedResults(
         request,
@@ -883,13 +917,6 @@ export class JobStepFrame implements JobStepRunner {
       // A single `after` step answers one entry. Its failure entry ends the execution `failed` with
       // its code, and a `cancelled` entry ends it cancelled (slice 9a scope item 1, guards G5 and
       // G6).
-      const single = await this.afterResults(
-        request,
-        config,
-        definition,
-        execution,
-        stepResults,
-      );
       if (single.status !== null) {
         status = single.status;
         afterCode = single.code;
@@ -928,6 +955,7 @@ export class JobStepFrame implements JobStepRunner {
           ? arrays.success
           : arrays.success.map((item) => definition.resultItem!(item)),
       failure: arrays.failure,
+      ...(afterCode === null ? {} : { failureCode: afterCode }),
       ...this.outputsOf(definition, job, config, request, stepResults),
     };
     let file = written;
@@ -943,8 +971,13 @@ export class JobStepFrame implements JobStepRunner {
       file = await this.readResults(path);
     }
     // A lost-write call reads the winner's file and records the reason that file derives, so the
-    // execution row and the `job-finished` event hold one reason (review round 2, R7).
-    const summary = await this.summarize(request, file, afterCode);
+    // execution row and the `job-finished` event hold one reason (review round 2, R7; review R4
+    // keeps the after-step code of the winner).
+    const summary = await this.summarize(
+      request,
+      file,
+      file.failureCode ?? afterCode,
+    );
     // The finish event of the type runs once, after the summary that completes the execution
     // (eng-lead ruling 6). A replay of finalize writes no second event, and a hook failure
     // changes no answer.

@@ -4,15 +4,21 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { ServiceUnavailableException } from '@nestjs/common';
-import { createJobFileStore, resultsPath } from '@campus/job-files';
+import {
+  createJobFileStore,
+  jobConfigPath,
+  resultsPath,
+} from '@campus/job-files';
 import { JOB_RESULTS_MAX_BYTES } from '@campus/application-contracts';
 import {
   JOB_TYPE_READS,
   TERMINAL_EXECUTION_STATUSES,
+  attachExecutionExportPurposes,
   executionPhase,
   executionProgressCounts,
   maximumResultsFileBytes,
   readExecutionExportFile,
+  readExecutionExportOptions,
 } from './job-execution-reads.ts';
 
 const JOB = '11111111-1111-4111-8111-111111111111';
@@ -32,7 +38,7 @@ const step = (overrides = {}) => ({
   ...overrides,
 });
 
-/** The test entry of an export type: one result step and two named phases (open point 5). */
+/** The test entry of an export type: one result step, two named phases, and two single steps. */
 const EXPORT_READS = Object.freeze({
   deviceExport: Object.freeze({
     resultStep: 'buildExport',
@@ -40,6 +46,7 @@ const EXPORT_READS = Object.freeze({
       buildExport: 'write-rows',
       aggregateDataset: 'prepare-download',
     }),
+    singleSteps: Object.freeze(['aggregateDataset']),
     exportOutputs: true,
   }),
 });
@@ -201,7 +208,37 @@ test('a finished export answers the last started step that the map names', () =>
     },
     EXPORT_READS,
   );
-  assert.deepEqual(phase, { name: 'prepare-download', done: 8, total: 10 });
+  assert.deepEqual(phase, { name: 'prepare-download', done: 8, total: null });
+});
+
+test('a one-item single step answers its phase with no total', () => {
+  // A single step runs as batch 0 with one item, so the unchanged item sum is 1. Scope item 8
+  // keeps the total null for both after steps (review R6).
+  for (const [step_name, name] of [
+    ['aggregateDataset', 'prepare-download'],
+    ['writeSheet', 'create-sheet'],
+  ]) {
+    const phase = executionPhase(
+      {
+        type: 'deviceExport',
+        action: 'export-devices',
+        status: 'running',
+        currentStep: step_name,
+        steps: [
+          step({
+            step_name,
+            position: 2,
+            status: 'running',
+            batch_count: 1,
+            item_total: 1,
+            items_finished: 0,
+          }),
+        ],
+      },
+      JOB_TYPE_READS,
+    );
+    assert.deepEqual(phase, { name, done: 0, total: null });
+  }
 });
 
 test('a step that the map does not name answers no phase, and a step without batches no total', () => {
@@ -285,8 +322,17 @@ async function jobRoot(t) {
   return createJobFileStore({ location });
 }
 
-test('a terminal export reads the outputs of results.json', async (t) => {
-  const store = await jobRoot(t);
+/** Write the jobConfig of one export job, as the start path writes it. */
+async function exportConfig(store, { purpose = 'edit', format = 'csv' } = {}) {
+  await store.writeJson(
+    jobConfigPath(JOB),
+    { options: { purpose, format } },
+    1024 * 1024,
+  );
+}
+
+/** The transition that writes one export results file. */
+async function exportResults(store, value) {
   await store.writeJson(
     resultsPath(JOB, EXECUTION),
     {
@@ -297,48 +343,69 @@ test('a terminal export reads the outputs of results.json', async (t) => {
       finishedAt: '2026-12-12T12:05:00Z',
       success: [],
       failure: [],
-      outputs: {
-        exportPath: `${JOB}/${EXECUTION}/export.csv`,
-        fileName: 'devices-export.csv',
-        format: 'csv',
-        sizeBytes: 2048,
-        rows: 12,
-        columns: 5,
-        sheetUrl: null,
-      },
+      ...value,
     },
     1024 * 1024,
   );
-  assert.deepEqual(await readExecutionExportFile(store, JOB, EXECUTION), {
-    name: 'devices-export.csv',
-    format: 'csv',
-    sizeBytes: 2048,
-    rows: 12,
-    columns: 5,
-    // The file never expires (design 5.7).
-    expiresAt: null,
-    sheetUrl: null,
+}
+
+test('a terminal export reads the outputs of results.json', async (t) => {
+  const store = await jobRoot(t);
+  await exportConfig(store);
+  await exportResults(store, {
+    outputs: {
+      exportPath: `${JOB}/${EXECUTION}/export.csv`,
+      sizeBytes: 2048,
+      rows: 12,
+      columns: 5,
+      sheetUrl: null,
+    },
   });
+  const options = await readExecutionExportOptions(store, JOB);
+  assert.deepEqual(
+    await readExecutionExportFile(
+      store,
+      JOB,
+      EXECUTION,
+      'completed',
+      options,
+      'EXP-001',
+    ),
+    {
+      name: 'devices-for-editing-EXP-001.csv',
+      format: 'csv',
+      sizeBytes: 2048,
+      rows: 12,
+      columns: 5,
+      // The file never expires (design 5.7).
+      expiresAt: null,
+      sheetUrl: null,
+    },
+  );
 });
 
 test('a Sheet export carries its link and a null size', async (t) => {
   const store = await jobRoot(t);
-  await store.writeJson(
-    resultsPath(JOB, EXECUTION),
-    {
-      outputs: {
-        exportPath: `${JOB}/${EXECUTION}/export.csv`,
-        fileName: 'devices-export',
-        format: 'sheet',
-        sizeBytes: null,
-        rows: 12,
-        columns: 5,
-        sheetUrl: 'https://docs.google.com/spreadsheets/d/example/edit',
-      },
+  await exportConfig(store, { format: 'sheet' });
+  await exportResults(store, {
+    outputs: {
+      exportPath: `${JOB}/${EXECUTION}/export.csv`,
+      sizeBytes: null,
+      rows: 12,
+      columns: 5,
+      sheetUrl: 'https://docs.google.com/spreadsheets/d/example/edit',
     },
-    1024 * 1024,
+  });
+  const options = await readExecutionExportOptions(store, JOB);
+  const file = await readExecutionExportFile(
+    store,
+    JOB,
+    EXECUTION,
+    'completed',
+    options,
+    'EXP-001',
   );
-  const file = await readExecutionExportFile(store, JOB, EXECUTION);
+  assert.equal(file?.name, 'devices-for-editing-EXP-001');
   assert.equal(file?.format, 'sheet');
   assert.equal(file?.sizeBytes, null);
   assert.equal(
@@ -347,10 +414,68 @@ test('a Sheet export carries its link and a null size', async (t) => {
   );
 });
 
+test('a failed or cancelled export without an artifact answers no file', async (t) => {
+  // A failure before aggregation writes a results file without outputs, and a cancel before
+  // finalize writes no file. Both are valid terminal results (review R3).
+  const failed = await jobRoot(t);
+  await exportConfig(failed);
+  await exportResults(failed, { status: 'failed' });
+  for (const status of ['failed', 'cancelled', 'needs-review'])
+    assert.equal(
+      await readExecutionExportFile(
+        failed,
+        JOB,
+        EXECUTION,
+        status,
+        null,
+        'EXP-001',
+      ),
+      null,
+      `A ${status} execution without outputs answers no file.`,
+    );
+  const cancelled = await jobRoot(t);
+  await exportConfig(cancelled);
+  assert.equal(
+    await readExecutionExportFile(
+      cancelled,
+      JOB,
+      EXECUTION,
+      'cancelled',
+      null,
+      'EXP-001',
+    ),
+    null,
+    'A cancelled execution that wrote no results file answers no file.',
+  );
+});
+
+test('a failed export that wrote malformed results still answers 503', async (t) => {
+  const store = await jobRoot(t);
+  await exportConfig(store);
+  await store.write(resultsPath(JOB, EXECUTION), Buffer.from('{'), 1024);
+  await assert.rejects(
+    readExecutionExportFile(store, JOB, EXECUTION, 'failed', null, 'EXP-001'),
+    (error) => {
+      assert.ok(error instanceof ServiceUnavailableException);
+      assert.deepEqual(error.getResponse(), {
+        reason: 'job-store-unavailable',
+      });
+      return true;
+    },
+  );
+});
+
 test('a missing results file answers 503 job-store-unavailable', async (t) => {
   const store = await jobRoot(t);
   await assert.rejects(
-    readExecutionExportFile(store, JOB, EXECUTION),
+    readExecutionExportFile(
+      store,
+      JOB,
+      EXECUTION,
+      'completed',
+      null,
+      'EXP-001',
+    ),
     (error) => {
       assert.ok(error instanceof ServiceUnavailableException);
       assert.deepEqual(error.getResponse(), {
@@ -362,12 +487,10 @@ test('a missing results file answers 503 job-store-unavailable', async (t) => {
 });
 
 test('an outputs block outside the schema answers 503 job-store-unavailable', async (t) => {
-  // A row count below zero, a format that the contract does not hold, and a block without keys.
+  // A row count below zero, a format key that no longer belongs, and a block without keys.
   for (const outputs of [
     {
       exportPath: `${JOB}/${EXECUTION}/export.csv`,
-      fileName: 'devices-export.csv',
-      format: 'csv',
       sizeBytes: null,
       rows: -1,
       columns: 5,
@@ -375,23 +498,25 @@ test('an outputs block outside the schema answers 503 job-store-unavailable', as
     },
     {
       exportPath: `${JOB}/${EXECUTION}/export.csv`,
-      fileName: 'devices-export.csv',
-      format: 'xlsx',
       sizeBytes: null,
       rows: 12,
       columns: 5,
       sheetUrl: null,
+      fileName: 'devices-export.csv',
     },
-    { fileName: 'devices-export.csv' },
+    { exportPath: `${JOB}/${EXECUTION}/export.csv` },
   ]) {
     const store = await jobRoot(t);
-    await store.writeJson(
-      resultsPath(JOB, EXECUTION),
-      { outputs },
-      1024 * 1024,
-    );
+    await exportResults(store, { outputs });
     await assert.rejects(
-      readExecutionExportFile(store, JOB, EXECUTION),
+      readExecutionExportFile(
+        store,
+        JOB,
+        EXECUTION,
+        'completed',
+        null,
+        'EXP-001',
+      ),
       (error) => {
         assert.ok(error instanceof ServiceUnavailableException);
         assert.deepEqual(error.getResponse(), {
@@ -401,4 +526,31 @@ test('an outputs block outside the schema answers 503 job-store-unavailable', as
       },
     );
   }
+});
+
+test('the export purpose is attached from jobConfig for the summary consumers', async (t) => {
+  // Review R6: the list, the detail, and the activity read the purpose of a new-model export from
+  // its jobConfig, because no old detail row holds it.
+  const store = await jobRoot(t);
+  await exportConfig(store, { purpose: 'report', format: 'csv' });
+  const row = { job_id: JOB, type: 'deviceExport' };
+  await attachExecutionExportPurposes(store, [row]);
+  assert.equal(row.export_purpose, 'report');
+  const missing = {
+    job_id: '33333333-3333-4333-8333-333333333333',
+    type: 'deviceExport',
+  };
+  await attachExecutionExportPurposes(store, [missing]);
+  assert.equal(
+    missing.export_purpose,
+    undefined,
+    'A missing jobConfig leaves the summary null instead of failing the list.',
+  );
+  const other = { job_id: JOB, type: 'deviceUpdate' };
+  await attachExecutionExportPurposes(store, [other]);
+  assert.equal(
+    other.export_purpose,
+    undefined,
+    'Only an export type reads it.',
+  );
 });

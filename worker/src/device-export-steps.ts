@@ -407,6 +407,37 @@ class WriteSheetStep implements JobSingleStep {
     context: JobStepContext,
     files: JobStepFiles,
   ): Promise<JobStepArrays> {
+    // The Sheet writes the rows of the aggregate step, so a refused or missing export file stops
+    // this step before any create intent and before any Google call (review R8). The original
+    // failure reason stands, so finalize records `export-too-large` and not a Sheet fault.
+    const aggregate = await files.result(AGGREGATE, 0);
+    if (aggregate === null)
+      return failureAnswer(WRITE_SHEET, { error: 'interrupted' });
+    const refused = firstFailureCode(aggregate);
+    if (refused !== null) return failureAnswer(WRITE_SHEET, { error: refused });
+    if (aggregate.success.length === 0)
+      return failureAnswer(WRITE_SHEET, { error: 'interrupted' });
+    let source: Awaited<ReturnType<JobFileStore['openRead']>>;
+    try {
+      source = await files.store.openRead(
+        exportPath(context.jobId, context.executionId),
+      );
+    } catch {
+      return failureAnswer(WRITE_SHEET, { error: 'interrupted' });
+    }
+    try {
+      return await this.create(context, files, source);
+    } finally {
+      source.destroy();
+    }
+  }
+
+  /** Create and fill the one Sheet, from the export file that `run` opened. */
+  private async create(
+    context: JobStepContext,
+    files: JobStepFiles,
+    source: AsyncIterable<Buffer>,
+  ): Promise<JobStepArrays> {
     const intentPath = batchResultsRoundPath(
       context.jobId,
       context.executionId,
@@ -452,7 +483,7 @@ class WriteSheetStep implements JobSingleStep {
         sheet.spreadsheetId,
         GOOGLE_SHEET_TAB_TITLE,
         headers.length,
-        stagedRows(files.store, context),
+        stagedRows(source),
       );
       return {
         success: [
@@ -529,13 +560,7 @@ function exportOutputs(context: {
   );
   return {
     exportPath: exportPath(context.jobId, context.executionId),
-    fileName: deviceExportFileName(
-      purposeOf(context.options),
-      jobDisplayIdSchema.parse(context.displayId),
-      format === 'sheet' ? 'sheet' : 'csv',
-    ),
-    format,
-    // A Sheet export keeps the file with a null size, as the released Sheet file did.
+    // A Sheet export keeps the file with a null size, as the released Sheet file did (decision F).
     sizeBytes: format === 'sheet' ? null : parsed.data.sizeBytes,
     rows: sheet.success ? sheet.data.rows : parsed.data.rows,
     columns: parsed.data.columns,
@@ -545,20 +570,26 @@ function exportOutputs(context: {
 
 /** The rows of `export.csv`, the header first, as the Sheet writes them (design section 6). */
 async function* stagedRows(
-  store: JobFileStore,
-  context: JobStepContext,
+  stream: AsyncIterable<Buffer>,
 ): AsyncIterable<readonly string[]> {
   const reader = createCsvReader();
   const decoder = new TextDecoder();
-  const stream = await store.openRead(
-    exportPath(context.jobId, context.executionId),
-  );
   for await (const chunk of stream) {
     for (const record of reader.push(decoder.decode(chunk, { stream: true })))
       yield record.cells;
   }
   for (const record of reader.push(decoder.decode())) yield record.cells;
   for (const record of reader.end()) yield record.cells;
+}
+
+/** The first failure code of one step answer, or null when the answer holds no failure. */
+function firstFailureCode(arrays: JobStepArrays): string | null {
+  for (const entry of arrays.failure) {
+    const value = Object.values(entry)[0];
+    if (typeof value === 'object' && value !== null && 'error' in value)
+      return typeof value.error === 'string' ? value.error : 'interrupted';
+  }
+  return null;
 }
 
 /** One failure answer of a single step, keyed by its step name, with the reason code. */

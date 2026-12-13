@@ -7,6 +7,8 @@ import {
   UnprocessableEntityException,
 } from '@nestjs/common';
 import { randomUUID } from 'node:crypto';
+import { stat } from 'node:fs/promises';
+import { join } from 'node:path';
 import {
   JOB_BATCH_INPUT_MAX_BYTES,
   deviceExportFileName,
@@ -26,6 +28,7 @@ import {
   jobConfigPath,
   type JobFileStore,
 } from '@campus/job-files';
+import { DefiniteOrchestrationUnavailable } from '../jobs/job-start';
 import { deviceDescriptor } from './device-query';
 import type { ReadScope } from '../entity-kit/entity-scope';
 import { entitySelectionOrderedIdsSql } from '../entity-kit/entity-sql';
@@ -86,6 +89,24 @@ export type ExportsFiles = Pick<
   /** The byte size of a stored file, from its store entry. */
   size(path: string): Promise<number>;
 };
+
+/**
+ * The reads of the production job file store. A stored path is relative to the store root that
+ * `createJobFileStore` validates (`{location}/jobs`), so the size probe resolves the same bytes
+ * that `openRead`, `readJson`, and `exists` read (review R2).
+ */
+export function exportFiles(
+  location: string,
+  store: JobFileStore,
+): ExportsFiles {
+  const root = join(location, 'jobs');
+  return {
+    openRead: (path) => store.openRead(path),
+    readJson: (path, maxBytes) => store.readJson(path, maxBytes),
+    exists: (path) => store.exists(path),
+    size: async (path) => (await stat(join(root, path))).size,
+  };
+}
 
 /** The launch seam of the start path: the jobConfig write and the Kestra start. */
 export type ExportsLaunch = Pick<JobStart, 'launch'>;
@@ -329,17 +350,50 @@ export class DeviceExports {
         sort: { field: input.sort.field, direction: input.sort.direction },
         driveSubject,
       },
-      // The kept list is the frozen order of the job (design 5.1 and Ruling 5).
-      data: { devices: kept },
+      // The kept list is the frozen order of the job (design 5.1 and Ruling 5). The frame reads
+      // one keyed object per item, so each device ID becomes its empty object in grid order.
+      data: { devices: kept.map((id) => ({ [id]: {} })) },
       targetCount,
       action: null,
       targetOrgUnitPaths: null,
       correlationId,
     };
-    // A failed jobConfig write or a failed start answers 503 and leaves the accepted row, so the
-    // job page still names the job (slice 5 ruling 7).
-    await this.launch.launch(creationOf(result, receipt), start);
+    // A definite start refusal removes the accepted row, so a refused submit creates no job
+    // (owner answer 3). An uncertain start keeps the row, because the flow may have begun, and
+    // the job page can still name it.
+    try {
+      await this.launch.launch(creationOf(result, receipt), start);
+    } catch (error) {
+      if (error instanceof DefiniteOrchestrationUnavailable)
+        await this.abandon(
+          jobId,
+          session.identity.id,
+          session.identity.permissionVersion,
+          current.customerId,
+        );
+      throw error;
+    }
     return receipt;
+  }
+
+  /**
+   * Remove the accepted row of a definite start refusal (owner answer 3). The call keeps the
+   * original 503 when the cleanup itself fails, so the person sees the start fault.
+   */
+  private async abandon(
+    jobId: string,
+    actorId: string,
+    permissionVersion: number,
+    customerId: string,
+  ): Promise<void> {
+    try {
+      await this.database.connection.query(
+        'SELECT cc.abandon_job($1::uuid,$2::integer,$3::text,$4::uuid) AS result',
+        [actorId, permissionVersion, customerId, jobId],
+      );
+    } catch {
+      // The start fault is the answer. A kept row still names the job that failed to start.
+    }
   }
 
   /**

@@ -17,7 +17,6 @@ import { join } from 'node:path';
 import { after, before, test } from 'node:test';
 import {
   DEVICE_EDIT_TEMPLATE_HEADERS,
-  DEVICE_REPORT_FIELD_LABELS,
   DEVICE_UPDATE_FIELD_LIMITS,
   createCsvReader,
   csvRecordText,
@@ -206,6 +205,15 @@ async function writeBatch(run, batch, arrays) {
     DEVICE_EXPORT_MAX_BYTES,
   );
   return batch + 1;
+}
+
+/** The aggregateDataset answer of one execution, written as the frame writes it. */
+async function writeAggregate(run, answer) {
+  await run.store.writeJson(
+    batchResultsPath(run.jobId, run.executionId, 'aggregateDataset', 0),
+    answer,
+    DEVICE_EXPORT_MAX_BYTES,
+  );
 }
 
 /** The records of one CSV byte string. */
@@ -488,7 +496,11 @@ test('writeSheet creates one Sheet with the tab, the TEXT format, and the CSV ro
   const build = buildOf(run.definition);
   const answer = await build.sendRound([{ 'device-0': {} }], run.context);
   await writeBatch(run, 0, answer);
-  await aggregateOf(run.definition).run(run.context, run.files(1));
+  const aggregate = await aggregateOf(run.definition).run(
+    run.context,
+    run.files(1),
+  );
+  await writeAggregate(run, aggregate);
   const sheet = await sheetOf(run.definition).run(run.context, run.files(1));
   assert.equal(sheet.failure.length, 0);
   const [spreadsheetId] = Object.keys(sheet.success[0]);
@@ -524,10 +536,11 @@ test('writeSheet creates no second Sheet when the intent file exists', async () 
     drive: failing.factory,
     now,
   });
-  await writeBatch(run, 0, {
-    success: [{ 'export.csv': { rows: 0, columns: 10, sizeBytes: 3 } }],
-    failure: [],
-  });
+  const aggregate = await aggregateOf(run.definition).run(
+    run.context,
+    run.files(0),
+  );
+  await writeAggregate(run, aggregate);
   const first = await sheetOf(definition).run(run.context, run.files(1));
   assert.deepEqual(first.failure, [
     { writeSheet: { error: 'sheet-write-failed' } },
@@ -547,14 +560,11 @@ test('writeSheet answers drive-unavailable when the credential cannot mint', asy
     },
     now,
   });
-  await run.store.writeJson(
-    batchResultsPath(run.jobId, run.executionId, 'buildExport', 0),
-    {
-      success: [{ 'export.csv': { rows: 0, columns: 10, sizeBytes: 3 } }],
-      failure: [],
-    },
-    DEVICE_EXPORT_MAX_BYTES,
+  const aggregate = await aggregateOf(run.definition).run(
+    run.context,
+    run.files(0),
   );
+  await writeAggregate(run, aggregate);
   const answer = await sheetOf(definition).run(
     {
       ...run.context,
@@ -596,8 +606,6 @@ test('the outputs hold the export path, the size, and the Sheet URL', async () =
   });
   assert.deepEqual(outputs, {
     exportPath: exportPath(run.jobId, run.executionId),
-    fileName: 'devices-for-editing-EXP-002.csv',
-    format: 'csv',
     sizeBytes: 400,
     rows: 2,
     columns: 10,
@@ -646,7 +654,6 @@ test('the outputs hold the export path, the size, and the Sheet URL', async () =
     sheetOutputs.sheetUrl,
     'https://docs.google.com/spreadsheets/d/sheet-1/edit',
   );
-  assert.equal(sheetOutputs.fileName, 'devices-for-editing-EXP-002');
 });
 
 test('results.json holds the exported device IDs without cells', async () => {
@@ -657,28 +664,116 @@ test('results.json holds the exported device IDs without cells', async () => {
   );
 });
 
-test('the export file names hold the purpose, the ID, and the format', async () => {
-  const run = await harness({ purpose: 'report', columns: ['serialNumber'] });
-  const outputs = run.definition.outputs({
-    jobId: run.jobId,
-    executionId: run.executionId,
-    displayId,
-    options: { purpose: 'report', format: 'csv', columns: ['serialNumber'] },
-    stepResults: new Map([
-      [
-        'aggregateDataset',
-        {
-          success: [{ 'export.csv': { rows: 0, columns: 1, sizeBytes: 40 } }],
-          failure: [],
-        },
-      ],
-    ]),
-  });
-  assert.equal(outputs.fileName, 'device-report-EXP-002.csv');
-  assert.deepEqual(
-    DEVICE_REPORT_FIELD_LABELS['serialNumber'],
-    'Serial',
-    'the report label source',
+test('a refused aggregation stops the Sheet step before any Drive call', async () => {
+  // Review R8: the released aggregate refusal keeps its code, and no orphan Sheet exists.
+  const run = await harness({ format: 'sheet', maxBytes: 64 });
+  const refused = await aggregateOf(run.definition).run(
+    run.context,
+    run.files(0),
   );
-  assert.equal(DEVICE_UPDATE_FIELD_LIMITS.notes, 500);
+  assert.deepEqual(refused.failure, [
+    { aggregateDataset: { error: 'export-too-large' } },
+  ]);
+  await writeAggregate(run, refused);
+  const sheet = await sheetOf(run.definition).run(run.context, run.files(1));
+  assert.deepEqual(sheet.failure, [
+    { writeSheet: { error: 'export-too-large' } },
+  ]);
+  assert.equal(run.drive.calls.sheets, 0, 'no Sheet is created');
+  assert.equal(run.drive.calls.access.length, 0, 'no credential is read');
+});
+
+test('an interrupted aggregation stops the Sheet step as interrupted', async () => {
+  // No aggregate result file: the execution lost the step, so the Sheet step ends interrupted.
+  const run = await harness({ format: 'sheet' });
+  const sheet = await sheetOf(run.definition).run(run.context, run.files(0));
+  assert.deepEqual(sheet.failure, [{ writeSheet: { error: 'interrupted' } }]);
+  assert.equal(run.drive.calls.sheets, 0);
+});
+
+test('the outputs hold exactly the keys of the export outputs schema', () => {
+  assert.deepEqual(
+    ['columns', 'exportPath', 'rows', 'sheetUrl', 'sizeBytes'].sort(),
+    Object.keys(
+      exportJobTypes({
+        database: fakeDatabase([]),
+        drive: fakeDrive().factory,
+      })[0].outputs({
+        jobId: '11111111-1111-4111-8111-111111111111',
+        executionId: '22222222-2222-4222-8222-222222222222',
+        displayId,
+        options: { purpose: 'edit', format: 'csv' },
+        stepResults: new Map([
+          [
+            'aggregateDataset',
+            {
+              success: [
+                { 'export.csv': { rows: 0, columns: 10, sizeBytes: 40 } },
+              ],
+              failure: [],
+            },
+          ],
+        ]),
+      }),
+    ).sort(),
+    'The P4 reader rejects any other key (review R6).',
+  );
+});
+
+test('G11: the whole export file holds today bytes for edit, report, and no rows', async () => {
+  // Review R9: compare complete bytes, so a quote-rule change fails even though values stay.
+  const readAll = async (run) => {
+    const chunks = [];
+    for await (const chunk of await run.store.openRead(
+      exportPath(run.jobId, run.executionId),
+    ))
+      chunks.push(chunk);
+    return Buffer.concat(chunks).toString('utf8');
+  };
+  const run = await harness({ devices: [deviceRow('device-0')] });
+  const answer = await buildOf(run.definition).sendRound(
+    [{ 'device-0': {} }],
+    run.context,
+  );
+  await writeBatch(run, 0, answer);
+  await aggregateOf(run.definition).run(run.context, run.files(1));
+  assert.equal(
+    await readAll(run),
+    '\uFEFFDevice ID,Serial number,Model,Status,Asset tag,Annotated location,' +
+      'Annotated user,Notes,Organization unit,Checksum\r\n' +
+      'device-0,serial-device-0,Chromebook 300e,ACTIVE,ASSET-device-0,Room 12,' +
+      'person@example.org,note,/Schools/North,1.A2EGhUv4KY32LFE1FUrDTQ\r\n',
+    'the edit export holds the released bytes',
+  );
+  const report = await harness({
+    devices: [deviceRow('device-0')],
+    purpose: 'report',
+    columns: [
+      'serialNumber',
+      'status',
+      'lastContact',
+      'battery',
+      'autoUpdateThrough',
+    ],
+  });
+  const reportAnswer = await buildOf(report.definition).sendRound(
+    [{ 'device-0': {} }],
+    report.context,
+  );
+  await writeBatch(report, 0, reportAnswer);
+  await aggregateOf(report.definition).run(report.context, report.files(1));
+  assert.equal(
+    await readAll(report),
+    '\uFEFFSerial,Status,Device contact,Battery,Auto-update expiration\r\n' +
+      'serial-device-0,Active,2026-10-01T10:00:00.000Z,Normal,\r\n',
+    'the report export holds the released bytes',
+  );
+  const empty = await harness();
+  await aggregateOf(empty.definition).run(empty.context, empty.files(0));
+  assert.equal(
+    await readAll(empty),
+    '\uFEFFDevice ID,Serial number,Model,Status,Asset tag,Annotated location,' +
+      'Annotated user,Notes,Organization unit,Checksum\r\n',
+    'an empty export holds the header record only',
+  );
 });

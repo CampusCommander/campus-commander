@@ -1,5 +1,3 @@
-import { join } from 'node:path';
-import { stat } from 'node:fs/promises';
 import { createJobFileStore } from '@campus/job-files';
 import { Module } from '@nestjs/common';
 import { AuthModule } from '../auth/auth.module';
@@ -23,6 +21,7 @@ import { StorageModule } from '../storage/storage.module';
 import { DeviceEventsService } from './device-events.service';
 import { DeviceExportsController } from './device-exports.controller';
 import { DeviceExportsService } from './device-exports.service';
+import { exportFiles } from './device-exports';
 import { DeviceImportExecuteService } from './device-import-execute.service';
 import { DeviceImportsController } from './device-imports.controller';
 import { DeviceImportsService } from './device-imports.service';
@@ -78,12 +77,7 @@ import { DevicesService } from './devices.service';
           return new DeviceExportsService(
             database,
             cache,
-            {
-              openRead: (path) => store.openRead(path),
-              readJson: (path, maxBytes) => store.readJson(path, maxBytes),
-              exists: (path) => store.exists(path),
-              size: async (path) => (await stat(join(location, path))).size,
-            },
+            exportFiles(location, store),
             jobStart,
             drive,
           );

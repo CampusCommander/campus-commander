@@ -11,12 +11,35 @@ import {
   ServiceTimeoutError,
 } from '../configuration/service-http';
 import { protectSecretValue } from '../error-log';
+import { OrchestrationStartError } from './orchestration-start-error';
+
+export { OrchestrationStartError };
 
 /** The flow-level pool of `deployment/kestra/job-execution-batch.yaml`. */
 const batchPool = /^(concurrency:\n {2}limit: )\d+$/m;
 
 /** The per-job batch limit of `deployment/kestra/job-execution.yaml`. */
 const jobBatchLimit = /^( {4}concurrencyLimit: )\d+$/m;
+
+/** The system code of one failed request, or undefined. */
+function systemCode(error: unknown): string | undefined {
+  if (error !== null && typeof error === 'object' && 'code' in error) {
+    const code = (error as { code?: unknown }).code;
+    return typeof code === 'string' ? code : undefined;
+  }
+  return undefined;
+}
+
+/** True when one failed execution request proves that no execution started. */
+function definiteExecuteRefusal(error: unknown): boolean {
+  // A 4xx answer is a refusal. A 5xx answer is uncertain: Kestra may have started the run.
+  if (error instanceof ServiceResponseError)
+    return error.status >= 400 && error.status < 500;
+  // A closed connection refused the request before Kestra read it.
+  return ['ECONNREFUSED', 'ENOTFOUND', 'EHOSTUNREACH', 'ENETUNREACH'].includes(
+    systemCode(error) ?? '',
+  );
+}
 
 /**
  * Write the effective "Parallel batches" setting into one of the two job flows (design section 12
@@ -220,21 +243,32 @@ export class OrchestrationService {
         batchConcurrency: z.number().int().min(1).max(64),
       })
       .parse(input);
-    await this.deployFlow(
-      'job-execution-batch.yaml',
-      'job_execution_batch',
-      values.batchConcurrency,
-    );
-    await this.deployFlow(
-      'job-execution.yaml',
-      'job_execution',
-      values.batchConcurrency,
-    );
-    return this.execute('job_execution', {
-      customerId: values.customerId,
-      jobId: values.jobId,
-      correlationId: values.correlationId,
-    });
+    try {
+      await this.deployFlow(
+        'job-execution-batch.yaml',
+        'job_execution_batch',
+        values.batchConcurrency,
+      );
+      await this.deployFlow(
+        'job-execution.yaml',
+        'job_execution',
+        values.batchConcurrency,
+      );
+    } catch (error) {
+      // Neither flow deployed, so the execution was never requested.
+      throw new OrchestrationStartError(true, { cause: error });
+    }
+    try {
+      return await this.execute('job_execution', {
+        customerId: values.customerId,
+        jobId: values.jobId,
+        correlationId: values.correlationId,
+      });
+    } catch (error) {
+      throw new OrchestrationStartError(definiteExecuteRefusal(error), {
+        cause: error,
+      });
+    }
   }
 
   /**

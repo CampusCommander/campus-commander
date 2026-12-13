@@ -1,11 +1,15 @@
 import 'reflect-metadata';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
+import { mkdtemp, realpath, rm } from 'node:fs/promises';
 import { createRequire, registerHooks } from 'node:module';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Readable } from 'node:stream';
 import { after, before, test } from 'node:test';
 import esbuild from 'esbuild';
+import { createJobFileStore, exportPath } from '@campus/job-files';
 
 /**
  * The export routes on the job execution pattern (design sections 5.1, 5.7, 6.2 step 0, and 14
@@ -102,7 +106,7 @@ let readScopeFails;
 let syncAnswer;
 /** The number of file reads of the current test. */
 let reads;
-/** Whether the launch seam refuses. */
+/** Whether the launch seam refuses, and whether the refusal is definite. */
 let startFails;
 /** The recorded SQL statements and their values. */
 let statements;
@@ -236,7 +240,13 @@ before(async () => {
   // answers the two 503 reasons, so the double keeps the start reason.
   const launch = {
     launch: async (creation, input) => {
-      if (startFails) {
+      if (startFails === 'definite') {
+        const { DefiniteOrchestrationUnavailable } = await import(
+          '../jobs/job-start.ts'
+        );
+        throw new DefiniteOrchestrationUnavailable();
+      }
+      if (startFails === 'uncertain') {
         const { ServiceUnavailableException } = require('@nestjs/common');
         throw new ServiceUnavailableException({
           reason: 'orchestration-unavailable',
@@ -510,8 +520,8 @@ test('an edit export creates the job and launches it with the frozen selection',
   );
   assert.deepEqual(
     starts[0].input.data.devices,
-    ['d1', 'd2'],
-    'The job data holds the kept list of the create call.',
+    [{ d1: {} }, { d2: {} }],
+    'The job data holds one keyed object per kept device, in grid order.',
   );
   assert.deepEqual(starts[0].input.options, {
     purpose: 'edit',
@@ -534,7 +544,7 @@ test('the job config holds the kept list of the create answer, not the selection
   const answer = await post('/api/devices/exports', editRequest());
   assert.equal(answer.status, 201, JSON.stringify(answer.body));
   assert.deepEqual(answer.body.omittedCount, 1);
-  assert.deepEqual(starts[0].input.data.devices, ['d2']);
+  assert.deepEqual(starts[0].input.data.devices, [{ d2: {} }]);
   assert.equal(starts[0].input.targetCount, 1);
 });
 
@@ -788,13 +798,38 @@ test('a connection that changed answers 409', async () => {
   assert.equal(starts.length, 0);
 });
 
-test('a failed launch answers 503 orchestration-unavailable and keeps the job row', async () => {
+test('a definite launch refusal answers 503 and removes the accepted job', async () => {
   reset();
-  startFails = true;
+  startFails = 'definite';
+  const answer = await post('/api/devices/exports', editRequest());
+  assert.equal(answer.status, 503, JSON.stringify(answer.body));
+  assert.deepEqual(answer.body, { reason: 'orchestration-unavailable' });
+  assert.ok(createStatement(), 'The route created the row before the start.');
+  const abandon = statements.find((statement) =>
+    statement.text.includes('cc.abandon_job'),
+  );
+  assert.ok(abandon, 'A definite refusal removes the row (owner answer 3).');
+  assert.equal(abandon.values[2], customer);
+  assert.equal(
+    abandon.values[3],
+    createStatement().values[3],
+    'The removal names the row that the create call wrote.',
+  );
+  assert.equal(starts.length, 0, 'The launch recorded no run.');
+});
+
+test('an uncertain launch answer keeps the accepted job row', async () => {
+  reset();
+  startFails = 'uncertain';
   const answer = await post('/api/devices/exports', editRequest());
   assert.equal(answer.status, 503, JSON.stringify(answer.body));
   assert.deepEqual(answer.body, { reason: 'orchestration-unavailable' });
   assert.ok(createStatement(), 'The job row stands for the job page.');
+  assert.equal(
+    statements.some((statement) => statement.text.includes('cc.abandon_job')),
+    false,
+    'A start that may have run keeps its job.',
+  );
   assert.equal(starts.length, 0, 'The launch recorded no run.');
 });
 
@@ -1109,5 +1144,30 @@ test('A4 the route answers the omitted count of the function receipt', async () 
     legacy.body.omittedCount,
     0,
     'A receipt without the key answers 0 through the schema default.',
+  );
+});
+
+test('the production file adapter sizes a stored export under the store root', async (t) => {
+  const { exportFiles } = await import('./device-exports.ts');
+  const location = await realpath(
+    await mkdtemp(join(tmpdir(), 'device-export-store-')),
+  );
+  t.after(() => rm(location, { recursive: true, force: true }));
+  const store = await createJobFileStore({ location });
+  const path = exportPath(jobId, executionId);
+  const descriptor = await store.write(path, bytes, 1024 * 1024);
+  const files = exportFiles(location, store);
+  assert.equal(
+    await files.size(path),
+    descriptor.sizeBytes,
+    'The adapter stats the same root that the store writes.',
+  );
+  assert.equal(await files.exists(path), true);
+  const chunks = [];
+  for await (const chunk of await files.openRead(path)) chunks.push(chunk);
+  assert.deepEqual(
+    Buffer.concat(chunks),
+    bytes,
+    'The adapter opens the same bytes.',
   );
 });

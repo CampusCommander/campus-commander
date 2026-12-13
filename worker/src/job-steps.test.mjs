@@ -93,6 +93,8 @@ function fakeDatabase(rows) {
   let numbers = 0;
   let writes = 0;
   let inTransaction = false;
+  // One lost summary write, to replay the cancel answer of a single step (review R5).
+  let failNextFinish = false;
 
   const refuse = () => {
     const error = new Error('refused');
@@ -302,6 +304,10 @@ function fakeDatabase(rows) {
           failureCount,
         ] = values;
         const execution = executionOf(customerId, executionId);
+        if (failNextFinish) {
+          failNextFinish = false;
+          throw new Error('database-unavailable');
+        }
         const entry = batchOf(execution, stepName, batch);
         if (!entry) throw refuse();
         const cancelRequested = execution.cancelRequested;
@@ -443,6 +449,9 @@ function fakeDatabase(rows) {
     cancel(executionId) {
       executions.get(executionId).cancelRequested = true;
     },
+    failFinishOnce() {
+      failNextFinish = true;
+    },
     stateOf(executionId) {
       return executions.get(executionId);
     },
@@ -508,7 +517,10 @@ async function scenario(over = {}) {
     roundCalls: 0,
     afterRound: over.afterRound,
   };
-  const definition = over.definition ?? createEchoJobType(spy, over.singles);
+  const definition = {
+    ...(over.definition ?? createEchoJobType(spy, over.singles)),
+    ...over.add,
+  };
   const types = over.types ?? new Map([[ECHO_TYPE, definition]]);
   const row = {
     jobId,
@@ -2998,4 +3010,198 @@ test('S8: a crash after the result write finishes the single step from its file'
     ),
     { success: [{ 'echo-0001': { read: 'file' } }], failure: [] },
   );
+});
+
+/**
+ * Review R4: a flow error after a successful aggregation keeps the outputs that the files hold,
+ * and the after-step code survives a replay of the finalize call.
+ */
+test('R4: a failed finalize keeps the outputs and replays the after-step code', async () => {
+  const run = await scenario({
+    singles: {
+      after: ['aggregateDataset', 'writeSheet'],
+      singles: {
+        aggregateDataset: {
+          answer: () => ({
+            success: [{ 'export.csv': { rows: 1, columns: 2, sizeBytes: 32 } }],
+            failure: [],
+          }),
+        },
+        writeSheet: {
+          answer: () => ({
+            success: [],
+            failure: [{ writeSheet: { error: 'drive-unavailable' } }],
+          }),
+        },
+      },
+    },
+    add: {
+      outputs: () => ({
+        exportPath: 'job/execution/export.csv',
+        sizeBytes: 32,
+        rows: 1,
+        columns: 2,
+        sheetUrl: null,
+      }),
+    },
+    items: [echoItem(1)],
+  });
+  const { executionId } = await beginRun(run);
+  await splitRun(run, executionId);
+  for (const step of ['updateApiData', 'updateEntityCache'])
+    await batchCall(run, executionId, step, 0, 0);
+  await batchCall(run, executionId, 'aggregateDataset', 0, 0);
+  await batchCall(run, executionId, 'writeSheet', 0, 0);
+  assert.deepEqual(await finalizeRun(run, executionId, true), {
+    status: 'failed',
+    successCount: 1,
+    failureCount: 0,
+  });
+  const file = await run.store.readJson(
+    resultsPath(run.jobId, executionId),
+    JOB_RESULTS_MAX_BYTES,
+  );
+  assert.deepEqual(
+    file.outputs,
+    {
+      exportPath: 'job/execution/export.csv',
+      sizeBytes: 32,
+      rows: 1,
+      columns: 2,
+      sheetUrl: null,
+    },
+    'the aggregation output survives the flow error',
+  );
+  assert.equal(file.failureCode, 'drive-unavailable');
+  assert.equal(
+    run.database.stateOf(executionId).failure,
+    'drive-unavailable',
+    'the after-step code reaches the execution row',
+  );
+  // A retried finalize answers the file and records the same code.
+  assert.deepEqual(await finalizeRun(run, executionId, true), {
+    status: 'failed',
+    successCount: 1,
+    failureCount: 0,
+  });
+  assert.equal(
+    run.database.stateOf(executionId).failure,
+    'drive-unavailable',
+    'the replay keeps the after-step code of the file',
+  );
+});
+
+/**
+ * Review R5: the SQL finish of a cancelled single step can fail after the empty file is written.
+ * The retry answers the cancelled outcome with zero counts, and finalize records cancelled.
+ */
+test('R5: a cancelled single step whose finish was lost stays cancelled on the retry', async () => {
+  const run = await scenario({
+    singles: {
+      after: ['aggregateDataset'],
+      singles: {
+        aggregateDataset: {
+          answer: () => ({
+            success: [{ 'export.csv': { rows: 1, columns: 2, sizeBytes: 32 } }],
+            failure: [],
+          }),
+        },
+      },
+    },
+    items: [echoItem(1)],
+  });
+  const { executionId } = await beginRun(run);
+  await splitRun(run, executionId);
+  for (const step of ['updateApiData', 'updateEntityCache'])
+    await batchCall(run, executionId, step, 0, 0);
+  run.database.cancel(executionId);
+  run.database.failFinishOnce();
+  await assert.rejects(
+    batchCall(run, executionId, 'aggregateDataset', 0, 0),
+    /job-step-unavailable/,
+  );
+  assert.equal(
+    run.database.batchOf(executionId, 'aggregateDataset', 0).status,
+    'running',
+    'the lost finish leaves the batch running',
+  );
+  assert.deepEqual(
+    await batchCall(run, executionId, 'aggregateDataset', 0, 1),
+    {
+      outcome: 'cancelled',
+      successCount: 0,
+      failureCount: 0,
+    },
+    'the retry keeps the cancelled outcome of the empty file',
+  );
+  assert.deepEqual(await finalizeRun(run, executionId), {
+    status: 'cancelled',
+    successCount: 1,
+    failureCount: 0,
+  });
+  const step = run.database
+    .stateOf(executionId)
+    .steps.find((entry) => entry.name === 'aggregateDataset');
+  assert.equal(step.status, 'cancelled');
+});
+
+/**
+ * Review R1: the export route persists one keyed object per kept device. This is the production
+ * splitter reading that exact shape, and refusing the string array of the round-1 route.
+ */
+test('R1: the route item shape splits and a string array refuses', async () => {
+  const run = await scenario({
+    writeConfig: false,
+    items: [],
+    batchSize: 1,
+    add: { dataKey: 'devices' },
+  });
+  await run.store.writeJson(
+    `${run.jobId}/jobConfig.json`,
+    {
+      ...echoJobConfig({
+        jobId: run.jobId,
+        customerId: run.customerId,
+        batchSize: 1,
+        roundSize: 1,
+        items: [],
+        correlationId: run.correlationId,
+      }),
+      data: { devices: [{ d2: {} }, { d1: {} }] },
+    },
+    1_000_000,
+  );
+  const began = await beginRun(run);
+  assert.deepEqual(await splitRun(run, began.executionId), {
+    batches: [0, 1],
+    steps: ['updateApiData', 'updateEntityCache'],
+    after: [],
+  });
+
+  const wrong = await scenario({
+    writeConfig: false,
+    items: [],
+    batchSize: 1,
+    add: { dataKey: 'devices' },
+  });
+  await wrong.store.writeJson(
+    `${wrong.jobId}/jobConfig.json`,
+    {
+      ...echoJobConfig({
+        jobId: wrong.jobId,
+        customerId: wrong.customerId,
+        batchSize: 1,
+        roundSize: 1,
+        items: [],
+        correlationId: wrong.correlationId,
+      }),
+      data: { devices: ['d2', 'd1'] },
+    },
+    1_000_000,
+  );
+  const wrongBegan = await beginRun(wrong);
+  assert.deepEqual(await refusal(splitRun(wrong, wrongBegan.executionId)), {
+    statusCode: 409,
+    code: 'job-config-mismatch',
+  });
 });

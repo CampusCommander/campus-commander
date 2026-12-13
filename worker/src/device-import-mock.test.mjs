@@ -684,6 +684,12 @@ async function exportSheet(rows) {
     context,
     files,
   );
+  // The frame writes each single-step answer before the next step, so `writeSheet` reads it.
+  await store.writeJson(
+    batchResultsPath(jobId, executionId, 'aggregateDataset', 0),
+    aggregate,
+    1 << 30,
+  );
   const sheet = await definition.handlers.writeSheet.run(context, files);
   const [spreadsheetId] = Object.keys(sheet.success[0] ?? {});
   const facts = sheet.success[0]?.[spreadsheetId];

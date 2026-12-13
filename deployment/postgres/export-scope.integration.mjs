@@ -1010,7 +1010,7 @@ export async function qualifyExportScope({
           exceptions: [],
         });
         const explicitTargets = starts.at(-1).data.devices;
-        assert.deepEqual(explicitTargets, ['s1b8-dev-u1a']);
+        assert.deepEqual(explicitTargets, [{ 's1b8-dev-u1a': {} }]);
         assert.equal(explicit.rows, 1);
         assert.equal(
           explicit.omittedCount,
@@ -1026,7 +1026,10 @@ export async function qualifyExportScope({
           exceptions: [],
         });
         const allTargets = starts.at(-1).data.devices;
-        assert.deepEqual(allTargets.sort(), ['s1b8-dev-u1a', 's1b8-dev-u1b']);
+        assert.deepEqual(
+          allTargets.map((item) => Object.keys(item)[0]).sort(),
+          ['s1b8-dev-u1a', 's1b8-dev-u1b'],
+        );
         assert.equal(everything.rows, 2);
         assert.equal(
           everything.omittedCount,
@@ -1034,7 +1037,7 @@ export async function qualifyExportScope({
           'The select-all export counts the U2 devices and no other device.',
         );
         assert.equal(
-          allTargets.includes('s1b8-dev-u3a'),
+          allTargets.some((item) => 's1b8-dev-u3a' in item),
           false,
           'A device outside the read scope is never a target.',
         );
