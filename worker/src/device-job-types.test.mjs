@@ -4,6 +4,7 @@ import {
   JOB_RESULT_FILE_LIMITS,
   JOB_RESULT_REASON_MAX_BYTES,
 } from '@campus/application-contracts';
+import { BatchServiceError } from '@campus/google-connection';
 import { deviceJobTypes } from './device-job-types.ts';
 import { JOB_TYPES, defineJobTypes } from './job-types.ts';
 
@@ -1143,6 +1144,44 @@ test('issueCommands sends nothing through a replaced connection', async () => {
   );
   assert.equal(reader.calls.length, 0);
   assert.equal(arrays.failure[0].d1.error, 'connection-changed');
+});
+
+test('R2: a poll keeps the answers that arrived before a Google condition', async () => {
+  const reader = readerOf({
+    deviceCommands: async (polls, options) => {
+      options.onSend([polls[0].deviceId]);
+      options.onResponse({
+        id: polls[0].deviceId,
+        outcome: {
+          kind: 'success',
+          page: commandObservation({
+            commandId: polls[0].commandId,
+            state: 'EXECUTED_BY_CLIENT',
+            result: 'SUCCESS',
+            executedAt: stamp.toISOString(),
+          }),
+        },
+      });
+      options.onSend([polls[1].deviceId]);
+      throw new BatchServiceError(
+        'malformed-response',
+        'The multipart answer is malformed.',
+      );
+    },
+  });
+  const { dependencies } = dependenciesOf({ reader });
+  const command = commandOf(deviceJobTypes(dependencies));
+  const arrays = await command.handlers.pollCommands.poll(
+    {
+      success: [],
+      failure: [],
+      issued: [issuedEntry('d1'), issuedEntry('d2')],
+    },
+    { ...contextOf({ step: 'pollCommands' }), round: 0 },
+  );
+  // The answer that arrived before the condition stays, and the unanswered item waits a round.
+  assert.deepEqual(arrays.success.map((entry) => Object.keys(entry)[0]), ['d1']);
+  assert.deepEqual(arrays.issued.map((entry) => Object.keys(entry)[0]), ['d2']);
 });
 
 test('G2: pollCommands never issues a command', async () => {

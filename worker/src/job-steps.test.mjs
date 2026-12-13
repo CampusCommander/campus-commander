@@ -3029,6 +3029,43 @@ test('a poll round records a round file and a repeated call reads it', async () 
   assert.equal(run.calls.poll.length, calls + 1);
 });
 
+test('a failed poll round write leaves no file, and the retry writes it', async () => {
+  const run = await pollScenario({ script: { pollCommands: settleOne } });
+  const { executionId } = await beginRun(run);
+  await splitRun(run, executionId);
+  await batchCall(run, executionId, 'issueCommands', 0, 0);
+  await batchCall(run, executionId, 'issueCommands', 1, 0);
+  const write = run.store.writeJson.bind(run.store);
+  run.store.writeJson = async (path, value, max) => {
+    if (path.includes('.round')) throw new Error('The store is down.');
+    return write(path, value, max);
+  };
+  // A store failure stops the round with the 503 refusal and leaves no partial file.
+  await assert.rejects(
+    () => pollRun(run, executionId, 0, 0),
+    (error) => {
+      assert.equal(error.statusCode, 503);
+      assert.equal(error.code, 'job-step-unavailable');
+      return true;
+    },
+  );
+  assert.equal(
+    await run.store.exists(
+      batchResultsRoundPath(run.jobId, executionId, 'pollCommands', 0, 1),
+    ),
+    false,
+  );
+  // A retry at the next attempt reads the input again and writes the round (a GET is safe).
+  run.store.writeJson = write;
+  await pollRun(run, executionId, 0, 1);
+  assert.equal(
+    await run.store.exists(
+      batchResultsRoundPath(run.jobId, executionId, 'pollCommands', 0, 1),
+    ),
+    true,
+  );
+});
+
 test('an at-least-once poll after the execution ended answers done and writes nothing', async () => {
   const run = await pollScenario({ script: { pollCommands: settleAll } });
   const { executionId } = await beginRun(run);
