@@ -16,8 +16,6 @@ import { deviceUpdateConfirmRequestSchema } from '@campus/application-contracts'
 import { GoogleDeviceReader } from '@campus/google-connection';
 import { AuthGuard, type AuthenticatedRequest } from '../auth/auth.guard';
 import { AuthService } from '../auth/auth.service';
-import { logSwallowedError } from '../error-log';
-import { JobService } from '../jobs/job-service';
 import { requireDeviceUpdateActions } from './device-updates-actions';
 import { DeviceFreshReadService } from './device-fresh-read.service';
 import { DeviceOrgUnitTreeRoute } from './device-org-unit-tree';
@@ -48,7 +46,6 @@ export class DeviceUpdatesController {
   private readonly auth: AuthService;
   private readonly writeAccess: DeviceWriteAccessRoutes;
   private readonly orgUnits: DeviceOrgUnitTreeRoute;
-  private readonly jobs: JobService;
   private readonly freshRead: DeviceFreshReadService;
 
   constructor(
@@ -56,7 +53,6 @@ export class DeviceUpdatesController {
     updates: DeviceUpdatesService,
     auth: AuthService,
     access: DeviceWriteAccessService,
-    jobs: JobService,
     freshRead: DeviceFreshReadService,
   ) {
     this.devices = devices;
@@ -77,7 +73,6 @@ export class DeviceUpdatesController {
       read: (credential, customerId, signal) =>
         reader.readOrgUnitTree(credential, customerId, signal),
     });
-    this.jobs = jobs;
     this.freshRead = freshRead;
   }
 
@@ -196,18 +191,8 @@ export class DeviceUpdatesController {
       input,
     );
     if (result.existing) response.status(200);
-    // After the commit, run the dispatcher (design section 4.1). A missed run repeats on the next
-    // tick.
-    if (!result.existing)
-      await this.jobs
-        .dispatchBatches(current.customerId)
-        .catch((failure: unknown) =>
-          logSwallowedError(
-            'DeviceUpdatesController',
-            failure,
-            request.correlationId,
-          ),
-        );
+    // The start of a new-model job ran inside the confirmation, after its commit (slice 6a scope
+    // item 9). A replayed confirmation starts nothing.
     return result.receipt;
   }
 }

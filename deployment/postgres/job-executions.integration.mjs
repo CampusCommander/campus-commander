@@ -119,6 +119,13 @@ export async function qualifyJobExecutions({ runtime, migrator }) {
     seeded.connection = true;
   }
   const customerId = connection;
+  // The start path repeats the active-connection check after its last lock (slice 7a, 043), so the
+  // suite runs against an active connection and restores the previous state for later suites.
+  const connectionState = await adminRow(
+    'SELECT active FROM cc.google_connection WHERE singleton',
+  );
+  if (connectionState?.active !== true)
+    await admin('UPDATE cc.google_connection SET active=true WHERE singleton');
 
   async function principal(label) {
     const id = randomUUID();
@@ -2642,6 +2649,9 @@ export async function qualifyJobExecutions({ runtime, migrator }) {
       async () => {
         await grant(requester, 'devices:bulk-actions');
         await grant(requester, 'devices:write');
+        // Slice 7a replaced the type admission with the asset coverage of the type's
+        // `coverage_action`, so the write types need the device read coverage (migration 044).
+        await grant(requester, 'devices:read');
         const settings = (
           await adminRow('SELECT cc.job_settings($1,$2) AS result', [
             customerId,
@@ -2693,10 +2703,11 @@ export async function qualifyJobExecutions({ runtime, migrator }) {
     );
 
     await check(
-      'G11: cc.create_job refuses a disabled principal, another version, and a missing start grant',
+      'G11: cc.create_job refuses a disabled principal, another version, and a missing start coverage',
       async () => {
         await grant(requester, 'devices:bulk-actions');
         await grant(requester, 'devices:write');
+        await grant(requester, 'devices:read');
         const before = await jobCount();
         await admin(
           'UPDATE cc.application_principals SET enabled=false WHERE id=$1',
@@ -2709,7 +2720,8 @@ export async function qualifyJobExecutions({ runtime, migrator }) {
         );
         await rejectCode(createJob({ version: 2 }), '22023');
         await rejectCode(createJob({ version: 0 }), '22023');
-        // The type needs both write grants. One of the pair is not enough.
+        // The type admission reads the device read coverage, not the write grant pair. A principal
+        // with write grants and no read coverage is refused.
         const half = await principal('half');
         await grant(half, 'devices:bulk-actions');
         await rejectCode(createJob({ actor: half }), '22023');
@@ -2737,13 +2749,11 @@ export async function qualifyJobExecutions({ runtime, migrator }) {
       async () => {
         await grant(requester, 'devices:bulk-actions');
         await grant(requester, 'devices:write');
+        await grant(requester, 'devices:read');
         const before = await jobCount();
-        for (const type of [
-          'deviceStatus',
-          'deviceCommand',
-          'device-export',
-          'DeviceUpdate',
-        ]) {
+        // Slice 6a registers `deviceStatus` in `cc.job_type_kinds` (migration 044), so the refusal
+        // list holds the types that no family owns yet.
+        for (const type of ['deviceCommand', 'device-export', 'DeviceUpdate']) {
           await rejectDetail(createJob({ type }), 'job-type-unavailable');
         }
         assert.equal(
@@ -2752,8 +2762,8 @@ export async function qualifyJobExecutions({ runtime, migrator }) {
           'a refused type writes no job row',
         );
         const rows = await admin(
-          'SELECT count(*)::int AS n FROM cc.jobs WHERE type IS NOT NULL AND type<>$1',
-          ['deviceUpdate'],
+          `SELECT count(*)::int AS n FROM cc.jobs
+            WHERE type IS NOT NULL AND type NOT IN ('deviceUpdate','deviceStatus')`,
         );
         assert.equal(rows[0].n, 0, 'no other type reaches a job row');
         // The rows are those that the API registers: the write type of slice 6, the two sync
@@ -2772,6 +2782,19 @@ export async function qualifyJobExecutions({ runtime, migrator }) {
             coverage_action: 'devices:read',
           },
           {
+            type: 'deviceStatus',
+            kind: 'device-status',
+            entity_type: 'device',
+            display_prefix: 'STS',
+            // The action grant differs by action, so the begin and finish checks of the
+            // confirmation hold it and the type row needs the bulk grant only (044).
+            start_permissions: ['devices:bulk-actions'],
+            cancel_permission: 'jobs:manage',
+            // Slice 7a merged first, so this family sets the coverage action of its types (the
+            // eng-lead ruling of 2026-12-12 14:50): the device read whose coverage admits a start.
+            coverage_action: 'devices:read',
+          },
+          {
             type: 'deviceSync',
             kind: 'inventory-refresh',
             entity_type: 'device',
@@ -2787,7 +2810,7 @@ export async function qualifyJobExecutions({ runtime, migrator }) {
             display_prefix: 'UPD',
             start_permissions: ['devices:bulk-actions', 'devices:write'],
             cancel_permission: 'jobs:manage',
-            coverage_action: null,
+            coverage_action: 'devices:read',
           },
           {
             type: 'userFullSync',
@@ -4417,6 +4440,10 @@ export async function qualifyJobExecutions({ runtime, migrator }) {
       await admin('DELETE FROM cc.google_credentials WHERE id=$1', [
         seeded.credential,
       ]).catch(() => undefined);
+    } else if (connectionState?.active !== true) {
+      await admin(
+        'UPDATE cc.google_connection SET active=false WHERE singleton',
+      ).catch(() => undefined);
     }
     for (const id of principals.splice(0).reverse()) {
       await admin('DELETE FROM cc.application_grants WHERE principal_id=$1', [

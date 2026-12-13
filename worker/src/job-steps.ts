@@ -1,4 +1,8 @@
 import {
+  JOB_BATCH_INPUT_MAX_BYTES,
+  JOB_RESULTS_MAX_BYTES,
+} from '@campus/application-contracts';
+import {
   JobFileExistsError,
   JobFileNotFoundError,
   batchPath,
@@ -22,6 +26,7 @@ import type {
   JobStepArrays,
   JobStepContext,
   JobTypeDefinition,
+  JobVerifyStep,
 } from './job-types';
 import { finishedFailure, JobListFailure } from './job-types';
 
@@ -34,9 +39,25 @@ import { finishedFailure, JobListFailure } from './job-types';
 /** The batched step names of the frame. `begin`, `split`, and `finalize` are frame steps. */
 export type JobBatchedStepName = Exclude<JobStepName, 'split' | 'finalize'>;
 
-const maximumJobConfigBytes = 64 * 1024 * 1024;
-const maximumBatchFileBytes = 64 * 1024 * 1024;
-const maximumResultsFileBytes = 256 * 1024 * 1024;
+/**
+ * The jobConfig cap. Review R4 aligns the reader with the API writer: both use the largest one-batch
+ * input bound of the shared contracts, so a raised bound moves the writer and the reader together.
+ * A file above the cap answers 503 and the batch retries, as a storage fault does.
+ */
+const maximumJobConfigBytes = JOB_BATCH_INPUT_MAX_BYTES;
+/**
+ * The batch-file cap. Review round 2 R4b: the whole-job input bound admits a jobConfig whose
+ * escaping expands past 64 MiB, and one batch of that file is still smaller than the whole file.
+ * The writer and every reader use the same shared bound, so an admitted batch always loads.
+ */
+const maximumBatchFileBytes = JOB_BATCH_INPUT_MAX_BYTES;
+/**
+ * The aggregate results-file cap (review rounds 3 R4c and 4 R4d). The start path refuses a job
+ * whose own bound exceeds this one, the frame writes under it, and every reader reads under it.
+ * The shared contract sets it to the string capacity of the runtime, because one `JSON.stringify`
+ * call serializes and one `toString` decodes the whole document (review round 4 R4d).
+ */
+const maximumResultsFileBytes = JOB_RESULTS_MAX_BYTES;
 /** The page limit of a listing. The Google readers stop at the same number (`maximumPages`). */
 const maximumListingPages = 10_000;
 
@@ -395,6 +416,8 @@ export class JobStepFrame implements JobStepRunner {
         handler,
         context,
       );
+    if ('verify' in handler)
+      return await this.verifyBatch(request, definition, handler, context);
     if (!('apply' in handler)) throw new JobStepError(409, 'step-unknown');
     return await this.cacheBatch(request, definition, handler, context);
   }
@@ -492,6 +515,65 @@ export class JobStepFrame implements JobStepRunner {
     } catch (error) {
       // The Kestra runtime repeats this task with the same attempt, so a failed owner gives the
       // claim back before it answers (review round 1, R1). A live duplicate never reaches here.
+      await this.release(request);
+      throw error;
+    }
+  }
+
+  /**
+   * Design 6.2 step 2a, slice 6a scope item 1. The verify step reads its input file, settles the
+   * items, and writes its complete answer. The claim, the fence, the existing-file finish, and the
+   * publication follow `cacheBatch`; the answer must hold each input entity ID exactly once.
+   */
+  private async verifyBatch(
+    request: JobStepBatchRequest,
+    definition: JobTypeDefinition,
+    handler: JobVerifyStep,
+    context: JobStepContext,
+  ): Promise<JobStepBatchAnswer> {
+    const inputPath = batchResultsPath(
+      request.jobId,
+      request.executionId,
+      handler.input,
+      request.batch,
+    );
+    if (!(await this.options.store.exists(inputPath)))
+      throw new JobStepError(409, 'step-input-missing');
+    const finalPath = batchResultsPath(
+      request.jobId,
+      request.executionId,
+      request.step,
+      request.batch,
+    );
+    const claim = await this.claim(request);
+    const recorded = recordedAnswer(claim);
+    if (recorded) return recorded;
+    if (claim['outcome'] === 'stale') return zeroAnswer();
+    if (!('publication' in claim)) {
+      // The same released-claim recovery as the external and cache steps (review round 1, R1).
+      const recovery = await this.recover(request);
+      if (recovery === 'ended') return await this.endedBatch(request);
+      if (recovery !== 'recovered') throw new JobStepError(409, 'step-busy');
+    }
+    try {
+      // An existing verify result finishes the batch without a second handler call (guard G3).
+      if (await this.options.store.exists(finalPath))
+        return await this.finishBatch(
+          request,
+          await this.readArrays(finalPath),
+          outcomeOf,
+        );
+      const input = await this.readArrays(inputPath);
+      // The requested values come from the batch items of the job, because a failure entry of the
+      // data step holds the reason codes only (design 5.5).
+      const data = await this.batchItems(request, definition);
+      const verified = await handler.verify(input, data, context);
+      if (!sameEntityIds(input, verified))
+        throw new JobStepError(409, 'step-output-mismatch');
+      return await this.finishBatch(request, verified, outcomeOf);
+    } catch (error) {
+      // The same ownership release as the external and cache steps: the repeated attempt claims
+      // again (review round 1, R1).
       await this.release(request);
       throw error;
     }
@@ -1240,7 +1322,6 @@ export class JobStepFrame implements JobStepRunner {
     completedBatches: number;
     failedBatches: number;
   }> {
-    const dataStep = definition.steps[0] as JobStepName;
     const arrays: JobStepArrays = { success: [], failure: [] };
     let completedBatches = 0;
     let failedBatches = 0;
@@ -1262,49 +1343,117 @@ export class JobStepFrame implements JobStepRunner {
         if (file.failure.length > 0) failedBatches += 1;
         continue;
       }
-      failedBatches += 1;
-      const batchFile = batchPath(
-        request.jobId,
-        request.executionId,
-        dataStep,
-        batch,
-      );
-      let batchItems: readonly JobItem[];
-      if (definition.dataKey !== undefined)
-        batchItems = (await this.options.store.exists(batchFile))
-          ? batchFileItems(
-              await this.options.store.readJson(
-                batchFile,
-                maximumBatchFileBytes,
-              ),
-              definition.dataKey,
+      // Review round 3, R7. A write type names the step that records its per-item outcomes. When
+      // the result step stopped before writing this batch, those recorded outcomes stand in: a
+      // confirmed Google success stays a success, and an `unknown` stays `unknown` instead of
+      // becoming `interrupted`. An item with no recorded entry never reached Google.
+      const recorded =
+        definition.recordedOutcomeStep === undefined
+          ? null
+          : await this.recordedArrays(
+              request,
+              definition.recordedOutcomeStep,
               batch,
-            )
-          : items.slice(
-              batch * config.batchSize,
-              (batch + 1) * config.batchSize,
             );
-      else if (definition.failedBatchItems)
-        // A file-planned type recovers the entity IDs from its own batch plan (review round 1,
-        // R8): its listing pages, never a batch file or the empty jobConfig data.
-        batchItems = await definition.failedBatchItems({
-          jobId: request.jobId,
-          executionId: request.executionId,
-          customerId: request.customerId,
+      if (recorded !== null) {
+        completedBatches += 1;
+        arrays.success.push(...recorded.success);
+        arrays.failure.push(...recorded.failure);
+        const recordedIds = new Set<string>();
+        for (const entry of [...recorded.success, ...recorded.failure])
+          recordedIds.add(entityId(entry));
+        const batchItems = await this.batchItemsAt(
+          request,
+          config,
+          definition,
           batch,
-          store: this.options.store,
-        });
-      else
-        batchItems = items.slice(
-          batch * config.batchSize,
-          (batch + 1) * config.batchSize,
+          items,
         );
+        // A batch without a final file is interrupted, or cancelled by request (Kestra spike).
+        const code = cancelRequested ? 'cancelled' : 'interrupted';
+        let batchFailed = recorded.failure.length > 0;
+        for (const item of batchItems) {
+          const id = entityId(item);
+          if (recordedIds.has(id)) continue;
+          arrays.failure.push({ [id]: { error: code } });
+          batchFailed = true;
+        }
+        if (batchFailed) failedBatches += 1;
+        continue;
+      }
+      failedBatches += 1;
+      const batchItems = await this.batchItemsAt(
+        request,
+        config,
+        definition,
+        batch,
+        items,
+      );
       // A batch without a final file is interrupted, or cancelled by request (Kestra spike).
       const code = cancelRequested ? 'cancelled' : 'interrupted';
       for (const item of batchItems)
         arrays.failure.push({ [entityId(item)]: { error: code } });
     }
     return { arrays, completedBatches, failedBatches };
+  }
+
+  /** The batch items of one batch, from its batch file or from the job data (review R7). */
+  private async batchItemsAt(
+    request: JobStepFinalizeRequest,
+    config: JobConfig,
+    definition: JobTypeDefinition,
+    batch: number,
+    items: readonly JobItem[],
+  ): Promise<JobItem[]> {
+    const dataStep = definition.steps[0] as JobStepName;
+    const batchFile = batchPath(
+      request.jobId,
+      request.executionId,
+      dataStep,
+      batch,
+    );
+    if (definition.dataKey === undefined) {
+      // A file-planned type recovers the entity IDs from its own batch plan (review round 1, R8):
+      // its listing pages, never a batch file or the empty jobConfig data.
+      if (definition.failedBatchItems)
+        return [
+          ...(await definition.failedBatchItems({
+            jobId: request.jobId,
+            executionId: request.executionId,
+            customerId: request.customerId,
+            batch,
+            store: this.options.store,
+          })),
+        ];
+      return items.slice(
+        batch * config.batchSize,
+        (batch + 1) * config.batchSize,
+      );
+    }
+    return (await this.options.store.exists(batchFile))
+      ? batchFileItems(
+          await this.options.store.readJson(batchFile, maximumBatchFileBytes),
+          definition.dataKey,
+          batch,
+        )
+      : items.slice(batch * config.batchSize, (batch + 1) * config.batchSize);
+  }
+
+  /** The recorded outcome of one step for one batch, or null when that step wrote no file. */
+  private async recordedArrays(
+    request: JobStepFinalizeRequest,
+    step: JobStepName,
+    batch: number,
+  ): Promise<JobStepArrays | null> {
+    const path = batchResultsPath(
+      request.jobId,
+      request.executionId,
+      step,
+      batch,
+    );
+    return (await this.options.store.exists(path))
+      ? await this.readArrays(path)
+      : null;
   }
 
   /** The batch counts of the declared result step, for a finish hook after a recovered summary. */
@@ -1902,6 +2051,26 @@ function statusFor(arrays: JobStepArrays): string {
 
 function sameJson(left: unknown, right: unknown): boolean {
   return canonical(left) === canonical(right);
+}
+
+/**
+ * True when a verify answer holds each entity ID of its input exactly once, and no other ID
+ * (guard G5). A dropped or repeated ID refuses the batch, so the results file never loses an item.
+ */
+function sameEntityIds(input: JobStepArrays, output: JobStepArrays): boolean {
+  const expected = new Set<string>();
+  for (const entry of [...input.success, ...input.failure]) {
+    const id = entityId(entry);
+    if (expected.has(id)) return false;
+    expected.add(id);
+  }
+  const answered = new Set<string>();
+  for (const entry of [...output.success, ...output.failure]) {
+    const id = entityId(entry);
+    if (!expected.has(id) || answered.has(id)) return false;
+    answered.add(id);
+  }
+  return answered.size === expected.size;
 }
 
 function canonical(value: unknown): string {

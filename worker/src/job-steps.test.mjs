@@ -26,10 +26,15 @@
  */
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { readdir, readFile, rm, mkdtemp } from 'node:fs/promises';
+import { readdir, readFile, rm, mkdtemp, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, before, test } from 'node:test';
+import {
+  JOB_RESULT_FILE_LIMITS,
+  JOB_RESULTS_MAX_BYTES,
+  jobResultsUpperBound,
+} from '@campus/application-contracts';
 import {
   JOB_STEP_NAMES,
   createJobFileStore,
@@ -41,6 +46,7 @@ import {
 } from '@campus/job-files';
 import { JobStepError, JobStepFrame } from './job-steps.ts';
 import { JOB_TYPES, JobListFailure } from './job-types.ts';
+import { deviceJobTypes } from './device-job-types.ts';
 import {
   ECHO_DATA_KEY,
   ECHO_TYPE,
@@ -372,6 +378,29 @@ function fakeDatabase(rows) {
         writes += 1;
         return { outcome: status, publication: { revision: writes } };
       }
+      case 'read_job_step_connection': {
+        // The device family reads the live connection before every Google call (slice 6a).
+        const [customerId, executionId] = values;
+        executionOf(customerId, executionId);
+        return {
+          outcome: 'ready',
+          generation: 1,
+          credentialId: '66666666-6666-4666-8666-666666666666',
+          envelope: { format: 1 },
+          delegatedSubject: 'admin@example.org',
+          jobBatchSize: 1000,
+          googleBatchLimit: 250,
+          quotaTimeLimitSeconds: 900,
+          quotaMaxWaitSeconds: 60,
+        };
+      }
+      case 'apply_device_job_values': {
+        // The cache step of the device family. The fixture publishes nothing, so the frame answers
+        // the applied count and no publication.
+        const [customerId, executionId, , entities] = values;
+        executionOf(customerId, executionId);
+        return { applied: JSON.parse(entities).length, publication: null };
+      }
       case 'finalize_job_execution': {
         const [
           customerId,
@@ -623,6 +652,99 @@ test('begin answers the execution and a repeat answers the same row', async () =
   assert.deepEqual(second, first);
   assert.equal(run.database.countOf('begin_job_execution'), 2);
   assert.equal(run.database.executions.size, 1);
+});
+
+test('R4: the frame loads a jobConfig above 64 MiB under the shared contract cap', async () => {
+  // A supported device confirmation can exceed the old 64 MiB cap. The frame reads the same shared
+  // bound as the API writer, so the file loads and the split runs (review round 1 R4).
+  const run = await scenario({
+    writeConfig: false,
+    items: [echoItem(1)],
+    batchSize: 1,
+  });
+  const padding = 'x'.repeat(65 * 1024 * 1024);
+  await run.store.writeJson(
+    `${run.jobId}/jobConfig.json`,
+    {
+      type: ECHO_TYPE,
+      createdBy: 'echo-fixture',
+      createdOn: new Date().toISOString(),
+      // The padding rides in the options, so the batch files stay small while the jobConfig does not.
+      options: { roundSize: 1, padding },
+      data: { [ECHO_DATA_KEY]: [echoItem(1)] },
+      jobId: run.jobId,
+      customerId: run.customerId,
+      batchSize: 1,
+      correlationId: run.correlationId,
+    },
+    300 * 1024 * 1024,
+  );
+  const began = await beginRun(run);
+  assert.deepEqual(await splitRun(run, began.executionId), {
+    batches: [0],
+    steps: ['updateApiData', 'updateEntityCache'],
+    tail: [],
+  });
+});
+
+test('R4b: a schema-valid batch above 64 MiB splits and loads under the shared bound', async () => {
+  // Review round 2 R4b. Three 4,096-character field baselines per device and 1,000 devices expand
+  // past 64 MiB once JSON escapes the control characters. The whole-job input bound admits the
+  // jobConfig, so the batch file of that job must also be written and read under the shared bound.
+  const baseline = '\u0001'.repeat(4096);
+  const items = [];
+  for (let index = 0; index < 1000; index += 1) {
+    const id = `dev-${String(index).padStart(4, '0')}`;
+    items.push({
+      [id]: {
+        annotatedLocation: baseline,
+        annotatedUser: baseline,
+        notes: baseline,
+      },
+    });
+  }
+  const run = await scenario({ writeConfig: false, items, batchSize: 1000 });
+  await run.store.writeJson(
+    `${run.jobId}/jobConfig.json`,
+    echoJobConfig({
+      jobId: run.jobId,
+      customerId: run.customerId,
+      batchSize: 1000,
+      roundSize: 1000,
+      items,
+      correlationId: run.correlationId,
+    }),
+    300 * 1024 * 1024,
+  );
+  const began = await beginRun(run);
+  assert.deepEqual(await splitRun(run, began.executionId), {
+    batches: [0],
+    steps: ['updateApiData', 'updateEntityCache'],
+    tail: [],
+  });
+  // The batch file itself is above the old frame cap.
+  const batchBytes = (
+    await stat(
+      join(
+        location,
+        'jobs',
+        batchPath(run.jobId, began.executionId, 'updateApiData', 0),
+      ),
+    )
+  ).size;
+  assert.ok(
+    batchBytes > 64 * 1024 * 1024,
+    `the batch file holds ${batchBytes} bytes`,
+  );
+  // The batch call reads that file and settles every item.
+  assert.deepEqual(
+    await batchCall(run, began.executionId, 'updateApiData', 0, 0),
+    {
+      outcome: 'succeeded',
+      successCount: 1000,
+      failureCount: 0,
+    },
+  );
 });
 
 test('begin refuses an unregistered type without creating an execution', async () => {
@@ -2908,4 +3030,708 @@ test('R9: an applied battery change joins the entry of its device and counts onc
     cached: true,
     battery: { status: 'reported', capacityPercent: 40 },
   });
+});
+
+/**
+ * The verify variant of the echo type: `verifyApiData` follows the data step (slice 6a scope item
+ * 1, design 6.2 step 2a). The handler answers what the test asks, so the frame rules show alone.
+ */
+function verifyType(spy, verify) {
+  const base = createEchoJobType(spy);
+  return {
+    ...base,
+    steps: ['updateApiData', 'verifyApiData'],
+    resultStep: 'verifyApiData',
+    handlers: {
+      updateApiData: base.handlers.updateApiData,
+      verifyApiData: verify,
+    },
+  };
+}
+
+test('the verify step reads its input, its batch items, and writes its answer', async () => {
+  const calls = [];
+  const verify = {
+    input: 'updateApiData',
+    async verify(input, data, context) {
+      calls.push({ input, data, step: context.step });
+      return input;
+    },
+  };
+  const run = await scenario({
+    definition: verifyType({ sent: [], applied: [], roundCalls: 0 }, verify),
+    items: [echoItem(1), echoItem(2)],
+  });
+  const begun = await beginRun(run);
+  await splitRun(run, begun.executionId);
+  await batchCall(run, begun.executionId, 'updateApiData', 0, 0);
+  const answer = await batchCall(run, begun.executionId, 'verifyApiData', 0, 0);
+  assert.equal(calls.length, 1);
+  // The input file holds the data step answer, in batch item order.
+  assert.deepEqual(
+    calls[0].input.success.map((item) => Object.keys(item)[0]),
+    ['echo-0001', 'echo-0002'],
+  );
+  // The requested values come from the batch items of the job, not from the input file.
+  assert.deepEqual(
+    calls[0].data.map((item) => Object.keys(item)[0]),
+    ['echo-0001', 'echo-0002'],
+  );
+  assert.equal(calls[0].step, 'verifyApiData');
+  assert.equal(answer.successCount, 2);
+  assert.equal(answer.failureCount, 0);
+  // The answer is the result step of the type, so finalize reads it.
+  const finalized = await finalizeRun(run, begun.executionId);
+  assert.equal(finalized.status, 'completed');
+  assert.equal(finalized.successCount, 2);
+  assert.equal(
+    await run.store.exists(resultsPath(run.jobId, begun.executionId)),
+    true,
+  );
+});
+
+test('G5: a verify answer that drops an ID refuses the batch', async () => {
+  const verify = {
+    input: 'updateApiData',
+    async verify(input) {
+      return { success: input.success.slice(0, 1), failure: [] };
+    },
+  };
+  const run = await scenario({
+    definition: verifyType({ sent: [], applied: [], roundCalls: 0 }, verify),
+  });
+  const begun = await beginRun(run);
+  await splitRun(run, begun.executionId);
+  await batchCall(run, begun.executionId, 'updateApiData', 0, 0);
+  const refused = await refusal(
+    batchCall(run, begun.executionId, 'verifyApiData', 0, 0),
+  );
+  assert.deepEqual(refused, {
+    statusCode: 409,
+    code: 'step-output-mismatch',
+  });
+  assert.equal(
+    await run.store.exists(
+      batchResultsPath(run.jobId, begun.executionId, 'verifyApiData', 0),
+    ),
+    false,
+  );
+});
+
+test('G5: a verify answer that adds an ID refuses the batch', async () => {
+  const verify = {
+    input: 'updateApiData',
+    async verify(input) {
+      return {
+        success: [...input.success, { 'echo-9999': { value: 'x' } }],
+        failure: [],
+      };
+    },
+  };
+  const run = await scenario({
+    definition: verifyType({ sent: [], applied: [], roundCalls: 0 }, verify),
+  });
+  const begun = await beginRun(run);
+  await splitRun(run, begun.executionId);
+  await batchCall(run, begun.executionId, 'updateApiData', 1, 0);
+  const refused = await refusal(
+    batchCall(run, begun.executionId, 'verifyApiData', 1, 0),
+  );
+  assert.deepEqual(refused, {
+    statusCode: 409,
+    code: 'step-output-mismatch',
+  });
+});
+
+test('a verify step without its input file writes nothing', async () => {
+  const calls = [];
+  const verify = {
+    input: 'updateApiData',
+    async verify(input, data) {
+      calls.push({ input, data });
+      return input;
+    },
+  };
+  const run = await scenario({
+    definition: verifyType({ sent: [], applied: [], roundCalls: 0 }, verify),
+  });
+  const begun = await beginRun(run);
+  await splitRun(run, begun.executionId);
+  const refused = await refusal(
+    batchCall(run, begun.executionId, 'verifyApiData', 1, 0),
+  );
+  assert.deepEqual(refused, {
+    statusCode: 409,
+    code: 'step-input-missing',
+  });
+  assert.equal(run.database.countOf('claim_job_execution_batch'), 0);
+  assert.deepEqual(calls, []);
+});
+
+test('a recorded verify answer finishes a repeated call without a second handler call', async () => {
+  let calls = 0;
+  const verify = {
+    input: 'updateApiData',
+    async verify(input) {
+      calls += 1;
+      return input;
+    },
+  };
+  const run = await scenario({
+    definition: verifyType({ sent: [], applied: [], roundCalls: 0 }, verify),
+  });
+  const begun = await beginRun(run);
+  await splitRun(run, begun.executionId);
+  await batchCall(run, begun.executionId, 'updateApiData', 0, 0);
+  const first = await batchCall(run, begun.executionId, 'verifyApiData', 0, 0);
+  const second = await batchCall(run, begun.executionId, 'verifyApiData', 0, 0);
+  // A repeat answers the recorded counts with no second handler call (guard G2).
+  assert.equal(first.outcome, 'succeeded');
+  assert.deepEqual(second, {
+    outcome: 'done',
+    successCount: first.successCount,
+    failureCount: first.failureCount,
+  });
+  assert.equal(calls, 1);
+});
+/**
+ * The device family on the frame (review round 3, R7). The two type definitions are production
+ * code; the Google reader, the credential, and the publication are doubles. The database is the
+ * fake of this file, which answers the two device functions.
+ */
+
+/** One device as the reader answers it. */
+const deviceOf = (over = {}) => ({
+  deviceId: 'dev-1',
+  serialNumber: 'SN-1',
+  model: 'Chromebook',
+  assetTag: null,
+  orgUnitPath: '/Schools/A',
+  lastContact: null,
+  annotatedLocation: null,
+  annotatedUser: null,
+  notes: null,
+  status: 'ACTIVE',
+  ...over,
+});
+
+/**
+ * The Google reader double. A device listed in `unknown` answers a transient part failure, which
+ * `classifyWrite` settles `unknown`. `readBack` answers `deviceStates`: `throw` leaves every
+ * read-back unsettled; `found` answers the device values.
+ */
+function deviceReaderOf({
+  unknown = [],
+  rejected = [],
+  rejectionReason = 'badRequest',
+  readBack = 'throw',
+} = {}) {
+  const calls = [];
+  return {
+    calls,
+    async patchDevices(credential, customer, writes, signal, options) {
+      calls.push({ name: 'patchDevices', writes });
+      const succeeded = new Map();
+      const failed = new Map();
+      for (const write of writes) {
+        if (unknown.includes(write.deviceId)) {
+          failed.set(write.deviceId, {
+            kind: 'transient',
+            status: 503,
+            reason: null,
+            attempts: { quota: 0, transient: 1 },
+            body: null,
+          });
+          continue;
+        }
+        if (rejected.includes(write.deviceId)) {
+          failed.set(write.deviceId, {
+            kind: 'rejected',
+            status: 400,
+            reason: rejectionReason,
+            attempts: { quota: 0, transient: 0 },
+            body: null,
+          });
+          continue;
+        }
+        const page = [deviceOf({ deviceId: write.deviceId, ...write.fields })];
+        succeeded.set(write.deviceId, page);
+        await options?.onResponse?.({
+          id: write.deviceId,
+          request: { id: write.deviceId },
+          attempts: { quota: 0, transient: 0 },
+          status: 200,
+          outcome: { kind: 'success', page },
+        });
+      }
+      return { succeeded, failed };
+    },
+    async changeDeviceStatus(credential, customer, changes, signal, options) {
+      calls.push({ name: 'changeDeviceStatus', changes });
+      const answers = [];
+      for (const change of changes) {
+        if (unknown.includes(change.deviceId)) {
+          answers.push({
+            deviceId: change.deviceId,
+            result: {
+              deviceId: change.deviceId,
+              outcome: 'unknown',
+              reason: 'invalid-response',
+              googleReason: null,
+            },
+            failure: null,
+          });
+          continue;
+        }
+        if (rejected.includes(change.deviceId)) {
+          answers.push({
+            deviceId: change.deviceId,
+            result: {
+              deviceId: change.deviceId,
+              outcome: 'failed',
+              reason: rejectionReason,
+              googleReason: rejectionReason,
+            },
+            failure: null,
+          });
+          continue;
+        }
+        const result = {
+          deviceId: change.deviceId,
+          outcome: 'succeeded',
+          reason: null,
+          googleReason: null,
+        };
+        answers.push({ deviceId: change.deviceId, result, failure: null });
+        await options?.onResponse?.({
+          id: change.deviceId,
+          request: { id: change.deviceId },
+          attempts: { quota: 0, transient: 0 },
+          status: 200,
+          outcome: { kind: 'success', page: [result] },
+        });
+      }
+      return { answers, parts: [] };
+    },
+    async deviceStates(credential, customer, ids) {
+      calls.push({ name: 'deviceStates', ids });
+      if (readBack === 'throw') throw new Error('the read-back did not answer');
+      return ids.map((id) => ({
+        deviceId: id,
+        status: 'found',
+        device: deviceOf({ deviceId: id, notes: 'Second note' }),
+      }));
+    },
+  };
+}
+
+/**
+ * One device job on the frame. The fake database answers the two device functions, and the type
+ * definitions are the production `deviceJobTypes` with doubles. `sleep` decides whether the
+ * verification wait answers.
+ */
+async function deviceScenario(over = {}) {
+  const type = over.type ?? 'deviceUpdate';
+  const jobId = randomUUID();
+  const customerId = 'C0stepfixture01';
+  const correlationId = randomUUID();
+  const batchSize = over.batchSize ?? 10;
+  const action =
+    over.action ?? (type === 'deviceUpdate' ? 'annotated-location' : 'disable');
+  const items =
+    over.items ??
+    (type === 'deviceUpdate'
+      ? [
+          { 'dev-1': { notes: { before: null, requested: 'New note' } } },
+          { 'dev-2': { notes: { before: null, requested: 'Second note' } } },
+        ]
+      : [
+          { 'dev-1': { status: { before: 'ACTIVE' } } },
+          { 'dev-2': { status: { before: 'ACTIVE' } } },
+        ]);
+  const options =
+    type === 'deviceUpdate'
+      ? {
+          action,
+          actionVersion: 1,
+          changes: [{ field: 'notes', mode: 'set', value: 'New note' }],
+          roundSize: 250,
+        }
+      : { action, deprovisionReason: null, roundSize: 250 };
+  const reader = deviceReaderOf(over.reader);
+  const dependencies = {
+    database: null,
+    credential: {
+      open: () => ({ subject: 'admin@example.org', accessToken: 'token' }),
+    },
+    reader,
+    publication: {
+      remove: async () => undefined,
+      increment: async () => undefined,
+      publish: async () => undefined,
+    },
+    now: () => new Date('2026-12-12T10:00:00.000Z'),
+    sleep: over.sleep ?? (async () => true),
+  };
+  const definitions = deviceJobTypes(dependencies);
+  const run = await scenario({
+    jobId,
+    type,
+    items,
+    batchSize,
+    config: {
+      type,
+      createdBy: 'device-fixture',
+      createdOn: '2026-12-12T09:59:00.000Z',
+      options,
+      data: { devices: items },
+      jobId,
+      customerId,
+      batchSize,
+      correlationId,
+    },
+    types: new Map(definitions.map((entry) => [entry.type, entry])),
+    now: () => new Date('2026-12-12T10:00:00.000Z'),
+  });
+  dependencies.database = run.database;
+  return { ...run, reader };
+}
+
+const resultsOf = (run, executionId) =>
+  run.store.readJson(resultsPath(run.jobId, executionId), 1_000_000);
+
+test('R7: finalization keeps the recorded write outcomes when verification wrote no file', async () => {
+  // Review round 3 R7. The write settled one success and one unknown, then the read-back wait
+  // refused. The errors branch must keep the confirmed success and the unknown outcome; the old
+  // summary relabelled both `interrupted`.
+  for (const type of ['deviceUpdate', 'deviceStatus']) {
+    const run = await deviceScenario({
+      type,
+      reader: { unknown: ['dev-2'] },
+      sleep: async () => false,
+    });
+    const begun = await beginRun(run);
+    await splitRun(run, begun.executionId);
+    const wrote = await batchCall(
+      run,
+      begun.executionId,
+      'updateApiData',
+      0,
+      0,
+    );
+    assert.equal(wrote.outcome, 'succeeded');
+    const verifyResult = batchResultsPath(
+      run.jobId,
+      begun.executionId,
+      'verifyApiData',
+      0,
+    );
+    const refused = await refusal(
+      batchCall(run, begun.executionId, 'verifyApiData', 0, 0),
+    );
+    assert.deepEqual(refused, {
+      statusCode: 503,
+      code: 'job-step-unavailable',
+    });
+    assert.equal(await run.store.exists(verifyResult), false);
+    const finalized = await finalizeRun(run, begun.executionId, true);
+    // The errors branch records the execution `failed` (slice 4); the entries below are the
+    // recorded write outcomes, not `interrupted`.
+    assert.deepEqual(finalized, {
+      status: 'failed',
+      successCount: 1,
+      failureCount: 1,
+    });
+    const file = await resultsOf(run, begun.executionId);
+    if (type === 'deviceUpdate') {
+      assert.deepEqual(file.success, [
+        {
+          'dev-1': {
+            notes: 'New note',
+            observedAt: '2026-12-12T10:00:00.000Z',
+          },
+        },
+      ]);
+      assert.deepEqual(file.failure, [
+        {
+          'dev-2': { error: 'unknown', googleStatus: 503, googleReason: null },
+        },
+      ]);
+    } else {
+      assert.deepEqual(file.success, [
+        {
+          'dev-1': {
+            status: 'DISABLED',
+            observedAt: '2026-12-12T10:00:00.000Z',
+          },
+        },
+      ]);
+      assert.deepEqual(file.failure, [
+        {
+          'dev-2': { error: 'unknown', googleStatus: null, googleReason: null },
+        },
+      ]);
+    }
+  }
+});
+
+test('R7: a cancel keeps the recorded outcomes and cancels only the unsent batch', async () => {
+  // The first batch recorded a success and an unknown before the cancel. The second batch never
+  // ran, so its item is `cancelled`. The recorded unknown stays unknown, not cancelled.
+  const items = [
+    { 'dev-1': { notes: { before: null, requested: 'New note' } } },
+    { 'dev-2': { notes: { before: null, requested: 'Second note' } } },
+    { 'dev-3': { notes: { before: null, requested: 'Third note' } } },
+  ];
+  const run = await deviceScenario({
+    items,
+    batchSize: 2,
+    reader: { unknown: ['dev-2'] },
+    sleep: async () => false,
+  });
+  const begun = await beginRun(run);
+  await splitRun(run, begun.executionId);
+  await batchCall(run, begun.executionId, 'updateApiData', 0, 0);
+  run.database.cancel(begun.executionId);
+  const finalized = await finalizeRun(run, begun.executionId, true);
+  assert.deepEqual(finalized, {
+    status: 'failed',
+    successCount: 1,
+    failureCount: 2,
+  });
+  const file = await resultsOf(run, begun.executionId);
+  assert.deepEqual(file.success, [
+    { 'dev-1': { notes: 'New note', observedAt: '2026-12-12T10:00:00.000Z' } },
+  ]);
+  assert.deepEqual(file.failure, [
+    { 'dev-2': { error: 'unknown', googleStatus: 503, googleReason: null } },
+    { 'dev-3': { error: 'cancelled' } },
+  ]);
+});
+
+test('R7: a verification that writes its file stays the result source', async () => {
+  // The control. Verification ran and wrote its result, which keeps one success and one unknown
+  // (the read-back did not answer). Finalization reads that file, not the recorded write outcomes.
+  for (const type of ['deviceUpdate', 'deviceStatus']) {
+    const run = await deviceScenario({ type, reader: { unknown: ['dev-2'] } });
+    const begun = await beginRun(run);
+    await splitRun(run, begun.executionId);
+    await batchCall(run, begun.executionId, 'updateApiData', 0, 0);
+    const verified = await batchCall(
+      run,
+      begun.executionId,
+      'verifyApiData',
+      0,
+      0,
+    );
+    assert.equal(verified.outcome, 'succeeded');
+    assert.equal(
+      await run.store.exists(
+        batchResultsPath(run.jobId, begun.executionId, 'verifyApiData', 0),
+      ),
+      true,
+    );
+    const finalized = await finalizeRun(run, begun.executionId, true);
+    assert.deepEqual(finalized, {
+      status: 'failed',
+      successCount: 1,
+      failureCount: 1,
+    });
+    const file = await resultsOf(run, begun.executionId);
+    assert.equal(file.success.length, 1);
+    // The verification entry of an unanswered read holds the code only, unlike the write entry
+    // that carries the Google status.
+    assert.deepEqual(file.failure, [{ 'dev-2': { error: 'unknown' } }]);
+  }
+});
+
+test('R7: a verification that settles the unknown keeps its settled success', async () => {
+  // The second control: the read-back answered the requested value, so the verify file holds two
+  // successes. Finalization reads it, and the recorded `unknown` of the write does not return.
+  const run = await deviceScenario({
+    reader: { unknown: ['dev-2'], readBack: 'found' },
+  });
+  const begun = await beginRun(run);
+  await splitRun(run, begun.executionId);
+  await batchCall(run, begun.executionId, 'updateApiData', 0, 0);
+  await batchCall(run, begun.executionId, 'verifyApiData', 0, 0);
+  await batchCall(run, begun.executionId, 'updateEntityCache', 0, 0);
+  const finalized = await finalizeRun(run, begun.executionId);
+  assert.deepEqual(finalized, {
+    status: 'completed',
+    successCount: 2,
+    failureCount: 0,
+  });
+  const file = await resultsOf(run, begun.executionId);
+  assert.deepEqual(
+    file.success.map((entry) => Object.keys(entry)[0]),
+    ['dev-1', 'dev-2'],
+  );
+});
+test('R4c: an admitted job writes aggregate results above the old 256 MiB cap', async () => {
+  // Review round 3 R4c. The admitted jobConfig bound is 273,884,276 bytes and the old results cap
+  // was 268,435,456 bytes, so a supported job can admit more than its own summary may hold. This
+  // fixture fills one value of every item to the 4,096-unit bound at the control-character escape
+  // width: 11,000 items admit 270 MB of jobConfig and write a results.json above the old cap.
+  const value = '\u0001'.repeat(4096);
+  const items = [];
+  for (let index = 0; index < 11_000; index += 1) {
+    items.push({ [`dev-${String(index).padStart(5, '0')}`]: { value } });
+  }
+  const run = await scenario({ writeConfig: false, items, batchSize: 1000 });
+  await run.store.writeJson(
+    `${run.jobId}/jobConfig.json`,
+    echoJobConfig({
+      jobId: run.jobId,
+      customerId: run.customerId,
+      batchSize: 1000,
+      roundSize: 1000,
+      items,
+      correlationId: run.correlationId,
+    }),
+    300 * 1024 * 1024,
+  );
+  // The admitted jobConfig and the expected result both sit at the shared bound. The result is
+  // above the old 256 MiB cap, so the old writer refused it.
+  const configBytes = (
+    await stat(join(location, 'jobs', `${run.jobId}/jobConfig.json`))
+  ).size;
+  assert.ok(
+    configBytes <= 273_884_276,
+    `the jobConfig holds ${configBytes} admitted bytes`,
+  );
+  const longSignal = () => AbortSignal.timeout(300_000);
+  const begun = await run.frame.run(
+    {
+      step: 'begin',
+      ...run.base,
+      kestraExecutionId: `kestra-${randomUUID()}`,
+    },
+    longSignal(),
+  );
+  const split = await run.frame.run(
+    { step: 'split', ...run.base, executionId: begun.executionId },
+    longSignal(),
+  );
+  assert.equal(split.batches.length, 11);
+  for (const batch of split.batches) {
+    const wrote = await run.frame.run(
+      {
+        step: 'updateApiData',
+        ...run.base,
+        executionId: begun.executionId,
+        batch,
+        attempt: 0,
+      },
+      longSignal(),
+    );
+    assert.equal(wrote.outcome, 'succeeded');
+    const applied = await run.frame.run(
+      {
+        step: 'updateEntityCache',
+        ...run.base,
+        executionId: begun.executionId,
+        batch,
+        attempt: 0,
+      },
+      longSignal(),
+    );
+    assert.equal(applied.outcome, 'succeeded');
+  }
+  const finalized = await run.frame.run(
+    { step: 'finalize', ...run.base, executionId: begun.executionId },
+    longSignal(),
+  );
+  assert.deepEqual(finalized, {
+    status: 'completed',
+    successCount: 11_000,
+    failureCount: 0,
+  });
+  const results = join(
+    location,
+    'jobs',
+    resultsPath(run.jobId, begun.executionId),
+  );
+  const resultsBytes = (await stat(results)).size;
+  assert.ok(
+    resultsBytes > 268_435_456,
+    `the results file holds ${resultsBytes} bytes above the old cap`,
+  );
+  const file = await run.store.readJson(
+    resultsPath(run.jobId, begun.executionId),
+    1_000_000_000,
+  );
+  assert.equal(file.status, 'completed');
+  assert.equal(file.success.length, 11_000);
+  assert.deepEqual(file.success[10_999], {
+    'dev-10999': { value },
+  });
+});
+
+test('R4d: produced failure results stay inside the admitted results bound', async () => {
+  // Review round 4 R4d and R4e. A write job whose Google refusals carry the widest reason
+  // produces one failure entry per item through the production classifier. The final results
+  // file must stay inside the bound that the start path admits for those items, and inside the
+  // string capacity of the one-string writer.
+  const reason = '\u0001'.repeat(1024);
+  const count = 2000;
+  for (const type of ['deviceUpdate', 'deviceStatus']) {
+    const items = Array.from({ length: count }, (_, index) => {
+      const id = `dev-${String(index).padStart(5, '0')}`;
+      return type === 'deviceUpdate'
+        ? { [id]: { notes: { before: null, requested: 'New note' } } }
+        : { [id]: { status: { before: 'ACTIVE' } } };
+    });
+    const ids = items.map((item) => Object.keys(item)[0]);
+    const run = await deviceScenario({
+      type,
+      items,
+      batchSize: 1000,
+      reader: { rejected: ids, rejectionReason: reason },
+    });
+    const bound = jobResultsUpperBound(items);
+    assert.ok(
+      bound <= JOB_RESULTS_MAX_BYTES,
+      `${type}: the admitted bound ${bound} exceeds the writer capacity`,
+    );
+    const begun = await beginRun(run);
+    await splitRun(run, begun.executionId);
+    for (let batch = 0; batch < 2; batch += 1) {
+      for (const step of [
+        'updateApiData',
+        'verifyApiData',
+        'updateEntityCache',
+      ]) {
+        const answer = await batchCall(run, begun.executionId, step, batch, 0);
+        assert.equal(answer.successCount, 0, `${type} ${step}`);
+        assert.equal(answer.failureCount, 1000, `${type} ${step}`);
+      }
+    }
+    const finalized = await finalizeRun(run, begun.executionId);
+    assert.deepEqual(finalized, {
+      status: 'failed',
+      successCount: 0,
+      failureCount: count,
+    });
+    const file = await run.store.readJson(
+      resultsPath(run.jobId, begun.executionId),
+      JOB_RESULTS_MAX_BYTES,
+    );
+    assert.equal(file.failure.length, count);
+    for (const entry of file.failure)
+      assert.ok(
+        Buffer.byteLength(JSON.stringify(entry), 'utf8') <=
+          JOB_RESULT_FILE_LIMITS.failureEntryBytes,
+        `${type}: one failure entry encodes above its allowance`,
+      );
+    const bytes = (
+      await stat(
+        join(location, 'jobs', resultsPath(run.jobId, begun.executionId)),
+      )
+    ).size;
+    assert.ok(
+      bytes <= bound,
+      `${type}: the results file holds ${bytes} bytes above the admitted bound ${bound}`,
+    );
+  }
 });

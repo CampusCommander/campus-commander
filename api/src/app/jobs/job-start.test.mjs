@@ -7,6 +7,10 @@ import { fileURLToPath } from 'node:url';
 import { after, before, test } from 'node:test';
 import { readFileSync } from 'node:fs';
 import esbuild from 'esbuild';
+import {
+  JOB_RESULT_FILE_LIMITS,
+  JOB_RESULTS_MAX_BYTES,
+} from '@campus/application-contracts';
 
 /**
  * The API start path of the job execution pattern (design 5.3 and 6.4, slice 5 scope item 6).
@@ -131,6 +135,9 @@ async function start(over = {}) {
     location,
     installerBatchConcurrency: over.installerBatchConcurrency ?? 6,
     workflows: over.workflows ?? new Map([[TYPE, WORKFLOW]]),
+    ...(over.maximumJobConfigBytes === undefined
+      ? {}
+      : { maximumJobConfigBytes: over.maximumJobConfigBytes }),
   });
   const input = {
     session,
@@ -193,9 +200,11 @@ test('the registry is a list that one family module extends', async () => {
   assert.equal(registry.JOB_WORKFLOWS.size, before);
 });
 
-test('G17: the start path is called by the refresh, the sync routes, and the follow-up', async () => {
-  // Slice 7b adds the two full sync routes and the Access follow-up to the one start path. A
-  // module registers the provider and calls nothing.
+test('G17: the entity refresh and the Access follow-up call JobStart.start', async () => {
+  // Slice 7a makes the sync-by-ID path live, and slice 7b adds the Access follow-up that starts
+  // one job of each full sync type. Every other holder names the class for injection only. The
+  // device write confirmation runs `create` inside its own transaction and `launch` after the
+  // commit (slice 6a), so it does not call the start composition.
   const root = fileURLToPath(new URL('../../', import.meta.url));
   const files = [];
   const walk = async (folder) => {
@@ -213,12 +222,33 @@ test('G17: the start path is called by the refresh, the sync routes, and the fol
     if (!source.includes('JobStart')) continue;
     const relative = file.slice(root.length);
     if (relative.endsWith('jobs/job-start.ts')) continue;
+    // The modules register the provider, and the confirmation switch holds its instance. The refresh,
+    // the Access follow-up, and the two sync routes call the start; every other holder only names
+    // the class for injection.
+    const isModule =
+      relative.endsWith('jobs/jobs.module.ts') ||
+      relative.endsWith('jobs/job-start.module.ts') ||
+      relative.endsWith('devices/devices.module.ts') ||
+      relative.endsWith('access/access.module.ts');
+    const isCaller =
+      relative.endsWith('entity-kit/entity-refresh.ts') ||
+      relative.endsWith('access/org-unit-refresh-port.ts') ||
+      relative.endsWith('devices/devices.service.ts') ||
+      relative.endsWith('users/users.service.ts');
+    assert.equal(
+      /new JobStart|JobStart\.start|\.start\(/.test(source) &&
+        !isModule &&
+        !isCaller,
+      false,
+      `${relative} reaches the start path`,
+    );
     callers.push(relative);
     if (/\.start\(/.test(source)) starters.push(relative);
   }
   assert.deepEqual(callers.sort(), [
     'app/access/access.module.ts',
     'app/access/org-unit-refresh-port.ts',
+    'app/devices/device-write-confirm.ts',
     'app/devices/devices.module.ts',
     'app/devices/devices.service.ts',
     'app/entity-kit/entity-refresh.ts',
@@ -297,6 +327,107 @@ test('G10: jobConfig holds the exact design 5.3 key set and the row batch size',
   // The batch size is the row value, never a constant.
   assert.equal(value.batchSize, 250);
   assert.equal(value.correlationId, CORRELATION);
+});
+
+test('R4: a supported jobConfig above 64 MiB writes under the shared contract cap', async () => {
+  // A supported device confirmation can exceed the old 64 MiB cap: the preview permits long field
+  // values and many targets. The writer now takes the shared batch input bound, and the worker
+  // reads the same bound (review round 1 R4).
+  const wide = 'x'.repeat(65 * 1024 * 1024);
+  const { service, input, location } = await start({
+    input: {
+      data: { devices: [{ d1: { notes: { before: wide, requested: null } } }] },
+    },
+  });
+  assert.equal(service.maximumJobConfigBytes, module.MAXIMUM_JOB_CONFIG_BYTES);
+  assert.ok(service.maximumJobConfigBytes > 64 * 1024 * 1024);
+  assert.ok(service.jobConfigBytes(input, CREATED_ON) > 64 * 1024 * 1024);
+  const answer = await service.start(input);
+  const { text, value } = await jobConfig(location, answer.jobId);
+  assert.ok(Buffer.byteLength(text, 'utf8') > 64 * 1024 * 1024);
+  assert.equal(value.data.devices[0].d1.notes.before.length, wide.length);
+});
+
+test('R4a: the capacity measure counts the newline that the store writes', async () => {
+  // The store writes `JSON.stringify(value) + '\n'` (`writeJson`). The preflight must measure those
+  // exact bytes: with the widest row values (a 36-character job ID, the batch size 1000, the
+  // 24-character created time) the answer equals the file size (review round 2 R4a).
+  const { service, input, location } = await start({
+    database: database((jobId) => created(jobId, { batchSize: 1000 }), []),
+  });
+  const answer = await service.start(input);
+  const { text } = await jobConfig(location, answer.jobId);
+  assert.ok(text.endsWith('\n'), 'the store writes the newline');
+  assert.equal(answer.jobId.length, 36);
+  assert.equal(
+    service.jobConfigBytes(input, CREATED_ON),
+    Buffer.byteLength(text, 'utf8'),
+  );
+});
+
+test('R4d: the results bound charges the admitted items against the string capacity', async () => {
+  // Review round 4 R4d. The frame serializes the whole results document into one string, so the
+  // start measures every admitted item against the string capacity of the runtime. A success
+  // entry repeats its item and adds the observation stamp; a failure entry holds the bounded
+  // reason strings only, so one item takes the larger of the two shapes.
+  const items = [
+    { d1: { notes: { before: null, requested: 'New note' } } },
+    { d2: { notes: { before: 'Old', requested: 'Newer note' } } },
+  ];
+  const { service, input } = await start({
+    input: { data: { devices: items }, targetCount: items.length },
+  });
+  assert.equal(module.MAXIMUM_JOB_RESULTS_BYTES, JOB_RESULTS_MAX_BYTES);
+  assert.equal(JOB_RESULTS_MAX_BYTES, 2 ** 29 - 24);
+  const encoded = (value) => Buffer.byteLength(JSON.stringify(value), 'utf8');
+  const expected =
+    JOB_RESULT_FILE_LIMITS.envelopeBytes +
+    items.reduce(
+      (sum, item) =>
+        sum +
+        Math.max(
+          encoded(item) + JOB_RESULT_FILE_LIMITS.successMetadataBytes,
+          JOB_RESULT_FILE_LIMITS.failureEntryBytes,
+        ),
+      0,
+    );
+  assert.equal(service.resultBytesUpperBound(input), expected);
+  // A data object without an item array takes the widest failure entry for every admitted item.
+  assert.equal(
+    service.resultBytesUpperBound({
+      ...input,
+      data: {},
+      targetCount: 1000,
+    }),
+    JOB_RESULT_FILE_LIMITS.envelopeBytes +
+      1000 * JOB_RESULT_FILE_LIMITS.failureEntryBytes,
+  );
+  // The reviewer's refusal shape: 50,000 status items whose Google refusal carries the widest
+  // reason stay below the capacity, because one failure entry holds the bounded strings only.
+  const statusItems = Array.from({ length: 50_000 }, (_, index) => ({
+    [`dev-${index}`]: { status: { before: 'ACTIVE' } },
+  }));
+  assert.ok(
+    service.resultBytesUpperBound({
+      ...input,
+      data: { devices: statusItems },
+      targetCount: statusItems.length,
+    }) <= module.MAXIMUM_JOB_RESULTS_BYTES,
+  );
+});
+
+test('a jobConfig above the configured cap answers 503 and starts nothing', async () => {
+  // The cap is injectable, so the refusal path stays cheap to exercise. A confirmation checks the
+  // same bytes before its commit and answers 413 instead (review round 1 R4).
+  const { service, input, events } = await start({
+    maximumJobConfigBytes: 256,
+  });
+  await assert.rejects(service.start(input), (error) => {
+    assert.equal(error.getStatus(), 503);
+    assert.deepEqual(error.getResponse(), { reason: 'job-store-unavailable' });
+    return true;
+  });
+  assert.deepEqual(events, ['create']);
 });
 
 test('the start answers the job, its display ID, and the Kestra execution', async () => {

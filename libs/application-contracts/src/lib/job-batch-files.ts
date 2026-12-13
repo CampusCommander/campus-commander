@@ -473,3 +473,128 @@ export const JOB_BATCH_RESULT_MAX_BYTES =
   '],"items":['.length +
   (JOB_BATCH_FILE_LIMITS.itemsPerBatch * (RESULT_ITEM_MAX_BYTES + 1) - 1) +
   ']}\n'.length;
+
+/**
+ * The largest JSON encoding of one variable result string, in bytes (review round 4, R4e): the
+ * failure `error` and the Google `googleReason`. A results file is a byte-capacity contract and
+ * `writeJson` escapes one control unit as six bytes, so the bound counts encoded bytes, not
+ * UTF-16 units. `boundedResultText` enforces it, and the failure allowance below assumes it.
+ */
+export const JOB_RESULT_REASON_MAX_BYTES = 1_024;
+
+/** One encoder for the encoded sizes of this module. */
+const textEncoder = new TextEncoder();
+
+/** The JSON encoding of one value, in UTF-8 bytes, as `writeJson` stores it. */
+function jsonBytes(value: unknown): number {
+  const text = JSON.stringify(value);
+  return text === undefined ? 0 : textEncoder.encode(text).length;
+}
+
+/** The JSON encoding of one string, in UTF-8 bytes, without the two quotes. */
+function jsonStringBytes(value: string): number {
+  return jsonBytes(value) - JSON_STRING_QUOTES_BYTES;
+}
+
+/**
+ * Truncate one variable result string to `JOB_RESULT_REASON_MAX_BYTES` of its JSON encoding
+ * (review round 4, R4e). A string inside the bound stays verbatim, so an ordinary Google reason
+ * keeps its text. A longer string keeps the longest prefix that fits, so a failure entry that the
+ * one HTTP refusal path produces stays inside the per-entry allowance.
+ */
+export function boundedResultText(value: string): string {
+  if (jsonStringBytes(value) <= JOB_RESULT_REASON_MAX_BYTES) return value;
+  let low = 0;
+  let high = value.length;
+  while (low < high) {
+    const middle = Math.ceil((low + high) / 2);
+    if (jsonStringBytes(value.slice(0, middle)) <= JOB_RESULT_REASON_MAX_BYTES)
+      low = middle;
+    else high = middle - 1;
+  }
+  return value.slice(0, low);
+}
+
+/** One encoded result string at its byte bound, with its quotes. */
+const RESULT_STRING_MAX_BYTES =
+  JOB_RESULT_REASON_MAX_BYTES + JSON_STRING_QUOTES_BYTES;
+/**
+ * The widest failure value: both variable Google strings, the status, the observation stamp, the
+ * verification label, and the connection label. Every failure entry that the device family
+ * produces is one of these shapes (review round 4, R4e).
+ */
+const FAILURE_VALUE_MAX_BYTES =
+  '{"error":'.length +
+  RESULT_STRING_MAX_BYTES +
+  ',"googleStatus":599'.length +
+  ',"googleReason":'.length +
+  RESULT_STRING_MAX_BYTES +
+  ',"observedAt":'.length +
+  encodedStringMaxBytes(TIMESTAMP_MAX_UNITS) +
+  ',"verifiedBy":"read-back"'.length +
+  ',"connection":"execution-ended"'.length +
+  '}'.length;
+/**
+ * One failure entry at its largest: the widest entity ID key and the widest value. A failure
+ * entry holds neither the requested nor the baseline values of its item, so it does not grow
+ * with the item.
+ */
+const FAILURE_ENTRY_MAX_BYTES =
+  '{"'.length +
+  JOB_BATCH_FILE_LIMITS.entityIdUnits * JSON_UNIT_MAX_BYTES +
+  '":'.length +
+  FAILURE_VALUE_MAX_BYTES +
+  '}'.length;
+
+/**
+ * The bounds of the aggregate results file that the step frame writes at the end of an execution
+ * (design 5.6; review rounds 3 R4c and 4 R4d and R4e). `results.json` holds one entry per admitted
+ * item. A success entry repeats the observed values of its jobConfig item and adds the observation
+ * stamp. A failure entry holds the bounded reason strings and the widest entity ID, and never the
+ * item values. One entry therefore stays below the larger of the two shapes.
+ */
+export const JOB_RESULT_FILE_LIMITS = Object.freeze({
+  /** The largest item count of one job: the start schema bound of `targetCount`. */
+  items: 100_000,
+  /** The metadata that one success entry adds over its jobConfig item: the stamp. */
+  successMetadataBytes:
+    ',"observedAt":'.length + encodedStringMaxBytes(TIMESTAMP_MAX_UNITS),
+  /** The largest failure entry, including the widest entity ID key. */
+  failureEntryBytes: FAILURE_ENTRY_MAX_BYTES,
+  /** The results envelope: the two identities, the status, and the two timestamps. */
+  envelopeBytes:
+    '{"jobId":"","executionId":"","status":"","startedAt":"","finishedAt":"","success":[],"failure":[]}'
+      .length +
+    2 * 36 +
+    2 * 24 +
+    24 +
+    24,
+});
+
+/**
+ * The largest aggregate results file that the one-string writer and reader can carry, in encoded
+ * bytes (design 5.6; review round 4, R4d). `writeJson` serializes the whole document with
+ * `JSON.stringify`, and `readJson` decodes the whole file into one string. Node holds at most
+ * `2^29 - 24` UTF-16 units in one string, so a larger file has no valid encode or decode. A UTF-8
+ * byte count is never below its UTF-16 unit count, so this byte cap bounds both steps.
+ */
+export const JOB_RESULTS_MAX_BYTES = 2 ** 29 - 24;
+
+/**
+ * The largest aggregate results file of one start, from the jobConfig items that the start admits
+ * (review round 4, R4d). A success entry repeats its item's values and adds the observation stamp;
+ * a failure entry holds the bounded reason strings only. One entry stays below the larger shape,
+ * and the sum over the items bounds the document. A start whose bound exceeds
+ * `JOB_RESULTS_MAX_BYTES` cannot be serialized as one string, so admission refuses it before the
+ * job row and the preview link. The bound covers a type whose success entries repeat the values
+ * of their jobConfig items, as the device write family does.
+ */
+export function jobResultsUpperBound(items: readonly unknown[]): number {
+  let bytes = JOB_RESULT_FILE_LIMITS.envelopeBytes;
+  for (const item of items)
+    bytes += Math.max(
+      jsonBytes(item) + JOB_RESULT_FILE_LIMITS.successMetadataBytes,
+      JOB_RESULT_FILE_LIMITS.failureEntryBytes,
+    );
+  return bytes;
+}

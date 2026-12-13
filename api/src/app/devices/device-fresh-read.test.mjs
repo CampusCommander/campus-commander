@@ -62,6 +62,21 @@ const settle = (call) =>
   );
 
 /**
+ * Resolve one read while the event loop stays alive. The deadline timers of the read are
+ * unreferenced (`AbortSignal.timeout` and the `beforeDeadline` timer), so an isolated test process
+ * with no other handle resolves its event loop before the deadline fires and the runner cancels
+ * the file. The keep-alive holds the loop until the deadline answer arrives.
+ */
+async function settleHoldingLoop(call) {
+  const keepAlive = setTimeout(() => undefined, 5_000);
+  try {
+    return await settle(call);
+  } finally {
+    clearTimeout(keepAlive);
+  }
+}
+
+/**
  * The fresh-read harness. `queries` records the SQL of every call, `order` records the stamp and
  * the Google read, and `writes` records the store calls.
  */
@@ -214,7 +229,7 @@ test('the 25-second deadline answers device-read-failed with network-failure', a
     options: { deadlineMilliseconds: 30 },
   });
   const started = Date.now();
-  const answer = await settle(() =>
+  const answer = await settleHoldingLoop(() =>
     harness.route.read(session, connected, ['d1']),
   );
 
@@ -242,7 +257,7 @@ test('a read that the deadline aborts answers network-failure', async () => {
       throw error;
     },
   });
-  const answer = await settle(() =>
+  const answer = await settleHoldingLoop(() =>
     harness.route.read(session, connected, ['d1']),
   );
 

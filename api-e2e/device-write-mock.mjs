@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
+import { readFile } from 'node:fs/promises';
 import https from 'node:https';
+import { dirname, join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 
 /** The Kestra states that end an execution. */
@@ -138,8 +140,10 @@ async function storedCommands({ mock, token, customer, deviceId, limit = 24 }) {
  * Design section 8.3, items 5, 9, 14, 15, and 24 on the mock stack.
  *
  * Each check creates its write job through the production preview and confirm routes, as a person
- * does. The job service deploys and starts `job_batch` itself, the real worker writes to
- * admin-sdk-mock, and each check reads the outcome through the job routes and the batch rows.
+ * does. An update or status confirmation starts the generic `job_execution` workflow itself, the
+ * real worker writes to admin-sdk-mock through the step endpoints, and each check reads the
+ * execution row and the results file. A command confirmation still runs `job_batch`, so the command
+ * checks keep the job route, the operations route, and the batch rows.
  */
 export async function qualifyDeviceWritesOnMock({
   migrator,
@@ -155,6 +159,14 @@ export async function qualifyDeviceWritesOnMock({
   const results = [];
   const totalMs =
     Number(process.env.CC_MOCK_WRITE_TIMEOUT_SECONDS ?? 600) * 1000;
+  /**
+   * The artifacts location of the run. The harness starts the mock in the run directory and writes
+   * the API config beside it (`api-e2e/auth.test.mjs`, `api-e2e/admin-sdk-mock-fixture.mjs`), so the
+   * mock's root names the directory that holds the config and the job files.
+   */
+  const artifactsRoot = JSON.parse(
+    await readFile(join(dirname(mock.root), 'profile.json'), 'utf8'),
+  ).artifacts.location;
   const control = async (path, options = {}) => {
     const response = await fetch(`${mock.controlUrl}${path}`, {
       method: options.method ?? 'GET',
@@ -430,14 +442,115 @@ export async function qualifyDeviceWritesOnMock({
       await delay(500);
     }
   };
-  /** The job-level scope evidence that the runner records on the detail row. */
-  const scopeEvidence = async (jobId) =>
+  /**
+   * The execution rows of one new-model job, newest first. A UPD or STS job keeps the job row
+   * `accepted` until slice 10 (card open point 1), so the execution row is the truth of the job.
+   */
+  const executions = async (jobId) =>
     (
       await migrator.query(
-        'SELECT scope_observations,scope_failure FROM cc.device_update_jobs WHERE job_id=$1',
+        `SELECT job_id,execution_id,kestra_execution_id,status,failure,current_step,success_count,
+           failure_count,folder_path,started_at,finished_at
+         FROM cc.job_executions WHERE job_id=$1 ORDER BY number DESC`,
         [jobId],
       )
-    ).rows[0];
+    ).rows;
+
+  /**
+   * Wait for the one execution of a new-model job to end in one of the wanted statuses. A failure
+   * that the check does not expect ends the wait at once.
+   */
+  const waitJobExecution = async (receipt, wanted, label) => {
+    const deadline = Date.now() + totalMs;
+    for (;;) {
+      const [row] = await executions(receipt.jobId);
+      if (row && wanted.includes(row.status) && row.finished_at !== null)
+        return row;
+      if (
+        row !== undefined &&
+        row.status === 'failed' &&
+        !wanted.includes('failed')
+      ) {
+        const steps = (
+          await migrator.query(
+            `SELECT step_name,position,status,batch_count,batches_done
+               FROM cc.job_execution_steps WHERE execution_id=$1 ORDER BY position`,
+            [row.execution_id],
+          )
+        ).rows;
+        let file;
+        try {
+          file = await resultsOf(row);
+        } catch (error) {
+          file = { missing: error.message };
+        }
+        assert.fail(
+          `${label}: the execution failed with ${row.failure}. Steps ${JSON.stringify(steps)} Results ${JSON.stringify(file)}`,
+        );
+      }
+      assert.ok(
+        Date.now() < deadline,
+        `${label}: the execution stayed ${row?.status ?? 'absent'} with ${JSON.stringify(row ?? null)}.`,
+      );
+      await delay(250);
+    }
+  };
+
+  /** The Kestra execution ID that `begin` recorded on the execution row (design 6.4). */
+  const kestraExecutionIdFor = async (receipt) => {
+    const deadline = Date.now() + totalMs;
+    for (;;) {
+      const [row] = await executions(receipt.jobId);
+      if (row?.kestra_execution_id) return row.kestra_execution_id;
+      assert.ok(
+        Date.now() < deadline,
+        `The job ${receipt.jobId} records no Kestra execution.`,
+      );
+      await delay(100);
+    }
+  };
+
+  /** The results file that `finalize` wrote for one execution (design 5.5). */
+  const resultsOf = async (row) => {
+    assert.ok(
+      typeof artifactsRoot === 'string',
+      'The device write battery needs the artifacts location.',
+    );
+    const path = join(artifactsRoot, 'jobs', row.folder_path, 'results.json');
+    const deadline = Date.now() + 15_000;
+    let text;
+    for (;;) {
+      try {
+        text = await readFile(path, 'utf8');
+        break;
+      } catch (error) {
+        assert.ok(
+          Date.now() < deadline,
+          `The results file ${path} is missing: ${error.message}`,
+        );
+        await delay(100);
+      }
+    }
+    const file = JSON.parse(text);
+    assert.equal(file.jobId, row.job_id);
+    assert.equal(file.executionId, row.execution_id);
+    return file;
+  };
+
+  /** The entity ID of one result entry. */
+  const entryId = (entry) => {
+    const keys = Object.keys(entry);
+    assert.equal(keys.length, 1, 'A result entry holds exactly one entity ID.');
+    return keys[0];
+  };
+  /** The value object of one success entry, or undefined. */
+  const successFor = (file, deviceId) =>
+    file.success.find((entry) => entryId(entry) === deviceId)?.[deviceId];
+  /** The value object of one failure entry, or undefined. */
+  const failureFor = (file, deviceId) =>
+    file.failure.find((entry) => entryId(entry) === deviceId)?.[deviceId];
+  /** The entity IDs of one result array, in file order. */
+  const entryIds = (entries) => entries.map(entryId);
 
   /** Wait for one terminal job status. A failure the check does not expect ends the wait at once. */
   const waitJob = async (receipt, wanted, label) => {
@@ -495,8 +608,8 @@ export async function qualifyDeviceWritesOnMock({
     }
   };
   const byIds = async (deviceIds) => {
-    // A long battery can cross the session's hard lifetime. Renew it before this read, as
-    // runSync does before every poll, so the read never races the expiry (review flake).
+    // A long battery can cross the session's hard lifetime. Renew it before this read, so the
+    // read never races the expiry (review flake).
     await session();
     const response = await call('/api/devices/by-ids', {
       method: 'POST',
@@ -505,31 +618,6 @@ export async function qualifyDeviceWritesOnMock({
     });
     assert.equal(response.status, 200, response.text);
     return JSON.parse(response.text).rows;
-  };
-  const runSync = async () => {
-    // The sync can outlive the session. Confirm or renew it before every call, without the
-    // rate limit of keepSession, so a hard expiry cannot fail a poll.
-    await session();
-    const started = await call('/api/devices/sync', {
-      method: 'POST',
-      headers: headers(),
-      body: {},
-    });
-    assert.ok([200, 201].includes(started.status), started.text);
-    const deadline = Date.now() + totalMs;
-    for (;;) {
-      await session();
-      const response = await call('/api/devices/sync');
-      assert.equal(response.status, 200, response.text);
-      const state = JSON.parse(response.text).sync;
-      if (state.status !== 'running') {
-        assert.equal(state.status, 'ready', JSON.stringify(state));
-        return state;
-      }
-      if (Date.now() > deadline)
-        assert.fail('The list did not settle before the timeout.');
-      await delay(2000);
-    }
   };
 
   await clearFaults();
@@ -999,8 +1087,8 @@ export async function qualifyDeviceWritesOnMock({
     }
   }
 
-  // Item 24: Kestra runs job_batch against the real worker; the job reaches
-  // its terminal status through the mock.
+  // Item 24: Kestra runs job_execution against the real worker; the execution row reaches its
+  // terminal status and the results file carries the outcome.
   {
     const { receipt } = await updateJob({
       devices: [deviceIds[0]],
@@ -1008,23 +1096,31 @@ export async function qualifyDeviceWritesOnMock({
         { field: 'annotatedLocation', mode: 'replace', value: 'Room 24' },
       ],
     });
-    const execution = await waitExecution(await executionIdFor(receipt));
-    assert.equal(execution.state.current, 'SUCCESS', JSON.stringify(execution));
-    const state = await waitJob(
+    const executionRow = await waitJobExecution(
       receipt,
       ['completed'],
       'The annotated-location job',
     );
-    assert.equal(state.status, 'completed', JSON.stringify(state));
-    const rows = await operations(receipt.displayId);
-    assert.deepEqual(
-      rows.map((row) => [row.outcome, row.verifiedBy, row.observedValue]),
-      [['succeeded', 'write-response', 'Room 24']],
+    const execution = await waitExecution(await kestraExecutionIdFor(receipt));
+    assert.equal(execution.state.current, 'SUCCESS', JSON.stringify(execution));
+    const file = await resultsOf(executionRow);
+    assert.equal(file.status, 'completed', JSON.stringify(file));
+    assert.deepEqual(entryIds(file.success), [deviceIds[0]]);
+    assert.deepEqual(file.failure, []);
+    const written = successFor(file, deviceIds[0]);
+    assert.equal(
+      written?.annotatedLocation,
+      'Room 24',
+      JSON.stringify(file.success),
+    );
+    assert.ok(
+      written?.observedAt,
+      'The success entry carries its observation time.',
     );
     const device = (await byIds([deviceIds[0]]))[0];
     assert.equal(device.annotatedLocation, 'Room 24');
     results.push(
-      'Kestra runs job_batch against the real worker on the mock and the job reaches completed: pass',
+      'Kestra runs job_execution against the real worker on the mock and the execution reaches completed: pass',
     );
   }
 
@@ -1078,22 +1174,29 @@ export async function qualifyDeviceWritesOnMock({
         reason: 'forbidden',
         count: 1,
       });
-      const execution = await waitExecution(await executionIdFor(receipt));
+      const executionRow = await waitJobExecution(
+        receipt,
+        ['completed'],
+        'The hung annotated-location job',
+      );
+      const execution = await waitExecution(
+        await kestraExecutionIdFor(receipt),
+      );
       assert.equal(
         execution.state.current,
         'SUCCESS',
         JSON.stringify(execution),
       );
-      const state = await waitJob(
-        receipt,
-        ['completed'],
-        'The hung annotated-location job',
-      );
-      assert.equal(state.status, 'completed', JSON.stringify(state));
-      const rows = await operations(receipt.displayId);
-      assert.deepEqual(
-        rows.map((row) => [row.outcome, row.verifiedBy, row.observedValue]),
-        [['succeeded', 'read-back', 'Room 5']],
+      const file = await resultsOf(executionRow);
+      assert.equal(file.status, 'completed', JSON.stringify(file));
+      assert.deepEqual(entryIds(file.success), [deviceIds[0]]);
+      assert.deepEqual(file.failure, []);
+      const written = successFor(file, deviceIds[0]);
+      // The write answer was lost and the retry met 403, so Room 5 comes from the read-back.
+      assert.equal(
+        written?.annotatedLocation,
+        'Room 5',
+        JSON.stringify(file.success),
       );
       const published = events.find(
         (event) =>
@@ -1170,30 +1273,33 @@ export async function qualifyDeviceWritesOnMock({
         reason: 'forbidden',
         count: 1,
       });
-      const execution = await waitExecution(await executionIdFor(receipt));
+      const executionRow = await waitJobExecution(
+        receipt,
+        ['completed'],
+        'The two-field lost-answer job',
+      );
+      const execution = await waitExecution(
+        await kestraExecutionIdFor(receipt),
+      );
       assert.equal(
         execution.state.current,
         'SUCCESS',
         JSON.stringify(execution),
       );
-      const state = await waitJob(
-        receipt,
-        ['completed'],
-        'The two-field lost-answer job',
+      const file = await resultsOf(executionRow);
+      assert.equal(file.status, 'completed', JSON.stringify(file));
+      assert.deepEqual(entryIds(file.success), [deviceIds[0]]);
+      assert.deepEqual(file.failure, []);
+      const written = successFor(file, deviceIds[0]);
+      assert.equal(
+        written?.annotatedUser,
+        'Ada Lovelace',
+        'The read-back settles Annotated user with the value Google holds.',
       );
-      assert.equal(state.status, 'completed', JSON.stringify(state));
-      const rows = await operations(receipt.displayId);
-      assert.deepEqual(
-        rows.map((row) => [row.field, row.observedValue]),
-        [
-          ['annotatedUser', 'Ada Lovelace'],
-          ['notes', 'Front desk'],
-        ],
-        'The read-back settles both fields with the values Google holds.',
-      );
-      assert.ok(
-        rows.every((row) => row.observedValue === row.requestedValue),
-        'Each field row keeps the value that the read-back observed.',
+      assert.equal(
+        written?.notes,
+        'Front desk',
+        'The read-back settles Notes with the value Google holds.',
       );
       const published = events.find(
         (event) =>
@@ -1219,6 +1325,8 @@ export async function qualifyDeviceWritesOnMock({
 
   // Item 9: the write scope is missing during the batch.
   {
+    // The value the EntityCache holds before the job. A failed round writes no cache value.
+    const before = (await byIds([deviceIds[0]]))[0].annotatedLocation;
     const { receipt } = await updateJob({
       devices: [deviceIds[0]],
       changes: [
@@ -1232,33 +1340,48 @@ export async function qualifyDeviceWritesOnMock({
         }),
     });
     try {
-      const execution = await waitExecution(await executionIdFor(receipt));
+      // The removed scope refuses the credential mint of the round. The frame answers 503, Kestra
+      // retries the batch, and the errors branch finalizes the execution as failed (Kestra spike).
+      const executionRow = await waitJobExecution(
+        receipt,
+        ['failed'],
+        'The removed-scope job',
+      );
+      assert.equal(
+        executionRow.failure,
+        'interrupted',
+        JSON.stringify(executionRow),
+      );
+      const execution = await waitExecution(
+        await kestraExecutionIdFor(receipt),
+      );
       assert.equal(
         execution.state.current,
-        'SUCCESS',
+        'FAILED',
         JSON.stringify(execution),
       );
-      const state = await waitJob(receipt, ['failed'], 'The removed-scope job');
-      assert.equal(state.status, 'failed', JSON.stringify(state));
-      assert.equal(state.failure, 'delegation-not-authorized');
-      const evidence = await scopeEvidence(receipt.jobId);
-      assert.equal(evidence.scope_observations, 1);
-      assert.equal(evidence.scope_failure, 'delegation-not-authorized');
-      const rows = await operations(receipt.displayId);
-      assert.deepEqual(
-        rows.map((row) => [row.outcome, row.outcomeReason]),
-        [['skipped', 'delegation-not-authorized']],
+      const file = await resultsOf(executionRow);
+      assert.equal(file.status, 'failed', JSON.stringify(file));
+      assert.deepEqual(entryIds(file.success), []);
+      const failed = failureFor(file, deviceIds[0]);
+      assert.equal(failed?.error, 'interrupted', JSON.stringify(file.failure));
+      const after = (await byIds([deviceIds[0]]))[0];
+      assert.equal(
+        after.annotatedLocation,
+        before,
+        'The failed job writes no cache value.',
       );
       results.push(
-        'a removed write scope fails the job delegation-not-authorized, skips its operations, and records one scope observation: pass',
+        'a removed write scope fails the execution after its batch retries, writes no cache value, and records its interrupted items: pass',
       );
     } finally {
       await clearFaults();
     }
   }
 
-  // Item 14: Replace then a list behind the mock's search lag keeps the written
-  // value. A flush and a later list delete the overlay.
+  // Item 14: a Replace writes the value, and a later Clear leaves null. The new model writes no
+  // overlay row (design 4.6, Q17), so the search-lag convergence of the old overlay path leaves
+  // this check.
   {
     const written = await updateJob({
       devices: [deviceIds[1]],
@@ -1266,76 +1389,52 @@ export async function qualifyDeviceWritesOnMock({
         { field: 'annotatedLocation', mode: 'replace', value: 'Room 14' },
       ],
     });
+    const replaceRow = await waitJobExecution(
+      written.receipt,
+      ['completed'],
+      'The Room 14 job',
+    );
     const replaceExecution = await waitExecution(
-      await executionIdFor(written.receipt),
+      await kestraExecutionIdFor(written.receipt),
     );
     assert.equal(
       replaceExecution.state.current,
       'SUCCESS',
       JSON.stringify(replaceExecution),
     );
-    const state = await waitJob(
-      written.receipt,
-      ['completed'],
-      'The Room 14 job',
-    );
-    assert.equal(state.status, 'completed', JSON.stringify(state));
+    const replaced = await resultsOf(replaceRow);
+    assert.equal(replaced.status, 'completed', JSON.stringify(replaced));
     assert.equal(
-      (await operations(written.receipt.displayId))[0].outcome,
-      'succeeded',
+      successFor(replaced, deviceIds[1])?.annotatedLocation,
+      'Room 14',
+      JSON.stringify(replaced.success),
     );
     let device = (await byIds([deviceIds[1]]))[0];
     assert.equal(device.annotatedLocation, 'Room 14');
-    // The mock lists the old value until its search index catches up.
-    await runSync();
-    device = (await byIds([deviceIds[1]]))[0];
-    assert.equal(
-      device.annotatedLocation,
-      'Room 14',
-      'The lagged list keeps the accepted write.',
-    );
-    const overlays = await migrator.query(
-      "SELECT 1 FROM cc.device_write_overlays WHERE customer_id=$1 AND device_id=$2 AND field='annotatedLocation'",
-      [customer, deviceIds[1]],
-    );
-    assert.equal(
-      overlays.rowCount,
-      1,
-      'The overlay waits for a converging list.',
-    );
-    await control(`/domains/${mock.customerId}/index/flush`, {
-      method: 'POST',
-    });
-    await runSync();
-    device = (await byIds([deviceIds[1]]))[0];
-    assert.equal(device.annotatedLocation, 'Room 14');
-    const after = await migrator.query(
-      "SELECT 1 FROM cc.device_write_overlays WHERE customer_id=$1 AND device_id=$2 AND field='annotatedLocation'",
-      [customer, deviceIds[1]],
-    );
-    assert.equal(after.rowCount, 0, 'A converging list deletes the overlay.');
     // Item 14: a Clear after the Replace leaves null in the row.
     const clear = await updateJob({
       devices: [deviceIds[1]],
       changes: [{ field: 'annotatedLocation', mode: 'clear' }],
     });
+    const clearRow = await waitJobExecution(
+      clear.receipt,
+      ['completed'],
+      'The Clear job',
+    );
     const clearExecution = await waitExecution(
-      await executionIdFor(clear.receipt),
+      await kestraExecutionIdFor(clear.receipt),
     );
     assert.equal(
       clearExecution.state.current,
       'SUCCESS',
       JSON.stringify(clearExecution),
     );
-    const clearState = await waitJob(
-      clear.receipt,
-      ['completed'],
-      'The Clear job',
-    );
-    assert.equal(clearState.status, 'completed', JSON.stringify(clearState));
+    const cleared = await resultsOf(clearRow);
+    assert.equal(cleared.status, 'completed', JSON.stringify(cleared));
     assert.equal(
-      (await operations(clear.receipt.displayId))[0].outcome,
-      'succeeded',
+      successFor(cleared, deviceIds[1])?.annotatedLocation,
+      null,
+      JSON.stringify(cleared.success),
     );
     device = (await byIds([deviceIds[1]]))[0];
     assert.equal(
@@ -1344,7 +1443,7 @@ export async function qualifyDeviceWritesOnMock({
       'Clear leaves null in the row that by-ids returns.',
     );
     results.push(
-      'Replace then a lagged list keeps the written value, a flush then a list deletes the overlay, and Clear leaves null: pass',
+      'a Replace writes Room 14, a later Clear leaves null, and both executions carry their success entry: pass',
     );
   }
 
@@ -1403,25 +1502,26 @@ export async function qualifyDeviceWritesOnMock({
       },
       [200, 201],
     );
-    const execution = await waitExecution(await executionIdFor(receipt));
+    const executionRow = await waitJobExecution(
+      receipt,
+      ['completed'],
+      'The Asset tag job',
+    );
+    const execution = await waitExecution(await kestraExecutionIdFor(receipt));
     assert.equal(execution.state.current, 'SUCCESS', JSON.stringify(execution));
-    const state = await waitJob(receipt, ['completed'], 'The Asset tag job');
-    assert.equal(state.status, 'completed', JSON.stringify(state));
-    const rows = await operations(receipt.displayId);
+    const file = await resultsOf(executionRow);
+    assert.equal(file.status, 'completed', JSON.stringify(file));
     assert.deepEqual(
-      rows.map((row) => [
-        row.deviceId,
-        row.field,
-        row.requestedValue,
-        row.observedValue,
-      ]),
-      [
-        [deviceIds[0], 'annotatedAssetId', tag, tag],
-        [deviceIds[1], 'annotatedAssetId', tag, tag],
-      ],
-      'Each operation carries the tag it wrote.',
+      entryIds(file.success),
+      deviceIds,
+      'Each item carries the tag it wrote.',
     );
     for (const deviceId of deviceIds) {
+      assert.equal(
+        successFor(file, deviceId)?.annotatedAssetId,
+        tag,
+        JSON.stringify(file.success),
+      );
       const answer = await mockGoogleGet({
         mock,
         host: 'admin.googleapis.com',
@@ -1435,32 +1535,13 @@ export async function qualifyDeviceWritesOnMock({
         'The mock holds the tag of the PATCH body.',
       );
     }
-    let listed = await byIds(deviceIds);
+    const listed = await byIds(deviceIds);
     assert.deepEqual(
       listed.map((row) => row.assetTag),
       [tag, tag],
-    );
-    // The mock lists the old tags until its search index catches up (300 s).
-    await runSync();
-    listed = await byIds(deviceIds);
-    assert.deepEqual(
-      listed.map((row) => row.assetTag),
-      [tag, tag],
-      'The lagged Refresh all keeps both accepted tags.',
-    );
-    const overlays = await migrator.query(
-      `SELECT device_id,value FROM cc.device_write_overlays
-        WHERE customer_id=$1 AND field='annotatedAssetId' AND device_id=ANY($2::text[])
-        ORDER BY device_id`,
-      [customer, deviceIds],
-    );
-    assert.deepEqual(
-      overlays.rows.map((row) => [row.device_id, row.value]),
-      deviceIds.map((deviceId) => [deviceId, tag]),
-      'Each tag waits in its overlay for a converging list.',
     );
     results.push(
-      'a seeded Asset tag job sets two tags on two mock devices, ends completed, and keeps both through a Refresh all inside 300 s: pass',
+      'a seeded Asset tag job sets two tags on two mock devices, ends completed, and carries both tags in its results: pass',
     );
   }
 
@@ -1468,6 +1549,12 @@ export async function qualifyDeviceWritesOnMock({
   // edited device from Google before it compares. A direct mock PATCH after the grid read makes the
   // row a conflict: the lagged list hides the change and the single-device GET returns it.
   {
+    // Apply every waiting list before-image first: an earlier job of this battery wrote this device,
+    // and the mock list holds the earliest write of the search window, so the grid value of the
+    // direct PATCH below is the current value (search delay 300 s).
+    await control(`/domains/${mock.customerId}/index/flush`, {
+      method: 'POST',
+    });
     const target = deviceIds[0];
     const serialNumber = (await byIds([target]))[0].serialNumber;
     const token = await mockToken(mock, writeScope);
@@ -1638,32 +1725,41 @@ export async function qualifyDeviceWritesOnMock({
       },
       [200, 201],
     );
-    const state = await waitJob(
+    const executionRow = await waitJobExecution(
       receipt,
       ['completed', 'completed-with-errors'],
       'The edit list job',
     );
     assert.equal(
-      state.status,
+      executionRow.status,
       'completed-with-errors',
-      `One device is refused. ${JSON.stringify(state)}`,
+      `One device is refused. ${JSON.stringify(executionRow)}`,
     );
-    const rows = await operations(receipt.displayId);
-    assert.equal(rows.length, 3, 'The edit list writes three field rows.');
-    const refused = rows.filter((row) => row.outcome === 'failed');
+    const file = await resultsOf(executionRow);
+    assert.equal(file.status, 'completed-with-errors', JSON.stringify(file));
     assert.equal(
-      refused.length,
-      2,
-      `Two fields of the refused device fail. ${JSON.stringify(rows)}`,
-    );
-    const refusedDevices = new Set(refused.map((row) => row.deviceId));
-    assert.equal(
-      refusedDevices.size,
+      file.failure.length,
       1,
-      `One device is refused. ${JSON.stringify(rows)}`,
+      `The refused device is one item. ${JSON.stringify(file.failure)}`,
     );
-    const written = rows.filter((row) => row.outcome === 'succeeded');
-    assert.equal(written.length, 1, JSON.stringify(rows));
+    assert.equal(
+      file.success.length,
+      1,
+      `The written device is one item. ${JSON.stringify(file.success)}`,
+    );
+    const refusedDevices = new Set(entryIds(file.failure));
+    const refused = failureFor(file, [...refusedDevices][0]);
+    assert.equal(
+      typeof refused?.error,
+      'string',
+      `The refused PATCH settles a definite failure. ${JSON.stringify(file.failure)}`,
+    );
+    assert.notEqual(
+      refused?.error,
+      'unknown',
+      `The refused PATCH is not left for a read-back. ${JSON.stringify(file.failure)}`,
+    );
+    const written = file.success;
     const readDevice = async (deviceId) =>
       JSON.parse(
         (
@@ -1687,10 +1783,10 @@ export async function qualifyDeviceWritesOnMock({
       current.get(refusedDevice).notes ?? null,
       'The refused device keeps its old Notes.',
     );
-    const done = await readDevice(written[0].deviceId);
+    const done = await readDevice(entryId(written[0]));
     const requested = edits.find(
       (edit) =>
-        edit.deviceId === written[0].deviceId &&
+        edit.deviceId === entryId(written[0]) &&
         edit.field === 'annotatedAssetId',
     );
     assert.equal(
@@ -1699,7 +1795,7 @@ export async function qualifyDeviceWritesOnMock({
       'The other device holds its new Asset tag.',
     );
     results.push(
-      'one edit list writes two Asset tags and one Notes value on two devices, a refused device keeps its old values, and the job ends completed-with-errors with three field rows: pass',
+      'one edit list writes two Asset tags and one Notes value on two devices, a refused device keeps its old values, and the execution ends completed-with-errors with one item per device: pass',
     );
   }
 
@@ -1736,30 +1832,36 @@ export async function qualifyDeviceWritesOnMock({
           });
         },
       });
-      const execution = await waitExecution(await executionIdFor(receipt));
+      const executionRow = await waitJobExecution(
+        receipt,
+        ['completed'],
+        'The Deprovision job',
+      );
+      const execution = await waitExecution(
+        await kestraExecutionIdFor(receipt),
+      );
       assert.equal(
         execution.state.current,
         'SUCCESS',
         JSON.stringify(execution),
       );
-      await waitJob(receipt, ['completed'], 'The Deprovision job');
       const rule = (await faults()).find((one) => one.id === hang.id);
       assert.equal(
         rule.remaining,
         1,
         'The rule accepted exactly one Deprovision part.',
       );
-      const state = await job(receipt.displayId);
-      assert.equal(state.status, 'completed', JSON.stringify(state));
-      const [operation] = await operations(receipt.displayId);
-      // A status item holds no field row, so the operations route carries its requested status
-      // at the item level. A read-back outcome of succeeded means the observed status matched
-      // that request (worker/src/job-batch-readback.ts), and the mock device read below proves
-      // the observation.
-      assert.deepEqual(
-        [operation.outcome, operation.verifiedBy, operation.requestedValue],
-        ['succeeded', 'read-back', 'DEPROVISIONED'],
-        JSON.stringify(operation),
+      const file = await resultsOf(executionRow);
+      assert.equal(file.status, 'completed', JSON.stringify(file));
+      assert.deepEqual(entryIds(file.success), [target.device_id]);
+      assert.deepEqual(file.failure, []);
+      const written = successFor(file, target.device_id);
+      // The write answer was lost, so the DEPROVISIONED status comes from the read-back. The mock
+      // device read below proves the observation.
+      assert.equal(
+        written?.status,
+        'DEPROVISIONED',
+        JSON.stringify(file.success),
       );
       // The mock device holds the status and the reason that the job sent.
       const token = await mockToken(mock, writeScope);

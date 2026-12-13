@@ -142,7 +142,8 @@ export async function loadMigrations() {
       '041-job-execution-read',
       '042-job-start-cancel',
       '043-sync-by-id-jobs',
-      '044-full-sync-jobs',
+      '044-device-job-steps',
+      '045-full-sync-jobs',
     ].map(async (id) => {
       const sql = await readFile(
         new URL(`./migrations/${id}.sql`, import.meta.url),
@@ -585,7 +586,7 @@ export async function migrate(client, { runtimeRole, migrations } = {}) {
         cc.release_job_execution_batch(text,uuid,text,integer,integer),
         cc.recover_job_execution_batch(text,uuid,text,integer,integer) TO ${role}`);
     }
-    if (migrations.some(({ id }) => id === '044-full-sync-jobs')) {
+    if (migrations.some(({ id }) => id === '045-full-sync-jobs')) {
       // Design 7.2. The API starts a full sync through its admission function, and the worker
       // records the cache state row, pages the cached entity IDs for the removal aggregate, and
       // reads the two state answers. The projections replace the released definitions.
@@ -608,6 +609,16 @@ export async function migrate(client, { runtimeRole, migrations } = {}) {
         cc.job_google_credential(text,uuid),
         cc.sync_jobs_running(text,text),
         cc.job_execution_failure(text,uuid) TO ${role}`);
+    }
+    if (migrations.some(({ id }) => id === '044-device-job-steps')) {
+      // Design 6.2 steps 2, 2a, 2b, and 8 and slice 6a scope items 3, 7, and 9. The runtime role
+      // reads the connection of one round, applies one verified batch to the EntityCache, and links
+      // the confirmed preview to its job. It holds no direct grant on cc.devices or on the preview
+      // tables, and every call is SECURITY DEFINER with the fixed search path.
+      await client.query(`GRANT EXECUTE ON FUNCTION
+        cc.read_job_step_connection(text,uuid),
+        cc.apply_device_job_values(text,uuid,integer,jsonb),
+        cc.link_device_write_job(uuid,uuid) TO ${role}`);
     }
   } finally {
     await client.query('SELECT pg_advisory_unlock($1::bigint)', [LOCK]);

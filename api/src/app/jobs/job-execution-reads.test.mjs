@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { ServiceUnavailableException } from '@nestjs/common';
 import { createJobFileStore, resultsPath } from '@campus/job-files';
+import { JOB_RESULTS_MAX_BYTES } from '@campus/application-contracts';
 import {
   JOB_TYPE_READS,
   TERMINAL_EXECUTION_STATUSES,
@@ -75,8 +76,10 @@ test('the five terminal statuses and the results file cap are the design values'
     'failed',
     'needs-review',
   ]);
-  // The write cap of the same file (worker/src/job-steps.ts, design 5.6).
-  assert.equal(maximumResultsFileBytes, 256 * 1024 * 1024);
+  // The write cap of the same file (worker/src/job-steps.ts, design 5.6). Review round 3 R4c:
+  // the reader takes the shared bound that admits the largest result file.
+  assert.equal(maximumResultsFileBytes, JOB_RESULTS_MAX_BYTES);
+  assert.ok(maximumResultsFileBytes > 256 * 1024 * 1024);
 });
 
 test('a terminal execution counts its own two counters', () => {

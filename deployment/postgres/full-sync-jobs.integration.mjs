@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 
 /**
- * Job execution slice 7b: the full sync functions of migration 044 and the two `cc.job_type_kinds`
+ * Job execution slice 7b: the full sync functions of migration 045 and the two `cc.job_type_kinds`
  * rows of `deviceFullSync` and `userFullSync` (design 7.2 rows, design 2.4 answer 7).
  *
  * F1  the two kind rows carry their prefix, kind, entity type, and read coverage action
@@ -367,6 +367,9 @@ export async function qualifyFullSyncJobs({
           null,
         ],
       );
+      // The assertion below is the one that reads this promise. A failed wait check must not leave
+      // the refusal unhandled and end the process before `check` records the failure.
+      pending.catch(() => undefined);
       // The call passes the principal lock and waits on the connection row.
       let waits = false;
       for (let attempt = 0; attempt < 100 && !waits; attempt += 1) {
