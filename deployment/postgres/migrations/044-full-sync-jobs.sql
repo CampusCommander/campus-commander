@@ -486,7 +486,8 @@ BEGIN
   IF step.execution_id IS NULL THEN
     RAISE EXCEPTION 'The execution step does not exist.' USING ERRCODE='22023';
   END IF;
-  IF step.status='running' AND step.batch_count IS NULL AND step.attempt=p_attempt THEN
+  IF step.status='running' AND step.batch_count IS NULL AND step.attempt=p_attempt AND
+      step.released_attempt IS NULL THEN
     UPDATE cc.job_execution_steps st SET released_attempt=p_attempt
       WHERE st.execution_id=p_execution AND st.step_name=p_step;
     RETURN jsonb_build_object('outcome','released');
