@@ -236,13 +236,6 @@ function fakeDatabase(rows) {
           publication: { revision: writes },
         };
       }
-      case 'job_cancel_requested': {
-        const [customerId, jobId] = values;
-        if (jobs.get(jobId)?.customerId !== customerId) return false;
-        return [...executions.values()].some(
-          (entry) => entry.jobId === jobId && entry.cancelRequested,
-        );
-      }
       case 'claim_job_execution_batch': {
         const [customerId, executionId, stepName, batch, attempt] = values;
         const execution = executionOf(customerId, executionId);
@@ -2328,13 +2321,6 @@ function listDatabase(row) {
         }
         return { outcome: 'stale' };
       }
-      case 'job_cancel_requested': {
-        const [customerId, jobId] = values;
-        if (row.customerId !== customerId) return false;
-        return [...executions.values()].some(
-          (entry) => entry.jobId === jobId && entry.cancelRequested,
-        );
-      }
       case 'claim_job_execution_batch': {
         const [customerId, executionId, stepName, batch, attempt] = values;
         const execution = executionOf(customerId, executionId);
@@ -2520,7 +2506,23 @@ async function listingScenario(over = {}) {
   const correlationId = randomUUID();
   const fixture = listingType(over);
   const database = listDatabase({ jobId, customerId: CUSTOMER });
-  const store = await createJobFileStore({ location });
+  const baseStore = await createJobFileStore({ location });
+  let failAppliedFinal = over.failAppliedFinal === true;
+  // Review round 2, R11: the final publication of the applied tail step can fail after the handler
+  // committed its writes. The durable outcome file must survive that fault.
+  const store = {
+    ...baseStore,
+    async writeJson(path, value, maxBytes) {
+      if (
+        failAppliedFinal &&
+        path.endsWith('/updateEntityCacheAggregate/batchResults0.json')
+      ) {
+        failAppliedFinal = false;
+        throw new Error('final publication unavailable');
+      }
+      return await baseStore.writeJson(path, value, maxBytes);
+    },
+  };
   const frame = new JobStepFrame({
     database,
     store,
@@ -2929,6 +2931,120 @@ test('R1: a retry whose final file exists records the file and ends the stale ow
   });
   assert.equal(state.steps[0].status, 'succeeded');
   assert.deepEqual(run.fixture.spy.reads, [0, 1]);
+});
+
+test('R1a: a committed claim whose answer is lost recovers on the retry', async () => {
+  const run = await listingScenario();
+  const { executionId } = await run.begin();
+  const original = run.database.query.bind(run.database);
+  let lost = true;
+  run.database.query = async (text, values = []) => {
+    if (lost && text.includes('cc.claim_job_execution_single')) {
+      // PostgreSQL commits the claim, then its answer is lost on the way back.
+      await original(text, values);
+      lost = false;
+      throw new Error('claim answer lost');
+    }
+    return await original(text, values);
+  };
+  await assert.rejects(
+    run.single('listFromApi', executionId),
+    (error) => error instanceof JobStepError && error.statusCode === 503,
+  );
+  // The uncertain claim went back with the fault, so the retry takes the step and reads its pages.
+  assert.deepEqual(await run.single('listFromApi', executionId, 1), {
+    outcome: 'succeeded',
+  });
+  assert.deepEqual(run.fixture.spy.reads, [0, 1]);
+  assert.equal(run.database.stateOf(executionId).steps[0].status, 'succeeded');
+});
+
+test('R11: a failed tail publication keeps the applied removal and the retry reuses it', async () => {
+  const run = await listingScenario({ failAppliedFinal: true });
+  const { executionId } = await run.begin();
+  await run.single('listFromApi', executionId);
+  for (const batch of (await run.split(executionId)).batches)
+    await run.batch('updateEntityCache', executionId, batch);
+  await run.single('aggregateDataset', executionId);
+  const applies = () =>
+    run.fixture.spy.tails.filter(
+      (step) => step === 'updateEntityCacheAggregate',
+    ).length;
+  const before = applies();
+  const finalPath = batchResultsPath(
+    run.jobId,
+    executionId,
+    'updateEntityCacheAggregate',
+    0,
+  );
+  await assert.rejects(
+    run.single('updateEntityCacheAggregate', executionId),
+    (error) => error instanceof JobStepError && error.statusCode === 503,
+  );
+  assert.equal(applies(), before + 1);
+  assert.equal(await run.store.exists(finalPath), false);
+  // The retry publishes the durable outcome and never runs the applied handler again.
+  assert.deepEqual(
+    await run.single('updateEntityCacheAggregate', executionId, 1),
+    { outcome: 'succeeded' },
+  );
+  assert.equal(applies(), before + 1);
+  const file = await run.store.readJson(finalPath, 1_000_000);
+  assert.deepEqual(file.success, [{ 'gone-1': { removed: true } }]);
+});
+
+test('R11: errors-branch finalization keeps the committed applied outcome', async () => {
+  const run = await listingScenario({ failAppliedFinal: true });
+  const { executionId } = await run.begin();
+  await run.single('listFromApi', executionId);
+  for (const batch of (await run.split(executionId)).batches)
+    await run.batch('updateEntityCache', executionId, batch);
+  await run.single('aggregateDataset', executionId);
+  await assert.rejects(
+    run.single('updateEntityCacheAggregate', executionId),
+    (error) => error instanceof JobStepError && error.statusCode === 503,
+  );
+  // The errors branch finalizes without the retry. The committed removal is still a result.
+  const finalized = await run.finalize(executionId, true);
+  assert.equal(finalized.status, 'failed');
+  const results = await run.store.readJson(
+    resultsPath(run.jobId, executionId),
+    1_000_000,
+  );
+  assert.deepEqual(
+    results.success.filter((entry) => 'gone-1' in entry),
+    [{ 'gone-1': { removed: true } }],
+  );
+});
+
+test('R11: a recorded applied outcome never turns a proposal into a removal', async () => {
+  const run = await listingScenario({ failAppliedFinal: true });
+  // Review round 1, R7 control: the aggregate proposes `gone-1`, but the applied step reports it
+  // as unchanged (a newer presence). The failed publication must not restore the proposal.
+  run.fixture.definition.handlers.updateEntityCacheAggregate = {
+    input: 'aggregateDataset',
+    async apply(success) {
+      return {
+        success: success.map((entry) => ({ [Object.keys(entry)[0]]: {} })),
+        failure: [],
+      };
+    },
+  };
+  const { executionId } = await run.begin();
+  await run.single('listFromApi', executionId);
+  for (const batch of (await run.split(executionId)).batches)
+    await run.batch('updateEntityCache', executionId, batch);
+  await run.single('aggregateDataset', executionId);
+  await assert.rejects(
+    run.single('updateEntityCacheAggregate', executionId),
+    (error) => error instanceof JobStepError && error.statusCode === 503,
+  );
+  await run.single('updateEntityCacheAggregate', executionId, 1);
+  const file = await run.store.readJson(
+    batchResultsPath(run.jobId, executionId, 'updateEntityCacheAggregate', 0),
+    1_000_000,
+  );
+  assert.deepEqual(file.success, [{ 'gone-1': {} }]);
 });
 
 test('R6: a retry after the terminal round summarizes without reading a page again', async () => {

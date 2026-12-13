@@ -1,5 +1,15 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import {
+  batchResultsPath,
+  createJobFileStore,
+  resultsPath,
+} from '@campus/job-files';
+import { JobStepFrame } from '../../worker/src/job-steps.ts';
+import { createSyncJobTypes } from '../../worker/src/sync-job-types.ts';
 
 /**
  * Job execution slice 7b: the full sync functions of migration 045 and the two `cc.job_type_kinds`
@@ -36,6 +46,7 @@ export async function qualifyFullSyncJobs({
   const principals = [];
   const devices = [];
   const users = [];
+  const stores = [];
 
   const admin = (text, values = []) =>
     migrator.query(text, values).then((answer) => answer.rows);
@@ -85,6 +96,8 @@ export async function qualifyFullSyncJobs({
       await admin('DELETE FROM cc.job_executions WHERE job_id=$1', [jobId]);
       await admin('DELETE FROM cc.jobs WHERE job_id=$1', [jobId]);
     }
+    for (const directory of stores.splice(0))
+      await rm(directory, { recursive: true, force: true });
   }
 
   /** Delete every row this suite made, in reference order. */
@@ -154,6 +167,170 @@ export async function qualifyFullSyncJobs({
     createdJobs.push(jobId);
     return { jobId, answer };
   };
+
+  /**
+   * One full sync job through the production worker frame and the real SQL functions. The Google
+   * reader, the Redis cache, and the cipher are controlled, so the lane joins the frame to
+   * PostgreSQL without a live Google call.
+   */
+  async function frameRun(type, over = {}) {
+    const job = await start(owner, type);
+    const directory = await mkdtemp(join(tmpdir(), 'cc-fs7b-'));
+    stores.push(directory);
+    const actualStore = await createJobFileStore({ location: directory });
+    let failAppliedFinal = over.failAppliedFinal === true;
+    const store = {
+      ...actualStore,
+      async writeJson(path, value, maxBytes) {
+        if (
+          failAppliedFinal &&
+          path.endsWith('/updateEntityCacheAggregate/batchResults0.json')
+        ) {
+          failAppliedFinal = false;
+          throw new Error('final publication unavailable');
+        }
+        return await actualStore.writeJson(path, value, maxBytes);
+      },
+    };
+    await store.writeJson(
+      `${job.jobId}/jobConfig.json`,
+      {
+        type,
+        jobId: job.jobId,
+        customerId: customer,
+        batchSize: job.answer.batchSize,
+        options: {},
+        data: {},
+      },
+      1_000_000,
+    );
+    const reads = [];
+    const reader = {
+      async devicePage() {
+        reads.push('device');
+        return {
+          devices: over.devices ?? [
+            {
+              deviceId: 'present',
+              serialNumber: 'SN-present',
+              orgUnitPath: '/Schools/A',
+              status: 'ACTIVE',
+            },
+          ],
+          next: undefined,
+        };
+      },
+      async batteryPage() {
+        reads.push('battery');
+        return { batteries: over.batteries ?? [], next: undefined };
+      },
+      async userPage() {
+        reads.push('user');
+        return {
+          users: over.users ?? [
+            {
+              userId: 'present',
+              primaryEmail: 'present@example.org',
+              orgUnitPath: '/Students',
+              suspended: false,
+              archived: false,
+              twoStepEnrolled: false,
+            },
+          ],
+          next: undefined,
+        };
+      },
+    };
+    const cacheCalls = {
+      setRecords: [],
+      remove: [],
+      increment: [],
+      publish: [],
+    };
+    const cache = {
+      async setRecords(value) {
+        cacheCalls.setRecords.push(value);
+      },
+      async remove(value) {
+        cacheCalls.remove.push(value);
+      },
+      async increment(value) {
+        cacheCalls.increment.push(value);
+      },
+      async publish(channel, message) {
+        cacheCalls.publish.push({ channel, message: JSON.parse(message) });
+      },
+    };
+    let loseClaim = over.loseClaim === true;
+    const database = {
+      async query(text, values) {
+        const answer = await runtime.query(text, values);
+        if (loseClaim && text.includes('cc.claim_job_execution_single')) {
+          // The SQL commits the claim, then its answer is lost on the way back.
+          loseClaim = false;
+          throw new Error('claim answer lost');
+        }
+        return answer;
+      },
+      async transaction(work) {
+        await runtime.query('BEGIN');
+        try {
+          const value = await work(database);
+          await runtime.query('COMMIT');
+          return value;
+        } catch (error) {
+          await runtime.query('ROLLBACK');
+          throw error;
+        }
+      },
+    };
+    const definitions = createSyncJobTypes({
+      database,
+      cipher: { open: () => ({ subject: 'admin@example.org' }) },
+      reader,
+      cache,
+      backoff: () => 1,
+      sleep: async () => undefined,
+    });
+    const frame = new JobStepFrame({
+      database,
+      store,
+      types: new Map(definitions.map((entry) => [entry.type, entry])),
+    });
+    const identity = {
+      customerId: customer,
+      jobId: job.jobId,
+      correlationId: randomUUID(),
+    };
+    const begun = await frame.run(
+      {
+        step: 'begin',
+        ...identity,
+        kestraExecutionId: `kestra-${randomUUID()}`,
+      },
+      new AbortController().signal,
+    );
+    const invoke = async (step, extra = {}) =>
+      await frame.run(
+        {
+          step,
+          ...identity,
+          executionId: begun.executionId,
+          ...(['split', 'finalize'].includes(step) ? {} : { attempt: 0 }),
+          ...extra,
+        },
+        new AbortController().signal,
+      );
+    return {
+      jobId: job.jobId,
+      displayId: job.answer.displayId,
+      executionId: begun.executionId,
+      store,
+      invoke,
+      reads,
+      cacheCalls,
+    };
+  }
 
   /** One execution row of a job. The status and the failure drive the projection (ruling 8). */
   async function execution(
@@ -941,6 +1118,243 @@ export async function qualifyFullSyncJobs({
       );
     },
   );
+
+  // Review round 2, R1a. The claim commits and its answer is lost. The frame gives the uncertain
+  // claim back with the fault, so the retry takes the step instead of answering busy forever.
+  await check(
+    'R1a: a committed claim whose answer is lost recovers on the retry',
+    async () => {
+      for (const type of ['deviceFullSync', 'userFullSync']) {
+        const run = await frameRun(type, { loseClaim: true });
+        await assert.rejects(
+          run.invoke('listFromApi'),
+          (error) => error.statusCode === 503,
+        );
+        assert.deepEqual(await run.invoke('listFromApi', { attempt: 1 }), {
+          outcome: 'succeeded',
+        });
+        assert.notDeepEqual(run.reads, [], 'the retry read no page');
+        await clean();
+      }
+    },
+  );
+
+  // Review round 2, R2. The cancel route writes the execution row. The listing must read that row,
+  // not the retired job header, before each Google page.
+  await check(
+    'R2: a cancel of the execution stops the listing of both full types',
+    async () => {
+      for (const type of ['deviceFullSync', 'userFullSync']) {
+        const run = await frameRun(type);
+        await call(
+          'SELECT cc.request_job_execution_cancel($1,$2,$3,$4,$5) AS result',
+          [owner, 1, customer, run.displayId, randomUUID()],
+        );
+        assert.deepEqual(await run.invoke('listFromApi'), {
+          outcome: 'cancelled',
+        });
+        assert.deepEqual(run.reads, [], 'a cancelled listing read a page');
+        await clean();
+      }
+    },
+  );
+
+  // Review round 2, R2. The aggregate reads the same execution cancellation and stops every
+  // unapplied write: no removal, no freshness row, no Redis work.
+  await check(
+    'R2: a cancelled aggregate applies no removal and publishes no freshness',
+    async () => {
+      for (const [type, entity] of [
+        ['deviceFullSync', 'device'],
+        ['userFullSync', 'user'],
+      ]) {
+        const tag = randomUUID().slice(0, 8);
+        const gone = `gone-${tag}`;
+        if (entity === 'device') await device(gone);
+        else await user(gone);
+        await admin(
+          `DELETE FROM cc.${entity}_sync_state WHERE customer_id=$1`,
+          [customer],
+        );
+        const run = await frameRun(type);
+        await run.invoke('listFromApi');
+        const split = await run.invoke('split');
+        await call(
+          'SELECT cc.request_job_execution_cancel($1,$2,$3,$4,$5) AS result',
+          [owner, 1, customer, run.displayId, randomUUID()],
+        );
+        for (const batch of split.batches)
+          await run.invoke('updateEntityCache', { batch });
+        await run.invoke('aggregateDataset');
+        assert.deepEqual(await run.invoke('updateEntityCacheAggregate'), {
+          outcome: 'cancelled',
+        });
+        const stored = await adminRow(
+          `SELECT removed_at IS NULL AS present FROM cc.${entity === 'device' ? 'devices' : 'users'}
+            WHERE ${entity === 'device' ? 'device_id' : 'user_id'}=$1`,
+          [gone],
+        );
+        assert.equal(
+          stored.present,
+          true,
+          'the cancelled aggregate removed the absent entity',
+        );
+        const state = await adminRow(
+          `SELECT count(*)::int AS n FROM cc.${entity}_sync_state
+            WHERE customer_id=$1 AND observed_at IS NOT NULL`,
+          [customer],
+        );
+        assert.equal(state.n, 0, 'the cancelled aggregate published freshness');
+        assert.deepEqual(run.cacheCalls.increment, []);
+        const finalized = await run.invoke('finalize');
+        assert.equal(finalized.status, 'cancelled');
+        await clean();
+      }
+    },
+  );
+
+  // Review round 2, R11. The applied step commits its removal and battery writes before the final
+  // file. A failed publication must keep them for the retry and for the summary.
+  for (const recovery of ['retry', 'errors']) {
+    await check(
+      `R11: ${recovery} keeps committed applied outcomes after a failed tail file`,
+      async () => {
+        for (const [type, entity] of [
+          ['deviceFullSync', 'device'],
+          ['userFullSync', 'user'],
+        ]) {
+          const tag = randomUUID().slice(0, 8);
+          const gone = `gone-${tag}`;
+          const present = `present-${tag}`;
+          if (entity === 'device') {
+            await device(gone);
+            await device(present);
+          } else {
+            await user(gone);
+            await user(present);
+          }
+          let batteries = [];
+          if (entity === 'device') {
+            const at = (await adminRow('SELECT clock_timestamp()::text AS at'))
+              .at;
+            await call('SELECT cc.upsert_device_batteries($1,$2) AS result', [
+              customer,
+              JSON.stringify([
+                {
+                  deviceId: present,
+                  battery: {
+                    status: 'reported',
+                    health: 'normal',
+                    capacityPercent: 80,
+                    reportedAt: at,
+                  },
+                  reports: [],
+                },
+              ]),
+            ]);
+            batteries = [
+              {
+                deviceId: present,
+                battery: {
+                  status: 'reported',
+                  health: 'normal',
+                  capacityPercent: 40,
+                  reportedAt: at,
+                },
+                reports: [],
+              },
+            ];
+          }
+          const run = await frameRun(type, {
+            devices:
+              entity === 'device'
+                ? [
+                    {
+                      deviceId: present,
+                      serialNumber: `SN-${present}`,
+                      orgUnitPath: '/Schools/A',
+                      status: 'ACTIVE',
+                    },
+                  ]
+                : [],
+            users:
+              entity === 'user'
+                ? [
+                    {
+                      userId: present,
+                      primaryEmail: `${present}@example.org`,
+                      orgUnitPath: '/Students',
+                      suspended: false,
+                      archived: false,
+                      twoStepEnrolled: false,
+                    },
+                  ]
+                : [],
+            batteries,
+            failAppliedFinal: true,
+          });
+          await run.invoke('listFromApi');
+          for (const batch of (await run.invoke('split')).batches)
+            await run.invoke('updateEntityCache', { batch });
+          await run.invoke('aggregateDataset');
+          await assert.rejects(
+            run.invoke('updateEntityCacheAggregate'),
+            (error) => error.statusCode === 503,
+          );
+          const removed = await adminRow(
+            `SELECT removed_at IS NOT NULL AS gone FROM cc.${entity === 'device' ? 'devices' : 'users'}
+              WHERE ${entity === 'device' ? 'device_id' : 'user_id'}=$1`,
+            [gone],
+          );
+          assert.equal(removed.gone, true, 'the aggregate applied no removal');
+          if (entity === 'device') {
+            const capacity = await adminRow(
+              'SELECT battery_capacity_percent AS n FROM cc.devices WHERE device_id=$1',
+              [present],
+            );
+            assert.equal(
+              capacity.n,
+              40,
+              'the aggregate applied no battery change',
+            );
+          }
+          if (recovery === 'retry')
+            assert.deepEqual(
+              await run.invoke('updateEntityCacheAggregate', { attempt: 1 }),
+              { outcome: 'succeeded' },
+            );
+          const finalized = await run.invoke(
+            'finalize',
+            recovery === 'errors' ? { failed: true } : {},
+          );
+          assert.equal(
+            finalized.status,
+            recovery === 'errors' ? 'failed' : 'completed',
+          );
+          const results = await run.store.readJson(
+            resultsPath(run.jobId, run.executionId),
+            1_000_000,
+          );
+          assert.deepEqual(
+            results.success.find((entry) => entry[gone] !== undefined),
+            { [gone]: { removed: true } },
+            'the committed removal is not a final result',
+          );
+          if (entity === 'device') {
+            const device = results.success.find(
+              (entry) => entry[present] !== undefined,
+            );
+            assert.equal(
+              device[present].battery.capacityPercent,
+              40,
+              'the committed battery change is not a final result',
+            );
+          }
+          await clean();
+        }
+      },
+    );
+  }
 
   await finish();
   if (failures.length > 0)
