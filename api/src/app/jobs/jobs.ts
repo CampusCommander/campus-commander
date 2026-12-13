@@ -123,7 +123,7 @@ const cancelRefusalStatuses: Readonly<Record<JobCancelRefusal, number>> = {
 };
 
 /**
- * The cancel call raises one reason per refusal as DETAIL, as `cc.request_device_sync` raises its
+ * The cancel call raises one reason per refusal as DETAIL, as the released sync start did.
  * conflicts (016). The route maps that reason to its status of design section 1.
  */
 export function translateCancel(error: unknown): never {
