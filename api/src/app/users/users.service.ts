@@ -158,7 +158,7 @@ export class UsersService {
     private readonly cache: CacheService,
     private readonly auth: AuthService,
     private readonly connection: GoogleConnectionService,
-    private readonly jobStart: Pick<JobStart, 'start'>,
+    private readonly jobStart: JobStart,
   ) {
     this.refresh = new EntityRefresh(
       userDescriptor,

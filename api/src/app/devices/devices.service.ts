@@ -109,7 +109,7 @@ export class DevicesService {
     // caller that passes the three original arguments still builds the service.
     _orchestration: OrchestrationService,
     private readonly cache: CacheService,
-    private readonly jobStart: Pick<JobStart, 'start'>,
+    private readonly jobStart: JobStart,
   ) {
     this.refresh = new EntityRefresh(
       deviceDescriptor,
