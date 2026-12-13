@@ -1387,6 +1387,36 @@ test('pollCommands keeps a transient failure issued with its next wait', async (
   assert.equal(arrays.issued[0].d1.pollAfter, '2026-12-12T10:00:15.000Z');
 });
 
+test('R3: a deadline that elapses during the GET settles in the same poll', async () => {
+  let clock = 0;
+  const now = () =>
+    new Date(stamp.getTime() + (clock++ === 0 ? 0 : 3_600_000));
+  const reader = commandReader(() =>
+    commandObservation({ state: 'PENDING' }),
+  );
+  const { dependencies } = dependenciesOf({ reader, now });
+  const command = commandOf(deviceJobTypes(dependencies));
+  const arrays = await command.handlers.pollCommands.poll(
+    {
+      success: [],
+      failure: [],
+      issued: [
+        issuedEntry('d1', {
+          pollDeadlineAt: new Date(
+            stamp.getTime() + 1_800_000,
+          ).toISOString(),
+        }),
+      ],
+    },
+    { ...contextOf({ step: 'pollCommands' }), round: 0 },
+  );
+  // The item was due when the round started and past its deadline when the GET answered.
+  assert.equal(reader.calls[0].polls.length, 1);
+  assert.deepEqual(arrays.success, []);
+  assert.equal(arrays.failure[0].d1.error, 'expired');
+  assert.equal(arrays.issued, undefined);
+});
+
 test('pollCommands stores the first expiry and moves the deadline by one day', async () => {
   const expiresAt = '2026-12-12T10:00:30.000Z';
   const reader = commandReader(() =>
