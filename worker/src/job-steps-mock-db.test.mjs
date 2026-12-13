@@ -2181,7 +2181,10 @@ test('R3: a completed waiting poll replays at the same round and attempt', async
   // must read the published round instead of answering 409 `step-busy`.
   const replay = await pollOf(job, began.executionId, 0, 0);
   assert.equal(replay.status, 200, JSON.stringify(replay.body));
-  assert.deepEqual(replay.body, owner.body);
+  assert.equal(replay.body.done, false);
+  // The wait is recomputed from the recorded pollAfter, so it never exceeds the lost answer.
+  assert.ok(replay.body.waitSeconds > 0);
+  assert.ok(replay.body.waitSeconds <= owner.body.waitSeconds);
   assert.equal(job.spy.pollCalls.length, calls);
   const row = await pollRow(began.executionId);
   assert.equal(row.status, 'running');
