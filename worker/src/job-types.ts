@@ -218,7 +218,7 @@ export interface JobPlanContext {
 export interface JobBatchPlan {
   /** The item count of each batch, in batch order. */
   readonly counts: readonly number[];
-  /** The items of each batch when `split` writes the batch files; null writes none. */
+  /** The items of each batch when `split` writes the batch files. Null writes none. */
   readonly groups?: readonly (readonly JobItem[])[] | null;
 }
 

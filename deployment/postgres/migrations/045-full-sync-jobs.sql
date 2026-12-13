@@ -30,7 +30,7 @@ INSERT INTO cc.job_type_kinds(type,kind,entity_type,display_prefix,number_sequen
       ARRAY['users:read'],'jobs:manage','users:read');
 
 -- Design 7.2 and the behavior to keep: one full sync of an entity type at a time. The released
--- `cc.request_device_sync` refused a request while its lease held; the job model has no lease, so a
+-- `cc.request_device_sync` refused a request while its lease held. The job model has no lease, so a
 -- job runs when it holds a non-terminal execution, or no execution and an age below two minutes.
 -- The start rechecks the domain coverage after its last blocking lock, so a reader whose coverage
 -- shrank while the call waited is refused (guard G9). The type-specific domain gate is the one of
@@ -334,8 +334,8 @@ LANGUAGE sql STABLE SECURITY DEFINER SET search_path=pg_catalog,cc AS $$
   WHERE c.customer_id=p_customer;
 $$;
 
--- The visibility of the failure. The released functions read the requester of the sync state row;
--- the job model names it on the full sync job. A person without the job visibility sees no failure
+-- The visibility of the failure. The released functions read the requester of the sync state row.
+-- The job model names it on the full sync job. A person without the job visibility sees no failure
 -- and no telemetry failure, and every other answer part stays public to the read gate.
 CREATE OR REPLACE FUNCTION cc.visible_device_sync(p_actor uuid,p_version integer,p_customer text)
 RETURNS jsonb
@@ -387,7 +387,7 @@ END;
 $$;
 
 -- Review round 1, R1. A step without batches needs the ownership fence that 042 gives a batch. The
--- 040 start answers a null publication for a repeated start of a running step, so the frame could
+-- 040 start answers a null publication for a repeated start of a running step, so the frame did
 -- not tell a live owner from its own retry. The columns record the attempt that started the step
 -- and the attempt that failed and gave it back. They never change status, counts, or times, so the
 -- 040 step trigger and its live-duplicate fence stay as slice 3 built them.

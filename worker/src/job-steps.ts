@@ -280,7 +280,7 @@ export class JobStepFrame implements JobStepRunner {
       case 'finalize':
         return await this.finalize(request);
       default:
-        // A body with a batch number is one batch; a body without one is a step (ruling 3).
+        // A body with a batch number is one batch. A body without one is a step (ruling 3).
         return 'batch' in request
           ? await this.batchStep(request, signal)
           : await this.singleStep(request, signal);
@@ -1226,7 +1226,7 @@ export class JobStepFrame implements JobStepRunner {
 
   /**
    * The arrays of the final files of the `head` and `tail` steps, in workflow order (ruling 7).
-   * A tail file may be absent when a head step failed: those tail steps finish `skipped`. A type
+   * A tail file is absent when a head step failed: those tail steps finish `skipped`. A type
    * that names an `appliedStep` reports the success entries of that step only: the steps before it
    * are its input, so a proposed removal is never a final outcome (review round 1, R7).
    */

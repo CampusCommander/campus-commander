@@ -108,7 +108,7 @@ function fakeDatabase(options = {}) {
         return { rows: [{ result: null }] };
       }
       if (sql.includes('cc.upsert_device_batteries')) {
-        // The fake writes the stored battery only when a test models the stored record (R9); the
+        // The fake writes the stored battery only when a test models the stored record (R9). The
         // read-path expectations keep the released simplification.
         if (options.batteryWrites === true)
           for (const entry of JSON.parse(values[1])) {
@@ -422,7 +422,7 @@ test('the four types follow the design rows: the sync by ID and the two full syn
       ],
     ],
   );
-  // A batch-mode type reads the batch file of its fetch step; a full sync reads a listing page.
+  // A batch-mode type reads the batch file of its fetch step. A full sync reads a listing page.
   assert.equal(cacheStep(byType.get('deviceSync')).input, 'fetchFromApi');
   assert.equal(cacheStep(byType.get('userSync')).input, 'fetchFromApi');
   assert.equal(cacheStep(byType.get('deviceFullSync')).input, 'listFromApi');
@@ -2017,7 +2017,7 @@ test('G11: a battery page failure keeps the device data and records the telemetr
     cursor: first.cursor,
     round: 2,
   });
-  // The device page landed; the battery page holds no entry and names its code.
+  // The device page landed. The battery page holds no entry and names its code.
   assert.deepEqual(second.success, []);
   assert.deepEqual(second.cursor, {
     phase: 'battery',

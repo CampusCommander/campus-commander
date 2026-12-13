@@ -165,7 +165,7 @@ function deviceFullSync(dependencies: SyncJobDependencies): JobTypeDefinition {
     head: ['listFromApi'],
     tail: ['aggregateDataset', 'updateEntityCacheAggregate'],
     resultStep: 'updateEntityCache',
-    // The aggregate names removals; only the cache write after it reports applied outcomes (R7).
+    // The aggregate names removals. Only the cache write after it reports applied outcomes (R7).
     appliedStep: 'updateEntityCacheAggregate',
     handlers: {
       listFromApi: deviceListing(dependencies),
@@ -190,7 +190,7 @@ function userFullSync(dependencies: SyncJobDependencies): JobTypeDefinition {
     head: ['listFromApi'],
     tail: ['aggregateDataset', 'updateEntityCacheAggregate'],
     resultStep: 'updateEntityCache',
-    // The aggregate names removals; only the cache write after it reports applied outcomes (R7).
+    // The aggregate names removals. Only the cache write after it reports applied outcomes (R7).
     appliedStep: 'updateEntityCacheAggregate',
     handlers: {
       listFromApi: userListing(dependencies),
