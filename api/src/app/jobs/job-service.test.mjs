@@ -179,6 +179,12 @@ test('a tick runs the recovery, one admission, the batch steps, and the expiry p
     1,
     'One admission decision runs for the user kinds.',
   );
+  // G14: the tick starts no command poll flow. The poll loop of card 6b runs inside the job flow.
+  assert.equal(
+    statements.filter((text) => text.includes('cc.start_job_batch_polls')).length,
+    0,
+    'The tick starts no command poll.',
+  );
   // The hold is gone: the tick issues no Redis command on an empty customer.
   assert.deepEqual(cache.calls, []);
 });
