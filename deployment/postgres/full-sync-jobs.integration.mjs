@@ -862,7 +862,7 @@ export async function qualifyFullSyncJobs({
   );
 
   await check(
-    'F14: the single-step claim fences one live owner and recovers only its released attempt',
+    'F14: the single-step claim fences one live owner and recovers a released attempt',
     async () => {
       const job = await start(owner, 'deviceFullSync');
       const { executionId } = await begin(job.jobId);
@@ -894,12 +894,26 @@ export async function qualifyFullSyncJobs({
         (await release(executionId, 'listFromApi', 0)).outcome,
         'stale',
       );
+      // The pinned runtime can deliver the next retry of the same task as attempt 1. A released
+      // step takes that higher attempt, and a lower attempt stays out.
       assert.equal(
-        (await claim(executionId, 'listFromApi', 0)).outcome,
+        (await claim(executionId, 'listFromApi', 1)).outcome,
         'recovered',
       );
       assert.equal(
         (await claim(executionId, 'listFromApi', 0)).outcome,
+        'busy',
+      );
+      assert.equal(
+        (await release(executionId, 'listFromApi', 1)).outcome,
+        'released',
+      );
+      assert.equal(
+        (await claim(executionId, 'listFromApi', 1)).outcome,
+        'recovered',
+      );
+      assert.equal(
+        (await claim(executionId, 'listFromApi', 1)).outcome,
         'busy',
       );
       await call('SELECT cc.finish_job_execution_step($1,$2,$3,$4) AS result', [

@@ -972,9 +972,11 @@ function frameDatabase(options = {}) {
           return { outcome: 'ended' };
         if (step.status === 'running') {
           if (
-            step.attempt === values[3] &&
-            step.releasedAttempt === values[3]
+            step.releasedAttempt !== null &&
+            step.releasedAttempt !== undefined &&
+            values[3] >= step.attempt
           ) {
+            step.attempt = values[3];
             step.releasedAttempt = null;
             writes += 1;
             return { outcome: 'recovered' };

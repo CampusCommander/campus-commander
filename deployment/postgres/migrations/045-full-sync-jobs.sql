@@ -399,10 +399,10 @@ ALTER TABLE cc.job_execution_steps
 COMMENT ON COLUMN cc.job_execution_steps.attempt IS
   'The attempt that started the unbatched step. A batched step holds none.';
 COMMENT ON COLUMN cc.job_execution_steps.released_attempt IS
-  'The attempt that failed after its start and gave the unbatched step back. A repeated call of this attempt clears it.';
+  'The attempt that failed after its start and gave the unbatched step back. A repeated call of this attempt or a higher retry clears it.';
 
 -- The owner claim of one step without batches. It returns `started` when this call starts the step
--- (the 040 start runs), `recovered` when the same attempt gave the step back after a failure,
+-- (the 040 start runs), `recovered` when a released step takes the same attempt or a higher retry,
 -- `busy` while another call owns it, `done` for a terminal step row, and `ended` for a terminal
 -- execution. The caller runs the handler only on `started` and `recovered`.
 CREATE FUNCTION cc.claim_job_execution_single(p_customer text,p_execution uuid,p_step text,
@@ -441,9 +441,11 @@ BEGIN
     RETURN jsonb_build_object('outcome','done');
   END IF;
   IF step.status='running' THEN
-    -- A different attempt is another owner: only the attempt that gave the step back recovers it.
-    IF step.attempt=p_attempt AND step.released_attempt=p_attempt THEN
-      UPDATE cc.job_execution_steps st SET released_attempt=NULL
+    -- A live owner holds the step against every attempt. Only a step that its owner gave back
+    -- recovers, for that attempt or a higher retry of it after the pinned runtime cleared the
+    -- attempt list. A lower attempt stays out.
+    IF step.released_attempt IS NOT NULL AND p_attempt>=step.attempt THEN
+      UPDATE cc.job_execution_steps st SET attempt=p_attempt,released_attempt=NULL
         WHERE st.execution_id=p_execution AND st.step_name=p_step;
       RETURN jsonb_build_object('outcome','recovered');
     END IF;

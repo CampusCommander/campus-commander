@@ -2287,7 +2287,12 @@ function listDatabase(row) {
         const step = stepOf(execution, stepName);
         if (!step || step.batchCount !== null) throw refuse();
         if (step.status === 'running') {
-          if (step.attempt === attempt && step.releasedAttempt === attempt) {
+          if (
+            step.releasedAttempt !== null &&
+            step.releasedAttempt !== undefined &&
+            attempt >= step.attempt
+          ) {
+            step.attempt = attempt;
             step.releasedAttempt = null;
             writes += 1;
             return { outcome: 'recovered' };
@@ -2650,6 +2655,23 @@ test('G5: a repeated listing call resumes after its last round file', async () =
   await run.single('listFromApi', executionId);
   assert.deepEqual(run.fixture.spy.reads, [0, 1, 1]);
   assert.equal(run.database.stateOf(executionId).steps[0].status, 'succeeded');
+});
+
+test('R1: a higher Kestra retry takes a released listing step', async () => {
+  const run = await listingScenario({ faults: { 1: 'infrastructure' } });
+  const { executionId } = await run.begin();
+  await assert.rejects(
+    run.single('listFromApi', executionId, 0),
+    (error) => error instanceof JobStepError && error.statusCode === 503,
+  );
+  assert.equal(run.database.stateOf(executionId).steps[0].releasedAttempt, 0);
+  run.fixture.faults({});
+  // The pinned runtime clears its attempt list before the first retry, so the next call of this
+  // task can arrive with attempt 1. A released step takes that higher attempt, not a busy answer.
+  await run.single('listFromApi', executionId, 1);
+  assert.deepEqual(run.fixture.spy.reads, [0, 1, 1]);
+  assert.equal(run.database.stateOf(executionId).steps[0].status, 'succeeded');
+  assert.equal(run.database.stateOf(executionId).steps[0].attempt, 1);
 });
 
 test('a repeated listing call answers the recorded outcome and writes nothing', async () => {
