@@ -48,7 +48,14 @@ export async function qualifyExportJobs({ runtime, migrator, issuer }) {
   };
   const connection = (await admin('SELECT * FROM cc.google_connection'))[0];
   const customer = connection.customer_id;
-  await admin('UPDATE cc.google_connection SET active=true');
+  // `cc.create_job` admits a start only on an active connection (043). This suite activates the
+  // connection and restores the previous value for the later suites (the same rule as
+  // `job-executions.integration.mjs`).
+  const connectionState = (
+    await admin('SELECT active FROM cc.google_connection WHERE singleton')
+  )[0];
+  if (connectionState?.active !== true)
+    await admin('UPDATE cc.google_connection SET active=true WHERE singleton');
   const principal = async (name, grants = []) => {
     const id = randomUUID();
     principals.push(id);
@@ -229,17 +236,27 @@ export async function qualifyExportJobs({ runtime, migrator, issuer }) {
       await device('exp-c');
       const created = await create({ actor, input: ['exp-c'] });
       const row = await header(created.jobId);
-      const first = await admin(
-        `SELECT cc.create_job_execution($1,$2,'start','exp-run-1',ARRAY['buildExport',
-        'aggregateDataset','writeSheet']) AS result`,
-        [customer, created.jobId],
-      );
+      // A job without a schedule takes one execution through `cc.create_job_execution`, so the read
+      // test inserts the two rows directly. This check reads them; it does not test the create.
+      const insertExecution = async (number, kestraId) => {
+        const executionId = randomUUID();
+        await admin(
+          `INSERT INTO cc.job_executions(execution_id,job_id,number,trigger,kestra_execution_id,
+            status,folder_path)
+            VALUES($1,$2,$3,'start',$4,'queued',$5)`,
+          [
+            executionId,
+            created.jobId,
+            number,
+            kestraId,
+            `${created.jobId}/${executionId}`,
+          ],
+        );
+        return executionId;
+      };
+      const first = await insertExecution(1, 'exp-run-1');
+      const second = await insertExecution(2, 'exp-run-2');
       assert.equal(row.type, 'deviceExport');
-      const second = await admin(
-        `SELECT cc.create_job_execution($1,$2,'start','exp-run-2',ARRAY['buildExport',
-        'aggregateDataset','writeSheet']) AS result`,
-        [customer, created.jobId],
-      );
       const read = async (number = null) =>
         (
           await statement(
@@ -258,11 +275,11 @@ export async function qualifyExportJobs({ runtime, migrator, issuer }) {
       assert.equal(latest.visible, true);
       assert.equal(latest.folder, created.jobId);
       assert.equal(latest.execution.number, 2);
-      assert.equal(latest.execution.executionId, second[0].result.executionId);
+      assert.equal(latest.execution.executionId, second);
       assert.equal(latest.execution.status, 'queued');
       const earlier = await read(1);
       assert.equal(earlier.execution.number, 1);
-      assert.equal(earlier.execution.executionId, first[0].result.executionId);
+      assert.equal(earlier.execution.executionId, first);
       // Another customer of the same display ID answers null; another person without a grant too.
       const stranger = {
         id: await principal('EXP stranger', ['devices:read']),
@@ -419,5 +436,9 @@ export async function qualifyExportJobs({ runtime, migrator, issuer }) {
     'DELETE FROM cc.devices WHERE customer_id=$1 AND device_id=ANY($2::text[])',
     [customer, devices],
   ).catch(() => undefined);
+  if (connectionState?.active !== true)
+    await admin(
+      'UPDATE cc.google_connection SET active=false WHERE singleton',
+    ).catch(() => undefined);
   return results;
 }
