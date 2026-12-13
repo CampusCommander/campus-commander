@@ -48,6 +48,17 @@ Use currently authorized scopes. Additional scopes require their corresponding G
 This authorization does not permit DWD revocation, key disablement, or Google data mutations.
 See [the credential record](docs/portfolio/phase-3-google-credentials.md) for the current scopes and limitations.
 
+## Docker cleanup — owner direction, 2026-12-13
+
+The owner stated that a container or image started for a test or development work needs cleanup.
+
+- Label each container, image, network, and volume that a task creates with `cc.card=<task id>`.
+- Start a throwaway container with `--rm`. Use anonymous volumes for its data.
+- Remove the resources that the task created before the hand-off.
+- Record empty output from `docker ps -a --filter label=cc.card=<task id>` and `docker volume ls --filter label=cc.card=<task id>`.
+- Do not remove resources that another running task owns.
+- Reviewers run the same two commands and report leftovers as a finding.
+
 # General Guidelines for communication and writing
 
 Apply the `ste-writing` skill to prose when available. The required repository writing rules are listed below.
