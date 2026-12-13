@@ -110,6 +110,7 @@ function fakeDatabase(rows) {
     if (refusals.has(name)) throw refuse();
     if (failures.has(name)) throw new Error('database-unavailable');
     switch (name) {
+      case 'begin_job_execution':
       case 'create_job_execution': {
         const [customerId, jobId, trigger, kestraExecutionId, steps] = values;
         const existing = kestraIds.get(kestraExecutionId);
@@ -140,6 +141,8 @@ function fakeDatabase(rows) {
             status: 'pending',
             batchCount: null,
             batchesDone: null,
+            attempt: null,
+            releasedAttempt: null,
           })),
           batches: new Map(),
         };
@@ -618,7 +621,7 @@ test('begin answers the execution and a repeat answers the same row', async () =
   assert.equal(first.number, 1);
   const second = await beginRun(run, 'kestra-begin-1');
   assert.deepEqual(second, first);
-  assert.equal(run.database.countOf('create_job_execution'), 2);
+  assert.equal(run.database.countOf('begin_job_execution'), 2);
   assert.equal(run.database.executions.size, 1);
 });
 
@@ -627,7 +630,7 @@ test('begin refuses an unregistered type without creating an execution', async (
   const refused = await refusal(beginRun(run, 'kestra-unregistered'));
   assert.deepEqual(refused, { statusCode: 409, code: 'job-type-unavailable' });
   assert.equal(run.database.executions.size, 0);
-  assert.equal(run.database.countOf('create_job_execution'), 0);
+  assert.equal(run.database.countOf('begin_job_execution'), 0);
 });
 
 test('begin refuses a job of another customer, a mismatched config, and a missing config', async () => {
@@ -1963,6 +1966,21 @@ function listingType(over = {}) {
     steps: ['updateEntityCache'],
     tail: ['aggregateDataset', 'updateEntityCacheAggregate'],
     resultStep: 'updateEntityCache',
+    // Review round 1, R7 and R8: the cache write after the aggregate reports the applied outcomes,
+    // and a missing batch recovers its entities from the listing page that named it.
+    appliedStep: 'updateEntityCacheAggregate',
+    async failedBatchItems(context) {
+      const path = batchResultsRoundPath(
+        context.jobId,
+        context.executionId,
+        'listFromApi',
+        0,
+        context.batch + 1,
+      );
+      if (!(await context.store.exists(path))) return [];
+      const file = await context.store.readJson(path, 1_000_000);
+      return file.success;
+    },
     handlers: {
       listFromApi: list,
       updateEntityCache: cache,
@@ -2030,6 +2048,7 @@ function listDatabase(row) {
     execution.steps.find((entry) => entry.name === step);
   const run = (name, values) => {
     switch (name) {
+      case 'begin_job_execution':
       case 'create_job_execution': {
         const [customerId, jobId, , kestraExecutionId, steps] = values;
         const existing = kestraIds.get(kestraExecutionId);
@@ -2059,6 +2078,8 @@ function listDatabase(row) {
             status: 'pending',
             batchCount: null,
             batchesDone: null,
+            attempt: null,
+            releasedAttempt: null,
           })),
           batches: new Map(),
         };
@@ -2135,6 +2156,50 @@ function listDatabase(row) {
           );
         writes += 1;
         return { outcome: 'running', statusChanged: true, publication: writes };
+      }
+      case 'claim_job_execution_single': {
+        const [customerId, executionId, stepName, attempt] = values;
+        const execution = executionOf(customerId, executionId);
+        if (terminalExecution.has(execution.status))
+          return { outcome: 'ended' };
+        const step = stepOf(execution, stepName);
+        if (!step || step.batchCount !== null) throw refuse();
+        if (step.status === 'running') {
+          if (step.attempt === attempt && step.releasedAttempt === attempt) {
+            step.releasedAttempt = null;
+            writes += 1;
+            return { outcome: 'recovered' };
+          }
+          return { outcome: 'busy' };
+        }
+        if (step.status !== 'pending') return { outcome: 'done' };
+        if (execution.status === 'queued') {
+          execution.status = 'running';
+          execution.startedAt ??= new Date().toISOString();
+        }
+        step.status = 'running';
+        step.attempt = attempt;
+        step.releasedAttempt = null;
+        writes += 1;
+        return { outcome: 'started', publication: writes };
+      }
+      case 'release_job_execution_single': {
+        const [customerId, executionId, stepName, attempt] = values;
+        const execution = executionOf(customerId, executionId);
+        if (terminalExecution.has(execution.status))
+          return { outcome: 'ended' };
+        const step = stepOf(execution, stepName);
+        if (!step) throw refuse();
+        if (
+          step.status === 'running' &&
+          step.batchCount === null &&
+          step.attempt === attempt
+        ) {
+          step.releasedAttempt = attempt;
+          writes += 1;
+          return { outcome: 'released' };
+        }
+        return { outcome: 'stale' };
       }
       case 'job_cancel_requested': {
         const [customerId, jobId] = values;
@@ -2379,9 +2444,14 @@ async function listingScenario(over = {}) {
         listingSignal(),
       );
     },
-    async finalize(executionId) {
+    async finalize(executionId, failed = false) {
       return await frame.run(
-        { step: 'finalize', ...base, executionId },
+        {
+          step: 'finalize',
+          ...base,
+          executionId,
+          ...(failed ? { failed: true } : {}),
+        },
         signal(),
       );
     },
@@ -2668,5 +2738,174 @@ test('R8: a batch-mode type still refuses a jobConfig without its item list', as
   assert.deepEqual(await refusal(splitRun(run, executionId)), {
     statusCode: 409,
     code: 'job-config-mismatch',
+  });
+});
+
+test('R1: a second unbatched call while the owner runs answers busy and reads no page', async () => {
+  const run = await listingScenario();
+  const { executionId } = await run.begin();
+  const handler = run.fixture.definition.handlers.listFromApi;
+  const original = handler.read.bind(handler);
+  let release;
+  const held = new Promise((resolve) => (release = resolve));
+  let entered = 0;
+  handler.read = async (context) => {
+    entered += 1;
+    await held;
+    return await original(context);
+  };
+  const owner = run.single('listFromApi', executionId);
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.equal(entered, 1);
+  const second = run.single('listFromApi', executionId);
+  second.catch(() => {});
+  const answer = await Promise.race([
+    second,
+    new Promise((resolve) => setTimeout(() => resolve('held'), 250)),
+  ]);
+  release();
+  assert.deepEqual(await owner, { outcome: 'succeeded' });
+  // The step row is running under attempt 0 of this owner, so the second call is not its start.
+  assert.notEqual(answer, 'held', 'the second call entered the handler');
+  assert.deepEqual(answer, { outcome: 'busy' });
+  // The two page reads below belong to the owner: no second request read a page.
+  assert.deepEqual(run.fixture.spy.reads, [0, 1]);
+});
+
+test('R1: a retry whose final file exists records the file and ends the stale owner', async () => {
+  const run = await listingScenario();
+  const { executionId } = await run.begin();
+  await run.single('listFromApi', executionId);
+  // An owner that wrote the final file and stopped before it ended its step row.
+  const state = run.database.stateOf(executionId);
+  state.steps[0].status = 'running';
+  state.steps[0].attempt = 0;
+  assert.deepEqual(await run.single('listFromApi', executionId), {
+    outcome: 'succeeded',
+  });
+  assert.equal(state.steps[0].status, 'succeeded');
+  assert.deepEqual(run.fixture.spy.reads, [0, 1]);
+});
+
+test('R6: a retry after the terminal round summarizes without reading a page again', async () => {
+  const run = await listingScenario();
+  const { executionId } = await run.begin();
+  const list = run.fixture.definition.handlers.listFromApi;
+  const original = list.summary.bind(list);
+  let interruptions = 1;
+  list.summary = async (context) => {
+    if (interruptions > 0) {
+      interruptions -= 1;
+      throw new Error('summary interrupted');
+    }
+    return await original(context);
+  };
+  await assert.rejects(
+    run.single('listFromApi', executionId),
+    (error) => error instanceof JobStepError && error.statusCode === 503,
+  );
+  assert.deepEqual(run.fixture.spy.reads, [0, 1]);
+  assert.deepEqual(await run.single('listFromApi', executionId), {
+    outcome: 'succeeded',
+  });
+  // The durable last round names itself terminal, so the retry does not read page one again.
+  assert.deepEqual(run.fixture.spy.reads, [0, 1]);
+  assert.equal(run.database.stateOf(executionId).steps[0].status, 'succeeded');
+});
+
+test('R7: a removal that the cache write did not apply is not a final removal', async () => {
+  const run = await listingScenario();
+  run.fixture.definition.handlers.updateEntityCacheAggregate = {
+    input: 'aggregateDataset',
+    async apply(success) {
+      return {
+        success: success.map((entry) => ({ [Object.keys(entry)[0]]: {} })),
+        failure: [],
+      };
+    },
+  };
+  const { executionId } = await run.begin();
+  await run.single('listFromApi', executionId);
+  for (const batch of (await run.split(executionId)).batches)
+    await run.batch('updateEntityCache', executionId, batch);
+  await run.single('aggregateDataset', executionId);
+  await run.single('updateEntityCacheAggregate', executionId);
+  const finalized = await run.finalize(executionId);
+  assert.deepEqual(finalized, {
+    status: 'completed',
+    successCount: 5,
+    failureCount: 0,
+  });
+  const results = await run.store.readJson(
+    resultsPath(run.jobId, executionId),
+    1_000_000,
+  );
+  assert.deepEqual(
+    results.success.find((entry) => 'gone-1' in entry),
+    { 'gone-1': {} },
+  );
+});
+
+test('R8: the errors branch records the interrupted batch IDs of the listing plan', async () => {
+  const run = await listingScenario();
+  const { executionId } = await run.begin();
+  await run.single('listFromApi', executionId);
+  const split = await run.split(executionId);
+  await run.batch('updateEntityCache', executionId, split.batches[0]);
+  // Batch 1 fails before it writes its own result file, so only the listing page names its items.
+  const finalized = await run.finalize(executionId, true);
+  assert.deepEqual(finalized, {
+    status: 'failed',
+    successCount: 2,
+    failureCount: 2,
+  });
+  const results = await run.store.readJson(
+    resultsPath(run.jobId, executionId),
+    1_000_000,
+  );
+  assert.deepEqual(results.failure, [
+    { 'page-2-a': { error: 'interrupted' } },
+    { 'page-2-b': { error: 'interrupted' } },
+  ]);
+  assert.deepEqual(
+    results.success.map((entry) => Object.keys(entry)[0]),
+    ['page-1-a', 'page-1-b'],
+  );
+});
+
+test('R9: an applied battery change joins the entry of its device and counts once', async () => {
+  const run = await listingScenario();
+  run.fixture.definition.handlers.updateEntityCacheAggregate = {
+    input: 'aggregateDataset',
+    async apply() {
+      return {
+        success: [
+          {
+            'page-1-a': {
+              battery: { status: 'reported', capacityPercent: 40 },
+            },
+          },
+        ],
+        failure: [],
+      };
+    },
+  };
+  const { executionId } = await run.begin();
+  await run.single('listFromApi', executionId);
+  for (const batch of (await run.split(executionId)).batches)
+    await run.batch('updateEntityCache', executionId, batch);
+  await run.single('aggregateDataset', executionId);
+  await run.single('updateEntityCacheAggregate', executionId);
+  const finalized = await run.finalize(executionId);
+  assert.equal(finalized.successCount, 4);
+  const results = await run.store.readJson(
+    resultsPath(run.jobId, executionId),
+    1_000_000,
+  );
+  const entries = results.success.filter((entry) => 'page-1-a' in entry);
+  assert.equal(entries.length, 1);
+  assert.deepEqual(entries[0]['page-1-a'], {
+    cached: true,
+    battery: { status: 'reported', capacityPercent: 40 },
   });
 });

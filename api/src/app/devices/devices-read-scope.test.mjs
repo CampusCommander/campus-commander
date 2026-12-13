@@ -123,7 +123,6 @@ function databaseOf({ row = gate(), count = scopedCount } = {}) {
           statements.push({ text, values });
           if (text.startsWith('SELECT cc.read_device_sync'))
             return { rows: [{ result: globalSync }] };
-          return { rows: [{ result: globalSync }] };
           throw new Error(`Unexpected statement: ${text}`);
         },
       },

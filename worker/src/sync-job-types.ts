@@ -34,6 +34,7 @@ import { warnSwallowedError } from './error-log';
 import type {
   JobCacheStep,
   JobExternalStep,
+  JobFailedBatchContext,
   JobFinishedContext,
   JobItem,
   JobItemValue,
@@ -164,6 +165,8 @@ function deviceFullSync(dependencies: SyncJobDependencies): JobTypeDefinition {
     head: ['listFromApi'],
     tail: ['aggregateDataset', 'updateEntityCacheAggregate'],
     resultStep: 'updateEntityCache',
+    // The aggregate names removals; only the cache write after it reports applied outcomes (R7).
+    appliedStep: 'updateEntityCacheAggregate',
     handlers: {
       listFromApi: deviceListing(dependencies),
       updateEntityCache: deviceCache(dependencies, 'list'),
@@ -171,6 +174,8 @@ function deviceFullSync(dependencies: SyncJobDependencies): JobTypeDefinition {
       updateEntityCacheAggregate: aggregateCache(dependencies, 'device'),
     },
     plan: (context) => listingPlan(context.store, context),
+    // A batch whose cache write never landed recovers its entities from the listing page (R8).
+    failedBatchItems: listingPageItems,
     failureCode: listingFailureCode,
     finished: fullSyncFinished(dependencies, 'device'),
   };
@@ -185,6 +190,8 @@ function userFullSync(dependencies: SyncJobDependencies): JobTypeDefinition {
     head: ['listFromApi'],
     tail: ['aggregateDataset', 'updateEntityCacheAggregate'],
     resultStep: 'updateEntityCache',
+    // The aggregate names removals; only the cache write after it reports applied outcomes (R7).
+    appliedStep: 'updateEntityCacheAggregate',
     handlers: {
       listFromApi: userListing(dependencies),
       updateEntityCache: userCache(dependencies, 'list'),
@@ -192,6 +199,8 @@ function userFullSync(dependencies: SyncJobDependencies): JobTypeDefinition {
       updateEntityCacheAggregate: aggregateCache(dependencies, 'user'),
     },
     plan: (context) => listingPlan(context.store, context),
+    // A batch whose cache write never landed recovers its entities from the listing page (R8).
+    failedBatchItems: listingPageItems,
     failureCode: listingFailureCode,
     finished: fullSyncFinished(dependencies, 'user'),
   };
@@ -1391,6 +1400,31 @@ async function listingPagePath(context: JobStepContext): Promise<string> {
 }
 
 /**
+ * The entity items of one result batch that wrote no cache file (review round 1, R8). The plan of
+ * the listing names the round file of each batch, and that page holds the entities the batch
+ * would have applied, so an interrupted batch reports them and never an empty fallback.
+ */
+async function listingPageItems(
+  context: JobFailedBatchContext,
+): Promise<readonly JobItem[]> {
+  const answer = await readListingSummary(
+    context.store,
+    context.jobId,
+    context.executionId,
+  );
+  if (answer.kind !== 'ok') return [];
+  const round = answer.summary.pageRounds[context.batch];
+  if (round === undefined) return [];
+  const page = await readListingRound(
+    context.store,
+    context.jobId,
+    context.executionId,
+    round,
+  );
+  return page.success;
+}
+
+/**
  * `aggregateDataset`: the IDs that the listing does not hold, from the cached entities observed
  * before the listing start (ruling 4, guard G2). It calls no Google method and writes no
  * EntityCache row (guard G3).
@@ -1467,6 +1501,14 @@ function aggregateCache(
       if (answer.kind !== 'ok')
         throw new SyncStepInputError('The listing ended without a summary.');
       const summary = answer.summary;
+      // Review round 1, R2: a cancel request read before this step stops every unapplied write.
+      // The page batches keep the results they already wrote, and no complete-inventory freshness
+      // is published for work that never applied.
+      if (context.cancelRequested === true)
+        return {
+          success: [],
+          failure: [{ [context.customerId]: { error: 'cancelled' } }],
+        };
       const size = context.batchSize ?? 100;
       const removed = new Set<string>();
       for (const slice of slices(
@@ -1485,8 +1527,10 @@ function aggregateCache(
         ))
           removed.add(id);
       }
-      if (type === 'device')
-        await applyBatteries(dependencies, context, summary, size);
+      const batteries =
+        type === 'device'
+          ? await applyBatteries(dependencies, context, summary, size)
+          : [];
       await storeCall(
         dependencies,
         'SELECT cc.record_full_sync($1,$2,$3,$4) AS result',
@@ -1499,9 +1543,14 @@ function aggregateCache(
       );
       await refreshCache(dependencies, type, context, removed);
       return {
-        success: entries.map(([id]) => ({
-          [id]: removed.has(id) ? { removed: true } : {},
-        })),
+        success: [
+          ...entries.map(([id]) => ({
+            [id]: removed.has(id) ? { removed: true } : {},
+          })),
+          // Review round 1, R9: the battery changed fields travel with the entity they changed, so
+          // the final results name them once and never invent a value.
+          ...batteries,
+        ],
         failure: [],
       };
     },
@@ -1514,7 +1563,7 @@ async function applyBatteries(
   context: JobStepContext,
   summary: ListingSummary,
   size: number,
-): Promise<void> {
+): Promise<JobItem[]> {
   const store = requireStore(context);
   const batteries: { deviceId: string; battery: unknown; reports: unknown }[] =
     [];
@@ -1540,14 +1589,43 @@ async function applyBatteries(
       });
     }
   }
-  for (const slice of slices(batteries, size)) {
+  // One write per device, as the upsert takes the last row of the page (design 5.3).
+  const unique = new Map(batteries.map((entry) => [entry.deviceId, entry]));
+  const changed: JobItem[] = [];
+  for (const slice of slices([...unique.values()], size)) {
     if (slice.length === 0) continue;
+    const ids = slice.map((entry) => entry.deviceId);
+    // The applied battery fields are the difference that the write made to the stored record, so a
+    // device whose page repeats its stored capacity reports no change (review round 1, R9).
+    const before = recordsById(
+      await storeCall(
+        dependencies,
+        'SELECT cc.read_device_records($1,$2) AS result',
+        [context.customerId, JSON.stringify(ids)],
+      ),
+    );
     await storeCall(
       dependencies,
       'SELECT cc.upsert_device_batteries($1,$2) AS result',
       [context.customerId, JSON.stringify(slice)],
     );
+    const after = recordsById(
+      await storeCall(
+        dependencies,
+        'SELECT cc.read_device_records($1,$2) AS result',
+        [context.customerId, JSON.stringify(ids)],
+      ),
+    );
+    for (const id of ids) {
+      const fields = changedFields(
+        before.get(id)?.record,
+        after.get(id)?.record,
+        ['battery'],
+      );
+      if (Object.keys(fields).length > 0) changed.push({ [id]: fields });
+    }
   }
+  return changed;
 }
 
 /**

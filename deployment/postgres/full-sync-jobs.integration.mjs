@@ -16,6 +16,13 @@ import { randomUUID } from 'node:crypto';
  * F8  the two projections follow the latest full sync execution, and a caller without job
  *     visibility sees no failure
  * F9  the runtime role executes each function and PUBLIC executes none
+ * F10 a repeated absence advances the tombstone of a device, and a delayed presence cannot revive
+ *     it
+ * F11 the same fence holds for a user
+ * F12 a job that a newer job of its type replaced never begins, and an aged job alone still begins
+ * F13 a fresh full sync job answers running with no failure, and an aged one answers
+ *     `request-failed`
+ * F14 the single-step claim fences one live owner and recovers only its released attempt
  */
 export async function qualifyFullSyncJobs({
   runtime,
@@ -178,6 +185,49 @@ export async function qualifyFullSyncJobs({
   const owner = await principal('owner');
   await grant(owner, 'devices:read');
   await grant(owner, 'users:read');
+
+  // The step list and the entry points of the generic flow in this card's shape (rulings 2 and 3).
+  const STEPS = [
+    'listFromApi',
+    'updateEntityCache',
+    'aggregateDataset',
+    'updateEntityCacheAggregate',
+  ];
+  const begin = (jobId) =>
+    call('SELECT cc.begin_job_execution($1,$2,$3,$4,$5) AS result', [
+      customer,
+      jobId,
+      'start',
+      randomUUID(),
+      STEPS,
+    ]);
+  const claim = (executionId, step, attempt) =>
+    call('SELECT cc.claim_job_execution_single($1,$2,$3,$4) AS result', [
+      customer,
+      executionId,
+      step,
+      attempt,
+    ]);
+  const release = (executionId, step, attempt) =>
+    call('SELECT cc.release_job_execution_single($1,$2,$3,$4) AS result', [
+      customer,
+      executionId,
+      step,
+      attempt,
+    ]);
+  /** Whether the ID page of a listing start holds one cached ID of the fixture customer. */
+  const holds = async (type, id, before) => {
+    let after = null;
+    for (;;) {
+      const page = await call(
+        'SELECT cc.page_cached_entity_ids($1,$2,$3,$4,$5) AS result',
+        [customer, type, before, after, 1000],
+      );
+      if (page.includes(id)) return true;
+      if (page.length < 1000) return false;
+      after = page.at(-1);
+    }
+  };
 
   await check(
     'F1: the two kind rows carry their prefix, kind, entity type, and coverage action',
@@ -367,24 +417,34 @@ export async function qualifyFullSyncJobs({
         [customer, `c4-${tag}`, `SN-c4-${tag}`],
       );
       devices.push(`c4-${tag}`);
-      const first = await call(
-        'SELECT cc.page_cached_entity_ids($1,$2,$3,$4,$5) AS result',
-        [customer, 'device', stamp, null, 2],
+      const all = [];
+      let after = null;
+      for (;;) {
+        const page = await call(
+          'SELECT cc.page_cached_entity_ids($1,$2,$3,$4,$5) AS result',
+          [customer, 'device', stamp, after, 1000],
+        );
+        all.push(...page);
+        if (page.length < 1000) break;
+        after = page.at(-1);
+      }
+      // The suite shares the fixture customer with the other lanes, so the order and the start
+      // fence are checked on this check's own IDs.
+      assert.equal(new Set(all).size, all.length);
+      assert.deepEqual(
+        all.filter((id) => ids.includes(id)),
+        ids,
       );
-      assert.equal(first.length, 2);
-      const secondPage = await call(
-        'SELECT cc.page_cached_entity_ids($1,$2,$3,$4,$5) AS result',
-        [customer, 'device', stamp, first[1], 2],
-      );
-      assert.deepEqual([...first, ...secondPage], ids);
-      assert.equal(
+      assert.equal(all.includes(`c4-${tag}`), false);
+      // The cursor is exclusive: a page after the second ID of this check starts at the third.
+      assert.deepEqual(
         (
           await call(
             'SELECT cc.page_cached_entity_ids($1,$2,$3,$4,$5) AS result',
-            [customer, 'device', stamp, ids[2], 2],
+            [customer, 'device', stamp, ids[1], 2],
           )
-        ).length,
-        0,
+        ).filter((id) => ids.includes(id)),
+        [ids[2]],
       );
       await rejectCode(
         call('SELECT cc.page_cached_entity_ids($1,$2,$3,$4,$5) AS result', [
@@ -574,6 +634,9 @@ export async function qualifyFullSyncJobs({
         'cc.device_sync_projection(text)',
         'cc.user_sync_projection(text)',
         'cc.visible_user_sync(uuid,integer,text)',
+        'cc.begin_job_execution(text,uuid,text,text,text[])',
+        'cc.claim_job_execution_single(text,uuid,text,integer)',
+        'cc.release_job_execution_single(text,uuid,text,integer)',
       ];
       for (const signature of granted) {
         const row = await adminRow(
@@ -588,6 +651,277 @@ export async function qualifyFullSyncJobs({
         `SELECT has_function_privilege('public','cc.visible_device_sync(uuid,integer,text)','EXECUTE') AS open`,
       );
       assert.equal(open.open, false);
+    },
+  );
+
+  await check(
+    'F10: a repeated absence advances the device tombstone and a delayed presence cannot revive it',
+    async () => {
+      const tag = randomUUID().slice(0, 8);
+      const stamp = (await adminRow('SELECT clock_timestamp()::text AS now'))
+        .now;
+      const id = `r3d-${tag}`;
+      // A tombstone from an earlier listing, with its presence older than that tombstone.
+      await admin(
+        `INSERT INTO cc.devices(customer_id,device_id,serial_number,org_unit_path,last_entity_sync,removed_at)
+         VALUES($1,$2,$3,'/Schools/A',clock_timestamp()-interval '3 hours',
+           clock_timestamp()-interval '2 hours')`,
+        [customer, id, `SN-${id}`],
+      );
+      devices.push(id);
+      // The ID page of a new listing still holds the tombstone, so its absence repeats.
+      assert.equal(await holds('device', id, stamp), true);
+      const removed = await call(
+        'SELECT cc.soft_delete_devices($1,$2,$3) AS result',
+        [customer, JSON.stringify([id]), stamp],
+      );
+      assert.deepEqual(removed, [id]);
+      const stored = await adminRow(
+        'SELECT removed_at=$2::timestamptz AS moved FROM cc.devices WHERE customer_id=$1 AND device_id=$3',
+        [customer, stamp, id],
+      );
+      assert.equal(stored.moved, true, 'the tombstone did not advance');
+      // A presence observed between the two absences is older than the newer tombstone.
+      await call('SELECT cc.upsert_devices($1,$2,$3) AS result', [
+        customer,
+        JSON.stringify([
+          { deviceId: id, serialNumber: `SN-${id}`, orgUnitPath: '/Schools/A' },
+        ]),
+        new Date(Date.parse(stamp) - 30 * 60 * 1000).toISOString(),
+      ]);
+      const stillGone = await adminRow(
+        'SELECT removed_at=$2::timestamptz AS gone FROM cc.devices WHERE customer_id=$1 AND device_id=$3',
+        [customer, stamp, id],
+      );
+      assert.equal(stillGone.gone, true, 'a delayed presence revived the row');
+      // The control: a presence observed after the newer absence revives the row.
+      await call('SELECT cc.upsert_devices($1,$2,$3) AS result', [
+        customer,
+        JSON.stringify([
+          { deviceId: id, serialNumber: `SN-${id}`, orgUnitPath: '/Schools/A' },
+        ]),
+        new Date(Date.parse(stamp) + 60 * 60 * 1000).toISOString(),
+      ]);
+      const revived = await adminRow(
+        'SELECT removed_at IS NULL AS back FROM cc.devices WHERE customer_id=$1 AND device_id=$2',
+        [customer, id],
+      );
+      assert.equal(
+        revived.back,
+        true,
+        'a newer presence did not revive the row',
+      );
+    },
+  );
+
+  await check(
+    'F11: a repeated absence advances the user tombstone and a delayed presence cannot revive it',
+    async () => {
+      const tag = randomUUID().slice(0, 8);
+      const stamp = (await adminRow('SELECT clock_timestamp()::text AS now'))
+        .now;
+      const id = `r3u-${tag}`;
+      await admin(
+        `INSERT INTO cc.users(customer_id,user_id,primary_email,org_unit_path,suspended,archived,
+           two_step_enrolled,last_entity_sync,removed_at)
+         VALUES($1,$2,$3,'/Students',false,false,false,clock_timestamp()-interval '3 hours',
+           clock_timestamp()-interval '2 hours')`,
+        [customer, id, `${id}@example.org`],
+      );
+      users.push(id);
+      // The ID page of a new listing still holds the tombstone, so its absence repeats.
+      assert.equal(await holds('user', id, stamp), true);
+      const removed = await call(
+        'SELECT cc.soft_delete_users($1,$2,$3) AS result',
+        [customer, JSON.stringify([id]), stamp],
+      );
+      assert.deepEqual(removed, [id]);
+      const stored = await adminRow(
+        'SELECT removed_at=$2::timestamptz AS moved FROM cc.users WHERE customer_id=$1 AND user_id=$3',
+        [customer, stamp, id],
+      );
+      assert.equal(stored.moved, true, 'the tombstone did not advance');
+      await call('SELECT cc.upsert_users($1,$2,$3) AS result', [
+        customer,
+        JSON.stringify([
+          {
+            userId: id,
+            primaryEmail: `${id}@example.org`,
+            orgUnitPath: '/Students',
+            suspended: false,
+            archived: false,
+            twoStepEnrolled: false,
+          },
+        ]),
+        new Date(Date.parse(stamp) - 30 * 60 * 1000).toISOString(),
+      ]);
+      const stillGone = await adminRow(
+        'SELECT removed_at=$2::timestamptz AS gone FROM cc.users WHERE customer_id=$1 AND user_id=$3',
+        [customer, stamp, id],
+      );
+      assert.equal(stillGone.gone, true, 'a delayed presence revived the row');
+      await call('SELECT cc.upsert_users($1,$2,$3) AS result', [
+        customer,
+        JSON.stringify([
+          {
+            userId: id,
+            primaryEmail: `${id}@example.org`,
+            orgUnitPath: '/Students',
+            suspended: false,
+            archived: false,
+            twoStepEnrolled: false,
+          },
+        ]),
+        new Date(Date.parse(stamp) + 60 * 60 * 1000).toISOString(),
+      ]);
+      const revived = await adminRow(
+        'SELECT removed_at IS NULL AS back FROM cc.users WHERE customer_id=$1 AND user_id=$2',
+        [customer, id],
+      );
+      assert.equal(
+        revived.back,
+        true,
+        'a newer presence did not revive the row',
+      );
+    },
+  );
+
+  await check(
+    'F12: a replaced full sync job never begins while an aged job alone still begins',
+    async () => {
+      const alone = await start(owner, 'deviceFullSync');
+      await admin(
+        `UPDATE cc.jobs SET created_at=clock_timestamp()-interval '3 minutes' WHERE job_id=$1`,
+        [alone.jobId],
+      );
+      // The age alone does not refuse the begin: only a newer job of the type does.
+      const begun = await begin(alone.jobId);
+      assert.equal(typeof begun.executionId, 'string');
+      await clean();
+      const first = await start(owner, 'deviceFullSync');
+      await admin(
+        `UPDATE cc.jobs SET created_at=clock_timestamp()-interval '3 minutes' WHERE job_id=$1`,
+        [first.jobId],
+      );
+      const second = await start(owner, 'deviceFullSync');
+      await begin(second.jobId);
+      await rejectDetail(begin(first.jobId), '22023', 'job-superseded');
+      // The user type shares the rule.
+      const userFirst = await start(owner, 'userFullSync');
+      await admin(
+        `UPDATE cc.jobs SET created_at=clock_timestamp()-interval '3 minutes' WHERE job_id=$1`,
+        [userFirst.jobId],
+      );
+      const userSecond = await start(owner, 'userFullSync');
+      await begin(userSecond.jobId);
+      await rejectDetail(begin(userFirst.jobId), '22023', 'job-superseded');
+    },
+  );
+
+  await check(
+    'F13: a fresh full sync answers running and an aged one without an execution answers failed',
+    async () => {
+      const deviceJob = await start(owner, 'deviceFullSync');
+      const young = await call(
+        'SELECT cc.device_sync_projection($1) AS result',
+        [customer],
+      );
+      assert.equal(young.status, 'running');
+      assert.equal(young.failure, null);
+      await admin(
+        `UPDATE cc.jobs SET created_at=clock_timestamp()-interval '3 minutes' WHERE job_id=$1`,
+        [deviceJob.jobId],
+      );
+      const aged = await call(
+        'SELECT cc.device_sync_projection($1) AS result',
+        [customer],
+      );
+      assert.equal(aged.status, 'failed');
+      assert.equal(aged.failure, 'request-failed');
+      const userJob = await start(owner, 'userFullSync');
+      const userYoung = await call(
+        'SELECT cc.user_sync_projection($1) AS result',
+        [customer],
+      );
+      assert.equal(userYoung.status, 'running');
+      assert.equal(userYoung.failure, null);
+      await admin(
+        `UPDATE cc.jobs SET created_at=clock_timestamp()-interval '3 minutes' WHERE job_id=$1`,
+        [userJob.jobId],
+      );
+      const userAged = await call(
+        'SELECT cc.user_sync_projection($1) AS result',
+        [customer],
+      );
+      assert.equal(userAged.status, 'failed');
+      assert.equal(userAged.failure, 'request-failed');
+    },
+  );
+
+  await check(
+    'F14: the single-step claim fences one live owner and recovers only its released attempt',
+    async () => {
+      const job = await start(owner, 'deviceFullSync');
+      const { executionId } = await begin(job.jobId);
+      assert.equal(
+        (await claim(executionId, 'listFromApi', 0)).outcome,
+        'started',
+      );
+      assert.equal(
+        (await claim(executionId, 'listFromApi', 0)).outcome,
+        'busy',
+      );
+      assert.equal(
+        (await claim(executionId, 'listFromApi', 1)).outcome,
+        'busy',
+      );
+      // A batched step names the split counts first, and the single-step claim then refuses it.
+      await call('SELECT cc.start_job_execution_step($1,$2,$3,$4) AS result', [
+        customer,
+        executionId,
+        'updateEntityCache',
+        [1],
+      ]);
+      await rejectCode(claim(executionId, 'updateEntityCache', 0), '22023');
+      assert.equal(
+        (await release(executionId, 'listFromApi', 0)).outcome,
+        'released',
+      );
+      assert.equal(
+        (await release(executionId, 'listFromApi', 0)).outcome,
+        'stale',
+      );
+      assert.equal(
+        (await claim(executionId, 'listFromApi', 0)).outcome,
+        'recovered',
+      );
+      assert.equal(
+        (await claim(executionId, 'listFromApi', 0)).outcome,
+        'busy',
+      );
+      await call('SELECT cc.finish_job_execution_step($1,$2,$3,$4) AS result', [
+        customer,
+        executionId,
+        'listFromApi',
+        'succeeded',
+      ]);
+      assert.equal(
+        (await claim(executionId, 'listFromApi', 0)).outcome,
+        'done',
+      );
+      await admin(
+        `UPDATE cc.job_executions SET status='failed',finished_at=clock_timestamp()
+           WHERE execution_id=$1`,
+        [executionId],
+      );
+      assert.equal(
+        (await claim(executionId, 'aggregateDataset', 0)).outcome,
+        'ended',
+      );
+      assert.equal(
+        (await release(executionId, 'aggregateDataset', 0)).outcome,
+        'ended',
+      );
     },
   );
 

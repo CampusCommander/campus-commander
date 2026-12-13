@@ -74,7 +74,10 @@ function fakeDatabase(options = {}) {
             {
               result: ids
                 .filter((id) => records[id] !== undefined)
-                .map((id) => ({ version: 1, record: records[id] })),
+                .map((id) => ({
+                  version: 1,
+                  record: structuredClone(records[id]),
+                })),
             },
           ],
         };
@@ -86,7 +89,10 @@ function fakeDatabase(options = {}) {
             {
               result: ids
                 .filter((id) => records[id] !== undefined)
-                .map((id) => ({ version: 1, record: records[id] })),
+                .map((id) => ({
+                  version: 1,
+                  record: structuredClone(records[id]),
+                })),
             },
           ],
         };
@@ -101,8 +107,16 @@ function fakeDatabase(options = {}) {
           records[entry.userId] = { ...entry, lastEntitySync: values[2] };
         return { rows: [{ result: null }] };
       }
-      if (sql.includes('cc.upsert_device_batteries'))
+      if (sql.includes('cc.upsert_device_batteries')) {
+        // The fake writes the stored battery only when a test models the stored record (R9); the
+        // read-path expectations keep the released simplification.
+        if (options.batteryWrites === true)
+          for (const entry of JSON.parse(values[1])) {
+            const record = records[entry.deviceId];
+            if (record) record.battery = entry.battery;
+          }
         return { rows: [{ result: null }] };
+      }
       if (sql.includes('cc.page_cached_entity_ids')) {
         const limit = Number(values[4]);
         const after = values[3];
@@ -847,6 +861,7 @@ function frameDatabase(options = {}) {
       throw new Error('database-unavailable');
     }
     switch (name) {
+      case 'begin_job_execution':
       case 'create_job_execution': {
         numbers += 1;
         const executionId = randomUUID();
@@ -868,6 +883,8 @@ function frameDatabase(options = {}) {
             status: 'pending',
             batchCount: null,
             batchesDone: null,
+            attempt: null,
+            releasedAttempt: null,
           })),
           batches: new Map(),
         };
@@ -938,6 +955,67 @@ function frameDatabase(options = {}) {
           statusChanged: true,
           publication: { revision: writes },
         };
+      }
+      case 'claim_job_execution_single': {
+        const execution = executionOf(values[0], values[1]);
+        const step = stepOf(execution, values[2]);
+        if (!step || step.batchCount !== null) throw refuse();
+        if (
+          [
+            'completed',
+            'completed-with-errors',
+            'failed',
+            'needs-review',
+            'cancelled',
+          ].includes(execution.status)
+        )
+          return { outcome: 'ended' };
+        if (step.status === 'running') {
+          if (
+            step.attempt === values[3] &&
+            step.releasedAttempt === values[3]
+          ) {
+            step.releasedAttempt = null;
+            writes += 1;
+            return { outcome: 'recovered' };
+          }
+          return { outcome: 'busy' };
+        }
+        if (step.status !== 'pending') return { outcome: 'done' };
+        if (execution.status === 'queued') {
+          execution.status = 'running';
+          execution.startedAt ??= new Date().toISOString();
+        }
+        step.status = 'running';
+        step.attempt = values[3];
+        step.releasedAttempt = null;
+        writes += 1;
+        return { outcome: 'started', publication: { revision: writes } };
+      }
+      case 'release_job_execution_single': {
+        const execution = executionOf(values[0], values[1]);
+        const step = stepOf(execution, values[2]);
+        if (!step) throw refuse();
+        if (
+          [
+            'completed',
+            'completed-with-errors',
+            'failed',
+            'needs-review',
+            'cancelled',
+          ].includes(execution.status)
+        )
+          return { outcome: 'ended' };
+        if (
+          step.status === 'running' &&
+          step.batchCount === null &&
+          step.attempt === values[3]
+        ) {
+          step.releasedAttempt = values[3];
+          writes += 1;
+          return { outcome: 'released' };
+        }
+        return { outcome: 'stale' };
       }
       case 'claim_job_execution_batch': {
         const execution = executionOf(values[0], values[1]);
@@ -1129,6 +1207,11 @@ function frameDatabase(options = {}) {
       case 'upsert_users':
         return upsert(values[1], values[2], 'userId');
       case 'upsert_device_batteries':
+        if (options.batteryWrites === true)
+          for (const entry of JSON.parse(values[1])) {
+            const record = records[entry.deviceId];
+            if (record) record.battery = entry.battery;
+          }
         return null;
       case 'soft_delete_devices':
       case 'soft_delete_users':
@@ -2035,4 +2118,121 @@ test('the failure code of a full sync follows the listing code and the job set',
     definition.failureCode('failed', [{ d1: { error: 'not-a-code' } }]),
     'request-failed',
   );
+});
+
+test('R2: a cancelled cache aggregate applies no removal and publishes no freshness', async (t) => {
+  const { store } = await listingStore(t);
+  const start = '2026-12-12T08:00:00.000Z';
+  const { byType, database, cache } = types({
+    cachedIds: ['d1', 'd9'],
+    removals: { d9: true },
+    records: { d1: { deviceId: 'd1' }, d2: { deviceId: 'd2' } },
+    batteryWrites: true,
+    batteryPages: [{ batteries: [battery('d1')], next: undefined }],
+  });
+  const definition = byType.get('deviceFullSync');
+  await listing(store, {
+    success: [
+      {
+        [customerId]: {
+          observedAt: start,
+          devicePages: 1,
+          batteryPages: 1,
+          pageRounds: [1, 2],
+          pageSizes: [1, 1],
+        },
+      },
+    ],
+    failure: [],
+  });
+  await listingRound(store, 1, {
+    success: [{ d1: {} }],
+    failure: [],
+    next: null,
+    cursor: { phase: 'device', observedAt: start },
+  });
+  await listingRound(store, 2, {
+    success: [{ d1: { battery: 80, reports: [{ at: start, level: 80 }] } }],
+    failure: [],
+    next: null,
+    cursor: { phase: 'battery', observedAt: start },
+  });
+  const applied = await definition.handlers.updateEntityCacheAggregate.apply(
+    [{ d9: { removed: true } }],
+    context({
+      step: 'updateEntityCacheAggregate',
+      store,
+      executionId: fileExecution,
+      cancelRequested: true,
+    }),
+  );
+  // The cancelled step reports one failure and no success of its own.
+  assert.deepEqual(applied, {
+    success: [],
+    failure: [{ [customerId]: { error: 'cancelled' } }],
+  });
+  const statement = (needle) =>
+    database.calls.filter((call) => call.sql.includes(needle)).length;
+  assert.equal(statement('cc.soft_delete_devices'), 0);
+  assert.equal(statement('cc.upsert_device_batteries'), 0);
+  assert.equal(statement('cc.record_full_sync'), 0);
+  assert.equal(cache.calls.remove.length, 0);
+  assert.equal((cache.calls.increment ?? []).length, 0);
+});
+
+test('R9: the aggregate reports a battery change and never an unchanged battery', async (t) => {
+  const start = '2026-12-12T08:00:00.000Z';
+  const answer = async (stored) => {
+    const { store } = await listingStore(t);
+    const built = types({
+      cachedIds: ['d9'],
+      removals: { d9: true },
+      records: { d1: { deviceId: 'd1', battery: stored } },
+      batteryWrites: true,
+      batteryPages: [{ batteries: [battery('d1')], next: undefined }],
+    });
+    const definition = built.byType.get('deviceFullSync');
+    await listing(store, {
+      success: [
+        {
+          [customerId]: {
+            observedAt: start,
+            devicePages: 1,
+            batteryPages: 1,
+            pageRounds: [1, 2],
+            pageSizes: [1, 1],
+          },
+        },
+      ],
+      failure: [],
+    });
+    await listingRound(store, 1, {
+      success: [{ d1: {} }],
+      failure: [],
+      next: null,
+      cursor: { phase: 'device', observedAt: start },
+    });
+    await listingRound(store, 2, {
+      success: [{ d1: { battery: 80, reports: [{ at: start, level: 80 }] } }],
+      failure: [],
+      next: null,
+      cursor: { phase: 'battery', observedAt: start },
+    });
+    return await definition.handlers.updateEntityCacheAggregate.apply(
+      [{ d9: { removed: true } }],
+      context({
+        step: 'updateEntityCacheAggregate',
+        store,
+        executionId: fileExecution,
+      }),
+    );
+  };
+  const changed = await answer(40);
+  // The battery delta travels under the device it changed, beside the removal.
+  assert.deepEqual(changed.success, [
+    { d9: { removed: true } },
+    { d1: { battery: 80 } },
+  ]);
+  const unchanged = await answer(80);
+  assert.deepEqual(unchanged.success, [{ d9: { removed: true } }]);
 });

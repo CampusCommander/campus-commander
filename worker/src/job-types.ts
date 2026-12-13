@@ -228,6 +228,18 @@ export interface JobBatchPlan {
   readonly groups?: readonly (readonly JobItem[])[] | null;
 }
 
+/**
+ * The entity items of one result batch that wrote no file, for a type whose items come from its own
+ * files (review round 1, R8). The frame records one failure entry per item of the batch.
+ */
+export interface JobFailedBatchContext {
+  readonly jobId: string;
+  readonly executionId: string;
+  readonly customerId: string;
+  readonly batch: number;
+  readonly store: JobFileStore;
+}
+
 /** One job type of the frame. `steps` holds the batched steps, not `begin`, `split`, or `finalize`. */
 export interface JobTypeDefinition {
   /** A `cc.jobs.type` value. */
@@ -245,9 +257,22 @@ export interface JobTypeDefinition {
   readonly tail?: readonly JobStepName[];
   /** The step whose batchResults files `finalize` concatenates into results.json. */
   readonly resultStep: JobStepName;
+  /**
+   * The tail step whose success entries join results.json as applied outcomes (review round 1,
+   * R7). An earlier tail step is an input of this one, so its entries never become final results.
+   * A type without the field joins every tail success entry in workflow order.
+   */
+  readonly appliedStep?: JobStepName;
   readonly handlers: Readonly<Partial<Record<JobStepName, JobStepHandler>>>;
   /** The batch plan of `split`. The default slices the jobConfig data by the batch size. */
   plan?(context: JobPlanContext): Promise<JobBatchPlan>;
+  /**
+   * The items of one result batch with no file, for a type whose items live in its own files rather
+   * than a batch file or the jobConfig data (review round 1, R8).
+   */
+  failedBatchItems?(
+    context: JobFailedBatchContext,
+  ): Promise<readonly JobItem[]>;
   /**
    * The execution failure code from the failure entries (eng-lead ruling 6). A type without the
    * hook keeps the one-code rule of `finishedFailure`.

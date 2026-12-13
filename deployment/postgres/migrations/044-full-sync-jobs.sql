@@ -101,6 +101,39 @@ BEGIN
 END;
 $$;
 
+-- Review round 1, R4. The start of a full sync refuses while another job of the type runs or is
+-- younger than two minutes (the function above). That window also lets a superseded job that never
+-- created its execution begin later, so the replacement and the late begin need one lock. This
+-- wrapper takes the same advisory key as the start, refuses a job that a newer job of its type
+-- replaced, and then runs the one 040 start function unchanged. A type outside the two full syncs
+-- goes straight to `cc.create_job_execution`.
+-- A job that a newer job of its own type replaced must never begin, even when the replacement has
+-- already ended (review round 1, R4). The job id breaks a created_at tie.
+CREATE FUNCTION cc.begin_job_execution(p_customer text,p_job uuid,p_trigger text,
+  p_kestra_execution text,p_steps text[]) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,cc AS $$
+DECLARE job_type text; job_created_at timestamptz;
+BEGIN
+  IF p_customer IS NULL OR p_job IS NULL THEN
+    RAISE EXCEPTION 'The job execution request is invalid.' USING ERRCODE='22023';
+  END IF;
+  -- The customer fence of the job row comes before every other read.
+  SELECT j.type,j.created_at INTO job_type,job_created_at FROM cc.jobs j
+    WHERE j.job_id=p_job AND j.customer_id=p_customer;
+  IF job_type IN ('deviceFullSync','userFullSync') THEN
+    PERFORM pg_advisory_xact_lock(724017,hashtext(p_customer||':'||job_type));
+    -- The read runs after the wait: a replacement that committed during it is seen here.
+    IF EXISTS(SELECT 1 FROM cc.jobs j WHERE j.customer_id=p_customer AND j.type=job_type AND
+        j.job_id<>p_job AND (j.created_at>job_created_at OR
+          (j.created_at=job_created_at AND j.job_id::text>p_job::text))) THEN
+      RAISE EXCEPTION 'The full sync job was replaced.' USING ERRCODE='22023',
+        DETAIL='job-superseded';
+    END IF;
+  END IF;
+  RETURN cc.create_job_execution(p_customer,p_job,p_trigger,p_kestra_execution,p_steps);
+END;
+$$;
+
 -- Eng-lead ruling 8. The cache state row keeps `generation`, `observed_at`, the entity count, and
 -- the telemetry columns. `updateEntityCacheAggregate` writes it after the last batch, once the
 -- removals are applied. The advisory access lock comes first, as every finish takes it
@@ -162,8 +195,9 @@ $$;
 
 -- Eng-lead ruling 4 and the removal fence of 023. `aggregateDataset` reads the cached entity IDs of
 -- one type in pages, up to the listing start, and subtracts the IDs that the listing holds. A row
--- whose observation is newer than the listing start stays. The runtime role reads no table
--- directly: one function answers one page of IDs.
+-- whose observation is newer than the listing start stays. An older tombstone stays in the page, so
+-- a later absence advances it and a presence that both absences predate cannot restore the entity
+-- (review round 1, R3). The runtime role reads no table directly: one function answers one page.
 CREATE FUNCTION cc.page_cached_entity_ids(p_customer text,p_type text,p_before timestamptz,
   p_after text,p_limit integer) RETURNS jsonb
 LANGUAGE plpgsql STABLE SECURITY DEFINER SET search_path=pg_catalog,cc AS $$
@@ -173,16 +207,19 @@ BEGIN
       p_limit IS NULL OR p_limit NOT BETWEEN 1 AND 1000 THEN
     RAISE EXCEPTION 'The cached entity request is invalid.' USING ERRCODE='22023';
   END IF;
+  -- The page holds a present row and a tombstone older than the listing start. The soft delete of
+  -- the aggregate carries the newer presence fence: only a row observed before p_before removes,
+  -- and it advances only a tombstone older than p_before.
   IF p_type='device' THEN
     SELECT COALESCE(jsonb_agg(id ORDER BY id),'[]'::jsonb) INTO ids FROM (
       SELECT d.device_id AS id FROM cc.devices d
-      WHERE d.customer_id=p_customer AND d.removed_at IS NULL AND d.last_entity_sync<p_before
+      WHERE d.customer_id=p_customer AND d.last_entity_sync<p_before
         AND d.device_id>COALESCE(p_after,'')
       ORDER BY d.device_id LIMIT p_limit) found;
   ELSE
     SELECT COALESCE(jsonb_agg(id ORDER BY id),'[]'::jsonb) INTO ids FROM (
       SELECT u.user_id AS id FROM cc.users u
-      WHERE u.customer_id=p_customer AND u.removed_at IS NULL AND u.last_entity_sync<p_before
+      WHERE u.customer_id=p_customer AND u.last_entity_sync<p_before
         AND u.user_id>COALESCE(p_after,'')
       ORDER BY u.user_id LIMIT p_limit) found;
   END IF;
@@ -231,7 +268,8 @@ LANGUAGE sql STABLE SECURITY DEFINER SET search_path=pg_catalog,cc AS $$
           'provider-unavailable','invalid-response','wrong-customer','request-failed','key-unavailable',
           'interrupted','orchestration-unavailable') THEN latest.failure
           ELSE 'request-failed' END
-      WHEN latest.status IS NULL AND latest.created_at IS NOT NULL THEN 'request-failed'
+      WHEN latest.status IS NULL AND latest.created_at IS NOT NULL AND latest.young IS NOT TRUE
+        THEN 'request-failed'
       WHEN latest.status IS NULL AND (s.sync_id IS NOT NULL OR s.failure IS NOT NULL) THEN
         COALESCE(CASE WHEN s.sync_id IS NOT NULL THEN 'interrupted' END,s.failure) END,
     'telemetryFailure',s.telemetry_failure,
@@ -279,7 +317,8 @@ LANGUAGE sql STABLE SECURITY DEFINER SET search_path=pg_catalog,cc AS $$
           'provider-unavailable','invalid-response','wrong-customer','request-failed','key-unavailable',
           'interrupted','orchestration-unavailable') THEN latest.failure
           ELSE 'request-failed' END
-      WHEN latest.status IS NULL AND latest.created_at IS NOT NULL THEN 'request-failed'
+      WHEN latest.status IS NULL AND latest.created_at IS NOT NULL AND latest.young IS NOT TRUE
+        THEN 'request-failed'
       WHEN latest.status IS NULL AND (s.sync_id IS NOT NULL OR s.failure IS NOT NULL) THEN
         COALESCE(CASE WHEN s.sync_id IS NOT NULL THEN 'interrupted' END,s.failure) END,
     'startedAt',COALESCE(latest.started_at,s.sync_started_at),
@@ -347,7 +386,119 @@ BEGIN
 END;
 $$;
 
+-- Review round 1, R1. A step without batches needs the ownership fence that 042 gives a batch. The
+-- 040 start answers a null publication for a repeated start of a running step, so the frame could
+-- not tell a live owner from its own retry. The columns record the attempt that started the step
+-- and the attempt that failed and gave it back. They never change status, counts, or times, so the
+-- 040 step trigger and its live-duplicate fence stay as slice 3 built them.
+ALTER TABLE cc.job_execution_steps
+  ADD COLUMN attempt integer CHECK(attempt IS NULL OR attempt>=0),
+  ADD COLUMN released_attempt integer CHECK(released_attempt IS NULL OR released_attempt>=0),
+  ADD CONSTRAINT job_execution_steps_owner CHECK(released_attempt IS NULL OR
+    released_attempt=attempt);
+COMMENT ON COLUMN cc.job_execution_steps.attempt IS
+  'The attempt that started the unbatched step. A batched step holds none.';
+COMMENT ON COLUMN cc.job_execution_steps.released_attempt IS
+  'The attempt that failed after its start and gave the unbatched step back. A repeated call of this attempt clears it.';
+
+-- The owner claim of one step without batches. It returns `started` when this call starts the step
+-- (the 040 start runs), `recovered` when the same attempt gave the step back after a failure,
+-- `busy` while another call owns it, `done` for a terminal step row, and `ended` for a terminal
+-- execution. The caller runs the handler only on `started` and `recovered`.
+CREATE FUNCTION cc.claim_job_execution_single(p_customer text,p_execution uuid,p_step text,
+  p_attempt integer) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,cc AS $$
+DECLARE job cc.jobs; execution cc.job_executions; step cc.job_execution_steps; job_key uuid;
+  started jsonb;
+BEGIN
+  IF p_customer IS NULL OR p_execution IS NULL OR p_step IS NULL OR p_attempt IS NULL OR
+      p_attempt<0 THEN
+    RAISE EXCEPTION 'The job step claim is invalid.' USING ERRCODE='22023';
+  END IF;
+  SELECT e.job_id INTO job_key FROM cc.job_executions e WHERE e.execution_id=p_execution;
+  IF job_key IS NULL THEN
+    RAISE EXCEPTION 'The execution does not exist.' USING ERRCODE='22023';
+  END IF;
+  -- Lock order of 040: the job row, then the execution, then the step.
+  SELECT * INTO job FROM cc.jobs j WHERE j.job_id=job_key AND j.customer_id=p_customer FOR UPDATE;
+  IF job.job_id IS NULL THEN
+    RAISE EXCEPTION 'The execution does not exist.' USING ERRCODE='22023';
+  END IF;
+  SELECT * INTO execution FROM cc.job_executions e WHERE e.execution_id=p_execution FOR UPDATE;
+  IF execution.status IN ('completed','completed-with-errors','failed','needs-review','cancelled')
+    THEN
+    RETURN jsonb_build_object('outcome','ended');
+  END IF;
+  SELECT * INTO step FROM cc.job_execution_steps st WHERE st.execution_id=p_execution AND
+    st.step_name=p_step FOR UPDATE;
+  IF step.execution_id IS NULL THEN
+    RAISE EXCEPTION 'The execution step does not exist.' USING ERRCODE='22023';
+  END IF;
+  IF step.batch_count IS NOT NULL THEN
+    RAISE EXCEPTION 'The execution step holds batches.' USING ERRCODE='22023';
+  END IF;
+  IF step.status IN ('succeeded','failed','cancelled','skipped') THEN
+    RETURN jsonb_build_object('outcome','done');
+  END IF;
+  IF step.status='running' THEN
+    -- A different attempt is another owner: only the attempt that gave the step back recovers it.
+    IF step.attempt=p_attempt AND step.released_attempt=p_attempt THEN
+      UPDATE cc.job_execution_steps st SET released_attempt=NULL
+        WHERE st.execution_id=p_execution AND st.step_name=p_step;
+      RETURN jsonb_build_object('outcome','recovered');
+    END IF;
+    RETURN jsonb_build_object('outcome','busy');
+  END IF;
+  -- The 040 start makes the state change and its publication exactly as every other step takes it.
+  started:=cc.start_job_execution_step(p_customer,p_execution,p_step,NULL);
+  UPDATE cc.job_execution_steps st SET attempt=p_attempt,released_attempt=NULL
+    WHERE st.execution_id=p_execution AND st.step_name=p_step;
+  RETURN started||jsonb_build_object('outcome','started');
+END;
+$$;
+
+-- The failed owner of an unbatched step marks its attempt, so the repeated Kestra call of the same
+-- attempt can take the step back. A live duplicate of the attempt has no marker and stays busy.
+CREATE FUNCTION cc.release_job_execution_single(p_customer text,p_execution uuid,p_step text,
+  p_attempt integer) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,cc AS $$
+DECLARE job cc.jobs; execution cc.job_executions; step cc.job_execution_steps; job_key uuid;
+BEGIN
+  IF p_customer IS NULL OR p_execution IS NULL OR p_step IS NULL OR p_attempt IS NULL OR
+      p_attempt<0 THEN
+    RAISE EXCEPTION 'The job step release is invalid.' USING ERRCODE='22023';
+  END IF;
+  SELECT e.job_id INTO job_key FROM cc.job_executions e WHERE e.execution_id=p_execution;
+  IF job_key IS NULL THEN
+    RAISE EXCEPTION 'The execution does not exist.' USING ERRCODE='22023';
+  END IF;
+  SELECT * INTO job FROM cc.jobs j WHERE j.job_id=job_key AND j.customer_id=p_customer FOR UPDATE;
+  IF job.job_id IS NULL THEN
+    RAISE EXCEPTION 'The execution does not exist.' USING ERRCODE='22023';
+  END IF;
+  SELECT * INTO execution FROM cc.job_executions e WHERE e.execution_id=p_execution FOR UPDATE;
+  IF execution.status IN ('completed','completed-with-errors','failed','needs-review','cancelled')
+    THEN
+    RETURN jsonb_build_object('outcome','ended');
+  END IF;
+  SELECT * INTO step FROM cc.job_execution_steps st WHERE st.execution_id=p_execution AND
+    st.step_name=p_step FOR UPDATE;
+  IF step.execution_id IS NULL THEN
+    RAISE EXCEPTION 'The execution step does not exist.' USING ERRCODE='22023';
+  END IF;
+  IF step.status='running' AND step.batch_count IS NULL AND step.attempt=p_attempt THEN
+    UPDATE cc.job_execution_steps st SET released_attempt=p_attempt
+      WHERE st.execution_id=p_execution AND st.step_name=p_step;
+    RETURN jsonb_build_object('outcome','released');
+  END IF;
+  RETURN jsonb_build_object('outcome','stale');
+END;
+$$;
+
 REVOKE ALL ON FUNCTION cc.create_full_sync_job(uuid,integer,text,uuid,text,text,uuid,integer),
+  cc.begin_job_execution(text,uuid,text,text,text[]),
+  cc.claim_job_execution_single(text,uuid,text,integer),
+  cc.release_job_execution_single(text,uuid,text,integer),
   cc.record_full_sync(text,uuid,timestamptz,text),
   cc.page_cached_entity_ids(text,text,timestamptz,text,integer),
   cc.device_sync_projection(text),cc.user_sync_projection(text),
