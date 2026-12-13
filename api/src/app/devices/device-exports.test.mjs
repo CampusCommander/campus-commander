@@ -522,6 +522,22 @@ test('an edit export creates the job and launches it with the frozen selection',
   });
 });
 
+test('the job config holds the kept list of the create answer, not the selection', async () => {
+  reset();
+  // The coverage filter drops d1 from the selection: the job carries the kept list only, and the
+  // receipt counts the one omitted device (guard G10).
+  createResult = {
+    ...createResult,
+    receipt: { ...createResult.receipt, rows: 1, omittedCount: 1 },
+    devices: ['d2'],
+  };
+  const answer = await post('/api/devices/exports', editRequest());
+  assert.equal(answer.status, 201, JSON.stringify(answer.body));
+  assert.deepEqual(answer.body.omittedCount, 1);
+  assert.deepEqual(starts[0].input.data.devices, ['d2']);
+  assert.equal(starts[0].input.targetCount, 1);
+});
+
 test('a report export sends its columns and sort to the create call and the job config', async () => {
   reset();
   const answer = await post(
