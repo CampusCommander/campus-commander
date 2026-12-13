@@ -556,8 +556,6 @@ const FAILURE_ENTRY_MAX_BYTES =
 export const JOB_RESULT_FILE_LIMITS = Object.freeze({
   /** The largest item count of one job: the start schema bound of `targetCount`. */
   items: 100_000,
-  /** The bound of one variable result string, in encoded bytes (`boundedResultText`). */
-  reasonBytes: JOB_RESULT_REASON_MAX_BYTES,
   /** The metadata that one success entry adds over its jobConfig item: the stamp. */
   successMetadataBytes:
     ',"observedAt":'.length + encodedStringMaxBytes(TIMESTAMP_MAX_UNITS),
