@@ -1,5 +1,5 @@
 import { deviceSyncFailureSchema } from '@campus/application-contracts';
-import type { JobStepName } from '@campus/job-files';
+import type { JobFileStore, JobStepName } from '@campus/job-files';
 
 /**
  * The job type contract of the step endpoint frame (slice 4 item 5). `JOB_TYPES` is empty: the
@@ -54,6 +54,8 @@ export interface JobStepContext {
   readonly executionId: string;
   readonly customerId: string;
   readonly correlationId: string;
+  /** The `cc.jobs.display_id` value of the job, for a file name. */
+  readonly displayId: string;
   readonly step: JobStepName;
   readonly batch: number;
   readonly attempt: number;
@@ -140,9 +142,61 @@ export interface JobVerifyStep {
   ): Promise<JobStepArrays>;
 }
 
-export type JobStepHandler = JobExternalStep | JobCacheStep | JobVerifyStep;
+/**
+ * One step that runs once for the whole execution, after every batch (design 6.2 steps 3 and 3a,
+ * slice 9a scope item 1). It receives the step context and the job files, and it answers the two
+ * arrays of design 5.5. The step runs as batch 0 with one item, so the attempt fence of design 4.3
+ * covers it.
+ */
+export interface JobSingleStep {
+  run(
+    context: JobStepContext,
+    files: JobStepFiles,
+  ): Promise<JobStepArrays>;
+}
 
-/** One job type of the frame. `steps` holds the batched steps, not `begin`, `split`, or `finalize`. */
+/** One batchResults file of one step, or null when that step wrote none. */
+export type JobStepFileReader = (
+  step: JobStepName,
+  batch: number,
+) => Promise<JobStepArrays | null>;
+
+/** The job files of one execution that a single step reads (design 5.1). */
+export interface JobStepFiles {
+  /** The write-once store of the job root. A single step writes its own files through it. */
+  readonly store: JobFileStore;
+  /** The batchResults file of this batch of this step. */
+  readonly own: () => Promise<JobStepArrays | null>;
+  /** One batchResults file of one step, or null when that step wrote none. */
+  readonly result: (
+    step: JobStepName,
+    batch: number,
+  ) => Promise<JobStepArrays | null>;
+  /** The batch count of one step, from its execution step row. */
+  readonly batches: (step: JobStepName) => number;
+}
+
+/** What one `outputs` function of a type receives, after every batch. */
+export interface JobOutputsContext {
+  readonly jobId: string;
+  readonly executionId: string;
+  readonly displayId: string;
+  /** The jobConfig `options` of the type. */
+  readonly options: Readonly<Record<string, unknown>>;
+  /** The batchResults of the result step and of each `after` step, by step name. */
+  readonly stepResults: ReadonlyMap<JobStepName, JobStepArrays>;
+}
+
+export type JobStepHandler =
+  | JobExternalStep
+  | JobCacheStep
+  | JobVerifyStep
+  | JobSingleStep;
+
+/**
+ * One job type of the frame. `steps` holds the batched steps, not `begin`, `split`, or `finalize`.
+ * `before` and `after` hold the single steps of the type (slice 9a scope item 1 and ruling 2).
+ */
 export interface JobTypeDefinition {
   /** A `cc.jobs.type` value. */
   readonly type: string;
@@ -150,6 +204,23 @@ export interface JobTypeDefinition {
   readonly dataKey: string;
   /** The batched steps in workflow order. The first entry is the data step. */
   readonly steps: readonly JobStepName[];
+  /**
+   * The single steps that run before `split`, in workflow order. Each runs as batch 0 of its step
+   * with one item, and the job flow calls it before the batch `ForEach` (ruling 3).
+   */
+  readonly before?: readonly JobStepName[];
+  /**
+   * Every possible single step that runs after the last batch, in workflow order. `begin` creates
+   * a step row for each, so a step that these options leave out ends `skipped` at `finalize`.
+   */
+  readonly after?: readonly JobStepName[];
+  /**
+   * The `after` steps that run for these jobConfig `options`. The default is every `after` step.
+   * `{jobConfig}` is not a function, so the letter of ruling 2 holds: a list, or this subset.
+   */
+  readonly afterFor?: (
+    options: Readonly<Record<string, unknown>>,
+  ) => readonly JobStepName[];
   /** The step whose batchResults files `finalize` concatenates into results.json. */
   readonly resultStep: JobStepName;
   /**
@@ -162,10 +233,32 @@ export interface JobTypeDefinition {
   readonly recordedOutcomeStep?: JobStepName;
   readonly handlers: Readonly<Partial<Record<JobStepName, JobStepHandler>>>;
   /**
+   * The optional `outputs` object of results.json (design 5.6, slice 9a scope item 1). `finalize`
+   * writes the answer as `outputs`, and an empty answer writes none.
+   */
+  outputs?(context: JobOutputsContext): Record<string, unknown>;
+  /** Map one result item before `finalize` writes it (slice 9a scope item 1). */
+  resultItem?(item: JobItem): JobItem;
+  /**
    * The finish event of one execution. The frame calls it once, after the `finalize` call that
    * writes results.json. A hook failure changes no answer (eng-lead ruling 6).
    */
   finished?(context: JobFinishedContext): Promise<void>;
+}
+
+/** The single steps of a type that run before `split`, in workflow order. */
+export function beforeSteps(
+  definition: JobTypeDefinition,
+): readonly JobStepName[] {
+  return definition.before ?? [];
+}
+
+/** The single steps of a type that run for these options, in workflow order. */
+export function afterSteps(
+  definition: JobTypeDefinition,
+  options: Readonly<Record<string, unknown>>,
+): readonly JobStepName[] {
+  return definition.afterFor?.(options) ?? definition.after ?? [];
 }
 
 /** The production registry of job types. It holds no test type (slice 4 ruling 2). */

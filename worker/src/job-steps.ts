@@ -1,6 +1,7 @@
 import {
   JOB_BATCH_INPUT_MAX_BYTES,
   JOB_RESULTS_MAX_BYTES,
+  jobFailureSchema,
 } from '@campus/application-contracts';
 import {
   JobFileExistsError,
@@ -19,12 +20,14 @@ import type {
   JobFinishedContext,
   JobItem,
   JobItemValue,
+  JobSingleStep,
   JobStepArrays,
   JobStepContext,
+  JobStepFiles,
   JobTypeDefinition,
   JobVerifyStep,
 } from './job-types';
-import { finishedFailure } from './job-types';
+import { afterSteps, beforeSteps, finishedFailure } from './job-types';
 
 /**
  * The step endpoint frame of the job execution design (sections 5 to 7, 9, 14 slice 4). Kestra
@@ -94,12 +97,16 @@ export type JobStepRequest =
 export interface JobStepBeginAnswer {
   readonly executionId: string;
   readonly number: number;
+  /** The single steps that run before `split`, in workflow order (slice 9a ruling 3). */
+  readonly before: readonly JobStepName[];
 }
 
 export interface JobStepSplitAnswer {
   readonly batches: number[];
   /** The batched steps of the job type, in workflow order (slice 5 scope item 1). */
   readonly steps: readonly JobStepName[];
+  /** The single steps that run after the last batch for these options (slice 9a ruling 3). */
+  readonly after: readonly JobStepName[];
 }
 
 export interface JobStepBatchAnswer {
@@ -153,6 +160,14 @@ const terminalStatuses: ReadonlySet<string> = new Set([
   'cancelled',
 ]);
 
+/** The terminal statuses of one execution step (design 4.3). */
+const terminalStepStatuses: ReadonlySet<string> = new Set([
+  'succeeded',
+  'failed',
+  'cancelled',
+  'skipped',
+]);
+
 /** One refusal of the frame. The answer holds the code only, never the SQL message. */
 export class JobStepError extends Error {
   readonly statusCode: number;
@@ -169,6 +184,7 @@ export class JobStepError extends Error {
 interface JobRow {
   readonly jobId: string;
   readonly customerId: string;
+  readonly displayId: string;
   readonly type: string | null;
   readonly configPath: string | null;
   readonly batchSize: number | null;
@@ -209,6 +225,8 @@ interface ResultsFile {
   readonly finishedAt: string;
   readonly success: JobItem[];
   readonly failure: JobItem[];
+  /** The optional `outputs` object of a type (design 5.6, slice 9a scope item 1). */
+  readonly outputs?: Record<string, unknown>;
 }
 
 export class JobStepFrame implements JobStepRunner {
@@ -255,16 +273,28 @@ export class JobStepFrame implements JobStepRunner {
     const job = await this.jobRow(request.jobId, request.customerId);
     const config = await this.jobConfig(job);
     const definition = this.definition(config.type);
+    // Every step row is created here, in workflow order: the single steps before `split`, the
+    // batched steps, and every possible `after` step (slice 9a scope item 1). A step that these
+    // options leave out stays pending and `finalize` ends it `skipped`.
+    const steps = [
+      ...beforeSteps(definition),
+      ...definition.steps,
+      ...(definition.after ?? []),
+    ];
+    for (const step of steps)
+      if (!definition.handlers[step])
+        throw new JobStepError(409, 'step-unknown');
     const answer = await this.state('cc.create_job_execution', [
       request.customerId,
       request.jobId,
       'start',
       request.kestraExecutionId,
-      definition.steps,
+      steps,
     ]);
     return {
       executionId: String(answer['executionId']),
       number: Number(answer['number']),
+      before: beforeSteps(definition),
     };
   }
 
@@ -282,7 +312,12 @@ export class JobStepFrame implements JobStepRunner {
     const definition = this.definition(config.type);
     const dataStep = definition.steps[0];
     if (dataStep === undefined) throw new JobStepError(409, 'step-unknown');
+    const after = afterSteps(definition, config.options);
     for (const step of definition.steps)
+      if (!definition.handlers[step])
+        throw new JobStepError(409, 'step-unknown');
+    // A step that the options leave out runs no work, so a missing handler there refuses nothing.
+    for (const step of [...beforeSteps(definition), ...after])
       if (!definition.handlers[step])
         throw new JobStepError(409, 'step-unknown');
     const groups = sliceItems(this.items(config, definition), config.batchSize);
@@ -294,7 +329,9 @@ export class JobStepFrame implements JobStepRunner {
       groups,
     );
     const counts = groups.map((group) => group.length);
-    // The state call follows every file write, so a refused file starts no step (guard G7).
+    // The state call follows every file write, so a refused file starts no step (guard G7). A
+    // single step starts with its own call, so the phase of a running execution names the step
+    // that runs now (slice 9a scope item 8).
     for (const step of definition.steps)
       await this.state('cc.start_job_execution_step', [
         request.customerId,
@@ -305,6 +342,7 @@ export class JobStepFrame implements JobStepRunner {
     return {
       batches: groups.map((_, index) => index),
       steps: definition.steps,
+      after,
     };
   }
 
@@ -324,6 +362,25 @@ export class JobStepFrame implements JobStepRunner {
       return await this.endedBatch(request);
     const config = await this.jobConfig(job);
     const definition = this.definition(config.type);
+    const single = [
+      ...beforeSteps(definition),
+      ...afterSteps(definition, config.options),
+    ];
+    if (single.includes(request.step)) {
+      // A single step runs as batch 0 of its step with one item (slice 9a ruling 2).
+      if (request.batch !== 0) throw new JobStepError(409, 'step-unknown');
+      const handler = definition.handlers[request.step];
+      if (!handler || !('run' in handler))
+        throw new JobStepError(409, 'step-unknown');
+      return await this.singleStep(
+        request,
+        handler,
+        signal,
+        view,
+        job.displayId,
+        config.options,
+      );
+    }
     if (!definition.steps.includes(request.step))
       throw new JobStepError(409, 'step-unknown');
     const handler = definition.handlers[request.step];
@@ -338,6 +395,7 @@ export class JobStepFrame implements JobStepRunner {
       batch: request.batch,
       attempt: request.attempt,
       batchCount: stepView?.batchCount ?? 0,
+      displayId: job.displayId,
       options: config.options,
       signal,
       log: (message) => this.log(request, message),
@@ -352,7 +410,128 @@ export class JobStepFrame implements JobStepRunner {
       );
     if ('verify' in handler)
       return await this.verifyBatch(request, definition, handler, context);
-    return await this.cacheBatch(request, definition, handler, context);
+    if ('apply' in handler)
+      return await this.cacheBatch(request, definition, handler, context);
+    throw new JobStepError(409, 'step-unknown');
+  }
+
+  /**
+   * One single step of a type (slice 9a scope items 1 and 2). The step runs as batch 0 of its step
+   * with one item, so the design 4.3 attempt fence covers it: a retried call that finds
+   * `batchResults0.json` answers that file and repeats no work (guard G3). A cancel request in the
+   * claim runs no work and records one `cancelled` failure, so the execution ends cancelled and no
+   * file or Sheet is written (guard G6).
+   */
+  private async singleStep(
+    request: JobStepBatchRequest,
+    handler: JobSingleStep,
+    signal: AbortSignal,
+    view: ExecutionView,
+    displayId: string,
+    options: Readonly<Record<string, unknown>>,
+  ): Promise<JobStepBatchAnswer> {
+    const finalPath = batchResultsPath(
+      request.jobId,
+      request.executionId,
+      request.step,
+      request.batch,
+    );
+    // A call after the step ended answers its recorded file, so a repeated call after the step
+    // finished repeats no work (guard G3).
+    const stepView = view.steps.find((entry) => entry.name === request.step);
+    if (stepView !== undefined && terminalStepStatuses.has(stepView.status))
+      return await this.endedBatch(request);
+    // The step starts with its own call, so the current step of a running execution names the step
+    // that runs now (slice 9a scope item 8). A repeat of the same start answers running.
+    await this.state('cc.start_job_execution_step', [
+      request.customerId,
+      request.executionId,
+      request.step,
+      [1],
+    ]);
+    const claim = await this.claim(request);
+    const recorded = recordedAnswer(claim);
+    if (recorded) return recorded;
+    if (claim['outcome'] === 'stale') return zeroAnswer();
+    if (!('publication' in claim)) {
+      // The same released-claim recovery as the batched steps (review round 1, R1).
+      const recovery = await this.recover(request);
+      if (recovery === 'ended') return await this.endedBatch(request);
+      if (recovery !== 'recovered') throw new JobStepError(409, 'step-busy');
+    }
+    try {
+      // An existing single-step result finishes the step without a second handler call (guard G3).
+      if (await this.options.store.exists(finalPath))
+        return await this.finishBatch(
+          request,
+          await this.readArrays(finalPath),
+          outcomeOf,
+        );
+      if (claim['cancelRequested'] === true)
+        // A cancelled execution runs no single-step work and answers zero counts (slice 9a scope
+        // item 1, guard G6). The step row ends `cancelled`, and the execution ends `cancelled` at
+        // finalize because the step row holds that status and the execution holds the request.
+        return await this.finishBatch(
+          request,
+          { success: [], failure: [] },
+          () => 'cancelled',
+        );
+      const context: JobStepContext = {
+        jobId: request.jobId,
+        executionId: request.executionId,
+        customerId: request.customerId,
+        correlationId: request.correlationId,
+        step: request.step,
+        batch: request.batch,
+        attempt: request.attempt,
+        batchCount: 1,
+        displayId,
+        options,
+        signal,
+        log: (message) => this.log(request, message),
+      };
+      const arrays = await handler.run(context, this.stepFiles(request, view));
+      // The step holds one item, so the answer holds exactly one entry. A step that drops or
+      // repeats it refuses the call instead of losing an item (slice 9a ruling 2).
+      if (arrays.success.length + arrays.failure.length !== 1)
+        throw new JobStepError(409, 'step-output-mismatch');
+      return await this.finishBatch(request, arrays, outcomeOf);
+    } catch (error) {
+      // The same ownership release as the batched steps: the repeated attempt claims again (R1).
+      await this.release(request);
+      throw error;
+    }
+  }
+
+  /** The job files of one execution that a single step reads (design 5.1). */
+  private stepFiles(
+    request: JobStepBatchRequest,
+    view: ExecutionView,
+  ): JobStepFiles {
+    return {
+      store: this.options.store,
+      own: () => this.resultFile(request, request.step, request.batch),
+      result: (step, batch) => this.resultFile(request, step, batch),
+      batches: (step) =>
+        view.steps.find((entry) => entry.name === step)?.batchCount ?? 0,
+    };
+  }
+
+  /** One batchResults file of one step, or null when that step wrote none. */
+  private async resultFile(
+    request: JobStepBatchRequest,
+    step: JobStepName,
+    batch: number,
+  ): Promise<JobStepArrays | null> {
+    const path = batchResultsPath(
+      request.jobId,
+      request.executionId,
+      step,
+      batch,
+    );
+    return (await this.options.store.exists(path))
+      ? await this.readArrays(path)
+      : null;
   }
 
   /** The answer of a batch call whose execution already ended (Kestra spike). */
@@ -600,6 +779,20 @@ export class JobStepFrame implements JobStepRunner {
       (step) => step.name === definition.resultStep,
     );
     const resultCount = resultView?.batchCount ?? dataCount;
+    const after = afterSteps(definition, config.options);
+    // A step that these options leave out ran no work, so it ends `skipped` (slice 9a scope item
+    // 1). The fresh execution read above keeps a replay from ending it twice.
+    for (const step of definition.after ?? [])
+      if (
+        !after.includes(step) &&
+        execution.steps.find((entry) => entry.name === step)?.status === 'pending'
+      )
+        await this.state('cc.finish_job_execution_step', [
+          request.customerId,
+          request.executionId,
+          step,
+          'skipped',
+        ]);
     const path = resultsPath(request.jobId, request.executionId);
     // The file is written once (G8). A replay records the code that the winner's file derives.
     if (await this.options.store.exists(path)) {
@@ -640,6 +833,10 @@ export class JobStepFrame implements JobStepRunner {
     let status: string;
     let completedBatches = 0;
     let failedBatches = 0;
+    // The batchResults of the result step and of each `after` step, for the outputs of the type
+    // (slice 9a scope item 1).
+    const stepResults = new Map<JobStepName, JobStepArrays>();
+    let afterCode: string | null = null;
     if (request.failed === true) {
       const failed = await this.failedResults(
         request,
@@ -682,19 +879,38 @@ export class JobStepFrame implements JobStepRunner {
         if (file.failure.length > 0) failedBatches += 1;
       }
       status = statusFor(arrays);
-      const cancelled = arrays.failure.some(
-        (entry) => failureCode(entry) === 'cancelled',
+      // A single `after` step answers one entry. Its failure entry ends the execution `failed` with
+      // its code, and a `cancelled` entry ends it cancelled (slice 9a scope item 1, guards G5 and
+      // G6).
+      const single = await this.afterResults(
+        request,
+        config,
+        definition,
+        execution,
+        stepResults,
       );
-      for (const step of definition.steps) {
-        const view = execution.steps.find((entry) => entry.name === step);
-        if (view?.status === 'running')
-          await this.state('cc.finish_job_execution_step', [
-            request.customerId,
-            request.executionId,
-            step,
-            cancelled ? 'cancelled' : 'succeeded',
-          ]);
+      if (single.status !== null) {
+        status = single.status;
+        afterCode = single.code;
       }
+      const cancelled =
+        status === 'cancelled' ||
+        arrays.failure.some((entry) => failureCode(entry) === 'cancelled');
+      for (const step of [...definition.steps, ...beforeSteps(definition), ...after]) {
+        const view = execution.steps.find((entry) => entry.name === step);
+        if (view?.status !== 'running') continue;
+        await this.state('cc.finish_job_execution_step', [
+          request.customerId,
+          request.executionId,
+          step,
+          cancelled
+            ? 'cancelled'
+            : (stepResults.get(step)?.failure.length ?? 0) > 0
+              ? 'failed'
+              : 'succeeded',
+        ]);
+      }
+      stepResults.set(definition.resultStep, arrays);
     }
     const written: ResultsFile = {
       jobId: request.jobId,
@@ -702,8 +918,12 @@ export class JobStepFrame implements JobStepRunner {
       status,
       startedAt: execution.startedAt,
       finishedAt: (this.options.now?.() ?? new Date()).toISOString(),
-      success: arrays.success,
+      success:
+        definition.resultItem === undefined
+          ? arrays.success
+          : arrays.success.map((item) => definition.resultItem!(item)),
       failure: arrays.failure,
+      ...this.outputsOf(definition, job, config, request, stepResults),
     };
     let file = written;
     try {
@@ -719,10 +939,10 @@ export class JobStepFrame implements JobStepRunner {
     }
     // A lost-write call reads the winner's file and records the reason that file derives, so the
     // execution row and the `job-finished` event hold one reason (review round 2, R7).
-    const summary = await this.summarize(request, file);
+    const summary = await this.summarize(request, file, afterCode);
     // The finish event of the type runs once, after the summary that completes the execution
-    // (eng-lead ruling 6). A replay of finalize writes no second event, and a hook failure changes
-    // no answer.
+    // (eng-lead ruling 6). A replay of finalize writes no second event, and a hook failure
+    // changes no answer.
     if (summary.finalized)
       await this.finishHook(
         request,
@@ -738,6 +958,81 @@ export class JobStepFrame implements JobStepRunner {
       successCount: file.success.length,
       failureCount: file.failure.length,
     };
+  }
+
+  /**
+   * The result of the `after` steps of one execution, from their batchResults files (slice 9a
+   * scope item 1). The first failure entry ends the execution `failed` with its code; a `cancelled`
+   * entry ends it cancelled when the execution holds a cancel request; a code outside
+   * `cc.job_failure_known` records `interrupted` (guard G5).
+   */
+  private async afterResults(
+    request: JobStepFinalizeRequest,
+    config: JobConfig,
+    definition: JobTypeDefinition,
+    execution: ExecutionView,
+    stepResults: Map<JobStepName, JobStepArrays>,
+  ): Promise<{ status: 'failed' | 'cancelled' | null; code: string | null }> {
+    let status: 'failed' | 'cancelled' | null = null;
+    let code: string | null = null;
+    const after = afterSteps(definition, config.options);
+    for (const step of [...beforeSteps(definition), ...after]) {
+      const path = batchResultsPath(
+        request.jobId,
+        request.executionId,
+        step,
+        0,
+      );
+      const file = (await this.options.store.exists(path))
+        ? await this.readArrays(path)
+        : null;
+      if (file === null) continue;
+      // The outputs of a type hold the after steps, not the before steps (design 5.6).
+      if (after.includes(step)) stepResults.set(step, file);
+      // A single step holds one item and answers one entry, so an empty file is the cancel answer
+      // that the claim wrote (slice 9a scope item 1, guard G6). The execution ends cancelled when
+      // a person asked for it.
+      if (file.success.length + file.failure.length === 0) {
+        if (execution.cancelRequested && status === null) {
+          status = 'cancelled';
+          code = null;
+        }
+        continue;
+      }
+      if (status !== null) continue;
+      const entry = file.failure[0];
+      if (entry === undefined) continue;
+      const raw = failureCode(entry) ?? 'interrupted';
+      if (raw === 'cancelled') {
+        // A cancelled single step ran no work, so the execution ends cancelled when a person asked
+        // for it (guard G6).
+        status = execution.cancelRequested ? 'cancelled' : 'failed';
+        code = execution.cancelRequested ? null : 'interrupted';
+        continue;
+      }
+      status = 'failed';
+      code = jobFailureSchema.safeParse(raw).success ? raw : 'interrupted';
+    }
+    return { status, code };
+  }
+
+  /** The optional `outputs` object of the type, or nothing (design 5.6). */
+  private outputsOf(
+    definition: JobTypeDefinition,
+    job: JobRow,
+    config: JobConfig,
+    request: JobStepFinalizeRequest,
+    stepResults: ReadonlyMap<JobStepName, JobStepArrays>,
+  ): { outputs?: Record<string, unknown> } {
+    if (definition.outputs === undefined) return {};
+    const outputs = definition.outputs({
+      jobId: request.jobId,
+      executionId: request.executionId,
+      displayId: job.displayId,
+      options: config.options,
+      stepResults,
+    });
+    return Object.keys(outputs).length === 0 ? {} : { outputs };
   }
 
   /** Call the optional finish hook of the type. Its fault is logged and swallowed (ruling 6). */
@@ -956,7 +1251,7 @@ export class JobStepFrame implements JobStepRunner {
 
   private async jobRow(jobId: string, customerId: string): Promise<JobRow> {
     const rows = await this.query(
-      `SELECT job_id::text AS "jobId",customer_id AS "customerId",type,
+      `SELECT job_id::text AS "jobId",customer_id AS "customerId",display_id AS "displayId",type,
         config_path AS "configPath",batch_size AS "batchSize",
         to_char(created_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS "createdAt"
         FROM cc.jobs WHERE job_id=$1 AND customer_id=$2`,
@@ -967,6 +1262,7 @@ export class JobStepFrame implements JobStepRunner {
     return {
       jobId: String(row['jobId']),
       customerId: String(row['customerId']),
+      displayId: String(row['displayId']),
       type: row['type'] === null ? null : String(row['type']),
       configPath: row['configPath'] === null ? null : String(row['configPath']),
       batchSize: row['batchSize'] === null ? null : Number(row['batchSize']),
@@ -1277,8 +1573,18 @@ export class JobStepFrame implements JobStepRunner {
   private async summarize(
     request: JobStepFinalizeRequest,
     file: ResultsFile,
+    recordedCode?: string | null,
   ): Promise<{ finalized: boolean }> {
-    const failure = finishedFailure(file.status, file.failure);
+    // A failure of an `after` step carries its own code, because the reason set of the frame is
+    // narrower than `cc.job_failure_known` (slice 9a scope item 1, guard G5). Another code and
+    // every other status keep the rule of `finishedFailure`.
+    const failure =
+      file.status === 'failed' &&
+      recordedCode !== null &&
+      recordedCode !== undefined &&
+      jobFailureSchema.safeParse(recordedCode).success
+        ? recordedCode
+        : finishedFailure(file.status, file.failure);
     // The SQL function names the written status only when this call wrote the summary; the repeat
     // answer carries no status (040:667-672). The finish hook runs on the first success only.
     const answer = await this.state('cc.finalize_job_execution', [

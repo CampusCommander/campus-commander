@@ -508,7 +508,7 @@ async function scenario(over = {}) {
     roundCalls: 0,
     afterRound: over.afterRound,
   };
-  const definition = over.definition ?? createEchoJobType(spy);
+  const definition = over.definition ?? createEchoJobType(spy, over.singles);
   const types = over.types ?? new Map([[ECHO_TYPE, definition]]);
   const row = {
     jobId,
@@ -526,17 +526,20 @@ async function scenario(over = {}) {
     now: over.now,
   });
   if (over.writeConfig !== false) {
-    await store.writeJson(
-      `${jobId}/jobConfig.json`,
-      over.config ??
-        echoJobConfig({
+    const baseConfig = echoJobConfig({
           jobId,
           customerId,
           batchSize,
           roundSize,
           items,
           correlationId,
-        }),
+        });
+    await store.writeJson(
+      `${jobId}/jobConfig.json`,
+      over.config ??
+        (over.options === undefined
+          ? baseConfig
+          : { ...baseConfig, options: over.options }),
       1_000_000,
     );
   }
@@ -618,8 +621,9 @@ const stateNames = (database) =>
 test('begin answers the execution and a repeat answers the same row', async () => {
   const run = await scenario();
   const first = await beginRun(run, 'kestra-begin-1');
-  assert.deepEqual(Object.keys(first).sort(), ['executionId', 'number']);
+  assert.deepEqual(Object.keys(first).sort(), ['before', 'executionId', 'number']);
   assert.equal(first.number, 1);
+  assert.deepEqual(first.before, []);
   const second = await beginRun(run, 'kestra-begin-1');
   assert.deepEqual(second, first);
   assert.equal(run.database.countOf('create_job_execution'), 2);
@@ -655,6 +659,7 @@ test('R4: the frame loads a jobConfig above 64 MiB under the shared contract cap
   assert.deepEqual(await splitRun(run, began.executionId), {
     batches: [0],
     steps: ['updateApiData', 'updateEntityCache'],
+    after: [],
   });
 });
 
@@ -691,6 +696,7 @@ test('R4b: a schema-valid batch above 64 MiB splits and loads under the shared b
   assert.deepEqual(await splitRun(run, began.executionId), {
     batches: [0],
     steps: ['updateApiData', 'updateEntityCache'],
+    after: [],
   });
   // The batch file itself is above the old frame cap.
   const batchBytes = (
@@ -764,6 +770,7 @@ test('split writes one batch file per slice and starts every step with the item 
   assert.deepEqual(await splitRun(run, executionId), {
     batches: [0, 1],
     steps: ['updateApiData', 'updateEntityCache'],
+    after: [],
   });
   for (const [batch, items] of [
     [0, run.items.slice(0, 2)],
@@ -797,6 +804,7 @@ test('split of an empty job answers no batch and starts the steps with no batch 
   assert.deepEqual(await splitRun(run, executionId), {
     batches: [],
     steps: ['updateApiData', 'updateEntityCache'],
+    after: [],
   });
   const steps = run.database.stateOf(executionId).steps;
   assert.deepEqual(
@@ -1923,6 +1931,7 @@ test('G11: the run writes one row per state change and a replay writes none', as
   assert.deepEqual(await beginRun(run, kestraExecutionId), {
     executionId,
     number: 1,
+    before: [],
   });
   assert.equal(run.database.writes, settled, 'a repeated begin writes nothing');
   await refusal(splitRun(run, executionId));
@@ -2681,4 +2690,245 @@ test('R4d: produced failure results stay inside the admitted results bound', asy
       `${type}: the results file holds ${bytes} bytes above the admitted bound ${bound}`,
     );
   }
+});
+
+/**
+ * Slice 9a scope item 4: the single steps of a type. A `before` step runs before `split`, an
+ * `after` step runs after every batch, and the run of one single step is batch 0 of its own step
+ * with one item. The step answers 200 with its arrays, and a repeated call repeats no work.
+ */
+test('S5: a single step runs as batch 0 with one item and a replay answers its file', async () => {
+  const seen = [];
+  const run = await scenario({
+    singles: {
+      before: ['readSource'],
+      singles: {
+        readSource: {
+          answer(context) {
+            seen.push(context);
+            return {
+              success: [{ 'echo-0001': { read: true } }],
+              failure: [],
+            };
+          },
+        },
+      },
+    },
+    items: [echoItem(1)],
+  });
+  const { executionId } = await beginRun(run);
+  assert.equal(
+    run.database.stateOf(executionId).status,
+    'queued',
+    'begin starts no step',
+  );
+  const answer = await batchCall(run, executionId, 'readSource', 0, 0);
+  assert.deepEqual(answer, {
+    outcome: 'succeeded',
+    successCount: 1,
+    failureCount: 0,
+  });
+  assert.equal(seen.length, 1);
+  assert.equal(seen[0].batch, 0);
+  assert.equal(seen[0].batchCount, 1);
+  const step = run.database
+    .stateOf(executionId)
+    .steps.find((entry) => entry.name === 'readSource');
+  assert.deepEqual(
+    [step.status, step.batchCount, step.batchesDone],
+    ['running', 1, 1],
+    'the step finishes at finalize, and the one batch is done',
+  );
+  assert.deepEqual(
+    run.database
+      .stateOf(executionId)
+      .batches.get('readSource:0').itemCount,
+    1,
+  );
+  const file = await run.store.readJson(
+    batchResultsPath(run.jobId, executionId, 'readSource', 0),
+    1_000_000,
+  );
+  assert.deepEqual(file, {
+    success: [{ 'echo-0001': { read: true } }],
+    failure: [],
+  });
+  // A higher attempt answers the recorded file: no handler call, no write.
+  const writes = run.database.writes;
+  assert.deepEqual(await batchCall(run, executionId, 'readSource', 0, 6), {
+    outcome: 'done',
+    successCount: 1,
+    failureCount: 0,
+  });
+  assert.equal(seen.length, 1, 'the replay calls no handler');
+  assert.equal(run.database.writes, writes, 'the replay writes no row');
+  // The flow runs the before step before split; split starts the batched steps.
+  assert.deepEqual(await splitRun(run, executionId), {
+    batches: [0],
+    steps: ['updateApiData', 'updateEntityCache'],
+    after: [],
+  });
+});
+
+/**
+ * Slice 9a scope items 1 and 2: `afterFor` selects the after steps of these options, and an after
+ * step that the options leave out ends `skipped` at finalize. Its failure entry sets the code.
+ */
+test('S6: afterFor selects the after steps and an unselected step ends skipped', async () => {
+  const ran = [];
+  const singles = {
+    after: ['aggregateDataset', 'writeSheet'],
+    afterFor: (options) =>
+      options['format'] === 'sheet'
+        ? ['aggregateDataset', 'writeSheet']
+        : ['aggregateDataset'],
+    singles: {
+      aggregateDataset: {
+        answer() {
+          ran.push('aggregateDataset');
+          return {
+            success: [
+              { 'export.csv': { rows: 1, columns: 2, sizeBytes: 32 } },
+            ],
+            failure: [],
+          };
+        },
+      },
+      writeSheet: {
+        answer() {
+          ran.push('writeSheet');
+          return {
+            success: [],
+            failure: [{ writeSheet: { error: 'drive-unavailable' } }],
+          };
+        },
+      },
+    },
+  };
+  const csv = await scenario({
+    singles,
+    options: { format: 'csv' },
+    items: [echoItem(1)],
+  });
+  const csvRun = await beginRun(csv);
+  assert.deepEqual(await splitRun(csv, csvRun.executionId), {
+    batches: [0],
+    steps: ['updateApiData', 'updateEntityCache'],
+    after: ['aggregateDataset'],
+  });
+  for (const step of ['updateApiData', 'updateEntityCache'])
+    await batchCall(csv, csvRun.executionId, step, 0, 0);
+  await batchCall(csv, csvRun.executionId, 'aggregateDataset', 0, 0);
+  assert.deepEqual(await finalizeRun(csv, csvRun.executionId), {
+    status: 'completed',
+    successCount: 1,
+    failureCount: 0,
+  });
+  const csvSteps = csv.database.stateOf(csvRun.executionId).steps;
+  assert.deepEqual(
+    csvSteps.map((entry) => [entry.name, entry.status]),
+    [
+      ['updateApiData', 'succeeded'],
+      ['updateEntityCache', 'succeeded'],
+      ['aggregateDataset', 'succeeded'],
+      ['writeSheet', 'skipped'],
+    ],
+  );
+  assert.deepEqual(ran, ['aggregateDataset']);
+
+  // The sheet options run both after steps; the writeSheet failure sets the code.
+  ran.length = 0;
+  const sheet = await scenario({
+    singles,
+    options: { format: 'sheet' },
+    items: [echoItem(1)],
+  });
+  const sheetRun = await beginRun(sheet);
+  assert.deepEqual(await splitRun(sheet, sheetRun.executionId), {
+    batches: [0],
+    steps: ['updateApiData', 'updateEntityCache'],
+    after: ['aggregateDataset', 'writeSheet'],
+  });
+  for (const step of ['updateApiData', 'updateEntityCache'])
+    await batchCall(sheet, sheetRun.executionId, step, 0, 0);
+  await batchCall(sheet, sheetRun.executionId, 'aggregateDataset', 0, 0);
+  await batchCall(sheet, sheetRun.executionId, 'writeSheet', 0, 0);
+  assert.deepEqual(await finalizeRun(sheet, sheetRun.executionId), {
+    status: 'failed',
+    successCount: 1,
+    failureCount: 0,
+  });
+  assert.deepEqual(ran, ['aggregateDataset', 'writeSheet']);
+  assert.equal(
+    sheet.database.stateOf(sheetRun.executionId).failure,
+    'drive-unavailable',
+    'the after-step code reaches the execution row',
+  );
+  const sheetFile = await sheet.store.readJson(
+    resultsPath(sheet.jobId, sheetRun.executionId),
+    JOB_RESULTS_MAX_BYTES,
+  );
+  assert.equal(sheetFile.status, 'failed');
+  assert.deepEqual(sheetFile.failure, [], 'results.json holds the data step arrays');
+});
+
+/**
+ * Slice 9a scope item 1, guard G6: a cancel request in the claim of a single step runs no handler
+ * and writes an empty batchResults file. The step row ends cancelled and finalize ends the
+ * execution cancelled with no results entry.
+ */
+test('S7: a cancelled single step answers zero counts and ends the execution cancelled', async () => {
+  let called = false;
+  const run = await scenario({
+    singles: {
+      after: ['aggregateDataset'],
+      singles: {
+        aggregateDataset: {
+          answer() {
+            called = true;
+            return {
+              success: [
+                { 'export.csv': { rows: 1, columns: 2, sizeBytes: 32 } },
+              ],
+              failure: [],
+            };
+          },
+        },
+      },
+    },
+    items: [echoItem(1)],
+  });
+  const { executionId } = await beginRun(run);
+  await splitRun(run, executionId);
+  for (const step of ['updateApiData', 'updateEntityCache'])
+    await batchCall(run, executionId, step, 0, 0);
+  run.database.cancel(executionId);
+  assert.deepEqual(await batchCall(run, executionId, 'aggregateDataset', 0, 0), {
+    outcome: 'cancelled',
+    successCount: 0,
+    failureCount: 0,
+  });
+  assert.equal(called, false, 'the cancelled step runs no handler');
+  assert.deepEqual(
+    await run.store.readJson(
+      batchResultsPath(run.jobId, executionId, 'aggregateDataset', 0),
+      1_000_000,
+    ),
+    { success: [], failure: [] },
+  );
+  assert.deepEqual(await finalizeRun(run, executionId), {
+    status: 'cancelled',
+    successCount: 1,
+    failureCount: 0,
+  });
+  const file = await run.store.readJson(
+    resultsPath(run.jobId, executionId),
+    JOB_RESULTS_MAX_BYTES,
+  );
+  assert.equal(file.status, 'cancelled');
+  assert.equal('outputs' in file, false, 'a cancelled export writes no outputs');
+  const step = run.database
+    .stateOf(executionId)
+    .steps.find((entry) => entry.name === 'aggregateDataset');
+  assert.equal(step.status, 'cancelled');
 });
