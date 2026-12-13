@@ -2035,14 +2035,28 @@ test('R3: a live duplicate poll answers 409 without a second handler or a releas
 });
 
 test('R3: a newer poll attempt takes the batch and the stale owner publishes nothing', async () => {
-  let release;
-  const gate = new Promise((resolve) => {
-    release = resolve;
+  let releaseOlder;
+  let releaseNewer;
+  const olderGate = new Promise((resolve) => {
+    releaseOlder = resolve;
+  });
+  const newerGate = new Promise((resolve) => {
+    releaseNewer = resolve;
   });
   const job = await createCommandJob({
     failRound: null,
     poll: async (state, context) => {
-      if (context.attempt === 0) await gate;
+      if (context.attempt === 0) {
+        await olderGate;
+        // The stale owner would publish failures if its publication were not fenced.
+        return {
+          success: [],
+          failure: (state.issued ?? []).map((entry) => ({
+            [Object.keys(entry)[0]]: { error: 'command-not-found' },
+          })),
+        };
+      }
+      await newerGate;
       return settleCommands(state);
     },
   });
@@ -2052,14 +2066,17 @@ test('R3: a newer poll attempt takes the batch and the stale owner publishes not
   const older = pollOf(job, began.executionId, 0, 0);
   await eventually(async () => job.spy.pollCalls.length === 1);
   // The newer attempt takes the batch while the older handler still waits.
-  const newer = await pollOf(job, began.executionId, 1, 1);
-  assert.equal(newer.status, 200, JSON.stringify(newer.body));
-  assert.deepEqual(newer.body, { done: true, waitSeconds: 0 });
-  release();
-  // The older attempt re-claims before its publication and finds the batch done: no file lands.
+  const newer = pollOf(job, began.executionId, 1, 1);
+  await eventually(async () => job.spy.pollCalls.length === 2);
+  // Release the older owner first: its publication must not land over the newer owner.
+  releaseOlder();
   const stale = await older;
   assert.equal(stale.status, 200, JSON.stringify(stale.body));
   assert.deepEqual(stale.body, { done: false, waitSeconds: 1 });
+  releaseNewer();
+  const current = await newer;
+  assert.equal(current.status, 200, JSON.stringify(current.body));
+  assert.deepEqual(current.body, { done: true, waitSeconds: 0 });
   assert.deepEqual(
     job.spy.pollCalls.map((entry) => entry.attempt),
     [0, 11],
@@ -2069,6 +2086,7 @@ test('R3: a newer poll attempt takes the batch and the stale owner publishes not
     1_000_000,
   );
   assert.equal(file.issued, undefined);
+  assert.deepEqual(file.failure, [], 'the stale failures never reach the file');
   assert.deepEqual(
     file.success.map((entry) => Object.keys(entry)[0]),
     ['dev-1', 'dev-2', 'dev-3', 'dev-4'],
