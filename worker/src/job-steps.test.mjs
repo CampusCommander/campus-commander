@@ -25,9 +25,12 @@
  * R1  a post-claim failure releases its attempt and the repeated attempt recovers; a failed
  *     command issue round sends no second command and keeps its accepted answers (review round 1)
  * R2  a cancel or an error keeps the recorded command outcomes and settles issued commands
- *     `interrupted`, never `cancelled` (review round 1)
+ *     `interrupted`, never `cancelled` (review round 1); error finalization merges every completed
+ *     issue round and the send/answer journal, so an accepted command keeps its ID and a
+ *     sent-unanswered item stays `ambiguous` (review round 2)
  * R3  a live duplicate poll answers 409 and a stale owner publishes neither poll file
- *     (review round 1)
+ *     (review round 1); a completed waiting round replays at the same round and attempt, while a
+ *     held handler still answers 409 `step-busy` (review round 2)
  */
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
@@ -3047,11 +3050,29 @@ test('a poll round records a round file and a repeated call reads it', async () 
     ),
     true,
   );
-  // The retry of the same round reads the round file and polls its two items once more (a GET is
-  // safe), then writes nothing new for the finished batch.
+  // A repeated call of the same round reads the published round file and runs no second handler:
+  // the file is the one progress file of the round (review round 2, R3).
   const calls = run.calls.poll.length;
-  await pollRun(run, executionId, 0, 1);
-  assert.equal(run.calls.poll.length, calls + 1);
+  const files = await readdir(
+    join(location, 'jobs', run.jobId, executionId, 'pollCommands'),
+  );
+  assert.deepEqual(await pollRun(run, executionId, 0, 0), {
+    done: false,
+    waitSeconds: 15,
+  });
+  assert.equal(run.calls.poll.length, calls);
+  assert.deepEqual(
+    await readdir(
+      join(location, 'jobs', run.jobId, executionId, 'pollCommands'),
+    ),
+    files,
+  );
+  // A retry at a later attempt of the same round replays the file too.
+  assert.deepEqual(await pollRun(run, executionId, 0, 1), {
+    done: false,
+    waitSeconds: 15,
+  });
+  assert.equal(run.calls.poll.length, calls);
 });
 
 test('a failed poll round write leaves no file, and the retry writes it', async () => {
@@ -3158,11 +3179,12 @@ function credentialOf() {
 }
 
 /** One `deviceCommand` job of the production family over a fake reader and the real frame. */
-async function commandFrameScenario(reader) {
+async function commandFrameScenario(reader, over = {}) {
   const jobId = randomUUID();
   const customerId = 'C0stepfixture01';
   const correlationId = randomUUID();
-  const items = [{ 'dev-1': {} }, { 'dev-2': {} }];
+  const items = over.items ?? [{ 'dev-1': {} }, { 'dev-2': {} }];
+  const batchSize = over.batchSize ?? items.length;
   const clock = { now: pollStamp };
   const definitions = deviceJobTypes({
     database: { query: (text, values) => run.database.query(text, values) },
@@ -3178,6 +3200,7 @@ async function commandFrameScenario(reader) {
     jobId,
     customerId,
     items: [],
+    batchSize,
     writeConfig: false,
     type: 'deviceCommand',
     definition,
@@ -3190,11 +3213,11 @@ async function commandFrameScenario(reader) {
       type: 'deviceCommand',
       createdBy: 'test',
       createdOn: pollStamp.toISOString(),
-      options: { action: 'powerwash', roundSize: 2 },
+      options: { action: 'powerwash', roundSize: 2, ...(over.options ?? {}) },
       data: { devices: items },
       jobId,
       customerId,
-      batchSize: 2,
+      batchSize,
       correlationId,
     },
     1_000_000,
@@ -3653,19 +3676,211 @@ test('R2: a cancel settles a waiting command interrupted, not cancelled', async 
   );
 });
 
-test('R3: a live owner refuses a duplicate poll without touching its claim', async () => {
-  const run = await pollScenario();
+test('R2: error finalization keeps a journal-only accepted command and marks a sent-unanswered item ambiguous', async () => {
+  for (const cancelRequested of [false, true]) {
+    const reader = {
+      async issueDeviceCommands(
+        credential,
+        customer,
+        commands,
+        signal,
+        options,
+      ) {
+        // Both requests leave; the first answers, then the next part is malformed.
+        await options.onSend(commands.map((command) => command.deviceId));
+        await options.onResponse({
+          id: 'dev-1',
+          outcome: {
+            kind: 'success',
+            page: { commandId: '101' },
+            pageIndex: 0,
+            hasNextPage: false,
+          },
+        });
+        throw new BatchServiceError(
+          'malformed-response',
+          'The second part is malformed.',
+        );
+      },
+    };
+    const run = await commandFrameScenario(reader);
+    const { executionId } = await beginRun(run);
+    await splitRun(run, executionId);
+    await assert.rejects(
+      () => batchCall(run, executionId, 'issueCommands', 0, 0),
+      (error) => {
+        assert.equal(error.statusCode, 503);
+        return true;
+      },
+    );
+    // No canonical issue round exists; only the send/answer journal records the round.
+    assert.equal(
+      await run.store.exists(
+        batchResultsRoundPath(run.jobId, executionId, 'issueCommands', 0, 1),
+      ),
+      false,
+    );
+    if (cancelRequested)
+      run.database.stateOf(executionId).cancelRequested = true;
+    await finalizeRun(run, executionId, true);
+    const results = await run.store.readJson(
+      resultsPath(run.jobId, executionId),
+      1_000_000,
+    );
+    assert.deepEqual(results.success, []);
+    const values = new Map(
+      results.failure.map((entry) => [
+        Object.keys(entry)[0],
+        entry[Object.keys(entry)[0]],
+      ]),
+    );
+    // The accepted command keeps its ID as interrupted. The sent-unanswered device is ambiguous,
+    // not a cancelled item, because its request left the worker.
+    assert.equal(values.get('dev-1').error, 'interrupted');
+    assert.equal(values.get('dev-1').commandId, '101');
+    assert.equal(values.get('dev-2').error, 'ambiguous');
+  }
+});
+
+test('R2: error finalization merges every completed issue round and the journal', async () => {
+  const devices = ['dev-1', 'dev-2', 'dev-3', 'dev-4', 'dev-5', 'dev-6'];
+  for (const cancelRequested of [false, true]) {
+    let calls = 0;
+    const reader = {
+      async issueDeviceCommands(
+        credential,
+        customer,
+        commands,
+        signal,
+        options,
+      ) {
+        calls += 1;
+        await options.onSend(commands.map((command) => command.deviceId));
+        for (const command of commands) {
+          const number = Number(command.deviceId.slice(4));
+          // One definite refusal of the first round keeps its Google code through the merge.
+          if (command.deviceId === 'dev-2') {
+            await options.onResponse({
+              id: command.deviceId,
+              outcome: {
+                kind: 'failed',
+                failure: {
+                  kind: 'not-found',
+                  status: 404,
+                  reason: null,
+                  attempts: { quota: 0, transient: 0 },
+                },
+              },
+            });
+            continue;
+          }
+          await options.onResponse({
+            id: command.deviceId,
+            outcome: {
+              kind: 'success',
+              page: { commandId: String(100 + number) },
+              pageIndex: 0,
+              hasNextPage: false,
+            },
+          });
+          // The third round stops after dev-5 answered and before it returns, so only the journal
+          // records dev-5. The first two rounds wrote canonical round files.
+          if (calls === 3 && command.deviceId === 'dev-5')
+            throw new BatchServiceError(
+              'malformed-response',
+              'The transport stopped after the fifth part.',
+            );
+        }
+        return { succeeded: new Map(), failed: new Map() };
+      },
+    };
+    const run = await commandFrameScenario(reader, {
+      items: devices.map((deviceId) => ({ [deviceId]: {} })),
+    });
+    const { executionId } = await beginRun(run);
+    await splitRun(run, executionId);
+    await assert.rejects(
+      () => batchCall(run, executionId, 'issueCommands', 0, 0),
+      (error) => {
+        assert.equal(error.statusCode, 503);
+        return true;
+      },
+    );
+    for (const round of [1, 2])
+      assert.equal(
+        await run.store.exists(
+          batchResultsRoundPath(
+            run.jobId,
+            executionId,
+            'issueCommands',
+            0,
+            round,
+          ),
+        ),
+        true,
+      );
+    assert.equal(
+      await run.store.exists(
+        batchResultsRoundPath(run.jobId, executionId, 'issueCommands', 0, 3),
+      ),
+      false,
+    );
+    if (cancelRequested)
+      run.database.stateOf(executionId).cancelRequested = true;
+    await finalizeRun(run, executionId, true);
+    const results = await run.store.readJson(
+      resultsPath(run.jobId, executionId),
+      1_000_000,
+    );
+    assert.deepEqual(results.success, []);
+    const values = new Map(
+      results.failure.map((entry) => [
+        Object.keys(entry)[0],
+        entry[Object.keys(entry)[0]],
+      ]),
+    );
+    // Every accepted command of every round and of the journal keeps its ID. The refusal of the
+    // first round keeps its Google code.
+    for (const device of ['dev-1', 'dev-3', 'dev-4', 'dev-5']) {
+      const number = Number(device.slice(4));
+      assert.equal(values.get(device).error, 'interrupted', device);
+      assert.equal(values.get(device).commandId, String(100 + number), device);
+    }
+    assert.equal(values.get('dev-2').error, 'not-found');
+    assert.equal(values.get('dev-2').googleStatus, 404);
+    // The last device left without an answer: ambiguous, never a second command or a cancellation.
+    assert.equal(values.get('dev-6').error, 'ambiguous');
+  }
+});
+
+test('R3: a held poll handler refuses a duplicate and publishes no round', async () => {
+  let release;
+  let entered;
+  const gate = new Promise((resolve) => {
+    release = resolve;
+  });
+  const started = new Promise((resolve) => {
+    entered = resolve;
+  });
+  const run = await pollScenario({
+    script: {
+      pollCommands: async (state) => {
+        entered();
+        await gate;
+        return settleOne(state);
+      },
+    },
+  });
   const { executionId } = await beginRun(run);
   await splitRun(run, executionId);
   await batchCall(run, executionId, 'issueCommands', 0, 0);
   await batchCall(run, executionId, 'issueCommands', 1, 0);
-  // The first poll starts the step and keeps its claim: the batch stays running at this attempt
-  // with no release marker, as a live owner leaves it while its handler runs.
-  await pollRun(run, executionId, 0, 0);
+  // The owner holds its handler before it publishes any round file: a live duplicate must refuse.
+  const owner = pollRun(run, executionId, 0, 0);
+  await started;
   const batch = run.database.batchOf(executionId, 'pollCommands', 0);
   assert.equal(batch.status, 'running');
   assert.equal(batch.releasedAttempt, null);
-  const polls = run.calls.poll.length;
   await assert.rejects(
     () => pollRun(run, executionId, 0, 0),
     (error) => {
@@ -3674,8 +3889,92 @@ test('R3: a live owner refuses a duplicate poll without touching its claim', asy
       return true;
     },
   );
-  // The refused duplicate ran no poll and released nothing.
-  assert.equal(run.calls.poll.length, polls);
+  assert.equal(run.calls.poll.length, 1);
   assert.equal(batch.status, 'running');
   assert.equal(batch.releasedAttempt, null);
+  release();
+  const answer = await owner;
+  assert.deepEqual(answer, { done: false, waitSeconds: 15 });
+  // The owner polled both batches; the refused duplicate added no handler call.
+  assert.equal(run.calls.poll.length, 2);
+});
+
+test('R3: a lost waiting answer replays its published round at the same attempt', async () => {
+  const run = await pollScenario({
+    items: [{ d1: {} }, { d2: {} }, { d3: {} }],
+    batchSize: 3,
+    script: { pollCommands: settleOne },
+  });
+  const { executionId } = await beginRun(run);
+  await splitRun(run, executionId);
+  await batchCall(run, executionId, 'issueCommands', 0, 0);
+  // The round settles d1 and leaves d2 and d3 waiting. Its answer is lost after the file landed.
+  assert.deepEqual(await pollRun(run, executionId, 0, 0), {
+    done: false,
+    waitSeconds: 15,
+  });
+  const calls = run.calls.poll.length;
+  // The exact body replay reads the published round, answers the same wait, and polls nothing.
+  assert.deepEqual(await pollRun(run, executionId, 0, 0), {
+    done: false,
+    waitSeconds: 15,
+  });
+  assert.equal(run.calls.poll.length, calls);
+  assert.equal(
+    run.database.batchOf(executionId, 'pollCommands', 0).status,
+    'running',
+  );
+  assert.equal(run.database.stateOf(executionId).status, 'awaiting-devices');
+});
+
+test('R3: a later-batch failure leaves the same-round retry able to finish', async () => {
+  const run = await pollScenario({
+    items: [{ d1: {} }, { d2: {} }, { d3: {} }, { d4: {} }],
+    batchSize: 2,
+    script: { pollCommands: settleOne },
+  });
+  const { executionId } = await beginRun(run);
+  await splitRun(run, executionId);
+  await batchCall(run, executionId, 'issueCommands', 0, 0);
+  await batchCall(run, executionId, 'issueCommands', 1, 0);
+  // Batch 0 publishes its waiting round. The round-file write of batch 1 fails once.
+  const write = run.store.writeJson.bind(run.store);
+  let refused = false;
+  run.store.writeJson = async (path, value, maximum) => {
+    if (!refused && path.endsWith('pollCommands/batchResults1.round1.json')) {
+      refused = true;
+      throw new Error('The store is down.');
+    }
+    return write(path, value, maximum);
+  };
+  await assert.rejects(
+    () => pollRun(run, executionId, 0, 0),
+    (error) => {
+      assert.equal(error.statusCode, 503);
+      return true;
+    },
+  );
+  assert.equal(
+    await run.store.exists(
+      batchResultsRoundPath(run.jobId, executionId, 'pollCommands', 0, 1),
+    ),
+    true,
+  );
+  const released = run.database.batchOf(executionId, 'pollCommands', 1);
+  assert.equal(released.releasedAttempt, 0);
+  // The identical retry replays batch 0 and runs the handler of batch 1 only.
+  assert.deepEqual(await pollRun(run, executionId, 0, 0), {
+    done: false,
+    waitSeconds: 15,
+  });
+  assert.deepEqual(
+    run.calls.poll.map((call) => call.batch),
+    [0, 1, 1],
+  );
+  assert.equal(
+    await run.store.exists(
+      batchResultsRoundPath(run.jobId, executionId, 'pollCommands', 1, 1),
+    ),
+    true,
+  );
 });

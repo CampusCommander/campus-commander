@@ -804,22 +804,36 @@ export class JobStepFrame implements JobStepRunner {
         unknownWait = true;
         continue;
       }
-      if (!('publication' in claim)) {
+      const finalPath = batchResultsPath(
+        request.jobId,
+        request.executionId,
+        step,
+        batch,
+      );
+      // A waiting batch keeps its running claim after its handler and request finish, so the
+      // running status alone cannot mean a live owner. A successful round publishes its file before
+      // it answers, so the file of this round marks completed work of this attempt (review round 2,
+      // R3). A call without that file is a live duplicate or a released owner.
+      const roundPath = batchResultsRoundPath(
+        request.jobId,
+        request.executionId,
+        step,
+        batch,
+        pathRound,
+      );
+      const finishedFile = await this.options.store.exists(finalPath);
+      const publishedRound =
+        !finishedFile && (await this.options.store.exists(roundPath));
+      if (!('publication' in claim) && !finishedFile && !publishedRound) {
         const recovery = await this.recover(batchRequest);
         if (recovery === 'ended') continue;
         // The owner is live: refuse the duplicate without touching its claim.
         if (recovery !== 'recovered') throw new JobStepError(409, 'step-busy');
       }
       try {
-        const finalPath = batchResultsPath(
-          request.jobId,
-          request.executionId,
-          step,
-          batch,
-        );
         // A final file whose finish call was lost records the row now, with no second poll. The
         // publication transaction re-claims, so a stale owner writes nothing (review round 1, R3).
-        if (await this.options.store.exists(finalPath)) {
+        if (finishedFile) {
           const finished = await this.finishPollBatch(
             batchRequest,
             step,
@@ -832,33 +846,40 @@ export class JobStepFrame implements JobStepRunner {
           }
           continue;
         }
-        const state = await this.pollState(
-          request,
-          step,
-          handler.input,
-          batch,
-          pathRound,
-        );
-        const context: JobPollContext = {
-          jobId: request.jobId,
-          executionId: request.executionId,
-          customerId: request.customerId,
-          correlationId: request.correlationId,
-          step,
-          batch,
-          attempt,
-          batchCount: counts.length,
-          options: config.options,
-          signal,
-          round: request.round,
-          log: (message) => this.log(request, message),
-        };
-        const next = await handler.poll(state.arrays, context);
-        // The answer covers every entity ID of its input exactly once, as the verify step does.
-        if (!sameEntityIds(state.arrays, next))
-          throw new JobStepError(409, 'step-output-mismatch');
-        let canonical = next;
-        if (!sameArrays(state.arrays, next) && !state.wroteRound) {
+        let canonical: JobStepArrays;
+        if (publishedRound) {
+          // A repeated call of a round that already published reads its recorded answer. A poll is
+          // read-only, but the round file is the one progress file of the round (ruling Q8), so the
+          // replay runs no second handler.
+          canonical = await this.readArrays(roundPath);
+        } else {
+          const state = await this.pollState(
+            request,
+            step,
+            handler.input,
+            batch,
+            pathRound,
+          );
+          const context: JobPollContext = {
+            jobId: request.jobId,
+            executionId: request.executionId,
+            customerId: request.customerId,
+            correlationId: request.correlationId,
+            step,
+            batch,
+            attempt,
+            batchCount: counts.length,
+            options: config.options,
+            signal,
+            round: request.round,
+            log: (message) => this.log(request, message),
+          };
+          const next = await handler.poll(state, context);
+          // The answer covers every entity ID of its input exactly once, as the verify step does.
+          if (!sameEntityIds(state, next))
+            throw new JobStepError(409, 'step-output-mismatch');
+          // One progress file per Google round, all kept (ruling Q8). The file is written even
+          // when the state did not change, so a repeated call of this round has its answer.
           const published = await this.publishPollRound(
             batchRequest,
             step,
@@ -929,17 +950,18 @@ export class JobStepFrame implements JobStepRunner {
     return { done, waitSeconds };
   }
 
-  /** The newest recorded poll state of one batch, else the final input file of the issue step. */
+  /** The newest recorded poll state of one batch below this round, else the issue input file. */
   private async pollState(
     request: JobStepPollRequest,
     step: JobStepName,
     inputStep: JobStepName,
     batch: number,
     pathRound: number,
-  ): Promise<{ arrays: JobStepArrays; wroteRound: boolean }> {
-    // Each loop round writes at most one round file per batch, so the newest file is the highest
-    // round that exists at or below this one (design 5.5, ruling Q8).
-    for (let round = pathRound; round >= 1; round -= 1) {
+  ): Promise<JobStepArrays> {
+    // Each loop round writes at most one round file per batch, so the newest file below this round
+    // is the highest round that exists (design 5.5, ruling Q8). The current round is read by its
+    // caller before it runs a handler, so the scan stops below it.
+    for (let round = pathRound - 1; round >= 1; round -= 1) {
       const path = batchResultsRoundPath(
         request.jobId,
         request.executionId,
@@ -948,10 +970,7 @@ export class JobStepFrame implements JobStepRunner {
         round,
       );
       if (await this.options.store.exists(path))
-        return {
-          arrays: await this.readArrays(path),
-          wroteRound: round === pathRound,
-        };
+        return await this.readArrays(path);
     }
     const inputPath = batchResultsPath(
       request.jobId,
@@ -961,7 +980,7 @@ export class JobStepFrame implements JobStepRunner {
     );
     if (!(await this.options.store.exists(inputPath)))
       throw new JobStepError(409, 'step-input-missing');
-    return { arrays: await this.readArrays(inputPath), wroteRound: false };
+    return await this.readArrays(inputPath);
   }
 
   /**
@@ -1367,10 +1386,13 @@ export class JobStepFrame implements JobStepRunner {
   }
 
   /**
-   * The newest recorded poll evidence of one batch (review round 1, R2). The newest poll round
-   * file wins, then the issue result file, then the newest issue round file. An item that still
-   * waits (`issued`) settles `interrupted`: Google holds its command, and the errors branch ends
-   * the polls. An item with no recorded send keeps the frame's cancel/interrupted rule.
+   * The recorded evidence of one batch whose result step wrote no final file (review round 1, R2;
+   * review round 2, R2). The newest poll round file wins, then the issue result file. Without that
+   * file, every completed issue round and the send/answer journal of the issue step are merged by
+   * item, because an issue round holds only its own group. An item the journal sent without an
+   * answer is `ambiguous`; an item that never left is `cancelled` under a request and `interrupted`
+   * otherwise. An item that still waits (`issued`) settles `interrupted`: Google holds its command,
+   * and the errors branch ends the polls.
    */
   private async polledFailure(
     request: JobStepFinalizeRequest,
@@ -1401,26 +1423,89 @@ export class JobStepFrame implements JobStepRunner {
     let recorded: JobStepArrays | null = null;
     for (let round = newestRound; round >= 1 && recorded === null; round -= 1)
       recorded = await this.recordedArrays(request, pollStep, batch, round);
+    if (recorded !== null)
+      return { arrays: settlePolled(recorded, batchItems, cancelRequested) };
     // The issue step is the input of the poll handler. Its result file carries every accepted
-    // command of the batch; its rounds carry the sends that finished before the batch did.
-    if (recorded === null) {
-      recorded = await this.recordedArrays(request, handler.input, batch);
-      if (recorded === null) {
-        const issue = definition.handlers[handler.input];
-        if (issue && 'rounds' in issue) {
-          const rounds = issue.rounds(batchItems, config.options).length;
-          for (let round = rounds; round >= 1 && recorded === null; round -= 1)
-            recorded = await this.recordedArrays(
-              request,
-              handler.input,
-              batch,
-              round,
-            );
-        }
-      }
+    // command of the batch; its rounds and its journal carry the work of a batch that stopped.
+    recorded = await this.recordedArrays(request, handler.input, batch);
+    if (recorded !== null)
+      return { arrays: settlePolled(recorded, batchItems, cancelRequested) };
+    const issue = definition.handlers[handler.input];
+    if (!issue || !('rounds' in issue)) return null;
+    const rounds = issue.rounds(batchItems, config.options).length;
+    const evidence = await this.issueEvidence(
+      request,
+      handler.input,
+      batch,
+      rounds,
+      batchItems,
+    );
+    if (evidence === null) return null;
+    return {
+      arrays: settleIssueEvidence(
+        evidence.arrays,
+        evidence.sent,
+        batchItems,
+        cancelRequested,
+      ),
+    };
+  }
+
+  /**
+   * Every completed round file of one issue batch, then its send/answer journal, merged by item
+   * (review round 2, R2). An issue round file holds only its own group, so one file is not the
+   * batch state. The journal sits in the slots after the canonical rounds; its answers carry the
+   * accepted command IDs and the definite refusals of the round that stopped.
+   */
+  private async issueEvidence(
+    request: JobStepFinalizeRequest,
+    step: JobStepName,
+    batch: number,
+    rounds: number,
+    batchItems: readonly JobItem[],
+  ): Promise<{ arrays: JobStepArrays; sent: ReadonlySet<string> } | null> {
+    const outcomes = new Map<
+      string,
+      { kind: 'success' | 'failure' | 'issued'; item: JobItem }
+    >();
+    const note = (
+      kind: 'success' | 'failure' | 'issued',
+      entry: JobItem,
+    ): void => {
+      const id = entityId(entry);
+      if (!outcomes.has(id)) outcomes.set(id, { kind, item: entry });
+    };
+    let recorded = false;
+    for (let round = 1; round <= rounds; round += 1) {
+      const file = await this.recordedArrays(request, step, batch, round);
+      if (file === null) continue;
+      recorded = true;
+      for (const entry of file.success) note('success', entry);
+      for (const entry of file.failure) note('failure', entry);
+      for (const entry of file.issued ?? []) note('issued', entry);
     }
-    if (recorded === null) return null;
-    return { arrays: settlePolled(recorded, batchItems, cancelRequested) };
+    const sent = new Set<string>();
+    for (let slot = rounds + 1; ; slot += 1) {
+      const path = batchResultsRoundPath(
+        request.jobId,
+        request.executionId,
+        step,
+        batch,
+        slot,
+      );
+      if (!(await this.options.store.exists(path))) break;
+      recorded = true;
+      const record = journalRecord(
+        await this.options.store.readJson(path, maximumJournalBytes),
+      );
+      for (const id of record.sent ?? []) sent.add(id);
+      if (record.answer !== undefined)
+        note(record.answer.value.error === undefined ? 'issued' : 'failure', {
+          [record.answer.deviceId]: record.answer.value,
+        });
+    }
+    if (!recorded) return null;
+    return { arrays: evidenceArrays(batchItems, outcomes), sent };
   }
 
   /** The batch row of one step, for the newest-round lookup of the errors branch (review R2). */
@@ -2000,6 +2085,74 @@ function settlePolled(
   return arrays;
 }
 
+/**
+ * The merged evidence of one issue batch in the batch item order (review round 2, R2). A device
+ * appears once: the first recorded answer of a round file or the journal wins.
+ */
+function evidenceArrays(
+  batchItems: readonly JobItem[],
+  outcomes: ReadonlyMap<
+    string,
+    { kind: 'success' | 'failure' | 'issued'; item: JobItem }
+  >,
+): JobStepArrays {
+  const success: JobItem[] = [];
+  const failure: JobItem[] = [];
+  const issued: JobItem[] = [];
+  for (const item of batchItems) {
+    const outcome = outcomes.get(entityId(item));
+    if (outcome === undefined) continue;
+    if (outcome.kind === 'issued') issued.push(outcome.item);
+    else if (outcome.kind === 'success') success.push(outcome.item);
+    else failure.push(outcome.item);
+  }
+  return issued.length === 0
+    ? { success, failure }
+    : { success, failure, issued };
+}
+
+/**
+ * Settle the merged issue evidence of a batch that stopped before its issue result file (review
+ * round 2, R2). A confirmed success stays a success and a definite refusal keeps its code. An
+ * accepted command keeps its ID and settles `interrupted`, because Google holds it and the errors
+ * branch ends the polls. An item the journal sent without an answer is `ambiguous`, never a second
+ * command. An item that never left is `cancelled` under a cancel request and `interrupted`
+ * otherwise.
+ */
+function settleIssueEvidence(
+  recorded: JobStepArrays,
+  sent: ReadonlySet<string>,
+  batchItems: readonly JobItem[],
+  cancelRequested: boolean,
+): JobStepArrays {
+  const arrays: JobStepArrays = {
+    success: [...recorded.success],
+    failure: [...recorded.failure],
+  };
+  const answered = new Set<string>();
+  for (const entry of [...arrays.success, ...arrays.failure])
+    answered.add(entityId(entry));
+  for (const entry of recorded.issued ?? []) {
+    const id = entityId(entry);
+    answered.add(id);
+    const value = entry[id];
+    arrays.failure.push({
+      [id]: { ...(isRecord(value) ? value : {}), error: 'interrupted' },
+    });
+  }
+  for (const item of batchItems) {
+    const id = entityId(item);
+    if (answered.has(id)) continue;
+    const code = sent.has(id)
+      ? 'ambiguous'
+      : cancelRequested
+        ? 'cancelled'
+        : 'interrupted';
+    arrays.failure.push({ [id]: { error: code } });
+  }
+  return arrays;
+}
+
 /** One written round journal entry: a send of request IDs, or one answered item. */
 interface JournalRecord {
   readonly round: number;
@@ -2116,11 +2269,6 @@ function statusFor(arrays: JobStepArrays): string {
 
 function sameJson(left: unknown, right: unknown): boolean {
   return canonical(left) === canonical(right);
-}
-
-/** True when two result pairs hold the same entries, so a poll round wrote nothing. */
-function sameArrays(left: JobStepArrays, right: JobStepArrays): boolean {
-  return sameJson(left, right);
 }
 
 /** The item counts of the batch files that `sliceItems` writes, without a file read. */

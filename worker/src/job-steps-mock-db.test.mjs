@@ -2164,13 +2164,117 @@ test('R3: a final file whose finish call was lost records the row on the next po
   assert.equal(row.failure_count, 0);
 });
 
+test('R3: a completed waiting poll replays at the same round and attempt', async () => {
+  const job = await createCommandJob({
+    failRound: null,
+    poll: settleFirstCommand,
+  });
+  const began = await beginJob(job);
+  await splitJob(job, began.executionId);
+  await batchOf(job, began.executionId, 'issueCommands', 0, 0);
+  const owner = await pollOf(job, began.executionId, 0, 0);
+  assert.equal(owner.status, 200, JSON.stringify(owner.body));
+  assert.equal(owner.body.done, false);
+  assert.ok(owner.body.waitSeconds > 0);
+  const calls = job.spy.pollCalls.length;
+  // The waiting batch keeps its running claim after the request finished. The exact-body replay
+  // must read the published round instead of answering 409 `step-busy`.
+  const replay = await pollOf(job, began.executionId, 0, 0);
+  assert.equal(replay.status, 200, JSON.stringify(replay.body));
+  assert.deepEqual(replay.body, owner.body);
+  assert.equal(job.spy.pollCalls.length, calls);
+  const row = await pollRow(began.executionId);
+  assert.equal(row.status, 'running');
+  assert.equal(row.attempt, 0);
+  assert.equal(
+    await store.exists(
+      batchResultsRoundPath(job.jobId, began.executionId, 'pollCommands', 0, 1),
+    ),
+    true,
+  );
+});
+
+test('R3: a later-batch failure leaves the same-round retry able to finish', async () => {
+  const job = await createCommandJob({
+    failRound: null,
+    batchSize: 2,
+    poll: settleFirstCommand,
+  });
+  const began = await beginJob(job);
+  await splitJob(job, began.executionId);
+  for (const batch of [0, 1]) {
+    const issued = await batchOf(
+      job,
+      began.executionId,
+      'issueCommands',
+      batch,
+      0,
+    );
+    assert.equal(issued.status, 200, JSON.stringify(issued.body));
+  }
+  // Batch 0 publishes its waiting round. The round-file write of batch 1 fails once.
+  const write = store.writeJson.bind(store);
+  let refused = false;
+  store.writeJson = async (path, value, maximum) => {
+    if (!refused && path.endsWith('pollCommands/batchResults1.round1.json')) {
+      refused = true;
+      throw new Error('The store is down.');
+    }
+    return write(path, value, maximum);
+  };
+  const first = await pollOf(job, began.executionId, 0, 0);
+  assert.equal(first.status, 503, JSON.stringify(first.body));
+  assert.equal(
+    await store.exists(
+      batchResultsRoundPath(job.jobId, began.executionId, 'pollCommands', 0, 1),
+    ),
+    true,
+  );
+  const waiting = await pollRow(began.executionId, 0);
+  assert.equal(waiting.status, 'running');
+  assert.equal(waiting.released_attempt, null);
+  const released = await pollRow(began.executionId, 1);
+  assert.equal(released.status, 'running');
+  assert.equal(released.released_attempt, 0);
+  const calls = job.spy.pollCalls.length;
+  // The identical retry replays batch 0 and recovers the released batch 1.
+  const retry = await pollOf(job, began.executionId, 0, 0);
+  assert.equal(retry.status, 200, JSON.stringify(retry.body));
+  assert.equal(retry.body.done, false);
+  assert.deepEqual(
+    job.spy.pollCalls.slice(calls).map((call) => call.batch),
+    [1],
+  );
+  assert.equal(
+    await store.exists(
+      batchResultsRoundPath(job.jobId, began.executionId, 'pollCommands', 1, 1),
+    ),
+    true,
+  );
+});
+
+/** Settle the first issued command of one poll batch and leave the rest waiting. */
+function settleFirstCommand(state) {
+  const [first, ...rest] = state.issued ?? [];
+  if (first === undefined) return settleCommands(state);
+  return {
+    success: [
+      ...state.success,
+      { [Object.keys(first)[0]]: { commandState: 'executed' } },
+    ],
+    failure: state.failure,
+    ...(rest.length === 0 ? {} : { issued: rest }),
+  };
+}
+
 /** One command job, its jobConfig file, and the frame over the command definition. */
 async function createCommandJob(over = {}) {
   const jobId = randomUUID();
   const correlationId = randomUUID();
-  const items = ['dev-1', 'dev-2', 'dev-3', 'dev-4'].map((id) => ({
-    [id]: {},
-  }));
+  const items = (over.items ?? ['dev-1', 'dev-2', 'dev-3', 'dev-4']).map(
+    (id) => ({ [id]: {} }),
+  );
+  const batchSize = over.batchSize ?? items.length;
   display += 1;
   await migrator.query(
     `INSERT INTO cc.jobs(job_id,display_id,customer_id,kind,scope_kind,status,requested_by,
@@ -2184,7 +2288,7 @@ async function createCommandJob(over = {}) {
       principal,
       correlationId,
       items.length,
-      items.length,
+      batchSize,
       `${jobId}/jobConfig.json`,
     ],
   );
@@ -2198,7 +2302,7 @@ async function createCommandJob(over = {}) {
       data: { devices: items },
       jobId,
       customerId,
-      batchSize: items.length,
+      batchSize,
       correlationId,
     },
     1_000_000,
