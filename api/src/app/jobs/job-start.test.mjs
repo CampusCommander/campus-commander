@@ -163,11 +163,18 @@ async function jobConfig(location, jobId) {
   }
 }
 
-test('G17: the production registry holds no job type', () => {
-  assert.equal(registry.JOB_WORKFLOWS.size, 0);
+test('the production registry holds the two sync types', () => {
+  assert.deepEqual(
+    [...registry.JOB_WORKFLOWS],
+    [
+      ['deviceSync', 'job_execution'],
+      ['userSync', 'job_execution'],
+    ],
+  );
 });
 
 test('the registry is a list that one family module extends', async () => {
+  const before = registry.JOB_WORKFLOWS.size;
   registry.defineJobWorkflows([['deviceImport', 'job_execution']]);
   assert.equal(registry.JOB_WORKFLOWS.get('deviceImport'), 'job_execution');
   // A second registration of the same type is a programming fault, not a silent override.
@@ -184,13 +191,14 @@ test('the registry is a list that one family module extends', async () => {
   assert.match(answer.jobId, /^[0-9a-f-]{36}$/);
   // This case is the only writer of the production list, so it leaves it as it found it.
   registry.JOB_WORKFLOWS.delete('deviceImport');
-  assert.equal(registry.JOB_WORKFLOWS.size, 0);
+  assert.equal(registry.JOB_WORKFLOWS.size, before);
 });
 
-test('G17: no production source calls JobStart.start', async () => {
-  // The registry names a workflow for the two device types only, and a confirmation runs `create`
-  // inside its own transaction and `launch` after the commit (slice 6a). The start composition runs
-  // nowhere, so no other type becomes live.
+test('G17: only the entity refresh calls JobStart.start', async () => {
+  // Slice 7a makes the sync-by-ID path live. EntityRefresh is the one caller of the start path;
+  // every other holder names the class for injection only. The device write confirmation runs
+  // `create` inside its own transaction and `launch` after the commit (slice 6a), so it does not
+  // call the start composition.
   const root = fileURLToPath(new URL('../../', import.meta.url));
   const files = [];
   const walk = async (folder) => {
@@ -207,22 +215,31 @@ test('G17: no production source calls JobStart.start', async () => {
     if (!source.includes('JobStart')) continue;
     const relative = file.slice(root.length);
     if (relative.endsWith('jobs/job-start.ts')) continue;
-    // The two modules register the provider, and the confirmation switch holds its instance. No
-    // other source may name the class, and no source may call its start method.
+    // The modules register the provider, and the confirmation switch holds its instance. The
+    // refresh calls the start; every other holder only names the class for injection.
     const isModule =
       relative.endsWith('jobs/jobs.module.ts') ||
+      relative.endsWith('jobs/job-start.module.ts') ||
       relative.endsWith('devices/devices.module.ts');
+    const isRefresh = relative.endsWith('entity-kit/entity-refresh.ts');
     assert.equal(
-      /new JobStart|JobStart\.start|\.start\(/.test(source) && !isModule,
+      /new JobStart|JobStart\.start|\.start\(/.test(source) &&
+        !isModule &&
+        !isRefresh,
       false,
       `${relative} reaches the start path`,
     );
-    callers.push(relative.replace(/^src\//, ''));
+    callers.push(relative);
   }
   assert.deepEqual(callers.sort(), [
     'app/devices/device-write-confirm.ts',
     'app/devices/devices.module.ts',
+    'app/devices/devices.service.ts',
+    'app/entity-kit/entity-refresh.ts',
+    'app/jobs/job-start.module.ts',
     'app/jobs/jobs.module.ts',
+    'app/users/users.module.ts',
+    'app/users/users.service.ts',
   ]);
 });
 
@@ -307,6 +324,23 @@ test('R4: a supported jobConfig above 64 MiB writes under the shared contract ca
   const { text, value } = await jobConfig(location, answer.jobId);
   assert.ok(Buffer.byteLength(text, 'utf8') > 64 * 1024 * 1024);
   assert.equal(value.data.devices[0].d1.notes.before.length, wide.length);
+});
+
+test('R4a: the capacity measure counts the newline that the store writes', async () => {
+  // The store writes `JSON.stringify(value) + '\n'` (`writeJson`). The preflight must measure those
+  // exact bytes: with the widest row values (a 36-character job ID, the batch size 1000, the
+  // 24-character created time) the answer equals the file size (review round 2 R4a).
+  const { service, input, location } = await start({
+    database: database((jobId) => created(jobId, { batchSize: 1000 }), []),
+  });
+  const answer = await service.start(input);
+  const { text } = await jobConfig(location, answer.jobId);
+  assert.ok(text.endsWith('\n'), 'the store writes the newline');
+  assert.equal(answer.jobId.length, 36);
+  assert.equal(
+    service.jobConfigBytes(input, CREATED_ON),
+    Buffer.byteLength(text, 'utf8'),
+  );
 });
 
 test('a jobConfig above the configured cap answers 503 and starts nothing', async () => {
@@ -399,6 +433,22 @@ test('a refused create answers 403 permission-changed and leaves no file', async
   });
   assert.deepEqual(events, []);
   await assert.rejects(access(join(location, 'jobs')), { code: 'ENOENT' });
+});
+
+test('a changed connection answers the existing 409 connection-changed (R9)', async () => {
+  const refusal = Object.assign(new Error('The Google connection changed.'), {
+    code: 'P0001',
+    detail: 'connection-changed',
+  });
+  const { service, input, events } = await start({
+    database: database(refusal, []),
+  });
+  await assert.rejects(service.start(input), (error) => {
+    assert.equal(error.getStatus(), 409);
+    assert.deepEqual(error.getResponse(), { reason: 'connection-changed' });
+    return true;
+  });
+  assert.deepEqual(events, []);
 });
 
 test('a type without a row answers 409 job-type-unavailable', async () => {

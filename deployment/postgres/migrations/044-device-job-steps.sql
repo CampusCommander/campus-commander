@@ -1,9 +1,11 @@
 -- The device write family of the job execution design (sections 2.3, 4.1, 5.5, 6.2, 7.1, 7.2, and
 -- 14 slice 6a). It adds the status type row of the start table, the per-round connection read, the
 -- EntityCache application of one verified batch, and the preview link of the confirmation switch.
--- `cc.create_job` and `cc.request_job_execution_cancel` stay exactly as slice 5 merged them, because
--- every per-type value sits in `cc.job_type_kinds` (eng-lead ruling 2026-12-12, family slices
--- item 1). Review round 1 R1 adds one column of `cc.job_publications` and one replacement of
+-- Every per-type value sits in `cc.job_type_kinds` (eng-lead ruling 2026-12-12, family slices
+-- item 1). Slice 7a merged first as 043, so its `cc.create_job` stays as merged and this migration
+-- sets the `coverage_action` of its own two types (eng-lead ruling 2026-12-12 14:50): the device
+-- read whose effective coverage admits a start.
+-- Review round 1 R1 adds one column of `cc.job_publications` and one replacement of
 -- `cc.job_publication_element`, because the relay rebuilds a replayed element from the stored row
 -- and the old definition reads the header count that only the old dispatcher sets. The replacement
 -- keeps the 038 answer for every row whose new column is null.
@@ -15,15 +17,27 @@
 -- Design 7.2 and eng-lead ruling 1. The status family runs the same three steps as the update
 -- family. Its kind, prefix, and number sequence are those of today's status preview (017 section 1,
 -- 032-job-planner.sql:112).
--- The start grant is the bulk-action grant only, because the action grant differs by action:
+-- The action grant differs by action, so the begin and finish checks of the confirmation hold it:
 -- `cc.write_capable` holds devices:status for Disable and Reenable and devices:deprovision for
--- Deprovision (017-device-write-jobs.sql:168-179). The begin check and the finish check of the
--- confirmation hold that action grant before and after the last lock, so the job row adds no weaker
--- fence. One type row holds one array, and `cc.create_job` requires every entry of it.
+-- Deprovision (017-device-write-jobs.sql:168-179). The start admission of `cc.create_job` reads the
+-- `coverage_action` below instead of this array (slice 7a, 043), so a person with device read
+-- coverage admits a start. The array stays the declared read permission of the type.
 INSERT INTO cc.job_type_kinds(type,kind,entity_type,display_prefix,number_sequence,start_permissions,
-  cancel_permission)
+  cancel_permission,coverage_action)
   VALUES('deviceStatus','device-status','device','STS','cc.job_number_sts',
-    ARRAY['devices:bulk-actions'],'jobs:manage');
+    ARRAY['devices:bulk-actions'],'jobs:manage','devices:read');
+-- Slice 7a replaced `cc.create_job` so a type whose `coverage_action` is set admits the effective
+-- asset coverage of that action instead of the grant array. The update type row is slice 5's, and
+-- its admission follows the same rule as the status row now.
+UPDATE cc.job_type_kinds SET coverage_action='devices:read' WHERE type='deviceUpdate';
+DO $$
+BEGIN
+  IF (SELECT count(*) FROM cc.job_type_kinds k WHERE k.type IN ('deviceUpdate','deviceStatus')
+      AND k.coverage_action='devices:read')<>2 THEN
+    RAISE EXCEPTION 'The device write coverage action is missing.';
+  END IF;
+END;
+$$;
 
 -- Review round 1 R1. A publication of a new-model execution reaches the relay after a Redis failure,
 -- and the relay rebuilds the element from the stored row. `cc.jobs.batch_count` marks a job of the

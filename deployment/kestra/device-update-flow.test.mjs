@@ -13,7 +13,7 @@ const reconcileInputs = [
   // The job batch of a fan-out reconcile (addendum section 10.4).
   'batch',
 ];
-/** The retry of deployment/kestra/entity-sync.yaml. */
+/** The retry of deployment/kestra/job-execution.yaml. */
 const dispatchRetry = {
   type: 'constant',
   interval: 'PT5S',

@@ -44,7 +44,7 @@ export interface SelectionRefreshCache {
 }
 export interface SelectionRefreshDispatch {
   request(
-    actor: readonly [string, number],
+    session: SessionResponse,
     customerId: string,
     ids: readonly string[],
     correlationId: string,
@@ -152,7 +152,7 @@ export class EntitySelectionRefresh<P, S> {
     if (ids.length === 0)
       throw new UnprocessableEntityException({ reason: 'nothing-selected' });
     const jobId = await this.refresh.request(
-      [session.identity.id, session.identity.permissionVersion],
+      session,
       customerId,
       ids,
       correlationId,

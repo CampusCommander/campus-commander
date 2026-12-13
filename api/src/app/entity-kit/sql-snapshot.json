@@ -412,8 +412,8 @@
     "values": ["C0123456", "HS-04%", "2026-10-05T12:00:00.000Z"]
   },
   "device.refreshing": {
-    "text": "SELECT EXISTS(SELECT 1 FROM cc.entity_sync_jobs WHERE customer_id=$1 AND finished_at IS NULL AND created_at>clock_timestamp()-interval '2 hours') AS refreshing",
-    "values": ["C0123456"]
+    "text": "SELECT cc.sync_jobs_running($1,$2) AS refreshing",
+    "values": ["C0123456", "device"]
   },
   "device.detail": {
     "text": "SELECT d.device_id,d.serial_number,d.model,d.asset_tag,d.org_unit_path,d.last_contact,to_char(d.auto_update_through,'YYYY-MM-DD') AS auto_update_through,d.annotated_location,d.annotated_user,d.notes,d.status,CASE WHEN s.telemetry_failure IS NOT NULL THEN 'unavailable' ELSE d.battery_status END AS battery_status,d.battery_health,d.battery_capacity_percent,d.battery_reported_at,d.last_entity_sync,CASE WHEN s.telemetry_failure IS NOT NULL THEN '[]'::jsonb ELSE d.battery_reports END AS battery_reports,d.removed_at FROM cc.device_sync_state s JOIN cc.devices d ON d.customer_id=s.customer_id WHERE s.customer_id=$1 AND d.device_id=$2",
@@ -905,8 +905,8 @@
     "values": ["C0123456", "2026-11-16T00:00:00.000Z"]
   },
   "user.refreshing": {
-    "text": "SELECT EXISTS(SELECT 1 FROM cc.entity_sync_jobs WHERE customer_id=$1 AND entity_type='user' AND finished_at IS NULL AND created_at>clock_timestamp()-interval '2 hours') AS refreshing",
-    "values": ["C0123456"]
+    "text": "SELECT cc.sync_jobs_running($1,$2) AS refreshing",
+    "values": ["C0123456", "user"]
   },
   "user.detail": {
     "text": "SELECT u.user_id,u.primary_email,u.org_unit_path,u.given_name,u.family_name,u.full_name,u.suspended,u.suspension_reason,u.archived,u.last_login_time,u.creation_time,u.two_step_enrolled,u.is_admin,u.is_delegated_admin,u.department,u.title,u.aliases,u.custom_schemas,u.last_entity_sync,u.removed_at,u.record_version FROM cc.user_sync_state s JOIN cc.users u ON u.customer_id=s.customer_id WHERE s.customer_id=$1 AND u.user_id=$2",

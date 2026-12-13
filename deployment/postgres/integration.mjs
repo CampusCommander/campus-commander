@@ -47,6 +47,8 @@ import { qualifyExportScope } from './export-scope.integration.mjs';
 import { qualifySessionContinuation } from './session-continuation.integration.mjs';
 import { qualifyJobExecutions } from './job-executions.integration.mjs';
 import { qualifyDeviceJobSteps } from './device-job-steps.integration.mjs';
+import { qualifyJobSyncById } from './job-sync-by-id.integration.mjs';
+import { qualifyJobSyncStream } from './job-sync-stream.integration.mjs';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
@@ -995,6 +997,24 @@ try {
     ...(await qualifyDeviceJobSteps({
       runtime,
       migrator: migrators[0],
+    })),
+  );
+  // The sync-by-ID functions of design slice 7a: the two type rows, the scope filter, the job
+  // credential, and the running-state read.
+  results.push(
+    ...(await qualifyJobSyncById({
+      runtime,
+      migrator: migrators[0],
+      second: migrators[1],
+      issuer,
+    })),
+  );
+  // The completion reason of a real sync run through both entity feeds (review round 2, R7).
+  results.push(
+    ...(await qualifyJobSyncStream({
+      runtime,
+      migrator: migrators[0],
+      issuer,
     })),
   );
   const broken = [

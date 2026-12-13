@@ -32,7 +32,6 @@ const session = {
 const customer = 'C0123456';
 const correlation = '22222222-2222-4222-8222-222222222222';
 const key = { gridId: 'items', tabId: 'tab' };
-const actor = [session.identity.id, session.identity.permissionVersion];
 
 /** The two base statements, printed by the old twins at 1871825e. */
 const BASE = {
@@ -82,8 +81,13 @@ function fakes(
     },
   };
   const refresh = {
-    async request(actorPair, customerId, ids, correlationId) {
-      calls.dispatches.push({ actorPair, customerId, ids, correlationId });
+    async request(askedSession, customerId, ids, correlationId) {
+      calls.dispatches.push({
+        session: askedSession,
+        customerId,
+        ids,
+        correlationId,
+      });
       return 'job-1';
     },
   };
@@ -140,7 +144,7 @@ test('the test entity resolves its selection and starts one job', async () => {
   // The removed row and the non-plain ID stay out of the job, as the preview does.
   assert.deepEqual(calls.dispatches, [
     {
-      actorPair: actor,
+      session,
       customerId: customer,
       ids: ['i2', 'i1'],
       correlationId: correlation,

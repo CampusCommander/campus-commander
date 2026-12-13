@@ -96,6 +96,24 @@ test('S1 the read asks the predicate with the four values and answers the row (S
   });
 });
 
+test('R7: a new-model job answers the failure of its latest execution', async () => {
+  // `cc.finalize_job_execution` leaves `cc.jobs.failure` null and records the code on the
+  // execution, so the visible read falls back to the latest execution of the same job (review
+  // round 1, R7). The visibility predicate stays the only authority.
+  const { calls, service } = serviceWith(() => ({
+    rows: [{ failure: 'permission-denied' }],
+  }));
+  const answer = await service.visibleJob(session, CUSTOMER, JOB);
+  assert.deepEqual(answer, { failure: 'permission-denied' });
+  const [text, values] = calls[0];
+  assert.match(
+    text,
+    /cc\.job_execution_failure\(j\.customer_id,j\.job_id\) AS failure/,
+  );
+  assert.match(text, /cc\.job_visible\(\$1,\$2,\$3,j\.requested_by\)/);
+  assert.deepEqual(values, [ACTOR, VERSION, CUSTOMER, JOB]);
+});
+
 test('S1 no row answers null, and a store error throws (S1 design 3.4)', async () => {
   const hidden = serviceWith(() => ({ rows: [] }));
   assert.equal(

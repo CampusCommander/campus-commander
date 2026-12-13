@@ -135,8 +135,9 @@ const startInput = z.object({
 
 /**
  * Map one refusal of `cc.create_job` to the answer of the start path. An access refusal answers
- * 403 `permission-changed`, and a type that the production registry does not map answers 409
- * `job-type-unavailable`. Every other fault is an infrastructure fault.
+ * 403 `permission-changed`, a changed or disabled connection answers the existing 409
+ * `connection-changed` (review round 1, R9), and a type that the production registry does not map
+ * answers 409 `job-type-unavailable`. Every other fault is an infrastructure fault.
  */
 function translateCreate(error: unknown): never {
   if (error instanceof HttpException) throw error;
@@ -145,6 +146,12 @@ function translateCreate(error: unknown): never {
     .safeParse(error);
   if (parsed.success && parsed.data.code === '42501')
     throw new ForbiddenException({ reason: 'forbidden' });
+  if (
+    parsed.success &&
+    parsed.data.code === 'P0001' &&
+    parsed.data.detail === 'connection-changed'
+  )
+    throw new ConflictException({ reason: 'connection-changed' });
   if (parsed.success && parsed.data.code === '22023') {
     if (parsed.data.detail === 'job-type-unavailable')
       throw new ConflictException({ reason: 'job-type-unavailable' });
@@ -350,14 +357,15 @@ export class JobStart {
   }
 
   /**
-   * The UTF-8 byte size of the jobConfig that `launch` writes. A caller without the created row
-   * passes the widest job ID and batch size, so the answer is an upper bound of the real file. The
-   * created time of `cc.create_job` is the 24-character ISO form, so a sample of that width is
-   * exact for its variable part.
+   * The UTF-8 byte size of the jobConfig that `launch` writes, including the newline of
+   * `writeJson` (review round 2 R4a). A caller without the created row passes the widest job ID
+   * and batch size, so the answer is an upper bound of the real file. The created time of
+   * `cc.create_job` is the 24-character ISO form, so a sample of that width is exact for its
+   * variable part.
    */
   jobConfigBytes(input: JobStartInput, createdOn: string): number {
     return Buffer.byteLength(
-      JSON.stringify(this.configOf(createdOn, input, '0'.repeat(36), 1000)),
+      `${JSON.stringify(this.configOf(createdOn, input, '0'.repeat(36), 1000))}\n`,
       'utf8',
     );
   }

@@ -185,7 +185,7 @@ async function deployedFlows() {
 test('the API image packages the update and export flows', async () => {
   const layout = await packagedLayout();
   // The parser must see the kestra COPY line, so a missing match fails here.
-  await packaged(layout, 'deployment/kestra/entity-sync.yaml');
+  await packaged(layout, 'deployment/kestra/device-sync.yaml');
   await packaged(layout, 'deployment/kestra/job-batch.yaml');
   await packaged(layout, 'deployment/kestra/device-update-reconcile.yaml');
   await packaged(layout, 'deployment/kestra/device-export.yaml');

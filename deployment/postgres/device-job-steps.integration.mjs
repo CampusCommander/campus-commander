@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { deviceJobTypes } from '../../worker/src/device-job-types.ts';
 
 /**
- * Job execution slice 6a: migration 043 and the three functions of the device write family
+ * Job execution slice 6a: migration 044 and the three functions of the device write family
  * (design 6.2 steps 2, 2b, and 8, slice 6a scope items 3, 7, and 9).
  *
  * Guards of the card, each with one check:
@@ -143,6 +143,76 @@ export async function qualifyDeviceJobSteps({ runtime, migrator }) {
     return id;
   }
 
+  /** The roles and collections that the scoped admission checks create. */
+  const roles = [];
+  const collections = [];
+  /** One scoped person: a role with the read action, one collection, and one scope path. */
+  async function scopedPrincipal(path, action = 'devices:read') {
+    const id = await principal('scoped');
+    const roleId = randomUUID();
+    await admin('INSERT INTO cc.access_roles(role_id,name) VALUES($1,$2)', [
+      roleId,
+      `Device write scope ${roleId.slice(0, 8)}`,
+    ]);
+    roles.push(roleId);
+    await admin(
+      'INSERT INTO cc.access_role_actions(role_id,action) VALUES($1,$2)',
+      [roleId, action],
+    );
+    const collectionId = randomUUID();
+    await admin(
+      'INSERT INTO cc.org_unit_collections(collection_id,customer_id,name) VALUES($1,$2,$3)',
+      [
+        collectionId,
+        customerId,
+        `Device write scope ${collectionId.slice(0, 8)}`,
+      ],
+    );
+    collections.push(collectionId);
+    const assignmentId = randomUUID();
+    await admin(
+      'INSERT INTO cc.access_assignments(assignment_id,principal_id,role_id,collection_id) VALUES($1,$2,$3,$4)',
+      [assignmentId, id, roleId, collectionId],
+    );
+    await admin(
+      'INSERT INTO cc.access_scope_paths(principal_id,action,org_unit_path,assignment_id) VALUES($1,$2,$3,$4)',
+      [id, action, path, assignmentId],
+    );
+    return id;
+  }
+  /** The district grants of one admin, which carry no read coverage of their own. */
+  async function districtGrants(id, actions) {
+    for (const action of actions)
+      await admin(
+        'INSERT INTO cc.application_grants(principal_id,action,scope) VALUES($1,$2,$3)',
+        [id, action, JSON.stringify({ kind: 'district', customerId })],
+      );
+  }
+  /** One device write start through `cc.create_job`, with the arguments of the API. */
+  async function startJob(actor, type, action) {
+    const jobId = randomUUID();
+    const answer = await call(
+      `SELECT cc.create_job($1,$2,$3,$4,$5,'job_execution',1,$6,$7,NULL,$8) AS result`,
+      [
+        actor,
+        (
+          await adminRow(
+            'SELECT permission_version FROM cc.application_principals WHERE id=$1',
+            [actor],
+          )
+        ).permission_version,
+        customerId,
+        jobId,
+        type,
+        ['/Schools/A'],
+        randomUUID(),
+        action,
+      ],
+    );
+    jobs.push(jobId);
+    return { jobId, answer };
+  }
+
   let display = 990100;
   let previewDisplay = 880100;
   const makeJob = async ({
@@ -266,7 +336,7 @@ export async function qualifyDeviceJobSteps({ runtime, migrator }) {
     async () => {
       const rows = await admin(
         `SELECT type,kind,entity_type,display_prefix,number_sequence::text AS sequence,
-        start_permissions,cancel_permission FROM cc.job_type_kinds
+        start_permissions,cancel_permission,coverage_action FROM cc.job_type_kinds
         WHERE type IN ('deviceUpdate','deviceStatus') ORDER BY type`,
       );
       assert.deepEqual(rows, [
@@ -278,6 +348,9 @@ export async function qualifyDeviceJobSteps({ runtime, migrator }) {
           sequence: 'cc.job_number_sts',
           start_permissions: ['devices:bulk-actions'],
           cancel_permission: 'jobs:manage',
+          // Slice 7a merged first, so this family sets the coverage action of its types
+          // (eng-lead ruling 2026-12-12 14:50): the device read whose coverage admits a start.
+          coverage_action: 'devices:read',
         },
         {
           type: 'deviceUpdate',
@@ -287,16 +360,20 @@ export async function qualifyDeviceJobSteps({ runtime, migrator }) {
           sequence: 'cc.job_number_upd',
           start_permissions: ['devices:bulk-actions', 'devices:write'],
           cancel_permission: 'jobs:manage',
+          coverage_action: 'devices:read',
         },
       ]);
     },
   );
 
   await check('G16: a permitted person starts a deviceStatus job', async () => {
+    // The start admission reads the coverage action (slice 7a), so the person holds the device read
+    // coverage besides the bulk-action grant that the confirmation checks.
     await admin(
       `INSERT INTO cc.application_grants(principal_id,action,scope)
        VALUES($1,'devices:bulk-actions','{"kind":"platform"}'::jsonb),
-         ($1,'devices:deprovision','{"kind":"platform"}'::jsonb)`,
+         ($1,'devices:deprovision','{"kind":"platform"}'::jsonb),
+         ($1,'devices:read','{"kind":"platform"}'::jsonb)`,
       [requester],
     );
     const jobId = randomUUID();
@@ -338,9 +415,13 @@ export async function qualifyDeviceJobSteps({ runtime, migrator }) {
   });
 
   await check(
-    'a status start without the bulk-action grant is refused',
+    'a status start without device read coverage is refused',
     async () => {
       const stranger = await principal('stranger');
+      await districtGrants(stranger, [
+        'devices:bulk-actions',
+        'devices:status',
+      ]);
       await rejectCode(
         call(
           `SELECT cc.create_job($1,$2,$3,$4,'deviceStatus','job_execution',1,NULL,$5,NULL,
@@ -360,6 +441,87 @@ export async function qualifyDeviceJobSteps({ runtime, migrator }) {
         ),
         '22023',
       );
+    },
+  );
+
+  await check(
+    'R6: a scoped device reader starts a deviceUpdate job through create_job',
+    async () => {
+      const scoped = await scopedPrincipal('/Schools/A');
+      const { jobId, answer } = await startJob(
+        scoped,
+        'deviceUpdate',
+        'annotated-location',
+      );
+      assert.equal(answer.jobId, jobId);
+      assert.match(answer.displayId, /^UPD-[0-9]{3,}$/);
+      // Control: the same scoped reader is refused while the type carries no coverage action, so
+      // the row of migration 044 is what admits the start.
+      await admin(
+        "UPDATE cc.job_type_kinds SET coverage_action=NULL WHERE type='deviceUpdate'",
+      );
+      try {
+        await rejectCode(
+          startJob(scoped, 'deviceUpdate', 'annotated-location'),
+          '22023',
+        );
+      } finally {
+        await admin(
+          "UPDATE cc.job_type_kinds SET coverage_action='devices:read' WHERE type='deviceUpdate'",
+        );
+      }
+    },
+  );
+
+  await check(
+    'R6: a scoped device reader starts a deviceStatus job through create_job',
+    async () => {
+      const scoped = await scopedPrincipal('/Schools/A');
+      const { jobId, answer } = await startJob(
+        scoped,
+        'deviceStatus',
+        'disable',
+      );
+      assert.equal(answer.jobId, jobId);
+      assert.match(answer.displayId, /^STS-[0-9]{3,}$/);
+      // Control: the same scoped reader is refused while the status type carries no coverage
+      // action, so the 044 row of that type is what admits the start.
+      await admin(
+        "UPDATE cc.job_type_kinds SET coverage_action=NULL WHERE type='deviceStatus'",
+      );
+      try {
+        await rejectCode(startJob(scoped, 'deviceStatus', 'disable'), '22023');
+      } finally {
+        await admin(
+          "UPDATE cc.job_type_kinds SET coverage_action='devices:read' WHERE type='deviceStatus'",
+        );
+      }
+    },
+  );
+
+  await check(
+    'R6: an admin outside the device read scope is refused for both types',
+    async () => {
+      // The write grants of the old admission carry no coverage: the device read action is the
+      // admission gate of both types now.
+      const writer = await principal('writer without read coverage');
+      await districtGrants(writer, [
+        'devices:bulk-actions',
+        'devices:write',
+        'devices:status',
+      ]);
+      for (const [type, action] of [
+        ['deviceUpdate', 'annotated-location'],
+        ['deviceStatus', 'disable'],
+      ])
+        await rejectCode(startJob(writer, type, action), '22023');
+      // A person scoped for another entity type is outside the device read scope too.
+      const userReader = await scopedPrincipal('/Schools/A', 'users:read');
+      for (const [type, action] of [
+        ['deviceUpdate', 'annotated-location'],
+        ['deviceStatus', 'disable'],
+      ])
+        await rejectCode(startJob(userReader, type, action), '22023');
     },
   );
 
@@ -1142,6 +1304,21 @@ export async function qualifyDeviceJobSteps({ runtime, migrator }) {
   );
 
   // The seeded fixture leaves with the run when this suite created it.
+  await admin(
+    'DELETE FROM cc.access_scope_paths WHERE principal_id=ANY($1::uuid[])',
+    [principals],
+  );
+  await admin(
+    'DELETE FROM cc.access_assignments WHERE principal_id=ANY($1::uuid[])',
+    [principals],
+  );
+  await admin(
+    'DELETE FROM cc.org_unit_collections WHERE collection_id=ANY($1::uuid[])',
+    [collections],
+  );
+  await admin('DELETE FROM cc.access_roles WHERE role_id=ANY($1::uuid[])', [
+    roles,
+  ]);
   for (const id of principals)
     await admin('DELETE FROM cc.application_grants WHERE principal_id=$1', [
       id,

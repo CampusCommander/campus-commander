@@ -13,6 +13,7 @@ import {
 import type {
   JobCacheStep,
   JobExternalStep,
+  JobFinishedContext,
   JobItem,
   JobItemValue,
   JobStepArrays,
@@ -20,6 +21,7 @@ import type {
   JobTypeDefinition,
   JobVerifyStep,
 } from './job-types';
+import { finishedFailure } from './job-types';
 
 /**
  * The step endpoint frame of the job execution design (sections 5 to 7, 9, 14 slice 4). Kestra
@@ -36,7 +38,12 @@ export type JobBatchedStepName = Exclude<JobStepName, 'split' | 'finalize'>;
  * A file above the cap answers 503 and the batch retries, as a storage fault does.
  */
 const maximumJobConfigBytes = JOB_BATCH_INPUT_MAX_BYTES;
-const maximumBatchFileBytes = 64 * 1024 * 1024;
+/**
+ * The batch-file cap. Review round 2 R4b: the whole-job input bound admits a jobConfig whose
+ * escaping expands past 64 MiB, and one batch of that file is still smaller than the whole file.
+ * The writer and every reader use the same shared bound, so an admitted batch always loads.
+ */
+const maximumBatchFileBytes = JOB_BATCH_INPUT_MAX_BYTES;
 const maximumResultsFileBytes = 256 * 1024 * 1024;
 
 export interface JobStepIdentity {
@@ -156,6 +163,7 @@ interface JobRow {
   readonly type: string | null;
   readonly configPath: string | null;
   readonly batchSize: number | null;
+  readonly createdAt: string | null;
 }
 
 interface JobConfig {
@@ -311,6 +319,7 @@ export class JobStepFrame implements JobStepRunner {
       throw new JobStepError(409, 'step-unknown');
     const handler = definition.handlers[request.step];
     if (!handler) throw new JobStepError(409, 'step-unknown');
+    const stepView = view.steps.find((entry) => entry.name === request.step);
     const context: JobStepContext = {
       jobId: request.jobId,
       executionId: request.executionId,
@@ -319,6 +328,7 @@ export class JobStepFrame implements JobStepRunner {
       step: request.step,
       batch: request.batch,
       attempt: request.attempt,
+      batchCount: stepView?.batchCount ?? 0,
       options: config.options,
       signal,
       log: (message) => this.log(request, message),
@@ -532,17 +542,32 @@ export class JobStepFrame implements JobStepRunner {
           () => 'succeeded',
         );
       const input = await this.readArrays(inputPath);
-      const applied = await handler.apply(input.success, context);
-      const arrays: JobStepArrays = {
-        success: applied.success,
-        failure: [...input.failure, ...applied.failure],
-      };
+      // Review round 1, R3: the claim's cancellation answer reaches the cache handler, so a type
+      // that must stop its unapplied work can refuse it. The generic frame keeps the released
+      // behavior for every other type (guard G15: a cancel does not stop a cache batch).
+      const arrays = await this.applyCache(handler, input, {
+        ...context,
+        cancelRequested: claim['cancelRequested'] === true,
+      });
       return await this.finishBatch(request, arrays, () => 'succeeded');
     } catch (error) {
       // The same ownership release as the external step: the repeated attempt claims again (R1).
       await this.release(request);
       throw error;
     }
+  }
+
+  /** Apply one cache batch and merge its outcome with the recorded data-step failures. */
+  private async applyCache(
+    handler: JobCacheStep,
+    input: JobStepArrays,
+    context: JobStepContext,
+  ): Promise<JobStepArrays> {
+    const applied = await handler.apply(input.success, context);
+    return {
+      success: applied.success,
+      failure: [...input.failure, ...applied.failure],
+    };
   }
 
   private async finalize(
@@ -558,39 +583,67 @@ export class JobStepFrame implements JobStepRunner {
     const definition = this.definition(config.type);
     const dataStep = definition.steps[0];
     if (dataStep === undefined) throw new JobStepError(409, 'step-unknown');
+    const items = this.items(config, definition);
+    const dataView = execution.steps.find((step) => step.name === dataStep);
+    const dataCount =
+      dataView?.batchCount ?? Math.ceil(items.length / config.batchSize);
+    const resultView = execution.steps.find(
+      (step) => step.name === definition.resultStep,
+    );
+    const resultCount = resultView?.batchCount ?? dataCount;
     const path = resultsPath(request.jobId, request.executionId);
-    // The file is written once (G8). A replay sends its code: interrupted for an errors branch (R1).
+    // The file is written once (G8). A replay records the code that the winner's file derives.
     if (await this.options.store.exists(path)) {
       const file = await this.readResults(path);
-      await this.summarize(
-        request,
-        file,
-        request.failed === true ? 'interrupted' : null,
-      );
+      const summary = await this.summarize(request, file);
+      // Review round 1, R8. An earlier finalize can write results.json and fail its summary. The
+      // call that completes the summary runs the finish hook, including this recovery path, and an
+      // ordinary replay of a final execution runs none. A hook failure changes no answer.
+      if (summary.finalized) {
+        const counts =
+          request.failed === true
+            ? await this.failedResults(
+                request,
+                config,
+                definition,
+                resultCount,
+                items,
+                execution.cancelRequested,
+              )
+            : await this.resultCounts(request, definition, resultCount);
+        await this.finishHook(
+          request,
+          job,
+          definition,
+          file,
+          dataCount,
+          counts.completedBatches,
+          counts.failedBatches,
+        );
+      }
       return {
         status: file.status,
         successCount: file.success.length,
         failureCount: file.failure.length,
       };
     }
-    const items = this.items(config, definition);
-    const dataView = execution.steps.find((step) => step.name === dataStep);
-    const dataCount =
-      dataView?.batchCount ?? Math.ceil(items.length / config.batchSize);
     let arrays: JobStepArrays;
     let status: string;
-    let cause: 'interrupted' | null = null;
+    let completedBatches = 0;
+    let failedBatches = 0;
     if (request.failed === true) {
-      arrays = await this.failedResults(
+      const failed = await this.failedResults(
         request,
         config,
         definition,
-        dataCount,
+        resultCount,
         items,
         execution.cancelRequested,
       );
+      arrays = failed.arrays;
+      completedBatches = failed.completedBatches;
+      failedBatches = failed.failedBatches;
       status = 'failed';
-      cause = 'interrupted';
     } else {
       for (let batch = 0; batch < dataCount; batch += 1)
         if (
@@ -605,10 +658,6 @@ export class JobStepFrame implements JobStepRunner {
         )
           throw new JobStepError(409, 'step-input-missing');
       arrays = { success: [], failure: [] };
-      const resultView = execution.steps.find(
-        (step) => step.name === definition.resultStep,
-      );
-      const resultCount = resultView?.batchCount ?? dataCount;
       for (let batch = 0; batch < resultCount; batch += 1) {
         const file = await this.readArrays(
           batchResultsPath(
@@ -620,6 +669,8 @@ export class JobStepFrame implements JobStepRunner {
         );
         arrays.success.push(...file.success);
         arrays.failure.push(...file.failure);
+        completedBatches += 1;
+        if (file.failure.length > 0) failedBatches += 1;
       }
       status = statusFor(arrays);
       const cancelled = arrays.failure.some(
@@ -657,8 +708,22 @@ export class JobStepFrame implements JobStepRunner {
       if (!(error instanceof JobFileExistsError)) throw error;
       file = await this.readResults(path);
     }
-    // A lost-write call tries its own code, then the other code on a repeat refusal (R1).
-    await this.summarize(request, file, file === written ? cause : null);
+    // A lost-write call reads the winner's file and records the reason that file derives, so the
+    // execution row and the `job-finished` event hold one reason (review round 2, R7).
+    const summary = await this.summarize(request, file);
+    // The finish event of the type runs once, after the summary that completes the execution
+    // (eng-lead ruling 6). A replay of finalize writes no second event, and a hook failure changes
+    // no answer.
+    if (summary.finalized)
+      await this.finishHook(
+        request,
+        job,
+        definition,
+        file,
+        dataCount,
+        completedBatches,
+        failedBatches,
+      );
     return {
       status: file.status,
       successCount: file.success.length,
@@ -666,29 +731,77 @@ export class JobStepFrame implements JobStepRunner {
     };
   }
 
+  /** Call the optional finish hook of the type. Its fault is logged and swallowed (ruling 6). */
+  private async finishHook(
+    request: JobStepFinalizeRequest,
+    job: JobRow,
+    definition: JobTypeDefinition,
+    file: ResultsFile,
+    batchCount: number,
+    completedBatches: number,
+    failedBatches: number,
+  ): Promise<void> {
+    if (!definition.finished) return;
+    const context: JobFinishedContext = {
+      jobId: request.jobId,
+      executionId: request.executionId,
+      customerId: request.customerId,
+      correlationId: request.correlationId,
+      status: file.status,
+      batchCount,
+      completedBatches,
+      failedBatches,
+      createdAt: job.createdAt ?? file.finishedAt,
+      finishedAt: file.finishedAt,
+      success: file.success,
+      failure: file.failure,
+      log: (message) => this.log(request, message),
+    };
+    try {
+      await definition.finished(context);
+    } catch (error) {
+      this.log(
+        request,
+        `finish-event-refused cause=${systemCode(error) ?? (error instanceof Error ? error.name : 'unknown')}`,
+      );
+    }
+  }
+
   private async failedResults(
     request: JobStepFinalizeRequest,
     config: JobConfig,
     definition: JobTypeDefinition,
-    dataCount: number,
+    resultCount: number,
     items: readonly JobItem[],
     cancelRequested: boolean,
-  ): Promise<JobStepArrays> {
+  ): Promise<{
+    arrays: JobStepArrays;
+    completedBatches: number;
+    failedBatches: number;
+  }> {
     const dataStep = definition.steps[0] as JobStepName;
     const arrays: JobStepArrays = { success: [], failure: [] };
-    for (let batch = 0; batch < dataCount; batch += 1) {
+    let completedBatches = 0;
+    let failedBatches = 0;
+    // Review round 1, R4. The summary reads the result step that the type declares, so a fetched
+    // item whose cache write never ran is a failure and not a successful change. A batch with an
+    // applied result file keeps its changed-field entries.
+    for (let batch = 0; batch < resultCount; batch += 1) {
       const resultsFile = batchResultsPath(
         request.jobId,
         request.executionId,
-        dataStep,
+        definition.resultStep,
         batch,
       );
       if (await this.options.store.exists(resultsFile)) {
         const file = await this.readArrays(resultsFile);
         arrays.success.push(...file.success);
         arrays.failure.push(...file.failure);
+        completedBatches += 1;
+        if (file.failure.length > 0) failedBatches += 1;
         continue;
       }
+      failedBatches += 1;
       const batchFile = batchPath(
         request.jobId,
         request.executionId,
@@ -707,7 +820,33 @@ export class JobStepFrame implements JobStepRunner {
       for (const item of batchItems)
         arrays.failure.push({ [entityId(item)]: { error: code } });
     }
-    return arrays;
+    return { arrays, completedBatches, failedBatches };
+  }
+
+  /** The batch counts of the declared result step, for a finish hook after a recovered summary. */
+  private async resultCounts(
+    request: JobStepFinalizeRequest,
+    definition: JobTypeDefinition,
+    resultCount: number,
+  ): Promise<{ completedBatches: number; failedBatches: number }> {
+    let completedBatches = 0;
+    let failedBatches = 0;
+    for (let batch = 0; batch < resultCount; batch += 1) {
+      const path = batchResultsPath(
+        request.jobId,
+        request.executionId,
+        definition.resultStep,
+        batch,
+      );
+      if (!(await this.options.store.exists(path))) {
+        failedBatches += 1;
+        continue;
+      }
+      const file = await this.readArrays(path);
+      completedBatches += 1;
+      if (file.failure.length > 0) failedBatches += 1;
+    }
+    return { completedBatches, failedBatches };
   }
 
   private async state(
@@ -737,7 +876,8 @@ export class JobStepFrame implements JobStepRunner {
   private async jobRow(jobId: string, customerId: string): Promise<JobRow> {
     const rows = await this.query(
       `SELECT job_id::text AS "jobId",customer_id AS "customerId",type,
-        config_path AS "configPath",batch_size AS "batchSize"
+        config_path AS "configPath",batch_size AS "batchSize",
+        to_char(created_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS "createdAt"
         FROM cc.jobs WHERE job_id=$1 AND customer_id=$2`,
       [jobId, customerId],
     );
@@ -749,6 +889,7 @@ export class JobStepFrame implements JobStepRunner {
       type: row['type'] === null ? null : String(row['type']),
       configPath: row['configPath'] === null ? null : String(row['configPath']),
       batchSize: row['batchSize'] === null ? null : Number(row['batchSize']),
+      createdAt: row['createdAt'] === null ? null : String(row['createdAt']),
     };
   }
 
@@ -1047,29 +1188,27 @@ export class JobStepFrame implements JobStepRunner {
   }
 
   /**
-   * Calls the final summary with the file values. The SQL repeat rule compares the failure code
-   * (040:667-672) and the file carries none, so a repeat refusal tries the other frame code.
+   * Calls the final summary with the file values. The execution row records the same failure code
+   * that the `job-finished` event carries, so the visible job read answers that reason (review
+   * round 2, R7). The file is write-once, so a replay derives the same code and the SQL repeat
+   * rule answers done.
    */
   private async summarize(
     request: JobStepFinalizeRequest,
     file: ResultsFile,
-    code: 'interrupted' | null,
-  ): Promise<void> {
-    const write = (value: string | null) =>
-      this.state('cc.finalize_job_execution', [
-        request.customerId,
-        request.executionId,
-        file.status,
-        file.success.length,
-        file.failure.length,
-        value,
-      ]);
-    try {
-      await write(code);
-    } catch (error) {
-      if (systemCode(error) !== '22023') throw error;
-      await write(code === null ? 'interrupted' : null);
-    }
+  ): Promise<{ finalized: boolean }> {
+    const failure = finishedFailure(file.status, file.failure);
+    // The SQL function names the written status only when this call wrote the summary; the repeat
+    // answer carries no status (040:667-672). The finish hook runs on the first success only.
+    const answer = await this.state('cc.finalize_job_execution', [
+      request.customerId,
+      request.executionId,
+      file.status,
+      file.success.length,
+      file.failure.length,
+      failure,
+    ]);
+    return { finalized: typeof answer['status'] === 'string' };
   }
 
   private refusal(request: JobStepRequest, error: unknown): JobStepError {

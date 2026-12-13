@@ -3,6 +3,7 @@ import { AuthModule } from '../auth/auth.module';
 import { CacheModule } from '../cache/cache.module';
 import { ConfigurationModule } from '../configuration/configuration.module';
 import { DatabaseModule } from '../database/database.module';
+import { JobStartModule } from '../jobs/job-start.module';
 import { OrchestrationModule } from '../orchestration/orchestration.module';
 import { UsersController } from './users.controller';
 import { UsersService } from './users.service';
@@ -13,6 +14,7 @@ import { UsersService } from './users.service';
     CacheModule,
     ConfigurationModule,
     DatabaseModule,
+    JobStartModule,
     OrchestrationModule,
   ],
   controllers: [UsersController],

@@ -1230,7 +1230,7 @@ test(
 );
 
 test(
-  'an ordinary failed summary records a null code and replays',
+  'an ordinary failed summary records its reason and replays',
   { timeout: 120_000 },
   async () => {
     const job = await createJob({
@@ -1256,8 +1256,8 @@ test(
     assert.equal(execution.status, 'failed');
     assert.equal(
       execution.failure,
-      null,
-      'the ordinary failed control keeps a null code',
+      'quota',
+      'the summary records the one reason of the result file',
     );
     const settled = await jobState(job.jobId);
     const path = join(folder, 'jobs', resultsPath(job.jobId, executionId));

@@ -15,7 +15,6 @@ import {
   personDriveClient,
   type GoogleReadRequest,
 } from '@campus/google-connection';
-import type { EntitySyncBatchRequest } from '@campus/application-contracts';
 import { createJobFileStore } from '@campus/job-files';
 import { DeviceSync, type DeviceSyncRequest } from './device-sync';
 import { protectSecretValue } from './error-log';
@@ -34,7 +33,7 @@ import {
   noEntityCache,
   type EntityCache,
 } from './entity-cache';
-import { EntitySyncBatch, type EntityReader } from './entity-sync';
+import { createSyncJobTypes } from './sync-job-types';
 import {
   DeviceExportJobs,
   type DeviceExportAnswer,
@@ -222,6 +221,25 @@ export class GoogleWorker {
           publication: deferredEntityCache(() => this.cache()),
         }),
       );
+      // The sync types of this family register at frame construction, so the production registry
+      // holds no test type (slice 4 ruling 2, eng-lead family ruling 2). The credential cipher opens
+      // lazily: a step of another family never loads the key.
+      defineJobTypes(
+        ...createSyncJobTypes({
+          database: this.importDatabase(pool),
+          cipher: {
+            open: (...args) => this.resources().cipher.open(...args),
+          },
+          reader: createEntityReader(),
+          cache: (() => {
+            try {
+              return this.cache();
+            } catch {
+              return noEntityCache;
+            }
+          })(),
+        }),
+      );
       return new JobStepFrame({
         database: this.importDatabase(pool),
         store,
@@ -284,25 +302,6 @@ export class GoogleWorker {
         readOrgUnitTree: tree.readOrgUnitTree.bind(tree),
       },
       cache,
-    ).run(input, signal);
-  }
-
-  /**
-   * One refresh batch. The job row names its entity type, so the runner reads devices or users
-   * through the reader of that type (document A section 5).
-   */
-  private entityReader(): EntityReader {
-    return createEntityReader();
-  }
-
-  /** An entity batch requires Redis. A missing cache answers 503 so Kestra retries the batch. */
-  async syncEntityBatch(input: EntitySyncBatchRequest, signal: AbortSignal) {
-    const { pool, cipher } = this.resources();
-    return new EntitySyncBatch(
-      pool,
-      cipher,
-      this.entityReader(),
-      this.cache(),
     ).run(input, signal);
   }
 

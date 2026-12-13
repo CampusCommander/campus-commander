@@ -5,6 +5,7 @@ import {
   type JobFileStore,
 } from '@campus/job-files';
 import {
+  JOB_BATCH_INPUT_MAX_BYTES,
   deprovisionReasonSchema,
   jobExportFileFormatSchema,
   type DeprovisionReason,
@@ -28,8 +29,12 @@ import { z } from 'zod';
 /** The write cap of `results.json` (`worker/src/job-steps.ts`, design 5.6). */
 export const maximumResultsFileBytes = 256 * 1024 * 1024;
 
-/** The write cap of `jobConfig.json` (`worker/src/job-steps.ts`, design 5.3). */
-export const maximumJobConfigBytes = 64 * 1024 * 1024;
+/**
+ * The write cap of `jobConfig.json` (`worker/src/job-steps.ts`, design 5.3). Review round 2 R4b:
+ * the API admits a job with the largest one-batch input bound, so this reader uses the same bound.
+ * A lower cap refused the Deprovision reason read of an admitted job.
+ */
+export const maximumJobConfigBytes = JOB_BATCH_INPUT_MAX_BYTES;
 
 /** The state columns of one step, as one statement of the read map answers them. */
 export interface ExecutionStepState {

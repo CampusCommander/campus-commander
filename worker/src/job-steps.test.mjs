@@ -26,7 +26,7 @@
  */
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { readdir, readFile, rm, mkdtemp } from 'node:fs/promises';
+import { readdir, readFile, rm, mkdtemp, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, before, test } from 'node:test';
@@ -627,6 +627,65 @@ test('R4: the frame loads a jobConfig above 64 MiB under the shared contract cap
     batches: [0],
     steps: ['updateApiData', 'updateEntityCache'],
   });
+});
+
+test('R4b: a schema-valid batch above 64 MiB splits and loads under the shared bound', async () => {
+  // Review round 2 R4b. Three 4,096-character field baselines per device and 1,000 devices expand
+  // past 64 MiB once JSON escapes the control characters. The whole-job input bound admits the
+  // jobConfig, so the batch file of that job must also be written and read under the shared bound.
+  const baseline = '\u0001'.repeat(4096);
+  const items = [];
+  for (let index = 0; index < 1000; index += 1) {
+    const id = `dev-${String(index).padStart(4, '0')}`;
+    items.push({
+      [id]: {
+        annotatedLocation: baseline,
+        annotatedUser: baseline,
+        notes: baseline,
+      },
+    });
+  }
+  const run = await scenario({ writeConfig: false, items, batchSize: 1000 });
+  await run.store.writeJson(
+    `${run.jobId}/jobConfig.json`,
+    echoJobConfig({
+      jobId: run.jobId,
+      customerId: run.customerId,
+      batchSize: 1000,
+      roundSize: 1000,
+      items,
+      correlationId: run.correlationId,
+    }),
+    300 * 1024 * 1024,
+  );
+  const began = await beginRun(run);
+  assert.deepEqual(await splitRun(run, began.executionId), {
+    batches: [0],
+    steps: ['updateApiData', 'updateEntityCache'],
+  });
+  // The batch file itself is above the old frame cap.
+  const batchBytes = (
+    await stat(
+      join(
+        location,
+        'jobs',
+        batchPath(run.jobId, began.executionId, 'updateApiData', 0),
+      ),
+    )
+  ).size;
+  assert.ok(
+    batchBytes > 64 * 1024 * 1024,
+    `the batch file holds ${batchBytes} bytes`,
+  );
+  // The batch call reads that file and settles every item.
+  assert.deepEqual(
+    await batchCall(run, began.executionId, 'updateApiData', 0, 0),
+    {
+      outcome: 'succeeded',
+      successCount: 1000,
+      failureCount: 0,
+    },
+  );
 });
 
 test('begin refuses an unregistered type without creating an execution', async () => {
@@ -1591,7 +1650,7 @@ test('R3: a canonical file that appears during apply supplies the finished count
   assert.deepEqual(file, planted, 'the canonical bytes stay');
 });
 
-test('G8: a concurrent finalize keeps its file, and the summary records no code', async () => {
+test('G8: a concurrent finalize keeps its file and records the reason of that file', async () => {
   const run = await scenario({
     items: [echoItem(1), echoItem(2)],
     batchSize: 2,
@@ -1637,8 +1696,8 @@ test('G8: a concurrent finalize keeps its file, and the summary records no code'
     .at(-1);
   assert.equal(
     summary.values[5],
-    null,
-    'the file of another finalize keeps a null failure code',
+    'quota',
+    'the winner file names the summary reason',
   );
 });
 
@@ -1660,7 +1719,7 @@ test('R1: an interrupted summary replays through the existing file with its code
   const bytes = await readFile(path, 'utf8');
   const writes = run.database.writes;
   // A repeat of the errors branch and a later ordinary finalize both replay the recorded
-  // summary: the frame sends the recorded `interrupted` code, or falls back to it.
+  // summary, and each one derives the recorded reason from the same file.
   assert.deepEqual(await finalizeRun(run, executionId, true), first);
   assert.deepEqual(await finalizeRun(run, executionId), first);
   assert.equal(await readFile(path, 'utf8'), bytes, 'the file stays');
@@ -1668,10 +1727,10 @@ test('R1: an interrupted summary replays through the existing file with its code
   const codes = run.database.calls
     .filter((call) => call.name === 'finalize_job_execution')
     .map((call) => call.values[5]);
-  assert.deepEqual(codes, ['interrupted', 'interrupted', null, 'interrupted']);
+  assert.deepEqual(codes, ['interrupted', 'interrupted', 'interrupted']);
 });
 
-test('R1: a lost file write replays the code that the racing summary recorded', async () => {
+test('R1: a lost file write replays the reason that the racing summary recorded', async () => {
   const run = await scenario({
     items: [echoItem(1), echoItem(2)],
     batchSize: 2,
@@ -1693,10 +1752,11 @@ test('R1: a lost file write replays the code that the racing summary recorded', 
   racing.writeJson = async (target, value, max) => {
     if (target === path && !raced) {
       raced = true;
-      // The racing finalize commits the summary with the errors-branch code, then its file wins.
+      // The racing finalize commits the summary with the reason of the file it wins, then its
+      // file wins.
       await run.database.query(
         'SELECT cc.finalize_job_execution($1,$2,$3,$4,$5,$6) AS result',
-        [run.customerId, executionId, 'failed', 0, 1, 'interrupted'],
+        [run.customerId, executionId, 'failed', 0, 1, 'quota'],
       );
       await run.store.writeJson(target, planted, max);
     }
@@ -1717,14 +1777,14 @@ test('R1: a lost file write replays the code that the racing summary recorded', 
     successCount: 0,
     failureCount: 1,
   });
-  assert.equal(run.database.stateOf(executionId).failure, 'interrupted');
+  assert.equal(run.database.stateOf(executionId).failure, 'quota');
   const summary = run.database.calls
     .filter((call) => call.name === 'finalize_job_execution')
     .at(-1);
   assert.equal(
     summary.values[5],
-    'interrupted',
-    'the lost-write recovery replays the recorded code',
+    'quota',
+    'the lost-write recovery replays the recorded reason',
   );
   assert.deepEqual(
     await run.store.readJson(path, 1_000_000),

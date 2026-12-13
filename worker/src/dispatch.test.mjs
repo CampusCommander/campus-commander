@@ -8,7 +8,6 @@ import {
   handleDeviceImportDispatch,
   handleDeviceSyncDispatch,
   handleDeviceUpdateReconcileDispatch,
-  handleEntitySyncDispatch,
   handleGoogleDispatch,
   handleJobBatchDispatch,
   handleSyntheticDispatch,
@@ -66,15 +65,7 @@ const syncRequest = () => ({
   correlationId: randomUUID(),
   executionId: 'execution-1',
 });
-const entityRequest = () => ({
-  customerId,
-  jobId: randomUUID(),
-  batch: 0,
-  correlationId: randomUUID(),
-  executionId: 'execution-1',
-});
-
-/** The full sync and the selected-device batch both answer 409, as a purged refresh does. */
+/** The full sync answers 409, as a purged refresh does. */
 test('both refresh dispatches answer 409 when the cancel stopped the run', async () => {
   const context = { secret, signal: AbortSignal.timeout(5000) };
   for (const [handler, url, build, code] of [
@@ -90,18 +81,6 @@ test('both refresh dispatches answer 409 when the cancel stopped the run', async
       syncRequest,
       'user-sync-changed',
     ],
-    [
-      handleEntitySyncDispatch,
-      '/dispatch/entity-sync-batch',
-      entityRequest,
-      'entity-sync-changed',
-    ],
-    [
-      handleEntitySyncDispatch,
-      '/dispatch/entity-sync-batch',
-      entityRequest,
-      'worker-stopping',
-    ],
   ]) {
     const answer = response();
     const handled = await handler(request(url, build()), answer, context, {
@@ -109,9 +88,6 @@ test('both refresh dispatches answer 409 when the cancel stopped the run', async
         throw new DeviceSyncError(code);
       },
       syncUsers: async () => {
-        throw new DeviceSyncError(code);
-      },
-      syncEntityBatch: async () => {
         throw new DeviceSyncError(code);
       },
     });
@@ -760,7 +736,6 @@ const handlers = [
   handleGoogleDispatch,
   handleDeviceSyncDispatch,
   handleUserSyncDispatch,
-  handleEntitySyncDispatch,
   handleUserSchemaChangeDispatch,
   handleUserAttributeUpdateDispatch,
   handleUserAttributeReconcileDispatch,

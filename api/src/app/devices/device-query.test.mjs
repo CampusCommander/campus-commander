@@ -847,13 +847,10 @@ test('the stale count covers the whole result set below the cutoff', () => {
   assert.deepEqual(sql.values, ['C0123456', 'HS-04%', cutoff.toISOString()]);
 });
 
-test('a refresh counts as running until it finishes or turns two hours old', () => {
+test('a refresh counts as running until the sync job ends or turns two hours old', () => {
   const sql = entityRefreshingSql(deviceDescriptor, FULL_ACCESS, 'C0123456');
-  assert.match(
-    sql.text,
-    /^SELECT EXISTS\(SELECT 1 FROM cc\.entity_sync_jobs WHERE customer_id=\$1 AND finished_at IS NULL AND created_at>clock_timestamp\(\)-interval '2 hours'\) AS refreshing$/,
-  );
-  assert.deepEqual(sql.values, ['C0123456']);
+  assert.equal(sql.text, 'SELECT cc.sync_jobs_running($1,$2) AS refreshing');
+  assert.deepEqual(sql.values, ['C0123456', 'device']);
 });
 
 test('removed devices never read as stale', () => {

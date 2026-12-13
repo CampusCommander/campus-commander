@@ -21,12 +21,12 @@ export async function qualifyEntityEntries({ runtime, migrator, issuer }) {
     { EntityPager },
     { deviceDescriptor },
     { FULL_ACCESS },
-    { EntitySyncBatch },
+    { createSyncJobTypes },
   ] = await Promise.all([
     load('api/src/app/entity-kit/entity-pager.ts'),
     load('api/src/app/devices/device-query.ts'),
     load('api/src/app/entity-kit/entity-scope.ts'),
-    load('worker/src/entity-sync.ts'),
+    load('worker/src/sync-job-types.ts'),
   ]);
   const connection = (
     await migrator.query('SELECT * FROM cc.google_connection')
@@ -177,15 +177,19 @@ export async function qualifyEntityEntries({ runtime, migrator, issuer }) {
     const refresh = async (deviceId, annotatedLocation, cache) => {
       const jobId = randomUUID();
       await result(
-        'SELECT cc.create_entity_sync_job($1,1,$2,$3,$4,$5,$6,$7) AS result',
+        'SELECT cc.create_job($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) AS result',
         [
           actor,
+          1,
           customer,
-          'device',
-          JSON.stringify([deviceId]),
-          1000,
           jobId,
+          'deviceSync',
+          'job_execution',
+          1,
+          null,
           randomUUID(),
+          null,
+          null,
         ],
       );
       const reader = {
@@ -199,20 +203,39 @@ export async function qualifyEntityEntries({ runtime, migrator, issuer }) {
           return [];
         },
       };
-      return new EntitySyncBatch(
-        runtime,
+      const definition = createSyncJobTypes({
+        database: { query: (text, values) => runtime.query(text, values) },
         cipher,
         reader,
-        cache ?? cacheOf(),
-      ).run(
-        {
-          customerId: customer,
-          jobId,
-          batch: 0,
-          correlationId: randomUUID(),
-        },
-        AbortSignal.timeout(15000),
+        cache: cache ?? cacheOf(),
+      }).find((entry) => entry.type === 'deviceSync');
+      // One value of the fetch step, then the cache step that writes the entry (decision E). The
+      // P3 checks read the cache and the row, so they need the writer only.
+      const context = {
+        jobId,
+        executionId: 'execution-1',
+        customerId: customer,
+        correlationId: randomUUID(),
+        step: 'fetchFromApi',
+        batch: 0,
+        attempt: 0,
+        batchCount: 1,
+        options: {},
+        signal: AbortSignal.timeout(15000),
+        log: () => undefined,
+      };
+      const source = await definition.handlers.fetchFromApi.sendRound(
+        [{ [deviceId]: {} }],
+        context,
       );
+      try {
+        return await definition.handlers.updateEntityCache.apply(
+          source.success,
+          context,
+        );
+      } finally {
+        await migrator.query('DELETE FROM cc.jobs WHERE job_id=$1', [jobId]);
+      }
     };
     const request = async (principal = actor) => {
       const id = randomUUID();

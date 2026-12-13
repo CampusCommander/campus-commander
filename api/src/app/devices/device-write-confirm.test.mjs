@@ -1,7 +1,16 @@
 import assert from 'node:assert/strict';
-import test from 'node:test';
+import { mkdtemp, rm, stat } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { after, test } from 'node:test';
 import { DeviceWriteConfirm } from './device-write-confirm.ts';
 import { JobStart } from '../jobs/job-start.ts';
+
+/** The roots that the capacity fits of this file create. */
+const roots = [];
+after(async () => {
+  for (const root of roots) await rm(root, { recursive: true, force: true });
+});
 
 const actor = '11111111-1111-4111-8111-111111111111';
 const customer = 'C0123456';
@@ -587,6 +596,106 @@ test('R4: a supported confirmation above 64 MiB passes the capacity check and co
     ),
     true,
   );
+});
+
+test('R4a: the exact stored bytes fit and one byte less refuses before the row', async () => {
+  // Review round 2 R4a: the preflight must count the newline of the stored file. A confirmation
+  // whose jobConfig fits at exactly the file size commits; one byte less refuses 413 before
+  // `cc.create_job` and the preview link, so no unusable link stays behind.
+  const location = await mkdtemp(join(tmpdir(), 'cc-confirm-cap-'));
+  roots.push(location);
+  const routes = () => [
+    begin({ outcome: 'ready' }),
+    preview('annotated-location'),
+    settings(),
+    changes([{ field: 'notes', mode: 'set', value: 'New note' }]),
+    fields([
+      {
+        ordinal: 0,
+        field: 'notes',
+        baseline_value: null,
+        requested_value: 'New note',
+      },
+    ]),
+    targets([targetOf(0, 'd1')]),
+    createJob({ ...createdRow, batchSize: 1000 }),
+    link(),
+    finish({ outcome: 'created', receipt: receiptOf() }),
+  ];
+  const serviceOf = (database, cap) => {
+    const start = new JobStart({
+      database,
+      orchestration: { startJobExecution: async () => 'kestra' },
+      location,
+      installerBatchConcurrency: 4,
+      ...(cap === undefined ? {} : { maximumJobConfigBytes: cap }),
+    });
+    const inputs = [];
+    const creations = [];
+    const create = start.create.bind(start);
+    start.create = async (client, input) => {
+      inputs.push(input);
+      const creation = await create(client, input);
+      creations.push(creation);
+      return creation;
+    };
+    return {
+      start,
+      inputs,
+      creations,
+      confirm: new DeviceWriteConfirm(
+        database,
+        plannerOf([]),
+        storageOf(),
+        start,
+      ),
+    };
+  };
+
+  // The capture run measures the one input that the confirmation builds.
+  const capture = serviceOf(databaseOf(routes()));
+  await capture.confirm.confirm(requestOf());
+  assert.equal(capture.inputs.length, 1);
+  const bytes = capture.start.jobConfigBytes(
+    capture.inputs[0],
+    '1970-01-01T00:00:00.000Z',
+  );
+
+  // The file that the real store writes is exactly the measured size.
+  const fitDatabase = databaseOf(routes());
+  const fit = serviceOf(fitDatabase, bytes);
+  const result = await fit.confirm.confirm(requestOf());
+  assert.equal(result.existing, false);
+  assert.equal(fit.inputs.length, 1);
+  assert.equal(
+    (
+      await stat(
+        join(location, 'jobs', fit.creations[0].jobId, 'jobConfig.json'),
+      )
+    ).size,
+    bytes,
+  );
+
+  // One byte less refuses inside the transaction, before the job row and the link.
+  const shortDatabase = databaseOf(routes());
+  const short = serviceOf(shortDatabase, bytes - 1);
+  await assert.rejects(short.confirm.confirm(requestOf()), (error) => {
+    assert.equal(error.getStatus(), 413);
+    assert.deepEqual(error.getResponse(), { reason: 'selection-too-large' });
+    return true;
+  });
+  assert.deepEqual(short.inputs, []);
+  assert.equal(
+    shortDatabase.calls.some((call) => call.text.includes('cc.create_job')),
+    false,
+  );
+  assert.equal(
+    shortDatabase.calls.some((call) =>
+      call.text.includes('cc.link_device_write_job'),
+    ),
+    false,
+  );
+  assert.deepEqual(shortDatabase.steps, ['begin', 'rollback']);
 });
 
 test('G13: a target without an eligible field is no item of the job', async () => {
