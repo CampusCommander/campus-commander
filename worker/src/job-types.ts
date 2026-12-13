@@ -1,5 +1,5 @@
 import { deviceSyncFailureSchema } from '@campus/application-contracts';
-import type { JobStepName } from '@campus/job-files';
+import type { JobFileStore, JobStepName } from '@campus/job-files';
 
 /**
  * The job type contract of the step endpoint frame (slice 4 item 5). `JOB_TYPES` is empty: the
@@ -46,6 +46,20 @@ export function finishedFailure(
 export interface JobStepArrays {
   success: JobItem[];
   failure: JobItem[];
+}
+
+/**
+ * A Google or credential fault of one listing page (eng-lead ruling 4). The frame writes one
+ * failure entry keyed by the customer ID and ends the step failed. Every other fault is an
+ * infrastructure fault, and the frame answers 503 so Kestra repeats the step.
+ */
+export class JobListFailure extends Error {
+  readonly code: string;
+  constructor(code: string) {
+    super(code);
+    this.name = 'JobListFailure';
+    this.code = code;
+  }
 }
 
 /** What one handler call receives. Each log line of the step carries the correlation ID. */
@@ -115,13 +129,96 @@ export interface JobExternalStep {
 export interface JobCacheStep {
   /** The step whose batchResults file holds the items to apply. */
   readonly input: JobStepName;
+  /**
+   * The result file of one batch, when the input is not `batchResults[batch]` of `input`. A full
+   * sync reads one Google page per batch, so its input is a round file of the listing step.
+   */
+  inputPath?(context: JobStepContext): Promise<string>;
   apply(
     success: readonly JobItem[],
     context: JobStepContext,
   ): Promise<JobStepArrays>;
 }
 
-export type JobStepHandler = JobExternalStep | JobCacheStep;
+/** One Google page of a full listing (design 6.2 step 1, design 5.5, ruling Q8). */
+export interface JobListPage {
+  /** The page entries, one object keyed by the entity ID (design 5.5). */
+  readonly success: JobItem[];
+  readonly failure?: JobItem[];
+  /** The token of the next page of this listing part, or null at its end. */
+  readonly next: string | null;
+  /** The state that the next read needs, for example the listing phase. */
+  readonly cursor?: Readonly<Record<string, unknown>>;
+  /** True when this page ends one listing part and the next part starts at a null token. */
+  readonly continues?: boolean;
+}
+
+/** One page read of a list step. */
+export interface JobListReadContext extends JobStepContext {
+  /** The next-page token of the last written round file. */
+  readonly token: string | null;
+  /** The cursor of the last written round file. */
+  readonly cursor: Readonly<Record<string, unknown>> | undefined;
+  /** The round number of this page, from 1. */
+  readonly round: number;
+}
+
+/** The summary of a finished listing: the final file of the step (ruling 4). */
+export interface JobListSummaryContext extends JobStepContext {
+  readonly pages: readonly JobListItemPage[];
+}
+
+/** One written round file of a list step. */
+export interface JobListItemPage {
+  readonly round: number;
+  readonly success: readonly JobItem[];
+  readonly failure: readonly JobItem[];
+  readonly next: string | null;
+  readonly cursor: Readonly<Record<string, unknown>> | undefined;
+  readonly continues: boolean;
+}
+
+/** One step that reads a Google collection page by page (`listFromApi`, design 7.2). */
+export interface JobListStep {
+  /** Read one Google page. A page token is the resume point of a repeated call (guard G5). */
+  read(context: JobListReadContext): Promise<JobListPage>;
+  /** The final file of the listing, with the entries that the execution summary reads. */
+  summary(context: JobListSummaryContext): Promise<JobStepArrays>;
+}
+
+/** One step without batches (`updateEntityCacheAggregate`, `aggregateDataset`). */
+export interface JobSingleStep {
+  run(context: JobStepContext): Promise<JobStepArrays>;
+}
+
+export type JobStepHandler =
+  | JobExternalStep
+  | JobCacheStep
+  | JobListStep
+  | JobSingleStep;
+
+/** The plan of `split` for a type whose batches do not follow its jobConfig data. */
+export interface JobPlanContext {
+  readonly jobId: string;
+  readonly executionId: string;
+  readonly customerId: string;
+  readonly correlationId: string;
+  readonly batchSize: number;
+  readonly options: Readonly<Record<string, unknown>>;
+  readonly data: Readonly<Record<string, unknown>>;
+  /** The job file store, so a plan reads the listing file that holds the page counts. */
+  readonly store: JobFileStore;
+  readonly signal: AbortSignal;
+  log(message: string): void;
+}
+
+/** The batch plan of one execution. */
+export interface JobBatchPlan {
+  /** The item count of each batch, in batch order. */
+  readonly counts: readonly number[];
+  /** The items of each batch when `split` writes the batch files; null writes none. */
+  readonly groups?: readonly (readonly JobItem[])[] | null;
+}
 
 /** One job type of the frame. `steps` holds the batched steps, not `begin`, `split`, or `finalize`. */
 export interface JobTypeDefinition {
@@ -131,9 +228,20 @@ export interface JobTypeDefinition {
   readonly dataKey: string;
   /** The batched steps in workflow order. The first entry is the data step. */
   readonly steps: readonly JobStepName[];
+  /** The steps before `split`, in workflow order. A batch-mode type answers none. */
+  readonly head?: readonly JobStepName[];
+  /** The steps after the last batch, in workflow order. A batch-mode type answers none. */
+  readonly tail?: readonly JobStepName[];
   /** The step whose batchResults files `finalize` concatenates into results.json. */
   readonly resultStep: JobStepName;
   readonly handlers: Readonly<Partial<Record<JobStepName, JobStepHandler>>>;
+  /** The batch plan of `split`. The default slices the jobConfig data by the batch size. */
+  plan?(context: JobPlanContext): Promise<JobBatchPlan>;
+  /**
+   * The execution failure code from the failure entries (eng-lead ruling 6). A type without the
+   * hook keeps the one-code rule of `finishedFailure`.
+   */
+  failureCode?(status: string, failure: readonly JobItem[]): string | null;
   /**
    * The finish event of one execution. The frame calls it once, after the `finalize` call that
    * writes results.json. A hook failure changes no answer (eng-lead ruling 6).

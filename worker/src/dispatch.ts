@@ -569,11 +569,15 @@ const jobStepFinalizeSchema = z.strictObject({
   failed: z.literal(true).optional(),
 });
 
+/**
+ * A batched step passes `batch`. A head or tail step passes no batch, so `batch` is optional and
+ * the frame reads the body as one step without batches (eng-lead ruling 3).
+ */
 const jobStepBatchSchema = z.strictObject({
   step: z.enum(jobBatchedStepNames),
   ...jobStepIdentity,
   executionId: z.uuid(),
-  batch: z.number().int().min(0),
+  batch: z.number().int().min(0).optional(),
   attempt: z.number().int().min(0),
 });
 
