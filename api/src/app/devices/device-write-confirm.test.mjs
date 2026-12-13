@@ -1047,3 +1047,52 @@ test('a preview whose stored target holds no value answers nothing-to-update', a
   assert.deepEqual(jobStart.calls.create, []);
   assert.deepEqual(database.steps, ['begin', 'rollback']);
 });
+
+test('a command action creates the deviceCommand job with the frozen action', async () => {
+  const database = databaseOf([
+    begin({ outcome: 'ready' }),
+    preview('powerwash'),
+    settings(100),
+    targets([
+      targetOf(0, 'd1', { observed_value: 'ACTIVE' }),
+      targetOf(1, 'd2', { observed_value: 'ACTIVE' }),
+    ]),
+    createJob(createdRow),
+    link(),
+    finish({ outcome: 'created', receipt: receiptOf({ updateCount: 2 }) }),
+  ]);
+  const jobStart = jobStartOf();
+  const result = await new DeviceWriteConfirm(
+    database,
+    plannerOf([]),
+    storageOf(),
+    jobStart,
+  ).confirm(requestOf({ typedPhrase: 'POWERWASH' }));
+
+  assert.deepEqual(result.receipt, receiptOf({ updateCount: 2 }));
+  const input = jobStart.calls.create[0].input;
+  assert.equal(input.type, 'deviceCommand');
+  assert.equal(input.action, 'powerwash');
+  assert.deepEqual(input.options, { action: 'powerwash', roundSize: 100 });
+  // A command item holds the device ID only: the command has no payload.
+  assert.deepEqual(input.data, { devices: [{ d1: {} }, { d2: {} }] });
+  assert.equal(
+    database.calls.some((call) =>
+      call.text.includes('cc.device_update_changes'),
+    ),
+    false,
+  );
+  assert.equal(
+    database.calls.some((call) =>
+      call.text.includes('cc.device_update_target_fields'),
+    ),
+    false,
+  );
+});
+
+test('the command type registers the poll workflow', async () => {
+  const { JOB_WORKFLOWS } = await import('../../app/jobs/job-workflows.ts');
+  assert.equal(JOB_WORKFLOWS.get('deviceCommand'), 'job_execution_poll');
+  assert.equal(JOB_WORKFLOWS.get('deviceUpdate'), 'job_execution');
+  assert.equal(JOB_WORKFLOWS.get('deviceStatus'), 'job_execution');
+});

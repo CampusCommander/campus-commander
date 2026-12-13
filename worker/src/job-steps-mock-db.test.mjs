@@ -1887,3 +1887,165 @@ test(
     assert.equal(batch.failure_count, 0);
   },
 );
+
+/**
+ * Card 6b guard G1. One command issue batch whose second round fails after its first round file
+ * exists. The Kestra retry of the same attempt sends no device of the recorded round, so no device
+ * gets a second command (ruling Q8).
+ */
+test('G1: a retried issue attempt sends no device of a round whose file exists', async () => {
+  const job = await createCommandJob();
+  const began = await beginJob(job);
+  const split = await splitJob(job, began.executionId);
+  assert.equal(split.status, 200, JSON.stringify(split.body));
+  assert.deepEqual(split.body, {
+    batches: [0],
+    steps: ['issueCommands'],
+    pollStep: 'pollCommands',
+  });
+  // The first call sends round 1 and fails on round 2, after the round 1 file exists.
+  const first = await batchOf(
+    job,
+    began.executionId,
+    'issueCommands',
+    0,
+    0,
+  );
+  assert.equal(first.status, 503, JSON.stringify(first.body));
+  assert.deepEqual(job.spy.sentRounds, [['dev-1', 'dev-2']]);
+  assert.equal(
+    await store.exists(
+      batchResultsRoundPath(
+        job.jobId,
+        began.executionId,
+        'issueCommands',
+        0,
+        1,
+      ),
+    ),
+    true,
+  );
+  // The repeated attempt takes the released claim back, reads round 1, and sends round 2 only.
+  const retry = await batchOf(
+    job,
+    began.executionId,
+    'issueCommands',
+    0,
+    0,
+  );
+  assert.equal(retry.status, 200, JSON.stringify(retry.body));
+  assert.deepEqual(retry.body, {
+    outcome: 'succeeded',
+    successCount: 4,
+    failureCount: 0,
+  });
+  assert.deepEqual(job.spy.sentRounds, [
+    ['dev-1', 'dev-2'],
+    ['dev-3', 'dev-4'],
+  ]);
+});
+
+/** One command job, its jobConfig file, and the frame over the command definition. */
+async function createCommandJob() {
+  const jobId = randomUUID();
+  const correlationId = randomUUID();
+  const items = ['dev-1', 'dev-2', 'dev-3', 'dev-4'].map((id) => ({
+    [id]: {},
+  }));
+  display += 1;
+  await migrator.query(
+    `INSERT INTO cc.jobs(job_id,display_id,customer_id,kind,scope_kind,status,requested_by,
+      generation,correlation_id,target_count,batch_size,type,workflow,config_path)
+     VALUES($1,$2,$3,'device-command','devices','accepted',$4,1,$5,$6,$7,'deviceCommand',
+       'job_execution_poll',$8)`,
+    [
+      jobId,
+      `CMD-${display}`,
+      customerId,
+      principal,
+      correlationId,
+      items.length,
+      items.length,
+      `${jobId}/jobConfig.json`,
+    ],
+  );
+  await store.writeJson(
+    `${jobId}/jobConfig.json`,
+    {
+      type: 'deviceCommand',
+      createdBy: principal,
+      createdOn: new Date().toISOString(),
+      options: { action: 'reboot', roundSize: 2 },
+      data: { devices: items },
+      jobId,
+      customerId,
+      batchSize: items.length,
+      correlationId,
+    },
+    1_000_000,
+  );
+  const spy = { sentRounds: [], failRound: 2 };
+  const definition = {
+    type: 'deviceCommand',
+    dataKey: 'devices',
+    steps: ['issueCommands', 'pollCommands'],
+    pollStep: 'pollCommands',
+    resultStep: 'pollCommands',
+    handlers: {
+      issueCommands: {
+        rounds(group) {
+          return [group.slice(0, 2), group.slice(2)];
+        },
+        async sendRound(group) {
+          // The failure of the second round lands once, before its send, so the retry sends it.
+          if (spy.sentRounds.length + 1 === spy.failRound) {
+            spy.failRound = null;
+            throw new Error('The fixture round failed after its predecessor landed.');
+          }
+          spy.sentRounds.push(group.map((item) => Object.keys(item)[0]));
+          return {
+            success: [],
+            failure: [],
+            issued: group.map((item) => {
+              const id = Object.keys(item)[0];
+              return {
+                [id]: {
+                  commandId: `cmd-${id}`,
+                  commandState: 'pending-delivery',
+                  observedAt: new Date().toISOString(),
+                  pollAfter: new Date(Date.now() + 15_000).toISOString(),
+                  pollDeadlineAt: new Date(
+                    Date.now() + 7 * 86_400_000,
+                  ).toISOString(),
+                  pollCount: 0,
+                },
+              };
+            }),
+          };
+        },
+      },
+      pollCommands: {
+        input: 'issueCommands',
+        async poll(state) {
+          return {
+            success: [
+              ...state.success,
+              ...(state.issued ?? []).map((entry) => {
+                const id = Object.keys(entry)[0];
+                return { [id]: { commandState: 'executed' } };
+              }),
+            ],
+            failure: state.failure,
+          };
+        },
+      },
+    },
+  };
+  const frame = new JobStepFrame({
+    database: frameDatabase(runtime),
+    store,
+    types: new Map([['deviceCommand', definition]]),
+  });
+  runStep = (input, signal) => frame.run(input, signal);
+  return { jobId, customerId, correlationId, items, spy, frame, identity: { customerId, jobId, correlationId } };
+}

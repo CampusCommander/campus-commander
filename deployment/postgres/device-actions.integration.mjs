@@ -56,10 +56,14 @@ const load = async () => {
   const database = await module('api/src/app/database/database.service.ts');
   const confirm = await module('api/src/app/devices/device-write-confirm.ts');
   const planner = await module('api/src/app/jobs/job-planner.ts');
+  const start = await module('api/src/app/jobs/job-start.ts');
+  const files = await module('libs/job-files/src/index.ts');
   return {
     DeviceActions: actions.DeviceActions,
     DeviceWriteConfirm: confirm.DeviceWriteConfirm,
     JobPlanner: planner.JobPlanner,
+    JobStart: start.JobStart,
+    createJobFileStore: files.createJobFileStore,
     COMMAND_PREVIEW_FAMILY: actions.COMMAND_PREVIEW_FAMILY,
     STATUS_PREVIEW_FAMILY: actions.STATUS_PREVIEW_FAMILY,
     actionManifestDigest: actions.actionManifestDigest,
@@ -91,6 +95,8 @@ export async function qualifyDeviceActions({ runtime, migrator, issuer }) {
     DeviceActions,
     DeviceWriteConfirm,
     JobPlanner,
+    JobStart,
+    createJobFileStore,
     COMMAND_PREVIEW_FAMILY,
     STATUS_PREVIEW_FAMILY,
     DEVICE_ACTION_ROUTE_ACTIONS,
@@ -166,10 +172,27 @@ export async function qualifyDeviceActions({ runtime, migrator, issuer }) {
       }
     },
   };
+  // Card 6b: the command confirmation now creates a new-model job and launches the poll flow, so
+  // the suite supplies the real `JobStart` over a recording orchestrator double.
+  const executionStarts = [];
+  const jobStart = new JobStart({
+    database,
+    orchestration: {
+      startJobExecution: async (input) => {
+        executionStarts.push(input);
+        return `kestra-${randomUUID()}`;
+      },
+    },
+    location: artifactDirectory,
+    installerBatchConcurrency: null,
+    workflows: new Map([['deviceCommand', 'job_execution_poll']]),
+    store: async (location) => createJobFileStore({ location }),
+  });
   const confirmations = new DeviceWriteConfirm(
     database,
     new JobPlanner(plannerStorage),
     plannerStorage,
+    jobStart,
   );
   const actions = new DeviceActions(database, cache, confirmations);
   const current = { customerId: customer, generation };
@@ -1270,20 +1293,25 @@ export async function qualifyDeviceActions({ runtime, migrator, issuer }) {
         );
         assert.equal(accepted.existing, false);
         assert.match(accepted.receipt.displayId, /^CMD-\d{3,}$/);
-        // The API confirmation writes one running pipeline job with its one batch.
+        // Card 6b: the confirmation writes one new-model command job, and the launch starts the
+        // poll workflow after the commit. No old dispatcher batch row exists.
         const pipeline = await adminRow(
-          `SELECT j.status,j.kind,j.target_count,j.batch_count,
+          `SELECT j.status,j.kind,j.target_count,j.batch_count,j.type,j.workflow,
             (SELECT count(*)::integer FROM cc.job_batches b WHERE b.job_id=j.job_id) AS batches
           FROM cc.jobs j WHERE j.job_id=$1`,
           [accepted.receipt.jobId],
         );
         assert.deepEqual(pipeline, {
-          status: 'running',
+          status: 'accepted',
           kind: 'device-command',
           target_count: 1,
-          batch_count: 1,
-          batches: 1,
+          batch_count: null,
+          type: 'deviceCommand',
+          workflow: 'job_execution_poll',
+          batches: 0,
         });
+        assert.equal(executionStarts.length, 1);
+        assert.equal(executionStarts[0].workflow, 'job_execution_poll');
         assert.equal(
           (
             await adminRow(
