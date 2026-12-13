@@ -215,9 +215,6 @@ interface DeviceGridConflictView {
     :host ::ng-deep .device-code {
       font-family: 'Roboto Mono', monospace;
     }
-    :host ::ng-deep .device-stale {
-      color: var(--cc-text-secondary);
-    }
     /* DRAFT-02: the pending, invalid, conflict, excluded, and accepted cells of the grid draft. */
     :host ::ng-deep .ag-cell.device-draft-pending {
       border-radius: 2px;

@@ -1,0 +1,69 @@
+/* STALE-01: the stale value marker of the Devices and Users grids. */
+:root {
+  /* The shimmer cycle is one timeline for every stale cell. */
+  --cc-stale-cycle: 3200ms;
+}
+
+.ag-cell.cc-stale-cell {
+  border-radius: 2px;
+  box-shadow: inset 0 0 0 1px var(--cc-status-stale-border);
+}
+
+/* The focus border, a 1 px gap in the row surface, then the 1 px ring (PNG 04). */
+.ag-cell.cc-stale-cell.ag-cell-focus:focus-within {
+  box-shadow: none;
+  outline: 1px solid var(--cc-status-stale-border);
+  outline-offset: -2px;
+}
+
+/* One shimmer band behind the icon, 1 px inside the cell edge. The image is twice the
+   cell, so its 30 percent band spans 60 percent of the cell. */
+.ag-cell.cc-stale-cell::before {
+  content: '';
+  position: absolute;
+  inset: 1px;
+  border-radius: 1px;
+  pointer-events: none;
+  background-image: linear-gradient(
+    100deg,
+    transparent 35%,
+    var(--cc-status-stale-shimmer) 50%,
+    transparent 65%
+  );
+  background-size: 200% 100%;
+  background-repeat: no-repeat;
+  /* alignStaleShimmerPhase moves every band onto one shared timeline. */
+  animation: cc-stale-shimmer var(--cc-stale-cycle) cubic-bezier(0.4, 0, 0.2, 1)
+    infinite;
+}
+
+/* The band crosses in the first 55 percent of the cycle and rests for the remainder. */
+@keyframes cc-stale-shimmer {
+  0% {
+    background-position: 150% 0;
+  }
+  55%,
+  100% {
+    background-position: -50% 0;
+  }
+}
+
+/* The Material inverse surface maps to the shared tokens. Material draws the tooltip
+   8 px below its host; the approved frames draw 6 px. */
+.cc-stale-tooltip {
+  --mat-tooltip-container-color: var(--cc-text-primary);
+  --mat-tooltip-supporting-text-color: var(--cc-surface-card);
+  /* README tooltip table: caption 12/16 and a 4 px radius. */
+  --mat-tooltip-supporting-text-size: 12px;
+  --mat-tooltip-supporting-text-line-height: 16px;
+  --mat-tooltip-container-shape: 4px;
+  margin-top: -2px;
+}
+
+/* After every shimmer rule: the band stops, the ring and the glyph stay. */
+@media (prefers-reduced-motion: reduce) {
+  .ag-cell.cc-stale-cell::before {
+    animation: none;
+    background-image: none;
+  }
+}
