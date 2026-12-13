@@ -542,6 +542,41 @@ export async function qualifyExportScope({
       correlation(),
       subject,
     ]);
+  // The new-model start of 045. Its SQL takes the device IDs of the request; the API turns the
+  // kept list into the keyed jobConfig items. The lead's condition on the 045 replacement of
+  // `cc.create_job` needs the scoped and outside-scope answers of this suite on that function.
+  const createNewSql =
+    'SELECT cc.create_export_job($1::uuid,$2::integer,$3::text,$4::uuid,$5::text,$6::text,' +
+    '$7::text,$8::text,$9::text[],$10::jsonb,$11::uuid,$12::text,$13::integer) AS result';
+  const createNewExport = (
+    {
+      actor,
+      version,
+      devices,
+      purpose = 'edit',
+      format = 'csv',
+      columns = [],
+      sort = { field: 'serialNumber', direction: 'asc' },
+      subject = null,
+      target = customer,
+    },
+    client = runtime,
+  ) =>
+    answer(client, createNewSql, [
+      actor,
+      version,
+      target,
+      randomUUID(),
+      purpose,
+      format,
+      sort.field,
+      sort.direction,
+      columns,
+      JSON.stringify(devices),
+      correlation(),
+      subject,
+      null,
+    ]);
   const credentialSql =
     'SELECT cc.device_export_credential($1,$2,$3,$4) AS result';
   const targetRows = async (jobId) =>
@@ -693,6 +728,81 @@ export async function qualifyExportScope({
           assert.deepEqual(
             await jobCounts(actor),
             { jobs: 0, details: 0, targets: 0 },
+            'A refused caller writes no job row.',
+          );
+        }
+      },
+    );
+
+    await check(
+      'P2b a device admin scoped to the export devices starts a device-export job and an admin outside the scope is refused',
+      async () => {
+        // The lead's condition on the 045 replacement of `cc.create_job`: the 043 OU-scoped
+        // coverage rule still admits a scoped device admin and refuses a caller with no coverage
+        // for `devices:export`.
+        const person = await scopedPerson('P2b person', [
+          [['devices:read', 'devices:bulk-actions', 'devices:export'], [U1]],
+        ]);
+        const elsewhere = await principal('P2b elsewhere');
+        for (const action of [
+          'devices:read',
+          'devices:bulk-actions',
+          'devices:export',
+        ])
+          await grant(elsewhere, action, {
+            kind: 'district',
+            customerId: 'C0s1b8-elsewhere',
+          });
+        const outsider = await principal('P2b outsider');
+        const created = await createNewExport({
+          actor: person,
+          version: (await versionOf(person)).permission_version,
+          devices: ['s1b8-dev-u1b', 's1b8-dev-u1a'],
+        });
+        assert.equal(created.outcome, 'created', JSON.stringify(created));
+        jobs.push(created.receipt.jobId);
+        assert.equal(created.receipt.status, 'accepted');
+        assert.equal(created.receipt.rows, 2);
+        assert.equal(created.receipt.omittedCount, 0);
+        assert.deepEqual(
+          created.devices,
+          ['s1b8-dev-u1b', 's1b8-dev-u1a'],
+          'The kept list stays in grid order.',
+        );
+        assert.deepEqual(
+          (
+            await sql(
+              'SELECT kind,scope_kind,type,status,target_count FROM cc.jobs WHERE job_id=$1',
+              [created.receipt.jobId],
+            )
+          ).rows[0],
+          {
+            kind: 'device-export',
+            scope_kind: 'rows',
+            type: 'deviceExport',
+            status: 'accepted',
+            target_count: 2,
+          },
+        );
+        for (const actor of [elsewhere, outsider]) {
+          const refused = await createNewExport({
+            actor,
+            version: (await versionOf(actor)).permission_version,
+            devices: ['s1b8-dev-u1a'],
+          });
+          assert.equal(
+            refused.outcome,
+            'forbidden',
+            `${actor}: ${JSON.stringify(refused)}`,
+          );
+          assert.equal(
+            (
+              await sql(
+                'SELECT count(*)::integer AS rows FROM cc.jobs WHERE requested_by=$1',
+                [actor],
+              )
+            ).rows[0].rows,
+            0,
             'A refused caller writes no job row.',
           );
         }
