@@ -47,7 +47,7 @@ tasks:
     # One step runs at a time, so the steps run in the order of the list.
     concurrencyLimit: 1
     tasks:
-      - id: step
+      - id: headStep
         type: io.kestra.plugin.core.http.Request
         uri: '{{ envs.cc_worker_base_url }}/dispatch/job-step'
         method: POST
@@ -124,7 +124,7 @@ tasks:
     values: '{{ fromJson(outputs.split.body).tail }}'
     concurrencyLimit: 1
     tasks:
-      - id: step
+      - id: tailStep
         type: io.kestra.plugin.core.http.Request
         uri: '{{ envs.cc_worker_base_url }}/dispatch/job-step'
         method: POST
