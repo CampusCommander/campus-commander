@@ -130,39 +130,6 @@ export class OrchestrationService {
       ).id;
   }
 
-  async startDeviceSync(input: {
-    customerId: string;
-    syncId: string;
-    correlationId: string;
-  }): Promise<string> {
-    const values = z
-      .strictObject({
-        customerId: z.string().regex(/^[A-Za-z0-9_-]{1,128}$/),
-        syncId: z.uuid(),
-        correlationId: z.uuid(),
-      })
-      .parse(input);
-    await this.deployFlow('device-sync.yaml', 'device_sync');
-    return this.execute('device_sync', values);
-  }
-
-  /** Start one full user sync (design card K7). Card K8 builds the route that calls it. */
-  async startUserSync(input: {
-    customerId: string;
-    syncId: string;
-    correlationId: string;
-  }): Promise<string> {
-    const values = z
-      .strictObject({
-        customerId: z.string().regex(/^[A-Za-z0-9_-]{1,128}$/),
-        syncId: z.uuid(),
-        correlationId: z.uuid(),
-      })
-      .parse(input);
-    await this.deployFlow('user-sync.yaml', 'user_sync');
-    return this.execute('user_sync', values);
-  }
-
   /**
    * Start one job batch. The flow carries identities and file references only (addendum section 5,
    * rule J8). The dispatcher counts the batch slots, so the flow sets no concurrency limit.

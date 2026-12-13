@@ -51,6 +51,16 @@ export interface JobStartAnswer {
   kestraExecutionId: string;
 }
 
+/**
+ * The job types whose admission function is `cc.create_full_sync_job` (slice 7b). The eng-lead
+ * note of 2026-12-12 23:30 forbids a second `cc.create_job` replacement, so the wrapper repeats
+ * the domain authority and the one-sync-at-a-time refusal around the released function.
+ */
+const fullSyncTypes: ReadonlySet<string> = new Set([
+  'deviceFullSync',
+  'userFullSync',
+]);
+
 export interface JobStartOptions {
   database: JobsDatabase;
   orchestration: Pick<OrchestrationService, 'startJobExecution'>;
@@ -112,6 +122,14 @@ function translateCreate(error: unknown): never {
       throw new ConflictException({ reason: 'job-type-unavailable' });
     if (parsed.data.detail === 'permission-changed')
       throw new ForbiddenException({ reason: 'permission-changed' });
+  }
+  // One full sync of an entity type at a time (design 7.2, guard G8). A second request answers
+  // the reason that the released route answered.
+  if (parsed.success && parsed.data.code === 'P0001') {
+    if (parsed.data.detail === 'device-sync-running')
+      throw new ConflictException({ reason: 'device-sync-running' });
+    if (parsed.data.detail === 'user-sync-running')
+      throw new ConflictException({ reason: 'user-sync-running' });
   }
   throw new ServiceUnavailableException(
     { reason: 'job-store-unavailable' },
@@ -188,25 +206,42 @@ export class JobStart {
     correlationId: string,
   ) {
     let rows: Record<string, unknown>[];
+    const values = [
+      session.identity.id,
+      session.identity.permissionVersion,
+      customerId,
+      jobId,
+      type,
+      workflow,
+      targetCount,
+      targetOrgUnitPaths,
+      correlationId,
+      this.installerBatchConcurrency,
+      action,
+    ];
     try {
-      rows = (
-        await this.database.connection.query(
-          'SELECT cc.create_job($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) AS result',
-          [
-            session.identity.id,
-            session.identity.permissionVersion,
-            customerId,
-            jobId,
-            type,
-            workflow,
-            targetCount,
-            targetOrgUnitPaths,
-            correlationId,
-            this.installerBatchConcurrency,
-            action,
-          ],
-        )
-      ).rows;
+      rows = fullSyncTypes.has(type)
+        ? (
+            await this.database.connection.query(
+              'SELECT cc.create_full_sync_job($1,$2,$3,$4,$5,$6,$7,$8) AS result',
+              [
+                session.identity.id,
+                session.identity.permissionVersion,
+                customerId,
+                jobId,
+                type,
+                workflow,
+                correlationId,
+                this.installerBatchConcurrency,
+              ],
+            )
+          ).rows
+        : (
+            await this.database.connection.query(
+              'SELECT cc.create_job($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) AS result',
+              values,
+            )
+          ).rows;
     } catch (error) {
       translateCreate(error);
     }

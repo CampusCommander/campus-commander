@@ -7,6 +7,8 @@ import { DatabaseService } from '../database/database.service';
 import { AccessController } from './access.controller';
 import { AccessService } from './access.service';
 import { OrgUnitRefresh } from './org-unit-refresh';
+import { JobStart } from '../jobs/job-start';
+import { JobStartModule } from '../jobs/job-start.module';
 import { createOrgUnitRefreshPort } from './org-unit-refresh-port';
 
 /**
@@ -16,7 +18,7 @@ import { createOrgUnitRefreshPort } from './org-unit-refresh-port';
  * device reader behind one port.
  */
 @Module({
-  imports: [AuthModule, ConfigurationModule, DatabaseModule],
+  imports: [AuthModule, ConfigurationModule, DatabaseModule, JobStartModule],
   controllers: [AccessController],
   providers: [
     AccessService,
@@ -25,9 +27,12 @@ import { createOrgUnitRefreshPort } from './org-unit-refresh-port';
       useFactory: (
         database: DatabaseService,
         configuration: ConfigurationService,
+        jobStart: JobStart,
       ) =>
-        new OrgUnitRefresh(createOrgUnitRefreshPort(database, configuration)),
-      inject: [DatabaseService, ConfigurationService],
+        new OrgUnitRefresh(
+          createOrgUnitRefreshPort(database, configuration, jobStart),
+        ),
+      inject: [DatabaseService, ConfigurationService, JobStart],
     },
   ],
 })

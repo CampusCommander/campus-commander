@@ -133,6 +133,14 @@ function port(overrides = {}) {
       log.push(['units', customerId]);
       return UNITS;
     },
+    async startFullSyncs(value, customerId, correlationId) {
+      log.push([
+        'startFullSyncs',
+        value.identity.id,
+        customerId,
+        correlationId,
+      ]);
+    },
   };
   return { log, ...base, ...overrides };
 }
@@ -367,4 +375,68 @@ test('R6: the answer passes orgUnitRefreshSchema and holds no envelope, credenti
   ])
     assert.equal(text.includes(secret), false, secret);
   assert.deepEqual(Object.keys(answer).sort(), ['hierarchy', 'state', 'units']);
+});
+
+test('G12: a changed path starts one full sync of each type', async () => {
+  // The stored hierarchy holds a unit that the tree just dropped: the path changed.
+  const stored = UNITS.slice(0, 1);
+  const double = port({
+    units: async (customerId) => {
+      double.log.push(['units', customerId]);
+      return stored;
+    },
+  });
+  const answer = await new OrgUnitRefresh(double).refresh(session, CORRELATION);
+  assert.deepEqual(names(double.log), [
+    'connection',
+    'credential',
+    'open',
+    'read',
+    'publish',
+    'units',
+    'startFullSyncs',
+  ]);
+  assert.deepEqual(double.log.at(-1), [
+    'startFullSyncs',
+    ACTOR,
+    CUSTOMER,
+    CORRELATION,
+  ]);
+  // The answer keeps the base shape and reports the stored hierarchy.
+  assert.equal(orgUnitRefreshSchema.safeParse(answer).success, true);
+  assert.deepEqual(answer.units, stored);
+});
+
+test('G12: an unchanged tree starts no full sync', async () => {
+  const double = port();
+  await new OrgUnitRefresh(double).refresh(session, CORRELATION);
+  assert.equal(names(double.log).includes('startFullSyncs'), false);
+});
+
+test('G12: a failed start keeps the refresh answer', async () => {
+  const stored = UNITS.slice(0, 1);
+  const double = port({
+    units: async () => stored,
+    startFullSyncs: async () => {
+      throw new ServiceUnavailableException({
+        reason: 'job-store-unavailable',
+      });
+    },
+  });
+  const answer = await new OrgUnitRefresh(double).refresh(session, CORRELATION);
+  assert.equal(answer.state, 'granted');
+  assert.equal(orgUnitRefreshSchema.safeParse(answer).success, true);
+  assert.deepEqual(answer.units, stored);
+});
+
+test('G12: a failed unit read starts no full sync and answers 503', async () => {
+  const double = port({
+    units: async () => {
+      double.log.push(['units']);
+      throw new Error('store down');
+    },
+  });
+  const answer = await refusal(double);
+  assert.equal(answer.status, 503);
+  assert.equal(names(double.log).includes('startFullSyncs'), false);
 });

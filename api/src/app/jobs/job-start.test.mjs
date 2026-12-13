@@ -160,12 +160,14 @@ async function jobConfig(location, jobId) {
   }
 }
 
-test('the production registry holds the two sync types', () => {
+test('the production registry holds the four sync types', () => {
   assert.deepEqual(
     [...registry.JOB_WORKFLOWS],
     [
       ['deviceSync', 'job_execution'],
       ['userSync', 'job_execution'],
+      ['deviceFullSync', 'job_execution'],
+      ['userFullSync', 'job_execution'],
     ],
   );
 });
@@ -191,9 +193,9 @@ test('the registry is a list that one family module extends', async () => {
   assert.equal(registry.JOB_WORKFLOWS.size, before);
 });
 
-test('G17: only the entity refresh calls JobStart.start', async () => {
-  // Slice 7a makes the sync-by-ID path live. EntityRefresh is the one caller of the start path;
-  // every other holder names the class for injection only.
+test('G17: the start path is called by the refresh, the sync routes, and the follow-up', async () => {
+  // Slice 7b adds the two full sync routes and the Access follow-up to the one start path. A
+  // module registers the provider and calls nothing.
   const root = fileURLToPath(new URL('../../', import.meta.url));
   const files = [];
   const walk = async (folder) => {
@@ -205,33 +207,30 @@ test('G17: only the entity refresh calls JobStart.start', async () => {
   };
   await walk(root);
   const callers = [];
+  const starters = [];
   for (const file of files) {
     const source = await readFile(file, 'utf8');
     if (!source.includes('JobStart')) continue;
     const relative = file.slice(root.length);
     if (relative.endsWith('jobs/job-start.ts')) continue;
-    const isModule =
-      relative.endsWith('jobs/jobs.module.ts') ||
-      relative.endsWith('jobs/job-start.module.ts');
-    const isRefresh = relative.endsWith('entity-kit/entity-refresh.ts');
-    // The modules register the provider. The refresh calls the start; every other holder only
-    // names the class for injection.
-    assert.equal(
-      /new JobStart|JobStart\.start|\.start\(/.test(source) &&
-        !isModule &&
-        !isRefresh,
-      false,
-      `${relative} reaches the start path`,
-    );
     callers.push(relative);
+    if (/\.start\(/.test(source)) starters.push(relative);
   }
   assert.deepEqual(callers.sort(), [
+    'app/access/access.module.ts',
+    'app/access/org-unit-refresh-port.ts',
     'app/devices/devices.module.ts',
     'app/devices/devices.service.ts',
     'app/entity-kit/entity-refresh.ts',
     'app/jobs/job-start.module.ts',
     'app/jobs/jobs.module.ts',
     'app/users/users.module.ts',
+    'app/users/users.service.ts',
+  ]);
+  assert.deepEqual(starters.sort(), [
+    'app/access/org-unit-refresh-port.ts',
+    'app/devices/devices.service.ts',
+    'app/entity-kit/entity-refresh.ts',
     'app/users/users.service.ts',
   ]);
 });

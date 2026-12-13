@@ -6,7 +6,6 @@ import {
   NotFoundException,
   ServiceUnavailableException,
 } from '@nestjs/common';
-import { randomUUID } from 'node:crypto';
 import type { PoolClient } from 'pg';
 import { z } from 'zod';
 import {
@@ -49,8 +48,6 @@ import { AuthService } from '../auth/auth.service';
 import { GoogleConnectionService } from '../auth/google-connection.service';
 import { CacheService } from '../cache/cache.service';
 import { DatabaseService } from '../database/database.service';
-import { logSwallowedError } from '../error-log';
-import { OrchestrationService } from '../orchestration/orchestration.service';
 import { UserAttributeCategoriesRoute } from './user-attribute-categories';
 import {
   UserAttributePreviews,
@@ -82,6 +79,7 @@ import { EntityPager } from '../entity-kit/entity-pager';
 import { EntityDomainRefresh } from '../entity-kit/entity-domain-refresh';
 import { EntityRefresh } from '../entity-kit/entity-refresh';
 import { JobStart } from '../jobs/job-start';
+import { OrchestrationService } from '../orchestration/orchestration.service';
 import {
   EntitySelectionRefresh,
   type SelectionRefreshAnswer,
@@ -154,11 +152,13 @@ export class UsersService {
 
   constructor(
     private readonly database: DatabaseService,
-    private readonly orchestration: OrchestrationService,
+    // The old full sync flow starts are gone (slice 7b). The dependency keeps its position so a
+    // caller that passes the original arguments still builds the service.
+    _orchestration: OrchestrationService,
     private readonly cache: CacheService,
     private readonly auth: AuthService,
     private readonly connection: GoogleConnectionService,
-    jobStart: JobStart,
+    private readonly jobStart: Pick<JobStart, 'start'>,
   ) {
     this.refresh = new EntityRefresh(
       userDescriptor,
@@ -583,51 +583,31 @@ export class UsersService {
    * function, so a failure of another person stays hidden, as the device route answers it (S1
    * design 3.9).
    */
+  /**
+   * Start one full user sync through the job model (slice 7b, scope item 7). The answer is the
+   * visible state after the start.
+   */
   async requestSync(
     session: SessionResponse,
     current: UserSyncState,
     correlationId: string,
   ): Promise<UserSyncState> {
-    const syncId = randomUUID();
-    const started = userSyncStateSchema.parse(
-      await this.result(
-        'SELECT cc.request_user_sync($1,$2,$3,$4,$5,$6) AS result',
-        [
-          ...this.actor(session),
-          current.customerId,
-          current.generation,
-          syncId,
-          correlationId,
-        ],
-      ),
-    );
-    try {
-      await this.orchestration.startUserSync({
-        customerId: current.customerId,
-        syncId,
-        correlationId,
-      });
-    } catch {
-      // A refused abandon keeps the 503 of the start failure. The unclaimed sync expires after
-      // two minutes, as at the base (S1 design 3.9, scope item 6).
-      try {
-        await this.result(
-          'SELECT cc.abandon_user_sync($1,$2,$3,$4,$5) AS result',
-          [
-            ...this.actor(session),
-            current.customerId,
-            syncId,
-            'orchestration-unavailable',
-          ],
-        );
-      } catch (error) {
-        logSwallowedError('UsersService', error, correlationId);
-      }
+    await this.jobStart.start({
+      session,
+      customerId: current.customerId,
+      type: 'userFullSync',
+      options: {},
+      data: {},
+      targetCount: null,
+      targetOrgUnitPaths: null,
+      correlationId,
+    });
+    const state = await this.sync(session);
+    if (!state)
       throw new ServiceUnavailableException({
-        reason: 'orchestration-unavailable',
+        reason: 'job-store-unavailable',
       });
-    }
-    return started;
+    return state;
   }
 
   /** Re-read the selected users from Google. Removed users stay out of the job. */

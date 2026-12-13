@@ -17,6 +17,7 @@ import {
   failure,
   type DelegatedCredential,
 } from '@campus/google-connection';
+import { logSwallowedError } from '../error-log';
 
 export type AccessOrgUnit = z.infer<typeof accessOrgUnitSchema>;
 export type OrgUnitHierarchy = z.infer<typeof orgUnitHierarchySchema>;
@@ -92,6 +93,15 @@ export interface OrgUnitRefreshPort {
   ): Promise<OrgUnitHierarchy>;
   /** Read the units of the customer (scope item 3). */
   units(customerId: string): Promise<AccessOrgUnit[]>;
+  /**
+   * Start one `deviceFullSync` and one `userFullSync` job after a changed path (eng-lead ruling
+   * 9). The refresh logs a refused or failed start and keeps its answer.
+   */
+  startFullSyncs(
+    session: SessionResponse,
+    customerId: string,
+    correlationId: string,
+  ): Promise<void>;
 }
 
 /** The manual hierarchy refresh of the collection editor (S1 design :238, E10). */
@@ -169,12 +179,37 @@ export class OrgUnitRefresh {
         : deniedCodes.includes(code ?? '')
           ? 'denied'
           : 'unavailable';
-    return this.answer(
-      hierarchy,
-      await this.port.units(connection.customerId),
-      state,
+    const stored = await this.guarded(() =>
+      this.port.units(connection.customerId),
     );
+    // Step 8: a stored hierarchy that differs from the tree just published marks a changed path,
+    // so both full syncs start once (ruling 9, guard G12). The refresh keeps its answer.
+    if (units !== null && !samePaths(stored, units))
+      try {
+        await this.port.startFullSyncs(
+          session,
+          connection.customerId,
+          correlationId,
+        );
+      } catch (error) {
+        // A refused or failed start never changes the refresh answer (ruling 9).
+        logSwallowedError('OrgUnitRefresh', error, correlationId);
+      }
+    return this.answer(hierarchy, stored, state);
   }
+}
+
+/** True when the stored unit paths and the read tree name the same set of paths. */
+function samePaths(
+  stored: readonly AccessOrgUnit[],
+  tree: readonly DeviceOrgUnitTreeEntry[],
+): boolean {
+  const left = [...new Set(stored.map((unit) => unit.orgUnitPath))].sort();
+  const right = [...new Set(tree.map((unit) => unit.orgUnitPath))].sort();
+  return (
+    left.length === right.length &&
+    left.every((path, index) => path === right[index])
+  );
 }
 
 /** A refusal of a statement of the refresh, in the form of the tree route (device-org-unit-tree). */

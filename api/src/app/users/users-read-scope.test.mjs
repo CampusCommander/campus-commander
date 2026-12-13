@@ -151,11 +151,7 @@ const serviceOf = (
 ) =>
   new UsersService(
     fixture.database,
-    {
-      async startUserSync() {
-        return 'flow-1';
-      },
-    },
+    {},
     cache,
     {
       async authorize() {
@@ -165,6 +161,15 @@ const serviceOf = (
     {
       async checkHealth() {
         return { capabilities: [] };
+      },
+    },
+    {
+      async start() {
+        return {
+          jobId: 'job-1',
+          displayId: 'REF-001',
+          kestraExecutionId: 'flow-1',
+        };
       },
     },
   );
@@ -283,11 +288,7 @@ test('U-C3 the selection refresh runs the scoped user statement', async () => {
   };
   const service = new UsersService(
     database,
-    {
-      async startUserSync() {
-        return 'flow-1';
-      },
-    },
+    {},
     cache,
     {
       async authorize() {
@@ -295,6 +296,15 @@ test('U-C3 the selection refresh runs the scoped user statement', async () => {
       },
     },
     {},
+    {
+      async start() {
+        return {
+          jobId: 'job-1',
+          displayId: 'REF-001',
+          kestraExecutionId: 'flow-1',
+        };
+      },
+    },
   );
   const dispatched = [];
   service.selectionRefresh.refresh = {

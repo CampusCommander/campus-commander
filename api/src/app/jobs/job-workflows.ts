@@ -30,4 +30,10 @@ export function defineJobWorkflows(
   }
 }
 
-defineJobWorkflows([...deviceSyncWorkflows, ...userSyncWorkflows]);
+defineJobWorkflows([
+  ...deviceSyncWorkflows,
+  ...userSyncWorkflows,
+  // The two full syncs ride the same generic execution flow (slice 7b, ruling 2).
+  ['deviceFullSync', 'job_execution'],
+  ['userFullSync', 'job_execution'],
+]);

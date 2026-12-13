@@ -6,7 +6,6 @@ import {
   NotFoundException,
   ServiceUnavailableException,
 } from '@nestjs/common';
-import { randomUUID } from 'node:crypto';
 import type { PoolClient } from 'pg';
 import { z } from 'zod';
 import {
@@ -37,7 +36,6 @@ import {
 } from '@campus/application-contracts';
 import { CacheService } from '../cache/cache.service';
 import { DatabaseService } from '../database/database.service';
-import { logSwallowedError } from '../error-log';
 import { jobReadable } from '../jobs/jobs';
 import { JobStart } from '../jobs/job-start';
 import { OrchestrationService } from '../orchestration/orchestration.service';
@@ -107,9 +105,11 @@ export class DevicesService {
 
   constructor(
     private readonly database: DatabaseService,
-    private readonly orchestration: OrchestrationService,
+    // The old full sync flow starts are gone (slice 7b). The dependency keeps its position so a
+    // caller that passes the three original arguments still builds the service.
+    _orchestration: OrchestrationService,
     private readonly cache: CacheService,
-    jobStart: JobStart,
+    private readonly jobStart: Pick<JobStart, 'start'>,
   ) {
     this.refresh = new EntityRefresh(
       deviceDescriptor,
@@ -226,51 +226,32 @@ export class DevicesService {
     return Number(totals.total ?? 0);
   }
 
+  /**
+   * Start one full device sync through the job model (slice 7b, scope item 7). `JobStart` writes
+   * the job row and the jobConfig, then starts the generic execution flow. The answer is the
+   * visible state after the start, so the route keeps its schema.
+   */
   async requestSync(
     session: SessionResponse,
     current: DeviceSyncState,
     correlationId: string,
   ): Promise<DeviceSyncState> {
-    const syncId = randomUUID();
-    const started = deviceSyncStateSchema.parse(
-      await this.result(
-        'SELECT cc.request_device_sync($1,$2,$3,$4,$5,$6) AS result',
-        [
-          ...this.actor(session),
-          current.customerId,
-          current.generation,
-          syncId,
-          correlationId,
-        ],
-      ),
-    );
-    try {
-      await this.orchestration.startDeviceSync({
-        customerId: current.customerId,
-        syncId,
-        correlationId,
-      });
-    } catch {
-      // A refused abandon keeps the 503 of the start failure. The unclaimed sync expires after
-      // two minutes, as at the base (S1 design 3.9, scope item 6).
-      try {
-        await this.result(
-          'SELECT cc.abandon_device_sync($1,$2,$3,$4,$5) AS result',
-          [
-            ...this.actor(session),
-            current.customerId,
-            syncId,
-            'orchestration-unavailable',
-          ],
-        );
-      } catch (error) {
-        logSwallowedError('DevicesService', error, correlationId);
-      }
+    await this.jobStart.start({
+      session,
+      customerId: current.customerId,
+      type: 'deviceFullSync',
+      options: {},
+      data: {},
+      targetCount: null,
+      targetOrgUnitPaths: null,
+      correlationId,
+    });
+    const state = await this.sync(session);
+    if (!state)
       throw new ServiceUnavailableException({
-        reason: 'orchestration-unavailable',
+        reason: 'job-store-unavailable',
       });
-    }
-    return started;
+    return state;
   }
 
   /** Re-read the selected devices from Google. Removed devices stay out of the job. */
