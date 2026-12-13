@@ -2880,7 +2880,7 @@ test('R1: a second unbatched call while the owner runs answers busy and reads no
   await new Promise((resolve) => setTimeout(resolve, 10));
   assert.equal(entered, 1);
   const second = run.single('listFromApi', executionId);
-  second.catch(() => {});
+  second.catch(() => undefined);
   const answer = await Promise.race([
     second,
     new Promise((resolve) => setTimeout(() => resolve('held'), 250)),
