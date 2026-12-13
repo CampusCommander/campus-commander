@@ -225,7 +225,7 @@ test('an existing preview answers its receipt and plans nothing', async () => {
   assert.deepEqual(database.steps, ['begin', 'commit']);
 });
 
-test('G14: a command action keeps the planner path and starts no job', async () => {
+test('an action outside the command family keeps the planner path and starts no job', async () => {
   const database = databaseOf([
     begin({ outcome: 'ready' }),
     preview('wipe'),

@@ -1312,6 +1312,8 @@ export async function qualifyDeviceActions({ runtime, migrator, issuer }) {
         });
         assert.equal(executionStarts.length, 1);
         assert.equal(executionStarts[0].workflow, 'job_execution_poll');
+        // Card 6b: the new-model job reads the preview targets through `cc.link_device_write_job`,
+        // so the preview keeps them and names the job that consumes them.
         assert.equal(
           (
             await adminRow(
@@ -1319,8 +1321,18 @@ export async function qualifyDeviceActions({ runtime, migrator, issuer }) {
               [preview.previewId],
             )
           ).count,
-          0,
-          'The planner drops the confirmed targets.',
+          1,
+          'The new-model command job keeps the confirmed target.',
+        );
+        assert.equal(
+          (
+            await adminRow(
+              'SELECT job_id FROM cc.device_update_previews WHERE preview_id=$1',
+              [preview.previewId],
+            )
+          ).job_id,
+          accepted.receipt.jobId,
+          'The preview names the command job that reads its targets.',
         );
       },
     );
