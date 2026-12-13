@@ -1187,6 +1187,29 @@ test('G3: a poll round reads only the due issued items', async () => {
   );
 });
 
+test('G6: a cancel request leaves an issued command to its polls', async () => {
+  const reader = commandReader(() =>
+    commandObservation({ state: 'ACKED_BY_CLIENT' }),
+  );
+  const { dependencies } = dependenciesOf({ reader });
+  const command = commandOf(deviceJobTypes(dependencies));
+  const arrays = await command.handlers.pollCommands.poll(
+    {
+      success: [],
+      failure: [{ d0: { error: 'cancelled' } }],
+      issued: [issuedEntry('d1')],
+    },
+    { ...contextOf({ step: 'pollCommands' }), round: 0 },
+  );
+  // The unsent device is cancelled, and Google still holds the command of the issued one.
+  assert.deepEqual(
+    reader.calls[0].polls.map((poll) => poll.deviceId),
+    ['d1'],
+  );
+  assert.equal(arrays.issued.length, 1);
+  assert.equal(arrays.failure[0].d0.error, 'cancelled');
+});
+
 test('G3: a poll round reads at most 250 items', async () => {
   const reader = commandReader((poll) =>
     commandObservation({
