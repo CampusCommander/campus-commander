@@ -28,7 +28,7 @@ Examples describe display requirements. They do not define new API payloads or b
 
 **GRID-03 — Cell roles.** Put a details icon immediately after each selection checkbox in every entity grid.
 
-- Use the eye icon to open details for that row's stable entity ID.
+- Use the eye icon to open details for that row's stable entity ID. A stale row shows the `sync` glyph instead (STALE-01).
 - Keep selection, detail navigation, and cell editing as separate actions.
 - Give the icon an entity-specific accessible name and a tooltip.
 - Declare `inGridEditor` for every data column. Use an editor identifier or explicit JSON `null`.
@@ -333,3 +333,20 @@ Use stable OU identity and derived paths. Keep the management tree inside the OU
 Reuse a focused tree picker inside field editors and filters.
 For delete-with-contents, offer move to parent, root, a chosen OU, or cancel.
 Require explicit preview and confirmation for every mutation path.
+
+## Stale value
+
+**STALE-01 — Stale value.** Mark a cached value that the server flags as stale while a background sync job refreshes it.
+
+- Source: `docs/ui/designs/2026-12-12-stale-cell-marker-notes.md` and its PNGs, approved by the owner on 2026-12-12.
+- Keep the cached value visible. The marker never hides or mutes the value (UI-06, UI-08).
+- Grid: mark only the row details cell of a stale row. Its details icon becomes the Material Symbols `sync` glyph.
+- The details icon keeps its size, color, position, hit area, and action.
+- Draw a 1 px inset ring in `status/stale-border` with a 2 px radius. A focused cell shows the focus border, a 1 px gap, then the ring.
+- Run one shimmer band in `status/stale-shimmer` behind the icon. One cycle lasts 3200 ms. The band crosses in the first 55 percent.
+- Use the easing `cubic-bezier(0.4, 0, 0.2, 1)`. All stale cells share one timeline.
+- Under `prefers-reduced-motion: reduce`, show no band. Place that rule after every shimmer rule. The ring and the icon stay.
+- Show the Material plain tooltip "Out of date. Updating now." on pointer hover after 300 ms and on keyboard focus.
+- Name the details action first: `Open details for <entity name>. Out of date. Updating now.` A stale details button has no `title`.
+- Data cells of a stale row get no stale marker. Draft and conflict cells keep their DRAFT-02 marker.
+- A form field with an edit or conflict marker drops the ring and the shimmer. Its tooltip stays. The field keeps its `border/control` outline.

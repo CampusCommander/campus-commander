@@ -25,28 +25,24 @@ const rule = (column: ColDef<DeviceRow>) =>
     column.cellClassRules as
       | Record<string, (params: unknown) => boolean>
       | undefined
-  )?.['device-stale'];
+  )?.['cc-stale-cell'];
 
-it('mutes the contact time of a stale row and explains it', () => {
-  const contact = columns().find((column) => column.colId === 'lastContact')!;
-  const stale = rule(contact)!;
+it('marks the details cell of a stale row', () => {
+  const details = columns().find((column) => column.colId === 'details')!;
+  const stale = rule(details)!;
   expect(stale({ data: row(true), node: { group: false } })).toBe(true);
   expect(stale({ data: row(false), node: { group: false } })).toBe(false);
   expect(stale({ data: { key: '/', devices: 3 }, node: { group: true } })).toBe(
     false,
   );
-  const tooltip = contact.tooltipValueGetter!;
-  expect(tooltip({ data: row(true), node: { group: false } } as never)).toBe(
-    'Refreshing from Google',
-  );
-  expect(
-    tooltip({ data: row(false), node: { group: false } } as never),
-  ).toBeUndefined();
 });
 
-it('mutes no other column', () => {
-  const others = columns().filter((column) => column.colId !== 'lastContact');
+it('marks no data cell of a stale row and keeps no stale tooltip', () => {
+  const others = columns().filter((column) => column.colId !== 'details');
   expect(others.every((column) => rule(column) === undefined)).toBe(true);
+  expect(
+    others.every((column) => column.tooltipValueGetter === undefined),
+  ).toBe(true);
 });
 
 it('offers Status as a hidden column directly after Serial', () => {

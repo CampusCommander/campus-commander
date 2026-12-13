@@ -187,10 +187,6 @@ const USER_LAYOUT_OPTIONS = {
       position: relative;
       z-index: 0;
     }
-    /* A stale row shows its name muted until the refresh lands (A section 15.4). */
-    :host ::ng-deep .user-stale {
-      color: var(--cc-text-secondary);
-    }
     /* DRAFT-02: the pending, invalid, and conflict cells of the grid draft. */
     :host ::ng-deep .ag-cell.user-attribute-draft-pending {
       border-radius: 2px;

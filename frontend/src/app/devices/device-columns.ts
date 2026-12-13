@@ -28,6 +28,7 @@ import {
 } from './device-fields';
 import { GroupCellRenderer } from '@libregrid/row-grouping';
 import { DeviceDetailsCell } from './device-details-cell';
+import { isStaleRow } from '../entity-kit/stale-marker';
 import { DeviceDraftCell } from './device-draft-cell';
 import type {
   DeviceGridAcceptedEntry,
@@ -223,17 +224,11 @@ function columnFilter(
   }
 }
 
-/** A stale row shows its contact time muted until the refresh lands (D11). */
-const staleContact: Pick<
-  ColDef<DeviceRow>,
-  'cellClassRules' | 'tooltipValueGetter'
-> = {
+/** A stale row marks its details cell and nothing else of the row (STALE-01). */
+const detailsCellClassRules: Pick<ColDef<DeviceRow>, 'cellClassRules'> = {
   cellClassRules: {
-    'device-stale': ({ data, node }) =>
-      !!data && !node?.group && data.stale === true,
+    'cc-stale-cell': (params) => isStaleRow(params),
   },
-  tooltipValueGetter: ({ data, node }) =>
-    data && !node?.group && data.stale ? 'Refreshing from Google' : undefined,
 };
 
 /** The five editable grid columns and their update field (addendum section 5). */
@@ -399,6 +394,7 @@ export function deviceColumnDefs(
       resizable: false,
       cellRenderer: DeviceDetailsCell,
       cellRendererParams: { onDetails },
+      ...detailsCellClassRules,
       filter: false,
       suppressHeaderMenuButton: true,
       suppressColumnsToolPanel: true,
@@ -426,7 +422,6 @@ export function deviceColumnDefs(
         ...(updateField && options.draft
           ? editableColumn(updateField, options.draft)
           : {}),
-        ...(field.id === 'lastContact' ? staleContact : {}),
       };
     }),
   ];
