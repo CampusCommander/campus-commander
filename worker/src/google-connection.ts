@@ -24,6 +24,7 @@ import {
   type JobStepRequest,
 } from './job-steps';
 import { JOB_TYPES, defineJobTypes } from './job-types';
+import { deviceJobTypes } from './device-job-types';
 import { UserSync, type UserSyncRequest } from './user-sync';
 import { createEntityReader } from './entity-reader';
 import {
@@ -199,16 +200,27 @@ export class GoogleWorker {
   }
 
   /**
-   * The job step frame of the new model (design 6.2). The worker gives it the database pool and
-   * one job file store under `config.artifacts.location`. It reads no credential (slice 4).
+   * The job step frame of the new model (design 6.2). The worker gives it the database pool, one
+   * job file store under `config.artifacts.location`, and the type registry of the production
+   * frame plus the device family (slice 6a scope item 2). The family registers through
+   * `defineJobTypes`, so the registry holds no test type (slice 4 ruling 2). The connection
+   * credential opens per round, not here.
    */
   private stepFrame(): Promise<JobStepFrame> {
     this.steps ??= (async () => {
       const config = this.configuration();
-      const pool = this.databaseFrom(config);
+      const { pool, cipher } = this.resources();
       const store = await createJobFileStore({
         location: config.artifacts.location,
       });
+      defineJobTypes(
+        ...deviceJobTypes({
+          database: { query: (sql, values) => pool.query(sql, values) },
+          credential: cipher,
+          reader: new GoogleDeviceReader(),
+          publication: deferredEntityCache(() => this.cache()),
+        }),
+      );
       // The sync types of this family register at frame construction, so the production registry
       // holds no test type (slice 4 ruling 2, eng-lead family ruling 2). The credential cipher opens
       // lazily: a step of another family never loads the key.

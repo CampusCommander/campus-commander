@@ -196,7 +196,6 @@ export class DeviceStatusChangesController {
     private readonly devices: DevicesService,
     private readonly actions: DeviceActionsService,
     private readonly auth: AuthService,
-    private readonly jobs: JobService,
   ) {}
 
   private current(request: AuthenticatedRequest) {
@@ -285,10 +284,8 @@ export class DeviceStatusChangesController {
       actionAuthorizer(this.auth, request, current),
     );
     if (result.existing) response.status(200);
-    if (!result.existing)
-      await this.jobs
-        .dispatchBatches(current.customerId)
-        .catch(() => undefined);
+    // The start of a new-model job ran inside the confirmation, after its commit (slice 6a scope
+    // item 9). The command confirm keeps its dispatcher on this column.
     return result.receipt;
   }
 }
