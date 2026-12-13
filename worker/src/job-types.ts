@@ -42,10 +42,15 @@ export function finishedFailure(
         : 'request-failed';
 }
 
-/** The two arrays of one batchResults file (design 5.5). */
+/**
+ * The arrays of one batchResults file (design 5.5). The optional third array holds the items that
+ * wait for their polls, which only a command issue step writes (design 5.5, ruling Q8; card 6b
+ * scope item 1). A step without it keeps the two-array file of slice 4.
+ */
 export interface JobStepArrays {
   success: JobItem[];
   failure: JobItem[];
+  issued?: JobItem[];
 }
 
 /** What one handler call receives. Each log line of the step carries the correlation ID. */
@@ -140,7 +145,35 @@ export interface JobVerifyStep {
   ): Promise<JobStepArrays>;
 }
 
-export type JobStepHandler = JobExternalStep | JobCacheStep | JobVerifyStep;
+/**
+ * One step that polls its input to its end in a Kestra loop (design 6.2 step 2, ruling Q10; card 6b
+ * scope item 1). The frame calls it once per loop round for each open batch of the execution.
+ */
+export interface JobPollStep {
+  /** The step whose batchResults file holds the items to poll. */
+  readonly input: JobStepName;
+  /**
+   * Poll one batch. The answer holds every entity ID of the input exactly once, as the verify step
+   * answers, and it keeps the items that still wait in the `issued` array. A due item reads Google;
+   * an item past its deadline settles without a read (guard G4).
+   */
+  poll(
+    state: JobStepArrays,
+    context: JobPollContext,
+  ): Promise<JobStepArrays>;
+}
+
+/** What one poll call of one batch receives. `round` rises with each loop round of the flow. */
+export interface JobPollContext extends JobStepContext {
+  /** The zero-based round of the flow, so a handler can name its own schedule. */
+  readonly round: number;
+}
+
+export type JobStepHandler =
+  | JobExternalStep
+  | JobCacheStep
+  | JobVerifyStep
+  | JobPollStep;
 
 /** One job type of the frame. `steps` holds the batched steps, not `begin`, `split`, or `finalize`. */
 export interface JobTypeDefinition {
@@ -150,6 +183,11 @@ export interface JobTypeDefinition {
   readonly dataKey: string;
   /** The batched steps in workflow order. The first entry is the data step. */
   readonly steps: readonly JobStepName[];
+  /**
+   * The poll step of the type, when it holds one (design 6.2, ruling Q10). It runs in the job flow
+   * after every batch, so it is no member of the `steps` answer of `split` (card 6b ruling 2).
+   */
+  readonly pollStep?: JobStepName;
   /** The step whose batchResults files `finalize` concatenates into results.json. */
   readonly resultStep: JobStepName;
   /**

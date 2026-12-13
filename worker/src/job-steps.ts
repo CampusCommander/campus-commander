@@ -19,6 +19,7 @@ import type {
   JobFinishedContext,
   JobItem,
   JobItemValue,
+  JobPollContext,
   JobStepArrays,
   JobStepContext,
   JobTypeDefinition,
@@ -78,6 +79,18 @@ export interface JobStepBatchRequest extends JobStepIdentity {
   readonly attempt: number;
 }
 
+/**
+ * One poll round of one job execution (design 6.2, ruling Q10; card 6b scope item 1). The flow
+ * reads the step name from its own `split` answer, so this form carries no step rule (rule B). The
+ * `round` and `attempt` of the Kestra task build the claim attempt of every open batch.
+ */
+export interface JobStepPollRequest extends JobStepIdentity {
+  readonly step: JobBatchedStepName;
+  readonly executionId: string;
+  readonly round: number;
+  readonly attempt: number;
+}
+
 /** `failed` marks the Kestra `errors` branch (design 6.2 step 4). */
 export interface JobStepFinalizeRequest extends JobStepIdentity {
   readonly step: 'finalize';
@@ -89,6 +102,7 @@ export type JobStepRequest =
   | JobStepBeginRequest
   | JobStepSplitRequest
   | JobStepBatchRequest
+  | JobStepPollRequest
   | JobStepFinalizeRequest;
 
 export interface JobStepBeginAnswer {
@@ -100,6 +114,8 @@ export interface JobStepSplitAnswer {
   readonly batches: number[];
   /** The batched steps of the job type, in workflow order (slice 5 scope item 1). */
   readonly steps: readonly JobStepName[];
+  /** The poll step of the type, which the job flow runs after every batch (card 6b scope item 1). */
+  readonly pollStep?: JobStepName;
 }
 
 export interface JobStepBatchAnswer {
@@ -114,10 +130,22 @@ export interface JobStepFinalizeAnswer {
   readonly failureCount: number;
 }
 
+/**
+ * The answer of one poll round (card 6b scope item 1, ruling 3). The flow reads these two values
+ * only: `done` for the loop condition and `waitSeconds` for the wait task. The worker chooses both.
+ */
+export interface JobStepPollAnswer {
+  /** True when no poll batch holds an `issued` entry any more. */
+  readonly done: boolean;
+  /** The seconds to the earliest `pollAfter`, at least 0. */
+  readonly waitSeconds: number;
+}
+
 export type JobStepAnswer =
   | JobStepBeginAnswer
   | JobStepSplitAnswer
   | JobStepBatchAnswer
+  | JobStepPollAnswer
   | JobStepFinalizeAnswer;
 
 /** The frame surface that the dispatch route calls, so a test passes a scripted runner. */
@@ -143,6 +171,14 @@ export interface JobStepFrameOptions {
   /** The clock of the results file. A test pins it; the worker uses the wall clock. */
   readonly now?: () => Date;
 }
+
+/** The step statuses that admit no later work. A poll round that finds one answers done. */
+const terminalStepStatuses: ReadonlySet<string> = new Set([
+  'succeeded',
+  'failed',
+  'cancelled',
+  'skipped',
+]);
 
 /** The terminal statuses of an execution (design 4.2). */
 const terminalStatuses: ReadonlySet<string> = new Set([
@@ -236,16 +272,12 @@ export class JobStepFrame implements JobStepRunner {
     request: JobStepRequest,
     signal: AbortSignal,
   ): Promise<JobStepAnswer> {
-    switch (request.step) {
-      case 'begin':
-        return await this.begin(request);
-      case 'split':
-        return await this.split(request);
-      case 'finalize':
-        return await this.finalize(request);
-      default:
-        return await this.batchStep(request, signal);
-    }
+    if (request.step === 'begin') return await this.begin(request);
+    if (request.step === 'split') return await this.split(request);
+    if (request.step === 'finalize') return await this.finalize(request);
+    // A poll request holds a round and no batch, so one field tells it from a batch call.
+    if ('round' in request) return await this.poll(request, signal);
+    return await this.batchStep(request, signal);
   }
 
   /** Design 6.2 step 0. */
@@ -294,8 +326,13 @@ export class JobStepFrame implements JobStepRunner {
       groups,
     );
     const counts = groups.map((group) => group.length);
+    // The poll step runs in the job flow, outside the batch pool (card 6b ruling 2), so `steps`
+    // answers the batched steps only and the flow reads the poll step from `pollStep`.
+    const batched = definition.steps.filter(
+      (step) => step !== definition.pollStep,
+    );
     // The state call follows every file write, so a refused file starts no step (guard G7).
-    for (const step of definition.steps)
+    for (const step of batched)
       await this.state('cc.start_job_execution_step', [
         request.customerId,
         request.executionId,
@@ -304,7 +341,10 @@ export class JobStepFrame implements JobStepRunner {
       ]);
     return {
       batches: groups.map((_, index) => index),
-      steps: definition.steps,
+      steps: batched,
+      ...(definition.pollStep === undefined
+        ? {}
+        : { pollStep: definition.pollStep }),
     };
   }
 
@@ -352,6 +392,8 @@ export class JobStepFrame implements JobStepRunner {
       );
     if ('verify' in handler)
       return await this.verifyBatch(request, definition, handler, context);
+    // A poll step runs in the job flow, never through the batch route (card 6b ruling 2).
+    if ('poll' in handler) throw new JobStepError(409, 'step-unknown');
     return await this.cacheBatch(request, definition, handler, context);
   }
 
@@ -409,7 +451,7 @@ export class JobStepFrame implements JobStepRunner {
         );
       const items = await this.batchItems(request, definition);
       const rounds = handler.rounds(items, config.options);
-      const outcomes = new Map<string, { ok: boolean; item: JobItem }>();
+      const outcomes = new Map<string, RecordedOutcome>();
       const cancelled = new Set<string>();
       // The claim's cancel answer covers only unsent items: recorded rounds keep their outcomes (R2).
       let cancelledNow = claim['cancelRequested'] === true;
@@ -577,6 +619,258 @@ export class JobStepFrame implements JobStepRunner {
       success: applied.success,
       failure: [...input.failure, ...applied.failure],
     };
+  }
+
+  /**
+   * The poll round of one execution (design 6.2, ruling Q10; card 6b scope item 1). One call covers
+   * every open batch of the poll step, so a job that waits days for its devices holds no batch slot
+   * (ruling 2). The round and the attempt of the flow build the claim attempt of each batch, so a
+   * crashed round blocks no later one (guard G8).
+   */
+  private async poll(
+    request: JobStepPollRequest,
+    signal: AbortSignal,
+  ): Promise<JobStepPollAnswer> {
+    const job = await this.jobRow(request.jobId, request.customerId);
+    const view = await this.execution(
+      request.customerId,
+      request.executionId,
+      request.jobId,
+    );
+    // An at-least-once call can arrive after finalize: it writes nothing and answers done.
+    if (terminalStatuses.has(view.status)) return { done: true, waitSeconds: 0 };
+    const config = await this.jobConfig(job);
+    const definition = this.definition(config.type);
+    const step = definition.pollStep;
+    if (step === undefined || step !== request.step)
+      throw new JobStepError(409, 'step-unknown');
+    const handler = definition.handlers[step];
+    if (!handler || !('poll' in handler))
+      throw new JobStepError(409, 'step-unknown');
+    const dataStep = definition.steps[0];
+    if (dataStep === undefined || dataStep !== handler.input)
+      throw new JobStepError(409, 'step-unknown');
+    const counts = sliceCounts(
+      this.items(config, definition).length,
+      config.batchSize,
+    );
+    // A repeated call after the last poll round finished the step must answer done, not start the
+    // step again: the at-least-once HTTP call can arrive after the step row turned terminal but
+    // before `finalize` ran. The retried round writes nothing (card 6b ruling 7).
+    const stepView = view.steps.find((entry) => entry.name === step);
+    if (stepView !== undefined && terminalStepStatuses.has(stepView.status)) {
+      if (view.status === 'awaiting-devices')
+        await this.state('cc.set_job_execution_awaiting', [
+          request.customerId,
+          request.executionId,
+          false,
+        ]);
+      return { done: true, waitSeconds: 0 };
+    }
+    // The first poll starts the poll step, which creates one batch row per issue batch. A repeat
+    // start of the same list answers running and writes nothing (040 start_job_execution_step).
+    await this.state('cc.start_job_execution_step', [
+      request.customerId,
+      request.executionId,
+      step,
+      counts,
+    ]);
+    // One path round per loop round, and the attempt rises with the round and the retry (guard G8).
+    const pathRound = request.round + 1;
+    const attempt = request.round * 10 + request.attempt;
+    let done = true;
+    let earliest: number | null = null;
+    let unknownWait = false;
+    for (let batch = 0; batch < counts.length; batch += 1) {
+      const claim = await this.claim({
+        customerId: request.customerId,
+        jobId: request.jobId,
+        correlationId: request.correlationId,
+        executionId: request.executionId,
+        step,
+        batch,
+        attempt,
+      });
+      // A terminal batch answers its counts: the earlier round recorded it.
+      if (recordedAnswer(claim)) continue;
+      // A higher attempt holds the batch. This call writes nothing for it (guard G8).
+      if (claim['outcome'] === 'stale') {
+        done = false;
+        unknownWait = true;
+        continue;
+      }
+      const finalPath = batchResultsPath(
+        request.jobId,
+        request.executionId,
+        step,
+        batch,
+      );
+      // A final file whose finish call was lost records the row now, with no second poll.
+      if (await this.options.store.exists(finalPath)) {
+        await this.finishPollBatch(
+          request,
+          step,
+          batch,
+          attempt,
+          await this.readArrays(finalPath),
+        );
+        continue;
+      }
+      const state = await this.pollState(
+        request,
+        step,
+        handler.input,
+        batch,
+        pathRound,
+      );
+      const context: JobPollContext = {
+        jobId: request.jobId,
+        executionId: request.executionId,
+        customerId: request.customerId,
+        correlationId: request.correlationId,
+        step,
+        batch,
+        attempt,
+        batchCount: counts.length,
+        options: config.options,
+        signal,
+        round: request.round,
+        log: (message) => this.log(request, message),
+      };
+      const next = await handler.poll(state.arrays, context);
+      // The answer covers every entity ID of its input exactly once, as the verify step does.
+      if (!sameEntityIds(state.arrays, next))
+        throw new JobStepError(409, 'step-output-mismatch');
+      const waiting = next.issued ?? [];
+      if (!sameArrays(state.arrays, next) && !state.wroteRound)
+        await this.writeRound(
+          batchResultsRoundPath(
+            request.jobId,
+            request.executionId,
+            step,
+            batch,
+            pathRound,
+          ),
+          next,
+        );
+      if (waiting.length === 0) {
+        await this.finishPollBatch(request, step, batch, attempt, next);
+        continue;
+      }
+      done = false;
+      for (const entry of waiting) {
+        const value = entry[entityId(entry)];
+        const after = value?.['pollAfter'];
+        const at = typeof after === 'string' ? Date.parse(after) : Number.NaN;
+        if (Number.isNaN(at)) {
+          unknownWait = true;
+          continue;
+        }
+        if (earliest === null || at < earliest) earliest = at;
+      }
+    }
+    // The execution waits for its devices while an `issued` item exists, and runs again before the
+    // answer `done` (guard G7). The read above names the live status, so each call moves one way.
+    if (!done && view.status === 'running')
+      await this.state('cc.set_job_execution_awaiting', [
+        request.customerId,
+        request.executionId,
+        true,
+      ]);
+    if (done && view.status === 'awaiting-devices')
+      await this.state('cc.set_job_execution_awaiting', [
+        request.customerId,
+        request.executionId,
+        false,
+      ]);
+    const now = (this.options.now?.() ?? new Date()).getTime();
+    const waitSeconds = done
+      ? 0
+      : earliest === null
+        ? 1
+        : Math.max(
+            unknownWait ? 1 : 0,
+            Math.ceil((earliest - now) / 1_000),
+          );
+    return { done, waitSeconds };
+  }
+
+  /** The newest recorded poll state of one batch, else the final input file of the issue step. */
+  private async pollState(
+    request: JobStepPollRequest,
+    step: JobStepName,
+    inputStep: JobStepName,
+    batch: number,
+    pathRound: number,
+  ): Promise<{ arrays: JobStepArrays; wroteRound: boolean }> {
+    // Each loop round writes at most one round file per batch, so the newest file is the highest
+    // round that exists at or below this one (design 5.5, ruling Q8).
+    for (let round = pathRound; round >= 1; round -= 1) {
+      const path = batchResultsRoundPath(
+        request.jobId,
+        request.executionId,
+        step,
+        batch,
+        round,
+      );
+      if (await this.options.store.exists(path))
+        return {
+          arrays: await this.readArrays(path),
+          wroteRound: round === pathRound,
+        };
+    }
+    const inputPath = batchResultsPath(
+      request.jobId,
+      request.executionId,
+      inputStep,
+      batch,
+    );
+    if (!(await this.options.store.exists(inputPath)))
+      throw new JobStepError(409, 'step-input-missing');
+    return { arrays: await this.readArrays(inputPath), wroteRound: false };
+  }
+
+  /**
+   * Write the final file of one poll batch once and record its row. The file is the count source,
+   * so a lost finish call repeats the same values (design 4.3, guard G7).
+   */
+  private async finishPollBatch(
+    request: JobStepPollRequest,
+    step: JobStepName,
+    batch: number,
+    attempt: number,
+    arrays: JobStepArrays,
+  ): Promise<void> {
+    const path = batchResultsPath(
+      request.jobId,
+      request.executionId,
+      step,
+      batch,
+    );
+    if (!(await this.options.store.exists(path))) {
+      try {
+        await this.options.store.writeJson(
+          path,
+          arrays,
+          maximumResultsFileBytes,
+        );
+      } catch (error) {
+        if (!(error instanceof JobFileExistsError)) throw error;
+      }
+    }
+    const canonical = await this.readArrays(path);
+    if ((canonical.issued?.length ?? 0) > 0)
+      throw new JobStepError(409, 'job-file-conflict');
+    await this.state('cc.finish_job_execution_batch', [
+      request.customerId,
+      request.executionId,
+      step,
+      batch,
+      attempt,
+      outcomeOf(canonical),
+      canonical.success.length,
+      canonical.failure.length,
+    ]);
   }
 
   private async finalize(
@@ -1193,6 +1487,9 @@ export class JobStepFrame implements JobStepRunner {
         }
       }
       const status = statusFor(canonical);
+      // An accepted item that waits for its poll counts as a success of the issue step (card 6b
+      // ruling 6), so the row counts every item of the batch exactly once.
+      const issuedCount = canonical.issued?.length ?? 0;
       const answer = await this.state(
         'cc.finish_job_execution_batch',
         [
@@ -1202,7 +1499,7 @@ export class JobStepFrame implements JobStepRunner {
           request.batch,
           request.attempt,
           status,
-          canonical.success.length,
+          canonical.success.length + issuedCount,
           canonical.failure.length,
         ],
         tx,
@@ -1218,7 +1515,7 @@ export class JobStepFrame implements JobStepRunner {
       }
       return {
         outcome: status,
-        successCount: canonical.success.length,
+        successCount: canonical.success.length + issuedCount,
         failureCount: canonical.failure.length,
       };
     });
@@ -1248,8 +1545,13 @@ export class JobStepFrame implements JobStepRunner {
     const arrays: JobStepArrays = {
       success: value['success'] as JobItem[],
       failure: value['failure'] as JobItem[],
+      ...(Array.isArray(value['issued'])
+        ? { issued: value['issued'] as JobItem[] }
+        : {}),
     };
-    for (const entry of [...arrays.success, ...arrays.failure]) entityId(entry);
+    for (const entry of [...arrays.success, ...arrays.failure])
+      entityId(entry);
+    for (const entry of arrays.issued ?? []) entityId(entry);
     return arrays;
   }
 
@@ -1315,7 +1617,9 @@ export class JobStepFrame implements JobStepRunner {
     const batch =
       'batch' in request
         ? ` batch=${request.batch} attempt=${request.attempt}`
-        : '';
+        : 'round' in request
+          ? ` round=${request.round} attempt=${request.attempt}`
+          : '';
     console.log(
       `job-step step=${request.step} job=${request.jobId}${execution}${batch} correlation=${request.correlationId} ${message}`,
     );
@@ -1368,8 +1672,15 @@ function outcomeOf(arrays: JobStepArrays): 'succeeded' | 'cancelled' {
     : 'succeeded';
 }
 
+/** One recorded outcome of one item, including the accepted items that wait for a poll. */
+interface RecordedOutcome {
+  readonly ok: boolean;
+  readonly item: JobItem;
+  readonly issued?: boolean;
+}
+
 function recordArrays(
-  target: Map<string, { ok: boolean; item: JobItem }>,
+  target: Map<string, RecordedOutcome>,
   arrays: JobStepArrays,
 ): void {
   for (const entry of arrays.success) {
@@ -1380,25 +1691,31 @@ function recordArrays(
     const id = entityId(entry);
     if (!target.has(id)) target.set(id, { ok: false, item: entry });
   }
+  for (const entry of arrays.issued ?? []) {
+    const id = entityId(entry);
+    if (!target.has(id)) target.set(id, { ok: true, item: entry, issued: true });
+  }
 }
 
 function assemble(
   items: readonly JobItem[],
-  outcomes: ReadonlyMap<string, { ok: boolean; item: JobItem }>,
+  outcomes: ReadonlyMap<string, RecordedOutcome>,
   cancelled: ReadonlySet<string>,
 ): JobStepArrays {
   const arrays: JobStepArrays = { success: [], failure: [] };
+  const issued: JobItem[] = [];
   for (const item of items) {
     const id = entityId(item);
     const outcome = outcomes.get(id);
     if (outcome) {
-      if (outcome.ok) arrays.success.push(outcome.item);
+      if (outcome.issued === true) issued.push(outcome.item);
+      else if (outcome.ok) arrays.success.push(outcome.item);
       else arrays.failure.push(outcome.item);
     } else if (cancelled.has(id))
       arrays.failure.push({ [id]: { error: 'cancelled' } });
     else arrays.failure.push({ [id]: { error: 'unknown' } });
   }
-  return arrays;
+  return issued.length === 0 ? arrays : { ...arrays, issued };
 }
 
 function sliceItems(items: readonly JobItem[], size: number): JobItem[][] {
@@ -1422,19 +1739,41 @@ function sameJson(left: unknown, right: unknown): boolean {
   return canonical(left) === canonical(right);
 }
 
+/** True when two result pairs hold the same entries, so a poll round wrote nothing. */
+function sameArrays(left: JobStepArrays, right: JobStepArrays): boolean {
+  return sameJson(left, right);
+}
+
+/** The item counts of the batch files that `sliceItems` writes, without a file read. */
+function sliceCounts(itemCount: number, size: number): number[] {
+  const counts: number[] = [];
+  for (let start = 0; start < itemCount; start += size)
+    counts.push(Math.min(size, itemCount - start));
+  return counts;
+}
+
 /**
- * True when a verify answer holds each entity ID of its input exactly once, and no other ID
+ * True when an answer holds each entity ID of its input exactly once, and no other ID
  * (guard G5). A dropped or repeated ID refuses the batch, so the results file never loses an item.
+ * A poll answer keeps its waiting items in `issued`, and those IDs count as held too (card 6b).
  */
 function sameEntityIds(input: JobStepArrays, output: JobStepArrays): boolean {
   const expected = new Set<string>();
-  for (const entry of [...input.success, ...input.failure]) {
+  for (const entry of [
+    ...input.success,
+    ...input.failure,
+    ...(input.issued ?? []),
+  ]) {
     const id = entityId(entry);
     if (expected.has(id)) return false;
     expected.add(id);
   }
   const answered = new Set<string>();
-  for (const entry of [...output.success, ...output.failure]) {
+  for (const entry of [
+    ...output.success,
+    ...output.failure,
+    ...(output.issued ?? []),
+  ]) {
     const id = entityId(entry);
     if (!expected.has(id) || answered.has(id)) return false;
     answered.add(id);
