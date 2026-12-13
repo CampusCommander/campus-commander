@@ -121,7 +121,26 @@ export interface JobCacheStep {
   ): Promise<JobStepArrays>;
 }
 
-export type JobStepHandler = JobExternalStep | JobCacheStep;
+/**
+ * One step that reads its input back and settles the items without a definite outcome (design 6.2
+ * step 2a, slice 6a scope item 1). The answer holds every entity ID of the input exactly once.
+ */
+export interface JobVerifyStep {
+  /** The step whose batchResults file holds the items to verify. */
+  readonly input: JobStepName;
+  /**
+   * Settle the items without a definite outcome. `data` holds the batch items of the job, so the
+   * answer compares each read-back with its requested value (design 5.5 keeps a failure entry to
+   * the reason codes, so the requested value comes from the job, not from the input file).
+   */
+  verify(
+    input: JobStepArrays,
+    data: readonly JobItem[],
+    context: JobStepContext,
+  ): Promise<JobStepArrays>;
+}
+
+export type JobStepHandler = JobExternalStep | JobCacheStep | JobVerifyStep;
 
 /** One job type of the frame. `steps` holds the batched steps, not `begin`, `split`, or `finalize`. */
 export interface JobTypeDefinition {
@@ -133,6 +152,14 @@ export interface JobTypeDefinition {
   readonly steps: readonly JobStepName[];
   /** The step whose batchResults files `finalize` concatenates into results.json. */
   readonly resultStep: JobStepName;
+  /**
+   * The step whose batchResults files hold the recorded item outcomes that stand in for the
+   * result step when the result step wrote no file for a batch (review round 3, R7). A write type
+   * sets it to its data step, so a confirmed Google success stays a success and an unresolved
+   * `unknown` stays `unknown` when verification stopped before its file. A type whose successes
+   * mean cache application (the sync family) sets none, so an unapplied item stays a failure.
+   */
+  readonly recordedOutcomeStep?: JobStepName;
   readonly handlers: Readonly<Partial<Record<JobStepName, JobStepHandler>>>;
   /**
    * The finish event of one execution. The frame calls it once, after the `finalize` call that

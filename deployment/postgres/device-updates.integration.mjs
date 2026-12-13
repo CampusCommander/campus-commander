@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { chmod, mkdtemp, rm } from 'node:fs/promises';
+import { chmod, mkdtemp, readFile, rm, stat } from 'node:fs/promises';
 import { readFileSync } from 'node:fs';
 import { registerHooks } from 'node:module';
 import { tmpdir } from 'node:os';
@@ -100,10 +100,14 @@ const load = async () => {
     pathToFileURL(resolve(process.cwd(), 'api/src/app/jobs/job-planner.ts'))
       .href
   );
+  const startModule = await import(
+    pathToFileURL(resolve(process.cwd(), 'api/src/app/jobs/job-start.ts')).href
+  );
   return {
     DeviceUpdates: updates.DeviceUpdates,
     DeviceWriteConfirm: confirm.DeviceWriteConfirm,
     JobPlanner: plannerModule.JobPlanner,
+    JobStart: startModule.JobStart,
     manifestDigest: updates.manifestDigest,
     targetDocument: updates.targetDocument,
     selectionStorageKey: selection.selectionStorageKey,
@@ -137,6 +141,7 @@ export async function qualifyDeviceUpdates({
     DeviceUpdates,
     DeviceWriteConfirm,
     JobPlanner,
+    JobStart,
     manifestDigest,
     targetDocument,
     selectionStorageKey,
@@ -184,13 +189,10 @@ export async function qualifyDeviceUpdates({
     root: artifactDirectory,
     backend: 'local',
   });
-  let artifactFailure = false;
   /** The files that the planner staged in this suite. */
   const stagings = [];
   const plannerStorage = {
     async storeJsonStreamWithin(client, source, maxBytes) {
-      if (artifactFailure)
-        throw new Error('The artifact store is unavailable.');
       const descriptor = await artifactStore.stageStreamWithin(
         client,
         { schemaVersion: 1, maxBytes },
@@ -219,8 +221,25 @@ export async function qualifyDeviceUpdates({
     },
   });
   const database = databaseFor(runtime);
+  // The confirmation switch of slice 6a starts its job inside the transaction and launches it
+  // after the commit. The orchestrator double answers one Kestra execution ID, so no flow runs.
+  const jobStartFor = (target) =>
+    new JobStart({
+      database: target,
+      orchestration: {
+        startJobExecution: async () => `kestra-${randomUUID()}`,
+      },
+      location: artifactDirectory,
+      installerBatchConcurrency: null,
+      workflows: new Map([['deviceUpdate', 'job_execution']]),
+    });
   const confirmationsFor = (target, storage = plannerStorage) =>
-    new DeviceWriteConfirm(target, new JobPlanner(storage), storage);
+    new DeviceWriteConfirm(
+      target,
+      new JobPlanner(storage),
+      storage,
+      jobStartFor(target),
+    );
   const confirmations = confirmationsFor(database);
   const updates = new DeviceUpdates(database, cache, confirmations);
   const current = { customerId: customer, generation };
@@ -425,7 +444,7 @@ export async function qualifyDeviceUpdates({
     );
 
     await check(
-      'B3c the API confirmation creates one running pipeline job with batches',
+      'B3c the API confirmation creates one accepted deviceUpdate job and links its preview',
       async () => {
         fresh(['b3-a']);
         const other = await updates.preview(session, current, {
@@ -443,22 +462,33 @@ export async function qualifyDeviceUpdates({
         assert.equal(confirmed.existing, false);
         assert.equal(confirmed.receipt.deviceCount, 1);
         assert.equal(confirmed.receipt.updateCount, 1);
-        const pipeline = (
+        // Slice 6a: the confirmation creates a new-model job, links the preview, and starts the
+        // generic execution workflow. It writes no job batch, so the tick and the dispatcher leave
+        // the row alone (slice 5 ruling 2).
+        const job = (
           await migrator.query(
-            `SELECT j.status,j.kind,j.target_count,j.batch_count,j.batch_size,
-              (SELECT count(*)::integer FROM cc.job_batches b WHERE b.job_id=j.job_id) AS batches
+            `SELECT j.status,j.kind,j.type,j.workflow,j.target_count,j.batch_count,j.batch_size,
+              j.action,
+              (SELECT count(*)::integer FROM cc.job_batches b WHERE b.job_id=j.job_id) AS batches,
+              (SELECT p.job_id FROM cc.device_update_previews p WHERE p.preview_id=$2) AS linked
             FROM cc.jobs j WHERE j.job_id=$1`,
-            [confirmed.receipt.jobId],
+            [confirmed.receipt.jobId, other.previewId],
           )
         ).rows[0];
-        assert.deepEqual(pipeline, {
-          status: 'running',
+        assert.deepEqual(job, {
+          status: 'accepted',
           kind: 'device-update',
+          type: 'deviceUpdate',
+          workflow: 'job_execution',
           target_count: 1,
-          batch_count: 1,
+          batch_count: null,
           batch_size: 500,
-          batches: 1,
+          action: 'annotated-location',
+          batches: 0,
+          linked: confirmed.receipt.jobId,
         });
+        // The preview keeps its frozen target, because the jobConfig of the job is now its only reader
+        // and the confirmation no longer drops it.
         assert.equal(
           (
             await migrator.query(
@@ -466,14 +496,13 @@ export async function qualifyDeviceUpdates({
               [other.previewId],
             )
           ).rows[0].count,
-          0,
-          'The planner drops the confirmed targets.',
+          1,
         );
       },
     );
 
     await check(
-      'B3 confirmation references the published manifest artifact',
+      'B3 the confirmation writes the jobConfig of the eligible targets',
       async () => {
         fresh(['b3-a']);
         const other = await updates.preview(session, current, {
@@ -488,40 +517,46 @@ export async function qualifyDeviceUpdates({
           other.previewId,
           { manifestDigest: other.manifestDigest, acknowledged: true },
         );
-        const artifactId = (
-          await migrator.query(
-            'SELECT manifest_artifact_id FROM cc.device_update_jobs WHERE job_id=$1',
-            [confirmed.receipt.jobId],
-          )
-        ).rows[0].manifest_artifact_id;
-        const artifact = (
-          await migrator.query('SELECT * FROM cc.artifacts WHERE id=$1', [
-            artifactId,
-          ])
-        ).rows[0];
-        assert.equal(artifact.publication_state, 'ready');
-        assert.equal(artifact.active, false);
-        assert.equal(
-          artifact.reference_count,
-          1,
-          'The job references its manifest artifact.',
+        // Slice 6a replaces the manifest artifact with the jobConfig of design 5.3. The file holds
+        // the eligible targets and their before and requested values (guard G13), and it stays.
+        const config = JSON.parse(
+          await readFile(
+            join(
+              artifactDirectory,
+              'jobs',
+              confirmed.receipt.jobId,
+              'jobConfig.json',
+            ),
+            'utf8',
+          ),
         );
-        assert.equal(artifact.job_id, confirmed.receipt.jobId);
+        assert.equal(config.type, 'deviceUpdate');
+        assert.equal(config.jobId, confirmed.receipt.jobId);
+        assert.equal(config.customerId, customer);
+        assert.equal(config.createdBy, actor);
+        assert.equal(config.batchSize, 500);
+        assert.equal(config.options.action, 'annotated-location');
+        assert.equal(config.options.roundSize, 250);
+        assert.deepEqual(config.data.devices, [
+          {
+            'b3-a': {
+              annotatedLocation: { before: null, requested: 'Room 12' },
+            },
+          },
+        ]);
         assert.equal(
-          await artifactStore.remove({
-            artifactId,
-            attemptId: artifact.attempt_id,
-          }),
-          false,
-          'A referenced manifest artifact is not removable.',
+          (
+            await stat(
+              join(
+                artifactDirectory,
+                'jobs',
+                confirmed.receipt.jobId,
+                'jobConfig.json',
+              ),
+            )
+          ).isFile(),
+          true,
         );
-        const chunks = [];
-        for await (const chunk of await artifactStore.openRead(artifactId))
-          chunks.push(chunk);
-        const document = JSON.parse(Buffer.concat(chunks).toString());
-        assert.equal(document.action, 'annotated-location');
-        assert.equal(document.confirmer, actor);
-        assert.equal(document.jobId, confirmed.receipt.jobId);
       },
     );
 
@@ -854,43 +889,78 @@ export async function qualifyDeviceUpdates({
       },
     );
 
-    await check('B3 an artifact failure fails the confirmation', async () => {
-      fresh(['b3-a']);
-      const other = await updates.preview(session, current, {
-        ...key,
-        changes: [
-          { field: 'annotatedLocation', mode: 'replace', value: 'Room 12' },
-        ],
-      });
-      const before = (
-        await migrator.query(
-          'SELECT count(*)::integer AS count FROM cc.jobs WHERE requested_by=$1',
-          [actor],
-        )
-      ).rows[0].count;
-      artifactFailure = true;
-      try {
-        await rejects(
-          updates.confirm(session, current, other.previewId, {
-            manifestDigest: other.manifestDigest,
-            acknowledged: true,
+    await check(
+      'B3 a job file failure answers 503 and leaves the accepted row without an execution',
+      async () => {
+        fresh(['b3-a']);
+        const other = await updates.preview(session, current, {
+          ...key,
+          changes: [
+            { field: 'annotatedLocation', mode: 'replace', value: 'Room 12' },
+          ],
+        });
+        // Slice 5 ruling 7: the jobConfig write follows the commit, so a failed write answers 503
+        // and the row keeps no execution. A repeated confirmation answers `existing`.
+        const failingStart = new JobStart({
+          database,
+          orchestration: {
+            startJobExecution: async () => `kestra-${randomUUID()}`,
+          },
+          location: artifactDirectory,
+          installerBatchConcurrency: null,
+          workflows: new Map([['deviceUpdate', 'job_execution']]),
+          store: async () => ({
+            writeJson: async () => {
+              throw new Error('The job store is unavailable.');
+            },
           }),
-          undefined,
-          undefined,
+        });
+        const failing = new DeviceUpdates(
+          database,
+          cache,
+          new DeviceWriteConfirm(
+            database,
+            new JobPlanner(plannerStorage),
+            plannerStorage,
+            failingStart,
+          ),
         );
-      } finally {
-        artifactFailure = false;
-      }
-      assert.equal(
-        (
+        const before = (
           await migrator.query(
             'SELECT count(*)::integer AS count FROM cc.jobs WHERE requested_by=$1',
             [actor],
           )
-        ).rows[0].count,
-        before,
-      );
-    });
+        ).rows[0].count;
+        await rejects(
+          failing.confirm(session, current, other.previewId, {
+            manifestDigest: other.manifestDigest,
+            acknowledged: true,
+          }),
+          'job-store-unavailable',
+          503,
+        );
+        const job = (
+          await migrator.query(
+            `SELECT j.status,(SELECT count(*)::integer FROM cc.job_executions e
+              WHERE e.job_id=j.job_id) AS executions
+             FROM cc.jobs j JOIN cc.device_update_previews p ON p.job_id=j.job_id
+             WHERE p.preview_id=$1`,
+            [other.previewId],
+          )
+        ).rows[0];
+        assert.deepEqual(job, { status: 'accepted', executions: 0 });
+        assert.equal(
+          (
+            await migrator.query(
+              'SELECT count(*)::integer AS count FROM cc.jobs WHERE requested_by=$1',
+              [actor],
+            )
+          ).rows[0].count,
+          before + 1,
+          'The committed row stays, and it starts no second job.',
+        );
+      },
+    );
 
     await check(
       'B3 the runtime role cannot insert or update a preview or job table',
@@ -1228,7 +1298,7 @@ export async function qualifyDeviceUpdates({
     );
 
     await check(
-      'B3 a grant lost after the manifest creates no job',
+      'B3 a grant lost after the preview creates no job and no file',
       async () => {
         fresh(['b3-a']);
         const other = await updates.preview(session, current, {
@@ -1237,35 +1307,30 @@ export async function qualifyDeviceUpdates({
             { field: 'annotatedLocation', mode: 'replace', value: 'Room 12' },
           ],
         });
-        // The finish check reads the grant again after the plan staged its files.
-        const revokedStorage = {
-          async storeJsonStreamWithin(client, source, maxBytes) {
-            await migrator.query(
-              "DELETE FROM cc.application_grants WHERE principal_id=$1 AND action='devices:bulk-actions'",
-              [actor],
-            );
-            return plannerStorage.storeJsonStreamWithin(
-              client,
-              source,
-              maxBytes,
-            );
-          },
-          discardStaged: (descriptor) =>
-            plannerStorage.discardStaged(descriptor),
-        };
-        const revoked = new DeviceUpdates(
-          database,
-          cache,
-          confirmationsFor(database, revokedStorage),
+        // The begin check reads the grant again after the preview, so a lost grant refuses the
+        // confirmation before `cc.create_job` writes the row or the jobConfig file.
+        const recorder = recordingStorage();
+        await migrator.query(
+          "DELETE FROM cc.application_grants WHERE principal_id=$1 AND action='devices:bulk-actions'",
+          [actor],
         );
         try {
           await rejects(
-            revoked.confirm(session, current, other.previewId, {
+            new DeviceUpdates(
+              database,
+              cache,
+              confirmationsFor(database, recorder.storage),
+            ).confirm(session, current, other.previewId, {
               manifestDigest: other.manifestDigest,
               acknowledged: true,
             }),
             'permission-changed',
             409,
+          );
+          assert.equal(
+            recorder.stored.length,
+            0,
+            'A lost grant stages no job file.',
           );
           assert.equal(
             (
@@ -1280,7 +1345,7 @@ export async function qualifyDeviceUpdates({
           );
         } finally {
           await migrator.query(
-            'INSERT INTO cc.application_grants(principal_id,action,scope) VALUES($1,$2,$3)',
+            'INSERT INTO cc.application_grants(principal_id,action,scope) VALUES($1,$2,$3) ON CONFLICT DO NOTHING',
             [
               actor,
               'devices:bulk-actions',

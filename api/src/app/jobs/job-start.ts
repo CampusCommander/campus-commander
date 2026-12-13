@@ -7,11 +7,16 @@ import {
 } from '@nestjs/common';
 import { randomUUID } from 'node:crypto';
 import {
+  JOB_BATCH_INPUT_MAX_BYTES,
+  JOB_RESULT_FILE_LIMITS,
+  JOB_RESULTS_MAX_BYTES,
+  jobResultsUpperBound,
+} from '@campus/application-contracts';
+import {
   createJobFileStore,
   jobConfigPath,
   type JobFileStore,
 } from '@campus/job-files';
-import type { SessionResponse } from '@campus/application-contracts';
 import { z } from 'zod';
 import type { OrchestrationService } from '../orchestration/orchestration.service';
 import type { JobsDatabase } from './jobs';
@@ -24,14 +29,48 @@ import { JOB_WORKFLOWS } from './job-workflows';
  *
  * The file holds the job metadata and the job data, and every step reads it. Kestra receives the
  * three identities only (design 6.4).
+ *
+ * Slice 6a splits the path into `create` on a caller's transaction client, the jobConfig write,
+ * and the launch. `start` stays their composition (slice 6a scope item 9), and the confirmation
+ * switch runs `create` inside its own transaction.
  */
 
-/** The jobConfig size cap of the step frame (`worker/src/job-steps.ts`, design 5.3). */
-const maximumJobConfigBytes = 64 * 1024 * 1024;
+/**
+ * The jobConfig size cap of the step frame (`worker/src/job-steps.ts`, design 5.3). Review round 1
+ * R4: the old 64 MiB cap refused a supported preview after its confirmation committed. The cap is
+ * now the largest one-batch input of the shared contracts, so the API writer and the worker reader
+ * derive it from one place and a raised bound moves both together (the precedent of the batch input
+ * bound, `api/src/app/jobs/job-planner.ts:163`). A confirmation above it is refused before the job
+ * row commits.
+ */
+export const MAXIMUM_JOB_CONFIG_BYTES = JOB_BATCH_INPUT_MAX_BYTES;
+
+/**
+ * The largest item count of one start. The confirmation builds one item per eligible target,
+ * so the job data never holds more items than the shared job result bound permits.
+ */
+export const MAXIMUM_JOB_ITEMS = JOB_RESULT_FILE_LIMITS.items;
+
+/**
+ * The aggregate results-file cap of the step frame (`worker/src/job-steps.ts`, design 5.6;
+ * review rounds 3 R4c and 4 R4d). The frame serializes the whole document into one string, so the
+ * cap is the string capacity of the runtime rather than a larger arithmetic bound, and the
+ * confirmation refuses a start whose own bound exceeds it before the job row.
+ */
+export const MAXIMUM_JOB_RESULTS_BYTES = JOB_RESULTS_MAX_BYTES;
+
+/**
+ * The principal of one start, as a route holds it. `cc.create_job` reads the ID and the permission
+ * version only, so a confirmation switch passes the two values of its own request.
+ */
+export interface JobStartSession {
+  identity: { id: string; permissionVersion: number };
+}
 
 /** The request of one job start. */
 export interface JobStartInput {
-  session: SessionResponse;
+  /** The principal that creates the job. `cc.create_job` holds the authority check. */
+  session: JobStartSession;
   customerId: string;
   type: string;
   options: Record<string, unknown>;
@@ -42,6 +81,15 @@ export interface JobStartInput {
   action?: string | null;
   targetOrgUnitPaths: readonly string[] | null;
   correlationId: string;
+}
+
+/** The job row of one `cc.create_job` call, before its jobConfig exists. */
+export interface JobCreation {
+  jobId: string;
+  displayId: string;
+  batchSize: number;
+  createdAt: string;
+  batchConcurrency: number;
 }
 
 /** The answer of one job start. */
@@ -61,6 +109,18 @@ export interface JobStartOptions {
   /** The workflow of each job type. The production registry is empty. */
   workflows?: ReadonlyMap<string, string>;
   store?: (location: string) => Promise<JobFileStore>;
+  /** The jobConfig cap. A test lowers it; the production default is the shared contract bound. */
+  maximumJobConfigBytes?: number;
+  /** The aggregate results cap. A test lowers it; the default is the frame's shared bound. */
+  maximumJobResultsBytes?: number;
+}
+
+/** One query surface, so `create` runs on the caller's transaction client. */
+export interface JobCreateClient {
+  query(
+    text: string,
+    values?: unknown[],
+  ): Promise<{ rows: Record<string, unknown>[] }>;
 }
 
 /** The answer row of `cc.create_job`. */
@@ -74,11 +134,17 @@ const createJobAnswer = z.object({
 
 /** The accepted input of one start. */
 const startInput = z.object({
+  session: z.object({
+    identity: z.object({
+      id: z.uuid(),
+      permissionVersion: z.number().int().min(1),
+    }),
+  }),
   customerId: z.string().regex(/^[A-Za-z0-9_-]{1,128}$/),
   type: z.string().min(1).max(64),
   options: z.record(z.string(), z.unknown()),
   data: z.record(z.string(), z.unknown()),
-  targetCount: z.number().int().min(1).max(100_000).nullable(),
+  targetCount: z.number().int().min(1).max(MAXIMUM_JOB_ITEMS).nullable(),
   action: z
     .string()
     .regex(/^[a-z][a-z-]{0,63}$/)
@@ -119,6 +185,17 @@ function translateCreate(error: unknown): never {
   );
 }
 
+/**
+ * The items of one job data object: the elements of its item arrays. A type names one key that
+ * holds the items of the job (`{ devices: [...] }`), and every result entry repeats one item.
+ */
+function dataItems(data: Record<string, unknown>): unknown[] {
+  const items: unknown[] = [];
+  for (const value of Object.values(data))
+    if (Array.isArray(value)) for (const item of value) items.push(item);
+  return items;
+}
+
 export class JobStart {
   private readonly database: JobsDatabase;
   private readonly orchestration: Pick<
@@ -129,6 +206,10 @@ export class JobStart {
   private readonly installerBatchConcurrency: number | null;
   private readonly workflows: ReadonlyMap<string, string>;
   private readonly store: (location: string) => Promise<JobFileStore>;
+  /** The cap of one jobConfig write and read. The confirmation checks it before its commit. */
+  readonly maximumJobConfigBytes: number;
+  /** The cap of the aggregate results file that the frame writes for this start. */
+  readonly maximumJobResultsBytes: number;
 
   constructor(options: JobStartOptions) {
     this.database = options.database;
@@ -138,6 +219,10 @@ export class JobStart {
     this.workflows = options.workflows ?? JOB_WORKFLOWS;
     this.store =
       options.store ?? ((location) => createJobFileStore({ location }));
+    this.maximumJobConfigBytes =
+      options.maximumJobConfigBytes ?? MAXIMUM_JOB_CONFIG_BYTES;
+    this.maximumJobResultsBytes =
+      options.maximumJobResultsBytes ?? MAXIMUM_JOB_RESULTS_BYTES;
   }
 
   /**
@@ -145,6 +230,18 @@ export class JobStart {
    * unregistered type answers 409 before any call, so it writes no file and starts no execution.
    */
   async start(input: JobStartInput): Promise<JobStartAnswer> {
+    const creation = await this.create(this.database.connection, input);
+    return await this.launch(creation, input);
+  }
+
+  /**
+   * The one `cc.create_job` call of a start, on the caller's client. A confirmation switch runs it
+   * in its own transaction, so its job row commits or rolls back with the preview link.
+   */
+  async create(
+    client: JobCreateClient,
+    input: JobStartInput,
+  ): Promise<JobCreation> {
     const values = startInput.safeParse(input);
     if (!values.success)
       throw new BadRequestException({ reason: 'invalid-job' });
@@ -154,8 +251,10 @@ export class JobStart {
       throw new ConflictException({ reason: 'job-type-unavailable' });
     const jobId = randomUUID();
     // The job row comes first, because a refused person writes no file (guard G9).
-    const row = await this.create(
-      input.session,
+    const row = await this.createRow(
+      client,
+      input.session.identity.id,
+      input.session.identity.permissionVersion,
       jobId,
       parsed.type,
       workflow,
@@ -165,19 +264,37 @@ export class JobStart {
       parsed.targetOrgUnitPaths,
       parsed.correlationId,
     );
-    await this.writeConfig(jobId, row, parsed, input.session);
+    return { jobId, ...row };
+  }
+
+  /**
+   * The jobConfig write and the Kestra start of one created job. It follows the commit of
+   * `create`, and a fault answers as the start path always answers it: 503, and the row keeps no
+   * execution (slice 5 ruling 7).
+   */
+  async launch(
+    creation: JobCreation,
+    input: JobStartInput,
+  ): Promise<JobStartAnswer> {
+    await this.writeConfig(creation, input);
     const kestraExecutionId = await this.startExecution(
-      parsed.customerId,
-      jobId,
-      parsed.correlationId,
-      row.batchConcurrency,
+      input.customerId,
+      creation.jobId,
+      input.correlationId,
+      creation.batchConcurrency,
     );
-    return { jobId, displayId: row.displayId, kestraExecutionId };
+    return {
+      jobId: creation.jobId,
+      displayId: creation.displayId,
+      kestraExecutionId,
+    };
   }
 
   /** The one `cc.create_job` call of a start. */
-  private async create(
-    session: SessionResponse,
+  private async createRow(
+    client: JobCreateClient,
+    actorId: string,
+    permissionVersion: number,
     jobId: string,
     type: string,
     workflow: string,
@@ -186,15 +303,15 @@ export class JobStart {
     action: string | null,
     targetOrgUnitPaths: readonly string[] | null,
     correlationId: string,
-  ) {
+  ): Promise<Omit<JobCreation, 'jobId'>> {
     let rows: Record<string, unknown>[];
     try {
       rows = (
-        await this.database.connection.query(
+        await client.query(
           'SELECT cc.create_job($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) AS result',
           [
-            session.identity.id,
-            session.identity.permissionVersion,
+            actorId,
+            permissionVersion,
             customerId,
             jobId,
             type,
@@ -215,33 +332,34 @@ export class JobStart {
       throw new ServiceUnavailableException({
         reason: 'job-store-unavailable',
       });
-    return answer.data;
+    return {
+      displayId: answer.data.displayId,
+      batchSize: answer.data.batchSize,
+      createdAt: answer.data.createdAt,
+      batchConcurrency: answer.data.batchConcurrency,
+    };
   }
 
-  /** The one jobConfig write of a start, under the cap of the step frame (design 5.3). */
+  /**
+   * The one jobConfig write of a start, under the cap of the step frame (design 5.3). A fault after
+   * the commit answers 503, as the start path always answers it.
+   */
   private async writeConfig(
-    jobId: string,
-    row: z.infer<typeof createJobAnswer>,
-    values: z.infer<typeof startInput>,
-    session: SessionResponse,
+    creation: JobCreation,
+    input: JobStartInput,
   ): Promise<void> {
     try {
       await (
         await this.store(this.location)
       ).writeJson(
-        jobConfigPath(jobId),
-        {
-          type: values.type,
-          createdBy: session.identity.id,
-          createdOn: row.createdAt,
-          options: values.options,
-          data: values.data,
-          jobId,
-          customerId: values.customerId,
-          batchSize: row.batchSize,
-          correlationId: values.correlationId,
-        },
-        maximumJobConfigBytes,
+        jobConfigPath(creation.jobId),
+        this.configOf(
+          creation.createdAt,
+          input,
+          creation.jobId,
+          creation.batchSize,
+        ),
+        this.maximumJobConfigBytes,
       );
     } catch (error) {
       throw new ServiceUnavailableException(
@@ -249,6 +367,63 @@ export class JobStart {
         { cause: error },
       );
     }
+  }
+
+  /**
+   * The design 5.3 jobConfig object of one start. The capacity check and the write read this one
+   * function, so the keys and the values never diverge.
+   */
+  configOf(
+    createdOn: string,
+    input: JobStartInput,
+    jobId: string,
+    batchSize: number,
+  ): Record<string, unknown> {
+    return {
+      type: input.type,
+      createdBy: input.session.identity.id,
+      createdOn,
+      options: input.options,
+      data: input.data,
+      jobId,
+      customerId: input.customerId,
+      batchSize,
+      correlationId: input.correlationId,
+    };
+  }
+
+  /**
+   * The UTF-8 byte size of the jobConfig that `launch` writes, including the newline of
+   * `writeJson` (review round 2 R4a). A caller without the created row passes the widest job ID
+   * and batch size, so the answer is an upper bound of the real file. The created time of
+   * `cc.create_job` is the 24-character ISO form, so a sample of that width is exact for its
+   * variable part.
+   */
+  jobConfigBytes(input: JobStartInput, createdOn: string): number {
+    return Buffer.byteLength(
+      `${JSON.stringify(this.configOf(createdOn, input, '0'.repeat(36), 1000))}\n`,
+      'utf8',
+    );
+  }
+
+  /**
+   * The largest aggregate results file that this start can write, in encoded bytes (design 5.6;
+   * review rounds 3 R4c and 4 R4d). The frame writes one result entry per admitted item. A success
+   * entry repeats its item's values and adds the observation stamp; a failure entry holds the
+   * bounded reason strings only. This measure charges the larger shape of every item, so the sum
+   * bounds the document. The confirmation refuses a start above `maximumJobResultsBytes` before
+   * the job row and the preview link.
+   */
+  resultBytesUpperBound(input: JobStartInput): number {
+    const items = dataItems(input.data);
+    if (items.length > 0) return jobResultsUpperBound(items);
+    // A type whose data holds no item array has no per-item result. The engine reads the widest
+    // failure entry for each admitted item, so the answer stays an upper bound.
+    const count = input.targetCount ?? MAXIMUM_JOB_ITEMS;
+    return (
+      JOB_RESULT_FILE_LIMITS.envelopeBytes +
+      count * JOB_RESULT_FILE_LIMITS.failureEntryBytes
+    );
   }
 
   /** The one Kestra start of a start. A fault answers 503 and leaves the row. */

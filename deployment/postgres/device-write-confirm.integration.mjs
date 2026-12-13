@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { chmod, mkdtemp, readdir, rm } from 'node:fs/promises';
+import { chmod, mkdtemp, readdir, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -50,8 +50,10 @@ export async function qualifyDeviceWriteConfirm({
     { deviceDescriptor },
     { DeviceWriteConfirm },
     { JobPlanner },
+    { JobStart },
     { JobService },
     { DeviceImportExecute },
+    { createJobFileStore },
     { createArtifactStore },
   ] = await Promise.all([
     load('api/src/app/devices/device-updates.ts'),
@@ -60,8 +62,10 @@ export async function qualifyDeviceWriteConfirm({
     load('api/src/app/devices/device-query.ts'),
     load('api/src/app/devices/device-write-confirm.ts'),
     load('api/src/app/jobs/job-planner.ts'),
+    load('api/src/app/jobs/job-start.ts'),
     load('api/src/app/jobs/job-service.ts'),
     load('api/src/app/devices/device-import-execute.ts'),
+    load('libs/job-files/src/index.ts'),
     load('deployment/storage/index.mjs'),
   ]);
   const connection = (
@@ -201,10 +205,43 @@ export async function qualifyDeviceWriteConfirm({
   });
   const database = databaseFor(runtime);
   const planner = new JobPlanner(plannerStorage);
+  // Slice 6a: the update and status confirmations start the generic execution workflow through
+  // `JobStart`. The double records the start and can fail it, and no flow runs.
+  const executionStarts = [];
+  let executionStartFails = false;
+  // The failing store answers a write fault, so the suite can prove the post-commit 503 of a job
+  // whose jobConfig never lands (slice 5 ruling 7).
+  let failingStore = false;
+  const jobStart = new JobStart({
+    database,
+    orchestration: {
+      startJobExecution: async (input) => {
+        if (executionStartFails)
+          throw new Error('The orchestration is unavailable.');
+        executionStarts.push(input);
+        return `kestra-${randomUUID()}`;
+      },
+    },
+    location: artifactDirectory,
+    installerBatchConcurrency: null,
+    workflows: new Map([
+      ['deviceUpdate', 'job_execution'],
+      ['deviceStatus', 'job_execution'],
+    ]),
+    store: async (location) =>
+      failingStore
+        ? {
+            writeJson: async () => {
+              throw new Error('The job store is unavailable.');
+            },
+          }
+        : createJobFileStore({ location }),
+  });
   const confirmations = new DeviceWriteConfirm(
     database,
     planner,
     plannerStorage,
+    jobStart,
   );
   const updates = new DeviceUpdates(database, cache, confirmations);
   const actions = new DeviceActions(database, cache, confirmations);
@@ -253,6 +290,22 @@ export async function qualifyDeviceWriteConfirm({
           [previewId],
         )
       ).rows[0].count,
+    );
+  // Slice 6a links the preview to its job with `p.job_id`; no `cc.device_update_jobs` row exists.
+  const newJobRows = async (previewId) =>
+    (
+      await migrator.query(
+        `SELECT j.* FROM cc.jobs j JOIN cc.device_update_previews p ON p.job_id=j.job_id
+          WHERE p.preview_id=$1`,
+        [previewId],
+      )
+    ).rows;
+  const jobConfigOf = async (jobId) =>
+    JSON.parse(
+      await readFile(
+        join(artifactDirectory, 'jobs', jobId, 'jobConfig.json'),
+        'utf8',
+      ),
     );
   /**
    * Save one job-settings revision with the batch concurrency that a check needs. Earlier suites
@@ -445,7 +498,7 @@ export async function qualifyDeviceWriteConfirm({
     let preview;
     let receipt;
     await check(
-      'B9c an update confirmation creates one running pipeline job with its batches',
+      'B9c an update confirmation creates one accepted deviceUpdate job and starts its execution',
       async () => {
         preview = await updates.preview(session, current, {
           ...key,
@@ -454,7 +507,8 @@ export async function qualifyDeviceWriteConfirm({
           ],
         });
         assert.equal(preview.eligible, 3);
-        const before = stagings.length;
+        const beforeStagings = stagings.length;
+        const beforeStarts = executionStarts.length;
         const answer = await updates.confirm(
           session,
           current,
@@ -468,52 +522,58 @@ export async function qualifyDeviceWriteConfirm({
         assert.equal(answer.existing, false);
         assert.equal(receipt.status, 'accepted');
         assert.equal(receipt.deviceCount, 3);
-        // The receipt counts the targets, because no operation row exists for a pipeline job.
+        // The receipt counts the targets, because no operation row exists for a job.
         assert.equal(receipt.updateCount, 3);
-        const rows = await jobRows(preview.previewId);
+        const rows = await newJobRows(preview.previewId);
         assert.equal(rows.length, 1);
         assert.equal(rows[0].kind, 'device-update');
-        assert.equal(rows[0].status, 'running');
+        assert.equal(rows[0].type, 'deviceUpdate');
+        assert.equal(rows[0].workflow, 'job_execution');
+        assert.equal(rows[0].status, 'accepted');
         assert.equal(Number(rows[0].target_count), 3);
-        assert.equal(Number(rows[0].batch_count), 1);
-        const batches = (
-          await migrator.query(
-            'SELECT * FROM cc.job_batches WHERE job_id=$1 ORDER BY batch',
-            [rows[0].job_id],
-          )
-        ).rows;
-        assert.equal(batches.length, 1);
-        assert.equal(batches[0].status, 'pending');
-        assert.equal(Number(batches[0].item_count), 3);
-        assert.ok(batches[0].input_artifact_id);
-        assert.equal(
-          (
-            await migrator.query(
-              'SELECT count(*) AS count FROM cc.job_audit_files WHERE job_id=$1',
-              [rows[0].job_id],
-            )
-          ).rows[0].count,
-          '2',
-        );
-        const manifest = (
-          await migrator.query('SELECT * FROM cc.artifacts WHERE id=$1', [
-            rows[0].manifest_artifact_id,
-          ])
-        ).rows[0];
-        assert.equal(manifest.publication_state, 'ready');
-        assert.equal(Number(manifest.reference_count), 1);
-        assert.equal(manifest.job_id, rows[0].job_id);
-        // The plan staged one input file and the job manifest.
-        assert.equal(stagings.length - before, 2);
-        // The planner drops the preview targets last.
-        assert.equal(await targetCount(preview.previewId), 0);
+        assert.equal(rows[0].batch_count, null);
+        // Slice 6a writes no old-model row, so nothing but the job and its file hold the plan.
+        for (const table of [
+          'cc.job_batches',
+          'cc.device_update_jobs',
+          'cc.job_audit_files',
+        ]) {
+          assert.equal(
+            (
+              await migrator.query(
+                `SELECT count(*)::integer AS count FROM ${table} WHERE job_id=$1`,
+                [rows[0].job_id],
+              )
+            ).rows[0].count,
+            0,
+            `${table} holds no row of the new model.`,
+          );
+        }
+        // The confirmation stages no artifact. The job file store holds the one jobConfig.
+        assert.equal(stagings.length, beforeStagings);
+        const config = await jobConfigOf(rows[0].job_id);
+        assert.equal(config.type, 'deviceUpdate');
+        assert.equal(config.createdBy, actor);
+        assert.equal(config.batchSize, 500);
+        assert.equal(config.options.roundSize, 250);
+        assert.deepEqual(config.data.devices.at(0), {
+          'b9c-a': {
+            annotatedLocation: { before: null, requested: 'Room 9' },
+          },
+        });
+        // The start takes the job identity only, and it happens once.
+        assert.equal(executionStarts.length, beforeStarts + 1);
+        assert.equal(executionStarts.at(-1).jobId, rows[0].job_id);
+        // The preview keeps its frozen targets.
+        assert.equal(await targetCount(preview.previewId), 3);
       },
     );
 
     await check(
-      'B9c a repeated confirmation answers the stored receipt and stages nothing',
+      'B9c a repeated confirmation answers the stored receipt and starts nothing',
       async () => {
-        const before = stagings.length;
+        const beforeStagings = stagings.length;
+        const beforeStarts = executionStarts.length;
         const answer = await updates.confirm(
           session,
           current,
@@ -525,8 +585,10 @@ export async function qualifyDeviceWriteConfirm({
         );
         assert.equal(answer.existing, true);
         assert.equal(answer.receipt.jobId, receipt.jobId);
-        assert.equal(stagings.length, before);
-        assert.equal((await jobRows(preview.previewId)).length, 1);
+        assert.equal(stagings.length, beforeStagings);
+        // Slice 6a launches once, at the confirmation that creates the job.
+        assert.equal(executionStarts.length, beforeStarts);
+        assert.equal((await newJobRows(preview.previewId)).length, 1);
       },
     );
 
@@ -564,7 +626,7 @@ export async function qualifyDeviceWriteConfirm({
     );
 
     await check(
-      'B9c a trimmed Deprovision phrase creates a pipeline status job',
+      'B9c a trimmed Deprovision phrase creates an accepted deviceStatus job',
       async () => {
         const action = await actions.preview(
           session,
@@ -574,6 +636,7 @@ export async function qualifyDeviceWriteConfirm({
           undefined,
           'DEPROVISION_REASON_RETIRING_DEVICE',
         );
+        const beforeStarts = executionStarts.length;
         const answer = await actions.confirm(
           session,
           current,
@@ -587,11 +650,28 @@ export async function qualifyDeviceWriteConfirm({
         );
         assert.equal(answer.existing, false);
         assert.equal(answer.receipt.status, 'accepted');
-        const rows = await jobRows(action.previewId);
+        const rows = await newJobRows(action.previewId);
         assert.equal(rows.length, 1);
         assert.equal(rows[0].kind, 'device-status');
-        assert.equal(rows[0].status, 'running');
-        assert.equal(await targetCount(action.previewId), 0);
+        assert.equal(rows[0].type, 'deviceStatus');
+        assert.equal(rows[0].workflow, 'job_execution');
+        assert.equal(rows[0].status, 'accepted');
+        assert.equal(rows[0].action, 'deprovision');
+        // The jobConfig names the status change and its reason, and no other value.
+        const config = await jobConfigOf(rows[0].job_id);
+        assert.equal(config.type, 'deviceStatus');
+        assert.deepEqual(config.options, {
+          action: 'deprovision',
+          deprovisionReason: 'DEPROVISION_REASON_RETIRING_DEVICE',
+          roundSize: 250,
+        });
+        assert.deepEqual(config.data.devices.at(0), {
+          'b9c-a': { status: { before: 'ACTIVE' } },
+        });
+        assert.equal(executionStarts.length, beforeStarts + 1);
+        assert.equal(executionStarts.at(-1).jobId, rows[0].job_id);
+        // The preview keeps its frozen targets, as the update path does.
+        assert.equal(await targetCount(action.previewId), 3);
       },
     );
 
@@ -642,16 +722,19 @@ export async function qualifyDeviceWriteConfirm({
           undefined,
           'DEPROVISION_REASON_RETIRING_DEVICE',
         );
-        const before = stagings.length;
-        // The access change commits while the confirmation transaction holds the preview row. The
-        // finish check reads the principal row again and refuses.
-        setStageHook(async (index) => {
-          if (index === 0)
-            await migrator.query(
-              'UPDATE cc.application_principals SET permission_version=2 WHERE id=$1',
-              [actor],
-            );
-        });
+        // Slice 6a: the status confirmation writes no plan file, so the access change is injected by a
+        // trigger that bumps the principal version when `cc.create_job` inserts the row. The finish
+        // check reads the principal row again and refuses, and the transaction rolls the job back.
+        await migrator.query(`
+          CREATE FUNCTION cc.b9c_bump_actor() RETURNS trigger LANGUAGE plpgsql AS $$
+          BEGIN
+            UPDATE cc.application_principals SET permission_version=permission_version+1
+              WHERE id=NEW.requested_by;
+            RETURN NEW;
+          END $$;
+          CREATE TRIGGER b9c_bump_actor AFTER INSERT ON cc.jobs
+            FOR EACH ROW EXECUTE FUNCTION cc.b9c_bump_actor();
+        `);
         try {
           await rejects(
             actions.confirm(
@@ -669,36 +752,24 @@ export async function qualifyDeviceWriteConfirm({
             'permission-changed',
           );
         } finally {
-          setStageHook(null);
+          await migrator.query(
+            'DROP TRIGGER b9c_bump_actor ON cc.jobs; DROP FUNCTION cc.b9c_bump_actor();',
+          );
           await migrator.query(
             'UPDATE cc.application_principals SET permission_version=1 WHERE id=$1',
             [actor],
           );
         }
-        const staged = stagings.slice(before);
-        // The plan staged the batch input and the job manifest before the refusal.
-        assert.equal(staged.length, 2);
-        // The transaction rolled back every job row, and each staged file left the store.
+        // The transaction rolled back the job and its link, and it staged no file.
+        assert.equal((await newJobRows(action.previewId)).length, 0);
         assert.equal((await jobRows(action.previewId)).length, 0);
-        for (const descriptor of staged) {
-          assert.equal(
-            (
-              await migrator.query(
-                'SELECT count(*) AS count FROM cc.artifacts WHERE id=$1',
-                [descriptor.artifactId],
-              )
-            ).rows[0].count,
-            '0',
-          );
-          assert.deepEqual(await filesOf(descriptor.artifactId), []);
-        }
         // The targets stay, because the finished confirmation never committed.
         assert.equal(await targetCount(action.previewId), 3);
       },
     );
 
     await check(
-      'B9c a storage failure fails the confirmation and discards the files it staged',
+      'R5: a grant revoked after cc.create_job refuses at the finish check',
       async () => {
         const action = await actions.preview(
           session,
@@ -708,13 +779,220 @@ export async function qualifyDeviceWriteConfirm({
           undefined,
           'DEPROVISION_REASON_RETIRING_DEVICE',
         );
-        const before = stagings.length;
-        setStageHook(async (index) => {
-          if (index === 1)
-            throw new Error('The artifact store is unavailable.');
-        });
+        // The trigger holds the confirmation inside `cc.create_job` after the job row insert. A
+        // second session then revokes the bulk-action grant and commits, and the finish check must
+        // read the committed grant again (review round 1 R5).
+        const lockKey = 918273645;
+        const grant = (
+          await migrator.query(
+            'SELECT scope FROM cc.application_grants WHERE principal_id=$1 AND action=$2',
+            [actor, 'devices:bulk-actions'],
+          )
+        ).rows[0];
+        assert.ok(grant, 'the fixture holds the bulk-action grant');
+        const holder = await connect('cc-migrator', 'cc-app');
+        let released = false;
+        const jobsBefore = await readdir(join(artifactDirectory, 'jobs')).catch(
+          () => [],
+        );
+        const beforeStarts = executionStarts.length;
+        await holder.query('SELECT pg_advisory_lock($1::bigint)', [lockKey]);
+        await migrator.query(`
+          CREATE FUNCTION cc.b9c_hold_job_insert() RETURNS trigger LANGUAGE plpgsql AS $$
+          BEGIN
+            PERFORM pg_advisory_xact_lock(918273645);
+            RETURN NEW;
+          END $$;
+          CREATE TRIGGER b9c_hold_job_insert AFTER INSERT ON cc.jobs
+            FOR EACH ROW EXECUTE FUNCTION cc.b9c_hold_job_insert();
+        `);
         try {
-          await assert.rejects(
+          // Catch the promise at once, so a failure before the wait is still the assertion.
+          const pending = actions
+            .confirm(
+              session,
+              current,
+              action.previewId,
+              {
+                manifestDigest: action.manifestDigest,
+                acknowledged: true,
+                typedPhrase: 'DEPROVISION',
+              },
+              ['disable', 'reenable', 'deprovision'],
+            )
+            .then(
+              (value) => ({ value, error: null }),
+              (error) => ({ value: null, error }),
+            );
+          let waiting = 0;
+          for (let attempt = 0; attempt < 500 && waiting === 0; attempt += 1) {
+            waiting = (
+              await migrator.query(
+                `SELECT count(*)::integer AS count FROM pg_locks
+                  WHERE locktype='advisory' AND objid::bigint=$1::bigint AND NOT granted`,
+                [lockKey],
+              )
+            ).rows[0].count;
+            if (waiting === 0)
+              await new Promise((resolve) => setTimeout(resolve, 20));
+          }
+          assert.equal(
+            waiting,
+            1,
+            'the confirmation waits after cc.create_job',
+          );
+          // The second session commits the revocation while the confirmation holds its locks.
+          await migrator.query(
+            'DELETE FROM cc.application_grants WHERE principal_id=$1 AND action=$2',
+            [actor, 'devices:bulk-actions'],
+          );
+          await holder.query('SELECT pg_advisory_unlock($1::bigint)', [
+            lockKey,
+          ]);
+          released = true;
+          const outcome = await pending;
+          assert.equal(outcome.error?.getStatus?.(), 409);
+          assert.equal(
+            outcome.error?.getResponse?.().reason,
+            'permission-changed',
+          );
+        } finally {
+          if (!released)
+            await holder
+              .query('SELECT pg_advisory_unlock($1::bigint)', [lockKey])
+              .catch(() => undefined);
+          await holder.end().catch(() => undefined);
+          await migrator
+            .query(
+              'DROP TRIGGER b9c_hold_job_insert ON cc.jobs; DROP FUNCTION cc.b9c_hold_job_insert();',
+            )
+            .catch(() => undefined);
+          await migrator
+            .query(
+              `INSERT INTO cc.application_grants(principal_id,action,scope)
+               VALUES($1,$2,$3::jsonb) ON CONFLICT DO NOTHING`,
+              [actor, 'devices:bulk-actions', JSON.stringify(grant.scope)],
+            )
+            .catch(() => undefined);
+        }
+        // The finish refusal rolled back the job row, the link, the file, and the start.
+        assert.equal((await newJobRows(action.previewId)).length, 0);
+        assert.equal(
+          (
+            await migrator.query(
+              'SELECT job_id FROM cc.device_update_previews WHERE preview_id=$1',
+              [action.previewId],
+            )
+          ).rows[0].job_id,
+          null,
+        );
+        assert.equal(executionStarts.length, beforeStarts);
+        assert.deepEqual(
+          (
+            await readdir(join(artifactDirectory, 'jobs')).catch(() => [])
+          ).sort(),
+          jobsBefore.sort(),
+          'the refused confirmation writes no job folder',
+        );
+      },
+    );
+
+    await check(
+      'R5: the same wait with a kept grant confirms and starts once',
+      async () => {
+        const action = await actions.preview(
+          session,
+          current,
+          'deprovision',
+          key,
+          undefined,
+          'DEPROVISION_REASON_RETIRING_DEVICE',
+        );
+        const lockKey = 918273645;
+        const holder = await connect('cc-migrator', 'cc-app');
+        let released = false;
+        const beforeStarts = executionStarts.length;
+        await holder.query('SELECT pg_advisory_lock($1::bigint)', [lockKey]);
+        await migrator.query(`
+          CREATE FUNCTION cc.b9c_hold_job_insert() RETURNS trigger LANGUAGE plpgsql AS $$
+          BEGIN
+            PERFORM pg_advisory_xact_lock(918273645);
+            RETURN NEW;
+          END $$;
+          CREATE TRIGGER b9c_hold_job_insert AFTER INSERT ON cc.jobs
+            FOR EACH ROW EXECUTE FUNCTION cc.b9c_hold_job_insert();
+        `);
+        try {
+          const pending = actions
+            .confirm(
+              session,
+              current,
+              action.previewId,
+              {
+                manifestDigest: action.manifestDigest,
+                acknowledged: true,
+                typedPhrase: 'DEPROVISION',
+              },
+              ['disable', 'reenable', 'deprovision'],
+            )
+            .then(
+              (value) => ({ value, error: null }),
+              (error) => ({ value: null, error }),
+            );
+          let waiting = 0;
+          for (let attempt = 0; attempt < 500 && waiting === 0; attempt += 1) {
+            waiting = (
+              await migrator.query(
+                `SELECT count(*)::integer AS count FROM pg_locks
+                  WHERE locktype='advisory' AND objid::bigint=$1::bigint AND NOT granted`,
+                [lockKey],
+              )
+            ).rows[0].count;
+            if (waiting === 0)
+              await new Promise((resolve) => setTimeout(resolve, 20));
+          }
+          assert.equal(waiting, 1, 'the control waits after cc.create_job');
+          await holder.query('SELECT pg_advisory_unlock($1::bigint)', [
+            lockKey,
+          ]);
+          released = true;
+          const outcome = await pending;
+          assert.equal(outcome.error, null);
+          assert.equal(outcome.value.existing, false);
+        } finally {
+          if (!released)
+            await holder
+              .query('SELECT pg_advisory_unlock($1::bigint)', [lockKey])
+              .catch(() => undefined);
+          await holder.end().catch(() => undefined);
+          await migrator
+            .query(
+              'DROP TRIGGER b9c_hold_job_insert ON cc.jobs; DROP FUNCTION cc.b9c_hold_job_insert();',
+            )
+            .catch(() => undefined);
+        }
+        assert.equal((await newJobRows(action.previewId)).length, 1);
+        assert.equal(executionStarts.length, beforeStarts + 1);
+      },
+    );
+
+    await check(
+      'B9c a job file failure answers 503 and keeps the row without an execution',
+      async () => {
+        const action = await actions.preview(
+          session,
+          current,
+          'deprovision',
+          key,
+          undefined,
+          'DEPROVISION_REASON_RETIRING_DEVICE',
+        );
+        const beforeStarts = executionStarts.length;
+        // The faulty store answers after the commit, so the confirmation answers 503 and the job
+        // row stays accepted with no execution and no file (slice 5 ruling 7).
+        failingStore = true;
+        try {
+          await rejects(
             actions.confirm(
               session,
               current,
@@ -726,21 +1004,38 @@ export async function qualifyDeviceWriteConfirm({
               },
               ['disable', 'reenable', 'deprovision'],
             ),
-            /artifact store is unavailable/,
+            503,
+            'job-store-unavailable',
           );
         } finally {
-          setStageHook(null);
+          failingStore = false;
         }
-        const staged = stagings.slice(before);
-        assert.equal(staged.length, 1);
-        assert.equal((await jobRows(action.previewId)).length, 0);
-        assert.deepEqual(await filesOf(staged[0].artifactId), []);
+        const rows = await newJobRows(action.previewId);
+        assert.equal(rows.length, 1);
+        assert.equal(rows[0].status, 'accepted');
+        assert.equal(
+          (
+            await migrator.query(
+              'SELECT count(*)::integer AS count FROM cc.job_executions WHERE job_id=$1',
+              [rows[0].job_id],
+            )
+          ).rows[0].count,
+          0,
+        );
+        assert.equal(executionStarts.length, beforeStarts);
+        assert.deepEqual(
+          (await readdir(join(artifactDirectory, 'jobs'))).filter(
+            (name) => name === rows[0].job_id,
+          ),
+          [],
+          'The failed jobConfig write leaves no job folder.',
+        );
         assert.equal(await targetCount(action.previewId), 3);
       },
     );
 
     await check(
-      'B9c a kept-target confirmation leaves the targets for the caller drop',
+      'B9c a kept-target confirmation keeps the targets for the caller drop',
       async () => {
         const action = await actions.preview(
           session,
@@ -772,6 +1067,7 @@ export async function qualifyDeviceWriteConfirm({
               )
             ).rows[0].count,
           );
+          // The import caller drops the targets of its own previews after the confirmation.
           await client.query(
             'SELECT cc.drop_confirmed_preview_targets($1::jsonb) AS result',
             [JSON.stringify([action.previewId])],
@@ -779,74 +1075,57 @@ export async function qualifyDeviceWriteConfirm({
         });
         assert.equal(kept, 3);
         assert.equal(await targetCount(action.previewId), 0);
-        assert.equal((await jobRows(action.previewId)).length, 1);
+        // The confirmation linked its job, and the caller drop left that job in place.
+        assert.equal((await newJobRows(action.previewId)).length, 1);
       },
     );
 
-    let dispatchedJob;
     await check(
-      'B9c the dispatcher reserves the planned batch and starts one execution',
+      'B9c the dispatcher pass leaves every new-model job alone',
       async () => {
-        dispatchedJob = (await jobRows(preview.previewId))[0];
-        // End every other pipeline job of the customer, so this check owns the free batch slots.
-        await migrator.query(
-          `UPDATE cc.jobs SET status='cancelled',cancel_requested_at=clock_timestamp(),
-             cancel_requested_by=$2
-            WHERE customer_id=$1 AND batch_count IS NOT NULL AND status='running' AND job_id<>$3`,
-          [customer, actor, dispatchedJob.job_id],
-        );
-        await migrator.query(
-          `UPDATE cc.job_batches b SET status='cancelled',close_reason='cancelled'
-             FROM cc.jobs j
-            WHERE j.job_id=b.job_id AND j.customer_id=$1 AND b.status IN ('pending','starting')
-              AND j.job_id<>$2`,
-          [customer, dispatchedJob.job_id],
-        );
-        startFails = false;
+        const job = (await newJobRows(preview.previewId))[0];
         const before = starts.length;
-        const started = await jobs.dispatchBatches(customer);
-        assert.ok(started >= 1);
-        const startedInputs = starts
-          .slice(before)
-          .filter((input) => input.jobId === dispatchedJob.job_id);
-        assert.equal(startedInputs.length, 1);
-        assert.equal(startedInputs[0].kind, 'device-update');
-        assert.equal(startedInputs[0].batch, 0);
+        const beforeStarts = executionStarts.length;
+        await jobs.dispatchBatches(customer);
+        // A new-model job holds no `cc.job_batches` row, so the pass neither reserves nor starts
+        // one, and its row keeps the accepted status (slice 5 ruling 2).
         assert.equal(
-          startedInputs[0].inputArtifactId,
+          starts.slice(before).filter((input) => input.jobId === job.job_id)
+            .length,
+          0,
+        );
+        assert.equal(executionStarts.length, beforeStarts);
+        assert.equal(
           (
             await migrator.query(
-              'SELECT input_artifact_id FROM cc.job_batches WHERE job_id=$1 AND batch=0',
-              [dispatchedJob.job_id],
+              'SELECT count(*)::integer AS count FROM cc.job_batches WHERE job_id=$1',
+              [job.job_id],
             )
-          ).rows[0].input_artifact_id,
+          ).rows[0].count,
+          0,
         );
-        const batch = (
-          await migrator.query(
-            'SELECT * FROM cc.job_batches WHERE job_id=$1 AND batch=0',
-            [dispatchedJob.job_id],
-          )
-        ).rows[0];
-        assert.equal(batch.status, 'starting');
-        assert.ok(batch.execution_id);
-        assert.equal(batch.attempt_id, startedInputs[0].attemptId);
-        assert.ok(batch.changed_at);
+        assert.deepEqual(
+          (
+            await migrator.query(
+              'SELECT status,batch_count,batch_size FROM cc.jobs WHERE job_id=$1',
+              [job.job_id],
+            )
+          ).rows[0],
+          { status: 'accepted', batch_count: null, batch_size: 500 },
+        );
       },
     );
 
     await check(
-      'B9c two live confirmations both reserve a batch in one dispatcher pass',
+      'B9c an update and a status confirmation each start one execution',
       async () => {
-        // Two free batch slots, and no other pipeline job of the customer in the pass. Both jobs
-        // under test stay live, so the pass must reserve one batch of each (J1, J10).
-        await ensureConcurrency(4);
-        await cancelOtherPipelineJobs();
         const updatePreview = await updates.preview(session, current, {
           ...key,
           changes: [
             { field: 'annotatedLocation', mode: 'replace', value: 'Room 9' },
           ],
         });
+        const before = executionStarts.length;
         const updateAnswer = await updates.confirm(
           session,
           current,
@@ -872,88 +1151,70 @@ export async function qualifyDeviceWriteConfirm({
           },
           ['disable', 'reenable', 'deprovision'],
         );
-        startFails = false;
-        const before = starts.length;
-        const started = await jobs.dispatchBatches(customer);
-        const inputs = starts.slice(before);
-        const updateInputs = inputs.filter(
-          (input) => input.jobId === updateAnswer.receipt.jobId,
-        );
-        const statusInputs = inputs.filter(
-          (input) => input.jobId === statusAnswer.receipt.jobId,
-        );
-        assert.equal(started, 2, 'One pass reserves both confirmed jobs.');
-        assert.equal(updateInputs.length, 1);
-        assert.equal(statusInputs.length, 1);
-        assert.equal(updateInputs[0].kind, 'device-update');
-        assert.equal(statusInputs[0].kind, 'device-status');
-        for (const input of [updateInputs[0], statusInputs[0]]) {
-          const batch = (
-            await migrator.query(
-              'SELECT * FROM cc.job_batches WHERE job_id=$1 AND batch=$2',
-              [input.jobId, input.batch],
-            )
-          ).rows[0];
-          assert.equal(batch.status, 'starting');
-          assert.ok(batch.execution_id);
-          assert.equal(batch.attempt_id, input.attemptId);
+        assert.equal(executionStarts.length, before + 2);
+        for (const answer of [updateAnswer, statusAnswer]) {
+          const rows = await newJobRows(
+            answer === updateAnswer
+              ? updatePreview.previewId
+              : statusPreview.previewId,
+          );
+          assert.equal(rows.length, 1);
+          assert.equal(rows[0].job_id, answer.receipt.jobId);
+          assert.equal(rows[0].status, 'accepted');
         }
-        // Neither job finished, so both batches held a slot at the same time.
-        const live = (
-          await migrator.query(
-            `SELECT status,finished_at FROM cc.jobs
-              WHERE job_id=ANY($1::uuid[]) ORDER BY display_id`,
-            [[updateAnswer.receipt.jobId, statusAnswer.receipt.jobId]],
-          )
-        ).rows;
-        assert.equal(live.length, 2);
-        for (const row of live) {
-          assert.equal(row.status, 'running');
-          assert.equal(row.finished_at, null);
-        }
+        // Slice 6a launches once per created job, so a repeated confirmation starts nothing.
+        const again = await updates.confirm(
+          session,
+          current,
+          updatePreview.previewId,
+          {
+            manifestDigest: updatePreview.manifestDigest,
+            acknowledged: true,
+          },
+        );
+        assert.equal(again.existing, true);
+        assert.equal(again.receipt.jobId, updateAnswer.receipt.jobId);
+        assert.equal(executionStarts.length, before + 2);
       },
     );
 
     await check(
-      'B9c a failed start leaves its batch starting for the recovery pass',
+      'B9c a failed start answers 503 and leaves the accepted row without an execution',
       async () => {
-        // End the earlier jobs of this suite, so this check owns the free batch slots.
-        await migrator.query(
-          `UPDATE cc.jobs SET status='cancelled',cancel_requested_at=clock_timestamp(),
-             cancel_requested_by=$2 WHERE requested_by=$1`,
-          [actor, actor],
-        );
-        await migrator.query(
-          `UPDATE cc.job_batches b SET status='cancelled',close_reason='cancelled'
-             FROM cc.jobs j WHERE j.job_id=b.job_id AND j.requested_by=$1`,
-          [actor],
-        );
         const action = await actions.preview(session, current, 'disable', key);
-        const answer = await actions.confirm(
-          session,
-          current,
-          action.previewId,
-          { manifestDigest: action.manifestDigest, acknowledged: true },
-          ['disable', 'reenable', 'deprovision'],
-        );
-        startFails = true;
-        let started;
+        const before = executionStarts.length;
+        // The jobConfig lands before the start, so the row keeps its file and the start retries
+        // from the accepted row (slice 5 ruling 7).
+        executionStartFails = true;
         try {
-          started = await jobs.dispatchBatches(customer);
+          await rejects(
+            actions.confirm(
+              session,
+              current,
+              action.previewId,
+              { manifestDigest: action.manifestDigest, acknowledged: true },
+              ['disable', 'reenable', 'deprovision'],
+            ),
+            503,
+            'orchestration-unavailable',
+          );
         } finally {
-          startFails = false;
+          executionStartFails = false;
         }
-        assert.equal(started, 0);
-        const batch = (
-          await migrator.query('SELECT * FROM cc.job_batches WHERE job_id=$1', [
-            answer.receipt.jobId,
-          ])
-        ).rows[0];
-        // The reservation holds the slot. The start deadline returns it to pending (section 4.3).
-        assert.equal(batch.status, 'starting');
-        assert.equal(batch.execution_id, null);
-        assert.ok(batch.start_deadline_at);
-        assert.equal(Number(batch.attempt_count), 1);
+        const rows = await newJobRows(action.previewId);
+        assert.equal(rows.length, 1);
+        assert.equal(rows[0].status, 'accepted');
+        assert.equal(executionStarts.length, before);
+        assert.equal(
+          (
+            await migrator.query(
+              'SELECT count(*)::integer AS count FROM cc.job_executions WHERE job_id=$1',
+              [rows[0].job_id],
+            )
+          ).rows[0].count,
+          0,
+        );
+        assert.equal((await jobConfigOf(rows[0].job_id)).type, 'deviceStatus');
       },
     );
 
