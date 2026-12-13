@@ -1,10 +1,16 @@
 import { TestBed } from '@angular/core/testing';
+import { By } from '@angular/platform-browser';
+import { MatTooltip } from '@angular/material/tooltip';
 import { provideRouter } from '@angular/router';
 import { vi } from 'vitest';
 import type { IRowNode } from 'ag-grid-community';
 import type { UserRow } from '@campus/application-contracts';
 import { UserDetailsCell } from './user-details-cell';
 import { UserNameCell } from './user-name-cell';
+import {
+  STALE_MARKER_SHOW_DELAY_MS,
+  STALE_MARKER_TEXT,
+} from '../entity-kit/stale-marker';
 
 const row = (extra: Partial<UserRow> = {}): UserRow => ({
   userId: '110000000000000000001',
@@ -87,6 +93,54 @@ describe('the users details control', () => {
         .querySelector('button')
         ?.getAttribute('aria-label'),
     ).toBe('Open details for aaliyah.brooks@example.org');
+  });
+
+  it('draws the stroke sync icon on a stale row and names the stale state', () => {
+    TestBed.configureTestingModule({ providers: [provideRouter([])] });
+    const onDetails = vi.fn();
+    const data = row({ stale: true });
+    const fixture = TestBed.createComponent(UserDetailsCell);
+    fixture.componentInstance.agInit({
+      ...params(data),
+      onDetails,
+    } as never);
+    fixture.detectChanges();
+    const element = fixture.nativeElement as HTMLElement;
+    const button = element.querySelector('button') as HTMLButtonElement;
+    const paths = [...element.querySelectorAll('svg path')].map((path) =>
+      path.getAttribute('d'),
+    );
+    expect(paths).toContain('M4.5 12a7.5 7.5 0 0 1 12.8-5.3L19.5 9');
+    expect(paths).toContain('M19.5 12a7.5 7.5 0 0 1-12.8 5.3L4.5 15');
+    expect(element.querySelector('svg circle')).toBeNull();
+    expect(button.getAttribute('aria-label')).toBe(
+      `Open details for Aaliyah Brooks. ${STALE_MARKER_TEXT}`,
+    );
+    expect(button.getAttribute('title')).toBeNull();
+    expect(button.hasAttribute('aria-describedby')).toBe(false);
+    const tooltip = fixture.debugElement
+      .query(By.directive(MatTooltip))
+      .injector.get(MatTooltip);
+    expect(tooltip.message).toBe(STALE_MARKER_TEXT);
+    expect(tooltip.showDelay).toBe(STALE_MARKER_SHOW_DELAY_MS);
+    button.click();
+    expect(onDetails).toHaveBeenCalledTimes(1);
+    expect(onDetails).toHaveBeenCalledWith(data, node);
+  });
+
+  it('keeps the eye icon on a current row', () => {
+    TestBed.configureTestingModule({ providers: [provideRouter([])] });
+    const fixture = TestBed.createComponent(UserDetailsCell);
+    fixture.componentInstance.agInit({
+      ...params(row()),
+      onDetails: vi.fn(),
+    } as never);
+    fixture.detectChanges();
+    const element = fixture.nativeElement as HTMLElement;
+    expect(element.querySelector('svg circle')).not.toBeNull();
+    expect(element.querySelector('svg path')?.getAttribute('d')).toContain(
+      'M2.2 12s3.5-6.2 9.8-6.2',
+    );
   });
 
   it('does not open a row that holds no user', () => {

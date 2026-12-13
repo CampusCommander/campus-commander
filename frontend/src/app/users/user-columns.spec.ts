@@ -148,13 +148,22 @@ describe('the users grid columns', () => {
     expect(children.every((child) => child.sortable === false)).toBe(true);
   });
 
-  it('shows a stale name muted', () => {
+  it('marks the details cell of a stale row and leaves the name plain', () => {
     const name = flat().find((column) => column.colId === 'fullName');
-    const rule = name?.cellClassRules?.['user-stale'] as unknown as (params: {
+    expect(name?.cellClassRules?.['user-stale']).toBeUndefined();
+    expect(name?.tooltipValueGetter).toBeUndefined();
+    const details = flat().find((column) => column.colId === 'details');
+    const rule = details?.cellClassRules?.[
+      'cc-stale-cell'
+    ] as unknown as (params: {
       data: { stale: boolean };
+      node?: { group: boolean };
     }) => boolean;
-    expect(rule({ data: { stale: true } })).toBe(true);
-    expect(rule({ data: { stale: false } })).toBe(false);
+    expect(rule({ data: { stale: true }, node: { group: false } })).toBe(true);
+    expect(rule({ data: { stale: false }, node: { group: false } })).toBe(
+      false,
+    );
+    expect(rule({ data: { stale: true }, node: { group: true } })).toBe(false);
   });
 
   it('gives the details column the control that opens a user', () => {
