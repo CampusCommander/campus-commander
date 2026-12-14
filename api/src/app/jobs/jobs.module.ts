@@ -1,7 +1,6 @@
 import { Module } from '@nestjs/common';
 import { createJobFileStore } from '@campus/job-files';
 import { AuthModule } from '../auth/auth.module';
-import { CustomerTimeZoneService } from '../auth/customer-time-zone.service';
 import { CacheModule } from '../cache/cache.module';
 import { ConfigurationModule } from '../configuration/configuration.module';
 import { ConfigurationService } from '../configuration/configuration.service';
@@ -68,9 +67,8 @@ import { JobsService } from './jobs.service';
       useFactory: (
         configuration: ConfigurationService,
         database: DatabaseService,
-        timeZone: CustomerTimeZoneService,
-      ) => new JobSchedulesService(configuration, database, timeZone),
-      inject: [ConfigurationService, DatabaseService, CustomerTimeZoneService],
+      ) => new JobSchedulesService(configuration, database),
+      inject: [ConfigurationService, DatabaseService],
     },
     // One loader serves the pipeline reads, the reconcile, and the route switch of this module.
     {

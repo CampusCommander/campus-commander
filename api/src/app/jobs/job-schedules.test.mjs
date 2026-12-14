@@ -108,8 +108,8 @@ function scheduleDatabase({
   zone = { timeZone: 'America/New_York' },
 } = {}) {
   return database([
-    ['cc.job_reader', [{ customer_id: CUSTOMER }]],
-    ['cc.read_customer_time_zone', () => [{ result: zone }]],
+    ['cc.job_schedule_customer', [{ result: CUSTOMER }]],
+    ['cc.job_schedule_time_zone', () => [{ result: zone?.timeZone ?? null }]],
     [
       /cc.(?:create|change)_job_schedule|cc.read_job_schedule|cc.set_job_schedule_enabled|cc.delete_job_schedule/,
       () => {
@@ -136,33 +136,23 @@ const session = {
 let app;
 let origin;
 let activeDb;
-/** The zone that the time zone double answers, and the number of reads it served. */
-let activeZone = { timeZone: 'Europe/Berlin' };
-let zoneReads = 0;
 
 before(async () => {
-  const [
-    controllerModule,
-    securityModule,
-    guardModule,
-    schedulesModule,
-    jobsModule,
-  ] = await Promise.all([
-    import('./job-schedules.controller.ts'),
-    import('../security.ts'),
-    import('../auth/auth.guard.ts'),
-    import('./job-schedules.ts'),
-    import('./jobs.service.ts'),
-  ]);
+  const [controllerModule, securityModule, guardModule, schedulesModule] =
+    await Promise.all([
+      import('./job-schedules.controller.ts'),
+      import('../security.ts'),
+      import('../auth/auth.guard.ts'),
+      import('./job-schedules.ts'),
+    ]);
   const { JobSchedulesController } = controllerModule;
   const { ApplicationExceptionFilter, securityHeaders } = securityModule;
   const { AuthGuard } = guardModule;
   const { JobSchedulesService } = schedulesModule;
-  const { JobsService } = jobsModule;
 
   Reflect.defineMetadata(
     'design:paramtypes',
-    [JobSchedulesService, JobsService],
+    [JobSchedulesService],
     JobSchedulesController,
   );
 
@@ -173,25 +163,13 @@ before(async () => {
         query: (text, values) => activeDb.connection.query(text, values),
       },
     },
-    {
-      read: async () => {
-        zoneReads += 1;
-        return activeZone;
-      },
-    },
     () => NOW,
   );
 
   class ScheduleRouteModule {}
   Module({
     controllers: [JobSchedulesController],
-    providers: [
-      { provide: JobSchedulesService, useValue: service },
-      {
-        provide: JobsService,
-        useValue: { customer: async () => CUSTOMER },
-      },
-    ],
+    providers: [{ provide: JobSchedulesService, useValue: service }],
   })(ScheduleRouteModule);
 
   const moduleRef = await Test.createTestingModule({
@@ -237,7 +215,7 @@ const statements = (needle) =>
 
 test('the read answers the schedule with its next run in the rule zone', async () => {
   activeDb = database([
-    ['cc.job_reader', [{ customer_id: CUSTOMER }]],
+    ['cc.job_schedule_customer', [{ result: CUSTOMER }]],
     ['cc.read_job_schedule', [{ result: scheduleRow() }]],
   ]);
   const answer = await request('GET', `/api/jobs/${DISPLAY}/schedule`);
@@ -255,7 +233,7 @@ test('the read answers the schedule with its next run in the rule zone', async (
 
 test('a job without a schedule answers { schedule: null }', async () => {
   activeDb = database([
-    ['cc.job_reader', [{ customer_id: CUSTOMER }]],
+    ['cc.job_schedule_customer', [{ result: CUSTOMER }]],
     ['cc.read_job_schedule', [{ result: null }]],
   ]);
   assert.deepEqual(await request('GET', `/api/jobs/${DISPLAY}/schedule`), {
@@ -277,9 +255,8 @@ test('create passes the rule and takes the saved customer zone when the body has
       jobId: '55555555-5555-4555-8555-555555555555',
       schedule: scheduleRow(),
     },
+    zone: { timeZone: 'Europe/Berlin' },
   });
-  zoneReads = 0;
-  activeZone = { timeZone: 'Europe/Berlin' };
   const answer = await request(
     'POST',
     `/api/jobs/${DISPLAY}/schedule`,
@@ -307,12 +284,13 @@ test('create passes the rule and takes the saved customer zone when the body has
     '2026-12-01',
     null,
   ]);
-  assert.equal(zoneReads, 1);
+  assert.equal(statements('cc.job_schedule_time_zone').length, 1);
 });
 
 test('create without a saved zone takes America/New_York', async () => {
   activeDb = database([
-    ['cc.job_reader', [{ customer_id: CUSTOMER }]],
+    ['cc.job_schedule_customer', [{ result: CUSTOMER }]],
+    ['cc.job_schedule_time_zone', [{ result: null }]],
     [
       'cc.create_job_schedule',
       () => [
@@ -325,7 +303,6 @@ test('create without a saved zone takes America/New_York', async () => {
       ],
     ],
   ]);
-  activeZone = null;
   const answer = await request(
     'POST',
     `/api/jobs/${DISPLAY}/schedule`,
@@ -479,8 +456,45 @@ test('a pause body with a field answers 400 and calls no writer', async () => {
   assert.equal(statements('cc.set_job_schedule_enabled').length, 0);
 });
 
+test('the customer lookup uses the session principal, not a jobs:read gate (B4)', async () => {
+  activeDb = database([
+    ['cc.job_schedule_customer', [{ result: CUSTOMER }]],
+    ['cc.read_job_schedule', [{ result: scheduleRow() }]],
+  ]);
+  const answer = await request('GET', `/api/jobs/${DISPLAY}/schedule`);
+  assert.equal(answer.status, 200);
+  assert.equal(statements('cc.job_reader').length, 0);
+  assert.deepEqual(statements('cc.job_schedule_customer')[0][1], [
+    session.identity.id,
+    1,
+  ]);
+  assert.deepEqual(statements('cc.read_job_schedule')[0][1], [
+    session.identity.id,
+    1,
+    CUSTOMER,
+    DISPLAY,
+  ]);
+});
+
+test('a stale session at the customer lookup answers 403 forbidden (B4)', async () => {
+  activeDb = database([
+    [
+      'cc.job_schedule_customer',
+      () => {
+        throw Object.assign(new Error('The session is stale.'), {
+          code: '42501',
+        });
+      },
+    ],
+  ]);
+  const answer = await request('GET', `/api/jobs/${DISPLAY}/schedule`);
+  assert.equal(answer.status, 403);
+  assert.deepEqual(answer.body, { error: 'forbidden' });
+  assert.equal(statements('cc.read_job_schedule').length, 0);
+});
+
 test('a display ID of another shape answers 400 and reads no job', async () => {
   activeDb = scheduleDatabase({ result: { schedule: scheduleRow() } });
   assert.equal((await request('GET', '/api/jobs/UPD-1/schedule')).status, 400);
-  assert.equal(statements('cc.job_reader').length, 0);
+  assert.equal(statements('cc.job_schedule_customer').length, 0);
 });

@@ -16,7 +16,6 @@ import {
 } from '@campus/application-contracts';
 import { ConfigurationService } from '../configuration/configuration.service';
 import { DatabaseService } from '../database/database.service';
-import { CustomerTimeZoneService } from '../auth/customer-time-zone.service';
 import {
   InvalidScheduleError,
   nextRunOfSchedule,
@@ -41,7 +40,6 @@ export class JobSchedulesService {
   constructor(
     private readonly configuration: ConfigurationService,
     private readonly database: DatabaseService,
-    private readonly timeZone: CustomerTimeZoneService,
     private readonly now: () => Date = () => new Date(),
   ) {}
 
@@ -112,6 +110,21 @@ export class JobSchedulesService {
     };
   }
 
+  /**
+   * The connected customer of a schedule request. The lookup checks the session principal only:
+   * the read and every writer decide the job authority of Ruling 4, so a job requester without
+   * jobs:read still reaches the visibility predicate.
+   */
+  async customer(session: SessionResponse): Promise<string> {
+    const customerId = await this.query(
+      'SELECT cc.job_schedule_customer($1,$2) AS result',
+      this.actor(session),
+    );
+    if (typeof customerId !== 'string')
+      throw new ServiceUnavailableException({ reason: 'connection-required' });
+    return customerId;
+  }
+
   /** The read of Ruling 6: the row with its newest skip, or null without a row. */
   async read(
     session: SessionResponse,
@@ -134,10 +147,13 @@ export class JobSchedulesService {
       const parsed: JobScheduleBody = parseJobScheduleBody(body);
       if (parsed.timeZone !== undefined)
         return resolveJobScheduleBody(parsed, parsed.timeZone);
-      const state = await this.timeZone.read(session);
+      const timeZone = await this.query(
+        'SELECT cc.job_schedule_time_zone($1,$2) AS result',
+        this.actor(session),
+      );
       return resolveJobScheduleBody(
         parsed,
-        state?.timeZone ?? DEFAULT_CUSTOMER_TIME_ZONE,
+        typeof timeZone === 'string' ? timeZone : DEFAULT_CUSTOMER_TIME_ZONE,
       );
     } catch (error) {
       if (error instanceof InvalidScheduleError)

@@ -11,7 +11,6 @@ import {
 import { z } from 'zod';
 import { jobDisplayIdSchema } from '@campus/application-contracts';
 import { AuthGuard, type AuthenticatedRequest } from '../auth/auth.guard';
-import { JobsService } from './jobs.service';
 import { JobSchedulesService } from './job-schedules';
 
 /** The write routes of Ruling 6 take no body. The edge holds the 4,096-byte cap. */
@@ -27,10 +26,7 @@ const emptyBodySchema = z.strictObject({});
 @Controller('api/jobs')
 @UseGuards(AuthGuard)
 export class JobSchedulesController {
-  constructor(
-    private readonly schedules: JobSchedulesService,
-    private readonly jobs: JobsService,
-  ) {}
+  constructor(private readonly schedules: JobSchedulesService) {}
 
   @Get(':displayId/schedule')
   async read(
@@ -38,7 +34,7 @@ export class JobSchedulesController {
     @Param('displayId') displayId: string,
   ) {
     const id = jobDisplayIdSchema.parse(displayId);
-    const customerId = await this.jobs.customer(request.session);
+    const customerId = await this.schedules.customer(request.session);
     return {
       schedule: await this.schedules.read(request.session, customerId, id),
     };
@@ -52,7 +48,7 @@ export class JobSchedulesController {
     @Body() body: unknown,
   ) {
     const id = jobDisplayIdSchema.parse(displayId);
-    const customerId = await this.jobs.customer(request.session);
+    const customerId = await this.schedules.customer(request.session);
     return {
       schedule: await this.schedules.create(
         request.session,
@@ -72,7 +68,7 @@ export class JobSchedulesController {
     @Body() body: unknown,
   ) {
     const id = jobDisplayIdSchema.parse(displayId);
-    const customerId = await this.jobs.customer(request.session);
+    const customerId = await this.schedules.customer(request.session);
     return {
       schedule: await this.schedules.change(
         request.session,
@@ -93,7 +89,7 @@ export class JobSchedulesController {
   ) {
     emptyBodySchema.parse(body ?? {});
     const id = jobDisplayIdSchema.parse(displayId);
-    const customerId = await this.jobs.customer(request.session);
+    const customerId = await this.schedules.customer(request.session);
     return {
       schedule: await this.schedules.setEnabled(
         request.session,
@@ -114,7 +110,7 @@ export class JobSchedulesController {
   ) {
     emptyBodySchema.parse(body ?? {});
     const id = jobDisplayIdSchema.parse(displayId);
-    const customerId = await this.jobs.customer(request.session);
+    const customerId = await this.schedules.customer(request.session);
     return {
       schedule: await this.schedules.setEnabled(
         request.session,
@@ -135,7 +131,7 @@ export class JobSchedulesController {
   ) {
     emptyBodySchema.parse(body ?? {});
     const id = jobDisplayIdSchema.parse(displayId);
-    const customerId = await this.jobs.customer(request.session);
+    const customerId = await this.schedules.customer(request.session);
     return {
       schedule: await this.schedules.remove(
         request.session,
