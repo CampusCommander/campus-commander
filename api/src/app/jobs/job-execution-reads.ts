@@ -1,5 +1,6 @@
 import { ServiceUnavailableException } from '@nestjs/common';
 import {
+  JobFileNotFoundError,
   jobConfigPath,
   resultsPath,
   type JobFileStore,
@@ -8,9 +9,14 @@ import {
   JOB_BATCH_INPUT_MAX_BYTES,
   JOB_RESULTS_MAX_BYTES,
   deprovisionReasonSchema,
+  deviceExportFileName,
+  jobDisplayIdSchema,
   jobExportFileFormatSchema,
+  jobExportPurposeSchema,
   type DeprovisionReason,
+  type DeviceExportFormat,
   type JobAction,
+  type JobExportPurpose,
   type JobPhase,
   type JobPhaseName,
   type JobStatus,
@@ -63,6 +69,8 @@ export interface JobTypeRead {
   resultStep: string;
   /** The phase name of an export or validation step (design 2). */
   phases?: Readonly<Record<string, JobPhaseName>>;
+  /** Steps that run as one single step, so their phase counts no total (scope item 8). */
+  singleSteps?: readonly string[];
   /** True when `results.json` holds the export outputs of the type (design 5.7). */
   exportOutputs?: boolean;
 }
@@ -78,6 +86,19 @@ export const JOB_TYPE_READS: Readonly<Record<string, JobTypeRead>> =
     deviceStatus: Object.freeze({ resultStep: 'verifyApiData' }),
     deviceSync: Object.freeze({ resultStep: 'updateEntityCache' }),
     userSync: Object.freeze({ resultStep: 'updateEntityCache' }),
+    // Slice 9a: the export type reads its phase from its three steps and its file from the
+    // `outputs` block of `results.json` (design 5.7 and scope items 3 and 8). The dialog follows the
+    // job through this phase while the execution runs.
+    deviceExport: Object.freeze({
+      resultStep: 'buildExport',
+      phases: Object.freeze({
+        buildExport: 'write-rows',
+        aggregateDataset: 'prepare-download',
+        writeSheet: 'create-sheet',
+      }),
+      singleSteps: Object.freeze(['aggregateDataset', 'writeSheet']),
+      exportOutputs: true,
+    }),
   });
 
 /** The five execution statuses that end an execution (design 4.2). */
@@ -167,24 +188,49 @@ export function executionPhase(
   if (step === undefined) return null;
   const name = phases[step.step_name];
   if (name === undefined) return null;
+  // A single step runs as one batch of one item, so its phase counts no total (scope item 8).
+  const single =
+    input.type !== null &&
+    reads[input.type]?.singleSteps?.includes(step.step_name) === true;
   return {
     name,
     done: step.items_finished,
     // A step without batches counts no total (design 4.3).
-    total: step.batch_count === null ? null : step.item_total,
+    total: single || step.batch_count === null ? null : step.item_total,
   };
 }
 
-/** The `outputs` block that `results.json` holds for an export (design 5.7, open point 5). */
+/** The `outputs` block that `results.json` holds for an export (design 5.7, scope item 3). */
 export const executionExportOutputsSchema = z.strictObject({
   exportPath: z.string().min(1).max(1024),
-  fileName: z.string().min(1).max(255),
-  format: jobExportFileFormatSchema,
   sizeBytes: z.number().int().min(0).nullable(),
   rows: z.number().int().min(0),
   columns: z.number().int().min(0),
   sheetUrl: z.url().max(2048).nullable(),
 });
+
+/** The jobConfig facts that name the export file of one job. */
+export interface ExecutionExportOptions {
+  purpose: JobExportPurpose;
+  format: DeviceExportFormat;
+}
+
+/**
+ * True when a parsed `results.json` is an object that carries the `outputs` key. A present key
+ * with a null or invalid value counts, so the schema check refuses it for every status (review
+ * R3 round 2). The writer always emits one object per result, so another shape is a fault.
+ */
+function hasExportOutputs(
+  document: unknown,
+): document is Record<string, unknown> {
+  if (
+    typeof document !== 'object' ||
+    document === null ||
+    Array.isArray(document)
+  )
+    return false;
+  return Object.prototype.hasOwnProperty.call(document, 'outputs');
+}
 
 /** The export file of one terminal export execution, as the job detail shows it. */
 export interface ExecutionExportFile {
@@ -198,41 +244,139 @@ export interface ExecutionExportFile {
 }
 
 /**
+ * Read the export options of one job from its jobConfig (design 5.3 and 5.7). The purpose and the
+ * format name the file and the summary of the job. A missing file answers null, because a start
+ * that wrote no config still holds a readable job; another read fault answers 503.
+ */
+export async function readExecutionExportOptions(
+  store: JobFileStore,
+  jobId: string,
+): Promise<ExecutionExportOptions | null> {
+  let document: unknown;
+  try {
+    document = await store.readJson(
+      jobConfigPath(jobId),
+      maximumJobConfigBytes,
+    );
+  } catch (error) {
+    if (error instanceof JobFileNotFoundError) return null;
+    throw new ServiceUnavailableException(
+      { reason: 'job-store-unavailable' },
+      { cause: error },
+    );
+  }
+  const block = z
+    .object({
+      options: z.object({
+        purpose: jobExportPurposeSchema,
+        format: jobExportFileFormatSchema,
+      }),
+    })
+    .safeParse(document);
+  return block.success ? block.data.options : null;
+}
+
+/**
  * Read the `outputs` block of `results.json` of one execution (ruling 6). The file sits at
  * `resultsPath(jobId, executionId)` and the read keeps the write cap of the same file. A missing
  * file, an unreadable file, or an `outputs` block outside the schema answers 503
  * `job-store-unavailable`. The file never expires (design 5.7), so `expiresAt` is null.
+ *
+ * A failed or cancelled execution that ended before aggregation writes a valid results file
+ * without `outputs`, or no file at all. Both answer null for those statuses, so the detail still
+ * opens (review R3). A completed execution without the block is a fault. A block that is present
+ * but outside the schema is a fault for every status, because the file claims export outputs
+ * (review R3 round 2).
  */
 export async function readExecutionExportFile(
   store: JobFileStore,
   jobId: string,
   executionId: string,
-): Promise<ExecutionExportFile> {
+  status: string,
+  options: ExecutionExportOptions | null,
+  displayId: string,
+): Promise<ExecutionExportFile | null> {
+  const optional =
+    status === 'failed' || status === 'cancelled' || status === 'needs-review';
+  let document: unknown;
   try {
-    const document = await store.readJson(
+    document = await store.readJson(
       resultsPath(jobId, executionId),
       maximumResultsFileBytes,
     );
-    const block = z
-      .object({ outputs: executionExportOutputsSchema })
-      .safeParse(document);
-    if (!block.success)
-      throw new Error('The results file holds no export outputs.');
-    const outputs = block.data.outputs;
-    return {
-      name: outputs.fileName,
-      format: outputs.format,
-      sizeBytes: outputs.sizeBytes,
-      rows: outputs.rows,
-      columns: outputs.columns,
-      expiresAt: null,
-      sheetUrl: outputs.sheetUrl,
-    };
   } catch (error) {
+    if (optional && error instanceof JobFileNotFoundError) return null;
     throw new ServiceUnavailableException(
       { reason: 'job-store-unavailable' },
       { cause: error },
     );
+  }
+  try {
+    // The writer omits `outputs` when a type has none (design 5.6), and a failed or cancelled
+    // execution can end before the step that writes them. An absent block is a valid terminal
+    // absence (review R3). A present block outside the schema is a store fault for every status:
+    // the file claims export outputs, so the read cannot treat the claim as absence. A document
+    // that is not one result object is a fault for every status as well.
+    if (
+      typeof document !== 'object' ||
+      document === null ||
+      Array.isArray(document)
+    )
+      throw new Error('The results file is not a job results object.');
+    if (hasExportOutputs(document)) {
+      const block = z
+        .object({ outputs: executionExportOutputsSchema })
+        .safeParse(document);
+      if (!block.success)
+        throw new Error('The results file holds malformed export outputs.');
+      if (options === null) return null;
+      const outputs = block.data.outputs;
+      return {
+        name: deviceExportFileName(
+          options.purpose,
+          jobDisplayIdSchema.parse(displayId),
+          options.format,
+        ),
+        format: options.format,
+        sizeBytes: outputs.sizeBytes,
+        rows: outputs.rows,
+        columns: outputs.columns,
+        expiresAt: null,
+        sheetUrl: outputs.sheetUrl,
+      };
+    }
+    if (optional) return null;
+    throw new Error('The results file holds no export outputs.');
+  } catch (error) {
+    if (error instanceof ServiceUnavailableException) throw error;
+    throw new ServiceUnavailableException(
+      { reason: 'job-store-unavailable' },
+      { cause: error },
+    );
+  }
+}
+
+/**
+ * Attach the purpose of each new-model export row from its jobConfig, so the Jobs grid and the
+ * activity read keep the export semantics of the old detail row (review R6). A row that already
+ * names its purpose, and a fault of one read, leaves the summary null; the list still opens.
+ */
+export async function attachExecutionExportPurposes(
+  store: JobFileStore,
+  rows: Record<string, unknown>[],
+): Promise<void> {
+  for (const row of rows) {
+    if (row['type'] !== 'deviceExport' || row['export_purpose'] != null)
+      continue;
+    try {
+      const options = await readExecutionExportOptions(
+        store,
+        String(row['job_id']),
+      );
+      if (options !== null) row['export_purpose'] = options.purpose;
+    } catch {
+      // A row without purpose keeps a null export summary in this answer.
+    }
   }
 }
 

@@ -64,6 +64,8 @@ async function answerJobStep(body) {
       answer: {
         executionId: executions.get(body.jobId),
         number: numbers.get(body.jobId),
+        // The single steps before `split` (slice 9a ruling 3). The flow runs this list.
+        before: scenario.before ?? [],
       },
     };
   }
@@ -73,6 +75,8 @@ async function answerJobStep(body) {
       answer: {
         batches: Array.from({ length: scenario.batches }, (_, index) => index),
         steps: scenario.steps,
+        // The single steps after the last batch (slice 9a ruling 3).
+        after: scenario.after ?? [],
         // Card 6b: a type with a poll step answers its name here, and the flow holds none.
         ...(scenario.pollStep === undefined
           ? {}
