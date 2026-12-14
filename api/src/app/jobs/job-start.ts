@@ -19,6 +19,7 @@ import {
 } from '@campus/job-files';
 import { z } from 'zod';
 import type { OrchestrationService } from '../orchestration/orchestration.service';
+import { OrchestrationStartError } from '../orchestration/orchestration-start-error';
 import type { JobsDatabase } from './jobs';
 import { JOB_WORKFLOWS } from './job-workflows';
 
@@ -97,6 +98,17 @@ export interface JobStartAnswer {
   jobId: string;
   displayId: string;
   kestraExecutionId: string;
+}
+
+/**
+ * A start that certainly created no Kestra execution. The caller may remove the accepted job row
+ * (owner answer 3). The response body stays the generic 503 `orchestration-unavailable`.
+ */
+export class DefiniteOrchestrationUnavailable extends ServiceUnavailableException {
+  constructor(cause?: unknown) {
+    super({ reason: 'orchestration-unavailable' }, { cause });
+    this.name = 'DefiniteOrchestrationUnavailable';
+  }
 }
 
 export interface JobStartOptions {
@@ -447,6 +459,8 @@ export class JobStart {
         workflow,
       });
     } catch (error) {
+      if (error instanceof OrchestrationStartError && error.definite)
+        throw new DefiniteOrchestrationUnavailable(error);
       throw new ServiceUnavailableException(
         { reason: 'orchestration-unavailable' },
         { cause: error },

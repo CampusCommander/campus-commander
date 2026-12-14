@@ -676,6 +676,65 @@ test('job_execution runs an empty job through begin, split, and finalize only', 
   );
 });
 
+test('job_execution runs a before step before split and both after steps in order', async () => {
+  const { calls } = await runJob({
+    batches: 2,
+    steps: ['updateApiData'],
+    before: ['readSource'],
+    after: ['aggregateDataset', 'writeSheet'],
+  });
+  assert.deepEqual(
+    calls.map((call) => call.body.step),
+    [
+      'begin',
+      'readSource',
+      'split',
+      'updateApiData',
+      'updateApiData',
+      'aggregateDataset',
+      'writeSheet',
+      'finalize',
+    ],
+    JSON.stringify(calls.map((call) => call.body)),
+  );
+  const [begin, readSource, split, ...rest] = calls;
+  const finalize = rest.at(-1);
+  const afterCalls = rest.slice(-3, -1);
+  const data = rest.slice(0, -3);
+  // G1: the before step ends before split starts, and each runs as batch 0 of its own step.
+  assert.equal(readSource.body.batch, 0);
+  assert.ok(
+    readSource.startedAt >= begin.endedAt,
+    'the before step started before begin',
+  );
+  assert.ok(
+    readSource.endedAt <= split.startedAt,
+    'split started before the before step ended',
+  );
+  // The two batches run at once; each data call carries its own batch number.
+  assert.deepEqual(data.map((call) => call.body.batch).sort(), [0, 1]);
+  // G1: both after steps start after every batch call ends, run in list order, and finalize
+  // starts after the last one.
+  for (const call of afterCalls) {
+    assert.equal(call.body.batch, 0);
+    assert.ok(
+      call.startedAt >= Math.max(...data.map((entry) => entry.endedAt)),
+      'an after step started before the last batch ended',
+    );
+  }
+  assert.ok(
+    afterCalls[0].endedAt <= afterCalls[1].startedAt,
+    'the two after steps ran together',
+  );
+  assert.ok(
+    finalize.startedAt >= afterCalls[1].endedAt,
+    'finalize started before the last after step ended',
+  );
+  // Every call carries the same application execution ID.
+  for (const call of calls.slice(1))
+    assert.equal(call.body.executionId, calls[1].body.executionId);
+});
+
 test('a retried step call repeats the failed call and carries its attempt field', async () => {
   const { calls } = await runJob({
     batches: 2,

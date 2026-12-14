@@ -2480,12 +2480,15 @@ test('a detail reads results.json only for a terminal export that sets exportOut
   const store = await factory();
   const jobId = '11111111-1111-4111-8111-111111111111';
   await store.writeJson(
+    jobConfigPath(jobId),
+    { options: { purpose: 'edit', format: 'csv' } },
+    1024 * 1024,
+  );
+  await store.writeJson(
     resultsPath(jobId, EXECUTION_ID),
     {
       outputs: {
         exportPath: `${jobId}/${EXECUTION_ID}/export.csv`,
-        fileName: 'devices-export.csv',
-        format: 'csv',
         sizeBytes: 2048,
         rows: 12,
         columns: 5,
@@ -2518,8 +2521,9 @@ test('a detail reads results.json only for a terminal export that sets exportOut
     reads: { deviceExport: { resultStep: 'buildExport', exportOutputs: true } },
   });
   const detail = await jobs.detail(session(), 'C0123456', 'UPD-010');
+  assert.deepEqual(detail.exportSummary, { purpose: 'edit' });
   assert.deepEqual(detail.exportFile, {
-    name: 'devices-export.csv',
+    name: 'devices-for-editing-UPD-010.csv',
     format: 'csv',
     sizeBytes: 2048,
     rows: 12,
@@ -2531,6 +2535,90 @@ test('a detail reads results.json only for a terminal export that sets exportOut
   assert.equal(detail.latestActivity.failed.count, 0);
   assert.equal(detail.latestActivity.unknown.count, 0);
   assert.deepEqual(detail.latestActivity.failed.operations, []);
+  // Review R3: a failed execution that wrote no outputs opens its detail with no file.
+  const failedExecution = '66666666-6666-4666-8666-666666666666';
+  await store.writeJson(
+    resultsPath(jobId, failedExecution),
+    {
+      status: 'failed',
+      success: [],
+      failure: [{ 'device-1': { error: 'export-too-large' } }],
+    },
+    1024 * 1024,
+  );
+  stored.execution_id = failedExecution;
+  stored.execution_status = 'failed';
+  stored.execution_failure = 'export-too-large';
+  const failed = await jobs.detail(session(), 'C0123456', 'UPD-010');
+  assert.equal(failed.exportFile, null);
+  assert.equal(failed.status, 'failed');
+});
+
+test('a failed export with present malformed outputs answers 503 from the detail', async (t) => {
+  // Review R3 round 2: the failed detail keeps a legitimate no-artifact result readable, but a
+  // results file that claims outputs it cannot validate is a store fault at the detail boundary.
+  const location = await mkdtemp(
+    join(tmpdir(), 'jobs-detail-export-malformed-'),
+  );
+  t.after(() => rm(location, { recursive: true, force: true }));
+  const factory = () => createJobFileStore({ location });
+  const store = await factory();
+  const jobId = '11111111-1111-4111-8111-111111111111';
+  await store.writeJson(
+    jobConfigPath(jobId),
+    { options: { purpose: 'edit', format: 'csv' } },
+    1024 * 1024,
+  );
+  await store.writeJson(
+    resultsPath(jobId, EXECUTION_ID),
+    {
+      status: 'failed',
+      success: [],
+      failure: [{ 'device-1': { error: 'export-too-large' } }],
+      outputs: {
+        exportPath: `${jobId}/${EXECUTION_ID}/export.csv`,
+        sizeBytes: null,
+        rows: 'wrong',
+        columns: 5,
+        sheetUrl: null,
+      },
+    },
+    1024 * 1024,
+  );
+  const stored = executionJobRow({
+    type: 'deviceExport',
+    kind: 'device-export',
+    action: 'export-devices',
+    scope_kind: 'rows',
+    target_count: 12,
+    execution_status: 'failed',
+    execution_failure: 'export-too-large',
+    execution_success_count: 0,
+    execution_failure_count: 12,
+    execution_finished_at: new Date('2026-10-06T12:05:00.000Z'),
+  });
+  const db = database([
+    ['FROM cc.job_execution_steps s', []],
+    [
+      'p.display_name AS requested_by_name',
+      (values, text) => [headerRow(text, stored)],
+    ],
+  ]);
+  const jobs = new Jobs(db, {
+    location,
+    store: factory,
+    reads: { deviceExport: { resultStep: 'buildExport', exportOutputs: true } },
+  });
+  await assert.rejects(
+    jobs.detail(session(), 'C0123456', 'UPD-010'),
+    (error) => {
+      assert.equal(error.getStatus?.(), 503);
+      assert.deepEqual(error.getResponse(), {
+        reason: 'job-store-unavailable',
+      });
+      return true;
+    },
+  );
 });
 
 test('a terminal job of another type reads no file', async () => {
@@ -2714,4 +2802,77 @@ test('the header of a new-model Deprovision job reads no file', async () => {
   const header = await jobs.header(session(), 'C0123456', 'STS-900');
   assert.equal(header['action'], 'deprovision');
   assert.equal(reads, 0, 'the header reads no file');
+});
+
+test('a new-model export summary carries the purpose of its jobConfig', () => {
+  // Review R6: a report export must reach the formatter as `Report ready`, and the export dialog
+  // restores its purpose from the same summary.
+  const summary = jobSummary(
+    executionJobRow({
+      type: 'deviceExport',
+      kind: 'device-export',
+      action: 'export-devices',
+      scope_kind: 'rows',
+      export_purpose: 'report',
+    }),
+  );
+  assert.deepEqual(summary.action, 'export-devices');
+  assert.deepEqual(summary.exportSummary, { purpose: 'report' });
+  const bare = jobSummary(
+    executionJobRow({
+      type: 'deviceExport',
+      kind: 'device-export',
+      action: 'export-devices',
+      scope_kind: 'rows',
+    }),
+  );
+  assert.equal(
+    bare.exportSummary,
+    null,
+    'A row without an attached purpose keeps a null summary.',
+  );
+});
+
+test('a list of export rows carries the purpose from each jobConfig', async (t) => {
+  // Review R6: the export dialog and the formatter read the purpose on the list answer.
+  const location = await mkdtemp(join(tmpdir(), 'jobs-list-export-'));
+  t.after(() => rm(location, { recursive: true, force: true }));
+  const factory = () => createJobFileStore({ location });
+  const store = await factory();
+  const jobId = '11111111-1111-4111-8111-111111111111';
+  await store.writeJson(
+    jobConfigPath(jobId),
+    {
+      options: { purpose: 'report', format: 'csv', columns: ['serialNumber'] },
+    },
+    1024 * 1024,
+  );
+  const db = database([
+    [
+      'AS matching',
+      [{ matching: 1, observed_at: new Date('2026-10-06T12:10:00.000Z') }],
+    ],
+    [
+      'ORDER BY j.created_at DESC',
+      [
+        executionJobRow({
+          job_id: jobId,
+          display_id: 'EXP-004',
+          type: 'deviceExport',
+          kind: 'device-export',
+          action: 'export-devices',
+          scope_kind: 'rows',
+          target_count: 3,
+        }),
+      ],
+    ],
+    ['FROM cc.job_execution_steps s', []],
+  ]);
+  const jobs = new Jobs(db, {
+    location,
+    store: factory,
+    reads: { deviceExport: { resultStep: 'buildExport', exportOutputs: true } },
+  });
+  const page = await jobs.list(session(), 'C0123456', {}, undefined, 50);
+  assert.deepEqual(page.jobs[0].exportSummary, { purpose: 'report' });
 });

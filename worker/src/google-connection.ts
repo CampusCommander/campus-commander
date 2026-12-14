@@ -35,12 +35,10 @@ import {
 } from './entity-cache';
 import { createSyncJobTypes } from './sync-job-types';
 import {
-  DeviceExportJobs,
-  type DeviceExportAnswer,
-  type DeviceExportRequest,
-  type DeviceExportSheetAccess,
-  type DeviceExportSheetClient,
-} from './device-export';
+  exportJobTypes,
+  type ExportSheetAccess,
+  type ExportSheetClient,
+} from './device-export-steps';
 import {
   JobBatchRunner,
   type JobBatchAnswer,
@@ -235,6 +233,15 @@ export class GoogleWorker {
           })(),
         }),
       );
+      // The export type of the new model registers here too (slice 9a scope item 3): the frame
+      // reads the EntityCache and the Sheet write mints the person token from the step credential.
+      defineJobTypes(
+        ...exportJobTypes({
+          database: { query: (sql, values) => pool.query(sql, values) },
+          drive: (access, runSignal) =>
+            this.exportDrive(cipher, access, runSignal),
+        }),
+      );
       return new JobStepFrame({
         database: this.importDatabase(pool),
         store,
@@ -381,26 +388,15 @@ export class GoogleWorker {
    */
   private async exportDrive(
     cipher: CredentialCipher,
-    access: DeviceExportSheetAccess,
+    access: ExportSheetAccess,
     signal: AbortSignal,
-  ): Promise<DeviceExportSheetClient> {
+  ): Promise<ExportSheetClient> {
     const credential = cipher.open(access.envelope, {
       recordId: access.credentialId,
       customerId: access.customerId,
       generation: access.generation,
     });
     return personDriveClient(credential, access.subject, signal);
-  }
-
-  /** One export job, from its claim to its published file or Sheet (design section 5 and 6). */
-  async exportDevices(
-    input: DeviceExportRequest,
-    signal: AbortSignal,
-  ): Promise<DeviceExportAnswer> {
-    const { pool, cipher } = this.resources();
-    return new DeviceExportJobs(pool, await this.exportStore(pool), {
-      drive: (access, runSignal) => this.exportDrive(cipher, access, runSignal),
-    }).run(input, signal);
   }
 
   /**

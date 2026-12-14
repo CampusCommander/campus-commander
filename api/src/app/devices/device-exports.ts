@@ -7,7 +7,10 @@ import {
   UnprocessableEntityException,
 } from '@nestjs/common';
 import { randomUUID } from 'node:crypto';
+import { stat } from 'node:fs/promises';
+import { join } from 'node:path';
 import {
+  JOB_BATCH_INPUT_MAX_BYTES,
   deviceExportFileName,
   deviceExportReceiptSchema,
   deviceExportRequestSchema,
@@ -20,6 +23,12 @@ import {
   type JobExportPurpose,
   type SessionResponse,
 } from '@campus/application-contracts';
+import {
+  exportPath,
+  jobConfigPath,
+  type JobFileStore,
+} from '@campus/job-files';
+import { DefiniteOrchestrationUnavailable } from '../jobs/job-start';
 import { deviceDescriptor } from './device-query';
 import type { ReadScope } from '../entity-kit/entity-scope';
 import { entitySelectionOrderedIdsSql } from '../entity-kit/entity-sql';
@@ -28,12 +37,14 @@ import {
   parseSelection,
   selectionStorageKey,
 } from '../entity-kit/entity-selection';
-import { logSwallowedError } from '../error-log';
+import type { JobStart, JobStartInput } from '../jobs/job-start';
 
 /**
- * The API side of one export job (`docs/superpowers/specs/2026-10-28-device-export-import-design.md`,
- * sections 1, 4, and 5). `POST /api/devices/exports` freezes the selection in grid order and creates
- * the job. `GET /api/devices/exports/{displayId}/file` streams the published artifact.
+ * The API side of one export job of the job execution pattern (design sections 5.1, 5.7, 6.2 step 0,
+ * and 14 slice 9a). `POST /api/devices/exports` freezes the selection in grid order, creates the
+ * `deviceExport` job, writes its jobConfig, and starts its `job_execution` flow. The file route
+ * reads the execution the job names and streams the export file from the job folder that decision F
+ * keeps.
  */
 
 /** An export of either purpose holds at most this many devices (design section 5). */
@@ -54,8 +65,8 @@ export const DEVICE_EXPORT_FILE_ACTIONS: readonly AssetAction[] = [
 /** The export display ID of the file route. Another prefix names no export job. */
 const exportDisplayId = /^EXP-\d{3,}$/;
 
-/** A stored file name that a content-disposition header can carry without an escape. */
-const safeFileName = /^[A-Za-z0-9][A-Za-z0-9._-]{0,254}$/;
+/** The jobConfig of a created job holds a bounded set of keys, so its read has a fixed cap. */
+const MAXIMUM_JOB_CONFIG_BYTES = JOB_BATCH_INPUT_MAX_BYTES;
 
 interface QueryResult {
   rows: Record<string, unknown>[];
@@ -69,17 +80,51 @@ export interface ExportsDatabase {
 export interface ExportsCache {
   get(key: string): Promise<string | null>;
 }
-export interface ExportsStorage {
-  openRead(artifactId: string): Promise<AsyncIterable<Buffer>>;
+
+/** The reads of the job file store that the export routes use. */
+export type ExportsFiles = Pick<
+  JobFileStore,
+  'openRead' | 'readJson' | 'exists'
+> & {
+  /** The byte size of a stored file, from its store entry. */
+  size(path: string): Promise<number>;
+};
+
+/**
+ * The reads of the production job file store, built on demand. A stored path is relative to the
+ * store root that `createJobFileStore` validates (`{location}/jobs`), so the size probe resolves
+ * the same bytes that `openRead`, `readJson`, and `exists` read (review R2). The store opens its
+ * root on the first read, so an API instance without a configured artifacts location still starts,
+ * and only the export call that needs the store fails (503 `storage-unavailable`). A successful
+ * creation serves every later call, and a failed one runs again on the next call.
+ */
+export function exportFiles(
+  location: string,
+  store: (location: string) => Promise<JobFileStore>,
+): ExportsFiles {
+  const root = join(location, 'jobs');
+  let opened: Promise<JobFileStore> | undefined;
+  const current = (): Promise<JobFileStore> => {
+    opened ??= store(location).catch((error: unknown) => {
+      opened = undefined;
+      throw error;
+    });
+    return opened;
+  };
+  return {
+    openRead: async (path) => (await current()).openRead(path),
+    readJson: async (path, maxBytes) =>
+      (await current()).readJson(path, maxBytes),
+    exists: async (path) => (await current()).exists(path),
+    size: async (path) => {
+      await current();
+      return (await stat(join(root, path))).size;
+    },
+  };
 }
-export interface ExportsOrchestration {
-  startDeviceExport(input: {
-    customerId: string;
-    jobId: string;
-    leaseId: string;
-    correlationId: string;
-  }): Promise<string>;
-}
+
+/** The launch seam of the start path: the jobConfig write and the Kestra start. */
+export type ExportsLaunch = Pick<JobStart, 'launch'>;
 
 /** The Drive exchange of one Sheet export (design section 6). */
 export interface ExportsDrive {
@@ -101,15 +146,6 @@ export interface DeviceExportFile {
   sizeBytes: number;
   stream: AsyncIterable<Buffer>;
 }
-
-/**
- * The job, its published file, and the caller's visibility, in one statement. The customer predicate
- * keeps another customer's display ID out of the answer, so the caller reads a missing job.
- */
-const fileSql = `SELECT e.purpose,e.file_artifact_id,e.file_name,e.file_size_bytes,e.file_expires_at,
-  cc.job_visible($1,$2,$3,j.requested_by) AS visible
-  FROM cc.jobs j JOIN cc.device_export_jobs e ON e.job_id=j.job_id
-  WHERE j.customer_id=$3 AND j.display_id=$4 AND j.kind='device-export'`;
 
 /**
  * Parse an export body. A refused body names its first issue, because the generic 400 body of the
@@ -144,24 +180,80 @@ export function deviceExportFunctionError(
   throw new Error(`The device export function returned ${outcome}.`);
 }
 
+/** The answer row of `cc.create_export_job`. */
+const createAnswer = {
+  receipt(result: Record<string, unknown>): DeviceExportReceipt {
+    return deviceExportReceiptSchema.parse(result['receipt']);
+  },
+};
+
+/** The job facts that the launch seam needs, from the created row. */
+function creationOf(
+  result: Record<string, unknown>,
+  receipt: DeviceExportReceipt,
+) {
+  const batchSize = result['batchSize'];
+  const createdAt = result['createdAt'];
+  const batchConcurrency = result['batchConcurrency'];
+  if (
+    typeof batchSize !== 'number' ||
+    typeof createdAt !== 'string' ||
+    typeof batchConcurrency !== 'number'
+  )
+    throw new ServiceUnavailableException({ reason: 'job-store-unavailable' });
+  return {
+    jobId: receipt.jobId,
+    displayId: receipt.displayId,
+    batchSize,
+    createdAt,
+    batchConcurrency,
+  };
+}
+
+/** The execution row of `cc.read_export_execution`. */
+interface ExportExecution {
+  executionId: string | null;
+  status: string | null;
+}
+
+function executionOf(result: Record<string, unknown>): ExportExecution {
+  const execution = result['execution'];
+  if (execution === null || typeof execution !== 'object')
+    return { executionId: null, status: null };
+  const row = execution as Record<string, unknown>;
+  const executionId = row['executionId'];
+  const status = row['status'];
+  if (typeof executionId !== 'string' || typeof status !== 'string')
+    return { executionId: null, status: null };
+  return { executionId, status };
+}
+
+/** The size of one published export, from its store entry (decision F keeps the file). */
+async function exportSize(files: ExportsFiles, path: string): Promise<number> {
+  const size = await files.size(path);
+  if (!Number.isSafeInteger(size) || size < 0)
+    throw new Error('The export file holds no size.');
+  return size;
+}
+
 export class DeviceExports {
   private readonly database: ExportsDatabase;
   private readonly cache: ExportsCache;
-  private readonly storage: ExportsStorage;
-  private readonly orchestration: ExportsOrchestration;
+  private readonly files: ExportsFiles;
+  private readonly launch: ExportsLaunch;
   private readonly drive: ExportsDrive;
 
   constructor(
     database: ExportsDatabase,
     cache: ExportsCache,
-    storage: ExportsStorage,
-    orchestration: ExportsOrchestration,
+    files: ExportsFiles,
+    launch: ExportsLaunch,
     drive: ExportsDrive,
   ) {
     this.database = database;
     this.cache = cache;
-    this.storage = storage;
-    this.orchestration = orchestration;
+    this.files = files;
+    this.launch = launch;
     this.drive = drive;
   }
 
@@ -175,11 +267,11 @@ export class DeviceExports {
   }
 
   /**
-   * Freeze the selection into one export job and start its flow (design section 5). An expired
-   * selection refuses the export, and the export never widens to every device. The selection reads
-   * under the caller's read scope, so a device outside it is never a target (S1 design 3.3, EC11).
-   * A selection that resolves to no device still creates the job, because an empty scope writes the
-   * header row.
+   * Freeze the selection into one `deviceExport` job and start its flow (design section 5). An
+   * expired selection refuses the export, and the export never widens to every device. The
+   * selection reads under the caller's read scope, so a device outside it is never a target
+   * (S1 design 3.3, EC11). A selection that the export scope leaves empty still creates the job,
+   * because an empty scope writes the header row (design 5.6).
    */
   async request(
     session: SessionResponse,
@@ -219,86 +311,191 @@ export class DeviceExports {
         reason: 'selection-too-large',
       });
     const devices = rows.map((row) => String(row['device_id']));
-    const result = (
-      await this.database.connection.query(
-        `SELECT cc.create_device_export_job($1::uuid,$2::integer,$3::text,$4::text,$5::text,
-          $6::text,$7::text,$8::text[],$9::jsonb,$10::uuid,$11::text) AS result`,
-        [
+    const jobId = randomUUID();
+    let result: Record<string, unknown> | undefined;
+    try {
+      result = (
+        await this.database.connection.query(
+          `SELECT cc.create_export_job($1::uuid,$2::integer,$3::text,$4::uuid,$5::text,
+            $6::text,$7::text,$8::text,$9::text[],$10::jsonb,$11::uuid,$12::text,
+            $13::integer) AS result`,
+          [
+            session.identity.id,
+            session.identity.permissionVersion,
+            current.customerId,
+            jobId,
+            input.purpose,
+            input.format,
+            input.sort.field,
+            input.sort.direction,
+            input.columns,
+            JSON.stringify(devices),
+            correlationId,
+            driveSubject,
+            null,
+          ],
+        )
+      ).rows[0]?.['result'] as Record<string, unknown> | undefined;
+    } catch (error) {
+      throw new ServiceUnavailableException(
+        { reason: 'job-store-unavailable' },
+        { cause: error },
+      );
+    }
+    if (!result)
+      throw new ServiceUnavailableException({
+        reason: 'job-store-unavailable',
+      });
+    if (result['outcome'] !== 'created') deviceExportFunctionError(result);
+    const receipt = createAnswer.receipt(result);
+    const kept = result['devices'];
+    if (!Array.isArray(kept) || kept.some((id) => typeof id !== 'string'))
+      throw new ServiceUnavailableException({
+        reason: 'job-store-unavailable',
+      });
+    const targetCount = kept.length === 0 ? null : kept.length;
+    const start: JobStartInput = {
+      session,
+      customerId: current.customerId,
+      type: 'deviceExport',
+      options: {
+        purpose: input.purpose,
+        format: input.format,
+        columns: input.columns,
+        sort: { field: input.sort.field, direction: input.sort.direction },
+        driveSubject,
+      },
+      // The kept list is the frozen order of the job (design 5.1 and Ruling 5). The frame reads
+      // one keyed object per item, so each device ID becomes its empty object in grid order.
+      data: { devices: kept.map((id) => ({ [id]: {} })) },
+      targetCount,
+      action: null,
+      targetOrgUnitPaths: null,
+      correlationId,
+    };
+    // A definite start refusal removes the accepted row, so a refused submit creates no job
+    // (owner answer 3). An uncertain start keeps the row, because the flow may have begun, and
+    // the job page can still name it.
+    try {
+      await this.launch.launch(creationOf(result, receipt), start);
+    } catch (error) {
+      if (error instanceof DefiniteOrchestrationUnavailable)
+        await this.abandon(
+          jobId,
           session.identity.id,
           session.identity.permissionVersion,
           current.customerId,
-          input.purpose,
-          input.format,
-          input.sort.field,
-          input.sort.direction,
-          input.columns,
-          JSON.stringify(devices),
-          correlationId,
-          driveSubject,
-        ],
-      )
-    ).rows[0]?.['result'] as Record<string, unknown> | undefined;
-    if (!result)
-      throw new Error('The device export function returned no result.');
-    if (result['outcome'] !== 'created') deviceExportFunctionError(result);
-    const receipt = deviceExportReceiptSchema.parse(result['receipt']);
-    // A lost start is a lost run, which `cc.recover_device_file_jobs` fails with `interrupted`
-    // (design section 5). The job stands either way, so the person still reaches its page.
-    await this.orchestration
-      .startDeviceExport({
-        customerId: current.customerId,
-        jobId: receipt.jobId,
-        leaseId: randomUUID(),
-        correlationId,
-      })
-      .catch((failure: unknown) =>
-        logSwallowedError('DeviceExports', failure, correlationId),
-      );
+        );
+      throw error;
+    }
     return receipt;
   }
 
   /**
-   * The published file of one export (design section 4). Another customer's display ID, an
-   * invisible job, and a job of another kind all read as a missing job. The artifact opens before
-   * the answer starts, so a storage fault still answers 503.
+   * Remove the accepted row of a definite start refusal (owner answer 3). The call keeps the
+   * original 503 when the cleanup itself fails, so the person sees the start fault.
+   */
+  private async abandon(
+    jobId: string,
+    actorId: string,
+    permissionVersion: number,
+    customerId: string,
+  ): Promise<void> {
+    try {
+      await this.database.connection.query(
+        'SELECT cc.abandon_job($1::uuid,$2::integer,$3::text,$4::uuid) AS result',
+        [actorId, permissionVersion, customerId, jobId],
+      );
+    } catch {
+      // The start fault is the answer. A kept row still names the job that failed to start.
+    }
+  }
+
+  /**
+   * The published file of one export (design 5.7). Another customer's display ID, an invisible
+   * job, and a job of another kind all read as a missing job. The file opens before the answer
+   * starts, so a storage fault still answers 503.
    */
   async file(
     session: SessionResponse,
     current: DeviceSyncState,
     displayId: string,
+    executionNumber?: number,
   ): Promise<DeviceExportFile> {
     if (!exportDisplayId.test(displayId))
       throw new NotFoundException({ reason: 'job-not-found' });
-    const row = (
-      await this.database.connection.query(fileSql, [
-        session.identity.id,
-        session.identity.permissionVersion,
-        current.customerId,
-        displayId,
-      ])
-    ).rows[0];
-    if (!row || row['visible'] !== true)
+    let result: Record<string, unknown> | null | undefined;
+    try {
+      result = (
+        await this.database.connection.query(
+          'SELECT cc.read_export_execution($1::uuid,$2::integer,$3::text,$4::text,' +
+            '$5::integer) AS result',
+          [
+            session.identity.id,
+            session.identity.permissionVersion,
+            current.customerId,
+            displayId,
+            executionNumber ?? null,
+          ],
+        )
+      ).rows[0]?.['result'] as Record<string, unknown> | null | undefined;
+    } catch (error) {
+      throw new ServiceUnavailableException(
+        { reason: 'storage-unavailable' },
+        { cause: error },
+      );
+    }
+    if (!result || result['visible'] !== true)
       throw new NotFoundException({ reason: 'job-not-found' });
-    const artifactId = row['file_artifact_id'];
-    if (typeof artifactId !== 'string')
+    const jobId = result['jobId'];
+    if (typeof jobId !== 'string')
+      throw new ServiceUnavailableException({ reason: 'storage-unavailable' });
+    const { executionId } = executionOf(result);
+    if (executionId === null)
       throw new ConflictException({ reason: 'export-not-ready' });
+    // The purpose of the download name comes from the jobConfig of the job (scope item 7).
+    let config: Record<string, unknown>;
+    try {
+      config = (await this.files.readJson(
+        jobConfigPath(jobId),
+        MAXIMUM_JOB_CONFIG_BYTES,
+      )) as Record<string, unknown>;
+    } catch (error) {
+      throw new ServiceUnavailableException(
+        { reason: 'storage-unavailable' },
+        { cause: error },
+      );
+    }
+    const options = config?.['options'];
+    const purpose = (
+      options !== null && typeof options === 'object'
+        ? (options as Record<string, unknown>)['purpose']
+        : null
+    ) as JobExportPurpose | null;
+    if (purpose !== 'edit' && purpose !== 'report')
+      throw new ServiceUnavailableException({ reason: 'storage-unavailable' });
+    const path = exportPath(jobId, executionId);
+    let sizeBytes: number;
+    try {
+      if (!(await this.files.exists(path)))
+        throw new ConflictException({ reason: 'export-not-ready' });
+      sizeBytes = await exportSize(this.files, path);
+    } catch (error) {
+      if (error instanceof ConflictException) throw error;
+      throw new ServiceUnavailableException(
+        { reason: 'storage-unavailable' },
+        { cause: error },
+      );
+    }
     let stream: AsyncIterable<Buffer>;
     try {
-      stream = await this.storage.openRead(artifactId);
+      stream = await this.files.openRead(path);
     } catch {
       throw new ServiceUnavailableException({ reason: 'storage-unavailable' });
     }
-    const stored = row['file_name'];
     return {
-      // A stored name that a header cannot carry falls back to the name of its display ID.
-      name:
-        typeof stored === 'string' && safeFileName.test(stored)
-          ? stored
-          : deviceExportFileName(
-              row['purpose'] as JobExportPurpose,
-              jobDisplayIdSchema.parse(displayId),
-            ),
-      sizeBytes: Number(row['file_size_bytes']),
+      name: deviceExportFileName(purpose, jobDisplayIdSchema.parse(displayId)),
+      sizeBytes,
       stream,
     };
   }

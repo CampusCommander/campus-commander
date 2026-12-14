@@ -7,6 +7,7 @@ import { fileURLToPath } from 'node:url';
 import { after, before, test } from 'node:test';
 import { readFileSync } from 'node:fs';
 import esbuild from 'esbuild';
+import { OrchestrationStartError } from '../orchestration/orchestration-start-error.ts';
 import {
   JOB_RESULT_FILE_LIMITS,
   JOB_RESULTS_MAX_BYTES,
@@ -167,11 +168,12 @@ async function jobConfig(location, jobId) {
   }
 }
 
-test('the production registry holds the two sync types', () => {
+test('the production registry holds the sync and export types', () => {
   assert.deepEqual(
     [...registry.JOB_WORKFLOWS],
     [
       ['deviceSync', 'job_execution'],
+      ['deviceExport', 'job_execution'],
       ['userSync', 'job_execution'],
     ],
   );
@@ -236,6 +238,8 @@ test('G17: only the entity refresh calls JobStart.start', async () => {
     callers.push(relative);
   }
   assert.deepEqual(callers.sort(), [
+    'app/devices/device-exports.service.ts',
+    'app/devices/device-exports.ts',
     'app/devices/device-write-confirm.ts',
     'app/devices/devices.module.ts',
     'app/devices/devices.service.ts',
@@ -552,6 +556,46 @@ test('a failed Kestra start answers 503 orchestration-unavailable', async () => 
   assert.equal(jobs.calls.length, 1);
   const jobId = jobs.calls[0].values[3];
   assert.ok(await jobConfig(location, jobId), 'The start wrote jobConfig.');
+});
+
+test('a definite orchestration refusal marks the row abandonable and keeps 503', async () => {
+  const failure = new OrchestrationStartError(true);
+  const { service, input, jobs } = await start({
+    database: database((jobId) => created(jobId), []),
+    orchestration: orchestration([], failure),
+  });
+  await assert.rejects(service.start(input), (error) => {
+    assert.equal(error.getStatus(), 503);
+    assert.deepEqual(error.getResponse(), {
+      reason: 'orchestration-unavailable',
+    });
+    assert.equal(
+      error instanceof module.DefiniteOrchestrationUnavailable,
+      true,
+    );
+    return true;
+  });
+  assert.equal(jobs.calls.length, 1);
+});
+
+test('an uncertain orchestration answer keeps 503 without the definite marker', async () => {
+  const failure = new OrchestrationStartError(false);
+  const { service, input } = await start({
+    database: database((jobId) => created(jobId), []),
+    orchestration: orchestration([], failure),
+  });
+  await assert.rejects(service.start(input), (error) => {
+    assert.equal(error.getStatus(), 503);
+    assert.deepEqual(error.getResponse(), {
+      reason: 'orchestration-unavailable',
+    });
+    assert.equal(
+      error instanceof module.DefiniteOrchestrationUnavailable,
+      false,
+      'a timeout or a 5xx answer keeps the accepted row (owner answer 3)',
+    );
+    return true;
+  });
 });
 
 test('a malformed target count answers 400 before any call', async () => {

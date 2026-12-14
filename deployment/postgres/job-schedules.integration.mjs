@@ -124,10 +124,10 @@ export async function qualifyJobSchedules({
     return id;
   }
   // The type rows of the repeatable types that no merged slice registers at this head. A row
-  // that a merged migration adds stays, and the fixture keeps no copy of it.
+  // that a merged migration adds stays, and the fixture keeps no copy of it: `deviceExport` is
+  // registered by 046-export-jobs.sql:20-23, which names `devices:export` as its coverage action.
   for (const [type, entity, permissions, coverage] of [
     ['deviceCommand', 'device', ['devices:read'], 'devices:read'],
-    ['deviceExport', 'device', ['devices:read'], 'devices:read'],
     ['userAttributeUpdate', 'user', ['users:read'], 'users:read'],
     ['deviceFullSync', 'device', ['devices:read'], 'devices:read'],
     ['userFullSync', 'user', ['users:read'], 'users:read'],
@@ -141,9 +141,10 @@ export async function qualifyJobSchedules({
     );
     if (inserted.length) seededKinds.push(type);
   }
-  // The requester holds the start authority of every fixture type. The manager holds the manage
-  // grant only, so guard G1 can refuse it for want of the start authority.
-  await grant(requester, ['devices:read', 'users:read']);
+  // The requester holds the start authority of every fixture type, and of the export type that
+  // 046-export-jobs.sql registers. The manager holds the manage grant only, so guard G1 can
+  // refuse it for want of the start authority.
+  await grant(requester, ['devices:read', 'devices:export', 'users:read']);
   const manager = await principal('manager', ['jobs:manage']);
   const reader = await principal('reader', ['jobs:read']);
   const outsider = await principal('outsider');
