@@ -5,6 +5,8 @@ import { SchoolsController } from './schools.controller';
 import { SchoolsService } from './schools.service';
 import { CustomerSettingsController } from './customer-settings.controller';
 import { CustomerSettingsService } from './customer-settings.service';
+import { CustomerTimeZoneController } from './customer-time-zone.controller';
+import { CustomerTimeZoneService } from './customer-time-zone.service';
 import { Module } from '@nestjs/common';
 import { ConfigurationModule } from '../configuration/configuration.module';
 import { DatabaseModule } from '../database/database.module';
@@ -24,6 +26,7 @@ import { PlatformAccessService } from './platform-access.service';
     SchoolReferencesController,
     SchoolsController,
     CustomerSettingsController,
+    CustomerTimeZoneController,
     GoogleConnectionController,
     AuthController,
     InvitationController,
@@ -32,6 +35,7 @@ import { PlatformAccessService } from './platform-access.service';
   providers: [
     SchoolsService,
     CustomerSettingsService,
+    CustomerTimeZoneService,
     GoogleConnectionService,
     AuthService,
     AuthGuard,
@@ -39,6 +43,12 @@ import { PlatformAccessService } from './platform-access.service';
     InvitationService,
     PlatformAccessService,
   ],
-  exports: [AuthService, AuthGuard, EnrollmentService, GoogleConnectionService],
+  exports: [
+    AuthService,
+    AuthGuard,
+    EnrollmentService,
+    GoogleConnectionService,
+    CustomerTimeZoneService,
+  ],
 })
 export class AuthModule {}
