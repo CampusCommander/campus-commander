@@ -82,12 +82,14 @@ BEGIN
       p_request IS NULL OR p_zone IS NULL OR p_correlation IS NULL THEN
     RAISE EXCEPTION 'The customer time zone request is invalid.' USING ERRCODE='22023';
   END IF;
-  -- The principal row locks FOR KEY SHARE first, so a disable or a permission change that
-  -- committed during the wait cannot pass the check below.
-  PERFORM 1 FROM cc.application_principals p WHERE p.id=p_actor FOR KEY SHARE;
-  IF NOT EXISTS(SELECT 1 FROM cc.application_principals p
-      WHERE p.id=p_actor AND p.enabled AND p.permission_version=p_version) OR
-      NOT cc.full_platform_administrator(p_actor) THEN
+  -- The setting lock serializes the writers of one customer. The global access lock and the
+  -- principal row lock that cc.google_connection_actor takes order the authority check below
+  -- after every grant change or disable that committed during a wait, so a revoked
+  -- administrator cannot save. Both writes with the same expected revision then serialize on
+  -- this lock, and the later one answers the revision conflict instead of a unique violation.
+  PERFORM pg_advisory_xact_lock(hashtext('customer-time-zone:'||p_customer));
+  PERFORM cc.google_connection_actor(p_actor,p_version,'customer:write');
+  IF NOT cc.full_platform_administrator(p_actor) THEN
     RAISE EXCEPTION 'A platform administrator is required.' USING ERRCODE='42501';
   END IF;
   IF NOT EXISTS(SELECT 1 FROM cc.google_connection WHERE customer_id=p_customer) THEN
@@ -96,10 +98,6 @@ BEGIN
   IF p_expected<0 OR p_expected>=2147483647 OR NOT cc.job_timezone_valid(p_zone) THEN
     RAISE EXCEPTION 'The customer time zone is invalid.' USING ERRCODE='22023';
   END IF;
-  -- Two writes with the same expected revision serialize here, so the later one answers the
-  -- revision conflict instead of a unique violation. Customer settings take no such lock, and
-  -- this setting takes no lock of the customer settings chain.
-  PERFORM pg_advisory_xact_lock(hashtext('customer-time-zone:'||p_customer));
   SELECT * INTO prior FROM cc.customer_time_zone_revisions WHERE request_id=p_request;
   IF prior.request_id IS NOT NULL THEN
     IF prior.actor_id<>p_actor OR prior.customer_id<>p_customer OR
@@ -170,6 +168,45 @@ LANGUAGE sql SECURITY DEFINER SET search_path=pg_catalog,cc AS $$
     FROM cc.job_schedules s WHERE s.schedule_id=p_schedule;
 $$;
 
+-- The connected customer and the effective zone of a schedule request. The schedule read and the
+-- four writers decide the authority of Ruling 4, so these lookups check only that the session
+-- principal is current and enabled. A job requester without jobs:read therefore reaches the
+-- visibility predicate, which admits an own job, and a body without a zone takes the saved
+-- customer zone without a second customer:read gate.
+CREATE FUNCTION cc.job_schedule_customer(p_actor uuid,p_version integer) RETURNS text
+LANGUAGE plpgsql STABLE SECURITY DEFINER SET search_path=pg_catalog,cc AS $$
+DECLARE connection cc.google_connection;
+BEGIN
+  IF p_actor IS NULL OR p_version IS NULL THEN
+    RAISE EXCEPTION 'The job schedule request is invalid.' USING ERRCODE='22023';
+  END IF;
+  IF NOT EXISTS(SELECT 1 FROM cc.application_principals p
+      WHERE p.id=p_actor AND p.enabled AND p.permission_version=p_version) THEN
+    RAISE EXCEPTION 'Current session authority is required.' USING ERRCODE='42501';
+  END IF;
+  SELECT * INTO connection FROM cc.google_connection WHERE singleton;
+  RETURN connection.customer_id;
+END;
+$$;
+
+CREATE FUNCTION cc.job_schedule_time_zone(p_actor uuid,p_version integer) RETURNS text
+LANGUAGE plpgsql STABLE SECURITY DEFINER SET search_path=pg_catalog,cc AS $$
+DECLARE connection cc.google_connection; saved text;
+BEGIN
+  IF p_actor IS NULL OR p_version IS NULL THEN
+    RAISE EXCEPTION 'The job schedule request is invalid.' USING ERRCODE='22023';
+  END IF;
+  IF NOT EXISTS(SELECT 1 FROM cc.application_principals p
+      WHERE p.id=p_actor AND p.enabled AND p.permission_version=p_version) THEN
+    RAISE EXCEPTION 'Current session authority is required.' USING ERRCODE='42501';
+  END IF;
+  SELECT * INTO connection FROM cc.google_connection WHERE singleton;
+  SELECT t.time_zone INTO saved FROM cc.customer_time_zone_revisions t
+    WHERE t.customer_id=connection.customer_id ORDER BY t.revision DESC LIMIT 1;
+  RETURN COALESCE(saved,'America/New_York');
+END;
+$$;
+
 -- Design 10 and Ruling 4: the read admits a person who sees the job. Another person gets the
 -- job-not-found refusal, with no detail of the schedule. A job without a schedule answers null.
 CREATE FUNCTION cc.read_job_schedule(p_actor uuid,p_version integer,p_customer text,
@@ -229,9 +266,11 @@ BEGIN
     RAISE EXCEPTION 'The job type is unavailable.' USING ERRCODE='22023',
       DETAIL='job-type-unavailable';
   END IF;
-  -- The repeatable types of Ruling 5. `deviceCommand` repeats when its action is `reboot` only.
+  -- The repeatable types of Ruling 5. `deviceCommand` repeats when its action is `reboot` only;
+  -- a null action is refused because `IS NOT DISTINCT FROM` answers false rather than NULL.
   IF NOT (job.type IN ('deviceUpdate','deviceExport','userAttributeUpdate','deviceFullSync',
-      'userFullSync') OR (job.type='deviceCommand' AND job.action='reboot')) THEN
+      'userFullSync') OR (job.type='deviceCommand' AND
+      job.action IS NOT DISTINCT FROM 'reboot')) THEN
     RAISE EXCEPTION 'The job type cannot be scheduled.' USING ERRCODE='22023',
       DETAIL='job-type-unschedulable|'||job.type||'|'||COALESCE(job.action,'');
   END IF;
@@ -425,6 +464,8 @@ REVOKE ALL ON FUNCTION cc.customer_time_zone_receipt(uuid),
   cc.read_customer_time_zone(uuid,integer),
   cc.save_customer_time_zone(uuid,integer,text,integer,uuid,text,uuid),
   cc.job_schedule_answer(uuid),
+  cc.job_schedule_customer(uuid,integer),
+  cc.job_schedule_time_zone(uuid,integer),
   cc.read_job_schedule(uuid,integer,text,text),
   cc.create_job_schedule(uuid,integer,text,text,uuid,text,smallint[],integer,text,smallint,text,time,text,date,date),
   cc.change_job_schedule(uuid,integer,text,text,uuid,text,smallint[],integer,text,smallint,text,time,text,date,date),

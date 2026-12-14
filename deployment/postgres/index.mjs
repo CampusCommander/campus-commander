@@ -614,6 +614,8 @@ export async function migrate(client, { runtimeRole, migrations } = {}) {
       await client.query(`GRANT EXECUTE ON FUNCTION
         cc.read_customer_time_zone(uuid,integer),
         cc.save_customer_time_zone(uuid,integer,text,integer,uuid,text,uuid),
+        cc.job_schedule_customer(uuid,integer),
+        cc.job_schedule_time_zone(uuid,integer),
         cc.read_job_schedule(uuid,integer,text,text),
         cc.create_job_schedule(uuid,integer,text,text,uuid,text,smallint[],integer,text,smallint,text,time,text,date,date),
         cc.change_job_schedule(uuid,integer,text,text,uuid,text,smallint[],integer,text,smallint,text,time,text,date,date),

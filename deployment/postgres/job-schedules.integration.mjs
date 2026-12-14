@@ -155,6 +155,16 @@ export async function qualifyJobSchedules({
      SELECT $1,action,'{"kind":"platform"}'::jsonb FROM cc.application_actions`,
     [platformAdmin],
   );
+  // A second administrator revokes the first during a time zone save (B3), and a third
+  // administrator saves while that revocation commits.
+  const raceAdmin = await principal('race-admin');
+  const revokerAdmin = await principal('race-revoker');
+  for (const id of [raceAdmin, revokerAdmin])
+    await admin(
+      `INSERT INTO cc.application_grants(principal_id,action,scope)
+       SELECT $1,action,'{"kind":"platform"}'::jsonb FROM cc.application_actions`,
+      [id],
+    );
 
   // The display numbers continue above the newest fixture row of an earlier run, so a repeated
   // run in the same database takes fresh numbers.
@@ -467,6 +477,135 @@ export async function qualifyJobSchedules({
     );
 
     await check(
+      'a time zone save refuses a revoked administrator after the setting lock (B3)',
+      async () => {
+        const request = randomUUID();
+        await second.query('BEGIN');
+        let pending;
+        try {
+          await second.query(
+            "SELECT pg_advisory_xact_lock(hashtext('customer-time-zone:'||$1::text))",
+            [customerId],
+          );
+          const pid = (await runtime.query('SELECT pg_backend_pid() AS pid'))
+            .rows[0].pid;
+          const blocker = (await second.query('SELECT pg_backend_pid() AS pid'))
+            .rows[0].pid;
+          pending = runtime
+            .query(
+              'SELECT cc.save_customer_time_zone($1,$2,$3,$4,$5,$6,$7) AS result',
+              [
+                raceAdmin,
+                1,
+                customerId,
+                0,
+                request,
+                'America/Chicago',
+                randomUUID(),
+              ],
+            )
+            .catch((error) => error);
+          for (let index = 0; index < 200; index += 1) {
+            const blocked = await adminRow(
+              'SELECT $2::int = ANY(pg_blocking_pids($1::int)) AS blocked',
+              [pid, blocker],
+            );
+            if (blocked.blocked) break;
+            await new Promise((resolve) => setTimeout(resolve, 25));
+          }
+          // The revocation commits while the save waits on the setting lock.
+          await admin(
+            'SELECT cc.change_platform_access($1,$2,$3,$4,$5,$6::jsonb,$7,$8::jsonb,$9::jsonb)',
+            [
+              revokerAdmin,
+              1,
+              raceAdmin,
+              1,
+              true,
+              '[]',
+              randomUUID(),
+              '[]',
+              '[]',
+            ],
+          );
+        } finally {
+          await second.query('COMMIT');
+        }
+        const failure = await pending;
+        assert.equal(failure.code, '42501');
+        assert.equal(
+          (
+            await adminRow(
+              'SELECT count(*)::int AS count FROM cc.customer_time_zone_revisions WHERE request_id=$1',
+              [request],
+            )
+          ).count,
+          0,
+        );
+      },
+    );
+
+    await check(
+      'a job requester without jobs:read reads and writes an own schedule (B4)',
+      async () => {
+        assert.equal(
+          await call('SELECT cc.job_schedule_customer($1,$2) AS result', [
+            requester,
+            1,
+          ]),
+          customerId,
+        );
+        assert.equal(
+          await call('SELECT cc.job_schedule_time_zone($1,$2) AS result', [
+            requester,
+            1,
+          ]),
+          'America/New_York',
+        );
+        const job = await makeJob({ type: 'userAttributeUpdate' });
+        const created = await create(requester, job);
+        assert.equal(created.schedule.frequency, 'daily');
+        assert.deepEqual(await read(requester, job), created.schedule);
+        assert.equal(
+          (await change(requester, job, { runTime: '10:00' })).schedule.runTime,
+          '10:00',
+        );
+        // The lookup refuses a stale session, so it still checks the principal.
+        const stale = await principal('stale-requester', ['users:read']);
+        await admin(
+          'UPDATE cc.application_principals SET permission_version=2 WHERE id=$1',
+          [stale],
+        );
+        await rejectCode(
+          call('SELECT cc.job_schedule_customer($1,$2) AS result', [stale, 1]),
+          '42501',
+        );
+      },
+    );
+
+    await check(
+      'a platform administrator reads the zone and a schedule (B5)',
+      async () => {
+        assert.equal((await readZone(platformAdmin)).customerId, customerId);
+        assert.equal(
+          await call('SELECT cc.job_schedule_customer($1,$2) AS result', [
+            platformAdmin,
+            1,
+          ]),
+          customerId,
+        );
+        const job = await makeJob();
+        await create(requester, job);
+        assert.equal((await read(platformAdmin, job)).frequency, 'daily');
+        assert.equal(
+          (await change(platformAdmin, job, { runTime: '11:15' })).schedule
+            .runTime,
+          '11:15',
+        );
+      },
+    );
+
+    await check(
       'a requester creates one schedule and the read answers the rule (G1)',
       async () => {
         const job = await makeJob();
@@ -540,6 +679,35 @@ export async function qualifyJobSchedules({
           'job-type-unschedulable|deviceCommand|powerwash',
         );
         assert.equal(await scheduleCount(powerwash.jobId), 0);
+
+        // The production create accepts a null action (B6); the writer must refuse the schedule.
+        const nullJobId = randomUUID();
+        const nullCommand = await call(
+          'SELECT cc.create_job($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) AS result',
+          [
+            requester,
+            1,
+            customerId,
+            nullJobId,
+            'deviceCommand',
+            'device_command',
+            1,
+            ['/'],
+            randomUUID(),
+            null,
+            null,
+          ],
+        );
+        jobs.push(nullJobId);
+        assert.equal(nullCommand.displayId === null, false);
+        await rejectDetail(
+          create(requester, {
+            jobId: nullJobId,
+            displayId: nullCommand.displayId,
+          }),
+          'job-type-unschedulable|deviceCommand|',
+        );
+        assert.equal(await scheduleCount(nullJobId), 0);
       },
     );
 
@@ -715,6 +883,15 @@ export async function qualifyJobSchedules({
           }),
           '23514',
         );
+        // The table CHECK is the last guard for an ordinal outside 1 to 7.
+        await rejectCode(
+          change(requester, job, {
+            frequency: 'monthly-weekday',
+            monthWeekday: 9,
+            monthWeekdayPosition: '1',
+          }),
+          '23514',
+        );
         await rejectCode(
           change(requester, job, { timeZone: 'Mars/Olympus' }),
           '23514',
@@ -747,6 +924,8 @@ export async function qualifyJobSchedules({
         const granted = [
           'cc.read_customer_time_zone(uuid,integer)',
           'cc.save_customer_time_zone(uuid,integer,text,integer,uuid,text,uuid)',
+          'cc.job_schedule_customer(uuid,integer)',
+          'cc.job_schedule_time_zone(uuid,integer)',
           'cc.read_job_schedule(uuid,integer,text,text)',
           'cc.create_job_schedule(uuid,integer,text,text,uuid,text,smallint[],integer,text,smallint,text,time,text,date,date)',
           'cc.change_job_schedule(uuid,integer,text,text,uuid,text,smallint[],integer,text,smallint,text,time,text,date,date)',
