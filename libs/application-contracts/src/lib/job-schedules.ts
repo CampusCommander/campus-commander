@@ -33,7 +33,7 @@ export const jobScheduleBodySchema = z.strictObject({
   startDate: jobScheduleDateSchema,
   endDate: jobScheduleDateSchema.optional(),
   weekdays: z.array(jobScheduleWeekdaySchema).min(1).max(7).optional(),
-  weekInterval: z.number().int().min(1).max(52).optional(),
+  weekInterval: z.number().int().min(1).optional(),
   monthEdge: jobScheduleMonthEdgeSchema.optional(),
   monthWeekday: jobScheduleWeekdaySchema.optional(),
   monthWeekdayPosition: jobSchedulePositionSchema.optional(),

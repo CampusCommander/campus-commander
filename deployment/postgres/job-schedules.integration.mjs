@@ -152,7 +152,16 @@ export async function qualifyJobSchedules({ runtime, migrator, second, issuer })
     [platformAdmin],
   );
 
-  let display = 880000;
+  // The display numbers continue above the newest fixture row of an earlier run, so a repeated
+  // run in the same database takes fresh numbers.
+  let display = Number(
+    (
+      await adminRow(
+        `SELECT COALESCE(max(substring(display_id from '^UPD-([0-9]+)$')::int),880000) AS value
+           FROM cc.jobs`,
+      )
+    ).value,
+  );
   const makeJob = async ({
     type = 'deviceUpdate',
     action = null,
@@ -776,13 +785,15 @@ export async function qualifyJobSchedules({ runtime, migrator, second, issuer })
           'jobs:manage',
         ]);
         await admin('BEGIN');
+        // The promise lives outside the block, so the check can await it after COMMIT.
+        let pending;
         try {
           await admin('SELECT 1 FROM cc.jobs WHERE job_id=$1 FOR UPDATE', [
             job.jobId,
           ]);
           const pid = (await second.query('SELECT pg_backend_pid() AS pid'))
             .rows[0].pid;
-          const pending = second.query(
+          pending = second.query(
             'SELECT cc.change_job_schedule($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15) AS result',
             [
               revoked,
@@ -818,6 +829,8 @@ export async function qualifyJobSchedules({ runtime, migrator, second, issuer })
           );
         } finally {
           await admin('COMMIT');
+          // Settle the waiting statement, so no statement is in flight when the fixture cleans.
+          await pending?.catch(() => undefined);
         }
         const failure = await pending;
         assert.equal(failure.code, '22023');
@@ -835,13 +848,15 @@ export async function qualifyJobSchedules({ runtime, migrator, second, issuer })
           'jobs:manage',
         ]);
         await admin('BEGIN');
+        // The promise lives outside the block, so the check can await it after COMMIT.
+        let pending;
         try {
           await admin('SELECT 1 FROM cc.jobs WHERE job_id=$1 FOR UPDATE', [
             job.jobId,
           ]);
           const pid = (await second.query('SELECT pg_backend_pid() AS pid'))
             .rows[0].pid;
-          const pending = second.query(
+          pending = second.query(
               'SELECT cc.change_job_schedule($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15) AS result',
               [
                 disabled,
@@ -897,6 +912,8 @@ export async function qualifyJobSchedules({ runtime, migrator, second, issuer })
           await admin('SELECT 1 FROM cc.jobs WHERE job_id=$1 FOR UPDATE', [
             job.jobId,
           ]);
+          const pid = (await second.query('SELECT pg_backend_pid() AS pid'))
+            .rows[0].pid;
           pending = second.query(
             'SELECT cc.change_job_schedule($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15) AS result',
             [
@@ -917,8 +934,6 @@ export async function qualifyJobSchedules({ runtime, migrator, second, issuer })
               null,
             ],
           );
-          const pid = (await second.query('SELECT pg_backend_pid() AS pid'))
-            .rows[0].pid;
           for (let index = 0; index < 200; index += 1) {
             const blocked = await adminRow(
               'SELECT $2::int = ANY(pg_blocking_pids($1::int)) AS blocked',
@@ -929,6 +944,8 @@ export async function qualifyJobSchedules({ runtime, migrator, second, issuer })
           }
         } finally {
           await admin('COMMIT');
+          // Settle the waiting statement, so no statement is in flight when the fixture cleans.
+          await pending?.catch(() => undefined);
         }
         const answer = (await pending).rows[0].result;
         assert.equal(answer.schedule.runTime, '11:00');
