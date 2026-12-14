@@ -49,6 +49,7 @@ import { qualifyJobExecutions } from './job-executions.integration.mjs';
 import { qualifyDeviceJobSteps } from './device-job-steps.integration.mjs';
 import { qualifyJobSyncById } from './job-sync-by-id.integration.mjs';
 import { qualifyJobSyncStream } from './job-sync-stream.integration.mjs';
+import { qualifyJobSchedules } from './job-schedules.integration.mjs';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
@@ -95,6 +96,7 @@ const databaseSettings = {
   kestra: { database: 'cc-kestra', role: 'cc-kestra', password },
 };
 const clients = new Set();
+const card = process.env.HERMES_KANBAN_TASK ?? 'cc-card-unset';
 const docker = (...args) =>
   execFileSync('docker', args, {
     encoding: 'utf8',
@@ -162,7 +164,7 @@ try {
     `POSTGRES_PASSWORD=${password}\n`,
     { mode: 0o600, flag: 'wx' },
   );
-  docker('volume', 'create', name);
+  docker('volume', 'create', '--label', `cc.card=${card}`, name);
   docker(
     'run',
     '-d',
@@ -170,6 +172,8 @@ try {
     name,
     '--label',
     'campus-commander.test=CC-7',
+    '--label',
+    `cc.card=${card}`,
     '--env-file',
     join(directory, 'postgres.env'),
     '-e',
@@ -251,6 +255,8 @@ try {
     docker(
       'run',
       '--rm',
+      '--label',
+      `cc.card=${card}`,
       '--network',
       `container:${name}`,
       '--user',
@@ -1014,6 +1020,15 @@ try {
     ...(await qualifyJobSyncStream({
       runtime,
       migrator: migrators[0],
+      issuer,
+    })),
+  );
+  // The schedule writers, the next-run inputs, and the customer time zone setting of slice 11a.
+  results.push(
+    ...(await qualifyJobSchedules({
+      runtime,
+      migrator: migrators[0],
+      second: migrators[1],
       issuer,
     })),
   );
