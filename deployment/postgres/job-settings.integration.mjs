@@ -165,6 +165,8 @@ export async function qualifyJobSettings({
     const roleName = `cc-job-settings-${randomUUID().slice(0, 8)}`;
     const adminSession = await connect('postgres', 'cc-app');
     let outsiderRole;
+    let failure;
+    const cleanupFailures = [];
     try {
       await adminSession.query(
         `CREATE ROLE "${roleName}" LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS PASSWORD '${password}'`,
@@ -221,13 +223,57 @@ export async function qualifyJobSettings({
           false,
           signature,
         );
+    } catch (error) {
+      failure = error;
     } finally {
-      await outsiderRole?.end().catch(() => undefined);
-      await adminSession
-        .query(`DROP ROLE IF EXISTS "${roleName}"`)
-        .catch(() => undefined);
-      await adminSession.end().catch(() => undefined);
+      // The grants on the database and schema block DROP ROLE, so the role loses them first.
+      for (const step of [
+        async () => {
+          if (outsiderRole !== undefined) await outsiderRole.end();
+        },
+        async () => {
+          const { rowCount } = await adminSession.query(
+            'SELECT 1 FROM pg_roles WHERE rolname=$1',
+            [roleName],
+          );
+          if (rowCount === 1) {
+            await adminSession.query(
+              `REVOKE ALL ON DATABASE "cc-app" FROM "${roleName}"`,
+            );
+            await adminSession.query(
+              `REVOKE ALL ON SCHEMA cc FROM "${roleName}"`,
+            );
+          }
+        },
+        () => adminSession.query(`DROP ROLE IF EXISTS "${roleName}"`),
+        async () => {
+          const { rows } = await adminSession.query(
+            'SELECT rolname FROM pg_roles WHERE rolname=$1',
+            [roleName],
+          );
+          assert.deepEqual(
+            rows,
+            [],
+            `The outsider role ${roleName} is absent.`,
+          );
+        },
+        () => adminSession.end(),
+      ]) {
+        try {
+          await step();
+        } catch (error) {
+          cleanupFailures.push(error);
+        }
+      }
     }
+    if (failure !== undefined) {
+      if (cleanupFailures.length)
+        failure.message = `${failure.message} (cleanup failed: ${cleanupFailures
+          .map((error) => error.message)
+          .join('; ')})`;
+      throw failure;
+    }
+    if (cleanupFailures.length) throw cleanupFailures[0];
 
     // A fresh install reads revision 0, no saved settings, and the section 2.4 defaults.
     const initial = await read();
