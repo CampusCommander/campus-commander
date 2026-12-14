@@ -799,7 +799,9 @@ export class JobStepFrame implements JobStepRunner {
         );
         // A round on disk is not sent again (design 5.5, ruling Q8, guard G4).
         if (await this.options.store.exists(roundPath)) {
-          recordArrays(outcomes, await this.readArrays(roundPath));
+          const replayed = await this.readArrays(roundPath);
+          this.assertCoverage(replayed, group);
+          recordArrays(outcomes, replayed);
           continue;
         }
         if (!cancelledNow) {
@@ -824,6 +826,7 @@ export class JobStepFrame implements JobStepRunner {
               journal: journal.forRound(later),
               cancelRequested: true,
             });
+            this.assertCoverage(settled, rounds[later]);
             await this.writeRound(
               batchResultsRoundPath(
                 request.jobId,
@@ -842,10 +845,15 @@ export class JobStepFrame implements JobStepRunner {
           ...context,
           journal: journal.forRound(index),
         });
+        this.assertCoverage(sent, group);
         await this.writeRound(roundPath, sent);
         recordArrays(outcomes, sent);
       }
       const arrays = assemble(items, outcomes, cancelled);
+      // `assemble` writes an `unknown` failure for an item that a round never answered, and it
+      // drops an answer that belongs to no item. Each round is checked as it arrives, so a handler
+      // that drops or adds an entry refuses before any batch row is written (eng-lead ruling
+      // 2026-12-14).
       return await this.finishBatch(request, arrays, outcomeOf);
     } catch (error) {
       // The Kestra runtime repeats this task with the same attempt, so a failed owner gives the
@@ -960,12 +968,34 @@ export class JobStepFrame implements JobStepRunner {
         ...context,
         cancelRequested: claim['cancelRequested'] === true,
       });
+      // The same coverage rule as the external step: the cache step answers every item of its
+      // input, the carried data-step failures included (eng-lead ruling 2026-12-14).
+      this.assertCoverage(arrays, [...input.success, ...input.failure]);
       return await this.finishBatch(request, arrays, () => 'succeeded');
     } catch (error) {
       // The same ownership release as the external step: the repeated attempt claims again (R1).
       await this.release(request);
       throw error;
     }
+  }
+
+  /** Refuse an answer that does not cover exactly the items that the step sent. */
+  private assertCoverage(
+    arrays: JobStepArrays,
+    expected: readonly JobItem[],
+  ): void {
+    const ids = expected.map(entityId);
+    const answered = [
+      ...arrays.success,
+      ...arrays.failure,
+      ...(arrays.issued ?? []),
+    ].map(entityId);
+    if (
+      answered.length !== ids.length ||
+      new Set(answered).size !== answered.length ||
+      answered.some((id) => !ids.includes(id))
+    )
+      throw new JobStepError(409, 'step-output-mismatch');
   }
 
   /** Apply one cache batch and merge its outcome with the recorded data-step failures. */

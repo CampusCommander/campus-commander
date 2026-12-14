@@ -350,12 +350,7 @@ function fakeDatabase(rows) {
           };
         if (entry.status !== 'running' || entry.attempt !== attempt)
           return { outcome: 'stale', cancelRequested };
-        if (
-          successCount + failureCount > entry.itemCount ||
-          (status === 'succeeded' &&
-            successCount + failureCount !== entry.itemCount)
-        )
-          throw refuse();
+        if (successCount + failureCount > entry.itemCount) throw refuse();
         entry.status = status;
         entry.successCount = successCount;
         entry.failureCount = failureCount;
@@ -442,7 +437,7 @@ function fakeDatabase(rows) {
           throw refuse();
         if (
           status === 'completed-with-errors' &&
-          (successCount === 0 || failureCount === 0)
+          failureCount === 0
         )
           throw refuse();
         if (status === 'cancelled' && !execution.cancelRequested)
@@ -4762,27 +4757,59 @@ test('F2: fetchFromApi sends the picked items of selectStale only', async () => 
   assert.deepEqual(run.fixture.seen.sent, ['dev-1', 'dev-2']);
 });
 
-test('F2: a filtered step whose answer covers fewer items is refused by the batch rule', async () => {
+test('F2: a filtered step answers its picked items and succeeds', async () => {
   // Card 9b F2 sends only the picked items, so the step's answer covers fewer items than its batch
-  // holds. `cc.job_execution_batches` refuses that answer:
-  //   CHECK(status<>'succeeded' OR success_count+failure_count=item_count)
-  //   (deployment/postgres/migrations/040-job-executions.sql:120)
-  //   IF ... (p_status='succeeded' AND p_success+p_failure<>batch.item_count)
-  //   (deployment/postgres/migrations/040-job-executions.sql:545-546)
-  // `split` starts every batched step with the same item counts, so a filtered step cannot pass the
-  // check. The task open item records this conflict.
+  // holds. The card's migration relaxes the batch count rule, and the frame keeps coverage of the
+  // picked items (eng-lead ruling 2026-12-14).
   const run = await importScenario({ statuses: { 'dev-1': true } });
   const { executionId } = await beginRun(run);
   await batchCall(run, executionId, 'readSource', 0, 0);
   await splitRun(run, executionId);
   await batchCall(run, executionId, 'selectStale', 0, 0);
   // Two candidates in batch 0, one of them stale, so the answer holds one entry of two.
+  assert.deepEqual(await batchCall(run, executionId, 'fetchFromApi', 0, 0), {
+    outcome: 'succeeded',
+    successCount: 1,
+    failureCount: 0,
+  });
+  assert.deepEqual(run.fixture.seen.sent, ['dev-1']);
+});
+
+test('F2: a filtered step that answers more than its pick is refused', async () => {
+  const fixture = importFrameType({ statuses: { 'dev-1': true } });
+  // The pick sends dev-1 only, and the handler answers both candidates.
+  fixture.definition.handlers.fetchFromApi.sendRound = async () => ({
+    success: [
+      { 'dev-1': { currentValue: 'google-dev-1' } },
+      { 'dev-2': { currentValue: 'google-dev-2' } },
+    ],
+    failure: [],
+  });
+  const run = await importScenario({ type: fixture, statuses: { 'dev-1': true } });
+  const { executionId } = await beginRun(run);
+  await batchCall(run, executionId, 'readSource', 0, 0);
+  await splitRun(run, executionId);
+  await batchCall(run, executionId, 'selectStale', 0, 0);
   assert.deepEqual(
     await refusal(batchCall(run, executionId, 'fetchFromApi', 0, 0)),
-    {
-      statusCode: 409,
-      code: 'job-state-refused',
-    },
+    { statusCode: 409, code: 'step-output-mismatch' },
+  );
+});
+
+test('F2: an unfiltered step that answers fewer items than its batch is refused', async () => {
+  const fixture = importFrameType();
+  // `selectStale` has no input, so it must answer every batch item. It drops dev-2.
+  fixture.definition.handlers.selectStale.sendRound = async () => ({
+    success: [{ 'dev-1': { stale: false } }],
+    failure: [],
+  });
+  const run = await importScenario({ type: fixture });
+  const { executionId } = await beginRun(run);
+  await batchCall(run, executionId, 'readSource', 0, 0);
+  await splitRun(run, executionId);
+  assert.deepEqual(
+    await refusal(batchCall(run, executionId, 'selectStale', 0, 0)),
+    { statusCode: 409, code: 'step-output-mismatch' },
   );
 });
 
@@ -4901,21 +4928,21 @@ test('F6: the status hook answers completed-with-errors for a file whose rows al
   await batchCall(run, executionId, 'fetchFromApi', 0, 0);
   await batchCall(run, executionId, 'updateEntityCache', 0, 0);
   await batchCall(run, executionId, 'validateRows', 0, 0);
-  // `results.json` is written before the summary, so it holds the hook's answer.
-  await refusal(finalizeRun(run, executionId));
+  // `results.json` is written before the summary. The card's migration lets a
+  // completed-with-errors execution hold success 0 and a non-zero failure count (eng-lead ruling
+  // 2026-12-14), so the summary records the hook's answer.
+  const done = await finalizeRun(run, executionId);
+  assert.equal(done.status, 'completed-with-errors');
   const file = await run.store.readJson(
     resultsPath(run.jobId, executionId),
     1_000_000,
   );
   // The hook names the status from the type counts: no row proposes and a row rejects.
   assert.equal(file.status, 'completed-with-errors');
-  // `cc.finalize_job_execution` refuses `completed-with-errors` when either count is zero
-  // (040-job-executions.sql:697), so the execution row cannot record the hook's answer for this
-  // file. Card 9b ruling F6 and that rule disagree; the open item of the task records it.
-  assert.deepEqual(await refusal(finalizeRun(run, executionId)), {
-    statusCode: 409,
-    code: 'job-state-refused',
-  });
+  const execution = run.database.stateOf(executionId);
+  assert.equal(execution.status, 'completed-with-errors');
+  assert.equal(execution.successCount, 0);
+  assert.equal(execution.failureCount, 2);
 });
 
 test('F6: a cancel keeps cancelled and the hook answers nothing', async () => {
