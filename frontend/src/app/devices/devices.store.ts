@@ -1108,10 +1108,30 @@ export class DevicesStore {
     return (await this.rows(index, 1))?.rows[0] ?? null;
   }
 
-  async device(id: string): Promise<DeviceDetail | null> {
+  /**
+   * One device for the details page, with the reason when the read fails (UI-05, UI-08).
+   * A missing device is a 404 and nothing else. A failed or unreadable answer is its own
+   * result, so the page never names a device as missing when the read failed.
+   */
+  async device(
+    id: string,
+  ): Promise<
+    | { kind: 'device'; device: DeviceDetail }
+    | { kind: 'missing' }
+    | { kind: 'offline' }
+    | { kind: 'failed' }
+  > {
     const response = await this.call(`/${encodeURIComponent(id)}`);
-    if (!response?.ok) return null;
-    return deviceDetailSchema.parse((await response.json()).device);
+    if (!response) return { kind: 'offline' };
+    if (response.status === 404) return { kind: 'missing' };
+    if (!response.ok) return { kind: 'failed' };
+    let device: DeviceDetail;
+    try {
+      device = deviceDetailSchema.parse((await response.json()).device);
+    } catch {
+      return { kind: 'failed' };
+    }
+    return { kind: 'device', device };
   }
 
   /**

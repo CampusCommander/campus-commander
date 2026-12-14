@@ -327,7 +327,12 @@ async function mockApi(
   page: Page,
   sim: SingleDeviceSimulator,
   grants: unknown[],
+  options: {
+    /** Detail reads that answer 500 before the route answers the device (I1). */
+    detailFailures?: number;
+  } = {},
 ): Promise<void> {
+  const failures = { detail: options.detailFailures ?? 0 };
   await installLiveStreams(page);
   await page.route('**/api/**', async (route) => {
     const request = route.request();
@@ -469,6 +474,10 @@ async function mockApi(
       pathname !== '/api/devices/freshness'
     ) {
       const deviceId = decodeURIComponent(pathname.split('/').pop() ?? '');
+      if (failures.detail > 0) {
+        failures.detail -= 1;
+        return route.fulfill({ status: 500, json: {} });
+      }
       const detail = sim.detail(deviceId);
       return detail
         ? route.fulfill({ json: { device: detail } })
@@ -779,4 +788,53 @@ test('keeps a Clear of an empty annotation out of the edit list', async ({
     },
   ]);
   await screenshot(page, '11-device-details-noop-clear-review.png');
+});
+
+test('shows the load-failure card and reads the device again on Retry', async ({
+  page,
+}) => {
+  const sim = new SingleDeviceSimulator(seedDevices());
+  // The first detail read fails. The Retry answers the device.
+  await mockApi(page, sim, fullGrants, { detailFailures: 1 });
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.goto('/devices/d0');
+  await page.evaluate(() => document.fonts.ready);
+
+  // A failed read is not a missing device.
+  await expect(
+    page.getByRole('heading', {
+      name: 'Device details are unavailable',
+      exact: true,
+    }),
+  ).toBeVisible();
+  await expect(page.getByRole('alert')).toHaveText(
+    'Could not load this device. Try again.',
+  );
+  await expect(page.getByText('Device not found')).toHaveCount(0);
+  // The keyboard path reaches both actions in document order.
+  await page.getByRole('link', { name: 'Back to devices' }).focus();
+  await page.keyboard.press('Tab');
+  await expect(page.getByRole('button', { name: 'Retry' })).toBeFocused();
+  expect(
+    await new AxeBuilder({ page })
+      .analyze()
+      .then((result) => result.violations),
+  ).toEqual([]);
+  await screenshot(page, '12-device-details-load-failed.png');
+
+  // The card uses design tokens, so it holds in the dark theme too.
+  await page.evaluate(
+    () => (document.documentElement.dataset['theme'] = 'dark'),
+  );
+  await expect(page.locator('html')).toHaveAttribute('data-theme', 'dark');
+  await screenshot(page, '13-device-details-load-failed-dark.png');
+  await page.evaluate(
+    () => (document.documentElement.dataset['theme'] = 'light'),
+  );
+
+  await page.getByRole('button', { name: 'Retry' }).click();
+  await expect(
+    page.getByRole('heading', { name: 'C0A1-0001', exact: true }),
+  ).toBeVisible();
+  await screenshot(page, '14-device-details-load-recovered.png');
 });
