@@ -44,8 +44,17 @@ const device = (extra: Partial<DeviceDetail> = {}): DeviceDetail => ({
   ...extra,
 });
 
+/** The typed read that the details page consumes (I1). */
+type DeviceRead = Awaited<ReturnType<DevicesStore['device']>>;
+
+const deviceRead = (extra: Partial<DeviceDetail> = {}): DeviceRead => ({
+  kind: 'device',
+  device: device(extra),
+});
+
 async function setup(options: {
-  detail: DeviceDetail | null;
+  /** The answer of the typed device read: a device, a missing device, or a failure (I1). */
+  read: DeviceRead;
   position?: number | null;
   positionDevice?: string;
   nextPending?: boolean;
@@ -62,9 +71,9 @@ async function setup(options: {
     device: options.nextPending
       ? vi
           .fn()
-          .mockResolvedValueOnce(options.detail)
+          .mockResolvedValueOnce(options.read)
           .mockReturnValueOnce(new Promise(() => undefined))
-      : vi.fn().mockResolvedValue(options.detail),
+      : vi.fn().mockResolvedValue(options.read),
     neighbor: vi.fn().mockResolvedValue({
       ...device(),
       deviceId: 'synthetic-device-2',
@@ -137,7 +146,7 @@ async function setup(options: {
 }
 
 it('shows the Google battery class, capacity, and recent reports', async () => {
-  const { element } = await setup({ detail: device() });
+  const { element } = await setup({ read: deviceRead() });
   expect(element.querySelector('h1')?.textContent?.trim()).toBe('C0A1-0001');
   expect(element.textContent).toContain('Battery health · Replace soon');
   expect(element.textContent).toContain('78% of design capacity');
@@ -154,7 +163,7 @@ it('shows the Google battery class, capacity, and recent reports', async () => {
 
 it('shows Annotated user between Annotated location and Notes', async () => {
   const { element } = await setup({
-    detail: device({ annotatedUser: 'liam.foster@example.org' }),
+    read: deviceRead({ annotatedUser: 'liam.foster@example.org' }),
   });
   expect(
     [...element.querySelectorAll('.annotation')].map((item) => [
@@ -169,7 +178,7 @@ it('shows Annotated user between Annotated location and Notes', async () => {
 });
 
 it('shows Not set for a device without an Annotated user', async () => {
-  const { element } = await setup({ detail: device() });
+  const { element } = await setup({ read: deviceRead() });
   const row = [...element.querySelectorAll('.annotation')].find(
     (item) =>
       item.querySelector('dt')?.textContent?.trim() === 'Annotated user',
@@ -179,14 +188,14 @@ it('shows Not set for a device without an Annotated user', async () => {
 
 it('names a removed device', async () => {
   const { element } = await setup({
-    detail: device({ removedAt: '2026-10-06T01:00:00.000Z' }),
+    read: deviceRead({ removedAt: '2026-10-06T01:00:00.000Z' }),
   });
   expect(element.textContent).toContain('Google no longer returns this device');
 });
 
 it('names the power-status policy when Google sent no battery report', async () => {
   const { element } = await setup({
-    detail: device({ battery: { status: 'no-report' }, batteryReports: [] }),
+    read: deviceRead({ battery: { status: 'no-report' }, batteryReports: [] }),
   });
   expect(element.textContent).toContain('No battery report');
   expect(element.textContent).toContain('ReportDevicePowerStatus');
@@ -194,14 +203,17 @@ it('names the power-status policy when Google sent no battery report', async () 
 
 it('explains unavailable battery data', async () => {
   const { element } = await setup({
-    detail: device({ battery: { status: 'unavailable' }, batteryReports: [] }),
+    read: deviceRead({
+      battery: { status: 'unavailable' },
+      batteryReports: [],
+    }),
   });
   expect(element.textContent).toContain('Battery data unavailable');
 });
 
 it('opens the next device in the filtered order', async () => {
   const { store, navigate, button } = await setup({
-    detail: device(),
+    read: deviceRead(),
     position: 0,
     matching: 2,
   });
@@ -217,7 +229,7 @@ it('opens the next device in the filtered order', async () => {
 
 it('disables Next device on the last matching row', async () => {
   const { button } = await setup({
-    detail: device(),
+    read: deviceRead(),
     position: 1,
     matching: 2,
   });
@@ -225,21 +237,49 @@ it('disables Next device on the last matching row', async () => {
 });
 
 it('disables Next device after a deep link', async () => {
-  const { button, element } = await setup({ detail: device(), position: null });
+  const { button, element } = await setup({
+    read: deviceRead(),
+    position: null,
+  });
   expect(element.querySelector('h1')?.textContent?.trim()).toBe('C0A1-0001');
   expect(button('Next device')!.disabled).toBe(true);
 });
 
 it('shows not found for a missing device', async () => {
-  const { element } = await setup({ detail: null });
+  const { element } = await setup({ read: { kind: 'missing' } });
   expect(element.querySelector('h1')?.textContent?.trim()).toBe(
     'Device not found',
   );
 });
 
+it('shows the load-failure card for a failed read', async () => {
+  const { element } = await setup({ read: { kind: 'failed' } });
+  expect(element.querySelector('h1')?.textContent?.trim()).toBe(
+    'Device details are unavailable',
+  );
+  expect(element.querySelector('[role="alert"]')?.textContent?.trim()).toBe(
+    'Could not load this device. Try again.',
+  );
+  // A failed read is not a missing device.
+  expect(element.textContent).not.toContain('Device not found');
+});
+
+it('reads the device again from the failed card', async () => {
+  const { store, element, button, fixture } = await setup({
+    read: { kind: 'failed' },
+  });
+  store.device.mockResolvedValue(deviceRead());
+  button('Retry')!.click();
+  await vi.waitFor(() => {
+    fixture.detectChanges();
+    expect(element.querySelector('h1')?.textContent?.trim()).toBe('C0A1-0001');
+  });
+  expect(store.device).toHaveBeenCalledTimes(2);
+});
+
 it('disables Next device when the remembered row belongs to another device', async () => {
   const { button } = await setup({
-    detail: device(),
+    read: deviceRead(),
     position: 0,
     positionDevice: 'synthetic-device-9',
     matching: 2,
@@ -249,7 +289,7 @@ it('disables Next device when the remembered row belongs to another device', asy
 
 it('keeps the details and Next device in place while the next device loads', async () => {
   const { element, button, fixture } = await setup({
-    detail: device(),
+    read: deviceRead(),
     position: 0,
     matching: 3,
     nextPending: true,
@@ -271,7 +311,7 @@ it('keeps the details and Next device in place while the next device loads', asy
 
 it('stops Next device at the last device of its group', async () => {
   const { button } = await setup({
-    detail: device(),
+    read: deviceRead(),
     position: 134,
     count: 135,
     matching: 450,
@@ -281,7 +321,7 @@ it('stops Next device at the last device of its group', async () => {
 
 it('keeps the group size when moving to the next device', async () => {
   const { store, navigate, button } = await setup({
-    detail: device(),
+    read: deviceRead(),
     position: 0,
     count: 135,
     matching: 450,
@@ -296,7 +336,10 @@ it('keeps the group size when moving to the next device', async () => {
 });
 
 it('places Update device between Back to devices and Next device', async () => {
-  const { element, button } = await setup({ detail: device(), allowed: true });
+  const { element, button } = await setup({
+    read: deviceRead(),
+    allowed: true,
+  });
   expect(
     [...element.querySelectorAll('.actions > *')].map((item) =>
       item.textContent?.trim(),
@@ -307,7 +350,7 @@ it('places Update device between Back to devices and Next device', async () => {
 });
 
 it('disables Update device with the permission note beside it', async () => {
-  const { element, button } = await setup({ detail: device() });
+  const { element, button } = await setup({ read: deviceRead() });
   const update = button('Update device')!;
   expect(update.disabled).toBe(true);
   expect(update.getAttribute('aria-describedby')).toBe('update-device-note');
@@ -318,7 +361,7 @@ it('disables Update device with the permission note beside it', async () => {
 
 it('disables Update device while offline and names the connection', async () => {
   const { element, button } = await setup({
-    detail: device(),
+    read: deviceRead(),
     allowed: true,
     offline: true,
   });
@@ -330,7 +373,7 @@ it('disables Update device while offline and names the connection', async () => 
 
 it('opens the one-device sheet over the device that the page shows', async () => {
   const { element, button, fixture } = await setup({
-    detail: device(),
+    read: deviceRead(),
     allowed: true,
   });
   button('Update device')!.click();
@@ -344,7 +387,7 @@ it('opens the one-device sheet over the device that the page shows', async () =>
 
 test('returns focus to Update device after the sheet closes', async () => {
   const { element, button, fixture } = await setup({
-    detail: device(),
+    read: deviceRead(),
     allowed: true,
   });
   button('Update device')!.click();
@@ -364,7 +407,7 @@ test('returns focus to Update device after the sheet closes', async () => {
 
 it('waits for the customer scope before it explains the restriction', async () => {
   const { element, button } = await setup({
-    detail: device(),
+    read: deviceRead(),
     allowed: true,
     sync: false,
   });
@@ -377,14 +420,14 @@ it('waits for the customer scope before it explains the restriction', async () =
 it('keeps Update device disabled while another device details load', async () => {
   sessionStorage.clear();
   const { element, button, fixture, store } = await setup({
-    detail: device(),
+    read: deviceRead(),
     allowed: true,
     position: 0,
     matching: 3,
   });
-  let release!: (value: DeviceDetail) => void;
+  let release!: (value: DeviceRead) => void;
   store.device.mockReturnValueOnce(
-    new Promise<DeviceDetail>((resolve) => (release = resolve)),
+    new Promise<DeviceRead>((resolve) => (release = resolve)),
   );
   fixture.componentRef.setInput('deviceId', 'synthetic-device-2');
   fixture.detectChanges();
@@ -412,7 +455,7 @@ it('keeps Update device disabled while another device details load', async () =>
   expect(TestBed.inject(DeviceSingleUpdateDraftStore).deviceId()).toBeNull();
 
   release(
-    device({
+    deviceRead({
       deviceId: 'synthetic-device-2',
       serialNumber: 'C0A1-0002',
       assetTag: 'HS-0402',
@@ -441,7 +484,7 @@ it('keeps Update device disabled while another device details load', async () =>
 it('closes the open sheet when the route moves to another device', async () => {
   sessionStorage.clear();
   const { element, button, fixture, store } = await setup({
-    detail: device(),
+    read: deviceRead(),
     allowed: true,
     position: 0,
     matching: 3,
@@ -453,9 +496,9 @@ it('closes the open sheet when the route moves to another device', async () => {
     element.querySelector('.bulk-sheet')?.classList.contains('is-open'),
   ).toBe(true);
 
-  let release!: (value: DeviceDetail) => void;
+  let release!: (value: DeviceRead) => void;
   store.device.mockReturnValueOnce(
-    new Promise<DeviceDetail>((resolve) => (release = resolve)),
+    new Promise<DeviceRead>((resolve) => (release = resolve)),
   );
   fixture.componentRef.setInput('deviceId', 'synthetic-device-2');
   fixture.detectChanges();
@@ -465,7 +508,7 @@ it('closes the open sheet when the route moves to another device', async () => {
   ).toBe(false);
 
   release(
-    device({
+    deviceRead({
       deviceId: 'synthetic-device-2',
       serialNumber: 'C0A1-0002',
       assetTag: 'HS-0402',
