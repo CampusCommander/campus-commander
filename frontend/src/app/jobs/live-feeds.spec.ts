@@ -343,6 +343,54 @@ it('backs a failed reopen off to its cap', async () => {
   await failAndWait(3, 4000);
 });
 
+it('keeps the reopen wait for a store that joins during it (G1)', () => {
+  vi.useFakeTimers();
+  const { feeds } = setup();
+  const sources: FakeSource[] = [];
+  const one = follower(sources);
+  const two = follower(sources);
+  feeds.subscribe('/api/events', one.handlers);
+  sources[0].readyState = 1;
+  sources[0].emit('open');
+  one.opened.mockClear();
+
+  // The connection closes, and one reopen waits five seconds.
+  sources[0].readyState = 2;
+  sources[0].emit('error');
+  expect(sources).toHaveLength(1);
+
+  // A second store joins while the reopen waits. It waits with the connection.
+  vi.advanceTimersByTime(100);
+  feeds.subscribe('/api/events', two.handlers);
+  expect(sources).toHaveLength(1);
+  vi.advanceTimersByTime(4899);
+  expect(sources).toHaveLength(1);
+
+  // One stream opens at the end of the wait.
+  vi.advanceTimersByTime(1);
+  expect(sources).toHaveLength(2);
+  sources[1].readyState = 1;
+  sources[1].emit('open');
+  expect(one.opened).toHaveBeenCalledTimes(1);
+  expect(two.opened).toHaveBeenCalledTimes(1);
+});
+
+it('opens a feed at once when the tab becomes visible again (G2)', () => {
+  const { feeds, doc } = setup();
+  const sources: FakeSource[] = [];
+  const one = follower(sources);
+  feeds.subscribe('/api/events', one.handlers);
+  sources[0].readyState = 1;
+  sources[0].emit('open');
+
+  doc.hide();
+  expect(sources[0].readyState).toBe(2);
+  doc.show();
+
+  // No wait: the visible tab opens its feed at once.
+  expect(sources).toHaveLength(2);
+});
+
 it('replaces the connection for a new person and opens it for the same one', () => {
   const { feeds } = setup();
   const sources: FakeSource[] = [];

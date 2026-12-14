@@ -2053,7 +2053,7 @@ test('reproduces UM state 10: the confirmed job and its result rows', async ({
 
   await dialog.getByRole('tab', { name: /Failed/ }).click();
   await expect(dialog.locator('tbody tr')).toHaveCount(1);
-  await expect(dialog.getByText('1–1 of 1 changes')).toBeVisible();
+  await expect(dialog.getByText('1–1 of 1 change')).toBeVisible();
 });
 
 test('reproduces UM state 11: a single-value attribute offers Set value and Clear value', async ({

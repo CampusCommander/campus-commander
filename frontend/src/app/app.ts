@@ -1,4 +1,4 @@
-import { Component, signal } from '@angular/core';
+import { ChangeDetectorRef, Component, inject, signal } from '@angular/core';
 import { RouterOutlet } from '@angular/router';
 
 @Component({
@@ -11,10 +11,16 @@ import { RouterOutlet } from '@angular/router';
         <p role="status">Loading the application.</p>
       </main>
     }
-    <router-outlet (activate)="ready.set(true)" />
+    <router-outlet (activate)="showRoute()" />
   `,
   styles: '.initial-loading { padding: var(--cc-page-padding); }',
 })
 export class App {
   protected readonly ready = signal(false);
+  private readonly changeDetector = inject(ChangeDetectorRef);
+
+  protected showRoute(): void {
+    this.ready.set(true);
+    this.changeDetector.detectChanges();
+  }
 }
