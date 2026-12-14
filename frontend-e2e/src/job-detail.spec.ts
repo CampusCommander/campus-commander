@@ -1,6 +1,6 @@
 import AxeBuilder from '@axe-core/playwright';
 import { expect, test, type Page } from '@playwright/test';
-import { installLiveStreams } from './live-streams';
+import { installLiveStreams, liveStreams } from './live-streams';
 
 const customerId = 'C0123456';
 const person = {
@@ -866,7 +866,7 @@ test('records the row range on the last attention page', async ({
   await page.getByRole('button', { name: 'Next operations page' }).click();
   await expect(page.locator('.operations-table tbody tr')).toHaveCount(1);
   await expect(
-    page.getByText('Rows 7–7 matching operations · 12 total'),
+    page.getByText('Rows 7–7 matching operation · 12 total'),
   ).toBeVisible();
   await expect(
     page.getByText(/^7 matching operations · 12 total$/),
@@ -1161,7 +1161,7 @@ test('inspects a failure and reconciles an unknown operation', async ({
   await expect(page.getByRole('button', { name: 'Reconcile' })).toHaveCount(0);
 
   state.reconcileStatus = 409;
-  await page.getByRole('button', { name: 'Refresh' }).click();
+  await page.locator('#job-refresh').click();
   await expect(page.getByRole('button', { name: 'Reconcile' })).toBeVisible();
   await page.getByRole('button', { name: 'Reconcile' }).click();
   await expect(
@@ -1191,7 +1191,7 @@ test('releases the reconciling mark when a 401 interrupts the session', async ({
   await expect(page.getByText('Requested by District Admin')).toBeVisible();
 
   // A successful reread keeps the operation unknown and offers Reconcile again.
-  await page.getByRole('button', { name: 'Refresh' }).click();
+  await page.locator('#job-refresh').click();
   await expect(page.getByRole('button', { name: 'Reconcile' })).toBeVisible();
   await expect(page.getByText('Reconciling')).toHaveCount(0);
   await expect(page.getByText('Reconcile started for C0A1-7F84.')).toHaveCount(
@@ -1204,6 +1204,52 @@ test('releases the reconciling mark when a 401 interrupts the session', async ({
     fullPage: true,
   });
   expect((await new AxeBuilder({ page }).analyze()).violations).toEqual([]);
+});
+
+test('refreshes the stale job from the page control while the banner shows', async ({
+  page,
+}, testInfo) => {
+  let detailReads = 0;
+  let failDetail = false;
+  await signIn(page);
+  // One failed detail read leaves the held job on screen and shows the stale banner.
+  await page.route('**/api/jobs/UPD-006', (route) => {
+    detailReads++;
+    return failDetail ? route.fulfill({ status: 500 }) : route.fallback();
+  });
+  await page.goto('/jobs/UPD-006');
+  await expect(page.getByText('Requested by District Admin')).toBeVisible();
+
+  // A job-changed event invalidates the held job. Its read fails, so the job stays stale.
+  await liveStreams(page).waitForOpen('/api/events');
+  failDetail = true;
+  await liveStreams(page).send('/api/events', 'job-changed', {
+    type: 'job-changed',
+    jobId: '0f1c2f0e-4c1e-4b8e-9a51-2b7f0f6d8a10',
+    displayId: 'UPD-006',
+    revision: 5,
+    requestedBy: person.id,
+  });
+  await expect(
+    page.getByRole('heading', { name: 'Job state is stale' }),
+  ).toBeVisible();
+  // The stale banner and the page toolbar hold a Refresh button each.
+  await expect(page.getByRole('button', { name: 'Refresh' })).toHaveCount(2);
+  await expect(page.locator('#job-refresh')).toBeVisible();
+
+  await page.evaluate(() => document.fonts.ready);
+  await page.screenshot({
+    path: testInfo.outputPath('job-detail-stale-refresh.png'),
+  });
+
+  // The page control reads one detail again and clears the banner.
+  const readsBefore = detailReads;
+  failDetail = false;
+  await page.locator('#job-refresh').click();
+  await expect(
+    page.getByRole('heading', { name: 'Job state is stale' }),
+  ).toHaveCount(0);
+  await expect.poll(() => detailReads).toBe(readsBefore + 1);
 });
 
 test('clears the previous person job after another person signs in', async ({
