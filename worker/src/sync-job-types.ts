@@ -1548,6 +1548,24 @@ function aggregateCache(
           failure: [{ [context.customerId]: { error: 'cancelled' } }],
         };
       }
+      // Review round 5, R11. A slice whose boundary check answered `stale` writes its narrowed
+      // intent in the tail block. The counter names the next free round of this execution.
+      let staleCount = evidence.staleCount;
+      const staleBase = staleEvidenceRound(
+        removalSlices.length,
+        batterySlices.length,
+      );
+      const writeStale = async (value: Record<string, unknown>) => {
+        await writeAggregateEvidence(
+          store,
+          context.jobId,
+          context.executionId,
+          context.step,
+          staleBase + staleCount,
+          value,
+        );
+        staleCount += 1;
+      };
       const removed = await applyRemovals(
         dependencies,
         type,
@@ -1556,6 +1574,7 @@ function aggregateCache(
         removalSlices,
         summary,
         evidence,
+        writeStale,
       );
       const batteries =
         type === 'device'
@@ -1566,6 +1585,7 @@ function aggregateCache(
               batterySlices,
               removalSlices.length,
               evidence,
+              writeStale,
             )
           : [];
       await storeCall(
@@ -1671,42 +1691,50 @@ interface BatteryEntry {
 
 type BatterySlice = readonly BatteryEntry[];
 
-/** The evidence files of one removal slice: the write-ahead intent and the confirmed result. */
+/** The evidence files of one removal slice: the narrowed intent and the confirmed result. */
 interface RemovalEvidence {
   readonly intent: readonly string[] | undefined;
+  readonly refused: readonly string[] | undefined;
+  readonly attempt: number;
   readonly result: readonly string[] | undefined;
 }
 
 /**
- * The evidence files of one battery slice: the write-ahead intent (`before` records and the page
- * `values`) and the confirmed `result` entries (review round 4, R11).
+ * The evidence files of one battery slice: the boundary before-records and the page `values`, and
+ * the confirmed `result` entries (review round 5, R11).
  */
 interface BatteryEvidence {
-  readonly before: readonly StoredRecord[] | undefined;
+  readonly before: readonly BatteryBefore[] | undefined;
   readonly values: readonly BatteryEntry[] | undefined;
+  readonly attempt: number;
   readonly result: readonly JobItem[] | undefined;
 }
 
 /**
- * The per-slice evidence of the aggregate step (review rounds 3 and 4, R11). The files keep the
- * per-item evidence. `applied` is the SQL ledger of the slices whose write committed: a removal
- * slice answers its refused IDs, and a battery slice answers a written count. The ledger row
- * commits with the write, so a later observation cannot change what this execution applied.
+ * The per-slice evidence of the aggregate step (review rounds 3 to 5, R11). The files keep the
+ * per-item evidence. `applied` is the SQL ledger of the slices whose write committed: it names
+ * counts only, because the per-item detail stays in the files (review round 5, R12). The ledger
+ * row commits with the write, so a later observation cannot change what this execution applied.
  */
 interface AggregateEvidence {
   readonly removals: ReadonlyMap<number, RemovalEvidence>;
   readonly batteries: ReadonlyMap<number, BatteryEvidence>;
   readonly applied: ReadonlyMap<string, Record<string, unknown>>;
+  /** The stale-attempt files that a previous attempt left in the tail block. */
+  readonly staleCount: number;
 }
 
 /**
  * The evidence files sit in the step folder beside the final file, one round per slice. Round 1
  * holds the applied outcome of the frame, so the evidence starts at round 2. A removal slice writes
- * its intent before the SQL and its confirmed result after it. A battery slice writes its intent
- * before the upsert and its confirmed result after it. Every file is write-once, as design 5.1
- * requires.
+ * its intent before the SQL and its confirmed result after it. A battery slice writes its boundary
+ * before-records before the upsert and its confirmed result after it. Every file is write-once, as
+ * design 5.1 requires. A slice whose boundary check answered `stale` writes its narrowed intent in
+ * the tail block after all the primary evidence, one round per retry.
  */
 const firstAggregateEvidenceRound = 2;
+/** The boundary-check retries of one slice before the step answers a retryable failure. */
+const maximumAggregateAttempts = 8;
 
 function removalIntentRound(slice: number): number {
   return firstAggregateEvidenceRound + slice * 2;
@@ -1728,6 +1756,14 @@ function batteryResultRound(
   return (
     firstAggregateEvidenceRound + removalSlices * 2 + batterySlices + slice
   );
+}
+
+/** The first round of the stale-attempt block, after every primary evidence round. */
+function staleEvidenceRound(
+  removalSlices: number,
+  batterySlices: number,
+): number {
+  return firstAggregateEvidenceRound + removalSlices * 2 + batterySlices * 2;
 }
 
 function nonEmptySlices<T>(items: readonly T[], size: number): T[][] {
@@ -1784,6 +1820,11 @@ async function readAggregateEvidence(
         intent === undefined
           ? undefined
           : aggregateEvidenceIds(intent['ids'], 'removals'),
+      refused:
+        intent === undefined
+          ? undefined
+          : aggregateEvidenceIds(intent['refused'] ?? [], 'removals'),
+      attempt: intent === undefined ? 0 : aggregateAttemptOf(intent),
       result:
         result === undefined
           ? undefined
@@ -1814,16 +1855,77 @@ async function readAggregateEvidence(
       before:
         intent === undefined
           ? undefined
-          : [...recordsById(intent['before']).values()],
+          : aggregateBatteryBefore(intent['before']),
       values:
         intent === undefined
           ? undefined
           : aggregateBatteryEntries(intent['values']),
+      attempt: intent === undefined ? 0 : aggregateAttemptOf(intent),
       result:
         result === undefined ? undefined : aggregateJobItems(result['changed']),
     });
   }
-  return { removals, batteries };
+  // The stale-attempt tail block holds the narrowed intent of a slice whose boundary check moved.
+  // The last attempt of a slice wins; the counter names the next free round.
+  const base = staleEvidenceRound(removalSlices, batterySlices);
+  let staleCount = 0;
+  for (;;) {
+    const path = batchResultsRoundPath(
+      jobId,
+      executionId,
+      step,
+      0,
+      base + staleCount,
+    );
+    if (!(await store.exists(path))) break;
+    const value = await store.readJson(path, maximumListingFileBytes);
+    if (
+      !isRecord(value) ||
+      (value['kind'] !== 'removals' && value['kind'] !== 'batteries') ||
+      typeof value['slice'] !== 'number' ||
+      !Number.isInteger(value['slice'])
+    )
+      throw new SyncStepInputError('The aggregate evidence is invalid.');
+    const slice = value['slice'] as number;
+    const attempt = aggregateAttemptOf(value);
+    if (value['kind'] === 'removals') {
+      const held = removals.get(slice);
+      if (held === undefined)
+        throw new SyncStepInputError('The aggregate evidence is invalid.');
+      if (attempt > held.attempt)
+        removals.set(slice, {
+          intent: aggregateEvidenceIds(value['ids'], 'removals'),
+          refused: aggregateEvidenceIds(value['refused'] ?? [], 'removals'),
+          attempt,
+          result: held.result,
+        });
+    } else {
+      const held = batteries.get(slice);
+      if (held === undefined)
+        throw new SyncStepInputError('The aggregate evidence is invalid.');
+      if (attempt > held.attempt)
+        batteries.set(slice, {
+          before: aggregateBatteryBefore(value['before']),
+          values: aggregateBatteryEntries(value['values']),
+          attempt,
+          result: held.result,
+        });
+    }
+    staleCount += 1;
+  }
+  return { removals, batteries, staleCount };
+}
+
+function aggregateAttemptOf(value: Record<string, unknown>): number {
+  const attempt = value['attempt'];
+  if (
+    typeof attempt !== 'number' ||
+    !Number.isInteger(attempt) ||
+    attempt < 0 ||
+    attempt > maximumAggregateAttempts
+  )
+    throw new SyncStepInputError('The aggregate evidence attempt is invalid.');
+  return attempt;
 }
 
 /** The applied ledger of this step, keyed by `removal:<slice>` and `battery:<slice>`. */
@@ -1870,6 +1972,16 @@ function aggregateEvidenceIds(value: unknown, kind: string): string[] {
   return value as string[];
 }
 
+function aggregateBatteryBefore(value: unknown): BatteryBefore[] {
+  if (!Array.isArray(value))
+    throw new SyncStepInputError('The battery evidence is invalid.');
+  return value.map((entry) => {
+    if (!isRecord(entry) || typeof entry['deviceId'] !== 'string')
+      throw new SyncStepInputError('The battery evidence is invalid.');
+    return { deviceId: entry['deviceId'], battery: entry['battery'] ?? null };
+  });
+}
+
 function aggregateBatteryEntries(value: unknown): BatteryEntry[] {
   if (!Array.isArray(value))
     throw new SyncStepInputError('The battery evidence is invalid.');
@@ -1897,7 +2009,7 @@ function aggregateJobItems(value: unknown): JobItem[] {
   });
 }
 
-/** Whether any applied evidence of an earlier attempt exists for this step. */
+/** Whether any evidence of an earlier attempt exists for this step. */
 function hasAggregateEvidence(evidence: AggregateEvidence): boolean {
   for (const entry of evidence.removals.values())
     if (entry.intent !== undefined || entry.result !== undefined) return true;
@@ -1908,8 +2020,9 @@ function hasAggregateEvidence(evidence: AggregateEvidence): boolean {
 
 /**
  * The removals of one slice. A confirmed result file answers first. A removal slice whose ledger
- * row exists answers the intent IDs that its committed write did not refuse, never a current
- * presence test (review round 4, R11). An intent without a ledger row is no removal.
+ * row exists answers the IDs of its last file-held intent, whose boundary check the committed write
+ * passed (review round 5, R11). An intent without a ledger row is no removal. The per-item refusal
+ * evidence is the intent file list; the ledger keeps counts only (review round 5, R12).
  */
 function confirmedRemovalIds(
   proposed: readonly string[],
@@ -1918,14 +2031,26 @@ function confirmedRemovalIds(
 ): readonly string[] {
   const record = evidence.removals.get(sliceIndex);
   if (record?.result !== undefined) return record.result;
-  if (record?.intent === undefined) return [];
   const applied = evidence.applied.get(`removal:${sliceIndex}`);
   if (applied === undefined) return [];
-  const refused = aggregateEvidenceIds(applied['refused'] ?? [], 'refused');
-  return record.intent.filter((id) => !refused.includes(id));
+  const removedCount = numberCount(applied['removed']);
+  if (record?.intent === undefined) {
+    // The store lost the intent file. The counts still answer the two certain cases.
+    if (removedCount === 0) return [];
+    if (removedCount === proposed.length) return proposed;
+    throw new SyncStepInputError('The applied removal evidence is missing.');
+  }
+  if (removedCount !== record.intent.length)
+    throw new SyncStepInputError('The applied removal evidence is invalid.');
+  return record.intent;
 }
 
-/** The soft delete of every removal slice, through the ledger write of its own transaction. */
+/**
+ * The soft delete of every removal slice, through the ledger write of its own transaction. The
+ * write verifies at its boundary that every intent ID is still removable. A newer presence narrows
+ * the file-held intent and the call retries, so the applied IDs are exactly the boundary decision
+ * (review round 5, R11).
+ */
 async function applyRemovals(
   dependencies: SyncJobDependencies,
   type: EntityType,
@@ -1934,6 +2059,7 @@ async function applyRemovals(
   removalSlices: readonly (readonly string[])[],
   summary: ListingSummary,
   evidence: AggregateEvidence,
+  writeStale: (value: Record<string, unknown>) => Promise<void>,
 ): Promise<Set<string>> {
   const removed = new Set<string>();
   for (let sliceIndex = 0; sliceIndex < removalSlices.length; sliceIndex += 1) {
@@ -1943,6 +2069,9 @@ async function applyRemovals(
       for (const id of record.result) removed.add(id);
       continue;
     }
+    let intent = record?.intent ?? proposed;
+    let refused = record?.refused ?? [];
+    let attempt = record?.attempt ?? 0;
     if (record?.intent === undefined)
       await writeAggregateEvidence(
         store,
@@ -1950,36 +2079,72 @@ async function applyRemovals(
         context.executionId,
         context.step,
         removalIntentRound(sliceIndex),
-        { kind: 'removals', slice: sliceIndex, ids: proposed },
+        { kind: 'removals', slice: sliceIndex, attempt, ids: intent, refused },
       );
-    // The wrapper commits the delete and its ledger row together, so a retry of this slice
-    // answers the confirmed intent IDs without a second delete and without a current-row test
-    // (review round 4, R11).
-    const answer = sliceAnswerOf(
-      await storeCall(
-        dependencies,
-        'SELECT cc.apply_full_sync_removals($1,$2,$3,$4,$5,$6,$7) AS result',
-        [
-          context.customerId,
-          context.executionId,
-          context.step,
-          sliceIndex,
-          type,
-          JSON.stringify(proposed),
-          summary.observedAt,
-        ],
-      ),
-    );
-    const confirmed = removedList(answer['removed']);
-    await writeAggregateEvidence(
-      store,
-      context.jobId,
-      context.executionId,
-      context.step,
-      removalResultRound(sliceIndex),
-      { kind: 'removal-result', slice: sliceIndex, removed: confirmed },
-    );
-    for (const id of confirmed) removed.add(id);
+    if (evidence.applied.has(`removal:${sliceIndex}`)) {
+      const confirmed = confirmedRemovalIds(proposed, sliceIndex, evidence);
+      await writeAggregateEvidence(
+        store,
+        context.jobId,
+        context.executionId,
+        context.step,
+        removalResultRound(sliceIndex),
+        { kind: 'removal-result', slice: sliceIndex, removed: confirmed },
+      );
+      for (const id of confirmed) removed.add(id);
+      continue;
+    }
+    for (;;) {
+      const answer = sliceAnswerOf(
+        await storeCall(
+          dependencies,
+          'SELECT cc.apply_full_sync_removals($1,$2,$3,$4,$5,$6,$7,$8) AS result',
+          [
+            context.customerId,
+            context.executionId,
+            context.step,
+            sliceIndex,
+            type,
+            JSON.stringify(intent),
+            summary.observedAt,
+            intent.length + refused.length,
+          ],
+        ),
+      );
+      if (answer['stale'] === true) {
+        const blocked = aggregateEvidenceIds(
+          answer['refused'] ?? [],
+          'refused',
+        );
+        refused = [...refused, ...blocked];
+        intent = intent.filter((id) => !blocked.includes(id));
+        attempt += 1;
+        if (attempt > maximumAggregateAttempts)
+          throw new SyncStepInputError(
+            'The removal slice changed at every attempt.',
+          );
+        await writeStale({
+          kind: 'removals',
+          slice: sliceIndex,
+          attempt,
+          ids: intent,
+          refused,
+        });
+        continue;
+      }
+      if (numberCount(answer['removed']) !== intent.length)
+        throw new SyncStepInputError('The applied removal answer is invalid.');
+      await writeAggregateEvidence(
+        store,
+        context.jobId,
+        context.executionId,
+        context.step,
+        removalResultRound(sliceIndex),
+        { kind: 'removal-result', slice: sliceIndex, removed: intent },
+      );
+      for (const id of intent) removed.add(id);
+      break;
+    }
   }
   return removed;
 }
@@ -2017,9 +2182,10 @@ async function batteryPlan(
 
 /**
  * The battery writes of the aggregate, continuing after the evidence of an earlier attempt. The
- * intent is durable before the upsert. A replay reads the confirmed result file, or composes the
- * committed change from the intent values and the ledger row, never from a current record that a
- * later observation changed (review round 4, R11).
+ * before-records are durable before the write. The write verifies them at its own boundary and
+ * returns `stale` when a row moved, so the changed fields are the fields this execution actually
+ * wrote: no later observation enters the result and no earlier one erases the applied change
+ * (review round 5, R11).
  */
 async function applyBatterySlices(
   dependencies: SyncJobDependencies,
@@ -2028,6 +2194,7 @@ async function applyBatterySlices(
   batterySlices: readonly BatterySlice[],
   removalSlices: number,
   evidence: AggregateEvidence,
+  writeStale: (value: Record<string, unknown>) => Promise<void>,
 ): Promise<JobItem[]> {
   const changed: JobItem[] = [];
   for (let sliceIndex = 0; sliceIndex < batterySlices.length; sliceIndex += 1) {
@@ -2037,113 +2204,161 @@ async function applyBatterySlices(
       changed.push(...record.result);
       continue;
     }
-    const ids = slice.map((entry) => entry.deviceId);
-    let before = record?.before;
-    if (before === undefined) {
-      before = [
-        ...(
-          await readEntityRecords(
-            dependencies,
-            'device',
-            context.customerId,
-            ids,
-          )
-        ).values(),
-      ];
+    const values = record?.values ?? slice;
+    const ids = values.map((entry) => entry.deviceId);
+    let before =
+      record?.before ??
+      (await readBatteryBefore(dependencies, context.customerId, ids));
+    let attempt = record?.attempt ?? 0;
+    if (record?.before === undefined)
       await writeAggregateEvidence(
         store,
         context.jobId,
         context.executionId,
         context.step,
         batteryEvidenceRound(sliceIndex, removalSlices),
-        { kind: 'batteries', slice: sliceIndex, before, values: slice },
+        { kind: 'batteries', slice: sliceIndex, attempt, before, values },
       );
-    }
-    const answer = sliceAnswerOf(
-      await storeCall(
-        dependencies,
-        'SELECT cc.apply_full_sync_batteries($1,$2,$3,$4,$5) AS result',
-        [
-          context.customerId,
-          context.executionId,
-          context.step,
-          sliceIndex,
-          JSON.stringify(slice),
-        ],
-      ),
-    );
-    let items: JobItem[];
-    if (answer['now'] === true) {
-      // The applied battery fields are the difference that the write made to the stored record,
-      // so a device whose page repeats its stored capacity reports no change (R9).
-      const after = await readEntityRecords(
-        dependencies,
-        'device',
-        context.customerId,
-        ids,
+    const applied = evidence.applied.get(`battery:${sliceIndex}`);
+    if (applied !== undefined) {
+      if (record?.before === undefined) {
+        // The store lost the before-record. The count still answers the no-change case.
+        if (numberCount(applied['changed']) !== 0)
+          throw new SyncStepInputError(
+            'The applied battery evidence is missing.',
+          );
+        continue;
+      }
+      const items = batteryChangesFromBefore(before, values);
+      if (numberCount(applied['changed']) !== items.length)
+        throw new SyncStepInputError(
+          'The applied battery evidence is invalid.',
+        );
+      await writeAggregateEvidence(
+        store,
+        context.jobId,
+        context.executionId,
+        context.step,
+        batteryResultRound(sliceIndex, removalSlices, batterySlices.length),
+        { kind: 'battery-result', slice: sliceIndex, changed: items },
       );
-      items = batteryChanges(before, after, ids);
-    } else {
-      const values = record?.values ?? slice;
-      items = batteryChangesFromIntent(before, values);
+      changed.push(...items);
+      continue;
     }
-    await writeAggregateEvidence(
-      store,
-      context.jobId,
-      context.executionId,
-      context.step,
-      batteryResultRound(sliceIndex, removalSlices, batterySlices.length),
-      { kind: 'battery-result', slice: sliceIndex, changed: items },
-    );
-    changed.push(...items);
+    for (;;) {
+      const answer = sliceAnswerOf(
+        await storeCall(
+          dependencies,
+          'SELECT cc.apply_full_sync_batteries($1,$2,$3,$4,$5,$6) AS result',
+          [
+            context.customerId,
+            context.executionId,
+            context.step,
+            sliceIndex,
+            JSON.stringify(values),
+            JSON.stringify(before),
+          ],
+        ),
+      );
+      if (answer['stale'] === true) {
+        attempt += 1;
+        if (attempt > maximumAggregateAttempts)
+          throw new SyncStepInputError(
+            'The battery slice changed at every attempt.',
+          );
+        before = await readBatteryBefore(dependencies, context.customerId, ids);
+        await writeStale({
+          kind: 'batteries',
+          slice: sliceIndex,
+          attempt,
+          before,
+          values,
+        });
+        continue;
+      }
+      const items = batteryChangesFromBefore(before, values);
+      if (numberCount(answer['changed']) !== items.length)
+        throw new SyncStepInputError('The applied battery answer is invalid.');
+      await writeAggregateEvidence(
+        store,
+        context.jobId,
+        context.executionId,
+        context.step,
+        batteryResultRound(sliceIndex, removalSlices, batterySlices.length),
+        { kind: 'battery-result', slice: sliceIndex, changed: items },
+      );
+      changed.push(...items);
+      break;
+    }
   }
   return changed;
 }
 
 function sliceAnswerOf(value: unknown): Record<string, unknown> {
-  if (
-    !isRecord(value) ||
-    value['applied'] !== true ||
-    typeof value['now'] !== 'boolean'
-  )
+  if (!isRecord(value))
+    throw new SyncStepInputError('The applied slice answer is invalid.');
+  if (value['stale'] === true) {
+    if (value['applied'] !== false)
+      throw new SyncStepInputError('The applied slice answer is invalid.');
+    return value;
+  }
+  if (value['applied'] !== true || typeof value['now'] !== 'boolean')
     throw new SyncStepInputError('The applied slice answer is invalid.');
   return value;
 }
 
-function batteryChanges(
-  before: readonly StoredRecord[],
-  after: ReadonlyMap<string, StoredRecord>,
-  ids: readonly string[],
-): JobItem[] {
-  const beforeById = new Map(
-    before.map((entry) => [recordId(entry.record), entry]),
-  );
-  const items: JobItem[] = [];
-  for (const id of ids) {
-    const fields = changedFields(
-      beforeById.get(id)?.record,
-      after.get(id)?.record,
-      ['battery'],
-    );
-    if (Object.keys(fields).length > 0) items.push({ [id]: fields });
-  }
-  return items;
+/** A count of the applied answer or the ledger row. */
+function numberCount(value: unknown): number {
+  if (typeof value !== 'number' || !Number.isInteger(value) || value < 0)
+    throw new SyncStepInputError('The applied count is invalid.');
+  return value;
 }
 
-/** The battery change that this execution committed, from its intent values and its ledger row. */
-function batteryChangesFromIntent(
-  before: readonly StoredRecord[],
+/** One stored battery value of a slice, or null when the device has no row. */
+interface BatteryBefore {
+  readonly deviceId: string;
+  readonly battery: unknown;
+}
+
+/** The stored battery fields that this slice writes, before it writes them. */
+async function readBatteryBefore(
+  dependencies: SyncJobDependencies,
+  customerId: string,
+  ids: readonly string[],
+): Promise<BatteryBefore[]> {
+  const answer = await storeCall(
+    dependencies,
+    'SELECT cc.read_device_batteries($1,$2) AS result',
+    [customerId, JSON.stringify(ids)],
+  );
+  if (!Array.isArray(answer))
+    throw new SyncStepInputError('The stored battery evidence is invalid.');
+  const stored = new Map<string, unknown>();
+  for (const entry of answer) {
+    if (!isRecord(entry) || typeof entry['deviceId'] !== 'string')
+      throw new SyncStepInputError('The stored battery evidence is invalid.');
+    stored.set(entry['deviceId'], entry['battery'] ?? null);
+  }
+  return ids.map((deviceId) => ({
+    deviceId,
+    battery: stored.get(deviceId) ?? null,
+  }));
+}
+
+/** The battery change of this slice: the intent values against the boundary before-records. */
+function batteryChangesFromBefore(
+  before: readonly BatteryBefore[],
   values: readonly BatteryEntry[],
 ): JobItem[] {
   const beforeById = new Map(
-    before.map((entry) => [recordId(entry.record), entry]),
+    before.map((entry) => [entry.deviceId, entry.battery]),
   );
   const items: JobItem[] = [];
   for (const entry of values) {
-    const record = beforeById.get(entry.deviceId)?.record;
-    if (record === undefined) continue;
+    const stored = beforeById.get(entry.deviceId);
+    if (stored === undefined || stored === null) continue;
     const battery = batteryRecordOf(entry.battery);
-    if (sameBattery(record['battery'], battery)) continue;
+    if (sameBattery(stored, battery)) continue;
     items.push({ [entry.deviceId]: { battery } });
   }
   return items;
@@ -2151,8 +2366,9 @@ function batteryChangesFromIntent(
 
 /** The stored battery value of a page observation, as `cc.device_record` renders it. */
 function batteryRecordOf(value: unknown): unknown {
-  if (!isRecord(value))
-    throw new SyncStepInputError('The battery value is invalid.');
+  // The released runners and the unit-test store name a battery as a plain value; the Google
+  // reader names the rendered object. Both keep the same equality rule.
+  if (!isRecord(value)) return value;
   if (value['status'] !== 'reported') return { status: value['status'] };
   return {
     status: 'reported',
@@ -2209,13 +2425,17 @@ async function evidenceOutcomes(
       batteries.push(...record.result);
       continue;
     }
+    const applied = evidence.applied.get(`battery:${sliceIndex}`);
     if (
       record?.before === undefined ||
       record.values === undefined ||
-      !evidence.applied.has(`battery:${sliceIndex}`)
+      applied === undefined
     )
       continue;
-    batteries.push(...batteryChangesFromIntent(record.before, record.values));
+    const items = batteryChangesFromBefore(record.before, record.values);
+    if (numberCount(applied['changed']) !== items.length)
+      throw new SyncStepInputError('The applied battery evidence is invalid.');
+    batteries.push(...items);
   }
   return [...composeRemovals(entries, removed), ...batteries];
 }
@@ -2228,31 +2448,6 @@ function composeRemovals(
     [id]: removed.has(id) ? { removed: true } : {},
   }));
 }
-/** The stored records of one entity type, keyed by entity ID. */
-async function readEntityRecords(
-  dependencies: SyncJobDependencies,
-  type: EntityType,
-  customerId: string,
-  ids: readonly string[],
-): Promise<Map<string, StoredRecord>> {
-  return recordsById(
-    await storeCall(
-      dependencies,
-      type === 'device'
-        ? 'SELECT cc.read_device_records($1,$2) AS result'
-        : 'SELECT cc.read_user_records($1,$2) AS result',
-      [customerId, JSON.stringify(ids)],
-    ),
-  );
-}
-
-function recordId(record: Record<string, unknown>): string {
-  const id = record['deviceId'] ?? record['userId'];
-  if (typeof id !== 'string')
-    throw new SyncStepInputError('The stored record names no entity ID.');
-  return id;
-}
-
 /**
  * Fill Redis from the stored records and raise the query generation (ruling 11). Postgres has
  * published, so a cache fault changes no answer: the next read fills the cache.

@@ -597,8 +597,9 @@ export async function migrate(client, { runtimeRole, migrations } = {}) {
         cc.release_job_execution_single(text,uuid,text,integer,uuid),
         cc.record_full_sync(text,uuid,timestamptz,text),
         cc.page_cached_entity_ids(text,text,timestamptz,text,integer),
-        cc.apply_full_sync_removals(text,uuid,text,integer,text,jsonb,timestamptz),
-        cc.apply_full_sync_batteries(text,uuid,text,integer,jsonb),
+        cc.apply_full_sync_removals(text,uuid,text,integer,text,jsonb,timestamptz,integer),
+        cc.apply_full_sync_batteries(text,uuid,text,integer,jsonb,jsonb),
+        cc.read_device_batteries(text,jsonb),
         cc.read_job_execution_slices(text,uuid,text),
         cc.device_sync_projection(text),
         cc.user_sync_projection(text) TO ${role}`);
