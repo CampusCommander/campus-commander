@@ -138,7 +138,11 @@ import { DevicesService } from './devices.service';
     // factory builds its own loader, so the module needs no import from the jobs module.
     {
       provide: JobDetailReads,
-      useFactory: (database: DatabaseService, storage: StorageService) =>
+      useFactory: (
+        database: DatabaseService,
+        storage: StorageService,
+        configuration: ConfigurationService,
+      ) =>
         new JobDetailReads({
           database,
           loader: new JobDetailLoader({
@@ -146,8 +150,12 @@ import { DevicesService } from './devices.service';
             transaction: (run) => database.transaction((client) => run(client)),
             storage,
           }),
+          // The activity read attaches the export purpose from jobConfig (review R6), as the
+          // jobs module factory does for the same reader.
+          location: configuration.deployment?.artifacts.location ?? '',
+          store: (location) => createJobFileStore({ location }),
         }),
-      inject: [DatabaseService, StorageService],
+      inject: [DatabaseService, StorageService, ConfigurationService],
     },
   ],
   // One subscriber connection serves the devices stream and the jobs stream.

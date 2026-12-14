@@ -1559,10 +1559,10 @@ export class Jobs {
   }
 
   /**
-   * The export file of one new-model job (ruling 6). Only the detail reads a file, and only for a
-   * terminal execution whose type entry sets `exportOutputs`. The list and the activity panel
-   * read no file, and no count comes from a file. A failed store or read answers 503
-   * `job-store-unavailable`.
+   * The export file of one new-model job (ruling 6). Only the detail reads `results.json`, and only
+   * for a terminal execution whose type entry sets `exportOutputs`. The list, the header, and the
+   * activity panel read `jobConfig.json` alone for the purpose (review R6), and no count comes from
+   * a file. A failed store or read answers 503 `job-store-unavailable`.
    */
   private async executionExportFile(
     job: Record<string, unknown>,
@@ -1592,12 +1592,11 @@ export class Jobs {
   }
 
   /**
-   * Attach the exported purpose of each new-model export row of one answer (review R6). A storage
-   * fault leaves the summary null, because the list still opens and no file fact comes from it.
+   * Attach the exported purpose of each new-model export row of one answer (review R6). The list,
+   * the header, and the activity panel call it before they map a row. A storage fault leaves the
+   * summary null, because each answer still opens and no file fact comes from it.
    */
-  private async attachExportPurposes(
-    rows: Record<string, unknown>[],
-  ): Promise<void> {
+  async attachExportPurposes(rows: Record<string, unknown>[]): Promise<void> {
     if (!rows.some((row) => row['type'] === 'deviceExport')) return;
     try {
       await loadExecutionExportPurposes(await this.store(this.location), rows);

@@ -71,9 +71,20 @@ import { JobsService } from './jobs.service';
     },
     {
       provide: JobDetailReads,
-      useFactory: (database: DatabaseService, loader: JobDetailLoader) =>
-        new JobDetailReads({ database, loader }),
-      inject: [DatabaseService, JobDetailLoader],
+      useFactory: (
+        database: DatabaseService,
+        loader: JobDetailLoader,
+        configuration: ConfigurationService,
+      ) =>
+        new JobDetailReads({
+          database,
+          loader,
+          // The activity panel attaches the export purpose from jobConfig, so it reads the same
+          // store as the JobsService factory above (review R6).
+          location: configuration.deployment?.artifacts.location ?? '',
+          store: (location) => createJobFileStore({ location }),
+        }),
+      inject: [DatabaseService, JobDetailLoader, ConfigurationService],
     },
     {
       provide: JobBatchCancel,
