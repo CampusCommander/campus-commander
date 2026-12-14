@@ -3216,6 +3216,49 @@ test('R5: a cancelled single step whose finish was lost stays cancelled on the r
 });
 
 /**
+ * Follow-up P3 guard G2: the R5 rule keeps every single-step answer after finalize. An empty
+ * single-step file under a cancel request still answers cancelled, and a data batch file keeps
+ * its recorded outcome.
+ */
+test('G2: a cancelled single step replay after finalize stays cancelled', async () => {
+  const run = await scenario({
+    singles: {
+      after: ['aggregateDataset'],
+      singles: {
+        aggregateDataset: {
+          answer: () => ({
+            success: [{ 'export.csv': { rows: 1, columns: 2, sizeBytes: 32 } }],
+            failure: [],
+          }),
+        },
+      },
+    },
+    items: [echoItem(1)],
+  });
+  const { executionId } = await beginRun(run);
+  await splitRun(run, executionId);
+  for (const step of ['updateApiData', 'updateEntityCache'])
+    await batchCall(run, executionId, step, 0, 0);
+  run.database.cancel(executionId);
+  await batchCall(run, executionId, 'aggregateDataset', 0, 0);
+  assert.deepEqual(await finalizeRun(run, executionId), {
+    status: 'cancelled',
+    successCount: 1,
+    failureCount: 0,
+  });
+  assert.deepEqual(await batchCall(run, executionId, 'aggregateDataset', 0, 1), {
+    outcome: 'cancelled',
+    successCount: 0,
+    failureCount: 0,
+  });
+  assert.deepEqual(await batchCall(run, executionId, 'updateApiData', 0, 1), {
+    outcome: 'succeeded',
+    successCount: 1,
+    failureCount: 0,
+  });
+});
+
+/**
  * Review R1: the export route persists one keyed object per kept device. This is the production
  * splitter reading that exact shape, and refusing the string array of the round-1 route.
  */
@@ -4225,6 +4268,44 @@ test('R2: a cancel settles a waiting command interrupted, not cancelled', async 
     failures.map((entry) => entry.error),
     ['interrupted', 'interrupted'],
   );
+});
+
+/**
+ * Follow-up P3 guard G1: an issue batch file holds no success and no failure, only issued
+ * commands, and the batch row counts those commands as successes. A replay after a cancelled
+ * finalize answers the stored batch outcome and sends nothing again.
+ */
+test('G1: an issued-only issue batch replay after a cancel answers succeeded', async () => {
+  const run = await pollScenario({ script: { pollCommands: settleAll } });
+  const { executionId } = await beginRun(run);
+  await splitRun(run, executionId);
+  assert.deepEqual(await batchCall(run, executionId, 'issueCommands', 0, 0), {
+    outcome: 'succeeded',
+    successCount: 2,
+    failureCount: 0,
+  });
+  run.database.cancel(executionId);
+  // Batch 1 was never sent, so the cancel settles its one item.
+  assert.deepEqual(await batchCall(run, executionId, 'issueCommands', 1, 0), {
+    outcome: 'cancelled',
+    successCount: 0,
+    failureCount: 1,
+  });
+  assert.deepEqual(await pollRun(run, executionId, 0, 0), {
+    done: true,
+    waitSeconds: 0,
+  });
+  assert.deepEqual(await finalizeRun(run, executionId), {
+    status: 'cancelled',
+    successCount: 2,
+    failureCount: 1,
+  });
+  const row = run.database.batchOf(executionId, 'issueCommands', 0);
+  assert.equal(row.status, 'succeeded');
+  assert.equal(row.successCount, 2);
+  const replay = await batchCall(run, executionId, 'issueCommands', 0, 0);
+  assert.equal(replay.outcome, 'succeeded');
+  assert.equal(run.calls.issue.length, 1, 'the replay sends nothing again');
 });
 
 test('R2: error finalization keeps a journal-only accepted command and marks a sent-unanswered item ambiguous', async () => {
