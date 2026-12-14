@@ -16,26 +16,54 @@ const requiredKeys = {
 const automatedKeys = { sessionLifetimeSeconds: 300, sessionIdleSeconds: 60 };
 
 const combinations = [
-  { clientReview: true, mockIntegration: false },
-  { clientReview: true, mockIntegration: true },
-  { clientReview: false, mockIntegration: true },
-  { clientReview: false, mockIntegration: false },
+  {
+    clientReview: true,
+    mockIntegration: false,
+    sessionKeys: {},
+    lifetime: 28800,
+    idle: 1800,
+  },
+  {
+    clientReview: true,
+    mockIntegration: true,
+    sessionKeys: automatedKeys,
+    lifetime: 300,
+    idle: 60,
+  },
+  {
+    clientReview: false,
+    mockIntegration: true,
+    sessionKeys: automatedKeys,
+    lifetime: 300,
+    idle: 60,
+  },
+  {
+    clientReview: false,
+    mockIntegration: false,
+    sessionKeys: automatedKeys,
+    lifetime: 300,
+    idle: 60,
+  },
 ];
 
-for (const { clientReview, mockIntegration } of combinations) {
+for (const {
+  clientReview,
+  mockIntegration,
+  sessionKeys: expectedKeys,
+  lifetime,
+  idle,
+} of combinations) {
   const label = `clientReview=${clientReview} mockIntegration=${mockIntegration}`;
-  const interactive = clientReview && !mockIntegration;
   test(`${label} resolves the session lengths`, () => {
     const sessionKeys = reviewSessionKeys({ clientReview, mockIntegration });
+    assert.deepEqual(sessionKeys, expectedKeys);
     const input = { ...requiredKeys, ...sessionKeys };
-    if (interactive) {
+    if (Object.keys(expectedKeys).length === 0) {
       assert.equal(Object.hasOwn(input, 'sessionLifetimeSeconds'), false);
       assert.equal(Object.hasOwn(input, 'sessionIdleSeconds'), false);
-    } else {
-      assert.deepEqual(sessionKeys, automatedKeys);
     }
     const config = applicationAuth.parse(input);
-    assert.equal(config.sessionLifetimeSeconds, interactive ? 28800 : 300);
-    assert.equal(config.sessionIdleSeconds, interactive ? 1800 : 60);
+    assert.equal(config.sessionLifetimeSeconds, lifetime);
+    assert.equal(config.sessionIdleSeconds, idle);
   });
 }
