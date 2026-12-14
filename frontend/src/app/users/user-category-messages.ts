@@ -7,6 +7,7 @@ import {
   type UserAttributeRange,
   type UserAttributeVisibility,
 } from '@campus/application-contracts';
+import { countLabel } from '../count-label';
 import {
   ATTRIBUTE_TYPE_LABELS,
   ATTRIBUTE_VISIBILITY_LABELS,
@@ -52,27 +53,33 @@ export const LAST_ATTRIBUTE_TEXT =
 
 /** The one-way notes of states 04, 05, and 08. */
 export function removesValuesText(holders: number): string {
-  return `Removes values from ${countText(holders)} users`;
+  return `Removes values from ${countLabel(holders, 'user', 'users')}`;
 }
 
 export function removingValuesText(
   displayName: string,
   holders: number,
 ): string {
-  return `Removing ${displayName} deletes its values on ${countText(
+  return `Removing ${displayName} deletes its values on ${countLabel(
     holders,
-  )} users. Nothing restores them.`;
+    'user',
+    'users',
+  )}. Nothing restores them.`;
 }
 
 export function deletesValuesText(
   displayName: string,
   holders: number,
 ): string {
-  return `Deletes ${displayName} values on ${countText(holders)} users.`;
+  return `Deletes ${displayName} values on ${countLabel(
+    holders,
+    'user',
+    'users',
+  )}.`;
 }
 
 export function deletesAttributeValuesText(holders: number): string {
-  return `Deletes its values on ${countText(holders)} users`;
+  return `Deletes its values on ${countLabel(holders, 'user', 'users')}`;
 }
 
 /** The limit counts of composition choices 8 and 10. */

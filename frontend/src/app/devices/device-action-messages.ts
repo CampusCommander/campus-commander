@@ -8,6 +8,7 @@ import {
   type DeviceWriteAccess,
   type JobDetail,
 } from '@campus/application-contracts';
+import { countLabel } from '../count-label';
 import { formatTimestamp } from '../jobs/job-fields';
 import { receiptCompletionSentence } from '../jobs/job-receipt-messages';
 import type {
@@ -599,7 +600,13 @@ export function noEligibleParagraphs(
   const uniform = reasons.size === 1 ? [...reasons][0] : null;
   const allActive = action === 'reenable' && uniform === 'device-active';
   const first = allActive
-    ? `All ${count} devices are already active.`
+    ? excluded.length === 1
+      ? `${countLabel(
+          excluded.length,
+          'selected device',
+          'selected devices',
+        )} is already active.`
+      : `All ${countLabel(excluded.length, 'device', 'devices')} are already active.`
     : `${count} selected ${excluded.length === 1 ? 'device' : 'devices'} cannot take this action.`;
   const second = uniform
     ? `Eligible: 0 · ${reasonLabel(uniform)}: ${count}. No job will be created.`

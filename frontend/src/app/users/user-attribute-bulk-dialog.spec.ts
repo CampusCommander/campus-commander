@@ -736,6 +736,48 @@ describe('the Set attributes dialog', () => {
     expect(text()).toContain('1–2 rows · 7 users need no change');
   });
 
+  it('names one user who needs no change in the singular', async () => {
+    bulk.prepare.mockResolvedValue({
+      ok: true,
+      value: preview({ attributeChanges: 1, eligible: 1, unchanged: 1 }),
+    });
+    bulk.readTargetsPage.mockResolvedValue({
+      ok: true,
+      value: {
+        targets: [target(1, { disposition: 'unchanged' })],
+        nextCursor: null,
+      },
+    });
+    build();
+    await openProgramsReview();
+    (button('No change needed') as HTMLButtonElement).click();
+    await settle();
+    expect(element.querySelectorAll('tbody tr').length).toBe(1);
+    expect(text()).toContain('1–1 rows · 1 user needs no change');
+  });
+
+  it('names two users who need no change with the plural noun', async () => {
+    bulk.prepare.mockResolvedValue({
+      ok: true,
+      value: preview({ attributeChanges: 2, eligible: 2, unchanged: 2 }),
+    });
+    bulk.readTargetsPage.mockResolvedValue({
+      ok: true,
+      value: {
+        targets: [
+          target(1, { disposition: 'unchanged' }),
+          target(2, { disposition: 'unchanged' }),
+        ],
+        nextCursor: null,
+      },
+    });
+    build();
+    await openProgramsReview();
+    (button('No change needed') as HTMLButtonElement).click();
+    await settle();
+    expect(text()).toContain('1–2 rows · 2 users need no change');
+  });
+
   it('keeps the chosen results view when an earlier page answers late (R1-A)', async () => {
     const older = deferred<unknown>();
     const current = deferred<unknown>();
@@ -783,7 +825,7 @@ describe('the Set attributes dialog', () => {
     });
     await settle();
     expect(element.querySelectorAll('tbody tr').length).toBe(1);
-    expect(text()).toContain('1–1 of 1 changes');
+    expect(text()).toContain('1–1 of 1 change');
     expect((button('Next results page') as HTMLButtonElement).disabled).toBe(
       true,
     );

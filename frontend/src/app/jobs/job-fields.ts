@@ -11,6 +11,7 @@ import {
   type JobStatus,
   type JobSummary,
 } from '@campus/application-contracts';
+import { countLabel } from '../count-label';
 
 /** The seven server filters of the Jobs grid (design 2.5). */
 export type JobFilter =
@@ -321,33 +322,45 @@ function importRows(job: JobSummary): number {
  * rows that the job read or checked, and the second names the phase, the refusal, or the plan.
  */
 export function importProgress(job: JobSummary): [string, string] {
-  const rows = count(importRows(job));
+  const rows = countLabel(importRows(job), 'row', 'rows');
   const phase = job.phase;
   if (job.status === 'running' || job.status === 'awaiting-devices') {
     if (phase?.name === 'refresh' && phase.total !== null)
       return [
-        `${count(phase.done)} of ${count(phase.total)} stale devices read`,
+        `${count(phase.done)} of ${countLabel(
+          phase.total,
+          'stale device',
+          'stale devices',
+        )} read`,
         IMPORT_PHASE_LABELS['refresh'],
       ];
     if (phase?.name === 'compare' && phase.total !== null)
       return [
-        `${count(phase.done)} of ${count(phase.total)} rows checked`,
+        `${count(phase.done)} of ${countLabel(
+          phase.total,
+          'row',
+          'rows',
+        )} checked`,
         IMPORT_PHASE_LABELS['compare'],
       ];
     if (phase?.name === 'report')
-      return [`${rows} rows checked`, IMPORT_PHASE_LABELS['report']];
-    return [`${rows} rows read`, IMPORT_PHASE_LABELS['header-check']];
+      return [`${rows} checked`, IMPORT_PHASE_LABELS['report']];
+    return [`${rows} read`, IMPORT_PHASE_LABELS['header-check']];
   }
   if (job.status === 'failed' || job.status === 'needs-review')
-    return [`${rows} rows checked`, importRefusalLabel(job.importSummary)];
+    return [`${rows} checked`, importRefusalLabel(job.importSummary)];
   if (job.status === 'cancelled')
     return [
       phase?.name === 'refresh' && phase.total !== null
-        ? `${count(phase.done)} of ${count(phase.total)} stale devices read`
-        : `${rows} rows read`,
+        ? `${count(phase.done)} of ${countLabel(
+            phase.total,
+            'stale device',
+            'stale devices',
+          )} read`
+        : `${rows} read`,
       'No report',
     ];
-  return [`${rows} rows checked`, importPlanLine(job.importSummary)];
+  return [`${rows} checked`, importPlanLine(job.importSummary)];
 }
 
 /** The grid line of the plan state of a finished validation (state 26, behavior 7). */
@@ -469,8 +482,7 @@ export function exportRows(
  */
 function exportProgress(job: JobSummary): [string, string] {
   const { written, total } = exportRows(job);
-  const rows = (value: number) =>
-    `${count(value)} ${value === 1 ? 'row' : 'rows'}`;
+  const rows = (value: number) => countLabel(value, 'row', 'rows');
   const ready =
     job.exportSummary?.purpose === 'report'
       ? 'Report ready'
@@ -482,7 +494,7 @@ function exportProgress(job: JobSummary): [string, string] {
       return [
         total === null
           ? `${rows(written)} written`
-          : `${count(written)} of ${count(total)} rows written`,
+          : `${count(written)} of ${countLabel(total, 'row', 'rows')} written`,
         exportPhaseLine(job.phase),
       ];
     case 'completed':
