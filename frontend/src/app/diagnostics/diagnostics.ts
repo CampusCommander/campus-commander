@@ -21,6 +21,7 @@ import {
 import { DatePipe } from '@angular/common';
 import { MatButtonModule } from '@angular/material/button';
 import { AuthStore } from '../auth.store';
+import { countLabel } from '../count-label';
 import { DiagnosticsStore } from './diagnostics.store';
 
 @Component({
@@ -83,6 +84,7 @@ export class Diagnostics {
   }
   protected readonly auth = inject(AuthStore);
   protected readonly diagnostics = inject(DiagnosticsStore);
+  protected readonly countLabel = countLabel;
   protected readonly operations = [
     {
       id: 'postgresql',

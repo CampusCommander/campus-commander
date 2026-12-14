@@ -220,6 +220,21 @@ it('states the no-eligible case without claiming a job', () => {
   ]);
 });
 
+it('names the already-active line with the count beside its noun', () => {
+  expect(
+    noEligibleParagraphs('reenable', [
+      excluded(1, 'ACTIVE', 'device-active'),
+    ])[0],
+  ).toBe('1 selected device is already active.');
+  // Two or more keep the sentence and the noun that the card shows today.
+  expect(
+    noEligibleParagraphs('reenable', [
+      excluded(1, 'ACTIVE', 'device-active'),
+      excluded(2, 'ACTIVE', 'device-active'),
+    ])[0],
+  ).toBe('All 2 devices are already active.');
+});
+
 it('carries the action title and the sheet subtitle of the no-eligible card', () => {
   const active = [excluded(1, 'ACTIVE', 'device-active')];
   const problem = actionProblem('nothing-to-update', {

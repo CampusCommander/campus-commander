@@ -195,7 +195,7 @@ export const deviceDescriptor: EntityQueryDescriptor<
       expiredAt: at,
     }),
     unavailableText: 'The device selection is unavailable.',
-    fence: false,
+    fence: true,
     pending: { batches: true, resolve: false },
     terms: (spec) => spec.terms,
     groups: (spec) => spec.groups,
