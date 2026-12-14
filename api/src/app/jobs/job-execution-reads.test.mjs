@@ -516,6 +516,25 @@ test('a terminal export with a null outputs block answers 503', async (t) => {
   }
 });
 
+test('a terminal export whose results file is not one result object answers 503', async (t) => {
+  // A writer always emits one result object, so a JSON array or null is malformed, not absence.
+  for (const value of [[], null]) {
+    const store = await jobRoot(t);
+    await exportConfig(store);
+    await store.writeJson(resultsPath(JOB, EXECUTION), value, 1024);
+    await assert.rejects(
+      readExecutionExportFile(store, JOB, EXECUTION, 'failed', null, 'EXP-001'),
+      (error) => {
+        assert.ok(error instanceof ServiceUnavailableException);
+        assert.deepEqual(error.getResponse(), {
+          reason: 'job-store-unavailable',
+        });
+        return true;
+      },
+    );
+  }
+});
+
 test('a missing results file answers 503 job-store-unavailable', async (t) => {
   const store = await jobRoot(t);
   await assert.rejects(

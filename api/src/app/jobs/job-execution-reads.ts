@@ -315,7 +315,14 @@ export async function readExecutionExportFile(
     // The writer omits `outputs` when a type has none (design 5.6), and a failed or cancelled
     // execution can end before the step that writes them. An absent block is a valid terminal
     // absence (review R3). A present block outside the schema is a store fault for every status:
-    // the file claims export outputs, so the read cannot treat the claim as absence.
+    // the file claims export outputs, so the read cannot treat the claim as absence. A document
+    // that is not one result object is a fault for every status as well.
+    if (
+      typeof document !== 'object' ||
+      document === null ||
+      Array.isArray(document)
+    )
+      throw new Error('The results file is not a job results object.');
     if (hasExportOutputs(document)) {
       const block = z
         .object({ outputs: executionExportOutputsSchema })
