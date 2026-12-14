@@ -720,6 +720,39 @@ test('does not slide with reduced motion', async ({ page }) => {
   expect(parseFloat(duration)).toBeLessThan(0.001);
 });
 
+for (const motion of ['reduce', 'no-preference'] as const) {
+  test(`focuses the Update device title from the menu with ${motion} motion`, async ({
+    page,
+  }) => {
+    await page.emulateMedia({ reducedMotion: motion });
+    await page.setViewportSize({ width: 1440, height: 990 });
+    await mockApi(page);
+    await openDevices(page);
+    const bulk = page.getByRole('button', {
+      name: 'Bulk Actions',
+      exact: true,
+    });
+    const sheet = page.locator('app-device-update-sheet .bulk-sheet');
+    const title = page.locator('#bulk-sheet-title');
+    for (const pass of ['first open', 'reopen']) {
+      // Enter opens the menu on its first item, Update device.
+      await bulk.focus();
+      await page.keyboard.press('Enter');
+      await expect(
+        page.getByRole('menuitem', { name: 'Update device' }),
+        pass,
+      ).toBeFocused();
+      await page.keyboard.press('Enter');
+      await expect(sheet, pass).toHaveClass(/is-open/);
+      await expect(title, pass).toBeFocused();
+      // Escape closes the sheet and returns focus to the trigger.
+      await page.keyboard.press('Escape');
+      await expect(sheet, pass).not.toHaveClass(/is-open/);
+      await expect(bulk, pass).toBeFocused();
+    }
+  });
+}
+
 /** The retained record of one confirmation in this tab. */
 const confirmationKey = `cc.device-update-confirmation.aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa.${previewId}`;
 
