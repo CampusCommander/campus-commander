@@ -55,7 +55,6 @@ const orchestrationOf = (overrides = {}) => {
       'startDeviceUpdateReconcile',
       overrides.startDeviceUpdateReconcile,
     ),
-    startJobBatchPoll: call('startJobBatchPoll', overrides.startJobBatchPoll),
     startUserSchemaChange: call(
       'startUserSchemaChange',
       overrides.startUserSchemaChange,
