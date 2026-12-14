@@ -111,14 +111,28 @@ const jsonBody = (values) => JSON.stringify({ values });
 const resetError = () =>
   Object.assign(new Error('read ECONNRESET'), { code: 'ECONNRESET' });
 
-/** A body that answers a JSON prefix and then drops the connection. */
-function resetWindow(prefix) {
-  return new ReadableStream({
-    start(controller) {
-      controller.enqueue(Buffer.from(prefix));
-      controller.error(resetError());
+/**
+ * A body that answers a JSON prefix and then drops the connection. The prefix leaves in one pull,
+ * and the reset arrives in a later pull, because Node discards a queue that an error meets in the
+ * same pull. `delivered.bytes` counts the bytes that the consumer pulled.
+ */
+function resetWindow(prefix, delivered) {
+  let sent = false;
+  return new ReadableStream(
+    {
+      pull(controller) {
+        if (!sent) {
+          sent = true;
+          const chunk = Buffer.from(prefix);
+          controller.enqueue(chunk);
+          delivered.bytes += chunk.byteLength;
+          return;
+        }
+        controller.error(resetError());
+      },
     },
-  });
+    { highWaterMark: 0 },
+  );
 }
 
 /**
@@ -712,13 +726,15 @@ test('a window that is not JSON is invalid-response', async () => {
 
 test('a values body that resets repeats the same window without duplicate rows', async () => {
   const sleeps = [];
+  const prefix = '{"values":[["device-1001"';
+  const delivered = { bytes: 0 };
   const { oauth, sent } = streamClient(
     { ...sheetProperties, gridProperties: { columnCount: 1, rowCount: 2000 } },
     (index, url) => {
       const row = Number(/!A(\d+):/.exec(decodeURIComponent(url.pathname))[1]);
       if (row === 1) return jsonBody([['Device ID'], ['device-1']]);
       // The first body of the second window drops after one row, before the JSON closes.
-      if (index === 1) return resetWindow('{"values":[["device-1001"');
+      if (index === 1) return resetWindow(prefix, delivered);
       return jsonBody([['device-1001']]);
     },
   );
@@ -747,13 +763,20 @@ test('a values body that resets repeats the same window without duplicate rows',
     "'Devices'!A1001:A2000",
   ]);
   assert.deepEqual(sleeps, [1_000], 'One backoff covers the dropped body.');
+  assert.equal(
+    delivered.bytes,
+    Buffer.byteLength(prefix),
+    'The failed attempt delivered its prefix before the reset.',
+  );
 });
 
 test('a values body that keeps resetting ends network-failure after five tries', async () => {
   const sleeps = [];
+  const prefix = '{"values":[[';
+  const deliveries = Array.from({ length: 5 }, () => ({ bytes: 0 }));
   const { oauth, sent } = streamClient(
     { ...sheetProperties, gridProperties: { columnCount: 1, rowCount: 1 } },
-    () => resetWindow('{"values":[['),
+    (index) => resetWindow(prefix, deliveries[index]),
   );
   const client = new GoogleDriveClient(oauth, signal, {
     sleep: async (milliseconds) => {
@@ -772,6 +795,11 @@ test('a values body that keeps resetting ends network-failure after five tries',
     'Every try repeats the same range.',
   );
   assert.deepEqual(sleeps, [1_000, 2_000, 4_000, 8_000]);
+  assert.deepEqual(
+    deliveries.map((item) => item.bytes),
+    Array.from({ length: 5 }, () => Buffer.byteLength(prefix)),
+    'Every try delivered its prefix before the reset.',
+  );
 });
 
 test('a values answer of another shape is invalid-response', async () => {
