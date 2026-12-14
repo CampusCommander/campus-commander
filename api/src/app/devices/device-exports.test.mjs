@@ -1156,7 +1156,7 @@ test('the production file adapter sizes a stored export under the store root', a
   const store = await createJobFileStore({ location });
   const path = exportPath(jobId, executionId);
   const descriptor = await store.write(path, bytes, 1024 * 1024);
-  const files = exportFiles(location, store);
+  const files = exportFiles(location, () => createJobFileStore({ location }));
   assert.equal(
     await files.size(path),
     descriptor.sizeBytes,

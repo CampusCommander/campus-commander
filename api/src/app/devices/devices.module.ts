@@ -62,7 +62,8 @@ import { DevicesService } from './devices.service';
     DeviceEventsService,
     // The export start writes its jobConfig and starts its flow through the job start seam, and the
     // file route reads the export file from the job folder (design 5.1, decision F). The store is
-    // built once from the artifacts location, as the job start module builds its own.
+    // built on the first file read, as the job start module builds its own, so an instance without
+    // a configured artifacts location still starts and only an export file call fails (503).
     {
       provide: DeviceExportsService,
       useFactory: (
@@ -71,18 +72,17 @@ import { DevicesService } from './devices.service';
         jobStart: JobStart,
         drive: DriveService,
         configuration: ConfigurationService,
-      ) => {
-        const location = configuration.deployment?.artifacts.location ?? '';
-        return createJobFileStore({ location }).then((store) => {
-          return new DeviceExportsService(
-            database,
-            cache,
-            exportFiles(location, store),
-            jobStart,
-            drive,
-          );
-        });
-      },
+      ) =>
+        new DeviceExportsService(
+          database,
+          cache,
+          exportFiles(
+            configuration.deployment?.artifacts.location ?? '',
+            (location) => createJobFileStore({ location }),
+          ),
+          jobStart,
+          drive,
+        ),
       inject: [
         DatabaseService,
         CacheService,

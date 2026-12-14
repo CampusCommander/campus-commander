@@ -91,20 +91,35 @@ export type ExportsFiles = Pick<
 };
 
 /**
- * The reads of the production job file store. A stored path is relative to the store root that
- * `createJobFileStore` validates (`{location}/jobs`), so the size probe resolves the same bytes
- * that `openRead`, `readJson`, and `exists` read (review R2).
+ * The reads of the production job file store, built on demand. A stored path is relative to the
+ * store root that `createJobFileStore` validates (`{location}/jobs`), so the size probe resolves
+ * the same bytes that `openRead`, `readJson`, and `exists` read (review R2). The store opens its
+ * root on the first read, so an API instance without a configured artifacts location still starts,
+ * and only the export call that needs the store fails (503 `storage-unavailable`). A successful
+ * creation serves every later call, and a failed one runs again on the next call.
  */
 export function exportFiles(
   location: string,
-  store: JobFileStore,
+  store: (location: string) => Promise<JobFileStore>,
 ): ExportsFiles {
   const root = join(location, 'jobs');
+  let opened: Promise<JobFileStore> | undefined;
+  const current = (): Promise<JobFileStore> => {
+    opened ??= store(location).catch((error: unknown) => {
+      opened = undefined;
+      throw error;
+    });
+    return opened;
+  };
   return {
-    openRead: (path) => store.openRead(path),
-    readJson: (path, maxBytes) => store.readJson(path, maxBytes),
-    exists: (path) => store.exists(path),
-    size: async (path) => (await stat(join(root, path))).size,
+    openRead: async (path) => (await current()).openRead(path),
+    readJson: async (path, maxBytes) =>
+      (await current()).readJson(path, maxBytes),
+    exists: async (path) => (await current()).exists(path),
+    size: async (path) => {
+      await current();
+      return (await stat(join(root, path))).size;
+    },
   };
 }
 
