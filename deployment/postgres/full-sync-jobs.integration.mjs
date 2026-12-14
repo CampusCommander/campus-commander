@@ -1967,6 +1967,76 @@ export async function qualifyFullSyncJobs({
     },
   );
 
+  // Review round 5, R11: the same later observation with a lost result file. The recovery composes
+  // the delta from the boundary before-record and the intent, so it keeps this execution's 40.
+  for (const recovery of ['retry', 'errors']) {
+    await check(
+      `R11: ${recovery} keeps the boundary delta after a later observation and a lost result file`,
+      async () => {
+        const tag = randomUUID().slice(0, 8);
+        const present = `present-${tag}`;
+        await admin('DELETE FROM cc.devices');
+        await device(present);
+        const at = (await adminRow('SELECT clock_timestamp()::text AS at')).at;
+        await seedBattery(present, 80, at);
+        let wrote = false;
+        const run = await frameRun('deviceFullSync', {
+          failBatteryResult: true,
+          devices: [
+            {
+              deviceId: present,
+              serialNumber: `SN-${present}`,
+              orgUnitPath: '/Schools/A',
+              status: 'ACTIVE',
+            },
+          ],
+          batteries: [batteryOf(present, 40, at)],
+          async afterBatteryApply() {
+            if (wrote) return;
+            wrote = true;
+            const later = (await adminRow('SELECT clock_timestamp()::text AS at'))
+              .at;
+            await second.query(
+              'SELECT cc.upsert_device_batteries($1,$2) AS result',
+              [customer, JSON.stringify([batteryOf(present, 20, later)])],
+            );
+          },
+        });
+        await driveAggregate(run);
+        await assert.rejects(
+          run.invoke('updateEntityCacheAggregate'),
+          (error) => error.statusCode === 503,
+        );
+        assert.equal(await storedCapacity(present), 20);
+        if (recovery === 'retry')
+          assert.deepEqual(
+            await run.invoke('updateEntityCacheAggregate', { attempt: 1 }),
+            { outcome: 'succeeded' },
+          );
+        const finalized = await run.invoke(
+          'finalize',
+          recovery === 'errors' ? { failed: true } : {},
+        );
+        assert.equal(
+          finalized.status,
+          recovery === 'errors' ? 'failed' : 'completed',
+        );
+        const battery = await resultBattery(run, present);
+        assert.equal(
+          battery?.capacityPercent,
+          40,
+          'the recovery claimed another observation',
+        );
+        assert.equal(
+          await storedCapacity(present),
+          20,
+          'the recovery rewrote the later observation',
+        );
+        await clean();
+      },
+    );
+  }
+
   await check(
     'R11: a record that moves before the battery write is read at the boundary',
     async () => {
@@ -2024,6 +2094,33 @@ export async function qualifyFullSyncJobs({
       );
       assert.equal(stale.kind, 'batteries');
       assert.equal(stale.attempt, 1);
+      await clean();
+    },
+  );
+
+  await check(
+    'R11: a battery slice whose before-records name another device is refused',
+    async () => {
+      // The boundary check must cover every written row. A before-record set that names another
+      // device would let a written row skip the check, so the SQL refuses the slice.
+      const tag = randomUUID().slice(0, 8);
+      const present = `present-${tag}`;
+      await device(present);
+      const at = (await adminRow('SELECT clock_timestamp()::text AS at')).at;
+      await rejectCode(
+        call(
+          'SELECT cc.apply_full_sync_batteries($1,$2,$3,$4,$5,$6) AS result',
+          [
+            customer,
+            randomUUID(),
+            'updateEntityCacheAggregate',
+            0,
+            JSON.stringify([batteryOf(present, 40, at)]),
+            JSON.stringify([{ deviceId: `other-${tag}`, battery: null }]),
+          ],
+        ),
+        '22023',
+      );
       await clean();
     },
   );

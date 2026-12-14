@@ -585,12 +585,18 @@ The round files hold the same pages that the rows below name as `listFromApi/bat
 The final file `listFromApi/batchResults[0].json` holds the page counts, the listing start, and the battery outcome.
 
 Engineering note, 2026-12-14: the aggregate keeps its per-item evidence in write-once job files.
-A removal slice writes its intent before the soft delete and its confirmed result after it.
-A battery slice writes its before-records before the upsert and its confirmed changed fields after it.
-The aggregate writes one execution slice row per applied slice, and that row holds counts only.
-`cc.job_execution_slices` keeps metadata, counts, and status, so no entity ID and no battery value enters PostgreSQL (owner rule, section 1; review round 5, R12).
-The SQL write answers `stale` when its own boundary check observes a newer row.
-The worker then re-reads the boundary, writes a narrowed intent file, and retries, so its result is the changed fields of its own write (review round 5, R11).
+A removal slice writes its intent before the soft delete and its result after it.
+A battery slice writes its before-records before the upsert.
+It writes its changed fields after the upsert.
+
+The aggregate writes one execution slice row per applied slice.
+That row holds counts only.
+`cc.job_execution_slices` keeps metadata, counts, and status.
+No entity ID and no battery value enters PostgreSQL (owner rule section 1, review round 5 R12).
+
+The SQL write answers `stale` when its boundary check observes a newer row.
+The worker then re-reads the boundary and retries.
+Its result is the changed fields of its own write (review round 5 R11).
 
 | Type (prefix)                    | Steps                                                                                                         | Cache mode                                | Files beyond jobConfig and results                                                                                | Change from today                                                                                                                                                                                                                                                                                                 |
 | -------------------------------- | ------------------------------------------------------------------------------------------------------------- | ----------------------------------------- | ----------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
