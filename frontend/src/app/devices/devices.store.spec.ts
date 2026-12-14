@@ -2682,6 +2682,47 @@ describe('a failed read of the post-open reconcile', () => {
     expect(opened).toHaveLength(2);
   });
 
+  it('holds the device frames on a failed reconcile read of a native reconnect (G5)', async () => {
+    // The admission and the first open read the status, so the native reconnect reads third.
+    let reads = 0;
+    const request = routes({
+      '/api/devices/sync': () => {
+        reads += 1;
+        return reads === 4
+          ? Response.json({}, { status: 503 })
+          : Response.json({ sync: running(null) });
+      },
+      '/api/devices/freshness': () =>
+        Response.json({ freshness: { stale: 0, refreshing: false } }),
+    });
+    const store = setup(request);
+    store.statusRetryDelay = 500;
+    const opened = streams(store);
+    await store.init();
+    opened[0].open();
+    opened[0].send('full-sync', {
+      type: 'full-sync',
+      entityType: 'device',
+      sync: running(null),
+    });
+    // The browser reconnects the same source: CONNECTING, then open.
+    opened[0].fail(0);
+    opened[0].open();
+    opened[0].send('full-sync', {
+      type: 'full-sync',
+      entityType: 'device',
+      sync: state('ready', { observedAt: LATER }),
+    });
+    // The reconcile read fails, and the frame waits for its retry.
+    await vi.waitFor(() =>
+      expect(store.error()).toBe('Device inventory status is unavailable.'),
+    );
+    expect(store.sync()?.observedAt).not.toBe(LATER);
+    await vi.waitFor(() => expect(store.sync()?.observedAt).toBe(LATER), {
+      timeout: 2000,
+    });
+  });
+
   it('compares the retry against the status from before the drop (G5)', async () => {
     const { store, opened, before, answer } = await dropped(4);
     opened[1].open();
