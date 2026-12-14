@@ -420,17 +420,17 @@ it('names one suggestion in the singular', () => {
   });
   type('[role="combobox"]', 'asse');
   render();
-  expect(
-    element.querySelector('p.visually-hidden')?.textContent?.trim(),
-  ).toBe('1 suggestion');
+  expect(element.querySelector('p.visually-hidden')?.textContent?.trim()).toBe(
+    '1 suggestion',
+  );
 });
 
 it('names several suggestions with the plural noun', () => {
   const { element, start } = setup();
   start('asset');
-  expect(
-    element.querySelector('p.visually-hidden')?.textContent?.trim(),
-  ).toBe('3 suggestions');
+  expect(element.querySelector('p.visually-hidden')?.textContent?.trim()).toBe(
+    '3 suggestions',
+  );
 });
 
 it('reopens each new contact chip with its operator and dates', () => {

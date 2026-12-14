@@ -37,7 +37,8 @@
     <time
       [attr.datetime]="health.observedAt"
       [attr.title]="health.observedAt | date:'medium'"
-      >Observed {{ countLabel(diagnostics.ageSeconds(), 'second', 'seconds') }} ago</time
+      >Observed {{ countLabel(diagnostics.ageSeconds(), 'second', 'seconds') }}
+      ago</time
     >@if (diagnostics.stale()) { · Out of date }
   </p>
   } @else { @if (diagnostics.refreshing()) {
@@ -156,7 +157,10 @@
     earlier checks.
   </p>
   } @if (google.retrySeconds() > 0) {
-  <p>Another check is available in {{ countLabel(google.retrySeconds(), 'second', 'seconds') }}.</p>
+  <p>
+    Another check is available in {{ countLabel(google.retrySeconds(), 'second',
+    'seconds') }}.
+  </p>
   } @if (!google.canCheck() && health.connectionState !== 'disconnected') {
   <p>
     You can view these results. Ask your administrator for permission to run
@@ -193,7 +197,8 @@
       <time
         [attr.datetime]="result.checkedAt"
         [attr.title]="result.checkedAt | date:'medium'"
-        >Checked {{ countLabel(google.age(result.checkedAt), 'second', 'seconds') }} ago</time
+        >Checked {{ countLabel(google.age(result.checkedAt), 'second',
+        'seconds') }} ago</time
       >
     </p>
     }

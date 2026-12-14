@@ -1156,11 +1156,7 @@ export function operationsFooter(
         : `0 matching operations · ${total} total`
       : total === null
         ? '0 operations'
-        : `0 of ${countLabel(
-            operationTotal(job),
-            'operation',
-            'operations',
-          )}`;
+        : `0 of ${countLabel(operationTotal(job), 'operation', 'operations')}`;
   const start = options.pageIndex * options.pageSize + 1;
   const end = start + options.shown - 1;
   const range = `Rows ${start.toLocaleString('en-US')}–${end.toLocaleString('en-US')}`;

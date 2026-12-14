@@ -1263,12 +1263,11 @@ describe('singular progress nouns', () => {
   it('names one row in the report, read, refusal, and plan lines', () => {
     expect(
       progressLines(imp({ phase: { name: 'report', done: 1, total: 1 } })),
-    ).toEqual([
-      '1 row checked',
-      'Report',
-    ]);
+    ).toEqual(['1 row checked', 'Report']);
     expect(
-      progressLines(imp({ phase: { name: 'header-check', done: 0, total: null } })),
+      progressLines(
+        imp({ phase: { name: 'header-check', done: 0, total: null } }),
+      ),
     ).toEqual(['1 row read', 'Header check']);
     expect(
       progressLines(
@@ -1307,7 +1306,10 @@ describe('singular progress nouns', () => {
     ).toEqual(['2 rows checked', 'Report']);
     expect(
       progressLines(
-        imp({ scope: two, phase: { name: 'header-check', done: 0, total: null } }),
+        imp({
+          scope: two,
+          phase: { name: 'header-check', done: 0, total: null },
+        }),
       ),
     ).toEqual(['2 rows read', 'Header check']);
     expect(progressLines(imp({ scope: two, status: 'completed' }))).toEqual([
