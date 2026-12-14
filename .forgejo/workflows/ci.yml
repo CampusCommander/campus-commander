@@ -17,6 +17,11 @@
 #   `--add-host host.docker.internal:host-gateway`, because Docker Desktop host-network
 #   containers cannot reach published ports. The PostgreSQL port is published on all
 #   interfaces for that target so the bridge gateway works on Linux runners too.
+# - The three application-integration test steps take a per-host flock
+#   ($HOME/.cache/forgejo-ci/application-integration.lock). The all-Docker test chooses its
+#   public HTTPS port with a bind probe, then lets Docker bind it later. Two concurrent jobs
+#   can select and bind the same port, and one prepare or resume then fails. The lock
+#   serializes only those steps; the other jobs of both runs still fill the runner slots.
 name: CI
 
 on:
@@ -200,18 +205,18 @@ jobs:
           CC_IMAGE_VERSION: phase-2-ci
 
       - name: Application image authorization tests
-        run: npm exec nx run api-e2e:auth-image-integration
+        run: mkdir -p "$HOME/.cache/forgejo-ci" && flock -w 2400 "$HOME/.cache/forgejo-ci/application-integration.lock" npm exec nx run api-e2e:auth-image-integration
         env:
           NX_NO_CLOUD: 'true'
 
       - name: Phase 3 authorization tests
-        run: npm exec nx run api-e2e:phase3-auth-integration
+        run: mkdir -p "$HOME/.cache/forgejo-ci" && flock -w 2400 "$HOME/.cache/forgejo-ci/application-integration.lock" npm exec nx run api-e2e:phase3-auth-integration
         env:
           NX_NO_CLOUD: 'true'
           CC_AUTH_PACKAGED_IMAGES: 'true'
 
       - name: All-Docker application integration
-        run: npm exec nx run api-e2e:all-docker-integration
+        run: mkdir -p "$HOME/.cache/forgejo-ci" && flock -w 2400 "$HOME/.cache/forgejo-ci/application-integration.lock" npm exec nx run api-e2e:all-docker-integration
         env:
           NX_NO_CLOUD: 'true'
 
