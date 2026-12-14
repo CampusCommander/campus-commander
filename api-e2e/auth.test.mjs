@@ -24,6 +24,7 @@ import {
   systemClock,
   waitForPairingCode,
 } from './pairing-code.mjs';
+import { reviewSessionKeys } from './review-session.mjs';
 import {
   RunLifecycle,
   errorText,
@@ -709,9 +710,7 @@ test(
         // The interactive review commands keep the product session lengths
         // (deployment/src/lib/deployment.ts). Automated runs keep short
         // sessions, so their expiry checks finish quickly.
-        ...(clientReview && !mockIntegration
-          ? {}
-          : { sessionLifetimeSeconds: 300, sessionIdleSeconds: 60 }),
+        ...reviewSessionKeys({ clientReview, mockIntegration }),
       };
       const redisConfig = join(directory, 'redis.conf');
       const redisOperatorPassword = randomUUID();
