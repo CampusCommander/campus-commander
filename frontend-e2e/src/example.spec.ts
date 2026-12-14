@@ -27,6 +27,43 @@ test('shows the Phase 1 startup boundary', async ({ page }) => {
   await expect(page.getByRole('button')).toHaveCount(0);
 });
 
+test('keeps one level-1 heading while the first route renders', async ({
+  page,
+}) => {
+  await page.addInitScript(() => {
+    const counts: number[] = [];
+    (window as unknown as { __headingCounts: number[] }).__headingCounts =
+      counts;
+    const start = () => {
+      const root = document.documentElement;
+      if (!root) {
+        setTimeout(start, 0);
+        return;
+      }
+      new MutationObserver(() => {
+        const headings = document.querySelectorAll('h1');
+        if (headings.length > 0) counts.push(headings.length);
+      }).observe(root, { childList: true, subtree: true });
+    };
+    start();
+  });
+
+  await page.goto('/');
+  await expect(
+    page.getByRole('heading', {
+      level: 1,
+      name: 'Application service started',
+    }),
+  ).toBeVisible();
+  await expect(page.getByRole('heading', { level: 1 })).toHaveCount(1);
+
+  const headingCounts = await page.evaluate(
+    () => (window as unknown as { __headingCounts: number[] }).__headingCounts,
+  );
+  expect(headingCounts.length).toBeGreaterThan(0);
+  expect(Math.max(...headingCounts)).toBe(1);
+});
+
 test('refreshes readiness when a dependency fails', async ({ page }) => {
   let requests = 0;
   await page.route('**/api/startup', async (route) => {

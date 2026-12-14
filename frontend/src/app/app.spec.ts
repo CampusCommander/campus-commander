@@ -1,6 +1,66 @@
+import { Component } from '@angular/core';
 import { TestBed } from '@angular/core/testing';
+import {
+  Router,
+  provideRouter,
+  withDisabledInitialNavigation,
+} from '@angular/router';
 import { vi } from 'vitest';
+import { App } from './app';
 import { Startup } from './startup/startup';
+
+@Component({
+  selector: 'app-test-startup-page',
+  template:
+    '<h1>Application service started</h1><p role="status">Frontend process running</p>',
+})
+class TestStartupPage {}
+
+function configureApp() {
+  TestBed.configureTestingModule({
+    imports: [App],
+    providers: [
+      provideRouter(
+        [{ path: 'startup', component: TestStartupPage }],
+        withDisabledInitialNavigation(),
+      ),
+    ],
+  });
+  return TestBed.createComponent(App);
+}
+
+describe('App', () => {
+  it('shows the loading heading and status before the first route activates', () => {
+    const fixture = configureApp();
+    fixture.detectChanges();
+    const compiled = fixture.nativeElement as HTMLElement;
+
+    expect(compiled.querySelector('h1')?.textContent).toContain(
+      'Campus Commander',
+    );
+    expect(compiled.querySelector('[role="status"]')?.textContent).toContain(
+      'Loading the application.',
+    );
+    expect(compiled.querySelector('app-test-startup-page')).toBeNull();
+  });
+
+  it('replaces the loading heading in the same render that activates the first route', async () => {
+    const fixture = configureApp();
+    fixture.detectChanges();
+    const compiled = fixture.nativeElement as HTMLElement;
+    expect(compiled.querySelectorAll('h1')).toHaveLength(1);
+
+    await TestBed.inject(Router).navigateByUrl('/startup');
+
+    const headings = compiled.querySelectorAll('h1');
+    expect(headings).toHaveLength(1);
+    expect(headings[0]?.textContent).toContain('Application service started');
+    expect(compiled.querySelector('.initial-loading')).toBeNull();
+
+    fixture.detectChanges();
+    expect(compiled.querySelectorAll('h1')).toHaveLength(1);
+  });
+});
 
 describe('Startup', () => {
   beforeEach(async () => {
