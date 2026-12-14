@@ -597,15 +597,19 @@ BEGIN
 END;
 $$;
 
--- Review round 5, R11 and R12. The battery write and its ledger row in one transaction. The write
--- verifies the caller's before-records at its own boundary, so its changed fields are the fields
--- this execution actually wrote, never a later or earlier observation. A moved row answers `stale`
--- and writes nothing; the worker re-reads the before-records and retries. A committed replay
--- answers counts only (review round 5, R12).
+-- Review round 5, R11 and R12, and round 6, R11. The battery write and its ledger row in one
+-- transaction. The write verifies the caller's before-records at its own boundary, so its changed
+-- fields are the fields this execution actually wrote, never a later or earlier observation. A
+-- moved row answers `stale` and writes nothing; the worker re-reads the before-records and retries.
+-- A committed replay answers counts only (review round 5, R12). Only a row that the boundary check
+-- held enters the write: a row absent at the boundary is not locked by `FOR UPDATE`, so a
+-- concurrent insert could reach the updater after the check. The write payload keeps the rows that
+-- have a before-record, so every row the updater changes belongs to the checked boundary (round 6,
+-- R11).
 CREATE FUNCTION cc.apply_full_sync_batteries(p_customer text,p_execution uuid,p_step text,
   p_slice integer,p_batteries jsonb,p_before jsonb) RETURNS jsonb
 LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,cc AS $$
-DECLARE existing jsonb; written integer; changed integer; mismatched integer;
+DECLARE existing jsonb; writable jsonb; written integer; changed integer; mismatched integer;
 BEGIN
   IF p_customer IS NULL OR p_execution IS NULL OR p_step IS NULL OR p_slice IS NULL OR
       p_slice<0 OR jsonb_typeof(p_batteries) IS DISTINCT FROM 'array' OR
@@ -668,6 +672,16 @@ BEGIN
   IF mismatched>0 THEN
     RETURN jsonb_build_object('applied',false,'now',false,'stale',true);
   END IF;
+  -- Round 6, R11: every row whose before-record is absent from the boundary stays out of the write.
+  -- Such a row is not locked by the statement above, so a concurrent insert could otherwise make
+  -- the updater change a row that the boundary check never held. The worker composes no battery
+  -- result for it, and the excluded row keeps the value its own writer stored.
+  SELECT COALESCE(jsonb_agg(jsonb_build_object('deviceId',x."deviceId",'battery',x.battery,
+      'reports',x.reports) ORDER BY x."deviceId"),'[]'::jsonb) INTO writable
+  FROM jsonb_to_recordset(p_batteries) AS x("deviceId" text,battery jsonb,reports jsonb)
+  JOIN jsonb_to_recordset(p_before) AS b("deviceId" text,battery jsonb)
+    ON b."deviceId"=x."deviceId"
+  WHERE b.battery IS NOT NULL;
   SELECT count(*) INTO changed
   FROM jsonb_to_recordset(p_batteries) AS x("deviceId" text,battery jsonb,reports jsonb)
   JOIN jsonb_to_recordset(p_before) AS b("deviceId" text,battery jsonb)
@@ -680,7 +694,7 @@ BEGIN
         (b.battery->>'capacityPercent')::integer
       OR (x.battery->>'reportedAt')::timestamptz IS DISTINCT FROM
         (b.battery->>'reportedAt')::timestamptz)));
-  written:=cc.upsert_device_batteries(p_customer,p_batteries);
+  written:=cc.upsert_device_batteries(p_customer,writable);
   INSERT INTO cc.job_execution_slices(execution_id,step_name,slice_key,outcome)
     VALUES(p_execution,p_step,'battery:'||p_slice,
       jsonb_build_object('written',written,'changed',changed));

@@ -1733,7 +1733,12 @@ interface AggregateEvidence {
  * the tail block after all the primary evidence, one round per retry.
  */
 const firstAggregateEvidenceRound = 2;
-/** The boundary-check retries of one slice before the step answers a retryable failure. */
+/**
+ * The boundary-check answers of one slice that one invocation accepts before it answers a
+ * retryable failure. Review round 6, R13: the refusal is per invocation. The durable evidence
+ * keeps the refreshed before-record or the narrowed intent of the refused answer, so the next
+ * invocation starts from that evidence and can finish once the boundary settles.
+ */
 const maximumAggregateAttempts = 8;
 
 function removalIntentRound(slice: number): number {
@@ -1918,11 +1923,13 @@ async function readAggregateEvidence(
 
 function aggregateAttemptOf(value: Record<string, unknown>): number {
   const attempt = value['attempt'];
+  // Review round 6, R13. The attempt orders the evidence of this execution across invocations, so
+  // it keeps growing after a bounded refusal. The cap belongs to one invocation (see
+  // `maximumAggregateAttempts`), never to the durable evidence of the execution.
   if (
     typeof attempt !== 'number' ||
-    !Number.isInteger(attempt) ||
-    attempt < 0 ||
-    attempt > maximumAggregateAttempts
+    !Number.isSafeInteger(attempt) ||
+    attempt < 0
   )
     throw new SyncStepInputError('The aggregate evidence attempt is invalid.');
   return attempt;
@@ -2094,6 +2101,9 @@ async function applyRemovals(
       for (const id of confirmed) removed.add(id);
       continue;
     }
+    // Review round 6, R13: the count bounds this invocation only. The durable attempt below keeps
+    // growing, so the newest evidence wins when a later invocation loads it.
+    let staleAnswers = 0;
     for (;;) {
       const answer = sliceAnswerOf(
         await storeCall(
@@ -2119,10 +2129,8 @@ async function applyRemovals(
         refused = [...refused, ...blocked];
         intent = intent.filter((id) => !blocked.includes(id));
         attempt += 1;
-        if (attempt > maximumAggregateAttempts)
-          throw new SyncStepInputError(
-            'The removal slice changed at every attempt.',
-          );
+        // The narrowed intent lands before the refusal, so a retry of this slice never reloads an
+        // obsolete intent (review round 6, R13).
         await writeStale({
           kind: 'removals',
           slice: sliceIndex,
@@ -2130,6 +2138,11 @@ async function applyRemovals(
           ids: intent,
           refused,
         });
+        staleAnswers += 1;
+        if (staleAnswers > maximumAggregateAttempts)
+          throw new SyncStepInputError(
+            'The removal slice changed at every attempt.',
+          );
         continue;
       }
       if (numberCount(answer['removed']) !== intent.length)
@@ -2245,6 +2258,9 @@ async function applyBatterySlices(
       changed.push(...items);
       continue;
     }
+    // Review round 6, R13: the count bounds this invocation only. The refreshed before-record lands
+    // before the refusal, so a later invocation starts from the current boundary.
+    let staleAnswers = 0;
     for (;;) {
       const answer = sliceAnswerOf(
         await storeCall(
@@ -2262,10 +2278,6 @@ async function applyBatterySlices(
       );
       if (answer['stale'] === true) {
         attempt += 1;
-        if (attempt > maximumAggregateAttempts)
-          throw new SyncStepInputError(
-            'The battery slice changed at every attempt.',
-          );
         before = await readBatteryBefore(dependencies, context.customerId, ids);
         await writeStale({
           kind: 'batteries',
@@ -2274,6 +2286,11 @@ async function applyBatterySlices(
           before,
           values,
         });
+        staleAnswers += 1;
+        if (staleAnswers > maximumAggregateAttempts)
+          throw new SyncStepInputError(
+            'The battery slice changed at every attempt.',
+          );
         continue;
       }
       const items = batteryChangesFromBefore(before, values);
