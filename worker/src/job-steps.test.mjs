@@ -4762,6 +4762,30 @@ test('F2: fetchFromApi sends the picked items of selectStale only', async () => 
   assert.deepEqual(run.fixture.seen.sent, ['dev-1', 'dev-2']);
 });
 
+test('F2: a filtered step whose answer covers fewer items is refused by the batch rule', async () => {
+  // Card 9b F2 sends only the picked items, so the step's answer covers fewer items than its batch
+  // holds. `cc.job_execution_batches` refuses that answer:
+  //   CHECK(status<>'succeeded' OR success_count+failure_count=item_count)
+  //   (deployment/postgres/migrations/040-job-executions.sql:120)
+  //   IF ... (p_status='succeeded' AND p_success+p_failure<>batch.item_count)
+  //   (deployment/postgres/migrations/040-job-executions.sql:545-546)
+  // `split` starts every batched step with the same item counts, so a filtered step cannot pass the
+  // check. The task open item records this conflict.
+  const run = await importScenario({ statuses: { 'dev-1': true } });
+  const { executionId } = await beginRun(run);
+  await batchCall(run, executionId, 'readSource', 0, 0);
+  await splitRun(run, executionId);
+  await batchCall(run, executionId, 'selectStale', 0, 0);
+  // Two candidates in batch 0, one of them stale, so the answer holds one entry of two.
+  assert.deepEqual(
+    await refusal(batchCall(run, executionId, 'fetchFromApi', 0, 0)),
+    {
+      statusCode: 409,
+      code: 'job-state-refused',
+    },
+  );
+});
+
 test('F2: an external step with an input and no file refuses step-input-missing', async () => {
   const run = await importScenario({ statuses: { 'dev-1': true } });
   const { executionId } = await beginRun(run);
