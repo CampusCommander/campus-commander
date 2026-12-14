@@ -3,9 +3,9 @@
  * Run the Update device completion checks against the production-U6 review runtime.
  *
  * The command starts `api-e2e:client-review-mock` when no review environment is running,
- * waits for a runtime record that this run wrote, then runs
- * `frontend-e2e/src/device-update-u6-review.spec.ts` with the review Playwright
- * configuration and the Chromium project. Neither the API nor the
+ * waits for the runtime record that this run wrote, then runs
+ * `frontend-e2e/src/device-update-u6-review.spec.ts`
+ * with the review Playwright configuration and the Chromium project. Neither the API nor the
  * device stream is intercepted: preview, targets, confirmation, the durable job, the worker,
  * settlement, the device stream, and the inventory read are the application's own paths.
  * Google stays simulated by the Admin SDK mock.
@@ -35,15 +35,22 @@ const evidenceDir =
   process.env.EVIDENCE_DIR ?? path.join(root, 'dist/e2e-evidence/u6-review');
 const nx = path.join(root, 'node_modules/nx/dist/bin/nx.js');
 
-/** The file system calls of the runtime record. A test supplies its own. */
-const fileSystem = { exists: existsSync, stat, readFile };
+/** The file system, clock, and network effects. A test replaces them. */
+export const effects = {
+  exists: existsSync,
+  stat,
+  readFile,
+  reachable,
+  now: () => Date.now(),
+  sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+};
 
 /** One review runtime record, as `api-e2e:client-review-mock` writes it. */
-export async function readRuntime(file = runtimeFile, files = fileSystem) {
-  const value = JSON.parse(await files.readFile(file, 'utf8'));
+export async function readRuntime() {
+  const value = JSON.parse(await effects.readFile(runtimeFile, 'utf8'));
   if (value.googleServices !== 'admin-sdk-mock')
     throw new Error(
-      `${file} names ${value.googleServices}; client-review-mock is required.`,
+      `${runtimeFile} names ${value.googleServices}; client-review-mock is required.`,
     );
   return value;
 }
@@ -79,51 +86,42 @@ function reachable(url) {
  * The runtime record that this run's environment wrote after the start and that answers.
  * A record that existed before the start never qualifies, even when it holds a URL.
  */
-export async function waitForRuntime(timeoutMs, startedAt, options = {}) {
-  const files = options.fileSystem ?? fileSystem;
-  const answers = options.reachable ?? reachable;
-  const now = options.now ?? Date.now;
-  const pause =
-    options.sleep ??
-    ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
-  const file = options.file ?? runtimeFile;
-  const deadline = now() + timeoutMs;
-  while (now() < deadline) {
-    if (files.exists(file)) {
+export async function waitForRuntime(timeoutMs, startedAt) {
+  const deadline = effects.now() + timeoutMs;
+  while (effects.now() < deadline) {
+    if (effects.exists(runtimeFile)) {
       try {
-        const written = (await files.stat(file)).mtimeMs;
-        const value = await readRuntime(file, files);
-        if (written > startedAt && value.url && (await answers(value.url)))
+        const written = (await effects.stat(runtimeFile)).mtimeMs;
+        const value = await readRuntime();
+        if (
+          written > startedAt &&
+          value.url &&
+          (await effects.reachable(value.url))
+        )
           return value;
       } catch {
         // The harness writes the file once; a partial read means it is still starting.
       }
     }
-    await pause(500);
+    await effects.sleep(500);
   }
   throw new Error(
     `The review environment did not report a runtime within ${Math.round(
       timeoutMs / 1000,
-    )} seconds. See ${options.logFile ?? logFile}.`,
+    )} seconds. See ${logFile}.`,
   );
 }
 
-/**
- * The record of a review environment that another command started, when it answers.
- * This path keeps an environment that was already running before this run.
- */
-export async function findRunningRuntime(options = {}) {
-  const files = options.fileSystem ?? fileSystem;
-  const answers = options.reachable ?? reachable;
-  const file = options.file ?? runtimeFile;
-  if (!files.exists(file)) return null;
-  const value = await readRuntime(file, files);
-  return value.url && (await answers(value.url)) ? value : null;
+/** The record of a review environment that another command started, when it answers. */
+export async function findRunningRuntime() {
+  if (!effects.exists(runtimeFile)) return null;
+  const value = await readRuntime();
+  return value.url && (await effects.reachable(value.url)) ? value : null;
 }
 
 /** The runtime of a `CC_REVIEW_URL` origin that answers. */
-export async function runtimeFromUrl(url, answers = reachable) {
-  if (!(await answers(url)))
+export async function runtimeFromUrl(url) {
+  if (!(await effects.reachable(url)))
     throw new Error(`${url} does not answer /api/application.`);
   return { url };
 }
@@ -170,11 +168,6 @@ export function reviewContainers(listing) {
     .filter((name) => name.startsWith('cc-phase2-'));
 }
 
-/** The containers that appeared after the start. None of them belongs to another run. */
-export function newContainers(before, after) {
-  return after.filter((name) => !before.includes(name));
-}
-
 /** Report each container that this run created, and fail a passing run. */
 export function reportLeftovers(
   code,
@@ -182,7 +175,7 @@ export function reportLeftovers(
   after,
   write = (text) => process.stderr.write(text),
 ) {
-  const leftover = newContainers(before, after);
+  const leftover = after.filter((name) => !before.includes(name));
   if (!leftover.length) return code;
   write(
     `Review containers remain: ${leftover.join(', ')}. Remove them with docker rm -f.\n`,
@@ -211,12 +204,10 @@ async function main() {
     await mkdir(evidenceDir, { recursive: true });
 
     let runtime;
-    if (process.env.CC_REVIEW_URL) {
+    if (process.env.CC_REVIEW_URL)
       runtime = await runtimeFromUrl(process.env.CC_REVIEW_URL);
-      process.stdout.write(
-        `Using the running review environment at ${runtime.url}.\n`,
-      );
-    } else if ((runtime = await findRunningRuntime())) {
+    else runtime = await findRunningRuntime();
+    if (runtime) {
       process.stdout.write(
         `Using the running review environment at ${runtime.url}.\n`,
       );
