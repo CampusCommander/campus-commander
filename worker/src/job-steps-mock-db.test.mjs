@@ -294,6 +294,32 @@ function frameDatabase(pool, onTransaction) {
   };
 }
 
+/**
+ * A frame database whose transactions roll back after they run (review round 1, R3). The file
+ * writes inside them stay on disk while the row writes are lost, as a lost commit leaves them.
+ */
+function rolledBackDatabase(pool) {
+  return {
+    query: (text, values) => pool.query(text, values),
+    async transaction(work) {
+      const client = await pool.connect();
+      try {
+        await client.query('BEGIN');
+        const answer = await work({
+          query: (text, values) => client.query(text, values),
+        });
+        await client.query('ROLLBACK');
+        return answer;
+      } catch (error) {
+        await client.query('ROLLBACK').catch(() => undefined);
+        throw error;
+      } finally {
+        client.release();
+      }
+    },
+  };
+}
+
 /** The identity of one fixture job, with its own echo registry and spy. */
 async function createJob(over = {}) {
   const jobId = randomUUID();
@@ -407,6 +433,39 @@ async function finalizeJob(job, executionId, failed = false) {
     ...job.identity,
     executionId,
     ...(failed ? { failed: true } : {}),
+  });
+}
+
+/** Settle every issued command of one poll round (review round 1, R3 cases). */
+function settleCommands(state) {
+  return {
+    success: [
+      ...state.success,
+      ...(state.issued ?? []).map((entry) => {
+        const id = Object.keys(entry)[0];
+        return { [id]: { commandState: 'executed' } };
+      }),
+    ],
+    failure: state.failure,
+  };
+}
+
+/** The poll batch row of one command job (review round 1, R3 cases). */
+async function pollRow(executionId, batch = 0) {
+  return await one(
+    'SELECT * FROM cc.job_execution_batches WHERE execution_id=$1 AND step_name=$2 AND batch=$3',
+    [executionId, 'pollCommands', batch],
+  );
+}
+
+/** One poll round of one command job (review round 1, R3 cases). */
+async function pollOf(job, executionId, round, attempt) {
+  return await post({
+    step: 'pollCommands',
+    ...job.identity,
+    executionId,
+    round,
+    attempt,
   });
 }
 
@@ -1887,3 +1946,444 @@ test(
     assert.equal(batch.failure_count, 0);
   },
 );
+
+/**
+ * Card 6b guard G1. One command issue batch whose second round fails after its first round file
+ * exists. The Kestra retry of the same attempt sends no device of the recorded round, so no device
+ * gets a second command (ruling Q8).
+ */
+test('G1: a retried issue attempt sends no device of a round whose file exists', async () => {
+  const job = await createCommandJob();
+  const began = await beginJob(job);
+  const split = await splitJob(job, began.executionId);
+  assert.equal(split.status, 200, JSON.stringify(split.body));
+  assert.deepEqual(split.body, {
+    batches: [0],
+    steps: ['issueCommands'],
+    pollStep: 'pollCommands',
+  });
+  // The first call sends round 1 and fails on round 2, after the round 1 file exists.
+  const first = await batchOf(job, began.executionId, 'issueCommands', 0, 0);
+  assert.equal(first.status, 503, JSON.stringify(first.body));
+  assert.deepEqual(job.spy.sentRounds, [['dev-1', 'dev-2']]);
+  assert.equal(
+    await store.exists(
+      batchResultsRoundPath(
+        job.jobId,
+        began.executionId,
+        'issueCommands',
+        0,
+        1,
+      ),
+    ),
+    true,
+  );
+  // The repeated attempt takes the released claim back, reads round 1, and sends round 2 only.
+  const retry = await batchOf(job, began.executionId, 'issueCommands', 0, 0);
+  assert.equal(retry.status, 200, JSON.stringify(retry.body));
+  assert.deepEqual(retry.body, {
+    outcome: 'succeeded',
+    successCount: 4,
+    failureCount: 0,
+  });
+  assert.deepEqual(job.spy.sentRounds, [
+    ['dev-1', 'dev-2'],
+    ['dev-3', 'dev-4'],
+  ]);
+});
+
+/**
+ * Review round 1, R3. The poll path must keep the claim fence through every file and row write.
+ * A live duplicate answers 409, a newer attempt takes the batch from a blocked older owner, a
+ * failed owner gives its claim back, and a final file whose finish call was lost records the row.
+ */
+test('R3: a live duplicate poll answers 409 without a second handler or a release', async () => {
+  let release;
+  const gate = new Promise((resolve) => {
+    release = resolve;
+  });
+  const job = await createCommandJob({
+    failRound: null,
+    poll: async (state, context) => {
+      if (context.attempt === 0) await gate;
+      return settleCommands(state);
+    },
+  });
+  const began = await beginJob(job);
+  const split = await splitJob(job, began.executionId);
+  assert.equal(split.status, 200, JSON.stringify(split.body));
+  const issue = await batchOf(job, began.executionId, 'issueCommands', 0, 0);
+  assert.equal(issue.status, 200, JSON.stringify(issue.body));
+  const owner = pollOf(job, began.executionId, 0, 0);
+  await eventually(async () => job.spy.pollCalls.length === 1);
+  // The owner holds the claim with no release marker. The duplicate must not poll or release it.
+  assert.deepEqual(await pollOf(job, began.executionId, 0, 0), {
+    status: 409,
+    body: { error: 'step-busy' },
+  });
+  assert.equal(job.spy.pollCalls.length, 1);
+  const held = await pollRow(began.executionId);
+  assert.equal(held.status, 'running');
+  assert.equal(held.released_attempt, null);
+  release();
+  const answer = await owner;
+  assert.equal(answer.status, 200, JSON.stringify(answer.body));
+  assert.deepEqual(answer.body, { done: true, waitSeconds: 0 });
+  const done = await pollRow(began.executionId);
+  assert.equal(done.status, 'succeeded');
+  assert.equal(done.attempt, 0);
+});
+
+test('R3: a newer poll attempt takes the batch and the stale owner publishes nothing', async () => {
+  let releaseOlder;
+  let releaseNewer;
+  const olderGate = new Promise((resolve) => {
+    releaseOlder = resolve;
+  });
+  const newerGate = new Promise((resolve) => {
+    releaseNewer = resolve;
+  });
+  const job = await createCommandJob({
+    failRound: null,
+    poll: async (state, context) => {
+      if (context.attempt === 0) {
+        await olderGate;
+        // The stale owner would publish failures if its publication were not fenced.
+        return {
+          success: [],
+          failure: (state.issued ?? []).map((entry) => ({
+            [Object.keys(entry)[0]]: { error: 'command-not-found' },
+          })),
+        };
+      }
+      await newerGate;
+      return settleCommands(state);
+    },
+  });
+  const began = await beginJob(job);
+  await splitJob(job, began.executionId);
+  await batchOf(job, began.executionId, 'issueCommands', 0, 0);
+  const older = pollOf(job, began.executionId, 0, 0);
+  await eventually(async () => job.spy.pollCalls.length === 1);
+  // The newer attempt takes the batch while the older handler still waits.
+  const newer = pollOf(job, began.executionId, 1, 1);
+  await eventually(async () => job.spy.pollCalls.length === 2);
+  // Release the older owner first: its publication must not land over the newer owner.
+  releaseOlder();
+  const stale = await older;
+  assert.equal(stale.status, 200, JSON.stringify(stale.body));
+  assert.deepEqual(stale.body, { done: false, waitSeconds: 1 });
+  releaseNewer();
+  const current = await newer;
+  assert.equal(current.status, 200, JSON.stringify(current.body));
+  assert.deepEqual(current.body, { done: true, waitSeconds: 0 });
+  assert.deepEqual(
+    job.spy.pollCalls.map((entry) => entry.attempt),
+    [0, 11],
+  );
+  const file = await store.readJson(
+    batchResultsPath(job.jobId, began.executionId, 'pollCommands', 0),
+    1_000_000,
+  );
+  assert.equal(file.issued, undefined);
+  assert.deepEqual(file.failure, [], 'the stale failures never reach the file');
+  assert.deepEqual(
+    file.success.map((entry) => Object.keys(entry)[0]),
+    ['dev-1', 'dev-2', 'dev-3', 'dev-4'],
+  );
+  const row = await pollRow(began.executionId);
+  assert.equal(row.status, 'succeeded');
+  assert.equal(row.attempt, 11, 'the newer owner keeps the batch');
+  assert.equal(row.success_count, 4);
+});
+
+test('R3: a failed poll owner releases and the repeated attempt recovers', async () => {
+  let failures = 1;
+  const job = await createCommandJob({
+    failRound: null,
+    poll: async (state) => {
+      if (failures > 0) {
+        failures -= 1;
+        throw new Error('The handler failed after the claim.');
+      }
+      return settleCommands(state);
+    },
+  });
+  const began = await beginJob(job);
+  await splitJob(job, began.executionId);
+  await batchOf(job, began.executionId, 'issueCommands', 0, 0);
+  assert.deepEqual(await pollOf(job, began.executionId, 0, 0), {
+    status: 503,
+    body: { error: 'job-step-unavailable' },
+  });
+  const released = await pollRow(began.executionId);
+  assert.equal(released.status, 'running');
+  assert.equal(released.released_attempt, 0);
+  // The pinned Kestra runtime repeats the same attempt; the release lets it recover.
+  const retry = await pollOf(job, began.executionId, 0, 0);
+  assert.equal(retry.status, 200, JSON.stringify(retry.body));
+  assert.deepEqual(retry.body, { done: true, waitSeconds: 0 });
+  const done = await pollRow(began.executionId);
+  assert.equal(done.status, 'succeeded');
+  assert.equal(done.attempt, 0);
+});
+
+test('R3: a final file whose finish call was lost records the row on the next poll', async () => {
+  // The first call writes its files and loses its row commits, as a lost finish leaves them.
+  const job = await createCommandJob({
+    failRound: null,
+    database: rolledBackDatabase(runtime),
+  });
+  const began = await beginJob(job);
+  await splitJob(job, began.executionId);
+  await batchOf(job, began.executionId, 'issueCommands', 0, 0);
+  const first = await pollOf(job, began.executionId, 0, 0);
+  assert.equal(first.status, 200, JSON.stringify(first.body));
+  assert.deepEqual(first.body, { done: true, waitSeconds: 0 });
+  // The row still runs at the first attempt with no release, and the final file exists.
+  const lost = await pollRow(began.executionId);
+  assert.equal(lost.status, 'running');
+  assert.equal(lost.attempt, 0);
+  assert.equal(
+    await store.exists(
+      batchResultsPath(job.jobId, began.executionId, 'pollCommands', 0),
+    ),
+    true,
+  );
+  const calls = job.spy.pollCalls.length;
+  // The next attempt takes the batch and records the file. The handler runs no second poll.
+  job.frame.options.database = frameDatabase(runtime);
+  const retry = await pollOf(job, began.executionId, 1, 1);
+  assert.equal(retry.status, 200, JSON.stringify(retry.body));
+  assert.deepEqual(retry.body, { done: true, waitSeconds: 0 });
+  assert.equal(job.spy.pollCalls.length, calls);
+  const row = await pollRow(began.executionId);
+  assert.equal(row.status, 'succeeded');
+  assert.equal(row.attempt, 11);
+  assert.equal(row.success_count, 4);
+  assert.equal(row.failure_count, 0);
+});
+
+test('R3: a completed waiting poll replays at the same round and attempt', async () => {
+  const job = await createCommandJob({
+    failRound: null,
+    poll: settleFirstCommand,
+  });
+  const began = await beginJob(job);
+  await splitJob(job, began.executionId);
+  await batchOf(job, began.executionId, 'issueCommands', 0, 0);
+  const owner = await pollOf(job, began.executionId, 0, 0);
+  assert.equal(owner.status, 200, JSON.stringify(owner.body));
+  assert.equal(owner.body.done, false);
+  assert.ok(owner.body.waitSeconds > 0);
+  const calls = job.spy.pollCalls.length;
+  // The waiting batch keeps its running claim after the request finished. The exact-body replay
+  // must read the published round instead of answering 409 `step-busy`.
+  const replay = await pollOf(job, began.executionId, 0, 0);
+  assert.equal(replay.status, 200, JSON.stringify(replay.body));
+  assert.equal(replay.body.done, false);
+  // The wait is recomputed from the recorded pollAfter, so it never exceeds the lost answer.
+  assert.ok(replay.body.waitSeconds > 0);
+  assert.ok(replay.body.waitSeconds <= owner.body.waitSeconds);
+  assert.equal(job.spy.pollCalls.length, calls);
+  const row = await pollRow(began.executionId);
+  assert.equal(row.status, 'running');
+  assert.equal(row.attempt, 0);
+  assert.equal(
+    await store.exists(
+      batchResultsRoundPath(job.jobId, began.executionId, 'pollCommands', 0, 1),
+    ),
+    true,
+  );
+});
+
+test('R3: a later-batch failure leaves the same-round retry able to finish', async () => {
+  const job = await createCommandJob({
+    failRound: null,
+    batchSize: 2,
+    poll: settleFirstCommand,
+  });
+  const began = await beginJob(job);
+  await splitJob(job, began.executionId);
+  for (const batch of [0, 1]) {
+    const issued = await batchOf(
+      job,
+      began.executionId,
+      'issueCommands',
+      batch,
+      0,
+    );
+    assert.equal(issued.status, 200, JSON.stringify(issued.body));
+  }
+  // Batch 0 publishes its waiting round. The round-file write of batch 1 fails once.
+  const write = store.writeJson.bind(store);
+  let refused = false;
+  store.writeJson = async (path, value, maximum) => {
+    if (!refused && path.endsWith('pollCommands/batchResults1.round1.json')) {
+      refused = true;
+      throw new Error('The store is down.');
+    }
+    return write(path, value, maximum);
+  };
+  const first = await pollOf(job, began.executionId, 0, 0);
+  assert.equal(first.status, 503, JSON.stringify(first.body));
+  assert.equal(
+    await store.exists(
+      batchResultsRoundPath(job.jobId, began.executionId, 'pollCommands', 0, 1),
+    ),
+    true,
+  );
+  const waiting = await pollRow(began.executionId, 0);
+  assert.equal(waiting.status, 'running');
+  assert.equal(waiting.released_attempt, null);
+  const released = await pollRow(began.executionId, 1);
+  assert.equal(released.status, 'running');
+  assert.equal(released.released_attempt, 0);
+  const calls = job.spy.pollCalls.length;
+  // The identical retry replays batch 0 and recovers the released batch 1.
+  const retry = await pollOf(job, began.executionId, 0, 0);
+  assert.equal(retry.status, 200, JSON.stringify(retry.body));
+  assert.equal(retry.body.done, false);
+  assert.deepEqual(
+    job.spy.pollCalls.slice(calls).map((call) => call.batch),
+    [1],
+  );
+  assert.equal(
+    await store.exists(
+      batchResultsRoundPath(job.jobId, began.executionId, 'pollCommands', 1, 1),
+    ),
+    true,
+  );
+});
+
+/** Settle the first issued command of one poll batch and leave the rest waiting. */
+function settleFirstCommand(state) {
+  const [first, ...rest] = state.issued ?? [];
+  if (first === undefined) return settleCommands(state);
+  return {
+    success: [
+      ...state.success,
+      { [Object.keys(first)[0]]: { commandState: 'executed' } },
+    ],
+    failure: state.failure,
+    ...(rest.length === 0 ? {} : { issued: rest }),
+  };
+}
+
+/** One command job, its jobConfig file, and the frame over the command definition. */
+async function createCommandJob(over = {}) {
+  const jobId = randomUUID();
+  const correlationId = randomUUID();
+  const items = (over.items ?? ['dev-1', 'dev-2', 'dev-3', 'dev-4']).map(
+    (id) => ({ [id]: {} }),
+  );
+  const batchSize = over.batchSize ?? items.length;
+  display += 1;
+  await migrator.query(
+    `INSERT INTO cc.jobs(job_id,display_id,customer_id,kind,scope_kind,status,requested_by,
+      generation,correlation_id,target_count,batch_size,type,workflow,config_path)
+     VALUES($1,$2,$3,'device-command','devices','accepted',$4,1,$5,$6,$7,'deviceCommand',
+       'job_execution_poll',$8)`,
+    [
+      jobId,
+      `CMD-${display}`,
+      customerId,
+      principal,
+      correlationId,
+      items.length,
+      batchSize,
+      `${jobId}/jobConfig.json`,
+    ],
+  );
+  await store.writeJson(
+    `${jobId}/jobConfig.json`,
+    {
+      type: 'deviceCommand',
+      createdBy: principal,
+      createdOn: new Date().toISOString(),
+      options: { action: 'reboot', roundSize: 2 },
+      data: { devices: items },
+      jobId,
+      customerId,
+      batchSize,
+      correlationId,
+    },
+    1_000_000,
+  );
+  const spy = {
+    sentRounds: [],
+    failRound: over.failRound === undefined ? 2 : over.failRound,
+    pollCalls: [],
+    poll: over.poll,
+  };
+  const definition = {
+    type: 'deviceCommand',
+    dataKey: 'devices',
+    steps: ['issueCommands', 'pollCommands'],
+    pollStep: 'pollCommands',
+    resultStep: 'pollCommands',
+    handlers: {
+      issueCommands: {
+        rounds(group) {
+          return [group.slice(0, 2), group.slice(2)];
+        },
+        async sendRound(group) {
+          // The failure of the second round lands once, before its send, so the retry sends it.
+          if (spy.sentRounds.length + 1 === spy.failRound) {
+            spy.failRound = null;
+            throw new Error(
+              'The fixture round failed after its predecessor landed.',
+            );
+          }
+          spy.sentRounds.push(group.map((item) => Object.keys(item)[0]));
+          return {
+            success: [],
+            failure: [],
+            issued: group.map((item) => {
+              const id = Object.keys(item)[0];
+              return {
+                [id]: {
+                  commandId: `cmd-${id}`,
+                  commandState: 'pending-delivery',
+                  observedAt: new Date().toISOString(),
+                  pollAfter: new Date(Date.now() + 15_000).toISOString(),
+                  pollDeadlineAt: new Date(
+                    Date.now() + 7 * 86_400_000,
+                  ).toISOString(),
+                  pollCount: 0,
+                },
+              };
+            }),
+          };
+        },
+      },
+      pollCommands: {
+        input: 'issueCommands',
+        async poll(state, context) {
+          spy.pollCalls.push({
+            round: context.round,
+            attempt: context.attempt,
+            batch: context.batch,
+          });
+          // Review round 1, R3: a case holds one call inside its handler to model a live owner.
+          return await (spy.poll ?? settleCommands)(state, context);
+        },
+      },
+    },
+  };
+  const frame = new JobStepFrame({
+    database: over.database ?? frameDatabase(runtime),
+    store,
+    types: new Map([['deviceCommand', definition]]),
+  });
+  runStep = (input, signal) => frame.run(input, signal);
+  return {
+    jobId,
+    customerId,
+    correlationId,
+    items,
+    spy,
+    frame,
+    identity: { customerId, jobId, correlationId },
+  };
+}
