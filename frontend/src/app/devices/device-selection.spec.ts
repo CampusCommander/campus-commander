@@ -387,9 +387,7 @@ it('stops the later batches of a selection change that a newer change replaced (
   const call = vi
     .fn()
     .mockReturnValueOnce(first.promise)
-    .mockImplementation(async () =>
-      selection({ ...spec, selectedCount: 7 }),
-    );
+    .mockImplementation(async () => selection({ ...spec, selectedCount: 7 }));
   const provider = providerFor(call);
   // 101 operations split the change into two request bodies.
   const ops = Array.from({ length: 101 }, (_, index) => ({
