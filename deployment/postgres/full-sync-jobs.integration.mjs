@@ -1994,8 +1994,9 @@ export async function qualifyFullSyncJobs({
           async afterBatteryApply() {
             if (wrote) return;
             wrote = true;
-            const later = (await adminRow('SELECT clock_timestamp()::text AS at'))
-              .at;
+            const later = (
+              await adminRow('SELECT clock_timestamp()::text AS at')
+            ).at;
             await second.query(
               'SELECT cc.upsert_device_batteries($1,$2) AS result',
               [customer, JSON.stringify([batteryOf(present, 20, later)])],
