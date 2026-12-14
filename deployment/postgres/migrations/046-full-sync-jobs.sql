@@ -603,7 +603,7 @@ $$;
 -- moved row answers `stale` and writes nothing; the worker re-reads the before-records and retries.
 -- A committed replay answers counts only (review round 5, R12). Only a row that the boundary check
 -- held enters the write: a row absent at the boundary is not locked by `FOR UPDATE`, so a
--- concurrent insert could reach the updater after the check. The write payload keeps the rows that
+-- concurrent insert reaches the updater after the check. The write payload keeps the rows that
 -- have a before-record, so every row the updater changes belongs to the checked boundary (round 6,
 -- R11).
 CREATE FUNCTION cc.apply_full_sync_batteries(p_customer text,p_execution uuid,p_step text,
@@ -673,8 +673,8 @@ BEGIN
     RETURN jsonb_build_object('applied',false,'now',false,'stale',true);
   END IF;
   -- Round 6, R11: every row whose before-record is absent from the boundary stays out of the write.
-  -- Such a row is not locked by the statement above, so a concurrent insert could otherwise make
-  -- the updater change a row that the boundary check never held. The worker composes no battery
+  -- Such a row is not locked by the statement above, so a concurrent insert makes the updater
+  -- change a row that the boundary check never held. The worker composes no battery
   -- result for it, and the excluded row keeps the value its own writer stored.
   SELECT COALESCE(jsonb_agg(jsonb_build_object('deviceId',x."deviceId",'battery',x.battery,
       'reports',x.reports) ORDER BY x."deviceId"),'[]'::jsonb) INTO writable

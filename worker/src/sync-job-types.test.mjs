@@ -2904,15 +2904,15 @@ test('R13: a device removal slice whose boundary settles on retry finishes', asy
   // invocation removes the last ID from that evidence.
   const ids = Array.from({ length: 10 }, (_, index) => `d${index}`);
   let moved = 0;
-  let built;
+  const state = { built: undefined };
   const fixture = await removalAggregateFixture(t, 'deviceFullSync', ids, {
     beforeRemovalApply: async () => {
       if (moved >= 9) return;
-      built.database.removals[ids[moved]] = false;
+      state.built.database.removals[ids[moved]] = false;
       moved += 1;
     },
   });
-  built = fixture.built;
+  state.built = fixture.built;
   await assertRemovalSettles(t, fixture, ids);
   assert.equal(moved, 9);
 });
@@ -2920,15 +2920,15 @@ test('R13: a device removal slice whose boundary settles on retry finishes', asy
 test('R13: a user removal slice whose boundary settles on retry finishes', async (t) => {
   const ids = Array.from({ length: 10 }, (_, index) => `u${index}`);
   let moved = 0;
-  let built;
+  const state = { built: undefined };
   const fixture = await removalAggregateFixture(t, 'userFullSync', ids, {
     beforeRemovalApply: async () => {
       if (moved >= 9) return;
-      built.database.removals[ids[moved]] = false;
+      state.built.database.removals[ids[moved]] = false;
       moved += 1;
     },
   });
-  built = fixture.built;
+  state.built = fixture.built;
   await assertRemovalSettles(t, fixture, ids);
   assert.equal(moved, 9);
 });

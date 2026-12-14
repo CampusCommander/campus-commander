@@ -295,11 +295,15 @@ export class JobStart {
     input: JobStartInput,
   ): Promise<JobStartAnswer> {
     await this.writeConfig(creation, input);
+    const workflow = this.workflows.get(input.type);
+    if (workflow !== 'job_execution' && workflow !== 'job_execution_poll')
+      throw new ConflictException({ reason: 'job-type-unavailable' });
     const kestraExecutionId = await this.startExecution(
       input.customerId,
       creation.jobId,
       input.correlationId,
       creation.batchConcurrency,
+      workflow,
     );
     return {
       jobId: creation.jobId,
@@ -466,6 +470,7 @@ export class JobStart {
     jobId: string,
     correlationId: string,
     batchConcurrency: number,
+    workflow: 'job_execution' | 'job_execution_poll',
   ): Promise<string> {
     try {
       return await this.orchestration.startJobExecution({
@@ -473,6 +478,7 @@ export class JobStart {
         jobId,
         correlationId,
         batchConcurrency,
+        workflow,
       });
     } catch (error) {
       throw new ServiceUnavailableException(

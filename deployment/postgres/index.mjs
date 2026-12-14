@@ -143,7 +143,8 @@ export async function loadMigrations() {
       '042-job-start-cancel',
       '043-sync-by-id-jobs',
       '044-device-job-steps',
-      '045-full-sync-jobs',
+      '045-device-command-jobs',
+      '046-full-sync-jobs',
     ].map(async (id) => {
       const sql = await readFile(
         new URL(`./migrations/${id}.sql`, import.meta.url),
@@ -586,7 +587,7 @@ export async function migrate(client, { runtimeRole, migrations } = {}) {
         cc.release_job_execution_batch(text,uuid,text,integer,integer),
         cc.recover_job_execution_batch(text,uuid,text,integer,integer) TO ${role}`);
     }
-    if (migrations.some(({ id }) => id === '045-full-sync-jobs')) {
+    if (migrations.some(({ id }) => id === '046-full-sync-jobs')) {
       // Design 7.2. The API starts a full sync through its admission function, and the worker
       // records the cache state row, pages the cached entity IDs for the removal aggregate, and
       // reads the two state answers. The projections replace the released definitions.

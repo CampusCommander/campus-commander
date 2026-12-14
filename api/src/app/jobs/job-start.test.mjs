@@ -487,6 +487,7 @@ test('the start passes the row batch concurrency to the workflow start', async (
       jobId: answer.jobId,
       correlationId: CORRELATION,
       batchConcurrency: 15,
+      workflow: WORKFLOW,
     },
   ]);
 });

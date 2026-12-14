@@ -2751,9 +2751,9 @@ export async function qualifyJobExecutions({ runtime, migrator }) {
         await grant(requester, 'devices:write');
         await grant(requester, 'devices:read');
         const before = await jobCount();
-        // Slice 6a registers `deviceStatus` in `cc.job_type_kinds` (migration 044), so the refusal
-        // list holds the types that no family owns yet.
-        for (const type of ['deviceCommand', 'device-export', 'DeviceUpdate']) {
+        // Slices 6a and 6b register `deviceStatus` and `deviceCommand` in `cc.job_type_kinds`
+        // (migrations 044 and 045), so the refusal list holds the types that no family owns yet.
+        for (const type of ['device-export', 'DeviceUpdate', 'device-import']) {
           await rejectDetail(createJob({ type }), 'job-type-unavailable');
         }
         assert.equal(
@@ -2763,15 +2763,24 @@ export async function qualifyJobExecutions({ runtime, migrator }) {
         );
         const rows = await admin(
           `SELECT count(*)::int AS n FROM cc.jobs
-            WHERE type IS NOT NULL AND type NOT IN ('deviceUpdate','deviceStatus')`,
+            WHERE type IS NOT NULL AND type NOT IN ('deviceUpdate','deviceStatus','deviceCommand')`,
         );
         assert.equal(rows[0].n, 0, 'no other type reaches a job row');
-        // The rows are those that the API registers: the write type of slice 6, the two sync
-        // types of slice 7a, and the two full sync types of slice 7b.
+        // The rows are those that the API registers: the two device write types of slice 6, the
+        // two sync types of slice 7a, and the two full sync types of slice 7b.
         const kinds = await admin(
           'SELECT type,kind,entity_type,display_prefix,start_permissions,cancel_permission,coverage_action FROM cc.job_type_kinds ORDER BY type',
         );
         assert.deepEqual(kinds, [
+          {
+            type: 'deviceCommand',
+            kind: 'device-command',
+            entity_type: 'device',
+            display_prefix: 'CMD',
+            start_permissions: ['devices:bulk-actions'],
+            cancel_permission: 'jobs:manage',
+            coverage_action: 'devices:read',
+          },
           {
             type: 'deviceFullSync',
             kind: 'inventory-refresh',

@@ -600,10 +600,11 @@ Its result is the changed fields of its own write (review round 5 R11).
 
 Engineering note, 2026-12-14 (review round 6): the battery write payload keeps only the rows that the boundary held.
 A row that is absent at the boundary is not locked by `FOR UPDATE`.
-A concurrent insert could otherwise make the updater change a row outside the checked boundary.
+A concurrent insert otherwise makes the updater change a row outside the checked boundary.
 Such a row keeps its own writer's value and this execution reports no battery outcome for it.
 The boundary answer that refuses a slice writes its refreshed before-record, or its narrowed intent, before the refusal.
-The cap of eight answers is per invocation, and the durable attempt keeps growing so a later invocation recovers from the newest evidence (review round 6 R13).
+The cap of eight answers is per invocation.
+The durable attempt keeps growing, so a later invocation recovers from the newest evidence (review round 6 R13).
 
 | Type (prefix)                    | Steps                                                                                                         | Cache mode                                | Files beyond jobConfig and results                                                                                | Change from today                                                                                                                                                                                                                                                                                                 |
 | -------------------------------- | ------------------------------------------------------------------------------------------------------------- | ----------------------------------------- | ----------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |

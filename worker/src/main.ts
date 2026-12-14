@@ -10,7 +10,6 @@ import {
   handleSyntheticDispatch,
   handleGoogleDispatch,
   handleDeviceUpdateReconcileDispatch,
-  handleDeviceCommandPollDispatch,
   handleJobBatchDispatch,
   handleJobStepDispatch,
   handleDeviceExportDispatch,
@@ -115,15 +114,6 @@ async function routeRequest(
     return;
   if (
     await handleDeviceUpdateReconcileDispatch(
-      request,
-      response,
-      { secret: dispatchSecret, signal: stopping.signal },
-      google,
-    )
-  )
-    return;
-  if (
-    await handleDeviceCommandPollDispatch(
       request,
       response,
       { secret: dispatchSecret, signal: stopping.signal },

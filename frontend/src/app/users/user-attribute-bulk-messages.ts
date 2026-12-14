@@ -3,6 +3,7 @@ import {
   type UserAttributeChangeMode,
   type UserAttributeField,
 } from '@campus/application-contracts';
+import { countLabel } from '../count-label';
 import { ATTRIBUTE_TYPE_LABELS } from './user-attribute-messages';
 
 /** The Bulk Actions entry of the Users toolbar (UM notes ruling 9, state 07). */
@@ -31,6 +32,7 @@ export const BULK_BACK_LABEL = 'Back';
 export const BULK_USER_COLUMN = 'User';
 export const BULK_EMAIL_COLUMN = 'Primary email';
 export const BULK_USERS_TERM = 'Users';
+export const BULK_CHANGE_TERM = 'change';
 export const BULK_CHANGES_TERM = 'changes';
 export const BULK_SUCCEEDED_TERM = 'Succeeded';
 export const BULK_FAILED_TERM = 'Failed';
@@ -88,8 +90,10 @@ export function bulkPagerText(
   start: number,
   count: number,
   total: number,
-  noun: string,
+  singular: string,
+  plural: string,
 ): string {
-  if (count === 0) return `0 of ${total} ${noun}`;
-  return `${start}–${start + count - 1} of ${total} ${noun}`;
+  const noun = countLabel(total, singular, plural);
+  if (count === 0) return `0 of ${noun}`;
+  return `${start}–${start + count - 1} of ${noun}`;
 }

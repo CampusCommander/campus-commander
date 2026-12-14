@@ -19,6 +19,7 @@ import {
   type DevicePredicate,
 } from '@campus/application-contracts';
 import { topUnit } from '../access-scope/scoped-units';
+import { countLabel } from '../count-label';
 import {
   AUTO_UPDATE_DATE_OPERATORS,
   BATTERY_LABELS,
@@ -56,6 +57,7 @@ let nextId = 0;
   styleUrl: './device-filter.css',
 })
 export class DeviceFilter {
+  protected readonly countLabel = countLabel;
   readonly orgUnits = input<readonly DeviceOrgUnit[]>([]);
   /** The person reads the devices inside a scope, so the options start at the top unit. */
   readonly scoped = input(false);
