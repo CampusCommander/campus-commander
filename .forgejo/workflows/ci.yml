@@ -92,11 +92,11 @@ jobs:
         run: |
           set -euo pipefail
           echo "$HOME/.nvm/versions/node/v24.19.0/bin" >> "$GITHUB_PATH"
-          mkdir -p "$RUNNER_TEMP/cc-bin" "$RUNNER_TEMP/cc-ci-state"
+          mkdir -p "$RUNNER_TEMP/cc-bin" "$RUNNER_TEMP/cc-ci-state-${GITHUB_RUN_ID}-${CC_CI_JOB}"
           install -m 700 .forgejo/ci/docker-shim.sh "$RUNNER_TEMP/cc-bin/docker"
           install -m 700 .forgejo/ci/cleanup.sh "$RUNNER_TEMP/cc-bin/cleanup.sh"
           install -m 600 .forgejo/ci/compose-labels.mjs "$RUNNER_TEMP/cc-bin/compose-labels.mjs"
-          echo "CC_CI_STATE=$RUNNER_TEMP/cc-ci-state" >> "$GITHUB_ENV"
+          echo "CC_CI_STATE=$RUNNER_TEMP/cc-ci-state-${GITHUB_RUN_ID}-${CC_CI_JOB}" >> "$GITHUB_ENV"
           echo "CC_CI_CLEANUP=$RUNNER_TEMP/cc-bin/cleanup.sh" >> "$GITHUB_ENV"
           echo "$RUNNER_TEMP/cc-bin" >> "$GITHUB_PATH"
           "$HOME/.nvm/versions/node/v24.19.0/bin/node" "$RUNNER_TEMP/cc-bin/compose-labels.mjs" --self-test
@@ -189,11 +189,11 @@ jobs:
         run: |
           set -euo pipefail
           echo "$HOME/.nvm/versions/node/v24.19.0/bin" >> "$GITHUB_PATH"
-          mkdir -p "$RUNNER_TEMP/cc-bin" "$RUNNER_TEMP/cc-ci-state"
+          mkdir -p "$RUNNER_TEMP/cc-bin" "$RUNNER_TEMP/cc-ci-state-${GITHUB_RUN_ID}-${CC_CI_JOB}"
           install -m 700 .forgejo/ci/docker-shim.sh "$RUNNER_TEMP/cc-bin/docker"
           install -m 700 .forgejo/ci/cleanup.sh "$RUNNER_TEMP/cc-bin/cleanup.sh"
           install -m 600 .forgejo/ci/compose-labels.mjs "$RUNNER_TEMP/cc-bin/compose-labels.mjs"
-          echo "CC_CI_STATE=$RUNNER_TEMP/cc-ci-state" >> "$GITHUB_ENV"
+          echo "CC_CI_STATE=$RUNNER_TEMP/cc-ci-state-${GITHUB_RUN_ID}-${CC_CI_JOB}" >> "$GITHUB_ENV"
           echo "CC_CI_CLEANUP=$RUNNER_TEMP/cc-bin/cleanup.sh" >> "$GITHUB_ENV"
           echo "$RUNNER_TEMP/cc-bin" >> "$GITHUB_PATH"
           "$HOME/.nvm/versions/node/v24.19.0/bin/node" "$RUNNER_TEMP/cc-bin/compose-labels.mjs" --self-test
@@ -286,11 +286,11 @@ jobs:
         run: |
           set -euo pipefail
           echo "$HOME/.nvm/versions/node/v24.19.0/bin" >> "$GITHUB_PATH"
-          mkdir -p "$RUNNER_TEMP/cc-bin" "$RUNNER_TEMP/cc-ci-state"
+          mkdir -p "$RUNNER_TEMP/cc-bin" "$RUNNER_TEMP/cc-ci-state-${GITHUB_RUN_ID}-${CC_CI_JOB}"
           install -m 700 .forgejo/ci/docker-shim.sh "$RUNNER_TEMP/cc-bin/docker"
           install -m 700 .forgejo/ci/cleanup.sh "$RUNNER_TEMP/cc-bin/cleanup.sh"
           install -m 600 .forgejo/ci/compose-labels.mjs "$RUNNER_TEMP/cc-bin/compose-labels.mjs"
-          echo "CC_CI_STATE=$RUNNER_TEMP/cc-ci-state" >> "$GITHUB_ENV"
+          echo "CC_CI_STATE=$RUNNER_TEMP/cc-ci-state-${GITHUB_RUN_ID}-${CC_CI_JOB}" >> "$GITHUB_ENV"
           echo "CC_CI_CLEANUP=$RUNNER_TEMP/cc-bin/cleanup.sh" >> "$GITHUB_ENV"
           echo "$RUNNER_TEMP/cc-bin" >> "$GITHUB_PATH"
           "$HOME/.nvm/versions/node/v24.19.0/bin/node" "$RUNNER_TEMP/cc-bin/compose-labels.mjs" --self-test
@@ -382,11 +382,11 @@ jobs:
         run: |
           set -euo pipefail
           echo "$HOME/.nvm/versions/node/v24.19.0/bin" >> "$GITHUB_PATH"
-          mkdir -p "$RUNNER_TEMP/cc-bin" "$RUNNER_TEMP/cc-ci-state"
+          mkdir -p "$RUNNER_TEMP/cc-bin" "$RUNNER_TEMP/cc-ci-state-${GITHUB_RUN_ID}-${CC_CI_JOB}"
           install -m 700 .forgejo/ci/docker-shim.sh "$RUNNER_TEMP/cc-bin/docker"
           install -m 700 .forgejo/ci/cleanup.sh "$RUNNER_TEMP/cc-bin/cleanup.sh"
           install -m 600 .forgejo/ci/compose-labels.mjs "$RUNNER_TEMP/cc-bin/compose-labels.mjs"
-          echo "CC_CI_STATE=$RUNNER_TEMP/cc-ci-state" >> "$GITHUB_ENV"
+          echo "CC_CI_STATE=$RUNNER_TEMP/cc-ci-state-${GITHUB_RUN_ID}-${CC_CI_JOB}" >> "$GITHUB_ENV"
           echo "CC_CI_CLEANUP=$RUNNER_TEMP/cc-bin/cleanup.sh" >> "$GITHUB_ENV"
           echo "$RUNNER_TEMP/cc-bin" >> "$GITHUB_PATH"
           "$HOME/.nvm/versions/node/v24.19.0/bin/node" "$RUNNER_TEMP/cc-bin/compose-labels.mjs" --self-test
