@@ -2200,6 +2200,59 @@ export async function qualifyFullSyncJobs({
     },
   );
 
+  await check(
+    'R12: the applied user ledger of a refusal holds counts only',
+    async () => {
+      const tag = randomUUID().slice(0, 8);
+      const gone = `gone-${tag}`;
+      await admin('DELETE FROM cc.users');
+      await user(gone);
+      const run = await frameRun('userFullSync', {});
+      await driveAggregate(run);
+      const later = (await adminRow('SELECT clock_timestamp()::text AS at')).at;
+      await second.query('SELECT cc.upsert_users($1,$2,$3) AS result', [
+        customer,
+        JSON.stringify([
+          {
+            userId: gone,
+            primaryEmail: `${gone}@example.org`,
+            orgUnitPath: '/Students',
+            suspended: false,
+            archived: false,
+            twoStepEnrolled: false,
+          },
+        ]),
+        later,
+      ]);
+      const applied = await run.invoke('updateEntityCacheAggregate');
+      assert.equal(applied.outcome, 'succeeded');
+      await run.invoke('finalize');
+      const ledger = await call(
+        'SELECT cc.read_job_execution_slices($1,$2,$3) AS result',
+        [customer, run.executionId, 'updateEntityCacheAggregate'],
+      );
+      assert.deepEqual(ledger['removal:0'], { proposed: 1, removed: 0 });
+      assert.equal(
+        JSON.stringify(ledger).includes(gone),
+        false,
+        'a per-item user ID entered the execution state',
+      );
+      const stale = await run.store.readJson(
+        batchResultsRoundPath(
+          run.jobId,
+          run.executionId,
+          'updateEntityCacheAggregate',
+          0,
+          4,
+        ),
+        1_000_000,
+      );
+      assert.deepEqual(stale.refused, [gone]);
+      assert.deepEqual(stale.ids, []);
+      await clean();
+    },
+  );
+
   await finish();
   if (failures.length > 0)
     throw new Error(

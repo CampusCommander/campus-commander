@@ -2684,24 +2684,24 @@ test('R11: a record that moves before the battery write is read at the boundary'
   // Another observation writes 20 between the before-record file and the SQL. The boundary check
   // answers stale, so the first write applies nothing and the retry writes the listing value from
   // the new before-record. The result is this execution's 80, never the later 20 (review round 5).
-  let database;
+  const state = {};
   let moved = false;
   const { built, definition, base } = await aggregateFixture(t, {
     beforeApply: async (sql) => {
       if (!moved && sql.includes('cc.apply_full_sync_batteries')) {
         moved = true;
-        database.records.d1.battery = 20;
+        state.database.records.d1.battery = 20;
       }
     },
   });
-  database = built.database;
+  state.database = built.database;
   const handler = definition.handlers.updateEntityCacheAggregate;
   const applied = await handler.apply([{ d9: { removed: true } }], base);
   assert.deepEqual(applied, {
     success: [{ d9: { removed: true } }, { d1: { battery: 80 } }],
     failure: [],
   });
-  assert.equal(database.records.d1.battery, 80);
+  assert.equal(state.database.records.d1.battery, 80);
   // The stale attempt wrote no row. Only the retry reached the upsert.
   assert.equal(aggregateStatement(built, 'cc.upsert_device_batteries'), 1);
   assert.equal(aggregateStatement(built, 'cc.apply_full_sync_batteries'), 2);
@@ -2715,21 +2715,21 @@ test('R11: a later battery observation stays out of an ordinary result', async (
   // The battery write commits 80. Another observation then writes 20 before the worker computes its
   // result. The result is computed from the verified before-record and the intent, so no read-back
   // can claim the later value.
-  let database;
+  const state = {};
   const { built, definition, base } = await aggregateFixture(t, {
     afterApply: async (sql) => {
       if (sql.includes('cc.apply_full_sync_batteries'))
-        database.records.d1.battery = 20;
+        state.database.records.d1.battery = 20;
     },
   });
-  database = built.database;
+  state.database = built.database;
   const handler = definition.handlers.updateEntityCacheAggregate;
   const applied = await handler.apply([{ d9: { removed: true } }], base);
   assert.deepEqual(applied, {
     success: [{ d9: { removed: true } }, { d1: { battery: 80 } }],
     failure: [],
   });
-  assert.equal(database.records.d1.battery, 20);
+  assert.equal(state.database.records.d1.battery, 20);
 });
 
 test('R12: the applied ledger of a refusal holds counts and the files hold the IDs', async (t) => {
@@ -2771,15 +2771,15 @@ test('R12: the applied ledger of a refusal holds counts and the files hold the I
 test('R11: a battery slice that moves at every attempt fails retryably after eight', async (t) => {
   // A boundary that never settles stops after eight narrowed attempts. The worker answers a retryable
   // failure with one durable stale intent per attempt, and it writes no result file.
-  let database;
+  const state = {};
   const { built, definition, base, store } = await aggregateFixture(t, {
     beforeApply: async (sql) => {
       if (!sql.includes('cc.apply_full_sync_batteries')) return;
-      database.records.d1.battery =
-        Number(database.records.d1.battery ?? 0) + 1;
+      state.database.records.d1.battery =
+        Number(state.database.records.d1.battery ?? 0) + 1;
     },
   });
-  database = built.database;
+  state.database = built.database;
   const handler = definition.handlers.updateEntityCacheAggregate;
   await assert.rejects(
     handler.apply([{ d9: { removed: true } }], base),
