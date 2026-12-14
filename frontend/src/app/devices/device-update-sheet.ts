@@ -764,9 +764,23 @@ export class DeviceUpdateSheet {
   private start(): void {
     this.generation++;
     this.resetState();
-    afterNextRender(() => this.sheetTitle()?.nativeElement.focus(), {
-      injector: this.injector,
-    });
+    afterNextRender(
+      () => {
+        const title = this.sheetTitle()?.nativeElement;
+        if (!title) return;
+        // The reduced-motion rule in styles.scss gives every element a 0.01 ms
+        // transition of all properties, so each title ancestor inherits the sheet
+        // visibility one frame late and focus() does nothing while it is hidden.
+        // These elements define no transition of their own, so turn it off first.
+        let node: HTMLElement | null = title;
+        while (node && !node.classList.contains('bulk-sheet')) {
+          node.style.transitionProperty = 'none';
+          node = node.parentElement;
+        }
+        title.focus();
+      },
+      { injector: this.injector },
+    );
     // Save changes prepares one edit list and opens the sheet at its preview (IF3).
     if (this.source() === 'grid') {
       void this.prepareGrid(this.generation);
