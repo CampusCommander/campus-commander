@@ -143,6 +143,7 @@ export async function loadMigrations() {
       '042-job-start-cancel',
       '043-sync-by-id-jobs',
       '044-device-job-steps',
+      '045-device-command-jobs',
     ].map(async (id) => {
       const sql = await readFile(
         new URL(`./migrations/${id}.sql`, import.meta.url),
