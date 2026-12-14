@@ -342,84 +342,6 @@ export async function qualifyDeviceWritesOnMock({
     return { receipt, preview };
   };
 
-  /** The job detail of one job through the production route. */
-  const job = async (displayId) =>
-    api(`/api/jobs/${encodeURIComponent(displayId)}`);
-  /**
-   * One read of the job routes during a poll. The read model can answer 503 while a round
-   * publishes, so a poll treats it as "not ready yet" and reads again.
-   */
-  const polled = async (path) => {
-    await session();
-    const response = await call(path, { headers: headers() });
-    if (response.status === 503) return null;
-    assert.equal(
-      response.status,
-      200,
-      `${path} answered ${response.status}: ${response.text}`,
-    );
-    return JSON.parse(response.text);
-  };
-  /** Every operation of one job, in operation then field order. */
-  const operations = async (displayId) => {
-    const page = await api(
-      `/api/jobs/${encodeURIComponent(displayId)}/operations?limit=1000`,
-    );
-    return page.operations;
-  };
-  /** The batch rows of one job. The fan-in of a terminal job settles every batch. */
-  const batches = async (jobId) =>
-    (
-      await migrator.query(
-        `SELECT batch,status,item_count,succeeded,failed,unknown,skipped,cancelled,expired,
-          close_reason
-          FROM cc.job_batches WHERE job_id=$1 ORDER BY batch`,
-        [jobId],
-      )
-    ).rows;
-  /**
-   * The Kestra execution of the one batch of the job. The final publish clears the recorded id
-   * (`031-job-batches.sql`), so read the row while the batch runs. When the id is already gone,
-   * find the execution by the job identity in its flow inputs.
-   */
-  const executionIdFor = async (receipt) => {
-    // The dispatcher records the execution within seconds. When the id is gone after a minute,
-    // find the execution through its flow inputs instead.
-    const deadline = Date.now() + Math.min(totalMs, 60_000);
-    for (;;) {
-      const rows = (
-        await migrator.query(
-          'SELECT batch,execution_id FROM cc.job_batches WHERE job_id=$1 ORDER BY batch',
-          [receipt.jobId],
-        )
-      ).rows;
-      const recorded = rows.find((row) => row.execution_id !== null);
-      if (recorded) return recorded.execution_id;
-      if (Date.now() >= deadline) break;
-      await delay(100);
-    }
-    const response = await fetch(
-      `${kestra.origin}/api/v1/main/executions/search?namespace=campus.application&flowId=job_batch&size=100`,
-      {
-        headers: { authorization: kestra.authorization },
-        signal: AbortSignal.timeout(10_000),
-      },
-    );
-    assert.equal(
-      response.status,
-      200,
-      `The Kestra execution search answered ${response.status}.`,
-    );
-    const executions = ((await response.json()).results ?? []).filter(
-      (execution) => execution.inputs?.jobId === receipt.jobId,
-    );
-    assert.equal(
-      executions.length,
-      1,
-      `Kestra holds one job_batch execution of ${receipt.jobId}: ${JSON.stringify(executions.map((execution) => execution.id))}`,
-    );
-    return executions[0].id;
-  };
   /** Wait for one Kestra execution to end, as the deleted flow check did. */
   const waitExecution = async (executionId) => {
     const deadline = Date.now() + totalMs;
@@ -552,57 +474,30 @@ export async function qualifyDeviceWritesOnMock({
   /** The entity IDs of one result array, in file order. */
   const entryIds = (entries) => entries.map(entryId);
 
-  /** Wait for one terminal job status. A failure the check does not expect ends the wait at once. */
-  const waitJob = async (receipt, wanted, label) => {
+  /**
+   * Wait until the issue step of the execution writes its `issued` entries (card 6b). The entries
+   * sit in the one issue batch file, before the poll loop reads them.
+   */
+  const waitCommandIssued = async (receipt) => {
     const deadline = Date.now() + totalMs;
-    const open = new Set([
-      'pending',
-      'starting',
-      'running',
-      'awaiting-devices',
-    ]);
-    let state;
-    let rows;
     for (;;) {
-      state = await polled(
-        `/api/jobs/${encodeURIComponent(receipt.displayId)}`,
-      );
-      rows = await batches(receipt.jobId);
-      if (state === null) {
-        assert.ok(Date.now() < deadline, `${label}: the job route stayed 503.`);
-        await delay(500);
-        continue;
+      const [row] = await executions(receipt.jobId);
+      if (row) {
+        const path = join(
+          artifactsRoot,
+          'jobs',
+          row.folder_path,
+          'issueCommands',
+          'batchResults0.json',
+        );
+        try {
+          const file = JSON.parse(await readFile(path, 'utf8'));
+          if (Array.isArray(file.issued) && file.issued.length > 0)
+            return file.issued;
+        } catch {
+          /* The issue step has not written its file yet. */
+        }
       }
-      if (
-        wanted.includes(state.status) &&
-        rows.length > 0 &&
-        rows.every((row) => !open.has(row.status))
-      )
-        break;
-      if (state.status === 'failed' && !wanted.includes('failed'))
-        assert.fail(`${label}: the job failed with ${state.failure}.`);
-      assert.ok(
-        Date.now() < deadline,
-        `${label}: the job stayed ${state.status} with ${JSON.stringify(rows)}.`,
-      );
-      await delay(500);
-    }
-    assert.ok(rows.length > 0, `${label}: the job holds a batch row.`);
-    return state;
-  };
-  /** Wait until every operation of the job holds the command ID of its issue answer. */
-  const waitCommandIssued = async (displayId) => {
-    const deadline = Date.now() + totalMs;
-    for (;;) {
-      const page = await polled(
-        `/api/jobs/${encodeURIComponent(displayId)}/operations?limit=1000`,
-      );
-      if (
-        page !== null &&
-        page.operations.length > 0 &&
-        page.operations.every((row) => row.commandId !== null)
-      )
-        return page.operations;
       assert.ok(Date.now() < deadline, 'The command issue settled.');
       await delay(250);
     }
@@ -648,7 +543,7 @@ export async function qualifyDeviceWritesOnMock({
     try {
       // The issue duration starts after the batch records its execution, as the deleted flow
       // check did. Confirmation and scheduling stay outside the lower bound.
-      const executionId = await executionIdFor(receipt);
+      const executionId = await kestraExecutionIdFor(receipt);
       const started = Date.now();
       const execution = await waitExecution(executionId);
       const elapsed = Date.now() - started;
@@ -657,9 +552,9 @@ export async function qualifyDeviceWritesOnMock({
         'SUCCESS',
         JSON.stringify(execution),
       );
-      const state = await waitJob(
+      const state = await waitJobExecution(
         receipt,
-        ['needs-review'],
+        ['failed'],
         'The hung Reboot job',
       );
       assert.ok(
@@ -672,22 +567,10 @@ export async function qualifyDeviceWritesOnMock({
         1,
         'The rule accepted exactly one issue POST.',
       );
-      assert.equal(state.status, 'needs-review', JSON.stringify(state));
-      const [operation] = await operations(receipt.displayId);
-      assert.deepEqual(
-        [operation.outcome, operation.outcomeReason, operation.commandId],
-        ['unknown', 'ambiguous', null],
-      );
-      const reconciled = await call(
-        `/api/jobs/${receipt.displayId}/operations/1/reconcile`,
-        { method: 'POST', headers: headers(), body: {} },
-      );
-      assert.equal(reconciled.status, 409, reconciled.text);
-      assert.equal(
-        JSON.parse(reconciled.text).reason,
-        'reconcile-unsupported',
-        'A command operation has no Reconcile.',
-      );
+      assert.equal(state.status, 'failed', JSON.stringify(state));
+      // The issue answer is lost, so the frame settles the item as an ambiguous failure.
+      const file = await resultsOf(state);
+      assert.equal(failureFor(file, target).error, 'ambiguous');
       // The mock stored the command that the worker could not read back.
       const token = await mockToken(mock, writeScope);
       const host = 'admin.googleapis.com';
@@ -720,7 +603,7 @@ export async function qualifyDeviceWritesOnMock({
       });
       assert.equal(second.status, 404, second.text);
       results.push(
-        'a 12 s hang on a Reboot issue sends one POST, stores one command the get reads, settles unknown ambiguous, ends needs-review, and refuses Reconcile with 409: pass',
+        'a 12 s hang on a Reboot issue sends one POST, stores one command the get reads, settles ambiguous, and ends failed: pass',
       );
     } finally {
       await clearFaults();
@@ -746,32 +629,26 @@ export async function qualifyDeviceWritesOnMock({
       },
     });
     try {
-      const execution = await waitExecution(await executionIdFor(receipt));
+      const execution = await waitExecution(
+        await kestraExecutionIdFor(receipt),
+      );
       assert.equal(
         execution.state.current,
         'SUCCESS',
         JSON.stringify(execution),
       );
-      const state = await waitJob(
+      const state = await waitJobExecution(
         receipt,
-        ['needs-review'],
+        ['failed'],
         'The refused Reboot job',
       );
       const rule = (await faults()).find((one) => one.id === refusal.id);
       assert.equal(rule.remaining, 1, 'A refused issue POST is not repeated.');
-      assert.equal(state.status, 'needs-review', JSON.stringify(state));
-      const rows = await operations(receipt.displayId);
-      assert.deepEqual(
-        rows.map((row) => [
-          row.outcome,
-          row.outcomeReason,
-          row.googleStatus,
-          row.commandId,
-        ]),
-        [['unknown', 'ambiguous', 503, null]],
-      );
+      assert.equal(state.status, 'failed', JSON.stringify(state));
+      const file = await resultsOf(state);
+      assert.equal(failureFor(file, target).error, 'ambiguous');
       results.push(
-        'a 503 refusal on a Reboot issue sends one POST, settles unknown ambiguous, and ends needs-review: pass',
+        'a 503 refusal on a Reboot issue sends one POST, settles ambiguous, and ends failed: pass',
       );
     } finally {
       await clearFaults();
@@ -798,26 +675,27 @@ export async function qualifyDeviceWritesOnMock({
         devices: [online.device_id],
         commandType: 'REBOOT',
       });
-      const issued = await waitCommandIssued(receipt.displayId);
-      assert.equal(issued[0].commandState, 'pending-delivery');
-      const state = await waitJob(
+      const issued = await waitCommandIssued(receipt);
+      assert.equal(
+        issued[0][online.device_id].commandState,
+        'pending-delivery',
+      );
+      const state = await waitJobExecution(
         receipt,
         ['completed'],
         'The online command job',
       );
       assert.equal(state.status, 'completed', JSON.stringify(state));
-      const rows = await operations(receipt.displayId);
-      assert.deepEqual(
-        rows.map((row) => row.outcome),
-        ['succeeded'],
-        JSON.stringify(rows),
-      );
+      const file = await resultsOf(state);
+      const settled = successFor(file, online.device_id);
       assert.ok(
-        rows[0].commandExpiresAt,
-        'The first poll stores the expiry Google returned.',
+        settled,
+        `The results file holds the success: ${JSON.stringify(file)}`,
       );
+      assert.equal(settled.commandState, 'pending-delivery');
+      assert.equal(settled.commandId, issued[0][online.device_id].commandId);
       assert.ok(
-        rows[0].commandExecutedAt,
+        settled.commandExecutedAt,
         'The success stores the execution time Google returned.',
       );
       results.push(
@@ -859,18 +737,14 @@ export async function qualifyDeviceWritesOnMock({
         devices: [offline.device_id],
         commandType: 'REBOOT',
       });
-      await waitCommandIssued(receipt.displayId);
-      const state = await waitJob(
+      await waitCommandIssued(receipt);
+      const state = await waitJobExecution(
         receipt,
-        ['failed', 'completed-with-errors'],
+        ['failed'],
         'The offline command job',
       );
-      const rows = await operations(receipt.displayId);
-      assert.deepEqual(
-        rows.map((row) => row.outcome),
-        ['expired'],
-        JSON.stringify(rows),
-      );
+      const file = await resultsOf(state);
+      assert.equal(failureFor(file, offline.device_id).error, 'expired');
       assert.equal(
         state.status,
         'failed',
@@ -915,26 +789,28 @@ export async function qualifyDeviceWritesOnMock({
           });
         },
       });
-      const execution = await waitExecution(await executionIdFor(receipt));
+      const execution = await waitExecution(
+        await kestraExecutionIdFor(receipt),
+      );
       assert.equal(
         execution.state.current,
         'SUCCESS',
         JSON.stringify(execution),
       );
-      await waitJob(receipt, ['needs-review'], 'The hung Powerwash job');
+      const hungState = await waitJobExecution(
+        receipt,
+        ['failed'],
+        'The hung Powerwash job',
+      );
       const rule = (await faults()).find((one) => one.id === hang.id);
       assert.equal(
         rule.remaining,
         1,
         'The rule accepted exactly one Powerwash issue POST.',
       );
-      const state = await job(receipt.displayId);
-      assert.equal(state.status, 'needs-review', JSON.stringify(state));
-      const [operation] = await operations(receipt.displayId);
-      assert.deepEqual(
-        [operation.outcome, operation.outcomeReason, operation.commandId],
-        ['unknown', 'ambiguous', null],
-      );
+      assert.equal(hungState.status, 'failed', JSON.stringify(hungState));
+      const hungFile = await resultsOf(hungState);
+      assert.equal(failureFor(hungFile, target).error, 'ambiguous');
       // The mock stores the command after its delayed handler runs, which follows the lost answer.
       // Poll the command surface until the stored command appears, as the Reboot check does.
       const token = await mockToken(mock, writeScope);
@@ -963,7 +839,7 @@ export async function qualifyDeviceWritesOnMock({
         `The mock holds one REMOTE_POWERWASH command: ${JSON.stringify(stored)}`,
       );
       results.push(
-        'a 12 s hang on a Powerwash issue sends one POST, stores one REMOTE_POWERWASH command, settles unknown ambiguous, and ends needs-review: pass',
+        'a 12 s hang on a Powerwash issue sends one POST, stores one REMOTE_POWERWASH command, settles ambiguous, and ends failed: pass',
       );
     } finally {
       await clearFaults();
@@ -990,32 +866,31 @@ export async function qualifyDeviceWritesOnMock({
         devices: [online.device_id],
         commandType: 'WIPE_USERS',
       });
-      const issued = await waitCommandIssued(receipt.displayId);
-      assert.equal(issued[0].commandState, 'pending-delivery');
+      const issued = await waitCommandIssued(receipt);
+      assert.equal(
+        issued[0][online.device_id].commandState,
+        'pending-delivery',
+      );
       // The mock holds the command type of the job action, and the command carries no payload (D6).
       const token = await mockToken(mock, writeScope);
       const command = await mockGoogleGet({
         mock,
         host: 'admin.googleapis.com',
-        path: `/admin/directory/v1/customer/${encodeURIComponent(customer)}/devices/chromeos/${encodeURIComponent(online.device_id)}/commands/${issued[0].commandId}`,
+        path: `/admin/directory/v1/customer/${encodeURIComponent(customer)}/devices/chromeos/${encodeURIComponent(online.device_id)}/commands/${issued[0][online.device_id].commandId}`,
         token,
       });
       assert.equal(command.status, 200, command.text);
       const storedCommand = JSON.parse(command.text);
       assert.equal(storedCommand.type, 'WIPE_USERS', command.text);
       assert.equal('payload' in storedCommand, false, command.text);
-      const state = await waitJob(
+      const state = await waitJobExecution(
         receipt,
         ['completed'],
         'The online Wipe user data job',
       );
       assert.equal(state.status, 'completed', JSON.stringify(state));
-      const rows = await operations(receipt.displayId);
-      assert.deepEqual(
-        rows.map((row) => row.outcome),
-        ['succeeded'],
-        JSON.stringify(rows),
-      );
+      const file = await resultsOf(state);
+      assert.ok(successFor(file, online.device_id), JSON.stringify(file));
       results.push(
         'at scale 60 an online Wipe user data reaches succeeded and its command job completes: pass',
       );
@@ -1055,18 +930,14 @@ export async function qualifyDeviceWritesOnMock({
         devices: [offline.device_id],
         commandType: 'REMOTE_POWERWASH',
       });
-      await waitCommandIssued(receipt.displayId);
-      const state = await waitJob(
+      await waitCommandIssued(receipt);
+      const state = await waitJobExecution(
         receipt,
-        ['failed', 'completed-with-errors'],
+        ['failed'],
         'The offline Powerwash job',
       );
-      const rows = await operations(receipt.displayId);
-      assert.deepEqual(
-        rows.map((row) => row.outcome),
-        ['expired'],
-        JSON.stringify(rows),
-      );
+      const file = await resultsOf(state);
+      assert.equal(failureFor(file, offline.device_id).error, 'expired');
       assert.equal(
         state.status,
         'failed',
