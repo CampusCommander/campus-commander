@@ -1371,6 +1371,33 @@ test('G8: finalize writes results.json once in the design shape and answers it a
   assert.equal(run.database.writes, writes, 'a repeat writes nothing');
 });
 
+test('S9a: finalize writes the projected success items of the type', async () => {
+  const run = await scenario({
+    add: {
+      resultItem: (item) => ({ [Object.keys(item)[0]]: {} }),
+    },
+  });
+  const { executionId } = await beginRun(run);
+  await splitRun(run, executionId);
+  for (const batch of [0, 1]) {
+    await batchCall(run, executionId, 'updateApiData', batch, 0);
+    await batchCall(run, executionId, 'updateEntityCache', batch, 0);
+  }
+  await finalizeRun(run, executionId);
+  const file = JSON.parse(
+    await readFile(
+      join(location, 'jobs', resultsPath(run.jobId, executionId)),
+      'utf8',
+    ),
+  );
+  // The result item of a type reaches results.json through the projection, so the export
+  // results hold the device ID only (slice 9a scope item 1, guard G13).
+  assert.deepEqual(
+    file.success,
+    run.ids.map((id) => ({ [id]: {} })),
+  );
+});
+
 test('G9: four runs end completed, completed-with-errors, failed, and cancelled', async () => {
   const cases = [
     {
