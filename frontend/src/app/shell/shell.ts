@@ -47,7 +47,8 @@ export class Shell implements OnInit, OnDestroy {
   protected readonly schoolsReadable = () => schoolsReadable(this.auth);
   protected readonly jobsReadable = () => jobsReadable(this.auth);
   // The activity menu keeps the Jobs gate: its seen marker writes through cc.job_reader.
-  protected readonly jobsActivityReadable = () => jobsActivityReadable(this.auth);
+  protected readonly jobsActivityReadable = () =>
+    jobsActivityReadable(this.auth);
   protected readonly jobSettingsReadable = () => jobSettingsReadable(this.auth);
   protected readonly customer = inject(CustomerStore);
   protected readonly connection = inject(ConnectionStore);

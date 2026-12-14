@@ -1176,7 +1176,9 @@ export class Jobs {
       );
       const customerId = rows[0]?.['customer_id'];
       if (typeof customerId !== 'string')
-        throw new ServiceUnavailableException({ reason: 'connection-required' });
+        throw new ServiceUnavailableException({
+          reason: 'connection-required',
+        });
       return customerId;
     }
   }
