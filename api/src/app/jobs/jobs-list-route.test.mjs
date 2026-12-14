@@ -161,16 +161,59 @@ function database(routes) {
   };
 }
 
+/** PostgreSQL raises 42501 from a Jobs gate for a caller without its read action. */
+const jobDenied = () => {
+  throw Object.assign(new Error('Job read authority is required.'), {
+    code: '42501',
+  });
+};
+
+/**
+ * `cc.job_visible` for the arranged caller: true for a job of the caller, and true for every job
+ * of a caller that reads jobs or devices (017-jobs.sql:120-133).
+ */
+const visible = (row) =>
+  row['requested_by'] === currentSession.identity.id ||
+  currentSession.identity.grants.some((grant) =>
+    ['jobs:read', 'jobs:manage'].includes(grant.action),
+  );
+
+/**
+ * The answer of one read that carries `cc.job_visible`. The double filters only when the
+ * statement holds the predicate, as PostgreSQL does.
+ */
+const visibleRows = (rows) => (values, text) =>
+  text.includes('cc.job_visible') ? rows.filter(visible) : rows;
+
 /** A database for one list or one detail read, with the two stored rows of the fixture. */
 const readDatabase = (rows, { matching = rows.length, steps = [] } = {}) =>
   database([
-    ['cc.job_reader', [{ customer_id: CUSTOMER }]],
+    // The Jobs gate admits jobs:read, jobs:manage, or devices:read (039-ou-scoped-access.sql).
+    [
+      'cc.job_reader',
+      () =>
+        currentSession.identity.grants.some((grant) =>
+          ['jobs:read', 'jobs:manage', 'devices:read'].includes(grant.action),
+        )
+          ? [{ customer_id: CUSTOMER }]
+          : jobDenied(),
+    ],
+    // The Users gate names the customer of a caller that reads users alone.
+    [
+      'cc.entity_job_reader',
+      () =>
+        currentSession.identity.grants.some(
+          (grant) => grant.action === 'users:read',
+        )
+          ? [{ customer_id: CUSTOMER }]
+          : jobDenied(),
+    ],
     [
       'AS matching',
       [{ matching, observed_at: new Date('2026-11-18T12:10:00.000Z') }],
     ],
-    ['ORDER BY j.created_at DESC', rows],
-    ['LEFT JOIN cc.device_update_jobs u', rows],
+    ['ORDER BY j.created_at DESC', visibleRows(rows)],
+    ['LEFT JOIN cc.device_update_jobs u', visibleRows(rows)],
     // The step states of the latest executions of the page (slice 10a).
     ['FROM cc.job_execution_steps s', steps],
   ]);
@@ -637,5 +680,77 @@ test('the list keeps its keyset, its page size, and its cursor for a page of new
       Buffer.from(answer.body.nextCursor, 'base64url').toString('utf8'),
     ),
     ['2026-11-18T12:00:00.000Z', 'UPD-010'],
+  );
+});
+
+test('a users:read-only caller lists its own job alone', async () => {
+  // The Jobs gate refuses the caller, and the Users gate names the customer. `cc.job_visible`
+  // keeps the job of another requester out of the page (owner ruling 2026-12-13).
+  const db = arrange(
+    [
+      jobRow({ display_id: 'REF-001', requested_by: ACTOR }),
+      jobRow({ display_id: 'REF-002', requested_by: REQUESTER }),
+    ],
+    { matching: 1 },
+  );
+  currentSession = session(['users:read']);
+
+  const answer = await get('/api/jobs');
+
+  assert.equal(answer.status, 200);
+  assert.deepEqual(
+    answer.body.jobs.map((job) => job.displayId),
+    ['REF-001'],
+    'The page holds the job of the caller alone.',
+  );
+  assert.equal(
+    statements(db, 'cc.job_reader').length,
+    1,
+    'The Jobs gate reads first.',
+  );
+  assert.equal(
+    statements(db, 'cc.entity_job_reader').length,
+    1,
+    'The Users gate names the customer.',
+  );
+});
+
+test('a users:read-only caller opens the page of its own job', async () => {
+  arrange([
+    jobRow({
+      display_id: 'UPD-007',
+      status: 'running',
+      batch_count: 2,
+      requested_by: ACTOR,
+    }),
+  ]);
+  currentSession = session(['users:read']);
+
+  const answer = await get('/api/jobs/UPD-007');
+
+  assert.equal(answer.status, 200);
+  assert.deepEqual(answer.body, pipelineDetail);
+  jobDetailSchema.parse(answer.body);
+});
+
+test('a users:read-only caller receives job-not-found for the job of another requester', async () => {
+  arrange([
+    jobRow({
+      display_id: 'UPD-007',
+      status: 'running',
+      batch_count: 2,
+      requested_by: REQUESTER,
+    }),
+  ]);
+  currentSession = session(['users:read']);
+
+  const answer = await get('/api/jobs/UPD-007');
+
+  assert.equal(answer.status, 404);
+  assert.deepEqual(answer.body, { reason: 'job-not-found' });
+  assert.deepEqual(
+    pipelineReadCalls,
+    [],
+    'The pipeline read never runs for an invisible job.',
   );
 });

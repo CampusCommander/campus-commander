@@ -27,7 +27,7 @@ import {
   waitingLine,
 } from './job-fields';
 import { JobActivityStore } from './job-activity.store';
-import { jobsReadable } from './jobs.store';
+import { jobsActivityReadable } from './jobs.store';
 
 /**
  * The Activity button of the shell header and its panel (card F5).
@@ -53,7 +53,7 @@ export class JobActivity {
   private readonly trigger = viewChild('trigger', { read: ElementRef });
   private readonly panel = viewChild('panel', { read: ElementRef });
   protected readonly open = signal(false);
-  protected readonly readable = computed(() => jobsReadable(this.auth));
+  protected readonly readable = computed(() => jobsActivityReadable(this.auth));
   /** The space between the panel and the viewport edge. It matches `--cc-space-sm`. */
   private static readonly PANEL_MARGIN = 8;
   /** Re-places the open panel when the viewport changes size. */

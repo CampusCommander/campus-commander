@@ -116,7 +116,9 @@ export class JobsController {
   @Get()
   async list(@Req() request: AuthenticatedRequest, @Query() query: unknown) {
     const input = listQuerySchema.parse(query);
-    const customerId = await this.jobs.customer(request.session);
+    // The reads open for a Users reader (owner ruling 2026-12-13) and keep `cc.job_visible`, so
+    // the caller lists its own jobs alone. The writes keep the Jobs gate of `customer`.
+    const customerId = await this.jobs.readCustomer(request.session);
     return this.jobs.list(
       request.session,
       customerId,
@@ -128,7 +130,7 @@ export class JobsController {
 
   @Get('activity')
   async activity(@Req() request: AuthenticatedRequest) {
-    const customerId = await this.jobs.customer(request.session);
+    const customerId = await this.jobs.readCustomer(request.session);
     return this.routes.activity(request.session, customerId);
   }
 
@@ -145,7 +147,7 @@ export class JobsController {
     @Query() query: unknown,
   ) {
     const input = requestersQuerySchema.parse(query);
-    const customerId = await this.jobs.customer(request.session);
+    const customerId = await this.jobs.readCustomer(request.session);
     return this.jobs.requesters(
       request.session,
       customerId,
@@ -161,7 +163,7 @@ export class JobsController {
     @Query() query: unknown,
   ) {
     const id = jobDisplayIdSchema.parse(displayId);
-    const customerId = await this.jobs.customer(request.session);
+    const customerId = await this.jobs.readCustomer(request.session);
     // The read validates the page parameters only after it identifies a category job, because
     // every other kind of job ignores them (card J4, item 6).
     return this.routes.detail(request.session, customerId, id, query);
@@ -175,7 +177,7 @@ export class JobsController {
   ) {
     const input = operationsQuerySchema.parse(query);
     const id = jobDisplayIdSchema.parse(displayId);
-    const customerId = await this.jobs.customer(request.session);
+    const customerId = await this.jobs.readCustomer(request.session);
     return this.routes.operations(
       request.session,
       customerId,
@@ -196,7 +198,7 @@ export class JobsController {
   ) {
     const input = attributeRowsQuerySchema.parse(query);
     const id = jobDisplayIdSchema.parse(displayId);
-    const customerId = await this.jobs.customer(request.session);
+    const customerId = await this.jobs.readCustomer(request.session);
     return this.jobs.attributeRows(
       request.session,
       customerId,

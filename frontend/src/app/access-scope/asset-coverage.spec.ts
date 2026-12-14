@@ -4,7 +4,7 @@ import { AuthStore } from '../auth.store';
 import { coverageOf, covered, wholeDomain } from './asset-coverage';
 import { devicesReadable } from '../devices/devices.store';
 import { usersReadable } from '../users/users.store';
-import { jobsReadable } from '../jobs/jobs.store';
+import { jobsActivityReadable, jobsReadable } from '../jobs/jobs.store';
 
 type Entry = { action: AssetAction; coverage: AssetCoverage };
 
@@ -169,12 +169,14 @@ describe('the read gates', () => {
     ).toBe(true);
   });
 
-  it('closes Jobs for users:read coverage alone', () => {
-    expect(
-      jobsReadable(
-        auth({ coverage: [{ action: 'users:read', coverage: 'all' }] }),
-      ),
-    ).toBe(false);
+  it('opens Jobs for users:read coverage alone and keeps the activity menu closed', () => {
+    // The page and both routes open for a Users reader (owner ruling 2026-12-13). The activity
+    // menu keeps the Jobs gate, because its seen marker writes through cc.job_reader.
+    const usersOnly = auth({
+      coverage: [{ action: 'users:read', coverage: 'all' }],
+    });
+    expect(jobsReadable(usersOnly)).toBe(true);
+    expect(jobsActivityReadable(usersOnly)).toBe(false);
   });
 
   it('closes Jobs for grants alone', () => {
