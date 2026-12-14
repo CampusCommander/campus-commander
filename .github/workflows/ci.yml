@@ -112,7 +112,7 @@ jobs:
       - run: npm exec nx run deployment:validate-examples
       - run: npm exec nx affected -- -t redis-test,bootstrap-test,postgres-test,storage-test,release-test,installer-test,kubernetes-test,profiles-test,qualification-test,operations-test,google-proof-test,kestra-test --base="$NX_BASE" --head=HEAD
       - name: Deferred infrastructure checks
-        if: github.event_name == 'push' || inputs.full == true
+        if: github.event_name == 'push' || github.event_name == 'schedule' || inputs.full == true
         run: npm exec nx run api-e2e:all-docker-faults-fixture-test
 
   foundation-integration:

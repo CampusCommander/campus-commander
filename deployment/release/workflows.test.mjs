@@ -127,6 +127,35 @@ test('pull requests and focused authorization runs avoid duplicate qualification
   );
 });
 
+test('the deferred infrastructure check runs on the daily schedule without joining pull requests', async () => {
+  const ci = await workflow('ci');
+  const step = ci.jobs.main.steps.find(
+    (candidate) => candidate.name === 'Deferred infrastructure checks',
+  );
+  assert.ok(step, 'main keeps the deferred infrastructure check');
+  assert.equal(
+    step.run,
+    'npm exec nx run api-e2e:all-docker-faults-fixture-test',
+  );
+  // Evaluate the step admission over the event names and dispatch inputs it
+  // names, so a retained gate cannot silently drop the scheduled run.
+  const admits = (event, full = false) =>
+    step.if
+      .split('||')
+      .map((term) => term.trim())
+      .some((term) => {
+        const namedEvent = /^github\.event_name == '([^']+)'$/.exec(term);
+        if (namedEvent) return namedEvent[1] === event;
+        if (term === 'inputs.full == true') return full;
+        assert.fail(`unexpected admission term: ${term}`);
+      });
+  assert.equal(admits('push'), true, 'push to main');
+  assert.equal(admits('schedule'), true, 'daily schedule');
+  assert.equal(admits('workflow_dispatch', true), true, 'full dispatch');
+  assert.equal(admits('workflow_dispatch', false), false, 'focused dispatch');
+  assert.equal(admits('pull_request'), false, 'pull request');
+});
+
 test('CI shards the browser suite and splits application integration without losing evidence', async () => {
   const ci = await workflow('ci');
   assert.deepEqual(ci.on.schedule, [{ cron: '0 7 * * *' }]);
