@@ -13,6 +13,7 @@ import {
   viewChild,
 } from '@angular/core';
 import { MatButtonModule } from '@angular/material/button';
+import { countLabel } from '../count-label';
 import type {
   EntityType,
   JobAction,
@@ -59,6 +60,7 @@ let nextId = 0;
   styleUrl: './job-filter.css',
 })
 export class JobFilterEditor {
+  protected readonly countLabel = countLabel;
   readonly editing = input<JobFilter | null>(null);
   readonly requesters = input<RequesterLoader>(async () => []);
   readonly applied = output<JobFilter>();

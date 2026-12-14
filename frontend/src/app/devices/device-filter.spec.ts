@@ -405,6 +405,34 @@ it('reopens each Auto-update expiration chip with its operator and dates', () =>
   }
 });
 
+it('names one suggestion in the singular', () => {
+  const { fixture, element, render, start, type } = setup();
+  start('asset');
+  // A typed query always adds the two shortcut rows, so a count of one cannot be reached
+  // through the entry field. Replace the count source, then type again so the view refreshes
+  // from a signal that it tracks.
+  const instance = fixture.componentInstance as unknown as {
+    suggestions: unknown;
+  };
+  Object.defineProperty(instance, 'suggestions', {
+    configurable: true,
+    value: () => [{ id: 'one', label: 'Asset tag' }],
+  });
+  type('[role="combobox"]', 'asse');
+  render();
+  expect(element.querySelector('p.visually-hidden')?.textContent?.trim()).toBe(
+    '1 suggestion',
+  );
+});
+
+it('names several suggestions with the plural noun', () => {
+  const { element, start } = setup();
+  start('asset');
+  expect(element.querySelector('p.visually-hidden')?.textContent?.trim()).toBe(
+    '3 suggestions',
+  );
+});
+
 it('reopens each new contact chip with its operator and dates', () => {
   const cases: DevicePredicate[] = [
     {

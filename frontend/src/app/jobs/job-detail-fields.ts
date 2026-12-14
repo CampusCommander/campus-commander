@@ -11,6 +11,7 @@ import {
   type JobUnknownActivityOperation,
 } from '@campus/application-contracts';
 import type { AuthStore } from '../auth.store';
+import { countLabel } from '../count-label';
 import { statusText } from '../devices/device-fields';
 import {
   cancelledRefreshAll,
@@ -1037,8 +1038,8 @@ function exportActivityLine(job: JobDetail): string {
   const { written, total } = exportRows(job);
   const writtenText =
     total === null
-      ? `${countText(written)} ${written === 1 ? 'row' : 'rows'} written`
-      : `${countText(written)} of ${countText(total)} rows written`;
+      ? `${countLabel(written, 'row', 'rows')} written`
+      : `${countText(written)} of ${countLabel(total, 'row', 'rows')} written`;
   switch (job.status) {
     case 'accepted':
     case 'queued':
@@ -1155,13 +1156,20 @@ export function operationsFooter(
         : `0 matching operations · ${total} total`
       : total === null
         ? '0 operations'
-        : `0 of ${total} operations`;
+        : `0 of ${countLabel(operationTotal(job), 'operation', 'operations')}`;
   const start = options.pageIndex * options.pageSize + 1;
   const end = start + options.shown - 1;
   const range = `Rows ${start.toLocaleString('en-US')}–${end.toLocaleString('en-US')}`;
   if (options.attention) {
+    // The row range prints each row number, so these lines take the noun of the shown rows.
+    const matchingLabel = countLabel(
+      options.shown,
+      'matching operation',
+      'matching operations',
+    );
+    const matchingNoun = matchingLabel.slice(matchingLabel.indexOf(' ') + 1);
     // A multi-field job has no row total, so the range names the shown matching rows alone.
-    if (total === null) return `${range} matching operations`;
+    if (total === null) return `${range} ${matchingNoun}`;
     // The single-page frame 231:4707 reads "2 matching operations · 6 total".
     // A later page keeps its row range, so the range never collapses to a page length.
     if (options.pageIndex === 0 && !options.hasNext) {
@@ -1170,7 +1178,13 @@ export function operationsFooter(
         matching === 1 ? 'operation' : 'operations'
       } · ${total} total`;
     }
-    return `${range} matching operations · ${total} total`;
+    return `${range} ${matchingNoun} · ${total} total`;
   }
-  return total === null ? range : `${range} of ${total} operations`;
+  return total === null
+    ? range
+    : `${range} of ${countLabel(
+        operationTotal(job),
+        'operation',
+        'operations',
+      )}`;
 }
