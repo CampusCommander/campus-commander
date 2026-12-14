@@ -79,9 +79,11 @@ function setup(request: ReturnType<typeof vi.fn>): DevicesStore {
 }
 
 it('answers missing for a 404 and nothing else', async () => {
-  const request = vi.fn().mockResolvedValue(
-    Response.json({ reason: 'device-not-found' }, { status: 404 }),
-  );
+  const request = vi
+    .fn()
+    .mockResolvedValue(
+      Response.json({ reason: 'device-not-found' }, { status: 404 }),
+    );
   const store = setup(request);
   await expect(store.device('synthetic-device-1')).resolves.toEqual({
     kind: 'missing',
@@ -93,9 +95,7 @@ it('answers missing for a 404 and nothing else', async () => {
 });
 
 it('answers failed for a 500', async () => {
-  const request = vi
-    .fn()
-    .mockResolvedValue(Response.json({}, { status: 500 }));
+  const request = vi.fn().mockResolvedValue(Response.json({}, { status: 500 }));
   const store = setup(request);
   await expect(store.device('synthetic-device-1')).resolves.toEqual({
     kind: 'failed',
@@ -103,9 +103,7 @@ it('answers failed for a 500', async () => {
 });
 
 it('answers failed for a denied read', async () => {
-  const request = vi
-    .fn()
-    .mockResolvedValue(Response.json({}, { status: 403 }));
+  const request = vi.fn().mockResolvedValue(Response.json({}, { status: 403 }));
   const store = setup(request);
   await expect(store.device('synthetic-device-1')).resolves.toEqual({
     kind: 'failed',
@@ -128,9 +126,7 @@ it('answers failed for a body that fails the schema', async () => {
 });
 
 it('answers offline when the request does not answer', async () => {
-  const request = vi
-    .fn()
-    .mockRejectedValue(new TypeError('Failed to fetch'));
+  const request = vi.fn().mockRejectedValue(new TypeError('Failed to fetch'));
   const store = setup(request);
   await expect(store.device('synthetic-device-1')).resolves.toEqual({
     kind: 'offline',

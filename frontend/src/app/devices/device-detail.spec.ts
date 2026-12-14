@@ -203,7 +203,10 @@ it('names the power-status policy when Google sent no battery report', async () 
 
 it('explains unavailable battery data', async () => {
   const { element } = await setup({
-    read: deviceRead({ battery: { status: 'unavailable' }, batteryReports: [] }),
+    read: deviceRead({
+      battery: { status: 'unavailable' },
+      batteryReports: [],
+    }),
   });
   expect(element.textContent).toContain('Battery data unavailable');
 });
@@ -234,7 +237,10 @@ it('disables Next device on the last matching row', async () => {
 });
 
 it('disables Next device after a deep link', async () => {
-  const { button, element } = await setup({ read: deviceRead(), position: null });
+  const { button, element } = await setup({
+    read: deviceRead(),
+    position: null,
+  });
   expect(element.querySelector('h1')?.textContent?.trim()).toBe('C0A1-0001');
   expect(button('Next device')!.disabled).toBe(true);
 });
@@ -330,7 +336,10 @@ it('keeps the group size when moving to the next device', async () => {
 });
 
 it('places Update device between Back to devices and Next device', async () => {
-  const { element, button } = await setup({ read: deviceRead(), allowed: true });
+  const { element, button } = await setup({
+    read: deviceRead(),
+    allowed: true,
+  });
   expect(
     [...element.querySelectorAll('.actions > *')].map((item) =>
       item.textContent?.trim(),
