@@ -39,6 +39,7 @@ function fakeDatabase(options = {}) {
   const removals = options.removals ?? {};
   let recordFailsOnce = options.recordFailsOnce === true;
   let batteryFailsOnce = options.batteryFailsOnce === true;
+  let removalFailsOnce = options.removalFailsOnce === true;
   // The per-slice applied ledger of review round 4, R11. The row commits with its write.
   const appliedSlices = new Map();
   const database = {
@@ -177,6 +178,11 @@ function fakeDatabase(options = {}) {
         };
       }
       if (sql.includes('cc.apply_full_sync_removals')) {
+        if (removalFailsOnce) {
+          // The intent file already landed; the SQL write never runs.
+          removalFailsOnce = false;
+          throw new Error('removal write unavailable');
+        }
         const slice = Number(values[3]);
         const type = values[4];
         const ids = JSON.parse(values[5]);
@@ -2572,6 +2578,24 @@ test('R11: an unconfirmed proposal is never an applied removal in the evidence',
   const recovered = await handler.recoverApplied(aggregateRecovery(store));
   assert.deepEqual(recovered, {
     success: [{ d9: {} }, { d1: { battery: 80 } }],
+    failure: [],
+  });
+});
+
+test('R11: an unexecuted removal intent claims no removal', async (t) => {
+  const { store, definition, base } = await aggregateFixture(t, {
+    removalFailsOnce: true,
+  });
+  const handler = definition.handlers.updateEntityCacheAggregate;
+  await assert.rejects(
+    handler.apply([{ d9: { removed: true } }], base),
+    /removal write unavailable/,
+  );
+  // The intent names d9, but this execution's delete never ran. The recovery reports no removal,
+  // even though the cached row is still absent (review round 4, R11).
+  const recovered = await handler.recoverApplied(aggregateRecovery(store));
+  assert.deepEqual(recovered, {
+    success: [{ d9: {} }],
     failure: [],
   });
 });
