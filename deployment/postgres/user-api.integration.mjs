@@ -767,6 +767,8 @@ export async function qualifyUserApi({
         const name = `cc-k8-outsider-${randomUUID().slice(0, 8)}`;
         const admin = await connect('postgres', 'cc-app');
         let outsider;
+        let failure;
+        const cleanupFailures = [];
         try {
           await admin.query(
             `CREATE ROLE "${name}" LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS PASSWORD '${password}'`,
@@ -782,13 +784,55 @@ export async function qualifyUserApi({
               `An unrelated role cannot execute ${signature}.`,
             );
           }
+        } catch (error) {
+          failure = error;
         } finally {
-          if (outsider !== undefined) await close(outsider);
-          await admin
-            .query(`DROP ROLE IF EXISTS "${name}"`)
-            .catch(() => undefined);
-          await close(admin);
+          // The grants on the database and schema block DROP ROLE, so the role loses them first.
+          for (const step of [
+            async () => {
+              if (outsider !== undefined) await close(outsider);
+            },
+            async () => {
+              const { rowCount } = await admin.query(
+                'SELECT 1 FROM pg_roles WHERE rolname=$1',
+                [name],
+              );
+              if (rowCount === 1) {
+                await admin.query(
+                  `REVOKE ALL ON DATABASE "cc-app" FROM "${name}"`,
+                );
+                await admin.query(`REVOKE ALL ON SCHEMA cc FROM "${name}"`);
+              }
+            },
+            () => admin.query(`DROP ROLE IF EXISTS "${name}"`),
+            async () => {
+              const { rows } = await admin.query(
+                'SELECT rolname FROM pg_roles WHERE rolname=$1',
+                [name],
+              );
+              assert.deepEqual(
+                rows,
+                [],
+                `The outsider role ${name} is absent.`,
+              );
+            },
+            () => close(admin),
+          ]) {
+            try {
+              await step();
+            } catch (error) {
+              cleanupFailures.push(error);
+            }
+          }
         }
+        if (failure !== undefined) {
+          if (cleanupFailures.length)
+            failure.message = `${failure.message} (cleanup failed: ${cleanupFailures
+              .map((error) => error.message)
+              .join('; ')})`;
+          throw failure;
+        }
+        if (cleanupFailures.length) throw cleanupFailures[0];
       },
     );
   } finally {

@@ -328,3 +328,85 @@ it('keeps each resolve request inside the edge body limit', async () => {
     groupRoutes,
   );
 });
+
+/** A response that the test releases. */
+function held<T>() {
+  let release: (value: T) => void = () => undefined;
+  const promise = new Promise<T>((resolve) => {
+    release = resolve;
+  });
+  return { promise, release };
+}
+
+/** A response whose body decodes when the test releases it. */
+function decoding(body: () => Promise<unknown>): Response {
+  return { ok: true, json: body } as unknown as Response;
+}
+
+const selection = (body: DeviceSelectionSpec) =>
+  Response.json({ selection: body });
+
+it('does not let an old read replace a newer selection (R9)', async () => {
+  const old = held<Response>();
+  const call = vi
+    .fn()
+    .mockReturnValueOnce(old.promise)
+    .mockResolvedValue(selection({ ...spec, selectedCount: 1 }));
+  const provider = providerFor(call);
+  const reading = provider.getSpec({ gridId: 'devices', tabId });
+  await provider.applyOps({
+    gridId: 'devices',
+    tabId,
+    ops: [{ op: 'deselect', ids: ['d1'] }],
+  });
+  expect(provider.spec()?.selectedCount).toBe(1);
+  // The read started before the change, so its answer must not replace the change.
+  old.release(selection({ ...spec, selectedCount: 0 }));
+  expect((await reading).selectedCount).toBe(1);
+  expect(provider.spec()?.selectedCount).toBe(1);
+});
+
+it('keeps the newer count when an older read answers last (R9)', async () => {
+  const old = held<unknown>();
+  const call = vi
+    .fn()
+    .mockResolvedValueOnce(decoding(() => old.promise))
+    .mockResolvedValueOnce(selection({ ...spec, selectedCount: 0 }));
+  const provider = providerFor(call);
+  const reading = provider.getSpec({ gridId: 'devices', tabId });
+  // A newer read publishes before the older body decodes.
+  const newer = await provider.getSpec({ gridId: 'devices', tabId });
+  expect(newer.selectedCount).toBe(0);
+  old.release({ selection: { ...spec, selectedCount: 41 } });
+  expect((await reading).selectedCount).toBe(0);
+  expect(provider.spec()?.selectedCount).toBe(0);
+});
+
+it('stops the later batches of a selection change that a newer change replaced (R9)', async () => {
+  const first = held<Response>();
+  const call = vi
+    .fn()
+    .mockReturnValueOnce(first.promise)
+    .mockImplementation(async () => selection({ ...spec, selectedCount: 7 }));
+  const provider = providerFor(call);
+  // 101 operations split the change into two request bodies.
+  const ops = Array.from({ length: 101 }, (_, index) => ({
+    op: 'select' as const,
+    ids: [`d${index}`],
+  }));
+  const applying = provider.applyOps({ gridId: 'devices', tabId, ops });
+  await vi.waitFor(() => expect(call).toHaveBeenCalledTimes(1));
+  // A newer change publishes while the older change waits for its first answer.
+  await provider.applyOps({
+    gridId: 'devices',
+    tabId,
+    ops: [{ op: 'select', ids: ['newer'] }],
+  });
+  expect(provider.spec()?.selectedCount).toBe(7);
+  first.release(selection({ ...spec, selectedCount: 101 }));
+  await applying;
+  // The superseded change sent no later batch, and the newer change stands.
+  expect(call).toHaveBeenCalledTimes(2);
+  expect(provider.spec()?.selectedCount).toBe(7);
+  expect(provider.revision()).toBe(1);
+});

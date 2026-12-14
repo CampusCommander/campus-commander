@@ -764,9 +764,7 @@ export class DeviceUpdateSheet {
   private start(): void {
     this.generation++;
     this.resetState();
-    afterNextRender(() => this.sheetTitle()?.nativeElement.focus(), {
-      injector: this.injector,
-    });
+    afterNextRender(() => this.focusSheetTitle(), { injector: this.injector });
     // Save changes prepares one edit list and opens the sheet at its preview (IF3).
     if (this.source() === 'grid') {
       void this.prepareGrid(this.generation);
@@ -780,6 +778,19 @@ export class DeviceUpdateSheet {
     // The field reads its own scope, so a missing grant disables it before a choice.
     void this.orgUnitTree.load();
     void this.loadSelection();
+  }
+
+  // The reduced-motion rule transitions all properties, so the title inherits
+  // the sheet visibility one frame late. Drop that transition before focus.
+  private focusSheetTitle(): void {
+    const title = this.sheetTitle()?.nativeElement;
+    if (!title) return;
+    let node: HTMLElement | null = title;
+    while (node && !node.classList.contains('bulk-sheet')) {
+      node.style.transitionProperty = 'none';
+      node = node.parentElement;
+    }
+    title.focus();
   }
 
   /**

@@ -1027,7 +1027,12 @@ it('moves focus to the sheet headline when it opens', async () => {
   const { fixture, element, open } = await setup({ open: false });
   fixture.detectChanges();
   await open();
-  expect(document.activeElement).toBe(element.querySelector('h1'));
+  const title = element.querySelector<HTMLElement>('h1');
+  expect(document.activeElement).toBe(title);
+  // The global reduced-motion rule transitions every property, so the title drops
+  // that inherited transition before it takes focus. Without the drop, the sheet
+  // opens with the title still hidden at the focus call and focus stays outside.
+  expect(title?.style.transitionProperty).toBe('none');
 });
 
 it('shows the selection-change note and keeps the frozen preview', async () => {
