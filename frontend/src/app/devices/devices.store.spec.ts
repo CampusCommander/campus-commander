@@ -2504,7 +2504,10 @@ describe('a failed post-open read', () => {
       entityType: 'device',
       sync: state('ready', { observedAt: LATER }),
     });
-    // The failed read holds the frames of its open.
+    // The failed read answers, and the frames wait for its retry.
+    await vi.waitFor(() =>
+      expect(store.error()).toBe('Device inventory status is unavailable.'),
+    );
     expect(store.sync()?.status).toBe('running');
     // The retry answers, and the held frame applies.
     await vi.waitFor(() => expect(store.sync()?.observedAt).toBe(LATER));
