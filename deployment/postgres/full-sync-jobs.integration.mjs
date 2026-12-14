@@ -182,9 +182,31 @@ export async function qualifyFullSyncJobs({
     let failAppliedFinal = over.failAppliedFinal === true;
     let failAppliedRound = over.failAppliedAndFinal === true;
     if (over.failAppliedAndFinal === true) failAppliedFinal = true;
+    // Review round 4, R11: the removal result file fails after its SQL committed, and the battery
+    // result file fails after its upsert committed. The check names the removal result round after
+    // it reads the plan, because the entity can sit in any removal slice.
+    let failBatteryResult = over.failBatteryResult === true;
     const store = {
       ...actualStore,
       async writeJson(path, value, maxBytes) {
+        if (
+          typeof over.failRemovalResultRound === 'number' &&
+          path.endsWith(
+            `/updateEntityCacheAggregate/batchResults0.round${over.failRemovalResultRound}.json`,
+          )
+        ) {
+          over.failRemovalResultRound = undefined;
+          throw new Error('removal evidence unavailable');
+        }
+        if (
+          failBatteryResult &&
+          typeof value === 'object' &&
+          value !== null &&
+          value.kind === 'battery-result'
+        ) {
+          failBatteryResult = false;
+          throw new Error('battery evidence unavailable');
+        }
         if (
           failAppliedRound &&
           path.endsWith('/updateEntityCacheAggregate/batchResults0.round1.json')
@@ -285,8 +307,18 @@ export async function qualifyFullSyncJobs({
     let loseClaim = over.loseClaim === true;
     let loseNextClaim = false;
     let failRecordSync = over.failRecordSync === true;
+    let failBatteryOnce = over.failBatteryOnce === true;
     const database = {
       async query(text, values) {
+        if (
+          failBatteryOnce &&
+          (text.includes('cc.apply_full_sync_batteries') ||
+            text.includes('cc.upsert_device_batteries'))
+        ) {
+          // The battery intent file already landed; the SQL write never dispatches.
+          failBatteryOnce = false;
+          throw new Error('battery write unavailable');
+        }
         const answer = await runtime.query(text, values);
         if (text.includes('cc.claim_job_execution_single')) {
           if (loseClaim) {
@@ -360,6 +392,7 @@ export async function qualifyFullSyncJobs({
       jobId: job.jobId,
       displayId: job.answer.displayId,
       executionId: begun.executionId,
+      batchSize: job.answer.batchSize,
       store,
       invoke,
       reads,
@@ -857,6 +890,9 @@ export async function qualifyFullSyncJobs({
         'cc.begin_job_execution(text,uuid,text,text,text[])',
         'cc.claim_job_execution_single(text,uuid,text,integer,uuid)',
         'cc.release_job_execution_single(text,uuid,text,integer,uuid)',
+        'cc.apply_full_sync_removals(text,uuid,text,integer,text,jsonb,timestamptz)',
+        'cc.apply_full_sync_batteries(text,uuid,text,integer,jsonb)',
+        'cc.read_job_execution_slices(text,uuid,text)',
       ];
       for (const signature of granted) {
         const row = await adminRow(
@@ -1490,6 +1526,345 @@ export async function qualifyFullSyncJobs({
     }
   }
 
+  // Review round 4, R11. A later presence restores an entity that this execution already removed.
+  // The ledger row commits with the delete, so both recovery paths keep the removal, while the
+  // database keeps the newer presence. The same fixtures without the later presence stay green.
+  for (const [type, entity] of [
+    ['deviceFullSync', 'device'],
+    ['userFullSync', 'user'],
+  ]) {
+    for (const recovery of ['retry', 'errors']) {
+      await check(
+        `R11: ${recovery} keeps a committed ${entity} removal that a later presence revived`,
+        async () => {
+          const tag = randomUUID().slice(0, 8);
+          const gone = `gone-${tag}`;
+          if (entity === 'device') await device(gone);
+          else await user(gone);
+          const over = {};
+          const run = await frameRun(type, over);
+          await run.invoke('listFromApi');
+          for (const batch of (await run.invoke('split')).batches)
+            await run.invoke('updateEntityCache', { batch });
+          await run.invoke('aggregateDataset');
+          const plan = await run.store.readJson(
+            batchResultsPath(run.jobId, run.executionId, 'aggregateDataset', 0),
+            1_000_000,
+          );
+          const planned = plan.success.findIndex(
+            (entry) => entry[gone] !== undefined,
+          );
+          assert.notEqual(
+            planned,
+            -1,
+            'the aggregate planned no removal for the entity',
+          );
+          // Fail the result file of the slice that holds the entity, after its SQL committed.
+          over.failRemovalResultRound =
+            3 + Math.floor(planned / run.batchSize) * 2;
+          await assert.rejects(
+            run.invoke('updateEntityCacheAggregate'),
+            (error) => error.statusCode === 503,
+          );
+          const removed = await adminRow(
+            `SELECT removed_at IS NOT NULL AS gone FROM cc.${entity === 'device' ? 'devices' : 'users'}
+              WHERE ${entity === 'device' ? 'device_id' : 'user_id'}=$1`,
+            [gone],
+          );
+          assert.equal(removed.gone, true, 'the aggregate applied no removal');
+          // A later presence writes the entity again through the real restricted-role upsert.
+          const at = (await adminRow('SELECT clock_timestamp()::text AS at'))
+            .at;
+          if (entity === 'device')
+            await call('SELECT cc.upsert_devices($1,$2,$3,$4) AS result', [
+              customer,
+              JSON.stringify([
+                {
+                  deviceId: gone,
+                  serialNumber: `SN-${gone}`,
+                  orgUnitPath: '/Schools/A',
+                  status: 'ACTIVE',
+                },
+              ]),
+              at,
+              'list',
+            ]);
+          else
+            await call('SELECT cc.upsert_users($1,$2,$3) AS result', [
+              customer,
+              JSON.stringify([
+                {
+                  userId: gone,
+                  primaryEmail: `${gone}@example.org`,
+                  orgUnitPath: '/Students',
+                  suspended: false,
+                  archived: false,
+                  twoStepEnrolled: false,
+                },
+              ]),
+              at,
+            ]);
+          const present = await adminRow(
+            `SELECT removed_at IS NULL AS present FROM cc.${entity === 'device' ? 'devices' : 'users'}
+              WHERE ${entity === 'device' ? 'device_id' : 'user_id'}=$1`,
+            [gone],
+          );
+          assert.equal(
+            present.present,
+            true,
+            'the later presence did not restore the entity',
+          );
+          if (recovery === 'retry')
+            assert.deepEqual(
+              await run.invoke('updateEntityCacheAggregate', { attempt: 1 }),
+              { outcome: 'succeeded' },
+            );
+          const finalized = await run.invoke(
+            'finalize',
+            recovery === 'errors' ? { failed: true } : {},
+          );
+          assert.equal(
+            finalized.status,
+            recovery === 'errors' ? 'failed' : 'completed',
+          );
+          // The recovery keeps the newer presence: it repeats no delete.
+          const kept = await adminRow(
+            `SELECT removed_at IS NULL AS present FROM cc.${entity === 'device' ? 'devices' : 'users'}
+              WHERE ${entity === 'device' ? 'device_id' : 'user_id'}=$1`,
+            [gone],
+          );
+          assert.equal(
+            kept.present,
+            true,
+            'the recovery rewrote the newer presence',
+          );
+          const results = await run.store.readJson(
+            resultsPath(run.jobId, run.executionId),
+            1_000_000,
+          );
+          assert.deepEqual(
+            results.success.find((entry) => entry[gone] !== undefined),
+            { [gone]: { removed: true } },
+            'the committed removal is not a final result',
+          );
+          await clean();
+        },
+      );
+    }
+  }
+
+  // Review round 4, R11. Another observation replaces the stored battery capacity before the
+  // recovery. Both recovery paths report the capacity that this execution committed.
+  for (const recovery of ['retry', 'errors']) {
+    await check(
+      `R11: ${recovery} keeps a committed battery change that a later observation replaced`,
+      async () => {
+        const tag = randomUUID().slice(0, 8);
+        const present = `present-${tag}`;
+        await device(present);
+        const at = (await adminRow('SELECT clock_timestamp()::text AS at')).at;
+        await call('SELECT cc.upsert_device_batteries($1,$2) AS result', [
+          customer,
+          JSON.stringify([
+            {
+              deviceId: present,
+              battery: {
+                status: 'reported',
+                health: 'normal',
+                capacityPercent: 80,
+                reportedAt: at,
+              },
+              reports: [],
+            },
+          ]),
+        ]);
+        const run = await frameRun('deviceFullSync', {
+          failRecordSync: true,
+          devices: [
+            {
+              deviceId: present,
+              serialNumber: `SN-${present}`,
+              orgUnitPath: '/Schools/A',
+              status: 'ACTIVE',
+            },
+          ],
+          batteries: [
+            {
+              deviceId: present,
+              battery: {
+                status: 'reported',
+                health: 'normal',
+                capacityPercent: 40,
+                reportedAt: at,
+              },
+              reports: [],
+            },
+          ],
+        });
+        await run.invoke('listFromApi');
+        for (const batch of (await run.invoke('split')).batches)
+          await run.invoke('updateEntityCache', { batch });
+        await run.invoke('aggregateDataset');
+        await assert.rejects(
+          run.invoke('updateEntityCacheAggregate'),
+          (error) => error.statusCode === 503,
+        );
+        const applied = await adminRow(
+          'SELECT battery_capacity_percent AS n FROM cc.devices WHERE device_id=$1',
+          [present],
+        );
+        assert.equal(applied.n, 40, 'the aggregate applied no battery change');
+        // Another observation writes a newer capacity before the recovery.
+        const later = (await adminRow('SELECT clock_timestamp()::text AS at'))
+          .at;
+        await call('SELECT cc.upsert_device_batteries($1,$2) AS result', [
+          customer,
+          JSON.stringify([
+            {
+              deviceId: present,
+              battery: {
+                status: 'reported',
+                health: 'normal',
+                capacityPercent: 20,
+                reportedAt: later,
+              },
+              reports: [],
+            },
+          ]),
+        ]);
+        if (recovery === 'retry')
+          assert.deepEqual(
+            await run.invoke('updateEntityCacheAggregate', { attempt: 1 }),
+            { outcome: 'succeeded' },
+          );
+        // The recovery keeps the newer observation: it repeats no battery write.
+        const kept = await adminRow(
+          'SELECT battery_capacity_percent AS n FROM cc.devices WHERE device_id=$1',
+          [present],
+        );
+        assert.equal(kept.n, 20, 'the recovery rewrote the newer observation');
+        const finalized = await run.invoke(
+          'finalize',
+          recovery === 'errors' ? { failed: true } : {},
+        );
+        assert.equal(
+          finalized.status,
+          recovery === 'errors' ? 'failed' : 'completed',
+        );
+        const results = await run.store.readJson(
+          resultsPath(run.jobId, run.executionId),
+          1_000_000,
+        );
+        const entry = results.success.find(
+          (item) => item[present] !== undefined,
+        );
+        assert.equal(
+          entry[present].battery.capacityPercent,
+          40,
+          'the committed battery change is not a final result',
+        );
+        await clean();
+      },
+    );
+  }
+
+  // Review round 4, R11. The battery SQL never runs, so the intent is no applied write. A later
+  // observation must not become this job's battery result.
+  await check(
+    'R11: an unexecuted battery intent claims no later observation',
+    async () => {
+      const tag = randomUUID().slice(0, 8);
+      const present = `present-${tag}`;
+      await device(present);
+      const at = (await adminRow('SELECT clock_timestamp()::text AS at')).at;
+      await call('SELECT cc.upsert_device_batteries($1,$2) AS result', [
+        customer,
+        JSON.stringify([
+          {
+            deviceId: present,
+            battery: {
+              status: 'reported',
+              health: 'normal',
+              capacityPercent: 80,
+              reportedAt: at,
+            },
+            reports: [],
+          },
+        ]),
+      ]);
+      const run = await frameRun('deviceFullSync', {
+        failBatteryOnce: true,
+        devices: [
+          {
+            deviceId: present,
+            serialNumber: `SN-${present}`,
+            orgUnitPath: '/Schools/A',
+            status: 'ACTIVE',
+          },
+        ],
+        batteries: [
+          {
+            deviceId: present,
+            battery: {
+              status: 'reported',
+              health: 'normal',
+              capacityPercent: 40,
+              reportedAt: at,
+            },
+            reports: [],
+          },
+        ],
+      });
+      await run.invoke('listFromApi');
+      for (const batch of (await run.invoke('split')).batches)
+        await run.invoke('updateEntityCache', { batch });
+      await run.invoke('aggregateDataset');
+      await assert.rejects(
+        run.invoke('updateEntityCacheAggregate'),
+        (error) => error.statusCode === 503,
+      );
+      const stored = await adminRow(
+        'SELECT battery_capacity_percent AS n FROM cc.devices WHERE device_id=$1',
+        [present],
+      );
+      assert.equal(stored.n, 80, 'the refused battery SQL still wrote');
+      // Another observation writes a newer capacity before the errors branch.
+      const later = (await adminRow('SELECT clock_timestamp()::text AS at')).at;
+      await call('SELECT cc.upsert_device_batteries($1,$2) AS result', [
+        customer,
+        JSON.stringify([
+          {
+            deviceId: present,
+            battery: {
+              status: 'reported',
+              health: 'normal',
+              capacityPercent: 20,
+              reportedAt: later,
+            },
+            reports: [],
+          },
+        ]),
+      ]);
+      const finalized = await run.invoke('finalize', { failed: true });
+      assert.equal(finalized.status, 'failed');
+      const results = await run.store.readJson(
+        resultsPath(run.jobId, run.executionId),
+        1_000_000,
+      );
+      const entry = results.success.find((item) => item[present] !== undefined);
+      assert.equal(
+        entry?.[present]?.battery,
+        undefined,
+        'the unexecuted intent claimed a battery result',
+      );
+      const after = await adminRow(
+        'SELECT battery_capacity_percent AS n FROM cc.devices WHERE device_id=$1',
+        [present],
+      );
+      assert.equal(after.n, 20, 'the recovery rewrote the later observation');
+      await clean();
+    },
+  );
   await finish();
   if (failures.length > 0)
     throw new Error(
