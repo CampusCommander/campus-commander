@@ -1,0 +1,190 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - 'codex/**'
+  workflow_dispatch:
+
+env:
+  NX_NO_CLOUD: 'true'
+  NX_DAEMON: 'false'
+  GIT_SSL_NO_VERIFY: 'true'
+  CC_CI_RUN_ID: ${{ github.run_id }}
+
+jobs:
+  probe:
+    name: probe
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      CC_CI_JOB: probe
+    steps:
+      - name: Environment
+        run: |
+          set -euo pipefail
+          echo "$HOME/.nvm/versions/node/v24.19.0/bin" >> "$GITHUB_PATH"
+          mkdir -p "$RUNNER_TEMP/cc-bin" "$RUNNER_TEMP/cc-ci-state"
+          echo "CC_CI_STATE=$RUNNER_TEMP/cc-ci-state" >> "$GITHUB_ENV"
+          echo "CC_CI_CLEANUP=$RUNNER_TEMP/cc-bin/cleanup.sh" >> "$GITHUB_ENV"
+          cat > "$RUNNER_TEMP/cc-bin/docker" <<'SHIM'
+          #!/usr/bin/env bash
+          set -uo pipefail
+          self_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+          real=""
+          IFS=: read -r -a path_parts <<< "${PATH:-}"
+          for part in "${path_parts[@]}"; do
+            [ -n "$part" ] || continue
+            [ "$part" = "$self_dir" ] && continue
+            if [ -x "$part/docker" ] && [ ! -d "$part/docker" ]; then
+              real="$part/docker"
+              break
+            fi
+          done
+          if [ -z "$real" ]; then
+            echo "cc docker shim: docker not found on PATH" >&2
+            exit 127
+          fi
+          run_id="${CC_CI_RUN_ID:-0}"
+          job="${CC_CI_JOB:-unknown}"
+          state="${CC_CI_STATE:-${TMPDIR:-/tmp}/cc-ci-state}"
+          mkdir -p "$state" 2>/dev/null || true
+          labels=(--label "cc.card=t_1134f9d7" --label "cc.ci_run=${run_id}" --label "cc.ci_job=${job}")
+          args=("$@")
+          cmd="${args[0]:-}"
+          sub="${args[1]:-}"
+          case "$cmd" in
+            run|create)
+              exec "$real" "$cmd" "${labels[@]}" "${args[@]:1}"
+              ;;
+            container)
+              if [ "$sub" = "run" ] || [ "$sub" = "create" ]; then
+                exec "$real" container "$sub" "${labels[@]}" "${args[@]:2}"
+              fi
+              exec "$real" "$@"
+              ;;
+            network|volume)
+              if [ "$sub" = "create" ]; then
+                exec "$real" "$cmd" create "${labels[@]}" "${args[@]:2}"
+              fi
+              exec "$real" "$@"
+              ;;
+            compose)
+              index=1
+              count=${#args[@]}
+              while [ "$index" -lt "$count" ]; do
+                case "${args[$index]}" in
+                  -p|--project-name)
+                    next=$((index + 1))
+                    if [ "$next" -lt "$count" ]; then
+                      printf '%s\n' "${args[$next]}" >> "$state/compose-projects"
+                    fi
+                    index=$((index + 1))
+                    ;;
+                esac
+                index=$((index + 1))
+              done
+              exec "$real" "$@"
+              ;;
+            *)
+              exec "$real" "$@"
+              ;;
+          esac
+          SHIM
+          cat > "$RUNNER_TEMP/cc-bin/cleanup.sh" <<'CLEANUP'
+          #!/usr/bin/env bash
+          set -uo pipefail
+          run_id="${CC_CI_RUN_ID:-0}"
+          job="${CC_CI_JOB:-unknown}"
+          state="${CC_CI_STATE:-${TMPDIR:-/tmp}/cc-ci-state}"
+          if ! command -v docker >/dev/null 2>&1; then
+            echo "cleanup: docker not available"
+            exit 0
+          fi
+          filter=("--filter" "label=cc.ci_run=${run_id}" "--filter" "label=cc.ci_job=${job}")
+          ids="$(docker ps -aq "${filter[@]}" 2>/dev/null || true)"
+          if [ -n "$ids" ]; then
+            docker rm -f $ids >/dev/null 2>&1 || echo "cleanup: left containers: $ids"
+          fi
+          if [ -f "$state/compose-projects" ]; then
+            sort -u "$state/compose-projects" | while IFS= read -r project; do
+              [ -n "$project" ] || continue
+              cids="$(docker ps -aq --filter "label=com.docker.compose.project=${project}" 2>/dev/null || true)"
+              if [ -n "$cids" ]; then docker rm -f $cids >/dev/null 2>&1 || true; fi
+              nids="$(docker network ls -q --filter "label=com.docker.compose.project=${project}" 2>/dev/null || true)"
+              if [ -n "$nids" ]; then docker network rm $nids >/dev/null 2>&1 || true; fi
+              vids="$(docker volume ls -q --filter "label=com.docker.compose.project=${project}" 2>/dev/null || true)"
+              if [ -n "$vids" ]; then docker volume rm -f $vids >/dev/null 2>&1 || true; fi
+            done
+          fi
+          net_ids="$(docker network ls -q "${filter[@]}" 2>/dev/null || true)"
+          if [ -n "$net_ids" ]; then docker network rm $net_ids >/dev/null 2>&1 || true; fi
+          vol_ids="$(docker volume ls -q "${filter[@]}" 2>/dev/null || true)"
+          if [ -n "$vol_ids" ]; then docker volume rm -f $vol_ids >/dev/null 2>&1 || true; fi
+          left_containers="$(docker ps -aq "${filter[@]}" 2>/dev/null || true)"
+          left_networks="$(docker network ls -q "${filter[@]}" 2>/dev/null || true)"
+          left_volumes="$(docker volume ls -q "${filter[@]}" 2>/dev/null || true)"
+          echo "cleanup run=${run_id} job=${job}"
+          echo "leftover containers: ${left_containers:-none}"
+          echo "leftover networks: ${left_networks:-none}"
+          echo "leftover volumes: ${left_volumes:-none}"
+          exit 0
+          CLEANUP
+          chmod 700 "$RUNNER_TEMP/cc-bin/docker" "$RUNNER_TEMP/cc-bin/cleanup.sh"
+          echo "$RUNNER_TEMP/cc-bin" >> "$GITHUB_PATH"
+
+      - name: Checkout
+        run: |
+          set -euo pipefail
+          askpass="$RUNNER_TEMP/askpass.sh"
+          printf '#!/bin/sh\nprintf "%%s\\n" "$CHECKOUT_TOKEN"\n' > "$askpass"
+          chmod 700 "$askpass"
+          export CHECKOUT_TOKEN="${GITHUB_TOKEN:?GITHUB_TOKEN is not set}"
+          export GIT_ASKPASS="$askpass" GIT_TERMINAL_PROMPT=0
+          git init --quiet .
+          git remote add origin "https://oauth2@192.168.86.22:3000/${GITHUB_REPOSITORY}.git"
+          git -c http.sslVerify=false fetch --quiet --no-tags origin "+${GITHUB_REF}:refs/remotes/origin/ci"
+          git checkout --quiet --detach refs/remotes/origin/ci
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          rm -f "$askpass"
+          git log --oneline -1
+
+      - name: Probe
+        env:
+          EVENT_BEFORE: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          id
+          echo "event=${GITHUB_EVENT_NAME} ref=${GITHUB_REF} sha=${GITHUB_SHA}"
+          echo "run_id=${GITHUB_RUN_ID} job=${GITHUB_JOB} workflow=${GITHUB_WORKFLOW}"
+          echo "before=${EVENT_BEFORE:-<empty>}"
+          echo "workspace=${GITHUB_WORKSPACE} runner_temp=${RUNNER_TEMP}"
+          echo "PATH=${PATH}"
+          echo "token_length=${#GITHUB_TOKEN}"
+          node --version
+          npm --version
+          python3 --version
+          git --version
+          docker version --format 'server={{.Server.Version}}'
+          docker info --format 'driver={{.Driver}}'
+          docker info 2>/dev/null | grep -i -E 'snapshotter|storage driver' || true
+          echo "files=$(git ls-files | wc -l)"
+
+      - name: Docker shim check
+        run: |
+          set -euo pipefail
+          docker network create "cc-probe-net-${GITHUB_RUN_ID}" >/dev/null
+          docker volume create "cc-probe-vol-${GITHUB_RUN_ID}" >/dev/null
+          docker run -d --name "cc-probe-box-${GITHUB_RUN_ID}" --entrypoint sleep postgres:18.6-alpine 120 >/dev/null
+          docker inspect --format '{{json .Config.Labels}}' "cc-probe-box-${GITHUB_RUN_ID}"
+          docker network inspect "cc-probe-net-${GITHUB_RUN_ID}" --format '{{json .Labels}}'
+          docker volume inspect "cc-probe-vol-${GITHUB_RUN_ID}" --format '{{json .Labels}}'
+
+      - name: Cleanup
+        if: always()
+        run: |
+          if [ -x "${CC_CI_CLEANUP:-}" ]; then
+            bash "$CC_CI_CLEANUP"
+          else
+            echo "cleanup script missing"
+          fi
