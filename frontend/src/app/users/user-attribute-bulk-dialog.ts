@@ -51,6 +51,7 @@ import {
   statusTone,
 } from '../jobs/job-fields';
 import { OUTCOME_LABELS, outcomeTone } from '../jobs/job-detail-fields';
+import { countLabel } from '../count-label';
 import {
   ATTRIBUTE_BACK_TO_FORM_LABEL,
   ATTRIBUTE_BOOL_LABELS,
@@ -94,6 +95,7 @@ import {
   BULK_CANCEL_LABEL,
   BULK_CATEGORIES_LOADING_TEXT,
   BULK_CATEGORY_LABEL,
+  BULK_CHANGE_TERM,
   BULK_CHANGES_TERM,
   BULK_CONFLICT_TEXT,
   BULK_DONE_LABEL,
@@ -413,11 +415,19 @@ export class UserAttributeBulkDialog implements OnInit, OnDestroy {
     const start = this.reviewPage() * BULK_PAGE_SIZE + 1;
     const count = this.reviewRows().length;
     if (this.reviewView() === 'eligible')
-      return bulkPagerText(start, count, total, 'proposed changes');
+      return bulkPagerText(
+        start,
+        count,
+        total,
+        'proposed change',
+        'proposed changes',
+      );
     // The no-change view lists users, and an edit-list preview can hold several rows for
     // one user. Name both units instead of counting rows as changes.
-    if (count === 0) return `0 rows · ${total} users need no change`;
-    return `${start}–${start + count - 1} rows · ${total} users need no change`;
+    const users = countLabel(total, 'user', 'users');
+    const need = total === 1 ? 'needs' : 'need';
+    if (count === 0) return `0 rows · ${users} ${need} no change`;
+    return `${start}–${start + count - 1} rows · ${users} ${need} no change`;
   });
 
   /** The review subtitle and change line (state 09). */
@@ -497,6 +507,7 @@ export class UserAttributeBulkDialog implements OnInit, OnDestroy {
       this.resultPage() * BULK_PAGE_SIZE + 1,
       this.resultRows().length,
       total,
+      BULK_CHANGE_TERM,
       BULK_CHANGES_TERM,
     );
   });

@@ -24,6 +24,7 @@ import {
   SHEET_DELEGATION_NOTE,
   SHEET_FORMAT_NOTE,
 } from './device-export-messages';
+import { countLabel } from '../count-label';
 
 /**
  * The copy of the Import, validation, and report steps
@@ -908,7 +909,7 @@ export function importFailureView(job: JobDetail | null): ImportFailureView {
 
 /** A byte count in the mockup style: "7.8 KB". */
 export function formatBytes(sizeBytes: number): string {
-  if (sizeBytes < 1024) return `${sizeBytes} bytes`;
+  if (sizeBytes < 1024) return countLabel(sizeBytes, 'byte', 'bytes');
   const kilobytes = sizeBytes / 1024;
   if (kilobytes < 1024)
     return `${kilobytes.toLocaleString('en-US', {

@@ -87,6 +87,38 @@ describe('UserFilter', () => {
     document.body.innerHTML = '';
   });
 
+  it('names one suggestion in the singular', async () => {
+    const fixture = setup();
+    button(fixture, 'Add a filter').click();
+    await settle(fixture);
+    type(fixture, 'grade');
+    // A typed query always adds the two shortcut rows, so a count of one cannot be reached
+    // through the entry field. Replace the count source, then type again so the view refreshes
+    // from a signal that it tracks.
+    const instance = fixture.componentInstance as unknown as {
+      suggestions: unknown;
+    };
+    Object.defineProperty(instance, 'suggestions', {
+      configurable: true,
+      value: () => [{ id: 'one', label: 'Grade level' }],
+    });
+    type(fixture, 'grad');
+    await settle(fixture);
+    expect(
+      root(fixture).querySelector('p.visually-hidden')?.textContent?.trim(),
+    ).toBe('1 suggestion');
+  });
+
+  it('names several suggestions with the plural noun', async () => {
+    const fixture = setup();
+    button(fixture, 'Add a filter').click();
+    await settle(fixture);
+    type(fixture, 'grade');
+    expect(
+      root(fixture).querySelector('p.visually-hidden')?.textContent?.trim(),
+    ).toBe('3 suggestions');
+  });
+
   it('opens the number range editor from a keyboard-chosen field', async () => {
     const fixture = setup();
     const applied = vi.fn();
