@@ -85,8 +85,10 @@ export class JobStream {
     return this.isOpen;
   }
 
-  /** Opens the stream when none is open. */
+  /** Opens the stream when none is open and no reopen waits. */
   start(): void {
+    // A pending reopen owns the next open. A subscriber that joins during the wait waits too.
+    if (this.reopenTimer !== undefined) return;
     if (!this.stream && !this.opening && !this.stopped) this.open();
   }
 
