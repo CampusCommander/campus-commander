@@ -867,7 +867,9 @@ const batchEvent = (ids: string[], removedIds: string[] = []) => ({
 });
 
 /** Answers each request by path. A path without a route fails like the network. */
-function routes(table: Record<string, (body: unknown) => Response>) {
+function routes(
+  table: Record<string, (body: unknown) => Response | Promise<Response>>,
+) {
   return vi.fn(async (path: string, body?: unknown) => {
     const route = table[path];
     if (!route) throw new TypeError('Failed to fetch');
@@ -1138,7 +1140,7 @@ it('recounts on a job-finished event with a null failure and keeps the banner ca
   expect(store.jobFailure()).toBe('quota');
 });
 
-it('reconciles after a reconnect: one status read, every held row, and a recount', async () => {
+it('reconciles after a native reconnect: the status read, every held row, and a recount', async () => {
   const request = routes({
     '/api/devices/sync': () => Response.json({ sync: state('ready') }),
     '/api/devices/by-ids': () =>
@@ -1168,7 +1170,8 @@ it('reconciles after a reconnect: one status read, every held row, and a recount
       selection: null,
     }),
   );
-  expect(statusReads(request)).toBe(2);
+  // The read before the device events and the read of the reconcile.
+  expect(statusReads(request)).toBe(3);
   expect(request).toHaveBeenCalledWith('/api/devices/by-ids', {
     deviceIds: ['d1', 'd2', 'd3'],
   });
@@ -2358,6 +2361,182 @@ describe('a post-open status read', () => {
         selection: null,
       }),
     );
+    expect(store.revision()).toBe(before + 1);
+  });
+});
+
+describe('a native reconnect of the Devices stream', () => {
+  it('holds the device frames until its status read answers (G3)', async () => {
+    const current = state('ready');
+    let hold = false;
+    let release: () => void = () => undefined;
+    const gate = new Promise<void>((resolve) => (release = resolve));
+    const request = routes({
+      '/api/devices/sync': async () => {
+        if (hold) await gate;
+        return Response.json({ sync: current });
+      },
+      '/api/devices/freshness': () =>
+        Response.json({ freshness: { stale: 0, refreshing: false } }),
+    });
+    const store = setup(request);
+    const opened = streams(store);
+    await store.init();
+    opened[0].open();
+    const reads = statusReads(request);
+
+    // The browser retries the connection itself: CONNECTING, then open on the same source.
+    opened[0].fail(0);
+    hold = true;
+    opened[0].open();
+    await vi.waitFor(() => expect(statusReads(request)).toBe(reads + 1));
+
+    // A device frame arrives while the status read waits. It waits with the read.
+    opened[0].send('full-sync', {
+      type: 'full-sync',
+      entityType: 'device',
+      sync: state('ready', { observedAt: LATER }),
+    });
+    expect(store.sync()?.observedAt).toBe(current.observedAt);
+
+    // The status answers, and the frame applies.
+    release();
+    await vi.waitFor(() => expect(store.sync()?.observedAt).toBe(LATER));
+  });
+
+  it('stops only the Devices subscription after a denied reconnect (G4)', async () => {
+    let status = 200;
+    const request = routes({
+      '/api/devices/sync': () =>
+        status === 200
+          ? Response.json({ sync: state('ready') })
+          : Response.json({}, { status }),
+    });
+    const store = setup(request);
+    const opened = streams(store);
+    await store.init();
+    opened[0].open();
+
+    // A job feed subscriber of another store follows the same tab connection.
+    const jobChanged = vi.fn();
+    TestBed.inject(LiveFeeds).subscribe('/api/events', {
+      open: () => {
+        throw new Error('The job feed reuses the tab connection.');
+      },
+      events: ['job-changed'],
+      opened: vi.fn(),
+      changed: jobChanged,
+    });
+
+    // The native reconnect reads a denied status.
+    status = 403;
+    const reads = statusReads(request);
+    opened[0].fail(0);
+    opened[0].open();
+    await vi.waitFor(() => expect(statusReads(request)).toBe(reads + 1));
+    await new Promise((resolve) => setTimeout(resolve, 20));
+
+    // The Devices subscription closed. The tab keeps the connection for the job feed.
+    expect(opened[0].closed).toBe(false);
+    opened[0].send('job-changed', { type: 'job-changed' });
+    expect(jobChanged).toHaveBeenCalledTimes(1);
+
+    // A device frame no longer reaches the stopped store.
+    const observedAt = store.sync()?.observedAt;
+    opened[0].send('full-sync', {
+      type: 'full-sync',
+      entityType: 'device',
+      sync: state('ready', { observedAt: LATER }),
+    });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(store.sync()?.observedAt).toBe(observedAt);
+    expect(store.error()).toBe('Device inventory status is unavailable.');
+  });
+});
+
+describe('a failed post-open read', () => {
+  const failed = () => Response.json({}, { status: 503 });
+
+  /** A store whose stream dropped while a sync ran. `failNext()` breaks the next status read. */
+  async function dropped(current: () => object) {
+    let failures = 0;
+    const request = routes({
+      '/api/devices/sync': () => {
+        if (failures > 0) {
+          failures -= 1;
+          return failed();
+        }
+        return Response.json({ sync: current() });
+      },
+      '/api/devices/freshness': () =>
+        Response.json({ freshness: { stale: 0, refreshing: false } }),
+    });
+    const store = setup(request);
+    // Long enough for the test to read the failed state before the retry answers.
+    store.statusRetryDelay = 500;
+    const opened = streams(store);
+    await store.init();
+    opened[0].open();
+    opened[0].send('full-sync', {
+      type: 'full-sync',
+      entityType: 'device',
+      sync: running(null),
+    });
+    const before = store.revision();
+    opened[0].fail(2);
+    await vi.waitFor(() => expect(opened).toHaveLength(2));
+    return { request, store, opened, before, failNext: () => (failures = 1) };
+  }
+
+  it('holds the device frames until the retry answers (G5)', async () => {
+    const { store, opened, failNext } = await dropped(() => running(null));
+    failNext();
+    opened[1].open();
+    opened[1].send('full-sync', {
+      type: 'full-sync',
+      entityType: 'device',
+      sync: state('ready', { observedAt: LATER }),
+    });
+    // The failed read holds the frames of its open.
+    expect(store.sync()?.status).toBe('running');
+    // The retry answers, and the held frame applies.
+    await vi.waitFor(() => expect(store.sync()?.observedAt).toBe(LATER));
+  });
+
+  it('retries the failed read of the open (G5)', async () => {
+    const { request, store, opened, failNext } = await dropped(() =>
+      running(null),
+    );
+    const reads = statusReads(request);
+    failNext();
+    opened[1].open();
+    await vi.waitFor(() =>
+      expect(store.error()).toBe('Device inventory status is unavailable.'),
+    );
+    // The store retries the read, and the retry answers.
+    await vi.waitFor(() =>
+      expect(statusReads(request)).toBeGreaterThan(reads + 1),
+    );
+    await vi.waitFor(() => expect(store.error()).toBe(''));
+  });
+
+  it('compares the retry against the status from before the drop (G5)', async () => {
+    let current: object = running(null);
+    const { store, opened, before, failNext } = await dropped(() => current);
+    failNext();
+    opened[1].open();
+    await vi.waitFor(() =>
+      expect(store.error()).toBe('Device inventory status is unavailable.'),
+    );
+    // The retry answers a finished sync. The baseline is the status from before the drop.
+    current = state('ready', { observedAt: LATER });
+    await vi.waitFor(() => expect(store.revision()).toBe(before + 1));
+    expect(store.sync()?.status).toBe('ready');
+    // The next reconnect compares against the answer of this open.
+    opened[1].fail(2);
+    await vi.waitFor(() => expect(opened).toHaveLength(3));
+    opened[2].open();
+    await vi.waitFor(() => expect(store.sync()?.observedAt).toBe(LATER));
     expect(store.revision()).toBe(before + 1);
   });
 });
