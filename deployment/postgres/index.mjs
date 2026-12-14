@@ -143,6 +143,7 @@ export async function loadMigrations() {
       '042-job-start-cancel',
       '043-sync-by-id-jobs',
       '044-device-job-steps',
+      '045-job-schedules',
     ].map(async (id) => {
       const sql = await readFile(
         new URL(`./migrations/${id}.sql`, import.meta.url),
@@ -604,6 +605,19 @@ export async function migrate(client, { runtimeRole, migrations } = {}) {
         cc.read_job_step_connection(text,uuid),
         cc.apply_device_job_values(text,uuid,integer,jsonb),
         cc.link_device_write_job(uuid,uuid) TO ${role}`);
+    }
+    if (migrations.some(({ id }) => id === '045-job-schedules')) {
+      // Design section 14 slice 11a. The runtime role reads the customer time zone, saves it as a
+      // platform administrator, and reads and writes one job schedule through the functions. It
+      // holds no direct grant on either new table and no grant on the SQL answer helper.
+      await client.query(`GRANT EXECUTE ON FUNCTION
+        cc.read_customer_time_zone(uuid,integer),
+        cc.save_customer_time_zone(uuid,integer,text,integer,uuid,text,uuid),
+        cc.read_job_schedule(uuid,integer,text,text),
+        cc.create_job_schedule(uuid,integer,text,text,uuid,text,smallint[],integer,text,smallint,text,time,text,date,date),
+        cc.change_job_schedule(uuid,integer,text,text,uuid,text,smallint[],integer,text,smallint,text,time,text,date,date),
+        cc.set_job_schedule_enabled(uuid,integer,text,text,boolean,uuid),
+        cc.delete_job_schedule(uuid,integer,text,text,uuid) TO ${role}`);
     }
   } finally {
     await client.query('SELECT pg_advisory_unlock($1::bigint)', [LOCK]);
