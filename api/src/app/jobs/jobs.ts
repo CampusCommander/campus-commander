@@ -1158,6 +1158,31 @@ export class Jobs {
     return customerId;
   }
 
+  /**
+   * The customer of one Jobs read. The Jobs gate admits jobs:read, jobs:manage, and devices:read.
+   * A caller that reads users alone opens the read of its own jobs (owner ruling 2026-12-13), so
+   * the Users gate names the customer. Every read applies `cc.job_visible`, which keeps the job of
+   * another requester out. A write route keeps `customer`, so no read admission widens a write.
+   */
+  async readCustomer(session: SessionResponse): Promise<string> {
+    try {
+      return await this.customer(session);
+    } catch (error) {
+      // The Users gate answers the refusal of a caller without users:read unchanged.
+      if (!(error instanceof ForbiddenException)) throw error;
+      const rows = await this.rows(
+        "SELECT r.customer_id FROM cc.entity_job_reader($1,$2,'user') r",
+        this.actor(session),
+      );
+      const customerId = rows[0]?.['customer_id'];
+      if (typeof customerId !== 'string')
+        throw new ServiceUnavailableException({
+          reason: 'connection-required',
+        });
+      return customerId;
+    }
+  }
+
   /** True when `cc.job_visible` passes for one requested-by principal (the Jobs stream). */
   async visible(
     session: SessionResponse,
