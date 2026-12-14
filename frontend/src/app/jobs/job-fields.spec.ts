@@ -1208,3 +1208,183 @@ describe('scopeLabel of a category and a value job', () => {
     ).toBe('1 user');
   });
 });
+
+/**
+ * The Progress cell of a validation and an export names the count beside its noun. One row and
+ * one stale device take the singular, and an "X of Y" line picks the noun from the total.
+ */
+describe('singular progress nouns', () => {
+  const imp = (overrides: Partial<JobSummary> = {}) =>
+    summary({
+      action: 'validate-device-import',
+      displayId: 'IMP-002',
+      scope: { kind: 'rows', deviceCount: 1 },
+      importSummary: {
+        mode: 'sync-changes',
+        planState: null,
+        proposed: 0,
+        rejected: 0,
+        refusal: null,
+      },
+      ...overrides,
+    });
+
+  it('names one stale device read and one checked row', () => {
+    expect(
+      progressLines(imp({ phase: { name: 'refresh', done: 1, total: 1 } })),
+    ).toEqual(['1 of 1 stale device read', 'Refresh stale devices']);
+    expect(
+      progressLines(imp({ phase: { name: 'compare', done: 1, total: 1 } })),
+    ).toEqual(['1 of 1 row checked', 'Compare']);
+    expect(
+      progressLines(
+        imp({
+          status: 'cancelled',
+          phase: { name: 'refresh', done: 1, total: 1 },
+        }),
+      ),
+    ).toEqual(['1 of 1 stale device read', 'No report']);
+  });
+
+  it('keeps the plural noun for two stale devices and two checked rows', () => {
+    const two = { kind: 'rows', deviceCount: 2 } as const;
+    expect(
+      progressLines(
+        imp({ scope: two, phase: { name: 'refresh', done: 2, total: 2 } }),
+      ),
+    ).toEqual(['2 of 2 stale devices read', 'Refresh stale devices']);
+    expect(
+      progressLines(
+        imp({ scope: two, phase: { name: 'compare', done: 2, total: 2 } }),
+      ),
+    ).toEqual(['2 of 2 rows checked', 'Compare']);
+  });
+
+  it('names one row in the report, read, refusal, and plan lines', () => {
+    expect(
+      progressLines(imp({ phase: { name: 'report', done: 1, total: 1 } })),
+    ).toEqual([
+      '1 row checked',
+      'Report',
+    ]);
+    expect(
+      progressLines(imp({ phase: { name: 'header-check', done: 0, total: null } })),
+    ).toEqual(['1 row read', 'Header check']);
+    expect(
+      progressLines(
+        imp({
+          status: 'cancelled',
+          phase: { name: 'header-check', done: 0, total: null },
+        }),
+      ),
+    ).toEqual(['1 row read', 'No report']);
+    expect(
+      progressLines(
+        imp({
+          status: 'failed',
+          importSummary: {
+            mode: 'sync-changes',
+            planState: null,
+            proposed: 0,
+            rejected: 0,
+            refusal: 'header-refused',
+          },
+        }),
+      ),
+    ).toEqual(['1 row checked', 'Header check failed']);
+    expect(progressLines(imp({ status: 'completed' }))).toEqual([
+      '1 row checked',
+      'No update needed',
+    ]);
+  });
+
+  it('keeps the plural noun for two rows checked and read', () => {
+    const two = { kind: 'rows', deviceCount: 2 } as const;
+    expect(
+      progressLines(
+        imp({ scope: two, phase: { name: 'report', done: 2, total: 2 } }),
+      ),
+    ).toEqual(['2 rows checked', 'Report']);
+    expect(
+      progressLines(
+        imp({ scope: two, phase: { name: 'header-check', done: 0, total: null } }),
+      ),
+    ).toEqual(['2 rows read', 'Header check']);
+    expect(progressLines(imp({ scope: two, status: 'completed' }))).toEqual([
+      '2 rows checked',
+      'No update needed',
+    ]);
+  });
+
+  it('names one written row of an export', () => {
+    const one = { kind: 'devices', deviceCount: 1 } as const;
+    const base = {
+      action: 'export-devices' as const,
+      displayId: 'EXP-001',
+      scope: one,
+      exportSummary: { purpose: 'edit' as const },
+    };
+    expect(
+      progressLines(
+        summary({
+          ...base,
+          status: 'running',
+          progress: {
+            total: 1,
+            succeeded: 0,
+            failed: 0,
+            unknown: 0,
+            skipped: 0,
+            expired: 0,
+            cancelled: 0,
+            pending: 1,
+          },
+          phase: { name: 'write-rows', done: 1, total: 1 },
+        }),
+      ),
+    ).toEqual(['1 of 1 row written', 'Writing rows']);
+    expect(
+      progressLines(
+        summary({
+          ...base,
+          status: 'completed',
+          progress: {
+            total: 1,
+            succeeded: 1,
+            failed: 0,
+            unknown: 0,
+            skipped: 0,
+            expired: 0,
+            cancelled: 0,
+            pending: 0,
+          },
+        }),
+      ),
+    ).toEqual(['1 row written', 'Edit file ready']);
+  });
+
+  it('picks the written noun from the export total', () => {
+    expect(
+      progressLines(
+        summary({
+          action: 'export-devices',
+          displayId: 'EXP-001',
+          status: 'running',
+          scope: { kind: 'devices', deviceCount: 2 },
+          exportSummary: { purpose: 'edit' },
+          progress: {
+            total: 2,
+            succeeded: 0,
+            failed: 0,
+            unknown: 0,
+            skipped: 0,
+            expired: 0,
+            cancelled: 0,
+            pending: 2,
+          },
+          phase: { name: 'write-rows', done: 1, total: 2 },
+        }),
+      ),
+    ).toEqual(['1 of 2 rows written', 'Writing rows']);
+  });
+});

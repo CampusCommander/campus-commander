@@ -1,6 +1,30 @@
 import { describe, expect, it } from 'vitest';
 
-import { executeJobsLine } from './device-import-messages';
+import { executeJobsLine, formatBytes } from './device-import-messages';
+
+/**
+ * A byte count reads beside its noun. One byte takes the singular, and a count below one
+ * kilobyte groups its digits.
+ */
+describe('formatBytes', () => {
+  it('writes one byte in the singular', () => {
+    expect(formatBytes(1)).toBe('1 byte');
+  });
+
+  it('writes zero and two bytes with the plural noun', () => {
+    expect(formatBytes(0)).toBe('0 bytes');
+    expect(formatBytes(2)).toBe('2 bytes');
+  });
+
+  it('groups the digits of a byte count below one kilobyte', () => {
+    expect(formatBytes(1000)).toBe('1,000 bytes');
+  });
+
+  it('writes kilobytes and megabytes with one decimal', () => {
+    expect(formatBytes(1024)).toBe('1.0 KB');
+    expect(formatBytes(1024 * 1024)).toBe('1.0 MB');
+  });
+});
 
 /**
  * State 16 names the one job that Execute creates (IMP-2 addendum G3 A). Each sentence fills the

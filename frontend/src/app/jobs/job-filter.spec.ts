@@ -79,6 +79,22 @@ function setup(requesters: RequesterLoader = async () => people) {
   };
 }
 
+it('names one suggestion in the singular', () => {
+  const { element, start } = setup();
+  start('job id');
+  expect(
+    element.querySelector('p.visually-hidden')?.textContent?.trim(),
+  ).toBe('1 suggestion');
+});
+
+it('names several suggestions with the plural noun', () => {
+  const { element, start } = setup();
+  start('e');
+  expect(
+    element.querySelector('p.visually-hidden')?.textContent?.trim(),
+  ).toBe('4 suggestions');
+});
+
 it('matches the typed field label', () => {
   const { options, start } = setup();
   start('status');
