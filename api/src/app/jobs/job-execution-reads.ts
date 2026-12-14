@@ -215,6 +215,23 @@ export interface ExecutionExportOptions {
   format: DeviceExportFormat;
 }
 
+/**
+ * True when a parsed `results.json` is an object that carries the `outputs` key. A present key
+ * with a null or invalid value counts, so the schema check refuses it for every status (review
+ * R3 round 2). The writer always emits one object per result, so another shape is a fault.
+ */
+function hasExportOutputs(
+  document: unknown,
+): document is Record<string, unknown> {
+  if (
+    typeof document !== 'object' ||
+    document === null ||
+    Array.isArray(document)
+  )
+    return false;
+  return Object.prototype.hasOwnProperty.call(document, 'outputs');
+}
+
 /** The export file of one terminal export execution, as the job detail shows it. */
 export interface ExecutionExportFile {
   name: string;
@@ -267,7 +284,9 @@ export async function readExecutionExportOptions(
  *
  * A failed or cancelled execution that ended before aggregation writes a valid results file
  * without `outputs`, or no file at all. Both answer null for those statuses, so the detail still
- * opens (review R3). A completed execution without the block is a fault.
+ * opens (review R3). A completed execution without the block is a fault. A block that is present
+ * but outside the schema is a fault for every status, because the file claims export outputs
+ * (review R3 round 2).
  */
 export async function readExecutionExportFile(
   store: JobFileStore,
@@ -293,28 +312,34 @@ export async function readExecutionExportFile(
     );
   }
   try {
-    const block = z
-      .object({ outputs: executionExportOutputsSchema })
-      .safeParse(document);
-    if (!block.success) {
-      if (optional) return null;
-      throw new Error('The results file holds no export outputs.');
+    // The writer omits `outputs` when a type has none (design 5.6), and a failed or cancelled
+    // execution can end before the step that writes them. An absent block is a valid terminal
+    // absence (review R3). A present block outside the schema is a store fault for every status:
+    // the file claims export outputs, so the read cannot treat the claim as absence.
+    if (hasExportOutputs(document)) {
+      const block = z
+        .object({ outputs: executionExportOutputsSchema })
+        .safeParse(document);
+      if (!block.success)
+        throw new Error('The results file holds malformed export outputs.');
+      if (options === null) return null;
+      const outputs = block.data.outputs;
+      return {
+        name: deviceExportFileName(
+          options.purpose,
+          jobDisplayIdSchema.parse(displayId),
+          options.format,
+        ),
+        format: options.format,
+        sizeBytes: outputs.sizeBytes,
+        rows: outputs.rows,
+        columns: outputs.columns,
+        expiresAt: null,
+        sheetUrl: outputs.sheetUrl,
+      };
     }
-    if (options === null) return null;
-    const outputs = block.data.outputs;
-    return {
-      name: deviceExportFileName(
-        options.purpose,
-        jobDisplayIdSchema.parse(displayId),
-        options.format,
-      ),
-      format: options.format,
-      sizeBytes: outputs.sizeBytes,
-      rows: outputs.rows,
-      columns: outputs.columns,
-      expiresAt: null,
-      sheetUrl: outputs.sheetUrl,
-    };
+    if (optional) return null;
+    throw new Error('The results file holds no export outputs.');
   } catch (error) {
     if (error instanceof ServiceUnavailableException) throw error;
     throw new ServiceUnavailableException(

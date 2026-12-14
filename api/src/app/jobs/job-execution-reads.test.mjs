@@ -465,6 +465,57 @@ test('a failed export that wrote malformed results still answers 503', async (t)
   );
 });
 
+test('a terminal export with present malformed outputs answers 503', async (t) => {
+  // Review R3 round 2: an absent `outputs` block is valid terminal absence, but a present block
+  // that fails the schema is a store fault under every terminal status. `rows` is a number in the
+  // schema, so the string below is a contract violation, not an absence.
+  for (const status of ['failed', 'cancelled', 'needs-review']) {
+    const store = await jobRoot(t);
+    await exportConfig(store);
+    await exportResults(store, {
+      status,
+      outputs: {
+        exportPath: `${JOB}/${EXECUTION}/export.csv`,
+        sizeBytes: null,
+        rows: 'wrong',
+        columns: 5,
+        sheetUrl: null,
+      },
+    });
+    await assert.rejects(
+      readExecutionExportFile(store, JOB, EXECUTION, status, null, 'EXP-001'),
+      (error) => {
+        assert.ok(error instanceof ServiceUnavailableException);
+        assert.deepEqual(error.getResponse(), {
+          reason: 'job-store-unavailable',
+        });
+        return true;
+      },
+      `A ${status} execution with present malformed outputs answers 503.`,
+    );
+  }
+});
+
+test('a terminal export with a null outputs block answers 503', async (t) => {
+  // The key is present, so the file claims export outputs; a null value is not absence.
+  for (const status of ['failed', 'completed']) {
+    const store = await jobRoot(t);
+    await exportConfig(store);
+    await exportResults(store, { status, outputs: null });
+    await assert.rejects(
+      readExecutionExportFile(store, JOB, EXECUTION, status, null, 'EXP-001'),
+      (error) => {
+        assert.ok(error instanceof ServiceUnavailableException);
+        assert.deepEqual(error.getResponse(), {
+          reason: 'job-store-unavailable',
+        });
+        return true;
+      },
+      `A ${status} execution with a null outputs block answers 503.`,
+    );
+  }
+});
+
 test('a missing results file answers 503 job-store-unavailable', async (t) => {
   const store = await jobRoot(t);
   await assert.rejects(

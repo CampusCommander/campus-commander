@@ -2554,6 +2554,73 @@ test('a detail reads results.json only for a terminal export that sets exportOut
   assert.equal(failed.status, 'failed');
 });
 
+test('a failed export with present malformed outputs answers 503 from the detail', async (t) => {
+  // Review R3 round 2: the failed detail keeps a legitimate no-artifact result readable, but a
+  // results file that claims outputs it cannot validate is a store fault at the detail boundary.
+  const location = await mkdtemp(
+    join(tmpdir(), 'jobs-detail-export-malformed-'),
+  );
+  t.after(() => rm(location, { recursive: true, force: true }));
+  const factory = () => createJobFileStore({ location });
+  const store = await factory();
+  const jobId = '11111111-1111-4111-8111-111111111111';
+  await store.writeJson(
+    jobConfigPath(jobId),
+    { options: { purpose: 'edit', format: 'csv' } },
+    1024 * 1024,
+  );
+  await store.writeJson(
+    resultsPath(jobId, EXECUTION_ID),
+    {
+      status: 'failed',
+      success: [],
+      failure: [{ 'device-1': { error: 'export-too-large' } }],
+      outputs: {
+        exportPath: `${jobId}/${EXECUTION_ID}/export.csv`,
+        sizeBytes: null,
+        rows: 'wrong',
+        columns: 5,
+        sheetUrl: null,
+      },
+    },
+    1024 * 1024,
+  );
+  const stored = executionJobRow({
+    type: 'deviceExport',
+    kind: 'device-export',
+    action: 'export-devices',
+    scope_kind: 'rows',
+    target_count: 12,
+    execution_status: 'failed',
+    execution_failure: 'export-too-large',
+    execution_success_count: 0,
+    execution_failure_count: 12,
+    execution_finished_at: new Date('2026-10-06T12:05:00.000Z'),
+  });
+  const db = database([
+    ['FROM cc.job_execution_steps s', []],
+    [
+      'p.display_name AS requested_by_name',
+      (values, text) => [headerRow(text, stored)],
+    ],
+  ]);
+  const jobs = new Jobs(db, {
+    location,
+    store: factory,
+    reads: { deviceExport: { resultStep: 'buildExport', exportOutputs: true } },
+  });
+  await assert.rejects(
+    jobs.detail(session(), 'C0123456', 'UPD-010'),
+    (error) => {
+      assert.equal(error.getStatus?.(), 503);
+      assert.deepEqual(error.getResponse(), {
+        reason: 'job-store-unavailable',
+      });
+      return true;
+    },
+  );
+});
+
 test('a terminal job of another type reads no file', async () => {
   let reads = 0;
   const stored = executionJobRow({
