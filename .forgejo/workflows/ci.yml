@@ -31,16 +31,29 @@ jobs:
           #!/usr/bin/env bash
           set -uo pipefail
           self_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+          if [ "${CC_DOCKER_SHIM_DEPTH:-0}" -ge 4 ]; then
+            echo "cc docker shim: recursion detected" >&2
+            exit 127
+          fi
+          export CC_DOCKER_SHIM_DEPTH=$(( ${CC_DOCKER_SHIM_DEPTH:-0} + 1 ))
           real=""
-          IFS=: read -r -a path_parts <<< "${PATH:-}"
-          for part in "${path_parts[@]}"; do
-            [ -n "$part" ] || continue
-            [ "$part" = "$self_dir" ] && continue
-            if [ -x "$part/docker" ] && [ ! -d "$part/docker" ]; then
-              real="$part/docker"
+          for candidate in /usr/bin/docker /usr/local/bin/docker /bin/docker; do
+            if [ -x "$candidate" ] && [ ! -d "$candidate" ]; then
+              real="$candidate"
               break
             fi
           done
+          if [ -z "$real" ]; then
+            IFS=: read -r -a path_parts <<< "${PATH:-}"
+            for part in "${path_parts[@]}"; do
+              [ -n "$part" ] || continue
+              [ "$part" = "$self_dir" ] && continue
+              if [ -x "$part/docker" ] && [ ! -d "$part/docker" ]; then
+                real="$part/docker"
+                break
+              fi
+            done
+          fi
           if [ -z "$real" ]; then
             echo "cc docker shim: docker not found on PATH" >&2
             exit 127
@@ -224,16 +237,29 @@ jobs:
           #!/usr/bin/env bash
           set -uo pipefail
           self_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+          if [ "${CC_DOCKER_SHIM_DEPTH:-0}" -ge 4 ]; then
+            echo "cc docker shim: recursion detected" >&2
+            exit 127
+          fi
+          export CC_DOCKER_SHIM_DEPTH=$(( ${CC_DOCKER_SHIM_DEPTH:-0} + 1 ))
           real=""
-          IFS=: read -r -a path_parts <<< "${PATH:-}"
-          for part in "${path_parts[@]}"; do
-            [ -n "$part" ] || continue
-            [ "$part" = "$self_dir" ] && continue
-            if [ -x "$part/docker" ] && [ ! -d "$part/docker" ]; then
-              real="$part/docker"
+          for candidate in /usr/bin/docker /usr/local/bin/docker /bin/docker; do
+            if [ -x "$candidate" ] && [ ! -d "$candidate" ]; then
+              real="$candidate"
               break
             fi
           done
+          if [ -z "$real" ]; then
+            IFS=: read -r -a path_parts <<< "${PATH:-}"
+            for part in "${path_parts[@]}"; do
+              [ -n "$part" ] || continue
+              [ "$part" = "$self_dir" ] && continue
+              if [ -x "$part/docker" ] && [ ! -d "$part/docker" ]; then
+                real="$part/docker"
+                break
+              fi
+            done
+          fi
           if [ -z "$real" ]; then
             echo "cc docker shim: docker not found on PATH" >&2
             exit 127
@@ -417,16 +443,29 @@ jobs:
           #!/usr/bin/env bash
           set -uo pipefail
           self_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+          if [ "${CC_DOCKER_SHIM_DEPTH:-0}" -ge 4 ]; then
+            echo "cc docker shim: recursion detected" >&2
+            exit 127
+          fi
+          export CC_DOCKER_SHIM_DEPTH=$(( ${CC_DOCKER_SHIM_DEPTH:-0} + 1 ))
           real=""
-          IFS=: read -r -a path_parts <<< "${PATH:-}"
-          for part in "${path_parts[@]}"; do
-            [ -n "$part" ] || continue
-            [ "$part" = "$self_dir" ] && continue
-            if [ -x "$part/docker" ] && [ ! -d "$part/docker" ]; then
-              real="$part/docker"
+          for candidate in /usr/bin/docker /usr/local/bin/docker /bin/docker; do
+            if [ -x "$candidate" ] && [ ! -d "$candidate" ]; then
+              real="$candidate"
               break
             fi
           done
+          if [ -z "$real" ]; then
+            IFS=: read -r -a path_parts <<< "${PATH:-}"
+            for part in "${path_parts[@]}"; do
+              [ -n "$part" ] || continue
+              [ "$part" = "$self_dir" ] && continue
+              if [ -x "$part/docker" ] && [ ! -d "$part/docker" ]; then
+                real="$part/docker"
+                break
+              fi
+            done
+          fi
           if [ -z "$real" ]; then
             echo "cc docker shim: docker not found on PATH" >&2
             exit 127
@@ -609,16 +648,29 @@ jobs:
           #!/usr/bin/env bash
           set -uo pipefail
           self_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+          if [ "${CC_DOCKER_SHIM_DEPTH:-0}" -ge 4 ]; then
+            echo "cc docker shim: recursion detected" >&2
+            exit 127
+          fi
+          export CC_DOCKER_SHIM_DEPTH=$(( ${CC_DOCKER_SHIM_DEPTH:-0} + 1 ))
           real=""
-          IFS=: read -r -a path_parts <<< "${PATH:-}"
-          for part in "${path_parts[@]}"; do
-            [ -n "$part" ] || continue
-            [ "$part" = "$self_dir" ] && continue
-            if [ -x "$part/docker" ] && [ ! -d "$part/docker" ]; then
-              real="$part/docker"
+          for candidate in /usr/bin/docker /usr/local/bin/docker /bin/docker; do
+            if [ -x "$candidate" ] && [ ! -d "$candidate" ]; then
+              real="$candidate"
               break
             fi
           done
+          if [ -z "$real" ]; then
+            IFS=: read -r -a path_parts <<< "${PATH:-}"
+            for part in "${path_parts[@]}"; do
+              [ -n "$part" ] || continue
+              [ "$part" = "$self_dir" ] && continue
+              if [ -x "$part/docker" ] && [ ! -d "$part/docker" ]; then
+                real="$part/docker"
+                break
+              fi
+            done
+          fi
           if [ -z "$real" ]; then
             echo "cc docker shim: docker not found on PATH" >&2
             exit 127
