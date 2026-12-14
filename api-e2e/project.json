@@ -82,9 +82,9 @@
     "test": {
       "executor": "nx:run-commands",
       "cache": false,
-      "dependsOn": ["worker:build"],
+      "dependsOn": ["worker:build", "deployment:build"],
       "options": {
-        "command": "node --test api-e2e/kestra-fixture.test.mjs api-e2e/entity-kit-timing.test.mjs api-e2e/ou-access-review.test.mjs"
+        "command": "node --test api-e2e/kestra-fixture.test.mjs api-e2e/entity-kit-timing.test.mjs api-e2e/ou-access-review.test.mjs api-e2e/review-session.test.mjs"
       }
     },
     "admin-sdk-mock-fixture-test": {
