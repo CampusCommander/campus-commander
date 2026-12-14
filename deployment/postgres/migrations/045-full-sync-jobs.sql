@@ -612,13 +612,23 @@ BEGIN
       jsonb_array_length(p_batteries)>1000 OR jsonb_typeof(p_before) IS DISTINCT FROM 'array' THEN
     RAISE EXCEPTION 'The full sync battery slice is invalid.' USING ERRCODE='22023';
   END IF;
-  -- Every written device names exactly one before-record, and each before-record is an object.
+  -- Every written device names exactly one before-record, each before-record is an object, and no
+  -- device repeats. A before-record set that names another device would skip the boundary check of
+  -- a written row, so the sets must match exactly (review round 5, R11).
   IF (SELECT count(*) FROM jsonb_array_elements(p_before) b
         WHERE jsonb_typeof(b) IS DISTINCT FROM 'object' OR b->>'deviceId' IS NULL)>0 OR
+      (SELECT count(*) FROM jsonb_to_recordset(p_batteries)
+        AS x("deviceId" text,battery jsonb,reports jsonb))<>
+      (SELECT count(DISTINCT x."deviceId") FROM jsonb_to_recordset(p_batteries)
+        AS x("deviceId" text,battery jsonb,reports jsonb)) OR
       (SELECT count(DISTINCT x."deviceId") FROM jsonb_to_recordset(p_batteries)
         AS x("deviceId" text,battery jsonb,reports jsonb))<>
       (SELECT count(DISTINCT b."deviceId") FROM jsonb_to_recordset(p_before)
-        AS b("deviceId" text,battery jsonb)) THEN
+        AS b("deviceId" text,battery jsonb)) OR
+      (SELECT count(*) FROM jsonb_to_recordset(p_batteries)
+        AS x("deviceId" text,battery jsonb,reports jsonb)
+        WHERE NOT EXISTS (SELECT 1 FROM jsonb_to_recordset(p_before)
+          AS b("deviceId" text,battery jsonb) WHERE b."deviceId"=x."deviceId"))>0 THEN
     RAISE EXCEPTION 'The full sync battery slice is invalid.' USING ERRCODE='22023';
   END IF;
   PERFORM 1 FROM cc.job_executions e JOIN cc.jobs j ON j.job_id=e.job_id
