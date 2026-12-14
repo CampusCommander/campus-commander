@@ -524,6 +524,7 @@ test(
     const before = await jobState(job.jobId);
     const begin = await beginJob(job);
     assert.deepEqual(Object.keys(begin).sort(), [
+      'before',
       'executionId',
       'head',
       'number',
@@ -540,6 +541,7 @@ test(
       batches: [0, 1, 2],
       steps: ['updateApiData', 'updateEntityCache'],
       tail: [],
+      after: [],
     });
     assert.equal(
       (await jobState(job.jobId)).publications.length,
@@ -678,6 +680,7 @@ test(
       batches: [0, 1],
       steps: ['updateApiData', 'updateEntityCache'],
       tail: [],
+      after: [],
     });
     assert.deepEqual(await batchOf(job, executionId, 'updateApiData', 0, 0), {
       status: 200,
@@ -782,6 +785,7 @@ test(
       batches: [0],
       steps: ['updateApiData', 'verifyApiData', 'updateEntityCache'],
       tail: [],
+      after: [],
     });
     assert.deepEqual(await batchOf(job, executionId, 'updateApiData', 0, 0), {
       status: 200,
@@ -886,6 +890,7 @@ test(
       batches: [0, 1, 2],
       steps: ['updateApiData', 'updateEntityCache'],
       tail: [],
+      after: [],
     });
     const claim = (batch, attempt) =>
       one('SELECT cc.claim_job_execution_batch($1,$2,$3,$4,$5) AS result', [
@@ -1243,6 +1248,7 @@ test(
       batches: [],
       steps: ['updateApiData', 'updateEntityCache'],
       tail: [],
+      after: [],
     });
     assert.deepEqual(await finalizeJob(job, executionId), {
       status: 200,
@@ -1970,6 +1976,7 @@ test('G1: a retried issue attempt sends no device of a round whose file exists',
     batches: [0],
     steps: ['issueCommands'],
     tail: [],
+    after: [],
     pollStep: 'pollCommands',
   });
   // The first call sends round 1 and fails on round 2, after the round 1 file exists.

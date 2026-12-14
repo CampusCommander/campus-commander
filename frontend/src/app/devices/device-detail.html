@@ -10,6 +10,15 @@
       <button mat-flat-button type="button" (click)="retry()">Retry</button>
     </div>
   </section>
+  } @case ('failed') {
+  <section class="card" aria-labelledby="device-failed-title">
+    <h1 id="device-failed-title">Device details are unavailable</h1>
+    <p role="alert">Could not load this device. Try again.</p>
+    <div class="actions">
+      <a mat-stroked-button routerLink="/devices">Back to devices</a>
+      <button mat-flat-button type="button" (click)="retry()">Retry</button>
+    </div>
+  </section>
   } @case ('missing') {
   <section class="card" aria-labelledby="device-missing-title">
     <h1 id="device-missing-title">Device not found</h1>

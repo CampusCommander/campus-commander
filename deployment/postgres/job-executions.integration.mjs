@@ -2763,16 +2763,18 @@ export async function qualifyJobExecutions({ runtime, migrator }) {
         );
         const rows = await admin(
           `SELECT count(*)::int AS n FROM cc.jobs
-            WHERE type IS NOT NULL AND type NOT IN ('deviceUpdate','deviceStatus','deviceCommand')`,
+            WHERE type IS NOT NULL AND type NOT IN ('deviceUpdate','deviceStatus','deviceCommand','deviceExport')`,
         );
         assert.equal(rows[0].n, 0, 'no other type reaches a job row');
-        // The rows are those that the API registers: the two device write types of slice 6, the
-        // two sync types of slice 7a, and the two full sync types of slice 7b.
+        // The rows are those that the API registers: the device write and command types of slice
+        // 6, the sync types of slice 7a, the export type of slice 9a, and the full sync types of
+        // slice 7b.
         const kinds = await admin(
           'SELECT type,kind,entity_type,display_prefix,start_permissions,cancel_permission,coverage_action FROM cc.job_type_kinds ORDER BY type',
         );
         assert.deepEqual(kinds, [
           {
+            // Slice 6b registers the command type (migration 045).
             type: 'deviceCommand',
             kind: 'device-command',
             entity_type: 'device',
@@ -2780,6 +2782,16 @@ export async function qualifyJobExecutions({ runtime, migrator }) {
             start_permissions: ['devices:bulk-actions'],
             cancel_permission: 'jobs:manage',
             coverage_action: 'devices:read',
+          },
+          {
+            // Slice 9a registers the export type (migration 046).
+            type: 'deviceExport',
+            kind: 'device-export',
+            entity_type: 'device',
+            display_prefix: 'EXP',
+            start_permissions: ['devices:export'],
+            cancel_permission: 'jobs:manage',
+            coverage_action: 'devices:export',
           },
           {
             type: 'deviceFullSync',

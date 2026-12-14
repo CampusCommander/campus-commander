@@ -66,8 +66,10 @@ async function answerJobStep(body) {
       answer: {
         executionId: executions.get(body.jobId),
         number: numbers.get(body.jobId),
-        // The steps before  (eng-lead ruling 2). The default holds none.
+        // The steps before `split` (eng-lead ruling 2). The default holds none.
         head: scenario.head ?? [],
+        // The single steps before `split` (slice 9a ruling 3). The flow runs this list.
+        before: scenario.before ?? [],
       },
     };
   }
@@ -79,6 +81,8 @@ async function answerJobStep(body) {
         steps: scenario.steps,
         // The steps after the last batch (eng-lead ruling 2). The default holds none.
         tail: scenario.tail ?? [],
+        // The single steps after the last batch (slice 9a ruling 3).
+        after: scenario.after ?? [],
         // Card 6b: a type with a poll step answers its name here, and the flow holds none.
         ...(scenario.pollStep === undefined
           ? {}

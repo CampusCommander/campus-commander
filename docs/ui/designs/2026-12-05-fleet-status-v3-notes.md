@@ -111,6 +111,8 @@ Every PNG uses viewport 1440 x 900 and deviceScaleFactor 1. A page taller than t
 | 11 | `drill-users-admins-no-2sv` | Users after a click on Admins without 2-step verification 9. The chips `Status · Active`, `Admin role · Super admin, Delegated admin`, and `2-step verification · Not enrolled`. 9 matching users. The person has shown the Admin role column. | full page, 1,043 px | new |
 | 12 | `users-admin-role-filter` | State 11 with the Admin role chip under edit. The editor shows Super admin and Delegated admin checked, and Not an admin clear. | full page, 995 px | new |
 
+Frame 06 keeps its PNG. The owner approved a `Jobs` menu entry for a person with User Read alone on 2026-12-14. The built menu shows Users, Fleet Status, Jobs, and Your account.
+
 Overview rows: row 1 is 359 px, row 2 is 359 px, and row 3 is 251 px. Users status is now 359 px tall, the height of No recent contact.
 
 State 11 is 48 px taller than state 12. With three chips the filter row wraps, and Refresh and Bulk Actions move to a second line. In state 12 the editor replaces Add a filter, as `user-filter.html` does, so the row fits on one line again. The built filter row behaves the same way.

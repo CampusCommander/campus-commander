@@ -1,6 +1,8 @@
+import { createJobFileStore } from '@campus/job-files';
 import { Module } from '@nestjs/common';
 import { AuthModule } from '../auth/auth.module';
 import { CacheModule } from '../cache/cache.module';
+import { CacheService } from '../cache/cache.service';
 import { ConfigurationModule } from '../configuration/configuration.module';
 import { DatabaseService } from '../database/database.service';
 import { DatabaseModule } from '../database/database.module';
@@ -19,6 +21,7 @@ import { StorageModule } from '../storage/storage.module';
 import { DeviceEventsService } from './device-events.service';
 import { DeviceExportsController } from './device-exports.controller';
 import { DeviceExportsService } from './device-exports.service';
+import { exportFiles } from './device-exports';
 import { DeviceImportExecuteService } from './device-import-execute.service';
 import { DeviceImportsController } from './device-imports.controller';
 import { DeviceImportsService } from './device-imports.service';
@@ -57,7 +60,37 @@ import { DevicesService } from './devices.service';
   providers: [
     DevicesService,
     DeviceEventsService,
-    DeviceExportsService,
+    // The export start writes its jobConfig and starts its flow through the job start seam, and the
+    // file route reads the export file from the job folder (design 5.1, decision F). The store is
+    // built on the first file read, as the job start module builds its own, so an instance without
+    // a configured artifacts location still starts and only an export file call fails (503).
+    {
+      provide: DeviceExportsService,
+      useFactory: (
+        database: DatabaseService,
+        cache: CacheService,
+        jobStart: JobStart,
+        drive: DriveService,
+        configuration: ConfigurationService,
+      ) =>
+        new DeviceExportsService(
+          database,
+          cache,
+          exportFiles(
+            configuration.deployment?.artifacts.location ?? '',
+            (location) => createJobFileStore({ location }),
+          ),
+          jobStart,
+          drive,
+        ),
+      inject: [
+        DatabaseService,
+        CacheService,
+        JobStart,
+        DriveService,
+        ConfigurationService,
+      ],
+    },
     DeviceImportsService,
     DeviceImportExecuteService,
     DeviceUpdatesService,
@@ -105,7 +138,11 @@ import { DevicesService } from './devices.service';
     // factory builds its own loader, so the module needs no import from the jobs module.
     {
       provide: JobDetailReads,
-      useFactory: (database: DatabaseService, storage: StorageService) =>
+      useFactory: (
+        database: DatabaseService,
+        storage: StorageService,
+        configuration: ConfigurationService,
+      ) =>
         new JobDetailReads({
           database,
           loader: new JobDetailLoader({
@@ -113,8 +150,12 @@ import { DevicesService } from './devices.service';
             transaction: (run) => database.transaction((client) => run(client)),
             storage,
           }),
+          // The activity read attaches the export purpose from jobConfig (review R6), as the
+          // jobs module factory does for the same reader.
+          location: configuration.deployment?.artifacts.location ?? '',
+          store: (location) => createJobFileStore({ location }),
         }),
-      inject: [DatabaseService, StorageService],
+      inject: [DatabaseService, StorageService, ConfigurationService],
     },
   ],
   // One subscriber connection serves the devices stream and the jobs stream.

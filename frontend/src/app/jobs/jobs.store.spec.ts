@@ -4,7 +4,12 @@ import type { JobPerson, JobSummary } from '@campus/application-contracts';
 import { ASSET_ACTIONS } from '@campus/application-contracts';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { AuthStore } from '../auth.store';
-import { JOBS_PAGE_SIZE, JobsStore, jobsReadable } from './jobs.store';
+import {
+  JOBS_PAGE_SIZE,
+  JobsStore,
+  jobsActivityReadable,
+  jobsReadable,
+} from './jobs.store';
 import type { JobEventSource } from './jobs.store';
 
 const customerId = 'C0123456';
@@ -155,6 +160,17 @@ describe('jobsReadable', () => {
 
   it('shows Jobs to a jobs:manage holder', () => {
     expect(jobsReadable(auth([{ action: 'jobs:manage' }]))).toBe(true);
+  });
+
+  it('shows Jobs to a users:read holder', () => {
+    // Owner ruling 2026-12-13: a Users reader opens the Jobs entry, the list, and its own job.
+    expect(jobsReadable(auth([{ action: 'users:read' }]))).toBe(true);
+  });
+
+  it('keeps the activity menu on the Jobs gate', () => {
+    // The seen marker of that menu writes through cc.job_reader, so a Users reader stays out.
+    expect(jobsActivityReadable(auth([{ action: 'users:read' }]))).toBe(false);
+    expect(jobsActivityReadable(auth([{ action: 'jobs:read' }]))).toBe(true);
   });
 
   it('hides Jobs without either action', () => {

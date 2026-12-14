@@ -1,9 +1,13 @@
+import type { JobStepName } from '@campus/job-files';
 import type {
+  JobBatchSingleStep,
   JobCacheStep,
   JobExternalStep,
   JobItem,
   JobItemValue,
   JobStepArrays,
+  JobStepContext,
+  JobStepFiles,
   JobTypeDefinition,
 } from './job-types';
 
@@ -71,8 +75,30 @@ export function echoJobConfig(input: {
   };
 }
 
+/** One single step of the fixture: what `run` answers, and the received context. */
+export interface EchoSingle {
+  /** The answer of `run`. A formula receives the context and the job files. */
+  answer(
+    context: JobStepContext,
+    files: JobStepFiles,
+  ): Promise<JobStepArrays> | JobStepArrays;
+}
+
+/** The single steps of the fixture type (slice 9a scope item 1). */
+export interface EchoSingles {
+  readonly before?: readonly JobStepName[];
+  readonly after?: readonly JobStepName[];
+  readonly afterFor?: (
+    options: Readonly<Record<string, unknown>>,
+  ) => readonly JobStepName[];
+  readonly singles: Readonly<Partial<Record<JobStepName, EchoSingle>>>;
+}
+
 /** The fixture registry entry. A test creates one per run and passes it to the frame. */
-export function createEchoJobType(spy: EchoSpy): JobTypeDefinition {
+export function createEchoJobType(
+  spy: EchoSpy,
+  single?: EchoSingles,
+): JobTypeDefinition {
   const external: JobExternalStep = {
     rounds(items, options) {
       const requested = options['roundSize'];
@@ -120,12 +146,26 @@ export function createEchoJobType(spy: EchoSpy): JobTypeDefinition {
       return { success: applied, failure: [] } satisfies JobStepArrays;
     },
   };
+  const singleHandlers: Partial<Record<JobStepName, JobBatchSingleStep>> = {};
+  for (const [name, singleStep] of Object.entries(single?.singles ?? {}))
+    singleHandlers[name as JobStepName] = {
+      async run(context, files) {
+        return await singleStep.answer(context, files);
+      },
+    };
   return {
     type: ECHO_TYPE,
     dataKey: ECHO_DATA_KEY,
     steps: ['updateApiData', 'updateEntityCache'],
+    before: single?.before,
+    after: single?.after,
+    afterFor: single?.afterFor,
     resultStep: 'updateApiData',
-    handlers: { updateApiData: external, updateEntityCache: cache },
+    handlers: {
+      updateApiData: external,
+      updateEntityCache: cache,
+      ...singleHandlers,
+    },
   };
 }
 
