@@ -63,13 +63,24 @@ args=("$@")
 cmd="${args[0]:-}"
 sub="${args[1]:-}"
 
+# The fixture registry image starts an unused debug server on a fixed port 5001.
+# On this PC a Firebase emulator owns 127.0.0.1:5001, and a host-network
+# registry cannot bind it, so the registry exits. Disable that listener for the
+# registry image only. The fixture file stays unchanged.
+run_extra=()
+for value in "${args[@]}"; do
+  case "$value" in
+    registry@sha256:*|registry:*) run_extra=(-e REGISTRY_HTTP_DEBUG_ADDR=) ;;
+  esac
+done
+
 case "$cmd" in
   run|create)
-    exec "$real" "$cmd" "${labels[@]}" "${args[@]:1}"
+    exec "$real" "$cmd" "${labels[@]}" "${run_extra[@]}" "${args[@]:1}"
     ;;
   container)
     if [ "$sub" = "run" ] || [ "$sub" = "create" ]; then
-      exec "$real" container "$sub" "${labels[@]}" "${args[@]:2}"
+      exec "$real" container "$sub" "${labels[@]}" "${run_extra[@]}" "${args[@]:2}"
     fi
     exec "$real" "$@"
     ;;

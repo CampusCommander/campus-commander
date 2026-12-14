@@ -29,6 +29,10 @@
 #   `--add-host host.docker.internal:host-gateway`, because Docker Desktop host-network
 #   containers cannot reach published ports. The PostgreSQL port is published on all
 #   interfaces for that target so the bridge gateway works on Linux runners too.
+# - The fixture registry image starts an unused debug server on port 5001. A Firebase
+#   emulator owns 127.0.0.1:5001 on this PC, so a host-network registry exits. The shim
+#   disables that listener for the registry image only; api-e2e/registry-fixture.mjs stays
+#   unchanged.
 # - The three application-integration test steps take a per-host flock
 #   ($HOME/.cache/forgejo-ci/application-integration.lock). The all-Docker test chooses its
 #   public HTTPS port with a bind probe, then lets Docker bind it later. Two concurrent jobs
