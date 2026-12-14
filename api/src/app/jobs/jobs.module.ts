@@ -1,6 +1,7 @@
 import { Module } from '@nestjs/common';
 import { createJobFileStore } from '@campus/job-files';
 import { AuthModule } from '../auth/auth.module';
+import { CustomerTimeZoneService } from '../auth/customer-time-zone.service';
 import { CacheModule } from '../cache/cache.module';
 import { ConfigurationModule } from '../configuration/configuration.module';
 import { ConfigurationService } from '../configuration/configuration.service';
@@ -22,6 +23,8 @@ import { JobServiceModule } from './job-service.module';
 import { JobServiceProcess } from './job-service.process';
 import { JobSettingsController } from './job-settings.controller';
 import { JobSettingsService } from './job-settings.service';
+import { JobSchedulesController } from './job-schedules.controller';
+import { JobSchedulesService } from './job-schedules';
 import { JobsController } from './jobs.controller';
 import { JobsService } from './jobs.service';
 
@@ -39,7 +42,7 @@ import { JobsService } from './jobs.service';
     OrchestrationModule,
     StorageModule,
   ],
-  controllers: [JobsController, JobSettingsController],
+  controllers: [JobsController, JobSettingsController, JobSchedulesController],
   providers: [
     // The jobs reads take the job file store of the export detail, built as `JobStart` builds it
     // (design 5.1). The store opens a folder on its first use, so a missing root fails a detail
@@ -58,6 +61,17 @@ import { JobsService } from './jobs.service';
     },
     JobServiceProcess,
     JobSettingsService,
+    // The schedule routes of slice 11a. Each SQL writer decides the authority, and the service
+    // maps its refusal to one answer.
+    {
+      provide: JobSchedulesService,
+      useFactory: (
+        configuration: ConfigurationService,
+        database: DatabaseService,
+        timeZone: CustomerTimeZoneService,
+      ) => new JobSchedulesService(configuration, database, timeZone),
+      inject: [ConfigurationService, DatabaseService, CustomerTimeZoneService],
+    },
     // One loader serves the pipeline reads, the reconcile, and the route switch of this module.
     {
       provide: JobDetailLoader,
