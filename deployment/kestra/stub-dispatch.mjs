@@ -31,6 +31,9 @@ const scenarioOf = (jobId) =>
     steps: ['updateApiData'],
     itemsPerBatch: 2,
     delay: 120,
+    pollStep: undefined,
+    pollRounds: 0,
+    waitSeconds: 1,
   };
 
 /** How many times each (job, batch, step) call has arrived, so a scenario can name the first. */
@@ -70,6 +73,10 @@ async function answerJobStep(body) {
       answer: {
         batches: Array.from({ length: scenario.batches }, (_, index) => index),
         steps: scenario.steps,
+        // Card 6b: a type with a poll step answers its name here, and the flow holds none.
+        ...(scenario.pollStep === undefined
+          ? {}
+          : { pollStep: scenario.pollStep }),
       },
     };
   if (body.step === 'finalize')
@@ -78,9 +85,32 @@ async function answerJobStep(body) {
       answer: {
         status: body.failed === true ? 'failed' : 'completed',
         successCount: scenario.itemsPerBatch * scenario.batches,
-        failureCount: 0,
+        // A poll case can answer terminal failures, as an expired command job does.
+        failureCount: scenario.failureCount ?? 0,
       },
     };
+  // One poll round of the job flow (card 6b ruling 3). The scenario answers `done` after its
+  // number of rounds, and the round and attempt of the body stay in the record.
+  if (scenario.pollStep !== undefined && body.step === scenario.pollStep) {
+    const key = `${body.jobId}|poll|${body.round}`;
+    const arrived = (calls.get(key) ?? 0) + 1;
+    calls.set(key, arrived);
+    const retry =
+      scenario.pollFailRound === body.round &&
+      arrived <= (scenario.pollFailCalls ?? 1);
+    if (retry)
+      return {
+        status: 503,
+        answer: { reason: 'worker-unavailable' },
+      };
+    return {
+      status: 200,
+      answer: {
+        done: body.round >= (scenario.pollRounds ?? 0),
+        waitSeconds: scenario.waitSeconds ?? 1,
+      },
+    };
+  }
   // One batched step call.
   const fail = scenario.fail;
   const key = `${body.jobId}|${body.batch}|${body.step}`;

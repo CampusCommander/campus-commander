@@ -23,7 +23,6 @@ import {
 } from '@campus/application-contracts';
 import { AuthGuard, type AuthenticatedRequest } from '../auth/auth.guard';
 import { AuthService } from '../auth/auth.service';
-import { JobService } from '../jobs/job-service';
 import {
   COMMAND_PREVIEW_ACTION,
   COMMAND_PREVIEW_FAMILY,
@@ -91,7 +90,6 @@ export class DeviceCommandsController {
     private readonly devices: DevicesService,
     private readonly actions: DeviceActionsService,
     private readonly auth: AuthService,
-    private readonly jobs: JobService,
   ) {}
 
   private current(request: AuthenticatedRequest) {
@@ -179,11 +177,8 @@ export class DeviceCommandsController {
       actionAuthorizer(this.auth, request, current),
     );
     if (result.existing) response.status(200);
-    // After the commit, run the dispatcher (design section 4.1). A missed run repeats on the tick.
-    if (!result.existing)
-      await this.jobs
-        .dispatchBatches(current.customerId)
-        .catch(() => undefined);
+    // The start of a new-model command job ran inside the confirmation, after its commit (card
+    // 6b scope item 6). No dispatcher runs for this action.
     return result.receipt;
   }
 }

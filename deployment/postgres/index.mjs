@@ -143,7 +143,8 @@ export async function loadMigrations() {
       '042-job-start-cancel',
       '043-sync-by-id-jobs',
       '044-device-job-steps',
-      '045-job-schedules',
+      '045-device-command-jobs',
+      '046-job-schedules',
     ].map(async (id) => {
       const sql = await readFile(
         new URL(`./migrations/${id}.sql`, import.meta.url),
@@ -606,7 +607,7 @@ export async function migrate(client, { runtimeRole, migrations } = {}) {
         cc.apply_device_job_values(text,uuid,integer,jsonb),
         cc.link_device_write_job(uuid,uuid) TO ${role}`);
     }
-    if (migrations.some(({ id }) => id === '045-job-schedules')) {
+    if (migrations.some(({ id }) => id === '046-job-schedules')) {
       // Design section 14 slice 11a. The runtime role reads the customer time zone, saves it as a
       // platform administrator, and reads and writes one job schedule through the functions. It
       // holds no direct grant on either new table and no grant on the SQL answer helper.
