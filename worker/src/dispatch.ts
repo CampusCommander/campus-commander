@@ -11,7 +11,6 @@ import { userSyncRequestSchema } from './user-sync';
 import { DeviceImportError, deviceImportRequestSchema } from './device-import';
 import { userSchemaChangeRequestSchema } from './user-schema-change';
 import { jobBatchRequestSchema } from './job-batch-runner';
-import { jobBatchPollRequestSchema } from './job-batch-poll';
 import { jobBatchReconcileRequestSchema } from './job-batch-reconcile';
 import { JOB_STEP_NAMES } from '@campus/job-files';
 import {
@@ -429,37 +428,6 @@ export async function handleDeviceUpdateReconcileDispatch(
   return true;
 }
 
-/**
- * One poll run of one job batch (addendum section 6.6). Every fenced result and every GET answer
- * answers 200. The flow requires `batch`, so a body without a numeric one answers 400.
- */
-export async function handleDeviceCommandPollDispatch(
-  request: IncomingMessage,
-  response: ServerResponse,
-  context: DispatchContext,
-  google: GoogleWorker,
-): Promise<boolean> {
-  if (
-    request.method !== 'POST' ||
-    request.url !== '/dispatch/device-command-poll'
-  )
-    return false;
-  if (rejected(request, response, context)) return true;
-  try {
-    const input = jobBatchPollRequestSchema.parse(await readJson(request));
-    const answer = await google.runJobBatchPoll(input, context.signal);
-    respond(response, 200, {
-      executionId: input.executionId,
-      correlationId: input.correlationId,
-      status: answer.outcome,
-      ...answer,
-    });
-  } catch (error) {
-    respondUpdateError(response, error, 'device-command-poll-unavailable');
-  }
-  return true;
-}
-
 /** One job batch of the fan-out pipeline. Every runner outcome answers 200 with its `outcome`. */
 export async function handleJobBatchDispatch(
   request: IncomingMessage,
@@ -533,6 +501,18 @@ const jobStepBatchSchema = z.strictObject({
   attempt: z.number().int().min(0),
 });
 
+/**
+ * One poll round of one execution (card 6b scope item 1). The form holds the seven keys of the
+ * request only, so a body with an extra key answers 400 (guard G12).
+ */
+const jobStepPollSchema = z.strictObject({
+  step: z.enum(jobBatchedStepNames),
+  ...jobStepIdentity,
+  executionId: z.uuid(),
+  round: z.number().int().min(0),
+  attempt: z.number().int().min(0),
+});
+
 /** One body of `/dispatch/job-step`, in the form of its step (design 6.1, J8). */
 export function parseJobStepRequest(value: unknown): JobStepRequest {
   const envelope = jobStepEnvelopeSchema.safeParse(value);
@@ -545,7 +525,11 @@ export function parseJobStepRequest(value: unknown): JobStepRequest {
     case 'finalize':
       return jobStepFinalizeSchema.parse(value);
     default:
-      return jobStepBatchSchema.parse(value);
+      // A poll round carries `round` and no batch, so the batch form refuses it and the poll form
+      // refuses a batch (card 6b scope item 1).
+      return value !== null && typeof value === 'object' && 'round' in value
+        ? jobStepPollSchema.parse(value)
+        : jobStepBatchSchema.parse(value);
   }
 }
 

@@ -37,37 +37,6 @@ async function flow(name) {
   }
 }
 
-test('device_command_poll posts one worker request with the five inputs and the required batch', async () => {
-  const flowDefinition = await flow('device-command-poll.yaml');
-  assert.equal(flowDefinition.id, 'device_command_poll');
-  assert.equal(flowDefinition.namespace, 'campus.application');
-  assert.deepEqual(
-    flowDefinition.inputs.map((input) => input.id),
-    ['customerId', 'jobId', 'leaseId', 'correlationId', 'batch'],
-  );
-  // The batch names the job batch of a poll run, so the flow requires it (section 6.6).
-  assert.equal(flowDefinition.inputs[4].type, 'INT');
-  assert.equal(flowDefinition.inputs[4].required, undefined);
-  assert.equal(flowDefinition.concurrency, undefined);
-  assert.equal(flowDefinition.tasks.length, 1);
-  const [poll] = flowDefinition.tasks;
-  assert.equal(poll.id, 'poll');
-  assert.equal(poll.type, 'io.kestra.plugin.core.http.Request');
-  assert.equal(poll.method, 'POST');
-  assert.match(poll.uri, /\/dispatch\/device-command-poll$/);
-  assert.deepEqual(poll.retry, dispatchRetry);
-  for (const field of [
-    'executionId',
-    'customerId',
-    'jobId',
-    'leaseId',
-    'correlationId',
-    'batch',
-  ])
-    assert.match(poll.body, new RegExp(`"${field}"`), field);
-  assert.equal(flowDefinition.errors, undefined);
-});
-
 test('device_update_reconcile has one task and requires the batch and the verify attempt', async () => {
   const flowDefinition = await flow('device-update-reconcile.yaml');
   assert.equal(flowDefinition.id, 'device_update_reconcile');

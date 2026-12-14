@@ -542,8 +542,8 @@ export async function qualifyExportScope({
       correlation(),
       subject,
     ]);
-  // The new-model start of 045. Its SQL takes the device IDs of the request; the API turns the
-  // kept list into the keyed jobConfig items. The lead's condition on the 045 replacement of
+  // The new-model start of 046. Its SQL takes the device IDs of the request; the API turns the
+  // kept list into the keyed jobConfig items. The lead's condition on the 046 replacement of
   // `cc.create_job` needs the scoped and outside-scope answers of this suite on that function.
   const createNewSql =
     'SELECT cc.create_export_job($1::uuid,$2::integer,$3::text,$4::uuid,$5::text,$6::text,' +
@@ -737,7 +737,7 @@ export async function qualifyExportScope({
     await check(
       'P2b a device admin scoped to the export devices starts a device-export job and an admin outside the scope is refused',
       async () => {
-        // The lead's condition on the 045 replacement of `cc.create_job`: the 043 OU-scoped
+        // The lead's condition on the 046 replacement of `cc.create_job`: the 043 OU-scoped
         // coverage rule still admits a scoped device admin and refuses a caller with no coverage
         // for `devices:export`.
         const person = await scopedPerson('P2b person', [

@@ -143,7 +143,8 @@ export async function loadMigrations() {
       '042-job-start-cancel',
       '043-sync-by-id-jobs',
       '044-device-job-steps',
-      '045-export-jobs',
+      '045-device-command-jobs',
+      '046-export-jobs',
     ].map(async (id) => {
       const sql = await readFile(
         new URL(`./migrations/${id}.sql`, import.meta.url),
@@ -606,7 +607,7 @@ export async function migrate(client, { runtimeRole, migrations } = {}) {
         cc.apply_device_job_values(text,uuid,integer,jsonb),
         cc.link_device_write_job(uuid,uuid) TO ${role}`);
     }
-    if (migrations.some(({ id }) => id === '045-export-jobs')) {
+    if (migrations.some(({ id }) => id === '046-export-jobs')) {
       // Design 6.2 step 0, slice 9a scope items 5 and 7. The runtime role admits one export job,
       // records its cancel (with the Sheet refusal), reads one execution for the file route, and
       // removes an accepted row that a definite start refusal left (owner answer 3). The export

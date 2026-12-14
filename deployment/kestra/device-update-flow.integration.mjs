@@ -22,7 +22,7 @@ import { kestraImage, postgresImage } from '../profiles/all-docker/render.mjs';
 const flows = [
   'device-update-reconcile.yaml',
   'job-batch.yaml',
-  'device-command-poll.yaml',
+  'job-execution-poll.yaml',
   'job-execution-batch.yaml',
   'job-execution.yaml',
 ];
@@ -448,74 +448,6 @@ test('Kestra runs job_batch with the seven inputs and no item data', async () =>
       executionId,
       dispatchRequests: dispatches.length,
     })}\n`,
-  );
-});
-
-test('Kestra runs device_command_poll with a batch and no item data', async () => {
-  assert.ok(fixture, 'The Kestra fixture did not start.');
-  const jobId = randomUUID();
-  const leaseId = randomUUID();
-  const correlationId = randomUUID();
-  const recordsBefore = (await fixture.records()).length;
-  const executionId = await fixture.start('device_command_poll', {
-    customerId: 'C0123456',
-    jobId,
-    leaseId,
-    correlationId,
-    batch: 6,
-  });
-  await fixture.waitForState(executionId, 'SUCCESS');
-  const records = (await fixture.records()).slice(recordsBefore);
-  const dispatches = records.filter(
-    (record) => record.path === '/dispatch/device-command-poll',
-  );
-  assert.equal(dispatches.length, 1, 'One execution posts one poll request.');
-  const [dispatch] = dispatches;
-  assert.equal(dispatch.method, 'POST');
-  assert.equal(dispatch.status, 200);
-  assert.equal(dispatch.body.executionId, executionId);
-  assert.equal(dispatch.body.customerId, 'C0123456');
-  assert.equal(dispatch.body.jobId, jobId);
-  assert.equal(dispatch.body.leaseId, leaseId);
-  assert.equal(dispatch.body.correlationId, correlationId);
-  // The INT input reaches the worker as a JSON number.
-  assert.equal(dispatch.body.batch, 6);
-  // The flow carries identities only (rule J8).
-  assert.deepEqual(Object.keys(dispatch.body).sort(), [
-    'batch',
-    'correlationId',
-    'customerId',
-    'executionId',
-    'jobId',
-    'leaseId',
-  ]);
-  process.stdout.write(
-    `${JSON.stringify({
-      scenario: 'device_command_poll',
-      executionId,
-      dispatchRequests: dispatches.length,
-    })}\n`,
-  );
-});
-
-test('a poll start without a batch is refused at the flow input', async () => {
-  assert.ok(fixture, 'The Kestra fixture did not start.');
-  const recordsBefore = (await fixture.records()).length;
-  const response = await fixture.startRefused('device_command_poll', {
-    customerId: 'C0123456',
-    jobId: randomUUID(),
-    leaseId: randomUUID(),
-    correlationId: randomUUID(),
-  });
-  const detail = await response.text();
-  assert.ok(
-    response.status >= 400 && response.status < 500,
-    `A poll start without a batch answers a refusal.\n${response.status} ${detail}`,
-  );
-  assert.equal(
-    (await fixture.records()).slice(recordsBefore).length,
-    0,
-    'A refused start sends no dispatch request.',
   );
 });
 
@@ -1072,4 +1004,266 @@ test('a changed pool reaches a running job and a queued execution', async () => 
   assert.equal(firstCalls.length, 12);
   assert.equal(thirdCalls.length, 6);
   assert.equal(fourthCalls.length, 3);
+});
+
+test('job_execution_poll runs three rounds and waits the answer of each', async () => {
+  assert.ok(fixture, 'The Kestra fixture did not start.');
+  const jobId = randomUUID();
+  const correlationId = randomUUID();
+  await fixture.scenario(jobId, {
+    batches: 1,
+    steps: ['issueCommands'],
+    pollStep: 'pollCommands',
+    pollRounds: 2,
+    waitSeconds: 1,
+    itemsPerBatch: 2,
+  });
+  const recordsBefore = (await fixture.records()).length;
+  const executionId = await fixture.start('job_execution_poll', {
+    customerId: 'C0123456',
+    jobId,
+    correlationId,
+  });
+  await fixture.waitForState(executionId, 'SUCCESS');
+  const records = (await fixture.records()).slice(recordsBefore);
+  const steps = records.filter(
+    (record) => record.path === '/dispatch/job-step',
+  );
+  const begin = steps.find((record) => record.body?.step === 'begin');
+  const split = steps.find((record) => record.body?.step === 'split');
+  const issue = steps.find((record) => record.body?.step === 'issueCommands');
+  const polls = steps.filter((record) => record.body?.step === 'pollCommands');
+  const finalize = steps.find((record) => record.body?.step === 'finalize');
+  assert.ok(begin && split && issue && finalize, JSON.stringify(steps));
+  // Card 6b ruling 3: the split answer names the poll step, and the flow holds no step name.
+  assert.equal(split.answer.pollStep, 'pollCommands');
+  assert.deepEqual(split.answer.steps, ['issueCommands']);
+  // The issue subflow holds the application execution ID, not the Kestra one.
+  assert.equal(issue.body.executionId, begin.answer.executionId);
+  // Ruling 3: one poll round per loop iteration, and the round is `taskrun.iteration`.
+  assert.deepEqual(
+    polls.map((record) => record.body.round),
+    [0, 1, 2],
+  );
+  // G8: the first Kestra attempt of each round is 0.
+  assert.deepEqual(
+    polls.map((record) => record.body.attempt),
+    [0, 0, 0],
+  );
+  assert.deepEqual(
+    polls.map((record) => record.answer.done),
+    [false, false, true],
+  );
+  // Ruling 4: the Pause took its `waitSeconds` from the worker answer, so the rounds are one
+  // second apart. The spike measured the PT1M default of `checkFrequency.interval`; the wait
+  // here is the answer's own 1 s.
+  for (let index = 1; index < polls.length; index += 1) {
+    const wait = polls[index].startedAt - polls[index - 1].endedAt;
+    assert.ok(wait >= 900, `The pause waited ${wait} ms, not one second.`);
+  }
+  assert.equal(finalize.answer.status, 'completed');
+  assert.equal(finalize.body.failed, undefined);
+});
+
+test('a retried poll task keeps its round, and the round alone separates the rounds', async () => {
+  assert.ok(fixture, 'The Kestra fixture did not start.');
+  const jobId = randomUUID();
+  await fixture.scenario(jobId, {
+    batches: 1,
+    steps: ['issueCommands'],
+    pollStep: 'pollCommands',
+    pollRounds: 1,
+    waitSeconds: 1,
+    pollFailRound: 0,
+    pollFailCalls: 1,
+  });
+  const recordsBefore = (await fixture.records()).length;
+  const executionId = await fixture.start('job_execution_poll', {
+    customerId: 'C0123456',
+    jobId,
+    correlationId: randomUUID(),
+  });
+  await fixture.waitForState(executionId, 'SUCCESS');
+  const records = (await fixture.records()).slice(recordsBefore);
+  const polls = records.filter(
+    (record) =>
+      record.path === '/dispatch/job-step' &&
+      record.body?.step === 'pollCommands',
+  );
+  // The failed round repeats with the same `taskrun.iteration`. The lane shows that
+  // `taskrun.attemptsCount` stays 0 for the Request retry on 1.3.37, so the attempt component of
+  // the claim stays 0 within one round; the round component alone rises, and a released claim is
+  // taken back by the recover call.
+  assert.deepEqual(
+    polls.map((record) => [record.body.round, record.body.attempt]),
+    [
+      [0, 0],
+      [0, 0],
+      [1, 0],
+    ],
+  );
+  assert.deepEqual(
+    polls.map((record) => record.status),
+    [503, 200, 200],
+  );
+});
+
+test('job_execution_poll of an expired job answers done at once and finalizes with failures', async () => {
+  assert.ok(fixture, 'The Kestra fixture did not start.');
+  const jobId = randomUUID();
+  await fixture.scenario(jobId, {
+    batches: 1,
+    steps: ['issueCommands'],
+    pollStep: 'pollCommands',
+    pollRounds: 0,
+    waitSeconds: 1,
+    itemsPerBatch: 0,
+    failureCount: 2,
+  });
+  const recordsBefore = (await fixture.records()).length;
+  const executionId = await fixture.start('job_execution_poll', {
+    customerId: 'C0123456',
+    jobId,
+    correlationId: randomUUID(),
+  });
+  await fixture.waitForState(executionId, 'SUCCESS');
+  const records = (await fixture.records()).slice(recordsBefore);
+  const steps = records.filter(
+    (record) => record.path === '/dispatch/job-step',
+  );
+  const polls = steps.filter((record) => record.body?.step === 'pollCommands');
+  // The frame answers done on its first call, so the loop runs one round.
+  assert.equal(polls.length, 1);
+  assert.equal(polls[0].answer.done, true);
+  const finalize = steps.find((record) => record.body?.step === 'finalize');
+  assert.equal(finalize.answer.status, 'completed');
+  assert.equal(finalize.answer.failureCount, 2);
+});
+
+test('a cancel during the polls keeps the loop until the worker answers done', async () => {
+  assert.ok(fixture, 'The Kestra fixture did not start.');
+  const jobId = randomUUID();
+  const base = {
+    batches: 1,
+    steps: ['issueCommands'],
+    pollStep: 'pollCommands',
+    pollRounds: 100,
+    waitSeconds: 1,
+  };
+  await fixture.scenario(jobId, base);
+  const recordsBefore = (await fixture.records()).length;
+  const executionId = await fixture.start('job_execution_poll', {
+    customerId: 'C0123456',
+    jobId,
+    correlationId: randomUUID(),
+  });
+  // Wait until the loop reaches its first wait. A cancel does not kill the flow: the issued
+  // commands still need their polls, and the worker alone decides when the loop ends (ruling 8).
+  let polls = 0;
+  for (let attempt = 0; attempt < 240 && polls === 0; attempt += 1) {
+    const records = (await fixture.records()).slice(recordsBefore);
+    polls = records.filter(
+      (record) =>
+        record.path === '/dispatch/job-step' &&
+        record.body?.step === 'pollCommands',
+    ).length;
+    if (polls === 0) await delay(250);
+  }
+  assert.ok(polls > 0, 'The poll loop started.');
+  // The next answer ends the job, as the frame does once every issued item is cancelled.
+  await fixture.scenario(jobId, {
+    ...base,
+    pollRounds: 1,
+    failureCount: 1,
+  });
+  await fixture.waitForState(executionId, 'SUCCESS');
+  const records = (await fixture.records()).slice(recordsBefore);
+  const steps = records.filter(
+    (record) => record.path === '/dispatch/job-step',
+  );
+  const pollRecords = steps.filter(
+    (record) => record.body?.step === 'pollCommands',
+  );
+  // The flow polled again after the cancel and ended on the worker's done answer.
+  assert.ok(pollRecords.length >= 2, 'The loop polled after the cancel.');
+  assert.equal(pollRecords.at(-1).answer.done, true);
+  const finalize = steps.find((record) => record.body?.step === 'finalize');
+  assert.equal(finalize.answer.status, 'completed');
+  assert.equal(finalize.answer.failureCount, 1);
+});
+
+test('a polling job holds no batch slot while a second job runs in a pool of one', async () => {
+  assert.ok(fixture, 'The Kestra fixture did not start.');
+  // Card 6b ruling 2: the poll loop sits outside the install pool. The API writes the
+  // "Parallel batches" setting into the batch flow, so the test sets that flow to one.
+  const original = await flowSource('job-execution-batch.yaml');
+  const one = original.replace(/limit: 3/, 'limit: 1');
+  assert.notEqual(one, original);
+  await fixture.uploadText(one);
+  try {
+    const polledJob = randomUUID();
+    const batchJob = randomUUID();
+    await fixture.scenario(polledJob, {
+      batches: 1,
+      steps: ['issueCommands'],
+      pollStep: 'pollCommands',
+      pollRounds: 3,
+      waitSeconds: 2,
+    });
+    await fixture.scenario(batchJob, {
+      batches: 1,
+      steps: ['updateApiData'],
+      delay: 1_000,
+    });
+    const recordsBefore = (await fixture.records()).length;
+    const polledExecution = await fixture.start('job_execution_poll', {
+      customerId: 'C0123456',
+      jobId: polledJob,
+      correlationId: randomUUID(),
+    });
+    // Wait until the polling job is inside its poll loop, holding no batch slot.
+    let polled = false;
+    for (let attempt = 0; attempt < 240 && !polled; attempt += 1) {
+      const records = (await fixture.records()).slice(recordsBefore);
+      polled = records.some(
+        (record) =>
+          record.path === '/dispatch/job-step' &&
+          record.body?.step === 'pollCommands',
+      );
+      if (!polled) await delay(250);
+    }
+    assert.ok(polled, 'The polling job reached its first poll.');
+    const batchExecution = await fixture.start('job_execution', {
+      customerId: 'C0123456',
+      jobId: batchJob,
+      correlationId: randomUUID(),
+    });
+    await fixture.waitForState(batchExecution, 'SUCCESS');
+    await fixture.waitForState(polledExecution, 'SUCCESS');
+    const records = (await fixture.records()).slice(recordsBefore);
+    const stepOf = (job) =>
+      records.filter(
+        (record) =>
+          record.path === '/dispatch/job-step' && record.body?.jobId === job,
+      );
+    const pollRecords = stepOf(polledJob);
+    const batchRecords = stepOf(batchJob);
+    const firstPoll = pollRecords.find(
+      (record) => record.body?.step === 'pollCommands',
+    );
+    const batchStep = batchRecords.find(
+      (record) => record.body?.step === 'updateApiData',
+    );
+    const polledFinalize = pollRecords.find(
+      (record) => record.body?.step === 'finalize',
+    );
+    assert.ok(batchStep && polledFinalize, JSON.stringify(records));
+    // The second job ran while the first waited for its devices, so the poll holds no slot.
+    assert.ok(
+      batchStep.startedAt < polledFinalize.startedAt,
+      'The second job ran after the polling job ended.',
+    );
+  } finally {
+    await fixture.uploadText(original);
+  }
 });

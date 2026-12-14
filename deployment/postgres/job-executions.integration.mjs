@@ -2751,9 +2751,9 @@ export async function qualifyJobExecutions({ runtime, migrator }) {
         await grant(requester, 'devices:write');
         await grant(requester, 'devices:read');
         const before = await jobCount();
-        // Slice 6a registers `deviceStatus` in `cc.job_type_kinds` (migration 044), so the refusal
-        // list holds the types that no family owns yet.
-        for (const type of ['deviceCommand', 'device-export', 'DeviceUpdate']) {
+        // Slices 6a and 6b register `deviceStatus` and `deviceCommand` in `cc.job_type_kinds`
+        // (migrations 044 and 045), so the refusal list holds the types that no family owns yet.
+        for (const type of ['device-export', 'DeviceUpdate', 'device-import']) {
           await rejectDetail(createJob({ type }), 'job-type-unavailable');
         }
         assert.equal(
@@ -2763,17 +2763,27 @@ export async function qualifyJobExecutions({ runtime, migrator }) {
         );
         const rows = await admin(
           `SELECT count(*)::int AS n FROM cc.jobs
-            WHERE type IS NOT NULL AND type NOT IN ('deviceUpdate','deviceStatus','deviceExport')`,
+            WHERE type IS NOT NULL AND type NOT IN ('deviceUpdate','deviceStatus','deviceCommand','deviceExport')`,
         );
         assert.equal(rows[0].n, 0, 'no other type reaches a job row');
-        // The rows are those that the API registers: the write type of slice 6, the two sync
-        // types of slice 7a, and the export type of slice 9a.
+        // The rows are those that the API registers: the device write and command types of slice
+        // 6, the sync types of slice 7a, and the export type of slice 9a.
         const kinds = await admin(
           'SELECT type,kind,entity_type,display_prefix,start_permissions,cancel_permission,coverage_action FROM cc.job_type_kinds ORDER BY type',
         );
         assert.deepEqual(kinds, [
           {
-            // Slice 9a registers the export type (migration 045).
+            // Slice 6b registers the command type (migration 045).
+            type: 'deviceCommand',
+            kind: 'device-command',
+            entity_type: 'device',
+            display_prefix: 'CMD',
+            start_permissions: ['devices:bulk-actions'],
+            cancel_permission: 'jobs:manage',
+            coverage_action: 'devices:read',
+          },
+          {
+            // Slice 9a registers the export type (migration 046).
             type: 'deviceExport',
             kind: 'device-export',
             entity_type: 'device',

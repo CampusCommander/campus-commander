@@ -42,10 +42,35 @@ export function finishedFailure(
         : 'request-failed';
 }
 
-/** The two arrays of one batchResults file (design 5.5). */
+/**
+ * The arrays of one batchResults file (design 5.5). The optional third array holds the items that
+ * wait for their polls, which only a command issue step writes (design 5.5, ruling Q8; card 6b
+ * scope item 1). A step without it keeps the two-array file of slice 4.
+ */
 export interface JobStepArrays {
   success: JobItem[];
   failure: JobItem[];
+  issued?: JobItem[];
+}
+
+/**
+ * The durable journal of one external round (review round 1, R1). The frame writes each entry
+ * once, before a request leaves or as its answer arrives, so a retry of a non-idempotent step can
+ * settle what already left instead of sending it again.
+ */
+export interface JobStepJournal {
+  /** The sends and the answers recorded for this round, in write order. */
+  read(): Promise<JobStepJournalSnapshot>;
+  /** Record the request IDs that are about to leave the worker. */
+  sent(ids: readonly string[]): Promise<void>;
+  /** Record one answered item with the value of its answer. */
+  answered(deviceId: string, value: JobItemValue): Promise<void>;
+}
+
+/** The recorded sends and answers of one round. An ID in `sent` without an answer is uncertain. */
+export interface JobStepJournalSnapshot {
+  readonly sent: ReadonlySet<string>;
+  readonly answers: ReadonlyMap<string, JobItemValue>;
 }
 
 /** What one handler call receives. Each log line of the step carries the correlation ID. */
@@ -69,6 +94,11 @@ export interface JobStepContext {
   readonly cancelRequested?: boolean;
   /** The jobConfig `options` of the type. A batch file never copies them (design 5.4). */
   readonly options: Readonly<Record<string, unknown>>;
+  /**
+   * The write-ahead journal of this round, for a step whose send is not idempotent (review round
+   * 1, R1). A step without a journal sends through the frame's after-the-fact round file only.
+   */
+  readonly journal?: JobStepJournal;
   readonly signal: AbortSignal;
   log(message: string): void;
 }
@@ -152,6 +182,27 @@ export interface JobSingleStep {
   run(context: JobStepContext, files: JobStepFiles): Promise<JobStepArrays>;
 }
 
+/**
+ * One step that polls its input to its end in a Kestra loop (design 6.2 step 2, ruling Q10; card 6b
+ * scope item 1). The frame calls it once per loop round for each open batch of the execution.
+ */
+export interface JobPollStep {
+  /** The step whose batchResults file holds the items to poll. */
+  readonly input: JobStepName;
+  /**
+   * Poll one batch. The answer holds every entity ID of the input exactly once, as the verify step
+   * answers, and it keeps the items that still wait in the `issued` array. A due item reads Google;
+   * an item past its deadline settles without a read (guard G4).
+   */
+  poll(state: JobStepArrays, context: JobPollContext): Promise<JobStepArrays>;
+}
+
+/** What one poll call of one batch receives. `round` rises with each loop round of the flow. */
+export interface JobPollContext extends JobStepContext {
+  /** The zero-based round of the flow, so a handler can name its own schedule. */
+  readonly round: number;
+}
+
 /** One batchResults file of one step, or null when that step wrote none. */
 export type JobStepFileReader = (
   step: JobStepName,
@@ -188,7 +239,8 @@ export type JobStepHandler =
   | JobExternalStep
   | JobCacheStep
   | JobVerifyStep
-  | JobSingleStep;
+  | JobSingleStep
+  | JobPollStep;
 
 /**
  * One job type of the frame. `steps` holds the batched steps, not `begin`, `split`, or `finalize`.
@@ -218,6 +270,11 @@ export interface JobTypeDefinition {
   readonly afterFor?: (
     options: Readonly<Record<string, unknown>>,
   ) => readonly JobStepName[];
+  /**
+   * The poll step of the type, when it holds one (design 6.2, ruling Q10). It runs in the job flow
+   * after every batch, so it is no member of the `steps` answer of `split` (card 6b ruling 2).
+   */
+  readonly pollStep?: JobStepName;
   /** The step whose batchResults files `finalize` concatenates into results.json. */
   readonly resultStep: JobStepName;
   /**

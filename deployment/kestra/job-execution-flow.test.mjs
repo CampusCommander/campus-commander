@@ -278,7 +278,11 @@ test('job_execution finalizes on both ends and holds no finally block', async ()
 });
 
 test('neither flow holds a step list, a job type name, or a computed failure', async () => {
-  for (const name of ['job-execution.yaml', 'job-execution-batch.yaml']) {
+  for (const name of [
+    'job-execution.yaml',
+    'job-execution-batch.yaml',
+    'job-execution-poll.yaml',
+  ]) {
     const { definition, source } = await flow(name);
     // A step name of design 7.1 reaches a flow only through the split answer.
     for (const step of [
@@ -322,4 +326,108 @@ test('neither flow holds a step list, a job type name, or a computed failure', a
           `${name} computes the failed value`,
         );
   }
+});
+
+test('job_execution_poll declares the poll shape of a command job', async () => {
+  const { definition } = await flow('job-execution-poll.yaml');
+  assert.equal(definition.id, 'job_execution_poll');
+  assert.equal(definition.namespace, 'campus.application');
+  assert.deepEqual(
+    definition.inputs.map((input) => [input.id, input.type]),
+    jobInputs,
+  );
+  // The order of card 6b ruling 1: begin, the issue batches, one poll loop, finalize.
+  assert.deepEqual(
+    definition.tasks.map((task) => task.id),
+    ['begin', 'split', 'issue', 'poll', 'finalize'],
+  );
+  // The poll loop holds no batch slot, so the job flow holds no flow-level pool either.
+  assert.equal(definition.concurrency, undefined);
+});
+
+test('job_execution_poll issues through the batch pool and the split answer', async () => {
+  const { definition } = await flow('job-execution-poll.yaml');
+  const [begin, split, issue] = definition.tasks;
+  assertRequestForm(begin);
+  assertRequestForm(split);
+  assert.deepEqual(bodyKeys(begin), bodies.begin);
+  assert.deepEqual(bodyKeys(split), bodies.split);
+  assert.match(begin.body, /"kestraExecutionId":\s*execution\.id/);
+  assert.match(split.body, /"executionId":\s*fromJson\(outputs\.begin\.body\)/);
+  assert.equal(issue.type, 'io.kestra.plugin.core.flow.ForEach');
+  assert.equal(issue.values, '{{ fromJson(outputs.split.body).batches }}');
+  // G7: the per-job limit of Q6.
+  assert.equal(issue.concurrencyLimit, 2);
+  const [batch] = issue.tasks;
+  assert.equal(batch.type, 'io.kestra.plugin.core.flow.Subflow');
+  assert.equal(batch.flowId, 'job_execution_batch');
+  assert.equal(batch.wait, true);
+  assert.equal(batch.transmitFailed, true);
+  assert.deepEqual(Object.keys(batch.inputs), [
+    'customerId',
+    'jobId',
+    'correlationId',
+    'executionId',
+    'batch',
+    'steps',
+  ]);
+  assert.match(batch.inputs.executionId, /fromJson\(outputs\.begin\.body\)/);
+  assert.match(batch.inputs.batch, /taskrun\.value/);
+  assert.match(batch.inputs.steps, /fromJson\(outputs\.split\.body\)\.steps/);
+});
+
+test('job_execution_poll loops on the answer done flag with the wait of the answer', async () => {
+  const { definition } = await flow('job-execution-poll.yaml');
+  const poll = definition.tasks[3];
+  assert.equal(poll.type, 'io.kestra.plugin.core.flow.LoopUntil');
+  // G10: the loop reads the `done` flag of the answer only.
+  assert.equal(poll.condition, '{{ fromJson(outputs.pollRound.body).done }}');
+  // Ruling 4: the smallest interval the pinned image accepts and the 31-day bound.
+  assert.equal(poll.checkFrequency.interval, 'PT1S');
+  assert.equal(poll.checkFrequency.maxDuration, 'P31DT1H');
+  assert.equal(poll.failOnMaxReached, true);
+  assert.equal(poll.tasks.length, 2);
+  const [round, wait] = poll.tasks;
+  assertRequestForm(round);
+  assert.equal(round.id, 'pollRound');
+  // The poll step name arrives in the split answer, so the flow names no step (guard G10).
+  assert.deepEqual(bodyKeys(round), [
+    'step',
+    'customerId',
+    'jobId',
+    'correlationId',
+    'executionId',
+    'round',
+    'attempt',
+  ]);
+  assert.match(
+    round.body,
+    /"step":\s*fromJson\(outputs\.split\.body\)\.pollStep/,
+  );
+  // G8: the round is the loop iteration and the attempt is the Kestra task attempt.
+  assert.match(round.body, /"round":\s*taskrun\.iteration/);
+  assert.match(round.body, /"attempt":\s*taskrun\.attemptsCount/);
+  // The wait of every round comes from the worker answer through a Pause (ruling 4, G11).
+  assert.equal(wait.id, 'wait');
+  assert.equal(wait.type, 'io.kestra.plugin.core.flow.Pause');
+  assert.equal(
+    wait.pauseDuration,
+    'PT{{ fromJson(outputs.pollRound.body).waitSeconds }}S',
+  );
+});
+
+test('job_execution_poll finalizes on both ends and holds no finally block', async () => {
+  const { definition, source } = await flow('job-execution-poll.yaml');
+  const finalize = definition.tasks[4];
+  assertRequestForm(finalize);
+  assert.deepEqual(bodyKeys(finalize), bodies.finalize);
+  assert.equal(bodyKeys(finalize).includes('failed'), false);
+  assert.equal(definition.errors.length, 1);
+  const [failed] = definition.errors;
+  assert.equal(failed.id, 'finalizeFailed');
+  assertRequestForm(failed);
+  assert.deepEqual(bodyKeys(failed), bodies.finalizeFailed);
+  assert.match(failed.body, /"failed":\s*true/);
+  assert.equal(definition.finally, undefined);
+  assert.equal(/\nfinally:/.test(source), false);
 });

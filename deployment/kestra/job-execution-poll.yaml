@@ -1,0 +1,185 @@
+id: job_execution_poll
+namespace: campus.application
+# One execution of a polling job type (design 6.2 and 7.2, card 6b scope item 3). Kestra holds the
+# orchestration only: the order, the parallel batches, the retries, the poll loop, the wait, and the
+# end branch. The worker holds every decision (decision B).
+#
+# The poll loop sits in the job flow, outside the batch pool, so a job that waits days for its
+# devices holds no batch slot (card 6b ruling 2). The flow reads two values of the poll answer only:
+# `done` for the loop condition and `waitSeconds` for the wait task (ruling 3). It holds no step
+# name and no type rule, because the `split` answer names the poll step (guard G10).
+inputs:
+  - id: customerId
+    type: STRING
+  - id: jobId
+    type: STRING
+  - id: correlationId
+    type: STRING
+tasks:
+  - id: begin
+    type: io.kestra.plugin.core.http.Request
+    uri: '{{ envs.cc_worker_base_url }}/dispatch/job-step'
+    method: POST
+    contentType: application/json
+    headers:
+      Authorization: "Bearer {{ secret('CC_WORKER_DISPATCH_TOKEN') }}"
+    body: |
+      {{ {
+        "step": "begin",
+        "customerId": inputs.customerId,
+        "jobId": inputs.jobId,
+        "correlationId": inputs.correlationId,
+        "kestraExecutionId": execution.id
+      } | json }}
+    timeout: PT1H
+    options:
+      timeout:
+        connectTimeout: PT3S
+        readIdleTimeout: PT1H
+    retry:
+      type: constant
+      interval: PT5S
+      maxAttempts: 3
+      warningOnRetry: false
+  - id: split
+    type: io.kestra.plugin.core.http.Request
+    uri: '{{ envs.cc_worker_base_url }}/dispatch/job-step'
+    method: POST
+    contentType: application/json
+    headers:
+      Authorization: "Bearer {{ secret('CC_WORKER_DISPATCH_TOKEN') }}"
+    body: |
+      {{ {
+        "step": "split",
+        "customerId": inputs.customerId,
+        "jobId": inputs.jobId,
+        "correlationId": inputs.correlationId,
+        "executionId": fromJson(outputs.begin.body).executionId
+      } | json }}
+    timeout: PT1H
+    options:
+      timeout:
+        connectTimeout: PT3S
+        readIdleTimeout: PT1H
+    retry:
+      type: constant
+      interval: PT5S
+      maxAttempts: 3
+      warningOnRetry: false
+  - id: issue
+    type: io.kestra.plugin.core.flow.ForEach
+    values: '{{ fromJson(outputs.split.body).batches }}'
+    # The per-job limit of design section 12 Q6 and eng-lead ruling 5.
+    concurrencyLimit: 2
+    tasks:
+      - id: batch
+        type: io.kestra.plugin.core.flow.Subflow
+        namespace: campus.application
+        flowId: job_execution_batch
+        wait: true
+        transmitFailed: true
+        inputs:
+          customerId: '{{ inputs.customerId }}'
+          jobId: '{{ inputs.jobId }}'
+          correlationId: '{{ inputs.correlationId }}'
+          executionId: '{{ fromJson(outputs.begin.body).executionId }}'
+          batch: '{{ taskrun.value }}'
+          steps: '{{ fromJson(outputs.split.body).steps | json }}'
+  - id: poll
+    type: io.kestra.plugin.core.flow.LoopUntil
+    # The condition reads the `done` flag of the poll answer only (card 6b ruling 3).
+    condition: '{{ fromJson(outputs.pollRound.body).done }}'
+    checkFrequency:
+      # The smallest interval the pinned image accepts (Kestra spike record S3).
+      interval: PT1S
+      # The 30-day watch window, the one-day expiry extension, and one 1-hour poll (ruling 4).
+      maxDuration: P31DT1H
+    # A loop that reaches its bound takes the `errors` branch below (ruling 4).
+    failOnMaxReached: true
+    tasks:
+      - id: pollRound
+        type: io.kestra.plugin.core.http.Request
+        uri: '{{ envs.cc_worker_base_url }}/dispatch/job-step'
+        method: POST
+        contentType: application/json
+        headers:
+          Authorization: "Bearer {{ secret('CC_WORKER_DISPATCH_TOKEN') }}"
+        body: |
+          {{ {
+            "step": fromJson(outputs.split.body).pollStep,
+            "customerId": inputs.customerId,
+            "jobId": inputs.jobId,
+            "correlationId": inputs.correlationId,
+            "executionId": fromJson(outputs.begin.body).executionId,
+            "round": taskrun.iteration,
+            "attempt": taskrun.attemptsCount
+          } | json }}
+        timeout: PT1H
+        options:
+          timeout:
+            connectTimeout: PT3S
+            readIdleTimeout: PT1H
+        retry:
+          type: constant
+          interval: PT5S
+          maxAttempts: 3
+          warningOnRetry: false
+      - id: wait
+        type: io.kestra.plugin.core.flow.Pause
+        # The wait comes from the worker answer, so the poll keeps today's 15-second to 1-hour
+        # schedule (card 6b ruling 4, guard G11).
+        pauseDuration: 'PT{{ fromJson(outputs.pollRound.body).waitSeconds }}S'
+  - id: finalize
+    type: io.kestra.plugin.core.http.Request
+    uri: '{{ envs.cc_worker_base_url }}/dispatch/job-step'
+    method: POST
+    contentType: application/json
+    headers:
+      Authorization: "Bearer {{ secret('CC_WORKER_DISPATCH_TOKEN') }}"
+    body: |
+      {{ {
+        "step": "finalize",
+        "customerId": inputs.customerId,
+        "jobId": inputs.jobId,
+        "correlationId": inputs.correlationId,
+        "executionId": fromJson(outputs.begin.body).executionId
+      } | json }}
+    timeout: PT1H
+    options:
+      timeout:
+        connectTimeout: PT3S
+        readIdleTimeout: PT1H
+    retry:
+      type: constant
+      interval: PT5S
+      maxAttempts: 3
+      warningOnRetry: false
+# The end branch of design 6.2 and eng-lead ruling 4. The flow holds an `errors` branch only: the
+# spike showed that a `finally` block adds no wait for the in-flight batches (record S1).
+errors:
+  - id: finalizeFailed
+    type: io.kestra.plugin.core.http.Request
+    uri: '{{ envs.cc_worker_base_url }}/dispatch/job-step'
+    method: POST
+    contentType: application/json
+    headers:
+      Authorization: "Bearer {{ secret('CC_WORKER_DISPATCH_TOKEN') }}"
+    body: |
+      {{ {
+        "step": "finalize",
+        "customerId": inputs.customerId,
+        "jobId": inputs.jobId,
+        "correlationId": inputs.correlationId,
+        "executionId": fromJson(outputs.begin.body).executionId,
+        "failed": true
+      } | json }}
+    timeout: PT1H
+    options:
+      timeout:
+        connectTimeout: PT3S
+        readIdleTimeout: PT1H
+    retry:
+      type: constant
+      interval: PT5S
+      maxAttempts: 3
+      warningOnRetry: false

@@ -227,12 +227,17 @@ export class OrchestrationService {
    * Start one execution of one job (design 6.2 and 6.4, slice 5 scope item 4). The batch flow
    * deploys first, so the job flow always finds its subflow. Both flows take the effective
    * "Parallel batches" setting in their concurrency fields.
+   *
+   * Card 6b adds the second job flow: a type whose steps end in a poll loop runs
+   * `job_execution_poll`. The workflow ID is one of the two names, and every other value refuses
+   * before any flow deploys (guard G13).
    */
   async startJobExecution(input: {
     customerId: string;
     jobId: string;
     correlationId: string;
     batchConcurrency: number;
+    workflow: 'job_execution' | 'job_execution_poll';
   }): Promise<string> {
     const values = z
       .strictObject({
@@ -241,6 +246,7 @@ export class OrchestrationService {
         correlationId: z.uuid(),
         // The settings bound of `cc.job_settings_valid` (migration 035).
         batchConcurrency: z.number().int().min(1).max(64),
+        workflow: z.enum(['job_execution', 'job_execution_poll']),
       })
       .parse(input);
     try {
@@ -249,17 +255,24 @@ export class OrchestrationService {
         'job_execution_batch',
         values.batchConcurrency,
       );
-      await this.deployFlow(
-        'job-execution.yaml',
-        'job_execution',
-        values.batchConcurrency,
-      );
+      if (values.workflow === 'job_execution_poll')
+        await this.deployFlow(
+          'job-execution-poll.yaml',
+          'job_execution_poll',
+          values.batchConcurrency,
+        );
+      else
+        await this.deployFlow(
+          'job-execution.yaml',
+          'job_execution',
+          values.batchConcurrency,
+        );
     } catch (error) {
       // Neither flow deployed, so the execution was never requested.
       throw new OrchestrationStartError(true, { cause: error });
     }
     try {
-      return await this.execute('job_execution', {
+      return await this.execute(values.workflow, {
         customerId: values.customerId,
         jobId: values.jobId,
         correlationId: values.correlationId,
@@ -331,35 +344,6 @@ export class OrchestrationService {
       operationNumber: String(values.operationNumber),
       verifyAttempt: values.verifyAttempt,
       batch: String(values.batch),
-      correlationId: values.correlationId,
-    });
-  }
-
-  /** Start the poll run of one awaiting-devices job batch (addendum section 6.6 step 4). */
-  async startJobBatchPoll(input: {
-    customerId: string;
-    jobId: string;
-    batch: number;
-    leaseId: string;
-    correlationId: string;
-  }): Promise<string> {
-    const values = z
-      .strictObject({
-        customerId: z.string().regex(/^[A-Za-z0-9_-]{1,128}$/),
-        jobId: z.uuid(),
-        /** The batch number runs from 0. The batch count is bounded by the planner. */
-        batch: z.number().int().min(0).max(99_999),
-        /** The poll attempt that the due call set. */
-        leaseId: z.uuid(),
-        correlationId: z.uuid(),
-      })
-      .parse(input);
-    await this.deployFlow('device-command-poll.yaml', 'device_command_poll');
-    return this.execute('device_command_poll', {
-      customerId: values.customerId,
-      jobId: values.jobId,
-      batch: String(values.batch),
-      leaseId: values.leaseId,
       correlationId: values.correlationId,
     });
   }
