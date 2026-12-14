@@ -57,7 +57,17 @@ it('does not move focus after a check from an earlier permission version', async
   expect(document.activeElement).toBe(input);
 });
 
-function diagnosticsPage(verified: readonly string[]) {
+/** The seconds of the three age lines, and the service health that G1 renders. */
+interface Ages {
+  observed: number | null;
+  retry: number;
+  checked: number;
+}
+
+function diagnosticsPage(
+  verified: readonly string[],
+  ages: Ages = { observed: null, retry: 0, checked: 0 },
+) {
   const health: GoogleHealth = {
     customerId: 'C0123456',
     generation: 1,
@@ -122,26 +132,34 @@ function diagnosticsPage(verified: readonly string[]) {
           capabilities: GOOGLE_CAPABILITIES,
           pending: () => false,
           expired: () => false,
-          retrySeconds: () => 0,
+          retrySeconds: () => ages.retry,
           canCheck: () => true,
           disabled: () => false,
           delegationHref: signal(href),
           verifiedScopes: () => verifiedScopes,
           result: (id: string) =>
             health.capabilities.find((item) => item.capability === id),
-          age: () => 0,
+          age: () => ages.checked,
           stale: () => false,
         },
       },
       {
         provide: DiagnosticsStore,
         useValue: {
-          health: signal(null),
+          health: signal(
+            ages.observed === null
+              ? null
+              : {
+                  status: 'ready' as const,
+                  observedAt: new Date().toISOString(),
+                  checks: [{ name: 'PostgreSQL', status: 'ready' as const }],
+                },
+          ),
           error: signal(null),
           refreshing: signal(false),
           running: signal(null),
           results: signal({}),
-          ageSeconds: () => 0,
+          ageSeconds: () => ages.observed ?? 0,
           stale: () => false,
           run: vi.fn(),
           refresh: vi.fn(),
@@ -208,6 +226,28 @@ it('lists the school OU scope before Google verifies it', () => {
     element.querySelector('pre[aria-label="Required Google capability scopes"]')
       ?.textContent,
   ).toContain('orgunit');
+});
+
+it('names one second beside each age line', () => {
+  const { element } = diagnosticsPage(
+    GOOGLE_CAPABILITIES.map((capability) => capability.id),
+    { observed: 1, retry: 1, checked: 1 },
+  );
+  const text = element.textContent!.replace(/\s+/g, ' ');
+  expect(text).toContain('Observed 1 second ago');
+  expect(text).toContain('Another check is available in 1 second.');
+  expect(text).toContain('Checked 1 second ago');
+});
+
+it('names two seconds with the plural noun on each age line', () => {
+  const { element } = diagnosticsPage(
+    GOOGLE_CAPABILITIES.map((capability) => capability.id),
+    { observed: 2, retry: 2, checked: 2 },
+  );
+  const text = element.textContent!.replace(/\s+/g, ' ');
+  expect(text).toContain('Observed 2 seconds ago');
+  expect(text).toContain('Another check is available in 2 seconds.');
+  expect(text).toContain('Checked 2 seconds ago');
 });
 
 it('names the four Google APIs and lists the eleven setup scopes including drive.file', () => {

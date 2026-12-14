@@ -3,6 +3,7 @@ import type {
   JobDisplayId,
   JobFailure,
 } from '@campus/application-contracts';
+import { countLabel } from '../count-label';
 import { formatTimestamp } from '../jobs/job-fields';
 import type { UpdateDeviceNote } from './device-update-messages';
 
@@ -166,7 +167,7 @@ export function exportFileFacts(file: {
 
 /** A file size in the mockup style: "7.8 KB". */
 export function fileSizeText(sizeBytes: number): string {
-  if (sizeBytes < 1024) return `${sizeBytes} bytes`;
+  if (sizeBytes < 1024) return countLabel(sizeBytes, 'byte', 'bytes');
   const kilobytes = sizeBytes / 1024;
   if (kilobytes < 1024)
     return `${kilobytes.toLocaleString('en-US', {

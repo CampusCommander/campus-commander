@@ -19,6 +19,7 @@ import {
   type UserPredicate,
 } from '@campus/application-contracts';
 import { topUnit } from '../access-scope/scoped-units';
+import { countLabel } from '../count-label';
 import {
   ADMIN_ROLE_LABELS,
   DATE_OPERATORS,
@@ -59,6 +60,7 @@ let nextId = 0;
   styleUrl: './user-filter.css',
 })
 export class UserFilter {
+  protected readonly countLabel = countLabel;
   readonly attributes = input<readonly UserAttributeColumn[]>([]);
   readonly orgUnits = input<readonly UserOrgUnit[]>([]);
   /** The person reads the users inside a scope, so the options start at the top unit. */

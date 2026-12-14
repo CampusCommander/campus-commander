@@ -1698,7 +1698,7 @@ describe('job detail fields', () => {
           hasNext: false,
         },
       ),
-    ).toBe('Rows 7–7 matching operations · 12 total');
+    ).toBe('Rows 7–7 matching operation · 12 total');
     expect(
       operationsFooter(current, {
         attention: false,
@@ -3022,5 +3022,150 @@ describe('the import job and the quota wait limit', () => {
     expect(canReconcile(reader(['devices:status']), current, disableRow)).toBe(
       false,
     );
+  });
+});
+
+/**
+ * The export line and the operations footer name the count beside their noun. One written row
+ * and one operation take the singular, and each "X of Y" text picks the noun from its total.
+ */
+describe('singular count nouns', () => {
+  const at = '2026-10-19T10:36:00.000Z';
+
+  const exportJob = (deviceCount: number, overrides: Partial<JobDetail> = {}) =>
+    job({
+      action: 'export-devices',
+      displayId: 'EXP-001',
+      status: 'completed',
+      scope: { kind: 'devices', deviceCount },
+      progress: progress({
+        total: deviceCount,
+        succeeded: deviceCount,
+        failed: 0,
+        unknown: 0,
+        pending: 0,
+      }),
+      exportSummary: { purpose: 'edit' },
+      latestActivity: {
+        at,
+        failed: { count: 0, operations: [] },
+        unknown: { count: 0, operations: [] },
+      },
+      ...overrides,
+    });
+
+  it('names one written row of a finished export', () => {
+    expect(latestActivityLine(exportJob(1))).toBe(
+      `${formatTime(at)} · 1 of 1 row written. The export file is ready.`,
+    );
+  });
+
+  it('keeps the plural noun for two written rows of a finished export', () => {
+    expect(latestActivityLine(exportJob(2))).toBe(
+      `${formatTime(at)} · 2 of 2 rows written. The export file is ready.`,
+    );
+  });
+
+  it('names one operation below an empty footer row', () => {
+    const one = job({
+      scope: { kind: 'devices', deviceCount: 1 },
+      progress: progress({
+        total: 1,
+        succeeded: 0,
+        failed: 0,
+        unknown: 0,
+        pending: 1,
+      }),
+    });
+    expect(
+      operationsFooter(one, {
+        attention: false,
+        pageIndex: 0,
+        pageSize: 6,
+        shown: 0,
+        hasNext: false,
+      }),
+    ).toBe('0 of 1 operation');
+    expect(
+      operationsFooter(one, {
+        attention: false,
+        pageIndex: 0,
+        pageSize: 6,
+        shown: 1,
+        hasNext: false,
+      }),
+    ).toBe('Rows 1–1 of 1 operation');
+  });
+
+  it('keeps the plural operation noun for a total of two', () => {
+    const two = job({
+      scope: { kind: 'devices', deviceCount: 2 },
+      progress: progress({
+        total: 2,
+        succeeded: 0,
+        failed: 0,
+        unknown: 0,
+        pending: 2,
+      }),
+    });
+    expect(
+      operationsFooter(two, {
+        attention: false,
+        pageIndex: 0,
+        pageSize: 6,
+        shown: 0,
+        hasNext: false,
+      }),
+    ).toBe('0 of 2 operations');
+    expect(
+      operationsFooter(two, {
+        attention: false,
+        pageIndex: 0,
+        pageSize: 6,
+        shown: 2,
+        hasNext: false,
+      }),
+    ).toBe('Rows 1–2 of 2 operations');
+  });
+
+  it('picks the operation noun from the total, not the shown rows', () => {
+    // The import job has no row total, so the attention footer names the matching rows alone.
+    const importJob = job({
+      action: 'apply-device-import',
+      scope: { kind: 'rows', deviceCount: 40 },
+      progress: progress({ total: 40, succeeded: 39, failed: 1, pending: 0 }),
+    });
+    expect(
+      operationsFooter(importJob, {
+        attention: true,
+        pageIndex: 0,
+        pageSize: 6,
+        shown: 1,
+        hasNext: false,
+      }),
+    ).toBe('Rows 1–1 matching operation');
+    expect(
+      operationsFooter(importJob, {
+        attention: true,
+        pageIndex: 0,
+        pageSize: 6,
+        shown: 2,
+        hasNext: false,
+      }),
+    ).toBe('Rows 1–2 matching operations');
+    // A later page keeps its range, and the noun follows the rows in the range.
+    const current = job({
+      scope: { kind: 'devices', deviceCount: 12 },
+      progress: progress({ total: 12, succeeded: 10, failed: 2, pending: 0 }),
+    });
+    expect(
+      operationsFooter(current, {
+        attention: true,
+        pageIndex: 1,
+        pageSize: 6,
+        shown: 1,
+        hasNext: false,
+      }),
+    ).toBe('Rows 7–7 matching operation · 12 total');
   });
 });
