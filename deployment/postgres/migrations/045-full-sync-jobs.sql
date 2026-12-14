@@ -505,11 +505,132 @@ BEGIN
 END;
 $$;
 
+-- Review round 4, R11. The applied ledger of one aggregate step. The ledger row and the entity
+-- write share one transaction, so a fault after the SQL commit keeps this execution's confirmed
+-- removal or battery write. The per-item evidence stays in the job files: the intent file names
+-- the proposed IDs or the battery values, and the ledger row names only the refusal delta (usually
+-- empty) or the written count. One row per slice, never one per entity, and the row ends with its
+-- execution step.
+CREATE TABLE cc.job_execution_slices (
+  execution_id uuid NOT NULL,
+  step_name text NOT NULL,
+  slice_key text NOT NULL CHECK(slice_key ~ '^(removal|battery):[0-9]+$'),
+  outcome jsonb NOT NULL,
+  applied_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+  PRIMARY KEY(execution_id,step_name,slice_key),
+  FOREIGN KEY(execution_id,step_name) REFERENCES cc.job_execution_steps(execution_id,step_name)
+    ON DELETE CASCADE
+);
+COMMENT ON TABLE cc.job_execution_slices IS
+  'One applied slice of an unbatched aggregate step. The row and the entity write commit together, so recovery reads the confirmed outcome instead of the current entity rows (review round 4, R11).';
+COMMENT ON COLUMN cc.job_execution_slices.outcome IS
+  'The refused IDs of a removal slice, or the written count of a battery slice. The per-item evidence stays in the job files.';
+
+-- The removal write and its ledger row in one transaction. A replay of the same slice answers the
+-- intent IDs that the committed write did not refuse, never a second delete and never a current
+-- presence test (review round 4, R11). The refused delta is the newer-presence fence of the soft
+-- delete, so a newer presence keeps its row and the ledger keeps that fact for a later recovery.
+CREATE FUNCTION cc.apply_full_sync_removals(p_customer text,p_execution uuid,p_step text,
+  p_slice integer,p_type text,p_ids jsonb,p_observed_at timestamptz) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,cc AS $$
+DECLARE existing jsonb; answer jsonb; refused jsonb;
+BEGIN
+  IF p_customer IS NULL OR p_execution IS NULL OR p_step IS NULL OR p_slice IS NULL OR
+      p_slice<0 OR p_type NOT IN ('device','user') OR
+      jsonb_typeof(p_ids) IS DISTINCT FROM 'array' OR jsonb_array_length(p_ids)>1000 OR
+      p_observed_at IS NULL THEN
+    RAISE EXCEPTION 'The full sync removal slice is invalid.' USING ERRCODE='22023';
+  END IF;
+  -- The customer fence comes before the ledger read and the entity write.
+  PERFORM 1 FROM cc.job_executions e JOIN cc.jobs j ON j.job_id=e.job_id
+    JOIN cc.job_execution_steps st ON st.execution_id=e.execution_id
+    WHERE e.execution_id=p_execution AND j.customer_id=p_customer AND st.step_name=p_step;
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'The execution step does not exist.' USING ERRCODE='22023';
+  END IF;
+  SELECT s.outcome INTO existing FROM cc.job_execution_slices s
+    WHERE s.execution_id=p_execution AND s.step_name=p_step AND
+      s.slice_key='removal:'||p_slice FOR UPDATE;
+  IF FOUND THEN
+    SELECT COALESCE(jsonb_agg(id ORDER BY id),'[]'::jsonb) INTO answer
+      FROM jsonb_array_elements_text(p_ids) id
+      WHERE NOT (COALESCE(existing->'refused','[]'::jsonb) @> jsonb_build_array(id));
+    RETURN jsonb_build_object('applied',true,'now',false,'removed',answer);
+  END IF;
+  answer:=CASE p_type WHEN 'device' THEN cc.soft_delete_devices(p_customer,p_ids,p_observed_at)
+    ELSE cc.soft_delete_users(p_customer,p_ids,p_observed_at) END;
+  SELECT COALESCE(jsonb_agg(id ORDER BY id),'[]'::jsonb) INTO refused
+    FROM jsonb_array_elements_text(p_ids) id
+    WHERE NOT (answer @> jsonb_build_array(id));
+  INSERT INTO cc.job_execution_slices(execution_id,step_name,slice_key,outcome)
+    VALUES(p_execution,p_step,'removal:'||p_slice,jsonb_build_object('refused',refused));
+  RETURN jsonb_build_object('applied',true,'now',true,'removed',answer);
+END;
+$$;
+
+-- The battery write and its ledger row in one transaction. A replay answers the stored count and
+-- writes nothing, so a later observation can neither repeat this write nor replace its outcome
+-- (review round 4, R11).
+CREATE FUNCTION cc.apply_full_sync_batteries(p_customer text,p_execution uuid,p_step text,
+  p_slice integer,p_batteries jsonb) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,cc AS $$
+DECLARE existing jsonb; written integer;
+BEGIN
+  IF p_customer IS NULL OR p_execution IS NULL OR p_step IS NULL OR p_slice IS NULL OR
+      p_slice<0 OR jsonb_typeof(p_batteries) IS DISTINCT FROM 'array' OR
+      jsonb_array_length(p_batteries)>1000 THEN
+    RAISE EXCEPTION 'The full sync battery slice is invalid.' USING ERRCODE='22023';
+  END IF;
+  PERFORM 1 FROM cc.job_executions e JOIN cc.jobs j ON j.job_id=e.job_id
+    JOIN cc.job_execution_steps st ON st.execution_id=e.execution_id
+    WHERE e.execution_id=p_execution AND j.customer_id=p_customer AND st.step_name=p_step;
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'The execution step does not exist.' USING ERRCODE='22023';
+  END IF;
+  SELECT s.outcome INTO existing FROM cc.job_execution_slices s
+    WHERE s.execution_id=p_execution AND s.step_name=p_step AND
+      s.slice_key='battery:'||p_slice FOR UPDATE;
+  IF FOUND THEN
+    RETURN jsonb_build_object('applied',true,'now',false,'written',
+      COALESCE((existing->>'written')::integer,0));
+  END IF;
+  written:=cc.upsert_device_batteries(p_customer,p_batteries);
+  INSERT INTO cc.job_execution_slices(execution_id,step_name,slice_key,outcome)
+    VALUES(p_execution,p_step,'battery:'||p_slice,jsonb_build_object('written',written));
+  RETURN jsonb_build_object('applied',true,'now',true,'written',written);
+END;
+$$;
+
+-- The applied ledger of one step, keyed by `removal:<slice>` and `battery:<slice>`. The errors
+-- branch composes an interrupted step from it without a write and without a current-row test.
+CREATE FUNCTION cc.read_job_execution_slices(p_customer text,p_execution uuid,p_step text)
+RETURNS jsonb
+LANGUAGE plpgsql STABLE SECURITY DEFINER SET search_path=pg_catalog,cc AS $$
+DECLARE slices jsonb;
+BEGIN
+  IF p_customer IS NULL OR p_execution IS NULL OR p_step IS NULL THEN
+    RAISE EXCEPTION 'The execution slice request is invalid.' USING ERRCODE='22023';
+  END IF;
+  PERFORM 1 FROM cc.job_executions e JOIN cc.jobs j ON j.job_id=e.job_id
+    WHERE e.execution_id=p_execution AND j.customer_id=p_customer;
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'The execution does not exist.' USING ERRCODE='22023';
+  END IF;
+  SELECT COALESCE(jsonb_object_agg(s.slice_key,s.outcome),'{}'::jsonb) INTO slices
+    FROM cc.job_execution_slices s
+    WHERE s.execution_id=p_execution AND s.step_name=p_step;
+  RETURN slices;
+END;
+$$;
+
 REVOKE ALL ON FUNCTION cc.create_full_sync_job(uuid,integer,text,uuid,text,text,uuid,integer),
   cc.begin_job_execution(text,uuid,text,text,text[]),
   cc.claim_job_execution_single(text,uuid,text,integer,uuid),
   cc.release_job_execution_single(text,uuid,text,integer,uuid),
   cc.record_full_sync(text,uuid,timestamptz,text),
   cc.page_cached_entity_ids(text,text,timestamptz,text,integer),
+  cc.apply_full_sync_removals(text,uuid,text,integer,text,jsonb,timestamptz),
+  cc.apply_full_sync_batteries(text,uuid,text,integer,jsonb),
+  cc.read_job_execution_slices(text,uuid,text),
   cc.device_sync_projection(text),cc.user_sync_projection(text),
   cc.visible_device_sync(uuid,integer,text),cc.visible_user_sync(uuid,integer,text) FROM PUBLIC;
