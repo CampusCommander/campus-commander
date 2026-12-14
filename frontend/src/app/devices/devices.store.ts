@@ -902,7 +902,10 @@ export class DevicesStore {
     const generation = ++this.openGeneration;
     const access = reason === 'access-changed';
     // A first open after the subscription read has the status it needs. Every other open reads.
-    const read = !(first && this.dropped === null) && (replaced || access);
+    // A native reconnect lost events too, so it reads and holds the frames as a replaced open does.
+    const read =
+      !(first && this.dropped === null) &&
+      (replaced || access || this.dropped !== null);
     if (read) {
       this.holding = true;
       // This open answers for the status itself. An admission that is still in flight is obsolete.
@@ -945,8 +948,16 @@ export class DevicesStore {
       }
       this.clearStatusRetry();
     }
-    await this.reconcile(access);
+    const result = await this.reconcile(access, () =>
+      this.ownsOpen(generation),
+    );
     if (generation !== this.openGeneration) return;
+    if (result === 'superseded' || this.stopOnStatusResult(result)) return;
+    if (result === 'failed') {
+      // A failed reconcile read comes before the device events. They wait for its retry.
+      this.scheduleStatusRetry('open', generation);
+      return;
+    }
     this.releaseHeld();
   }
 
@@ -966,8 +977,15 @@ export class DevicesStore {
       return;
     }
     this.clearStatusRetry();
-    await this.reconcile();
-    if (generation !== this.openGeneration) return;
+    const outcome = await this.reconcile(false, () =>
+      this.ownsOpen(generation),
+    );
+    if (!this.ownsOpen(generation)) return;
+    if (outcome === 'superseded' || this.stopOnStatusResult(outcome)) return;
+    if (outcome === 'failed') {
+      this.scheduleStatusRetry('open', generation);
+      return;
+    }
     this.releaseHeld();
   }
 
@@ -1033,39 +1051,45 @@ export class DevicesStore {
    * A closed feed loses events, so any held row can have changed. Its stale tag is not enough.
    * An access-changed open already reloaded the grid on its own path. Its status read still
    * answers the denial gate and keeps the sync state current.
+   * The result tells the open whether to release its held events or wait for a retry.
    */
-  private async reconcile(access = false): Promise<void> {
+  private async reconcile(
+    access = false,
+    current: () => boolean = () => true,
+  ): Promise<'read' | 'denied' | 'failed' | 'superseded'> {
     // The reopen read ran before this stream subscribed, so a full sync can end unseen in between.
     // This read runs after the open. It compares against the status from before the drop.
     const baseline = this.dropped;
     this.dropped = null;
     const before = baseline ? baseline.state : this.sync();
-    const read = await this.loadSync();
-    // A failed read leaves the gate-read status in place, so it answers for the gate read too.
+    const result = await this.readSync(current);
+    // A newer open or a stop replaced this read. That owner decides, so nothing changed here.
+    if (result === 'superseded') return result;
     const after = this.sync();
     // A full sync that ended meanwhile reloads every row and count.
     const ended =
       (before?.status === 'running' && after?.status !== 'running') ||
       before?.observedAt !== after?.observedAt;
-    if (!read) {
+    if (result !== 'read') {
       if (ended) {
         this.revision.update((value) => value + 1);
         // The gate read is the status that the next reconnect compares against.
         this.dropped = { state: after };
-        return;
+        return result;
       }
       // The next reconnect compares against the same status.
       this.dropped = { state: before };
-      return;
+      return result;
     }
     // The access-changed open reloaded the grid before this read. A second loader would race it.
-    if (access) return;
+    if (access) return result;
     if (ended) {
       this.revision.update((value) => value + 1);
-      return;
+      return result;
     }
     await this.refreshRows('all');
     await this.recount();
+    return result;
   }
 
   /** Refetch the held rows among `ids`, or every held row (D7, D12). */
