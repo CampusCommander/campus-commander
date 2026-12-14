@@ -1,16 +1,23 @@
-import type {
-  BatchFailure,
-  BatchResponseEvent,
-  BatchResult,
-  CredentialCipher,
-  DelegatedCredential,
-  DeviceState,
-  DeviceStatusBatch,
-  DeviceStatusResult,
+import {
+  BatchServiceError,
+  GoogleConnectionError,
+  type BatchFailure,
+  type BatchResponseEvent,
+  type BatchResult,
+  type CredentialCipher,
+  type DelegatedCredential,
+  type DeviceCommandIssue,
+  type DeviceCommandObservation,
+  type DeviceCommandPoll,
+  type DeviceState,
+  type DeviceStatusBatch,
+  type DeviceStatusResult,
+  type IssuedDeviceCommand,
 } from '@campus/google-connection';
 import type { DeviceObservation } from '@campus/application-contracts';
 import { boundedResultText } from '@campus/application-contracts';
 import {
+  classifyCommandPoll,
   classifyStatus,
   classifyWrite,
   type ClaimedField,
@@ -34,6 +41,8 @@ import type {
   JobExternalStep,
   JobItem,
   JobItemValue,
+  JobPollContext,
+  JobPollStep,
   JobStepArrays,
   JobStepContext,
   JobTypeDefinition,
@@ -59,6 +68,8 @@ import type {
 export const DEVICE_UPDATE_TYPE = 'deviceUpdate';
 /** The type key of the status job (design 7.2). */
 export const DEVICE_STATUS_TYPE = 'deviceStatus';
+/** The type key of the command job (design 7.2, card 6b scope item 2). */
+export const DEVICE_COMMAND_TYPE = 'deviceCommand';
 /** The largest round the Google batch service takes (design 6.5). */
 const MAXIMUM_ROUND_SIZE = 250;
 /** The read-back wait after the last write of the batch (write jobs design 5.7). */
@@ -71,6 +82,37 @@ const statusActions: ReadonlySet<string> = new Set([
   'reenable',
   'deprovision',
 ]);
+/** The command actions of the command family (command design section 2). */
+const commandActions: ReadonlySet<string> = new Set([
+  'reboot',
+  'wipe-users',
+  'powerwash',
+]);
+/** The Google command type of each command action (device-update.ts:171-177). */
+const commandTypes: Readonly<Record<string, string>> = {
+  reboot: 'REBOOT',
+  'wipe-users': 'WIPE_USERS',
+  powerwash: 'REMOTE_POWERWASH',
+};
+/** The commands with the 30-day watch window of ruling 2. */
+const longCommands: ReadonlySet<string> = new Set(['wipe-users', 'powerwash']);
+/** Section 6.6 step 1: the first poll of an issued command lands 15 s after the issue. */
+const COMMAND_POLL_AFTER_MS = 15_000;
+const DAY_MS = 86_400_000;
+/** The watch window of every command except Wipe user data and Powerwash (ruling 2). */
+const COMMAND_WINDOW_MS = 7 * DAY_MS;
+/** Wipe user data and Powerwash keep a 30-day watch window (ruling 2). */
+const LONG_COMMAND_WINDOW_MS = 30 * DAY_MS;
+/** The fixed delays of the poll schedule, in milliseconds (command design section 4 step 7). */
+const COMMAND_POLL_DELAY_MS = [
+  15_000, 30_000, 60_000, 120_000, 300_000, 900_000, 3_600_000,
+] as const;
+/** The largest GET round of one poll (section 6.6 step 5). */
+const COMMAND_POLL_LIMIT = 250;
+/** The watch window extension after Google's first expiry answer (section 4 step 8). */
+const COMMAND_EXPIRY_WINDOW_MS = DAY_MS;
+/** One poll lands at the stored expiry plus this wait (section 4 step 7). */
+const COMMAND_EXPIRY_POLL_MS = 60_000;
 
 /** The answer of one connection read (`cc.read_job_step_connection`). */
 export interface JobStepConnection {
@@ -135,6 +177,38 @@ export interface DeviceJobReader {
       maxDelayMs?: number;
     },
   ): Promise<DeviceState[]>;
+  /** The one command issue call of one round (card 6b scope item 2). */
+  issueDeviceCommands(
+    credential: DelegatedCredential,
+    customerId: string,
+    commands: readonly DeviceCommandIssue[],
+    signal: AbortSignal,
+    options?: {
+      batchSize?: number;
+      quotaTimeLimitMs?: number;
+      maxDelayMs?: number;
+      onSend?(requestIds: readonly string[]): void | Promise<void>;
+      onResponse?(
+        event: BatchResponseEvent<IssuedDeviceCommand>,
+      ): void | Promise<void>;
+    },
+  ): Promise<BatchResult<IssuedDeviceCommand>>;
+  /** The one command GET round of one poll (command design section 4 step 7). */
+  deviceCommands(
+    credential: DelegatedCredential,
+    customerId: string,
+    polls: readonly DeviceCommandPoll[],
+    signal: AbortSignal,
+    options?: {
+      batchSize?: number;
+      quotaTimeLimitMs?: number;
+      maxDelayMs?: number;
+      onSend?(requestIds: readonly string[]): void | Promise<void>;
+      onResponse?(
+        event: BatchResponseEvent<DeviceCommandObservation>,
+      ): void | Promise<void>;
+    },
+  ): Promise<BatchResult<DeviceCommandObservation>>;
 }
 
 /** The database surface of the family: two SECURITY DEFINER calls and the publication close. */
@@ -166,44 +240,6 @@ interface ItemField {
   readonly field: string;
   readonly before: string | null;
   readonly requested: string | null;
-}
-
-/** The two type definitions of the device family. */
-export function deviceJobTypes(
-  dependencies: DeviceJobDependencies,
-): JobTypeDefinition[] {
-  const update = new DeviceUpdateStep(dependencies);
-  const updateVerify = new DeviceVerifyStep(dependencies, 'device-update');
-  const updateCache = new DeviceCacheStep(dependencies);
-  const status = new DeviceStatusStep(dependencies);
-  const statusVerify = new DeviceVerifyStep(dependencies, 'device-status');
-  const statusCache = new DeviceCacheStep(dependencies);
-  return [
-    {
-      type: DEVICE_UPDATE_TYPE,
-      dataKey: 'devices',
-      steps: ['updateApiData', 'verifyApiData', 'updateEntityCache'],
-      resultStep: 'verifyApiData',
-      recordedOutcomeStep: 'updateApiData',
-      handlers: {
-        updateApiData: update,
-        verifyApiData: updateVerify,
-        updateEntityCache: updateCache,
-      },
-    },
-    {
-      type: DEVICE_STATUS_TYPE,
-      dataKey: 'devices',
-      steps: ['updateApiData', 'verifyApiData', 'updateEntityCache'],
-      resultStep: 'verifyApiData',
-      recordedOutcomeStep: 'updateApiData',
-      handlers: {
-        updateApiData: status,
-        verifyApiData: statusVerify,
-        updateEntityCache: statusCache,
-      },
-    },
-  ];
 }
 
 /** The parts that each handler shares: the connection read, the credential, and the clock. */
@@ -261,6 +297,400 @@ abstract class DeviceStep {
   protected now(): Date {
     return this.dependencies.now?.() ?? new Date();
   }
+}
+
+/**
+ * `issueCommands` of `deviceCommand` (design 7.2, card 6b scope item 2). One call per round carries
+ * the command type of the job action. An accepted command answers an `issued` entry that waits for
+ * its polls; a refused command answers a `failure` entry with today's code. This is the only step
+ * that sends a command (ruling 7, guard G2).
+ */
+class DeviceIssueStep extends DeviceStep implements JobExternalStep {
+  rounds(
+    items: readonly JobItem[],
+    options: Readonly<Record<string, unknown>>,
+  ): readonly (readonly JobItem[])[] {
+    return groupItems(items, roundSize(options));
+  }
+
+  async sendRound(
+    group: readonly JobItem[],
+    context: JobStepContext,
+  ): Promise<JobStepArrays> {
+    const action = String(context.options['action'] ?? '');
+    const commandType = commandTypes[action];
+    if (!commandActions.has(action) || commandType === undefined)
+      throw new Error('The device command action is invalid.');
+    const window = longCommands.has(action)
+      ? LONG_COMMAND_WINDOW_MS
+      : COMMAND_WINDOW_MS;
+    // The write-ahead journal of this round (review round 1, R1). It holds every request that
+    // left the worker and every answer that arrived, so a retry settles them instead of sending
+    // the command a second time (ruling Q8).
+    const journal = context.journal;
+    const snapshot =
+      journal === undefined
+        ? { sent: new Set<string>(), answers: new Map<string, JobItemValue>() }
+        : await journal.read();
+    const values = new Map<string, JobItemValue>();
+    const toSend: JobItem[] = [];
+    for (const item of group) {
+      const deviceId = deviceIdOf(item);
+      const answered = snapshot.answers.get(deviceId);
+      if (answered !== undefined) {
+        values.set(deviceId, answered);
+        continue;
+      }
+      // A request that left without an answer never goes out again. The explicit uncertain
+      // outcome keeps the device out of every later round of the execution.
+      if (snapshot.sent.has(deviceId)) {
+        values.set(deviceId, { error: 'ambiguous' });
+        continue;
+      }
+      toSend.push(item);
+    }
+    if (toSend.length === 0) return commandArrays(group, values);
+    // A cancel stops every issue that did not leave the worker (design 6.2, card ruling 8). The
+    // recorded items keep their answers and an uncertain sent item stays ambiguous (review R2).
+    if (context.cancelRequested === true) {
+      for (const item of toSend)
+        values.set(deviceIdOf(item), { error: 'cancelled' });
+      return commandArrays(group, values);
+    }
+    // The connection read of this round runs before every Google call (card 6a scope item 3).
+    const connection = await this.connection(context);
+    if (connection.outcome !== 'ready') {
+      for (const item of toSend)
+        values.set(deviceIdOf(item), {
+          error: 'connection-changed',
+          connection: connection.outcome,
+        });
+      return commandArrays(group, values);
+    }
+    let credential: DelegatedCredential;
+    try {
+      credential = this.open(connection, context.customerId);
+    } catch {
+      for (const item of toSend)
+        values.set(deviceIdOf(item), {
+          error: 'connection-changed',
+          connection: 'connection-changed',
+        });
+      return commandArrays(group, values);
+    }
+    const observedAt = new Map<string, Date>();
+    const result = await this.dependencies.reader.issueDeviceCommands(
+      credential,
+      context.customerId,
+      toSend.map((item) => ({
+        deviceId: deviceIdOf(item),
+        // The command type of the job action. No command carries a payload (D6).
+        commandType,
+      })),
+      context.signal,
+      {
+        ...this.callOptions(connection),
+        // The journal write precedes the transport, so a crashed or failed call leaves the sent
+        // IDs on disk and the retry sends no second command (review round 1, R1).
+        onSend: async (requestIds: readonly string[]) => {
+          if (journal !== undefined) await journal.sent(requestIds);
+        },
+        onResponse: async (event) => {
+          // An aborted part is a stopped call, never a Google answer.
+          if (
+            event.outcome.kind === 'failed' &&
+            event.outcome.failure.kind === 'aborted'
+          )
+            return;
+          const stamp = this.now();
+          observedAt.set(event.id, stamp);
+          const value =
+            event.outcome.kind === 'success'
+              ? commandEntry(
+                  event.id,
+                  event.outcome.page.commandId,
+                  null,
+                  stamp,
+                  window,
+                )
+              : commandEntry(
+                  event.id,
+                  null,
+                  event.outcome.failure,
+                  stamp,
+                  window,
+                );
+          values.set(event.id, value);
+          if (journal !== undefined) await journal.answered(event.id, value);
+        },
+      },
+    );
+    const completedAt = this.now();
+    for (const item of toSend) {
+      const deviceId = deviceIdOf(item);
+      if (values.has(deviceId)) continue;
+      // The aggregated answer covers a reader double that fires no response hook, and an item
+      // that the reader did not answer is uncertain: it left, or its request did.
+      const pages = result.succeeded.get(deviceId);
+      const failure = result.failed.get(deviceId) ?? null;
+      if (pages === undefined && failure === null) {
+        values.set(deviceId, { error: 'ambiguous' });
+        continue;
+      }
+      values.set(
+        deviceId,
+        commandEntry(
+          deviceId,
+          pages?.[pages.length - 1]?.commandId ?? null,
+          failure,
+          observedAt.get(deviceId) ?? completedAt,
+          window,
+        ),
+      );
+    }
+    return commandArrays(group, values);
+  }
+}
+
+/**
+ * `pollCommands` of `deviceCommand` (design 7.2, ruling Q10, card 6b scope item 2). It copies the
+ * rules of the released batch poll: the due selection, the delay list, the GET round limit, the
+ * expiry extension, the expiry poll, and `classifyCommandPoll`. It never sends a command (guard G2),
+ * and a cancel request stops nothing, because Google holds every `issued` command (ruling 8, G6).
+ */
+class DevicePollStep extends DeviceStep implements JobPollStep {
+  readonly input = 'issueCommands';
+
+  async poll(
+    state: JobStepArrays,
+    context: JobPollContext,
+  ): Promise<JobStepArrays> {
+    const issued = state.issued ?? [];
+    // No item waits: the batch is terminal and the frame writes its final file (guard G4).
+    if (issued.length === 0) return state;
+    const action = String(context.options['action'] ?? '');
+    const success: JobItem[] = [...state.success];
+    const failure: JobItem[] = [...state.failure];
+    const startedAt = this.now();
+    const waiting = new Map<string, JobItemValue>();
+    // A past-deadline item settles `expired` before any GET (guard G4).
+    for (const entry of issued) {
+      const deviceId = deviceIdOf(entry);
+      const value = entry[deviceId] ?? {};
+      if (pastDeadline(value, startedAt))
+        failure.push({ [deviceId]: { error: 'expired' } });
+      else waiting.set(deviceId, value);
+    }
+    if (waiting.size === 0) return terminalArrays(success, failure);
+    // The connection read of this round runs before its GET, as the issue round does.
+    const connection = await this.connection(context);
+    const limit = Math.min(
+      COMMAND_POLL_LIMIT,
+      connection.googleBatchLimit ?? MAXIMUM_ROUND_SIZE,
+    );
+    // The due selection reads only the scheduled items, at most one GET round (guard G3).
+    const due: { deviceId: string; commandId: string }[] = [];
+    for (const [deviceId, value] of waiting) {
+      if (due.length >= limit) break;
+      if (!dueNow(value, startedAt)) continue;
+      const commandId = value['commandId'];
+      // An issued item without a Gemini command ID can never answer (issue rule of a missing ID).
+      if (typeof commandId !== 'string') {
+        waiting.delete(deviceId);
+        failure.push({ [deviceId]: { error: 'invalid-response' } });
+        continue;
+      }
+      due.push({ deviceId, commandId });
+    }
+    let credential: DelegatedCredential | null = null;
+    if (
+      connection.outcome === 'ready' &&
+      due.length > 0 &&
+      !context.signal.aborted
+    ) {
+      try {
+        credential = this.open(connection, context.customerId);
+      } catch {
+        credential = null;
+      }
+    }
+    let polled = 0;
+    if (credential !== null)
+      polled = await this.commandRound(
+        credential,
+        connection,
+        context,
+        due,
+        limit,
+        waiting,
+        success,
+        failure,
+        action,
+      );
+    // A deadline can elapse during the GET. A final clock read settles every item still issued.
+    const sweptAt = this.now();
+    for (const [deviceId, value] of [...waiting])
+      if (pastDeadline(value, sweptAt)) {
+        waiting.delete(deviceId);
+        failure.push({ [deviceId]: { error: 'expired' } });
+      }
+    if (polled === 0 && waiting.size === 0)
+      return terminalArrays(success, failure);
+    const remaining = [...waiting].map(
+      ([deviceId, value]): JobItem => ({ [deviceId]: value }),
+    );
+    return terminalArrays(success, failure, remaining);
+  }
+
+  /** One GET round, with each part answer captured as it arrives (released poll review R2). */
+  private async commandRound(
+    credential: DelegatedCredential,
+    connection: JobStepConnection,
+    context: JobPollContext,
+    due: readonly { deviceId: string; commandId: string }[],
+    limit: number,
+    waiting: Map<string, JobItemValue>,
+    success: JobItem[],
+    failure: JobItem[],
+    action: string,
+  ): Promise<number> {
+    const sent = new Set<string>();
+    let answered = false;
+    const observed = new Map<
+      string,
+      {
+        observation: DeviceCommandObservation | null;
+        failure: BatchFailure | null;
+      }
+    >();
+    try {
+      await this.dependencies.reader.deviceCommands(
+        credential,
+        context.customerId,
+        due,
+        context.signal,
+        {
+          batchSize: limit,
+          quotaTimeLimitMs: (connection.quotaTimeLimitSeconds ?? 900) * 1000,
+          maxDelayMs: (connection.quotaMaxWaitSeconds ?? 60) * 1000,
+          onSend: (ids) => {
+            for (const id of ids) sent.add(id);
+          },
+          onResponse: (event) => {
+            if (event.outcome.kind === 'success') {
+              observed.set(event.id, {
+                observation: event.outcome.page,
+                failure: null,
+              });
+              return;
+            }
+            if (event.outcome.kind === 'failed') {
+              // An aborted part is a stopped call, never a Google answer.
+              if (event.outcome.failure.kind === 'aborted') return;
+              observed.set(event.id, {
+                observation: null,
+                failure: event.outcome.failure,
+              });
+            }
+          },
+        },
+      );
+      answered = true;
+    } catch (error) {
+      // A quota, auth, transport, or malformed answer is not a settlement. The answers captured
+      // before it stay, and the unanswered items stay issued for the next round (section 4 step 9).
+      if (context.signal.aborted)
+        throw new Error('The job step poll was aborted.');
+      if (!isGoogleCondition(error)) throw error;
+    }
+    // A reader double that answers without the send hook reports a complete round. The production
+    // reader always fires `onSend` before a part leaves, so this fills only a test double.
+    if (answered && sent.size === 0)
+      for (const item of due) sent.add(item.deviceId);
+    const stamp = this.now();
+    for (const item of due) {
+      if (!sent.has(item.deviceId)) continue;
+      const answer = observed.get(item.deviceId);
+      // The count advances only for a round that left the worker.
+      const counted: JobItemValue = {
+        ...waiting.get(item.deviceId),
+        pollCount: Number(waiting.get(item.deviceId)?.['pollCount'] ?? 0) + 1,
+      };
+      const settled = commandPollValue(
+        counted,
+        answer?.observation ?? null,
+        answer?.failure ?? null,
+        action,
+        stamp,
+      );
+      if (settled.error !== null) {
+        waiting.delete(item.deviceId);
+        failure.push({ [item.deviceId]: settled.value });
+        continue;
+      }
+      if (settled.waiting) {
+        waiting.set(item.deviceId, settled.value);
+        continue;
+      }
+      waiting.delete(item.deviceId);
+      success.push({ [item.deviceId]: settled.value });
+    }
+    return sent.size;
+  }
+}
+
+/** The two type definitions of the device family. */
+export function deviceJobTypes(
+  dependencies: DeviceJobDependencies,
+): JobTypeDefinition[] {
+  const update = new DeviceUpdateStep(dependencies);
+  const updateVerify = new DeviceVerifyStep(dependencies, 'device-update');
+  const updateCache = new DeviceCacheStep(dependencies);
+  const status = new DeviceStatusStep(dependencies);
+  const statusVerify = new DeviceVerifyStep(dependencies, 'device-status');
+  const statusCache = new DeviceCacheStep(dependencies);
+  const issue = new DeviceIssueStep(dependencies);
+  const poll = new DevicePollStep(dependencies);
+  return [
+    {
+      type: DEVICE_UPDATE_TYPE,
+      dataKey: 'devices',
+      steps: ['updateApiData', 'verifyApiData', 'updateEntityCache'],
+      resultStep: 'verifyApiData',
+      recordedOutcomeStep: 'updateApiData',
+      handlers: {
+        updateApiData: update,
+        verifyApiData: updateVerify,
+        updateEntityCache: updateCache,
+      },
+    },
+    {
+      type: DEVICE_STATUS_TYPE,
+      dataKey: 'devices',
+      steps: ['updateApiData', 'verifyApiData', 'updateEntityCache'],
+      resultStep: 'verifyApiData',
+      recordedOutcomeStep: 'updateApiData',
+      handlers: {
+        updateApiData: status,
+        verifyApiData: statusVerify,
+        updateEntityCache: statusCache,
+      },
+    },
+    {
+      // Design 7.2 and card 6b ruling 5: the issue step runs in the batch pool, then one poll loop
+      // in the job flow carries every `issued` item to its end. No cache step follows, because a
+      // command answer changes no cached device field (open point 1).
+      type: DEVICE_COMMAND_TYPE,
+      dataKey: 'devices',
+      steps: ['issueCommands', 'pollCommands'],
+      pollStep: 'pollCommands',
+      resultStep: 'pollCommands',
+      handlers: {
+        issueCommands: issue,
+        pollCommands: poll,
+      },
+    },
+  ];
 }
 
 /** `updateApiData` of `deviceUpdate`: one `patchDevices` call per round (scope item 4). */
@@ -593,6 +1023,237 @@ function roundSize(options: Readonly<Record<string, unknown>>): number {
     requested <= MAXIMUM_ROUND_SIZE
     ? requested
     : MAXIMUM_ROUND_SIZE;
+}
+
+/** True when the error is a Google answer of the batch service, never a programming fault. */
+function isGoogleCondition(error: unknown): boolean {
+  return (
+    error instanceof GoogleConnectionError || error instanceof BatchServiceError
+  );
+}
+
+/** The tracked write of one command issue: the issued ID or the part failure. */
+function trackedCommand(
+  deviceId: string,
+  commandId: string | null,
+  failure: BatchFailure | null,
+): TrackedWrite {
+  return {
+    operation: {
+      operationNumber: 1,
+      deviceId,
+      serialNumber: null,
+      baselineValue: null,
+      requestedValue: null,
+      fields: [],
+    },
+    sent: commandId !== null || failure !== null,
+    succeeded: commandId !== null || failure === null,
+    observed: null,
+    commandId,
+    statusResult: null,
+    status: failure?.status ?? (failure === null ? 200 : null),
+    attempts: failure?.attempts ?? { quota: 0, transient: 0 },
+    final: failure,
+    settled: true,
+  };
+}
+
+/**
+ * The entry of one command answer (review round 1, R1). An accepted command keeps its ID and the
+ * poll schedule of the watch window; a definite refusal keeps its code. An answer that no part
+ * settled is uncertain, so it never reads as a success and never sends a second command.
+ */
+function commandEntry(
+  deviceId: string,
+  commandId: string | null,
+  failure: BatchFailure | null,
+  stamp: Date,
+  window: number,
+): JobItemValue {
+  const { outcome } = classifyWrite(
+    trackedCommand(deviceId, commandId, failure),
+    null,
+    true,
+    true,
+  );
+  if (outcome.outcome === 'issued') {
+    return {
+      commandId: outcome.commandId ?? null,
+      commandState: 'pending-delivery',
+      observedAt: stamp.toISOString(),
+      pollAfter: new Date(
+        stamp.getTime() + COMMAND_POLL_AFTER_MS,
+      ).toISOString(),
+      pollDeadlineAt: new Date(stamp.getTime() + window).toISOString(),
+      pollCount: 0,
+    };
+  }
+  // An item that no request carried, or an answer that could not be read, is uncertain. The
+  // results file names it `ambiguous`, as the issue path always did (design section 8).
+  const code =
+    outcome.outcome === 'pending' || outcome.outcome === 'skipped'
+      ? 'ambiguous'
+      : (outcome.outcomeReason ?? 'unknown');
+  return failureValue(code, outcome);
+}
+
+/** Assemble the answer of one command issue round: a failure entry or an `issued` entry each. */
+function commandArrays(
+  group: readonly JobItem[],
+  values: ReadonlyMap<string, JobItemValue>,
+): JobStepArrays {
+  const arrays: JobStepArrays = { success: [], failure: [] };
+  const issued: JobItem[] = [];
+  for (const item of group) {
+    const deviceId = deviceIdOf(item);
+    const value = values.get(deviceId);
+    if (value === undefined)
+      throw new Error('The command answer holds no item of its round.');
+    if (typeof value['error'] === 'string')
+      arrays.failure.push({ [deviceId]: value });
+    else issued.push({ [deviceId]: value });
+  }
+  return issued.length === 0 ? arrays : { ...arrays, issued };
+}
+
+/** The wait of the poll schedule at one poll count (command design section 4 step 7). */
+function pollDelayMs(count: number): number {
+  const index = Math.min(Math.max(count, 1), COMMAND_POLL_DELAY_MS.length) - 1;
+  return COMMAND_POLL_DELAY_MS[index];
+}
+
+/** True when the item's deadline came at or before the poll clock. */
+function pastDeadline(value: JobItemValue, now: Date): boolean {
+  const deadline = value['pollDeadlineAt'];
+  if (typeof deadline !== 'string') return false;
+  return Date.parse(deadline) <= now.getTime();
+}
+
+/** True when the item's next poll is due. An absent schedule is due at once. */
+function dueNow(value: JobItemValue, now: Date): boolean {
+  const after = value['pollAfter'];
+  if (typeof after !== 'string') return true;
+  return Date.parse(after) <= now.getTime();
+}
+
+/** The arrays of a batch whose poll ended, with its waiting items last. */
+function terminalArrays(
+  success: JobItem[],
+  failure: JobItem[],
+  waiting: JobItem[] = [],
+): JobStepArrays {
+  return waiting.length === 0
+    ? { success, failure }
+    : { success, failure, issued: waiting };
+}
+
+/** The earlier of two timestamps. */
+function earlierOf(left: string | null, right: string): string {
+  if (left === null) return right;
+  return Date.parse(left) <= Date.parse(right) ? left : right;
+}
+
+/**
+ * The next wait of one issued item after its poll (command design section 4 steps 7 and 8). A
+ * stored Google expiry schedules one poll a minute after it, and only Wipe user data and Powerwash
+ * keep an earlier deadline than the expiry extension.
+ */
+function nextPollAt(
+  count: number,
+  commandExpiresAt: string | null,
+  now: Date,
+): string {
+  let next = now.getTime() + pollDelayMs(count);
+  if (commandExpiresAt !== null) {
+    const expiry = Date.parse(commandExpiresAt) + COMMAND_EXPIRY_POLL_MS;
+    if (expiry > now.getTime()) next = Math.min(next, expiry);
+  }
+  return new Date(Math.max(now.getTime() + 1_000, next)).toISOString();
+}
+
+/**
+ * The settlement of one polled command, by the table of command design section 4 step 9. A final
+ * failure that is not a 404 (quota, transient, auth) keeps the item issued for the next round.
+ */
+function commandPollValue(
+  value: JobItemValue,
+  observation: DeviceCommandObservation | null,
+  failed: BatchFailure | null,
+  action: string,
+  stamp: Date,
+): { value: JobItemValue; waiting: boolean; error: string | null } {
+  const classified = classifyCommandPoll(
+    { operationNumber: 1 },
+    observation,
+    failed,
+  );
+  // Section 4 step 8: the first successful poll stores Google's expiry. Reboot then waits until
+  // that expiry plus 24 hours, and Wipe user data and Powerwash keep the earlier deadline.
+  let commandExpiresAt =
+    typeof value['commandExpiresAt'] === 'string'
+      ? value['commandExpiresAt']
+      : null;
+  let pollDeadlineAt =
+    typeof value['pollDeadlineAt'] === 'string'
+      ? value['pollDeadlineAt']
+      : null;
+  const observedExpiry = classified?.commandExpiresAt ?? null;
+  if (commandExpiresAt === null && observedExpiry != null) {
+    commandExpiresAt = observedExpiry;
+    const extended = new Date(
+      Date.parse(observedExpiry) + COMMAND_EXPIRY_WINDOW_MS,
+    ).toISOString();
+    pollDeadlineAt = longCommands.has(action)
+      ? earlierOf(pollDeadlineAt, extended)
+      : extended;
+  }
+  const count = Number(value['pollCount'] ?? 0);
+  const state =
+    classified?.commandState ??
+    (typeof value['commandState'] === 'string' ? value['commandState'] : null);
+  if (classified === null || classified.outcome === 'pending')
+    return {
+      value: {
+        ...value,
+        commandState: state,
+        googleStatus: classified?.googleStatus ?? null,
+        googleReason: classified?.googleReason ?? null,
+        commandExpiresAt,
+        pollDeadlineAt,
+        pollAfter: nextPollAt(count, commandExpiresAt, stamp),
+      },
+      waiting: true,
+      error: null,
+    };
+  if (classified.outcome === 'succeeded')
+    return {
+      value: {
+        commandId: value['commandId'] ?? null,
+        commandState: state,
+        googleStatus: classified.googleStatus ?? null,
+        googleReason: classified.googleReason ?? null,
+        observedAt: stamp.toISOString(),
+        commandExpiresAt,
+        commandExecutedAt: classified.commandExecutedAt ?? stamp.toISOString(),
+      },
+      waiting: false,
+      error: null,
+    };
+  const code = classified.outcomeReason ?? classified.outcome;
+  return {
+    value: {
+      error: boundedResultText(code),
+      googleStatus: classified.googleStatus ?? null,
+      googleReason:
+        typeof classified.googleReason === 'string'
+          ? boundedResultText(classified.googleReason)
+          : null,
+      observedAt: stamp.toISOString(),
+    },
+    waiting: false,
+    error: code,
+  };
 }
 
 /** The entity ID of one item. An item holds exactly one entity. */
