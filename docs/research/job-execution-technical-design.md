@@ -280,7 +280,7 @@ One row per scheduled job [R4, C]. New table. Section 12 settles its columns [Q1
 | `timezone`                                             | IANA zone of the rule.                                                                                                            |
 | `enabled`                                              | False stops new executions. Existing executions stay.                                                                             |
 | `created_by`, `created_at`, `changed_by`, `changed_at` | Who and when.                                                                                                                     |
-| `kestra_flow_id`                                               | The Kestra flow that carries the trigger (section 6.6).                                                                           |
+| `kestra_flow_id`                                       | The Kestra flow that carries the trigger (section 6.6).                                                                           |
 
 Engineering note, 2026-12-13. The owner answered the monthly-day question on 2026-12-11:
 "As for the day each month. Jobs dont run on a specific day they run on like 'every other friday', 'First day of the month', 'last day of the month', 'every 2nd wednesday', 'every 5th sunday'."

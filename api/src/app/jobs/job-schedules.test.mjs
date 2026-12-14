@@ -102,13 +102,14 @@ const refusal = (detail) =>
     detail,
   });
 
-function scheduleDatabase({ result, error, zone = { timeZone: 'America/New_York' } } = {}) {
+function scheduleDatabase({
+  result,
+  error,
+  zone = { timeZone: 'America/New_York' },
+} = {}) {
   return database([
     ['cc.job_reader', [{ customer_id: CUSTOMER }]],
-    [
-      'cc.read_customer_time_zone',
-      () => [{ result: zone }],
-    ],
+    ['cc.read_customer_time_zone', () => [{ result: zone }]],
     [
       /cc.(?:create|change)_job_schedule|cc.read_job_schedule|cc.set_job_schedule_enabled|cc.delete_job_schedule/,
       () => {
@@ -140,14 +141,19 @@ let activeZone = { timeZone: 'Europe/Berlin' };
 let zoneReads = 0;
 
 before(async () => {
-  const [controllerModule, securityModule, guardModule, schedulesModule, jobsModule] =
-    await Promise.all([
-      import('./job-schedules.controller.ts'),
-      import('../security.ts'),
-      import('../auth/auth.guard.ts'),
-      import('./job-schedules.ts'),
-      import('./jobs.service.ts'),
-    ]);
+  const [
+    controllerModule,
+    securityModule,
+    guardModule,
+    schedulesModule,
+    jobsModule,
+  ] = await Promise.all([
+    import('./job-schedules.controller.ts'),
+    import('../security.ts'),
+    import('../auth/auth.guard.ts'),
+    import('./job-schedules.ts'),
+    import('./jobs.service.ts'),
+  ]);
   const { JobSchedulesController } = controllerModule;
   const { ApplicationExceptionFilter, securityHeaders } = securityModule;
   const { AuthGuard } = guardModule;
@@ -162,7 +168,11 @@ before(async () => {
 
   const service = new JobSchedulesService(
     { deployment: { phase: 3 } },
-    { connection: { query: (text, values) => activeDb.connection.query(text, values) } },
+    {
+      connection: {
+        query: (text, values) => activeDb.connection.query(text, values),
+      },
+    },
     {
       read: async () => {
         zoneReads += 1;
@@ -263,11 +273,18 @@ test('a person who cannot see the job gets 404 job-not-found (G3)', async () => 
 
 test('create passes the rule and takes the saved customer zone when the body has none (G6)', async () => {
   activeDb = scheduleDatabase({
-    result: { jobId: '55555555-5555-4555-8555-555555555555', schedule: scheduleRow() },
+    result: {
+      jobId: '55555555-5555-4555-8555-555555555555',
+      schedule: scheduleRow(),
+    },
   });
   zoneReads = 0;
   activeZone = { timeZone: 'Europe/Berlin' };
-  const answer = await request('POST', `/api/jobs/${DISPLAY}/schedule`, body({ timeZone: undefined }));
+  const answer = await request(
+    'POST',
+    `/api/jobs/${DISPLAY}/schedule`,
+    body({ timeZone: undefined }),
+  );
   assert.equal(answer.status, 200);
   assert.equal(answer.body.schedule.nextRunAt, '2026-12-13T14:00:00.000Z');
   const [call] = statements('cc.create_job_schedule');
@@ -298,13 +315,27 @@ test('create without a saved zone takes America/New_York', async () => {
     ['cc.job_reader', [{ customer_id: CUSTOMER }]],
     [
       'cc.create_job_schedule',
-      () => [{ result: { jobId: '55555555-5555-4555-8555-555555555555', schedule: scheduleRow() } }],
+      () => [
+        {
+          result: {
+            jobId: '55555555-5555-4555-8555-555555555555',
+            schedule: scheduleRow(),
+          },
+        },
+      ],
     ],
   ]);
   activeZone = null;
-  const answer = await request('POST', `/api/jobs/${DISPLAY}/schedule`, body({ timeZone: undefined }));
+  const answer = await request(
+    'POST',
+    `/api/jobs/${DISPLAY}/schedule`,
+    body({ timeZone: undefined }),
+  );
   assert.equal(answer.status, 200);
-  assert.equal(statements('cc.create_job_schedule')[0][1][12], 'America/New_York');
+  assert.equal(
+    statements('cc.create_job_schedule')[0][1][12],
+    'America/New_York',
+  );
 });
 
 test('a body of another kind, a bad zone, or a bad time answers 400 invalid-schedule and writes nothing (G5)', async () => {
@@ -313,10 +344,20 @@ test('a body of another kind, a bad zone, or a bad time answers 400 invalid-sche
     body({ timeZone: 'Mars/Olympus' }),
     body({ runTime: '09:00:00' }),
     body({ weekdays: [] }),
-    body({ frequency: 'weekly', weekdays: [1], weekInterval: 2, startDate: '2026-12-01', endDate: '2026-11-30' }),
+    body({
+      frequency: 'weekly',
+      weekdays: [1],
+      weekInterval: 2,
+      startDate: '2026-12-01',
+      endDate: '2026-11-30',
+    }),
   ]) {
     activeDb = scheduleDatabase({ result: { schedule: scheduleRow() } });
-    const answer = await request('POST', `/api/jobs/${DISPLAY}/schedule`, payload);
+    const answer = await request(
+      'POST',
+      `/api/jobs/${DISPLAY}/schedule`,
+      payload,
+    );
     assert.equal(answer.status, 400, JSON.stringify(payload));
     assert.deepEqual(answer.body, { error: 'invalid-schedule' });
     assert.equal(statements('cc.create_job_schedule').length, 0);
@@ -333,11 +374,19 @@ test('each create refusal answers its status and reason', async () => {
     [
       'job-type-unschedulable|deviceCommand|wipe-users',
       409,
-      { error: 'job-type-unschedulable', type: 'deviceCommand', action: 'wipe-users' },
+      {
+        error: 'job-type-unschedulable',
+        type: 'deviceCommand',
+        action: 'wipe-users',
+      },
     ],
   ]) {
     activeDb = scheduleDatabase({ error: refusal(detail) });
-    const answer = await request('POST', `/api/jobs/${DISPLAY}/schedule`, body());
+    const answer = await request(
+      'POST',
+      `/api/jobs/${DISPLAY}/schedule`,
+      body(),
+    );
     assert.equal(answer.status, status, detail);
     assert.deepEqual(answer.body, expected, detail);
   }
@@ -364,7 +413,11 @@ test('a weekly schedule is admitted with the fixed weekdays', async () => {
 
 test('change replaces the rule and pause and resume set the enabled flag (G16)', async () => {
   activeDb = scheduleDatabase({ result: { schedule: scheduleRow() } });
-  assert.equal((await request('POST', `/api/jobs/${DISPLAY}/schedule/change`, body())).status, 200);
+  assert.equal(
+    (await request('POST', `/api/jobs/${DISPLAY}/schedule/change`, body()))
+      .status,
+    200,
+  );
   assert.equal(statements('cc.change_job_schedule').length, 1);
 
   activeDb = scheduleDatabase({
@@ -372,7 +425,11 @@ test('change replaces the rule and pause and resume set the enabled flag (G16)',
       schedule: scheduleRow({ enabled: false, nextRunAt: null }),
     },
   });
-  const paused = await request('POST', `/api/jobs/${DISPLAY}/schedule/pause`, {});
+  const paused = await request(
+    'POST',
+    `/api/jobs/${DISPLAY}/schedule/pause`,
+    {},
+  );
   assert.equal(paused.status, 200);
   assert.equal(paused.body.schedule.nextRunAt, null);
   const [pauseCall] = statements('cc.set_job_schedule_enabled');
@@ -386,13 +443,22 @@ test('change replaces the rule and pause and resume set the enabled flag (G16)',
   ]);
 
   activeDb = scheduleDatabase({ result: { schedule: scheduleRow() } });
-  assert.equal((await request('POST', `/api/jobs/${DISPLAY}/schedule/resume`, {})).status, 200);
+  assert.equal(
+    (await request('POST', `/api/jobs/${DISPLAY}/schedule/resume`, {})).status,
+    200,
+  );
   assert.equal(statements('cc.set_job_schedule_enabled')[0][1][4], true);
 });
 
 test('delete answers { schedule: null } and carries the correlation ID (G15)', async () => {
-  activeDb = scheduleDatabase({ result: { jobId: '55555555-5555-4555-8555-555555555555', schedule: null } });
-  const answer = await request('POST', `/api/jobs/${DISPLAY}/schedule/delete`, {});
+  activeDb = scheduleDatabase({
+    result: { jobId: '55555555-5555-4555-8555-555555555555', schedule: null },
+  });
+  const answer = await request(
+    'POST',
+    `/api/jobs/${DISPLAY}/schedule/delete`,
+    {},
+  );
   assert.deepEqual(answer, { status: 200, body: { schedule: null } });
   const [call] = statements('cc.delete_job_schedule');
   assert.deepEqual(call[1].slice(0, 4), [

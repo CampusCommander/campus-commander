@@ -23,7 +23,14 @@ export const jobScheduleDateSchema = z
   .string()
   .regex(/^\d{4}-\d{2}-\d{2}$/, 'Use a date in the form YYYY-MM-DD.');
 export const jobScheduleMonthEdgeSchema = z.enum(['first', 'last']);
-export const jobSchedulePositionSchema = z.enum(['1', '2', '3', '4', '5', 'last']);
+export const jobSchedulePositionSchema = z.enum([
+  '1',
+  '2',
+  '3',
+  '4',
+  '5',
+  'last',
+]);
 
 export const jobScheduleBodySchema = z.strictObject({
   frequency: jobScheduleFrequencySchema,

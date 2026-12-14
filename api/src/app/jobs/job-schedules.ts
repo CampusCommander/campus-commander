@@ -212,13 +212,7 @@ export class JobSchedulesService {
   ): Promise<JobSchedule> {
     const result = await this.query(
       'SELECT cc.set_job_schedule_enabled($1,$2,$3,$4,$5,$6) AS result',
-      [
-        ...this.actor(session),
-        customerId,
-        displayId,
-        enabled,
-        correlationId,
-      ],
+      [...this.actor(session), customerId, displayId, enabled, correlationId],
     );
     return this.answer(result.schedule);
   }
@@ -229,12 +223,10 @@ export class JobSchedulesService {
     displayId: string,
     correlationId: string,
   ): Promise<null> {
-    await this.query('SELECT cc.delete_job_schedule($1,$2,$3,$4,$5) AS result', [
-      ...this.actor(session),
-      customerId,
-      displayId,
-      correlationId,
-    ]);
+    await this.query(
+      'SELECT cc.delete_job_schedule($1,$2,$3,$4,$5) AS result',
+      [...this.actor(session), customerId, displayId, correlationId],
+    );
     return null;
   }
 }

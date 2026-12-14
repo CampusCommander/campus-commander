@@ -40,9 +40,24 @@ test('the schedule body takes one rule and refuses an unknown field', () => {
     { frequency: 'daily', runTime: '09:30', startDate: '14/12/2026' },
     { frequency: 'daily', runTime: '09:30:00', startDate: '2026-12-14' },
     { frequency: 'hourly', runTime: '09:30', startDate: '2026-12-14' },
-    { frequency: 'daily', runTime: '09:30', startDate: '2026-12-14', cron: '* * * * *' },
-    { frequency: 'weekly', runTime: '09:30', startDate: '2026-12-14', weekdays: [] },
-    { frequency: 'weekly', runTime: '09:30', startDate: '2026-12-14', weekdays: [0] },
+    {
+      frequency: 'daily',
+      runTime: '09:30',
+      startDate: '2026-12-14',
+      cron: '* * * * *',
+    },
+    {
+      frequency: 'weekly',
+      runTime: '09:30',
+      startDate: '2026-12-14',
+      weekdays: [],
+    },
+    {
+      frequency: 'weekly',
+      runTime: '09:30',
+      startDate: '2026-12-14',
+      weekdays: [0],
+    },
     {
       frequency: 'monthly-weekday',
       runTime: '09:30',
@@ -51,11 +66,18 @@ test('the schedule body takes one rule and refuses an unknown field', () => {
       monthWeekdayPosition: '6',
     },
   ])
-    assert.equal(jobScheduleBodySchema.safeParse(body).success, false, JSON.stringify(body));
+    assert.equal(
+      jobScheduleBodySchema.safeParse(body).success,
+      false,
+      JSON.stringify(body),
+    );
 });
 
 test('the schedule answer holds the rule, its state, and one skip', () => {
-  assert.deepEqual(jobScheduleResponseSchema.parse({ schedule }).schedule, schedule);
+  assert.deepEqual(
+    jobScheduleResponseSchema.parse({ schedule }).schedule,
+    schedule,
+  );
   const skipped = {
     ...schedule,
     enabled: false,
@@ -77,8 +99,9 @@ test('the schedule answer holds the rule, its state, and one skip', () => {
     { nextRunAt: '2026-12-14 14:30' },
   ])
     assert.equal(
-      jobScheduleResponseSchema.safeParse({ schedule: { ...schedule, ...patch } })
-        .success,
+      jobScheduleResponseSchema.safeParse({
+        schedule: { ...schedule, ...patch },
+      }).success,
       false,
       JSON.stringify(patch),
     );

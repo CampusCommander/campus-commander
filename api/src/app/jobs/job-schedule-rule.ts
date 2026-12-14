@@ -77,10 +77,14 @@ export function parseJobScheduleBody(value: unknown): JobScheduleBody {
       throw new InvalidScheduleError('The end date is before the start date.');
   }
   if (body.timeZone !== undefined && !isSupportedTimeZone(body.timeZone))
-    throw new InvalidScheduleError('The time zone is not a supported IANA zone.');
+    throw new InvalidScheduleError(
+      'The time zone is not a supported IANA zone.',
+    );
   return {
     ...body,
-    weekdays: body.weekdays ? [...body.weekdays].sort((a, b) => a - b) : undefined,
+    weekdays: body.weekdays
+      ? [...body.weekdays].sort((a, b) => a - b)
+      : undefined,
   };
 }
 
@@ -90,7 +94,9 @@ export function resolveJobScheduleBody(
   timeZone: string,
 ): ResolvedJobScheduleBody {
   if (!isSupportedTimeZone(timeZone))
-    throw new InvalidScheduleError('The time zone is not a supported IANA zone.');
+    throw new InvalidScheduleError(
+      'The time zone is not a supported IANA zone.',
+    );
   return { ...body, timeZone };
 }
 
@@ -229,8 +235,11 @@ function matchesRule(
       ? civil.date === 1
       : civil.date === daysInMonth(day);
   if (isoWeekday(day) !== rule.monthWeekday) return false;
-  if (rule.monthWeekdayPosition === 'last') return civil.date + 7 > daysInMonth(day);
-  return Math.floor((civil.date - 1) / 7) + 1 === Number(rule.monthWeekdayPosition);
+  if (rule.monthWeekdayPosition === 'last')
+    return civil.date + 7 > daysInMonth(day);
+  return (
+    Math.floor((civil.date - 1) / 7) + 1 === Number(rule.monthWeekdayPosition)
+  );
 }
 
 const minutesOf = (time: string) =>
@@ -272,11 +281,8 @@ export function localDay(instant: number, timeZone: string): number {
   const wall = wallMilliseconds(instant, timeZone);
   const civil = new Date(wall);
   return (
-    Date.UTC(
-      civil.getUTCFullYear(),
-      civil.getUTCMonth(),
-      civil.getUTCDate(),
-    ) / millisecondsPerDay
+    Date.UTC(civil.getUTCFullYear(), civil.getUTCMonth(), civil.getUTCDate()) /
+    millisecondsPerDay
   );
 }
 

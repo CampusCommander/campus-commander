@@ -111,7 +111,11 @@ before(async () => {
 
   const service = new CustomerTimeZoneService(
     { deployment: { phase: 3 } },
-    { connection: { query: (text, values) => activeDb.connection.query(text, values) } },
+    {
+      connection: {
+        query: (text, values) => activeDb.connection.query(text, values),
+      },
+    },
   );
 
   class TimeZoneModule {}

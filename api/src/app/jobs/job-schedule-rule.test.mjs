@@ -20,9 +20,25 @@ const daily = (patch = {}) => {
 
 test('the body refuses a field of another kind and a bad calendar date', () => {
   for (const body of [
-    { frequency: 'daily', runTime: '09:00', startDate: '2026-12-01', weekdays: [1] },
-    { frequency: 'weekly', runTime: '09:00', startDate: '2026-12-01', weekdays: [1] },
-    { frequency: 'weekly', runTime: '09:00', startDate: '2026-12-01', weekdays: [1, 1], weekInterval: 1 },
+    {
+      frequency: 'daily',
+      runTime: '09:00',
+      startDate: '2026-12-01',
+      weekdays: [1],
+    },
+    {
+      frequency: 'weekly',
+      runTime: '09:00',
+      startDate: '2026-12-01',
+      weekdays: [1],
+    },
+    {
+      frequency: 'weekly',
+      runTime: '09:00',
+      startDate: '2026-12-01',
+      weekdays: [1, 1],
+      weekInterval: 1,
+    },
     {
       frequency: 'monthly-day',
       runTime: '09:00',
@@ -37,11 +53,30 @@ test('the body refuses a field of another kind and a bad calendar date', () => {
       monthWeekday: 1,
     },
     { frequency: 'daily', runTime: '09:00', startDate: '2026-02-30' },
-    { frequency: 'daily', runTime: '09:00', startDate: '2026-12-01', endDate: '2026-11-30' },
-    { frequency: 'daily', runTime: '09:00', startDate: '2026-12-01', timeZone: 'Mars/Olympus' },
-    { frequency: 'daily', runTime: '09:00', startDate: '2026-12-01', cron: '* * * * *' },
+    {
+      frequency: 'daily',
+      runTime: '09:00',
+      startDate: '2026-12-01',
+      endDate: '2026-11-30',
+    },
+    {
+      frequency: 'daily',
+      runTime: '09:00',
+      startDate: '2026-12-01',
+      timeZone: 'Mars/Olympus',
+    },
+    {
+      frequency: 'daily',
+      runTime: '09:00',
+      startDate: '2026-12-01',
+      cron: '* * * * *',
+    },
   ])
-    assert.throws(() => parseJobScheduleBody(body), InvalidScheduleError, JSON.stringify(body));
+    assert.throws(
+      () => parseJobScheduleBody(body),
+      InvalidScheduleError,
+      JSON.stringify(body),
+    );
 });
 
 test('a weekly rule counts its interval from the start date (G11)', () => {
@@ -57,8 +92,14 @@ test('a weekly rule counts its interval from the start date (G11)', () => {
     'UTC',
   );
   // 2026-12-02 is a Wednesday. Every other Wednesday from it.
-  assert.equal(nextRunAt(rule, new Date('2026-12-02T00:00:00Z')), '2026-12-02T09:00:00.000Z');
-  assert.equal(nextRunAt(rule, new Date('2026-12-02T10:00:00Z')), '2026-12-16T09:00:00.000Z');
+  assert.equal(
+    nextRunAt(rule, new Date('2026-12-02T00:00:00Z')),
+    '2026-12-02T09:00:00.000Z',
+  );
+  assert.equal(
+    nextRunAt(rule, new Date('2026-12-02T10:00:00Z')),
+    '2026-12-16T09:00:00.000Z',
+  );
 });
 
 test('the monthly rules hold the first and last day, position 5, and last weekday (G10)', () => {
@@ -72,7 +113,10 @@ test('the monthly rules hold the first and last day, position 5, and last weekda
     }),
     'UTC',
   );
-  assert.equal(nextRunAt(first, new Date('2026-02-02T00:00:00Z')), '2026-03-01T09:00:00.000Z');
+  assert.equal(
+    nextRunAt(first, new Date('2026-02-02T00:00:00Z')),
+    '2026-03-01T09:00:00.000Z',
+  );
 
   const last = resolveJobScheduleBody(
     parseJobScheduleBody({
@@ -85,7 +129,10 @@ test('the monthly rules hold the first and last day, position 5, and last weekda
     'America/Los_Angeles',
   );
   // Guard G8: the local date of the last day of February 2027, not the UTC date.
-  assert.equal(nextRunAt(last, new Date('2027-02-01T08:00:00Z')), '2027-03-01T07:30:00.000Z');
+  assert.equal(
+    nextRunAt(last, new Date('2027-02-01T08:00:00Z')),
+    '2027-03-01T07:30:00.000Z',
+  );
 
   const fifth = resolveJobScheduleBody(
     parseJobScheduleBody({
@@ -99,7 +146,10 @@ test('the monthly rules hold the first and last day, position 5, and last weekda
     'UTC',
   );
   // March 2026 holds five Sundays; April 2026 holds four, so April has no run.
-  assert.equal(nextRunAt(fifth, new Date('2026-03-30T00:00:00Z')), '2026-05-31T10:00:00.000Z');
+  assert.equal(
+    nextRunAt(fifth, new Date('2026-03-30T00:00:00Z')),
+    '2026-05-31T10:00:00.000Z',
+  );
 
   const lastWednesday = resolveJobScheduleBody(
     parseJobScheduleBody({
@@ -131,22 +181,41 @@ test('a monthly weekday position 2 keeps the local date near midnight (G8)', () 
     'Pacific/Auckland',
   );
   // The second Wednesday of January 2027 is 2027-01-13, 00:30 NZDT (UTC+13).
-  assert.equal(nextRunAt(rule, new Date('2027-01-01T00:00:00Z')), '2027-01-12T11:30:00.000Z');
+  assert.equal(
+    nextRunAt(rule, new Date('2027-01-01T00:00:00Z')),
+    '2027-01-12T11:30:00.000Z',
+  );
 });
 
 test('the DST defaults move a skipped run forward and keep one repeated run (G9)', () => {
   const spring = daily({ runTime: '02:30', startDate: '2026-03-07' });
-  assert.equal(nextRunAt(spring, new Date('2026-03-08T00:00:00Z')), '2026-03-08T07:30:00.000Z');
+  assert.equal(
+    nextRunAt(spring, new Date('2026-03-08T00:00:00Z')),
+    '2026-03-08T07:30:00.000Z',
+  );
 
   const fall = daily({ runTime: '01:30', startDate: '2026-10-31' });
-  assert.equal(nextRunAt(fall, new Date('2026-11-01T00:00:00Z')), '2026-11-01T05:30:00.000Z');
+  assert.equal(
+    nextRunAt(fall, new Date('2026-11-01T00:00:00Z')),
+    '2026-11-01T05:30:00.000Z',
+  );
   // The run happens once: after the earlier instant the next run is the next day.
-  assert.equal(nextRunAt(fall, new Date('2026-11-01T06:00:00Z')), '2026-11-02T06:30:00.000Z');
+  assert.equal(
+    nextRunAt(fall, new Date('2026-11-01T06:00:00Z')),
+    '2026-11-02T06:30:00.000Z',
+  );
 });
 
 test('the dates bound every run and an ended rule answers null (G12)', () => {
-  const rule = daily({ runTime: '09:00', startDate: '2026-12-10', endDate: '2026-12-12' });
-  assert.equal(nextRunAt(rule, new Date('2026-12-09T00:00:00Z')), '2026-12-10T14:00:00.000Z');
+  const rule = daily({
+    runTime: '09:00',
+    startDate: '2026-12-10',
+    endDate: '2026-12-12',
+  });
+  assert.equal(
+    nextRunAt(rule, new Date('2026-12-09T00:00:00Z')),
+    '2026-12-10T14:00:00.000Z',
+  );
   assert.equal(nextRunAt(rule, new Date('2026-12-12T15:00:00Z')), null);
   // An end date far north of UTC: the local date of the last run is the end date.
   const west = daily({
@@ -155,7 +224,10 @@ test('the dates bound every run and an ended rule answers null (G12)', () => {
     endDate: '2026-12-31',
     timeZone: 'America/Los_Angeles',
   });
-  assert.equal(nextRunAt(west, new Date('2026-12-31T08:00:00Z')), '2027-01-01T07:30:00.000Z');
+  assert.equal(
+    nextRunAt(west, new Date('2026-12-31T08:00:00Z')),
+    '2027-01-01T07:30:00.000Z',
+  );
   assert.equal(nextRunAt(west, new Date('2027-01-01T08:00:00Z')), null);
 });
 

@@ -8,7 +8,12 @@ import { randomUUID } from 'node:crypto';
  * The suite runs as `cc-app` for every function call and as `cc-migrator` for the fixture rows.
  * A two-session check covers guard G4 through the production access functions.
  */
-export async function qualifyJobSchedules({ runtime, migrator, second, issuer }) {
+export async function qualifyJobSchedules({
+  runtime,
+  migrator,
+  second,
+  issuer,
+}) {
   const results = [];
   const failures = [];
   const jobs = [];
@@ -99,8 +104,7 @@ export async function qualifyJobSchedules({ runtime, migrator, second, issuer })
   );
   if (connectionState?.active !== true)
     await admin('UPDATE cc.google_connection SET active=true WHERE singleton');
-  const district = (action) =>
-    JSON.stringify({ kind: 'district', customerId });
+  const district = (action) => JSON.stringify({ kind: 'district', customerId });
   async function grant(id, actions) {
     for (const action of actions)
       await admin(
@@ -279,7 +283,10 @@ export async function qualifyJobSchedules({ runtime, migrator, second, issuer })
       job.displayId,
     ]);
   const readZone = (actor = customerReader, version = 1) =>
-    call('SELECT cc.read_customer_time_zone($1,$2) AS result', [actor, version]);
+    call('SELECT cc.read_customer_time_zone($1,$2) AS result', [
+      actor,
+      version,
+    ]);
   const saveZone = (
     actor = platformAdmin,
     version = 1,
@@ -327,7 +334,10 @@ export async function qualifyJobSchedules({ runtime, migrator, second, issuer })
         assert.equal(state.revision, 0);
         assert.equal(state.lastRequestId, null);
         assert.equal(state.savedAt, null);
-        await assert.rejects(readZone(outsider), (error) => error.code === '42501');
+        await assert.rejects(
+          readZone(outsider),
+          (error) => error.code === '42501',
+        );
       },
     );
 
@@ -361,15 +371,21 @@ export async function qualifyJobSchedules({ runtime, migrator, second, issuer })
         // Another zone under the same request is a request conflict.
         await assert.rejects(
           saveZone(platformAdmin, 1, 0, 'America/Denver', request),
-          (error) => error.code === 'P0001' && error.detail === 'request-conflict',
+          (error) =>
+            error.code === 'P0001' && error.detail === 'request-conflict',
         );
         // A stale revision is a revision conflict.
         await assert.rejects(
           saveZone(platformAdmin, 1, 0, 'America/Denver'),
-          (error) => error.code === 'P0001' && error.detail === 'revision-conflict',
+          (error) =>
+            error.code === 'P0001' && error.detail === 'revision-conflict',
         );
         // The `posix/` copy and an unknown zone are refused with 22023.
-        for (const zone of ['posix/America/New_York', 'right/America/New_York', 'Mars/Olympus'])
+        for (const zone of [
+          'posix/America/New_York',
+          'right/America/New_York',
+          'Mars/Olympus',
+        ])
           await rejectCode(saveZone(platformAdmin, 1, 1, zone), '22023');
         const state = await readZone();
         assert.equal(state.timeZone, 'America/Chicago');
@@ -469,7 +485,10 @@ export async function qualifyJobSchedules({ runtime, migrator, second, issuer })
           'SELECT kestra_flow_id,created_by FROM cc.job_schedules WHERE job_id=$1',
           [job.jobId],
         );
-        assert.equal(row.kestra_flow_id, `schedule-${created.schedule.scheduleId}`);
+        assert.equal(
+          row.kestra_flow_id,
+          `schedule-${created.schedule.scheduleId}`,
+        );
         assert.equal(row.created_by, requester);
         const answer = await read(reader, job);
         assert.deepEqual(answer, created.schedule);
@@ -502,7 +521,10 @@ export async function qualifyJobSchedules({ runtime, migrator, second, issuer })
         );
         assert.equal(await scheduleCount(status.jobId), 0);
 
-        const wipe = await makeJob({ type: 'deviceCommand', action: 'wipe-users' });
+        const wipe = await makeJob({
+          type: 'deviceCommand',
+          action: 'wipe-users',
+        });
         await rejectDetail(
           create(requester, wipe),
           'job-type-unschedulable|deviceCommand|wipe-users',
@@ -552,7 +574,12 @@ export async function qualifyJobSchedules({ runtime, migrator, second, issuer })
         await admin(
           `INSERT INTO cc.job_executions(execution_id,job_id,number,trigger,kestra_execution_id,folder_path)
            VALUES($1,$2,1,'start',$3,$4)`,
-          [busyExecution, busy.jobId, randomUUID(), `${busy.jobId}/${busyExecution}`],
+          [
+            busyExecution,
+            busy.jobId,
+            randomUUID(),
+            `${busy.jobId}/${busyExecution}`,
+          ],
         );
         await rejectDetail(create(requester, busy), 'job-busy');
         assert.equal(await scheduleCount(busy.jobId), 0);
@@ -570,7 +597,10 @@ export async function qualifyJobSchedules({ runtime, migrator, second, issuer })
         const requested = await makeJob({ requestedBy: requester });
         await create(platformAdmin, requested);
         await rejectDetail(change(requester, requested), 'forbidden');
-        await rejectDetail(setEnabled(requester, requested, false), 'forbidden');
+        await rejectDetail(
+          setEnabled(requester, requested, false),
+          'forbidden',
+        );
         await rejectDetail(remove(requester, requested), 'forbidden');
         assert.equal((await read(requester, requested)).enabled, true);
 
@@ -601,7 +631,10 @@ export async function qualifyJobSchedules({ runtime, migrator, second, issuer })
         assert.equal(row.changed_by, requester);
 
         // A manager changes another person's schedule.
-        assert.equal((await change(manager, other)).schedule.frequency, 'daily');
+        assert.equal(
+          (await change(manager, other)).schedule.frequency,
+          'daily',
+        );
 
         const paused = await setEnabled(requester, job, false);
         assert.equal(paused.schedule.enabled, false);
@@ -793,26 +826,28 @@ export async function qualifyJobSchedules({ runtime, migrator, second, issuer })
           ]);
           const pid = (await second.query('SELECT pg_backend_pid() AS pid'))
             .rows[0].pid;
-          pending = second.query(
-            'SELECT cc.change_job_schedule($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15) AS result',
-            [
-              revoked,
-              1,
-              customerId,
-              job.displayId,
-              randomUUID(),
-              'daily',
-              null,
-              null,
-              null,
-              null,
-              null,
-              '11:00',
-              'America/New_York',
-              '2026-12-01',
-              null,
-            ],
-          ).catch((error) => error);
+          pending = second
+            .query(
+              'SELECT cc.change_job_schedule($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15) AS result',
+              [
+                revoked,
+                1,
+                customerId,
+                job.displayId,
+                randomUUID(),
+                'daily',
+                null,
+                null,
+                null,
+                null,
+                null,
+                '11:00',
+                'America/New_York',
+                '2026-12-01',
+                null,
+              ],
+            )
+            .catch((error) => error);
           for (let index = 0; index < 200; index += 1) {
             const blocked = await adminRow(
               'SELECT $2::int = ANY(pg_blocking_pids($1::int)) AS blocked',
@@ -856,7 +891,8 @@ export async function qualifyJobSchedules({ runtime, migrator, second, issuer })
           ]);
           const pid = (await second.query('SELECT pg_backend_pid() AS pid'))
             .rows[0].pid;
-          pending = second.query(
+          pending = second
+            .query(
               'SELECT cc.change_job_schedule($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15) AS result',
               [
                 disabled,
@@ -875,7 +911,8 @@ export async function qualifyJobSchedules({ runtime, migrator, second, issuer })
                 '2026-12-01',
                 null,
               ],
-            ).catch((error) => error);
+            )
+            .catch((error) => error);
           for (let index = 0; index < 200; index += 1) {
             const blocked = await adminRow(
               'SELECT $2::int = ANY(pg_blocking_pids($1::int)) AS blocked',
@@ -886,7 +923,17 @@ export async function qualifyJobSchedules({ runtime, migrator, second, issuer })
           }
           await admin(
             'SELECT cc.change_platform_access($1,$2,$3,$4,$5,$6::jsonb,$7,$8::jsonb,$9::jsonb)',
-            [platformAdmin, 1, disabled, 1, false, '[]', randomUUID(), '[]', '[]'],
+            [
+              platformAdmin,
+              1,
+              disabled,
+              1,
+              false,
+              '[]',
+              randomUUID(),
+              '[]',
+              '[]',
+            ],
           );
         } finally {
           await admin('COMMIT');
