@@ -811,6 +811,10 @@ test('shows the load-failure card and reads the device again on Retry', async ({
     'Could not load this device. Try again.',
   );
   await expect(page.getByText('Device not found')).toHaveCount(0);
+  // The keyboard path reaches both actions in document order.
+  await page.getByRole('link', { name: 'Back to devices' }).focus();
+  await page.keyboard.press('Tab');
+  await expect(page.getByRole('button', { name: 'Retry' })).toBeFocused();
   expect(
     await new AxeBuilder({ page })
       .analyze()
