@@ -1010,7 +1010,12 @@ test.describe('Fleet Status walk', () => {
       ).toBeVisible({ timeout: 120_000 });
       await waitForNavigation(usersPerson.page);
       const usersNav = await navigationLinks(usersPerson.page);
-      expect(usersNav).toEqual(['Users', 'Fleet Status', 'Your account']);
+      expect(usersNav).toEqual([
+        'Users',
+        'Fleet Status',
+        'Jobs',
+        'Your account',
+      ]);
       await openFleetStatus(usersPerson.page);
       await expect(
         usersPerson.page.locator('header .scope-line'),
