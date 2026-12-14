@@ -2017,7 +2017,8 @@ export class DeviceExportImportStore {
 
   /**
    * The operations of the changes on one page: one call per plan job of the page (design
-   * section 8). A page needs at most seven calls. A late answer of an earlier page is dropped.
+   * section 8). An executed plan holds one import job, so a page needs one call. A late
+   * answer of an earlier page is dropped.
    */
   private async readPageOperations(
     displayId: string,
@@ -2652,7 +2653,7 @@ export class DeviceExportImportStore {
               // A child job can change without a change of the IMP revision, and a reopen of
               // the feed or a reentry leaves the shown page stale until it reads again (R5).
               const childChanged = (detail.data.planJobs ?? []).some(
-                (job) => job.revision > this.reader.revision(job.displayId),
+                (job) => job.revision > this.reader.revision(job.jobId),
               );
               const changed =
                 this.reportRevision !== detail.data.revision ||

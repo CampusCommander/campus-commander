@@ -205,6 +205,15 @@ describe('Shell activity button', () => {
     ).not.toBeNull();
   });
 
+  it('hides the Activity button from a users:read holder', async () => {
+    // The seen marker writes through cc.job_reader, so the menu keeps the Jobs gate.
+    configure({ grants: [{ action: 'users:read' }], users: true });
+    const fixture = await renderAt('/account');
+    expect(
+      (fixture.nativeElement as HTMLElement).querySelector('app-job-activity'),
+    ).toBeNull();
+  });
+
   it('hides the Activity button without jobs:read or devices:read', async () => {
     configure({ grants: [{ action: 'schools:read' }] });
     const fixture = await renderAt('/account');
@@ -234,6 +243,14 @@ describe('Shell navigation', () => {
     const fixture = await renderAt('/account');
     expect(nav(fixture, 'Devices')).not.toBeNull();
     expect(nav(fixture, 'Jobs')).not.toBeNull();
+  });
+
+  it('shows Jobs to a users:read holder without devices:read', async () => {
+    // Owner ruling 2026-12-13: a Users reader opens the existing Jobs entry.
+    configure({ grants: [{ action: 'users:read' }], users: true });
+    const fixture = await renderAt('/account');
+    expect(nav(fixture, 'Jobs')).not.toBeNull();
+    expect(nav(fixture, 'Devices')).toBeNull();
   });
 
   it('hides Jobs without jobs:read or devices:read', async () => {

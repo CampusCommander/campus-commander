@@ -5,6 +5,7 @@ import { createRequire, registerHooks } from 'node:module';
 import { fileURLToPath } from 'node:url';
 import { after, before, test } from 'node:test';
 import { setTimeout as wait } from 'node:timers/promises';
+import { ForbiddenException } from '@nestjs/common';
 import esbuild from 'esbuild';
 
 /**
@@ -100,6 +101,13 @@ const session = (
   csrfToken: 'a'.repeat(64),
 });
 
+/** A Users reader: users:read coverage, and no Jobs or Devices read. */
+const usersReader = (permissionVersion, scopeRevision) => {
+  const reader = session(permissionVersion, scopeRevision, false, null);
+  reader.identity.assetCoverage = [{ action: 'users:read', coverage: 'all' }];
+  return reader;
+};
+
 /** The answers of the production services, named by the next test. */
 const state = {
   /** The session of the opening request, which the guard sets. */
@@ -111,6 +119,8 @@ const state = {
   /** Whether the customer has a device sync and a user sync. */
   device: true,
   users: false,
+  /** True when a revoke removes users:read, so the fallback read refuses. */
+  usersRefused: false,
 };
 
 const calls = {
@@ -150,6 +160,9 @@ const devices = {
 
 const users = {
   async sync() {
+    // A revoke of users:read makes cc.read_user_sync raise 42501.
+    if (state.usersRefused)
+      throw new ForbiddenException({ reason: 'forbidden' });
     return state.users ? userSyncState() : null;
   },
   async readScope() {
@@ -164,8 +177,17 @@ const users = {
 };
 
 const jobs = {
-  async customer() {
+  async customer(seen) {
     calls.customer += 1;
+    // cc.job_reader admits jobs:read, jobs:manage, or devices:read alone (039-ou-scoped-access).
+    const covered =
+      seen.identity.grants.some((grant) =>
+        ['jobs:read', 'jobs:manage'].includes(grant.action),
+      ) ||
+      seen.identity.assetCoverage.some(
+        (entry) => entry.action === 'devices:read',
+      );
+    if (!covered) throw new ForbiddenException({ reason: 'forbidden' });
     return CUSTOMER;
   },
   async visible() {
@@ -331,6 +353,7 @@ function reset(overrides = {}) {
   state.error = null;
   state.device = true;
   state.users = false;
+  state.usersRefused = false;
   Object.assign(state, overrides);
   for (const name of Object.keys(calls)) calls[name] = 0;
 }
@@ -381,13 +404,13 @@ test('S2: a stream without entity feeds writes one frame and ends', async (conte
 
 test('S3: an omitted feed that the caller may now open is not probed', async (context) => {
   context.mock.timers.enable({ apis: ['setInterval'] });
-  // Preconditions: the opening session holds no devices:read coverage, so the stream leaves the
-  // device feed out, and the customer has a sync. The next session holds the coverage and would
-  // open the feed: the access gain is real before the ping runs.
+  // Preconditions: the opening session reads jobs and holds no devices:read coverage, so the
+  // stream leaves the device feed out, and the customer has a sync. The next session holds the
+  // coverage and would open the feed: the access gain is real before the ping runs.
   reset({
     device: true,
     users: false,
-    opening: session(5, 1, false, null),
+    opening: session(5, 1, true, null),
     next: session(6, 1),
   });
   assert.equal(
@@ -467,4 +490,44 @@ test('S6: a job visibility change still ends the stream with no frame', async (c
   context.mock.timers.tick(PING_MS);
   assert.equal(await stream.endedAfter(), true);
   assert.deepEqual(stream.frames, []);
+});
+
+test('S7: a Users reader stays open across two pings and closes when users.sync refuses', async (context) => {
+  context.mock.timers.enable({ apis: ['setInterval'] });
+  reset({
+    device: false,
+    users: true,
+    opening: usersReader(5, 1),
+    next: usersReader(5, 1),
+  });
+  const stream = await open();
+  assert.equal(stream.status, 200);
+
+  // The Jobs gate refuses this caller, so the Users gate names the customer of the stream.
+  assert.ok(calls.customer >= 1, 'The opening read asks the Jobs gate first.');
+  assert.equal(
+    calls.sync,
+    1,
+    'The device sync read runs and leaves the feed out.',
+  );
+
+  context.mock.timers.tick(PING_MS);
+  assert.deepEqual(await stream.next(), { type: 'ping', data: {} });
+  context.mock.timers.tick(PING_MS);
+  assert.deepEqual(await stream.next(), { type: 'ping', data: {} });
+  assert.equal(
+    stream.ended,
+    false,
+    'The stream stays open while users:read holds.',
+  );
+
+  // A revoke of users:read makes the fallback read refuse, so the next ping ends the stream.
+  state.usersRefused = true;
+  context.mock.timers.tick(PING_MS);
+  assert.equal(
+    await stream.endedAfter(),
+    true,
+    'The stream ends after the refusal.',
+  );
+  assert.deepEqual(stream.frames, [], 'No frame follows the refusal.');
 });
