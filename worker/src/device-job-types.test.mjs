@@ -4,6 +4,7 @@ import {
   JOB_RESULT_FILE_LIMITS,
   JOB_RESULT_REASON_MAX_BYTES,
 } from '@campus/application-contracts';
+import { BatchServiceError } from '@campus/google-connection';
 import { deviceJobTypes } from './device-job-types.ts';
 import { JOB_TYPES, defineJobTypes } from './job-types.ts';
 
@@ -132,6 +133,26 @@ function readerOf(answers = {}) {
       calls.push({ name: 'deviceStates', credential, customer, ids, options });
       return await answer('deviceStates', ids, options);
     },
+    async issueDeviceCommands(credential, customer, commands, signal, options) {
+      calls.push({
+        name: 'issueDeviceCommands',
+        credential,
+        customer,
+        commands,
+        options,
+      });
+      return await answer('issueDeviceCommands', commands, options);
+    },
+    async deviceCommands(credential, customer, polls, signal, options) {
+      calls.push({
+        name: 'deviceCommands',
+        credential,
+        customer,
+        polls,
+        options,
+      });
+      return await answer('deviceCommands', polls, options);
+    },
   };
 }
 
@@ -197,14 +218,14 @@ const updateItems = [
   { d2: { notes: { before: null, requested: 'New note' } } },
 ];
 
-test('the family registers both types through defineJobTypes', () => {
+test('the family registers the three device types through defineJobTypes', () => {
   const { dependencies } = dependenciesOf();
   const definitions = deviceJobTypes(dependencies);
   assert.deepEqual(
     definitions.map((definition) => definition.type),
-    ['deviceUpdate', 'deviceStatus'],
+    ['deviceUpdate', 'deviceStatus', 'deviceCommand'],
   );
-  for (const definition of definitions) {
+  for (const definition of definitions.slice(0, 2)) {
     assert.deepEqual(definition.steps, [
       'updateApiData',
       'verifyApiData',
@@ -222,9 +243,18 @@ test('the family registers both types through defineJobTypes', () => {
       'function',
     );
   }
+  const command = definitions[2];
+  assert.deepEqual(command.steps, ['issueCommands', 'pollCommands']);
+  assert.equal(command.pollStep, 'pollCommands');
+  assert.equal(command.resultStep, 'pollCommands');
+  assert.equal(command.dataKey, 'devices');
+  assert.equal(typeof command.handlers.issueCommands.sendRound, 'function');
+  assert.equal(typeof command.handlers.pollCommands.poll, 'function');
+  assert.equal(command.handlers.pollCommands.input, 'issueCommands');
   defineJobTypes(...definitions);
   assert.equal(JOB_TYPES.get('deviceUpdate'), definitions[0]);
   assert.equal(JOB_TYPES.get('deviceStatus'), definitions[1]);
+  assert.equal(JOB_TYPES.get('deviceCommand'), definitions[2]);
 });
 
 test('G2: the rounds depend only on the batch options', () => {
@@ -919,4 +949,483 @@ test('R4e: an ordinary refusal keeps its reason text and stays inside the allowa
   assert.ok(
     encodedBytes(arrays.failure[0]) <= JOB_RESULT_FILE_LIMITS.failureEntryBytes,
   );
+});
+
+/**
+ * The command type of the family (card 6b scope item 2, design 7.2). `issueCommands` is the only
+ * step that sends a command (guard G2), and `pollCommands` ports the released batch poll: the due
+ * selection, the delay list, the GET round limit, the expiry extension, and `classifyCommandPoll`.
+ */
+const commandOptions = (action = 'reboot') => ({ action, roundSize: 250 });
+
+/** One issued entry of the poll tests, due at the pinned clock. */
+const issuedEntry = (deviceId, over = {}) => ({
+  [deviceId]: {
+    commandId: `cmd-${deviceId}`,
+    commandState: 'pending-delivery',
+    observedAt: stamp.toISOString(),
+    pollAfter: '2026-12-12T09:59:00.000Z',
+    pollDeadlineAt: '2026-12-19T10:00:00.000Z',
+    pollCount: 0,
+    ...over,
+  },
+});
+
+/** One issued entry as the issue step writes it: the first poll is 15 s after the issue. */
+const issueEntry = (deviceId, over = {}) => ({
+  [deviceId]: {
+    commandId: `cmd-${deviceId}`,
+    commandState: 'pending-delivery',
+    observedAt: stamp.toISOString(),
+    pollAfter: '2026-12-12T10:00:15.000Z',
+    pollDeadlineAt: '2026-12-19T10:00:00.000Z',
+    pollCount: 0,
+    ...over,
+  },
+});
+
+/** One command observation as Google answers it. */
+const commandObservation = (over = {}) => ({
+  commandId: 'cmd-d1',
+  state: 'PENDING',
+  issuedAt: '2026-12-12T09:59:00.000Z',
+  expiresAt: null,
+  result: null,
+  executedAt: null,
+  errorMessage: null,
+  ...over,
+});
+
+/**
+ * A reader double for `deviceCommands` that fires the send and answer hooks of every poll, as the
+ * production reader does. Each poll answers the observation or the failure that `answers` returns.
+ */
+function commandReader(answers) {
+  return readerOf({
+    deviceCommands: (polls, options) => {
+      const succeeded = new Map();
+      const failed = new Map();
+      for (const poll of polls) {
+        const answer = answers(poll);
+        if (answer === null || answer === undefined) continue;
+        options.onSend([poll.deviceId]);
+        if (answer.kind !== undefined) {
+          failed.set(poll.deviceId, answer);
+          options.onResponse({
+            id: poll.deviceId,
+            outcome: { kind: 'failed', failure: answer },
+          });
+        } else {
+          succeeded.set(poll.deviceId, [answer]);
+          options.onResponse({
+            id: poll.deviceId,
+            outcome: { kind: 'success', page: answer },
+          });
+        }
+      }
+      return { succeeded, failed };
+    },
+  });
+}
+
+function commandOf(definitions) {
+  return definitions.find((definition) => definition.type === 'deviceCommand');
+}
+
+test('issueCommands sends the command of the action and writes the issued entry', async () => {
+  const reader = readerOf({
+    issueDeviceCommands: (commands, options) => {
+      for (const command of commands)
+        options.onResponse({
+          id: command.deviceId,
+          outcome: {
+            kind: 'success',
+            page: { commandId: `cmd-${command.deviceId}` },
+          },
+        });
+      return {
+        succeeded: new Map(
+          commands.map((command) => [
+            command.deviceId,
+            [{ commandId: `cmd-${command.deviceId}` }],
+          ]),
+        ),
+        failed: new Map(),
+      };
+    },
+  });
+  const { dependencies } = dependenciesOf({ reader });
+  const command = commandOf(deviceJobTypes(dependencies));
+  const arrays = await command.handlers.issueCommands.sendRound(
+    [{ d1: {} }, { d2: {} }],
+    contextOf({
+      step: 'issueCommands',
+      options: commandOptions('reboot'),
+    }),
+  );
+  assert.deepEqual(reader.calls[0].commands, [
+    { deviceId: 'd1', commandType: 'REBOOT' },
+    { deviceId: 'd2', commandType: 'REBOOT' },
+  ]);
+  assert.deepEqual(arrays.success, []);
+  assert.deepEqual(arrays.failure, []);
+  assert.deepEqual(arrays.issued, [issueEntry('d1'), issueEntry('d2')]);
+});
+
+test('issueCommands takes the 30-day window for Wipe user data and Powerwash', async () => {
+  const reader = readerOf({
+    issueDeviceCommands: (commands) => ({
+      succeeded: new Map(
+        commands.map((command) => [command.deviceId, [{ commandId: 'cmd-1' }]]),
+      ),
+      failed: new Map(),
+    }),
+  });
+  const { dependencies } = dependenciesOf({ reader });
+  const command = commandOf(deviceJobTypes(dependencies));
+  for (const action of ['wipe-users', 'powerwash']) {
+    const arrays = await command.handlers.issueCommands.sendRound(
+      [{ d1: {} }],
+      contextOf({ step: 'issueCommands', options: commandOptions(action) }),
+    );
+    assert.equal(
+      arrays.issued[0].d1.pollDeadlineAt,
+      '2027-01-11T10:00:00.000Z',
+      action,
+    );
+  }
+});
+
+test('issueCommands fails a refused command with its code', async () => {
+  const reader = readerOf({
+    issueDeviceCommands: () => ({
+      succeeded: new Map(),
+      failed: new Map([
+        [
+          'd1',
+          {
+            kind: 'not-found',
+            status: 404,
+            reason: null,
+            attempts: { quota: 0, transient: 0 },
+          },
+        ],
+      ]),
+    }),
+  });
+  const { dependencies } = dependenciesOf({ reader });
+  const command = commandOf(deviceJobTypes(dependencies));
+  const arrays = await command.handlers.issueCommands.sendRound(
+    [{ d1: {} }],
+    contextOf({ step: 'issueCommands', options: commandOptions() }),
+  );
+  assert.deepEqual(arrays.success, []);
+  assert.equal(arrays.issued, undefined);
+  assert.equal(arrays.failure[0].d1.error, 'not-found');
+  assert.equal(arrays.failure[0].d1.googleStatus, 404);
+});
+
+test('issueCommands sends nothing through a replaced connection', async () => {
+  const reader = readerOf();
+  const database = databaseOf([
+    [
+      'cc.read_job_step_connection',
+      async () => [{ result: { outcome: 'connection-changed' } }],
+    ],
+  ]);
+  const { dependencies } = dependenciesOf({ reader, database });
+  const command = commandOf(deviceJobTypes(dependencies));
+  const arrays = await command.handlers.issueCommands.sendRound(
+    [{ d1: {} }],
+    contextOf({ step: 'issueCommands', options: commandOptions() }),
+  );
+  assert.equal(reader.calls.length, 0);
+  assert.equal(arrays.failure[0].d1.error, 'connection-changed');
+});
+
+test('R2: a poll keeps the answers that arrived before a Google condition', async () => {
+  const reader = readerOf({
+    deviceCommands: async (polls, options) => {
+      options.onSend([polls[0].deviceId]);
+      options.onResponse({
+        id: polls[0].deviceId,
+        outcome: {
+          kind: 'success',
+          page: commandObservation({
+            commandId: polls[0].commandId,
+            state: 'EXECUTED_BY_CLIENT',
+            result: 'SUCCESS',
+            executedAt: stamp.toISOString(),
+          }),
+        },
+      });
+      options.onSend([polls[1].deviceId]);
+      throw new BatchServiceError(
+        'malformed-response',
+        'The multipart answer is malformed.',
+      );
+    },
+  });
+  const { dependencies } = dependenciesOf({ reader });
+  const command = commandOf(deviceJobTypes(dependencies));
+  const arrays = await command.handlers.pollCommands.poll(
+    {
+      success: [],
+      failure: [],
+      issued: [issuedEntry('d1'), issuedEntry('d2')],
+    },
+    { ...contextOf({ step: 'pollCommands' }), round: 0 },
+  );
+  // The answer that arrived before the condition stays, and the unanswered item waits a round.
+  assert.deepEqual(
+    arrays.success.map((entry) => Object.keys(entry)[0]),
+    ['d1'],
+  );
+  assert.deepEqual(
+    arrays.issued.map((entry) => Object.keys(entry)[0]),
+    ['d2'],
+  );
+});
+
+test('G2: pollCommands never issues a command', async () => {
+  const reader = commandReader(() =>
+    commandObservation({ state: 'ACKED_BY_CLIENT' }),
+  );
+  const { dependencies } = dependenciesOf({ reader });
+  const command = commandOf(deviceJobTypes(dependencies));
+  const arrays = await command.handlers.pollCommands.poll(
+    { success: [], failure: [], issued: [issuedEntry('d1')] },
+    { ...contextOf({ step: 'pollCommands' }), round: 0 },
+  );
+  assert.equal(
+    reader.calls.filter((call) => call.name === 'issueDeviceCommands').length,
+    0,
+  );
+  assert.equal(arrays.issued.length, 1);
+});
+
+test('G3: a poll round reads only the due issued items', async () => {
+  const reader = commandReader(() => commandObservation());
+  const { dependencies } = dependenciesOf({ reader });
+  const command = commandOf(deviceJobTypes(dependencies));
+  const arrays = await command.handlers.pollCommands.poll(
+    {
+      success: [],
+      failure: [],
+      issued: [
+        issuedEntry('due', { pollAfter: '2026-12-12T09:59:00.000Z' }),
+        issuedEntry('later', { pollAfter: '2026-12-12T10:05:00.000Z' }),
+      ],
+    },
+    { ...contextOf({ step: 'pollCommands' }), round: 0 },
+  );
+  assert.deepEqual(
+    reader.calls[0].polls.map((poll) => poll.deviceId),
+    ['due'],
+  );
+  assert.deepEqual(
+    arrays.issued.map((entry) => Object.keys(entry)[0]),
+    ['due', 'later'],
+  );
+});
+
+test('G6: a cancel request leaves an issued command to its polls', async () => {
+  const reader = commandReader(() =>
+    commandObservation({ state: 'ACKED_BY_CLIENT' }),
+  );
+  const { dependencies } = dependenciesOf({ reader });
+  const command = commandOf(deviceJobTypes(dependencies));
+  const arrays = await command.handlers.pollCommands.poll(
+    {
+      success: [],
+      failure: [{ d0: { error: 'cancelled' } }],
+      issued: [issuedEntry('d1')],
+    },
+    { ...contextOf({ step: 'pollCommands' }), round: 0 },
+  );
+  // The unsent device is cancelled, and Google still holds the command of the issued one.
+  assert.deepEqual(
+    reader.calls[0].polls.map((poll) => poll.deviceId),
+    ['d1'],
+  );
+  assert.equal(arrays.issued.length, 1);
+  assert.equal(arrays.failure[0].d0.error, 'cancelled');
+});
+
+test('G3: a poll round reads at most 250 items', async () => {
+  const reader = commandReader((poll) =>
+    commandObservation({
+      commandId: poll.commandId,
+      state: 'EXECUTED_BY_CLIENT',
+      result: 'SUCCESS',
+    }),
+  );
+  const database = databaseOf([
+    [
+      'cc.read_job_step_connection',
+      async () => [{ result: { ...readyConnection, googleBatchLimit: 250 } }],
+    ],
+  ]);
+  const { dependencies } = dependenciesOf({ reader, database });
+  const command = commandOf(deviceJobTypes(dependencies));
+  const issued = Array.from({ length: 260 }, (_, index) =>
+    issuedEntry(`d${index}`),
+  );
+  const arrays = await command.handlers.pollCommands.poll(
+    { success: [], failure: [], issued },
+    { ...contextOf({ step: 'pollCommands' }), round: 0 },
+  );
+  assert.equal(reader.calls[0].polls.length, 250);
+  assert.equal(arrays.success.length, 250);
+  assert.equal(arrays.issued.length, 10);
+});
+
+test('G4: a past-deadline item settles expired without a GET', async () => {
+  const reader = readerOf();
+  const { dependencies } = dependenciesOf({ reader });
+  const command = commandOf(deviceJobTypes(dependencies));
+  const arrays = await command.handlers.pollCommands.poll(
+    {
+      success: [],
+      failure: [],
+      issued: [
+        issuedEntry('d1', {
+          pollDeadlineAt: '2026-12-12T09:59:00.000Z',
+        }),
+      ],
+    },
+    { ...contextOf({ step: 'pollCommands' }), round: 2 },
+  );
+  assert.equal(reader.calls.length, 0);
+  assert.deepEqual(arrays.success, []);
+  assert.equal(arrays.failure[0].d1.error, 'expired');
+  assert.equal(arrays.issued, undefined);
+});
+
+test('pollCommands settles an executed command as a success', async () => {
+  const reader = commandReader(() =>
+    commandObservation({
+      state: 'EXECUTED_BY_CLIENT',
+      result: 'SUCCESS',
+      executedAt: '2026-12-12T09:59:30.000Z',
+    }),
+  );
+  const { dependencies } = dependenciesOf({ reader });
+  const command = commandOf(deviceJobTypes(dependencies));
+  const arrays = await command.handlers.pollCommands.poll(
+    {
+      success: [],
+      failure: [],
+      issued: [issuedEntry('d1', { pollCount: 3 })],
+    },
+    { ...contextOf({ step: 'pollCommands' }), round: 3 },
+  );
+  assert.equal(arrays.issued, undefined);
+  assert.deepEqual(arrays.success, [
+    {
+      d1: {
+        commandId: 'cmd-d1',
+        commandState: 'pending-delivery',
+        googleStatus: 200,
+        googleReason: null,
+        observedAt: stamp.toISOString(),
+        commandExpiresAt: null,
+        commandExecutedAt: '2026-12-12T09:59:30.000Z',
+      },
+    },
+  ]);
+});
+
+test('pollCommands settles a failed, expired, and cancelled command with its code', async () => {
+  const answers = {
+    d1: commandObservation({
+      state: 'EXECUTED_BY_CLIENT',
+      result: 'FAILURE',
+      errorMessage: 'boom',
+    }),
+    d2: commandObservation({ state: 'EXPIRED' }),
+    d3: commandObservation({ state: 'CANCELLED' }),
+  };
+  const reader = commandReader((poll) => answers[poll.deviceId]);
+  const { dependencies } = dependenciesOf({ reader });
+  const command = commandOf(deviceJobTypes(dependencies));
+  const arrays = await command.handlers.pollCommands.poll(
+    {
+      success: [],
+      failure: [],
+      issued: ['d1', 'd2', 'd3'].map((id) => issuedEntry(id)),
+    },
+    { ...contextOf({ step: 'pollCommands' }), round: 1 },
+  );
+  assert.deepEqual(
+    arrays.failure.map((entry) => [
+      Object.keys(entry)[0],
+      Object.values(entry)[0].error,
+    ]),
+    [
+      ['d1', 'command-failed'],
+      ['d2', 'expired'],
+      ['d3', 'command-cancelled'],
+    ],
+  );
+});
+
+test('pollCommands keeps a transient failure issued with its next wait', async () => {
+  const reader = commandReader(() => ({
+    kind: 'quota',
+    status: 429,
+    reason: null,
+    attempts: { quota: 3, transient: 0 },
+  }));
+  const { dependencies } = dependenciesOf({ reader });
+  const command = commandOf(deviceJobTypes(dependencies));
+  const arrays = await command.handlers.pollCommands.poll(
+    { success: [], failure: [], issued: [issuedEntry('d1')] },
+    { ...contextOf({ step: 'pollCommands' }), round: 0 },
+  );
+  assert.deepEqual(arrays.failure, []);
+  assert.equal(arrays.issued.length, 1);
+  assert.equal(arrays.issued[0].d1.pollCount, 1);
+  // The count 1 delay of the schedule is 15 s, so the next poll lands at the pinned clock plus 15.
+  assert.equal(arrays.issued[0].d1.pollAfter, '2026-12-12T10:00:15.000Z');
+});
+
+test('R3: a deadline that elapses during the GET settles in the same poll', async () => {
+  let clock = 0;
+  const now = () => new Date(stamp.getTime() + (clock++ === 0 ? 0 : 3_600_000));
+  const reader = commandReader(() => commandObservation({ state: 'PENDING' }));
+  const { dependencies } = dependenciesOf({ reader, now });
+  const command = commandOf(deviceJobTypes(dependencies));
+  const arrays = await command.handlers.pollCommands.poll(
+    {
+      success: [],
+      failure: [],
+      issued: [
+        issuedEntry('d1', {
+          pollDeadlineAt: new Date(stamp.getTime() + 1_800_000).toISOString(),
+        }),
+      ],
+    },
+    { ...contextOf({ step: 'pollCommands' }), round: 0 },
+  );
+  // The item was due when the round started and past its deadline when the GET answered.
+  assert.equal(reader.calls[0].polls.length, 1);
+  assert.deepEqual(arrays.success, []);
+  assert.equal(arrays.failure[0].d1.error, 'expired');
+  assert.equal(arrays.issued, undefined);
+});
+
+test('pollCommands stores the first expiry and moves the deadline by one day', async () => {
+  const expiresAt = '2026-12-12T10:00:30.000Z';
+  const reader = commandReader(() => commandObservation({ expiresAt }));
+  const { dependencies } = dependenciesOf({ reader });
+  const command = commandOf(deviceJobTypes(dependencies));
+  const arrays = await command.handlers.pollCommands.poll(
+    { success: [], failure: [], issued: [issuedEntry('d1')] },
+    { ...contextOf({ step: 'pollCommands' }), round: 0 },
+  );
+  assert.equal(arrays.issued[0].d1.commandExpiresAt, expiresAt);
+  assert.equal(arrays.issued[0].d1.pollDeadlineAt, '2026-12-13T10:00:30.000Z');
+  // The 15 s delay is earlier than the expiry poll at 10:01:30, so the delay stays.
+  assert.equal(arrays.issued[0].d1.pollAfter, '2026-12-12T10:00:15.000Z');
 });

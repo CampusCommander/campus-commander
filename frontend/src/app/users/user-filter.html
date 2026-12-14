@@ -226,7 +226,7 @@
     }
   </div>
   <p class="visually-hidden" aria-live="polite">
-    {{ suggestions().length }} suggestions
+    {{ countLabel(suggestions().length, 'suggestion', 'suggestions') }}
   </p>
 </div>
 } @else {
