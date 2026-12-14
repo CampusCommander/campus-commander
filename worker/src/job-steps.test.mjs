@@ -3246,11 +3246,14 @@ test('G2: a cancelled single step replay after finalize stays cancelled', async 
     successCount: 1,
     failureCount: 0,
   });
-  assert.deepEqual(await batchCall(run, executionId, 'aggregateDataset', 0, 1), {
-    outcome: 'cancelled',
-    successCount: 0,
-    failureCount: 0,
-  });
+  assert.deepEqual(
+    await batchCall(run, executionId, 'aggregateDataset', 0, 1),
+    {
+      outcome: 'cancelled',
+      successCount: 0,
+      failureCount: 0,
+    },
+  );
   assert.deepEqual(await batchCall(run, executionId, 'updateApiData', 0, 1), {
     outcome: 'succeeded',
     successCount: 1,
