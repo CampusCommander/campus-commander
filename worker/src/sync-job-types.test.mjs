@@ -234,6 +234,9 @@ function fakeDatabase(options = {}) {
             ],
           };
         }
+        // A test can move the boundary of this slice before its check (review round 6, R13).
+        if (options.beforeRemovalApply !== undefined)
+          await options.beforeRemovalApply(ids, values);
         // The boundary check: an ID is removable only while the fake still holds its absence.
         const blocked = ids.filter((id) => removals[id] !== true);
         if (blocked.length > 0) {
@@ -2768,13 +2771,17 @@ test('R12: the applied ledger of a refusal holds counts and the files hold the I
   });
 });
 
-test('R11: a battery slice that moves at every attempt fails retryably after eight', async (t) => {
-  // A boundary that never settles stops after eight narrowed attempts. The worker answers a retryable
-  // failure with one durable stale intent per attempt, and it writes no result file.
+test('R11 and R13: a battery slice that moves at every attempt refuses once and finishes on retry', async (t) => {
+  // Review round 6, R13. The boundary moves before each of nine calls. The first invocation answers
+  // a retryable failure after its bounded answers, but it writes the refreshed before-record of the
+  // refused answer. The competing writes stop, and the next invocation finishes from that evidence.
   const state = {};
+  let moved = 0;
   const { built, definition, base, store } = await aggregateFixture(t, {
     beforeApply: async (sql) => {
       if (!sql.includes('cc.apply_full_sync_batteries')) return;
+      if (moved >= 9) return;
+      moved += 1;
       state.database.records.d1.battery =
         Number(state.database.records.d1.battery ?? 0) + 1;
     },
@@ -2785,8 +2792,10 @@ test('R11: a battery slice that moves at every attempt fails retryably after eig
     handler.apply([{ d9: { removed: true } }], base),
     /changed at every attempt/,
   );
+  assert.equal(moved, 9);
   assert.equal(aggregateStatement(built, 'cc.apply_full_sync_batteries'), 9);
-  for (let index = 0; index < 8; index += 1) {
+  // The evidence of every refused answer landed, including the ninth answer that refused the run.
+  for (let index = 0; index < 9; index += 1) {
     const stale = await store.readJson(
       batchResultsRoundPath(
         jobId,
@@ -2799,5 +2808,127 @@ test('R11: a battery slice that moves at every attempt fails retryably after eig
     );
     assert.equal(stale.attempt, index + 1);
     assert.equal(stale.kind, 'batteries');
+    assert.equal(stale.before[0].battery, 41 + index);
   }
+  const applied = await handler.apply([{ d9: { removed: true } }], base);
+  assert.deepEqual(applied, {
+    success: [{ d9: { removed: true } }, { d1: { battery: 80 } }],
+    failure: [],
+  });
+  assert.equal(state.database.records.d1.battery, 80);
+  assert.deepEqual(built.database.appliedSlices.get('battery:0'), {
+    written: 1,
+    changed: 1,
+  });
+});
+
+/**
+ * The aggregate step of one full type whose input is one removal slice. The listing summary names
+ * the listing start and holds no page, so every input ID is a removal candidate (review round 6,
+ * R13).
+ */
+async function removalAggregateFixture(t, type, ids, over = {}) {
+  const { store } = await listingStore(t);
+  const start = '2026-12-12T08:00:00.000Z';
+  const removals = Object.fromEntries(ids.map((id) => [id, true]));
+  const built = types({ removals, removalWrites: true, ...over });
+  await listing(store, {
+    success: [
+      {
+        [customerId]: {
+          observedAt: start,
+          devicePages: 0,
+          batteryPages: 0,
+          pageRounds: [],
+          pageSizes: [],
+        },
+      },
+    ],
+    failure: [],
+  });
+  const base = context({
+    step: 'updateEntityCacheAggregate',
+    store,
+    executionId: fileExecution,
+    batchSize: 100,
+  });
+  return { store, built, definition: built.byType.get(type), base };
+}
+
+/** One removal slice that refuses nine stale answers, then finishes on the next invocation. */
+async function assertRemovalSettles(t, fixture, ids) {
+  const { store, built, definition, base } = fixture;
+  const handler = definition.handlers.updateEntityCacheAggregate;
+  const entries = ids.map((id) => ({ [id]: {} }));
+  await assert.rejects(
+    handler.apply(entries, base),
+    /changed at every attempt/,
+  );
+  assert.equal(aggregateStatement(built, 'cc.apply_full_sync_removals'), 9);
+  // The ninth refused answer keeps the narrowed intent and the refusals, so the next invocation
+  // starts from it (review round 6, R13).
+  const last = await store.readJson(
+    batchResultsRoundPath(
+      jobId,
+      fileExecution,
+      'updateEntityCacheAggregate',
+      0,
+      4 + 8,
+    ),
+    1_000_000,
+  );
+  assert.deepEqual(last, {
+    kind: 'removals',
+    slice: 0,
+    attempt: 9,
+    ids: [ids[9]],
+    refused: ids.slice(0, 9),
+  });
+  const applied = await handler.apply(entries, base);
+  assert.deepEqual(applied, {
+    success: ids.map((id, index) => ({
+      [id]: index === ids.length - 1 ? { removed: true } : {},
+    })),
+    failure: [],
+  });
+  assert.equal(aggregateStatement(built, 'cc.apply_full_sync_removals'), 10);
+  assert.deepEqual(built.database.appliedSlices.get('removal:0'), {
+    proposed: 10,
+    removed: 1,
+  });
+}
+
+test('R13: a device removal slice whose boundary settles on retry finishes', async (t) => {
+  // Review round 6, R13. Nine different IDs come back before the nine calls. The first invocation
+  // refuses after its bounded answers and keeps the narrowed intent of the ninth answer. The next
+  // invocation removes the last ID from that evidence.
+  const ids = Array.from({ length: 10 }, (_, index) => `d${index}`);
+  let moved = 0;
+  let built;
+  const fixture = await removalAggregateFixture(t, 'deviceFullSync', ids, {
+    beforeRemovalApply: async () => {
+      if (moved >= 9) return;
+      built.database.removals[ids[moved]] = false;
+      moved += 1;
+    },
+  });
+  built = fixture.built;
+  await assertRemovalSettles(t, fixture, ids);
+  assert.equal(moved, 9);
+});
+
+test('R13: a user removal slice whose boundary settles on retry finishes', async (t) => {
+  const ids = Array.from({ length: 10 }, (_, index) => `u${index}`);
+  let moved = 0;
+  let built;
+  const fixture = await removalAggregateFixture(t, 'userFullSync', ids, {
+    beforeRemovalApply: async () => {
+      if (moved >= 9) return;
+      built.database.removals[ids[moved]] = false;
+      moved += 1;
+    },
+  });
+  built = fixture.built;
+  await assertRemovalSettles(t, fixture, ids);
+  assert.equal(moved, 9);
 });

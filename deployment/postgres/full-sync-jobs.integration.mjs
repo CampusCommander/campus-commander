@@ -324,6 +324,11 @@ export async function qualifyFullSyncJobs({
           over.beforeBatteryApply !== undefined
         )
           await over.beforeBatteryApply();
+        if (
+          text.includes('cc.apply_full_sync_removals') &&
+          over.beforeRemovalApply !== undefined
+        )
+          await over.beforeRemovalApply();
         const answer = await runtime.query(text, values);
         if (
           text.includes('cc.apply_full_sync_batteries') &&
@@ -2233,6 +2238,320 @@ export async function qualifyFullSyncJobs({
       await clean();
     },
   );
+
+  // Review round 6, R11. A row that is absent at the boundary check is not locked by `FOR UPDATE`,
+  // so a concurrent insert can reach the updater after the check. The write payload keeps only the
+  // rows whose before-record the boundary held: the inserted row keeps the value of its own writer,
+  // this execution reports no change, and a later retry or the errors branch composes the same
+  // outcome. The pause is test-only: a replacement of the production updater waits on an advisory
+  // lock at its entry, so the insert lands exactly after the wrapper's boundary check.
+  await check(
+    'R11: a battery row inserted after the boundary check stays out of the write',
+    async () => {
+      const original = (
+        await migrator.query(
+          "SELECT pg_get_functiondef('cc.upsert_device_batteries(text,jsonb)'::regprocedure) AS body",
+        )
+      ).rows[0].body;
+      const lock = 763119215;
+      const paused = original.replace(
+        'BEGIN\n',
+        `BEGIN\n  IF current_setting('review.pause_upsert',true)='1' THEN PERFORM pg_advisory_xact_lock(${lock}); END IF;\n`,
+      );
+      assert.notEqual(paused, original, 'the pause did not enter the updater');
+      await migrator.query(paused);
+      try {
+        for (const recovery of ['ordinary', 'retry', 'errors']) {
+          const tag = randomUUID().slice(0, 8);
+          const late = `late-${tag}`;
+          const present = `present-${tag}`;
+          await admin('DELETE FROM cc.devices');
+          const at = (await adminRow('SELECT clock_timestamp()::text AS at'))
+            .at;
+          const run = await frameRun('deviceFullSync', {
+            devices: [
+              {
+                deviceId: present,
+                serialNumber: `SN-${present}`,
+                orgUnitPath: '/Schools/A',
+                status: 'ACTIVE',
+              },
+            ],
+            batteries: [batteryOf(late, 40, at)],
+            failBatteryResult: recovery !== 'ordinary',
+          });
+          await driveAggregate(run);
+          await runtime.query("SET review.pause_upsert='1'");
+          await migrator.query('SELECT pg_advisory_lock($1)', [lock]);
+          const pending = run.invoke('updateEntityCacheAggregate');
+          pending.catch(() => undefined);
+          let first;
+          try {
+            let waiting = false;
+            for (let attempt = 0; attempt < 100; attempt += 1) {
+              const state = await adminRow(
+                "SELECT locktype FROM pg_locks WHERE pid=$1 AND NOT granted AND locktype='advisory'",
+                [runtime.processID],
+              );
+              if (state?.locktype === 'advisory') {
+                waiting = true;
+                break;
+              }
+              await new Promise((resolve) => setTimeout(resolve, 25));
+            }
+            assert.equal(
+              waiting,
+              true,
+              'the updater must wait after the boundary check',
+            );
+            // The row is absent at the boundary check. If the updater received it, this insert
+            // would let the updater change a row that the boundary never held.
+            await second.query(
+              "SELECT cc.upsert_devices($1,$2,$3,'read') AS result",
+              [
+                customer,
+                JSON.stringify([
+                  {
+                    deviceId: late,
+                    serialNumber: `SN-${late}`,
+                    orgUnitPath: '/Schools/A',
+                    status: 'ACTIVE',
+                  },
+                ]),
+                at,
+              ],
+            );
+          } finally {
+            await migrator.query('SELECT pg_advisory_unlock($1)', [lock]);
+            try {
+              first = await pending;
+            } catch (error) {
+              first = { statusCode: error.statusCode };
+            }
+            await runtime.query("SET review.pause_upsert='0'");
+          }
+          if (recovery === 'ordinary') assert.equal(first.outcome, 'succeeded');
+          else assert.equal(first.statusCode, 503);
+          if (recovery === 'retry')
+            assert.equal(
+              (await run.invoke('updateEntityCacheAggregate', { attempt: 1 }))
+                .outcome,
+              'succeeded',
+            );
+          const finalized = await run.invoke(
+            'finalize',
+            recovery === 'errors' ? { failed: true } : {},
+          );
+          assert.equal(
+            finalized.status,
+            recovery === 'errors' ? 'failed' : 'completed',
+          );
+          const stored = await adminRow(
+            'SELECT battery_status, battery_capacity_percent AS capacity FROM cc.devices WHERE device_id=$1',
+            [late],
+          );
+          assert.equal(stored?.battery_status, 'no-report');
+          assert.equal(
+            stored?.capacity,
+            null,
+            'the updater changed a row outside the boundary',
+          );
+          assert.equal(
+            await resultBattery(run, late),
+            undefined,
+            'the excluded row reached this execution result',
+          );
+          await clean();
+        }
+      } finally {
+        await migrator.query(original);
+      }
+      await admin('DELETE FROM cc.devices');
+    },
+  );
+
+  // Review round 6, R13. The boundary moves before each of nine calls and then stops. The first
+  // invocation refuses after its bounded answers and keeps the refreshed before-record of the
+  // refused answer. The next invocation finishes from that evidence with this execution's value.
+  await check(
+    'R13: a battery slice whose boundary settles on retry finishes',
+    async () => {
+      const tag = randomUUID().slice(0, 8);
+      const present = `present-${tag}`;
+      await admin('DELETE FROM cc.devices');
+      await device(present);
+      const at = (await adminRow('SELECT clock_timestamp()::text AS at')).at;
+      await seedBattery(present, 80, at);
+      let moved = 0;
+      const run = await frameRun('deviceFullSync', {
+        devices: [
+          {
+            deviceId: present,
+            serialNumber: `SN-${present}`,
+            orgUnitPath: '/Schools/A',
+            status: 'ACTIVE',
+          },
+        ],
+        batteries: [batteryOf(present, 40, at)],
+        async beforeBatteryApply() {
+          if (moved >= 9) return;
+          moved += 1;
+          const later = (await adminRow('SELECT clock_timestamp()::text AS at'))
+            .at;
+          await second.query(
+            'SELECT cc.upsert_device_batteries($1,$2) AS result',
+            [customer, JSON.stringify([batteryOf(present, 20 + moved, later)])],
+          );
+        },
+      });
+      await driveAggregate(run);
+      await assert.rejects(
+        run.invoke('updateEntityCacheAggregate'),
+        (error) => error.statusCode === 503,
+      );
+      assert.equal(moved, 9);
+      const stale = await run.store.readJson(
+        batchResultsRoundPath(
+          run.jobId,
+          run.executionId,
+          'updateEntityCacheAggregate',
+          0,
+          4 + 8,
+        ),
+        1_000_000,
+      );
+      assert.equal(stale.kind, 'batteries');
+      assert.equal(stale.attempt, 9);
+      assert.equal(stale.before[0].battery.capacityPercent, 29);
+      assert.equal(
+        (await run.invoke('updateEntityCacheAggregate', { attempt: 1 }))
+          .outcome,
+        'succeeded',
+      );
+      await run.invoke('finalize');
+      assert.equal(await storedCapacity(present), 40);
+      assert.equal((await resultBattery(run, present))?.capacityPercent, 40);
+      await clean();
+    },
+  );
+
+  // Review round 6, R13. The same bounded answers for a removal slice of both full types. A newer
+  // observation returns one different ID before each of nine calls, then stops. The next invocation
+  // removes the last ID from the narrowed intent of the refused answer.
+  for (const type of ['deviceFullSync', 'userFullSync']) {
+    await check(
+      `R13: a ${type} removal slice whose boundary settles on retry finishes`,
+      async () => {
+        const entity = type === 'deviceFullSync' ? 'device' : 'user';
+        const tag = randomUUID().slice(0, 8);
+        const ids = Array.from(
+          { length: 10 },
+          (_, index) => `gone-${tag}-${String(index).padStart(2, '0')}`,
+        );
+        await admin(
+          entity === 'device'
+            ? 'DELETE FROM cc.devices'
+            : 'DELETE FROM cc.users',
+        );
+        for (const id of ids)
+          await (entity === 'device' ? device(id) : user(id));
+        let moved = 0;
+        const run = await frameRun(type, {
+          devices: [],
+          users: [],
+          async beforeRemovalApply() {
+            if (moved >= 9) return;
+            const id = ids[moved];
+            moved += 1;
+            const later = (
+              await adminRow('SELECT clock_timestamp()::text AS at')
+            ).at;
+            if (entity === 'device')
+              await second.query(
+                "SELECT cc.upsert_devices($1,$2,$3,'read') AS result",
+                [
+                  customer,
+                  JSON.stringify([
+                    {
+                      deviceId: id,
+                      serialNumber: `SN-${id}`,
+                      orgUnitPath: '/Schools/A',
+                      status: 'ACTIVE',
+                    },
+                  ]),
+                  later,
+                ],
+              );
+            else
+              await second.query('SELECT cc.upsert_users($1,$2,$3) AS result', [
+                customer,
+                JSON.stringify([
+                  {
+                    userId: id,
+                    primaryEmail: `${id}@example.org`,
+                    orgUnitPath: '/Students',
+                    suspended: false,
+                    archived: false,
+                    twoStepEnrolled: false,
+                  },
+                ]),
+                later,
+              ]);
+          },
+        });
+        await driveAggregate(run);
+        await assert.rejects(
+          run.invoke('updateEntityCacheAggregate'),
+          (error) => error.statusCode === 503,
+        );
+        assert.equal(moved, 9);
+        const stale = await run.store.readJson(
+          batchResultsRoundPath(
+            run.jobId,
+            run.executionId,
+            'updateEntityCacheAggregate',
+            0,
+            4 + 8,
+          ),
+          1_000_000,
+        );
+        assert.deepEqual(stale, {
+          kind: 'removals',
+          slice: 0,
+          attempt: 9,
+          ids: [ids[9]],
+          refused: ids.slice(0, 9),
+        });
+        assert.equal(
+          (await run.invoke('updateEntityCacheAggregate', { attempt: 1 }))
+            .outcome,
+          'succeeded',
+        );
+        await run.invoke('finalize');
+        const ledger = await call(
+          'SELECT cc.read_job_execution_slices($1,$2,$3) AS result',
+          [customer, run.executionId, 'updateEntityCacheAggregate'],
+        );
+        assert.deepEqual(ledger['removal:0'], { proposed: 10, removed: 1 });
+        const results = await run.store.readJson(
+          resultsPath(run.jobId, run.executionId),
+          1_000_000,
+        );
+        for (const id of ids.slice(0, 9))
+          assert.deepEqual(
+            results.success.find((entry) => entry[id] !== undefined),
+            { [id]: {} },
+            'a revived entity was removed',
+          );
+        assert.deepEqual(
+          results.success.find((entry) => entry[ids[9]] !== undefined),
+          { [ids[9]]: { removed: true } },
+          'the remaining absent entity was not removed',
+        );
+        await clean();
+      },
+    );
+  }
 
   await check(
     'R12: the applied ledger of a refusal holds counts only',
