@@ -286,8 +286,8 @@ END;
 $$;
 
 -- Ruling 4: change admits the schedule creator, a platform admin, or a jobs:manage holder. The
--- job row locks first, then the schedule row. The principal, connection, visibility, and
--- authority checks repeat after that last blocking lock, before the first write.
+-- job row locks first, then the schedule row. The principal, connection, visibility,
+-- no-schedule, and authority refusals follow that last blocking lock, before the first write.
 CREATE FUNCTION cc.change_job_schedule(p_actor uuid,p_version integer,p_customer text,
   p_display_id text,p_correlation uuid,p_frequency text,p_weekdays smallint[],
   p_week_interval integer,p_month_edge text,p_month_weekday smallint,
@@ -307,14 +307,14 @@ BEGIN
     RAISE EXCEPTION 'The job does not exist.' USING ERRCODE='22023',DETAIL='job-not-found';
   END IF;
   SELECT * INTO schedule FROM cc.job_schedules s WHERE s.job_id=job.job_id FOR UPDATE;
-  IF schedule.schedule_id IS NULL THEN
-    RAISE EXCEPTION 'The job holds no schedule.' USING ERRCODE='22023',
-      DETAIL='schedule-not-found';
-  END IF;
   PERFORM 1 FROM cc.application_principals p WHERE p.id=p_actor FOR KEY SHARE;
   PERFORM 1 FROM cc.google_connection c WHERE c.customer_id=p_customer FOR KEY SHARE;
   IF NOT cc.job_visible(p_actor,p_version,p_customer,job.requested_by) THEN
     RAISE EXCEPTION 'The job does not exist.' USING ERRCODE='22023',DETAIL='job-not-found';
+  END IF;
+  IF schedule.schedule_id IS NULL THEN
+    RAISE EXCEPTION 'The job holds no schedule.' USING ERRCODE='22023',
+      DETAIL='schedule-not-found';
   END IF;
   IF schedule.created_by<>p_actor AND NOT cc.full_platform_administrator(p_actor) AND NOT EXISTS(
       SELECT 1 FROM cc.application_grants g WHERE g.principal_id=p_actor AND
@@ -356,14 +356,14 @@ BEGIN
     RAISE EXCEPTION 'The job does not exist.' USING ERRCODE='22023',DETAIL='job-not-found';
   END IF;
   SELECT * INTO schedule FROM cc.job_schedules s WHERE s.job_id=job.job_id FOR UPDATE;
-  IF schedule.schedule_id IS NULL THEN
-    RAISE EXCEPTION 'The job holds no schedule.' USING ERRCODE='22023',
-      DETAIL='schedule-not-found';
-  END IF;
   PERFORM 1 FROM cc.application_principals p WHERE p.id=p_actor FOR KEY SHARE;
   PERFORM 1 FROM cc.google_connection c WHERE c.customer_id=p_customer FOR KEY SHARE;
   IF NOT cc.job_visible(p_actor,p_version,p_customer,job.requested_by) THEN
     RAISE EXCEPTION 'The job does not exist.' USING ERRCODE='22023',DETAIL='job-not-found';
+  END IF;
+  IF schedule.schedule_id IS NULL THEN
+    RAISE EXCEPTION 'The job holds no schedule.' USING ERRCODE='22023',
+      DETAIL='schedule-not-found';
   END IF;
   IF schedule.created_by<>p_actor AND NOT cc.full_platform_administrator(p_actor) AND NOT EXISTS(
       SELECT 1 FROM cc.application_grants g WHERE g.principal_id=p_actor AND
@@ -398,14 +398,14 @@ BEGIN
     RAISE EXCEPTION 'The job does not exist.' USING ERRCODE='22023',DETAIL='job-not-found';
   END IF;
   SELECT * INTO schedule FROM cc.job_schedules s WHERE s.job_id=job.job_id FOR UPDATE;
-  IF schedule.schedule_id IS NULL THEN
-    RAISE EXCEPTION 'The job holds no schedule.' USING ERRCODE='22023',
-      DETAIL='schedule-not-found';
-  END IF;
   PERFORM 1 FROM cc.application_principals p WHERE p.id=p_actor FOR KEY SHARE;
   PERFORM 1 FROM cc.google_connection c WHERE c.customer_id=p_customer FOR KEY SHARE;
   IF NOT cc.job_visible(p_actor,p_version,p_customer,job.requested_by) THEN
     RAISE EXCEPTION 'The job does not exist.' USING ERRCODE='22023',DETAIL='job-not-found';
+  END IF;
+  IF schedule.schedule_id IS NULL THEN
+    RAISE EXCEPTION 'The job holds no schedule.' USING ERRCODE='22023',
+      DETAIL='schedule-not-found';
   END IF;
   IF schedule.created_by<>p_actor AND NOT cc.full_platform_administrator(p_actor) AND NOT EXISTS(
       SELECT 1 FROM cc.application_grants g WHERE g.principal_id=p_actor AND

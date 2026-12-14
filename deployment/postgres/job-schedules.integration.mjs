@@ -735,6 +735,9 @@ export async function qualifyJobSchedules({
         const job = await makeJob();
         assert.equal(await read(reader, job), null);
         await rejectDetail(read(outsider, job), 'job-not-found');
+        // A write on a job without a schedule answers the same refusal, never `schedule-not-found`.
+        await rejectDetail(change(outsider, job), 'job-not-found');
+        await rejectDetail(remove(outsider, job), 'job-not-found');
       },
     );
 
