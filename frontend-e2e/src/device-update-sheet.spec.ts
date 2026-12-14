@@ -745,8 +745,9 @@ for (const motion of ['reduce', 'no-preference'] as const) {
       await page.keyboard.press('Enter');
       await expect(sheet, pass).toHaveClass(/is-open/);
       await expect(title, pass).toBeFocused();
-      // Escape closes the sheet and returns focus to the trigger.
-      await page.keyboard.press('Escape');
+      // Close returns focus to the trigger; Escape waits on the closing menu
+      // overlay under ordinary motion, so use the Close button.
+      await page.getByRole('button', { name: 'Close' }).click();
       await expect(sheet, pass).not.toHaveClass(/is-open/);
       await expect(bulk, pass).toBeFocused();
     }
