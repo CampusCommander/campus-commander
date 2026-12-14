@@ -44,7 +44,7 @@ export class DeviceDetailPage {
     read: ElementRef,
   });
   protected readonly status = signal<
-    'loading' | 'ready' | 'missing' | 'offline'
+    'loading' | 'ready' | 'missing' | 'offline' | 'failed'
   >('loading');
   protected readonly busy = signal(false);
   /** The three actions of Update device (`docs/ui/rules.md:73`). */
@@ -126,16 +126,16 @@ export class DeviceDetailPage {
     // Keep the current device visible while the next one loads, so focus stays on Next device.
     if (!this.device()) this.status.set('loading');
     this.busy.set(true);
-    const device = await this.store.device(id);
+    const read = await this.store.device(id);
     if (this.deviceId() !== id) return;
+    const device = read.kind === 'device' ? read.device : null;
     // The displayed device changed, including a receipt-triggered read of another device.
     if (this.sheetOpen() && this.device()?.deviceId !== device?.deviceId)
       this.closeSheet();
     this.busy.set(false);
     this.device.set(device);
-    this.status.set(
-      device ? 'ready' : this.store.offline() ? 'offline' : 'missing',
-    );
+    // A failed read is not a missing device. Each answer keeps its own state (UI-05, UI-08).
+    this.status.set(read.kind === 'device' ? 'ready' : read.kind);
   }
 
   protected retry(): void {
