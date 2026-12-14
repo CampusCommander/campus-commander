@@ -1,3 +1,22 @@
+# The release gate on the local Forgejo runner (box-1-wsl, host mode).
+#
+# Host mode notes:
+# - No sudo and no Docker setup actions. Docker Desktop provides docker and docker compose.
+#   Its containerd image store is present (`io.containerd.snapshotter.v1`); the build steps do
+#   not depend on docker/setup-docker-action.
+# - Every job exports CI=true and TZ=UTC to match the GitHub-hosted Ubuntu runner.
+#   This host runs US Eastern. `users-drill-through.spec.ts` measures the ninth grid row against
+#   the horizontal scrollbar: in US Eastern it reports nameBottom 856.08 > scrollTop 821.08
+#   (35 px over), and at TZ=UTC the same spec passes. The commit does not change the result;
+#   the timezone does, at both c91c96cb and 9f185fe3.
+# - docker calls go through a shim that labels containers, networks, and volumes with
+#   cc.ci_run and cc.ci_job. The if: always() Cleanup step removes them by label and by
+#   compose project name. Evidence is archived under
+#   $HOME/.cache/forgejo-ci/evidence/<run id>/<job> and named in the job log.
+# - The phase-3 operator CLI container uses a bridge network with
+#   `--add-host host.docker.internal:host-gateway`, because Docker Desktop host-network
+#   containers cannot reach published ports. The PostgreSQL port is published on all
+#   interfaces for that target so the bridge gateway works on Linux runners too.
 name: CI
 
 on:
@@ -11,6 +30,8 @@ env:
   NX_DAEMON: 'false'
   GIT_SSL_NO_VERIFY: 'true'
   CC_CI_RUN_ID: ${{ github.run_id }}
+  CI: 'true'
+  TZ: UTC
 
 jobs:
   application-integration:
