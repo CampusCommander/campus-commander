@@ -5,6 +5,8 @@ on:
     branches:
       - main
   pull_request:
+  schedule:
+    - cron: '0 7 * * *'
   workflow_dispatch:
     inputs:
       full:
@@ -114,7 +116,7 @@ jobs:
         run: npm exec nx run api-e2e:all-docker-faults-fixture-test
 
   foundation-integration:
-    if: inputs.phase3Release == '' && inputs.phase3Only != true && (github.event_name == 'push' || inputs.full == true)
+    if: inputs.phase3Release == '' && inputs.phase3Only != true && (github.event_name == 'schedule' || inputs.full == true)
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     strategy:
@@ -164,9 +166,13 @@ jobs:
           if-no-files-found: error
 
   browser:
-    if: inputs.phase3Release == '' && inputs.phase3Only != true && (github.event_name == 'push' || inputs.full == true)
+    if: inputs.phase3Release == '' && inputs.phase3Only != true && (github.event_name == 'schedule' || inputs.full == true)
     runs-on: ubuntu-24.04
     timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
       - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444
@@ -175,12 +181,12 @@ jobs:
           cache: npm
       - run: npm ci
       - run: npm exec -- playwright install --with-deps chromium
-      - run: npm exec nx run frontend-e2e:e2e -- --args="--project=chromium"
+      - run: npm exec nx run frontend-e2e:e2e -- --args="--project=chromium --shard=${{ matrix.shard }}/4"
         env:
           NX_NO_CLOUD: 'true'
 
-  application-integration:
-    if: inputs.phase3Release == '' && inputs.phase3Only != true && (github.event_name == 'push' || inputs.full == true)
+  application-auth-integration:
+    if: inputs.phase3Release == '' && inputs.phase3Only != true && (github.event_name == 'schedule' || inputs.full == true)
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
@@ -212,19 +218,6 @@ jobs:
         env:
           NX_NO_CLOUD: 'true'
           CC_AUTH_PACKAGED_IMAGES: 'true'
-      - run: npm exec nx run api-e2e:all-docker-integration
-        env:
-          NX_NO_CLOUD: 'true'
-      - run: npm exec nx run api-e2e:phase3-restore-integration
-        if: ${{ !cancelled() && steps.application-images.outcome == 'success' }}
-        env:
-          NX_NO_CLOUD: 'true'
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
-        if: always()
-        with:
-          name: phase-3-application-restore-evidence
-          path: dist/phase-3-recovery/
-          if-no-files-found: warn
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:
@@ -236,6 +229,76 @@ jobs:
         with:
           name: phase-3-authorization-evidence
           path: dist/phase-3-evidence/
+          if-no-files-found: warn
+
+  application-docker-integration:
+    if: inputs.phase3Release == '' && inputs.phase3Only != true && (github.event_name == 'schedule' || inputs.full == true)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+      - uses: docker/setup-docker-action@77e84dbf09b47d1e29270283c22f16145aa85ca1 # v5
+        with:
+          version: v29.7.2
+          daemon-config: |
+            {"features":{"containerd-snapshotter":true}}
+      - uses: docker/setup-compose-action@4eb059ff7f16592f9c84d5ca339c53cb7c5064e2 # v2
+        with:
+          version: v5.5.0
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444
+        with:
+          node-version: 24.19.0
+          cache: npm
+      - run: npm ci
+      - run: npm exec -- playwright install --with-deps chromium
+      - run: npm exec nx run-many -- -t image -p api,frontend,worker --parallel=2
+        id: application-images
+        env:
+          NX_NO_CLOUD: 'true'
+          CC_IMAGE_VERSION: phase-2-ci
+      - run: npm exec nx run api-e2e:all-docker-integration
+        env:
+          NX_NO_CLOUD: 'true'
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: phase-2-docker-application-evidence
+          path: dist/phase-2-evidence/
+          if-no-files-found: warn
+
+  application-restore-integration:
+    if: inputs.phase3Release == '' && inputs.phase3Only != true && (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.phase3Restore == true))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+      - uses: docker/setup-docker-action@77e84dbf09b47d1e29270283c22f16145aa85ca1 # v5
+        with:
+          version: v29.7.2
+          daemon-config: |
+            {"features":{"containerd-snapshotter":true}}
+      - uses: docker/setup-compose-action@4eb059ff7f16592f9c84d5ca339c53cb7c5064e2 # v2
+        with:
+          version: v5.5.0
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444
+        with:
+          node-version: 24.19.0
+          cache: npm
+      - run: npm ci
+      - run: npm exec -- playwright install --with-deps chromium
+      - run: npm exec nx run-many -- -t image -p api,frontend,worker --parallel=2
+        id: application-images
+        env:
+          NX_NO_CLOUD: 'true'
+          CC_IMAGE_VERSION: phase-2-ci
+      - run: npm exec nx run api-e2e:phase3-restore-integration
+        env:
+          NX_NO_CLOUD: 'true'
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: phase-3-application-restore-evidence
+          path: dist/phase-3-recovery/
           if-no-files-found: warn
 
   phase3-authorization:
