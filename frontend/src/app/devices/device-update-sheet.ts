@@ -780,13 +780,8 @@ export class DeviceUpdateSheet {
     void this.loadSelection();
   }
 
-  /**
-   * Focus the title once the sheet is open. The reduced-motion rule in styles.scss
-   * gives every element a 0.01 ms transition of all properties, so each title
-   * ancestor inherits the sheet visibility one frame late and focus() does nothing
-   * while it is hidden. These elements define no transition of their own, so turn
-   * that inherited one off before the focus call.
-   */
+  // The reduced-motion rule transitions all properties, so the title inherits
+  // the sheet visibility one frame late. Drop that transition before focus.
   private focusSheetTitle(): void {
     const title = this.sheetTitle()?.nativeElement;
     if (!title) return;
