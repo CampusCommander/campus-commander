@@ -866,7 +866,7 @@ test('records the row range on the last attention page', async ({
   await page.getByRole('button', { name: 'Next operations page' }).click();
   await expect(page.locator('.operations-table tbody tr')).toHaveCount(1);
   await expect(
-    page.getByText('Rows 7–7 matching operations · 12 total'),
+    page.getByText('Rows 7–7 matching operation · 12 total'),
   ).toBeVisible();
   await expect(
     page.getByText(/^7 matching operations · 12 total$/),
