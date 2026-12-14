@@ -231,6 +231,109 @@ test('the dates bound every run and an ended rule answers null (G12)', () => {
   assert.equal(nextRunAt(west, new Date('2027-01-01T08:00:00Z')), null);
 });
 
+test('a repeated wall clock runs at its earlier instant in a positive-offset fold (G9)', () => {
+  const berlin = resolveJobScheduleBody(
+    parseJobScheduleBody({
+      frequency: 'daily',
+      runTime: '02:30',
+      startDate: '2026-10-24',
+      timeZone: 'Europe/Berlin',
+    }),
+    'Europe/Berlin',
+  );
+  // Europe/Berlin repeats 02:30 on 2026-10-25 at 00:30Z (CEST) and 01:30Z (CET).
+  assert.equal(
+    nextRunAt(berlin, new Date('2026-10-24T22:00:00Z')),
+    '2026-10-25T00:30:00.000Z',
+  );
+  // The earlier instant passed, so the repeated date runs once and does not run again.
+  assert.equal(
+    nextRunAt(berlin, new Date('2026-10-25T00:45:00Z')),
+    '2026-10-26T01:30:00.000Z',
+  );
+
+  const sydney = resolveJobScheduleBody(
+    parseJobScheduleBody({
+      frequency: 'daily',
+      runTime: '02:30',
+      startDate: '2026-04-04',
+      timeZone: 'Australia/Sydney',
+    }),
+    'Australia/Sydney',
+  );
+  // Australia/Sydney repeats 02:30 on 2026-04-05 at 15:30Z (AEDT) and 16:30Z (AEST).
+  assert.equal(
+    nextRunAt(sydney, new Date('2026-04-04T14:00:00Z')),
+    '2026-04-04T15:30:00.000Z',
+  );
+
+  const lordHowe = resolveJobScheduleBody(
+    parseJobScheduleBody({
+      frequency: 'daily',
+      runTime: '01:45',
+      startDate: '2026-04-04',
+      timeZone: 'Australia/Lord_Howe',
+    }),
+    'Australia/Lord_Howe',
+  );
+  // The half-hour fold repeats 01:45 on 2026-04-05 at 14:45Z (+11) and 15:15Z (+10:30).
+  assert.equal(
+    nextRunAt(lordHowe, new Date('2026-04-04T14:00:00Z')),
+    '2026-04-04T14:45:00.000Z',
+  );
+});
+
+test('a skipped time that crosses midnight keeps the pending run (G9)', () => {
+  // America/Nuuk jumps from 23:00 to 00:00 on 2027-03-28, so 23:30 on 2027-03-27 moves to
+  // 00:30 on 2027-03-28, which is 01:30Z.
+  const weekly = resolveJobScheduleBody(
+    parseJobScheduleBody({
+      frequency: 'weekly',
+      weekdays: [6],
+      weekInterval: 1,
+      runTime: '23:30',
+      startDate: '2027-03-27',
+      timeZone: 'America/Nuuk',
+    }),
+    'America/Nuuk',
+  );
+  assert.equal(
+    nextRunAt(weekly, new Date('2027-03-28T01:15:00Z')),
+    '2027-03-28T01:30:00.000Z',
+  );
+  // The rule date is the end date, so the shifted instant survives the end date bound.
+  const ended = resolveJobScheduleBody(
+    parseJobScheduleBody({
+      frequency: 'weekly',
+      weekdays: [6],
+      weekInterval: 1,
+      runTime: '23:30',
+      startDate: '2027-03-27',
+      endDate: '2027-03-27',
+      timeZone: 'America/Nuuk',
+    }),
+    'America/Nuuk',
+  );
+  assert.equal(
+    nextRunAt(ended, new Date('2027-03-28T01:15:00Z')),
+    '2027-03-28T01:30:00.000Z',
+  );
+  // The daily kind takes the same gap.
+  const daily = resolveJobScheduleBody(
+    parseJobScheduleBody({
+      frequency: 'daily',
+      runTime: '23:30',
+      startDate: '2027-03-27',
+      timeZone: 'America/Nuuk',
+    }),
+    'America/Nuuk',
+  );
+  assert.equal(
+    nextRunAt(daily, new Date('2027-03-28T01:15:00Z')),
+    '2027-03-28T01:30:00.000Z',
+  );
+});
+
 test('an absent zone takes the effective zone, and a bad zone is refused', () => {
   assert.equal(isSupportedTimeZone('America/New_York'), true);
   assert.equal(isSupportedTimeZone('posix/America/New_York'), false);

@@ -172,10 +172,10 @@ function offsetMilliseconds(instant: number, timeZone: string): number {
  * The instant of one local date and time in one zone.
  *
  * Ruling 7: a skipped local time moves forward by the gap, and a repeated local time runs once,
- * at the earlier instant. The first candidate names the wall clock as if it were UTC. The second
- * candidate applies the offset at the first. A valid wall clock settles there, and the fall-back
- * repeat settles on its earlier instant. A skipped wall clock takes the candidate whose wall
- * clock lies after the gap.
+ * at the earlier instant. The offset around the date is sampled at the wall clock as if it were
+ * UTC and one day either side, which gives every offset of a daylight saving change. A candidate
+ * whose wall clock equals the request is valid; a repeated clock has two, and the earlier one
+ * wins. A skipped clock has none, and the earliest candidate after the request moves it forward.
  */
 export function instantForLocalTime(
   day: number,
@@ -183,11 +183,21 @@ export function instantForLocalTime(
   timeZone: string,
 ): number {
   const desired = day * millisecondsPerDay + minutes * 60_000;
-  const first = desired - offsetMilliseconds(desired, timeZone);
-  if (wallMilliseconds(first, timeZone) === desired) return first;
-  const second = desired - offsetMilliseconds(first, timeZone);
-  if (wallMilliseconds(second, timeZone) === desired) return second;
-  return wallMilliseconds(first, timeZone) > desired ? first : second;
+  const offsets = new Set([
+    offsetMilliseconds(desired - millisecondsPerDay, timeZone),
+    offsetMilliseconds(desired, timeZone),
+    offsetMilliseconds(desired + millisecondsPerDay, timeZone),
+  ]);
+  const candidates = [...offsets]
+    .map((offset) => desired - offset)
+    .filter((instant) => wallMilliseconds(instant, timeZone) === desired)
+    .sort((left, right) => left - right);
+  if (candidates.length > 0) return candidates[0];
+  const forward = [...offsets]
+    .map((offset) => desired - offset)
+    .filter((instant) => wallMilliseconds(instant, timeZone) > desired)
+    .sort((left, right) => left - right);
+  return forward[0] ?? desired;
 }
 
 const pad = (value: number) => String(value).padStart(2, '0');
@@ -249,9 +259,11 @@ const minutesOf = (time: string) =>
  * Ruling 7. The next instant of the rule after `from`, as an ISO string with an offset, or null
  * when the rule ends before another run.
  *
- * The search starts at the later of today's local date and `startDate`. It ends at `endDate`, or
- * after 400 local days. Each weekday has a fifth occurrence in at least four months of a year, so
- * every rule kind matches within 400 days.
+ * The search starts one local day before today, because a skipped time on the previous local day
+ * moves forward across midnight, and that pending run still belongs to the previous rule date.
+ * It starts at the later of that date and `startDate`. It ends at `endDate`, or after 400 local
+ * days. Each weekday has a fifth occurrence in at least four months of a year, so every rule kind
+ * matches within 400 days.
  */
 export function nextRunAt(
   rule: ResolvedJobScheduleBody,
@@ -262,7 +274,7 @@ export function nextRunAt(
   const endDay = rule.endDate === undefined ? null : calendarDay(rule.endDate);
   if (endDay !== null && endDay < startDay) return null;
   const zoneAt = localDay(from.getTime(), rule.timeZone);
-  let day = Math.max(startDay, zoneAt);
+  let day = Math.max(startDay, zoneAt - 1);
   const minutes = minutesOf(rule.runTime);
   const lastSearched = day + 400;
   while (day <= lastSearched) {
