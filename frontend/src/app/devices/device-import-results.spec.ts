@@ -667,6 +667,84 @@ function heldDetail() {
   };
 }
 
+/**
+ * An executed import whose next detail read stays held. The IMP revision stays 8, so a later
+ * detail read that carries the same child revision has no other reason to read the results
+ * (R5). The answer keeps the child revision that the read saw when it started, so a test can
+ * raise the revision while that read stays held.
+ */
+function heldChildRead() {
+  let holdNext = false;
+  let release: () => void = () => undefined;
+  let detailReads = 0;
+  let reportReads = 0;
+  let operationsReads = 0;
+  let childRevision = 4;
+  const request = vi.fn(async (path: string) => {
+    if (path.includes('/operations?')) {
+      operationsReads += 1;
+      return response(
+        operationsPage([
+          operation('CHG-001-1', 'succeeded'),
+          operation('CHG-001-2', 'succeeded'),
+          operation('CHG-001-3', 'pending'),
+          operation('CHG-001-4', 'failed', {
+            operation: 'reenable',
+            field: null,
+            baselineValue: 'DISABLED',
+            requestedValue: 'ACTIVE',
+          }),
+        ]),
+      );
+    }
+    if (path.includes('/report?')) {
+      reportReads += 1;
+      const view = new URL(path, 'http://localhost').searchParams.get('view');
+      return response(
+        view === 'failed'
+          ? report({ view: 'failed', plan: executedPlan, lines: [], total: 0 })
+          : report({ plan: executedPlan }),
+      );
+    }
+    detailReads += 1;
+    const revision = childRevision;
+    if (holdNext) {
+      holdNext = false;
+      await new Promise<void>((resolve) => {
+        release = resolve;
+      });
+    }
+    return response(
+      importDetail({
+        revision: 8,
+        plan: executedPlan,
+        planJobs: [{ ...runningJobs[0], revision }],
+        executionCounts: {
+          succeeded: 2,
+          failed: 1,
+          unknown: 0,
+          skipped: 0,
+          expired: 0,
+          cancelled: 0,
+          pending: 1,
+          notRun: 0,
+        },
+      }),
+    );
+  });
+  return {
+    request,
+    hold: () => {
+      holdNext = true;
+    },
+    release: () => release(),
+    setChildRevision: (revision: number) => {
+      childRevision = revision;
+    },
+    state: () => ({ detailReads, reportReads, operationsReads }),
+  };
+}
+
 /** One tab or pager control of the results table (states 17 and 17b). */
 type ResultsControl = 'Next' | 'Previous' | 'Failed' | 'All changes';
 
@@ -1858,6 +1936,120 @@ describe('Execute and its results', () => {
     expect(store.reportView()).toBe('failed');
     expect(store.reportPage()).toBe(0);
     expect(resultCells()).toHaveLength(0);
+  });
+
+  it('starts no results read when an ordinary detail read sees the same child revision', async () => {
+    const fixture = heldChildRead();
+    const { store, render, emit } = setup(fixture.request);
+    store.openJob('IMP-001');
+    await render();
+    expect(fixture.state()).toEqual({
+      detailReads: 1,
+      reportReads: 2,
+      operationsReads: 1,
+    });
+
+    // A plan job event starts a detail read, and that read stays held.
+    fixture.hold();
+    emit('job-changed', jobEvent(updateJobId, 'CHG-001', 5));
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    expect(fixture.state().detailReads).toBe(2);
+
+    // A second event while the read is held queues one later detail read.
+    emit('job-changed', jobEvent(updateJobId, 'CHG-001', 6));
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    fixture.release();
+    await render();
+    await render();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    await render();
+
+    // The held read answers its pending event. The queued read holds the same child
+    // revision, so it reads no results page (R5).
+    expect(fixture.state()).toEqual({
+      detailReads: 3,
+      reportReads: 4,
+      operationsReads: 2,
+    });
+  });
+
+  it('starts one results read when a detail read sees a newer child revision', async () => {
+    const fixture = heldChildRead();
+    const { store, render, emit } = setup(fixture.request);
+    store.openJob('IMP-001');
+    await render();
+
+    fixture.hold();
+    emit('job-changed', jobEvent(updateJobId, 'CHG-001', 5));
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    expect(fixture.state().detailReads).toBe(2);
+
+    // The child job moves while the detail read stays held, and one later read is queued.
+    fixture.setChildRevision(5);
+    emit('job-changed', jobEvent(updateJobId, 'CHG-001', 6));
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    fixture.release();
+    await render();
+    await render();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    await render();
+
+    // The held read answers its pending event, and the queued read sees the newer child
+    // revision, so it reads the results page once (R5).
+    expect(fixture.state()).toEqual({
+      detailReads: 3,
+      reportReads: 6,
+      operationsReads: 3,
+    });
+  });
+
+  it('reconciles the results page after a feed reopen with unchanged revisions', async () => {
+    const fixture = heldChildRead();
+    const { store, render, emit } = setup(fixture.request);
+    store.openJob('IMP-001');
+    await render();
+    expect(fixture.state()).toEqual({
+      detailReads: 1,
+      reportReads: 2,
+      operationsReads: 1,
+    });
+
+    // Every shared feed open reconciles the retained page, even with no new revision (R5).
+    emit('open', {});
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    await render();
+    await render();
+
+    expect(fixture.state()).toEqual({
+      detailReads: 2,
+      reportReads: 4,
+      operationsReads: 2,
+    });
+  });
+
+  it('reconciles the results page after a reentry with unchanged revisions', async () => {
+    const fixture = heldChildRead();
+    const { store, render } = setup(fixture.request);
+    store.openJob('IMP-001');
+    await render();
+    expect(fixture.state()).toEqual({
+      detailReads: 1,
+      reportReads: 2,
+      operationsReads: 1,
+    });
+
+    // The dialog closes and reopens on the same job with no new revision. The reentry
+    // still reconciles the page that it kept (R5).
+    store.close();
+    store.openJob('IMP-001');
+    await render();
+    await render();
+
+    expect(fixture.state()).toEqual({
+      detailReads: 2,
+      reportReads: 4,
+      operationsReads: 2,
+    });
   });
 
   it('describes a lost Execute answer as unconfirmed and keeps the plan identity', async () => {
