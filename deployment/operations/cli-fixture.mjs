@@ -22,6 +22,7 @@ export async function createOperationsCliFixture(
   resolveSecret,
   {
     container = false,
+    containerHost,
     mountedSecrets = false,
     mountDirectories = [directory],
     googlePreload,
@@ -74,8 +75,9 @@ export async function createOperationsCliFixture(
               '--rm',
               '--name',
               containerName,
-              '--network',
-              'host',
+              ...(containerHost
+                ? ['--add-host', `${containerHost}:host-gateway`]
+                : ['--network', 'host']),
               '--user',
               `${process.getuid()}:${process.getgid()}`,
               '--read-only',

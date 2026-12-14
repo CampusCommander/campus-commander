@@ -44,6 +44,13 @@ let sourcePhase3,
   omitGoogleKey = false;
 const cli = process.env.CC_OPERATIONS_CLI === '1';
 const cliContainer = cli && process.env.CC_OPERATIONS_CLI_CONTAINER === '1';
+/**
+ * Docker Desktop cannot reach a published port from a host-network container. The container
+ * path therefore uses the bridge gateway alias, on Linux and on Docker Desktop.
+ */
+const containerConnectHost = cliContainer
+  ? 'host.docker.internal'
+  : '127.0.0.1';
 const native = cli || process.env.CC_OPERATIONS_NATIVE === '1';
 const password = randomUUID();
 let encryptionKey = randomBytes(32);
@@ -91,6 +98,7 @@ try {
       resolveSecret,
       {
         container: cliContainer,
+        containerHost: cliContainer ? containerConnectHost : undefined,
         googlePreload,
         async beforeInvoke({ command, secretDirectory }) {
           if (command === 'revalidate-google' && omitGoogleKey)
@@ -125,7 +133,7 @@ try {
     '--env-file',
     join(root, 'postgres.env'),
     '-p',
-    '127.0.0.1::5432',
+    cliContainer ? '5432' : '127.0.0.1::5432',
     '-v',
     `${name}:/var/lib/postgresql`,
     pin.image,
@@ -270,7 +278,7 @@ try {
   ])
     Object.assign(config.services[key], {
       endpoint: {
-        url: `postgresql://127.0.0.1:${port}`,
+        url: `postgresql://${containerConnectHost}:${port}`,
         tls: { mode: 'disabled' },
       },
       database,
