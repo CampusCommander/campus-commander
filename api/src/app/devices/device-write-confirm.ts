@@ -35,6 +35,8 @@ import { deviceWriteFunctionError } from './device-updates';
 defineJobWorkflows([
   ['deviceUpdate', 'job_execution'],
   ['deviceStatus', 'job_execution'],
+  // Card 6b: a command type ends in the poll loop, so it runs the poll flow.
+  ['deviceCommand', 'job_execution_poll'],
 ]);
 
 export interface WriteConfirmDatabase {
@@ -132,6 +134,13 @@ const statusActions: ReadonlySet<string> = new Set([
   'disable',
   'reenable',
   'deprovision',
+]);
+
+/** The three actions that run the command family (card 6b scope item 2). */
+const commandActions: ReadonlySet<string> = new Set([
+  'reboot',
+  'wipe-users',
+  'powerwash',
 ]);
 
 /** One eligible target of the stored preview. */
@@ -234,9 +243,13 @@ export class DeviceWriteConfirm {
       return { receipt: receiptOf(begun['receipt']), existing: true };
     if (beginOutcome !== 'ready') deviceWriteFunctionError(begun);
     const preview = await this.preview(client, request);
-    // Slice 6a scope item 9: an update or status action runs the new path. Every other action
-    // keeps the planner path (guard G14).
-    if (updateActions.has(preview.action) || statusActions.has(preview.action))
+    // Slice 6a scope item 9 and card 6b scope item 6: an update, status, or command action runs
+    // the new path. Every other action keeps the planner path (guard G14).
+    if (
+      updateActions.has(preview.action) ||
+      statusActions.has(preview.action) ||
+      commandActions.has(preview.action)
+    )
       return await this.confirmDeviceWithin(client, request, preview, options);
     const plan = await this.planner.plan(
       client,
@@ -410,7 +423,9 @@ export class DeviceWriteConfirm {
       deviceWriteFunctionError({ outcome: 'nothing-to-update' });
     const type = updateActions.has(preview.action)
       ? 'deviceUpdate'
-      : 'deviceStatus';
+      : statusActions.has(preview.action)
+        ? 'deviceStatus'
+        : 'deviceCommand';
     const input: JobStartInput = {
       session: {
         identity: {
@@ -432,11 +447,13 @@ export class DeviceWriteConfirm {
               })),
               roundSize,
             }
-          : {
-              action: preview.action,
-              deprovisionReason: preview.deprovisionReason,
-              roundSize,
-            },
+          : type === 'deviceStatus'
+            ? {
+                action: preview.action,
+                deprovisionReason: preview.deprovisionReason,
+                roundSize,
+              }
+            : { action: preview.action, roundSize },
       data: { devices: items },
       targetCount: items.length,
       action: preview.action,
@@ -532,6 +549,9 @@ function jobItems(
   targets: readonly TargetRow[],
   fields: readonly FieldRow[],
 ): Record<string, unknown>[] {
+  // A command item carries the device ID only: the command has no payload (card 6b scope item 2).
+  if (commandActions.has(action))
+    return targets.map((target) => ({ [target.deviceId]: {} }));
   if (!updateActions.has(action))
     return targets.map((target) => ({
       [target.deviceId]: { status: { before: target.observedValue } },
