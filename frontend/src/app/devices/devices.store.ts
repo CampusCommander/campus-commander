@@ -902,7 +902,10 @@ export class DevicesStore {
     const generation = ++this.openGeneration;
     const access = reason === 'access-changed';
     // A first open after the subscription read has the status it needs. Every other open reads.
-    const read = !(first && this.dropped === null) && (replaced || access);
+    // A native reconnect lost events too, so it reads and holds the frames as a replaced open does.
+    const read =
+      !(first && this.dropped === null) &&
+      (replaced || access || this.dropped !== null);
     if (read) {
       this.holding = true;
       // This open answers for the status itself. An admission that is still in flight is obsolete.
