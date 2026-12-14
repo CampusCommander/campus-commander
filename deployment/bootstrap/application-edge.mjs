@@ -80,7 +80,7 @@ const driveRead =
   /^\/api\/google\/drive(?:\/files\/[A-Za-z0-9_-]{1,128}\/tabs)?$/;
 const driveWrite = /^\/api\/google\/drive\/session$/;
 const customerRead =
-  /^\/api\/customer(?:\/receipts\/[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12})?$/;
+  /^\/api\/customer(?:\/time-zone|\/receipts\/[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12})?$/;
 // Card B8: the job settings state and one save receipt. The save takes the bare path.
 const jobSettingsRead =
   /^\/api\/job-settings(?:\/receipts\/[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12})?$/;
@@ -145,12 +145,13 @@ export const importUploadLimit = 1073741824;
  */
 export const requestDeadlines = { request: 10000, importUpload: 1800000 };
 const jobRead = new RegExp(
-  `^/api/jobs(?:/(?:activity|requesters|${jobDisplayIdPath}(?:/operations|/attribute-rows)?))?$`,
+  `^/api/jobs(?:/(?:activity|requesters|${jobDisplayIdPath}(?:/operations|/attribute-rows|/schedule)?))?$`,
 );
 // An operation number is a whole number from 1. The route rejects the rest. The cancel route
-// takes no part of the path after the display ID.
+// takes no part of the path after the display ID. The schedule writes of slice 11a are the create
+// and the four POST actions of Ruling 6.
 const jobWrite = new RegExp(
-  `^/api/jobs/(?:activity/seen|${jobDisplayIdPath}/(?:cancel|operations/[1-9]\\d{0,8}/reconcile))$`,
+  `^/api/jobs/(?:activity/seen|${jobDisplayIdPath}/(?:cancel|schedule(?:/(?:change|pause|resume|delete))?|operations/[1-9]\\d{0,8}/reconcile))$`,
 );
 const deviceUpdateRead = new RegExp(
   `^/api/devices/updates/(?:access|org-units|previews/${previewIdPath}(?:/targets)?)$`,
@@ -271,6 +272,7 @@ export async function proxyApplication(
         connectionWrite.test(pathname) ||
         driveWrite.test(pathname) ||
         pathname === '/api/customer/settings' ||
+        pathname === '/api/customer/time-zone' ||
         pathname === '/api/job-settings' ||
         pathname === '/api/schools/references/refresh' ||
         deviceWrite.test(pathname) ||
