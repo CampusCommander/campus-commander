@@ -14,7 +14,7 @@ import {
   type JobEvent,
 } from '@campus/application-contracts';
 import { AuthStore } from '../auth.store';
-import { jobsReadable } from './jobs.store';
+import { jobsActivityReadable } from './jobs.store';
 import { JobReader, type JobRevisions } from './job-reader';
 import { LiveFeeds, type LiveFeedSubscription } from './live-feeds';
 import { type JobEventSource } from './job-stream';
@@ -66,7 +66,7 @@ export class JobActivityStore {
     // The summary, reader, stream, timers, and pending requests belong to one person.
     effect(() => {
       const identity = this.auth.session()?.identity.id ?? null;
-      const readable = jobsReadable(this.auth);
+      const readable = jobsActivityReadable(this.auth);
       untracked(() => {
         if (!readable || identity === null) {
           // A sign-out, a session interruption, or lost access clears this person's state.
