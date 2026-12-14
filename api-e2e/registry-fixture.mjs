@@ -85,7 +85,18 @@ export async function startRegistry({ relayImage } = {}) {
       '--name',
       name,
       ...(desktop
-        ? ['--network', 'host', '-e', `REGISTRY_HTTP_ADDR=127.0.0.1:${port}`]
+        ? [
+            '--network',
+            'host',
+            '-e',
+            `REGISTRY_HTTP_ADDR=127.0.0.1:${port}`,
+            // Docker Desktop gives host-network containers one shared namespace. The
+            // registry's fixed debug server on :5001 then collides when two
+            // application-integration jobs run at once, and the second registry exits.
+            // The debug server is unused, so the desktop path disables it.
+            '-e',
+            'REGISTRY_HTTP_DEBUG_ADDR=',
+          ]
         : ['-p', '127.0.0.1::5000']),
       '-e',
       'OTEL_TRACES_EXPORTER=none',
