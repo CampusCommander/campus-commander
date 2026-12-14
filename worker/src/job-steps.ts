@@ -603,9 +603,12 @@ export class JobStepFrame implements JobStepRunner {
       throw new JobStepError(409, 'execution-ended');
     const arrays = await this.readArrays(path);
     // A cancelled execution wrote an empty file for its cancelled single step, so the answer keeps
-    // that outcome with zero counts (review R5).
+    // that outcome with zero counts (review R5), unless the file holds an issued entry that the
+    // batch row counts as a success.
     const outcome =
-      cancelled && arrays.success.length + arrays.failure.length === 0
+      cancelled &&
+      arrays.success.length + arrays.failure.length === 0 &&
+      (arrays.issued?.length ?? 0) === 0
         ? 'cancelled'
         : outcomeOf(arrays);
     return {
