@@ -27,6 +27,7 @@ import {
   jobConfigPath,
   parseJobFilePath,
   resultsPath,
+  uploadPath,
 } from './job-files.ts';
 
 const hash = (bytes) => createHash('sha256').update(bytes).digest('hex');
@@ -46,7 +47,7 @@ async function withRoot(run) {
   }
 }
 
-test('the 14 step names are the names of design section 7.1', () => {
+test('the step names are the names of design section 7.1 and the import select step', () => {
   assert.deepEqual([...JOB_STEP_NAMES].sort(), [
     'aggregateDataset',
     'buildExport',
@@ -56,6 +57,7 @@ test('the 14 step names are the names of design section 7.1', () => {
     'listFromApi',
     'pollCommands',
     'readSource',
+    'selectStale',
     'split',
     'updateApiData',
     'updateEntityCache',
@@ -115,6 +117,12 @@ test('the builders and the stored config_path parse to their parts', () => {
     jobId,
     executionId,
   });
+  // The uploaded import source of one job (card 9b scope item 1).
+  assert.equal(uploadPath(jobId), `${jobId}/upload.csv`);
+  assert.deepEqual(parseJobFilePath(uploadPath(jobId)), {
+    kind: 'upload',
+    jobId,
+  });
   assert.equal(
     batchPath(jobId, executionId, 'split', 0),
     `${jobId}/${executionId}/split/batch0.json`,
@@ -159,6 +167,9 @@ test('parseJobFilePath refuses every other form', () => {
     `${jobId}/${executionId}/split/batchResults0.round01.json`,
     `${jobId}/${executionId}/split/batchResults0.round1.json.json`,
     `${jobId}/EXPORT.CSV`,
+    `${jobId}/UPLOAD.CSV`,
+    `${jobId}/upload.CSV`,
+    `${jobId}/export.csv`,
     `not-a-uuid/jobConfig.json`,
     `${jobId}/not-a-uuid/results.json`,
     `00000000-0000-4000-8000-00000000000Z/jobConfig.json`,

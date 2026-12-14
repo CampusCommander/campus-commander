@@ -340,7 +340,7 @@ export class JobStepFrame implements JobStepRunner {
     request: JobStepSplitRequest,
   ): Promise<JobStepSplitAnswer> {
     const job = await this.jobRow(request.jobId, request.customerId);
-    await this.execution(
+    const view = await this.execution(
       request.customerId,
       request.executionId,
       request.jobId,
@@ -357,7 +357,23 @@ export class JobStepFrame implements JobStepRunner {
     for (const step of [...beforeSteps(definition), ...after])
       if (!definition.handlers[step])
         throw new JobStepError(409, 'step-unknown');
-    const groups = sliceItems(this.items(config, definition), config.batchSize);
+    // A `before` step that answered no success ends the job before its batch (card 9b scope item
+    // 2, F4). The header refusal of an import writes no batch file, starts no step, and runs no
+    // `after` step, so `finalize` ends the execution `failed` with the refusal code.
+    if (await this.beforeRefused(request, definition, view))
+      // The batch loop iterates no batch and no step starts, so `finalize` reads only the single
+      // step files and ends the execution from the refusal entry.
+      return { batches: [], steps: [], after: [] };
+    const items =
+      definition.splitItems === undefined
+        ? this.items(config, definition)
+        : this.splitItems(
+            await definition.splitItems(
+              this.splitFiles(request, view),
+              config.options,
+            ),
+          );
+    const groups = sliceItems(items, config.batchSize);
     await this.writeBatches(
       request.jobId,
       request.executionId,
@@ -442,6 +458,7 @@ export class JobStepFrame implements JobStepRunner {
       batchCount: stepView?.batchCount ?? 0,
       displayId: job.displayId,
       options: config.options,
+      result: (step) => this.resultFile(request, step, request.batch),
       signal,
       log: (message) => this.log(request, message),
     };
@@ -541,6 +558,7 @@ export class JobStepFrame implements JobStepRunner {
         batchCount: 1,
         displayId,
         options,
+        result: (step) => this.resultFile(request, step, request.batch),
         signal,
         log: (message) => this.log(request, message),
       };
@@ -571,9 +589,54 @@ export class JobStepFrame implements JobStepRunner {
     };
   }
 
+  /**
+   * The job files of one execution that `split` reads (card 9b scope item 2, F1). `split` runs
+   * before any batch, so it owns no result file and reads the files of the `before` steps.
+   */
+  private splitFiles(
+    request: JobStepSplitRequest,
+    view: ExecutionView,
+  ): JobStepFiles {
+    return {
+      store: this.options.store,
+      own: async () => null,
+      result: (step, batch) => this.resultFile(request, step, batch),
+      batches: (step) =>
+        view.steps.find((entry) => entry.name === step)?.batchCount ?? 0,
+    };
+  }
+
+  /**
+   * True when a `before` step of this execution answered no success entry (card 9b scope item 2,
+   * F4). A single step answers exactly one entry, so its file holds either the row set or the
+   * refusal. A step that wrote no file has not run, and this answers false.
+   */
+  private async beforeRefused(
+    request: JobStepSplitRequest,
+    definition: JobTypeDefinition,
+    view: ExecutionView,
+  ): Promise<boolean> {
+    for (const step of beforeSteps(definition)) {
+      const stepView = view.steps.find((entry) => entry.name === step);
+      // A step that already ended succeeds or is refused; a pending step never ran.
+      if (stepView?.status === 'pending') continue;
+      const file = await this.resultFile(request, step, 0);
+      if (file !== null && file.success.length === 0) return true;
+    }
+    return false;
+  }
+
+  /** The items that the `splitItems` hook answers, with the one-key check of `items`. */
+  private splitItems(items: readonly JobItem[]): JobItem[] {
+    for (const item of items)
+      if (!isRecord(item) || Object.keys(item).length !== 1)
+        throw new JobStepError(409, 'job-config-mismatch');
+    return [...items];
+  }
+
   /** One batchResults file of one step, or null when that step wrote none. */
   private async resultFile(
-    request: JobStepBatchRequest,
+    request: { readonly jobId: string; readonly executionId: string },
     step: JobStepName,
     batch: number,
   ): Promise<JobStepArrays | null> {
@@ -717,7 +780,7 @@ export class JobStepFrame implements JobStepRunner {
           await this.readArrays(finalPath),
           outcomeOf,
         );
-      const items = await this.batchItems(request, definition);
+      const items = await this.stepItems(request, definition, handler);
       const rounds = handler.rounds(items, config.options);
       const outcomes = new Map<string, RecordedOutcome>();
       const cancelled = new Set<string>();
@@ -1064,6 +1127,7 @@ export class JobStepFrame implements JobStepRunner {
             options: config.options,
             signal,
             round: request.round,
+            result: (earlier) => this.resultFile(request, earlier, batch),
             log: (message) => this.log(request, message),
           };
           const next = await handler.poll(state, context);
@@ -1367,6 +1431,9 @@ export class JobStepFrame implements JobStepRunner {
       stepResults,
     );
     let afterCode: string | null = single.code;
+    // The `outputs` object of the type, written once into results.json (design 5.6). The type
+    // `status` hook reads it, so it is computed before the status (card 9b scope item 2, F6).
+    let outputs: Record<string, unknown> | undefined;
     if (request.failed === true) {
       const failed = await this.failedResults(
         request,
@@ -1380,6 +1447,8 @@ export class JobStepFrame implements JobStepRunner {
       completedBatches = failed.completedBatches;
       failedBatches = failed.failedBatches;
       status = 'failed';
+      stepResults.set(definition.resultStep, arrays);
+      outputs = this.outputsOf(definition, job, config, request, stepResults);
     } else {
       for (let batch = 0; batch < dataCount; batch += 1)
         if (
@@ -1408,7 +1477,15 @@ export class JobStepFrame implements JobStepRunner {
         completedBatches += 1;
         if (file.failure.length > 0) failedBatches += 1;
       }
-      status = statusFor(arrays);
+      stepResults.set(definition.resultStep, arrays);
+      outputs = this.outputsOf(definition, job, config, request, stepResults);
+      const base = statusFor(arrays);
+      // A type names its own status from its counts (card 9b scope item 2, F6). A cancel and an
+      // unknown item keep the rule of the frame, so the hook never hides them.
+      status =
+        base === 'cancelled' || base === 'needs-review'
+          ? base
+          : (definition.status?.(arrays, outputs ?? {}) ?? base);
       // A single `after` step answers one entry. Its failure entry ends the execution `failed` with
       // its code, and a `cancelled` entry ends it cancelled (slice 9a scope item 1, guards G5 and
       // G6).
@@ -1437,7 +1514,6 @@ export class JobStepFrame implements JobStepRunner {
               : 'succeeded',
         ]);
       }
-      stepResults.set(definition.resultStep, arrays);
     }
     const written: ResultsFile = {
       jobId: request.jobId,
@@ -1451,7 +1527,7 @@ export class JobStepFrame implements JobStepRunner {
           : arrays.success.map((item) => definition.resultItem!(item)),
       failure: arrays.failure,
       ...(afterCode === null ? {} : { failureCode: afterCode }),
-      ...this.outputsOf(definition, job, config, request, stepResults),
+      ...(outputs === undefined ? {} : { outputs }),
     };
     let file = written;
     try {
@@ -1520,8 +1596,9 @@ export class JobStepFrame implements JobStepRunner {
         ? await this.readArrays(path)
         : null;
       if (file === null) continue;
-      // The outputs of a type hold the after steps, not the before steps (design 5.6).
-      if (after.includes(step)) stepResults.set(step, file);
+      // The outputs of a type hold the single steps that ran, the `before` step of an import
+      // included (card 9b scope item 2, F5).
+      stepResults.set(step, file);
       // A single step holds one item and answers one entry, so an empty file is the cancel answer
       // that the claim wrote (slice 9a scope item 1, guard G6). The execution ends cancelled when
       // a person asked for it.
@@ -1549,15 +1626,15 @@ export class JobStepFrame implements JobStepRunner {
     return { status, code };
   }
 
-  /** The optional `outputs` object of the type, or nothing (design 5.6). */
+  /** The optional `outputs` object of the type, or undefined (design 5.6). */
   private outputsOf(
     definition: JobTypeDefinition,
     job: JobRow,
     config: JobConfig,
     request: JobStepFinalizeRequest,
     stepResults: ReadonlyMap<JobStepName, JobStepArrays>,
-  ): { outputs?: Record<string, unknown> } {
-    if (definition.outputs === undefined) return {};
+  ): Record<string, unknown> | undefined {
+    if (definition.outputs === undefined) return undefined;
     const outputs = definition.outputs({
       jobId: request.jobId,
       executionId: request.executionId,
@@ -1565,7 +1642,7 @@ export class JobStepFrame implements JobStepRunner {
       options: config.options,
       stepResults,
     });
-    return Object.keys(outputs).length === 0 ? {} : { outputs };
+    return Object.keys(outputs).length === 0 ? undefined : outputs;
   }
 
   /** Call the optional finish hook of the type. Its fault is logged and swallowed (ruling 6). */
@@ -2096,6 +2173,36 @@ export class JobStepFrame implements JobStepRunner {
       definition.dataKey,
       request.batch,
     );
+  }
+
+  /**
+   * The items that one external step sends (card 9b scope item 2, F2). A step without `input`
+   * reads the batch file of the data step, as slice 4 wrote it. A step with `input` reads the
+   * picked success items of that step's batchResults file of the same batch: a missing file
+   * refuses 409 `step-input-missing`, as `cacheBatch` does, and an empty answer sends no round.
+   */
+  private async stepItems(
+    request: JobStepBatchRequest,
+    definition: JobTypeDefinition,
+    handler: JobExternalStep,
+  ): Promise<JobItem[]> {
+    if (handler.input === undefined)
+      return await this.batchItems(request, definition);
+    const path = batchResultsPath(
+      request.jobId,
+      request.executionId,
+      handler.input,
+      request.batch,
+    );
+    if (!(await this.options.store.exists(path)))
+      throw new JobStepError(409, 'step-input-missing');
+    const file = await this.readArrays(path);
+    const pick = handler.pick;
+    if (pick === undefined) return [...file.success];
+    return file.success.filter((item) => {
+      const value = item[entityId(item)];
+      return value !== undefined && pick(value);
+    });
   }
 
   private async claim(

@@ -30,8 +30,14 @@ const BATCH_RESULTS_ROUND_FILE =
 const JOB_CONFIG_FILE = 'jobConfig.json';
 const RESULTS_FILE = 'results.json';
 const EXPORT_FILE = 'export.csv';
+/** The uploaded import source of a job, under the 1 GiB cap (owner answer 1, card 9b ruling 1). */
+const UPLOAD_FILE = 'upload.csv';
 
-/** The 14 step names of design section 7.1. One fixed list refuses every other folder name. */
+/**
+ * The step names of design section 7.1, plus `selectStale`, which card 9b added for the stale
+ * selection of an import validation (design 7.2 row `deviceImportValidate`, dated note). One fixed
+ * list refuses every other folder name.
+ */
 export const JOB_STEP_NAMES = [
   'split',
   'updateApiData',
@@ -41,6 +47,7 @@ export const JOB_STEP_NAMES = [
   'issueCommands',
   'pollCommands',
   'readSource',
+  'selectStale',
   'validateRows',
   'buildExport',
   'aggregateDataset',
@@ -79,7 +86,8 @@ export type JobFileParts =
       r: number;
     }
   | { kind: 'results'; jobId: string; executionId: string }
-  | { kind: 'export'; jobId: string; executionId: string };
+  | { kind: 'export'; jobId: string; executionId: string }
+  | { kind: 'upload'; jobId: string };
 
 /** The measured bytes of one written file. */
 export interface JobFileDescriptor {
@@ -130,7 +138,7 @@ export class JobFileNotFoundError extends Error {
   }
 }
 
-/** A relative path that is not one of the six forms of design section 5.1. */
+/** A relative path that is not one of the accepted forms of design section 5.1. */
 export class JobFilePathError extends Error {
   readonly code = 'JOB_FILE_PATH_INVALID';
   constructor(message = 'The job file path is invalid.') {
@@ -204,7 +212,15 @@ export function exportPath(jobId: string, executionId: string): string {
 }
 
 /**
- * Read one stored relative path of design section 5.1. The six accepted forms are the only ones
+ * `{jobId}/upload.csv`, the uploaded import source of one job (card 9b ruling 1). The route writes
+ * it once, before the job starts, and `readSource` reads it.
+ */
+export function uploadPath(jobId: string): string {
+  return `${identity(jobId)}/${UPLOAD_FILE}`;
+}
+
+/**
+ * Read one stored relative path of design section 5.1. The accepted forms are the only ones
  * that a store call accepts. Every other form throws `JobFilePathError`.
  */
 export function parseJobFilePath(relative: string): JobFileParts {
@@ -224,8 +240,13 @@ export function parseJobFilePath(relative: string): JobFileParts {
   )
     throw new JobFilePathError();
   if (segments.length === 2) {
-    if (segments[1] !== JOB_CONFIG_FILE) throw new JobFilePathError();
-    return { kind: 'config', jobId: identity(segments[0]) };
+    if (segments[1] === JOB_CONFIG_FILE)
+      return { kind: 'config', jobId: identity(segments[0]) };
+    // The uploaded import source of one job (card 9b ruling 1). Every other two-segment name
+    // stays refused.
+    if (segments[1] === UPLOAD_FILE)
+      return { kind: 'upload', jobId: identity(segments[0]) };
+    throw new JobFilePathError();
   }
   if (segments.length === 3) {
     const jobId = identity(segments[0]);

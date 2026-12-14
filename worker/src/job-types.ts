@@ -99,6 +99,12 @@ export interface JobStepContext {
    * 1, R1). A step without a journal sends through the frame's after-the-fact round file only.
    */
   readonly journal?: JobStepJournal;
+  /**
+   * The batchResults file of this batch of an earlier step of the type, or null when that step
+   * wrote none (card 9b scope item 2, F3). The import validation reads the read failures of
+   * `fetchFromApi` here, so a row whose Google read failed needs no second read.
+   */
+  readonly result: (step: JobStepName) => Promise<JobStepArrays | null>;
   readonly signal: AbortSignal;
   log(message: string): void;
 }
@@ -128,6 +134,17 @@ export interface JobFinishedContext {
 
 /** One step that sends its items to Google in rounds (design 6.2 step 2). */
 export interface JobExternalStep {
+  /**
+   * The step whose batchResults file holds the items that this step sends, in place of the batch
+   * file of the data step (card 9b scope item 2, F2). The import validation reads only the
+   * devices that `selectStale` marked stale.
+   */
+  readonly input?: JobStepName;
+  /**
+   * The filter over the success items of `input`, when it reads them (F2). The value is the
+   * entity entry of the item. Without a filter every success item is sent.
+   */
+  readonly pick?: (value: JobItemValue) => boolean;
   /** The round groups; they depend only on the batch file and the options (design 6.5, Q8). */
   rounds(
     items: readonly JobItem[],
@@ -285,12 +302,30 @@ export interface JobTypeDefinition {
    * mean cache application (the sync family) sets none, so an unapplied item stays a failure.
    */
   readonly recordedOutcomeStep?: JobStepName;
+  /**
+   * The items of the type, in place of `jobConfig` `data[dataKey]` (card 9b scope item 2, F1).
+   * The import validation takes its rows from `readSource`, so its jobConfig data holds no row.
+   * Each item must be one keyed object, as the jobConfig `data` item is.
+   */
+  splitItems?(
+    files: JobStepFiles,
+    options: Readonly<Record<string, unknown>>,
+  ): Promise<readonly JobItem[]> | readonly JobItem[];
   readonly handlers: Readonly<Partial<Record<JobStepName, JobStepHandler>>>;
   /**
    * The optional `outputs` object of results.json (design 5.6, slice 9a scope item 1). `finalize`
    * writes the answer as `outputs`, and an empty answer writes none.
    */
   outputs?(context: JobOutputsContext): Record<string, unknown>;
+  /**
+   * The status of the type, in place of the frame's `statusFor` (card 9b scope item 2, F6). It
+   * answers `completed` or `completed-with-errors`; a cancel keeps `cancelled` and an unknown item
+   * keeps `needs-review`, so the frame tests those two before the hook.
+   */
+  status?(
+    arrays: JobStepArrays,
+    outputs: Record<string, unknown>,
+  ): 'completed' | 'completed-with-errors';
   /** Map one result item before `finalize` writes it (slice 9a scope item 1). */
   resultItem?(item: JobItem): JobItem;
   /**

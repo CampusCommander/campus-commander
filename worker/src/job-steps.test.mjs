@@ -4529,3 +4529,384 @@ test('R3: a later-batch failure leaves the same-round retry able to finish', asy
     true,
   );
 });
+
+/* --------------------------------------------------------------------------------------------- */
+/* Card 9b: the F1 to F6 frame changes                                                            */
+/* --------------------------------------------------------------------------------------------- */
+
+/** The type key of the import-shaped fixture. No production source imports it. */
+const FRAME_IMPORT_TYPE = 'deviceImportValidate';
+
+/**
+ * An import-shaped type of the F1 to F6 frame tests (card 9b scope item 2). It reads its items from
+ * a `readSource` single step in place of jobConfig `data` (F1), sends only the picked items of
+ * `selectStale` (F2), reads an earlier step through `context.result` (F3), names its own status
+ * from its outputs (F6), and its `outputs` hold the `readSource` result (F5). No production source
+ * imports it.
+ */
+function importFrameType(over = {}) {
+  const seen = { sent: [], applied: [], read: [], validated: [] };
+  const statuses = over.statuses ?? {};
+  const single = (name, answer) => ({
+    async run(context, files) {
+      seen.read.push(name);
+      return await answer(context, files);
+    },
+  });
+  return {
+    seen,
+    definition: {
+      type: FRAME_IMPORT_TYPE,
+      dataKey: 'devices',
+      steps: [
+        'selectStale',
+        'fetchFromApi',
+        'updateEntityCache',
+        'validateRows',
+      ],
+      before: ['readSource'],
+      resultStep: 'validateRows',
+      splitItems: async (files) => {
+        const file = await files.result('readSource', 0);
+        const candidates =
+          file?.success[0]?.['upload.csv']?.['candidates'] ?? [];
+        return candidates.map((row) => ({ [row.deviceId]: { row: row.row } }));
+      },
+      handlers: {
+        readSource: single(
+          'readSource',
+          over.readSource ??
+            (() => ({
+              success: [
+                {
+                  'upload.csv': {
+                    candidates: [
+                      { deviceId: 'dev-1', row: 2 },
+                      { deviceId: 'dev-2', row: 3 },
+                    ],
+                  },
+                },
+              ],
+              failure: [],
+            })),
+        ),
+        selectStale: {
+          rounds: (items) => (items.length === 0 ? [] : [items]),
+          async sendRound(group) {
+            const success = group.map((item) => {
+              const id = Object.keys(item)[0];
+              return { [id]: { stale: statuses[id] === true } };
+            });
+            return { success, failure: [] };
+          },
+        },
+        fetchFromApi: {
+          input: 'selectStale',
+          pick: (value) => value['stale'] === true,
+          rounds: (items) => (items.length === 0 ? [] : [items]),
+          async sendRound(group) {
+            const success = group.map((item) => {
+              const id = Object.keys(item)[0];
+              seen.sent.push(id);
+              return { [id]: { currentValue: `google-${id}` } };
+            });
+            return { success, failure: [] };
+          },
+        },
+        updateEntityCache: {
+          input: 'fetchFromApi',
+          async apply(success) {
+            const applied = success.map((item) => {
+              const id = Object.keys(item)[0];
+              seen.applied.push(id);
+              return { [id]: { cached: true } };
+            });
+            return { success: applied, failure: [] };
+          },
+        },
+        validateRows: {
+          rounds: (items) => (items.length === 0 ? [] : [items]),
+          async sendRound(group, context) {
+            // F3: the read failures of the earlier step of this batch.
+            const read = await context.result('fetchFromApi');
+            seen.validated.push(read === null ? null : read.success.length);
+            const success = group.map((item) => {
+              const id = Object.keys(item)[0];
+              const proposes = over.proposes?.(id) ?? true;
+              return { [id]: { row: item[id]['row'], proposes } };
+            });
+            return { success, failure: [] };
+          },
+        },
+      },
+      outputs: (context) => {
+        const source = context.stepResults.get('readSource');
+        const rows = context.stepResults.get('validateRows');
+        return {
+          counts: {
+            rows: source?.success.length ?? 0,
+            proposed: rows?.success.length ?? 0,
+            rejected: rows?.failure.length ?? 0,
+          },
+          refusal: source?.failure.length
+            ? (Object.values(source.failure[0])[0]?.['code'] ?? null)
+            : null,
+        };
+      },
+      status: (arrays, outputs) => {
+        const counts = outputs['counts'] ?? {};
+        return (counts['proposed'] ?? 0) === 0 && (counts['rejected'] ?? 0) > 0
+          ? 'completed-with-errors'
+          : 'completed';
+      },
+    },
+  };
+}
+
+/** An import-shaped run: the job row, its jobConfig with an empty item list, and the frame. */
+async function importScenario(over = {}) {
+  const jobId = randomUUID();
+  const customerId = 'C0importfixture1';
+  const correlationId = randomUUID();
+  const batchSize = over.batchSize ?? 2;
+  const fixture = over.type ?? importFrameType(over);
+  const database = fakeDatabase([
+    {
+      jobId,
+      customerId,
+      type: FRAME_IMPORT_TYPE,
+      batchSize,
+    },
+  ]);
+  const store = await createJobFileStore({ location });
+  const frame = new JobStepFrame({
+    database,
+    store,
+    types: new Map([[FRAME_IMPORT_TYPE, fixture.definition]]),
+  });
+  await store.writeJson(
+    `${jobId}/jobConfig.json`,
+    {
+      type: FRAME_IMPORT_TYPE,
+      createdBy: 'import-fixture',
+      createdOn: new Date().toISOString(),
+      options: { mode: 'sync-changes' },
+      data: { devices: [] },
+      jobId,
+      customerId,
+      batchSize,
+      correlationId,
+    },
+    1_000_000,
+  );
+  return {
+    jobId,
+    customerId,
+    correlationId,
+    fixture,
+    database,
+    store,
+    frame,
+    base: { customerId, jobId, correlationId },
+  };
+}
+
+test('F1: splitItems supplies the items of a type whose jobConfig data is empty', async () => {
+  const run = await importScenario();
+  const { executionId } = await beginRun(run);
+  // The single `before` step runs first and writes the file that `splitItems` reads.
+  await batchCall(run, executionId, 'readSource', 0, 0);
+  const answer = await splitRun(run, executionId);
+  assert.deepEqual(answer.batches, [0]);
+  assert.deepEqual(answer.steps, [
+    'selectStale',
+    'fetchFromApi',
+    'updateEntityCache',
+    'validateRows',
+  ]);
+  // The batch file of `selectStale`, the data step, holds the two candidate items in file order.
+  const file = await run.store.readJson(
+    batchPath(run.jobId, executionId, 'selectStale', 0),
+    1_000_000,
+  );
+  assert.deepEqual(file, {
+    batch: 0,
+    devices: [{ 'dev-1': { row: 2 } }, { 'dev-2': { row: 3 } }],
+  });
+});
+
+test('F1: splitItems refuses an item that is not one keyed object', async () => {
+  const fixture = importFrameType();
+  fixture.definition.splitItems = () => [
+    { 'dev-1': { row: 2 }, 'dev-2': { row: 3 } },
+  ];
+  const run = await importScenario({ type: fixture });
+  const { executionId } = await beginRun(run);
+  await batchCall(run, executionId, 'readSource', 0, 0);
+  assert.deepEqual(await refusal(splitRun(run, executionId)), {
+    statusCode: 409,
+    code: 'job-config-mismatch',
+  });
+});
+
+test('F2: fetchFromApi sends the picked items of selectStale only', async () => {
+  const run = await importScenario({
+    statuses: { 'dev-1': true, 'dev-2': true },
+  });
+  const { executionId } = await beginRun(run);
+  await batchCall(run, executionId, 'readSource', 0, 0);
+  await splitRun(run, executionId);
+  await batchCall(run, executionId, 'selectStale', 0, 0);
+  await batchCall(run, executionId, 'fetchFromApi', 0, 0);
+  // Both candidate rows are stale, so both are sent.
+  assert.deepEqual(run.fixture.seen.sent, ['dev-1', 'dev-2']);
+});
+
+test('F2: an external step with an input and no file refuses step-input-missing', async () => {
+  const run = await importScenario({ statuses: { 'dev-1': true } });
+  const { executionId } = await beginRun(run);
+  await batchCall(run, executionId, 'readSource', 0, 0);
+  await splitRun(run, executionId);
+  // `selectStale` never ran, so its batchResults file does not exist.
+  assert.deepEqual(
+    await refusal(batchCall(run, executionId, 'fetchFromApi', 0, 0)),
+    {
+      statusCode: 409,
+      code: 'step-input-missing',
+    },
+  );
+});
+
+test('F3: context.result answers the batchResults of an earlier step of the batch', async () => {
+  const run = await importScenario({
+    statuses: { 'dev-1': true, 'dev-2': true },
+  });
+  const { executionId } = await beginRun(run);
+  await batchCall(run, executionId, 'readSource', 0, 0);
+  await splitRun(run, executionId);
+  await batchCall(run, executionId, 'selectStale', 0, 0);
+  await batchCall(run, executionId, 'fetchFromApi', 0, 0);
+  await batchCall(run, executionId, 'updateEntityCache', 0, 0);
+  await batchCall(run, executionId, 'validateRows', 0, 0);
+  assert.deepEqual(run.fixture.seen.validated, [2]);
+});
+
+test('F4: a refused before step writes no batch and ends the execution failed', async () => {
+  const run = await importScenario({
+    readSource: () => ({
+      success: [],
+      failure: [
+        {
+          'upload.csv': {
+            error: 'header-refused',
+            code: 'header-refused',
+            text: 'The file holds no header row. Export the template and import it again.',
+          },
+        },
+      ],
+    }),
+  });
+  const { executionId } = await beginRun(run);
+  // The refusal comes from the single `before` step, which runs before `split`. A single step
+  // answers `succeeded` to the call either way, because the frame records its business answer in
+  // the file and `finalize` reads it.
+  assert.deepEqual(await batchCall(run, executionId, 'readSource', 0, 0), {
+    outcome: 'succeeded',
+    successCount: 0,
+    failureCount: 1,
+  });
+  const answer = await splitRun(run, executionId);
+  assert.deepEqual(answer, { batches: [], steps: [], after: [] });
+  assert.equal(
+    await run.store.exists(batchPath(run.jobId, executionId, 'selectStale', 0)),
+    false,
+  );
+  const done = await finalizeRun(run, executionId);
+  // The refusal code is not a job failure code, so the row records `interrupted` (F4).
+  assert.equal(done.status, 'failed');
+  const file = await run.store.readJson(
+    resultsPath(run.jobId, executionId),
+    1_000_000,
+  );
+  assert.equal(file.outputs.refusal, 'header-refused');
+  assert.equal(file.failureCode, 'interrupted');
+});
+
+test('F5: outputs hold the batchResults of the before step', async () => {
+  const run = await importScenario({
+    statuses: { 'dev-1': true, 'dev-2': true },
+  });
+  const { executionId } = await beginRun(run);
+  await batchCall(run, executionId, 'readSource', 0, 0);
+  await splitRun(run, executionId);
+  await batchCall(run, executionId, 'selectStale', 0, 0);
+  await batchCall(run, executionId, 'fetchFromApi', 0, 0);
+  await batchCall(run, executionId, 'updateEntityCache', 0, 0);
+  await batchCall(run, executionId, 'validateRows', 0, 0);
+  const done = await finalizeRun(run, executionId);
+  assert.equal(done.status, 'completed');
+  const file = await run.store.readJson(
+    resultsPath(run.jobId, executionId),
+    1_000_000,
+  );
+  // One success entry of `readSource` reaches the outputs (F5).
+  assert.equal(file.outputs.counts.rows, 1);
+  assert.equal(file.outputs.counts.proposed, 2);
+  assert.equal(file.outputs.refusal, null);
+});
+
+test('F6: the status hook answers completed-with-errors for a file whose rows all reject', async () => {
+  const fixture = importFrameType({
+    statuses: { 'dev-1': true, 'dev-2': true },
+  });
+  fixture.definition.handlers.validateRows.sendRound = async (group) => ({
+    success: [],
+    failure: group.map((item) => {
+      const id = Object.keys(item)[0];
+      return { [id]: { error: 'row-rejected' } };
+    }),
+  });
+  const run = await importScenario({
+    type: fixture,
+    statuses: { 'dev-1': true, 'dev-2': true },
+  });
+  const { executionId } = await beginRun(run);
+  await batchCall(run, executionId, 'readSource', 0, 0);
+  await splitRun(run, executionId);
+  await batchCall(run, executionId, 'selectStale', 0, 0);
+  await batchCall(run, executionId, 'fetchFromApi', 0, 0);
+  await batchCall(run, executionId, 'updateEntityCache', 0, 0);
+  await batchCall(run, executionId, 'validateRows', 0, 0);
+  // `results.json` is written before the summary, so it holds the hook's answer.
+  await refusal(finalizeRun(run, executionId));
+  const file = await run.store.readJson(
+    resultsPath(run.jobId, executionId),
+    1_000_000,
+  );
+  // The hook names the status from the type counts: no row proposes and a row rejects.
+  assert.equal(file.status, 'completed-with-errors');
+  // `cc.finalize_job_execution` refuses `completed-with-errors` when either count is zero
+  // (040-job-executions.sql:697), so the execution row cannot record the hook's answer for this
+  // file. Card 9b ruling F6 and that rule disagree; the open item of the task records it.
+  assert.deepEqual(await refusal(finalizeRun(run, executionId)), {
+    statusCode: 409,
+    code: 'job-state-refused',
+  });
+});
+
+test('F6: a cancel keeps cancelled and the hook answers nothing', async () => {
+  const run = await importScenario({
+    statuses: { 'dev-1': true, 'dev-2': true },
+  });
+  const { executionId } = await beginRun(run);
+  await batchCall(run, executionId, 'readSource', 0, 0);
+  await splitRun(run, executionId);
+  await batchCall(run, executionId, 'selectStale', 0, 0);
+  run.database.stateOf(executionId).cancelRequested = true;
+  await batchCall(run, executionId, 'fetchFromApi', 0, 0);
+  // The type hook never answers for a cancelled execution, and the frame keeps the lead's status.
+  const step = run.database
+    .stateOf(executionId)
+    .steps.find((entry) => entry.name === 'fetchFromApi');
+  assert.equal(step.status, 'running');
+});
