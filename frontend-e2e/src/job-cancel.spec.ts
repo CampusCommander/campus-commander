@@ -496,7 +496,7 @@ const listRows = [
     revision: 7,
     status: 'cancelled',
     createdAt: '2026-10-26T14:40:00.000Z',
-    finishedAt: '2026-10-26T14:43:00.000Z',
+    finishedAt: '2026-10-26T14:42:58.000Z',
     progress: {
       total: 48,
       succeeded: 38,
@@ -508,28 +508,6 @@ const listRows = [
       pending: 0,
     },
     cancelRequest,
-  }),
-  summary({
-    jobId: '2f1c2f0e-4c1e-4b8e-9a51-2b7f0f6d8a10',
-    displayId: 'REF-001',
-    revision: 2,
-    action: 'refresh-inventory',
-    status: 'completed',
-    entityType: 'device',
-    scope: { kind: 'all-devices', deviceCount: null },
-    createdAt: '2026-10-22T05:21:00.000Z',
-    startedAt: '2026-10-22T05:21:00.000Z',
-    finishedAt: '2026-10-22T05:22:00.000Z',
-    progress: {
-      total: null,
-      succeeded: 600,
-      failed: 0,
-      unknown: 0,
-      skipped: 0,
-      expired: 0,
-      cancelled: 0,
-      pending: null,
-    },
   }),
   summary({
     jobId: '3f1c2f0e-4c1e-4b8e-9a51-2b7f0f6d8a10',
@@ -639,6 +617,28 @@ const listRows = [
       expired: 0,
       cancelled: 0,
       pending: 0,
+    },
+  }),
+  summary({
+    jobId: '2f1c2f0e-4c1e-4b8e-9a51-2b7f0f6d8a10',
+    displayId: 'REF-001',
+    revision: 2,
+    action: 'refresh-inventory',
+    status: 'completed',
+    entityType: 'device',
+    scope: { kind: 'all-devices', deviceCount: null },
+    createdAt: '2026-10-22T05:21:00.000Z',
+    startedAt: '2026-10-22T05:21:00.000Z',
+    finishedAt: '2026-10-22T05:22:00.000Z',
+    progress: {
+      total: null,
+      succeeded: 600,
+      failed: 0,
+      unknown: 0,
+      skipped: 0,
+      expired: 0,
+      cancelled: 0,
+      pending: null,
     },
   }),
 ];
@@ -1070,6 +1070,16 @@ test('state 07: the Jobs grid shows the cancelled rows', async ({
   await freeze(page, '2026-10-26T14:44:00Z');
   await signIn(page, state);
   await page.goto('/jobs');
+  await expect(page.locator('tbody tr .job-id')).toHaveText([
+    'STS-001',
+    'UPD-001',
+    'CMD-005',
+    'CMD-004',
+    'CMD-003',
+    'CMD-002',
+    'CMD-001',
+    'REF-001',
+  ]);
   await expect(page.getByRole('cell', { name: 'STS-001' })).toBeVisible();
   await expect(
     page.getByRole('row', { name: /STS-001/ }).getByText('18 cancelled'),
@@ -1078,6 +1088,11 @@ test('state 07: the Jobs grid shows the cancelled rows', async ({
     page
       .getByRole('row', { name: /UPD-001/ })
       .getByText('1 failed · 1 unknown · 8 cancelled'),
+  ).toBeVisible();
+  await expect(
+    page
+      .getByRole('row', { name: /UPD-001/ })
+      .getByText('2m 58s', { exact: true }),
   ).toBeVisible();
   await expect(
     page.getByText('8 jobs · Updated Oct 26, 10:44 AM'),

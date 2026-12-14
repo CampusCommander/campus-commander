@@ -63,7 +63,6 @@ const orchestrationOf = (overrides = {}) => {
       'startDeviceUpdateReconcile',
       overrides.startDeviceUpdateReconcile,
     ),
-    startJobBatchPoll: call('startJobBatchPoll', overrides.startJobBatchPoll),
     startUserSchemaChange: call(
       'startUserSchemaChange',
       overrides.startUserSchemaChange,
@@ -113,7 +112,6 @@ const tickDatabase = (
     files = [],
     schemaStarts = [],
     valueStarts = [],
-    batchPolls = [],
     expire = () => [{ result: 0 }],
   } = {},
   extraRoutes = [],
@@ -141,7 +139,6 @@ const tickDatabase = (
     ['SELECT cc.complete_job_publications', () => [{ result: 1 }]],
     ['SELECT cc.recover_job_batches', () => [{ result: [] }]],
     ['SELECT cc.reserve_job_batches', () => [{ result: [] }]],
-    ['SELECT cc.start_job_batch_polls', () => [{ result: batchPolls }]],
     ['SELECT cc.expire_job_details()', expire],
     ...extraRoutes,
   ]);
@@ -165,7 +162,6 @@ test('a tick runs the recovery, one admission, the batch steps, and the expiry p
     'cc.admit_device_update_job',
     'cc.recover_job_batches',
     'cc.reserve_job_batches',
-    'cc.start_job_batch_polls',
     'cc.expire_job_details()',
   ].map(at);
   assert.ok(
@@ -182,6 +178,13 @@ test('a tick runs the recovery, one admission, the batch steps, and the expiry p
       .length,
     1,
     'One admission decision runs for the user kinds.',
+  );
+  // G14: the tick starts no command poll flow. The poll loop of card 6b runs inside the job flow.
+  assert.equal(
+    statements.filter((text) => text.includes('cc.start_job_batch_polls'))
+      .length,
+    0,
+    'The tick starts no command poll.',
   );
   // The hold is gone: the tick issues no Redis command on an empty customer.
   assert.deepEqual(cache.calls, []);
@@ -596,7 +599,7 @@ test('the tick expires the job detail rows once, after the customer work', async
   // One pass covers every customer, so a tick with two customers still calls once.
   assert.equal(expired.length, 1);
   const lastBatchStep = database.calls.findLastIndex((call) =>
-    call.text.includes('cc.start_job_batch_polls'),
+    call.text.includes('cc.reserve_job_batches'),
   );
   assert.ok(database.calls.indexOf(expired[0]) > lastBatchStep);
 });
@@ -617,106 +620,6 @@ test('a failed expiry pass leaves the customer work done for the next tick', asy
   // The failed step does not undo the dispatch pass of the same tick.
   assert.ok(
     database.calls.some((call) => call.text.includes('cc.reserve_job_batches')),
-  );
-});
-
-test('the tick starts one batch poll flow for each due batch after the dispatch pass', async () => {
-  const attempt = '77777777-7777-4777-8777-777777777777';
-  const correlation = '88888888-8888-4888-8888-888888888888';
-  const database = tickDatabase({
-    batchPolls: [
-      {
-        customerId: CUSTOMER,
-        jobId: JOB,
-        batch: 3,
-        pollAttempt: attempt,
-        correlationId: correlation,
-      },
-    ],
-  });
-  const orchestration = orchestrationOf();
-  const service = serviceOf({
-    database,
-    cache: cacheOf(),
-    orchestration,
-    ...batchDependencies(),
-  });
-  await service.tick();
-  const started = orchestration.calls.filter(
-    (call) => call.name === 'startJobBatchPoll',
-  );
-  assert.deepEqual(
-    started.map((call) => call.input),
-    [
-      {
-        customerId: CUSTOMER,
-        jobId: JOB,
-        batch: 3,
-        leaseId: attempt,
-        correlationId: correlation,
-      },
-    ],
-  );
-  const dispatchAt = database.calls.findIndex((call) =>
-    call.text.includes('cc.reserve_job_batches'),
-  );
-  const pollAt = database.calls.findIndex((call) =>
-    call.text.includes('cc.start_job_batch_polls'),
-  );
-  assert.ok(dispatchAt >= 0, 'The tick ran the dispatch pass.');
-  assert.ok(
-    pollAt > dispatchAt,
-    'The batch poll starts after the dispatcher pass.',
-  );
-});
-
-test('a failed batch poll start leaves the lease to lapse and starts the rest', async () => {
-  const database = tickDatabase({
-    batchPolls: [
-      {
-        customerId: CUSTOMER,
-        jobId: JOB,
-        batch: 0,
-        pollAttempt: LEASE,
-        correlationId: CORRELATION,
-      },
-      {
-        customerId: CUSTOMER,
-        jobId: OTHER_JOB,
-        batch: 1,
-        pollAttempt: LEASE,
-        correlationId: CORRELATION,
-      },
-      // A row without an attempt names no lease, so it starts no flow.
-      {
-        customerId: CUSTOMER,
-        jobId: JOB,
-        batch: 2,
-        pollAttempt: '',
-        correlationId: CORRELATION,
-      },
-    ],
-  });
-  const orchestration = orchestrationOf({
-    startJobBatchPoll: async (input) => {
-      if (input.jobId === JOB) throw new Error('kestra unavailable');
-      return 'batch-poll-execution-2';
-    },
-  });
-  const service = serviceOf({
-    database,
-    cache: cacheOf(),
-    orchestration,
-    ...batchDependencies(),
-  });
-  await service.tick();
-  const started = orchestration.calls.filter(
-    (call) => call.name === 'startJobBatchPoll',
-  );
-  assert.deepEqual(
-    started.map((call) => call.input.batch),
-    [0, 1],
-    'The failed start stops no sibling row, and the row without an attempt starts no flow.',
   );
 });
 
@@ -847,7 +750,6 @@ const closingTick = (batchRow, claim = { outcome: 'claimed' }) =>
     ['SELECT j.kind,b.result_version,b.unknown', () => [batchRow]],
     ['SELECT cc.claim_job_batch_verification', () => [{ result: claim }]],
     ['SELECT cc.reserve_job_batches', () => [{ result: [] }]],
-    ['SELECT cc.start_job_batch_polls', () => [{ result: [] }]],
     ['SELECT cc.expire_job_details()', () => [{ result: 0 }]],
   ]);
 
@@ -962,13 +864,8 @@ test('a failed reconcile start after a closing write stops no later step', async
     ...closingDependencies(closingFiles()),
   });
   await service.tick();
-  // The failure is not retried, and the dispatcher and poll passes still run.
+  // The failure is not retried, and the next tick still runs the dispatcher pass.
   assert.ok(
     database.calls.some((call) => call.text.includes('cc.reserve_job_batches')),
-  );
-  assert.ok(
-    database.calls.some((call) =>
-      call.text.includes('cc.start_job_batch_polls'),
-    ),
   );
 });
