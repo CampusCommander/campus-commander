@@ -2450,6 +2450,13 @@ describe('a native reconnect of the Devices stream', () => {
     });
     await new Promise((resolve) => setTimeout(resolve, 20));
     expect(store.sync()?.observedAt).toBe(observedAt);
+
+    // A later open reaches no handler of the stopped subscription.
+    const stopped = statusReads(request);
+    opened[0].fail(0);
+    opened[0].open();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(statusReads(request)).toBe(stopped);
     expect(store.error()).toBe('Device inventory status is unavailable.');
   });
 });
