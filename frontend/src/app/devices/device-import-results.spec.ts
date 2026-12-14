@@ -975,7 +975,7 @@ describe('Execute and its results', () => {
             report().lines[0],
             report().lines[1],
             report().lines[2],
-            // The status change waits for the update job until that job ends.
+            // The status change runs in the one import job, which is still running.
             { ...report().lines[3], outcome: 'pending' },
           ],
         }),
