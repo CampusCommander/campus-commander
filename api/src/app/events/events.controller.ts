@@ -1,5 +1,6 @@
 import {
   Controller,
+  ForbiddenException,
   Get,
   Req,
   Res,
@@ -65,8 +66,9 @@ export class EventsController {
       permissionVersion: request.session.identity.permissionVersion,
       scopeRevision: request.session.identity.scopeRevision,
     };
-    // The job feed opens under the open rule of the Jobs stream, and its refusal is this route's.
-    const customerId = await this.jobs.customer(request.session);
+    // The stream opens for a caller that reads Jobs, Devices, or Users (owner ruling 2026-12-13),
+    // and the refusal of that read is this route's.
+    const customerId = await this.streamCustomer(request.session);
     const everyJob = seesEveryJob(request.session, customerId);
     const device = await this.deviceFeed(
       request.session,
@@ -101,7 +103,8 @@ export class EventsController {
         },
       },
     ];
-    // A caller without devices:read, or a customer without a sync, receives the job feed alone.
+    // A caller without devices:read, or a customer without a sync, receives no device event. A
+    // caller without users:read, or a customer without a user sync, receives no user event.
     // Each entity feed carries the only entity filter of the stream (Fix 3).
     if (device)
       feeds.push(
@@ -156,7 +159,9 @@ export class EventsController {
       recheck: async () => {
         const checked = await recheckEventStream({
           auth: this.auth,
-          jobs: this.jobs,
+          // The ping asks the same read as the route, so a Users reader keeps its stream open
+          // while users:read holds and loses it after a revoke.
+          jobs: { customer: (seen) => this.streamCustomer(seen) },
           cookie: request.headers.cookie,
           correlationId: request.correlationId,
           customerId,
@@ -210,6 +215,32 @@ export class EventsController {
     });
     if (!started && !response.headersSent)
       throw new ServiceUnavailableException({ reason: 'events-unavailable' });
+  }
+
+  /**
+   * The customer of this stream: the Jobs read gate first, then the Users read gate for a caller
+   * that reads users alone (owner ruling 2026-12-13). A caller with neither read receives the
+   * Jobs refusal. A users read without a connection is refused as connection-required.
+   */
+  private async streamCustomer(session: SessionResponse): Promise<string> {
+    try {
+      return await this.jobs.customer(session);
+    } catch (error) {
+      if (!(error instanceof ForbiddenException)) throw error;
+      let sync: UserSyncState | null;
+      try {
+        sync = await this.users.sync(session);
+      } catch (refusal) {
+        // The Users gate refusal keeps the Jobs refusal, so the route answers 403 as today.
+        if (refusal instanceof ForbiddenException) throw error;
+        throw refusal;
+      }
+      if (!sync)
+        throw new ServiceUnavailableException({
+          reason: 'connection-required',
+        });
+      return sync.customerId;
+    }
   }
 
   /**

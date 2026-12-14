@@ -195,6 +195,26 @@ const deviceDenied = () => {
   });
 };
 
+/** PostgreSQL raises 42501 from cc.job_reader for a caller without one of its three actions. */
+const jobDenied = () => {
+  throw Object.assign(new Error('Job read authority is required.'), {
+    code: '42501',
+  });
+};
+
+/**
+ * The cc.job_reader answer of the arranged caller. The gate admits jobs:read, jobs:manage, and
+ * devices:read, and refuses every other caller with the SQLSTATE of 039-ou-scoped-access.sql.
+ */
+const jobReader =
+  (rows = [{ customer_id: CUSTOMER }]) =>
+  () =>
+    currentSession.identity.grants.some((grant) =>
+      ['jobs:read', 'jobs:manage', 'devices:read'].includes(grant.action),
+    )
+      ? rows
+      : jobDenied();
+
 /**
  * The one subscriber connection of the API instance. It answers the channel of each listener, as
  * `EventFanout.listen` does, and parses one published message with that channel's schema.
@@ -439,9 +459,11 @@ async function open(path) {
 }
 
 /** One plain answer, for a route that refuses the stream before it starts. */
-async function answer(path) {
+async function answer(path, ms = 3000) {
+  // A route that wrongly opens a stream would hold the body open, so bound the read.
   const response = await fetch(`${origin}${path}`, {
     headers: { accept: 'text/event-stream' },
+    signal: AbortSignal.timeout(ms),
   });
   return { status: response.status, body: await response.json() };
 }
@@ -457,7 +479,7 @@ function arrange(db, actions) {
 
 test('one stream carries the job feed and the device feed of a caller with devices:read', async () => {
   const db = database([
-    ['cc.job_reader', [{ customer_id: CUSTOMER }]],
+    ['cc.job_reader', jobReader()],
     ['cc.read_device_sync', [{ result: syncState() }]],
     ['cc.job_visible', [{ visible: true }]],
     ['cc.read_user_sync', userDenied],
@@ -539,7 +561,7 @@ test('a caller without devices:read receives the job feed alone when the sync re
   // PostgreSQL raises 42501 from cc.read_device_sync through cc.entity_job_reader for a caller without
   // devices:read, and DevicesService answers it with ForbiddenException.
   const db = database([
-    ['cc.job_reader', [{ customer_id: CUSTOMER }]],
+    ['cc.job_reader', jobReader()],
     [
       'cc.read_device_sync',
       () => {
@@ -583,7 +605,7 @@ test('a jobs:manage-only caller receives the job feed alone', async () => {
   // cc.job_reader admits jobs:manage, so this caller opens the job feed. cc.entity_job_reader still
   // denies the protected sync read of the device feed.
   const db = database([
-    ['cc.job_reader', [{ customer_id: CUSTOMER }]],
+    ['cc.job_reader', jobReader()],
     [
       'cc.read_device_sync',
       () => {
@@ -617,7 +639,7 @@ test('a jobs:manage-only caller receives the job feed alone', async () => {
 
 test('a customer without a sync receives the job feed alone', async () => {
   const db = database([
-    ['cc.job_reader', [{ customer_id: CUSTOMER }]],
+    ['cc.job_reader', jobReader()],
     ['cc.read_device_sync', [{ result: null }]],
     ['cc.read_user_sync', userDenied],
   ]);
@@ -645,7 +667,7 @@ test('a customer without a sync receives the job feed alone', async () => {
 
 test('a sync of another customer leaves the device feed out', async () => {
   const db = database([
-    ['cc.job_reader', [{ customer_id: CUSTOMER }]],
+    ['cc.job_reader', jobReader()],
     ['cc.read_device_sync', [{ result: syncState(OTHER) }]],
     ['cc.read_user_sync', userDenied],
   ]);
@@ -664,7 +686,7 @@ test('a sync of another customer leaves the device feed out', async () => {
 
 test('a failed device open refuses the stream', async () => {
   const db = database([
-    ['cc.job_reader', [{ customer_id: CUSTOMER }]],
+    ['cc.job_reader', jobReader()],
     [
       'cc.read_device_sync',
       () => {
@@ -682,7 +704,7 @@ test('a failed device open refuses the stream', async () => {
 });
 
 test('a caller that the Jobs stream refuses receives the same refusal', async () => {
-  const db = database([['cc.job_reader', []]]);
+  const db = database([['cc.job_reader', jobReader([])]]);
   arrange(db, ['jobs:read', 'devices:read']);
 
   const refused = await answer('/api/events');
@@ -694,7 +716,7 @@ test('a caller that the Jobs stream refuses receives the same refusal', async ()
 
 test('a failed job read ends the stream', async () => {
   const db = database([
-    ['cc.job_reader', [{ customer_id: CUSTOMER }]],
+    ['cc.job_reader', jobReader()],
     ['cc.read_device_sync', [{ result: syncState() }]],
     [
       'cc.job_visible',
@@ -723,7 +745,7 @@ test('a failed job read ends the stream', async () => {
 
 test('a failed device read sends no job-finished frame and ends the stream', async () => {
   const db = database([
-    ['cc.job_reader', [{ customer_id: CUSTOMER }]],
+    ['cc.job_reader', jobReader()],
     ['cc.read_device_sync', [{ result: syncState() }]],
     [
       'FROM cc.jobs j WHERE j.customer_id',
@@ -754,7 +776,7 @@ test('a failed device read sends no job-finished frame and ends the stream', asy
 test('a caller without users:read receives no user event', async () => {
   // The device feed subscribes the entity channel. The users feed is left out before authorize.
   const db = database([
-    ['cc.job_reader', [{ customer_id: CUSTOMER }]],
+    ['cc.job_reader', jobReader()],
     ['cc.read_device_sync', [{ result: syncState() }]],
     ['cc.read_user_sync', userDenied],
   ]);
@@ -797,12 +819,12 @@ test('a caller without users:read receives no user event', async () => {
 
 test('a caller with users:read receives the users feed and no device event', async () => {
   const db = database([
-    ['cc.job_reader', [{ customer_id: CUSTOMER }]],
+    ['cc.job_reader', jobReader()],
     ['cc.read_device_sync', deviceDenied],
     ['cc.read_user_sync', [{ result: userSyncState }]],
     ['FROM cc.jobs j WHERE j.customer_id', [{ failure: 'quota' }]],
   ]);
-  // The caller reads users and no devices, so no job visibility hides the failure.
+  // The caller reads users and no jobs or devices, so cc.job_visible decides the failure.
   arrange(db, ['users:read']);
 
   const stream = await open('/api/events');
@@ -865,9 +887,44 @@ test('a caller with users:read receives the users feed and no device event', asy
   assert.equal(stream.ended, false, 'The users feed stays open.');
 });
 
+test('a users:read-only caller receives the job-changed event of its own job alone', async () => {
+  const ownJob = { ...jobChanged, requestedBy: ACTOR };
+  const otherJob = {
+    ...jobChanged,
+    displayId: 'UPD-007',
+    requestedBy: REQUESTER,
+  };
+  const db = database([
+    ['cc.job_reader', jobReader()],
+    ['cc.read_device_sync', deviceDenied],
+    ['cc.read_user_sync', [{ result: userSyncState }]],
+    // cc.job_visible answers true for the job that the caller requested (017-jobs.sql:120-133).
+    ['cc.job_visible', (values) => [{ visible: values[3] === ACTOR }]],
+  ]);
+  arrange(db, ['users:read']);
+
+  const stream = await open('/api/events');
+
+  assert.equal(stream.status, 200);
+  assert.deepEqual(
+    fanout.feeds.map((feed) => feed.channel),
+    [jobEventsChannel(CUSTOMER), entityEventsChannel(CUSTOMER)],
+    'The stream carries the job feed and the users feed.',
+  );
+
+  // The event of another requester reaches no frame, and the caller's own event follows it.
+  fanout.publish(jobEventsChannel(CUSTOMER), otherJob);
+  fanout.publish(jobEventsChannel(CUSTOMER), ownJob);
+  assert.deepEqual(await stream.next(), {
+    type: 'job-changed',
+    data: ownJob,
+  });
+  assert.equal(stream.ended, false, 'The job feed stays open.');
+});
+
 test('one stream carries both feeds and each forwards its own entity type', async () => {
   const db = database([
-    ['cc.job_reader', [{ customer_id: CUSTOMER }]],
+    ['cc.job_reader', jobReader()],
     ['cc.read_device_sync', [{ result: syncState() }]],
     ['cc.read_user_sync', [{ result: userSyncState }]],
   ]);
@@ -913,7 +970,7 @@ test('one stream carries both feeds and each forwards its own entity type', asyn
 
 test('a failed user read refuses the stream', async () => {
   const db = database([
-    ['cc.job_reader', [{ customer_id: CUSTOMER }]],
+    ['cc.job_reader', jobReader()],
     ['cc.read_device_sync', deviceDenied],
     [
       'cc.read_user_sync',
@@ -933,14 +990,14 @@ test('a failed user read refuses the stream', async () => {
 
 test('a user sync of another customer leaves the users feed out', async () => {
   const db = database([
-    ['cc.job_reader', [{ customer_id: CUSTOMER }]],
+    ['cc.job_reader', jobReader()],
     ['cc.read_device_sync', deviceDenied],
     [
       'cc.read_user_sync',
       [{ result: { ...userSyncState, customerId: OTHER } }],
     ],
   ]);
-  arrange(db, ['users:read']);
+  arrange(db, ['jobs:read', 'users:read']);
 
   const stream = await open('/api/events');
 
@@ -955,7 +1012,7 @@ test('a user sync of another customer leaves the users feed out', async () => {
 
 test('a customer without a user sync receives no user event', async () => {
   const db = database([
-    ['cc.job_reader', [{ customer_id: CUSTOMER }]],
+    ['cc.job_reader', jobReader()],
     ['cc.read_device_sync', deviceDenied],
     ['cc.read_user_sync', [{ result: null }]],
   ]);
@@ -977,4 +1034,73 @@ test('a customer without a user sync receives no user event', async () => {
     data: jobChanged,
   });
   assert.equal(stream.ended, false, 'The job-only stream stays open.');
+});
+
+test('a devices:read-only caller receives no user event', async () => {
+  // The caller opens the job feed through devices:read. cc.read_user_sync refuses the sync read,
+  // so the users feed is left out before its coverage rule runs.
+  const db = database([
+    ['cc.job_reader', jobReader()],
+    ['cc.read_device_sync', [{ result: syncState() }]],
+    ['cc.read_user_sync', userDenied],
+  ]);
+  arrange(db, ['devices:read']);
+
+  const stream = await open('/api/events');
+
+  assert.equal(stream.status, 200);
+  assert.deepEqual(
+    fanout.feeds.map((feed) => feed.channel),
+    [jobEventsChannel(CUSTOMER), entityEventsChannel(CUSTOMER)],
+    'The stream carries the job feed and the device feed alone.',
+  );
+  assert.deepEqual(authorizeCalls, [['devices:read']]);
+  assert.equal(
+    authorizeCalls.some(([action]) => action === 'users:read'),
+    false,
+    'The refused users feed never authorizes users:read.',
+  );
+
+  // A user batch reaches no frame, and the device batch after it still arrives.
+  fanout.publish(entityEventsChannel(CUSTOMER), userBatch);
+  fanout.publish(entityEventsChannel(CUSTOMER), entityBatch);
+  assert.deepEqual(await stream.next(), {
+    type: 'entity-batch',
+    data: {
+      type: 'entity-batch',
+      entityType: 'device',
+      ids: ['device-1'],
+      removedIds: [],
+    },
+  });
+  assert.equal(stream.ended, false, 'The device feed stays open.');
+});
+
+test('a caller without a read action is refused and subscribes nothing', async () => {
+  const db = database([
+    ['cc.job_reader', jobReader()],
+    ['cc.read_user_sync', userDenied],
+  ]);
+  arrange(db, []);
+
+  const refused = await answer('/api/events');
+
+  assert.equal(refused.status, 403);
+  assert.deepEqual(refused.body, { reason: 'forbidden' });
+  assert.deepEqual(fanout.feeds, [], 'A refused stream subscribes nothing.');
+});
+
+test('a users:read-only caller without a connection is refused', async () => {
+  // The Jobs gate refuses the caller, and cc.read_user_sync answers null without a connection.
+  const db = database([
+    ['cc.job_reader', jobReader()],
+    ['cc.read_user_sync', [{ result: null }]],
+  ]);
+  arrange(db, ['users:read']);
+
+  const refused = await answer('/api/events');
+
+  assert.equal(refused.status, 503);
+  assert.deepEqual(refused.body, { reason: 'connection-required' });
+  assert.deepEqual(fanout.feeds, [], 'A refused stream subscribes nothing.');
 });

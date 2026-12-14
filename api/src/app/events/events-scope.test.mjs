@@ -151,6 +151,7 @@ async function open({
   deviceSyncState = deviceSync,
   userSyncState = userSync,
   userSyncError = null,
+  jobCustomer = async () => CUSTOMER,
 } = {}) {
   const calls = {
     authorize: [],
@@ -211,7 +212,7 @@ async function open({
     },
   };
   const controller = new EventsController(
-    { customer: async () => CUSTOMER, visible: async () => true },
+    { customer: jobCustomer, visible: async () => true },
     devices,
     users,
     auth,
@@ -413,4 +414,49 @@ test('C3 a scoped session opens both feeds without a grant and writes no audit r
   await until(() => frames(stream.response).length >= 1);
   assert.deepEqual(frames(stream.response)[0].data.ids, ['d1']);
   assert.equal(stream.response.ended, false, 'Both feeds stay open.');
+});
+
+test('C4 a scoped users:read-only session opens the users feed and keeps its in-scope IDs', async (t) => {
+  // The Jobs gate refuses the caller, and the Users gate names the customer (owner ruling
+  // 2026-12-13). The device feed is left out after its coverage rule denies.
+  const reader = session({
+    assetCoverage: [{ action: 'users:read', coverage: 'scoped' }],
+  });
+  const stream = await open({
+    reader,
+    jobCustomer: async () => {
+      throw new ForbiddenException({ reason: 'forbidden' });
+    },
+  });
+  t.after(() => stream.response.disconnect());
+
+  assert.equal(stream.listeners.length, 2, 'The job feed and the users feed.');
+  assert.deepEqual(
+    stream.calls.authorize.map(([action]) => action),
+    ['devices:read', 'users:read'],
+  );
+  assert.deepEqual(
+    stream.calls.readScope.map(([entity]) => entity),
+    ['user'],
+    'Only the users feed reads a scope.',
+  );
+
+  // The users feed forwards the in-scope IDs of both lists alone.
+  stream.listeners[1].event({
+    type: 'entity-batch',
+    entityType: 'user',
+    ids: ['u1', 'u2'],
+    removedIds: ['u3', 'u4'],
+  });
+  await until(() => frames(stream.response).length >= 1);
+  assert.deepEqual(frames(stream.response)[0], {
+    name: 'entity-batch',
+    data: {
+      type: 'entity-batch',
+      entityType: 'user',
+      ids: ['u1'],
+      removedIds: ['u3'],
+    },
+  });
+  assert.equal(stream.response.ended, false, 'The users feed stays open.');
 });
