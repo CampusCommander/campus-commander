@@ -32,6 +32,20 @@ const executionId = 'execution-1';
 const correlationId = '22222222-2222-4222-8222-222222222222';
 const observedAt = '2026-12-12T09:00:00.000Z';
 
+/** Battery equality of the fake: the page values are objects or the shorthand number. */
+function sameBatteryFake(left, right) {
+  if (left === null || right === null) return left === right;
+  if (typeof left !== 'object' || typeof right !== 'object')
+    return left === right;
+  if (left.status !== right.status) return false;
+  if (left.status !== 'reported') return true;
+  return (
+    left.health === right.health &&
+    Number(left.capacityPercent) === Number(right.capacityPercent) &&
+    Date.parse(left.reportedAt) === Date.parse(right.reportedAt)
+  );
+}
+
 /** A store that answers the sync statements and records every call. */
 function fakeDatabase(options = {}) {
   const calls = [];
@@ -45,6 +59,8 @@ function fakeDatabase(options = {}) {
   const database = {
     calls,
     records,
+    removals,
+    appliedSlices,
     async query(sql, values) {
       calls.push({ sql, values });
       if (sql.includes('cc.job_settings'))
@@ -73,6 +89,21 @@ function fakeDatabase(options = {}) {
             },
           ],
         };
+      if (sql.includes('cc.read_device_batteries')) {
+        const ids = JSON.parse(values[1]);
+        return {
+          rows: [
+            {
+              result: ids
+                .filter((id) => records[id] !== undefined)
+                .map((id) => ({
+                  deviceId: id,
+                  battery: records[id].battery ?? null,
+                })),
+            },
+          ],
+        };
+      }
       if (sql.includes('cc.read_device_records')) {
         const ids = JSON.parse(values[1]);
         return {
@@ -186,27 +217,41 @@ function fakeDatabase(options = {}) {
         const slice = Number(values[3]);
         const type = values[4];
         const ids = JSON.parse(values[5]);
+        const proposed = Number(values[7]);
         const key = `removal:${slice}`;
         const held = appliedSlices.get(key);
         if (held !== undefined) {
-          const refused = new Set(held.refused);
           return {
             rows: [
               {
                 result: {
                   applied: true,
                   now: false,
-                  removed: ids.filter((id) => !refused.has(id)),
+                  proposed: held.proposed,
+                  removed: held.removed,
                 },
               },
             ],
           };
         }
-        const answer = ids.filter((id) => removals[id] === true);
-        // The SQL consumes the absence, so a repeated call reports nothing. The ledger row
-        // carries the refusal delta, so recovery never tests a current presence.
+        // The boundary check: an ID is removable only while the fake still holds its absence.
+        const blocked = ids.filter((id) => removals[id] !== true);
+        if (blocked.length > 0) {
+          return {
+            rows: [
+              {
+                result: {
+                  applied: false,
+                  now: false,
+                  stale: true,
+                  refused: blocked,
+                },
+              },
+            ],
+          };
+        }
         if (options.removalWrites === true)
-          for (const id of answer) removals[id] = false;
+          for (const id of ids) removals[id] = false;
         calls.push({
           sql:
             type === 'device'
@@ -214,11 +259,18 @@ function fakeDatabase(options = {}) {
               : 'cc.soft_delete_users',
           values: [values[0], values[5], values[6]],
         });
-        appliedSlices.set(key, {
-          refused: ids.filter((id) => !answer.includes(id)),
-        });
+        appliedSlices.set(key, { proposed, removed: ids.length });
         return {
-          rows: [{ result: { applied: true, now: true, removed: answer } }],
+          rows: [
+            {
+              result: {
+                applied: true,
+                now: true,
+                proposed,
+                removed: ids.length,
+              },
+            },
+          ],
         };
       }
       if (sql.includes('cc.apply_full_sync_batteries')) {
@@ -233,6 +285,7 @@ function fakeDatabase(options = {}) {
                   applied: true,
                   now: false,
                   written: held.written,
+                  changed: held.changed,
                 },
               },
             ],
@@ -243,26 +296,53 @@ function fakeDatabase(options = {}) {
           throw new Error('battery write unavailable');
         }
         const entries = JSON.parse(values[4]);
+        const before = new Map(
+          JSON.parse(values[5]).map((entry) => [
+            entry.deviceId,
+            entry.battery ?? null,
+          ]),
+        );
+        if (options.beforeApply !== undefined)
+          await options.beforeApply(sql, values);
+        // The boundary check: the stored battery must still equal the before-record.
+        const moved = entries.some((entry) => {
+          const record = records[entry.deviceId];
+          const current =
+            record === undefined ? null : (record.battery ?? null);
+          return !sameBatteryFake(current, before.get(entry.deviceId) ?? null);
+        });
+        if (moved)
+          return {
+            rows: [{ result: { applied: false, now: false, stale: true } }],
+          };
+        const changed = entries.filter((entry) => {
+          const stored = before.get(entry.deviceId);
+          return (
+            stored !== null &&
+            stored !== undefined &&
+            !sameBatteryFake(stored, entry.battery)
+          );
+        }).length;
         if (options.batteryWrites === true)
           for (const entry of entries) {
             const record = records[entry.deviceId];
             if (record) record.battery = entry.battery;
           }
         calls.push({ sql: 'cc.upsert_device_batteries', values });
-        appliedSlices.set(key, {
-          written: entries.filter(
-            (entry) => records[entry.deviceId] !== undefined,
-          ).length,
-        });
+        const written = entries.filter(
+          (entry) => records[entry.deviceId] !== undefined,
+        ).length;
+        appliedSlices.set(key, { written, changed });
+        if (options.afterApply !== undefined)
+          await options.afterApply(sql, values);
         return {
           rows: [
             {
               result: {
                 applied: true,
                 now: true,
-                written: entries.filter(
-                  (entry) => records[entry.deviceId] !== undefined,
-                ).length,
+                written,
+                changed,
               },
             },
           ],
@@ -2598,4 +2678,126 @@ test('R11: an unexecuted removal intent claims no removal', async (t) => {
     success: [{ d9: {} }],
     failure: [],
   });
+});
+
+test('R11: a record that moves before the battery write is read at the boundary', async (t) => {
+  // Another observation writes 20 between the before-record file and the SQL. The boundary check
+  // answers stale, so the first write applies nothing and the retry writes the listing value from
+  // the new before-record. The result is this execution's 80, never the later 20 (review round 5).
+  let database;
+  let moved = false;
+  const { built, definition, base } = await aggregateFixture(t, {
+    beforeApply: async (sql) => {
+      if (!moved && sql.includes('cc.apply_full_sync_batteries')) {
+        moved = true;
+        database.records.d1.battery = 20;
+      }
+    },
+  });
+  database = built.database;
+  const handler = definition.handlers.updateEntityCacheAggregate;
+  const applied = await handler.apply([{ d9: { removed: true } }], base);
+  assert.deepEqual(applied, {
+    success: [{ d9: { removed: true } }, { d1: { battery: 80 } }],
+    failure: [],
+  });
+  assert.equal(database.records.d1.battery, 80);
+  // The stale attempt wrote no row. Only the retry reached the upsert.
+  assert.equal(aggregateStatement(built, 'cc.upsert_device_batteries'), 1);
+  assert.equal(aggregateStatement(built, 'cc.apply_full_sync_batteries'), 2);
+  assert.deepEqual(built.database.appliedSlices.get('battery:0'), {
+    written: 1,
+    changed: 1,
+  });
+});
+
+test('R11: a later battery observation stays out of an ordinary result', async (t) => {
+  // The battery write commits 80. Another observation then writes 20 before the worker computes its
+  // result. The result is computed from the verified before-record and the intent, so no read-back
+  // can claim the later value.
+  let database;
+  const { built, definition, base } = await aggregateFixture(t, {
+    afterApply: async (sql) => {
+      if (sql.includes('cc.apply_full_sync_batteries'))
+        database.records.d1.battery = 20;
+    },
+  });
+  database = built.database;
+  const handler = definition.handlers.updateEntityCacheAggregate;
+  const applied = await handler.apply([{ d9: { removed: true } }], base);
+  assert.deepEqual(applied, {
+    success: [{ d9: { removed: true } }, { d1: { battery: 80 } }],
+    failure: [],
+  });
+  assert.equal(database.records.d1.battery, 20);
+});
+
+test('R12: the applied ledger of a refusal holds counts and the files hold the IDs', async (t) => {
+  const { store, built, definition, base } = await aggregateFixture(t);
+  // A newer presence reaches the cached entity before the delete. The boundary check refuses it.
+  built.database.removals.d9 = false;
+  const handler = definition.handlers.updateEntityCacheAggregate;
+  const applied = await handler.apply([{ d9: { removed: true } }], base);
+  assert.deepEqual(applied.success, [{ d9: {} }, { d1: { battery: 80 } }]);
+  // The SQL row names counts only; no entity ID enters the execution state.
+  assert.deepEqual(built.database.appliedSlices.get('removal:0'), {
+    proposed: 1,
+    removed: 0,
+  });
+  assert.deepEqual(built.database.appliedSlices.get('battery:0'), {
+    written: 1,
+    changed: 1,
+  });
+  // The per-item refusal evidence is the job file: the narrowed intent names the refused ID.
+  const stale = await store.readJson(
+    batchResultsRoundPath(
+      jobId,
+      fileExecution,
+      'updateEntityCacheAggregate',
+      0,
+      6,
+    ),
+    1_000_000,
+  );
+  assert.deepEqual(stale, {
+    kind: 'removals',
+    slice: 0,
+    attempt: 1,
+    ids: [],
+    refused: ['d9'],
+  });
+});
+
+test('R11: a battery slice that moves at every attempt fails retryably after eight', async (t) => {
+  // A boundary that never settles stops after eight narrowed attempts. The worker answers a retryable
+  // failure with one durable stale intent per attempt, and it writes no result file.
+  let database;
+  const { built, definition, base, store } = await aggregateFixture(t, {
+    beforeApply: async (sql) => {
+      if (!sql.includes('cc.apply_full_sync_batteries')) return;
+      database.records.d1.battery =
+        Number(database.records.d1.battery ?? 0) + 1;
+    },
+  });
+  database = built.database;
+  const handler = definition.handlers.updateEntityCacheAggregate;
+  await assert.rejects(
+    handler.apply([{ d9: { removed: true } }], base),
+    /changed at every attempt/,
+  );
+  assert.equal(aggregateStatement(built, 'cc.apply_full_sync_batteries'), 9);
+  for (let index = 0; index < 8; index += 1) {
+    const stale = await store.readJson(
+      batchResultsRoundPath(
+        jobId,
+        fileExecution,
+        'updateEntityCacheAggregate',
+        0,
+        6 + index,
+      ),
+      1_000_000,
+    );
+    assert.equal(stale.attempt, index + 1);
+    assert.equal(stale.kind, 'batteries');
+  }
 });

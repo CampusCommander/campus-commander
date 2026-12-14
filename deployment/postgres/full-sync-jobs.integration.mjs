@@ -319,7 +319,17 @@ export async function qualifyFullSyncJobs({
           failBatteryOnce = false;
           throw new Error('battery write unavailable');
         }
+        if (
+          text.includes('cc.apply_full_sync_batteries') &&
+          over.beforeBatteryApply !== undefined
+        )
+          await over.beforeBatteryApply();
         const answer = await runtime.query(text, values);
+        if (
+          text.includes('cc.apply_full_sync_batteries') &&
+          over.afterBatteryApply !== undefined
+        )
+          await over.afterBatteryApply();
         if (text.includes('cc.claim_job_execution_single')) {
           if (loseClaim) {
             // The SQL commits the claim, then its answer is lost on the way back.
@@ -890,8 +900,9 @@ export async function qualifyFullSyncJobs({
         'cc.begin_job_execution(text,uuid,text,text,text[])',
         'cc.claim_job_execution_single(text,uuid,text,integer,uuid)',
         'cc.release_job_execution_single(text,uuid,text,integer,uuid)',
-        'cc.apply_full_sync_removals(text,uuid,text,integer,text,jsonb,timestamptz)',
-        'cc.apply_full_sync_batteries(text,uuid,text,integer,jsonb)',
+        'cc.apply_full_sync_removals(text,uuid,text,integer,text,jsonb,timestamptz,integer)',
+        'cc.apply_full_sync_batteries(text,uuid,text,integer,jsonb,jsonb)',
+        'cc.read_device_batteries(text,jsonb)',
         'cc.read_job_execution_slices(text,uuid,text)',
       ];
       for (const signature of granted) {
@@ -1865,6 +1876,330 @@ export async function qualifyFullSyncJobs({
       await clean();
     },
   );
+  // Review round 5, R11. The battery result is the changed fields of this execution's write
+  // boundary. An observation after the commit never enters the result, and an observation before
+  // the commit is re-read before the write. The submitted checks drive the production frame and
+  // the real SQL functions; the reviewer's probes add the remaining interleavings.
+  const batteryOf = (id, capacity, at) => ({
+    deviceId: id,
+    battery: {
+      status: 'reported',
+      health: 'normal',
+      capacityPercent: capacity,
+      reportedAt: at,
+    },
+    reports: [],
+  });
+  const seedBattery = async (id, capacity, at) =>
+    await call('SELECT cc.upsert_device_batteries($1,$2) AS result', [
+      customer,
+      JSON.stringify([batteryOf(id, capacity, at)]),
+    ]);
+  const driveAggregate = async (run) => {
+    await run.invoke('listFromApi');
+    for (const batch of (await run.invoke('split')).batches)
+      await run.invoke('updateEntityCache', { batch });
+    await run.invoke('aggregateDataset');
+  };
+  const resultBattery = async (run, id) => {
+    const results = await run.store.readJson(
+      resultsPath(run.jobId, run.executionId),
+      1_000_000,
+    );
+    return results.success.find((entry) => entry[id] !== undefined)?.[id]
+      ?.battery;
+  };
+  const storedCapacity = async (id) =>
+    (
+      await adminRow(
+        'SELECT battery_capacity_percent AS n FROM cc.devices WHERE device_id=$1',
+        [id],
+      )
+    ).n;
+
+  await check(
+    'R11: a later battery observation stays out of the ordinary result',
+    async () => {
+      const tag = randomUUID().slice(0, 8);
+      const present = `present-${tag}`;
+      await admin('DELETE FROM cc.devices');
+      await device(present);
+      const at = (await adminRow('SELECT clock_timestamp()::text AS at')).at;
+      await seedBattery(present, 80, at);
+      let wrote = false;
+      const run = await frameRun('deviceFullSync', {
+        devices: [
+          {
+            deviceId: present,
+            serialNumber: `SN-${present}`,
+            orgUnitPath: '/Schools/A',
+            status: 'ACTIVE',
+          },
+        ],
+        batteries: [batteryOf(present, 40, at)],
+        async afterBatteryApply() {
+          if (wrote) return;
+          wrote = true;
+          const later = (await adminRow('SELECT clock_timestamp()::text AS at'))
+            .at;
+          await second.query(
+            'SELECT cc.upsert_device_batteries($1,$2) AS result',
+            [customer, JSON.stringify([batteryOf(present, 20, later)])],
+          );
+        },
+      });
+      await driveAggregate(run);
+      const applied = await run.invoke('updateEntityCacheAggregate');
+      assert.equal(applied.outcome, 'succeeded');
+      await run.invoke('finalize');
+      const battery = await resultBattery(run, present);
+      assert.equal(
+        battery.capacityPercent,
+        40,
+        'the ordinary result claimed another observation',
+      );
+      assert.equal(
+        await storedCapacity(present),
+        20,
+        'the full sync rewrote the later observation',
+      );
+      await clean();
+    },
+  );
+
+  await check(
+    'R11: a record that moves before the battery write is read at the boundary',
+    async () => {
+      const tag = randomUUID().slice(0, 8);
+      const present = `present-${tag}`;
+      const gone = `gone-${tag}`;
+      await admin('DELETE FROM cc.devices');
+      await device(gone);
+      await device(present);
+      const at = (await adminRow('SELECT clock_timestamp()::text AS at')).at;
+      await seedBattery(present, 80, at);
+      let moved = false;
+      const run = await frameRun('deviceFullSync', {
+        devices: [
+          {
+            deviceId: present,
+            serialNumber: `SN-${present}`,
+            orgUnitPath: '/Schools/A',
+            status: 'ACTIVE',
+          },
+        ],
+        batteries: [batteryOf(present, 80, at)],
+        async beforeBatteryApply() {
+          if (moved) return;
+          moved = true;
+          const later = (await adminRow('SELECT clock_timestamp()::text AS at'))
+            .at;
+          await second.query(
+            'SELECT cc.upsert_device_batteries($1,$2) AS result',
+            [customer, JSON.stringify([batteryOf(present, 20, later)])],
+          );
+        },
+      });
+      await driveAggregate(run);
+      const applied = await run.invoke('updateEntityCacheAggregate');
+      assert.equal(applied.outcome, 'succeeded');
+      await run.invoke('finalize');
+      const battery = await resultBattery(run, present);
+      assert.equal(
+        battery.capacityPercent,
+        80,
+        'the stale before-record erased this execution applied change',
+      );
+      assert.equal(await storedCapacity(present), 80);
+      // The first boundary check answered stale and wrote nothing; the retry applied the value.
+      const stale = await run.store.readJson(
+        batchResultsRoundPath(
+          run.jobId,
+          run.executionId,
+          'updateEntityCacheAggregate',
+          0,
+          6,
+        ),
+        1_000_000,
+      );
+      assert.equal(stale.kind, 'batteries');
+      assert.equal(stale.attempt, 1);
+      await clean();
+    },
+  );
+
+  await check(
+    'R11: the boundary delta survives the errors branch after a lost result file',
+    async () => {
+      const tag = randomUUID().slice(0, 8);
+      const present = `present-${tag}`;
+      const gone = `gone-${tag}`;
+      await admin('DELETE FROM cc.devices');
+      await device(gone);
+      await device(present);
+      const at = (await adminRow('SELECT clock_timestamp()::text AS at')).at;
+      await seedBattery(present, 80, at);
+      let moved = false;
+      const run = await frameRun('deviceFullSync', {
+        failBatteryResult: true,
+        devices: [
+          {
+            deviceId: present,
+            serialNumber: `SN-${present}`,
+            orgUnitPath: '/Schools/A',
+            status: 'ACTIVE',
+          },
+        ],
+        batteries: [batteryOf(present, 80, at)],
+        async beforeBatteryApply() {
+          if (moved) return;
+          moved = true;
+          const later = (await adminRow('SELECT clock_timestamp()::text AS at'))
+            .at;
+          await second.query(
+            'SELECT cc.upsert_device_batteries($1,$2) AS result',
+            [customer, JSON.stringify([batteryOf(present, 20, later)])],
+          );
+        },
+      });
+      await driveAggregate(run);
+      await assert.rejects(
+        run.invoke('updateEntityCacheAggregate'),
+        (error) => error.statusCode === 503,
+      );
+      assert.equal(await storedCapacity(present), 80);
+      const finalized = await run.invoke('finalize', { failed: true });
+      assert.equal(finalized.status, 'failed');
+      const battery = await resultBattery(run, present);
+      assert.equal(
+        battery?.capacityPercent,
+        80,
+        'the errors branch lost this execution applied change',
+      );
+      assert.equal(await storedCapacity(present), 80);
+      await clean();
+    },
+  );
+
+  await check(
+    'R11: the boundary delta survives a retry after a later SQL failure',
+    async () => {
+      const tag = randomUUID().slice(0, 8);
+      const present = `present-${tag}`;
+      const gone = `gone-${tag}`;
+      await admin('DELETE FROM cc.devices');
+      await device(gone);
+      await device(present);
+      const at = (await adminRow('SELECT clock_timestamp()::text AS at')).at;
+      await seedBattery(present, 80, at);
+      let moved = false;
+      const run = await frameRun('deviceFullSync', {
+        failRecordSync: true,
+        devices: [
+          {
+            deviceId: present,
+            serialNumber: `SN-${present}`,
+            orgUnitPath: '/Schools/A',
+            status: 'ACTIVE',
+          },
+        ],
+        batteries: [batteryOf(present, 80, at)],
+        async beforeBatteryApply() {
+          if (moved) return;
+          moved = true;
+          const later = (await adminRow('SELECT clock_timestamp()::text AS at'))
+            .at;
+          await second.query(
+            'SELECT cc.upsert_device_batteries($1,$2) AS result',
+            [customer, JSON.stringify([batteryOf(present, 20, later)])],
+          );
+        },
+      });
+      await driveAggregate(run);
+      await assert.rejects(
+        run.invoke('updateEntityCacheAggregate'),
+        (error) => error.statusCode === 503,
+      );
+      const retried = await run.invoke('updateEntityCacheAggregate', {
+        attempt: 1,
+      });
+      assert.equal(retried.outcome, 'succeeded');
+      await run.invoke('finalize');
+      const battery = await resultBattery(run, present);
+      assert.equal(
+        battery?.capacityPercent,
+        80,
+        'the retry lost this execution applied change',
+      );
+      assert.equal(await storedCapacity(present), 80);
+      await clean();
+    },
+  );
+
+  await check(
+    'R12: the applied ledger of a refusal holds counts only',
+    async () => {
+      const tag = randomUUID().slice(0, 8);
+      const gone = `gone-${tag}`;
+      await admin('DELETE FROM cc.devices');
+      await device(gone);
+      const run = await frameRun('deviceFullSync', { batteries: [] });
+      await driveAggregate(run);
+      // A newer presence reaches the cached entity before the aggregate applies the removal.
+      const later = (await adminRow('SELECT clock_timestamp()::text AS at')).at;
+      await second.query(
+        "SELECT cc.upsert_devices($1,$2,$3,'read') AS result",
+        [
+          customer,
+          JSON.stringify([
+            {
+              deviceId: gone,
+              serialNumber: `SN-${gone}`,
+              orgUnitPath: '/Schools/A',
+              status: 'ACTIVE',
+            },
+          ]),
+          later,
+        ],
+      );
+      const applied = await run.invoke('updateEntityCacheAggregate');
+      assert.equal(applied.outcome, 'succeeded');
+      await run.invoke('finalize');
+      const ledger = await call(
+        'SELECT cc.read_job_execution_slices($1,$2,$3) AS result',
+        [customer, run.executionId, 'updateEntityCacheAggregate'],
+      );
+      assert.deepEqual(ledger['removal:0'], { proposed: 1, removed: 0 });
+      assert.equal(
+        JSON.stringify(ledger).includes(gone),
+        false,
+        'a per-item entity ID entered the execution state',
+      );
+      const results = await run.store.readJson(
+        resultsPath(run.jobId, run.executionId),
+        1_000_000,
+      );
+      assert.deepEqual(
+        results.success.find((entry) => entry[gone] !== undefined),
+        { [gone]: {} },
+        'the refused removal reached the result',
+      );
+      const stale = await run.store.readJson(
+        batchResultsRoundPath(
+          run.jobId,
+          run.executionId,
+          'updateEntityCacheAggregate',
+          0,
+          4,
+        ),
+        1_000_000,
+      );
+      assert.deepEqual(stale.refused, [gone]);
+      assert.deepEqual(stale.ids, []);
+      await clean();
+    },
+  );
+
   await finish();
   if (failures.length > 0)
     throw new Error(
