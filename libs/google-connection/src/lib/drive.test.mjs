@@ -114,21 +114,39 @@ const resetError = () =>
 /**
  * A body that answers a JSON prefix and then drops the connection. The prefix leaves in one pull,
  * and the reset arrives in a later pull, because Node discards a queue that an error meets in the
- * same pull. `delivered.bytes` counts the bytes that the consumer pulled.
+ * same pull. `delivered.bytes` counts the prefix bytes that a read received, so a reset that
+ * discards the queue leaves the count at zero.
  */
 function resetWindow(prefix, delivered) {
   let sent = false;
-  return new ReadableStream(
+  const source = new ReadableStream(
     {
       pull(controller) {
         if (!sent) {
           sent = true;
-          const chunk = Buffer.from(prefix);
-          controller.enqueue(chunk);
-          delivered.bytes += chunk.byteLength;
+          controller.enqueue(Buffer.from(prefix));
           return;
         }
         controller.error(resetError());
+      },
+    },
+    { highWaterMark: 0 },
+  );
+  const reader = source.getReader();
+  return new ReadableStream(
+    {
+      async pull(controller) {
+        try {
+          const { done, value } = await reader.read();
+          if (done) {
+            controller.close();
+            return;
+          }
+          delivered.bytes += value.byteLength;
+          controller.enqueue(value);
+        } catch (error) {
+          controller.error(error);
+        }
       },
     },
     { highWaterMark: 0 },
