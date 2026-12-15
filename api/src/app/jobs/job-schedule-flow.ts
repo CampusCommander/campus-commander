@@ -12,6 +12,10 @@
  * trigger instant in the schedule zone, with the zone named in the expression. The built-in
  * DayWeek and DayWeekInMonth conditions read the UTC date and are never used (spike lines
  * 271-279).
+ *
+ * Each upload carries one operation ID as a flow label. The label makes the uploaded document of
+ * one write unique even when the rule and the correlation ID repeat, so a failed write cleanup
+ * proves ownership from the exact source under the job lock (review round 2 R3).
  */
 
 export type ScheduleFlowFrequency =
@@ -39,6 +43,7 @@ export interface ScheduleFlowInput {
   readonly customerId: string;
   readonly jobId: string;
   readonly correlationId: string;
+  readonly operationId: string;
 }
 
 const millisecondsPerDay = 86_400_000;
@@ -218,12 +223,19 @@ export function buildScheduleFlow(
     )
   )
     throw new Error('The schedule correlation ID is invalid.');
+  if (
+    !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(
+      input.operationId,
+    )
+  )
+    throw new Error('The schedule operation ID is invalid.');
   const flowId = scheduleFlowId(schedule.scheduleId);
   const zone = requiredZone(schedule.timeZone);
   const conditions = conditionsOf(schedule);
   return {
     id: flowId,
     namespace: 'campus.application',
+    labels: { 'cc.operation': input.operationId },
     triggers: [
       {
         id: 'schedule',

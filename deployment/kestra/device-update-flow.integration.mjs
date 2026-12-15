@@ -1514,6 +1514,7 @@ function scheduleFixture(overrides = {}) {
     customerId: 'C0123456',
     jobId,
     correlationId: randomUUID(),
+    operationId: randomUUID(),
     schedule: {
       scheduleId,
       frequency: overrides.frequency ?? 'daily',

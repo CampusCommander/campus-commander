@@ -103,8 +103,10 @@ function database(routes, state = {}) {
       try {
         const value = await run(connection);
         if (state.commitError) {
+          const error = state.commitError;
+          state.commitError = undefined;
           events.push('commit-failed');
-          throw state.commitError;
+          throw error;
         }
         events.push('commit');
         return value;
@@ -154,6 +156,7 @@ function scheduleDatabase({
   return database([
     ['cc.job_schedule_customer', [{ result: CUSTOMER }]],
     ['cc.job_schedule_time_zone', () => [{ result: zone?.timeZone ?? null }]],
+    ['cc.lock_job_schedule_flow', [{ result: true }]],
     [
       /cc.(?:create|change)_job_schedule|cc.read_job_schedule|cc.set_job_schedule_enabled|cc.delete_job_schedule/,
       () => {
@@ -183,12 +186,16 @@ let activeDb;
 let orchestrationCalls;
 let writtenFiles;
 let orchestrationFailAt = null;
+let orchestrationMatches = true;
+let orchestrationMatchResults = [];
 let serviceInstance;
 
 const resetActivity = () => {
   orchestrationCalls.length = 0;
   writtenFiles.length = 0;
   orchestrationFailAt = null;
+  orchestrationMatches = true;
+  orchestrationMatchResults = [];
 };
 
 before(async () => {
@@ -226,10 +233,13 @@ before(async () => {
       if (orchestrationFailAt === 'deleteScheduleFlow')
         throw new Error('Kestra failed.');
     },
-    deleteScheduleFlowIfUnchanged: async (id, document) => {
-      orchestrationCalls.push(['deleteScheduleFlowIfUnchanged', id, document]);
-      if (orchestrationFailAt === 'deleteScheduleFlowIfUnchanged')
+    scheduleFlowMatches: async (id, document) => {
+      orchestrationCalls.push(['scheduleFlowMatches', id, document]);
+      if (orchestrationFailAt === 'scheduleFlowMatches')
         throw new Error('Kestra failed.');
+      return orchestrationMatchResults.length > 0
+        ? orchestrationMatchResults.shift()
+        : orchestrationMatches;
     },
   };
   const storeFactory = async () => ({
@@ -720,21 +730,39 @@ test('a commit fault after upload deletes the uploaded flow once and rolls back 
     body(),
   );
   assert.equal(created.status, 503);
-  assert.deepEqual(activeDb.events, ['begin', 'commit-failed', 'rollback']);
+  assert.deepEqual(activeDb.events, [
+    'begin',
+    'commit-failed',
+    'rollback',
+    'begin',
+    'commit',
+  ]);
   assert.deepEqual(
     orchestrationCalls.map(([name]) => name),
-    ['deployJobFlows', 'putScheduleFlow', 'deleteScheduleFlowIfUnchanged'],
-  );
-  assert.equal(
-    orchestrationCalls.filter(
-      ([name]) => name === 'deleteScheduleFlowIfUnchanged',
-    ).length,
-    1,
+    [
+      'deployJobFlows',
+      'putScheduleFlow',
+      'scheduleFlowMatches',
+      'scheduleFlowMatches',
+      'deleteScheduleFlow',
+    ],
   );
   assert.equal(
     orchestrationCalls[2][2],
     orchestrationCalls[1][2],
-    'The cleanup names the exact uploaded document.',
+    'The first cleanup check names the exact uploaded document.',
+  );
+  assert.equal(
+    orchestrationCalls[3][2],
+    orchestrationCalls[1][2],
+    'The locked cleanup check names the exact uploaded document.',
+  );
+  assert.equal(
+    activeDb.calls.filter(([text]) =>
+      text.includes('cc.lock_job_schedule_flow'),
+    ).length,
+    1,
+    'The locked cleanup takes the job row lock once.',
   );
 
   resetActivity();
@@ -753,8 +781,45 @@ test('a commit fault after upload deletes the uploaded flow once and rolls back 
   assert.equal(resumed.status, 503);
   assert.deepEqual(
     orchestrationCalls.map(([name]) => name),
-    ['deleteScheduleFlow', 'putScheduleFlow', 'deleteScheduleFlowIfUnchanged'],
+    [
+      'deleteScheduleFlow',
+      'putScheduleFlow',
+      'scheduleFlowMatches',
+      'scheduleFlowMatches',
+      'deleteScheduleFlow',
+    ],
   );
+});
+
+test('cleanup leaves a newer flow when the source differs before or under the lock (R3)', async () => {
+  for (const plan of [[false], [true, false]]) {
+    resetActivity();
+    orchestrationMatchResults = [...plan];
+    activeDb = scheduleDatabase({
+      result: {
+        jobId: '55555555-5555-4555-8555-555555555555',
+        schedule: scheduleRow(),
+      },
+    });
+    activeDb.state.commitError = new Error('commit failed');
+    const answer = await request(
+      'POST',
+      `/api/jobs/${DISPLAY}/schedule`,
+      body(),
+    );
+    assert.equal(answer.status, 503);
+    assert.equal(
+      orchestrationCalls.some(([name]) => name === 'deleteScheduleFlow'),
+      false,
+      `no DELETE runs when the source differs (${plan.length} checks)`,
+    );
+    assert.equal(
+      activeDb.calls.filter(([text]) =>
+        text.includes('cc.lock_job_schedule_flow'),
+      ).length,
+      plan.length === 1 ? 0 : 1,
+    );
+  }
 });
 
 test('change deletes the old flow then posts the new flow; pause deletes only; resume deletes then posts (Ruling 4, G4)', async () => {
@@ -1012,6 +1077,7 @@ test('ensureSystemSchedules deletes each uploaded flow once after a commit fault
     schedule: scheduleRow(),
   };
   activeDb = database([
+    ['cc.lock_job_schedule_flow', [{ result: true }]],
     [
       'cc.ensure_system_schedules',
       [{ result: { ready: true, created: [entry] } }],
@@ -1035,16 +1101,33 @@ test('ensureSystemSchedules deletes each uploaded flow once after a commit fault
     configuration.deployment = originalDeployment;
     configuration.jobBatchConcurrency = originalConcurrency;
   }
-  assert.deepEqual(activeDb.events, ['begin', 'commit-failed', 'rollback']);
+  assert.deepEqual(activeDb.events, [
+    'begin',
+    'commit-failed',
+    'rollback',
+    'begin',
+    'commit',
+  ]);
   assert.deepEqual(
     orchestrationCalls.map(([name]) => name),
-    ['deployJobFlows', 'putScheduleFlow', 'deleteScheduleFlowIfUnchanged'],
+    [
+      'deployJobFlows',
+      'putScheduleFlow',
+      'scheduleFlowMatches',
+      'scheduleFlowMatches',
+      'deleteScheduleFlow',
+    ],
   );
   assert.equal(
     orchestrationCalls[2][1],
     `schedule-${entry.schedule.scheduleId}`,
   );
   assert.equal(orchestrationCalls[2][2], orchestrationCalls[1][2]);
+  assert.equal(orchestrationCalls[3][2], orchestrationCalls[1][2]);
+  assert.equal(
+    orchestrationCalls[4][1],
+    `schedule-${entry.schedule.scheduleId}`,
+  );
 });
 
 test('onApplicationBootstrap logs an ensure fault and does not stop startup (Ruling 11)', async () => {

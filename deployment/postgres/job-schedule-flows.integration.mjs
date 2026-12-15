@@ -188,7 +188,7 @@ export async function qualifyJobScheduleFlows({
   };
 
   /** Local Kestra double. It stores schedule flow sources and exposes delays and holds. */
-  const kestraDouble = async ({ onDelete, onPost } = {}) => {
+  const kestraDouble = async ({ onDelete, onPost, onGet } = {}) => {
     const flows = new Map();
     const requests = [];
     const failDelete = new Set();
@@ -209,13 +209,15 @@ export async function qualifyJobScheduleFlows({
               response.end('{}');
               return;
             }
+            const source = flows.get(id);
+            if (onGet) await onGet({ id, source });
             response.writeHead(200, { 'content-type': 'application/json' });
             response.end(
               JSON.stringify({
                 id,
                 namespace: 'campus.application',
                 revision: 1,
-                source: flows.get(id),
+                source,
               }),
             );
             return;
@@ -288,6 +290,48 @@ export async function qualifyJobScheduleFlows({
 
   const statusOf = (error) =>
     typeof error?.getStatus === 'function' ? error.getStatus() : error?.status;
+  /** Keep a failure outcome so an earlier assertion cannot surface an unhandled rejection. */
+  const outcomeOf = (promise) =>
+    promise.then(
+      (value) => ({ ok: true, value }),
+      (error) => ({ ok: false, error }),
+    );
+  /** Bound each test gate so a missing cleanup call fails the named check instead of hanging. */
+  const waitFor = (promise, label) => {
+    let timer;
+    return Promise.race([
+      promise,
+      new Promise((_, fail) => {
+        timer = setTimeout(() => fail(new Error(`Timed out: ${label}`)), 5000);
+      }),
+    ]).finally(() => clearTimeout(timer));
+  };
+
+  /** Terminate the one API transaction that waits after its SQL writer. */
+  const terminateIdle = async (needle) => {
+    const blocked = await databaseAdmin.query(
+      `SELECT pid FROM pg_stat_activity
+        WHERE datname=$1 AND application_name='campus-commander-api'
+          AND state='idle in transaction'
+          AND query LIKE $2`,
+      [fixtureName, `%${needle}%`],
+    );
+    assert.equal(blocked.rows.length, 1);
+    const pid = blocked.rows[0].pid;
+    const terminated = await databaseAdmin.query(
+      'SELECT pg_terminate_backend($1) AS done',
+      [pid],
+    );
+    assert.equal(terminated.rows[0].done, true);
+    for (let tries = 0; tries < 100; tries += 1) {
+      const alive = await migrator.query(
+        'SELECT 1 FROM pg_stat_activity WHERE pid=$1',
+        [pid],
+      );
+      if (alive.rows.length === 0) break;
+      await sleep(50);
+    }
+  };
 
   const check = async (name, run) => {
     try {
@@ -690,6 +734,385 @@ export async function qualifyJobScheduleFlows({
           assert.match(preserved, /"cron": "0 12 \* \* \*"/);
         } finally {
           if (releaseReady) releaseReady();
+          await Promise.allSettled([
+            production.database.onApplicationShutdown(),
+            stub.close(),
+          ]);
+        }
+      },
+    );
+
+    await check(
+      'cleanup after a failed create deletes its uploaded flow',
+      async () => {
+        const job = await makeJob();
+        let flowId;
+        let postEnteredReady;
+        const postEntered = new Promise((ready) => (postEnteredReady = ready));
+        let releaseReady;
+        const release = new Promise((ready) => (releaseReady = ready));
+        const stub = await kestraDouble({
+          onPost: async ({ id, text }) => {
+            if (text.includes('"cron": "0 10 * * *"')) {
+              flowId = id;
+              postEnteredReady();
+              await release;
+            }
+          },
+        });
+        const production = productionFor(stub.url);
+        try {
+          const creating = production.service.create(
+            session,
+            customer,
+            job.displayId,
+            body('10:00'),
+            randomUUID(),
+          );
+          const creatingOutcome = outcomeOf(creating);
+          await waitFor(postEntered, 'create upload');
+          assert.equal(stub.flows.has(flowId), true);
+          await terminateIdle('create_job_schedule');
+          releaseReady();
+          const answer = await creatingOutcome;
+          assert.equal(answer.ok, false);
+          assert.equal(statusOf(answer.error), 503);
+          assert.equal(
+            stub.flows.has(flowId),
+            false,
+            'Ordinary failed-commit cleanup deletes its own flow.',
+          );
+          assert.equal(
+            await production.service.read(session, customer, job.displayId),
+            null,
+          );
+        } finally {
+          if (releaseReady) releaseReady();
+          await Promise.allSettled([
+            production.database.onApplicationShutdown(),
+            stub.close(),
+          ]);
+        }
+      },
+    );
+
+    await check(
+      'cleanup after a failed older change preserves a flow replaced after its source capture',
+      async () => {
+        const job = await makeJob();
+        let flowId;
+        let postEnteredReady;
+        const postEntered = new Promise((ready) => (postEnteredReady = ready));
+        let releasePostReady;
+        const releasePost = new Promise((ready) => (releasePostReady = ready));
+        let getEnteredReady;
+        const getEntered = new Promise((ready) => (getEnteredReady = ready));
+        let releaseGetReady;
+        const releaseGet = new Promise((ready) => (releaseGetReady = ready));
+        let getHeld = false;
+        const stub = await kestraDouble({
+          onPost: async ({ id, text }) => {
+            if (
+              flowId !== undefined &&
+              id === flowId &&
+              text.includes('"cron": "0 10 * * *"')
+            ) {
+              postEnteredReady();
+              await releasePost;
+            }
+          },
+          onGet: async ({ id, source }) => {
+            if (
+              id === flowId &&
+              !getHeld &&
+              source.includes('"cron": "0 10 * * *"')
+            ) {
+              getHeld = true;
+              getEnteredReady();
+              await releaseGet;
+            }
+          },
+        });
+        const production = productionFor(stub.url);
+        try {
+          const created = await production.service.create(
+            session,
+            customer,
+            job.displayId,
+            body('09:00'),
+            randomUUID(),
+          );
+          flowId = `schedule-${created.scheduleId}`;
+          const older = production.service.change(
+            session,
+            customer,
+            job.displayId,
+            body('10:00'),
+            randomUUID(),
+          );
+          const olderOutcome = outcomeOf(older);
+          await waitFor(postEntered, 'older change upload');
+          await terminateIdle('change_job_schedule');
+          releasePostReady();
+          await waitFor(getEntered, 'cleanup source GET');
+          const newer = await production.service.change(
+            session,
+            customer,
+            job.displayId,
+            body('12:00'),
+            randomUUID(),
+          );
+          assert.equal(newer.runTime, '12:00');
+          assert.match(
+            stub.flows.get(flowId),
+            /"cron": "0 12 \* \* \*"/,
+            'The newer change commits while the cleanup source check waits.',
+          );
+          releaseGetReady();
+          const olderAnswer = await olderOutcome;
+          assert.equal(olderAnswer.ok, false);
+          assert.equal(statusOf(olderAnswer.error), 503);
+          assert.equal(
+            (await production.service.read(session, customer, job.displayId))
+              .runTime,
+            '12:00',
+          );
+          const preserved = stub.flows.get(flowId);
+          assert.equal(
+            typeof preserved,
+            'string',
+            'The newer successful flow must remain after the older cleanup.',
+          );
+          assert.match(preserved, /"cron": "0 12 \* \* \*"/);
+        } finally {
+          if (releasePostReady) releasePostReady();
+          if (releaseGetReady) releaseGetReady();
+          await Promise.allSettled([
+            production.database.onApplicationShutdown(),
+            stub.close(),
+          ]);
+        }
+      },
+    );
+
+    await check(
+      'cleanup preserves an identical-rule replacement with the same correlation input',
+      async () => {
+        const job = await makeJob();
+        let flowId;
+        const correlation = randomUUID();
+        let postEnteredReady;
+        const postEntered = new Promise((ready) => (postEnteredReady = ready));
+        let releasePostReady;
+        const releasePost = new Promise((ready) => (releasePostReady = ready));
+        let getEnteredReady;
+        const getEntered = new Promise((ready) => (getEnteredReady = ready));
+        let releaseGetReady;
+        const releaseGet = new Promise((ready) => (releaseGetReady = ready));
+        let holdOlder = true;
+        let holdGet = false;
+        let getHeld = false;
+        let olderDocument;
+        let newerDocument;
+        const stub = await kestraDouble({
+          onPost: async ({ id, text }) => {
+            if (
+              flowId !== undefined &&
+              id === flowId &&
+              text.includes('"cron": "0 10 * * *"')
+            ) {
+              if (holdOlder) {
+                holdOlder = false;
+                olderDocument = text;
+                postEnteredReady();
+                await releasePost;
+              } else {
+                newerDocument = text;
+              }
+            }
+          },
+          onGet: async ({ id }) => {
+            if (id === flowId && holdGet && !getHeld) {
+              getHeld = true;
+              getEnteredReady();
+              await releaseGet;
+            }
+          },
+        });
+        const production = productionFor(stub.url);
+        try {
+          const created = await production.service.create(
+            session,
+            customer,
+            job.displayId,
+            body('09:00'),
+            randomUUID(),
+          );
+          flowId = `schedule-${created.scheduleId}`;
+          const older = production.service.change(
+            session,
+            customer,
+            job.displayId,
+            body('10:00'),
+            correlation,
+          );
+          const olderOutcome = outcomeOf(older);
+          await waitFor(postEntered, 'older change upload');
+          await terminateIdle('change_job_schedule');
+          holdGet = true;
+          releasePostReady();
+          await waitFor(getEntered, 'cleanup source GET');
+          const newer = await production.service.change(
+            session,
+            customer,
+            job.displayId,
+            body('10:00'),
+            correlation,
+          );
+          assert.equal(newer.runTime, '10:00');
+          assert.equal(typeof newerDocument, 'string');
+          const olderFlow = JSON.parse(olderDocument);
+          const newerFlow = JSON.parse(newerDocument);
+          for (const flow of [olderFlow, newerFlow])
+            assert.equal(
+              flow.tasks[1].then[0].inputs.correlationId,
+              correlation,
+            );
+          assert.notEqual(
+            olderFlow.labels['cc.operation'],
+            newerFlow.labels['cc.operation'],
+            'Each upload carries its own operation identity.',
+          );
+          assert.equal(stub.flows.get(flowId), newerDocument);
+          releaseGetReady();
+          const olderAnswer = await olderOutcome;
+          assert.equal(olderAnswer.ok, false);
+          assert.equal(statusOf(olderAnswer.error), 503);
+          assert.equal(
+            (await production.service.read(session, customer, job.displayId))
+              .runTime,
+            '10:00',
+          );
+          assert.equal(
+            stub.flows.get(flowId),
+            newerDocument,
+            'The newer identical-rule flow must remain after the older cleanup.',
+          );
+        } finally {
+          if (releasePostReady) releasePostReady();
+          if (releaseGetReady) releaseGetReady();
+          await Promise.allSettled([
+            production.database.onApplicationShutdown(),
+            stub.close(),
+          ]);
+        }
+      },
+    );
+
+    await check(
+      'cleanup serializes its locked source check and delete with a newer change',
+      async () => {
+        const job = await makeJob();
+        let flowId;
+        let postEnteredReady;
+        const postEntered = new Promise((ready) => (postEnteredReady = ready));
+        let releasePostReady;
+        const releasePost = new Promise((ready) => (releasePostReady = ready));
+        let secondGetEnteredReady;
+        const secondGetEntered = new Promise(
+          (ready) => (secondGetEnteredReady = ready),
+        );
+        let releaseSecondGetReady;
+        const releaseSecondGet = new Promise(
+          (ready) => (releaseSecondGetReady = ready),
+        );
+        let getCount = 0;
+        const stub = await kestraDouble({
+          onPost: async ({ id, text }) => {
+            if (
+              flowId !== undefined &&
+              id === flowId &&
+              text.includes('"cron": "0 10 * * *"')
+            ) {
+              postEnteredReady();
+              await releasePost;
+            }
+          },
+          onGet: async ({ id }) => {
+            if (id === flowId) {
+              getCount += 1;
+              if (getCount === 2) {
+                secondGetEnteredReady();
+                await releaseSecondGet;
+              }
+            }
+          },
+        });
+        const production = productionFor(stub.url);
+        try {
+          const created = await production.service.create(
+            session,
+            customer,
+            job.displayId,
+            body('09:00'),
+            randomUUID(),
+          );
+          flowId = `schedule-${created.scheduleId}`;
+          const older = production.service.change(
+            session,
+            customer,
+            job.displayId,
+            body('10:00'),
+            randomUUID(),
+          );
+          const olderOutcome = outcomeOf(older);
+          await waitFor(postEntered, 'older change upload');
+          await terminateIdle('change_job_schedule');
+          releasePostReady();
+          await waitFor(secondGetEntered, 'cleanup locked source GET');
+          let newerSettled = false;
+          const newer = production.service.change(
+            session,
+            customer,
+            job.displayId,
+            body('12:00'),
+            randomUUID(),
+          );
+          const newerOutcome = outcomeOf(newer);
+          newer.then(
+            () => (newerSettled = true),
+            () => (newerSettled = true),
+          );
+          await sleep(200);
+          assert.equal(
+            newerSettled,
+            false,
+            'The newer change waits for the cleanup job lock.',
+          );
+          releaseSecondGetReady();
+          const [olderResult, newerResult] = await Promise.all([
+            olderOutcome,
+            newerOutcome,
+          ]);
+          assert.equal(olderResult.ok, false);
+          assert.equal(statusOf(olderResult.error), 503);
+          assert.equal(newerResult.ok, true);
+          assert.equal(newerResult.value.runTime, '12:00');
+          assert.equal(
+            (await production.service.read(session, customer, job.displayId))
+              .runTime,
+            '12:00',
+          );
+          const preserved = stub.flows.get(flowId);
+          assert.equal(
+            typeof preserved,
+            'string',
+            'The newer successful flow must remain after the serialized cleanup.',
+          );
+          assert.match(preserved, /"cron": "0 12 \* \* \*"/);
+        } finally {
+          if (releasePostReady) releasePostReady();
+          if (releaseSecondGetReady) releaseSecondGetReady();
           await Promise.allSettled([
             production.database.onApplicationShutdown(),
             stub.close(),

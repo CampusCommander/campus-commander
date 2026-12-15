@@ -306,6 +306,8 @@ A refused `schedule` run pauses its schedule with `paused_reason` `permission-ch
 A `schedule` run of `deviceFullSync` or `userFullSync` skips the 7b supersede check.
 Each schedule write holds the job row lock across the Kestra calls in one transaction.
 A Kestra fault rolls the row back and answers 503 `orchestration-unavailable`.
+Each schedule flow carries one operation label.
+Cleanup after a commit fault rechecks that label under the job row lock before it deletes the flow.
 
 The API seeds the two system full sync schedules on each start.
 The reserved creator holds no grant.

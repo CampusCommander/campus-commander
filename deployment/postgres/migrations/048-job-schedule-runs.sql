@@ -421,8 +421,24 @@ BEGIN
 END;
 $$;
 
+-- Ruling 4: cleanup after a commit fault serializes with every schedule writer through the same
+-- job row lock. The cleanup holds this lock while it rechecks the flow source and deletes its
+-- own uploaded flow, so no newer writer can replace the flow between the check and the DELETE.
+-- A missing job row (a failed create or system seed) answers false; no writer can reach that
+-- uncommitted flow ID.
+CREATE FUNCTION cc.lock_job_schedule_flow(p_customer text,p_job uuid) RETURNS boolean
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,cc AS $$
+BEGIN
+  IF p_customer IS NULL OR p_job IS NULL THEN
+    RAISE EXCEPTION 'The job schedule flow lock is invalid.' USING ERRCODE='22023';
+  END IF;
+  PERFORM 1 FROM cc.jobs j WHERE j.customer_id=p_customer AND j.job_id=p_job FOR UPDATE;
+  RETURN FOUND;
+END;
+$$;
+
 REVOKE ALL ON FUNCTION cc.claim_job_schedule_run(text,uuid,uuid,text,timestamptz),
-  cc.ensure_system_schedules(integer) FROM PUBLIC;
+  cc.ensure_system_schedules(integer),cc.lock_job_schedule_flow(text,uuid) FROM PUBLIC;
 REVOKE ALL ON FUNCTION cc.change_job_schedule(uuid,integer,text,text,uuid,text,smallint[],integer,text,smallint,text,time,text,date,date),
   cc.set_job_schedule_enabled(uuid,integer,text,text,boolean,uuid),
   cc.delete_job_schedule(uuid,integer,text,text,uuid),

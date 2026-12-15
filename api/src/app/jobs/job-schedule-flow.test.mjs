@@ -27,6 +27,7 @@ const { buildScheduleFlow, scheduleFlowDocument, scheduleFlowId } =
 const CUSTOMER = 'C0123456';
 const JOB = '55555555-5555-4555-8555-555555555555';
 const CORRELATION = '33333333-3333-4333-8333-333333333333';
+const OPERATION = '44444444-4444-4444-8444-444444444444';
 const SCHEDULE = '11111111-1111-4111-8111-111111111111';
 
 const schedule = (overrides = {}) => ({
@@ -49,6 +50,7 @@ const input = (overrides = {}) => ({
   customerId: CUSTOMER,
   jobId: JOB,
   correlationId: CORRELATION,
+  operationId: OPERATION,
 });
 
 const flowOf = (overrides) => buildScheduleFlow(input(overrides));
@@ -64,6 +66,7 @@ test('the schedule flow passes the table rule and the Kestra flow ID rule', () =
 
 test('daily uses the local run time, the zone, NONE catch-up, and expression conditions', () => {
   const flow = flowOf();
+  assert.deepEqual(flow['labels'], { 'cc.operation': OPERATION });
   const [trigger] = flow['triggers'];
   assert.equal(trigger.type, 'io.kestra.plugin.core.trigger.Schedule');
   assert.equal(trigger.cron, '30 9 * * *');
@@ -177,6 +180,7 @@ test('an end date adds one zone-named expression condition and every kind names 
         customerId: CUSTOMER,
         jobId: JOB,
         correlationId: CORRELATION,
+        operationId: OPERATION,
       });
       const [trigger] = flow['triggers'];
       assert.ok(trigger.conditions.length >= 2);
@@ -242,6 +246,15 @@ test('the claim task posts scheduleClaim and the If starts job_execution with tr
 test('the flow document is parseable JSON, so it travels as application/x-yaml', () => {
   const document = scheduleFlowDocument(input());
   assert.deepEqual(JSON.parse(document), flowOf());
+  const other = scheduleFlowDocument({
+    ...input(),
+    operationId: '66666666-6666-4666-8666-666666666666',
+  });
+  assert.notEqual(
+    document,
+    other,
+    'Each upload carries its own operation identity even with the same rule and correlation.',
+  );
   const flow = flowOf();
   const source = JSON.stringify(flow);
   for (const forbidden of [
@@ -261,6 +274,9 @@ test('the builder refuses values that could alter the flow document', () => {
   );
   assert.throws(() => flowOf({ timeZone: "America/New_York' }}]" }));
   assert.throws(() => flowOf({ startDate: '2026-12-01T00:00:00Z' }));
+  assert.throws(() =>
+    buildScheduleFlow({ ...input(), operationId: 'not-a-uuid' }),
+  );
   assert.throws(() =>
     flowOf({ frequency: 'weekly', weekdays: [0], weekInterval: 1 }),
   );

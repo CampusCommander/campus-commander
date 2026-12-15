@@ -670,6 +670,7 @@ export async function migrate(client, { runtimeRole, migrations } = {}) {
       await client.query(`GRANT EXECUTE ON FUNCTION
         cc.claim_job_schedule_run(text,uuid,uuid,text,timestamptz),
         cc.ensure_system_schedules(integer),
+        cc.lock_job_schedule_flow(text,uuid),
         cc.begin_job_execution(text,uuid,text,text,text[]),
         cc.change_job_schedule(uuid,integer,text,text,uuid,text,smallint[],integer,text,smallint,text,time,text,date,date),
         cc.set_job_schedule_enabled(uuid,integer,text,text,boolean,uuid),

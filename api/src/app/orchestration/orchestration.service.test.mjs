@@ -676,7 +676,7 @@ test('deleteScheduleFlow deletes the flow and counts a 404 as deleted', async ()
   }
 });
 
-test('deleteScheduleFlowIfUnchanged deletes only the exact uploaded source', async () => {
+test('scheduleFlowMatches answers true only for the exact uploaded source', async () => {
   const id = 'schedule-11111111-1111-4111-8111-111111111111';
   const document = JSON.stringify({
     id,
@@ -687,15 +687,14 @@ test('deleteScheduleFlowIfUnchanged deletes only the exact uploaded source', asy
   const stub = await kestraStub({ flows });
   try {
     const orchestration = await starter(stub);
-    await orchestration.deleteScheduleFlowIfUnchanged(id, document);
-    assert.equal(stub.requests.length, 2);
+    assert.equal(await orchestration.scheduleFlowMatches(id, document), true);
+    assert.equal(stub.requests.length, 1);
     assert.equal(stub.requests[0].method, 'GET');
     assert.equal(
       stub.requests[0].url,
       `/api/v1/main/flows/campus.application/${id}?source=true`,
     );
-    assert.equal(stub.requests[1].method, 'DELETE');
-    assert.equal(flows.has(id), false);
+    assert.equal(flows.has(id), true, 'The source check deletes nothing.');
 
     const replacement = JSON.stringify({
       id,
@@ -703,23 +702,20 @@ test('deleteScheduleFlowIfUnchanged deletes only the exact uploaded source', asy
       tasks: [{ id: 'replacement' }],
     });
     flows.set(id, replacement);
-    const before = stub.requests.length;
-    await orchestration.deleteScheduleFlowIfUnchanged(id, document);
-    assert.equal(stub.requests.length, before + 1);
-    assert.equal(stub.requests.at(-1).method, 'GET');
+    assert.equal(await orchestration.scheduleFlowMatches(id, document), false);
     assert.equal(flows.get(id), replacement);
 
-    await orchestration.deleteScheduleFlowIfUnchanged(
-      'schedule-22222222-2222-4222-8222-222222222222',
-      document,
+    assert.equal(
+      await orchestration.scheduleFlowMatches(
+        'schedule-22222222-2222-4222-8222-222222222222',
+        document,
+      ),
+      false,
     );
-    assert.equal(stub.requests.at(-1).method, 'GET');
     await assert.rejects(() =>
-      orchestration.deleteScheduleFlowIfUnchanged('Bad', document),
+      orchestration.scheduleFlowMatches('Bad', document),
     );
-    await assert.rejects(() =>
-      orchestration.deleteScheduleFlowIfUnchanged(id, ''),
-    );
+    await assert.rejects(() => orchestration.scheduleFlowMatches(id, ''));
   } finally {
     await stub.close();
   }

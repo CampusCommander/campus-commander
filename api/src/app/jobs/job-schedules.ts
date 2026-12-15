@@ -8,6 +8,7 @@ import {
   OnApplicationBootstrap,
   ServiceUnavailableException,
 } from '@nestjs/common';
+import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import { JOB_BATCH_INPUT_MAX_BYTES } from '@campus/application-contracts';
 import {
@@ -55,12 +56,17 @@ export type ScheduleOrchestration = Pick<
   OrchestrationService,
   | 'putScheduleFlow'
   | 'deleteScheduleFlow'
-  | 'deleteScheduleFlowIfUnchanged'
+  | 'scheduleFlowMatches'
   | 'deployJobFlows'
 >;
 
-/** One schedule flow that this request uploaded, with the exact document for cleanup. */
-type UploadedFlow = { id: string; document: string };
+/** One schedule flow that this request uploaded, with its exact source and lock identity. */
+type UploadedFlow = {
+  id: string;
+  document: string;
+  jobId: string;
+  customerId: string;
+};
 
 /** The one creation answer of `cc.ensure_system_schedules`. */
 const seededEntrySchema = z.object({
@@ -228,32 +234,59 @@ export class JobSchedulesService implements OnApplicationBootstrap {
     };
   }
 
-  /** The flow input of one schedule answer. The builder validates every value. */
-  private flowInput(
-    result: Record<string, unknown>,
-    schedule: JobSchedule,
+  /** Build the exact flow source of one upload and its cleanup lock identity. */
+  private uploadedFlow(
     customerId: string,
-  ) {
-    const jobId = z.uuid().parse(result['jobId']);
-    const correlationId = z.uuid().parse(result['correlationId']);
-    return {
+    jobId: unknown,
+    correlationId: unknown,
+    schedule: JobSchedule,
+  ): UploadedFlow {
+    const parsedJobId = z.uuid().parse(jobId);
+    const parsedCorrelationId = z.uuid().parse(correlationId);
+    const id = scheduleFlowId(schedule.scheduleId);
+    const document = scheduleFlowDocument({
       schedule: schedule as unknown as ScheduleFlowSchedule,
       customerId,
-      jobId,
-      correlationId,
-    };
+      jobId: parsedJobId,
+      correlationId: parsedCorrelationId,
+      operationId: randomUUID(),
+    });
+    return { id, document, jobId: parsedJobId, customerId };
   }
 
   /**
-   * Delete one uploaded flow once after a commit fault, only while Kestra still serves this
-   * exact document. A newer successful operation replaces the flow source, and this cleanup
-   * must leave the replacement in place. A cleanup fault stays swallowed.
+   * Delete one uploaded flow once after a commit fault. The first source check runs without a
+   * database lock and leaves a flow that a newer operation already replaced. The job row lock
+   * then serializes a second source check and the DELETE with every schedule writer. Each upload
+   * holds one operation ID, so a source match under the lock proves ownership of this upload; a
+   * newer successful operation serves a different document even with the same rule and
+   * correlation ID. A cleanup fault stays swallowed.
    */
   private async removeUploaded(flow: UploadedFlow | undefined): Promise<void> {
     if (flow === undefined) return;
-    await this.orchestration
-      .deleteScheduleFlowIfUnchanged(flow.id, flow.document)
-      .catch(() => undefined);
+    try {
+      if (
+        !(await this.orchestration.scheduleFlowMatches(flow.id, flow.document))
+      )
+        return;
+      await this.writeTransaction(async (client) => {
+        await this.raw(
+          client,
+          'SELECT cc.lock_job_schedule_flow($1,$2) AS result',
+          [flow.customerId, flow.jobId],
+        );
+        if (
+          !(await this.orchestration.scheduleFlowMatches(
+            flow.id,
+            flow.document,
+          ))
+        )
+          return;
+        await this.orchestration.deleteScheduleFlow(flow.id);
+      });
+    } catch {
+      /* A cleanup fault stays swallowed. */
+    }
   }
 
   /**
@@ -372,14 +405,16 @@ export class JobSchedulesService implements OnApplicationBootstrap {
         await this.kestra(() =>
           this.orchestration.deployJobFlows(batchConcurrency),
         );
-        const flowId = scheduleFlowId(schedule.scheduleId);
-        const document = scheduleFlowDocument(
-          this.flowInput(result, schedule, customerId),
+        const uploaded = this.uploadedFlow(
+          customerId,
+          result['jobId'],
+          result['correlationId'],
+          schedule,
         );
         await this.kestra(() =>
-          this.orchestration.putScheduleFlow(flowId, document),
+          this.orchestration.putScheduleFlow(uploaded.id, uploaded.document),
         );
-        uploadedFlow = { id: flowId, document };
+        uploadedFlow = uploaded;
         return schedule;
       });
     } catch (error) {
@@ -417,13 +452,16 @@ export class JobSchedulesService implements OnApplicationBootstrap {
         // Ruling 4 change order: the SQL update, the DELETE of the old flow, the POST of the new
         // flow, then the commit.
         await this.kestra(() => this.orchestration.deleteScheduleFlow(flowId));
-        const document = scheduleFlowDocument(
-          this.flowInput(result, schedule, customerId),
+        const uploaded = this.uploadedFlow(
+          customerId,
+          result['jobId'],
+          result['correlationId'],
+          schedule,
         );
         await this.kestra(() =>
-          this.orchestration.putScheduleFlow(flowId, document),
+          this.orchestration.putScheduleFlow(uploaded.id, uploaded.document),
         );
-        uploadedFlow = { id: flowId, document };
+        uploadedFlow = uploaded;
         return schedule;
       });
     } catch (error) {
@@ -462,13 +500,16 @@ export class JobSchedulesService implements OnApplicationBootstrap {
         // flow before the commit sets `enabled` true.
         await this.kestra(() => this.orchestration.deleteScheduleFlow(flowId));
         if (enabled) {
-          const document = scheduleFlowDocument(
-            this.flowInput(result, schedule, customerId),
+          const uploaded = this.uploadedFlow(
+            customerId,
+            result['jobId'],
+            result['correlationId'],
+            schedule,
           );
           await this.kestra(() =>
-            this.orchestration.putScheduleFlow(flowId, document),
+            this.orchestration.putScheduleFlow(uploaded.id, uploaded.document),
           );
-          uploadedFlow = { id: flowId, document };
+          uploadedFlow = uploaded;
         }
         return schedule;
       });
@@ -549,14 +590,16 @@ export class JobSchedulesService implements OnApplicationBootstrap {
             ...entry.schedule,
             nextRunAt: null,
           });
-          const flowId = scheduleFlowId(schedule.scheduleId);
-          const document = scheduleFlowDocument(
-            this.flowInput(entry, schedule, entry.customerId),
+          const uploaded = this.uploadedFlow(
+            entry.customerId,
+            entry.jobId,
+            entry.correlationId,
+            schedule,
           );
           await this.kestra(() =>
-            this.orchestration.putScheduleFlow(flowId, document),
+            this.orchestration.putScheduleFlow(uploaded.id, uploaded.document),
           );
-          uploadedFlows.push({ id: flowId, document });
+          uploadedFlows.push(uploaded);
         }
       });
     } catch (error) {
