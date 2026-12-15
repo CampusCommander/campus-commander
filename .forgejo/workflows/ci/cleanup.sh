@@ -3,9 +3,11 @@
 #
 # Ownership comes from the labels the Docker shim adds (cc.card, cc.ci_run,
 # cc.ci_job), the Compose project names the shim records, and the labels written
-# into Compose resources by compose-labels.mjs. The cleanup removes only
-# resources that carry this run and job label, or that belong to a Compose
-# project this job recorded. It then prints what is left for the run label.
+# into Compose resources by compose-labels.mjs. The shim also gives image-declared
+# and caller anonymous volumes the same labels (cc.ci_anonymous_volume=1) and
+# removes them on `docker rm`. This cleanup removes only resources that carry
+# this run and job label, or that belong to a Compose project this job recorded.
+# It then prints what is left for the run label.
 set -uo pipefail
 
 run_id="${CC_CI_RUN_ID:-0}"

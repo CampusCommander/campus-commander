@@ -7,7 +7,6 @@
 import { readFileSync, writeFileSync } from 'node:fs';
 
 const [, , modelPath, overridePath] = process.argv;
-if (modelPath === '--self-test') process.exit(0);
 const runId = process.env.CC_CI_RUN_ID;
 const job = process.env.CC_CI_JOB;
 const card = process.env.CC_CARD;

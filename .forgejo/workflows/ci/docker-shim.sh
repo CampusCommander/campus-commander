@@ -8,10 +8,21 @@
 # resources without touching another job or another run.
 #
 # Scope 4 of the card requires a label or name with the run ID on every Docker
-# resource a job creates. Direct `docker run/create/network create/volume create`
-# calls take the labels on the command line. Compose ignores CLI labels, so the
-# shim renders the resolved Compose model once and passes a generated override
-# file that labels every service, volume, and network.
+# resource a job creates. docker-args.mjs performs the argument rewrite:
+#
+# - Caller labels named cc.card/cc.ci_run/cc.ci_job are removed and the gate's
+#   labels are appended last, so caller labels cannot replace the card owner.
+# - Image-declared volumes (VOLUME instructions) are created as named volumes
+#   with the gate labels and mounted at the declared path. Caller anonymous
+#   mounts are rewritten the same way. Docker cannot label anonymous volumes
+#   after creation.
+# - The `rm` handler inspects the removed containers and deletes the exact
+#   owned anonymous volumes mounted by them after `docker rm` returns.
+# - Compose ignores CLI labels, so for `up`, `create`, and `run` the shim
+#   renders the resolved Compose model once and passes a generated override
+#   file that labels every service, volume, and network. If the override cannot
+#   be generated, the shim refuses the command instead of creating unowned
+#   resources.
 #
 # The built application images use daemon-global tags in deployment/images/build.mjs
 # (campus-commander/{api,frontend,worker}:cc-6). Two runs would replace each
@@ -28,13 +39,15 @@ if [ "${CC_DOCKER_SHIM_DEPTH:-0}" -ge 4 ]; then
 fi
 export CC_DOCKER_SHIM_DEPTH=$(( ${CC_DOCKER_SHIM_DEPTH:-0} + 1 ))
 
-real=""
-for candidate in /usr/bin/docker /usr/local/bin/docker /bin/docker; do
-  if [ -x "$candidate" ] && [ ! -d "$candidate" ]; then
-    real="$candidate"
-    break
-  fi
-done
+real="${CC_DOCKER_SHIM_REAL:-}"
+if [ -z "$real" ]; then
+  for candidate in /usr/bin/docker /usr/local/bin/docker /bin/docker; do
+    if [ -x "$candidate" ] && [ ! -d "$candidate" ]; then
+      real="$candidate"
+      break
+    fi
+  done
+fi
 if [ -z "$real" ]; then
   IFS=: read -r -a path_parts <<< "${PATH:-}"
   for part in "${path_parts[@]}"; do
@@ -58,10 +71,15 @@ tag_suffix="${CC_CI_RUN_TAG:-cc-6-r${run_id}}"
 state="${CC_CI_STATE:-${TMPDIR:-/tmp}/cc-ci-state-${run_id}-${job}}"
 mkdir -p "$state" 2>/dev/null || true
 
-labels=(--label "cc.card=${card}" --label "cc.ci_run=${run_id}" --label "cc.ci_job=${job}")
 args=("$@")
 cmd="${args[0]:-}"
 sub="${args[1]:-}"
+
+for value in "${args[@]}"; do
+  if [ "$value" = "--help" ]; then
+    exec "$real" "$@"
+  fi
+done
 
 # Docker Desktop can keep a container's published host port bound for a moment
 # after `docker rm`. A fixture that removes a container and immediately starts
@@ -103,82 +121,82 @@ wait_for_published_ports() {
   done
 }
 
-# The fixture registry image starts an unused debug server on a fixed port 5001.
-# On this PC a Firebase emulator owns 127.0.0.1:5001, and a host-network
-# registry cannot bind it, so the registry exits. Disable that listener for the
-# registry image only. The fixture file stays unchanged.
-run_extra=()
-for value in "${args[@]}"; do
-  case "$value" in
-    registry@sha256:*|registry:*) run_extra=(-e REGISTRY_HTTP_DEBUG_ADDR=) ;;
-  esac
-done
+# Rewrite arguments through docker-args.mjs and replace this process with the
+# real Docker CLI. A rewrite failure refuses the command so no resource is
+# created without ownership.
+rewrite_and_exec() {
+  local out
+  out="$(mktemp "$state/shim-args.XXXXXX" 2>/dev/null || true)"
+  if [ -z "$out" ]; then
+    echo "cc docker shim: refusing ${1:-docker}: cannot create argument file in $state" >&2
+    exit 1
+  fi
+  if ! CC_DOCKER_SHIM_REAL="$real" CC_CI_RUN_ID="$run_id" CC_CI_JOB="$job" \
+      CC_CARD="$card" CC_CI_RUN_TAG="$tag_suffix" \
+      node "$self_dir/docker-args.mjs" rewrite "$out" "$@"; then
+    rm -f "$out" 2>/dev/null || true
+    echo "cc docker shim: refusing ${1:-docker}: cannot apply ownership or declared volumes" >&2
+    exit 1
+  fi
+  mapfile -d '' -t rewritten < "$out"
+  rm -f "$out" 2>/dev/null || true
+  exec "$real" "${rewritten[@]}"
+}
+
+# Remove containers, then remove the exact owned anonymous volumes those
+# containers mounted. The volume list is collected before removal and removed
+# with the real binary after the containers are gone.
+run_rm() {
+  local volume_file owned_volume rm_status
+  collect_published_ports "$@"
+  volume_file="$(mktemp "$state/shim-rm-volumes.XXXXXX" 2>/dev/null || true)"
+  if [ -n "$volume_file" ]; then
+    if ! CC_DOCKER_SHIM_REAL="$real" CC_CI_RUN_ID="$run_id" CC_CI_JOB="$job" \
+        CC_CARD="$card" node "$self_dir/docker-args.mjs" rm-volumes "$volume_file" "$@"; then
+      echo "cc docker shim: could not collect owned volumes before rm" >&2
+      : > "$volume_file" 2>/dev/null || true
+    fi
+  fi
+  "$real" rm "$@"
+  rm_status=$?
+  wait_for_published_ports
+  if [ -n "$volume_file" ]; then
+    while IFS= read -r owned_volume; do
+      [ -n "$owned_volume" ] || continue
+      "$real" volume rm "$owned_volume" >/dev/null 2>&1 ||
+        echo "cc docker shim: could not remove owned volume $owned_volume" >&2
+    done < "$volume_file"
+    rm -f "$volume_file" 2>/dev/null || true
+  fi
+  return "$rm_status"
+}
 
 case "$cmd" in
   run|create)
-    exec "$real" "$cmd" "${labels[@]}" "${run_extra[@]}" "${args[@]:1}"
+    rewrite_and_exec "$@"
     ;;
   rm)
-    collect_published_ports "${args[@]:1}"
-    "$real" "$@"
-    rm_status=$?
-    wait_for_published_ports
-    exit "$rm_status"
+    run_rm "${args[@]:1}"
+    exit $?
     ;;
   container)
     if [ "$sub" = "run" ] || [ "$sub" = "create" ]; then
-      exec "$real" container "$sub" "${labels[@]}" "${run_extra[@]}" "${args[@]:2}"
+      rewrite_and_exec "$@"
     fi
     if [ "$sub" = "rm" ]; then
-      collect_published_ports "${args[@]:2}"
-      "$real" "$@"
-      rm_status=$?
-      wait_for_published_ports
-      exit "$rm_status"
+      run_rm "${args[@]:2}"
+      exit $?
     fi
     exec "$real" "$@"
     ;;
   network|volume)
     if [ "$sub" = "create" ]; then
-      exec "$real" "$cmd" create "${labels[@]}" "${args[@]:2}"
+      rewrite_and_exec "$@"
     fi
     exec "$real" "$@"
     ;;
   build)
-    rewritten=("${args[0]}")
-    index=1
-    count=${#args[@]}
-    while [ "$index" -lt "$count" ]; do
-      current="${args[$index]}"
-      case "$current" in
-        --tag=*)
-          value="${current#--tag=}"
-          case "$value" in
-            campus-commander/api:cc-6|campus-commander/frontend:cc-6|campus-commander/worker:cc-6)
-              rewritten+=("--tag=${value%%:cc-6}:${tag_suffix}") ;;
-            *)
-              rewritten+=("$current") ;;
-          esac
-          index=$((index + 1))
-          ;;
-        --tag|-t)
-          next=$((index + 1))
-          value="${args[$next]:-}"
-          case "$value" in
-            campus-commander/api:cc-6|campus-commander/frontend:cc-6|campus-commander/worker:cc-6)
-              rewritten+=("$current" "${value%%:cc-6}:${tag_suffix}") ;;
-            *)
-              rewritten+=("$current" "$value") ;;
-          esac
-          index=$((index + 2))
-          ;;
-        *)
-          rewritten+=("$current")
-          index=$((index + 1))
-          ;;
-      esac
-    done
-    exec "$real" build "${labels[@]}" "${rewritten[@]:1}"
+    rewrite_and_exec "$@"
     ;;
   compose)
     index=1
@@ -216,13 +234,25 @@ case "$cmd" in
           global_args=("${args[@]:1:$((sub_index - 1))}")
           model="$(mktemp "$state/compose-model.XXXXXX" 2>/dev/null || true)"
           override="$(mktemp "$state/compose-override.XXXXXX.json" 2>/dev/null || true)"
-          if [ -n "$model" ] && [ -n "$override" ] &&
-            "$real" compose "${global_args[@]}" config --format json > "$model" 2>/dev/null &&
-            CC_CI_RUN_ID="$run_id" CC_CI_JOB="$job" CC_CARD="$card" \
-              node "$self_dir/compose-labels.mjs" "$model" "$override" 2>/dev/null; then
-            exec "$real" compose "${global_args[@]}" -f "$override" "${args[@]:$sub_index}"
+          if [ -z "$model" ] || [ -z "$override" ]; then
+            rm -f "$model" "$override" 2>/dev/null || true
+            echo "cc docker shim: refusing compose $sub: cannot create ownership files in $state" >&2
+            exit 1
           fi
-          rm -f "$model" "$override" 2>/dev/null || true
+          if ! "$real" compose "${global_args[@]}" config --format json > "$model" 2>"$state/compose-config.err"; then
+            echo "cc docker shim: refusing compose $sub: compose config failed" >&2
+            sed 's/^/cc docker shim: /' "$state/compose-config.err" >&2 || true
+            rm -f "$model" "$override" "$state/compose-config.err" 2>/dev/null || true
+            exit 1
+          fi
+          if ! CC_CI_RUN_ID="$run_id" CC_CI_JOB="$job" CC_CARD="$card" \
+              node "$self_dir/compose-labels.mjs" "$model" "$override"; then
+            echo "cc docker shim: refusing compose $sub: cannot generate ownership override" >&2
+            rm -f "$model" "$override" "$state/compose-config.err" 2>/dev/null || true
+            exit 1
+          fi
+          rm -f "$state/compose-config.err" 2>/dev/null || true
+          exec "$real" compose "${global_args[@]}" -f "$override" "${args[@]:$sub_index}"
           ;;
       esac
     fi

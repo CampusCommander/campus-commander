@@ -28,9 +28,18 @@
 #   of the real binary. The shim labels containers, networks, volumes, and built images
 #   with cc.card, cc.ci_run, and cc.ci_job. Compose ignores CLI labels, so for `up`,
 #   `create`, and `run` the shim renders the resolved model and adds a generated override
-#   file that labels every service, volume, and network. The `if: always()` Cleanup step
-#   runs `.forgejo/workflows/ci/cleanup.sh`, which removes containers, Compose projects,
-#   networks, volumes, and owned images by this run and job, then prints whatever is left.
+#   file that labels every service, volume, and network; if that override cannot be
+#   generated, the shim refuses the command instead of creating unowned resources.
+#   docker-args.mjs strips caller cc.card/cc.ci_run/cc.ci_job labels and appends the
+#   gate's labels last. Image-declared VOLUME paths and caller anonymous mounts become
+#   named volumes carrying the gate labels (cc.ci_anonymous_volume=1) mounted at the same
+#   path; `docker rm` removes those exact volumes after the container is removed.
+#   The `if: always()` Cleanup step runs `.forgejo/workflows/ci/cleanup.sh`, which removes
+#   containers, Compose projects, networks, volumes, and owned images by this run and job,
+#   then prints whatever is left. The Environment step runs
+#   `.forgejo/workflows/ci/selftest.mjs` against a CLI stub (no Docker daemon) to cover
+#   the label precedence, anonymous-volume ownership, teardown, cleanup, and Compose
+#   refusal paths.
 #   Docker Desktop can hold a published host port briefly after `docker rm`. Run 20's
 #   auth-image-integration failed to rebind its own Kestra port (127.0.0.1:37635) right
 #   after removing that container. The shim waits (bounded) for a removed container's
@@ -66,6 +75,7 @@ env:
   NX_DAEMON: 'false'
   GIT_SSL_NO_VERIFY: 'true'
   CC_CARD: t_1134f9d7
+  HERMES_KANBAN_TASK: t_1134f9d7
   CC_CI_RUN_ID: ${{ github.run_id }}
   CC_CI_RUN_TAG: cc-6-r${{ github.run_id }}
   CI: 'true'
@@ -112,10 +122,13 @@ jobs:
           install -m 700 .forgejo/workflows/ci/docker-shim.sh "$RUNNER_TEMP/cc-bin/docker"
           install -m 700 .forgejo/workflows/ci/cleanup.sh "$RUNNER_TEMP/cc-bin/cleanup.sh"
           install -m 600 .forgejo/workflows/ci/compose-labels.mjs "$RUNNER_TEMP/cc-bin/compose-labels.mjs"
+          install -m 600 .forgejo/workflows/ci/docker-args.mjs "$RUNNER_TEMP/cc-bin/docker-args.mjs"
+          install -m 600 .forgejo/workflows/ci/selftest.mjs "$RUNNER_TEMP/cc-bin/selftest.mjs"
+          install -m 600 .forgejo/workflows/ci/selftest-stub.mjs "$RUNNER_TEMP/cc-bin/selftest-stub.mjs"
           echo "CC_CI_STATE=$RUNNER_TEMP/cc-ci-state-${GITHUB_RUN_ID}-${CC_CI_JOB}" >> "$GITHUB_ENV"
           echo "CC_CI_CLEANUP=$RUNNER_TEMP/cc-bin/cleanup.sh" >> "$GITHUB_ENV"
           echo "$RUNNER_TEMP/cc-bin" >> "$GITHUB_PATH"
-          "$HOME/.nvm/versions/node/v24.19.0/bin/node" "$RUNNER_TEMP/cc-bin/compose-labels.mjs" --self-test
+          "$HOME/.nvm/versions/node/v24.19.0/bin/node" "$RUNNER_TEMP/cc-bin/selftest.mjs"
 
       - name: Install dependencies
         run: npm ci
@@ -211,10 +224,13 @@ jobs:
           install -m 700 .forgejo/workflows/ci/docker-shim.sh "$RUNNER_TEMP/cc-bin/docker"
           install -m 700 .forgejo/workflows/ci/cleanup.sh "$RUNNER_TEMP/cc-bin/cleanup.sh"
           install -m 600 .forgejo/workflows/ci/compose-labels.mjs "$RUNNER_TEMP/cc-bin/compose-labels.mjs"
+          install -m 600 .forgejo/workflows/ci/docker-args.mjs "$RUNNER_TEMP/cc-bin/docker-args.mjs"
+          install -m 600 .forgejo/workflows/ci/selftest.mjs "$RUNNER_TEMP/cc-bin/selftest.mjs"
+          install -m 600 .forgejo/workflows/ci/selftest-stub.mjs "$RUNNER_TEMP/cc-bin/selftest-stub.mjs"
           echo "CC_CI_STATE=$RUNNER_TEMP/cc-ci-state-${GITHUB_RUN_ID}-${CC_CI_JOB}" >> "$GITHUB_ENV"
           echo "CC_CI_CLEANUP=$RUNNER_TEMP/cc-bin/cleanup.sh" >> "$GITHUB_ENV"
           echo "$RUNNER_TEMP/cc-bin" >> "$GITHUB_PATH"
-          "$HOME/.nvm/versions/node/v24.19.0/bin/node" "$RUNNER_TEMP/cc-bin/compose-labels.mjs" --self-test
+          "$HOME/.nvm/versions/node/v24.19.0/bin/node" "$RUNNER_TEMP/cc-bin/selftest.mjs"
 
       - name: Install dependencies
         run: npm ci
@@ -310,10 +326,13 @@ jobs:
           install -m 700 .forgejo/workflows/ci/docker-shim.sh "$RUNNER_TEMP/cc-bin/docker"
           install -m 700 .forgejo/workflows/ci/cleanup.sh "$RUNNER_TEMP/cc-bin/cleanup.sh"
           install -m 600 .forgejo/workflows/ci/compose-labels.mjs "$RUNNER_TEMP/cc-bin/compose-labels.mjs"
+          install -m 600 .forgejo/workflows/ci/docker-args.mjs "$RUNNER_TEMP/cc-bin/docker-args.mjs"
+          install -m 600 .forgejo/workflows/ci/selftest.mjs "$RUNNER_TEMP/cc-bin/selftest.mjs"
+          install -m 600 .forgejo/workflows/ci/selftest-stub.mjs "$RUNNER_TEMP/cc-bin/selftest-stub.mjs"
           echo "CC_CI_STATE=$RUNNER_TEMP/cc-ci-state-${GITHUB_RUN_ID}-${CC_CI_JOB}" >> "$GITHUB_ENV"
           echo "CC_CI_CLEANUP=$RUNNER_TEMP/cc-bin/cleanup.sh" >> "$GITHUB_ENV"
           echo "$RUNNER_TEMP/cc-bin" >> "$GITHUB_PATH"
-          "$HOME/.nvm/versions/node/v24.19.0/bin/node" "$RUNNER_TEMP/cc-bin/compose-labels.mjs" --self-test
+          "$HOME/.nvm/versions/node/v24.19.0/bin/node" "$RUNNER_TEMP/cc-bin/selftest.mjs"
 
       - name: Install dependencies
         run: npm ci
@@ -408,10 +427,13 @@ jobs:
           install -m 700 .forgejo/workflows/ci/docker-shim.sh "$RUNNER_TEMP/cc-bin/docker"
           install -m 700 .forgejo/workflows/ci/cleanup.sh "$RUNNER_TEMP/cc-bin/cleanup.sh"
           install -m 600 .forgejo/workflows/ci/compose-labels.mjs "$RUNNER_TEMP/cc-bin/compose-labels.mjs"
+          install -m 600 .forgejo/workflows/ci/docker-args.mjs "$RUNNER_TEMP/cc-bin/docker-args.mjs"
+          install -m 600 .forgejo/workflows/ci/selftest.mjs "$RUNNER_TEMP/cc-bin/selftest.mjs"
+          install -m 600 .forgejo/workflows/ci/selftest-stub.mjs "$RUNNER_TEMP/cc-bin/selftest-stub.mjs"
           echo "CC_CI_STATE=$RUNNER_TEMP/cc-ci-state-${GITHUB_RUN_ID}-${CC_CI_JOB}" >> "$GITHUB_ENV"
           echo "CC_CI_CLEANUP=$RUNNER_TEMP/cc-bin/cleanup.sh" >> "$GITHUB_ENV"
           echo "$RUNNER_TEMP/cc-bin" >> "$GITHUB_PATH"
-          "$HOME/.nvm/versions/node/v24.19.0/bin/node" "$RUNNER_TEMP/cc-bin/compose-labels.mjs" --self-test
+          "$HOME/.nvm/versions/node/v24.19.0/bin/node" "$RUNNER_TEMP/cc-bin/selftest.mjs"
 
       - name: Install dependencies
         run: npm ci
