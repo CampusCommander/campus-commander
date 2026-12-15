@@ -146,6 +146,7 @@ export async function loadMigrations() {
       '045-device-command-jobs',
       '046-export-jobs',
       '046-job-schedules',
+      '047-import-validation-jobs',
     ].map(async (id) => {
       const sql = await readFile(
         new URL(`./migrations/${id}.sql`, import.meta.url),
@@ -632,6 +633,14 @@ export async function migrate(client, { runtimeRole, migrations } = {}) {
         cc.change_job_schedule(uuid,integer,text,text,uuid,text,smallint[],integer,text,smallint,text,time,text,date,date),
         cc.set_job_schedule_enabled(uuid,integer,text,text,boolean,uuid),
         cc.delete_job_schedule(uuid,integer,text,text,uuid) TO ${role}`);
+    }
+    if (migrations.some(({ id }) => id === '047-import-validation-jobs')) {
+      // Design section 14 slice 9b and scope items 5 and 7. The runtime role reads the import job
+      // and cancels its plan through the functions. The plan table and the type row take no direct
+      // grant. The two replaced execution functions keep the grant of 040.
+      await client.query(`GRANT EXECUTE ON FUNCTION
+        cc.read_import_job(uuid,integer,text,text),
+        cc.cancel_import_plan(uuid,integer,text,uuid,uuid,integer) TO ${role}`);
     }
   } finally {
     await client.query('SELECT pg_advisory_unlock($1::bigint)', [LOCK]);
