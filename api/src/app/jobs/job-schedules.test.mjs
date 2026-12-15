@@ -66,32 +66,50 @@ const body = (patch = {}) => ({
 });
 
 /** A fake database keyed by a needle of the statement text, with the bind-count check. */
-function database(routes) {
+function database(routes, state = {}) {
   const calls = [];
+  const events = [];
+  const connection = {
+    async query(text, values = []) {
+      calls.push([text, values]);
+      const used = new Set(
+        [...text.matchAll(/\$(\d+)/g)].map((match) => Number(match[1])),
+      );
+      const highest = used.size ? Math.max(...used) : 0;
+      if (used.size !== highest || highest !== values.length)
+        throw Object.assign(new Error('bind count differs'), {
+          code: '08P01',
+        });
+      for (const [needle, answer] of routes) {
+        if (
+          needle instanceof RegExp ? needle.test(text) : text.includes(needle)
+        )
+          return {
+            rows: typeof answer === 'function' ? answer(values, text) : answer,
+          };
+      }
+      throw new Error(`Unexpected statement: ${text}`);
+    },
+  };
   return {
     calls,
-    connection: {
-      async query(text, values = []) {
-        calls.push([text, values]);
-        const used = new Set(
-          [...text.matchAll(/\$(\d+)/g)].map((match) => Number(match[1])),
-        );
-        const highest = used.size ? Math.max(...used) : 0;
-        if (used.size !== highest || highest !== values.length)
-          throw Object.assign(new Error('bind count differs'), {
-            code: '08P01',
-          });
-        for (const [needle, answer] of routes) {
-          if (
-            needle instanceof RegExp ? needle.test(text) : text.includes(needle)
-          )
-            return {
-              rows:
-                typeof answer === 'function' ? answer(values, text) : answer,
-            };
+    events,
+    state,
+    connection,
+    transaction: async (run) => {
+      events.push('begin');
+      try {
+        const value = await run(connection);
+        if (state.commitError) {
+          events.push('commit-failed');
+          throw state.commitError;
         }
-        throw new Error(`Unexpected statement: ${text}`);
-      },
+        events.push('commit');
+        return value;
+      } catch (error) {
+        events.push('rollback');
+        throw error;
+      }
     },
   };
 }
@@ -107,6 +125,30 @@ function scheduleDatabase({
   error,
   zone = { timeZone: 'America/New_York' },
 } = {}) {
+  const complete = (value) =>
+    value !== null &&
+    typeof value === 'object' &&
+    !Array.isArray(value) &&
+    'jobId' in value
+      ? {
+          jobId: '55555555-5555-4555-8555-555555555555',
+          correlationId: CORRELATION,
+          settings: { batchConcurrency: 4 },
+          ...value,
+        }
+      : value;
+  const answer = (value) => {
+    if (value === null || typeof value !== 'object' || Array.isArray(value))
+      return value;
+    if ('schedule' in value && value.schedule !== null)
+      return {
+        jobId: '55555555-5555-4555-8555-555555555555',
+        correlationId: CORRELATION,
+        settings: { batchConcurrency: 4 },
+        ...value,
+      };
+    return complete(value);
+  };
   return database([
     ['cc.job_schedule_customer', [{ result: CUSTOMER }]],
     ['cc.job_schedule_time_zone', () => [{ result: zone?.timeZone ?? null }]],
@@ -114,7 +156,7 @@ function scheduleDatabase({
       /cc.(?:create|change)_job_schedule|cc.read_job_schedule|cc.set_job_schedule_enabled|cc.delete_job_schedule/,
       () => {
         if (error) throw error;
-        return [{ result }];
+        return [{ result: answer(result) }];
       },
     ],
   ]);
@@ -136,6 +178,16 @@ const session = {
 let app;
 let origin;
 let activeDb;
+let orchestrationCalls;
+let writtenFiles;
+let orchestrationFailAt = null;
+let serviceInstance;
+
+const resetActivity = () => {
+  orchestrationCalls.length = 0;
+  writtenFiles.length = 0;
+  orchestrationFailAt = null;
+};
 
 before(async () => {
   const [controllerModule, securityModule, guardModule, schedulesModule] =
@@ -156,15 +208,46 @@ before(async () => {
     JobSchedulesController,
   );
 
+  const orchestration = {
+    deployJobFlows: async (limit) => {
+      orchestrationCalls.push(['deployJobFlows', limit]);
+      if (orchestrationFailAt === 'deployJobFlows')
+        throw new Error('Kestra failed.');
+    },
+    putScheduleFlow: async (id, document) => {
+      orchestrationCalls.push(['putScheduleFlow', id, document]);
+      if (orchestrationFailAt === 'putScheduleFlow')
+        throw new Error('Kestra failed.');
+    },
+    deleteScheduleFlow: async (id) => {
+      orchestrationCalls.push(['deleteScheduleFlow', id]);
+      if (orchestrationFailAt === 'deleteScheduleFlow')
+        throw new Error('Kestra failed.');
+    },
+  };
+  const storeFactory = async () => ({
+    writeJson: async (path, value) => {
+      writtenFiles.push([path, value]);
+    },
+  });
+  orchestrationCalls = [];
+  writtenFiles = [];
+  const databaseFacade = {
+    get connection() {
+      return activeDb.connection;
+    },
+    async transaction(run) {
+      return await activeDb.transaction(run);
+    },
+  };
   const service = new JobSchedulesService(
     { deployment: { phase: 3 } },
-    {
-      connection: {
-        query: (text, values) => activeDb.connection.query(text, values),
-      },
-    },
+    databaseFacade,
     () => NOW,
+    orchestration,
+    storeFactory,
   );
+  serviceInstance = service;
 
   class ScheduleRouteModule {}
   Module({
@@ -297,6 +380,8 @@ test('create without a saved zone takes America/New_York', async () => {
         {
           result: {
             jobId: '55555555-5555-4555-8555-555555555555',
+            correlationId: CORRELATION,
+            settings: { batchConcurrency: 4 },
             schedule: scheduleRow(),
           },
         },
@@ -497,4 +582,464 @@ test('a display ID of another shape answers 400 and reads no job', async () => {
   activeDb = scheduleDatabase({ result: { schedule: scheduleRow() } });
   assert.equal((await request('GET', '/api/jobs/UPD-1/schedule')).status, 400);
   assert.equal(statements('cc.job_schedule_customer').length, 0);
+});
+
+test('create runs the SQL insert, both job flows with the effective setting, and the schedule flow in one committed transaction (Rulings 1, 4)', async () => {
+  resetActivity();
+  const schedule = scheduleRow();
+  activeDb = scheduleDatabase({
+    result: {
+      jobId: '55555555-5555-4555-8555-555555555555',
+      schedule,
+      settings: { batchConcurrency: 6 },
+    },
+  });
+  const answer = await request('POST', `/api/jobs/${DISPLAY}/schedule`, body());
+  assert.equal(answer.status, 200, JSON.stringify(answer.body));
+  assert.deepEqual(activeDb.events, ['begin', 'commit']);
+  assert.deepEqual(
+    orchestrationCalls.map(([name, value]) => [name, value]),
+    [
+      ['deployJobFlows', 6],
+      ['putScheduleFlow', `schedule-${schedule.scheduleId}`],
+    ],
+  );
+  const put = orchestrationCalls[1];
+  const document = JSON.parse(put[2]);
+  assert.equal(document.id, `schedule-${schedule.scheduleId}`);
+  assert.equal(document.namespace, 'campus.application');
+  assert.equal(document.triggers[0].timezone, 'America/New_York');
+  assert.equal(document.triggers[0].recoverMissedSchedules, 'NONE');
+  const claim = JSON.parse(document.tasks[0].body);
+  assert.deepEqual(
+    {
+      step: claim.step,
+      customerId: claim.customerId,
+      jobId: claim.jobId,
+      scheduleId: claim.scheduleId,
+    },
+    {
+      step: 'scheduleClaim',
+      customerId: CUSTOMER,
+      jobId: '55555555-5555-4555-8555-555555555555',
+      scheduleId: schedule.scheduleId,
+    },
+  );
+});
+
+test('a Kestra fault during create, change, pause, or resume answers 503 and rolls the transaction back (G3)', async () => {
+  for (const scenario of [
+    { action: 'create', fault: 'deployJobFlows', calls: 1 },
+    { action: 'create', fault: 'putScheduleFlow', calls: 2 },
+    { action: 'change', fault: 'deleteScheduleFlow', calls: 1 },
+    { action: 'change', fault: 'putScheduleFlow', calls: 2 },
+    { action: 'pause', fault: 'deleteScheduleFlow', calls: 1 },
+    { action: 'resume', fault: 'deleteScheduleFlow', calls: 1 },
+    { action: 'resume', fault: 'putScheduleFlow', calls: 2 },
+  ]) {
+    resetActivity();
+    orchestrationFailAt = scenario.fault;
+    activeDb = scheduleDatabase({
+      result: {
+        jobId: '55555555-5555-4555-8555-555555555555',
+        schedule: scheduleRow(
+          scenario.action === 'pause' ? { enabled: false } : {},
+        ),
+      },
+    });
+    const answer =
+      scenario.action === 'create'
+        ? await request('POST', `/api/jobs/${DISPLAY}/schedule`, body())
+        : scenario.action === 'change'
+          ? await request(
+              'POST',
+              `/api/jobs/${DISPLAY}/schedule/change`,
+              body(),
+            )
+          : await request(
+              'POST',
+              `/api/jobs/${DISPLAY}/schedule/${scenario.action}`,
+              {},
+            );
+    assert.equal(answer.status, 503, `${scenario.action}/${scenario.fault}`);
+    assert.deepEqual(answer.body, { error: 'orchestration-unavailable' });
+    assert.deepEqual(
+      activeDb.events,
+      ['begin', 'rollback'],
+      `${scenario.action}/${scenario.fault}`,
+    );
+    assert.equal(
+      orchestrationCalls.length,
+      scenario.calls,
+      `${scenario.action}/${scenario.fault}`,
+    );
+    if (scenario.action === 'pause' || scenario.action === 'resume')
+      assert.equal(orchestrationCalls[0][0], 'deleteScheduleFlow');
+    if (scenario.fault === 'deployJobFlows')
+      assert.equal(orchestrationCalls[0][0], 'deployJobFlows');
+    if (scenario.fault === 'putScheduleFlow' && scenario.action === 'create')
+      assert.deepEqual(
+        orchestrationCalls.map(([name]) => name),
+        ['deployJobFlows', 'putScheduleFlow'],
+      );
+    if (scenario.action === 'change')
+      assert.deepEqual(
+        orchestrationCalls.map(([name]) => name),
+        scenario.fault === 'deleteScheduleFlow'
+          ? ['deleteScheduleFlow']
+          : ['deleteScheduleFlow', 'putScheduleFlow'],
+      );
+  }
+});
+
+test('a commit fault after upload deletes the uploaded flow once and rolls back (Ruling 4)', async () => {
+  resetActivity();
+  activeDb = scheduleDatabase({
+    result: {
+      jobId: '55555555-5555-4555-8555-555555555555',
+      schedule: scheduleRow(),
+    },
+  });
+  activeDb.state.commitError = Object.assign(new Error('commit failed'), {
+    code: '40001',
+  });
+  const created = await request(
+    'POST',
+    `/api/jobs/${DISPLAY}/schedule`,
+    body(),
+  );
+  assert.equal(created.status, 503);
+  assert.deepEqual(activeDb.events, ['begin', 'commit-failed', 'rollback']);
+  assert.deepEqual(
+    orchestrationCalls.map(([name]) => name),
+    ['deployJobFlows', 'putScheduleFlow', 'deleteScheduleFlow'],
+  );
+  assert.equal(
+    orchestrationCalls.filter(([name]) => name === 'deleteScheduleFlow').length,
+    1,
+  );
+
+  resetActivity();
+  activeDb = scheduleDatabase({
+    result: {
+      jobId: '55555555-5555-4555-8555-555555555555',
+      schedule: scheduleRow(),
+    },
+  });
+  activeDb.state.commitError = new Error('commit failed');
+  const resumed = await request(
+    'POST',
+    `/api/jobs/${DISPLAY}/schedule/resume`,
+    {},
+  );
+  assert.equal(resumed.status, 503);
+  assert.deepEqual(
+    orchestrationCalls.map(([name]) => name),
+    ['deleteScheduleFlow', 'putScheduleFlow', 'deleteScheduleFlow'],
+  );
+});
+
+test('change deletes the old flow then posts the new flow; pause deletes only; resume deletes then posts (Ruling 4, G4)', async () => {
+  resetActivity();
+  activeDb = scheduleDatabase({
+    result: {
+      jobId: '55555555-5555-4555-8555-555555555555',
+      schedule: scheduleRow({ runTime: '10:15' }),
+    },
+  });
+  const changed = await request(
+    'POST',
+    `/api/jobs/${DISPLAY}/schedule/change`,
+    body({ runTime: '10:15' }),
+  );
+  assert.equal(changed.status, 200);
+  assert.deepEqual(activeDb.events, ['begin', 'commit']);
+  assert.deepEqual(
+    orchestrationCalls.map(([name, value]) => [name, value]),
+    [
+      ['deleteScheduleFlow', 'schedule-11111111-1111-4111-8111-111111111111'],
+      ['putScheduleFlow', 'schedule-11111111-1111-4111-8111-111111111111'],
+    ],
+  );
+  assert.equal(
+    JSON.parse(orchestrationCalls[1][2]).triggers[0].cron,
+    '15 10 * * *',
+  );
+
+  resetActivity();
+  activeDb = scheduleDatabase({
+    result: {
+      jobId: '55555555-5555-4555-8555-555555555555',
+      schedule: scheduleRow({ enabled: false }),
+    },
+  });
+  const paused = await request(
+    'POST',
+    `/api/jobs/${DISPLAY}/schedule/pause`,
+    {},
+  );
+  assert.equal(paused.status, 200);
+  assert.deepEqual(
+    orchestrationCalls.map(([name]) => name),
+    ['deleteScheduleFlow'],
+  );
+  const [pauseCall] = statements('cc.set_job_schedule_enabled');
+  assert.equal(pauseCall[1][4], false);
+  assert.deepEqual(activeDb.events, ['begin', 'commit']);
+
+  resetActivity();
+  activeDb = scheduleDatabase({
+    result: {
+      jobId: '55555555-5555-4555-8555-555555555555',
+      schedule: scheduleRow({
+        enabled: true,
+        pausedReason: null,
+      }),
+    },
+  });
+  const resumed = await request(
+    'POST',
+    `/api/jobs/${DISPLAY}/schedule/resume`,
+    {},
+  );
+  assert.equal(resumed.status, 200);
+  assert.deepEqual(
+    orchestrationCalls.map(([name]) => name),
+    ['deleteScheduleFlow', 'putScheduleFlow'],
+  );
+  const [resumeCall] = statements('cc.set_job_schedule_enabled');
+  assert.equal(resumeCall[1][4], true);
+  assert.deepEqual(activeDb.events, ['begin', 'commit']);
+});
+
+test('delete removes the schedule flow before the commit and returns { schedule: null } (G5)', async () => {
+  resetActivity();
+  const schedule = scheduleRow();
+  activeDb = database([
+    ['cc.job_schedule_customer', [{ result: CUSTOMER }]],
+    ['cc.read_job_schedule', [{ result: schedule }]],
+    [
+      'cc.delete_job_schedule',
+      [
+        {
+          result: {
+            jobId: '55555555-5555-4555-8555-555555555555',
+            schedule: null,
+          },
+        },
+      ],
+    ],
+  ]);
+  const answer = await request(
+    'POST',
+    `/api/jobs/${DISPLAY}/schedule/delete`,
+    {},
+  );
+  assert.deepEqual(answer, { status: 200, body: { schedule: null } });
+  assert.equal(statements('cc.delete_job_schedule').length, 1);
+  assert.deepEqual(
+    orchestrationCalls.map(([name]) => name),
+    ['deleteScheduleFlow'],
+  );
+  assert.equal(orchestrationCalls[0][1], `schedule-${schedule.scheduleId}`);
+  assert.deepEqual(activeDb.events, ['begin', 'commit']);
+});
+
+test('delete rolls back and answers 503 when the flow DELETE faults (G3, G5)', async () => {
+  resetActivity();
+  orchestrationFailAt = 'deleteScheduleFlow';
+  activeDb = database([
+    ['cc.job_schedule_customer', [{ result: CUSTOMER }]],
+    ['cc.read_job_schedule', [{ result: scheduleRow() }]],
+    [
+      'cc.delete_job_schedule',
+      [
+        {
+          result: {
+            jobId: '55555555-5555-4555-8555-555555555555',
+            schedule: null,
+          },
+        },
+      ],
+    ],
+  ]);
+  const answer = await request(
+    'POST',
+    `/api/jobs/${DISPLAY}/schedule/delete`,
+    {},
+  );
+  assert.equal(answer.status, 503);
+  assert.deepEqual(answer.body, { error: 'orchestration-unavailable' });
+  assert.deepEqual(activeDb.events, ['begin', 'rollback']);
+});
+
+test('ensureSystemSchedules writes each created jobConfig, deploys flows, and posts each flow once (Ruling 11)', async () => {
+  resetActivity();
+  const first = {
+    type: 'deviceFullSync',
+    customerId: CUSTOMER,
+    jobId: '66666666-6666-4666-8666-666666666666',
+    displayId: 'FULL-001',
+    requestedBy: '77777777-7777-4777-8777-777777777777',
+    correlationId: '88888888-8888-4888-8888-888888888888',
+    batchSize: 500,
+    batchConcurrency: 6,
+    createdOn: '2026-12-13T11:00:00.000Z',
+    schedule: scheduleRow({
+      scheduleId: '99999999-9999-4999-8999-999999999999',
+    }),
+  };
+  const second = {
+    ...first,
+    type: 'userFullSync',
+    jobId: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
+    displayId: 'FULL-002',
+    correlationId: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb',
+    schedule: scheduleRow({
+      scheduleId: 'cccccccc-cccc-4ccc-8ccc-cccccccccccc',
+      runTime: '03:00',
+    }),
+  };
+  activeDb = database([
+    [
+      'cc.ensure_system_schedules',
+      [
+        {
+          result: {
+            ready: true,
+            created: [first, second],
+          },
+        },
+      ],
+    ],
+  ]);
+  const configuration = serviceInstance.configuration;
+  const originalDeployment = configuration.deployment;
+  const originalConcurrency = configuration.jobBatchConcurrency;
+  configuration.deployment = {
+    phase: 3,
+    artifacts: { location: '/tmp/artifacts' },
+  };
+  configuration.jobBatchConcurrency = 6;
+  try {
+    await serviceInstance.ensureSystemSchedules();
+  } finally {
+    configuration.deployment = originalDeployment;
+    configuration.jobBatchConcurrency = originalConcurrency;
+  }
+  assert.deepEqual(activeDb.events, ['begin', 'commit']);
+  assert.equal(statements('cc.ensure_system_schedules')[0][1][0], 6);
+  assert.equal(writtenFiles.length, 2);
+  assert.ok(writtenFiles[0][0].endsWith('jobConfig.json'));
+  assert.equal(writtenFiles[0][0].includes(first.jobId), true);
+  assert.equal(writtenFiles[0][1].type, 'deviceFullSync');
+  assert.equal(writtenFiles[0][1].createdBy, first.requestedBy);
+  assert.equal(writtenFiles[0][1].jobId, first.jobId);
+  assert.equal(writtenFiles[0][1].batchSize, 500);
+  assert.equal(writtenFiles[1][1].type, 'userFullSync');
+  assert.deepEqual(
+    orchestrationCalls.map(([name, value]) => [name, value]),
+    [
+      ['deployJobFlows', 6],
+      ['putScheduleFlow', `schedule-${first.schedule.scheduleId}`],
+      ['deployJobFlows', 6],
+      ['putScheduleFlow', `schedule-${second.schedule.scheduleId}`],
+    ],
+  );
+  assert.equal(
+    JSON.parse(orchestrationCalls[3][2]).triggers[0].cron,
+    '0 3 * * *',
+  );
+
+  resetActivity();
+  activeDb = database([
+    ['cc.ensure_system_schedules', [{ result: { ready: true, created: [] } }]],
+  ]);
+  configuration.deployment = {
+    phase: 3,
+    artifacts: { location: '/tmp/artifacts' },
+  };
+  try {
+    await serviceInstance.ensureSystemSchedules();
+  } finally {
+    configuration.deployment = originalDeployment;
+    configuration.jobBatchConcurrency = originalConcurrency;
+  }
+  assert.equal(writtenFiles.length, 0);
+  assert.equal(orchestrationCalls.length, 0);
+  assert.deepEqual(activeDb.events, ['begin', 'commit']);
+});
+
+test('ensureSystemSchedules deletes each uploaded flow once after a commit fault and rethrows (Ruling 4, 11)', async () => {
+  resetActivity();
+  const entry = {
+    type: 'deviceFullSync',
+    customerId: CUSTOMER,
+    jobId: '66666666-6666-4666-8666-666666666666',
+    displayId: 'FULL-001',
+    requestedBy: '77777777-7777-4777-8777-777777777777',
+    correlationId: '88888888-8888-4888-8888-888888888888',
+    batchSize: 500,
+    batchConcurrency: 6,
+    createdOn: '2026-12-13T11:00:00.000Z',
+    schedule: scheduleRow(),
+  };
+  activeDb = database([
+    [
+      'cc.ensure_system_schedules',
+      [{ result: { ready: true, created: [entry] } }],
+    ],
+  ]);
+  activeDb.state.commitError = new Error('commit failed');
+  const configuration = serviceInstance.configuration;
+  const originalDeployment = configuration.deployment;
+  const originalConcurrency = configuration.jobBatchConcurrency;
+  configuration.deployment = {
+    phase: 3,
+    artifacts: { location: '/tmp/artifacts' },
+  };
+  configuration.jobBatchConcurrency = 6;
+  try {
+    await assert.rejects(
+      serviceInstance.ensureSystemSchedules(),
+      /commit failed/,
+    );
+  } finally {
+    configuration.deployment = originalDeployment;
+    configuration.jobBatchConcurrency = originalConcurrency;
+  }
+  assert.deepEqual(activeDb.events, ['begin', 'commit-failed', 'rollback']);
+  assert.deepEqual(
+    orchestrationCalls.map(([name]) => name),
+    ['deployJobFlows', 'putScheduleFlow', 'deleteScheduleFlow'],
+  );
+  assert.equal(
+    orchestrationCalls[2][1],
+    `schedule-${entry.schedule.scheduleId}`,
+  );
+});
+
+test('onApplicationBootstrap logs an ensure fault and does not stop startup (Ruling 11)', async () => {
+  resetActivity();
+  activeDb = scheduleDatabase({
+    error: refusal('job-not-found'),
+  });
+  const configuration = serviceInstance.configuration;
+  const originalDeployment = configuration.deployment;
+  const originalError = console.error;
+  const messages = [];
+  configuration.deployment = {
+    phase: 3,
+    artifacts: { location: '/tmp/artifacts' },
+    services: { kestra: true, applicationDatabase: true },
+  };
+  console.error = (message) => messages.push(String(message));
+  try {
+    await serviceInstance.onApplicationBootstrap();
+  } finally {
+    console.error = originalError;
+    configuration.deployment = originalDeployment;
+  }
+  assert.equal(messages.length, 1);
+  assert.match(messages[0], /^System schedule ensure failed cause=/);
 });

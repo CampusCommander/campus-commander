@@ -75,7 +75,12 @@ async function kestraStub() {
         body,
       };
       requests.push(entry);
-      if (request.method === 'GET') {
+      if (request.method === 'GET' || request.method === 'DELETE') {
+        if (request.url?.includes('delete-fail')) {
+          response.writeHead(500);
+          response.end();
+          return;
+        }
         response.writeHead(404, { 'content-type': 'application/json' });
         response.end('{}');
         return;
@@ -587,4 +592,75 @@ test('withJobConcurrency refuses a flow that holds no concurrency field', async 
     module.withJobConcurrency('    concurrencyLimit: 2\n', 9),
     '    concurrencyLimit: 9\n',
   );
+});
+
+test('putScheduleFlow posts one YAML document and refuses an invalid flow ID', async () => {
+  const stub = await kestraStub();
+  try {
+    const orchestration = await starter(stub);
+    const document = JSON.stringify({
+      id: 'schedule-11111111-1111-4111-8111-111111111111',
+      namespace: 'campus.application',
+    });
+    const id = 'schedule-11111111-1111-4111-8111-111111111111';
+    assert.equal(await orchestration.putScheduleFlow(id, document), id);
+    assert.equal(stub.requests.length, 1);
+    assert.equal(stub.requests[0].method, 'POST');
+    assert.equal(stub.requests[0].url, '/api/v1/main/flows');
+    assert.equal(stub.requests[0].contentType, 'application/x-yaml');
+    assert.equal(stub.requests[0].body, document);
+
+    await assert.rejects(() => orchestration.putScheduleFlow('Bad', document));
+    await assert.rejects(() => orchestration.putScheduleFlow(id, ''));
+    assert.equal(stub.requests.length, 1, 'A refused upload sends no request.');
+  } finally {
+    await stub.close();
+  }
+});
+
+test('deleteScheduleFlow deletes the flow and counts a 404 as deleted', async () => {
+  const stub = await kestraStub();
+  try {
+    const orchestration = await starter(stub);
+    const id = 'schedule-11111111-1111-4111-8111-111111111111';
+    await orchestration.deleteScheduleFlow(id);
+    assert.equal(stub.requests.length, 1);
+    assert.equal(stub.requests[0].method, 'DELETE');
+    assert.equal(
+      stub.requests[0].url,
+      `/api/v1/main/flows/campus.application/${id}`,
+    );
+    await assert.rejects(() => orchestration.deleteScheduleFlow('Bad'));
+    await assert.rejects(() =>
+      orchestration.deleteScheduleFlow('schedule-delete-fail'),
+    );
+  } finally {
+    await stub.close();
+  }
+});
+
+test('deployJobFlows uploads the batch and job flows with the given setting', async () => {
+  const layout = await packagedLayout();
+  const stub = await kestraStub();
+  try {
+    const orchestration = await starter(stub);
+    process.chdir(layout);
+    await orchestration.deployJobFlows(6);
+    const flows = stub.requests.filter(
+      (request) =>
+        request.method === 'POST' && request.url === '/api/v1/main/flows',
+    );
+    assert.equal(flows.length, 2);
+    assert.match(flows[0].body, /^id: job_execution_batch$/m);
+    assert.match(flows[1].body, /^id: job_execution$/m);
+    assert.match(flows[0].body, /^concurrency:\n {2}limit: 6$/m);
+    assert.match(flows[1].body, /^ {4}concurrencyLimit: 6$/m);
+    const before = stub.requests.length;
+    await assert.rejects(() => orchestration.deployJobFlows(0));
+    await assert.rejects(() => orchestration.deployJobFlows(65));
+    assert.equal(stub.requests.length, before);
+  } finally {
+    process.chdir(repo);
+    await stub.close();
+  }
 });

@@ -93,6 +93,56 @@ export class OrchestrationService {
     return true;
   }
 
+  /** One flow ID of the schedule flow table rule (migration 040 `cc.job_schedules`). */
+  private static flowId(id: string): string {
+    if (!/^[a-z][a-z0-9_-]{0,62}$/.test(id))
+      throw new Error('The flow ID is invalid.');
+    return id;
+  }
+
+  /**
+   * Create one schedule flow. Kestra creates a flow from a POST of the whole document; a change
+   * deletes the old flow and posts the new one (Ruling 4). The document is JSON, which is YAML,
+   * and travels as application/x-yaml.
+   */
+  async putScheduleFlow(id: string, document: string) {
+    const flowId = OrchestrationService.flowId(id);
+    if (typeof document !== 'string' || document.length === 0)
+      throw new Error('The flow document is required.');
+    await this.request(
+      '/api/v1/main/flows',
+      'POST',
+      document,
+      'application/x-yaml',
+    );
+    return flowId;
+  }
+
+  /** Delete one schedule flow. A 404 counts as deleted (Ruling 4). */
+  async deleteScheduleFlow(id: string) {
+    const flowId = OrchestrationService.flowId(id);
+    try {
+      await this.request(
+        `/api/v1/main/flows/campus.application/${flowId}`,
+        'DELETE',
+      );
+    } catch (error) {
+      if (!(error instanceof ServiceResponseError) || error.status !== 404)
+        throw error;
+    }
+  }
+
+  /** Upload both generic job flows with the effective "Parallel batches" setting. */
+  async deployJobFlows(batchConcurrency: number) {
+    const limit = z.number().int().min(1).max(64).parse(batchConcurrency);
+    await this.deployFlow(
+      'job-execution-batch.yaml',
+      'job_execution_batch',
+      limit,
+    );
+    await this.deployFlow('job-execution.yaml', 'job_execution', limit);
+  }
+
   /**
    * Create or update one repository flow before each execution. The batch-mode flows take the
    * effective "Parallel batches" setting, because Kestra 1.3.37 accepts a fixed integer in each
