@@ -673,3 +673,34 @@ it('stops the stream and the timers and clears the summary on sign-out', async (
   await flush();
   expect(requestMock).toHaveBeenCalledTimes(reads);
 });
+
+it('clears its expiry timer when the root injector is destroyed', async () => {
+  vi.useFakeTimers();
+  try {
+    const { store } = setup(async () =>
+      Response.json(
+        activity({
+          recent: {
+            count: 1,
+            jobs: [
+              job({
+                displayId: 'UPD-012',
+                status: 'completed',
+                finishedAt: '2026-10-19T11:30:30.000Z',
+              }),
+            ],
+            nextExpiryAt: '2026-10-19T12:00:30.000Z',
+          },
+        }),
+      ),
+    );
+    await flush();
+    expect(store.loaded()).toBe(true);
+    expect(vi.getTimerCount()).toBeGreaterThan(0);
+    // A test file ends and destroys the root injector while the expiry reread waits.
+    TestBed.resetTestingModule();
+    expect(vi.getTimerCount()).toBe(0);
+  } finally {
+    vi.useRealTimers();
+  }
+});

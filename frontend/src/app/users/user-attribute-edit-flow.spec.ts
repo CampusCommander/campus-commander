@@ -212,4 +212,28 @@ describe('the value job observation', () => {
     expect(answer.ok).toBe(false);
     expect(read.mock.calls.length).toBeLessThan(10);
   });
+
+  it('ends its poll sleep and stops reading when the root injector is destroyed', async () => {
+    vi.useFakeTimers();
+    try {
+      const flow = flowService();
+      const read = vi
+        .spyOn(flow, 'readJob')
+        .mockResolvedValue(jobAnswer('running'));
+      const pending = flow.waitForJob('UAT-015', 10, 1000);
+      for (let turn = 0; turn < 10; turn += 1) await Promise.resolve();
+      expect(vi.getTimerCount()).toBeGreaterThan(0);
+      // A test file ends and destroys the root injector while the poll sleep waits.
+      TestBed.resetTestingModule();
+      expect(vi.getTimerCount()).toBe(0);
+      const answer = await pending;
+      expect(answer.ok).toBe(false);
+      expect(read).toHaveBeenCalledTimes(1);
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(read).toHaveBeenCalledTimes(1);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });
