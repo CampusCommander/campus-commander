@@ -1,13 +1,7 @@
--- The item read cache of the new execution model (job execution design sections 9, 10, and 14 slice
--- 10b, rule J17). One J17 table serves both job models: a new-model job writes its rows to
--- cc.job_detail_items with the same columns. This file adds the load rows of the new model and the
--- two functions that load them. The batchResults files stay the record (rule J17), so the load rows
--- only name the execution state of the batch that the item rows were read from.
--- No table, column, or function holds a file body, and no other object of 001 to 046 changes.
+-- The item read cache of the new execution model (design sections 9, 10, slice 10b, rule J17).
+-- The batch files stay the record; this file adds the load rows and the two SECURITY DEFINER loaders.
 
--- Ruling 1. One row per batch of the latest execution, with the state key of the rows that the
--- loader read. The begin function compares this key with the execution state and answers only a
--- changed batch. A newer execution deletes every row of the older one before it loads.
+-- Ruling 1. One load row per batch of the latest execution, with the state key of its items.
 CREATE UNLOGGED TABLE cc.job_execution_detail_loads (
   job_id uuid NOT NULL REFERENCES cc.jobs(job_id) ON DELETE CASCADE,
   batch integer NOT NULL CHECK(batch>=0),
@@ -17,13 +11,9 @@ CREATE UNLOGGED TABLE cc.job_execution_detail_loads (
   PRIMARY KEY(job_id,batch)
 );
 
--- Ruling 7 and scope item 1. The call takes the job's transaction advisory lock, deletes the rows
--- of an older execution, and answers each batch whose state key differs from its load row. The
--- batch count is ceil(target_count/batch_size), and a batch holds the operation numbers of its
--- slice of the jobConfig data. A job without an execution answers no row.
--- A terminal execution has the key `final`, so the loader reads results.json once instead of the
--- batchResults files. A running execution has the status and the attempt of its rows of the
--- state-key steps, so a repeat read of one state reads no file.
+-- Ruling 7 and scope item 1. `ceil(target_count/batch_size)` batches of the latest execution; a
+-- terminal execution has key `final`, a running batch the status and step attempts. Null arguments
+-- refuse 22023, another customer 42501; a job without an execution answers no row.
 CREATE FUNCTION cc.begin_execution_detail_load(p_customer text,p_job uuid,p_steps text[])
 RETURNS TABLE(execution_id uuid,execution_status text,batch integer,first_item integer,
   item_count integer,state text,batch_at text)
@@ -85,11 +75,9 @@ BEGIN
 END;
 $$;
 
--- Ruling 5 and scope item 1. The one writer of a new-model batch. It deletes the item rows of the
--- operation range of the batch, inserts the rows that lie inside that range with the current
--- serial number and OrgUnit path of their device, and upserts the load row. The block answers one
--- refusal code whatever the violated bound, as cc.replace_job_detail_batch does (036 section 10.2
--- step 3), so the loader sees one failure class.
+-- Ruling 5 and scope item 1. The one writer of a new-model batch: replace the operation range of
+-- the batch, take serial_number and org_unit_path from cc.devices, upsert the load row, and answer
+-- one refusal code 22023 for every bound as `cc.replace_job_detail_batch` does.
 CREATE FUNCTION cc.replace_execution_detail_batch(p_job uuid,p_execution uuid,p_batch integer,
   p_state text,p_rows jsonb) RETURNS integer
 LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,cc AS $$
@@ -155,8 +143,7 @@ BEGIN
 END;
 $$;
 
--- Section 10.2 step 5 and ruling 15. The 036 body plus the delete of the job's new load rows, so
--- the expiry removes every row that an item load wrote. The tick call stays unchanged.
+-- Section 10.2 step 5 and ruling 15. The 036 body plus the delete of the new load rows.
 CREATE OR REPLACE FUNCTION cc.expire_job_details() RETURNS integer
 LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,cc AS $$
 DECLARE expired record; removed integer:=0;

@@ -105,9 +105,7 @@ import { translate } from './jobs';
         }),
       inject: [DatabaseService, JobDetailLoader, ConfigurationService],
     },
-    // The item load of a new-model job (design section 9 and slice 10b). The loader opens the job
-    // file store on its first changed batch, so a boot without deployment configuration still
-    // starts the API (module wiring rule).
+    // The item load of a new-model job (slice 10b). The store opens on first use, not at boot.
     {
       provide: JobExecutionItemLoader,
       useFactory: (
@@ -121,9 +119,7 @@ import { translate } from './jobs';
         }),
       inject: [DatabaseService, ConfigurationService],
     },
-    // The detail, the operations page, and Reconcile of a new-model job with an item map entry.
-    // The refresh request of a device builds on its first Reconcile, and its store maps the
-    // database refusal of the scope filter with `translate`.
+    // The detail, operations page, and Reconcile of a new-model job with an item map entry.
     {
       provide: JobExecutionItemReads,
       useFactory: (

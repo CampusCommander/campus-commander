@@ -162,8 +162,7 @@ export class JobRouteSwitch {
       },
     };
     this.batchReconcile = options.batchReconcile;
-    // A caller that routes no new-model item job omits the reads, and every job keeps its released
-    // answer. The module wires them, and a caller that routes such a job passes a double.
+    // A caller that routes no new-model item job omits the reads; the module wires them.
     this.executions = options.executionReads;
     this.itemReads = options.itemReads ?? JOB_EXECUTION_ITEM_READS;
   }

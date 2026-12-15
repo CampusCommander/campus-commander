@@ -26,15 +26,9 @@ import {
 } from './jobs';
 import type { JobExecutionItemLoader } from './job-execution-items';
 
-/**
- * The detail, the operations page, and Reconcile of a new-model job with an item map entry (job
- * execution design sections 9, 10, and 14 slice 10b, rulings 8 and 9). The loader writes the J17
- * rows from the job files first, so every read answers from one table with the same columns as the
- * pipeline reads. Every statement joins `cc.jobs` and applies the customer and `cc.job_visible`,
- * and the visibility read runs before the loader, so a refused caller writes no load row.
- */
+/** The detail, operations page, and Reconcile of a new-model job with an item map entry (slice 10b). */
 
-/** The detail read of the released `Jobs` service, which keeps the slice 10a answer. */
+/** The detail read of `Jobs`, which keeps the slice 10a answer. */
 export interface JobExecutionItemReadsJobs {
   detail(
     session: SessionResponse,
@@ -48,7 +42,7 @@ export interface JobExecutionItemReadsOptions {
   database: JobsDatabase;
   jobs: JobExecutionItemReadsJobs;
   loader: Pick<JobExecutionItemLoader, 'load'>;
-  /** The refresh request of the device family (design 7.2, row `deviceSync`). */
+  /** The device family refresh request (design 7.2). */
   refresh: Pick<EntityRefresh, 'request'>;
 }
 
@@ -84,11 +78,7 @@ const countsSql = `SELECT
   WHERE j.customer_id=$3 AND j.display_id=$4
     AND cc.job_visible($1,$2,$3,j.requested_by)`;
 
-/**
- * One page of the operations, in operation then field order. The shape, the attention filter, and
- * the `numbers` filter repeat `JobDetailReads.operations`; `j.action` replaces the
- * `cc.device_update_jobs` join of the pipeline read.
- */
+/** One page of the operations (ruling 10). `j.action` replaces the pipeline join. */
 const operationsSql = `SELECT d.operation_number,d.field_position,d.entity_id AS device_id,
   d.serial_number,d.org_unit_path,
   d.field,d.baseline_value,d.baseline_value AS field_baseline_value,
@@ -158,11 +148,7 @@ export class JobExecutionItemReads {
     this.refresh = options.refresh;
   }
 
-  /**
-   * The detail of one new-model job: the slice 10a answer, then the J17 counts and the failed and
-   * unknown samples (ruling 8). The three newest samples of each outcome show at most three
-   * operations, as the pipeline samples read them.
-   */
+  /** The detail: slice 10a answer, J17 counts, and the failed and unknown samples (ruling 8). */
   async detail(
     session: SessionResponse,
     customerId: string,
@@ -198,10 +184,7 @@ export class JobExecutionItemReads {
     });
   }
 
-  /**
-   * One page of the operations of one new-model job. The cursor, the page size, the extra row,
-   * the attention filter, and the `numbers` filter answer as the pipeline page does (ruling 10).
-   */
+  /** One page of operations with the pipeline cursor, filters, and page size (ruling 10). */
   async operations(
     session: SessionResponse,
     customerId: string,
@@ -235,13 +218,7 @@ export class JobExecutionItemReads {
     });
   }
 
-  /**
-   * Reconcile one `unknown` operation of a new-model job (ruling 9). The check order and every
-   * refusal repeat `JobBatchReconcile.reconcile`: the read grant, the header and the visibility,
-   * the load, the operation row, the command refusal, the kind grant, and the settled refusal.
-   * Then one `deviceSync` job starts for the one device of the row. The original job, its
-   * execution, its files, and its J17 rows stay unchanged, and the row stays `unknown`.
-   */
+  /** Reconcile one `unknown` operation as one `deviceSync` job for its device (ruling 9). */
   async reconcile(
     session: SessionResponse,
     customerId: string,
@@ -308,10 +285,7 @@ export class JobExecutionItemReads {
     return operation;
   }
 
-  /**
-   * The job row of one visible new-model job. A missing row and a refused caller both answer
-   * `job-not-found`, and this read runs before the loader of every route.
-   */
+  /** The job row of one visible job, read before the loader on every route. */
   private async visibleJob(
     session: SessionResponse,
     customerId: string,

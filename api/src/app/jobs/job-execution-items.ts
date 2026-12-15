@@ -17,55 +17,23 @@ import {
 } from './job-execution-reads';
 import { operationFieldOrder } from './jobs';
 
-/**
- * The item load of a new-model job (job execution design sections 5.5, 5.6, 9, and 14 slice 10b).
- * Rule J17: the API loads the batch files into the temporary PostgreSQL table when a person opens
- * the job, and the files stay the record. The load writes the one `cc.job_detail_items` table with
- * the same columns as the pipeline load, so the detail, the operations page, and Reconcile read one
- * shape.
- *
- * One load runs in one transaction. `cc.begin_execution_detail_load` takes the job lock and answers
- * each batch whose state key moved. The loader reads jobConfig once and, for a terminal execution,
- * `results.json` once; a running execution reads the evidence file of each changed batch. It then
- * writes each batch through `cc.replace_execution_detail_batch` and sets the read time through
- * `cc.finish_job_detail_load`. A fault rolls the load back.
- */
+/** The item load of a new-model job (design 5.5, 5.6, 9, J17 of slice 10b). */
 
-/** The outcome set of `cc.job_detail_items`, as the design section 2.5 columns name it. */
-const OUTCOMES: ReadonlySet<JobBatchOutcome> = new Set<JobBatchOutcome>([
-  'pending',
-  'issued',
-  'succeeded',
-  'failed',
-  'unknown',
-  'skipped',
-  'expired',
-  'cancelled',
-]);
-
-/** The item kind of one job type (ruling 2). */
 export type JobExecutionItemKind = 'update' | 'status' | 'command';
 
-/** One evidence source of a running batch, in reading order (ruling 2). */
 export type JobExecutionEvidence =
   | { readonly file: JobStepName }
   | { readonly newestRound: JobStepName };
 
 /** One entry of the item read map (ruling 2). */
 export interface JobExecutionItemRead {
-  /** The item kind of the type. */
   readonly kind: JobExecutionItemKind;
-  /** The steps of the state key, in order. Their attempts form the running key. */
+  /** The steps of the state key, in order. */
   readonly steps: readonly JobStepName[];
-  /** The evidence of a running batch, in reading order. */
   readonly evidence: readonly JobExecutionEvidence[];
 }
 
-/**
- * The item read map of this slice (ruling 2). A type without an entry keeps the answers of
- * `de5b6fcc` on every route, because the route switch sends it to the released read. Each family
- * card adds its own entry. The functions take the map as a parameter, so a test passes its own.
- */
+/** The item read map of this slice (ruling 2). A type without an entry keeps the released answer. */
 export const JOB_EXECUTION_ITEM_READS: Readonly<
   Record<string, JobExecutionItemRead>
 > = Object.freeze({
@@ -103,7 +71,6 @@ const STATUS_REQUESTS: Readonly<Record<string, string>> = Object.freeze({
   deprovision: 'DEPROVISIONED',
 });
 
-/** One query result, as the loader uses it. */
 export interface JobExecutionItemQueryResult {
   rows: Record<string, unknown>[];
 }
@@ -116,28 +83,21 @@ export type JobExecutionItemTransaction = <T>(
 
 export interface JobExecutionItemLoaderOptions {
   transaction: JobExecutionItemTransaction;
-  /** The storage root of design 5.1 (`config.artifacts.location`). */
   location: string;
-  /** The job file store factory, as `JobsService` takes it. It runs on first use. */
   store: (location: string) => Promise<JobFileStore>;
-  /** The type read map. The production map is the default, so a test passes its own entry. */
   reads?: Readonly<Record<string, JobExecutionItemRead>>;
 }
 
-/** One answer row of `cc.begin_execution_detail_load` (scope item 1). */
 export interface ChangedExecutionBatch {
   executionId: string;
   executionStatus: string;
   batch: number;
   firstItem: number;
   itemCount: number;
-  /** The state key of the batch: `final`, or the status and attempts of the state-key steps. */
   state: string;
-  /** The batch time in UTC text, with microseconds. */
   batchAt: string;
 }
 
-/** One row of `cc.job_detail_items`, as the loader passes it to `replace`. */
 export interface ExecutionItemRow {
   operationNumber: number;
   fieldPosition: number;
@@ -159,19 +119,15 @@ export interface ExecutionItemRow {
   commandExecutedAt: string | null;
 }
 
-/** The work of one load. */
 export interface JobExecutionItemLoadResult {
   jobId: string;
-  /** The execution whose rows this load wrote, or null for a job without an execution. */
   executionId: string | null;
   batches: number;
   rows: number;
 }
 
-/** One item of the jobConfig data, in the shape that its kind writes (design 5.3). */
 interface ConfigItem {
   deviceId: string;
-  /** The field rows of an update item, in contract order. Another kind holds null. */
   fields:
     | readonly {
         field: string;
@@ -179,23 +135,19 @@ interface ConfigItem {
         requested: string | null;
       }[]
     | null;
-  /** The cached status of a status item. Another kind holds null. */
   statusBefore: string | null;
 }
 
-/** The jobConfig facts that the load reads. */
 interface JobConfigItems {
   items: readonly ConfigItem[];
 }
 
-/** One parsed entry of a result file, keyed by its device. */
 interface ResultEntry {
   deviceId: string;
   kind: 'success' | 'failure' | 'issued';
   values: Record<string, unknown>;
 }
 
-/** The entries of one result file, by device ID. A later entry of the same device wins. */
 type ResultIndex = ReadonlyMap<string, ResultEntry>;
 
 const EMPTY_INDEX: ResultIndex = new Map();
@@ -217,20 +169,17 @@ const configSchema = z.object({
   data: z.object({ devices: z.array(z.unknown()).max(1_000_000) }),
 });
 
-/** The field entry of one update item. */
 const fieldValueSchema = z.strictObject({
   before: z.string().max(4096).nullable(),
   requested: z.string().max(4096).nullable(),
 });
 
-/** The inner object of one status item. */
 const statusValueSchema = z.strictObject({
   status: z.strictObject({ before: z.string().max(4096).nullable() }),
 });
 
 const timestampSchema = z.iso.datetime({ offset: true });
 
-/** One entry of a result file, exactly one device and one value object. */
 function entryOf(value: unknown, kind: ResultEntry['kind']): ResultEntry {
   if (!isRecord(value))
     return invalid('The job result entry is not an object.');
@@ -288,7 +237,6 @@ function entryOf(value: unknown, kind: ResultEntry['kind']): ResultEntry {
   return { deviceId, kind, values: inner };
 }
 
-/** Index the entries of one result document. A missing array holds no entry. */
 function indexOf(document: unknown): ResultIndex {
   if (!isRecord(document))
     return invalid('The job result file is not an object.');
@@ -315,10 +263,7 @@ function indexOf(document: unknown): ResultIndex {
   return index;
 }
 
-/**
- * The attempt of one state-key step in a batch key. The key holds the execution status and each
- * step of the state key, for example `running|updateApiData=3,verifyApiData=-`.
- */
+/** The attempt of one step in a state key such as `running|updateApiData=3,verifyApiData=-`. */
 export function attemptOf(state: string, step: string): number | null {
   const separator = state.indexOf('|');
   if (separator < 0) return null;
@@ -332,7 +277,6 @@ export function attemptOf(state: string, step: string): number | null {
   return null;
 }
 
-/** The field position of one update field, at its contract order (design addendum section 1). */
 function fieldPositionOf(field: string): number {
   const position = operationFieldOrder.indexOf(
     field as (typeof operationFieldOrder)[number],
@@ -344,7 +288,6 @@ function fieldPositionOf(field: string): number {
   return position + 1;
 }
 
-/** One item of the jobConfig data, in the shape of its kind. */
 function configItemOf(value: unknown, kind: JobExecutionItemKind): ConfigItem {
   if (!isRecord(value)) return invalid('The job config item is not an object.');
   const [deviceId, ...rest] = Object.keys(value);
@@ -388,7 +331,6 @@ function configItemOf(value: unknown, kind: JobExecutionItemKind): ConfigItem {
   return { deviceId, fields, statusBefore: null };
 }
 
-/** The parsed jobConfig of one load. */
 function jobConfigItemsOf(
   document: unknown,
   type: string,
@@ -432,7 +374,6 @@ function outcomeOf(
   return 'failed';
 }
 
-/** A string value of one entry, or null. */
 function textOf(entry: ResultEntry | undefined, key: string): string | null {
   const value = entry?.values[key];
   return typeof value === 'string' ? value : null;
@@ -453,20 +394,14 @@ export class JobExecutionItemLoader {
     this.reads = options.reads ?? JOB_EXECUTION_ITEM_READS;
   }
 
-  /**
-   * The item read map entry of one job row, or undefined for a type without an entry. The route
-   * switch sends only a type with an entry to the new reads (ruling 11).
-   */
+  /** The item read map entry of one job row, or undefined for a type without an entry. */
   readOf(job: Record<string, unknown>): JobExecutionItemRead | undefined {
     if (job['type'] === null || job['type'] === undefined) return undefined;
     const type = String(job['type']);
     return Object.hasOwn(this.reads, type) ? this.reads[type] : undefined;
   }
 
-  /**
-   * Load every changed batch of one visible job. The caller checks the job visibility first, so a
-   * refused caller never reaches the loader and writes no load row.
-   */
+  /** Load every changed batch of one visible job. One transaction rolls back on any fault. */
   async load(
     customerId: string,
     job: Record<string, unknown>,
@@ -591,10 +526,7 @@ export class JobExecutionItemLoader {
     ]);
   }
 
-  /**
-   * `results.json` of one terminal execution, read once under the write cap (ruling 4). A missing
-   * or malformed file answers 503 through the load above.
-   */
+  /** `results.json` of one terminal execution, read once under the write cap (ruling 4). */
   private async readResults(
     store: JobFileStore,
     jobId: string,
@@ -694,8 +626,6 @@ export class JobExecutionItemLoader {
         return invalid('The job config holds no item of the operation.');
       const entry = index.get(item.deviceId);
       const outcome = outcomeOf(entry, results !== null);
-      if (!OUTCOMES.has(outcome))
-        return invalid(`The batch outcome ${String(outcome)} is unknown.`);
       const base = {
         operationNumber: operation,
         entityId: item.deviceId,
