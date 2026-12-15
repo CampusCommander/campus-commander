@@ -63,6 +63,46 @@ args=("$@")
 cmd="${args[0]:-}"
 sub="${args[1]:-}"
 
+# Docker Desktop can keep a container's published host port bound for a moment
+# after `docker rm`. A fixture that removes a container and immediately starts
+# its replacement on the same port then fails to bind. Record the removed
+# container's published ports and wait (bounded) until they leave the listener
+# table before returning from `rm`.
+published_ports=()
+collect_published_ports() {
+  local value mapping port
+  for value in "$@"; do
+    case "$value" in -*) continue ;; esac
+    while IFS= read -r mapping; do
+      [ -n "$mapping" ] || continue
+      port="${mapping##*:}"
+      case "$port" in ''|*[!0-9]*) continue ;; esac
+      published_ports+=("$port")
+    done < <("$real" port "$value" 2>/dev/null || true)
+  done
+}
+
+wait_for_published_ports() {
+  [ "${#published_ports[@]}" -gt 0 ] || return 0
+  local deadline busy port
+  deadline=$((SECONDS + 15))
+  while :; do
+    busy=0
+    for port in "${published_ports[@]}"; do
+      if ss -ltnH "sport = :${port}" 2>/dev/null | grep -q .; then
+        busy=1
+        break
+      fi
+    done
+    [ "$busy" = "0" ] && return 0
+    if [ "$SECONDS" -ge "$deadline" ]; then
+      echo "cc docker shim: published ports still busy after rm: ${published_ports[*]}" >&2
+      return 0
+    fi
+    sleep 0.2
+  done
+}
+
 # The fixture registry image starts an unused debug server on a fixed port 5001.
 # On this PC a Firebase emulator owns 127.0.0.1:5001, and a host-network
 # registry cannot bind it, so the registry exits. Disable that listener for the
@@ -78,9 +118,23 @@ case "$cmd" in
   run|create)
     exec "$real" "$cmd" "${labels[@]}" "${run_extra[@]}" "${args[@]:1}"
     ;;
+  rm)
+    collect_published_ports "${args[@]:1}"
+    "$real" "$@"
+    rm_status=$?
+    wait_for_published_ports
+    exit "$rm_status"
+    ;;
   container)
     if [ "$sub" = "run" ] || [ "$sub" = "create" ]; then
       exec "$real" container "$sub" "${labels[@]}" "${run_extra[@]}" "${args[@]:2}"
+    fi
+    if [ "$sub" = "rm" ]; then
+      collect_published_ports "${args[@]:2}"
+      "$real" "$@"
+      rm_status=$?
+      wait_for_published_ports
+      exit "$rm_status"
     fi
     exec "$real" "$@"
     ;;
@@ -141,6 +195,10 @@ case "$cmd" in
             fi
           fi
           index=$((index + 2))
+          ;;
+        --project-name=*)
+          printf '%s\n' "${current#--project-name=}" >> "$state/compose-projects"
+          index=$((index + 1))
           ;;
         --*=*|-*)
           index=$((index + 1))

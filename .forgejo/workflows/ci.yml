@@ -5,22 +5,36 @@
 #   Its containerd image store is present (`io.containerd.snapshotter.v1`); the build steps do
 #   not depend on docker/setup-docker-action.
 # - Every job exports CI=true and TZ=UTC to match the GitHub-hosted Ubuntu runner.
-#   This host runs US Eastern. `users-drill-through.spec.ts` measures the ninth grid row against
-#   the horizontal scrollbar: in US Eastern it reports nameBottom 856.08 > scrollTop 821.08
-#   (35 px over), and at TZ=UTC the same spec passes. The commit does not change the result;
-#   the timezone does, at both c91c96cb and 9f185fe3.
+#   `users-drill-through.spec.ts` derives its status-bar date from the real clock
+#   (`observedAt = now - 2h`, rendered as `MMM d, h:mm a`). When that text widens
+#   (two-digit hour), the status bar wraps to a second line and shrinks the grid
+#   viewport: row 9 ends at nameBottom 856.08 over scrollTop 821.08. At TZ=UTC the
+#   spec passes while the observed hour is one digit (03:00-11:59 UTC) and fails in
+#   the rest of the day (12:00-02:59 UTC). Run 22 at 00:02 UTC failed with those
+#   numbers; a local run at 12:03 UTC reproduced them, and the same run with
+#   TZ=America/New_York passed. The US Eastern environment failed the other way at
+#   18:44 UTC. No timezone makes the spec pass all day. The fixture and product CSS
+#   fix is outside this card's scope (eng-lead ruling, 2026-12-14, routed separately).
+# - Nx shares its local cache across checkouts on this PC (`~/.nx/<workspace id>/cache`).
+#   Run 19's browser job replayed a previous run's cached e2e result (1 of 3 tasks hit)
+#   instead of executing the suite. Each job gets a fresh NX_CACHE_DIRECTORY under
+#   RUNNER_TEMP, so every job executes its targets as on a fresh GitHub runner.
 # - Checkout fetches the triggered branch, then detaches at the event SHA (`GITHUB_SHA`).
 #   A queued run on a branch that has since moved forward still builds its own event commit.
 #   Forgejo refuses `git fetch <sha>`, so the branch fetch supplies the history and the
 #   checkout selects the immutable commit. A force-push that drops the event commit fails
 #   checkout with an explicit message.
-# - Ownership: each job installs `.forgejo/ci/docker-shim.sh` as `docker` ahead of the real
-#   binary. The shim labels containers, networks, volumes, and built images with
-#   cc.card, cc.ci_run, and cc.ci_job. Compose ignores CLI labels, so for `up`, `create`,
-#   and `run` the shim renders the resolved model and adds a generated override file that
-#   labels every service, volume, and network. The `if: always()` Cleanup step runs
-#   `.forgejo/ci/cleanup.sh`, which removes containers, Compose projects, networks, volumes,
-#   and owned images by this run and job, then prints whatever is left.
+# - Ownership: each job installs `.forgejo/workflows/ci/docker-shim.sh` as `docker` ahead
+#   of the real binary. The shim labels containers, networks, volumes, and built images
+#   with cc.card, cc.ci_run, and cc.ci_job. Compose ignores CLI labels, so for `up`,
+#   `create`, and `run` the shim renders the resolved model and adds a generated override
+#   file that labels every service, volume, and network. The `if: always()` Cleanup step
+#   runs `.forgejo/workflows/ci/cleanup.sh`, which removes containers, Compose projects,
+#   networks, volumes, and owned images by this run and job, then prints whatever is left.
+#   Docker Desktop can hold a published host port briefly after `docker rm`. Run 20's
+#   auth-image-integration failed to rebind its own Kestra port (127.0.0.1:37635) right
+#   after removing that container. The shim waits (bounded) for a removed container's
+#   published ports to leave the listener table before it returns.
 # - Application images: deployment/images/build.mjs tags campus-commander/{api,frontend,worker}:cc-6
 #   in daemon-global tags. The shim rewrites those three tags to cc-6-r<run id> and the
 #   application-integration job passes the matching CC_AUTH_*_IMAGE references, so a
@@ -92,10 +106,12 @@ jobs:
         run: |
           set -euo pipefail
           echo "$HOME/.nvm/versions/node/v24.19.0/bin" >> "$GITHUB_PATH"
+          nx_cache="$(mktemp -d "${RUNNER_TEMP}/nx-cache.XXXXXX")"
+          echo "NX_CACHE_DIRECTORY=$nx_cache" >> "$GITHUB_ENV"
           mkdir -p "$RUNNER_TEMP/cc-bin" "$RUNNER_TEMP/cc-ci-state-${GITHUB_RUN_ID}-${CC_CI_JOB}"
-          install -m 700 .forgejo/ci/docker-shim.sh "$RUNNER_TEMP/cc-bin/docker"
-          install -m 700 .forgejo/ci/cleanup.sh "$RUNNER_TEMP/cc-bin/cleanup.sh"
-          install -m 600 .forgejo/ci/compose-labels.mjs "$RUNNER_TEMP/cc-bin/compose-labels.mjs"
+          install -m 700 .forgejo/workflows/ci/docker-shim.sh "$RUNNER_TEMP/cc-bin/docker"
+          install -m 700 .forgejo/workflows/ci/cleanup.sh "$RUNNER_TEMP/cc-bin/cleanup.sh"
+          install -m 600 .forgejo/workflows/ci/compose-labels.mjs "$RUNNER_TEMP/cc-bin/compose-labels.mjs"
           echo "CC_CI_STATE=$RUNNER_TEMP/cc-ci-state-${GITHUB_RUN_ID}-${CC_CI_JOB}" >> "$GITHUB_ENV"
           echo "CC_CI_CLEANUP=$RUNNER_TEMP/cc-bin/cleanup.sh" >> "$GITHUB_ENV"
           echo "$RUNNER_TEMP/cc-bin" >> "$GITHUB_PATH"
@@ -189,10 +205,12 @@ jobs:
         run: |
           set -euo pipefail
           echo "$HOME/.nvm/versions/node/v24.19.0/bin" >> "$GITHUB_PATH"
+          nx_cache="$(mktemp -d "${RUNNER_TEMP}/nx-cache.XXXXXX")"
+          echo "NX_CACHE_DIRECTORY=$nx_cache" >> "$GITHUB_ENV"
           mkdir -p "$RUNNER_TEMP/cc-bin" "$RUNNER_TEMP/cc-ci-state-${GITHUB_RUN_ID}-${CC_CI_JOB}"
-          install -m 700 .forgejo/ci/docker-shim.sh "$RUNNER_TEMP/cc-bin/docker"
-          install -m 700 .forgejo/ci/cleanup.sh "$RUNNER_TEMP/cc-bin/cleanup.sh"
-          install -m 600 .forgejo/ci/compose-labels.mjs "$RUNNER_TEMP/cc-bin/compose-labels.mjs"
+          install -m 700 .forgejo/workflows/ci/docker-shim.sh "$RUNNER_TEMP/cc-bin/docker"
+          install -m 700 .forgejo/workflows/ci/cleanup.sh "$RUNNER_TEMP/cc-bin/cleanup.sh"
+          install -m 600 .forgejo/workflows/ci/compose-labels.mjs "$RUNNER_TEMP/cc-bin/compose-labels.mjs"
           echo "CC_CI_STATE=$RUNNER_TEMP/cc-ci-state-${GITHUB_RUN_ID}-${CC_CI_JOB}" >> "$GITHUB_ENV"
           echo "CC_CI_CLEANUP=$RUNNER_TEMP/cc-bin/cleanup.sh" >> "$GITHUB_ENV"
           echo "$RUNNER_TEMP/cc-bin" >> "$GITHUB_PATH"
@@ -286,10 +304,12 @@ jobs:
         run: |
           set -euo pipefail
           echo "$HOME/.nvm/versions/node/v24.19.0/bin" >> "$GITHUB_PATH"
+          nx_cache="$(mktemp -d "${RUNNER_TEMP}/nx-cache.XXXXXX")"
+          echo "NX_CACHE_DIRECTORY=$nx_cache" >> "$GITHUB_ENV"
           mkdir -p "$RUNNER_TEMP/cc-bin" "$RUNNER_TEMP/cc-ci-state-${GITHUB_RUN_ID}-${CC_CI_JOB}"
-          install -m 700 .forgejo/ci/docker-shim.sh "$RUNNER_TEMP/cc-bin/docker"
-          install -m 700 .forgejo/ci/cleanup.sh "$RUNNER_TEMP/cc-bin/cleanup.sh"
-          install -m 600 .forgejo/ci/compose-labels.mjs "$RUNNER_TEMP/cc-bin/compose-labels.mjs"
+          install -m 700 .forgejo/workflows/ci/docker-shim.sh "$RUNNER_TEMP/cc-bin/docker"
+          install -m 700 .forgejo/workflows/ci/cleanup.sh "$RUNNER_TEMP/cc-bin/cleanup.sh"
+          install -m 600 .forgejo/workflows/ci/compose-labels.mjs "$RUNNER_TEMP/cc-bin/compose-labels.mjs"
           echo "CC_CI_STATE=$RUNNER_TEMP/cc-ci-state-${GITHUB_RUN_ID}-${CC_CI_JOB}" >> "$GITHUB_ENV"
           echo "CC_CI_CLEANUP=$RUNNER_TEMP/cc-bin/cleanup.sh" >> "$GITHUB_ENV"
           echo "$RUNNER_TEMP/cc-bin" >> "$GITHUB_PATH"
@@ -382,10 +402,12 @@ jobs:
         run: |
           set -euo pipefail
           echo "$HOME/.nvm/versions/node/v24.19.0/bin" >> "$GITHUB_PATH"
+          nx_cache="$(mktemp -d "${RUNNER_TEMP}/nx-cache.XXXXXX")"
+          echo "NX_CACHE_DIRECTORY=$nx_cache" >> "$GITHUB_ENV"
           mkdir -p "$RUNNER_TEMP/cc-bin" "$RUNNER_TEMP/cc-ci-state-${GITHUB_RUN_ID}-${CC_CI_JOB}"
-          install -m 700 .forgejo/ci/docker-shim.sh "$RUNNER_TEMP/cc-bin/docker"
-          install -m 700 .forgejo/ci/cleanup.sh "$RUNNER_TEMP/cc-bin/cleanup.sh"
-          install -m 600 .forgejo/ci/compose-labels.mjs "$RUNNER_TEMP/cc-bin/compose-labels.mjs"
+          install -m 700 .forgejo/workflows/ci/docker-shim.sh "$RUNNER_TEMP/cc-bin/docker"
+          install -m 700 .forgejo/workflows/ci/cleanup.sh "$RUNNER_TEMP/cc-bin/cleanup.sh"
+          install -m 600 .forgejo/workflows/ci/compose-labels.mjs "$RUNNER_TEMP/cc-bin/compose-labels.mjs"
           echo "CC_CI_STATE=$RUNNER_TEMP/cc-ci-state-${GITHUB_RUN_ID}-${CC_CI_JOB}" >> "$GITHUB_ENV"
           echo "CC_CI_CLEANUP=$RUNNER_TEMP/cc-bin/cleanup.sh" >> "$GITHUB_ENV"
           echo "$RUNNER_TEMP/cc-bin" >> "$GITHUB_PATH"
