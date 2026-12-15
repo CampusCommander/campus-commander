@@ -25,7 +25,7 @@ import { createDirectorySyncJobTypes } from './directory-sync-job-types.ts';
 
 const FILE_BYTES = 1_000_000;
 
-const CUSTOMER_ID = 'C01zcarnq';
+const CUSTOMER_ID = 'C0123456';
 const STAMP = '2026-12-15T10:00:00.123456+00:00';
 const ACTOR_ID = '44444444-4444-4444-8444-444444444444';
 const CREDENTIAL = {
