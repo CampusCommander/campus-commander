@@ -252,20 +252,6 @@ export async function qualifyAccessTiming({
             )
           ).rows
         : [],
-      device:
-        (
-          await sql(
-            'SELECT follow_up_by,follow_up_after::text AS follow_up_after FROM cc.device_sync_state WHERE customer_id=$1',
-            [customer],
-          )
-        ).rows[0] ?? null,
-      user:
-        (
-          await sql(
-            'SELECT follow_up_by,follow_up_after::text AS follow_up_after FROM cc.user_sync_state WHERE customer_id=$1',
-            [customer],
-          )
-        ).rows[0] ?? null,
     };
   };
   const saved = await shared();
@@ -749,38 +735,12 @@ export async function qualifyAccessTiming({
         'DELETE FROM cc.application_access_changes WHERE actor_id=ANY($1::uuid[])',
         [principals],
       );
-      // The saves above requested follow-up syncs naming a person. Clear both marks before the
-      // person rows go, then restore or remove the state rows that the earlier suites left.
-      await sql(
-        'UPDATE cc.device_sync_state SET follow_up_by=NULL,follow_up_after=NULL WHERE customer_id=$1',
-        [customer],
-      );
-      await sql(
-        'UPDATE cc.user_sync_state SET follow_up_by=NULL,follow_up_after=NULL WHERE customer_id=$1',
-        [customer],
-      );
+      // The saves above no longer request a follow-up sync, so no mark names a person and the state
+      // rows of the earlier suites stay as they are.
       await sql(
         'DELETE FROM cc.application_principals WHERE id=ANY($1::uuid[])',
         [principals],
       );
-      if (saved.device)
-        await sql(
-          'UPDATE cc.device_sync_state SET follow_up_by=$2,follow_up_after=$3::timestamptz WHERE customer_id=$1',
-          [customer, saved.device.follow_up_by, saved.device.follow_up_after],
-        );
-      else
-        await sql('DELETE FROM cc.device_sync_state WHERE customer_id=$1', [
-          customer,
-        ]);
-      if (saved.user)
-        await sql(
-          'UPDATE cc.user_sync_state SET follow_up_by=$2,follow_up_after=$3::timestamptz WHERE customer_id=$1',
-          [customer, saved.user.follow_up_by, saved.user.follow_up_after],
-        );
-      else
-        await sql('DELETE FROM cc.user_sync_state WHERE customer_id=$1', [
-          customer,
-        ]);
       // The tree and its hierarchy, with the timestamps that the snapshot read as text.
       await sql('DELETE FROM cc.org_units WHERE customer_id=$1', [customer]);
       for (const item of saved.units)
