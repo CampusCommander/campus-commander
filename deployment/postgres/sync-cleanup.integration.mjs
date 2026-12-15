@@ -434,7 +434,7 @@ export async function qualifySyncCleanup({
         await sql.query(
           `INSERT INTO cc.jobs(job_id,display_id,customer_id,kind,scope_kind,status,
              requested_by,generation,target_count,correlation_id,created_at)
-           VALUES($1,'REF-001',$2,'inventory-refresh','all-devices','running',$3,1,NULL,$4,
+           VALUES($1,'REF-001',$2,'inventory-refresh','devices','running',$3,1,NULL,$4,
              clock_timestamp()-interval '2 hours')`,
           [job, customer, principal, randomUUID()],
         );
