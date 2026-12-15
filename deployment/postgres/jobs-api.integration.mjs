@@ -147,15 +147,20 @@ export async function qualifyJobsApi({ runtime, migrator, issuer }) {
       [principals.length ? principals : [randomUUID()]],
     );
     await migrator.query(
-      `UPDATE cc.device_sync_state SET sync_id=NULL,sync_actor=NULL,sync_generation=NULL,sync_attempt=NULL,
-        sync_expires_at=NULL,failure=NULL,failure_requested_by=NULL,telemetry_failure=NULL,
+      `UPDATE cc.device_sync_state SET failure=NULL,failure_requested_by=NULL,telemetry_failure=NULL,
         telemetry_failure_requested_by=NULL WHERE customer_id=$1`,
       [customer],
     );
-    // A user lease of an earlier check names a job that this reset removes, so it clears here.
     await migrator.query(
-      `UPDATE cc.user_sync_state SET sync_id=NULL,sync_actor=NULL,sync_generation=NULL,sync_attempt=NULL,
-        sync_expires_at=NULL,failure=NULL,failure_requested_by=NULL,checked_at=NULL WHERE customer_id=$1`,
+      `UPDATE cc.user_sync_state SET failure=NULL,failure_requested_by=NULL,checked_at=NULL WHERE customer_id=$1`,
+      [customer],
+    );
+    await migrator.query(
+      'INSERT INTO cc.device_sync_state(customer_id) VALUES($1) ON CONFLICT(customer_id) DO NOTHING',
+      [customer],
+    );
+    await migrator.query(
+      'INSERT INTO cc.user_sync_state(customer_id) VALUES($1) ON CONFLICT(customer_id) DO NOTHING',
       [customer],
     );
   };
@@ -662,27 +667,35 @@ export async function qualifyJobsApi({ runtime, migrator, issuer }) {
         await reset();
         const refreshId = randomUUID();
         await statement(
-          'SELECT cc.create_entity_sync_job($1,$2,$3,$4,$5,$6,$7,$8)',
+          'SELECT cc.create_job($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)',
           [
             owner,
             1,
             customer,
-            'device',
-            JSON.stringify(['d1', 'd2']),
-            100,
             refreshId,
+            'deviceSync',
+            'job_execution',
+            2,
+            null,
             randomUUID(),
+            null,
+            null,
           ],
         );
         const syncId = randomUUID();
-        await statement('SELECT cc.request_device_sync($1,$2,$3,$4,$5,$6)', [
-          owner,
-          1,
-          customer,
-          generation,
-          syncId,
-          randomUUID(),
-        ]);
+        await statement(
+          'SELECT cc.create_full_sync_job($1,$2,$3,$4,$5,$6,$7,$8)',
+          [
+            owner,
+            1,
+            customer,
+            syncId,
+            'deviceFullSync',
+            'job_execution',
+            randomUUID(),
+            null,
+          ],
+        );
         const page = await jobs.list(
           auditorSession,
           customer,
@@ -700,7 +713,7 @@ export async function qualifyJobsApi({ runtime, migrator, issuer }) {
         assert.equal(fullSync.scope.kind, 'all-devices');
         assert.equal(fullSync.progress.total, null);
         assert.equal(fullSync.progress.pending, null);
-        assert.equal(fullSync.status, 'running');
+        assert.equal(fullSync.status, 'accepted');
         const detail = await jobs.detail(
           auditorSession,
           customer,
@@ -708,13 +721,6 @@ export async function qualifyJobsApi({ runtime, migrator, issuer }) {
         );
         assert.equal(detail.confirmedBy, null);
         assert.deepEqual(detail.latestActivity.failed.operations, []);
-        await statement('SELECT cc.abandon_device_sync($1,$2,$3,$4,$5)', [
-          owner,
-          1,
-          customer,
-          syncId,
-          'orchestration-unavailable',
-        ]);
       },
     );
 
@@ -731,41 +737,52 @@ export async function qualifyJobsApi({ runtime, migrator, issuer }) {
         ]);
         const refreshId = randomUUID();
         const refresh = await statement(
-          'SELECT cc.create_entity_sync_job($1,$2,$3,$4,$5,$6,$7,$8) AS result',
+          'SELECT cc.create_job($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) AS result',
           [
             userReader,
             1,
             customer,
-            'user',
-            JSON.stringify(['user-1', 'user-2', 'user-3', 'user-4']),
-            100,
             refreshId,
+            'userSync',
+            'job_execution',
+            4,
+            null,
             randomUUID(),
+            null,
+            null,
           ],
         );
-        assert.equal(refresh[0].result.entityType, 'user');
+        assert.ok(refresh[0].result.jobId);
         const syncId = randomUUID();
-        await statement('SELECT cc.request_user_sync($1,$2,$3,$4,$5,$6)', [
-          userReader,
-          1,
-          customer,
-          generation,
-          syncId,
-          randomUUID(),
-        ]);
+        await statement(
+          'SELECT cc.create_full_sync_job($1,$2,$3,$4,$5,$6,$7,$8)',
+          [
+            userReader,
+            1,
+            customer,
+            syncId,
+            'userFullSync',
+            'job_execution',
+            randomUUID(),
+            null,
+          ],
+        );
         // A device refresh beside the two user jobs keeps the device entity type.
         const deviceId = randomUUID();
         await statement(
-          'SELECT cc.create_entity_sync_job($1,$2,$3,$4,$5,$6,$7,$8)',
+          'SELECT cc.create_job($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)',
           [
             owner,
             1,
             customer,
-            'device',
-            JSON.stringify(['device-1']),
-            100,
             deviceId,
+            'deviceSync',
+            'job_execution',
+            1,
+            null,
             randomUUID(),
+            null,
+            null,
           ],
         );
         const stored = await admin(
@@ -815,111 +832,8 @@ export async function qualifyJobsApi({ runtime, migrator, issuer }) {
           await ids(['user', 'device']),
           [refreshId, syncId, deviceId].sort(),
         );
-        await statement('SELECT cc.abandon_user_sync($1,$2,$3,$4,$5)', [
-          userReader,
-          1,
-          customer,
-          syncId,
-          'orchestration-unavailable',
-        ]);
       },
     );
-
-    await check(
-      'an empty inventory finishes completed with 0 devices',
-      async () => {
-        await reset();
-        const syncId = randomUUID();
-        const attempt = randomUUID();
-        await statement('SELECT cc.request_device_sync($1,$2,$3,$4,$5,$6)', [
-          owner,
-          1,
-          customer,
-          generation,
-          syncId,
-          randomUUID(),
-        ]);
-        await statement('SELECT cc.claim_device_sync($1,$2,$3)', [
-          customer,
-          syncId,
-          attempt,
-        ]);
-        await statement('SELECT cc.finish_device_sync($1,$2,$3,$4,$5)', [
-          customer,
-          syncId,
-          attempt,
-          null,
-          null,
-        ]);
-        const job = await adminRow('SELECT * FROM cc.jobs WHERE job_id=$1', [
-          syncId,
-        ]);
-        assert.equal(job.status, 'completed');
-        assert.equal(job.target_count, 0);
-        const detail = await jobs.detail(
-          auditorSession,
-          customer,
-          job.display_id,
-        );
-        assert.equal(detail.progress.total, 0);
-        assert.equal(detail.progress.pending, 0);
-      },
-    );
-
-    await check('a large inventory shows its full count', async () => {
-      await reset();
-      const syncId = randomUUID();
-      const attempt = randomUUID();
-      await statement('SELECT cc.request_device_sync($1,$2,$3,$4,$5,$6)', [
-        owner,
-        1,
-        customer,
-        generation,
-        syncId,
-        randomUUID(),
-      ]);
-      await statement('SELECT cc.claim_device_sync($1,$2,$3)', [
-        customer,
-        syncId,
-        attempt,
-      ]);
-      for (let start = 1; start <= 1001; start += 1000) {
-        const devices = Array.from(
-          { length: Math.min(1000, 1001 - start + 1) },
-          (_, index) => ({
-            deviceId: `bulk-${start + index}`,
-            serialNumber: `SN-${start + index}`,
-            orgUnitPath: '/School A',
-            status: 'ACTIVE',
-          }),
-        );
-        await statement('SELECT cc.stage_devices($1,$2,$3,$4)', [
-          customer,
-          syncId,
-          attempt,
-          JSON.stringify(devices),
-        ]);
-      }
-      await statement('SELECT cc.finish_device_sync($1,$2,$3,$4,$5)', [
-        customer,
-        syncId,
-        attempt,
-        null,
-        null,
-      ]);
-      const job = await adminRow('SELECT * FROM cc.jobs WHERE job_id=$1', [
-        syncId,
-      ]);
-      assert.equal(job.target_count, 1001);
-      assert.equal(job.status, 'completed');
-      const detail = await jobs.detail(
-        auditorSession,
-        customer,
-        job.display_id,
-      );
-      assert.equal(detail.progress.total, 1001);
-      assert.equal(detail.progress.succeeded, 1001);
-    });
 
     await check(
       'the list sorts by created time and display ID, and the keyset is stable',
@@ -1891,16 +1805,19 @@ export async function qualifyJobsApi({ runtime, migrator, issuer }) {
         await reset();
         const refreshId = randomUUID();
         await statement(
-          'SELECT cc.create_entity_sync_job($1,$2,$3,$4,$5,$6,$7,$8)',
+          'SELECT cc.create_job($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)',
           [
             owner,
             1,
             customer,
-            'device',
-            JSON.stringify(['d1']),
-            100,
             refreshId,
+            'deviceSync',
+            'job_execution',
+            1,
+            null,
             randomUUID(),
+            null,
+            null,
           ],
         );
         const job = await adminRow('SELECT * FROM cc.jobs WHERE job_id=$1', [
@@ -2160,7 +2077,6 @@ export async function qualifyJobsApi({ runtime, migrator, issuer }) {
         // Step 1 of section 2.1: B's Refresh all read the Directory and its telemetry read failed.
         await admin(
           `UPDATE cc.device_sync_state SET observed_at=clock_timestamp(),device_count=2,
-          sync_id=NULL,sync_actor=NULL,sync_generation=NULL,sync_attempt=NULL,sync_expires_at=NULL,
           failure=NULL,failure_requested_by=NULL,
           telemetry_failure='quota',telemetry_failure_requested_by=$2 WHERE customer_id=$1`,
           [customer, b],
@@ -2396,7 +2312,6 @@ export async function qualifyJobsApi({ runtime, migrator, issuer }) {
         ]);
         await admin(
           `UPDATE cc.device_sync_state SET observed_at=clock_timestamp(),device_count=0,
-          sync_id=NULL,sync_actor=NULL,sync_generation=NULL,sync_attempt=NULL,sync_expires_at=NULL,
           failure=NULL,failure_requested_by=NULL,telemetry_failure=NULL,
           telemetry_failure_requested_by=NULL WHERE customer_id=$1`,
           [customer],
@@ -2462,7 +2377,6 @@ export async function qualifyJobsApi({ runtime, migrator, issuer }) {
         ).permission_version;
         await admin(
           `UPDATE cc.device_sync_state SET observed_at=clock_timestamp(),device_count=0,
-          sync_id=NULL,sync_actor=NULL,sync_generation=NULL,sync_attempt=NULL,sync_expires_at=NULL,
           failure=NULL,failure_requested_by=NULL,telemetry_failure=NULL,
           telemetry_failure_requested_by=NULL WHERE customer_id=$1`,
           [customer],
@@ -2597,7 +2511,6 @@ export async function qualifyJobsApi({ runtime, migrator, issuer }) {
         ]);
         await admin(
           `UPDATE cc.device_sync_state SET observed_at=clock_timestamp(),device_count=0,
-          sync_id=NULL,sync_actor=NULL,sync_generation=NULL,sync_attempt=NULL,sync_expires_at=NULL,
           failure=NULL,failure_requested_by=NULL,telemetry_failure=NULL,
           telemetry_failure_requested_by=NULL WHERE customer_id=$1`,
           [customer],

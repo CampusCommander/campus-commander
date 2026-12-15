@@ -16,7 +16,11 @@ import {
   USER_ATTRIBUTE_FIELD_LIMIT,
   userAttributeCategoriesSchema,
   userAttributeCategoryJobReceiptSchema,
+  userAttributeCategoryPlanChangeSchema,
+  userAttributeCategoryPlanKindSchema,
   userAttributeCategoryPlanSchema,
+  userAttributeCategorySchema,
+  userAttributeLimitsSchema,
   type SessionResponse,
   type UserAttributeCategory,
   type UserAttributeCategoryDraftField,
@@ -81,7 +85,99 @@ export interface UserCategoryPlanStore extends CategoryPlanDraft {
   expiresMinutes: number;
 }
 
-/** The cache, the person check, and the stored plans of the plan routes. */
+/** The summary file of one category plan (Ruling 7). PostgreSQL holds no plan row. */
+export interface UserCategoryPlanSummary extends CategoryPlanDraft {
+  planId: string;
+  customerId: string;
+  createdBy: string;
+  permissionVersion: number;
+  generation: number;
+  preparedAt: string;
+  expiresAt: string;
+  limits: UserAttributeCategoryPlan['limits'];
+  counts: { categories: number; attributes: number };
+  before: UserAttributeCategory | null;
+  fieldTypes: Record<string, string>;
+  previousName: string | null;
+  scopeName: string;
+}
+
+/** The summary file shape that the reader validates before it trusts a projection. */
+export const userCategoryPlanSummarySchema = z.object({
+  planId: z.uuid(),
+  customerId: z.string().min(1).max(64),
+  createdBy: z.uuid(),
+  permissionVersion: z.number().int().min(1),
+  generation: z.number().int().positive(),
+  kind: userAttributeCategoryPlanKindSchema,
+  method: z.enum(['insert', 'update', 'delete']),
+  schemaId: z.string().max(200).nullable(),
+  schemaName: z.string().min(1).max(200),
+  displayName: z.string().min(1).max(200),
+  baseEtag: z.string().max(1024).nullable(),
+  body: z.record(z.string(), z.unknown()).nullable(),
+  changes: z.array(userAttributeCategoryPlanChangeSchema),
+  phrase: z.string().min(1).max(200).nullable(),
+  limits: userAttributeLimitsSchema,
+  digest: z.string().regex(/^[a-f0-9]{64}$/),
+  preparedAt: z.string().min(1),
+  expiresAt: z.string().min(1),
+  before: userAttributeCategorySchema.nullable(),
+  fieldTypes: z.record(z.string(), z.string()),
+  previousName: z.string().nullable(),
+  scopeName: z.string(),
+  counts: z.object({
+    categories: z.number().int().nonnegative(),
+    attributes: z.number().int().nonnegative(),
+  }),
+});
+
+/** The RFC 4122 namespace of the category job IDs (Ruling 8: one fixed namespace). */
+const CATEGORY_JOB_NAMESPACE = Buffer.from(
+  '6ba7b8109dad11d180b400c04fd430c8',
+  'hex',
+);
+
+/**
+ * The name-based UUID (version 5) of one plan ID under one fixed namespace (Ruling 8). A replayed
+ * or concurrent confirm derives the same job ID, so the job row is the idempotence fence.
+ */
+export function userCategoryJobId(planId: string): string {
+  if (!z.uuid().safeParse(planId).success)
+    throw new Error('The category job ID needs a plan UUID.');
+  const hash = createHash('sha1')
+    .update(CATEGORY_JOB_NAMESPACE)
+    .update(Buffer.from(planId, 'utf8'))
+    .digest();
+  const bytes = Buffer.from(hash.subarray(0, 16));
+  bytes[6] = (bytes[6] & 0x0f) | 0x50;
+  bytes[8] = (bytes[8] & 0x3f) | 0x80;
+  const hex = bytes.toString('hex');
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+}
+
+/** Today's plan projection (`cc.user_category_plan_projection`, 025:42-63) from a summary. */
+export function projectCategoryPlan(
+  summary: UserCategoryPlanSummary,
+): UserAttributeCategoryPlan {
+  return userAttributeCategoryPlanSchema.parse({
+    planId: summary.planId,
+    kind: summary.kind,
+    method: summary.method,
+    schemaId: summary.schemaId,
+    schemaName: summary.schemaName,
+    displayName: summary.displayName,
+    baseEtag: summary.baseEtag,
+    changes: summary.changes,
+    phrase: summary.phrase,
+    limits: summary.limits,
+    preparedAt: summary.preparedAt,
+    expiresAt: summary.expiresAt,
+    digest: summary.digest,
+  });
+}
+
+/** The cache, the person check, and the plan files of the plan routes. */
 export interface UserCategoryPlanPort {
   /** The cached set under the schema-manage gate. Null means no connection. */
   base(session: SessionResponse): Promise<UserCategoryPlanBase | null>;

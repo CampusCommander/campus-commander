@@ -47,13 +47,6 @@ export interface JobServiceOrchestration extends JobBatchOrchestration {
     verifyAttempt: string;
     correlationId: string;
   }): Promise<string>;
-  /** Start the one call of an admitted category job (design card K16, B section 7.1). */
-  startUserSchemaChange(input: {
-    customerId: string;
-    jobId: string;
-    dispatchToken: string;
-    correlationId: string;
-  }): Promise<string>;
   /** Start the one run of an admitted value job (design card K24, B section 7.2). */
   startUserAttributeUpdate(input: {
     customerId: string;
@@ -384,53 +377,9 @@ export class JobService {
     customerId: string,
     admitted: AdmittedJob,
   ): Promise<boolean> {
-    // A category job starts its own flow. A value job starts the value flow (design card K16,
-    // K24). No other kind takes an admission after card B9c.
-    if (String(admitted.kind ?? '') === 'user-schema-change')
-      return this.startUserSchemaChangeLocked(customerId, admitted);
+    // A value job starts the value flow (design card K24). No other kind takes an admission.
     if (String(admitted.kind ?? '') === 'user-attribute-update')
       return this.startUserAttributeUpdateLocked(customerId, admitted);
-    return false;
-  }
-
-  /**
-   * Start the one call of an admitted category job. Only a 4xx answer runs the refused start, and
-   * a timeout or a 5xx answer waits for the start deadline.
-   */
-  private async startUserSchemaChangeLocked(
-    customerId: string,
-    admitted: AdmittedJob,
-  ): Promise<boolean> {
-    const jobId = String(admitted.jobId);
-    const token = String(admitted.dispatchToken);
-    let executionId: string;
-    try {
-      executionId = await this.orchestration.startUserSchemaChange({
-        customerId,
-        jobId,
-        dispatchToken: token,
-        correlationId: String(admitted.correlationId),
-      });
-    } catch (error) {
-      if (
-        error instanceof ServiceResponseError &&
-        error.status >= 400 &&
-        error.status < 500
-      ) {
-        const after = await this.maxPublication(customerId);
-        await this.result(
-          'SELECT cc.abandon_user_schema_change_start($1,$2,$3) AS result',
-          [customerId, jobId, token],
-        );
-        await this.publishCommittedRows(customerId, after);
-        return true;
-      }
-      return false;
-    }
-    await this.result(
-      'SELECT cc.record_user_schema_change_start($1,$2,$3,$4) AS result',
-      [customerId, jobId, token, executionId],
-    ).catch(() => undefined);
     return false;
   }
 
@@ -478,7 +427,6 @@ export class JobService {
   /**
    * Run the recovery functions and start what they ask for (design sections 5.3, 5.10, and 5).
    * `cc.recover_device_file_jobs` fails a lost export or validation run with `interrupted`.
-   * `cc.recover_user_schema_change_jobs` restarts a category start and ends a lost category runner.
    * `cc.recover_user_attribute_jobs` restarts a value start and ends a lost value runner.
    */
   async recover(customerId: string): Promise<boolean> {
@@ -496,15 +444,6 @@ export class JobService {
       )) ?? {};
     // A recovered file run needs no start and no reconcile: it ends Failed or Cancelled.
     const failedFiles = Array.isArray(files.failed) ? files.failed : [];
-    // A category start that never claimed and a lost category runner need the same tick.
-    const schema =
-      (await this.step(() =>
-        this.result<{ starts?: unknown[] } | null>(
-          'SELECT cc.recover_user_schema_change_jobs($1) AS result',
-          [customerId],
-        ),
-      )) ?? {};
-    const schemaStarts = Array.isArray(schema.starts) ? schema.starts : [];
     // A value start that never claimed and a lost value runner need the same tick (B section 7.4).
     const value =
       (await this.step(() =>
@@ -514,16 +453,12 @@ export class JobService {
         ),
       )) ?? {};
     const valueStarts = Array.isArray(value.starts) ? value.starts : [];
-    for (const start of [...schemaStarts, ...valueStarts])
+    for (const start of valueStarts)
       await this.startLocked(customerId, start as AdmittedJob);
     // The recovery result is committed. A publication failure leaves its rows for the relay and
     // never drops a committed start (R1-F1).
     await this.publishCommittedRows(customerId, after);
-    return (
-      schemaStarts.length > 0 ||
-      valueStarts.length > 0 ||
-      failedFiles.length > 0
-    );
+    return valueStarts.length > 0 || failedFiles.length > 0;
   }
 
   private async maxPublication(customerId: string): Promise<string> {

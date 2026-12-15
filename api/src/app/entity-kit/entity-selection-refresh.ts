@@ -25,7 +25,7 @@ import {
   type EntitySelectionState,
 } from './entity-selection';
 
-/** The preview and cc.create_entity_sync_job both bound one selection at 100,000 rows. */
+/** The preview and the entity sync job function (039-ou-scoped-access.sql:1684) bound one selection at 100,000 rows. */
 export const MAX_SELECTION_REFRESH = 100_000;
 /** IDs travel into Google request paths. Only plain identifiers enter a job. */
 const plainId = /^[A-Za-z0-9_-]{1,128}$/;

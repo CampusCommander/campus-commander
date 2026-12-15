@@ -10,6 +10,7 @@
 import { deviceExportWorkflows } from '../devices/device-export-workflows';
 import { deviceSyncWorkflows } from '../devices/device-sync-workflows';
 import { userSyncWorkflows } from '../users/user-sync-workflows';
+import { userWriteWorkflows } from '../users/user-write-workflows';
 
 /** The registered workflow of each job type. */
 const registeredWorkflows = new Map<string, string>();
@@ -35,6 +36,7 @@ defineJobWorkflows([
   ...deviceSyncWorkflows,
   ...deviceExportWorkflows,
   ...userSyncWorkflows,
+  ...userWriteWorkflows,
   // The two full syncs ride the same generic execution flow (slice 7b, ruling 2).
   ['deviceFullSync', 'job_execution'],
   ['userFullSync', 'job_execution'],
