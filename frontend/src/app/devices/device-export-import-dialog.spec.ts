@@ -761,6 +761,59 @@ describe('DeviceExportImportDialog', () => {
     expect(vi.getTimerCount()).toBe(0);
   });
 
+  it('does not start a reader retry from a receipt that arrives after the injector is destroyed', async () => {
+    vi.useFakeTimers();
+    const held = deferred<Response>();
+    const request = vi.fn((path: string) => {
+      if (path === '/api/devices/exports') return held.promise;
+      if (path === '/api/jobs/EXP-001')
+        return Promise.resolve(response({}, 503));
+      return Promise.resolve(response(sheetAccessAvailable));
+    });
+    TestBed.configureTestingModule({
+      providers: [
+        {
+          provide: AuthStore,
+          useValue: { session: () => null, can: () => true, request },
+        },
+      ],
+    });
+    const store = TestBed.inject(DeviceExportImportStore);
+    store.eventSource = () =>
+      ({
+        addEventListener: () => undefined,
+        close: () => undefined,
+      }) as never;
+    store.openExport(1, []);
+    for (let turn = 0; turn < 5; turn += 1) await Promise.resolve();
+    const pending = store.submit({
+      gridId: 'devices',
+      tabId: 'tab-1',
+      purpose: 'edit',
+      format: 'csv',
+      sort: { field: 'serialNumber', direction: 'asc' },
+      columns: [],
+    });
+    expect(
+      request.mock.calls.some(([path]) => path === '/api/devices/exports'),
+    ).toBe(true);
+    // A test file ends and destroys the root injector while the receipt is held.
+    TestBed.resetTestingModule();
+    held.resolve(accepted());
+    await expect(pending).resolves.toBe(true);
+    for (let turn = 0; turn < 10; turn += 1) await Promise.resolve();
+    // A detail read that answered 503 would arm the reader's 5 s retry timer.
+    expect(vi.getTimerCount()).toBe(0);
+    expect(
+      request.mock.calls.some(([path]) => path === '/api/jobs/EXP-001'),
+    ).toBe(false);
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(
+      request.mock.calls.some(([path]) => path === '/api/jobs/EXP-001'),
+    ).toBe(false);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
   it('marks a failure in Write rows and leaves Prepare download untouched', async () => {
     const { store, render, panel } = setup(
       exportDetail({
