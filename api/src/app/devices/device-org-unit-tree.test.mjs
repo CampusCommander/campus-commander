@@ -276,6 +276,42 @@ test('a removed organization unit scope answers denied with the cached failure',
   assert.equal(deviceOrgUnitTreeSchema.safeParse(answer).success, true);
 });
 
+test('a cached tree with a later failed execution answers the failure state', async () => {
+  const staleFailure = hierarchy(
+    '2026-12-08T12:00:00+00:00',
+    'delegation-not-authorized',
+  );
+  const { route, calls } = createRoute({
+    trees: [{ hierarchy: staleFailure, units: tree }],
+  });
+  const answer = await route.read(session, correlationId);
+  assert.equal(answer.state, 'denied');
+  assert.equal(answer.failure, 'delegation-not-authorized');
+  assert.equal(answer.orgUnits, null);
+  assert.equal(
+    deviceOrgUnitTreeMessage(answer),
+    DEVICE_ORG_UNIT_TREE_DENIED_MESSAGE,
+  );
+  assert.deepEqual(calls.startStale, []);
+  assert.deepEqual(calls.refresh, []);
+});
+
+test('a cached tree with an unavailable failure answers unavailable', async () => {
+  const { route } = createRoute({
+    trees: [
+      {
+        hierarchy: hierarchy('2026-12-08T12:00:00+00:00', 'quota'),
+        units: tree,
+      },
+    ],
+  });
+  const answer = await route.read(session, correlationId);
+  assert.equal(answer.state, 'unavailable');
+  assert.equal(answer.failure, 'quota');
+  assert.equal(answer.orgUnits, null);
+  assert.equal(deviceOrgUnitTreeMessage(answer), null);
+});
+
 test('a scope mismatch is denied the same way', async () => {
   const { route } = createRoute({
     trees: [

@@ -1849,6 +1849,14 @@ async function runAdminSdkMockIntegration({
     const orgUnitScope =
       'https://www.googleapis.com/auth/admin.directory.orgunit.readonly';
     const tree = async () => {
+      // The editor tree read answers the cache (Ruling 4). Start and wait for `orgUnitSync`
+      // first so a fault change applies before the cached read.
+      const refreshed = await call('/api/access/org-units/refresh', {
+        method: 'POST',
+        headers: headers(),
+        body: {},
+      });
+      assert.equal(refreshed.status, 200, refreshed.text);
       const response = await call('/api/devices/updates/org-units');
       assert.equal(response.status, 200, response.text);
       return JSON.parse(response.text);

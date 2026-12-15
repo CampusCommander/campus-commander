@@ -138,6 +138,13 @@ export class DeviceOrgUnitTreeRoute {
       throw new ConflictException({ reason: 'connection-required' });
     await this.port.authorize(session, context.customerId, correlationId);
     const cached = await this.port.tree(context.customerId);
+    // A failed execution after the cached read answers its failure state, as the base route did
+    // for a live Google failure (Ruling 8).
+    if (
+      cached.hierarchy?.refreshedAt != null &&
+      cached.hierarchy.failure !== null
+    )
+      return this.failed(cached.hierarchy.failure);
     const hasTree =
       cached.hierarchy?.refreshedAt != null && cached.units.length > 0;
     const state = hasTree
