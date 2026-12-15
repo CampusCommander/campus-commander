@@ -229,7 +229,8 @@ export function executionPhase(
       (selectStale.status === 'succeeded' ||
         selectStale.status === 'failed' ||
         selectStale.status === 'cancelled');
-    const known = selectStaleEnded && fetch !== undefined && fetch.batch_count !== null;
+    const known =
+      selectStaleEnded && fetch !== undefined && fetch.batch_count !== null;
     return {
       name,
       done: fetch === undefined ? 0 : fetch.success_sum + fetch.failure_sum,
@@ -267,7 +268,9 @@ export const executionImportOutputsSchema = z.strictObject({
     mode: deviceImportModeSchema,
   }),
 });
-export type ExecutionImportOutputs = z.infer<typeof executionImportOutputsSchema>;
+export type ExecutionImportOutputs = z.infer<
+  typeof executionImportOutputsSchema
+>;
 
 /** The `outputs` block that `results.json` holds for an export (design 5.7, scope item 3). */
 export const executionExportOutputsSchema = z.strictObject({
@@ -459,7 +462,10 @@ export async function readExecutionImportSourceType(
 ): Promise<string | null> {
   let document: unknown;
   try {
-    document = await store.readJson(jobConfigPath(jobId), maximumJobConfigBytes);
+    document = await store.readJson(
+      jobConfigPath(jobId),
+      maximumJobConfigBytes,
+    );
   } catch (error) {
     if (error instanceof JobFileNotFoundError) return null;
     throw new ServiceUnavailableException(

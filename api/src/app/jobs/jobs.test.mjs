@@ -2987,7 +2987,12 @@ test('a new-model validation summary reads its mode, counts, refusal, and plan s
   assert.equal(refused.importSummary.planState, null);
   assert.equal(refused.importSummary.refusal, 'header-refused');
 
-  const pending = jobSummary(validationJobRow({ execution_status: 'running', execution_finished_at: null }));
+  const pending = jobSummary(
+    validationJobRow({
+      execution_status: 'running',
+      execution_finished_at: null,
+    }),
+  );
   assert.deepEqual(pending.importSummary, {
     mode: 'sync-changes',
     planState: null,
@@ -3010,7 +3015,11 @@ test('a list of validation rows carries the import facts from the job files', as
       type: 'deviceImportValidate',
       options: {
         mode: 'sync-changes',
-        source: { type: 'csv', name: 'devices.csv', path: `${jobId}/upload.csv` },
+        source: {
+          type: 'csv',
+          name: 'devices.csv',
+          path: `${jobId}/upload.csv`,
+        },
       },
       data: { devices: [] },
     },
@@ -3023,7 +3032,10 @@ test('a list of validation rows carries the import facts from the job files', as
   );
   const db = database([
     ['SELECT cc.read_import_job', [{ result: { plan: { state: 'open' } } }]],
-    ['AS matching', [{ matching: 1, observed_at: new Date('2026-10-06T12:10:00.000Z') }]],
+    [
+      'AS matching',
+      [{ matching: 1, observed_at: new Date('2026-10-06T12:10:00.000Z') }],
+    ],
     [
       'ORDER BY j.created_at DESC',
       [

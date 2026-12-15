@@ -2023,7 +2023,13 @@ export class JobStepFrame implements JobStepRunner {
       );
       status = 'failed';
       stepResults.set(definition.resultStep, arrays);
-      outputs = this.outputsOf(definition, job, config, request, stepResults).outputs;
+      outputs = this.outputsOf(
+        definition,
+        job,
+        config,
+        request,
+        stepResults,
+      ).outputs;
     } else {
       for (let batch = 0; batch < dataCount; batch += 1)
         if (
@@ -2059,7 +2065,13 @@ export class JobStepFrame implements JobStepRunner {
         definition.appliedStep !== undefined,
       );
       stepResults.set(definition.resultStep, arrays);
-      outputs = this.outputsOf(definition, job, config, request, stepResults).outputs;
+      outputs = this.outputsOf(
+        definition,
+        job,
+        config,
+        request,
+        stepResults,
+      ).outputs;
       const base = statusFor(arrays);
       // A type names its own status from its counts (card 9b scope item 2, F6). A cancel and an
       // unknown item keep the rule of the frame, so the hook never hides them.

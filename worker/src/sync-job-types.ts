@@ -451,7 +451,9 @@ async function batteriesWithRetry(
 }
 
 /** The device read: the Directory batch, then the telemetry batch of the present IDs. */
-export function deviceFetch(dependencies: SyncJobDependencies): JobExternalStep {
+export function deviceFetch(
+  dependencies: SyncJobDependencies,
+): JobExternalStep {
   return {
     rounds: (items) => [items],
     async sendRound(group, context) {

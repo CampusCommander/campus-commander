@@ -452,10 +452,7 @@ function fakeDatabase(rows) {
           throw refuse();
         if (status === 'completed' && (failureCount !== 0 || code !== null))
           throw refuse();
-        if (
-          status === 'completed-with-errors' &&
-          failureCount === 0
-        )
+        if (status === 'completed-with-errors' && failureCount === 0)
           throw refuse();
         if (status === 'cancelled' && !execution.cancelRequested)
           throw refuse();
@@ -6147,7 +6144,10 @@ test('F2: a filtered step that answers more than its pick is refused', async () 
     ],
     failure: [],
   });
-  const run = await importScenario({ type: fixture, statuses: { 'dev-1': true } });
+  const run = await importScenario({
+    type: fixture,
+    statuses: { 'dev-1': true },
+  });
   const { executionId } = await beginRun(run);
   await batchCall(run, executionId, 'readSource', 0, 0);
   await splitRun(run, executionId);

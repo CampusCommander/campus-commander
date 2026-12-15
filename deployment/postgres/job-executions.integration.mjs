@@ -397,12 +397,12 @@ export async function qualifyJobExecutions({ runtime, migrator }) {
           '23514',
         );
         const allRejected = await insert({
-            status: 'completed-with-errors',
-            started_at: new Date(),
-            finished_at: new Date(),
-            success_count: 0,
-            failure_count: 1,
-          });
+          status: 'completed-with-errors',
+          started_at: new Date(),
+          finished_at: new Date(),
+          success_count: 0,
+          failure_count: 1,
+        });
         assert.ok(allRejected);
         await rejectCode(
           insert({ status: 'cancelled', finished_at: new Date() }),

@@ -49,7 +49,11 @@ import type {
   JobStepFiles,
   JobTypeDefinition,
 } from './job-types';
-import { deviceCache, deviceFetch, type SyncJobDependencies } from './sync-job-types';
+import {
+  deviceCache,
+  deviceFetch,
+  type SyncJobDependencies,
+} from './sync-job-types';
 
 /**
  * The import validation job type of the job execution design (sections 2.3 A, B, D, E, 5.1 to 5.6,
@@ -105,14 +109,16 @@ const FIELD_COLUMNS: readonly {
 const PLAIN_DEVICE_ID = /^[A-Za-z0-9_-]{1,128}$/;
 
 /** The status that each status action asks Google for (design section 6, step 16). */
-const STATUS_RESULT: Readonly<Record<DeviceStatusAction, string>> = Object.freeze({
-  disable: 'DISABLED',
-  reenable: 'ACTIVE',
-  deprovision: 'DEPROVISIONED',
-});
+const STATUS_RESULT: Readonly<Record<DeviceStatusAction, string>> =
+  Object.freeze({
+    disable: 'DISABLED',
+    reenable: 'ACTIVE',
+    deprovision: 'DEPROVISIONED',
+  });
 
 const columnHeader = (key: DeviceEditColumnKey): string =>
-  DEVICE_EDIT_TEMPLATE_COLUMNS.find((column) => column.key === key)?.header ?? key;
+  DEVICE_EDIT_TEMPLATE_COLUMNS.find((column) => column.key === key)?.header ??
+  key;
 const STATUS_HEADER = columnHeader('status');
 const DEVICE_ID_HEADER = columnHeader('deviceId');
 const UNIT_HEADER = columnHeader('orgUnitPath');
@@ -218,7 +224,13 @@ function sourceOf(options: Readonly<Record<string, unknown>>): ImportSource {
       type: z.enum(['csv', 'drive-sheet', 'drive-csv']),
       path: z.string().min(1).max(512).nullable().optional(),
       name: z.string().min(1).max(255),
-      sizeBytes: z.number().int().min(0).max(GOOGLE_DRIVE_SOURCE_BYTES).nullable().optional(),
+      sizeBytes: z
+        .number()
+        .int()
+        .min(0)
+        .max(GOOGLE_DRIVE_SOURCE_BYTES)
+        .nullable()
+        .optional(),
       fileId: z.string().min(1).max(128).nullable().optional(),
       tabId: z.number().int().min(0).nullable().optional(),
       tabTitle: z.string().min(1).max(255).nullable().optional(),
@@ -308,11 +320,16 @@ function statusExclusionReason(
   action: DeviceStatusAction,
   status: string | null,
 ): DeviceImportNotRunReason | null {
-  if (status !== 'ACTIVE' && status !== 'DISABLED' && status !== 'DEPROVISIONED')
+  if (
+    status !== 'ACTIVE' &&
+    status !== 'DISABLED' &&
+    status !== 'DEPROVISIONED'
+  )
     return 'status-unknown';
   if (status === 'DEPROVISIONED') return 'device-deprovisioned';
   if (action === 'deprovision') return null;
-  if (action === 'reenable') return status === 'DISABLED' ? null : 'device-active';
+  if (action === 'reenable')
+    return status === 'DISABLED' ? null : 'device-active';
   return status === 'ACTIVE' ? null : 'device-disabled';
 }
 
@@ -340,7 +357,10 @@ class ImportRefusal extends Error {
 }
 
 /** The fault of one Drive read, as the refusal that ends the run, or null. */
-function driveFaultOf(error: unknown, sourceName: string): ImportRefusal | null {
+function driveFaultOf(
+  error: unknown,
+  sourceName: string,
+): ImportRefusal | null {
   const name = sourceName;
   if (error instanceof GoogleDriveError) {
     if (
@@ -389,7 +409,10 @@ class UnitTree {
   }
 
   /** The reason of one unit cell, or null when the row may assign it. */
-  async reason(cell: string, signal: AbortSignal): Promise<RejectionReason | null> {
+  async reason(
+    cell: string,
+    signal: AbortSignal,
+  ): Promise<RejectionReason | null> {
     if (deviceEditFieldCellIntent(cell).intent !== 'assign') return null;
     if (this.paths === null && !this.failed) {
       try {
@@ -426,7 +449,12 @@ class UnitTree {
 
 /** The step credential of one execution, read through the 6a seam. */
 async function connectionOf(
-  database: { query(text: string, values?: unknown[]): Promise<{ rows: Record<string, unknown>[] }> },
+  database: {
+    query(
+      text: string,
+      values?: unknown[],
+    ): Promise<{ rows: Record<string, unknown>[] }>;
+  },
   context: JobStepContext,
 ): Promise<JobStepConnection> {
   const rows = await database.query(
@@ -548,7 +576,10 @@ class ReadSourceStep implements JobBatchSingleStep {
     this.dependencies = dependencies;
   }
 
-  async run(context: JobStepContext, files: JobStepFiles): Promise<JobStepArrays> {
+  async run(
+    context: JobStepContext,
+    files: JobStepFiles,
+  ): Promise<JobStepArrays> {
     const source = sourceOf(context.options);
     const path = source.path ?? uploadPath(context.jobId);
     try {
@@ -581,7 +612,8 @@ class ReadSourceStep implements JobBatchSingleStep {
   ): Promise<void> {
     const { client } = await this.driveClient(context, source);
     const maxBytes = this.dependencies.maxBytes ?? GOOGLE_DRIVE_SOURCE_BYTES;
-    const produce = (): AsyncIterable<Buffer> => this.driveBytes(client, source);
+    const produce = (): AsyncIterable<Buffer> =>
+      this.driveBytes(client, source);
     try {
       await files.store.write(path, produce(), maxBytes);
     } catch (error) {
@@ -604,7 +636,10 @@ class ReadSourceStep implements JobBatchSingleStep {
     // A Sheet source is a generated CSV file, so it carries the byte order mark of an export.
     const writer = createCsvWriter();
     yield Buffer.from(writer.start(), 'utf8');
-    const tab = await client.readTab(source.fileId as string, source.tabId as number);
+    const tab = await client.readTab(
+      source.fileId as string,
+      source.tabId as number,
+    );
     for await (const row of tab.rows()) {
       const text = writer.row(row);
       if (writer.bytes > GOOGLE_DRIVE_SOURCE_BYTES)
@@ -635,7 +670,9 @@ class ReadSourceStep implements JobBatchSingleStep {
           source.name,
         ),
       );
-    const { connection } = { connection: await connectionOf(this.dependencies.database, context) };
+    const { connection } = {
+      connection: await connectionOf(this.dependencies.database, context),
+    };
     const opened = credentialOf(this.dependencies, connection, context);
     try {
       const client = await this.dependencies.drive(
@@ -670,7 +707,10 @@ class ReadSourceStep implements JobBatchSingleStep {
     const occurrences = new Map<string, number[]>();
     const unchangedRows = new Set<number>();
     const units = new UnitTree(async () => {
-      const connection = await connectionOf(this.dependencies.database, context);
+      const connection = await connectionOf(
+        this.dependencies.database,
+        context,
+      );
       return await this.dependencies.orgUnits.readOrgUnitTree(
         credentialOf(this.dependencies, connection, context),
         context.customerId,
@@ -720,7 +760,10 @@ class ReadSourceStep implements JobBatchSingleStep {
     if (mapping === null)
       throw new ImportRefusal(
         'header-refused',
-        deviceImportRefusalText('header-refused', 'The file holds no header row.'),
+        deviceImportRefusalText(
+          'header-refused',
+          'The file holds no header row.',
+        ),
       );
     for (const row of rows) {
       entry.rows += 1;
@@ -731,7 +774,8 @@ class ReadSourceStep implements JobBatchSingleStep {
         );
       if (context.signal.aborted) throw new Error('aborted');
       const deviceIdCell = deviceEditUnescapeCell(row.cells[DEVICE_ID_COLUMN]);
-      const identity = deviceIdCell !== '' && PLAIN_DEVICE_ID.test(deviceIdCell);
+      const identity =
+        deviceIdCell !== '' && PLAIN_DEVICE_ID.test(deviceIdCell);
       if (identity) {
         const found = occurrences.get(deviceIdCell);
         if (found === undefined) occurrences.set(deviceIdCell, [row.sourceRow]);
@@ -741,7 +785,9 @@ class ReadSourceStep implements JobBatchSingleStep {
       // with a device identity holds one. The duplicate scan stays the one check that can still
       // reject it.
       if (identity && mode === 'sync-changes') {
-        const checksumCell = deviceEditUnescapeCell(row.cells[CHECKSUM_COLUMN]).trim();
+        const checksumCell = deviceEditUnescapeCell(
+          row.cells[CHECKSUM_COLUMN],
+        ).trim();
         if (
           checksumCell !== '' &&
           !deviceEditChecksumIsWellFormed(checksumCell)
@@ -922,7 +968,8 @@ class SelectStaleStep implements JobExternalStep {
       rows.map((row) => [
         String(row['device_id']),
         {
-          removed: row['removed_at'] !== null && row['removed_at'] !== undefined,
+          removed:
+            row['removed_at'] !== null && row['removed_at'] !== undefined,
           syncedAt: timestampText(row['last_entity_sync']),
         },
       ]),
@@ -974,9 +1021,7 @@ class ValidateRowsStep implements JobExternalStep {
         [context.customerId, ids],
       )
     ).rows;
-    const stored = new Map(
-      rows.map((row) => [String(row['device_id']), row]),
-    );
+    const stored = new Map(rows.map((row) => [String(row['device_id']), row]));
     const outcomes = group.map((item) => {
       const id = deviceIdOf(item);
       const value = valueOf(item);
@@ -1103,14 +1148,10 @@ class ValidateRowsStep implements JobExternalStep {
     }
     return {
       success: outcomes.flatMap((outcome) =>
-        outcome.success === null
-          ? []
-          : [{ [outcome.id]: outcome.success }],
+        outcome.success === null ? [] : [{ [outcome.id]: outcome.success }],
       ),
       failure: outcomes.flatMap((outcome) =>
-        outcome.failure === null
-          ? []
-          : [{ [outcome.id]: outcome.failure }],
+        outcome.failure === null ? [] : [{ [outcome.id]: outcome.failure }],
       ),
     };
   }
@@ -1219,11 +1260,14 @@ function compareRow(
       freshStatus !== null &&
       value !== deviceEditCanonicalStatusCell(freshStatus)
     )
-      warnings.push(deviceImportExportOnlyStatusWarning(statusCell, freshStatus));
+      warnings.push(
+        deviceImportExportOnlyStatusWarning(statusCell, freshStatus),
+      );
     return { lines, warnings, reasons };
   }
   const action = intent.intent.intent;
-  if (freshStatus === STATUS_RESULT[action]) return { lines, warnings, reasons };
+  if (freshStatus === STATUS_RESULT[action])
+    return { lines, warnings, reasons };
   const exclusion = statusExclusionReason(action, freshStatus);
   if (exclusion !== null) {
     reasons.push({
@@ -1247,7 +1291,8 @@ function compareRow(
   lines.push({
     changeType: 'status',
     action,
-    reason: intent.intent.intent === 'deprovision' ? intent.intent.reason : null,
+    reason:
+      intent.intent.intent === 'deprovision' ? intent.intent.reason : null,
     currentValue: freshStatus,
     newValue: STATUS_RESULT[action],
   });
@@ -1273,7 +1318,9 @@ function importOutputs(context: JobOutputsContext): Record<string, unknown> {
   for (const item of success) {
     const id = deviceIdOf(item);
     const value = valueOf(item);
-    const lines = Array.isArray(value['lines']) ? (value['lines'] as ChangeLine[]) : [];
+    const lines = Array.isArray(value['lines'])
+      ? (value['lines'] as ChangeLine[])
+      : [];
     const itemWarnings = Array.isArray(value['warnings'])
       ? (value['warnings'] as string[])
       : [];

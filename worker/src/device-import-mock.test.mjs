@@ -119,7 +119,10 @@ before(async () => {
   mock = await startMock();
   location = await mkdtemp(join(tmpdir(), 'cc-import-mock-'));
   mock.useInProcess();
-  domain = await mock.createDomain({ tier: 'small', seed: 'import-validation' });
+  domain = await mock.createDomain({
+    tier: 'small',
+    seed: 'import-validation',
+  });
   const key = mock.credential(domain.customerId, scopes);
   credential = {
     serviceAccount: validateServiceAccount(key, key.client_id),

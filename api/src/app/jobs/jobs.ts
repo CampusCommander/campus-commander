@@ -723,7 +723,11 @@ function executionImportSummaryOf(
   const proposed = outputs?.counts.proposed ?? 0;
   if (finished && proposed > 0) {
     const stored = row['import_plan_state'];
-    if (stored === 'cancelled' || stored === 'executed' || stored === 'expired') {
+    if (
+      stored === 'cancelled' ||
+      stored === 'executed' ||
+      stored === 'expired'
+    ) {
       planState = stored;
     } else {
       const finishedAt = row['execution_finished_at'];

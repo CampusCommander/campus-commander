@@ -172,10 +172,7 @@ test('G11: a refused header answers one failure entry with the refusal code and 
     assert.equal(answer.success.length, 0);
     assert.equal(answer.failure.length, 1);
     assert.equal(answer.failure[0][IMPORT_FILE_NAME].error, 'header-refused');
-    assert.equal(
-      typeof answer.failure[0][IMPORT_FILE_NAME].text,
-      'string',
-    );
+    assert.equal(typeof answer.failure[0][IMPORT_FILE_NAME].text, 'string');
     assert.ok(answer.failure[0][IMPORT_FILE_NAME].text.length > 0);
   } finally {
     await rm(dir, { recursive: true, force: true });
@@ -383,7 +380,10 @@ test('G1/G2: selectStale marks a device stale by its age and not by a Google cal
       calls,
       devices: [
         { deviceId: 'dev-fresh', lastEntitySync: now },
-        { deviceId: 'dev-stale', lastEntitySync: new Date(now.getTime() - 30 * 86_400_000) },
+        {
+          deviceId: 'dev-stale',
+          lastEntitySync: new Date(now.getTime() - 30 * 86_400_000),
+        },
         { deviceId: 'dev-removed', removedAt: now },
       ],
     }),
@@ -471,7 +471,12 @@ test('G4: validateRows warns when another live device holds the asset tag', asyn
   const answer = await definition.handlers.validateRows.sendRound(
     [
       { 'dev-a': { row: 1, cells } },
-      { 'dev-b': { row: 2, cells: cellRow({ deviceId: 'dev-b', annotatedAssetId: 'TAG-1' }) } },
+      {
+        'dev-b': {
+          row: 2,
+          cells: cellRow({ deviceId: 'dev-b', annotatedAssetId: 'TAG-1' }),
+        },
+      },
     ],
     context(
       {},
@@ -519,7 +524,13 @@ test('G6/G12: outputs count every row once and the status hook answers the file 
         },
       },
       {
-        'dev-c': { row: 3, lines: [], warnings: ['One warning.'], read: false, observedAt: '2026-12-14T10:00:00.000Z' },
+        'dev-c': {
+          row: 3,
+          lines: [],
+          warnings: ['One warning.'],
+          read: false,
+          observedAt: '2026-12-14T10:00:00.000Z',
+        },
       },
     ],
     failure: [
@@ -542,7 +553,10 @@ test('G6/G12: outputs count every row once and the status hook answers the file 
       source: { type: 'csv', name: 'a.csv', sizeBytes: 100 },
     },
     stepResults: new Map([
-      ['readSource', { success: [{ [IMPORT_FILE_NAME]: source }], failure: [] }],
+      [
+        'readSource',
+        { success: [{ [IMPORT_FILE_NAME]: source }], failure: [] },
+      ],
       ['validateRows', result],
     ]),
   });
@@ -575,14 +589,31 @@ test('G6/G12: outputs count every row once and the status hook answers the file 
 test('G12: a file with a proposed row and a rejected row ends completed', async () => {
   const definition = type({ database: database() });
   const outputs = {
-    counts: { rows: 2, unchanged: 0, noChangeNeeded: 0, proposed: 1, rejected: 1 },
+    counts: {
+      rows: 2,
+      unchanged: 0,
+      noChangeNeeded: 0,
+      proposed: 1,
+      rejected: 1,
+    },
   };
-  assert.equal(definition.status({ success: [], failure: [] }, outputs), 'completed');
+  assert.equal(
+    definition.status({ success: [], failure: [] }, outputs),
+    'completed',
+  );
   // A file whose every candidate row rejects holds no proposal and keeps its report.
   assert.equal(
     definition.status(
       { success: [], failure: [] },
-      { counts: { rows: 2, unchanged: 0, noChangeNeeded: 0, proposed: 0, rejected: 2 } },
+      {
+        counts: {
+          rows: 2,
+          unchanged: 0,
+          noChangeNeeded: 0,
+          proposed: 0,
+          rejected: 2,
+        },
+      },
     ),
     'completed-with-errors',
   );
@@ -635,8 +666,14 @@ test('the type keeps the design names of the frame', () => {
   ]);
   assert.equal(definition.resultStep, 'validateRows');
   assert.equal(definition.after, undefined);
-  assert.deepEqual(definition.handlers.fetchFromApi.pick({ stale: true }), true);
-  assert.deepEqual(definition.handlers.fetchFromApi.pick({ stale: false }), false);
+  assert.deepEqual(
+    definition.handlers.fetchFromApi.pick({ stale: true }),
+    true,
+  );
+  assert.deepEqual(
+    definition.handlers.fetchFromApi.pick({ stale: false }),
+    false,
+  );
 });
 
 test('G18: validateRows writes no per-row row to PostgreSQL', async () => {
@@ -681,7 +718,12 @@ test('G18: validateRows writes no per-row row to PostgreSQL', async () => {
           step === 'fetchFromApi'
             ? {
                 success: [
-                  { 'dev-1': { status: 'ACTIVE', last_entity_sync: now.toISOString() } },
+                  {
+                    'dev-1': {
+                      status: 'ACTIVE',
+                      last_entity_sync: now.toISOString(),
+                    },
+                  },
                 ],
                 failure: [],
               }

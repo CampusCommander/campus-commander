@@ -163,7 +163,8 @@ export function importFiles(
   };
   return {
     openRead: async (path) => (await current()).openRead(path),
-    readJson: async (path, maxBytes) => (await current()).readJson(path, maxBytes),
+    readJson: async (path, maxBytes) =>
+      (await current()).readJson(path, maxBytes),
     exists: async (path) => (await current()).exists(path),
     write: async (path, source, maxBytes) =>
       (await current()).write(path, source, maxBytes),
@@ -364,7 +365,9 @@ interface ImportSourceOptions {
 }
 
 /** Parse the source block of a new-model jobConfig. A malformed source answers 503. */
-function sourceOf(options: Readonly<Record<string, unknown>>): ImportSourceOptions {
+function sourceOf(
+  options: Readonly<Record<string, unknown>>,
+): ImportSourceOptions {
   const parsed = z
     .object({
       type: z.string().min(1),
@@ -723,7 +726,9 @@ export class DeviceImports {
       throw this.storeFault(error);
     }
     if (typeof config !== 'object' || config === null)
-      throw new ServiceUnavailableException({ reason: 'job-store-unavailable' });
+      throw new ServiceUnavailableException({
+        reason: 'job-store-unavailable',
+      });
     const options = (config as Record<string, unknown>)['options'];
     return typeof options === 'object' && options !== null
       ? (options as Record<string, unknown>)
@@ -768,7 +773,8 @@ export class DeviceImports {
     const status = job.execution?.status ?? 'accepted';
     if (!REPORT_STATUSES.includes(status))
       throw new ConflictException({ reason: 'report-not-ready', status });
-    if (!job.execution) throw new ConflictException({ reason: 'report-not-ready', status });
+    if (!job.execution)
+      throw new ConflictException({ reason: 'report-not-ready', status });
     return { status, executionId: job.execution.executionId };
   }
 
@@ -785,7 +791,8 @@ export class DeviceImports {
         executionId,
         status,
       );
-      if (outputs === null) throw new Error('The results file holds no outputs.');
+      if (outputs === null)
+        throw new Error('The results file holds no outputs.');
       return outputs;
     } catch (error) {
       throw this.storeFault(error);
@@ -814,7 +821,8 @@ export class DeviceImports {
     const entry = parsed.success
       ? parsed.data.success.map((item) => item['upload.csv'])[0]
       : undefined;
-    if (entry === undefined) throw this.storeFault(new Error('missing readSource entry'));
+    if (entry === undefined)
+      throw this.storeFault(new Error('missing readSource entry'));
     return entry;
   }
 
@@ -885,7 +893,9 @@ export class DeviceImports {
         if (mapping === null) {
           const match = matchDeviceEditHeaders(record.cells, info.mode);
           if (!match.ok)
-            throw this.storeFault(new Error('The stored upload header is invalid.'));
+            throw this.storeFault(
+              new Error('The stored upload header is invalid.'),
+            );
           mapping = new Map(
             match.match.columns.map((column) => [column.key, column.index]),
           );
@@ -1019,7 +1029,13 @@ export class DeviceImports {
       name: stored.name,
       sizeBytes: stored.sizeBytes,
     };
-    const start = this.startInput(session, current, mode, source, correlationId);
+    const start = this.startInput(
+      session,
+      current,
+      mode,
+      source,
+      correlationId,
+    );
     const creation = await this.start.create(this.database.connection, start);
     await this.launchJob(creation, start, session, current);
     return deviceImportReceiptSchema.parse({
@@ -1297,9 +1313,7 @@ export class DeviceImports {
       lines,
       total,
       plan:
-        outputs.counts.proposed > 0
-          ? this.storedImportPlan(job.plan)
-          : null,
+        outputs.counts.proposed > 0 ? this.storedImportPlan(job.plan) : null,
     });
   }
 
@@ -1337,7 +1351,11 @@ export class DeviceImports {
       line: ChangeLineValue;
     }[] = [];
     let index = 0;
-    for (let batch = 0; picked.length < DEVICE_IMPORT_REPORT_PAGE_SIZE; batch++) {
+    for (
+      let batch = 0;
+      picked.length < DEVICE_IMPORT_REPORT_PAGE_SIZE;
+      batch++
+    ) {
       const document = await this.validateBatchOf(jobId, executionId, batch);
       if (document === null) break;
       for (const item of document.success) {
@@ -1427,7 +1445,11 @@ export class DeviceImports {
       const sourceRow = sourceRejected[sourceIndex];
       const failureRow = nextFailure.done ? undefined : nextFailure.value;
       let pick:
-        | { row: number; deviceId: string | null; reasons: RejectionReasonValue[] }
+        | {
+            row: number;
+            deviceId: string | null;
+            reasons: RejectionReasonValue[];
+          }
         | undefined;
       if (
         sourceRow !== undefined &&
@@ -1452,10 +1474,7 @@ export class DeviceImports {
       }
       if (pick === undefined) continue;
       for (const reason of pick.reasons) {
-        if (
-          index >= offset &&
-          (limit === null || lines.length < limit)
-        )
+        if (index >= offset && (limit === null || lines.length < limit))
           lines.push({ row: pick.row, deviceId: pick.deviceId, reason });
         index += 1;
         if (limit !== null && lines.length >= limit) return lines;
@@ -1471,7 +1490,8 @@ export class DeviceImports {
     sourceEntry: SourceEntryValue,
   ): Promise<number> {
     let total = 0;
-    for (const rejected of sourceEntry.rejected) total += rejected.reasons.length;
+    for (const rejected of sourceEntry.rejected)
+      total += rejected.reasons.length;
     for (let batch = 0; ; batch++) {
       const document = await this.validateBatchOf(jobId, executionId, batch);
       if (document === null) return total;
@@ -1569,8 +1589,7 @@ export class DeviceImports {
     return entries.map((entry) =>
       deviceImportReportLineSchema.parse({
         row: entry.row,
-        deviceId:
-          entry.deviceId === null ? null : entry.deviceId.slice(0, 128),
+        deviceId: entry.deviceId === null ? null : entry.deviceId.slice(0, 128),
         serialNumber: null,
         change: null,
         column: null,
