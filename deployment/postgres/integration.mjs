@@ -27,12 +27,12 @@ import { qualifyJobBatchDispatch } from './job-batch-dispatch.integration.mjs';
 import { qualifyJobBatchRunner } from './job-batch-runner.integration.mjs';
 import { qualifyJobSettings } from './job-settings.integration.mjs';
 import { qualifyJobDetail } from './job-detail.integration.mjs';
+import { qualifyJobExecutionDetail } from './job-execution-detail.integration.mjs';
 import { qualifyJobBatchCancelReconcile } from './job-batch-cancel-reconcile.integration.mjs';
 import { qualifyJobRouteSwitch } from './job-route-switch.integration.mjs';
 import { qualifyDeviceWriteSwitch } from './device-write-switch.integration.mjs';
 import { qualifyDeviceWriteConfirm } from './device-write-confirm.integration.mjs';
 import { qualifyAccessScope } from './access-scope.integration.mjs';
-import { qualifySyncFollowUp } from './sync-follow-up.integration.mjs';
 import { qualifyAccessSaves } from './access-saves.integration.mjs';
 import { qualifyAccessRoutes } from './access-routes.integration.mjs';
 import { qualifyRestoredAccess } from './restore-access.integration.mjs';
@@ -854,6 +854,17 @@ try {
       password,
     })),
   );
+  // The item load of the new execution model (slice 10b). It runs after the pipeline detail suite
+  // and uses its own jobs and files.
+  results.push(
+    ...(await qualifyJobExecutionDetail({
+      runtime,
+      migrator: migrators[0],
+      connect,
+      close,
+      issuer,
+    })),
+  );
   results.push(
     ...(await qualifyJobBatchCancelReconcile({
       runtime,
@@ -940,16 +951,6 @@ try {
   );
   results.push(
     ...(await qualifySessionContinuation({
-      runtime,
-      migrator: migrators[0],
-      connect,
-      close,
-      issuer,
-      password,
-    })),
-  );
-  results.push(
-    ...(await qualifySyncFollowUp({
       runtime,
       migrator: migrators[0],
       connect,

@@ -18,7 +18,6 @@ export async function qualifyUserInventory({
     await migrator.query('SELECT * FROM cc.google_connection')
   ).rows[0];
   const customer = connection.customer_id;
-  const generation = connection.generation;
   const wasActive = connection.active;
   await migrator.query('UPDATE cc.google_connection SET active=true');
   const principals = [];
@@ -71,46 +70,44 @@ export async function qualifyUserInventory({
     action,
     { kind: 'district', customerId: customer },
   ];
-  const createJob = (actor, type, ids) => {
+  const targetsFor = (actor, type, ids) =>
+    result('SELECT cc.sync_job_targets($1,1,$2,$3,$4) AS result', [
+      actor,
+      customer,
+      type,
+      JSON.stringify(ids),
+    ]);
+  const createJob = async (actor, type, ids) => {
     const job = randomUUID();
-    return result(
-      'SELECT cc.create_entity_sync_job($1,1,$2,$3,$4,$5,$6,$7) AS result',
-      [actor, customer, type, JSON.stringify(ids), 1000, job, randomUUID()],
-    ).then((answer) => {
-      if (answer?.jobId) jobs.push(answer.jobId);
-      return answer;
-    });
+    const targets = await targetsFor(actor, type, ids);
+    const created = await result(
+      'SELECT cc.create_job($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) AS result',
+      [
+        actor,
+        1,
+        customer,
+        job,
+        type === 'device' ? 'deviceSync' : 'userSync',
+        'job_execution',
+        targets.ids.length,
+        targets.paths,
+        randomUUID(),
+        null,
+        null,
+      ],
+    );
+    if (created?.jobId) jobs.push(created.jobId);
+    return { ...created, targets };
   };
   const countEntityJobs = async (type) =>
     Number(
       (
         await adminRow(
-          'SELECT count(*) AS count FROM cc.entity_sync_jobs WHERE customer_id=$1 AND entity_type=$2',
+          "SELECT count(*) AS count FROM cc.jobs WHERE customer_id=$1 AND entity_type=$2 AND type IN ('deviceSync','userSync')",
           [customer, type],
         )
       ).count,
     );
-  const user = (userId, extra = {}) => ({
-    customer_id: customer,
-    user_id: userId,
-    primary_email: `${userId}@example.org`,
-    org_unit_path: '/Students',
-    given_name: 'Robin',
-    family_name: 'Avery',
-    full_name: 'Robin Avery',
-    suspended: false,
-    suspension_reason: null,
-    archived: false,
-    last_login_time: null,
-    creation_time: null,
-    two_step_enrolled: true,
-    department: null,
-    title: null,
-    aliases: [],
-    custom_schemas: {},
-    last_entity_sync: new Date().toISOString(),
-    ...extra,
-  });
   try {
     const devicesOnly = await createPrincipal('devices-only', [
       district('devices:read'),
@@ -127,14 +124,15 @@ export async function qualifyUserInventory({
             'SELECT id FROM cc.schema_migrations ORDER BY id',
           )
         ).rows.map((row) => row.id);
-        assert.equal(ids.at(-7), '043-sync-by-id-jobs');
-        assert.equal(ids.at(-6), '044-device-job-steps');
-        assert.equal(ids.at(-5), '045-device-command-jobs');
-        assert.equal(ids.at(-4), '046-export-jobs');
-        assert.equal(ids.at(-3), '046-full-sync-jobs');
-        assert.equal(ids.at(-2), '046-job-schedules');
-        assert.equal(ids.at(-1), '047-directory-sync-jobs');
-        assert.equal(ids.length, 51);
+        assert.equal(ids.at(-8), '043-sync-by-id-jobs');
+        assert.equal(ids.at(-7), '044-device-job-steps');
+        assert.equal(ids.at(-6), '045-device-command-jobs');
+        assert.equal(ids.at(-5), '046-export-jobs');
+        assert.equal(ids.at(-4), '046-full-sync-jobs');
+        assert.equal(ids.at(-3), '046-job-schedules');
+        assert.equal(ids.at(-2), '047-job-execution-detail');
+        assert.equal(ids.at(-1), '048-directory-sync-jobs');
+        assert.equal(ids.length, 52);
       },
     );
 
@@ -270,24 +268,6 @@ export async function qualifyUserInventory({
       },
     );
 
-    await check(
-      'the entity type check accepts user and refuses another value',
-      async () => {
-        const refused = await rejects(
-          migrator.query(
-            "INSERT INTO cc.entity_sync_jobs(job_id,customer_id,entity_type,generation,ids,batch_size,batch_count,correlation_id) VALUES($1,$2,'group',1,$3,1000,1,$4)",
-            [
-              randomUUID(),
-              customer,
-              JSON.stringify(['107000000000000000001']),
-              randomUUID(),
-            ],
-          ),
-        );
-        assert.equal(refused.constraint, 'entity_sync_jobs_entity_type_check');
-      },
-    );
-
     const userJobsBefore = await countEntityJobs('user');
     const deviceJobsBefore = await countEntityJobs('device');
 
@@ -312,8 +292,13 @@ export async function qualifyUserInventory({
           '107000000000000000001',
           '107000000000000000002',
         ]);
-        assert.equal(created.entityType, 'user');
-        assert.equal(created.batchCount, 1);
+        const stored = await adminRow(
+          'SELECT entity_type,type,target_count FROM cc.jobs WHERE job_id=$1',
+          [created.jobId],
+        );
+        assert.equal(stored.entity_type, 'user');
+        assert.equal(stored.type, 'userSync');
+        assert.equal(stored.target_count, 2);
         assert.equal(await countEntityJobs('user'), userJobsBefore + 1);
         // The jobs list applies cc.job_visible, so a devices:read-only principal lists no user job.
         const visible = (actor, requester) =>
@@ -324,29 +309,6 @@ export async function qualifyUserInventory({
           ]).then((row) => row.visible);
         assert.equal(await visible(devicesOnly, usersOnly), false);
         assert.equal(await visible(usersOnly, usersOnly), true);
-        // The refusal covers the rest of the refresh path, not the creation alone.
-        await rejects(
-          result('SELECT cc.abandon_entity_sync_job($1,1,$2,$3) AS result', [
-            devicesOnly,
-            customer,
-            created.jobId,
-          ]),
-          '42501',
-        );
-        const abandoned = await result(
-          'SELECT cc.abandon_entity_sync_job($1,1,$2,$3) AS result',
-          [usersOnly, customer, created.jobId],
-        );
-        assert.equal(abandoned.jobId, created.jobId);
-        assert.equal(abandoned.failure, 'orchestration-unavailable');
-        const header = await adminRow(
-          'SELECT status,failure FROM cc.jobs WHERE job_id=$1',
-          [created.jobId],
-        );
-        assert.deepEqual(header, {
-          status: 'failed',
-          failure: 'orchestration-unavailable',
-        });
       },
     );
 
@@ -360,12 +322,14 @@ export async function qualifyUserInventory({
         assert.equal(denied.message, 'Device read authority is required.');
         assert.equal(await countEntityJobs('device'), deviceJobsBefore);
         const created = await createJob(devicesOnly, 'device', ['k5-device-1']);
-        assert.equal(created.entityType, 'device');
-        assert.equal(await countEntityJobs('device'), deviceJobsBefore + 1);
-        await result(
-          'SELECT cc.abandon_entity_sync_job($1,1,$2,$3) AS result',
-          [devicesOnly, customer, created.jobId],
+        const stored = await adminRow(
+          'SELECT entity_type,type,target_count FROM cc.jobs WHERE job_id=$1',
+          [created.jobId],
         );
+        assert.equal(stored.entity_type, 'device');
+        assert.equal(stored.type, 'deviceSync');
+        assert.equal(stored.target_count, 1);
+        assert.equal(await countEntityJobs('device'), deviceJobsBefore + 1);
       },
     );
 
@@ -419,11 +383,6 @@ export async function qualifyUserInventory({
           1,
           'The fixture device is stored.',
         );
-        const target = (jobId, id) =>
-          adminRow(
-            'SELECT device_id,org_unit_path FROM cc.job_targets WHERE job_id=$1 AND device_id=$2',
-            [jobId, id],
-          );
         const targetPaths = (jobId) =>
           adminRow(
             'SELECT target_org_unit_paths FROM cc.jobs WHERE job_id=$1',
@@ -431,39 +390,29 @@ export async function qualifyUserInventory({
           ).then((row) => row.target_org_unit_paths);
         try {
           const userJob = await createJob(usersOnly, 'user', [userId]);
-          assert.deepEqual(await target(userJob.jobId, userId), {
-            device_id: userId,
-            org_unit_path: userPath,
-          });
+          assert.deepEqual(userJob.targets.ids, [userId]);
+          assert.deepEqual(userJob.targets.paths, [userPath]);
           assert.deepEqual(await targetPaths(userJob.jobId), [userPath]);
           const deviceJob = await createJob(devicesOnly, 'device', [deviceId]);
-          assert.deepEqual(await target(deviceJob.jobId, deviceId), {
-            device_id: deviceId,
-            org_unit_path: devicePath,
-          });
+          assert.deepEqual(deviceJob.targets.ids, [deviceId]);
+          assert.deepEqual(deviceJob.targets.paths, [devicePath]);
           assert.deepEqual(await targetPaths(deviceJob.jobId), [devicePath]);
           // A user refresh reads cc.users only. A device ID never borrows a device path.
           const crossJob = await createJob(usersOnly, 'user', [deviceId]);
-          assert.deepEqual(await target(crossJob.jobId, deviceId), {
-            device_id: deviceId,
-            org_unit_path: null,
-          });
+          assert.deepEqual(crossJob.targets.ids, [deviceId]);
+          assert.deepEqual(crossJob.targets.paths, []);
           assert.deepEqual(await targetPaths(crossJob.jobId), []);
           // A device refresh reads cc.devices only. A user ID never borrows a user path.
           const crossDeviceJob = await createJob(devicesOnly, 'device', [
             userId,
           ]);
-          assert.deepEqual(await target(crossDeviceJob.jobId, userId), {
-            device_id: userId,
-            org_unit_path: null,
-          });
+          assert.deepEqual(crossDeviceJob.targets.ids, [userId]);
+          assert.deepEqual(crossDeviceJob.targets.paths, []);
           assert.deepEqual(await targetPaths(crossDeviceJob.jobId), []);
-          // A missing target keeps its row with a null path and an empty header list.
+          // A missing target keeps its ID with no path and an empty header list.
           const missingJob = await createJob(usersOnly, 'user', [missingId]);
-          assert.deepEqual(await target(missingJob.jobId, missingId), {
-            device_id: missingId,
-            org_unit_path: null,
-          });
+          assert.deepEqual(missingJob.targets.ids, [missingId]);
+          assert.deepEqual(missingJob.targets.paths, []);
           assert.deepEqual(await targetPaths(missingJob.jobId), []);
         } finally {
           // The later full-sync and device checks read the whole inventory.
@@ -570,10 +519,12 @@ export async function qualifyUserInventory({
         const name = `cc-k5-outsider-${randomUUID().slice(0, 8)}`;
         const adminSession = await connect('postgres', 'cc-app');
         let outsider;
+        let created = false;
         try {
           await adminSession.query(
             `CREATE ROLE "${name}" LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS PASSWORD '${password}'`,
           );
+          created = true;
           await adminSession.query(
             `GRANT CONNECT ON DATABASE "cc-app" TO "${name}"`,
           );
@@ -600,46 +551,45 @@ export async function qualifyUserInventory({
           );
         } finally {
           if (outsider !== undefined) await close(outsider);
-          await adminSession
-            .query(`DROP ROLE IF EXISTS "${name}"`)
-            .catch(() => undefined);
+          if (created) {
+            await adminSession.query(
+              `REVOKE CONNECT ON DATABASE "cc-app" FROM "${name}"`,
+            );
+            await adminSession.query(
+              `REVOKE USAGE ON SCHEMA cc FROM "${name}"`,
+            );
+            await adminSession.query(`DROP ROLE "${name}"`);
+          }
+          const remaining = (
+            await adminSession.query(
+              'SELECT rolname FROM pg_roles WHERE rolname=$1',
+              [name],
+            )
+          ).rowCount;
+          assert.equal(remaining, 0, 'the temporary role remains');
           await close(adminSession);
         }
       },
     );
     await check(
-      'request_user_sync needs users:read and a matching connection generation',
-      async () => {
-        const syncId = randomUUID();
-        const denied = await rejects(
-          result('SELECT cc.request_user_sync($1,1,$2,$3,$4,$5) AS result', [
-            devicesOnly,
-            customer,
-            generation,
-            syncId,
-            randomUUID(),
-          ]),
-          '42501',
-        );
-        assert.equal(denied.message, 'User read authority is required.');
-        await rejects(
-          result('SELECT cc.request_user_sync($1,1,$2,$3,$4,$5) AS result', [
-            usersOnly,
-            customer,
-            generation + 1,
-            syncId,
-            randomUUID(),
-          ]),
-          'P0001',
-        );
-      },
-    );
-
-    await check(
       'a full user sync stores raw customSchemas and marks a missing user removed',
       async () => {
-        const syncId = randomUUID();
+        const jobId = randomUUID();
         const correlationId = randomUUID();
+        await result(
+          'SELECT cc.create_full_sync_job($1,$2,$3,$4,$5,$6,$7,$8) AS result',
+          [
+            usersOnly,
+            1,
+            customer,
+            jobId,
+            'userFullSync',
+            'job_execution',
+            correlationId,
+            null,
+          ],
+        );
+        jobs.push(jobId);
         await migrator.query(
           'INSERT INTO cc.users(customer_id,user_id,primary_email,org_unit_path,suspended,archived,two_step_enrolled,custom_schemas,last_entity_sync) VALUES($1,$2,$3,$4,false,false,true,$5,clock_timestamp())',
           [
@@ -650,25 +600,14 @@ export async function qualifyUserInventory({
             JSON.stringify({}),
           ],
         );
-        const requested = await result(
-          'SELECT cc.request_user_sync($1,1,$2,$3,$4,$5) AS result',
-          [usersOnly, customer, generation, syncId, correlationId],
-        );
-        assert.equal(requested.status, 'running');
-        jobs.push(syncId);
-        const attempt = randomUUID();
-        const claim = await result(
-          'SELECT cc.claim_user_sync($1,$2,$3) AS result',
-          [customer, syncId, attempt],
-        );
-        assert.equal(Number(claim.generation), generation);
+        const observedAt = (
+          await adminRow('SELECT clock_timestamp()::text AS now')
+        ).now;
         const raw = { StudentInfo: { GradeLevel: 7, Homeroom: 'B12' } };
-        const staged = await result(
-          'SELECT cc.stage_users($1,$2,$3,$4) AS result',
+        const written = await result(
+          'SELECT cc.upsert_users($1,$2,$3) AS result',
           [
             customer,
-            syncId,
-            attempt,
             JSON.stringify([
               {
                 userId: '107000000000000000001',
@@ -691,15 +630,26 @@ export async function qualifyUserInventory({
                 customSchemas: raw,
               },
             ]),
+            observedAt,
           ],
         );
-        assert.equal(Number(staged), 1);
-        const finished = await result(
-          'SELECT cc.finish_user_sync($1,$2,$3,$4) AS result',
-          [customer, syncId, attempt, null],
+        assert.equal(written, 1);
+        const removed = await result(
+          'SELECT cc.soft_delete_users($1,$2,$3) AS result',
+          [customer, JSON.stringify(['107000000000000000002']), observedAt],
         );
-        assert.equal(finished.status, 'ready');
-        assert.equal(Number(finished.userCount), 1);
+        assert.deepEqual(removed, ['107000000000000000002']);
+        const recorded = await result(
+          'SELECT cc.record_full_sync($1,$2,$3,$4) AS result',
+          [customer, jobId, observedAt, null],
+        );
+        assert.equal(Number(recorded.count), 1);
+        const state = await adminRow(
+          'SELECT user_count,failure FROM cc.user_sync_state WHERE customer_id=$1',
+          [customer],
+        );
+        assert.equal(state.user_count, 1);
+        assert.equal(state.failure, null);
         const kept = await adminRow(
           'SELECT primary_email,custom_schemas,removed_at FROM cc.users WHERE customer_id=$1 AND user_id=$2',
           [customer, '107000000000000000001'],
@@ -726,11 +676,17 @@ export async function qualifyUserInventory({
           'Removed users stay out of the page.',
         );
         assert.deepEqual(records[0].record.customSchemas, raw);
-        const removed = await result(
-          'SELECT cc.page_last_removed_user_ids($1,$2,$3) AS result',
-          [customer, '', 1000],
+        const listingStart = (
+          await adminRow('SELECT clock_timestamp()::text AS now')
+        ).now;
+        const pageIds = await result(
+          'SELECT cc.page_cached_entity_ids($1,$2,$3,$4,$5) AS result',
+          [customer, 'user', listingStart, '', 1000],
         );
-        assert.deepEqual(removed, ['107000000000000000002']);
+        assert.deepEqual(
+          pageIds.filter((id) => id !== '107000000000000000001'),
+          ['107000000000000000002'],
+        );
       },
     );
 
@@ -828,470 +784,12 @@ export async function qualifyUserInventory({
     );
 
     await check(
-      'a user cancel and a purge touch only the user state, and the purge keeps a named header',
-      async () => {
-        const userRequester = await createPrincipal('k7-user-requester', [
-          district('users:read'),
-          district('jobs:read'),
-        ]);
-        const deviceRequester = await createPrincipal('k7-device-requester', [
-          district('devices:read'),
-          district('jobs:read'),
-        ]);
-        const deviceSync = randomUUID();
-        await result(
-          'SELECT cc.request_device_sync($1,1,$2,$3,$4,$5) AS result',
-          [deviceRequester, customer, generation, deviceSync, randomUUID()],
-        );
-        jobs.push(deviceSync);
-        const deviceDisplay = (
-          await adminRow('SELECT display_id FROM cc.jobs WHERE job_id=$1', [
-            deviceSync,
-          ])
-        ).display_id;
-        const userSync = randomUUID();
-        await result(
-          'SELECT cc.request_user_sync($1,1,$2,$3,$4,$5) AS result',
-          [userRequester, customer, generation, userSync, randomUUID()],
-        );
-        jobs.push(userSync);
-        const userDisplay = (
-          await adminRow('SELECT display_id FROM cc.jobs WHERE job_id=$1', [
-            userSync,
-          ])
-        ).display_id;
-        const deviceBefore = await adminRow(
-          'SELECT sync_id,sync_actor,sync_expires_at FROM cc.device_sync_state WHERE customer_id=$1',
-          [customer],
-        );
-        assert.equal(deviceBefore.sync_id, deviceSync);
-        // A user-only requester of another job cannot cancel the device job.
-        const denied = await rejects(
-          result('SELECT cc.request_job_cancel($1,1,$2,$3,$4) AS result', [
-            userRequester,
-            customer,
-            deviceDisplay,
-            randomUUID(),
-          ]),
-          'P0001',
-        );
-        assert.equal(denied.detail, 'cancel-not-permitted');
-        // The user requester cancels its own user job, and the device lease stays.
-        const cancelled = await result(
-          'SELECT cc.request_job_cancel($1,1,$2,$3,$4) AS result',
-          [userRequester, customer, userDisplay, randomUUID()],
-        );
-        assert.equal(cancelled.outcome, 'requested');
-        const deviceAfter = await adminRow(
-          'SELECT sync_id,sync_actor,sync_expires_at FROM cc.device_sync_state WHERE customer_id=$1',
-          [customer],
-        );
-        assert.deepEqual(deviceAfter, deviceBefore);
-        assert.equal(
-          (
-            await adminRow(
-              'SELECT sync_id FROM cc.user_sync_state WHERE customer_id=$1',
-              [customer],
-            )
-          ).sync_id,
-          null,
-        );
-        // The reverse cancel clears the device lease and leaves the user state alone.
-        await result('SELECT cc.request_job_cancel($1,1,$2,$3,$4) AS result', [
-          deviceRequester,
-          customer,
-          deviceDisplay,
-          randomUUID(),
-        ]);
-        assert.equal(
-          (
-            await adminRow(
-              'SELECT sync_id FROM cc.device_sync_state WHERE customer_id=$1',
-              [customer],
-            )
-          ).sync_id,
-          null,
-        );
-        assert.equal(
-          (
-            await adminRow(
-              'SELECT sync_id FROM cc.user_sync_state WHERE customer_id=$1',
-              [customer],
-            )
-          ).sync_id,
-          null,
-        );
-        // A live user lease survives a purge, with its header.
-        const liveSync = randomUUID();
-        await result(
-          'SELECT cc.request_user_sync($1,1,$2,$3,$4,$5) AS result',
-          [userRequester, customer, generation, liveSync, randomUUID()],
-        );
-        jobs.push(liveSync);
-        const liveAttempt = randomUUID();
-        await result('SELECT cc.claim_user_sync($1,$2,$3) AS result', [
-          customer,
-          liveSync,
-          liveAttempt,
-        ]);
-        await result('SELECT cc.stage_users($1,$2,$3,$4) AS result', [
-          customer,
-          liveSync,
-          liveAttempt,
-          JSON.stringify([
-            {
-              userId: '107000000000000000001',
-              primaryEmail: 'robin.avery@example.org',
-              orgUnitPath: '/Students/Grade 7',
-              givenName: 'Robin',
-              familyName: 'Avery',
-              fullName: 'Robin Avery',
-              suspended: false,
-              suspensionReason: null,
-              archived: false,
-              lastLoginTime: null,
-              creationTime: null,
-              twoStepEnrolled: true,
-              isAdmin: false,
-              isDelegatedAdmin: false,
-              department: null,
-              title: null,
-              aliases: [],
-              customSchemas: {},
-            },
-          ]),
-        ]);
-        await result('SELECT cc.purge_jobs($1,$2) AS result', [customer, 1000]);
-        assert.equal(
-          (
-            await adminRow('SELECT status FROM cc.jobs WHERE job_id=$1', [
-              liveSync,
-            ])
-          ).status,
-          'running',
-          'A live user sync keeps its header.',
-        );
-        assert.equal(
-          (
-            await adminRow(
-              'SELECT sync_id FROM cc.user_sync_state WHERE customer_id=$1',
-              [customer],
-            )
-          ).sync_id,
-          liveSync,
-          'A live user lease keeps its state.',
-        );
-        // A lapsed user lease ends as interrupted.
-        await migrator.query(
-          "UPDATE cc.user_sync_state SET sync_expires_at=clock_timestamp()-interval '1 second' WHERE customer_id=$1",
-          [customer],
-        );
-        await result('SELECT cc.purge_jobs($1,$2) AS result', [customer, 1000]);
-        const lapsed = await adminRow(
-          'SELECT status,failure FROM cc.jobs WHERE job_id=$1',
-          [liveSync],
-        );
-        assert.equal(lapsed.status, 'failed');
-        assert.equal(lapsed.failure, 'interrupted');
-        // Retention keeps a header that the user state still names.
-        const named = randomUUID();
-        await adminRow(
-          `INSERT INTO cc.jobs(job_id,display_id,customer_id,kind,scope_kind,entity_type,status,requested_by,
-             generation,correlation_id,created_at,finished_at,failure)
-           VALUES($1,cc.job_display_id('REF',nextval('cc.job_number_ref')),$2,'inventory-refresh',
-             'all-devices','user','failed',$3,$4,$5,clock_timestamp()-interval '8 days',
-             clock_timestamp()-interval '8 days','interrupted')`,
-          [named, customer, userRequester, generation, randomUUID()],
-        );
-        jobs.push(named);
-        await migrator.query(
-          `UPDATE cc.user_sync_state SET sync_id=$1,sync_actor=$2,sync_generation=$3,
-             sync_expires_at=clock_timestamp()+interval '1 minute' WHERE customer_id=$4`,
-          [named, userRequester, generation, customer],
-        );
-        await result('SELECT cc.purge_jobs($1,$2) AS result', [customer, 1000]);
-        assert.equal(
-          (
-            await adminRow('SELECT job_id FROM cc.jobs WHERE job_id=$1', [
-              named,
-            ])
-          )?.job_id,
-          named,
-          'The purge keeps the header that the user state names.',
-        );
-        await migrator.query(
-          'UPDATE cc.user_sync_state SET sync_id=NULL,sync_actor=NULL,sync_generation=NULL,sync_expires_at=NULL WHERE customer_id=$1',
-          [customer],
-        );
-        await result('SELECT cc.purge_jobs($1,$2) AS result', [customer, 1000]);
-        const keptNamed = await adminRow(
-          'SELECT job_id FROM cc.jobs WHERE job_id=$1',
-          [named],
-        );
-        assert.equal(
-          keptNamed?.job_id,
-          named,
-          'An unnamed header stays as well (design section 5.2).',
-        );
-      },
-    );
-
-    // FS1 fix SYNCL: a renewal keeps the lease of a running full user sync through a quota wait.
-    const renewUser = (id, attempt) =>
-      result('SELECT cc.user_sync_lease($1,$2,$3) AS result', [
-        customer,
-        id,
-        attempt,
-      ]);
-    const requestUser = async () => {
-      const id = randomUUID();
-      const state = await result(
-        'SELECT cc.request_user_sync($1,1,$2,$3,$4,$5) AS result',
-        [usersOnly, customer, generation, id, randomUUID()],
-      );
-      jobs.push(id);
-      return { id, state };
-    };
-    const claimUser = (id, attempt) =>
-      result('SELECT cc.claim_user_sync($1,$2,$3) AS result', [
-        customer,
-        id,
-        attempt,
-      ]);
-    const finishUser = (id, attempt, failure = null) =>
-      result('SELECT cc.finish_user_sync($1,$2,$3,$4) AS result', [
-        customer,
-        id,
-        attempt,
-        failure,
-      ]);
-    const userProjection = () =>
-      result('SELECT cc.user_sync_projection($1) AS result', [customer]);
-    const refusedRenewal = async (id, attempt) => {
-      const refused = await rejects(renewUser(id, attempt), 'P0001');
-      assert.equal(refused.detail, 'user-sync-changed');
-    };
-
-    await check(
-      'both lease functions answer the runtime and refuse an outsider',
-      async () => {
-        for (const signature of [
-          'cc.device_sync_lease(text,uuid,uuid)',
-          'cc.user_sync_lease(text,uuid,uuid)',
-        ])
-          assert.equal(
-            (
-              await adminRow(
-                'SELECT has_function_privilege($1,$2,$3) AS allowed',
-                [role, signature, 'EXECUTE'],
-              )
-            ).allowed,
-            true,
-            `The runtime executes ${signature}.`,
-          );
-        const name = `cc-syncl-outsider-${randomUUID().slice(0, 8)}`;
-        const adminSession = await connect('postgres', 'cc-app');
-        let outsider;
-        try {
-          await adminSession.query(
-            `CREATE ROLE "${name}" LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS PASSWORD '${password}'`,
-          );
-          await adminSession.query(
-            `GRANT CONNECT ON DATABASE "cc-app" TO "${name}"`,
-          );
-          await adminSession.query(`GRANT USAGE ON SCHEMA cc TO "${name}"`);
-          outsider = await connect(name, 'cc-app');
-          for (const [signature, call] of [
-            [
-              'device_sync_lease',
-              'SELECT cc.device_sync_lease($1,$2,$3) AS result',
-            ],
-            [
-              'user_sync_lease',
-              'SELECT cc.user_sync_lease($1,$2,$3) AS result',
-            ],
-          ]) {
-            const denied = await rejects(
-              outsider.query(call, [customer, randomUUID(), randomUUID()]),
-              '42501',
-            );
-            assert.match(
-              denied.message,
-              new RegExp(`permission denied for function ${signature}`),
-            );
-          }
-        } finally {
-          if (outsider !== undefined) await close(outsider);
-          await adminSession
-            .query(`DROP ROLE IF EXISTS "${name}"`)
-            .catch(() => undefined);
-          await close(adminSession);
-        }
-      },
-    );
-
-    await check(
-      'a user renewal extends the lease past one claim three times and keeps the sync running',
-      async () => {
-        const live = await requestUser();
-        const liveAttempt = randomUUID();
-        await claimUser(live.id, liveAttempt);
-        for (let round = 0; round < 3; round++) {
-          await migrator.query(
-            "UPDATE cc.user_sync_state SET sync_expires_at=clock_timestamp()+interval '2 seconds' WHERE customer_id=$1",
-            [customer],
-          );
-          await renewUser(live.id, liveAttempt);
-          const lease = (
-            await migrator.query(
-              "SELECT sync_expires_at>clock_timestamp()+interval '9 minutes' AS renewed FROM cc.user_sync_state WHERE customer_id=$1",
-              [customer],
-            )
-          ).rows[0];
-          assert.equal(
-            lease.renewed,
-            true,
-            `Round ${round} renews to more than nine minutes.`,
-          );
-          assert.equal(
-            (await userProjection()).status,
-            'running',
-            `Round ${round} keeps the state running.`,
-          );
-          const refused = await rejects(
-            result('SELECT cc.request_user_sync($1,1,$2,$3,$4,$5) AS result', [
-              usersOnly,
-              customer,
-              generation,
-              randomUUID(),
-              randomUUID(),
-            ]),
-          );
-          assert.equal(refused.detail, 'user-sync-running');
-          await result('SELECT cc.purge_jobs($1,$2) AS result', [
-            customer,
-            1000,
-          ]);
-          const header = await adminRow(
-            'SELECT status,failure,finished_at FROM cc.jobs WHERE job_id=$1',
-            [live.id],
-          );
-          assert.equal(
-            header.status,
-            'running',
-            `Round ${round} keeps the job running.`,
-          );
-          assert.equal(header.failure, null);
-          assert.equal(header.finished_at, null);
-        }
-        await finishUser(live.id, liveAttempt, 'provider-unavailable');
-      },
-    );
-
-    await check(
-      'a lapsed user lease refuses its renewal and the next request replaces it',
-      async () => {
-        const lapsed = await requestUser();
-        const lapsedAttempt = randomUUID();
-        await claimUser(lapsed.id, lapsedAttempt);
-        await migrator.query(
-          "UPDATE cc.user_sync_state SET sync_expires_at=clock_timestamp()-interval '1 second' WHERE customer_id=$1",
-          [customer],
-        );
-        const projected = await userProjection();
-        assert.equal(projected.status, 'failed');
-        assert.equal(projected.failure, 'interrupted');
-        await refusedRenewal(lapsed.id, lapsedAttempt);
-        const replacement = await requestUser();
-        const old = await adminRow(
-          'SELECT status,failure FROM cc.jobs WHERE job_id=$1',
-          [lapsed.id],
-        );
-        assert.equal(old.status, 'failed');
-        assert.equal(old.failure, 'interrupted');
-        await result('SELECT cc.abandon_user_sync($1,1,$2,$3,$4) AS result', [
-          usersOnly,
-          customer,
-          replacement.id,
-          'orchestration-unavailable',
-        ]);
-      },
-    );
-
-    await check(
-      'a user renewal is refused for a replaced sync, another attempt, a finished sync, and a closed job',
-      async () => {
-        const replaced = await requestUser();
-        const replacedAttempt = randomUUID();
-        await claimUser(replaced.id, replacedAttempt);
-        await migrator.query(
-          "UPDATE cc.user_sync_state SET sync_expires_at=clock_timestamp()-interval '1 second' WHERE customer_id=$1",
-          [customer],
-        );
-        const successor = await requestUser();
-        await refusedRenewal(replaced.id, replacedAttempt);
-        const attempt = randomUUID();
-        await claimUser(successor.id, attempt);
-        await refusedRenewal(successor.id, randomUUID());
-        await finishUser(successor.id, attempt);
-        await refusedRenewal(successor.id, attempt);
-        const closed = await requestUser();
-        const closedAttempt = randomUUID();
-        await claimUser(closed.id, closedAttempt);
-        await migrator.query(
-          "UPDATE cc.jobs SET status='failed',failure='interrupted',finished_at=clock_timestamp() WHERE job_id=$1",
-          [closed.id],
-        );
-        await refusedRenewal(closed.id, closedAttempt);
-        await migrator.query(
-          'UPDATE cc.user_sync_state SET sync_id=NULL,sync_actor=NULL,sync_generation=NULL,sync_attempt=NULL,sync_expires_at=NULL WHERE customer_id=$1',
-          [customer],
-        );
-      },
-    );
-
-    await check(
-      'a user finish with quota after a renewal stores quota',
-      async () => {
-        const quota = await requestUser();
-        const quotaAttempt = randomUUID();
-        await claimUser(quota.id, quotaAttempt);
-        await migrator.query(
-          "UPDATE cc.user_sync_state SET sync_expires_at=clock_timestamp()+interval '2 seconds' WHERE customer_id=$1",
-          [customer],
-        );
-        await renewUser(quota.id, quotaAttempt);
-        const finished = await finishUser(quota.id, quotaAttempt, 'quota');
-        assert.equal(finished.status, 'failed');
-        assert.equal(finished.failure, 'quota');
-        const header = await adminRow(
-          'SELECT status,failure,finished_at FROM cc.jobs WHERE job_id=$1',
-          [quota.id],
-        );
-        assert.equal(header.status, 'failed');
-        assert.equal(header.failure, 'quota');
-        assert.ok(header.finished_at instanceof Date);
-        // The module cleanup deletes its principals before the state row, so the state names nobody.
-        await migrator.query(
-          `UPDATE cc.user_sync_state SET sync_id=NULL,sync_actor=NULL,sync_generation=NULL,sync_attempt=NULL,
-             sync_expires_at=NULL,failure=NULL,failure_requested_by=NULL WHERE customer_id=$1`,
-          [customer],
-        );
-      },
-    );
-
-    await check(
       '020 grants EXECUTE to the runtime and keeps PUBLIC and an outsider out',
       async () => {
         for (const signature of [
-          'cc.request_user_sync(uuid,integer,text,integer,uuid,uuid)',
-          'cc.claim_user_sync(text,uuid,uuid)',
-          'cc.stage_users(text,uuid,uuid,jsonb)',
-          'cc.finish_user_sync(text,uuid,uuid,text)',
           'cc.upsert_users(text,jsonb,timestamp with time zone)',
           'cc.soft_delete_users(text,jsonb,timestamp with time zone)',
           'cc.page_user_records(text,text,integer)',
-          'cc.page_last_removed_user_ids(text,text,integer)',
           'cc.user_record(cc.users)',
           'cc.user_sync_projection(text)',
         ])
@@ -1309,39 +807,53 @@ export async function qualifyUserInventory({
           `SELECT p.proacl IS NOT NULL AS acl_set,
             NOT EXISTS(SELECT 1 FROM aclexplode(p.proacl) a WHERE a.grantee=0) AS no_public_grant
            FROM pg_proc p
-           WHERE p.oid=to_regprocedure('cc.request_user_sync(uuid,integer,text,integer,uuid,uuid)')`,
+           WHERE p.oid=to_regprocedure('cc.upsert_users(text,jsonb,timestamp with time zone)')`,
         );
         assert.equal(acl.acl_set, true);
         assert.equal(acl.no_public_grant, true);
         const name = `cc-k7-outsider-${randomUUID().slice(0, 8)}`;
         const adminSession = await connect('postgres', 'cc-app');
         let outsider;
+        let created = false;
         try {
           await adminSession.query(
             `CREATE ROLE "${name}" LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS PASSWORD '${password}'`,
           );
+          created = true;
           await adminSession.query(
             `GRANT CONNECT ON DATABASE "cc-app" TO "${name}"`,
           );
           await adminSession.query(`GRANT USAGE ON SCHEMA cc TO "${name}"`);
           outsider = await connect(name, 'cc-app');
           const denied = await rejects(
-            outsider.query('SELECT cc.claim_user_sync($1,$2,$3) AS result', [
-              customer,
-              randomUUID(),
-              randomUUID(),
-            ]),
+            outsider.query(
+              'SELECT cc.upsert_users($1,$2::jsonb,clock_timestamp()) AS result',
+              [customer, '[]'],
+            ),
             '42501',
           );
           assert.match(
             denied.message,
-            /permission denied for function claim_user_sync/,
+            /permission denied for function upsert_users/,
           );
         } finally {
           if (outsider !== undefined) await close(outsider);
-          await adminSession
-            .query(`DROP ROLE IF EXISTS "${name}"`)
-            .catch(() => undefined);
+          if (created) {
+            await adminSession.query(
+              `REVOKE CONNECT ON DATABASE "cc-app" FROM "${name}"`,
+            );
+            await adminSession.query(
+              `REVOKE USAGE ON SCHEMA cc FROM "${name}"`,
+            );
+            await adminSession.query(`DROP ROLE "${name}"`);
+          }
+          const remaining = (
+            await adminSession.query(
+              'SELECT rolname FROM pg_roles WHERE rolname=$1',
+              [name],
+            )
+          ).rowCount;
+          assert.equal(remaining, 0, 'the temporary role remains');
           await close(adminSession);
         }
       },

@@ -1,4 +1,5 @@
 import {
+  DestroyRef,
   Injectable,
   computed,
   effect,
@@ -153,6 +154,8 @@ interface ReportRead {
 @Injectable({ providedIn: 'root' })
 export class DeviceExportImportStore {
   private readonly auth = inject(AuthStore);
+  /** The root injector's lifetime: its destroy clears the monitor wait, reader, and feed. */
+  private readonly destroyRef = inject(DestroyRef);
   /** The Google Picker and the browser header reads of the Drive import (states 05 to 08). */
   private readonly picker = inject(GoogleDrivePicker);
   private readonly driveReader = inject(GoogleDriveRead);
@@ -390,6 +393,8 @@ export class DeviceExportImportStore {
    * live updates).
    */
   private monitorRead: ReturnType<typeof setTimeout> | undefined;
+  /** The root injector was destroyed, so a late continuation arms no timer or feed. */
+  private destroyed = false;
   /** The header check of the last chosen file, so a mode change rechecks the same file. */
   private chosenFile: File | null = null;
   /** Each file choice invalidates the header check of the earlier one. */
@@ -445,6 +450,11 @@ export class DeviceExportImportStore {
   private acceptedPlan: { planId: string; revision: number } | null = null;
 
   constructor() {
+    // The root injector owns the monitor wait, the reader, and the feed of this tab.
+    this.destroyRef.onDestroy(() => {
+      this.destroyed = true;
+      this.stop();
+    });
     effect(() => {
       const identity = this.auth.session()?.identity.id ?? null;
       untracked(() => {
@@ -1076,7 +1086,7 @@ export class DeviceExportImportStore {
     // A reentry reconciles the retained results page, even without an IMP revision change (R5).
     this.resultsReconcile = true;
     this.startFeed();
-    void this.reader.request();
+    this.requestRead();
   }
 
   /** Closing keeps the job for the Bulk Actions entry (behavior 6). */
@@ -1226,7 +1236,7 @@ export class DeviceExportImportStore {
       this.job.set(null);
       this.error.set('');
       this.startFeed();
-      void this.reader.request();
+      this.requestRead();
       return true;
     } catch {
       if (sameEntry())
@@ -1817,7 +1827,7 @@ export class DeviceExportImportStore {
       this.typedPhrase.set('');
       this.activeImport.set(displayId);
       // The jobs and the counts of the executed plan come with the next detail read.
-      void this.reader.request();
+      this.requestRead();
       return true;
     } catch {
       if (owned()) {
@@ -1826,7 +1836,7 @@ export class DeviceExportImportStore {
         this.executeError.set(
           'Cannot reach Campus Commander. The plan may have run. Check this import before you execute again.',
         );
-        void this.reader.request();
+        this.requestRead();
       }
       return false;
     } finally {
@@ -2104,7 +2114,7 @@ export class DeviceExportImportStore {
       this.loading.set(false);
       this.step.set('validation');
       this.startFeed();
-      void this.reader.request();
+      this.requestRead();
     }
     // The person asked to stop before the job existed (design section 9, td:760). The intent
     // survives a close, so the job that this upload created is the one that it cancels.
@@ -2140,7 +2150,7 @@ export class DeviceExportImportStore {
         if (showing()) this.actionError.set(message);
         return false;
       }
-      if (showing()) void this.reader.request();
+      if (showing()) this.requestRead();
       return true;
     } catch {
       if (showing())
@@ -2459,6 +2469,12 @@ export class DeviceExportImportStore {
     this.clearMonitorRead();
   }
 
+  /** Starts a read unless the root injector is destroyed. A late receipt starts no retry. */
+  private requestRead(): void {
+    if (this.destroyed) return;
+    void this.reader.request();
+  }
+
   /**
    * A monitor that waits for its file reads the job again after 5 s, the wait of a failed
    * read. A lost `job-changed` message must not leave the running snapshot on screen after
@@ -2466,10 +2482,10 @@ export class DeviceExportImportStore {
    */
   private armMonitorRead(): void {
     this.clearMonitorRead();
-    if (!this.monitorWaiting()) return;
+    if (this.destroyed || !this.monitorWaiting()) return;
     this.monitorRead = setTimeout(() => {
       this.monitorRead = undefined;
-      void this.reader.request();
+      this.requestRead();
     }, MONITOR_READ_MS);
   }
 
@@ -2489,11 +2505,12 @@ export class DeviceExportImportStore {
 
   /** The one shared feed of this tab. The dialog opens no connection of its own (finding 7). */
   private startFeed(): void {
-    if (this.subscription) return;
+    if (this.destroyed || this.subscription) return;
     this.subscription = this.feeds.subscribe('/api/events', {
       open: () => this.eventSource('/api/events'),
       events: ['job-changed'],
       opened: () => {
+        if (this.destroyed) return;
         // Every open, first or after a reconnect, reconciles the retained results page (R5).
         this.resultsReconcile = true;
         this.reader.opened();
@@ -2746,6 +2763,7 @@ export class DeviceExportImportStore {
   }
 
   private onEvent(data: string): void {
+    if (this.destroyed) return;
     let parsed: unknown;
     try {
       parsed = JSON.parse(data);

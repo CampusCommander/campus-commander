@@ -1,4 +1,4 @@
-import { Injectable, inject } from '@angular/core';
+import { DestroyRef, Injectable, inject } from '@angular/core';
 import {
   GOOGLE_HEALTH_RECOVERY,
   googleFailureSchema,
@@ -168,6 +168,20 @@ function previewUnavailableText(surface: AttributeTextSurface): string {
 @Injectable({ providedIn: 'root' })
 export class UserAttributeEditFlow {
   private readonly auth = inject(AuthStore);
+  /** The root injector's lifetime: its destroy ends the poll sleep. */
+  private readonly destroyRef = inject(DestroyRef);
+  /** The root injector was destroyed, so a late continuation reads no job. */
+  private destroyed = false;
+  /** The pending poll sleeps, so teardown ends each wait. */
+  private readonly sleeps = new Set<() => void>();
+
+  constructor() {
+    this.destroyRef.onDestroy(() => {
+      this.destroyed = true;
+      for (const end of [...this.sleeps]) end();
+      this.sleeps.clear();
+    });
+  }
 
   /** `POST /api/users/attribute-previews` with one edit list. */
   async prepare(
@@ -300,13 +314,14 @@ export class UserAttributeEditFlow {
     isCancelled?: () => boolean,
     surface: AttributeTextSurface = 'card',
   ): Promise<AttributeFlowAnswer<JobDetail>> {
+    if (this.destroyed) return { ok: false, message: ATTRIBUTE_UNSETTLED_TEXT };
     let answer = await this.readJob(displayId, surface);
     for (let attempt = 1; attempt < attempts; attempt++) {
       if (answer.ok && isTerminalJobStatus(answer.value.status)) return answer;
-      if (isCancelled?.())
+      if (isCancelled?.() || this.destroyed)
         return { ok: false, message: ATTRIBUTE_UNSETTLED_TEXT };
-      await new Promise((resolve) => setTimeout(resolve, delayMs));
-      if (isCancelled?.())
+      await this.sleep(delayMs);
+      if (isCancelled?.() || this.destroyed)
         return { ok: false, message: ATTRIBUTE_UNSETTLED_TEXT };
       answer = await this.readJob(displayId, surface);
     }
@@ -315,6 +330,22 @@ export class UserAttributeEditFlow {
     return answer.ok
       ? { ok: false, message: ATTRIBUTE_UNSETTLED_TEXT }
       : answer;
+  }
+
+  /** One poll wait. Teardown ends it, and the loop stops without a new read. */
+  private sleep(ms: number): Promise<void> {
+    if (this.destroyed) return Promise.resolve();
+    return new Promise((resolve) => {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const end = (): void => {
+        if (timer !== undefined) clearTimeout(timer);
+        timer = undefined;
+        this.sleeps.delete(end);
+        resolve();
+      };
+      this.sleeps.add(end);
+      timer = setTimeout(end, ms);
+    });
   }
 
   private async send<T>(
